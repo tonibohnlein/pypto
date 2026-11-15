@@ -10,7 +10,7 @@
 """Code generation module for converting IR to PTO assembly (PTOCodegen)."""
 
 from pypto.pypto_core import DataType
-from pypto.pypto_core.ir import CoreType, Expr, Function, Program, Var
+from pypto.pypto_core.ir import CoreType, Expr, Function, FunctionType, Program, Var
 
 def _shmem_comm_layout() -> tuple[int, int, int, int, int, int, int, int]:
     """Return size, rank capacity, field offsets, and communication buffer alignment."""
@@ -149,6 +149,11 @@ class CcuModule:
 
 class OrchestrationResult:
     """Result of orchestration code generation."""
+
+    @property
+    def task_domains(self) -> dict[str, FunctionType]:
+        """Actually lowered task-control domains; no payload completion guarantee."""
+        ...
 
     @property
     def code(self) -> str:
