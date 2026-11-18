@@ -929,6 +929,10 @@ _URMA_PUT_ASYNC_OP = _ir_core.get_op("pld.tensor.put_async").name
 _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
 _URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
+_URMA_TRANSFER_OPS = frozenset({_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, _URMA_SCATTER_OP, _URMA_SESSION_OP})
+_TILE_LOAD_OP = _ir_core.get_op("tile.load").name
+_BUFFER_LOAD_OP = _ir_core.get_op("buffer.load").name
+_LOAD_OPS = frozenset({_TILE_LOAD_OP, _BUFFER_LOAD_OP})
 
 
 def _function_uses_ops(
@@ -1096,11 +1100,38 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     return "\n".join(parts)
 
 
-def _uses_l2_cache_offset(
-    func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
-) -> bool:
-    """Return whether the wrapper must forward the device L2 no-cache alias offset."""
-    return (abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)).uses_l2_cache_offset
+def _uses_l2_cache_offset(func: _ir_core.Function) -> bool:
+    """Return whether the wrapper must forward the device L2 no-cache alias offset.
+
+    True when the function contains a ``tile.load`` that declared
+    ``CachePolicy.BYPASS`` and the target reaches the uncached mapping through
+    an address alias — a2a3 only. Mirrors the C++ condition in
+    ``PTOCodegen``'s signature emission (``MemRefCollectorVisitor::
+    UsesL2BypassLoad`` gated on ``GetPtoTargetArch()``), because the wrapper's
+    forwarded call args must match the callee signature exactly.
+    """
+
+    if _backend_core.get_handler().get_pto_target_arch() != "a2a3":
+        return False
+
+    class _BypassLoadFinder(_ir_core.IRVisitor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.found = False
+
+        def visit_call(self, op: _ir_core.Call) -> None:
+            if self.found:
+                return
+            ir_op = getattr(op, "op", None)
+            if isinstance(ir_op, _ir_core.Op) and ir_op.name in _LOAD_OPS:
+                if int(op.kwargs.get("cache", 0)) == int(_ir_core.CachePolicy.BYPASS):
+                    self.found = True
+                    return
+            super().visit_call(op)
+
+    finder = _BypassLoadFinder()
+    finder.visit_stmt(func.body)
+    return finder.found
 
 
 def _requires_dual_aiv_dispatch(
