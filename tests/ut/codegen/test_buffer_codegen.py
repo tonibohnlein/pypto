@@ -633,20 +633,16 @@ def test_runtime_for_step_fails_before_emission(dtype, expression):
     step_param = _scalar("step", dtype)
     step = ir.Add(step_param, _int(1, dtype), dtype, SPAN) if expression else step_param
     _, allocation = _alloc("storage")
-    loop = ir.ForStmt(
-        _scalar("i"), _int(0), _int(16), step, [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
-    )
-    with pytest.raises(ValueError, match="requires a provably positive constant for-loop step"):
+    loop = ir.ForStmt(_scalar("i"), _int(0), _int(16), step, [], allocation, [], SPAN)
+    with pytest.raises(ValueError, match="requires a provably positive for-loop step"):
         _emit(_program([loop], [step_param]))
 
 
 @pytest.mark.parametrize("step", [_int(0), _int(-1), ir.Neg(_int(1), DataType.INDEX, SPAN)])
 def test_nonpositive_for_step_fails_before_emission(step):
     _, allocation = _alloc("storage")
-    loop = ir.ForStmt(
-        _scalar("i"), _int(0), _int(16), step, [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
-    )
-    with pytest.raises(ValueError, match="requires a provably positive constant for-loop step"):
+    loop = ir.ForStmt(_scalar("i"), _int(0), _int(16), step, [], allocation, [], SPAN)
+    with pytest.raises(ValueError, match="requires a provably positive for-loop step"):
         _emit(_program([loop]))
 
 
