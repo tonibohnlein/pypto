@@ -1045,11 +1045,8 @@ class PTOCodegen : public CodegenBase {
    * @brief Generate PTO-ISA MLIR for a single function
    */
   void GenerateFunction(const ir::FunctionPtr& func);
-  void RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape);
-  [[nodiscard]] std::vector<size_t> GetReachingTileShapeDefinitions(const std::string& descriptor,
-                                                                    size_t position) const;
-  void ValidateFixpipeMoveShapes() const;
-  void ValidateFixpipeInsertShapes() const;
+  void PrepareFunctionEmission(const ir::FunctionPtr& func);
+  bool BindGMPipeWorkspace(const ir::VarPtr& parameter);
 
   // Experimental direct emission for explicitly constructed Buffer IR. This
   // path never enters Tile/MemRef allocation or handle discovery.

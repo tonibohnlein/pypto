@@ -1431,15 +1431,7 @@ void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
   }
 }
 
-void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
-  if (!simt_functions_.empty() || func->func_type_ == ir::FunctionType::AIC) {
-    TileProvenanceChecker().Check(func->body_);
-  }
-  parameter_backed_tile_bases_.clear();
-  if (UsesBufferIR(func)) {
-    GenerateBufferFunction(func);
-    return;
-  }
+void PTOCodegen::PrepareFunctionEmission(const FunctionPtr& func) {
   fs_.Reset();
   fs_.current_function = func;
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
@@ -1448,6 +1440,28 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     // Skew and pipeline lowering can move or clone pops. Find the conflicting
     // cuts on the final body shared by stock and delegated AutoSync codegen.
     fs_.c2v_slot_reuse_fences = ir::cross_core_pipe::FindC2VSlotReuseFences(func);
+  }
+}
+
+bool PTOCodegen::BindGMPipeWorkspace(const VarPtr& parameter) {
+  if (!IsGMPipeWorkspaceParameter(parameter)) {
+    return false;
+  }
+  const auto type = ir::AsTensorTypeLike(parameter->GetType());
+  INTERNAL_CHECK_SPAN(type, parameter->span_) << "GM pipe workspace must be a tensor parameter";
+  RecordGMSlotBufferSSA(GetVarName(parameter), type->dtype_);
+  return true;
+}
+
+void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
+  if (!simt_functions_.empty() || func->func_type_ == ir::FunctionType::AIC) {
+    TileProvenanceChecker().Check(func->body_);
+  }
+  parameter_backed_tile_bases_.clear();
+  PrepareFunctionEmission(func);
+  if (UsesBufferIR(func)) {
+    GenerateBufferFunction(func);
+    return;
   }
 
   // TEXTRACT writes the scale tile immediately. Unlike TMOV, PTOAS 0.78 does
@@ -2028,8 +2042,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   for (const auto& var : func->params_) {
     if (auto tensor_type = ir::AsTensorTypeLike(var->GetType())) {
       // Skip tensor view for GM slot buffer workspace parameter (raw pointer, no view needed)
-      if (var->name_hint_ == "__gm_pipe_buffer") {
-        RecordGMSlotBufferSSA(GetVarName(var), tensor_type->dtype_);
+      if (BindGMPipeWorkspace(var)) {
         continue;
       }
       if (ffts_workspace_vars.count(var.get()) > 0) continue;

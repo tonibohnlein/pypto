@@ -45,6 +45,8 @@ struct TensorParameterView {
   std::vector<Stride> strides;
 };
 
+bool IsGMPipeWorkspaceParameter(const ir::VarPtr& parameter);
+
 struct EntryParameterPlan {
   // Position in this vector is the native argument index. All declared arguments
   // keep their ABI slot, including unused tensors and raw workspaces.
