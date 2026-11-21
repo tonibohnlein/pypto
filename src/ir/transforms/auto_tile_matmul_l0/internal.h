@@ -73,6 +73,8 @@ struct MatmulTiling {
   bool stage_lhs_to_mat = false;
   int64_t M = 0, N = 0, K = 0;
   int64_t m = 0, n = 0, k = 0;
+  /// Per-invocation chooser cost for this schedule, including its accumulator drain.
+  int64_t estimated_cost_cycles = 0;
   /// Work bounds shared by selection and M/N emission. M/N retain the original
   /// physical boxes for input contracts and Mat-scratch allocation.
   int64_t grid_m = 0, grid_n = 0;
@@ -161,13 +163,18 @@ bool IsStatic2DInSpaces(const TileTypePtr& tile, std::initializer_list<MemorySpa
 bool IsStatic2DTuple(const ExprPtr& expr, int64_t dim0, int64_t dim1);
 uint32_t DTypeBytes(const DataType& dt);
 
-/// Select a legal L0 schedule; unsupported cases retain the original IR and may emit hints.
+/// Rewrite callers skip whole tiles and diagnose an impossible required NZ store.
+enum class MatmulPlanQuery { kRewrite, kCandidate };
+
+/// Select a legal L0 schedule. A candidate query returns a scored whole tile when
+/// the chooser selects it and nullopt for an unavailable optional store route.
+/// The caller proves eligibility of the output route and lifetime of the operands.
 std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary = false,
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment = std::nullopt,
     const DirectDefMap* direct_defs = nullptr, bool restrict_output_grid = false,
     bool keep_output_shape = false, const ForStmtPtr& source_reduction = nullptr, int64_t fixed_output_m = 0,
-    const char* full_output_reason = nullptr);
+    const char* full_output_reason = nullptr, MatmulPlanQuery query = MatmulPlanQuery::kRewrite);
 
 /// Matmuls whose deferred direct-store grid would read an overwritten operand.
 /// Tracks declared slots and ordinary storage aliases before InitMemRef.

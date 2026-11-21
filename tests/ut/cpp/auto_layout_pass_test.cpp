@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/auto_layout/writer.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
+#include "src/ir/transforms/auto_tile_matmul_l0/internal.h"
 
 namespace ir = pypto::ir;
 namespace al = ir::auto_layout;
@@ -229,6 +230,38 @@ std::vector<al::CostBreakdown> EnumerateAssignments(const al::LayoutProblemInsta
                      return a.total_cost_cycles < b.total_cost_cycles;
                    });
   return results;
+}
+
+void TestConditionalDirectStorePlans() {
+  namespace tile = ir::auto_tile_matmul_l0;
+  const auto span = ir::Span::unknown();
+  const auto operand = [&](const char* name, int64_t rows, int64_t cols) {
+    auto type = std::make_shared<ir::TileType>(std::vector<int64_t>{rows, cols}, DataType::BF16, std::nullopt,
+                                               std::nullopt, ir::MemorySpace::Mat);
+    return std::make_shared<ir::Var>(name, type, span);
+  };
+  const auto matmul = [&](int64_t rows) {
+    auto call = ir::OpRegistry::GetInstance().Create(
+        "tile.matmul", {operand("a", rows, 32), operand("b", 32, 64)}, {}, span);
+    return std::make_shared<ir::AssignStmt>(std::make_shared<ir::Var>("c", call->GetType(), span), call,
+                                            span);
+  };
+  std::vector<pypto::Diagnostic> hints;
+  const auto candidate = [&](const ir::AssignStmtPtr& assign, int64_t nz_parent_rows) {
+    return tile::AnalyzeMatmul(assign, hints, false, std::nullopt, nullptr, true, false, nullptr,
+                               nz_parent_rows, nullptr, tile::MatmulPlanQuery::kCandidate);
+  };
+  auto small = matmul(32);
+  assert(!tile::AnalyzeMatmul(small, hints));
+  auto whole = candidate(small, 32);
+  assert(whole && whole->m == 32 && whole->n == 64 && whole->k == 32 && whole->estimated_cost_cycles > 0);
+
+  // A direct NZ store would require more than one full L0A allocation even at
+  // minimum K. M subdivision still leaves an admissible ND plan.
+  auto tall = matmul(4096);
+  assert(!candidate(tall, 4096));
+  auto nd = candidate(tall, 0);
+  assert(nd && nd->m < 4096);
 }
 
 enum class HostMatrixDispatch { Implicit, RankZero, UnknownRank, PartialSlice, FullSlice, Mutable };
@@ -1524,6 +1557,7 @@ int main() {
   TestDispatchCounts(int64_t{1} << 62, 2, 1, std::numeric_limits<int64_t>::max());
   TestDispatchCounts(int64_t{1} << 62, 1, 2, std::numeric_limits<int64_t>::max());
   TestFloorDivisionAlignment();
+  TestConditionalDirectStorePlans();
   TestHostMatrixLayout(HostMatrixDispatch::Implicit, 1, true);
   TestHostMatrixLayout(HostMatrixDispatch::RankZero, 1, true);
   TestHostMatrixLayout(HostMatrixDispatch::Implicit, std::nullopt, false);

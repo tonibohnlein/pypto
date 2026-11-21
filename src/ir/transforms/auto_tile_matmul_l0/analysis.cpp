@@ -101,7 +101,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary,
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment,
     const DirectDefMap* direct_defs, bool restrict_output_grid, bool keep_output_shape,
-    const ForStmtPtr& source_reduction, int64_t fixed_output_m, const char* full_output_reason) {
+    const ForStmtPtr& source_reduction, int64_t fixed_output_m, const char* full_output_reason,
+    MatmulPlanQuery query) {
   auto call = As<Call>(assign->value_);
   if (!call || !call->op_) return std::nullopt;
 
@@ -488,12 +489,14 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     // solver before selection, rather than rejecting its unconstrained M/N
     // optimum and overlooking a legal N/K-only plan. All regimes share these
     // bounds, including operand-stationary and double-buffered-C candidates.
+    if (query == MatmulPlanQuery::kCandidate && (fixed_output_m != M || cfg.M != M)) return std::nullopt;
     INTERNAL_CHECK_SPAN(fixed_output_m == M && cfg.M == M, assign->span_)
         << "Internal error: NZ output tiling must preserve the complete physical M extent";
     cfg.min_m = static_cast<int>(M);
     // This argument denotes the NZ full-row store contract, whose FIXPIPE
     // nSize field is 12 bits. The 16-column grid makes 4080 the largest tile.
     const int max_nz_store_columns = handler->GetAccToNzGmStoreMaxCols();
+    if (query == MatmulPlanQuery::kCandidate && max_nz_store_columns <= 0) return std::nullopt;
     CHECK_SPAN(max_nz_store_columns > 0, assign->span_)
         << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
     cfg.max_n = cfg.max_n == 0 ? max_nz_store_columns : std::min(cfg.max_n, max_nz_store_columns);
@@ -531,6 +534,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   try {
     res = utils::ChooseL0Tile(cfg);
   } catch (const pypto::ValueError& e) {
+    if (query == MatmulPlanQuery::kCandidate) return std::nullopt;
     CHECK_SPAN(!full_output_reason, assign->span_)
         << "AutoTile cannot tile '" << assign->var_->name_hint_ << "' while preserving " << full_output_reason
         << ": no full-output K-only plan fits. Store the result before reusing "
@@ -551,8 +555,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   INTERNAL_CHECK_SPAN(!full_output_reason || (res.m == M && res.n == N), assign->span_)
       << "Internal error: storage-preserving selection changed the physical output shape";
 
-  // Already L0-sized — nothing to do.
-  if (res.m == M && res.n == N && res.k == K) return std::nullopt;
+  // A whole tile is a scored candidate, even when the rewrite has no work.
+  if (query == MatmulPlanQuery::kRewrite && res.m == M && res.n == N && res.k == K) return std::nullopt;
 
   // A Bias-resident vector can be reused for K-tiling or M-only tiling, but the
   // architectural bias table cannot form an N sub-window. Normal pre-inference
@@ -575,7 +579,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
       std::vector<Diagnostic> fallback_hints;
       if (auto k_only = AnalyzeMatmul(assign, fallback_hints, true, output_box_alignment, direct_defs,
                                       restrict_output_grid, true, source_reduction, fixed_output_m,
-                                      full_output_reason)) {
+                                      full_output_reason, query)) {
         for (const auto& hint : fallback_hints) hints.push_back(hint);
         return k_only;
       }
@@ -617,6 +621,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   t.M = M;
   t.N = N;
   t.K = K;
+  t.estimated_cost_cycles = res.estimated_cost_cycles;
   t.m = res.m;
   t.n = res.n;
   t.k = res.k;

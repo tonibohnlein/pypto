@@ -92,6 +92,10 @@ target_link_libraries(pypto_auto_layout_solver_test PRIVATE pypto_native)
 target_compile_options(pypto_auto_layout_solver_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_auto_layout_solver_test COMMAND pypto_auto_layout_solver_test)
 
+# Paired layout/tiling experiment, built only when requested.
+add_executable(pypto_joint_matmul_benchmark EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/benchmarks/joint_matmul.cpp)
+target_link_libraries(pypto_joint_matmul_benchmark PRIVATE pypto_native)
+
 add_executable(pypto_auto_layout_pass_test auto_layout_pass_test.cpp)
 target_link_libraries(pypto_auto_layout_pass_test PRIVATE pypto_native)
 target_compile_options(pypto_auto_layout_pass_test PRIVATE -UNDEBUG)
