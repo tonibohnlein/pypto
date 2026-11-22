@@ -45,8 +45,6 @@ struct TensorParameterView {
   std::vector<Stride> strides;
 };
 
-bool IsGMPipeWorkspaceParameter(const ir::VarPtr& parameter);
-
 struct EntryParameterPlan {
   // Position in this vector is the native argument index. All declared arguments
   // keep their ABI slot, including unused tensors and raw workspaces.
@@ -54,8 +52,8 @@ struct EntryParameterPlan {
   std::vector<TensorParameterView> views;
 };
 
-EntryParameterPlan PrepareEntryParameters(const ir::Function& func, bool buffer_ir,
-                                          const std::set<const ir::Var*>& ffts_workspaces);
+EntryParameterPlan PrepareEntryParameters(const ir::Function& func,
+                                          const std::set<const ir::Var*>& ffts_workspaces, const ir::Var* gm_pipe_workspace);
 
 }  // namespace pypto::codegen
 

@@ -654,7 +654,7 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   BufferEmissionPreflight preflight(func, GetBackendHandler()->GetPtoTargetArch() == "a2a3", backend_);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
-  const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/true, {});
+  const auto parameters = PrepareEntryParameters(*func, {}, fs_.gm_pipe_workspace_parameter);
 
   ir::CanonicalSlotCollector canonical_slots;
   canonical_slots.VisitFunction(func);
