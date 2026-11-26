@@ -353,9 +353,7 @@ class VarUnionFind {
 };
 
 const backend::Backend* ResolveBackend(const LayoutCostModel& model) {
-  if (model.backend_type.has_value()) {
-    return backend::GetBackendInstance(*model.backend_type);
-  }
+  if (const auto* target = model.GetBackend()) return target;
   if (!backend::BackendConfig::IsConfigured()) return nullptr;
   if (auto* context = PassContext::Current()) return context->GetBackend();
   return backend::BackendConfig::GetBackend();
@@ -884,7 +882,7 @@ bool IsNzCompatibleTileStoreCall(const CallPtr& call, const TypePtr& tensor_type
   if (!shape.has_value() || !tt || (call->args_.size() != 3 && call->args_.size() != 4)) {
     return false;
   }
-  if (model.TargetArch() == "a5") {
+  if (model.IsA5()) {
     return false;
   }
   if (!tile_type || tile_type->dtype_ != DataType::FP32 || tt->dtype_ != DataType::FP32 ||
@@ -2399,7 +2397,7 @@ class PostInferInstanceExtractor {
         node.is_strided_subview |= strided;
         node.is_vec_slice |= slice;
         node.has_dense_vec_span &= dense;
-        if (strided && model_.TargetArch() == "a2a3") node.admissible_layouts = {node.current_layout};
+        if (strided && !model_.IsA5()) node.admissible_layouts = {node.current_layout};
       }
     }
     for (size_t index = first_op; index < instance_.operations.size(); ++index) {
@@ -2987,7 +2985,7 @@ class PostInferInstanceExtractor {
     // A pinned slot exposes its representation to other handles. Strided
     // views also retain it when the target cannot materialize the relayout.
     if ((space == MemorySpace::Vec && GetDeclaredAlloc(tile_type)) ||
-        (is_strided_subview && model_.TargetArch() == "a2a3")) {
+        (is_strided_subview && !model_.IsA5())) {
       admissible = {cur_layout};
     } else if (space == MemorySpace::Vec) {
       admissible = AdmissibleVecTileLayouts(var);
@@ -4515,9 +4513,7 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
   }
   const backend::Backend* be = ResolveBackend(resolved_model);
   if (bindings) bindings->backend = be;
-  if (!resolved_model.backend_type.has_value() && be != nullptr) {
-    resolved_model.backend_type = backend::BackendConfig::GetBackendType();
-  }
+  if (be) resolved_model.SetBackend(*be);
 
   LayoutProblemInstance instance;
   instance.cost_model = resolved_model;
