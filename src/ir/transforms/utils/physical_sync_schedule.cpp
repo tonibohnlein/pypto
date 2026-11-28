@@ -2562,6 +2562,60 @@ void FinalizePostBoundaryGuards(CutInventory& cuts, BoundarySchedules& boundarie
   }
 }
 
+// Spend the shared growth budget in original statement order. Inventory
+// keys are identities for lookup and do not prescribe a selection order.
+class SelectedCutPhases : public IRVisitor {
+ public:
+  SelectedCutPhases(CutInventory& cuts, BoundarySchedules& boundaries, size_t growth_limit,
+                    PhysicalSyncRealization& work)
+      : cuts_(cuts), boundaries_(boundaries), growth_limit_(growth_limit), work_(work) {}
+
+ protected:
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    auto* outer = boundary_;
+    auto found = boundaries_.find(loop.get());
+    boundary_ = found == boundaries_.end() ? nullptr : &found->second;
+    if (boundary_) Factor(boundary_->entry);
+    VisitStmt(loop->body_);
+    if (boundary_) Factor(boundary_->exit);
+    boundary_ = outer;
+  }
+
+  void VisitExpr(const ExprPtr& expr) override {
+    // Cuts attach to original whole calls. Scalar and descriptor operands
+    // contain no additional cut anchors.
+    if (const auto call = As<Call>(expr)) VisitExpr_(call);
+  }
+
+  void VisitExpr_(const CallPtr& call) override {
+    auto found = cuts_.find(call.get());
+    if (found == cuts_.end()) return;
+    auto* cut = found->second.get();
+    if (boundary_) {
+      auto replaced = boundary_->cuts.find(cut);
+      if (replaced != boundary_->cuts.end()) {
+        Factor(replaced->second.first);
+        Factor(replaced->second.second);
+        return;
+      }
+    }
+    Factor(cut->before);
+    Factor(cut->after);
+  }
+
+ private:
+  void Factor(ControlForest& forest) {
+    if (seen_.insert(&forest).second) FactorCommandPhases(forest, growth_limit_, work_);
+  }
+
+  CutInventory& cuts_;
+  BoundarySchedules& boundaries_;
+  size_t growth_limit_;
+  PhysicalSyncRealization& work_;
+  BoundarySchedule* boundary_ = nullptr;
+  std::set<const ControlForest*> seen_;
+};
+
 FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vector<AssignedSyncCase>& cases,
                                         std::pair<int64_t, int64_t> blocks,
                                         const SyncSchedulePolicy& policy) {
@@ -2597,6 +2651,9 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
   if (policy.boundary_motion) boundary.VisitStmt(schedule.owner->body_);
   CommandSeams(cuts, work, &boundary.plans, &plans).Run(schedule.owner->body_);
   FinalizePostBoundaryGuards(cuts, boundary.plans, work);
+  if (policy.mode == "auto_boundary" && (!cuts.empty() || !boundary.plans.empty())) {
+    SelectedCutPhases(cuts, boundary.plans, policy.max_extra_control_nodes, work).VisitStmt(owner->body_);
+  }
   auto function = MaterializeSelectedSchedule(schedule.owner, schedule.block, cuts, plans, boundary.plans,
                                               blocks, work, names);
   FinishSyncScheduleReceipt(function, work, policy);

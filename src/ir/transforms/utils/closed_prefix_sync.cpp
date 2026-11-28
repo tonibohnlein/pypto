@@ -1409,8 +1409,8 @@ class Emit : public SyncStatementMutator {
         children_(children),
         handoff_prover_(handoff_prover) {}
 
-  std::vector<std::vector<StmtPtr>> handoffs;
-  std::map<const ForStmt*, HandoffReplayTrip> single_visit_loops;
+  std::vector<HandoffEntry> handoffs;
+  std::map<const ForStmt*, HandoffLoop> handoff_loops;
 
   FunctionPtr Rewrite(const FunctionPtr& function) {
     const auto body = VisitStmt(function->body_);
@@ -1426,16 +1426,14 @@ class Emit : public SyncStatementMutator {
     rewritten.reserve(sequence->stmts_.size());
     std::vector<StmtPtr> generated_tail;
     for (const auto& statement : sequence->stmts_) {
-      const bool had_child = seen_child_;
       auto next = VisitStmt(statement);
-      // A later retained child may be inside a different control region. Keep
-      // each contiguous run of generated commands at its own entry, and leave
-      // reaching paths and cross-visit reuse to the physical replay.
-      if (handoff_prover_ && had_child) {
+      // Keep each contiguous run of generated commands at its own entry.
+      // The regional query distinguishes reaching predecessors and visits.
+      if (handoff_prover_) {
         const auto loop = As<ForStmt>(statement);
         if (loop && children_.count(loop.get())) {
           if (!generated_tail.empty()) {
-            handoffs.push_back(std::move(generated_tail));
+            handoffs.push_back({std::move(generated_tail), repeated_parent_});
           }
           generated_tail.clear();
         } else if (assignment_.Find(statement)) {
@@ -1459,18 +1457,24 @@ class Emit : public SyncStatementMutator {
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
     const auto found = children_.find(loop.get());
     if (found != children_.end()) {
-      seen_child_ = true;
       return found->second;
     }
-    auto rewritten = SyncStatementMutator::VisitStmt_(loop);
     if (handoff_prover_ && handoff_prover_->HasSafeNonnegativeLoopBounds(loop.get()) &&
-        handoff_prover_->IsAtMostOneTrip(loop.get())) {
-      // The statement mutator copies the loop with the same bounds and binder.
-      const auto trip = handoff_prover_->IsPositiveTrip(loop.get()) ? HandoffReplayTrip::ExactlyOne
-                                                                    : HandoffReplayTrip::ZeroOrOne;
-      single_visit_loops.emplace(As<ForStmt>(rewritten).get(), trip);
+        loop->hardware_loop_policy_ == HardwareLoopPolicy::Auto) {
+      const auto at_most_one = handoff_prover_->IsAtMostOneTrip(loop.get());
+      const auto enclosing = repeated_parent_;
+      if (!at_most_one && GetScalarDtype(loop->start_) == DataType::INDEX &&
+          (As<Var>(loop->start_) || As<ConstInt>(loop->start_))) {
+        repeated_parent_ = loop.get();
+      }
+      auto rewritten = SyncStatementMutator::VisitStmt_(loop);
+      repeated_parent_ = enclosing;
+      handoff_loops.emplace(
+          As<ForStmt>(rewritten).get(),
+          HandoffLoop{loop.get(), handoff_prover_->IsPositiveTrip(loop.get()), at_most_one});
+      return rewritten;
     }
-    return rewritten;
+    return SyncStatementMutator::VisitStmt_(loop);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& statement) override {
@@ -1528,7 +1532,7 @@ class Emit : public SyncStatementMutator {
   std::string core_;
   const std::map<const ForStmt*, StmtPtr>& children_;
   const SyncControlRangeProver* handoff_prover_;
-  bool seen_child_ = false;
+  const ForStmt* repeated_parent_ = nullptr;
 };
 
 }  // namespace
@@ -1946,7 +1950,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
     ChildEntryVerifier(discovered, child_directions).VisitFunction(function);
   }
   const bool reduce_handoffs =
-      complete_invocation && !imported && discovered.children.size() > 1 &&
+      complete_invocation && !imported && !discovered.children.empty() &&
       function->HasAttr(kAttrAutosyncAnalysisPolicy) &&
       function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == "conservative_prefix";
   Emit emit(assignment, function->func_type_, children, reduce_handoffs ? &prover : nullptr);
@@ -1962,7 +1966,8 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
       schedule_policy.max_extra_control_nodes - remaining_schedule.max_extra_control_nodes;
   result.native_reserved_ids = assignment.NativeClaimed();
   if (reduce_handoffs) {
-    ReduceRegionalSyncHandoffs(result, target, emit.handoffs, emit.single_visit_loops);
+    ReduceRegionalSyncHandoffs(result, target, emit.handoffs, emit.handoff_loops,
+                               remaining_schedule.max_extra_control_nodes);
   }
   return result;
 }

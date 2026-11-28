@@ -170,3 +170,98 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
     inputs = [{len(parameters) - 1: n} for n in (-1, 0, 1, 2, 3)] if nested else [{}]
     for params in inputs:
         check_closed_commands(baseline, physical, params, compare_commands=False)
+
+
+@pytest.mark.parametrize("skip_alternate", [False, True])
+def test_one_retained_child_distinguishes_cold_and_recurring_entries(skip_alternate):
+    original = vec_fixture(operation="buffer.abs")
+    span = original.span
+    *allocations, load, _, compute, _, store, terminal = sequence_stmts(original.body)
+    source, consumer, output = ir.PipeType.MTE2, ir.PipeType.V, ir.PipeType.MTE3
+    index = ir.ScalarType(ir.DataType.INDEX)
+    worker, visit, inner = (ir.Var(name, index, span) for name in ("worker", "visit", "inner"))
+    # The dynamic bound admits zero visits and far more than a finite replay
+    # budget. The producer/consumer handoff still reaches a fixed point.
+    stop = ir.FloorMod(worker, ci(2**30), ir.DataType.INDEX, span)
+    child = ir.ForStmt(
+        inner,
+        ci(0),
+        ci(1),
+        ci(1),
+        [],
+        ir.SeqStmts([load, ir.YieldStmt([], span)], span),
+        [],
+        span,
+        attrs={"pypto.closed_sync_child": 1},
+    )
+    services = Services()
+    body = [
+        *services.closed(consumer, consumer),
+        *services.closed(output, source),
+        child,
+        *services.closed(source, consumer),
+        compute,
+        *services.closed(consumer, output),
+        store,
+    ]
+    if skip_alternate:
+        parity = ir.FloorMod(visit, ci(2), ir.DataType.INDEX, span)
+        active = ir.Eq(parity, ci(0), ir.DataType.BOOL, span)
+        body = [ir.IfStmt(active, ir.SeqStmts(body, span), None, [], span)]
+    outer = ir.ForStmt(
+        visit, ci(0), stop, ci(1), [], ir.SeqStmts([*body, ir.YieldStmt([], span)], span), [], span
+    )
+    parameters = [
+        *zip(original.params, original.param_directions, strict=True),
+        (worker, ir.ParamDirection.In),
+    ]
+    logical = ir.Function(
+        original.name,
+        parameters,
+        original.return_types,
+        ir.SeqStmts([*allocations, outer, terminal], span),
+        span,
+        type=original.func_type,
+        attrs={"autosync_analysis_policy": "conservative_prefix"},
+        ir_stage=original.ir_stage,
+    )
+    with passes.PassContext([], autosync_policy="conservative_prefix"):
+        baseline = testing.lower_sync_schedule(logical)["function"]
+        program = ir.Program([logical], "RepeatedRetainedHandoff", span)
+        physical = next(iter(passes.lower_sync()(program).functions.values()))
+
+    assert physical.attrs["pypto_autosync"] is True
+
+    def entry(function):
+        outer = next(stmt for stmt in sequence_stmts(function.body) if isinstance(stmt, ir.ForStmt))
+        statements = sequence_stmts(outer.body)
+        if skip_alternate:
+            statements = sequence_stmts(statements[0].then_body)
+        return statements[: next(i for i, stmt in enumerate(statements) if isinstance(stmt, ir.ForStmt))]
+
+    original_entry = entry(baseline)
+    set_flag = ir.get_op("system.set_flag").name
+    wait_flag = ir.get_op("system.wait_flag").name
+    assert [stmt.expr.op.name for stmt in original_entry] == [
+        ir.get_op("system.bar_v").name,
+        set_flag,
+        wait_flag,
+        set_flag,
+        wait_flag,
+    ]
+    (recurring,) = entry(physical)
+    assert isinstance(recurring, ir.IfStmt)
+    assert isinstance(recurring.condition, ir.Ne)
+    recurring_calls = [stmt.expr for stmt in sequence_stmts(recurring.then_body)]
+    assert [call.op.name for call in recurring_calls] == [set_flag, wait_flag]
+    assert all(
+        call.kwargs["src_pipe"] == int(output) and call.kwargs["dst_pipe"] == int(source)
+        for call in recurring_calls
+    )
+    for visits in (0, 1, 2, 5):
+        before, after = check_closed_commands(
+            baseline, physical, {len(parameters) - 1: visits}, compare_commands=False
+        )
+        executed = (visits + 1) // 2 if skip_alternate else visits
+        assert len(before.publications) - len(after.publications) == executed + min(1, executed)
+        assert bool(after.reuses) == (executed > 1)

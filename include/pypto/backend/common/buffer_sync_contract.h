@@ -27,6 +27,10 @@
 #include "pypto/sync/isa_macro_resources.h"
 
 namespace pypto::backend {
+struct BufferSyncByteWindow {
+  int64_t begin, end;
+};
+
 // Additional accesses of the selected native implementation, not operands or
 // allocator reservations. Physical byte coordinates share the ordinary storage
 // domain. A conservative enclosure must not become an exact footprint/selector.
@@ -37,6 +41,9 @@ struct BufferSyncImplicitEffect {
   ir::BufferAccess data;
   const char* provenance;
   bool exact_footprint;
+  // An explicit operand or peer reservation must still avoid the native
+  // workspace even when the selected payload touches a smaller prefix.
+  BufferSyncByteWindow reserved_workspace;
 };
 // Operation identity shared with Buffer emission. This does not qualify effects,
 // target execution, aliases, readiness or synchronization ownership.
@@ -136,9 +143,6 @@ BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::Func
 // Placement evidence is separate from selected instruction semantics. A supplied
 // half-open hull must enclose every admitted address of this operand; absence
 // means unavailable, never empty. Only matching local spaces require a hull.
-struct BufferSyncByteWindow {
-  int64_t begin, end;
-};
 void RequireBufferSyncWorkspaceSeparation(
     const BufferSyncOperation& operation,
     const std::function<std::optional<BufferSyncByteWindow>(const ir::ExprPtr&)>& window);

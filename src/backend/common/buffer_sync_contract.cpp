@@ -278,20 +278,36 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
                                IsOp(call, "buffer.row_expand_mul") || IsOp(call, "buffer.row_expand_div") ||
                                IsOp(call, "buffer.row_expand_max") || IsOp(call, "buffer.row_expand_min")))
         << "Row broadcast implicit effects require a qualified native implementation";
-    // Registry validation selects FP32 Mode1 (a contiguous column carrier),
-    // with no explicit temporary operand. Runtime-row CountMode has the same
-    // vbrcb staging: ceil(rows/8) carrier groups are read, bounded by the
-    // aligned physical column allocation. The enclosing access contract must
-    // include those rounded reads, not claim an exact active-row footprint. The pinned A2/A3 TRowExpandBin
-    // helper fills and reads TMP_UB_OFFSET. Its small-row paths use <=32 256-byte repeats; large-row paths
-    // reuse <=30 repeats, within the same 8KiB range. This is an enclosure of native scratch, not its exact
-    // used-byte footprint. Internal fill->use barriers do not discharge the next call's overwrite. pto-isa
-    // 5487a6b0: common/constants.hpp and npu/a2a3/TRowExpandBinOp.hpp.
-    constexpr int64_t kVecPhysicalBytes = 192 * 1024;
-    constexpr int64_t kRowBroadcastScratchBytes = 8 * 1024;
-    result.implicit_effects_.push_back({MemorySpace::Vec, kVecPhysicalBytes - kRowBroadcastScratchBytes,
-                                        kVecPhysicalBytes, ir::BufferAccess::ReadWrite,
-                                        "a2a3-row-broadcast-mode1-implicit-scratch", false});
+    // PTO-ISA 45435c06: the qualified FP32 Mode1 helpers use TMP_UB_OFFSET.
+    // Retain the native workspace reservation independently of payload effects.
+    constexpr int64_t kScratchStart = 184 * 1024;
+    constexpr int64_t kScratchEnd = 192 * 1024;
+    constexpr int64_t kRowsPerBroadcast = 8;
+    constexpr int64_t kBlockBytes = 32;
+    constexpr int64_t kSmallRowCapacityLimit = 256;
+    int64_t effect_end = kScratchEnd;
+    if (call->args_.size() == 3) {
+      const auto dst = As<BufferType>(call->args_[2]->GetType());
+      const auto carrier = As<BufferType>(call->args_[1]->GetType());
+      if (dst && dst->shape_.size() == 2 && dst->dtype_ == DataType::FP32 &&
+          dst->memory_space_ == MemorySpace::Vec && dst->blayout_ == ir::TileLayout::row_major &&
+          IsColumnVectorBufferGeometry(carrier) && dst->shape_[0] == carrier->shape_[0] &&
+          dst->shape_[0] < kSmallRowCapacityLimit) {
+        // vbrcb uses dst block/repeat strides 1/8 in TRowExpandBinOp.hpp.
+        // The six vector arithmetic wrappers use scratch block stride 0.
+        // NormMode advances one scratch block per row, even for a full mask.
+        // CountMode fixes the base for each row and uses scratch repeat stride
+        // 0, so increasing the column count does not advance the scratch read.
+        // Immutable row capacity bounds both paths, including mutable validity
+        // and the rounded final broadcast group.
+        const auto groups = (dst->shape_[0] + kRowsPerBroadcast - 1) / kRowsPerBroadcast;
+        effect_end = kScratchStart + groups * kRowsPerBroadcast * kBlockBytes;
+      }
+    }
+    result.implicit_effects_.push_back({MemorySpace::Vec, kScratchStart, effect_end,
+                                        ir::BufferAccess::ReadWrite,
+                                        "a2a3-row-broadcast-mode1-implicit-scratch", false,
+                                        BufferSyncByteWindow{kScratchStart, kScratchEnd}});
     // These six selected wrappers and their shared Mode1 helper contain
     // PIPE_V barriers, but no SET/WAIT or compiler-allocated event operations.
     // This positive source audit, not absence from the signal catalog, supplies
@@ -315,6 +331,7 @@ void RequireBufferSyncWorkspaceSeparation(
     const std::function<std::optional<BufferSyncByteWindow>(const ir::ExprPtr&)>& window) {
   const auto& call = operation.Operation();
   for (const auto& implicit : operation.Implementation().ImplicitEffects()) {
+    const auto reservation = implicit.reserved_workspace;
     for (size_t arg = 0; arg < call->args_.size(); ++arg) {
       if (operation.ArgumentEffects()[arg].data == ir::BufferAccess::None) continue;
       const auto& operand = call->args_[arg];
@@ -323,7 +340,7 @@ void RequireBufferSyncWorkspaceSeparation(
       if (space != implicit.space) continue;
       const auto bound = window(operand);
       CHECK_SPAN(bound && bound->begin >= 0 && bound->end > bound->begin &&
-                     (bound->end <= implicit.begin || implicit.end <= bound->begin),
+                     (bound->end <= reservation.begin || reservation.end <= bound->begin),
                  call->span_)
           << "Native implicit workspace separation is unproved for an explicit operand";
     }

@@ -148,7 +148,7 @@ def test_selected_native_workspace_effects_share_the_ordinary_class_universe():
     scratch = next(
         domain
         for domain in domains_for(summary, "Vec")
-        if tuple(domain["enclosure"]) == (184 * 1024, 192 * 1024)
+        if tuple(domain["enclosure"]) == (184 * 1024, 184 * 1024 + 256)
     )
     computations = [
         site
@@ -303,7 +303,7 @@ def test_explicit_scratch_alias_and_implicit_effect_use_one_physical_domain():
     scratch = next(
         domain
         for domain in domains_for(summary, "Vec")
-        if tuple(domain["enclosure"]) == (184 * 1024, 192 * 1024)
+        if tuple(domain["enclosure"]) == (184 * 1024, 184 * 1024 + 256)
     )
     effects = [
         (site["pipe"], effect["write"])

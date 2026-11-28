@@ -17,7 +17,7 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 from .sync_matmul_oracle import validate
 from .sync_physical_oracle import run_physical
-from .test_implicit_sync_effects import SCRATCH, independent_broadcasts
+from .test_implicit_sync_effects import ONE_GROUP_END, SCRATCH, independent_broadcasts
 from .test_logical_sync_realization import verify
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
@@ -250,7 +250,7 @@ def test_row_expand_variants_contract_and_implicit_scratch(broadcast):
         {
             "space": ir.MemorySpace.Vec,
             "begin": SCRATCH[0],
-            "end": SCRATCH[1],
+            "end": ONE_GROUP_END,
             "data": "read_write",
             "provenance": "a2a3-row-broadcast-mode1-implicit-scratch",
             "exact_footprint": False,

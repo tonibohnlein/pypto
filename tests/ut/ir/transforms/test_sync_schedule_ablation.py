@@ -167,7 +167,7 @@ def fingerprint(result):
     ]
 
 
-def lower(logical, mode, *, parameter_bounds=None, block_bounds=None, **policy):
+def lower(logical, mode, *, parameter_bounds=None, block_bounds=None, complete_invocation=False, **policy):
     # Ablation explicitly opts into bounded duplication; production defaults
     # are checked separately and never inferred from these forced modes.
     policy.setdefault("no_clone", False)
@@ -176,6 +176,7 @@ def lower(logical, mode, *, parameter_bounds=None, block_bounds=None, **policy):
         parameter_bounds=parameter_bounds or {},
         block_bounds=block_bounds,
         schedule_policy=testing.SyncSchedulePolicy(mode=mode, **policy),
+        complete_invocation=complete_invocation,
     )
 
 
@@ -317,7 +318,9 @@ def projection_schedule_inputs(name, disjoint):
 @pytest.mark.parametrize("disjoint", [True, False])
 def test_projection_production_boundary_phases_preserve_order_with_less_control(name, block, disjoint):
     logical, optimized, bounds = projection_schedule_inputs(name, disjoint)
-    baseline = lower(logical, "guarded", **bounds)["function"]
+    # Keep invocation-owned handoff reduction enabled in both arms. This
+    # comparison changes only the representation of the selected schedule.
+    baseline = lower(logical, "guarded", complete_invocation=True, **bounds)["function"]
     before, before_work = emitted_work(baseline, {3: 0}, block=block)
     after, after_work = emitted_work(optimized, {3: 0}, block=block)
     # Production appends a drain. The remaining ordered commands, event IDs,

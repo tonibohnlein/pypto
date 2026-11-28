@@ -31,6 +31,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
+#include "src/ir/transforms/utils/sync_coordinate_eval.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
@@ -2019,13 +2020,15 @@ class ScalarBindingPlanner {
   }
 
   std::shared_ptr<const FrozenCommandForest> BuildImpl(const ControlForest& forest,
-                                                       const RadixBoxGuard& scope) {
+                                                       const RadixBoxGuard& scope,
+                                                       size_t* enclosing_slots = nullptr) {
     auto result = std::make_shared<FrozenCommandForest>();
     result->roots.assign(forest.begin(), forest.end());
     result->scope = scope;
     const auto lowered = PrepareNodes(forest, scope);
     Values values;
-    size_t slots = 0;
+    size_t local_slots = 0;
+    auto& slots = enclosing_slots ? *enclosing_slots : local_slots;
     if (share_) {
       for (const auto& item : lowered) {
         if (item.combined_expr && PureCommandExpression(item.combined_expr, &work_.control_expression_visits))
@@ -2036,11 +2039,13 @@ class ScalarBindingPlanner {
       ++work_.control_statement_visits;
       const auto& node = item.original;
       if (const auto known = item.combined_expr ? As<ConstBool>(item.combined_expr) : nullptr) {
+        // The chosen constant arm is flattened into this output sequence.
+        // Allocate its scalar slots in the same numbering scope.
         if (known->value_) {
-          auto sub = BuildImpl(Arm(node->body), item.then_scope);
+          auto sub = BuildImpl(Arm(node->body), item.then_scope, &slots);
           result->commands.insert(result->commands.end(), sub->commands.begin(), sub->commands.end());
         } else if (!node->alternative.empty()) {
-          auto sub = BuildImpl(Arm(node->alternative), item.else_scope);
+          auto sub = BuildImpl(Arm(node->alternative), item.else_scope, &slots);
           result->commands.insert(result->commands.end(), sub->commands.begin(), sub->commands.end());
         }
         continue;
@@ -2125,7 +2130,8 @@ std::vector<StmtPtr> EmitFrozen(const FrozenCommandForest& plan, SyncTokenNames&
       auto expression = EmitScalarRecipe(binding.value, slots);
       auto variable =
           std::make_shared<Var>(names.Next("sync_control_"), expression->GetType(), expression->span_);
-      slots.emplace(binding.slot, variable);
+      INTERNAL_CHECK(slots.emplace(binding.slot, variable).second)
+          << "Duplicate scalar binding in a frozen command scope";
       output.push_back(std::make_shared<AssignStmt>(variable, expression, expression->span_));
       ++work.shared_control_values;
     }
@@ -3893,6 +3899,291 @@ bool FactorCommandGap(ControlForest& gap, PhysicalSyncRealization& work) {
     return true;
   }
   return false;
+}
+
+namespace {
+
+// Restrict the work to small command forests and local coordinate products.
+// Reaching the cut may repeat arbitrarily many times in enclosing regions.
+constexpr size_t kPhaseCoordinateLimit = 256;
+constexpr size_t kPhaseDescriptorLimit = 48;
+constexpr size_t kPhaseTrialLimit = 12;
+constexpr size_t kPhaseGrowthLimit = 24;
+constexpr size_t kPhaseExpressionLimit = 64;
+constexpr size_t kPhaseExpressionDepth = 16;
+constexpr size_t kPhaseFrozenNodeLimit = 2048;
+
+class PhaseChoices {
+ public:
+  std::shared_ptr<const GuardDomainArena> arena;
+  std::map<const Var*, AxisInfo> coordinates;
+  std::set<RadixBox> tests;
+  size_t points = 1, guards = 0;
+
+  bool Read(const ControlForest& forest, PhysicalSyncRealization& work) {
+    for (const auto& node : forest) {
+      ++work.schedule_inspected_descriptors;
+      if (++descriptors_ > kPhaseDescriptorLimit || !node->predicate_qualified || node->guard.IsOpaque())
+        return false;
+      if (node->command) {
+        const auto call = As<Call>(node->command);
+        if (!call || !call->args_.empty() ||
+            (!IsOp(call, "system.set_flag") && !IsOp(call, "system.wait_flag") &&
+             !core_affinity::IsPipeBarrier(call))) {
+          return false;
+        }
+      }
+      if (!node->guard.IsTautology() && !node->guard.IsEmpty()) {
+        ++guards;
+        if (!arena) arena = node->guard.Arena();
+        if (!arena || arena != node->guard.Arena() || !ReadGuard(node->guard)) return false;
+      }
+      if (!Read(node->body, work) || !Read(node->alternative, work)) return false;
+    }
+    return true;
+  }
+
+ private:
+  size_t descriptors_ = 0;
+
+  bool AddAxis(AxisId id) {
+    const auto& axis = arena->Axis(id);
+    if ((axis.kind != AxisKind::LoopFrame && axis.kind != AxisKind::LaunchBlock) || !axis.var ||
+        axis.start_expression || axis.count <= 0 || axis.step <= 0 ||
+        __int128(axis.start) + __int128(axis.count - 1) * axis.step > std::numeric_limits<int64_t>::max()) {
+      return false;
+    }
+    auto [found, inserted] = coordinates.emplace(axis.var.get(), axis);
+    if (!inserted) {
+      const auto& same = found->second;
+      return same.count == axis.count && same.step == axis.step && same.start == axis.start;
+    }
+    if (static_cast<uint64_t>(axis.count) > kPhaseCoordinateLimit / points) return false;
+    points *= static_cast<size_t>(axis.count);
+    return true;
+  }
+
+  void AddTest(AxisId axis, const std::optional<AxisAP>& range) {
+    if (!range || range->IsFull(arena->Axis(axis).count)) return;
+    RadixBox test;
+    test.constraints.push_back({axis, *range});
+    tests.insert(std::move(test));
+  }
+
+  bool ReadGuard(const RadixBoxGuard& guard) {
+    size_t terms = 0;
+    for (const auto& box : guard.Boxes()) {
+      terms += box.constraints.size() + box.ranks.size();
+      for (const auto& rank : box.ranks) terms += rank.terms.size();
+      if (terms > kPhaseExpressionLimit) return false;
+      for (const auto& constraint : box.constraints) {
+        if (!AddAxis(constraint.axis)) return false;
+        const auto& ap = constraint.ap;
+        const auto count = arena->Axis(constraint.axis).count;
+        AddTest(constraint.axis, ap);
+        if (ap.stride > 1) {
+          AddTest(constraint.axis, AxisAP::MakeCanonical(ap.first % ap.stride, count, ap.stride, count));
+          AddTest(constraint.axis, AxisAP::MakeCanonical(ap.first, ap.end, 1, count));
+        }
+      }
+      for (const auto& rank : box.ranks) {
+        for (const auto& term : rank.terms)
+          if (!AddAxis(term.axis)) return false;
+        RadixBox test;
+        test.ranks.push_back(rank);
+        tests.insert(std::move(test));
+      }
+    }
+    return true;
+  }
+};
+
+struct PhaseTrace {
+  std::vector<const Expr*> commands;
+  size_t decisions = 0, control_work = 0;
+};
+
+class PhaseMeasure {
+ public:
+  void Bind(const AxisInfo& axis, int64_t value) {
+    values_.insert_or_assign(axis.var.get(), MakeInt(value, axis.var->span_));
+  }
+
+  bool Trace(const FrozenCommandForest& forest, PhaseTrace& trace) const {
+    for (const auto& node : forest.commands) {
+      if (node.original->command) {
+        trace.commands.push_back(node.original->command.get());
+        continue;
+      }
+      const FrozenCommandForest* next = node.body.get();
+      if (node.condition_expr) {
+        const auto result = As<ConstBool>(Evaluate(node.condition_expr));
+        if (!result) return false;
+        if (!result->value_) next = node.alternative.get();
+        ++trace.decisions;
+        trace.control_work =
+            std::accumulate(node.scalar_cost.begin(), node.scalar_cost.end(), trace.control_work);
+      }
+      if (next && !Trace(*next, trace)) return false;
+    }
+    return true;
+  }
+
+ private:
+  std::map<const Var*, ExprPtr> values_;
+
+  ExprPtr Evaluate(const ExprPtr& expr) const {
+    std::map<const Expr*, ExprPtr> memo;
+    size_t inspected = 0;
+    const auto fold = [&](const auto& self, const ExprPtr& value, size_t depth) -> ExprPtr {
+      if (++inspected > kPhaseExpressionLimit || depth == kPhaseExpressionDepth) return nullptr;
+      if (const auto var = As<Var>(value)) {
+        const auto found = values_.find(var.get());
+        return found == values_.end() ? nullptr : found->second;
+      }
+      if (const auto known = memo.find(value.get()); known != memo.end()) return known->second;
+      auto result =
+          FoldCoordinate(value, [&](const ExprPtr& operand) { return self(self, operand, depth + 1); });
+      memo.emplace(value.get(), result);
+      return result;
+    };
+    return fold(fold, expr, 0);
+  }
+};
+
+struct PhaseSize {
+  size_t nodes = 0, decisions = 0;
+  std::map<const Expr*, size_t> leaves;
+  bool valid;
+
+  explicit PhaseSize(const FrozenCommandForest& forest) : valid(Count(forest)) {}
+
+ private:
+  using Bindings = std::map<size_t, ExprPtr>;
+
+  bool CountRecipe(const ScalarRecipePtr& recipe, const Bindings& bindings, size_t depth = 0) {
+    if (!recipe || ++nodes > kPhaseFrozenNodeLimit || depth == kPhaseExpressionDepth) return false;
+    if (recipe->slot) {
+      const auto found = bindings.find(*recipe->slot);
+      return found != bindings.end() && SameControl(found->second, recipe->original);
+    }
+    if (!recipe->left)
+      return As<Var>(recipe->original) || As<ConstInt>(recipe->original) || As<ConstBool>(recipe->original);
+    return CountRecipe(recipe->left, bindings, depth + 1) && CountRecipe(recipe->right, bindings, depth + 1);
+  }
+
+  bool Count(const FrozenCommandForest& forest) {
+    // A frozen scope emits its own bindings. Specializing a parent can inline
+    // several known arms into this scope. Check their binding numbers before
+    // using the original predicates to certify the emitted scalar recipes.
+    Bindings bindings;
+    for (const auto& node : forest.commands) {
+      for (const auto& binding : node.definitions) {
+        nodes += 2;
+        if (!CountRecipe(binding.value, bindings) ||
+            !bindings.emplace(binding.slot, binding.value->original).second) {
+          return false;
+        }
+      }
+      if (node.original->command) {
+        nodes += 2;
+        ++leaves[node.original->command.get()];
+        continue;
+      }
+      ++nodes;  // Body sequence.
+      if (!Count(*node.body)) return false;
+      if (!node.condition_expr) continue;
+      ++decisions;
+      ++nodes;
+      if (!CountRecipe(node.condition, bindings)) return false;
+      if (node.alternative && !node.alternative->commands.empty()) {
+        ++nodes;
+        if (!Count(*node.alternative)) return false;
+      }
+    }
+    return nodes <= kPhaseFrozenNodeLimit;
+  }
+};
+
+std::optional<size_t> PhaseSavings(const FrozenCommandForest& alternative,
+                                   const std::vector<PhaseMeasure>& points,
+                                   const std::vector<PhaseTrace>& baseline) {
+  size_t saving = 0;
+  for (size_t i = 0; i < points.size(); ++i) {
+    PhaseTrace trial;
+    if (!points[i].Trace(alternative, trial) || trial.commands != baseline[i].commands ||
+        trial.decisions > baseline[i].decisions || trial.control_work > baseline[i].control_work) {
+      return std::nullopt;
+    }
+    saving += baseline[i].decisions - trial.decisions;
+  }
+  return saving;
+}
+
+}  // namespace
+
+void FactorCommandPhases(ControlForest& forest, size_t control_growth_limit, PhysicalSyncRealization& work) {
+  if (forest.empty()) return;
+  PhaseChoices phases;
+  if (!phases.Read(forest, work) || phases.guards < 2 || phases.tests.empty() || phases.points <= 1) return;
+
+  const auto source = FreezeCommandForest(forest, work);
+  const PhaseSize source_size(*source);
+  if (!source_size.valid || source_size.decisions < 2) return;
+  std::vector<PhaseMeasure> points;
+  std::vector<PhaseTrace> baseline;
+  const auto measure_baseline = [&] {
+    points.resize(phases.points);
+    baseline.resize(phases.points);
+    for (size_t p = 0; p < phases.points; ++p) {
+      size_t digit = p;
+      for (const auto& [var, axis] : phases.coordinates) {
+        const auto count = static_cast<size_t>(axis.count);
+        const auto value = __int128(axis.start) + __int128(digit % count) * axis.step;
+        points[p].Bind(axis, static_cast<int64_t>(value));
+        digit /= count;
+      }
+      if (!points[p].Trace(*source, baseline[p])) return false;
+    }
+    return true;
+  };
+
+  const auto remaining =
+      control_growth_limit - std::min(control_growth_limit, work.schedule_control_growth_debit);
+  const auto growth_limit = std::min(remaining, kPhaseGrowthLimit);
+  ControlForest best;
+  size_t best_saving = 0, best_nodes = source_size.nodes, best_decisions = source_size.decisions;
+  const auto& span = forest.front()->span;
+  auto path = ControlSequence(forest, span, work);
+  size_t tried = 0;
+  for (const auto& test : phases.tests) {
+    if (tried++ == kPhaseTrialLimit) break;
+    const auto condition = RadixBoxGuard::FromBox(phases.arena, test);
+    if (condition.IsEmpty() || condition.IsTautology()) continue;
+    const auto opposite = SubtractGuards(RadixBoxGuard::True(), condition);
+    if (!opposite || opposite->IsEmpty()) continue;
+    // The shared decision changes only the scope of each copy. Keep each
+    // branch's original command order and let the frozen scalar planner
+    // discard impossible commands and specialize redundant tests.
+    ControlForest candidate{ControlBranch(condition, path, path, span, work)};
+    const auto frozen = FreezeCommandForest(candidate, work);
+    const PhaseSize size(*frozen);
+    if (!size.valid || size.leaves != source_size.leaves || size.nodes > source_size.nodes + growth_limit)
+      continue;
+    if (points.empty() && !measure_baseline()) return;
+    const auto saving = PhaseSavings(*frozen, points, baseline);
+    if (saving && *saving && (*saving > best_saving || (*saving == best_saving && size.nodes < best_nodes))) {
+      best = std::move(candidate);
+      best_saving = *saving;
+      best_nodes = size.nodes;
+      best_decisions = size.decisions;
+    }
+  }
+  if (best.empty()) return;
+  forest = std::move(best);
+  if (best_nodes > source_size.nodes) work.schedule_control_growth_debit += best_nodes - source_size.nodes;
+  if (best_decisions < source_size.decisions)
+    work.shared_composed_guard_sites += source_size.decisions - best_decisions;
 }
 
 ControlForest ShareCommandGuards(const ControlForest& commands, PhysicalSyncRealization& work, bool endpoint,

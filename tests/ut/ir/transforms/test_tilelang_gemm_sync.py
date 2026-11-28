@@ -1583,30 +1583,32 @@ def test_tilelang_lookahead_compact_closed_command_hazards():
         )
 
 
+# M1 counts are static. A remaining entry pair still counts when scheduled
+# only on recurring visits.
 JIT_SUITE_SPECS: tuple[tuple[str, Any, list[tuple[tuple[int, ...], torch.dtype]], dict[str, Any]], ...] = (
     (
         "tilelang_gemm_2tile",
         jit_tilelang_gemm_2tile,
         [((256, 4096), torch.float16), ((4096, 256), torch.float16), ((256, 256), torch.float16)],
-        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (22, 22)},
+        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (17, 17)},
     ),
     (
         "tilelang_gemm_grid",
         jit_tilelang_gemm_grid,
         [((1024, 1024), torch.float16)] * 3,
-        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (22, 22)},
+        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (17, 17)},
     ),
     (
         "tilelang_persistent_gemm",
         jit_tilelang_persistent_gemm,
         [((8192, 8192), torch.float16), ((8192, 1024), torch.float16), ((8192, 1024), torch.float16)],
-        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (22, 22)},
+        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (17, 17)},
     ),
     (
         "tilelang_wave_guarded_gemm",
         jit_tilelang_wave_guarded_gemm,
         [((8192, 8192), torch.float16), ((8192, 1024), torch.float16), ((8192, 1024), torch.float16)],
-        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (22, 22)},
+        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (17, 17)},
     ),
     (
         "tilelang_swizzle_gemm",
@@ -1655,21 +1657,21 @@ JIT_SUITE_SPECS: tuple[tuple[str, Any, list[tuple[tuple[int, ...], torch.dtype]]
             ((256, 512), torch.float16),
             ((256, 512), torch.float16),
         ],
-        {"m1_children": 2, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (44, 44)},
+        {"m1_children": 2, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (34, 34)},
     ),
     (
         "tilelang_tail_k_gemm",
         jit_tilelang_tail_k_gemm,
         [((256, 1088), torch.float16), ((1088, 512), torch.float16), ((256, 512), torch.float16)],
-        # Tier-2 Class-A windowing absorbs [k, mem_mat_8, mem_mat_9] to cut 25/25 -> 24/24 flags;
-        # parent pre-entry rearm reserves ID 0 while tail L1 loads use fresh (MTE2, MTE1) IDs {5, 6}.
-        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 7, "m1_sw": (24, 24)},
+        # The retained child allocates (MTE2, MTE1) IDs {5, 6} for tail L1
+        # loads. The parent's handoff query removes five redundant entry pairs.
+        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 7, "m1_sw": (19, 19)},
     ),
     (
         "tilelang_splitk_gemm",
         jit_tilelang_splitk_gemm,
         [((512, 4096), torch.float16), ((4096, 512), torch.float16), ((512, 512), torch.float32)],
-        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (22, 22)},
+        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (17, 17)},
     ),
 )
 

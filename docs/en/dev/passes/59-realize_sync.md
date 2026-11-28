@@ -133,14 +133,15 @@ readiness and compound transport still refuse transactionally.
 
 A consumer normally waits for the current prefix of the source pipe. This can
 delay storage reuse if an unrelated operation on that pipe follows the last
-access to the storage. In a single sequential loop, the conservative planner
-can capture completion immediately after that last access and issue the wait
-there on an idle destination pipe. Placement uses the physical read/write
-domains and control paths of the operations. The planner reruns its fixed-point
-check over loop entry, branches and backedges, and checks that the handoff
-replaces the original wait without adding another prerequisite service. When
-these checks fail it keeps the original placement. Physical lowering allocates
-events and supplies a return acknowledgment when reuse requires one.
+access to the storage. For a recurring overwrite in a sequential loop, the planner can
+deliver completion immediately after the last conflicting access, while the
+destination pipe is idle. It can refine an inner loop independently of its
+enclosing row or work loop. It checks the fixed services on separate first
+and recurring visits. If the first overwrite also needs work from before the
+loop, a handoff at nonempty loop entry preserves that obligation.
+The exit path matters too. An intervening destination payload, a relay that
+would observe the new completion, or a native claim on the destination can
+prevent the move. Physical lowering allocates the events and verifies reuse.
 
 For qualified imported peer endpoints, a record can precede a contiguous
 suffix of independent source-pipe operations while its wait stays with the
@@ -218,14 +219,27 @@ record and delivered by each wait. A fixed-point replay checks the proposed
 removals together against later consumers, skipped branches and loop backedges,
 with all other services fixed. Physical allocation checks event reuse.
 
-A later retained child can inherit completion from an earlier region, including
-when the child is nested in a work loop. For an enclosing loop proved to run
-at most once, the planner checks both the skipped and taken paths unless a
-visit is guaranteed. It removes generated entry commands only when every
-payload on every path sees the original completed pipe prefixes at issue,
-each event is consumed before reuse, and all events are consumed at exit.
-Unresolved command-dependent control, opaque native effects, or exhausted
-replay budgets preserve the original handoff.
+A retained child can inherit completion from a preceding region or from the
+previous visit to an enclosing loop. The physical query carries both schedules'
+live payload prefixes, published events and prior wait occurrences across
+each region. It checks the first visit separately and composes the backedge
+until no new relative order of live occurrences is reachable. A skipped visit
+passes through the incoming state. Small local loops can be evaluated at their
+concrete coordinates to resolve phase guards and keep directional event IDs
+distinct. Removing generated entry commands requires equal payload prefixes
+at every issue, consumption before every republication and no live flags at
+exit. If a service is needed on a backedge but first-visit removal passes the
+same checks, its commands execute only after the first iteration. Unsupported
+native effects, control or proof limits retain the original handoff.
+
+For A2/A3 FP32 row broadcast with a contiguous column carrier, the native
+effect covers the staging groups that can fit within the original destination
+row capacity. The selected small-row implementation broadcasts groups of eight
+rows to eight 32-byte blocks, then reads those blocks in both normal and
+count modes. The full 8 KiB workspace still governs explicit operand separation
+and allocator reservations. The smaller access range can eliminate an edge
+to a disjoint placed byte range. Two broadcasts still conflict through their
+shared scratch, even with separate explicit operands.
 
 A loop head can reuse storage first touched in the prologue. The first
 overwrite may need a pre-loop reader to finish, while later overwrites need
@@ -444,6 +458,19 @@ Between two adjacent payloads, the scheduler can evaluate a shared slot or loop 
 for both synchronization decisions. It may copy one intervening local synchronization command
 into the two mutually exclusive arms. Each path executes that command in its original position
 and preserves every payload and event ID.
+
+For an already selected command cut, the scheduler can also compare its
+original guard forest with a shared decision for an endpoint interval or
+event-ID residue. It specializes both arms using the same frozen emitter.
+The query checks all points of a bounded product of original cut coordinates.
+Every point must retain the exact ordered commands, including literal IDs,
+and stay within its original decision count and total modeled control work.
+The work model counts scalar operators, bindings and decisions. At least one
+point must execute fewer decisions. The query checks scalar bindings in each
+frozen scope, preserves the static command leaves, and charges additional
+control nodes to the function's growth budget.
+It inspects up to 48 command descriptors, 12 candidate decisions and 256
+coordinate points per cut. Unsupported coordinates keep the original forest.
 
 See the [pipeline checkpoint](https://github.com/tonibohnlein/pypto/blob/365b803a45072f1c00e8eca5da9942bd9828685f/docs/en/dev/ir/18-qwen-prefill-pipeline.md) for exact
 premises, independent bounded checks and remaining selection limitations.

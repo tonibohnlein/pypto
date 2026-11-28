@@ -63,7 +63,9 @@ def programs(function, disjoint=False):
         candidate_physical = lower(candidate, eligible=list(range(6)))
     assert ir.serialize(function) == before
     cost = analysis["cost"]
-    assert cost["baseline_services"] == cost["services"] + cost["suppressed_services"]
+    assert cost["baseline_services"] + cost["additional_phase_services"] == (
+        cost["services"] + cost["suppressed_services"]
+    )
     assert cost["certificate_omissions"] == cost["suppressed_services"]
     assert cost["certificate_visits"] > 0
     for site in analysis["sites"]:
@@ -401,6 +403,84 @@ def test_loop_capture_orders_each_reader_before_input_reuse(late_reader):
                 next_load = ("payload", 4 * i + 4, "I")
                 assert (("payload", 4 * i + 1, "C"), next_load) in execution.order
                 assert ((("payload", 4 * i + 2, "C"), next_load) in execution.order) == late_reader
+
+
+@pytest.mark.parametrize("constraint", ["none", "input_alias", "result_reuse", "exit_load"])
+def test_nested_reader_release_preserves_entry_and_aliased_readers(constraint):
+    original = fixture()
+    span = original.span
+    alloc_x, alloc_z, alloc_y, load, reader, store, ret = loop_fixture_parts(original)
+    x, z, y = (stmt.var for stmt in (alloc_x, alloc_z, alloc_y))
+    alias = ir.Var("input_view", x.type, span)
+    definitions = [alloc_x, alloc_z, alloc_y, ir.AssignStmt(alias, alloc_x.value, span)]
+    index = ir.ScalarType(ir.DataType.INDEX)
+    visits = ir.Var("visits", index, span)
+
+    def ci(n):
+        return ir.ConstInt(n, ir.DataType.INDEX, span)
+
+    def payload(name, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), span), span)
+
+    def loop(name, stop, *statements):
+        return ir.ForStmt(
+            ir.Var(name, index, span), ci(0), stop, ci(1), [], ir.SeqStmts(list(statements), span), [], span
+        )
+
+    # The preheader writes x; the inner reader releases x. The later add
+    # touches the same placed bytes only in the negative control.
+    zero = ir.ConstFloat(0.0, ir.DataType.FP32, span)
+    # Reading z also needs the later add to finish before the next abs
+    # overwrites z. The original V→MTE2→V relay supplies that obligation.
+    operand = {"input_alias": alias, "result_reuse": z}.get(constraint, y)
+    inner = loop(
+        "chunk", visits, load, reader, payload("buffer.abs", z, y), payload("buffer.add", y, operand, y)
+    )
+    # The final release also reaches the loop exit. An independent load
+    # there would acquire a new prerequisite even on the last iteration.
+    exit_loads = []
+    if constraint == "exit_load":
+        free_slot = ir.Var("free_slot", x.type, span)
+        definitions.append(
+            ir.AssignStmt(
+                free_slot,
+                ir.Call(ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), ci(192)], x.type, span),
+                span,
+            )
+        )
+        exit_loads.append(payload("buffer.load", *load.expr.args[:-1], free_slot))
+    outer = loop(
+        "group",
+        ci(2),
+        payload("buffer.full", zero, y),
+        payload("buffer.full", zero, x),
+        inner,
+        *exit_loads,
+        payload("buffer.store", y, *store.args[1:]),
+    )
+    program = ir.Function(
+        "nested_slot_reuse",
+        [*zip(original.params, original.param_directions, strict=True), visits],
+        original.return_types,
+        ir.SeqStmts([*definitions, outer, ret], span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    plans = programs(program, disjoint=bool(exit_loads))
+    for n in (0, 1, 4):
+        execution = check_execution(plans, {3: n}, tensor_bases=None if exit_loads else {2: 0})[-1]
+        for group in range(2):
+            entry = group * (3 + len(exit_loads) + 4 * n) + 1
+            if n:
+                assert (("payload", entry, "C"), ("payload", entry + 1, "I")) in execution.order
+            for j in range(n - 1):
+                load_index = entry + 1 + j * 4
+                next_load = ("payload", load_index + 4, "I")
+                assert (("payload", load_index + 1, "C"), next_load) in execution.order
+                assert ((("payload", load_index + 3, "C"), next_load) in execution.order) == (
+                    constraint != "none"
+                )
 
 
 def test_producer_capture_preserves_a_possible_gm_relay():

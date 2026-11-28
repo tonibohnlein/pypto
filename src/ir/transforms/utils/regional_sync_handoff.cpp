@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,17 +38,19 @@ namespace pypto::ir::sync {
 namespace {
 
 using replay::QueryQueues;
-using replay::Ranks;
 using replay::Step;
 using replay::StepKind;
 using Units = std::vector<std::vector<StmtPtr>>;
 
-// Bound expansion before publishing anything. In addition to effectful cuts,
-// charge control, descriptors and empty loop iterations to the same budget.
+// Bound construction and each relational query before publishing a change.
+// Sequential composition shares a work budget even for nested regions.
 constexpr size_t kReplayWorkLimit = 32768;
 constexpr size_t kReplayCandidateLimit = 32;
 constexpr size_t kReplayDepthLimit = 128;
-constexpr size_t kReplayVisitChoiceLimit = 5;
+constexpr size_t kRegionalStateLimit = 32;
+constexpr size_t kConcreteVisitLimit = 64;
+// The branch, body sequence, comparison and its two scalar operands.
+constexpr size_t kFirstVisitGuardNodes = 5;
 
 std::optional<Step> ReadCommand(const CallPtr& call, FunctionType type) {
   if (!call || !call->args_.empty()) return std::nullopt;
@@ -101,46 +104,79 @@ Units ReadHandoff(const std::vector<StmtPtr>& handoff, FunctionType type) {
   return units;
 }
 
-struct TapeStep {
-  Step step;
+struct RegionOp {
+  enum class Kind { Command, Choice, Repeat };
+  Kind kind = Kind::Command;
+  Step step{};
   uint32_t candidate = 0;
-  uint32_t required_visits = 0;
-  Ranks original_prefix{};
+  uint32_t first_visit_candidates = 0;
+  bool may_skip = false;
+  bool at_most_one = false;
+  std::vector<RegionOp> body;
+  std::vector<RegionOp> alternative;
 };
 
-// Replay concrete control and loops proved to execute at most once. An unknown
-// induction value is sufficient when the body's command sequence is still known:
-// the backend proves native pipe ownership independently of payload operands.
-class InvocationTape {
+using Region = std::vector<RegionOp>;
+
+// Resolve local control when coordinates are concrete. Enclosing loops with
+// proved bounds expose a zero-trip edge and a repeated regional transfer.
+// An unresolved predicate in such a region contributes both arms; inconsistent
+// event paths or a state-space limit conservatively decline the optimization.
+class RegionalProgram {
  public:
-  InvocationTape(FunctionType core, const std::string& target, const std::map<const Stmt*, uint32_t>& bits,
-                 const std::map<const ForStmt*, HandoffReplayTrip>& single_visit_loops)
-      : core_(core), target_(target), bits_(bits), single_visit_loops_(single_visit_loops) {}
+  RegionalProgram(FunctionType core, const std::string& target, const std::map<const Stmt*, uint32_t>& bits,
+                  const std::map<const ForStmt*, HandoffLoop>& loops,
+                  const std::map<const ForStmt*, uint32_t>& visit_candidates)
+      : core_(core), target_(target), bits_(bits), loops_(loops), visit_candidates_(visit_candidates) {}
 
   bool Build(const SeqStmtsPtr& body) {
     if (!body || body->stmts_.empty()) return false;
     const auto terminal = As<ReturnStmt>(body->stmts_.back());
     if (!terminal || !std::all_of(terminal->value_.begin(), terminal->value_.end(),
-                                  [&](const ExprPtr& value) { return PlainExpression(value); }))
+                                  [&](const ExprPtr& value) { return PlainExpression(value); })) {
       return false;
-    for (size_t i = 0; i + 1 < body->stmts_.size(); ++i) {
-      if (!Read(body->stmts_[i])) return false;
     }
-    return true;
+    for (size_t i = 0; i + 1 < body->stmts_.size(); ++i) {
+      if (!Read(body->stmts_[i], region)) return false;
+    }
+    return work_ < kReplayWorkLimit;
   }
 
-  size_t PathCount() const { return size_t{1} << visit_choices_; }
-  std::vector<TapeStep> steps;
+  Region region;
 
  private:
   FunctionType core_;
   const std::string& target_;
   const std::map<const Stmt*, uint32_t>& bits_;
-  const std::map<const ForStmt*, HandoffReplayTrip>& single_visit_loops_;
+  const std::map<const ForStmt*, HandoffLoop>& loops_;
+  const std::map<const ForStmt*, uint32_t>& visit_candidates_;
   std::map<const Var*, ExprPtr> coordinates_;
+  std::vector<std::pair<const Var*, ExprPtr>> coordinate_changes_;
+
+  void Bind(const Var* var, ExprPtr value) {
+    const auto prior = coordinates_.find(var);
+    coordinate_changes_.emplace_back(var, prior == coordinates_.end() ? nullptr : prior->second);
+    if (value) {
+      coordinates_.insert_or_assign(var, std::move(value));
+    } else {
+      coordinates_.erase(var);
+    }
+  }
+
+  void Restore(size_t mark) {
+    while (coordinate_changes_.size() > mark) {
+      auto [var, prior] = std::move(coordinate_changes_.back());
+      coordinate_changes_.pop_back();
+      if (prior) {
+        coordinates_.insert_or_assign(var, std::move(prior));
+      } else {
+        coordinates_.erase(var);
+      }
+    }
+  }
+
   size_t work_ = 0;
-  size_t visit_choices_ = 0;
-  uint32_t active_visits_ = 0;
+  size_t abstract_repeats_ = 0;
   std::map<const Call*, std::optional<Step>> calls_;
 
   // Memoize subtree costs by identity so operand DAGs are inspected once.
@@ -185,57 +221,67 @@ class InvocationTape {
     }
   } expression_costs_;
 
-  bool Read(const StmtPtr& stmt, size_t depth = 0) {
+  bool Read(const StmtPtr& stmt, Region& region, size_t depth = 0) {
     if (++work_ > kReplayWorkLimit || depth == kReplayDepthLimit) return false;
     if (const auto seq = As<SeqStmts>(stmt)) {
       return std::all_of(seq->stmts_.begin(), seq->stmts_.end(),
-                         [&](const StmtPtr& child) { return Read(child, depth + 1); });
+                         [&](const StmtPtr& child) { return Read(child, region, depth + 1); });
     }
-    if (const auto loop = As<ForStmt>(stmt)) return ReadLoop(loop, depth + 1);
-    if (const auto branch = As<IfStmt>(stmt)) {
-      if (!branch->return_vars_.empty()) return false;
-      if (const auto result = As<ConstBool>(Evaluate(branch->condition_))) {
-        return result->value_ ? Read(branch->then_body_, depth + 1)
-                              : (!branch->else_body_ || Read(*branch->else_body_, depth + 1));
-      }
-      return false;
-    }
+    if (const auto loop = As<ForStmt>(stmt)) return ReadLoop(loop, region, depth + 1);
+    if (const auto branch = As<IfStmt>(stmt)) return ReadBranch(branch, region, depth + 1);
     if (const auto yield = As<YieldStmt>(stmt)) return yield->value_.empty();
     if (const auto assign = As<AssignStmt>(stmt)) {
       if (const auto call = As<Call>(assign->value_)) {
-        coordinates_.erase(assign->var_.get());
-        return ReadCall(call, stmt);
+        Bind(assign->var_.get(), nullptr);
+        return ReadCall(call, stmt, region);
       }
       if (!PlainExpression(assign->value_)) return false;
       if (IsCoordinateScalar(assign->var_)) {
         auto value = Evaluate(assign->value_);
-        if (value && GetScalarDtype(value) == GetScalarDtype(assign->var_))
-          coordinates_.insert_or_assign(assign->var_.get(), std::move(value));
-        else
-          coordinates_.erase(assign->var_.get());
+        if (value && GetScalarDtype(value) == GetScalarDtype(assign->var_)) {
+          Bind(assign->var_.get(), std::move(value));
+        } else {
+          Bind(assign->var_.get(), nullptr);
+        }
       }
       return true;
     }
     if (const auto eval = As<EvalStmt>(stmt)) {
-      if (const auto call = As<Call>(eval->expr_)) return ReadCall(call, stmt);
+      if (const auto call = As<Call>(eval->expr_)) return ReadCall(call, stmt, region);
       return PlainExpression(eval->expr_);
     }
     return false;
   }
 
-  bool PlainExpression(const ExprPtr& expr) {
-    const auto cost = expression_costs_.Measure(expr);
-    if (cost > kReplayWorkLimit - work_) return false;
-    work_ += cost;
+  bool ReadBranch(const IfStmtPtr& branch, Region& region, size_t depth) {
+    if (!branch->return_vars_.empty() || !PlainExpression(branch->condition_)) return false;
+    const auto incoming = coordinate_changes_.size();
+    if (const auto result = As<ConstBool>(Evaluate(branch->condition_))) {
+      const auto supported = result->value_
+                                 ? Read(branch->then_body_, region, depth)
+                                 : (!branch->else_body_ || Read(*branch->else_body_, region, depth));
+      Restore(incoming);
+      return supported;
+    }
+    if (!abstract_repeats_) return false;
+    RegionOp choice;
+    choice.kind = RegionOp::Kind::Choice;
+    if (!Read(branch->then_body_, choice.body, depth)) return false;
+    Restore(incoming);
+    if (branch->else_body_ && !Read(*branch->else_body_, choice.alternative, depth)) return false;
+    Restore(incoming);
+    if (!choice.body.empty() || !choice.alternative.empty()) region.push_back(std::move(choice));
     return true;
   }
+
+  bool PlainExpression(const ExprPtr& expr) { return expression_costs_.Measure(expr) <= kReplayWorkLimit; }
 
   ExprPtr Evaluate(const ExprPtr& expr) {
     // Each evaluation uses the concrete bindings at this cut. The memo
     // does not outlive updates to induction variables or scalar SSA names.
     std::map<const Expr*, ExprPtr> memo;
     const auto visit = [&](const auto& self, const ExprPtr& value, size_t depth) -> ExprPtr {
-      if (work_ == kReplayWorkLimit || depth == kReplayDepthLimit) return nullptr;
+      if (depth == kReplayDepthLimit || work_ >= kReplayWorkLimit) return nullptr;
       ++work_;
       if (const auto found = memo.find(value.get()); found != memo.end()) {
         return found->second;
@@ -253,59 +299,70 @@ class InvocationTape {
     return visit(visit, expr, 0);
   }
 
-  bool ReadLoop(const ForStmtPtr& loop, size_t body_depth) {
+  bool ReadLoop(const ForStmtPtr& loop, Region& region, size_t body_depth) {
     if (loop->kind_ != ForKind::Sequential || loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto ||
         !loop->iter_args_.empty() || !loop->return_vars_.empty() ||
-        GetScalarDtype(loop->loop_var_) != DataType::INDEX)
-      return false;
-    const auto start = As<ConstInt>(Evaluate(loop->start_));
-    const auto stop = As<ConstInt>(Evaluate(loop->stop_));
-    const auto step = As<ConstInt>(Evaluate(loop->step_));
-    if (!start || !stop || !step) {
-      return ReadSingleVisit(loop, body_depth, start);
-    }
-    if (step->value_ <= 0) {
-      return false;
-    }
-    for (__int128 iv = start->value_; iv < stop->value_; iv += step->value_) {
-      // Reject the overflowing final update as well as oversized tapes.
-      if (++work_ > kReplayWorkLimit || iv + step->value_ > std::numeric_limits<int64_t>::max()) return false;
-      coordinates_.insert_or_assign(loop->loop_var_.get(),
-                                    arith::MakeConstInt(static_cast<int64_t>(iv), DataType::INDEX));
-      if (!Read(loop->body_, body_depth)) return false;
-    }
-    coordinates_.erase(loop->loop_var_.get());
-    return true;
-  }
-
-  bool ReadSingleVisit(const ForStmtPtr& loop, size_t body_depth, const ConstIntPtr& start) {
-    const auto fact = single_visit_loops_.find(loop.get());
-    if (fact == single_visit_loops_.end() || !PlainExpression(loop->start_) ||
+        GetScalarDtype(loop->loop_var_) != DataType::INDEX || !PlainExpression(loop->start_) ||
         !PlainExpression(loop->stop_) || !PlainExpression(loop->step_)) {
       return false;
     }
-    const auto enclosing_visits = active_visits_;
-    if (fact->second == HandoffReplayTrip::ZeroOrOne) {
-      if (visit_choices_ == kReplayVisitChoiceLimit) {
-        return false;
+    const auto start = As<ConstInt>(Evaluate(loop->start_));
+    const auto stop = As<ConstInt>(Evaluate(loop->stop_));
+    const auto step = As<ConstInt>(Evaluate(loop->step_));
+    const auto fact = loops_.find(loop.get());
+    const auto bits =
+        fact == loops_.end() ? visit_candidates_.end() : visit_candidates_.find(fact->second.original);
+    const auto first_visit = bits == visit_candidates_.end() ? uint32_t{0} : bits->second;
+    if (start && stop && step) {
+      if (step->value_ <= 0) return false;
+      if (start->value_ >= stop->value_) return true;
+      const __int128 distance = static_cast<__int128>(stop->value_) - start->value_;
+      const auto count = (distance + step->value_ - 1) / step->value_;
+      if (start->value_ + count * step->value_ > std::numeric_limits<int64_t>::max()) return false;
+      if (count <= kConcreteVisitLimit && !first_visit) {
+        return ReadConcreteLoop(loop, region, body_depth, start->value_, step->value_,
+                                static_cast<size_t>(count));
       }
-      active_visits_ |= uint32_t{1} << visit_choices_++;
+      return ReadRepeatedLoop(loop, region, body_depth, start, first_visit, false, count == 1);
     }
-    if (start) {
-      coordinates_.insert_or_assign(loop->loop_var_.get(), start);
-    } else {
-      coordinates_.erase(loop->loop_var_.get());
-    }
-    // A skipped visit contributes no commands. Bindings defined inside the
-    // body cannot escape a loop without carries, so following cuts use the
-    // same scalar environment regardless of the visit.
-    const bool supported = Read(loop->body_, body_depth);
-    coordinates_.erase(loop->loop_var_.get());
-    active_visits_ = enclosing_visits;
-    return supported;
+    if (fact == loops_.end()) return false;
+    return ReadRepeatedLoop(loop, region, body_depth, start, first_visit, !fact->second.positive_trip,
+                            fact->second.at_most_one);
   }
 
-  bool ReadCall(const CallPtr& call, const StmtPtr& stmt) {
+  bool ReadConcreteLoop(const ForStmtPtr& loop, Region& region, size_t depth, int64_t start, int64_t step,
+                        size_t count) {
+    const auto incoming = coordinate_changes_.size();
+    auto iv = start;
+    for (size_t i = 0; i < count; ++i, iv += step) {
+      Bind(loop->loop_var_.get(), arith::MakeConstInt(iv, DataType::INDEX));
+      if (!Read(loop->body_, region, depth)) return false;
+      Restore(incoming);
+    }
+    return true;
+  }
+
+  bool ReadRepeatedLoop(const ForStmtPtr& loop, Region& region, size_t depth, const ConstIntPtr& start,
+                        uint32_t first_visit, bool may_skip, bool at_most_one) {
+    RegionOp repeat;
+    repeat.kind = RegionOp::Kind::Repeat;
+    repeat.first_visit_candidates = first_visit;
+    repeat.may_skip = may_skip;
+    repeat.at_most_one = at_most_one;
+    const auto incoming = coordinate_changes_.size();
+    if (!at_most_one) ++abstract_repeats_;
+    // Use one transfer for all visits of a repeated parent. The incoming
+    // queue state and candidate mask distinguish the first visit. Unknown
+    // scalar coordinates overapproximate each original branch in that body.
+    Bind(loop->loop_var_.get(), at_most_one ? start : nullptr);
+    if (!Read(loop->body_, repeat.body, depth)) return false;
+    if (!at_most_one) --abstract_repeats_;
+    Restore(incoming);
+    region.push_back(std::move(repeat));
+    return true;
+  }
+
+  bool ReadCall(const CallPtr& call, const StmtPtr& stmt, Region& region) {
     auto found = calls_.find(call.get());
     if (found == calls_.end()) {
       if (!std::all_of(call->args_.begin(), call->args_.end(),
@@ -325,72 +382,153 @@ class InvocationTape {
     }
     if (found->second) {
       const auto candidate = bits_.find(stmt.get());
-      steps.push_back({*found->second, candidate == bits_.end() ? 0 : candidate->second, active_visits_, {}});
+      RegionOp command;
+      command.step = *found->second;
+      command.candidate = candidate == bits_.end() ? 0 : candidate->second;
+      region.push_back(std::move(command));
     }
     return true;
   }
 };
 
-bool CaptureBaseline(std::vector<TapeStep>& tape, bool scalar_serial) {
-  QueryQueues queues(scalar_serial);
-  for (auto& item : tape) {
-    if (item.step.kind == StepKind::Payload)
-      item.original_prefix = queues.IssuePrefix(item.step.direction.second);
-    if (!queues.Apply(item.step)) return false;
-  }
-  return queues.AllConsumed();
-}
+struct PlanPair {
+  QueryQueues baseline;
+  QueryQueues candidate;
+};
 
-std::optional<std::vector<std::vector<TapeStep>>> CapturePaths(const InvocationTape& tape,
-                                                               bool scalar_serial) {
-  const auto paths = tape.PathCount();
-  if (tape.steps.size() > kReplayWorkLimit / paths) {
-    return std::nullopt;
+using States = std::vector<PlanPair>;
+
+class RegionalProof {
+ public:
+  RegionalProof(uint32_t removed, uint32_t removed_on_first_visit)
+      : removed_(removed), removed_on_first_visit_(removed_on_first_visit) {}
+
+  bool Accepts(const Region& program, bool scalar_serial) {
+    States exits{{QueryQueues(scalar_serial), QueryQueues(scalar_serial)}};
+    return Transfer(program, exits, 0) && std::all_of(exits.begin(), exits.end(), [](const auto& state) {
+             return state.baseline.AllConsumed() && state.candidate.AllConsumed();
+           });
   }
-  std::vector<std::vector<TapeStep>> baselines(paths);
-  // Independent choices may include infeasible combinations. Every feasible
-  // path is present, and skipped loops leave the entering queues untouched.
-  for (size_t path = 0; path < paths; ++path) {
-    auto& baseline = baselines[path];
-    for (const auto& item : tape.steps) {
-      if ((path & item.required_visits) == item.required_visits) {
-        baseline.push_back(item);
+
+ private:
+  uint32_t removed_, removed_on_first_visit_;
+  size_t work_ = 0;
+
+  bool Transfer(const Region& region, States& states, uint32_t first_visits) {
+    for (const auto& op : region) {
+      if (states.size() > kReplayWorkLimit - work_) return false;
+      work_ += states.size();
+      switch (op.kind) {
+        case RegionOp::Kind::Command:
+          if (!Issue(op, states, first_visits)) return false;
+          break;
+        case RegionOp::Kind::Choice:
+          if (!Join(op, states, first_visits)) return false;
+          break;
+        case RegionOp::Kind::Repeat:
+          if (!Repeat(op, states, first_visits)) return false;
+          break;
       }
     }
-    if (!CaptureBaseline(baseline, scalar_serial)) {
-      return std::nullopt;
-    }
+    return true;
   }
-  return baselines;
-}
 
-bool PreservesOrder(const std::vector<TapeStep>& tape, uint32_t removed, bool scalar_serial) {
-  QueryQueues queues(scalar_serial);
-  for (const auto& item : tape) {
-    if (removed & item.candidate) {
-      queues.Skip();
-      continue;
+  bool Issue(const RegionOp& op, States& states, uint32_t first_visits) const {
+    const auto& step = op.step;
+    const auto removed = removed_ | (removed_on_first_visit_ & first_visits);
+    for (auto& state : states) {
+      if (step.kind == StepKind::Payload && state.baseline.IssuePrefix(step.direction.second) !=
+                                                state.candidate.IssuePrefix(step.direction.second)) {
+        return false;
+      }
+      if (!state.baseline.Apply(step)) return false;
+      if (removed & op.candidate) {
+        state.candidate.Skip();
+      } else if (!state.candidate.Apply(step)) {
+        return false;
+      }
     }
-    if (item.step.kind == StepKind::Payload &&
-        item.original_prefix != queues.IssuePrefix(item.step.direction.second))
-      return false;
-    if (!queues.Apply(item.step)) return false;
+    return true;
   }
-  return queues.AllConsumed();
-}
+
+  class StateSet {
+   public:
+    bool Include(States& pending) {
+      States added;
+      for (auto& state : pending) {
+        auto key = QueryQueues::Canonicalize(state.baseline, state.candidate);
+        if (!keys_.insert(std::move(key)).second) continue;
+        if (keys_.size() > kRegionalStateLimit) return false;
+        values_.push_back(state);
+        added.push_back(std::move(state));
+      }
+      pending = std::move(added);
+      return true;
+    }
+    States Take() { return std::move(values_); }
+
+   private:
+    std::set<std::vector<size_t>> keys_;
+    States values_;
+  };
+
+  bool Join(const RegionOp& choice, States& states, uint32_t first_visits) {
+    auto alternate = states;
+    if (!Transfer(choice.body, states, first_visits) ||
+        !Transfer(choice.alternative, alternate, first_visits)) {
+      return false;
+    }
+    StateSet joined;
+    if (!joined.Include(states) || !joined.Include(alternate)) return false;
+    states = joined.Take();
+    return true;
+  }
+
+  bool Repeat(const RegionOp& loop, States& states, uint32_t first_visits) {
+    auto skipped = loop.may_skip ? states : States{};
+    if (!Transfer(loop.body, states, first_visits | loop.first_visit_candidates)) return false;
+    StateSet exits;
+    if (!exits.Include(states)) return false;
+    if (!loop.at_most_one) {
+      // Explore each canonical backedge state once. A repeated state has
+      // exactly the same future order tests and fresh-issue behavior.
+      while (!states.empty()) {
+        if (!Transfer(loop.body, states, first_visits) || !exits.Include(states)) return false;
+      }
+    }
+    if (!exits.Include(skipped)) return false;
+    states = exits.Take();
+    return true;
+  }
+};
 
 class RemoveHandoffCommands : public SyncStatementMutator {
  public:
-  RemoveHandoffCommands(const std::map<const Stmt*, uint32_t>& bits, uint32_t removed)
-      : bits_(bits), removed_(removed) {}
+  RemoveHandoffCommands(const std::map<const Stmt*, uint32_t>& bits, uint32_t removed,
+                        const std::map<const Stmt*, const ForStmt*>& guarded)
+      : bits_(bits), removed_(removed), guarded_(guarded) {}
 
   size_t RemovedSites() const { return removed_sites_; }
+  size_t GuardedSites() const { return guarded_sites_; }
+  size_t GuardNodes() const { return guards_ * kFirstVisitGuardNodes; }
 
  protected:
   StmtPtr VisitStmt_(const SeqStmtsPtr& sequence) override {
     std::vector<StmtPtr> preserved;
     preserved.reserve(sequence->stmts_.size());
     bool changed = false;
+    const ForStmt* guarded_parent = nullptr;
+    std::vector<StmtPtr> recurring;
+    const auto flush = [&]() {
+      if (recurring.empty()) return;
+      const auto& span = recurring.front()->span_;
+      const auto guard = MakeNe(guarded_parent->loop_var_, guarded_parent->start_, span);
+      preserved.push_back(std::make_shared<IfStmt>(guard,
+                                                   std::make_shared<SeqStmts>(std::move(recurring), span),
+                                                   std::nullopt, std::vector<VarPtr>{}, span));
+      recurring.clear();
+      ++guards_;
+    };
     for (const auto& stmt : sequence->stmts_) {
       const auto bit = bits_.find(stmt.get());
       if (bit != bits_.end() && (bit->second & removed_) != 0) {
@@ -398,10 +536,20 @@ class RemoveHandoffCommands : public SyncStatementMutator {
         changed = true;
         continue;
       }
+      if (const auto site = guarded_.find(stmt.get()); site != guarded_.end()) {
+        if (guarded_parent != site->second) flush();
+        guarded_parent = site->second;
+        recurring.push_back(stmt);
+        ++guarded_sites_;
+        changed = true;
+        continue;
+      }
+      flush();
       auto next = VisitStmt(stmt);
       changed |= next != stmt;
       preserved.push_back(std::move(next));
     }
+    flush();
     if (!changed) {
       return sequence;
     }
@@ -411,14 +559,17 @@ class RemoveHandoffCommands : public SyncStatementMutator {
  private:
   const std::map<const Stmt*, uint32_t>& bits_;
   uint32_t removed_;
+  const std::map<const Stmt*, const ForStmt*>& guarded_;
   size_t removed_sites_ = 0;
+  size_t guarded_sites_ = 0;
+  size_t guards_ = 0;
 };
 
 }  // namespace
 
 void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::string& target,
-                                const std::vector<std::vector<StmtPtr>>& handoffs,
-                                const std::map<const ForStmt*, HandoffReplayTrip>& single_visit_loops) {
+                                const std::vector<HandoffEntry>& handoffs,
+                                const std::map<const ForStmt*, HandoffLoop>& loops, size_t guard_node_limit) {
   if (handoffs.empty()) return;
   const auto body = As<SeqStmts>(result.function->body_);
   if (!body) return;
@@ -427,51 +578,45 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   if (!execution.set_completes_source_prefix || !execution.wait_consumes_before_advance) return;
   const auto serial = execution.scalar_prefix_serialized;
 
-  Units candidates;
+  struct Candidate {
+    std::vector<StmtPtr> commands;
+    const ForStmt* repeated_parent;
+  };
+  std::vector<Candidate> candidates;
   for (const auto& handoff : handoffs) {
-    auto units = ReadHandoff(handoff, core);
+    auto units = ReadHandoff(handoff.commands, core);
     if (units.size() > kReplayCandidateLimit - candidates.size()) return;
-    for (auto& unit : units) candidates.push_back(std::move(unit));
+    for (auto& unit : units) candidates.push_back({std::move(unit), handoff.repeated_parent});
   }
   if (candidates.empty()) return;
 
   std::map<const Stmt*, uint32_t> bits;
+  std::map<const ForStmt*, uint32_t> visit_candidates;
   for (size_t i = 0; i < candidates.size(); ++i) {
-    for (const auto& stmt : candidates[i]) {
-      if (!bits.emplace(stmt.get(), uint32_t{1} << i).second) return;
+    const auto bit = uint32_t{1} << i;
+    for (const auto& stmt : candidates[i].commands) {
+      if (!bits.emplace(stmt.get(), bit).second) return;
     }
+    if (const auto parent = candidates[i].repeated_parent) visit_candidates[parent] |= bit;
   }
-  InvocationTape tape(core, target, bits, single_visit_loops);
+  RegionalProgram program(core, target, bits, loops, visit_candidates);
   try {
-    if (!tape.Build(body)) {
-      return;
-    }
+    if (!program.Build(body)) return;
   } catch (const pypto::ValueError&) {
     return;
   }
-  auto baselines = CapturePaths(tape, serial);
-  if (!baselines) {
-    return;
-  }
 
-  // Compare the original prefix at each preserved issue, using aligned tape
-  // ranks. Bank reuse is independently checked at each SET, including the
-  // later child’s first publication. The owner still emits the terminal
-  // all-pipe drain after the replayed body and all banks must be consumed.
+  // Try removing the full handoff and all-but-one before greedy removal.
+  // Redundant services can depend on each other as a group.
   const auto all = (uint64_t{1} << candidates.size()) - 1;
-  // Try empty and single-unit cuts before a greedy pass. Some relay groups
-  // become redundant only when several interdependent units vanish together.
-  const auto accepts = [&](uint32_t mask) {
+  const auto accepts = [&](uint32_t mask, uint32_t first = 0) {
     size_t removed_pairs = 0;
     for (size_t i = 0; i < candidates.size(); ++i) {
-      if ((mask & (uint32_t{1} << i)) && candidates[i].size() == 2) ++removed_pairs;
+      if ((mask & (uint32_t{1} << i)) && candidates[i].commands.size() == 2) ++removed_pairs;
     }
-    // Keep a complete literal flag ownership marker for the optional leaf
-    // path. Deleting the last pair would send the original owner to PTOAS.
+    // The optional leaf route needs a literal SET and WAIT ownership marker.
     return removed_pairs < result.set_sites && removed_pairs < result.wait_sites &&
-           std::all_of(
-               baselines->begin(), baselines->end(),
-               [&](const auto& path) { return PreservesOrder(path, mask, serial); });
+           RegionalProof(mask, first).Accepts(program.region, serial);
   };
   auto removed = static_cast<uint32_t>(all);
   if (!accepts(removed)) {
@@ -487,21 +632,38 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
       if (accepts(trial)) removed = trial;
     }
   }
-  if (!removed) return;
+  uint32_t first_only = 0;
+  auto guard_budget = guard_node_limit / kFirstVisitGuardNodes;
+  for (size_t i = 0; i < candidates.size() && guard_budget; ++i) {
+    const auto bit = uint32_t{1} << i;
+    if ((removed & bit) || !candidates[i].repeated_parent) continue;
+    if (accepts(removed, first_only | bit)) {
+      first_only |= bit;
+      --guard_budget;
+    }
+  }
+  if (!removed && !first_only) return;
 
   size_t removed_pairs = 0;
   size_t removed_barriers = 0;
+  std::map<const Stmt*, const ForStmt*> guarded;
   for (size_t i = 0; i < candidates.size(); ++i) {
-    if ((removed & (uint32_t{1} << i)) == 0) continue;
-    if (candidates[i].size() == 1) {
-      ++removed_barriers;
-    } else {
-      ++removed_pairs;
+    const auto bit = uint32_t{1} << i;
+    const auto& candidate = candidates[i];
+    if (first_only & bit) {
+      for (const auto& stmt : candidate.commands) guarded.emplace(stmt.get(), candidate.repeated_parent);
+    } else if (removed & bit) {
+      if (candidate.commands.size() == 1) {
+        ++removed_barriers;
+      } else {
+        ++removed_pairs;
+      }
     }
   }
-  RemoveHandoffCommands rewrite(bits, removed);
+  RemoveHandoffCommands rewrite(bits, removed, guarded);
   auto reduced_body = rewrite.VisitStmt(body);
   if (rewrite.RemovedSites() != 2 * removed_pairs + removed_barriers ||
+      rewrite.GuardedSites() != guarded.size() || rewrite.GuardNodes() > guard_node_limit ||
       removed_barriers > result.barrier_sites) {
     return;
   }
@@ -511,6 +673,7 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   result.set_sites -= removed_pairs;
   result.wait_sites -= removed_pairs;
   result.barrier_sites -= removed_barriers;
+  result.schedule_control_growth_debit += rewrite.GuardNodes();
 }
 
 }  // namespace pypto::ir::sync

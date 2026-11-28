@@ -504,7 +504,9 @@ class SyncControlRangeProver::Impl {
           result = ClampToType(expr, 0, kBoundPosInf - 1);
         }
       } else if (IsOp(call, "buffer.get_block_num") && call->args_.empty()) {
-        result = ClampToType(expr, 1, kBoundPosInf);
+        // Buffer IR exposes INDEX, but the dispatch ABI supplies a positive
+        // signed i32 block count and widens it for INDEX arithmetic.
+        result = ClampToType(expr, 1, std::numeric_limits<int32_t>::max());
       } else if (IsOp(call, "buffer.get_subblock_idx") && call->args_.empty()) {
         result = ClampToType(expr, 0, kBoundPosInf);
       }

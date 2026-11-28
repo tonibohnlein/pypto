@@ -28,10 +28,12 @@ BF16/FP32 转换共享这些服务，要求同形物理矩阵、固定完整正�
 运行时行数及归约块步长满足 uint16 编码，元素地址乘积满足 uint32；原资源目录中
 保守的整数变体事件预留保持不变。
 
-行广播按 `ceil(r/8)` 组读取列向量，可能包含无效但已分配的填充；物理行数为八的
-倍数保证读取仍在分配内。Count/Norm 小行模式及大行分块均位于原有固定 8 KiB
-暂存区。大物理行 Norm 模式保留 uint8 重复步长要求，地址乘积满足 uint32。
-访问模型保守包围整个分配与暂存，不声称只精确读取有效行。
+行广播按 `ceil(r/8)` 组读取列向量，列分配包含取整后的填充。在 A2/A3 固定
+实现中，FP32 物理行容量 `M < 256` 时，`TMP_UB_OFFSET` 起始的
+`ceil(M/8) * 256` 字节包围暂存区的读写。普通模式每行读取一个 32 字节块，
+计数模式在各列间复用同一块。可变有效行数以不可变容量为界。更大容量仍使用完整
+8 KiB 访问包围范围。分配放置和操作数隔离仍按完整工作区预留处理。
+大行普通模式保留 uint8 重复步长要求，元素地址乘积满足 uint32。[固定版本原生实现](https://github.com/hw-native-sys/pto-isa/blob/45435c0624c1d0d056bf38aa60d4f56dc0ef3b6b/include/pto/npu/a2a3/TRowExpandBinOp.hpp) · [Brcb 重复布局](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/850/API/ascendcopapi/atlasascendc_api_07_0089.html)
 
 直接 BF16/FP32 转换的 head/tail 循环使用实际有效行列与物理步长，不选择整数暂存
 或事件分支。完整列数为十六的倍数，转换前的原生行步长满足 uint16，元素偏移满足

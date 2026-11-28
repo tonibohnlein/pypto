@@ -256,3 +256,68 @@ def test_unproved_arithmetic_stays_opaque_and_cannot_gain_production_scope():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("trips", [8, 257])
+def test_command_phase_factoring_checks_literal_order_and_bounds(overlap, trips):
+    i, work = variable("i"), variable("work")
+    a = payload()
+    parity = ir.FloorMod(i, ci(2), ir.DataType.INDEX, SPAN)
+    even = ir.And(eq(parity, 0), ir.Ge(i, ci(2), ir.DataType.BOOL, SPAN), ir.DataType.BOOL, SPAN)
+    late = ir.Ge(i, ci(3), ir.DataType.BOOL, SPAN)
+    odd = late if overlap else ir.And(eq(parity, 1), late, ir.DataType.BOOL, SPAN)
+    commands = seq(guarded(even, command(1)), guarded(odd, command(3)))
+    body = loop(
+        work, 0, 3, 1, guarded(ir.Ne(work, ci(1), ir.DataType.BOOL, SPAN), loop(i, 0, trips, 1, seq(a)))
+    )
+    cuts = [(a.expr, commands, seq())]
+    baseline = testing.emit_sync_boundary_commands(owner(body), cuts, False, validate_scope=True)
+    result = testing.emit_sync_boundary_commands(
+        owner(body), cuts, False, validate_scope=True, phase_growth_limit=24
+    )
+    before = evaluate(baseline["function"].body, {})
+    after = evaluate(result["function"].body, {})
+    assert before.trace == after.trace
+    if trips > 256:
+        # The registered coordinate product is too large for this local
+        # query. Evaluating a sample would miss late-period mismatches.
+        ir.assert_structural_equal(baseline["function"], result["function"])
+    elif overlap:
+        # Later even iterations run both IDs in sequence. They cannot
+        # be emitted as mutually exclusive ID alternatives.
+        assert after.counts[ir.get_op("system.set_flag").name] == 2 * (3 + 5)
+        assert after.counts["conditions"] <= before.counts["conditions"]
+    else:
+        assert after.counts["conditions"] < before.counts["conditions"]
+
+
+@pytest.mark.parametrize("already_joined", [False, True])
+def test_constant_arms_preserve_independent_frozen_scalar_bindings(already_joined):
+    i, j, k = variable("i"), variable("j"), variable("k")
+    a = payload()
+    active = ir.Ge(i, ci(2), ir.DataType.BOOL, SPAN)
+
+    def pair(coordinate, first_id):
+        parity = ir.FloorMod(coordinate, ci(2), ir.DataType.INDEX, SPAN)
+        return guarded(
+            active, guarded(eq(parity, 0), command(first_id)), guarded(eq(parity, 1), command(first_id + 1))
+        )
+
+    # A known active arm is flattened into its parent. The two independent
+    # shared parity values still need distinct scalar binding numbers.
+    commands = guarded(active, pair(j, 1), pair(k, 3)) if already_joined else seq(pair(j, 1), pair(k, 3))
+    cuts = [(a.expr, commands, seq())]
+    function = owner(loop(i, 0, 8, 1, loop(j, 0, 4, 1, loop(k, 0, 4, 1, seq(a)))))
+    before = testing.emit_sync_boundary_commands(function, cuts, False, validate_scope=True)["function"]
+    after = testing.emit_sync_boundary_commands(
+        function, cuts, False, validate_scope=True, phase_growth_limit=24
+    )["function"]
+    original, revised = (evaluate(phase.body, {}) for phase in (before, after))
+    set_flag = ir.get_op("system.set_flag").name
+    ids = [dict(item[1])["event_id"] for item in revised.trace if item[0] == set_flag]
+    expected_slice = [event for j in range(4) for k in range(4) for event in (1 + j % 2, 3 + k % 2)]
+    assert ids == expected_slice * 6
+    assert original.trace == revised.trace
+    if not already_joined:
+        assert revised.counts["conditions"] < original.counts["conditions"]

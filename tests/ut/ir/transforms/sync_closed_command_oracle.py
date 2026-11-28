@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from pypto import ir
 
 from .sync_logical_oracle import Token, value
-from .sync_matmul_oracle import address_set, protected_accumulator_pairs
+from .sync_matmul_oracle import address_set, protected_accumulator_pairs, row_broadcast_scratch_accesses
 from .test_finite_sync_analysis import closure
 
 
@@ -346,11 +346,9 @@ class ClosedCommands:
             assert 0 < rows <= 255 and carrier_type.shape[0] % 8 == 0
             rounded = ((rows + 7) // 8) * 8
             carrier = self.bytes(args[1], (0, 0, rounded, 1))
-            # Vbrcb writes 32 bytes per rounded carrier row; both native modes
-            # consume the staged values from the same fixed workspace.
-            temporary = frozenset((ir.MemorySpace.Vec, 184 * 1024 + i) for i in range(rounded * 32))
-            reads = self.bytes(args[0]) | carrier | temporary
-            writes = self.bytes(args[2]) | temporary
+            consumed, staged = row_broadcast_scratch_accesses(rows)
+            reads = self.bytes(args[0]) | carrier | consumed
+            writes = self.bytes(args[2]) | staged
             signature = name, *(self.signature(arg) for arg in args)
         elif name == opname("buffer.col_expand_mul"):
             # A row carrier is read repeatedly; the footprint is the explicit

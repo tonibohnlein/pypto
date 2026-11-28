@@ -12,6 +12,7 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_REGIONAL_SYNC_HANDOFF_H_
 #define SRC_IR_TRANSFORMS_UTILS_REGIONAL_SYNC_HANDOFF_H_
 
+#include <cstddef>
 #include <map>
 #include <string>
 #include <vector>
@@ -23,14 +24,23 @@ namespace pypto::ir::sync {
 
 struct PhysicalSyncRealization;
 
-enum class HandoffReplayTrip { ZeroOrOne, ExactlyOne };
+struct HandoffLoop {
+  const ForStmt* original;
+  bool positive_trip;
+  bool at_most_one;
+};
 
-// Only generated parent commands at contiguous entry cuts between retained
-// children are candidates. The caller must own terminal invocation completion.
-// Trip facts are keyed by the emitted loops whose original bounds were proved.
+struct HandoffEntry {
+  std::vector<StmtPtr> commands;
+  const ForStmt* repeated_parent;
+};
+
+// Query generated parent commands at a retained child's entry against each
+// reachable regional state. The caller owns terminal invocation completion.
+// Loop facts map emitted loops to the original loops with proved bounds.
 void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::string& target,
-                                const std::vector<std::vector<StmtPtr>>& handoffs,
-                                const std::map<const ForStmt*, HandoffReplayTrip>& single_visit_loops);
+                                const std::vector<HandoffEntry>& handoffs,
+                                const std::map<const ForStmt*, HandoffLoop>& loops, size_t guard_node_limit);
 
 }  // namespace pypto::ir::sync
 

@@ -216,6 +216,7 @@ struct ConservativeSyncCost {
   size_t retained_facts = 0;
   size_t services = 0;
   size_t baseline_services = 0;
+  size_t additional_phase_services = 0;  // Extra static captures separating entry and steady visits.
   size_t suppressed_services = 0;
   size_t certificate_visits = 0;
   size_t certificate_omissions = 0;

@@ -18,6 +18,7 @@
 #include <map>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 
@@ -111,7 +112,49 @@ class QueryQueues {
     return std::all_of(banks_.begin(), banks_.end(), [](const auto& bank) { return !bank.second.published; });
   }
 
+  // A regional transfer only compares ranks or introduces a fresh rank. At
+  // the same control cut, normalize both plans together to preserve the order
+  // and equality of the incoming occurrences, independent of visit count.
+  static std::vector<size_t> Canonicalize(QueryQueues& baseline, QueryQueues& candidate) {
+    std::vector<size_t*> ranks;
+    std::vector<size_t> key;
+    baseline.CollectLiveRanks(ranks, key);
+    candidate.CollectLiveRanks(ranks, key);
+    std::vector<size_t> values{0};
+    for (const auto rank : ranks) values.push_back(*rank);
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    key.reserve(key.size() + ranks.size());
+    for (const auto rank : ranks) {
+      *rank = static_cast<size_t>(std::lower_bound(values.begin(), values.end(), *rank) - values.begin());
+      key.push_back(*rank);
+    }
+    baseline.cut_ = candidate.cut_ = values.size() - 1;
+    return key;
+  }
+
  private:
+  void CollectLiveRanks(std::vector<size_t*>& ranks, std::vector<size_t>& key) {
+    const auto collect = [&](Ranks& values) {
+      for (auto& value : values) ranks.push_back(&value);
+    };
+    const auto collect_prefix = [&](Prefix& prefix) {
+      collect(prefix.payload);
+      collect(prefix.wait);
+    };
+    collect(outstanding_);
+    for (auto& prefix : gates_) collect_prefix(prefix);
+    for (auto& prefix : commands_) collect_prefix(prefix);
+    key.push_back(banks_.size());
+    for (auto& [bank_key, bank] : banks_) {
+      const auto [source, target, id] = bank_key;
+      key.insert(key.end(), {static_cast<size_t>(source), static_cast<size_t>(target),
+                             static_cast<size_t>(id), bank.published.has_value()});
+      ranks.push_back(&bank.last_wait);
+      if (bank.published) collect_prefix(*bank.published);
+    }
+  }
+
   static bool Covers(const Ranks& actual, const Ranks& required, size_t base) {
     for (size_t p = 0; p < kPipeCount; ++p) {
       if (required[p] && actual[p] < base + required[p]) {

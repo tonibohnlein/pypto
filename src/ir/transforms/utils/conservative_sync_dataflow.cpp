@@ -1409,6 +1409,7 @@ class Builder {
     if (enable_loop_prefixes_) {
       TryProducerPrefix(cfg, rpo, rpo_pos, cfg_entry, before_selection);
       TryLoopEntrySplit();
+      TryScopedReaderRelease();
     }
     if (enable_precise_captures_ && !loop_capture_sources_.empty()) {
       TryLoopEntrySplit(/*precise_captures=*/true);
@@ -1436,7 +1437,8 @@ class Builder {
     sites = baseline.Sites();
     rechecking_prefixes_ = true;
     LoopEntryPhases phases{{}, std::vector<std::optional<size_t>>(sites.size()), {}};
-    CollectLoopEntryPhases(function_->body_, nullptr, phases);
+    VisitLeafLoops(function_->body_,
+                   [&](const ForStmtPtr& loop) { AddLoopEntryPhase(loop, nullptr, phases); });
     const auto guarded = [](const auto& site) { return site.guarded_capture.has_value(); };
     if (static_cast<size_t>(std::count_if(sites.begin(), sites.end(), guarded)) != phases.heads.size()) {
       return false;
@@ -1444,11 +1446,7 @@ class Builder {
     for (const auto& [loop, head] : phases.heads) {
       prefix_phase_loops_.emplace(loop->loop_var_.get(), std::make_pair(loop.get(), head.site));
     }
-    for (const size_t site : phases.first_visit_copies) {
-      sites.push_back(sites[site]);
-      site_effect_fibers_.push_back(site_effect_fibers_[site]);
-      site_refresh_fibers_.push_back(site_refresh_fibers_[site]);
-    }
+    AppendFirstVisitSites(phases);
     for (const auto& [index, capture] : first_prefix_deliveries_) {
       auto& pipes = sites[index].source_pipes;
       const auto source = std::find(pipes.begin(), pipes.end(), sites[capture.record_site].pipe);
@@ -1600,7 +1598,7 @@ class Builder {
   }
 
   bool CoversFixedDebts(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
-                       const std::vector<size_t>& rpo_pos) {
+                        const std::vector<size_t>& rpo_pos) {
     std::vector<DebtState> in, out;
     std::vector<bool> visited;
     SolveDebtFixedPoint(/*use_selected=*/true, cfg, rpo, rpo_pos, in, out, visited);
@@ -2832,22 +2830,22 @@ class Builder {
   // and every entry/backedge. This path index only qualifies where placing a
   // WAIT on an otherwise idle destination could allow more overlap.
   bool CollectProducerPaths(const StmtPtr& statement, const PathGuard& guard,
-                            std::vector<std::optional<PathGuard>>& paths) const {
+                            std::vector<std::optional<PathGuard>>& paths, size_t first) const {
     if (const auto seq = As<SeqStmts>(statement)) {
       for (const auto& child : seq->stmts_) {
-        if (!CollectProducerPaths(child, guard, paths)) return false;
+        if (!CollectProducerPaths(child, guard, paths, first)) return false;
       }
       return true;
     }
     if (const auto branch = As<IfStmt>(statement)) {
       return !guard.condition && branch->return_vars_.empty() &&
-             CollectProducerPaths(branch->then_body_, {branch->condition_, true}, paths) &&
+             CollectProducerPaths(branch->then_body_, {branch->condition_, true}, paths, first) &&
              (!branch->else_body_ ||
-              CollectProducerPaths(*branch->else_body_, {branch->condition_, false}, paths));
+              CollectProducerPaths(*branch->else_body_, {branch->condition_, false}, paths, first));
     }
     if (As<ForStmt>(statement) || As<WhileStmt>(statement)) return false;
     if (const auto found = site_index_.find(statement.get()); found != site_index_.end()) {
-      paths[found->second] = guard;
+      paths.at(found->second - first) = guard;
     }
     return true;
   }
@@ -2869,23 +2867,22 @@ class Builder {
     return loop;
   }
 
-  std::optional<ProducerPrefix> NominateProducerPrefix() {
-    if (!children.empty()) return std::nullopt;
-    const auto loop = FindSingleTopLevelLoop();
+  std::optional<ProducerPrefix> NominateProducerPrefix(const ForStmtPtr& loop, size_t first, size_t end,
+                                                       bool head_only = false) {
     if (!loop || loop->kind_ != ForKind::Sequential) return std::nullopt;
-    std::vector<std::optional<PathGuard>> paths(sites.size());
-    if (!CollectProducerPaths(loop->body_, {}, paths)) return std::nullopt;
+    std::vector<std::optional<PathGuard>> paths(end - first);
+    if (!CollectProducerPaths(loop->body_, {}, paths, first)) return std::nullopt;
     std::array<std::vector<size_t>, kPhysicalPipeCount> sites_by_pipe;
-    for (size_t i = 0; i < sites.size(); ++i) {
+    for (size_t i = first; i < end; ++i) {
       const auto pipe = static_cast<size_t>(sites[i].pipe);
-      // Enclosing payloads and cross-pipe macros need entry/exit evidence
-      // beyond this sealed-loop family.
-      if (!paths[i] || pipe >= kPhysicalPipeCount) return std::nullopt;
+      // Each indexed payload must belong to this loop occurrence frame.
+      if (!paths[i - first] || pipe >= kPhysicalPipeCount) return std::nullopt;
       sites_by_pipe[pipe].push_back(i);
     }
     for (const auto& targets : sites_by_pipe) {
       if (targets.size() != 1) continue;
       const auto consumer = targets.front();
+      if (head_only && consumer != first) continue;
       const auto destination = sites[consumer].pipe;
       // Descriptor evaluation and scalar control may issue on S without a
       // Buffer payload site. It cannot be shown idle from this inventory.
@@ -2914,10 +2911,17 @@ class Builder {
       const auto matches_consumer = [&](const PathGuard& producer_guard) {
         const auto key = std::make_pair(producer_guard.condition.get(), producer_guard.positive);
         const auto [found, inserted] = matching_guards.try_emplace(key, false);
-        if (inserted) found->second = producer_guard == *paths[consumer];
+        if (inserted) found->second = producer_guard == *paths[consumer - first];
         return found->second;
       };
       for (const auto source : sites[consumer].source_pipes) {
+        if (head_only && sites[consumer].loop_entry) {
+          const auto& phase = *sites[consumer].loop_entry;
+          if (std::binary_search(phase.entry_only.begin(), phase.entry_only.end(), source) ||
+              std::binary_search(phase.backedge_only.begin(), phase.backedge_only.end(), source) ||
+              std::binary_search(phase.empty_entry_sources.begin(), phase.empty_entry_sources.end(), source))
+            continue;
+        }
         const auto pipe = static_cast<size_t>(source);
         if (pipe >= kPhysicalPipeCount || source == destination) continue;
         const auto& producers = sites_by_pipe[pipe];
@@ -2927,17 +2931,18 @@ class Builder {
           // No later conflicting producer may be skipped, even with a
           // different guard or an alias that has no matching SSA handle.
           if (conflict(sites[i], false)) {
-            if (later_compatible && matches_consumer(*paths[i]) && conflict(sites[i], true)) {
+            if (later_compatible && matches_consumer(*paths[i - first]) && conflict(sites[i], true)) {
               ProducerPrefix result{i, consumer, std::vector<bool>(sites.size())};
               result.can_relay_destination[consumer] = true;
               for (size_t j = consumer + 1; j <= i; ++j) {
-                result.can_relay_destination[j] = !paths[consumer]->condition || matches_consumer(*paths[j]);
+                result.can_relay_destination[j] =
+                    !paths[consumer - first]->condition || matches_consumer(*paths[j - first]);
               }
               return result;
             }
             break;
           }
-          if (!paths[i]->condition || matches_consumer(*paths[i])) later_compatible = true;
+          if (!paths[i - first]->condition || matches_consumer(*paths[i - first])) later_compatible = true;
         }
       }
     }
@@ -2947,17 +2952,10 @@ class Builder {
   void TryProducerPrefix(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
                          const std::vector<size_t>& rpo_pos, size_t entry,
                          const ConservativeSyncCost& before_selection) {
-    const auto candidate = NominateProducerPrefix();
-    if (!candidate) return;
-    // Native event claims can describe secondary queues. Leave those kernels
-    // to the original allocator and its complete native reservation model.
-    try {
-      for (const auto& site : sites) {
-        if (!site.buffer_operation->Implementation().Claims().empty()) return;
-      }
-    } catch (const pypto::ValueError&) {
-      return;
-    }
+    if (!children.empty()) return;
+    const auto candidate = NominateProducerPrefix(FindSingleTopLevelLoop(), 0, sites.size());
+    if (!candidate || !NativeQueuesAreIndependent()) return;
+
     const auto& [producer, consumer, can_relay_destination] = *candidate;
     const auto source = sites[producer].pipe;
     const auto destination = sites[consumer].pipe;
@@ -2999,6 +2997,23 @@ class Builder {
       cost.certificate_visits += replay_visits;
       for (size_t i = 0; i < sites.size(); ++i) sites[i].source_pipes = std::move(baseline[i]);
     }
+  }
+
+  bool NativeQueuesAreIndependent(std::optional<PipeType> destination = std::nullopt) const {
+    // A native event involving the destination may observe eager delivery.
+    // The sealed-loop refinement conservatively excludes all native claims.
+    try {
+      for (const auto& site : sites) {
+        for (const auto& claim : site.buffer_operation->Implementation().Claims()) {
+          if (!destination || claim.pool.kind != pypto::sync::ResourceKind::PipelineEvent ||
+              claim.pool.src == *destination || claim.pool.dst == *destination)
+            return false;
+        }
+      }
+    } catch (const pypto::ValueError&) {
+      return false;
+    }
+    return true;
   }
 
   bool CanDistinguishLoopEntry(const ForStmtPtr& loop) const {
@@ -3119,32 +3134,159 @@ class Builder {
 
   // Split only loops with no loop in their body. Each original site then
   // has at most two CFG occurrences, even under enclosing loops and branches.
-  bool CollectLoopEntryPhases(const StmtPtr& statement, const ForStmtPtr& top_level,
-                              LoopEntryPhases& phases) {
+  static bool VisitLeafLoops(const StmtPtr& statement, const std::function<void(const ForStmtPtr&)>& visit) {
     if (const auto seq = As<SeqStmts>(statement)) {
       bool contains_loop = false;
       for (const auto& child : seq->stmts_) {
-        contains_loop |= CollectLoopEntryPhases(child, top_level, phases);
+        contains_loop |= VisitLeafLoops(child, visit);
       }
       return contains_loop;
     }
     if (const auto branch = As<IfStmt>(statement)) {
-      const bool then_has_loop = CollectLoopEntryPhases(branch->then_body_, top_level, phases);
-      const bool else_has_loop =
-          branch->else_body_ && CollectLoopEntryPhases(*branch->else_body_, top_level, phases);
+      const bool then_has_loop = VisitLeafLoops(branch->then_body_, visit);
+      const bool else_has_loop = branch->else_body_ && VisitLeafLoops(*branch->else_body_, visit);
       return then_has_loop || else_has_loop;
     }
     if (const auto loop = As<ForStmt>(statement)) {
-      if (!CollectLoopEntryPhases(loop->body_, top_level, phases)) {
-        AddLoopEntryPhase(loop, top_level, phases);
+      if (!VisitLeafLoops(loop->body_, visit)) {
+        visit(loop);
       }
       return true;
     }
     if (const auto loop = As<WhileStmt>(statement)) {
-      CollectLoopEntryPhases(loop->body_, top_level, phases);
+      VisitLeafLoops(loop->body_, visit);
       return true;
     }
     return false;
+  }
+
+  void AppendFirstVisitSites(const LoopEntryPhases& phases) {
+    for (const size_t index : phases.first_visit_copies) {
+      auto copy = sites[index];
+      sites.push_back(std::move(copy));
+      const auto effects = site_effect_fibers_[index];
+      const auto refreshed = site_refresh_fibers_[index];
+      site_effect_fibers_.push_back(effects);
+      site_refresh_fibers_.push_back(refreshed);
+    }
+  }
+
+  // Eager delivery also runs on the last visit. Follow both continuations
+  // (backedge and region exit) until the baseline would deliver the same
+  // source prefix. Any earlier payload or relay observing the destination
+  // could acquire additional ordering. Each CFG vertex is visited once.
+  bool DestinationIdleUntilDelivery(const std::vector<CfgVertex>& cfg, size_t producer, size_t first_producer,
+                                    PipeType source, PipeType destination) const {
+    std::vector<size_t> work;
+    std::vector<bool> seen(cfg.size());
+    for (size_t v = 0; v < cfg.size(); ++v) {
+      if (cfg[v].kind == CfgVertex::Kind::Site &&
+          (cfg[v].index == producer || cfg[v].index == first_producer)) {
+        work.insert(work.end(), cfg[v].succs.begin(), cfg[v].succs.end());
+      }
+    }
+    while (!work.empty()) {
+      const auto vertex = work.back();
+      work.pop_back();
+      if (seen[vertex]) continue;
+      seen[vertex] = true;
+      const auto& node = cfg[vertex];
+      if (node.kind == CfgVertex::Kind::Site) {
+        const auto& site = sites[node.index];
+        const auto receives = [&](PipeType pipe) {
+          return std::binary_search(site.source_pipes.begin(), site.source_pipes.end(), pipe);
+        };
+        if (site.pipe == destination && receives(source)) continue;
+        if (site.pipe == destination || receives(destination)) return false;
+      }
+      work.insert(work.end(), node.succs.begin(), node.succs.end());
+    }
+    return true;
+  }
+
+  // Refine one recurring overwrite per function. Compare a fixed schedule
+  // on the full CFG, with separate first and steady visits to leaf loops.
+  // Existing handoffs elsewhere remain fixed during the proof and emission.
+  void TryScopedReaderRelease() {
+    if (!children.empty() || sites.empty() || enable_precise_captures_) return;
+    for (const auto& site : sites) {
+      if (site.post_destination || site.precise_capture || site.guarded_capture) return;
+    }
+    LoopEntryPhases phases{{}, std::vector<std::optional<size_t>>(sites.size()), {}};
+    std::optional<ProducerPrefix> candidate;
+    ForStmtPtr selected_loop;
+    VisitLeafLoops(function_->body_, [&](const ForStmtPtr& loop) {
+      std::vector<std::pair<size_t, bool>> body;
+      CollectLoopEntrySites(loop->body_, false, body);
+      if (body.empty() || body.front().second) return;
+      const auto head = body.front().first;
+      if (!candidate && body.size() < sites.size() && CanDistinguishLoopEntry(loop)) {
+        candidate = NominateProducerPrefix(loop, head, body.back().first + 1, /*head_only=*/true);
+        if (candidate) selected_loop = loop;
+      }
+      if (loop == selected_loop || sites[head].loop_entry) {
+        phases.heads.emplace(loop, LoopEntryPhases::Head{head, 0});
+        SaveLoopEntryPhase(body, phases);
+      }
+    });
+    if (!candidate || !NativeQueuesAreIndependent(sites[candidate->consumer].pipe)) return;
+    const auto producer = candidate->producer, consumer = candidate->consumer;
+    const auto source = sites[producer].pipe, destination = sites[consumer].pipe;
+    const auto original_count = sites.size();
+    auto baseline = sites;
+    AppendFirstVisitSites(phases);
+    // Materialize the baseline exactly as emitted on each visit, including
+    // previously hoisted services belonging to other inner loops.
+    const auto erase_pipe = [](std::vector<PipeType>& pipes, PipeType pipe) {
+      pipes.erase(std::remove(pipes.begin(), pipes.end(), pipe), pipes.end());
+    };
+    for (const auto& [loop, head] : phases.heads) {
+      const auto& phase = baseline[head.site].loop_entry;
+      if (!phase) continue;
+      for (const auto pipe : phase->entry_only) erase_pipe(sites[head.site].source_pipes, pipe);
+      auto& first = sites[*phases.first_sites[head.site]].source_pipes;
+      for (const auto pipe : phase->backedge_only) erase_pipe(first, pipe);
+    }
+    std::vector<CfgVertex> cfg{{CfgVertex::Kind::Nop, 0, {}, {}}};
+    BuildSubCfg(function_->body_, 0, cfg, &phases);
+    const auto first_producer = *phases.first_sites[producer];
+    const auto first_consumer = *phases.first_sites[consumer];
+    bool accepted = DestinationIdleUntilDelivery(cfg, producer, first_producer, source, destination);
+    // Prefer removing the old service on both paths. If the enclosing
+    // region still owes a completion, retry with the first visit unchanged.
+    bool needs_entry = false;
+    if (accepted) {
+      sites[producer].post_destination = sites[first_producer].post_destination = destination;
+      erase_pipe(sites[consumer].source_pipes, source);
+      auto& first = sites[first_consumer].source_pipes;
+      const auto original_first = first;
+      erase_pipe(first, source);
+      std::vector<size_t> rpo, positions;
+      ComputeRpo(cfg, 0, rpo, positions);
+      if (!CoversFixedDebts(cfg, rpo, positions)) {
+        first = original_first;
+        needs_entry = std::binary_search(first.begin(), first.end(), source);
+        accepted = needs_entry && CoversFixedDebts(cfg, rpo, positions);
+      }
+    }
+    sites = std::move(baseline);
+    site_effect_fibers_.resize(original_count);
+    site_refresh_fibers_.resize(original_count);
+    if (!accepted) return;
+    sites[producer].post_destination = destination;
+    auto& head = sites[consumer];
+    if (needs_entry) {
+      if (!head.loop_entry) {
+        head.loop_entry = ConservativeLoopEntryServices{
+            selected_loop, !trip_prover_.IsPositiveTrip(selected_loop.get()), {}, {}, {}};
+      }
+      auto& entry = head.loop_entry->entry_only;
+      entry.insert(std::lower_bound(entry.begin(), entry.end(), source), source);
+      ++cost.services;
+      ++cost.additional_phase_services;
+    } else {
+      erase_pipe(head.source_pipes, source);
+    }
   }
 
   void TryLoopEntrySplit(bool precise_captures = false) {
@@ -3161,20 +3303,15 @@ class Builder {
     const auto top_level = FindSingleTopLevelLoop();
     const size_t original_count = sites.size();
     LoopEntryPhases phases{{}, std::vector<std::optional<size_t>>(original_count), {}};
-    CollectLoopEntryPhases(function_->body_, top_level, phases);
+    VisitLeafLoops(function_->body_,
+                   [&](const ForStmtPtr& loop) { AddLoopEntryPhase(loop, top_level, phases); });
     if (phases.heads.empty()) {
       return;
     }
 
     auto baseline_sites = sites;
     const auto baseline_cost = cost;
-    for (const size_t index : phases.first_visit_copies) {
-      sites.push_back(baseline_sites[index]);
-      const auto effects = site_effect_fibers_[index];
-      const auto refreshed = site_refresh_fibers_[index];
-      site_effect_fibers_.push_back(effects);
-      site_refresh_fibers_.push_back(refreshed);
-    }
+    AppendFirstVisitSites(phases);
     cost = {};
     std::vector<CfgVertex> cfg{{CfgVertex::Kind::Nop, 0, {}, {}}};
     BuildSubCfg(function_->body_, 0, cfg, &phases);
@@ -3235,6 +3372,7 @@ class Builder {
     // analysis finds that only some of those trips require fresh completion.
     receiver.loop_entry = ConservativeLoopEntryServices{loop, false, {}, {record.pipe}, {}};
     ++cost.services;
+    ++cost.additional_phase_services;
   }
 
   void InstallLoopEntrySplit(const ForStmtPtr& loop, const LoopEntryPhases::Head& head, bool top_level,

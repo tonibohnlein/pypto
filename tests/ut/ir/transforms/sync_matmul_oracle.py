@@ -169,6 +169,28 @@ def _indexed_effects(name, args, access):
     return reads, writes, ir.PipeType.V
 
 
+def row_broadcast_scratch_accesses(rows):
+    """Byte sets from the pinned A2/A3 TRowExpandBinOp instruction addresses."""
+    origin = 184 * 1024
+
+    def bytes_at(blocks):
+        return {(ir.MemorySpace.Vec, origin + block * 32 + lane) for block in blocks for lane in range(32)}
+
+    if not 0 < rows < 256:
+        # Retain the enclosing workspace model for tiled large-row paths.
+        workspace = bytes_at(range(256))
+        return workspace, workspace
+    # vbrcb emits eight 32-byte blocks in each repeat. Its next repeat
+    # begins eight blocks later, including the rounded final group.
+    groups = (range(first, first + 8) for first in range(0, rows, 8))
+    staged = bytes_at(block for group in groups for block in group)
+    # NormMode advances one scratch block per row and has zero scratch block
+    # stride within the arithmetic repeat. CountMode sets the base to the row
+    # block and holds both strides at zero as the mask counts columns.
+    consumed = bytes_at(range(rows))
+    return consumed, staged
+
+
 def _vector_effects(name, args, access):
     """Elementwise operations read inputs and write their typed destination."""
     # TCVT can change byte widths; partial native footprints are not qualified.
@@ -183,13 +205,11 @@ def _vector_effects(name, args, access):
         ir.get_op("buffer.row_expand_max").name,
         ir.get_op("buffer.row_expand_min").name,
     }:
-        # Independently instantiate the declared native envelope from
-        # pinned A2/A3 TRowExpandBin Mode1, not compiler partitions or
-        # selected-effect exports. This is modeled scratch, not an
-        # assertion that every byte is touched by every invocation.
-        scratch = {(ir.MemorySpace.Vec, byte) for byte in range(184 * 1024, 192 * 1024)}
-        reads |= scratch
-        writes |= scratch
+        # The synchronization contract uses immutable row capacity. Even
+        # when valid metadata changes, all scratch accesses fit this extent.
+        scratch_reads, scratch_writes = row_broadcast_scratch_accesses(args[-1].type.shape[0])
+        reads |= scratch_reads
+        writes |= scratch_writes
     return reads, writes, ir.PipeType.V
 
 

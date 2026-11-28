@@ -1116,11 +1116,13 @@ void BindTesting(nb::module_& m) {
       "emit_sync_boundary_commands",
       [](const ir::FunctionPtr& owner,
          const std::vector<std::tuple<ir::CallPtr, ir::StmtPtr, ir::StmtPtr>>& cuts, bool enabled,
-         bool validate_scope) {
-        return DescribePhysicalSync(sync_testing::EmitBoundaries(owner, cuts, enabled, validate_scope));
+         bool validate_scope, std::optional<size_t> phase_growth_limit) {
+        return DescribePhysicalSync(
+            sync_testing::EmitBoundaries(owner, cuts, enabled, validate_scope, phase_growth_limit));
       },
       nb::arg("owner"), nb::arg("cuts"), nb::arg("enabled") = true, nb::arg("validate_scope") = false,
-      "Emitter-only boundary schedule for qualified original cuts; does not qualify a protocol");
+      nb::arg("phase_growth_limit") = nb::none(),
+      "Emitter-only boundary schedule and optional local phase factoring for original cuts");
 
   testing.def("validate_buffer_op_contract", &ValidateBufferOpContractForTesting, nb::arg("stage"),
               nb::arg("arity").none(), nb::arg("args"), nb::arg("result_type"), nb::arg("effects"),
@@ -1388,10 +1390,11 @@ void BindTesting(nb::module_& m) {
       [](const ir::FunctionPtr& function, const std::string& target,
          const ir::sync::SyncParameterBounds& parameters, std::optional<std::pair<int64_t, int64_t>> blocks,
          const ir::sync::SyncSchedulePolicy& policy, const std::optional<std::vector<int>>& eligible_ids,
-         std::optional<int64_t> launch_count) {
+         std::optional<int64_t> launch_count, bool complete_invocation) {
         const auto result =
             ir::sync::LowerLogicalSync(function, target, eligible_ids, parameters, blocks, policy,
-                                       ir::sync::SyncExternalPolicy::Geometry, launch_count);
+                                       ir::sync::SyncExternalPolicy::Geometry, launch_count, {},
+                                       /*dry_run_only=*/false, complete_invocation);
         nb::dict out;
         out["function"] = result.function;
         out["set_sites"] = result.set_sites;
@@ -1408,6 +1411,7 @@ void BindTesting(nb::module_& m) {
       nb::arg("parameter_bounds") = ir::sync::SyncParameterBounds{}, nb::arg("block_bounds") = nb::none(),
       nb::kw_only(), nb::arg("schedule_policy") = ir::sync::SyncSchedulePolicy{},
       nb::arg("eligible_ids") = nb::none(), nb::arg("launch_count") = nb::none(),
+      nb::arg("complete_invocation") = false,
       "Run the production actual-token lowering with explicit current invocation evidence");
   testing.def(
       "analyze_scoped_token_order",
@@ -1691,6 +1695,7 @@ void BindTesting(nb::module_& m) {
         counters["retained_facts"] = cost.retained_facts;
         counters["services"] = cost.services;
         counters["baseline_services"] = cost.baseline_services;
+        counters["additional_phase_services"] = cost.additional_phase_services;
         counters["suppressed_services"] = cost.suppressed_services;
         counters["certificate_visits"] = cost.certificate_visits;
         counters["certificate_omissions"] = cost.certificate_omissions;

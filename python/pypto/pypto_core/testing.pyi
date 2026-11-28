@@ -524,6 +524,7 @@ def lower_sync_schedule(
     schedule_policy: SyncSchedulePolicy = SyncSchedulePolicy(),
     eligible_ids: list[int] | None = None,
     launch_count: int | None = None,
+    complete_invocation: bool = False,
 ) -> SyncScheduleLoweringResult:
     """Run production token lowering with explicit current invocation evidence."""
     ...
@@ -551,8 +552,9 @@ def emit_sync_boundary_commands(
     cuts: list[tuple[Call, Stmt, Stmt]],
     enabled: bool = True,
     validate_scope: bool = False,
+    phase_growth_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Test command cuts; optionally check original-cut readiness, never matching or coverage."""
+    """Test command cuts with optional scope checks and bounded phase factoring."""
     ...
 
 class SyncInvocationGroups(TypedDict):

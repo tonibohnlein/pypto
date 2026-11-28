@@ -345,6 +345,9 @@ ControlForest ShareCommandGuards(const ControlForest& commands, PhysicalSyncReal
 // Share a repeated decision across a single intervening command in a gap
 // with no payload. Every path retains its literal command sequence.
 bool FactorCommandGap(ControlForest& normalized, PhysicalSyncRealization& work);
+// Try a shared phase decision over one already selected command forest.
+// Exact leaf order and frozen control cost are checked over the cut's domain.
+void FactorCommandPhases(ControlForest& forest, size_t control_growth_limit, PhysicalSyncRealization& work);
 void AppendCase(std::vector<CaseCommands>& cases, std::pair<int64_t, int64_t> blocks,
                 const ControlForest& commands, const Span& span, PhysicalSyncRealization& work);
 Intervals SubtractIntervals(const Intervals& domain, const Intervals& absent);

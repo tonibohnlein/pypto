@@ -193,7 +193,11 @@ def test_original_softmax_selects_pypto_and_preserves_payloads():
     original, emitted = softmax_original_and_emitted()
     assert dict(emitted.attrs)[PYPTO_AUTOSYNC_ATTR]
     validate(original, testing.analyze_placed_sync(original, True))
-    run_physical(original, emitted, range(6))
+    _, _, order = run_physical(original, emitted, range(6))
+    # The first row broadcast reads the preceding reduction, and the later
+    # reduction reads the result of the exponential.
+    assert ((1, True), (2, False)) in order
+    assert ((3, True), (4, False)) in order
     # Payload data/control are unchanged; modeled scratch writes remain visible.
     assert len(interpret(original)[1]) == 7
 

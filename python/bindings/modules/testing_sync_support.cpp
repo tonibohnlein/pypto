@@ -387,7 +387,8 @@ std::pair<std::vector<Intervals>, PhysicalSyncRealization> InspectGroups(
 }
 PhysicalSyncRealization EmitBoundaries(const FunctionPtr& owner,
                                        const std::vector<std::tuple<CallPtr, StmtPtr, StmtPtr>>& supplied,
-                                       bool enabled, bool validate_scope) {
+                                       bool enabled, bool validate_scope,
+                                       std::optional<size_t> phase_growth_limit) {
   PhysicalSyncRealization work;
   auto arena = std::make_shared<GuardDomainArena>();
   std::map<const Var*, AxisId> loop_vars;
@@ -405,6 +406,13 @@ PhysicalSyncRealization EmitBoundaries(const FunctionPtr& owner,
       CHECK(cut->predicate_scope) << "Diagnostic cut has no original owner scope";
       physical::RequireCommandScope(cut->before, *cut->predicate_scope, work);
       physical::RequireCommandScope(cut->after, *cut->predicate_scope, work);
+    }
+  }
+  if (phase_growth_limit) {
+    for (const auto& [call, before, after] : supplied) {
+      auto& cut = *inventory.at(call.get());
+      physical::FactorCommandPhases(cut.before, *phase_growth_limit, work);
+      physical::FactorCommandPhases(cut.after, *phase_growth_limit, work);
     }
   }
   SyncTokenNames names(owner);

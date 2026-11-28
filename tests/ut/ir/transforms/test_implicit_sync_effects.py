@@ -9,8 +9,8 @@
 
 """Selected native scratch shares physical storage with explicit Buffer effects.
 
-The 8KiB envelope is independently declared from pinned A2/A3 helper source.
-These checks prove selected-model behavior, not native instruction footprints.
+Scratch addresses are independently reconstructed from pinned A2/A3 helper
+source. Workspace reservation and payload completion are checked separately.
 """
 
 import pytest
@@ -22,7 +22,8 @@ from pypto.ir.pass_manager import PassManager
 
 from tests.ut.codegen.test_pto_codegen_cross_core import _paired_receive_program
 
-from .sync_matmul_oracle import interpret, validate
+from .sync_closed_command_oracle import ClosedCommands
+from .sync_matmul_oracle import interpret, row_broadcast_scratch_accesses, validate
 from .test_autosync_switch import clone
 from .test_closed_prefix_sync import Services
 from .test_contiguous_vector_views import reduction_vector_program
@@ -31,6 +32,7 @@ from .test_select_buffer_ir_functions import _PLANNERS, _compile_dynamic_state_n
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 SCRATCH = (184 * 1024, 192 * 1024)
+ONE_GROUP_END = SCRATCH[0] + 256
 
 
 def test_peer_scratch_preserves_hazards_and_ordinary_placement_limits():
@@ -115,7 +117,7 @@ return pl.store(pl.add(shifted, scaled), [0, 0], out)""",
 
 
 def independent_broadcasts(
-    names=("sub", "div"), count=None, explicit_alias=False, operand_alias=False, addresses=None
+    names=("sub", "div"), count=None, explicit_alias=False, operand_alias=False, addresses=None, rows=8
 ):
     span = ir.Span.unknown()
     fp, index = ir.DataType.FP32, ir.DataType.INDEX
@@ -134,10 +136,10 @@ def independent_broadcasts(
 
     definitions: list[ir.Stmt] = []
 
-    def alloc(name, address, shape=(8, 8), column=False):
+    def alloc(name, address, shape=None, column=False):
         address = (addresses or {}).get(name, address)
         ty = ir.BufferType(
-            list(shape),
+            list(shape) if shape is not None else [rows, 8],
             fp,
             ir.MemorySpace.Vec,
             blayout=ir.TileLayout.col_major if column else ir.TileLayout.row_major,
@@ -146,29 +148,31 @@ def independent_broadcasts(
         definitions.append(ir.AssignStmt(value, call("buffer.alloc", [tup([]), ci(address)], ty), span))
         return value
 
-    a = ir.Var("a", ir.TensorType([8, 8], fp), span)
-    out = ir.Var("out", ir.TensorType([8 * len(names), 8], fp), span)
+    a = ir.Var("a", ir.TensorType([rows, 8], fp), span)
+    out = ir.Var("out", ir.TensorType([rows * len(names), 8], fp), span)
     loads: list[ir.Stmt] = []
     computations: list[ir.EvalStmt] = []
     stores: list[ir.Stmt] = []
+    tile_bytes = rows * 8 * fp.get_byte()
     for i, name in enumerate(names):
-        x = alloc(f"x{i}", SCRATCH[0] if operand_alias and i == 0 else i * 1024)
-        row = alloc(f"row{i}", i * 1024 + 256, (1, 8))
-        column = alloc(f"column{i}", i * 1024 + 256, (8, 1), True)
-        z = alloc(f"z{i}", i * 1024 + 512)
+        base = i * 4 * tile_bytes
+        x = alloc(f"x{i}", SCRATCH[0] if operand_alias and i == 0 else base)
+        row = alloc(f"row{i}", base + tile_bytes, (rows // 8, 8))
+        column = alloc(f"column{i}", base + tile_bytes, (rows, 1), True)
+        z = alloc(f"z{i}", base + 2 * tile_bytes)
         loads.extend(
             [
-                payload("buffer.load", [a, tup([0, 0]), tup([8, 8]), x]),
-                payload("buffer.load", [a, tup([0, 0]), tup([1, 8]), row]),
+                payload("buffer.load", [a, tup([0, 0]), tup([rows, 8]), x]),
+                payload("buffer.load", [a, tup([0, 0]), tup([rows // 8, 8]), row]),
                 # The zero-trip case still stores initialized payload data.
-                payload("buffer.load", [a, tup([0, 0]), tup([8, 8]), z]),
+                payload("buffer.load", [a, tup([0, 0]), tup([rows, 8]), z]),
             ]
         )
         computations.append(payload(f"buffer.row_expand_{name}", [x, column, z]))
-        stores.append(payload("buffer.store", [z, tup([8 * i, 0]), tup([8, 8]), out]))
+        stores.append(payload("buffer.store", [z, tup([rows * i, 0]), tup([rows, 8]), out]))
     if explicit_alias:
         alias = alloc("explicit_scratch_alias", SCRATCH[0])
-        loads.append(payload("buffer.load", [a, tup([0, 0]), tup([8, 8]), alias]))
+        loads.append(payload("buffer.load", [a, tup([0, 0]), tup([rows, 8]), alias]))
     scope = None
     if count is not None:
         scope = ir.ForStmt(
@@ -204,29 +208,51 @@ def independent_broadcasts(
     return function, call_nodes, scope
 
 
-@pytest.mark.parametrize("name", ["sub", "div", "mul"])
-def test_selected_native_broadcast_retains_implicit_enclosure(name):
+@pytest.mark.parametrize("name", ["add", "sub", "mul", "div", "max", "min"])
+@pytest.mark.parametrize(
+    "rows,columns,mutable",
+    [(8, 8, False), (8, 1032, False), (16, 72, True), (248, 8, False), (256, 8, False)],
+)
+def test_selected_native_broadcast_bounds_scratch_reads_and_writes(name, rows, columns, mutable):
     function, calls, _ = independent_broadcasts((name,))
-    info = testing.describe_buffer_sync_operation(calls[0], function.func_type)
+    example = calls[0]
+    args = []
+    for i, argument in enumerate(example.args):
+        shape = [rows, 1 if i == 1 else columns]
+        dtype = ir.BufferType(
+            shape,
+            ir.DataType.FP32,
+            ir.MemorySpace.Vec,
+            valid_shape=[-1, -1] if mutable else shape,
+            blayout=ir.TileLayout.col_major if i == 1 else ir.TileLayout.row_major,
+        )
+        args.append(ir.Var(argument.name_hint, dtype, example.span))
+    call = ir.Call(example.op, args, example.type, example.span)
+    info = testing.describe_buffer_sync_operation(call, function.func_type)
     assert [item["data"] for item in info["arguments"]] == ["read", "read", "write"]
-    assert info["implicit_effects"] == [
-        {
-            "space": ir.MemorySpace.Vec,
-            "begin": SCRATCH[0],
-            "end": SCRATCH[1],
-            "data": "read_write",
-            "provenance": "a2a3-row-broadcast-mode1-implicit-scratch",
-            "exact_footprint": False,
-        }
-    ]
+    (effect,) = info["implicit_effects"]
+    read, written = row_broadcast_scratch_accesses(rows)
+    expected = {byte for _, byte in read | written}
+    assert bool(read) and read <= written
+    assert effect == {
+        "space": ir.MemorySpace.Vec,
+        "begin": min(expected),
+        "end": max(expected) + 1,
+        "data": "read_write",
+        "provenance": "a2a3-row-broadcast-mode1-implicit-scratch",
+        "exact_footprint": False,
+    }
     with pytest.raises(ValueError, match="implicit effects require"):
-        testing.describe_buffer_sync_operation(calls[0], function.func_type, "unknown")
+        testing.describe_buffer_sync_operation(call, function.func_type, "unknown")
 
 
-@pytest.mark.parametrize("names", [("sub", "div"), ("mul", "sub"), ("div", "mul")])
+@pytest.mark.parametrize(
+    "names,rows", [(("sub", "div"), 8), (("mul", "sub"), 8), (("div", "mul"), 8), (("mul", "mul"), 16)]
+)
 @pytest.mark.parametrize("count", [None, 0, 1, 3])
-def test_disjoint_broadcasts_still_order_shared_scratch(names, count):
-    function, _, _ = independent_broadcasts(names, count)
+def test_disjoint_broadcasts_still_order_shared_scratch(names, rows, count):
+    function, _, _ = independent_broadcasts(names, count, rows=rows)
+    staged_reads, staged_writes = row_broadcast_scratch_accesses(rows)
     retained = testing.analyze_placed_sync(function, True)
     validate(function, retained)
     description = retained.describe()
@@ -242,7 +268,7 @@ def test_disjoint_broadcasts_still_order_shared_scratch(names, count):
             ]
             assert len(accesses) == 2
             assert {a[1] for a, _ in accesses} == {False, True}
-            assert all(a[7] == SCRATCH[1] - SCRATCH[0] and p == "enclosure" for a, p in accesses)
+            assert all(a[7] == len(staged_writes) and p == "enclosure" for a, p in accesses)
     physical, _, _, _ = check(function, list(range(6)))
     if count != 0:
         assert physical["barrier_sites"] > 0
@@ -251,7 +277,81 @@ def test_disjoint_broadcasts_still_order_shared_scratch(names, count):
     calls = [c for c in interpret(function)[1] if "row_expand" in c[0].op.name]
     if len(calls) >= 2:
         common = calls[0][4] & calls[1][3]
-        assert common == {(ir.MemorySpace.Vec, b) for b in range(*SCRATCH)}
+        assert common == staged_reads & staged_writes
+
+
+def following_vector_write_fixture(address, broadcast=True):
+    function, (first,), _ = independent_broadcasts(("mul",))
+    span = function.span
+    source, _, destination = first.args
+    probe = ir.Var("probe", destination.type, span)
+    allocation = ir.AssignStmt(
+        probe,
+        ir.Call(
+            ir.get_op("buffer.alloc"),
+            [ir.MakeTuple([], span), ir.ConstInt(address, ir.DataType.INDEX, span)],
+            probe.type,
+            span,
+        ),
+        span,
+    )
+
+    def absolute(a, b):
+        return ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [a, b], ir.VoidType(), span), span)
+
+    assert isinstance(function.body, ir.SeqStmts)
+    statements = [allocation]
+    for statement in function.body.stmts:
+        if isinstance(statement, ir.EvalStmt) and statement.expr.same_as(first):
+            statements.extend(
+                [statement if broadcast else absolute(source, destination), absolute(source, probe)]
+            )
+        else:
+            statements.append(statement)
+    return clone(function, body=ir.SeqStmts(statements, span))
+
+
+@pytest.mark.parametrize(
+    "broadcast,address,edge",
+    [
+        (True, ONE_GROUP_END, False),
+        (True, ONE_GROUP_END - 128, True),
+        (True, 512, True),
+        (False, 768, False),
+        (False, 512, True),
+    ],
+)
+def test_emitted_vector_completion_follows_native_byte_overlap(broadcast, address, edge):
+    function = following_vector_write_fixture(address, broadcast)
+    # An explicit placement probe inside the physical UB audits the effect
+    # boundary. The production allocator still reserves the entire top 8 KiB.
+    original = ClosedCommands(function, {}, range(8))
+    original.run()
+    first, next_write = 3, 4
+    _, _, previous_reads, previous_writes = original.payloads[first]
+    _, _, following_reads, following_writes = original.payloads[next_write]
+    assert (
+        bool((previous_reads | previous_writes) & following_writes | previous_writes & following_reads)
+        == edge
+    )
+    if broadcast and address >= SCRATCH[0]:
+        assert bool(previous_reads & following_writes) == edge  # Scratch WAR, independent of the new write.
+
+    _, exact, _, _ = check(function, list(range(8)))
+    assert len(exact.barriers) == int(edge)
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_policy="conservative_prefix", autosync_disjoint_gm=False
+    ):
+        program = ir.Program([function], "PhysicalEffectBoundary", function.span)
+        prefix = passes.realize_sync()(program).get_function(function.name)
+        assert prefix is not None and prefix.attrs[PYPTO_AUTOSYNC_ATTR]
+
+    actual = ClosedCommands(prefix, {}, range(8))
+    order = actual.run()
+    assert actual.payloads == original.payloads
+    obligation = (("payload", first, "C"), ("payload", next_write, "I"))
+    assert (obligation in order) == edge
+    assert actual.barriers == int(edge) + 1  # The invocation exit also drains all pipes.
 
 
 def test_implicit_scratch_aliases_explicit_placed_bytes():
@@ -327,11 +427,13 @@ def test_row_multiply_reuses_conversion_view_and_row_family(planner, tmp_path):
         validate(function, testing.analyze_placed_sync(function, True))
 
 
-@pytest.mark.parametrize("name", ["sub", "div", "mul"])
+@pytest.mark.parametrize(
+    "name,address", [("sub", SCRATCH[0]), ("div", SCRATCH[0]), ("mul", SCRATCH[0]), ("mul", ONE_GROUP_END)]
+)
 @pytest.mark.parametrize("operand", ["x0", "column0", "z0"])
 @pytest.mark.parametrize("route", ["exact", "conservative", "insert", "lower", "realize"])
-def test_native_workspace_legality_is_shared_by_all_ownership_routes(name, operand, route):
-    function, _, _ = independent_broadcasts((name,), addresses={operand: SCRATCH[0]})
+def test_native_workspace_legality_is_shared_by_all_ownership_routes(name, address, operand, route):
+    function, _, _ = independent_broadcasts((name,), addresses={operand: address})
     if route == "lower":
         assert isinstance(function.body, ir.SeqStmts)
         function = clone(

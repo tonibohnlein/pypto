@@ -931,7 +931,8 @@ class LaneImporter {
       INTERNAL_CHECK_SPAN(window.space != MemorySpace::DDR && window.begin >= 0 && window.begin < window.end,
                           statement->span_)
           << "Invalid physical bounds for qualified native scratch";
-      CheckReceiveReserveSeparation(window, statement->span_);
+      const auto reservation = implicit.reserved_workspace;
+      CheckReceiveReserveSeparation({implicit.space, reservation.begin, reservation.end}, statement->span_);
       if (implicit.data == BufferAccess::Read || implicit.data == BufferAccess::ReadWrite) {
         Access(site, window, false, implicit.exact_footprint);
       }

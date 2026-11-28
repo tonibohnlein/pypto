@@ -55,13 +55,16 @@ targets and unsupported native families remain unavailable.
   and source/output/workspace element products fit uint32 pointer arithmetic.
   The existing resource catalog's conservative integer-variant event reservation
   is retained; this task does not change resource assignment.
-* Row expansion stages `ceil(r/8)` carrier groups into its existing fixed 8 KiB
-  workspace. Thus carrier reads can include inactive rounded padding, contained
-  in the physical column because `M` is divisible by eight. The small-row Count
-  and Norm paths and large-row 240-row chunks stay inside that workspace. Large
-  physical-row Norm paths require uint8 repeat strides. Element products fit
-  uint32. Effects conservatively cover the whole allocation and scratch; the
-  carrier footprint is not advertised as exact active-row reads.
+* Row expansion stages `ceil(r/8)` carrier groups into its fixed workspace,
+  so the column allocation includes rounded reads. For physical FP32 row
+  capacity `M < 256`, the pinned A2/A3 helper encloses scratch reads and
+  writes in the first `ceil(M/8) * 256` bytes at `TMP_UB_OFFSET`. Normal mode
+  reads one 32-byte scratch block per row. Count mode reuses the same block
+  across columns. Mutable validity is bounded by immutable capacity. Larger
+  physical row capacities retain the full 8 KiB access enclosure. The full
+  workspace reservation continues to govern placement and operand separation.
+  Large-row normal mode requires uint8 repeat strides. Element products fit
+  uint32. [Pinned native helper](https://github.com/hw-native-sys/pto-isa/blob/45435c0624c1d0d056bf38aa60d4f56dc0ef3b6b/include/pto/npu/a2a3/TRowExpandBinOp.hpp) · [Brcb repeat layout](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/850/API/ascendcopapi/atlasascendc_api_07_0089.html)
 * The selected direct BF16/FP32 cast head/tail loops use actual destination rows
   and columns with source/destination physical row strides. They do not select
   the integer scratch/event branches. Full columns are multiples of 16, physical
