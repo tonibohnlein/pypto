@@ -3763,10 +3763,155 @@ ControlForest ShareLoopBoundaryCommands(const LoopBoundaryDomain& domain, const 
   return new_size.Improves(old_size) ? candidate : incumbent;
 }
 
-}  // namespace
+// An interval selecting an entry/exit phase can use the original coordinate
+// when this launch arm proves the full trip count, even at a nested cut. In
+// particular, no addition to a dynamic start or induction variable is needed.
+bool CoversFrame(const LoopBoundaryDomain& domain, int64_t count, std::pair<int64_t, int64_t> arm) {
+  auto point = arm.first;
+  auto proof = std::lower_bound(domain.cases.begin(), domain.cases.end(), point,
+                                [](const LoopBoundaryDomain::Case& item, int64_t cut) {
+                                  return item.blocks.second < cut;
+                                });
+  for (; proof != domain.cases.end() && proof->blocks.first <= point; ++proof) {
+    if (proof->count != count) return false;
+    if (proof->blocks.second >= arm.second) return true;
+    point = proof->blocks.second + 1;
+  }
+  return false;
+}
 
-ControlForest ScheduleCommandCases(const ExprPtr& block, const Intervals& possible,
-                                   const std::vector<CaseCommands>& cases, PhysicalSyncRealization& work,
+std::optional<AxisConstraint> OriginalVisitPhase(const AxisInfo& frame, const AxisAP& range,
+                                                  const LoopBoundaryDomains& domains,
+                                                  std::pair<int64_t, int64_t> arm,
+                                                  GuardDomainArena& arena) {
+  if (frame.kind != AxisKind::LoopFrame || frame.count < 2 || range.stride != 1 ||
+      !frame.start_expression || frame.start_expression != frame.loop->start_) {
+    return std::nullopt;
+  }
+  const auto domain = domains.find(frame.loop.get());
+  if (domain == domains.end() || !CoversFrame(domain->second, frame.count, arm)) return std::nullopt;
+  const auto step = As<ConstInt>(frame.loop->step_);
+  const auto stop = As<ConstInt>(frame.loop->stop_);
+  if (!step || step->value_ != frame.step || step->value_ <= 0 || !stop) return std::nullopt;
+
+  AxisKind kind = AxisKind::LoopFirst;
+  int64_t digit = 0;
+  int64_t threshold = 0;
+  if (range.first == 0 && range.end == 1) {
+    digit = 1;
+  } else if (range.first == 1 && range.end == frame.count) {
+    digit = 0;
+  } else {
+    kind = AxisKind::LoopLast;
+    if (range.first == frame.count - 1 && range.end == frame.count) {
+      digit = 1;
+    } else if (range.first != 0 || range.end != frame.count - 1) {
+      return std::nullopt;
+    }
+    const auto bound = __int128(stop->value_) - step->value_;
+    if (bound < std::numeric_limits<int64_t>::min()) return std::nullopt;
+    threshold = static_cast<int64_t>(bound);
+  }
+  const auto axis = arena.RegisterLoopBoundary(frame.loop, kind, threshold);
+  return AxisConstraint{axis, AxisAP{digit, digit + 1, 1}};
+}
+
+class PhaseCaseNormalizer {
+ public:
+  PhaseCaseNormalizer(const LoopBoundaryDomains& domains, const std::shared_ptr<GuardDomainArena>& arena,
+                      PhysicalSyncRealization& work)
+      : domains_(domains), arena_(arena), work_(work) {}
+
+  std::optional<std::vector<CaseCommands>> Normalize(const std::vector<CaseCommands>& cases) {
+    auto result = cases;
+    for (auto& item : result) {
+      item.body = Visit(item.body, item.blocks);
+      if (!remaining_) return std::nullopt;
+    }
+    if (!changed_) return std::nullopt;
+    return result;
+  }
+
+ private:
+  const LoopBoundaryDomains& domains_;
+  const std::shared_ptr<GuardDomainArena>& arena_;
+  PhysicalSyncRealization& work_;
+  size_t remaining_ = 4096;
+  bool changed_ = false;
+
+  ControlPtr Visit(const ControlPtr& node, std::pair<int64_t, int64_t> arm) {
+    if (!remaining_) return node;
+    --remaining_;
+    ++work_.case_sequence_visits;
+    auto guard = node->guard;
+    if (!guard.IsOpaque() && !guard.IsTautology() && guard.Arena() == arena_) {
+      auto boxes = guard.Boxes();
+      bool localized = false;
+      for (auto& box : boxes) {
+        for (auto& constraint : box.constraints) {
+          if (!remaining_) return node;
+          --remaining_;
+          ++work_.control_expression_visits;
+          if (auto phase = OriginalVisitPhase(arena_->Axis(constraint.axis), constraint.ap, domains_, arm,
+                                              *arena_)) {
+            constraint = *phase;
+            localized = true;
+          }
+        }
+      }
+      if (localized) {
+        guard = RadixBoxGuard::FromBoxes(arena_, std::move(boxes));
+        changed_ = true;
+      }
+    }
+    auto body = node->body, alternative = node->alternative;
+    for (auto& child : body) child = Visit(child, arm);
+    for (auto& child : alternative) child = Visit(child, arm);
+    if (SameGuard(node->guard, guard) && body == node->body && alternative == node->alternative) {
+      return node;
+    }
+    return RebuildControl(node, std::move(guard), node->command, std::move(body), std::move(alternative),
+                          work_);
+  }
+};
+
+// Normalize conjunction order before comparing command-only launch arms.
+// Walking in source order keeps repeated barriers and IDs in their original
+// order. Unsupported guards and alternative arms retain the incumbent.
+std::optional<std::vector<CaseCommands>> CanonicalPhaseArms(const std::vector<CaseCommands>& cases,
+                                                             PhysicalSyncRealization& work) {
+  size_t remaining = 4096;
+  auto result = cases;
+  for (auto& item : result) {
+    ControlForest leaves;
+    const auto visit = [&](const auto& walk, const ControlPtr& node, const RadixBoxGuard& outer) -> bool {
+      if (!remaining || !node->alternative.empty() || !node->predicate_qualified ||
+          node->guard.IsOpaque()) {
+        return false;
+      }
+      --remaining;
+      ++work.case_sequence_visits;
+      const auto effective = IntersectGuards(outer, node->guard);
+      if (effective.IsEmpty()) return true;
+      if (effective.Boxes().size() > RadixBoxGuard::kMaxGuardBoxes) return false;
+      if (node->command) {
+        leaves.push_back(effective.IsTautology()
+                             ? node
+                             : ControlBranch(effective, node, std::nullopt, node->span, work));
+      }
+      for (const auto& child : node->body) {
+        if (!walk(walk, child, effective)) return false;
+      }
+      return true;
+    };
+    if (!visit(visit, item.body, RadixBoxGuard::True())) return std::nullopt;
+    item.body = ControlSequence(std::move(leaves), item.body->span, work);
+  }
+  return result;
+}
+
+ControlForest ScheduleCommandCasesImpl(const ExprPtr& block, const Intervals& possible,
+                                       const std::vector<CaseCommands>& cases, PhysicalSyncRealization& work,
                                    const Span& span, const std::set<const Var*>& uniform_variables,
                                    const std::shared_ptr<GuardDomainArena>& supplied_arena,
                                    const LoopBoundaryDomain* boundary_domain) {
@@ -3852,6 +3997,41 @@ ControlForest ScheduleCommandCases(const ExprPtr& block, const Intervals& possib
   if (boundary_domain)
     target = ShareLoopBoundaryCommands(*boundary_domain, possible, coalesced, target, work, arena);
   return CommandGuards().Build(target, work, false, false, RadixBoxGuard::True());
+}
+
+bool ImprovesFrozenPhaseCost(const ControlForest& incumbent, const ControlForest& alternative,
+                             PhysicalSyncRealization& work);
+
+}  // namespace
+
+ControlForest ScheduleCommandCases(const ExprPtr& block, const Intervals& possible,
+                                   const std::vector<CaseCommands>& cases, PhysicalSyncRealization& work,
+                                   const Span& span, const std::set<const Var*>& uniform_variables,
+                                   const std::shared_ptr<GuardDomainArena>& arena,
+                                   const LoopBoundaryDomain* boundary_domain,
+                                   const LoopBoundaryDomains* phase_domains) {
+  auto incumbent =
+      ScheduleCommandCasesImpl(block, possible, cases, work, span, uniform_variables, arena, boundary_domain);
+  if (!arena || !phase_domains || phase_domains->empty() || cases.empty() || !As<Var>(block)) {
+    return incumbent;
+  }
+  const auto normalized = PhaseCaseNormalizer(*phase_domains, arena, work).Normalize(cases);
+  if (!normalized) return incumbent;
+  const auto try_arms = [&](const std::vector<CaseCommands>& arms) {
+    auto alternative = ScheduleCommandCasesImpl(block, possible, arms, work, span, uniform_variables,
+                                                arena, boundary_domain);
+    const CaseCodeSize old_size(incumbent), new_size(alternative);
+    work.case_sequence_visits += old_size.statements + new_size.statements;
+    work.control_expression_visits += old_size.expressions + new_size.expressions;
+    if (new_size.Improves(old_size) && ImprovesFrozenPhaseCost(incumbent, alternative, work)) {
+      incumbent = std::move(alternative);
+    }
+  };
+  try_arms(*normalized);
+  if (const auto canonical = CanonicalPhaseArms(*normalized, work)) {
+    try_arms(*canonical);
+  }
+  return incumbent;
 }
 
 bool FactorCommandGap(ControlForest& gap, PhysicalSyncRealization& work) {
@@ -4052,7 +4232,7 @@ class PhaseMeasure {
 };
 
 struct PhaseSize {
-  size_t nodes = 0, decisions = 0;
+  size_t nodes = 0, decisions = 0, arithmetic = 0;
   std::map<const Expr*, size_t> leaves;
   bool valid;
 
@@ -4078,6 +4258,7 @@ struct PhaseSize {
     // using the original predicates to certify the emitted scalar recipes.
     Bindings bindings;
     for (const auto& node : forest.commands) {
+      arithmetic += node.scalar_cost[0];
       for (const auto& binding : node.definitions) {
         nodes += 2;
         if (!CountRecipe(binding.value, bindings) ||
@@ -4104,6 +4285,17 @@ struct PhaseSize {
     return nodes <= kPhaseFrozenNodeLimit;
   }
 };
+
+// Count the recipes after the scalar binding planner shares pure expressions.
+bool ImprovesFrozenPhaseCost(const ControlForest& incumbent, const ControlForest& alternative,
+                             PhysicalSyncRealization& work) {
+  const PhaseSize old_size(*FreezeCommandForest(incumbent, work));
+  const PhaseSize new_size(*FreezeCommandForest(alternative, work));
+  return old_size.valid && new_size.valid && new_size.nodes <= old_size.nodes &&
+         new_size.decisions <= old_size.decisions && new_size.arithmetic <= old_size.arithmetic &&
+         (new_size.nodes < old_size.nodes || new_size.decisions < old_size.decisions ||
+          new_size.arithmetic < old_size.arithmetic);
+}
 
 std::optional<size_t> PhaseSavings(const FrozenCommandForest& alternative,
                                    const std::vector<PhaseMeasure>& points,

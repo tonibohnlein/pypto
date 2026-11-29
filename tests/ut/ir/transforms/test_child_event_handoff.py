@@ -23,8 +23,12 @@ from .test_tilelang_gemm_sync import MultiSlotClosedCommands
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-@pytest.mark.parametrize("execute", [False, True], ids=["skipped", "taken"])
-def test_retained_vector_children_order_directional_flag_reuse(execute: bool) -> None:
+@pytest.mark.parametrize(
+    ("execute", "execute_middle"),
+    [(False, False), (True, False), (True, True)],
+    ids=["all-skipped", "middle-skipped", "all-taken"],
+)
+def test_retained_vector_children_order_directional_flag_reuse(execute: bool, execute_middle: bool) -> None:
     """The production route must order a consumed flag before it is republished."""
 
     @pl.program
@@ -34,6 +38,8 @@ def test_retained_vector_children_order_directional_flag_reuse(execute: bool) ->
             self,
             source: pl.Tensor[[2, 32], pl.FP32],
             execute: pl.Scalar[pl.BOOL],
+            execute_middle: pl.Scalar[pl.BOOL],
+            middle_out: pl.Out[pl.Tensor[[2, 32], pl.FP32]],
             vector_out: pl.Out[pl.Tensor[[2, 32], pl.FP32]],
             copy_out: pl.Out[pl.Tensor[[2, 32], pl.FP32]],
             out: pl.Out[pl.Tensor[[6, 32], pl.FP32]],
@@ -45,6 +51,15 @@ def test_retained_vector_children_order_directional_flag_reuse(execute: bool) ->
                     )
                     abs_a: pl.Tile[[1, 32], pl.FP32, pl.MemRef("AA", slots=2)[i % 2], pl.Mem.Vec] = pl.abs(a)
                     out = pl.store(abs_a, [i, 0], out)
+                if execute_middle:
+                    for k in pl.range(2):
+                        c: pl.Tile[[1, 32], pl.FP32, pl.MemRef("C", slots=2)[k % 2], pl.Mem.Vec] = pl.load(
+                            source, [k, 0], [1, 32]
+                        )
+                        abs_c: pl.Tile[[1, 32], pl.FP32, pl.MemRef("CC", slots=2)[k % 2], pl.Mem.Vec] = (
+                            pl.abs(c)
+                        )
+                        middle_out = pl.store(abs_c, [k, 0], middle_out)
                 for j in pl.range(2):
                     b: pl.Tile[[1, 32], pl.FP32, pl.MemRef("B", slots=2)[j % 2], pl.Mem.Vec] = pl.tile.full(
                         [1, 32], pl.FP32, 7.0
@@ -70,11 +85,11 @@ def test_retained_vector_children_order_directional_flag_reuse(execute: bool) ->
 
     assert function is not None
     assert function.attrs.get(PYPTO_AUTOSYNC_ATTR) is True
-    assert function.attrs.get("autosync_retained_child_count") == 2
-    commands = MultiSlotClosedCommands(function, {1: execute}, range(8))
+    assert function.attrs.get("autosync_retained_child_count") == 3
+    commands = MultiSlotClosedCommands(function, {1: execute, 2: execute_middle}, range(8))
     commands.run()
     if execute:
-        assert len(commands.payloads) == 16
+        assert len(commands.payloads) == 16 + 6 * execute_middle
         assert commands.reuses
     else:
         assert not commands.payloads

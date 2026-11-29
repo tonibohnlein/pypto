@@ -39,6 +39,7 @@
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
+#include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
@@ -223,6 +224,31 @@ FunctionPtr InsertLogicalSync(const FunctionPtr& function, const std::string& ta
   return sync::RealizeCompactSync(sync::AnalyzeCompactSync(std::move(input))).function;
 }
 
+// Keep the selected conservative plan as the fallback for a refused rotating
+// capture. In particular, an event palette refusal must retain previously
+// proved first-overwrite services.
+FunctionPtr RefineRegionalCaptures(const FunctionPtr& logical, const sync::ConservativeSyncAnalysis& analysis,
+                                   const std::string& target, const sync::SyncParameterBounds& parameters,
+                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                   std::optional<int64_t> launch_count) {
+  if (!analysis.RotatingCaptures()) {
+    return logical;
+  }
+  try {
+    const auto revised = sync::CaptureRotatingPrefixes(logical, *analysis.RotatingCaptures());
+    if (revised != logical) {
+      sync::CheckGeneratedLogicalSync(revised);
+      const auto optimized = sync::OptimizeLogicalSync(revised);
+      sync::LowerLogicalSync(optimized, target, std::nullopt, parameters, blocks, {},
+                             sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
+      return revised;
+    }
+  } catch (const pypto::ValueError&) {
+    // The ordinary plan remains usable when placement or token lifetimes refuse.
+  }
+  return logical;
+}
+
 // Unified region-tree dispatcher (`AnalyzeRegion(U)` from Draft Section 8):
 // - Explicit supplied children route straight to MixedCompose with those children.
 // - When disjoint GM is proven, Exact runs first (supporting guarded static
@@ -260,12 +286,13 @@ FunctionPtr AnalyzeRegionSync(
     }
   }
   CHECK(allow_regional_fallback) << "Regional synchronization fallback is unavailable under exact policy";
-  const auto regional = sync::InsertConservativePrefixes(
-      sync::AnalyzeConservativeSync(function, target, {}, {}, false, true, true, parameters, blocks));
+  const auto regional_analysis =
+      sync::AnalyzeConservativeSync(function, target, {}, {}, false, true, true, parameters, blocks);
+  const auto regional = sync::InsertConservativePrefixes(regional_analysis);
   try {
     sync::LowerLogicalSync(sync::OptimizeLogicalSync(regional), target, std::nullopt, parameters, blocks, {},
                            sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
-    return regional;
+    return RefineRegionalCaptures(regional, regional_analysis, target, parameters, blocks, launch_count);
   } catch (const pypto::ValueError&) {
     return sync::InsertConservativePrefixes(sync::AnalyzeConservativeSync(function, target, {}, {}, false,
                                                                           false, true, parameters, blocks,
@@ -601,8 +628,18 @@ Pass RealizeSync(bool require_whole_module) {
         }
       }
       try {
-        const auto regional_logical = sync::InsertConservativePrefixes(sync::AnalyzeConservativeSync(
-            candidate, target, {}, {}, false, true, true, bounds, block_bounds));
+        const auto regional_analysis =
+            sync::AnalyzeConservativeSync(candidate, target, {}, {}, false, true, true, bounds, block_bounds);
+        const auto regional_logical = sync::InsertConservativePrefixes(regional_analysis);
+        const auto refined = RefineRegionalCaptures(regional_logical, regional_analysis, target, bounds,
+                                                    block_bounds, block_count);
+        if (refined != regional_logical) {
+          try {
+            return realize_logical(refined);
+          } catch (const pypto::ValueError&) {
+            // Keep independently certified regional services if realization refuses the refinement.
+          }
+        }
         return realize_logical(regional_logical);
       } catch (const pypto::ValueError&) {
         const auto fallback_logical = sync::InsertConservativePrefixes(

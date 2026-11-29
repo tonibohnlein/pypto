@@ -112,6 +112,29 @@ class QueryQueues {
     return std::all_of(banks_.begin(), banks_.end(), [](const auto& bank) { return !bank.second.published; });
   }
 
+  bool SameState(const QueryQueues& other) const {
+    const auto same_prefix = [](const Prefix& a, const Prefix& b) {
+      return a.payload == b.payload && a.wait == b.wait;
+    };
+    if (outstanding_ != other.outstanding_ || banks_.size() != other.banks_.size() ||
+        !std::equal(gates_.begin(), gates_.end(), other.gates_.begin(), same_prefix) ||
+        !std::equal(commands_.begin(), commands_.end(), other.commands_.begin(), same_prefix)) {
+      return false;
+    }
+    auto right = other.banks_.begin();
+    for (const auto& [key, bank] : banks_) {
+      const auto& [other_key, other_bank] = *right++;
+      if (key != other_key || bank.last_wait != other_bank.last_wait ||
+          bank.published.has_value() != other_bank.published.has_value()) {
+        return false;
+      }
+      if (bank.published && !same_prefix(*bank.published, *other_bank.published)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // A regional transfer only compares ranks or introduces a fresh rank. At
   // the same control cut, normalize both plans together to preserve the order
   // and equality of the incoming occurrences, independent of visit count.

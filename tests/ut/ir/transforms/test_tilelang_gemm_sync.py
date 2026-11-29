@@ -285,6 +285,9 @@ class LookaheadConfig:
     k_l1: int = 256
     block_k: int = 64
     persistent_cores: int | None = None
+    operand_slots: int = 2
+    input_slots: int = 2
+    reverse_extracts: bool = False
 
 
 def _make_lookahead_tile_body(
@@ -333,7 +336,7 @@ def _make_lookahead_tile_body(
 
     prefetch_body = ir.SeqStmts(
         [
-            ir.AssignStmt(next_slot, ir.FloorMod(next_k, ci(2), idx, span), span),
+            ir.AssignStmt(next_slot, ir.FloorMod(next_k, ci(cfg.input_slots), idx, span), span),
             ir.AssignStmt(next_col, ir.Mul(next_k, ci(cfg.k_l1), idx, span), span),
             ir.AssignStmt(a_next, call_op("buffer.slot", [a_l1_pool, next_slot], a_mat_t), span),
             ir.AssignStmt(b_next, call_op("buffer.slot", [b_l1_pool, next_slot], b_mat_t), span),
@@ -353,6 +356,12 @@ def _make_lookahead_tile_body(
         ],
         span,
     )
+    extractions = [
+        ir.EvalStmt(call_op("buffer.extract", [a_cur, ci(0), ko, a_l0]), span),
+        ir.EvalStmt(call_op("buffer.extract", [b_cur, ko, ci(0), b_l0]), span),
+    ]
+    if cfg.reverse_extracts:
+        extractions.reverse()
     kk_loop = ir.ForStmt(
         kk_iv,
         ci(0),
@@ -361,12 +370,11 @@ def _make_lookahead_tile_body(
         [],
         ir.SeqStmts(
             [
-                ir.AssignStmt(side, ir.FloorMod(kk_iv, ci(2), idx, span), span),
+                ir.AssignStmt(side, ir.FloorMod(kk_iv, ci(cfg.operand_slots), idx, span), span),
                 ir.AssignStmt(ko, ir.Mul(kk_iv, ci(cfg.block_k), idx, span), span),
                 ir.AssignStmt(a_l0, call_op("buffer.slot", [a_l0_pool, side], left_t), span),
                 ir.AssignStmt(b_l0, call_op("buffer.slot", [b_l0_pool, side], right_t), span),
-                ir.EvalStmt(call_op("buffer.extract", [a_cur, ci(0), ko, a_l0]), span),
-                ir.EvalStmt(call_op("buffer.extract", [b_cur, ko, ci(0), b_l0]), span),
+                *extractions,
                 ir.IfStmt(
                     ir.And(
                         ir.Eq(k_iv, ci(0), ir.DataType.BOOL, span),
@@ -406,7 +414,7 @@ def _make_lookahead_tile_body(
         [],
         ir.SeqStmts(
             [
-                ir.AssignStmt(slot, ir.FloorMod(k_iv, ci(2), idx, span), span),
+                ir.AssignStmt(slot, ir.FloorMod(k_iv, ci(cfg.input_slots), idx, span), span),
                 ir.AssignStmt(next_k, ir.Add(k_iv, ci(1), idx, span), span),
                 ir.IfStmt(ir.Lt(next_k, ci(loop_k), ir.DataType.BOOL, span), prefetch_body, None, [], span),
                 ir.AssignStmt(a_cur, call_op("buffer.slot", [a_l1_pool, slot], a_mat_t), span),
@@ -497,12 +505,12 @@ def build_tilelang_lookahead_buffer_ir(cfg: LookaheadConfig) -> ir.Program:
     a_param = ir.Var("a", ir.TensorType([cfg.m, cfg.k_total], ir.DataType.FP16), span)
     b_param = ir.Var("b", ir.TensorType([cfg.k_total, cfg.n], ir.DataType.FP16), span)
     acc = ir.Var("acc", acc_t, span)
-    a_l1_pool = ir.Var("a_l1_pool", ir.MultiBufferType(a_mat_t, 2), span)
-    b_l1_pool = ir.Var("b_l1_pool", ir.MultiBufferType(b_mat_t, 2), span)
-    a_l0_pool = ir.Var("a_l0_pool", ir.MultiBufferType(left_t, 2), span)
-    b_l0_pool = ir.Var("b_l0_pool", ir.MultiBufferType(right_t, 2), span)
+    a_l1_pool = ir.Var("a_l1_pool", ir.MultiBufferType(a_mat_t, cfg.input_slots), span)
+    b_l1_pool = ir.Var("b_l1_pool", ir.MultiBufferType(b_mat_t, cfg.input_slots), span)
+    a_l0_pool = ir.Var("a_l0_pool", ir.MultiBufferType(left_t, cfg.operand_slots), span)
+    b_l0_pool = ir.Var("b_l0_pool", ir.MultiBufferType(right_t, cfg.operand_slots), span)
 
-    b_l1_offset = 2 * cfg.block_m * cfg.k_l1 * 2
+    b_l1_offset = cfg.input_slots * cfg.block_m * cfg.k_l1 * 2
     allocs: list[ir.Stmt] = [
         ir.AssignStmt(acc, call_op("buffer.alloc", [tup([]), ci(0)], acc_t), span),
         ir.AssignStmt(a_l1_pool, call_op("buffer.alloc_multi", [tup([]), ci(0)], a_l1_pool.type), span),
@@ -1500,13 +1508,19 @@ def test_tilelang_lookahead_four_modes_and_ptoas_1519_guard(cfg: LookaheadConfig
             assert owned is True
             assert three_pass is not None
             assert collect_sync_metrics(aic_function(three_pass)) == metrics
-            # Zero synthetic `if` bloat (vs FrontierSynch's 25 on tilelang_gemm, 507/115 on persistent_gemm).
-            assert metrics["phys_if"] == base_ifs
-            expected_sw = 8 if mode_name == "M1_prefix_safe" else 12
-            expected_ids = [0, 1] if mode_name == "M1_prefix_safe" else [0, 1, 2]
-            assert (metrics["set_flag"], metrics["wait_flag"]) == (expected_sw, expected_sw)
+            if mode_name == "M1_prefix_safe":
+                assert metrics["phys_if"] == base_ifs
+                assert (metrics["set_flag"], metrics["wait_flag"]) == (8, 8)
+                assert metrics["event_ids"] == [0, 1]
+            else:
+                # Producer-visit selection emits two literal recurring IDs
+                # per capture and a separate seed site. The lifetime proof
+                # removes three static ACK pairs while retaining every
+                # producer-specific forward capture.
+                assert metrics["phys_if"] == base_ifs + 12
+                assert (metrics["set_flag"], metrics["wait_flag"]) == (15, 13)
+                assert metrics["event_ids"] == [0, 1, 2, 3]
             assert metrics["bar_all"] == 1
-            assert metrics["event_ids"] == expected_ids
             pto_text = codegen.PTOCodegen().generate(
                 ir.Program([fn], fn.name + "_owned", fn.span), emit_tile_addr=True, emit_source_loc=False
             )
@@ -1580,6 +1594,78 @@ def test_tilelang_lookahead_compact_closed_command_hazards():
             hardware_source=pers_orig,
             tensor_bases=bases,
             block_index=cid,
+        )
+
+
+@pytest.mark.parametrize(
+    ("compact", "operand_slots"),
+    [(False, 2), (True, 2), (True, 1)],
+    ids=["production-shapes", "physical-byte-oracle", "one-slot-wrap"],
+)
+def test_tilelang_lookahead_acquires_only_previous_output_at_first_overwrite(compact, operand_slots):
+    # Keep the production wave/k/kk structure. The smaller buffer geometry
+    # makes independently enumerating physical bytes and command order cheap.
+    cfg = (
+        LookaheadConfig(
+            name="overwrite_lookahead_compact",
+            m=8192,
+            n=32,
+            k_total=128,
+            block_m=32,
+            block_n=32,
+            k_l1=64,
+            block_k=32,
+            persistent_cores=20,
+            operand_slots=operand_slots,
+        )
+        if compact
+        else LookaheadConfig(name="overwrite_lookahead", m=8192, n=1024, k_total=8192, persistent_cores=20)
+    )
+    program = build_tilelang_lookahead_buffer_ir(cfg)
+    options = {
+        "enable_buffer_ir": True,
+        "memory_planner": passes.MemoryPlanner.PYPTO,
+        "enable_pypto_autosync": True,
+        "autosync_policy": "conservative_prefix",
+        "autosync_disjoint_gm": True,
+    }
+    with passes.PassContext([], **options):
+        inserted = passes.insert_sync()(program)
+        realized = passes.realize_sync()(program)
+    logical = aic_function(inserted)
+    assert logical.attrs["autosync_retained_child_count"] == 0
+    assert aic_function(realized).attrs[PYPTO_AUTOSYNC_ATTR]
+    text = str(logical)
+    assert text.count("pl.sync.record(pipe=pl.PipeType.FIX)") == 1
+    assert "if wave != 0:" in text
+    assert text.index("if wave != 0:") < text.index("pl.buffer.matmul(") < text.index("pl.buffer.matmul_acc(")
+
+    # Import an independent IR instance before either standalone pass.
+    with passes.PassContext([], **options):
+        optimized = passes.optimize_sync()(ir.deserialize(ir.serialize(inserted)))
+    with passes.PassContext([], **options):
+        lowered = passes.lower_sync()(ir.deserialize(ir.serialize(optimized)))
+    ir.assert_structural_equal(
+        aic_function(lowered).body, aic_function(realized).body, enable_auto_mapping=True
+    )
+    if not compact:
+        return
+
+    bases = {0: 0, 1: 1 << 20, 2: 2 << 20}
+    direction = ("acquire", ir.PipeType.FIX, ir.PipeType.M)
+    # Worker 19 skips its last wave. Worker 0 stores 13 tiles and has only
+    # 12 previous-output completions to acquire, independently of K fragments.
+    for core, expected in ((0, 12), (19, 11)):
+        commands = MultiSlotClosedCommands(logical, {}, range(8), bases, block_index=core)
+        commands.execute(logical.body, dict(commands.env))
+        assert commands.trace.count(direction) == expected
+        check_multislot_closed_commands(
+            aic_function(optimized),
+            aic_function(lowered),
+            {},
+            hardware_source=aic_function(program),
+            tensor_bases=bases,
+            block_index=core,
         )
 
 
@@ -1742,6 +1828,12 @@ def test_tilelang_jit_gemm_suite_across_four_modes(
         assert "pto.set_flag" in pto_text and "pto.wait_flag" in pto_text
         if name == "tilelang_splitk_gemm":
             assert "atomic_add" in pto_text
+        if mode_name in ("M2_prefix_disjoint", "M3_exact_disjoint"):
+            phase_limits = {"tilelang_persistent_gemm": (1, 73), "tilelang_swizzle_gemm": (2, 75)}
+            if name in phase_limits:
+                payload_divisions, guard_sites = phase_limits[name]
+                assert pto_text.count("arith.floordivsi") == payload_divisions
+                assert pto_text.count("scf.if") <= guard_sites
 
 
 def test_tilelang_compact_closed_commands_and_physical_oracles():

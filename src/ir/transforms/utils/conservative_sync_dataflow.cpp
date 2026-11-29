@@ -717,12 +717,17 @@ class LiveStorageState {
     return QueryConflicts(SiteEffectFiber{space, destination, write, domain, FiberKey::Wildcard()}, cost);
   }
 
-  std::set<PipeType> QueryConflicts(const SiteEffectFiber& consumer, ConservativeSyncCost& cost) const {
+  std::set<PipeType> QueryConflicts(const SiteEffectFiber& consumer, ConservativeSyncCost& cost,
+                                    bool readers_only = false) const {
     ++cost.conflict_queries;
     std::set<PipeType> result;
     const auto collect = [&](const DomainLanes& lanes) {
-      AppendPipeMaskToSet(lanes.writes, result);
-      if (consumer.write) AppendPipeMaskToSet(lanes.reads, result);
+      if (!readers_only) {
+        AppendPipeMaskToSet(lanes.writes, result);
+      }
+      if (consumer.write) {
+        AppendPipeMaskToSet(lanes.reads, result);
+      }
     };
     if (consumer.domain == 0) {
       for (auto it = entries_.lower_bound({consumer.space, 0, FiberKey{}});
@@ -754,6 +759,23 @@ class LiveStorageState {
         const auto pipe = static_cast<PipeType>(index);
         if ((lanes.reads & bit) != 0) result.emplace(space, pipe, false, domain);
         if ((lanes.writes & bit) != 0) result.emplace(space, pipe, true, domain);
+      }
+    }
+    return result;
+  }
+
+  std::vector<SiteEffectFiber> Fibers() const {
+    std::vector<SiteEffectFiber> result;
+    for (const auto& [key, lanes] : entries_) {
+      const auto& [space, domain, fiber] = key;
+      for (size_t pipe = 0; pipe < kPhysicalPipeCount; ++pipe) {
+        const auto bit = PipeMask{1} << pipe;
+        if (lanes.reads & bit) {
+          result.push_back({space, static_cast<PipeType>(pipe), false, domain, fiber});
+        }
+        if (lanes.writes & bit) {
+          result.push_back({space, static_cast<PipeType>(pipe), true, domain, fiber});
+        }
       }
     }
     return result;
@@ -966,6 +988,8 @@ class DebtState {
     return selected;
   }
 
+  size_t FactCount() const { return pending_.size(); }
+
   bool operator==(const DebtState& other) const { return pending_ == other.pending_; }
   bool operator!=(const DebtState& other) const { return !(*this == other); }
 
@@ -1009,6 +1033,7 @@ struct CfgVertex {
   std::vector<size_t> preds;
   std::vector<size_t> succs;
   const ForStmt* loop = nullptr;
+  PipeMask withheld_services = 0;
 };
 
 struct End {
@@ -1338,26 +1363,38 @@ class Builder {
   void Build() {
     Read(function_->body_);
     RefineStorage();
+    child_exit_fibers_.resize(children.size());
     const auto range_work = trip_prover_.Work();
     cost.range_indexed_definitions = range_work.indexed_definitions;
     cost.range_footprint_queries = range_work.footprint_queries;
     cost.range_fallback_definitions = range_work.fallback_definitions;
-    inline_entry_uses_.resize(children.size());
     for (size_t idx = 0; idx < children.size(); ++idx) {
       auto& child = children[idx];
+      std::vector<size_t> child_sites;
       if (child.IsSubblockSlice()) {
         CHECK(seen_slice_children_.count(idx) != 0)
             << "Retained sub-block child is outside the original semantic input";
         for (size_t k = child.window_begin; k < child.window_end; ++k) {
-          CollectChildEffects(child.window_seq->stmts_[k], child.effects);
+          CollectChildEffects(child.window_seq->stmts_[k], child.effects, child_sites);
         }
       } else {
         CHECK(seen_children_.count(child.scope.get()) != 0)
             << "Retained child is outside the original semantic input";
-        CollectChildEffects(child.scope, child.effects);
+        CollectChildEffects(child.scope, child.effects, child_sites);
       }
       child.completion = ComputeEventfulCompletionSummary(child);
-      if (child.inline_subblock) IndexInlineEntryUses(idx, *child.inline_subblock);
+      IndexChildBoundary(child, child_sites, child_exit_fibers_[idx]);
+    }
+  }
+
+  std::optional<RotatingPrefixCapturePlan> PlanCaptures() const {
+    if (imported_ || !enable_loop_prefixes_ || !disjoint_gm_ || !children.empty()) {
+      return std::nullopt;
+    }
+    try {
+      return PlanRotatingPrefixes(function_, sites, resolver_);
+    } catch (const pypto::ValueError&) {
+      return std::nullopt;
     }
   }
 
@@ -1396,7 +1433,7 @@ class Builder {
       auto exit = SolveAcyclic(cfg, rpo, cfg_exit);
       TryPreciseCaptures(cfg, rpo, rpo_pos, cfg_entry);
       CheckCaptureObservers();
-      CertifyInlineEntryOmissions(cfg, rpo, rpo_pos);
+      CertifyChildEntryOmissions(cfg, rpo, rpo_pos);
       return exit;
     }
 
@@ -1410,6 +1447,7 @@ class Builder {
       TryProducerPrefix(cfg, rpo, rpo_pos, cfg_entry, before_selection);
       TryLoopEntrySplit();
       TryScopedReaderRelease();
+      TryFirstOverwriteRelease(cfg, live_in);
     }
     if (enable_precise_captures_ && !loop_capture_sources_.empty()) {
       TryLoopEntrySplit(/*precise_captures=*/true);
@@ -1417,7 +1455,7 @@ class Builder {
 
     CheckCaptureObservers();
     TryBorrowReleases(cfg, rpo, rpo_pos);
-    CertifyInlineEntryOmissions(cfg, rpo, rpo_pos);
+    CertifyChildEntryOmissions(cfg, rpo, rpo_pos);
     return retain_incoming_diagnostics_ ? live_out[cfg_exit].ToAccessSet() : ConservativeAccessSet{};
   }
 
@@ -1486,6 +1524,41 @@ class Builder {
     std::map<ForStmtPtr, Head> heads;
     std::vector<std::optional<size_t>> first_sites;  // Original site index to first-visit analysis site.
     std::vector<size_t> first_visit_copies;          // Original indices in the order they will be copied.
+  };
+
+  struct OverwritePhases {
+    using Visit = std::pair<const ForStmt*, bool>;  // true on entry, false on a backedge
+    // A worker's output loop and up to two nested fragment loops. Further
+    // loops retain the original conservative merge.
+    static constexpr size_t kMaxNestedSplits = 3;
+    struct Occurrence {
+      size_t vertex;
+      std::vector<Visit> visits;
+    };
+
+    // The mask for each split loop names candidate reader pipes originating
+    // outside the loop. An enclosing split can have an empty candidate mask.
+    std::unordered_map<const ForStmt*, PipeMask> loops;
+    std::vector<Visit> active;
+    std::vector<std::vector<Occurrence>> occurrences;
+  };
+
+  // Charge every merge and transfer before copying its debt map. The phase
+  // refinement is optional and must fall back before its replay can grow
+  // with an unusually large number of independent storage facts.
+  struct DebtReplayBudget {
+    static constexpr size_t kMaxWork = 500000;
+    size_t remaining = kMaxWork;
+    size_t visits = 0;
+
+    bool Charge(size_t facts) {
+      if (facts >= remaining) {
+        remaining = 0;
+        return false;
+      }
+      remaining -= facts + 1;
+      return true;
+    }
   };
 
   struct FirstPrefixCapture {
@@ -1598,16 +1671,18 @@ class Builder {
   }
 
   bool CoversFixedDebts(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
-                        const std::vector<size_t>& rpo_pos) {
+                        const std::vector<size_t>& rpo_pos, DebtReplayBudget* budget = nullptr) {
     std::vector<DebtState> in, out;
     std::vector<bool> visited;
-    SolveDebtFixedPoint(/*use_selected=*/true, cfg, rpo, rpo_pos, in, out, visited);
+    if (!SolveDebtFixedPoint(/*use_selected=*/true, cfg, rpo, rpo_pos, in, out, visited, budget)) {
+      return false;
+    }
     for (const size_t vertex : rpo) {
       if (cfg[vertex].kind == CfgVertex::Kind::Child) {
         const size_t index = cfg[vertex].index;
-        if (children[index].inline_subblock) {
-          in[vertex].ApplyServiceMatrix(child_service_matrices_[index]);
-          if (!CoversInlineEntry(index, in[vertex])) return false;
+        in[vertex].ApplyServiceMatrix(child_service_matrices_[index]);
+        if (!CoversChildEntry(index, in[vertex])) {
+          return false;
         }
         continue;
       }
@@ -1617,7 +1692,7 @@ class Builder {
       const auto index = cfg[vertex].index;
       const auto& site = sites[index];
       auto known = std::move(in[vertex]);
-      ApplySelectedDeliveries(known, index, site.source_pipes, &out);
+      ApplySelectedDeliveries(known, index, site.source_pipes, &out, cfg[vertex].withheld_services);
       for (const auto required : site.required_source_pipes) {
         if (!known.CoversConflicts(required, site.pipe, site_effect_fibers_[index])) {
           return false;
@@ -1627,8 +1702,62 @@ class Builder {
     return true;
   }
 
+  std::optional<bool> EvaluateVisitCondition(const ExprPtr& condition,
+                                             const std::vector<OverwritePhases::Visit>& visits,
+                                             size_t& budget) const {
+    if (budget == 0) {
+      return std::nullopt;
+    }
+    --budget;
+    if (const auto literal = As<ConstBool>(condition)) {
+      return literal->value_;
+    }
+    if (const auto var = As<Var>(condition)) {
+      const auto definition = ssa_defs_.find(var.get());
+      if (definition != ssa_defs_.end()) {
+        return EvaluateVisitCondition(definition->second, visits, budget);
+      }
+    }
+    if (const auto negate = As<Not>(condition)) {
+      const auto value = EvaluateVisitCondition(negate->operand_, visits, budget);
+      return value ? std::make_optional(!*value) : std::nullopt;
+    }
+    const auto comparison = As<BinaryExpr>(condition);
+    if (!comparison) {
+      return std::nullopt;
+    }
+    const bool is_and = static_cast<bool>(As<And>(condition));
+    if (is_and || As<Or>(condition)) {
+      const auto left = EvaluateVisitCondition(comparison->left_, visits, budget);
+      const auto right = EvaluateVisitCondition(comparison->right_, visits, budget);
+      if (left == !is_and || right == !is_and) {
+        return !is_and;
+      }
+      return left && right ? std::make_optional(is_and) : std::nullopt;
+    }
+    const bool is_equal = static_cast<bool>(As<Eq>(condition));
+    if (is_equal || As<Ne>(condition)) {
+      for (const auto& [loop, first] : visits) {
+        const auto matches = [&](const ExprPtr& iv, const ExprPtr& start) {
+          if (iv != loop->loop_var_) {
+            return false;
+          }
+          const auto lhs = As<ConstInt>(start), rhs = As<ConstInt>(loop->start_);
+          return start == loop->start_ ||
+                 (lhs && rhs && lhs->dtype() == rhs->dtype() && lhs->value_ == rhs->value_);
+        };
+        const bool iv_on_left = matches(comparison->left_, comparison->right_);
+        if (iv_on_left || matches(comparison->right_, comparison->left_)) {
+          return first == is_equal;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
   size_t BuildSubCfg(const StmtPtr& statement, size_t entry, std::vector<CfgVertex>& cfg,
-                     const LoopEntryPhases* phases = nullptr, bool first_visit = false) const {
+                     const LoopEntryPhases* phases = nullptr, bool first_visit = false,
+                     OverwritePhases* overwrite = nullptr) const {
     if (const auto child = child_index_.find(statement.get()); child != child_index_.end()) {
       const size_t node = cfg.size();
       cfg.push_back({CfgVertex::Kind::Child, child->second, {}, {}});
@@ -1640,6 +1769,9 @@ class Builder {
       const auto index = first_visit ? phases->first_sites[site->second].value() : site->second;
       cfg.push_back({CfgVertex::Kind::Site, index, {}, {}});
       AddCfgEdge(cfg, entry, node);
+      if (overwrite) {
+        overwrite->occurrences[index].push_back({node, overwrite->active});
+      }
       return node;
     }
     if (const auto seq = As<SeqStmts>(statement)) {
@@ -1647,7 +1779,7 @@ class Builder {
       const auto wit = window_slices_by_seq_.find(seq.get());
       if (wit == window_slices_by_seq_.end() || wit->second.empty()) {
         for (const auto& child : seq->stmts_) {
-          cur = BuildSubCfg(child, cur, cfg, phases, first_visit);
+          cur = BuildSubCfg(child, cur, cfg, phases, first_visit, overwrite);
         }
         return cur;
       }
@@ -1663,16 +1795,28 @@ class Builder {
           i = slices[slice_idx].end;
           ++slice_idx;
         } else {
-          cur = BuildSubCfg(seq->stmts_[i], cur, cfg, phases, first_visit);
+          cur = BuildSubCfg(seq->stmts_[i], cur, cfg, phases, first_visit, overwrite);
           ++i;
         }
       }
       return cur;
     }
     if (const auto branch = As<IfStmt>(statement)) {
-      const size_t then_exit = BuildSubCfg(branch->then_body_, entry, cfg, phases, first_visit);
+      if (overwrite && !overwrite->active.empty()) {
+        size_t budget = 16;
+        if (const auto value = EvaluateVisitCondition(branch->condition_, overwrite->active, budget)) {
+          if (*value) {
+            return BuildSubCfg(branch->then_body_, entry, cfg, phases, first_visit, overwrite);
+          }
+          return branch->else_body_
+                     ? BuildSubCfg(*branch->else_body_, entry, cfg, phases, first_visit, overwrite)
+                     : entry;
+        }
+      }
+      const size_t then_exit = BuildSubCfg(branch->then_body_, entry, cfg, phases, first_visit, overwrite);
       const size_t else_exit =
-          branch->else_body_ ? BuildSubCfg(*branch->else_body_, entry, cfg, phases, first_visit) : entry;
+          branch->else_body_ ? BuildSubCfg(*branch->else_body_, entry, cfg, phases, first_visit, overwrite)
+                             : entry;
       const size_t merge = cfg.size();
       cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
       AddCfgEdge(cfg, then_exit, merge);
@@ -1690,13 +1834,25 @@ class Builder {
         AddCfgEdge(cfg, exit_node, exit_v);
         return exit_v;
       };
-      if (phases && phases->heads.count(loop) != 0) {
-        // Only the first body uses distinct analysis sites. Both backedges
-        // enter the steady-state header, and original IR emits each site once.
-        const size_t first_exit = BuildSubCfg(loop->body_, entry, cfg, phases, true);
+      const bool split_legacy = phases && phases->heads.count(loop) != 0;
+      const bool split_overwrite = overwrite && overwrite->loops.count(loop.get()) != 0 &&
+                                   overwrite->active.size() < OverwritePhases::kMaxNestedSplits;
+      if (split_legacy || split_overwrite) {
+        // The first body receives entry debt only. Both backedges enter the
+        // steady header, and an unproved trip count retains the skipped path.
+        if (split_overwrite) {
+          overwrite->active.emplace_back(loop.get(), true);
+        }
+        const size_t first_exit = BuildSubCfg(loop->body_, entry, cfg, phases, split_legacy, overwrite);
         const size_t steady_header = cfg.size();
         cfg.push_back({CfgVertex::Kind::Nop, 0, {}, {}});
-        const size_t steady_exit = BuildSubCfg(loop->body_, steady_header, cfg);
+        if (split_overwrite) {
+          overwrite->active.back().second = false;
+        }
+        const size_t steady_exit = BuildSubCfg(loop->body_, steady_header, cfg, nullptr, false, overwrite);
+        if (split_overwrite) {
+          overwrite->active.pop_back();
+        }
         for (const size_t body_exit : {first_exit, steady_exit}) {
           const size_t backedge = cfg.size();
           cfg.push_back({CfgVertex::Kind::LoopBackedge, 0, {}, {}, loop.get()});
@@ -1712,9 +1868,9 @@ class Builder {
       }
       if (!As<ConstInt>(loop->start_) && at_most_one) {
         if (positive) {
-          return wrap_exit(BuildSubCfg(loop->body_, entry, cfg, phases));
+          return wrap_exit(BuildSubCfg(loop->body_, entry, cfg, phases, false, overwrite));
         }
-        const size_t body_exit = BuildSubCfg(loop->body_, entry, cfg, phases);
+        const size_t body_exit = BuildSubCfg(loop->body_, entry, cfg, phases, false, overwrite);
         const size_t merge = cfg.size();
         cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
         AddCfgEdge(cfg, entry, merge);
@@ -1722,7 +1878,7 @@ class Builder {
         return wrap_exit(merge);
       }
       if (IsSpmdAtMostOneTripFor(loop, ssa_defs_)) {
-        const size_t body_exit = BuildSubCfg(loop->body_, entry, cfg, phases);
+        const size_t body_exit = BuildSubCfg(loop->body_, entry, cfg, phases, false, overwrite);
         const size_t merge = cfg.size();
         cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
         AddCfgEdge(cfg, entry, merge);
@@ -1732,7 +1888,7 @@ class Builder {
       const size_t header = cfg.size();
       cfg.push_back({CfgVertex::Kind::Nop, 0, {}, {}});
       AddCfgEdge(cfg, entry, header);
-      const size_t body_exit = BuildSubCfg(loop->body_, header, cfg, phases);
+      const size_t body_exit = BuildSubCfg(loop->body_, header, cfg, phases, false, overwrite);
       if (has_fibers) {
         const size_t backedge = cfg.size();
         cfg.push_back({CfgVertex::Kind::LoopBackedge, 0, {}, {}, loop.get()});
@@ -1747,7 +1903,7 @@ class Builder {
       const size_t header = cfg.size();
       cfg.push_back({CfgVertex::Kind::Nop, 0, {}, {}});
       AddCfgEdge(cfg, entry, header);
-      const size_t body_exit = BuildSubCfg(loop->body_, header, cfg, phases);
+      const size_t body_exit = BuildSubCfg(loop->body_, header, cfg, phases, false, overwrite);
       AddCfgEdge(cfg, body_exit, header);
       return header;
     }
@@ -1790,7 +1946,12 @@ class Builder {
       }
       state.AddEffects(site_effect_fibers_[vertex.index]);
     } else if (vertex.kind == CfgVertex::Kind::Child) {
-      state.AddEffects(children[vertex.index].effects);
+      const auto& child = children[vertex.index];
+      if (child.boundary.qualified) {
+        state.AddEffects(child_exit_fibers_[vertex.index]);
+      } else {
+        state.AddEffects(child.effects);
+      }
     } else if (vertex.kind == CfgVertex::Kind::LoopBackedge && vertex.loop) {
       state.ApplyLoopBackedge(vertex.loop, affine_domain_bounds_);
     } else if (vertex.kind == CfgVertex::Kind::LoopExit && vertex.loop) {
@@ -1856,19 +2017,22 @@ class Builder {
     return false;
   }
 
-  static uint64_t CollectRearmServices(const ConservativeSyncChildEntry& entry, uint64_t reaching_mask,
+  static uint64_t CollectRearmServices(ConservativeSyncChildEntry& entry, uint64_t reaching_mask,
                                        std::set<std::pair<PipeType, PipeType>>& services) {
     if (!entry.eventful) return 0;
     uint64_t conflict = 0;
+    entry.rearm_services.clear();
     for (const auto& [producer, consumer] : entry.eventful->ResourceDirections()) {
       const uint64_t bit = SyncDirectionBit(producer, consumer);
       if ((reaching_mask & bit) != 0) {
         // The previous child's consuming wait must complete before this
         // child can publish into the same directional palette.
         services.emplace(consumer, producer);
+        entry.rearm_services.emplace_back(consumer, producer);
         conflict |= bit;
       }
     }
+    std::sort(entry.rearm_services.begin(), entry.rearm_services.end());
     return conflict;
   }
 
@@ -1981,7 +2145,7 @@ class Builder {
       }
       ++cost.certificate_visits;
       if (v.kind == CfgVertex::Kind::Child) {
-        ReduceInlineEntry(v.index, cur_in);
+        ReduceChildEntry(v.index, cur_in);
         debt_out[u] = TransferDebt(v, std::move(cur_in), /*use_selected=*/true);
       } else if (v.kind == CfgVertex::Kind::Site) {
         auto& site = sites[v.index];
@@ -2170,50 +2334,211 @@ class Builder {
     return matrix;
   }
 
-  // The inline exporter emits a flat recipe of payloads and single-use
-  // record/wait pairs. Track which pre-entry pipe prefixes have actually
-  // reached each payload. A pipe does not implicitly complete its own work.
-  void IndexInlineEntryUses(size_t index, const InlineExactSubBlock& block) {
+  struct IncomingPrefixes {
     std::array<PipeMask, kPhysicalPipeCount> acquired{};
-    std::unordered_map<const Expr*, PipeMask> records;
-    auto& uses = inline_entry_uses_[index];
-    const auto& payloads = block.mathematics->State().input.segments.front().sites;
-    for (const auto& statement : As<SeqStmts>(block.spliced_seq)->stmts_) {
-      if (const auto found = site_index_.find(statement.get()); found != site_index_.end()) {
-        const auto site = found->second;
-        if (uses.size() == payloads.size() || sites[site].operation != payloads[uses.size()].original ||
-            sites[site].pipe == PipeType::ALL) {
-          uses.clear();
-          return;
-        }
-        uses.emplace_back(site, acquired[static_cast<size_t>(sites[site].pipe)]);
-        continue;
+    std::unordered_map<const Var*, PipeMask> tokens;
+    LiveStorageState live;
+
+    void Intersect(const IncomingPrefixes& other) {
+      live.MergeFrom(other.live);
+      for (size_t i = 0; i < acquired.size(); ++i) {
+        acquired[i] &= other.acquired[i];
       }
-      const auto call = transform_utils::GetCallFromStmt(statement);
-      if (IsOp(call, "sync.record")) {
-        const auto source = RequireSyncPipeKwarg(call, "pipe");
-        records.emplace(As<AssignStmt>(statement)->var_.get(),
-                        acquired[static_cast<size_t>(source)] | PipeToMask(source));
-      } else if (IsOp(call, "sync.wait")) {
-        const auto dst = RequireSyncPipeKwarg(call, "dst_pipe");
-        acquired[static_cast<size_t>(dst)] |= records.at(call->args_.front().get());
+      for (auto it = tokens.begin(); it != tokens.end();) {
+        const auto partner = other.tokens.find(it->first);
+        if (partner == other.tokens.end()) {
+          it = tokens.erase(it);
+        } else {
+          it->second &= partner->second;
+          ++it;
+        }
       }
     }
-    if (uses.size() != payloads.size()) uses.clear();
+
+    PipeMask Token(const ExprPtr& expr) const {
+      const auto var = AsVarLike(expr);
+      const auto found = var ? tokens.find(var.get()) : tokens.end();
+      return found == tokens.end() ? 0 : found->second;
+    }
+  };
+
+  // Only work already issued before entry is tracked here. A payload in the
+  // child cannot revoke such completion. Therefore the first visit gives a
+  // lower bound on all visits, and zero-trip exits intersect with entry.
+  // A record snapshots the prefix at its own cut, before any later relays.
+  void IndexChildBoundary(ConservativeSyncChildEntry& child, const std::vector<size_t>& original_sites,
+                          std::vector<SiteEffectFiber>& exit_fibers) const {
+    const auto recipe = child.inline_subblock ? child.inline_subblock->spliced_seq
+                                             : child.eventful ? child.eventful->LogicalRecipe() : nullptr;
+    if (!recipe) {
+      return;
+    }
+    std::unordered_map<const Call*, size_t> payloads;
+    for (const auto site : original_sites) {
+      if (!payloads.emplace(sites[site].operation.get(), site).second) {
+        return;
+      }
+    }
+    ConservativeChildBoundary result;
+    result.may_skip = !child.inline_subblock &&
+                      (!child.scope || !trip_prover_.IsPositiveTrip(child.scope.get()));
+    std::unordered_set<const Var*> internal_coordinates;
+    size_t remaining = 4096;
+    const auto scan = [&](const auto& visit, const StmtPtr& stmt, IncomingPrefixes& state) -> bool {
+      if (remaining == 0) {
+        return false;
+      }
+      --remaining;
+      if (const auto seq = As<SeqStmts>(stmt)) {
+        for (const auto& item : seq->stmts_) {
+          if (!visit(visit, item, state)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (const auto branch = As<IfStmt>(stmt)) {
+        auto alternative = state;
+        if (!visit(visit, branch->then_body_, state)) {
+          return false;
+        }
+        if (branch->else_body_ && !visit(visit, *branch->else_body_, alternative)) {
+          return false;
+        }
+        state.Intersect(alternative);
+        return true;
+      }
+      if (const auto loop = As<ForStmt>(stmt)) {
+        if (loop->kind_ != ForKind::Sequential) {
+          return false;
+        }
+        internal_coordinates.insert(loop->loop_var_.get());
+        auto body = state;
+        if (!visit(visit, loop->body_, body)) {
+          return false;
+        }
+        const auto literal = LiteralIndexLoop::From(loop.get(), std::numeric_limits<int64_t>::max());
+        const bool executes = literal || trip_prover_.IsPositiveTripCompatible(loop.get()) ||
+                              (loop->HasAttr(kClosedSyncChildAttr) && !result.may_skip);
+        if (executes) {
+          state.acquired = body.acquired;
+          state.live = std::move(body.live);
+        } else {
+          state.live.MergeFrom(body.live);
+        }
+        // The invariant storage transfer is a GEN/KILL composition. Keeping
+        // the may paths once covers subsequent visits. Moving writes do not
+        // kill storage here and their loop-relative identities widen at exit.
+        // Token loop arguments/results stay unknown. Definitions inside
+        // the loop cannot become visible in the enclosing lexical frame.
+        return true;
+      }
+      const auto call = transform_utils::GetCallFromStmt(stmt);
+      if (const auto found = call ? payloads.find(call.get()) : payloads.end(); found != payloads.end()) {
+        const auto& site = sites[found->second];
+        const auto destination = static_cast<size_t>(site.pipe);
+        if (destination >= kPhysicalPipeCount) {
+          return false;
+        }
+        result.uses.push_back({found->second, site.cut, site.pipe, site.effects, state.acquired[destination]});
+        for (const auto& [space, domain, fiber] : site_refresh_fibers_[found->second]) {
+          if (!fiber.frame) {
+            state.live.KillDomain(space, domain, fiber);
+          }
+        }
+        state.live.AddEffects(site_effect_fibers_[found->second]);
+        payloads.erase(found);
+        return true;
+      }
+      return ApplyChildPrefixCommand(stmt, call, state);
+    };
+    IncomingPrefixes state;
+    if (!scan(scan, recipe, state) || !payloads.empty() || result.uses.empty()) {
+      return;
+    }
+    for (size_t dest = 0; dest < kPhysicalPipeCount; ++dest) {
+      for (size_t source = 0; source < kPhysicalPipeCount; ++source) {
+        if (state.acquired[dest] & (PipeMask{1} << source)) {
+          result.entry_delivered[source] |= PipeMask{1} << dest;
+        }
+      }
+    }
+    exit_fibers = state.live.Fibers();
+    for (auto& effect : exit_fibers) {
+      const auto frame = effect.fiber.frame;
+      if (frame && internal_coordinates.count(frame->loop_var_.get())) {
+        effect.fiber = FiberKey::Wildcard();
+      }
+    }
+    result.exit_effects = state.live.ToAccessSet();
+    result.qualified = true;
+    child.boundary = std::move(result);
   }
 
-  bool CoversInlineEntry(size_t index, const DebtState& after) const {
-    if (inline_entry_uses_[index].empty()) return false;
-    for (const auto& [site, acquired] : inline_entry_uses_[index]) {
-      if (!after.CoversInlineUse(sites[site].pipe, acquired, site_effect_fibers_[site])) return false;
+  bool ApplyChildPrefixCommand(const StmtPtr& stmt, const CallPtr& call, IncomingPrefixes& state) const {
+    if (const auto assign = As<AssignStmt>(stmt); assign && As<SyncTokenType>(assign->var_->GetType())) {
+      PipeMask captured = state.Token(assign->value_);
+      if (IsOp(call, "sync.record")) {
+        const auto pipe = RequireSyncPipeKwarg(call, "pipe");
+        const auto index = static_cast<size_t>(pipe);
+        if (index >= kPhysicalPipeCount) {
+          return false;
+        }
+        captured = PipeToMask(pipe) | state.acquired[index];
+      }
+      state.tokens.emplace(assign->var_.get(), captured);
+      return true;
+    }
+    if (IsOp(call, "sync.wait")) {
+      const auto index = static_cast<size_t>(RequireSyncPipeKwarg(call, "dst_pipe"));
+      if (index >= kPhysicalPipeCount || call->args_.size() != 1) {
+        return false;
+      }
+      state.acquired[index] |= state.Token(call->args_.front());
+      return true;
+    }
+    if (call) {
+      return backend::QualifyBufferSyncNonPayload(call, target_).has_value();
+    }
+    return As<AssignStmt>(stmt) || As<EvalStmt>(stmt) || As<YieldStmt>(stmt);
+  }
+
+  bool CoversChildEntry(size_t index, const DebtState& after) const {
+    const auto& child = children[index];
+    if (child.boundary.qualified) {
+      for (const auto& use : child.boundary.uses) {
+        if (!after.CoversInlineUse(use.destination, use.acquired, site_effect_fibers_[use.site])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    // An unknown child remains a consumer of its full conservative effects.
+    for (const auto& [space, destination, write, domain] : child.effects) {
+      const std::vector<SiteEffectFiber> effects{{space, destination, write, domain, FiberKey::Wildcard()}};
+      if (!after.CoversInlineUse(destination, 0, effects)) {
+        return false;
+      }
     }
     return true;
   }
 
-  void ReduceInlineEntry(size_t index, const DebtState& incoming) {
+  void ReduceChildEntry(size_t index, const DebtState& incoming) {
     auto& child = children[index];
-    // Private child palettes have independent entry-rearm obligations.
-    if (!child.inline_subblock || child.services.empty()) return;
+    if (retain_incoming_diagnostics_) {
+      for (auto& use : child.boundary.uses) {
+        use.incoming_pending = 0;
+        for (size_t source = 0; source < kPhysicalPipeCount; ++source) {
+          if (!incoming.CoversConflicts(static_cast<PipeType>(source), use.destination,
+                                        site_effect_fibers_[use.site])) {
+            use.incoming_pending |= PipeMask{1} << source;
+          }
+        }
+      }
+    }
+    if (!child.boundary.qualified || child.services.empty()) {
+      return;
+    }
     auto delivered = incoming;
     delivered.ApplyServiceMatrix(child_service_matrices_[index]);
 
@@ -2221,6 +2546,9 @@ class Builder {
     // state. This certificate also preserves the parent fixed point.
     auto reduce = [&](ServiceList services, const auto& covered) {
       for (size_t i = services.size(); i-- > 0;) {
+        if (std::binary_search(child.rearm_services.begin(), child.rearm_services.end(), services[i])) {
+          continue;
+        }
         auto candidate = services;
         candidate.erase(candidate.begin() + i);
         auto after = incoming;
@@ -2242,32 +2570,55 @@ class Builder {
     // Removing these services can change the exit state. Keep the proposal
     // out of the baseline until all subsequent consumers have been selected.
     auto candidate =
-        reduce(child.services, [&](const DebtState& after) { return CoversInlineEntry(index, after); });
+        reduce(child.services, [&](const DebtState& after) { return CoversChildEntry(index, after); });
     if (candidate.size() != child.services.size()) {
-      inline_entry_candidates_.emplace(index, std::move(candidate));
+      child_entry_candidates_.emplace(index, std::move(candidate));
     }
   }
 
-  void CertifyInlineEntryOmissions(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
-                                   const std::vector<size_t>& rpo_pos) {
-    if (inline_entry_candidates_.empty()) return;
-    size_t omitted = 0;
-    for (auto& [index, proposal] : inline_entry_candidates_) {
-      auto& services = children[index].services;
-      omitted += services.size() - proposal.size();
-      services.swap(proposal);
-      child_service_matrices_[index] = ServiceMatrix(services);
+  void CertifyChildEntryOmissions(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
+                                  const std::vector<size_t>& rpo_pos) {
+    if (child_entry_candidates_.empty()) {
+      return;
     }
-    if (CoversFixedDebts(cfg, rpo, rpo_pos)) {
+    const auto swap_schedule = [&](size_t index, ServiceList& proposal) {
+      auto& child = children[index];
+      child.services.swap(proposal);
+      child_service_matrices_[index] = ServiceMatrix(child.services);
+    };
+    const auto record = [&](size_t omitted) {
       cost.services -= omitted;
       cost.certificate_omissions += omitted;
       cost.suppressed_services += omitted;
+    };
+    size_t total = 0;
+    for (auto& [index, proposal] : child_entry_candidates_) {
+      total += children[index].services.size() - proposal.size();
+      swap_schedule(index, proposal);
+    }
+    DebtReplayBudget budget;
+    if (CoversFixedDebts(cfg, rpo, rpo_pos, &budget)) {
+      record(total);
     } else {
-      for (auto& [index, original] : inline_entry_candidates_) {
-        children[index].services.swap(original);
-        child_service_matrices_[index] = ServiceMatrix(children[index].services);
+      for (auto& [index, original] : child_entry_candidates_) {
+        swap_schedule(index, original);
+      }
+      // A refused boundary or a joint removal must not discard an
+      // independently certifiable sibling. All retries share one work cap.
+      for (auto& [index, proposal] : child_entry_candidates_) {
+        if (!budget.remaining) {
+          break;
+        }
+        const auto omitted = children[index].services.size() - proposal.size();
+        swap_schedule(index, proposal);
+        if (CoversFixedDebts(cfg, rpo, rpo_pos, &budget)) {
+          record(omitted);
+        } else {
+          swap_schedule(index, proposal);
+        }
       }
     }
+    cost.certificate_visits += budget.visits;
   }
 
   DebtState TransferDebt(const CfgVertex& vertex, DebtState state, bool use_selected,
@@ -2275,13 +2626,22 @@ class Builder {
     if (vertex.kind == CfgVertex::Kind::Child) {
       const auto& entry = children[vertex.index];
       state.ApplyServiceMatrix(child_service_matrices_[vertex.index]);
-      state.ApplySummary(entry.completion);
-      state.AddEffects(entry.effects, &entry.completion);
+      if (entry.boundary.qualified) {
+        state.ApplyServiceMatrix(entry.boundary.entry_delivered);
+      } else {
+        state.ApplySummary(entry.completion);
+      }
+      if (entry.boundary.qualified) {
+        state.AddEffects(child_exit_fibers_[vertex.index], &entry.completion);
+      } else {
+        state.AddEffects(entry.effects, &entry.completion);
+      }
     } else if (vertex.kind == CfgVertex::Kind::Site) {
       const auto& site = sites[vertex.index];
       const auto destination = site.pipe;
       ApplySelectedDeliveries(state, vertex.index,
-                              use_selected ? site.source_pipes : site.required_source_pipes, debt_out);
+                              use_selected ? site.source_pipes : site.required_source_pipes, debt_out,
+                              vertex.withheld_services);
       if (site.precise_capture) {
         state.DeliverSources(PipeToMask(destination), site.precise_capture->destination);
       }
@@ -2302,10 +2662,29 @@ class Builder {
     return state;
   }
 
-  void RunDebtWorklist(bool use_selected, const std::vector<CfgVertex>& cfg,
+  bool MergeDebtPredecessors(const CfgVertex& vertex, const std::vector<DebtState>& outgoing,
+                             const std::vector<bool>& visited, DebtState& incoming,
+                             DebtReplayBudget* budget) const {
+    for (const size_t pred : vertex.preds) {
+      if (!visited[pred]) {
+        continue;
+      }
+      if (budget && !budget->Charge(outgoing[pred].FactCount())) {
+        return false;
+      }
+      incoming.MergeFrom(outgoing[pred]);
+    }
+    if (budget) {
+      ++budget->visits;
+      return budget->Charge(incoming.FactCount());
+    }
+    return true;
+  }
+
+  bool RunDebtWorklist(bool use_selected, const std::vector<CfgVertex>& cfg,
                        const std::vector<size_t>& rpo_pos, std::vector<size_t> initial_dirty,
                        std::vector<DebtState>& debt_in, std::vector<DebtState>& debt_out,
-                       std::vector<bool>& visited) const {
+                       std::vector<bool>& visited, DebtReplayBudget* budget = nullptr) const {
     const size_t n = cfg.size();
     std::priority_queue<std::pair<size_t, size_t>, std::vector<std::pair<size_t, size_t>>,
                         std::greater<std::pair<size_t, size_t>>>
@@ -2325,8 +2704,8 @@ class Builder {
       worklist.pop();
       in_queue[u] = false;
       DebtState in_u;
-      for (const size_t p : cfg[u].preds) {
-        if (visited[p]) in_u.MergeFrom(debt_out[p]);
+      if (!MergeDebtPredecessors(cfg[u], debt_out, visited, in_u, budget)) {
+        return false;
       }
       const DebtState out_u = TransferDebt(cfg[u], in_u, use_selected, &debt_out);
       const bool in_changed = !visited[u] || (in_u != debt_in[u]);
@@ -2350,12 +2729,13 @@ class Builder {
         }
       }
     }
+    return true;
   }
 
-  void SolveDebtFixedPoint(bool use_selected, const std::vector<CfgVertex>& cfg,
+  bool SolveDebtFixedPoint(bool use_selected, const std::vector<CfgVertex>& cfg,
                            const std::vector<size_t>& rpo, const std::vector<size_t>& rpo_pos,
                            std::vector<DebtState>& debt_in, std::vector<DebtState>& debt_out,
-                           std::vector<bool>& visited) const {
+                           std::vector<bool>& visited, DebtReplayBudget* budget = nullptr) const {
     const size_t n = cfg.size();
     debt_in.assign(n, DebtState{});
     debt_out.assign(n, DebtState{});
@@ -2364,8 +2744,8 @@ class Builder {
     std::vector<size_t> back_targets;
     for (const size_t u : rpo) {
       DebtState in_u;
-      for (const size_t p : cfg[u].preds) {
-        if (visited[p]) in_u.MergeFrom(debt_out[p]);
+      if (!MergeDebtPredecessors(cfg[u], debt_out, visited, in_u, budget)) {
+        return false;
       }
       debt_in[u] = in_u;
       const DebtState out_u = TransferDebt(cfg[u], std::move(in_u), use_selected, &debt_out);
@@ -2375,7 +2755,8 @@ class Builder {
         if (rpo_pos[v] <= rpo_pos[u]) back_targets.push_back(v);
       }
     }
-    RunDebtWorklist(use_selected, cfg, rpo_pos, std::move(back_targets), debt_in, debt_out, visited);
+    return RunDebtWorklist(use_selected, cfg, rpo_pos, std::move(back_targets), debt_in, debt_out, visited,
+                           budget);
   }
 
   void SelectAndCertifyDebts(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
@@ -2444,7 +2825,7 @@ class Builder {
       for (const size_t u : rpo) {
         ++cost.certificate_visits;
         if (cfg[u].kind == CfgVertex::Kind::Child) {
-          ReduceInlineEntry(cfg[u].index, sel_in[u]);
+          ReduceChildEntry(cfg[u].index, sel_in[u]);
         } else if (cfg[u].kind == CfgVertex::Kind::Site) {
           const auto& selected = sites[cfg[u].index];
           size_t next = 0;
@@ -2491,13 +2872,15 @@ class Builder {
   }
 
   void ApplySelectedDeliveries(DebtState& state, size_t index, const std::vector<PipeType>& pipes,
-                               const std::vector<DebtState>* debt_out = nullptr) const {
+                               const std::vector<DebtState>* debt_out = nullptr,
+                               PipeMask withheld_services = 0) const {
     ApplyFirstPrefixCapture(state, index);
     const auto destination = sites[index].pipe;
     PipeMask mask = 0;
     for (const auto source : pipes) {
       mask |= PipeToMask(source);
     }
+    mask &= ~withheld_services;
     if (const auto move = earlier_deliveries_.find(index); move != earlier_deliveries_.end()) {
       const auto early = PipeToMask(move->second.source);
       const auto record = reader_record_vertices_.find(index);
@@ -3289,6 +3672,281 @@ class Builder {
     }
   }
 
+  struct OverwriteLoopPipes {
+    PipeMask issued = 0;
+    PipeMask reader_services = 0;
+    bool has_split = false;
+
+    void Include(const OverwriteLoopPipes& other) {
+      issued |= other.issued;
+      reader_services |= other.reader_services;
+      has_split |= other.has_split;
+    }
+  };
+
+  OverwriteLoopPipes CollectOverwriteLoops(const StmtPtr& stmt, const std::vector<PipeMask>& readers,
+                                           OverwritePhases& phases) const {
+    if (const auto site = site_index_.find(stmt.get()); site != site_index_.end()) {
+      return {PipeToMask(sites[site->second].pipe), readers[site->second]};
+    }
+    OverwriteLoopPipes result;
+    if (const auto seq = As<SeqStmts>(stmt)) {
+      for (const auto& child : seq->stmts_) {
+        result.Include(CollectOverwriteLoops(child, readers, phases));
+      }
+    } else if (const auto branch = As<IfStmt>(stmt)) {
+      result.Include(CollectOverwriteLoops(branch->then_body_, readers, phases));
+      if (branch->else_body_) {
+        result.Include(CollectOverwriteLoops(*branch->else_body_, readers, phases));
+      }
+    } else if (const auto loop = As<ForStmt>(stmt)) {
+      result = CollectOverwriteLoops(loop->body_, readers, phases);
+      // Enclosing loops can supply the reader for a nested overwrite.
+      // Distinguish their entry too, before the reader has ever executed.
+      const auto incoming = result.reader_services & ~result.issued;
+      const bool benefits_from_split = incoming != 0 || result.has_split;
+      if (benefits_from_split && CanDistinguishLoopEntry(loop)) {
+        phases.loops.emplace(loop.get(), incoming);
+        result.has_split = true;
+      }
+    } else if (const auto loop = As<WhileStmt>(stmt)) {
+      result = CollectOverwriteLoops(loop->body_, readers, phases);
+    }
+    return result;
+  }
+
+  std::vector<PipeMask> FindIncomingReaderServices(const std::vector<CfgVertex>& cfg,
+                                                   const std::vector<LiveStorageState>& live_in) {
+    std::vector<PipeMask> readers(sites.size());
+    for (size_t v = 0; v < cfg.size(); ++v) {
+      if (cfg[v].kind != CfgVertex::Kind::Site) {
+        continue;
+      }
+      const auto index = cfg[v].index;
+      const auto& site = sites[index];
+      if (site.pipe == PipeType::S || site.source_pipes.empty()) {
+        continue;
+      }
+      PipeMask eligible = 0;
+      for (const auto source : site.source_pipes) {
+        eligible |= PipeToMask(source);
+      }
+      eligible &= ~(PipeToMask(site.pipe) | PipeToMask(PipeType::S));
+      for (const auto& effect : site_effect_fibers_[index]) {
+        if (!effect.write) {
+          continue;
+        }
+        for (const auto reader : live_in[v].QueryConflicts(effect, cost, /*readers_only=*/true)) {
+          readers[index] |= eligible & PipeToMask(reader);
+        }
+      }
+    }
+    return readers;
+  }
+
+  // The phase CFG describes the original primitive occurrences. Existing
+  // entry services are guaranteed only in the represented phase; in an
+  // unsplit loop we omit them from the proof and keep their emitted form.
+  void ApplyExistingEntryServices(const OverwritePhases& phases, std::vector<CfgVertex>& cfg) const {
+    for (size_t i = 0; i < sites.size(); ++i) {
+      const auto& entry = sites[i].loop_entry;
+      if (!entry) {
+        continue;
+      }
+      for (const auto& [vertex, visits] : phases.occurrences[i]) {
+        const auto visit = std::find_if(visits.begin(), visits.end(),
+                                        [&](const auto& v) { return v.first == entry->loop.get(); });
+        const bool has_phase = visit != visits.end();
+        if (!has_phase || !visit->second) {
+          for (const auto source : entry->entry_only) {
+            cfg[vertex].withheld_services |= PipeToMask(source);
+          }
+        }
+        if (!has_phase || visit->second) {
+          for (const auto source : entry->backedge_only) {
+            cfg[vertex].withheld_services |= PipeToMask(source);
+          }
+        }
+      }
+    }
+  }
+
+  struct OverwriteRelease {
+    size_t site;
+    PipeType source;
+    ExprPtr guard;  // Null if every represented occurrence can omit the pair.
+  };
+
+  std::optional<OverwriteRelease> PlanOverwriteRelease(size_t index, PipeType source,
+                                                       const OverwritePhases& phases,
+                                                       const std::vector<DebtState>& incoming,
+                                                       std::vector<CfgVertex>& cfg) const {
+    const auto& site = sites[index];
+    const auto& occurrences = phases.occurrences[index];
+    if (occurrences.empty()) {
+      return std::nullopt;
+    }
+    const auto& visits = occurrences.front().visits;
+    const auto source_mask = PipeToMask(source);
+    const bool incoming_source = std::any_of(visits.begin(), visits.end(), [&](const auto& visit) {
+      return (phases.loops.at(visit.first) & source_mask) != 0;
+    });
+    if (!incoming_source) {
+      return std::nullopt;
+    }
+    const auto needs_service = [&](size_t vertex) {
+      return !incoming[vertex].CoversConflicts(source, site.pipe, site_effect_fibers_[index]);
+    };
+    // Retain only phase tests shared by every occurrence with pending debt.
+    // The conservative merge within an occurrence keeps any debt that reaches
+    // it through a skipped overwrite or from a newly issued reader.
+    std::vector<OverwritePhases::Visit> guard_visits;
+    bool needed = false;
+    for (const auto& occurrence : occurrences) {
+      const auto& visits = occurrence.visits;
+      if (!needs_service(occurrence.vertex)) {
+        continue;
+      }
+      if (!needed) {
+        guard_visits = visits;
+        needed = true;
+        continue;
+      }
+      guard_visits.erase(std::remove_if(guard_visits.begin(), guard_visits.end(),
+                                        [&](const auto& visit) {
+                                          return std::find(visits.begin(), visits.end(), visit) ==
+                                                 visits.end();
+                                        }),
+                         guard_visits.end());
+    }
+    // A visit shared by every occurrence is already enforced by the
+    // surrounding control, so it need not appear in the emitted predicate.
+    guard_visits.erase(std::remove_if(guard_visits.begin(), guard_visits.end(),
+                                      [&](const auto& guard) {
+                                        return std::all_of(occurrences.begin(), occurrences.end(),
+                                                           [&](const auto& occurrence) {
+                                                             const auto& visits = occurrence.visits;
+                                                             return std::find(visits.begin(), visits.end(),
+                                                                              guard) != visits.end();
+                                                           });
+                                      }),
+                       guard_visits.end());
+    const auto enabled = [&](const auto& visits) {
+      return needed && std::all_of(guard_visits.begin(), guard_visits.end(), [&](const auto& guard) {
+               return std::find(visits.begin(), visits.end(), guard) != visits.end();
+             });
+    };
+    bool changed = false;
+    for (const auto& [vertex, visits] : occurrences) {
+      if (!enabled(visits)) {
+        cfg[vertex].withheld_services |= PipeToMask(source);
+        changed = true;
+      }
+    }
+    if (!changed) {
+      return std::nullopt;
+    }
+    ExprPtr guard;
+    if (needed) {
+      for (const auto& [loop, first] : guard_visits) {
+        auto test = first ? MakeEq(loop->loop_var_, loop->start_, site.cut->span_)
+                          : MakeNe(loop->loop_var_, loop->start_, site.cut->span_);
+        guard = guard ? MakeAnd(guard, std::move(test), site.cut->span_) : std::move(test);
+      }
+    }
+    return OverwriteRelease{index, source, guard};
+  }
+
+  void TryFirstOverwriteRelease(const std::vector<CfgVertex>& original,
+                                const std::vector<LiveStorageState>& live_in) {
+    // Producer-side moves and retained children require their own occurrence
+    // contracts. This refinement deletes only adjacent primitive services.
+    constexpr size_t kMaxOriginalVertices = 1024;
+    const bool has_external_captures = !children.empty() || !earlier_deliveries_.empty();
+    const bool exceeds_graph_budget = original.size() > kMaxOriginalVertices;
+    if (has_external_captures || exceeds_graph_budget) {
+      return;
+    }
+    const bool has_moved_capture = std::any_of(sites.begin(), sites.end(), [](const auto& site) {
+      return site.post_destination || site.precise_capture || site.guarded_capture;
+    });
+    if (has_moved_capture) {
+      return;
+    }
+    auto readers = FindIncomingReaderServices(original, live_in);
+    OverwritePhases phases;
+    CollectOverwriteLoops(function_->body_, readers, phases);
+    const bool can_replay = !phases.loops.empty() && NativeQueuesAreIndependent();
+    if (!can_replay) {
+      return;
+    }
+
+    // At most eight occurrences per static site, irrespective of trip count.
+    // Fibers keep their original loop identities and advance on both backedges.
+    phases.occurrences.resize(sites.size());
+    std::vector<CfgVertex> cfg{{CfgVertex::Kind::Nop, 0, {}, {}}};
+    BuildSubCfg(function_->body_, 0, cfg, nullptr, false, &phases);
+    ApplyExistingEntryServices(phases, cfg);
+    std::vector<size_t> rpo, positions;
+    ComputeRpo(cfg, 0, rpo, positions);
+    std::vector<DebtState> incoming, outgoing;
+    std::vector<bool> visited;
+    DebtReplayBudget budget;
+    if (!SolveDebtFixedPoint(/*use_selected=*/true, cfg, rpo, positions, incoming, outgoing, visited,
+                             &budget)) {
+      cost.certificate_visits += budget.visits;
+      return;
+    }
+    // The candidate scan reads only incoming debt. Release the baseline
+    // output maps before allocating the certification replay.
+    outgoing.clear();
+
+    std::vector<OverwriteRelease> releases;
+    for (size_t i = 0; i < sites.size(); ++i) {
+      const auto& site = sites[i];
+      for (const auto source : site.source_pipes) {
+        const auto source_mask = PipeToMask(source);
+        const auto reader = readers[i] & source_mask;
+        if (reader == 0) {
+          continue;
+        }
+        if (site.loop_entry) {
+          const auto& phase = *site.loop_entry;
+          const bool entry_only =
+              std::binary_search(phase.entry_only.begin(), phase.entry_only.end(), source);
+          if (entry_only ||
+              std::binary_search(phase.backedge_only.begin(), phase.backedge_only.end(), source)) {
+            continue;
+          }
+        }
+        if (auto release = PlanOverwriteRelease(i, source, phases, incoming, cfg)) {
+          releases.push_back(std::move(*release));
+        }
+      }
+    }
+    // Several pairs can each look redundant under the original schedule and
+    // jointly carry a later relay. Certify the exact emitted subset together.
+    incoming.clear();
+    const bool covered = !releases.empty() && CoversFixedDebts(cfg, rpo, positions, &budget);
+    cost.certificate_visits += budget.visits;
+    if (!covered) {
+      return;
+    }
+    for (auto& release : releases) {
+      auto& site = sites[release.site];
+      if (release.guard) {
+        site.guarded_services.push_back({release.source, std::move(release.guard)});
+      } else {
+        const auto removed =
+            std::lower_bound(site.source_pipes.begin(), site.source_pipes.end(), release.source);
+        site.source_pipes.erase(removed);
+        --cost.services;
+        ++cost.suppressed_services;
+        ++cost.certificate_omissions;
+      }
+    }
+  }
+
   void TryLoopEntrySplit(bool precise_captures = false) {
     if (!children.empty() || sites.empty()) {
       return;
@@ -3590,19 +4248,21 @@ class Builder {
     cost.storage_domains = domains.size();
   }
 
-  void CollectChildEffects(const StmtPtr& statement, ConservativeAccessSet& out) const {
+  void CollectChildEffects(const StmtPtr& statement, ConservativeAccessSet& out,
+                           std::vector<size_t>& child_sites) const {
     if (!statement) return;
     if (const auto site = site_index_.find(statement.get()); site != site_index_.end()) {
       Union(out, sites[site->second].effects);
+      child_sites.push_back(site->second);
     } else if (const auto sequence = As<SeqStmts>(statement)) {
-      for (const auto& child : sequence->stmts_) CollectChildEffects(child, out);
+      for (const auto& child : sequence->stmts_) CollectChildEffects(child, out, child_sites);
     } else if (const auto branch = As<IfStmt>(statement)) {
-      CollectChildEffects(branch->then_body_, out);
-      if (branch->else_body_) CollectChildEffects(*branch->else_body_, out);
+      CollectChildEffects(branch->then_body_, out, child_sites);
+      if (branch->else_body_) CollectChildEffects(*branch->else_body_, out, child_sites);
     } else if (const auto loop = As<ForStmt>(statement)) {
-      CollectChildEffects(loop->body_, out);
+      CollectChildEffects(loop->body_, out, child_sites);
     } else if (const auto loop = As<WhileStmt>(statement)) {
-      CollectChildEffects(loop->body_, out);
+      CollectChildEffects(loop->body_, out, child_sites);
     }
   }
 
@@ -3876,8 +4536,8 @@ class Builder {
   std::vector<bool> inside_child_;
   std::unordered_map<const Stmt*, size_t> child_index_;
   std::unordered_set<const Stmt*> seen_children_;
-  std::vector<std::vector<std::pair<size_t, PipeMask>>> inline_entry_uses_;
-  std::map<size_t, ServiceList> inline_entry_candidates_;
+  std::map<size_t, ServiceList> child_entry_candidates_;
+  std::vector<std::vector<SiteEffectFiber>> child_exit_fibers_;
   std::vector<std::array<PipeMask, kPhysicalPipeCount>> child_service_matrices_;
   struct SliceWindow {
     size_t begin = 0;
@@ -3950,9 +4610,10 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
   for (const auto& child : builder.children)
     builder.cost.retained_facts += child.effects.size() + child.incoming.size();
   builder.cost.parent_links = builder.cost.statements ? builder.cost.statements - 1 : 0;
+  auto captures = builder.PlanCaptures();
   return ConservativeSyncAnalysis(function, builder.PrimitiveSites(), std::move(exit), builder.cost,
                                   std::move(builder.children), std::move(builder.domains),
                                   retain_incoming_diagnostics, builder.disjoint_gm_, enable_refresh_kill,
-                                  std::move(selection));
+                                  std::move(selection), std::move(captures));
 }
 }  // namespace pypto::ir::sync

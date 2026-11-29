@@ -309,6 +309,8 @@ struct LoopBoundaryDomain {
   std::vector<Case> cases;
 };
 
+using LoopBoundaryDomains = std::map<const ForStmt*, LoopBoundaryDomain>;
+
 struct PhysicalCuts {
   ControlForest before, after;
   std::vector<CaseCommands> before_cases, after_cases;
@@ -355,7 +357,8 @@ ControlForest ScheduleCommandCases(const ExprPtr& block, const Intervals& possib
                                    const std::vector<CaseCommands>& source, PhysicalSyncRealization& work,
                                    const Span& span, const std::set<const Var*>& uniform_variables,
                                    const std::shared_ptr<GuardDomainArena>& arena = nullptr,
-                                   const LoopBoundaryDomain* boundary_domain = nullptr);
+                                   const LoopBoundaryDomain* boundary_domain = nullptr,
+                                   const LoopBoundaryDomains* phase_domains = nullptr);
 struct CaseCodeSize {
   size_t commands = 0, guards = 0, expressions = 0, statements = 0;
   explicit CaseCodeSize(const ControlForest& body, const RadixBoxGuard& scope = RadixBoxGuard::True());

@@ -204,6 +204,10 @@ struct ResolvedOperandFootprint {
   IterationFiber slot_fiber;
   IterationFiber fiber;
 
+  // The selected native write covers this whole view on every visit.
+  // Unlike definite_overwrite, this remains valid when its slot moves.
+  bool writes_full_view = false;
+
   // Conservative histories currently track one normalized frame per effect.
   // Retain the slot history for a nested slice and use its ranged matrix box
   // to enclose the within-slot coordinates.

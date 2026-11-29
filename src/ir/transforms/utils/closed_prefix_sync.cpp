@@ -41,6 +41,7 @@
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/regional_sync_handoff.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
+#include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
@@ -1410,6 +1411,7 @@ class Emit : public SyncStatementMutator {
         handoff_prover_(handoff_prover) {}
 
   std::vector<HandoffEntry> handoffs;
+  std::vector<std::array<StmtPtr, 2>> acknowledgments;
   std::map<const ForStmt*, HandoffLoop> handoff_loops;
 
   FunctionPtr Rewrite(const FunctionPtr& function) {
@@ -1459,22 +1461,34 @@ class Emit : public SyncStatementMutator {
     if (found != children_.end()) {
       return found->second;
     }
-    if (handoff_prover_ && handoff_prover_->HasSafeNonnegativeLoopBounds(loop.get()) &&
-        loop->hardware_loop_policy_ == HardwareLoopPolicy::Auto) {
-      const auto at_most_one = handoff_prover_->IsAtMostOneTrip(loop.get());
-      const auto enclosing = repeated_parent_;
-      if (!at_most_one && GetScalarDtype(loop->start_) == DataType::INDEX &&
-          (As<Var>(loop->start_) || As<ConstInt>(loop->start_))) {
-        repeated_parent_ = loop.get();
-      }
-      auto rewritten = SyncStatementMutator::VisitStmt_(loop);
-      repeated_parent_ = enclosing;
+    const auto enclosing = repeated_parent_;
+    const bool qualified = handoff_prover_ && loop->kind_ == ForKind::Sequential &&
+                           handoff_prover_->HasSafeNonnegativeLoopBounds(loop.get()) &&
+                           loop->hardware_loop_policy_ == HardwareLoopPolicy::Auto;
+    if (!qualified) {
+      repeated_parent_ = nullptr;
+    }
+    const auto at_most_one = qualified && handoff_prover_->IsAtMostOneTrip(loop.get());
+    if (qualified && !at_most_one) {
+      const bool ready_start = GetScalarDtype(loop->start_) == DataType::INDEX &&
+                               (As<Var>(loop->start_) || As<ConstInt>(loop->start_));
+      repeated_parent_ = ready_start ? loop.get() : nullptr;
+    }
+    auto rewritten = SyncStatementMutator::VisitStmt_(loop);
+    repeated_parent_ = enclosing;
+    if (qualified) {
       handoff_loops.emplace(
           As<ForStmt>(rewritten).get(),
           HandoffLoop{loop.get(), handoff_prover_->IsPositiveTrip(loop.get()), at_most_one});
-      return rewritten;
     }
-    return SyncStatementMutator::VisitStmt_(loop);
+    return rewritten;
+  }
+
+  StmtPtr VisitStmt_(const WhileStmtPtr& loop) override {
+    const auto enclosing = std::exchange(repeated_parent_, nullptr);
+    auto rewritten = SyncStatementMutator::VisitStmt_(loop);
+    repeated_parent_ = enclosing;
+    return rewritten;
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& statement) override {
@@ -1508,6 +1522,7 @@ class Emit : public SyncStatementMutator {
         seq.push_back(std::make_shared<EvalStmt>(
             Command("system.wait_flag", cmd->ack_direction, cmd->ack_id, statement->span_),
             statement->span_));
+        acknowledgments.push_back({seq[1], seq[2]});
         return std::make_shared<SeqStmts>(std::move(seq), statement->span_);
       }
       return std::make_shared<EvalStmt>(
@@ -1750,6 +1765,9 @@ class ChildEntryVerifier : public IRVisitor {
 }  // namespace
 
 bool HasOnlyClosedPrefixSyntax(const FunctionPtr& function) {
+  if (ParseClosedRotatingPrefixes(function)) {
+    return true;
+  }
   Discover discovered;
   discovered.VisitFunction(function);
   if (!HasMatchingClosedPrefixUses(function, discovered)) return false;
@@ -1802,10 +1820,12 @@ bool HasClosedSyncChild(const FunctionPtr& function) {
 }
 
 std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
-    const FunctionPtr& function, const std::string& target,
+    const FunctionPtr& original, const std::string& target,
     const std::optional<std::vector<int>>& eligible_ids, const SyncNativeReservations& extra_reservations,
     const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
     const ImportedLocalSync* imported, const SyncSchedulePolicy& schedule_policy, bool complete_invocation) {
+  auto carried = imported ? std::nullopt : ParseClosedRotatingPrefixes(original);
+  const auto& function = carried ? carried->stripped : original;
   const SyncControlRangeProver prover(function, parameters, blocks);
   Discover discovered(&prover);
   discovered.VisitFunction(function);
@@ -1821,7 +1841,55 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
 
   NativeOperations native(function->func_type_, target, /*track_payload_pipes=*/true, imported);
   native.VisitFunction(function);
-  const Assignment assignment(function, discovered, native, target, eligible_ids, extra_reservations, prover);
+  auto reservations = extra_reservations;
+  std::vector<SyncAllocationAttemptReceipt> carry_receipts;
+  size_t carry_lanes = 0;
+  if (carried) {
+    if (!discovered.children.empty()) {
+      return std::nullopt;
+    }
+    auto native_reservations = SyncNativeClaims(function, native.all_native_payloads, target);
+    for (const auto& [direction, ids] : extra_reservations) {
+      native_reservations[direction].insert(ids.begin(), ids.end());
+    }
+    const auto reserve = [&](auto& transaction, size_t phases) {
+      const SyncDirection direction{transaction.source, transaction.destination};
+      const auto available = SyncEligibleIds(function, target, direction, eligible_ids, native_reservations);
+      CHECK(available.size() >= phases) << "Not enough events for consuming rotating prefix transport";
+      std::string receipt = "Directional IDs";
+      for (size_t phase = 0; phase < phases; ++phase) {
+        const auto id = available[phase];
+        transaction.ids[phase] = id;
+        native_reservations[direction].insert(id);
+        reservations[direction].insert(id);
+        receipt += " " + std::to_string(id);
+        ++carry_lanes;
+      }
+      carry_receipts.push_back(
+          {direction.first, direction.second, "closed_rotating_prefix", std::move(receipt)});
+    };
+    for (auto& stream : carried->streams) {
+      reserve(stream, stream.ids.size());
+    }
+
+    // These two original reverse pairs stay at their original cuts. Their
+    // source is the consumer pipe, and the forward capture following a rearm
+    // on the opposite pipe includes the consuming reverse wait. The forward
+    // wait executes one visit later (in the seed's first visit), before the
+    // next same-ID reverse publication, also across enclosing visits.
+    for (size_t i = 0; i < carried->rearms.size(); ++i) {
+      auto& rearm = carried->rearms[i];
+      const auto matched =
+          std::find_if(discovered.one_way.begin(), discovered.one_way.end(), [&](const auto& pair) {
+            return pair.record_cut == rearm.record && pair.wait_cut == rearm.wait &&
+                   pair.source == rearm.source && pair.destination == rearm.destination;
+          });
+      CHECK(matched != discovered.one_way.end()) << "Rotating prefix requires a retained reverse completion";
+      discovered.one_way.erase(matched);
+      reserve(rearm, i == 0 ? 1 : rearm.ids.size());
+    }
+  }
+  const Assignment assignment(function, discovered, native, target, eligible_ids, reservations, prover);
 
   std::map<const ForStmt*, StmtPtr> children;
   ChildResourceDirections child_directions;
@@ -1965,6 +2033,21 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
   result.schedule_control_growth_debit =
       schedule_policy.max_extra_control_nodes - remaining_schedule.max_extra_control_nodes;
   result.native_reserved_ids = assignment.NativeClaimed();
+  if (carried) {
+    auto selected = EmitClosedRotatingPrefixes(result.function, *carried);
+    result.function = std::move(selected.function);
+    result.set_sites += selected.sets;
+    result.wait_sites += selected.waits;
+    result.reserved_lanes += carry_lanes;
+    result.allocation_attempts = std::move(carry_receipts);
+  }
+  // The logical deliveries stay fixed while proving consuming reuse. Do
+  // this before any physical rewrite can use an ACK to cover a payload.
+  if (complete_invocation && !imported && !emit.acknowledgments.empty()) {
+    const SyncControlRangeProver physical_prover(result.function, parameters, blocks);
+    ReduceClosedPrefixAcks(result, target, emit.acknowledgments, physical_prover, emit.handoffs,
+                           emit.handoff_loops);
+  }
   if (reduce_handoffs) {
     ReduceRegionalSyncHandoffs(result, target, emit.handoffs, emit.handoff_loops,
                                remaining_schedule.max_extra_control_nodes);

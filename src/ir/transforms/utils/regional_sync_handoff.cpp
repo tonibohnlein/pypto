@@ -32,6 +32,7 @@
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/physical_sync_replay.h"
 #include "src/ir/transforms/utils/sync_coordinate_eval.h"
+#include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 
 namespace pypto::ir::sync {
@@ -105,15 +106,17 @@ Units ReadHandoff(const std::vector<StmtPtr>& handoff, FunctionType type) {
 }
 
 struct RegionOp {
-  enum class Kind { Command, Choice, Repeat };
+  enum class Kind { Command, Choice, Repeat, Opaque };
   Kind kind = Kind::Command;
   Step step{};
   uint32_t candidate = 0;
+  const Stmt* original_command = nullptr;
   uint32_t first_visit_candidates = 0;
   bool may_skip = false;
   bool at_most_one = false;
   std::vector<RegionOp> body;
   std::vector<RegionOp> alternative;
+  std::optional<std::vector<RegionOp>> first_body;
 };
 
 using Region = std::vector<RegionOp>;
@@ -126,8 +129,10 @@ class RegionalProgram {
  public:
   RegionalProgram(FunctionType core, const std::string& target, const std::map<const Stmt*, uint32_t>& bits,
                   const std::map<const ForStmt*, HandoffLoop>& loops,
-                  const std::map<const ForStmt*, uint32_t>& visit_candidates)
-      : core_(core), target_(target), bits_(bits), loops_(loops), visit_candidates_(visit_candidates) {}
+                  const std::map<const ForStmt*, uint32_t>& visit_candidates,
+                  const SyncControlRangeProver* ack_prover = nullptr)
+      : core_(core), target_(target), bits_(bits), loops_(loops), visit_candidates_(visit_candidates),
+        ack_prover_(ack_prover) {}
 
   bool Build(const SeqStmtsPtr& body) {
     if (!body || body->stmts_.empty()) return false;
@@ -137,12 +142,30 @@ class RegionalProgram {
       return false;
     }
     for (size_t i = 0; i + 1 < body->stmts_.size(); ++i) {
-      if (!Read(body->stmts_[i], region)) return false;
+      ReadOrBoundary(body->stmts_[i], region, 0);
     }
     return work_ < kReplayWorkLimit;
   }
 
   Region region;
+  uint32_t hidden_candidates = 0;
+  bool has_opaque = false;
+
+  std::set<const Stmt*> InspectedCommands() const {
+    std::set<const Stmt*> commands;
+    const auto collect = [&](const auto& visit, const Region& scope) -> void {
+      for (const auto& op : scope) {
+        if (op.original_command) {
+          commands.insert(op.original_command);
+        }
+        visit(visit, op.body);
+        visit(visit, op.alternative);
+        if (op.first_body) visit(visit, *op.first_body);
+      }
+    };
+    collect(collect, region);
+    return commands;
+  }
 
  private:
   FunctionType core_;
@@ -150,6 +173,12 @@ class RegionalProgram {
   const std::map<const Stmt*, uint32_t>& bits_;
   const std::map<const ForStmt*, HandoffLoop>& loops_;
   const std::map<const ForStmt*, uint32_t>& visit_candidates_;
+  const SyncControlRangeProver* ack_prover_;
+  struct VisitPhase {
+    const ForStmt* loop;
+    bool first;
+  };
+  std::vector<VisitPhase> phases_;
   std::map<const Var*, ExprPtr> coordinates_;
   std::vector<std::pair<const Var*, ExprPtr>> coordinate_changes_;
 
@@ -176,7 +205,6 @@ class RegionalProgram {
   }
 
   size_t work_ = 0;
-  size_t abstract_repeats_ = 0;
   std::map<const Call*, std::optional<Step>> calls_;
 
   // Memoize subtree costs by identity so operand DAGs are inspected once.
@@ -221,15 +249,65 @@ class RegionalProgram {
     }
   } expression_costs_;
 
+  class HiddenCommands : public IRVisitor {
+   public:
+    explicit HiddenCommands(const std::map<const Stmt*, uint32_t>& bits) : bits_(bits) {}
+
+    uint32_t found = 0;
+
+    void VisitStmt(const StmtPtr& statement) override {
+      if (const auto bit = bits_.find(statement.get()); bit != bits_.end()) {
+        found |= bit->second;
+      }
+      IRVisitor::VisitStmt(statement);
+    }
+
+   protected:
+    void VisitExpr(const ExprPtr&) override {}
+
+   private:
+    const std::map<const Stmt*, uint32_t>& bits_;
+  };
+
+  void ReadOrBoundary(const StmtPtr& statement, Region& region, size_t depth) {
+    const auto previous_size = region.size();
+    const auto previous_bindings = coordinate_changes_.size();
+    try {
+      if (Read(statement, region, depth)) {
+        return;
+      }
+    } catch (const pypto::ValueError&) {
+      // The logical/physical owner still executes this unsupported operation.
+    }
+    HiddenCommands hidden(bits_);
+    hidden.VisitStmt(statement);
+    hidden_candidates |= hidden.found;
+    has_opaque = true;
+    region.resize(previous_size);
+    Restore(previous_bindings);
+    RegionOp boundary;
+    boundary.kind = RegionOp::Kind::Opaque;
+    region.push_back(std::move(boundary));
+  }
+
   bool Read(const StmtPtr& stmt, Region& region, size_t depth = 0) {
     if (++work_ > kReplayWorkLimit || depth == kReplayDepthLimit) return false;
     if (const auto seq = As<SeqStmts>(stmt)) {
-      return std::all_of(seq->stmts_.begin(), seq->stmts_.end(),
-                         [&](const StmtPtr& child) { return Read(child, region, depth + 1); });
+      for (const auto& child : seq->stmts_) {
+        if (work_ >= kReplayWorkLimit) {
+          return false;
+        }
+        ReadOrBoundary(child, region, depth + 1);
+      }
+      return true;
     }
     if (const auto loop = As<ForStmt>(stmt)) return ReadLoop(loop, region, depth + 1);
     if (const auto branch = As<IfStmt>(stmt)) return ReadBranch(branch, region, depth + 1);
-    if (const auto yield = As<YieldStmt>(stmt)) return yield->value_.empty();
+    if (const auto yield = As<YieldStmt>(stmt)) {
+      return yield->value_.empty() ||
+             (ack_prover_ && std::all_of(yield->value_.begin(), yield->value_.end(),
+                                         [&](const ExprPtr& value) { return PlainExpression(value); }));
+    }
     if (const auto assign = As<AssignStmt>(stmt)) {
       if (const auto call = As<Call>(assign->value_)) {
         Bind(assign->var_.get(), nullptr);
@@ -254,7 +332,9 @@ class RegionalProgram {
   }
 
   bool ReadBranch(const IfStmtPtr& branch, Region& region, size_t depth) {
-    if (!branch->return_vars_.empty() || !PlainExpression(branch->condition_)) return false;
+    // Result values remain unknown after the branch. The event-only proof
+    // can still inspect both control paths and all their commands.
+    if ((!ack_prover_ && !branch->return_vars_.empty()) || !PlainExpression(branch->condition_)) return false;
     const auto incoming = coordinate_changes_.size();
     if (const auto result = As<ConstBool>(Evaluate(branch->condition_))) {
       const auto supported = result->value_
@@ -263,7 +343,6 @@ class RegionalProgram {
       Restore(incoming);
       return supported;
     }
-    if (!abstract_repeats_) return false;
     RegionOp choice;
     choice.kind = RegionOp::Kind::Choice;
     if (!Read(branch->then_body_, choice.body, depth)) return false;
@@ -276,6 +355,28 @@ class RegionalProgram {
 
   bool PlainExpression(const ExprPtr& expr) { return expression_costs_.Measure(expr) <= kReplayWorkLimit; }
 
+  // Only direct comparisons with the ready start identify first and later
+  // visits of a proved positive-stride loop. Unknown coordinates still
+  // contribute both branches.
+  ExprPtr EvaluatePhase(const ExprPtr& expr) const {
+    const auto comparison = As<BinaryExpr>(expr);
+    if (!comparison || (!As<Eq>(expr) && !As<Ne>(expr))) return nullptr;
+    for (const auto& phase : phases_) {
+      const auto* loop = phase.loop;
+      const auto matches = [&](const ExprPtr& iv, const ExprPtr& start) {
+        if (iv.get() != loop->loop_var_.get()) return false;
+        if (start == loop->start_) return true;
+        const auto lhs = As<ConstInt>(start), rhs = As<ConstInt>(loop->start_);
+        return lhs && rhs && lhs->dtype() == DataType::INDEX && rhs->dtype() == DataType::INDEX &&
+               lhs->value_ == rhs->value_;
+      };
+      if (matches(comparison->left_, comparison->right_) || matches(comparison->right_, comparison->left_)) {
+        return std::make_shared<ConstBool>(As<Eq>(expr) ? phase.first : !phase.first, expr->span_);
+      }
+    }
+    return nullptr;
+  }
+
   ExprPtr Evaluate(const ExprPtr& expr) {
     // Each evaluation uses the concrete bindings at this cut. The memo
     // does not outlive updates to induction variables or scalar SSA names.
@@ -286,7 +387,12 @@ class RegionalProgram {
       if (const auto found = memo.find(value.get()); found != memo.end()) {
         return found->second;
       }
-      auto folded = FoldCoordinate(value, [&](const ExprPtr& operand) -> ExprPtr {
+      auto folded = EvaluatePhase(value);
+      if (folded) {
+        memo.emplace(value.get(), folded);
+        return folded;
+      }
+      folded = FoldCoordinate(value, [&](const ExprPtr& operand) -> ExprPtr {
         if (const auto var = As<Var>(operand)) {
           const auto bound = coordinates_.find(var.get());
           return bound == coordinates_.end() ? nullptr : bound->second;
@@ -301,11 +407,16 @@ class RegionalProgram {
 
   bool ReadLoop(const ForStmtPtr& loop, Region& region, size_t body_depth) {
     if (loop->kind_ != ForKind::Sequential || loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto ||
-        !loop->iter_args_.empty() || !loop->return_vars_.empty() ||
+        (!ack_prover_ && (!loop->iter_args_.empty() || !loop->return_vars_.empty())) ||
         GetScalarDtype(loop->loop_var_) != DataType::INDEX || !PlainExpression(loop->start_) ||
         !PlainExpression(loop->stop_) || !PlainExpression(loop->step_)) {
       return false;
     }
+    for (const auto& argument : loop->iter_args_) {
+      if (!PlainExpression(argument->initValue_)) return false;
+    }
+    // Carried values are unknown at every visit. This does not hide branch
+    // effects because predicates depending on such values take both paths.
     const auto start = As<ConstInt>(Evaluate(loop->start_));
     const auto stop = As<ConstInt>(Evaluate(loop->stop_));
     const auto step = As<ConstInt>(Evaluate(loop->step_));
@@ -319,13 +430,25 @@ class RegionalProgram {
       const __int128 distance = static_cast<__int128>(stop->value_) - start->value_;
       const auto count = (distance + step->value_ - 1) / step->value_;
       if (start->value_ + count * step->value_ > std::numeric_limits<int64_t>::max()) return false;
-      if (count <= kConcreteVisitLimit && !first_visit) {
+      // In the lifetime proof, keep long outer recurrence symbolic and
+      // concretize only a bounded number of short/parity-sensitive visits.
+      const bool abstract_outer = ack_prover_ && body_depth == 1 && count > 4;
+      if (count <= kConcreteVisitLimit && !first_visit && !abstract_outer) {
         return ReadConcreteLoop(loop, region, body_depth, start->value_, step->value_,
                                 static_cast<size_t>(count));
       }
       return ReadRepeatedLoop(loop, region, body_depth, start, first_visit, false, count == 1);
     }
-    if (fact == loops_.end()) return false;
+    if (ack_prover_ && ack_prover_->HasSafeNonnegativeLoopBounds(loop.get())) {
+      return ReadRepeatedLoop(loop, region, body_depth, start, 0,
+                              !ack_prover_->IsPositiveTrip(loop.get()),
+                              ack_prover_->IsAtMostOneTrip(loop.get()));
+    }
+    if (fact == loops_.end()) {
+      // Unknown sequential bounds admit a skipped visit and an arbitrary
+      // number of executions. They do not authorize an IV-specific guard.
+      return ReadRepeatedLoop(loop, region, body_depth, nullptr, 0, true, false);
+    }
     return ReadRepeatedLoop(loop, region, body_depth, start, first_visit, !fact->second.positive_trip,
                             fact->second.at_most_one);
   }
@@ -350,14 +473,24 @@ class RegionalProgram {
     repeat.may_skip = may_skip;
     repeat.at_most_one = at_most_one;
     const auto incoming = coordinate_changes_.size();
-    if (!at_most_one) ++abstract_repeats_;
     // Use one transfer for all visits of a repeated parent. The incoming
     // queue state and candidate mask distinguish the first visit. Unknown
     // scalar coordinates overapproximate each original branch in that body.
-    Bind(loop->loop_var_.get(), at_most_one ? start : nullptr);
-    if (!Read(loop->body_, repeat.body, depth)) return false;
-    if (!at_most_one) --abstract_repeats_;
-    Restore(incoming);
+    const bool model_phase = ack_prover_ && (As<ConstInt>(loop->start_) || As<Var>(loop->start_)) &&
+                             ack_prover_->HasSafeNonnegativeLoopBounds(loop.get());
+    const auto read = [&](Region& target, bool first) {
+      Bind(loop->loop_var_.get(), (first || at_most_one) ? start : nullptr);
+      if (model_phase) phases_.push_back({loop.get(), first});
+      const bool supported = Read(loop->body_, target, depth);
+      if (model_phase) phases_.pop_back();
+      Restore(incoming);
+      return supported;
+    };
+    if (model_phase) {
+      repeat.first_body.emplace();
+      if (!read(*repeat.first_body, true)) return false;
+    }
+    if ((!model_phase || !at_most_one) && !read(repeat.body, false)) return false;
     region.push_back(std::move(repeat));
     return true;
   }
@@ -380,11 +513,12 @@ class RegionalProgram {
       }
       found = calls_.emplace(call.get(), qualified).first;
     }
-    if (found->second) {
+    if (found->second && (!ack_prover_ || found->second->kind != StepKind::Payload)) {
       const auto candidate = bits_.find(stmt.get());
       RegionOp command;
       command.step = *found->second;
       command.candidate = candidate == bits_.end() ? 0 : candidate->second;
+      command.original_command = command.candidate ? stmt.get() : nullptr;
       region.push_back(std::move(command));
     }
     return true;
@@ -394,6 +528,7 @@ class RegionalProgram {
 struct PlanPair {
   QueryQueues baseline;
   QueryQueues candidate;
+  bool opaque = false;
 };
 
 using States = std::vector<PlanPair>;
@@ -406,7 +541,7 @@ class RegionalProof {
   bool Accepts(const Region& program, bool scalar_serial) {
     States exits{{QueryQueues(scalar_serial), QueryQueues(scalar_serial)}};
     return Transfer(program, exits, 0) && std::all_of(exits.begin(), exits.end(), [](const auto& state) {
-             return state.baseline.AllConsumed() && state.candidate.AllConsumed();
+             return state.opaque || (state.baseline.AllConsumed() && state.candidate.AllConsumed());
            });
   }
 
@@ -428,6 +563,14 @@ class RegionalProof {
         case RegionOp::Kind::Repeat:
           if (!Repeat(op, states, first_visits)) return false;
           break;
+        case RegionOp::Kind::Opaque:
+          for (auto& state : states) {
+            if (!state.opaque && !state.baseline.SameState(state.candidate)) {
+              return false;
+            }
+            state.opaque = true;
+          }
+          break;
       }
     }
     return true;
@@ -437,6 +580,12 @@ class RegionalProof {
     const auto& step = op.step;
     const auto removed = removed_ | (removed_on_first_visit_ & first_visits);
     for (auto& state : states) {
+      if (state.opaque) {
+        if (removed & op.candidate) {
+          return false;
+        }
+        continue;
+      }
       if (step.kind == StepKind::Payload && state.baseline.IssuePrefix(step.direction.second) !=
                                                 state.candidate.IssuePrefix(step.direction.second)) {
         return false;
@@ -457,6 +606,7 @@ class RegionalProof {
       States added;
       for (auto& state : pending) {
         auto key = QueryQueues::Canonicalize(state.baseline, state.candidate);
+        key.push_back(state.opaque);
         if (!keys_.insert(std::move(key)).second) continue;
         if (keys_.size() > kRegionalStateLimit) return false;
         values_.push_back(state);
@@ -486,7 +636,8 @@ class RegionalProof {
 
   bool Repeat(const RegionOp& loop, States& states, uint32_t first_visits) {
     auto skipped = loop.may_skip ? states : States{};
-    if (!Transfer(loop.body, states, first_visits | loop.first_visit_candidates)) return false;
+    const auto& first_body = loop.first_body ? *loop.first_body : loop.body;
+    if (!Transfer(first_body, states, first_visits | loop.first_visit_candidates)) return false;
     StateSet exits;
     if (!exits.Include(states)) return false;
     if (!loop.at_most_one) {
@@ -511,8 +662,17 @@ class RemoveHandoffCommands : public SyncStatementMutator {
   size_t RemovedSites() const { return removed_sites_; }
   size_t GuardedSites() const { return guarded_sites_; }
   size_t GuardNodes() const { return guards_ * kFirstVisitGuardNodes; }
+  std::map<const ForStmt*, const ForStmt*> rewritten_loops;
 
  protected:
+  StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
+    auto rewritten = SyncStatementMutator::VisitStmt_(loop);
+    if (rewritten != loop) {
+      rewritten_loops.emplace(loop.get(), As<ForStmt>(rewritten).get());
+    }
+    return rewritten;
+  }
+
   StmtPtr VisitStmt_(const SeqStmtsPtr& sequence) override {
     std::vector<StmtPtr> preserved;
     preserved.reserve(sequence->stmts_.size());
@@ -584,8 +744,12 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   };
   std::vector<Candidate> candidates;
   for (const auto& handoff : handoffs) {
+    const auto available = kReplayCandidateLimit - candidates.size();
+    if (!available) break;
+    // Oversized entries stay in the replay as ordinary physical commands.
+    if (handoff.commands.size() > 2 * available) continue;
     auto units = ReadHandoff(handoff.commands, core);
-    if (units.size() > kReplayCandidateLimit - candidates.size()) return;
+    if (units.size() > available) continue;
     for (auto& unit : units) candidates.push_back({std::move(unit), handoff.repeated_parent});
   }
   if (candidates.empty()) return;
@@ -606,10 +770,28 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
     return;
   }
 
+  // A command inside an opaque or pruned subtree was not replayed. Its
+  // removal is unavailable even if every other comparison succeeds.
+  const auto inspected = program.InspectedCommands();
+  uint32_t eligible = 0;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto& commands = candidates[i].commands;
+    if (std::all_of(commands.begin(), commands.end(), [&](const StmtPtr& stmt) {
+          return inspected.count(stmt.get()) != 0;
+        })) {
+      eligible |= uint32_t{1} << i;
+    }
+  }
+  eligible &= ~program.hidden_candidates;
+  if (!eligible) return;
+
   // Try removing the full handoff and all-but-one before greedy removal.
   // Redundant services can depend on each other as a group.
-  const auto all = (uint64_t{1} << candidates.size()) - 1;
+  const auto all = eligible;
   const auto accepts = [&](uint32_t mask, uint32_t first = 0) {
+    if ((mask | first) & ~eligible) {
+      return false;
+    }
     size_t removed_pairs = 0;
     for (size_t i = 0; i < candidates.size(); ++i) {
       if ((mask & (uint32_t{1} << i)) && candidates[i].commands.size() == 2) ++removed_pairs;
@@ -621,14 +803,18 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   auto removed = static_cast<uint32_t>(all);
   if (!accepts(removed)) {
     for (size_t i = 0; i < candidates.size(); ++i) {
-      removed = static_cast<uint32_t>(all) ^ (uint32_t{1} << i);
+      const auto bit = uint32_t{1} << i;
+      if (!(eligible & bit)) continue;
+      removed = all & ~bit;
       if (accepts(removed)) break;
       removed = 0;
     }
   }
   if (!removed) {
     for (size_t i = candidates.size(); i-- > 0;) {
-      const auto trial = removed | (uint32_t{1} << i);
+      const auto bit = uint32_t{1} << i;
+      if (!(eligible & bit)) continue;
+      const auto trial = removed | bit;
       if (accepts(trial)) removed = trial;
     }
   }
@@ -636,7 +822,7 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   auto guard_budget = guard_node_limit / kFirstVisitGuardNodes;
   for (size_t i = 0; i < candidates.size() && guard_budget; ++i) {
     const auto bit = uint32_t{1} << i;
-    if ((removed & bit) || !candidates[i].repeated_parent) continue;
+    if (!(eligible & bit) || (removed & bit) || !candidates[i].repeated_parent) continue;
     if (accepts(removed, first_only | bit)) {
       first_only |= bit;
       --guard_budget;
@@ -674,6 +860,86 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   result.wait_sites -= removed_pairs;
   result.barrier_sites -= removed_barriers;
   result.schedule_control_growth_debit += rewrite.GuardNodes();
+}
+
+void ReduceClosedPrefixAcks(PhysicalSyncRealization& result, const std::string& target,
+                            const std::vector<std::array<StmtPtr, 2>>& acks,
+                            const SyncControlRangeProver& prover,
+                            std::vector<HandoffEntry>& handoffs,
+                            std::map<const ForStmt*, HandoffLoop>& loops) {
+  if (acks.empty()) return;
+  const auto& contract = backend::RequireLocalSyncExecutionContract(target);
+  if (!contract.set_completes_source_prefix || !contract.wait_consumes_before_advance) return;
+  const auto body = As<SeqStmts>(result.function->body_);
+  if (!body) return;
+
+  std::map<const Stmt*, uint32_t> bits;
+  const auto count = std::min(acks.size(), kReplayCandidateLimit);
+  for (size_t i = 0; i < count; ++i) {
+    for (const auto& command : acks[i]) {
+      if (!bits.emplace(command.get(), uint32_t{1} << i).second) return;
+    }
+  }
+  const std::map<const ForStmt*, HandoffLoop> no_loops;
+  const std::map<const ForStmt*, uint32_t> no_visit_candidates;
+  RegionalProgram program(result.function->func_type_, target, bits, no_loops, no_visit_candidates, &prover);
+  if (!program.Build(body) || program.has_opaque) return;
+
+  uint32_t eligible = 0;
+  const auto inspected = program.InspectedCommands();
+  for (size_t i = 0; i < count; ++i) {
+    if (inspected.count(acks[i][0].get()) && inspected.count(acks[i][1].get())) {
+      eligible |= uint32_t{1} << i;
+    }
+  }
+  if (!eligible) return;
+  const auto accepts = [&](uint32_t proposed) {
+    return RegionalProof(proposed, 0).Accepts(program.region, contract.scalar_prefix_serialized);
+  };
+  auto removed = eligible;
+  if (!accepts(removed)) {
+    removed = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const auto bit = uint32_t{1} << i;
+      if ((eligible & bit) && accepts(removed | bit)) removed |= bit;
+    }
+  }
+  if (!removed) return;
+
+  size_t removed_pairs = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (removed & (uint32_t{1} << i)) ++removed_pairs;
+  }
+  const std::map<const Stmt*, const ForStmt*> no_guards;
+  RemoveHandoffCommands rewrite(bits, removed, no_guards);
+  const auto reduced = rewrite.VisitStmt(body);
+  if (rewrite.RemovedSites() != 2 * removed_pairs || removed_pairs > result.set_sites ||
+      removed_pairs > result.wait_sites) {
+    return;
+  }
+  auto function = MutableCopy(result.function);
+  function->body_ = reduced;
+  result.function = std::move(function);
+  result.set_sites -= removed_pairs;
+  result.wait_sites -= removed_pairs;
+  result.closed_prefix_removed_ack_pairs += removed_pairs;
+
+  // Subsequent payload-preserving handoff reduction must start from this
+  // schedule. It cannot assume completion from the removed acknowledgments.
+  for (const auto& [before, after] : rewrite.rewritten_loops) {
+    if (auto fact = loops.extract(before); !fact.empty()) {
+      fact.key() = after;
+      loops.insert(std::move(fact));
+    }
+  }
+  for (auto& handoff : handoffs) {
+    auto& commands = handoff.commands;
+    commands.erase(std::remove_if(commands.begin(), commands.end(), [&](const StmtPtr& command) {
+                     const auto bit = bits.find(command.get());
+                     return bit != bits.end() && (bit->second & removed);
+                   }),
+                   commands.end());
+  }
 }
 
 }  // namespace pypto::ir::sync

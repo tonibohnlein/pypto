@@ -53,7 +53,10 @@ def compare(body, cuts, environments=({},)):
     return after
 
 
-@pytest.mark.parametrize("start,stop,step", [(0, 4, 1), (7, 23, 5), (-9, 4, 3)])
+@pytest.mark.parametrize(
+    ("start", "stop", "step"),
+    [(0, 4, 1), (7, 23, 5), (-9, 4, 3), (2**63 - 12, 2**63 - 3, 3), (-(2**63), -(2**63) + 12, 5)],
+)
 def test_first_last_commands_keep_nonunit_original_lattice_and_group_order(start, stop, step):
     i = variable("i")
     a, b = payload(), payload()
@@ -321,3 +324,26 @@ def test_constant_arms_preserve_independent_frozen_scalar_bindings(already_joine
     assert original.trace == revised.trace
     if not already_joined:
         assert revised.counts["conditions"] < original.counts["conditions"]
+
+
+@pytest.mark.parametrize("variation", ["id", "barrier", "order"])
+def test_launch_arms_with_same_phase_keep_distinct_commands(variation):
+    block, i = variable("block"), variable("i")
+    before = seq(command(1), command(2))
+    barrier = ir.EvalStmt(
+        ir.Call(ir.get_op("system.bar_m"), [], {"core_type": "aic"}, ir.VoidType(), SPAN), SPAN
+    )
+    after = {
+        "id": seq(command(3), command(2)),
+        "barrier": seq(command(1), barrier, command(2)),
+        "order": seq(command(2), command(1)),
+    }[variation]
+    phase = eq(i, 1)
+    result = testing.emit_sync_command_cases(
+        block, [(0, 7)], [(0, 3, guarded(phase, before)), (4, 7, guarded(phase, after))]
+    )
+    for worker in range(8):
+        for visit in (0, 1, 2):
+            env = {block: worker, i: visit}
+            expected = evaluate(guarded(phase, before if worker < 4 else after), env)
+            assert evaluate(result, env).trace == expected.trace

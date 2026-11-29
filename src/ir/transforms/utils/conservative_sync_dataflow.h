@@ -29,6 +29,7 @@
 #include "pypto/ir/stmt.h"
 #include "src/ir/transforms/utils/conservative_sync_completion.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
+#include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 
 namespace pypto::ir::sync {
@@ -168,6 +169,11 @@ struct ConservativeGuardedCapture {
   PipeType destination;
 };
 
+struct ConservativeGuardedService {
+  PipeType source;
+  ExprPtr condition;
+};
+
 struct ConservativeSyncSite {
   StmtPtr cut;  // Original statement, immediately before its payload call.
   CallPtr operation;
@@ -191,6 +197,27 @@ struct ConservativeSyncSite {
   std::optional<ConservativePrefixCapture> precise_capture;
   // A first-visit handoff whose guard guarantees that the receiver executes.
   std::optional<ConservativeGuardedCapture> guarded_capture;
+  // Pairs guarded at the original payload cut, with each token scoped to its guard.
+  std::vector<ConservativeGuardedService> guarded_services{};
+};
+
+// A static issue can be the first conflict on a reaching slot history.
+// Prefixes describe completion of work that preceded this child invocation.
+struct ConservativeChildUse {
+  size_t site;
+  StmtPtr cut;
+  PipeType destination;
+  ConservativeAccessSet effects;
+  PipeMask acquired;
+  PipeMask incoming_pending = 0;  // Populated for diagnostic requests.
+};
+
+struct ConservativeChildBoundary {
+  std::vector<ConservativeChildUse> uses;
+  ConservativeAccessSet exit_effects;
+  std::array<PipeMask, kPhysicalPipeCount> entry_delivered{};  // source -> exit destinations
+  bool may_skip = true;
+  bool qualified = false;
 };
 
 struct ConservativeSyncChildEntry {
@@ -206,6 +233,8 @@ struct ConservativeSyncChildEntry {
   size_t window_begin = 0;
   size_t window_end = 0;
   std::optional<InlineExactSubBlock> inline_subblock;
+  ConservativeChildBoundary boundary{};
+  std::vector<std::pair<PipeType, PipeType>> rearm_services{};
   bool IsSubblockSlice() const { return static_cast<bool>(window_seq); }
 };
 
@@ -251,6 +280,7 @@ class ConservativeSyncAnalysis {
   bool HasIncomingDiagnostics() const { return incoming_diagnostics_; }
   bool SuppliedDisjointGM() const { return disjoint_gm_; }
   bool HasRefreshKill() const { return refresh_kill_; }
+  const std::optional<RotatingPrefixCapturePlan>& RotatingCaptures() const { return captures_; }
 
  private:
   friend ConservativeSyncAnalysis AnalyzeConservativeSync(
@@ -262,7 +292,8 @@ class ConservativeSyncAnalysis {
                            ConservativeAccessSet exit, ConservativeSyncCost cost,
                            std::vector<ConservativeSyncChildEntry> children,
                            std::vector<ConservativeStorageDomain> domains, bool incoming_diagnostics,
-                           bool disjoint_gm, bool refresh_kill, AutomaticSyncChildren selection)
+                           bool disjoint_gm, bool refresh_kill, AutomaticSyncChildren selection,
+                           std::optional<RotatingPrefixCapturePlan> captures)
       : function_(std::move(function)),
         sites_(std::move(sites)),
         exit_(std::move(exit)),
@@ -272,7 +303,8 @@ class ConservativeSyncAnalysis {
         incoming_diagnostics_(incoming_diagnostics),
         disjoint_gm_(disjoint_gm),
         refresh_kill_(refresh_kill),
-        selection_(std::move(selection)) {}
+        selection_(std::move(selection)),
+        captures_(std::move(captures)) {}
   FunctionPtr function_;
   std::vector<ConservativeSyncSite> sites_;
   ConservativeAccessSet exit_;
@@ -283,6 +315,7 @@ class ConservativeSyncAnalysis {
   bool disjoint_gm_;
   bool refresh_kill_;
   AutomaticSyncChildren selection_;
+  std::optional<RotatingPrefixCapturePlan> captures_;
 };
 
 // May-dataflow over the original structured IR with certified full-overwrite KILL

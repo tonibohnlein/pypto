@@ -1001,6 +1001,8 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
   }
   out.root_id = view->root_id;
   out.byte_hull = view->byte_hull;
+  out.writes_full_view = IsFullOverwriteOpOperand(call, mode, space, operand) &&
+                         HasFullStaticValidShape(view->type) && !IsDynamicValidTouched(operand.get());
   out.slot_fiber = view->slot_fiber;
   out.fiber = view->fiber;
 

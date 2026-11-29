@@ -238,17 +238,18 @@ def test_dynamic_coordinate_guard_does_not_use_placeholder_zero():
         apply(passes.lower_sync, modified)
 
 
-def block_resident(blocks=10, stop=9, step=10):
+def block_resident(blocks=10, stop=9, step=10, start_offset=0):
     original = resident_pipeline_tree(2, 2, 1)
     span = original.span
     parameter = ir.Var("unused_start", ir.ScalarType(ir.DataType.INDEX), span)
     block_var = ir.Var("block", parameter.type, span)
+    start_var = ir.Var("start", parameter.type, span) if start_offset else block_var
     assert isinstance(original.body, ir.SeqStmts)
     outer = cast(ir.SeqStmts, original.body).stmts[-2]
     assert isinstance(outer, ir.ForStmt)
     dynamic = ir.ForStmt(
         outer.loop_var,
-        block_var,
+        start_var,
         ir.ConstInt(stop, ir.DataType.INDEX, span),
         ir.ConstInt(step, ir.DataType.INDEX, span),
         [],
@@ -259,13 +260,19 @@ def block_resident(blocks=10, stop=9, step=10):
     definition = ir.AssignStmt(
         block_var, ir.Call(ir.get_op("buffer.get_block_idx"), [], block_var.type, span), span
     )
+    definitions = [definition]
+    if start_offset:
+        shifted = ir.Add(
+            block_var, ir.ConstInt(start_offset, ir.DataType.INDEX, span), ir.DataType.INDEX, span
+        )
+        definitions.append(ir.AssignStmt(start_var, shifted, span))
     function = ir.Function(
         original.name,
         [*zip(original.params, original.param_directions), parameter],
         original.return_types,
         ir.SeqStmts(
             [
-                definition,
+                *definitions,
                 *cast(ir.SeqStmts, original.body).stmts[:-2],
                 dynamic,
                 cast(ir.SeqStmts, original.body).stmts[-1],
@@ -308,6 +315,31 @@ def test_block_dependent_start_requires_uniform_activation(blocks):
                 {len(function.params) - 1: 0},
                 block=block,
             )
+
+
+@pytest.mark.parametrize("offset", [0, 2**63 - 25], ids=["block-coordinate", "near-index-limit"])
+def test_block_phase_guards_keep_zero_or_one_visit(offset):
+    function, program = block_resident(13, offset + 11, 13, start_offset=offset)
+    logical = apply(passes.insert_sync, program)
+    physical = apply(passes.lower_sync, logical)
+    worker_body = worker(physical, function.name)
+    assert not worker_body.attrs.get("autosync_fallback_reason")
+    for block in range(13):
+        check(
+            function,
+            worker(logical, function.name),
+            worker_body,
+            {len(function.params) - 1: 0},
+            block=block,
+        )
+
+
+def test_block_phase_guards_leave_unsupported_strides_to_original_route():
+    _, program = block_resident(13, 11, 3)
+    # This start domain spans several strides, beyond the launch partition
+    # proof used by phase sharing. The explicit insertion route still refuses.
+    with pytest.raises(ValueError, match="start range narrower than one loop stride"):
+        apply(passes.insert_sync, program)
 
 
 def test_parameterized_gemm_token_size_is_trip_compact():

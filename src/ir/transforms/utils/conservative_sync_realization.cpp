@@ -133,7 +133,8 @@ class Insert : public IRMutator {
                                                       std::nullopt, std::vector<VarPtr>{}, span);
         capture = capture ? SeqStmts::Flatten({capture, guarded}, span) : StmtPtr(guarded);
       }
-      Wrap(site.cut, services, nullptr, post, phased, capture, wait == waits.end() ? nullptr : wait->second);
+      Wrap(site.cut, services, nullptr, post, phased, capture, wait == waits.end() ? nullptr : wait->second,
+           site.guarded_services);
     }
     for (const auto& entry : analysis.ChildEntries()) {
       if (entry.inline_subblock) {
@@ -260,7 +261,8 @@ class Insert : public IRMutator {
 
   void Wrap(const StmtPtr& cut, const std::vector<std::pair<PipeType, PipeType>>& services,
             StmtPtr retained = nullptr, std::optional<std::pair<PipeType, PipeType>> post = std::nullopt,
-            StmtPtr phased = nullptr, StmtPtr record = nullptr, StmtPtr wait = nullptr) {
+            StmtPtr phased = nullptr, StmtPtr record = nullptr, StmtPtr wait = nullptr,
+            const std::vector<ConservativeGuardedService>& guarded = {}) {
     std::vector<StmtPtr> statements;
     if (const auto recipe = As<SeqStmts>(retained)) {
       CHECK(!recipe->stmts_.empty()) << "Eventful child recipe has no whole invocation";
@@ -273,7 +275,18 @@ class Insert : public IRMutator {
       if (release != release_waits_.end()) {
         Wait(release->second, destination, statements, cut->span_);
       } else {
-        AppendPair(source, destination, statements, cut->span_);
+        const auto service = std::find_if(guarded.begin(), guarded.end(), [&](const auto& guarded_service) {
+          return guarded_service.source == source;
+        });
+        if (service == guarded.end()) {
+          AppendPair(source, destination, statements, cut->span_);
+        } else {
+          std::vector<StmtPtr> pair;
+          AppendPair(source, destination, pair, cut->span_);
+          statements.push_back(std::make_shared<IfStmt>(service->condition,
+                                                        SeqStmts::Flatten(std::move(pair), cut->span_),
+                                                        std::nullopt, std::vector<VarPtr>{}, cut->span_));
+        }
       }
     }
     if (phased) statements.push_back(std::move(phased));

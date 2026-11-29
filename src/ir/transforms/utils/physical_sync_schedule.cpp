@@ -234,7 +234,7 @@ class AssignedRegionSchedule {
   const std::vector<AssignedSyncCase> cases;
   std::shared_ptr<GuardDomainArena> arena = std::make_shared<GuardDomainArena>();
   std::vector<AssignedCut> cuts;
-  std::map<const ForStmt*, LoopBoundaryDomain> loop_boundaries;
+  LoopBoundaryDomains loop_boundaries;
   AssignedRegionSchedule(FunctionPtr function, std::vector<AssignedSyncCase> supplied)
       : owner(std::move(function)),
         block(!supplied.empty() && supplied.front().input && supplied.front().input->invocation_coordinate
@@ -253,20 +253,19 @@ class AssignedRegionSchedule {
           << "Assigned cases disagree on their invocation coordinate owner";
       if (cases.size() > 1 && input.block_bounds) {
         for (const auto& segment : input.segments) {
-          // CutDomains uses the innermost lexical loop. A payload in an
-          // outer loop's own body has a segment whose frame path ends there.
-          if (segment.nested_frames.empty()) continue;
-          const auto& frame = segment.nested_frames.back();
-          if (!frame.count || !As<Var>(frame.start_expression) ||
-              frame.start_expression != frame.loop->start_)
-            continue;
-          auto& domain = loop_boundaries[frame.loop.get()];
-          domain.loop = frame.loop;
-          if (domain.cases.empty() || domain.cases.back().blocks != *input.block_bounds) {
-            domain.cases.push_back({*input.block_bounds, frame.count});
-          } else {
-            INTERNAL_CHECK_SPAN(domain.cases.back().count == frame.count, frame.loop->span_)
-                << "Inconsistent trip count for the same original loop and launch case";
+          for (const auto& frame : segment.nested_frames) {
+            if (!frame.count || !As<Var>(frame.start_expression) ||
+                frame.start_expression != frame.loop->start_) {
+              continue;
+            }
+            auto& domain = loop_boundaries[frame.loop.get()];
+            domain.loop = frame.loop;
+            if (domain.cases.empty() || domain.cases.back().blocks != *input.block_bounds) {
+              domain.cases.push_back({*input.block_bounds, frame.count});
+            } else {
+              INTERNAL_CHECK_SPAN(domain.cases.back().count == frame.count, frame.loop->span_)
+                  << "Inconsistent trip count for the same original loop and launch case";
+            }
           }
         }
       }
@@ -961,10 +960,11 @@ CutInventory LowerScheduleCuts(const AssignedRegionSchedule& schedule, const Cut
     for (const auto& item : cut->after_cases) RequireCommandScope({item.body}, *cut->predicate_scope, work);
     const auto loop = schedule.loop_boundaries.find(facts.enclosing_loop);
     const auto* boundary_domain = !phase && loop != schedule.loop_boundaries.end() ? &loop->second : nullptr;
+    const auto* phase_domains = phase ? nullptr : &schedule.loop_boundaries;
     cut->before = ScheduleCommandCases(block, facts.domain, cut->before_cases, work, schedule.owner->span_,
-                                       facts.uniform_variables, schedule.arena, boundary_domain);
+                                       facts.uniform_variables, schedule.arena, boundary_domain, phase_domains);
     cut->after = ScheduleCommandCases(block, facts.domain, cut->after_cases, work, schedule.owner->span_,
-                                      facts.uniform_variables, schedule.arena, boundary_domain);
+                                      facts.uniform_variables, schedule.arena, boundary_domain, phase_domains);
     RequireCommandScope(cut->before, *cut->predicate_scope, work);
     RequireCommandScope(cut->after, *cut->predicate_scope, work);
   }

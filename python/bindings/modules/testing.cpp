@@ -824,6 +824,7 @@ nb::dict DescribePhysicalSync(const ir::sync::PhysicalSyncRealization& result) {
   out["shared_composed_guard_sites"] = result.shared_composed_guard_sites;
   out["control_statement_visits"] = result.control_statement_visits;
   out["closed_prefix_suffix_visits"] = result.closed_prefix_suffix_visits;
+  out["closed_prefix_removed_ack_pairs"] = result.closed_prefix_removed_ack_pairs;
   out["simplified_guard_sites"] = result.simplified_guard_sites;
   out["shared_control_values"] = result.shared_control_values;
   out["cut_domain_interval_visits"] = result.cut_domain_interval_visits;
@@ -1726,6 +1727,23 @@ void BindTesting(nb::module_& m) {
           entry["effects"] = facts(child.effects);
           entry["services"] = child.services;
           entry["required_services"] = child.required_services;
+          entry["entry_qualified"] = child.boundary.qualified;
+          entry["may_skip"] = child.boundary.may_skip;
+          entry["rearm_services"] = child.rearm_services;
+          entry["exit_effects"] = facts(child.boundary.qualified ? child.boundary.exit_effects : child.effects);
+          entry["exit_delivered"] = child.boundary.entry_delivered;
+          entry["exit_post_write_safe"] = child.completion.post_write_safe;
+          nb::list uses;
+          for (const auto& use : child.boundary.uses) {
+            nb::dict row;
+            row["cut"] = use.cut;
+            row["pipe"] = use.destination;
+            row["effects"] = facts(use.effects);
+            row["acquired_mask"] = use.acquired;
+            row["pending_mask"] = use.incoming_pending;
+            uses.append(row);
+          }
+          entry["entry_uses"] = uses;
           child_entries.append(entry);
         }
         result["children"] = child_entries;

@@ -378,7 +378,9 @@ def analyze_conservative_sync(
     the payload on later visits. empty_entry_source_pipes runs on every visit
     and captures an empty prefix on the first. The remaining sources run at
     the payload cut. An optional post_destination receives this pipe's
-    completion immediately after the payload.
+    completion immediately after the payload. Retained children report the
+    static entry uses, guaranteed incoming deliveries, possible skipped visits,
+    outgoing storage effects and protected directional rearm services.
     """
     ...
 

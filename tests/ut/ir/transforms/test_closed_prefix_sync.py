@@ -1553,3 +1553,182 @@ def test_interleaved_loop_records_require_return_ack_and_reviewer_probes():
     assert cost["retained_facts"] == 4 * 512
     assert cost["conflict_queries"] == 4 * 512
     assert cost["incoming_diagnostic_facts"] == 0
+
+
+def first_visit_transactions(mode):
+    """Build nested transactions with independently controlled return cuts."""
+    source, destination = PIPES[:2]
+    services = Services()
+    ty = ir.ScalarType(ir.DataType.INDEX)
+    outer = ir.Var("outer", ty, SPAN)
+    inner = ir.Var("inner", ty, SPAN)
+    first = ir.Var("first", ty, SPAN)
+    count = ir.Var("count", ty, SPAN)
+    limit = ir.Var("limit", ty, SPAN)
+    active = ir.Var("active", ir.ScalarType(ir.DataType.BOOL), SPAN)
+    relay = ir.Var("relay", ir.ScalarType(ir.DataType.BOOL), SPAN)
+
+    def transfer(start, stop):
+        return services.closed(start, stop)[:2]
+
+    def branch(condition, body, alternate=None):
+        return ir.IfStmt(condition, seq(*body), seq(*alternate) if alternate else None, [], SPAN)
+
+    def loop(iv, start, stop, body):
+        return ir.ForStmt(iv, start, stop, ci(1), [], seq(*body, ir.YieldStmt([], SPAN)), [], SPAN)
+
+    forward = transfer(source, destination)
+    reverse = transfer(destination, source)
+    tail = reverse
+    other = None
+    predicate = ir.Eq(inner, first, ir.DataType.BOOL, SPAN)
+    if mode in ("siblings", "siblings-skipped"):
+        relay_condition = predicate if mode == "siblings" else relay
+        forward = [
+            *forward,
+            branch(relay_condition, transfer(destination, source)),
+            *transfer(source, destination),
+        ]
+    elif mode == "skipped-relay":
+        tail = [branch(relay, reverse)]
+    elif mode == "early-capture":
+        forward = [forward[0], reverse[0], forward[1], reverse[1]]
+        tail = []
+    elif mode == "recurring-else":
+        other = transfer(source, destination)
+    # Keep the parameter bounds symbolic. The physical proof should summarize
+    # arbitrarily many first and recurring visits instead of expanding them.
+    middle = loop(inner, first, limit, [branch(predicate, forward, other)])
+    keep_visit = ir.Ne(ir.FloorMod(outer, ci(3), ir.DataType.INDEX, SPAN), ci(1), ir.DataType.BOOL, SPAN)
+    enabled = ir.And(active, keep_visit, ir.DataType.BOOL, SPAN)
+    outer_loop = loop(outer, ci(0), count, [branch(enabled, [middle, *tail])])
+    function = ir.Function(
+        "first_visit_transactions",
+        [count, first, limit, active, relay],
+        [],
+        seq(outer_loop, ir.ReturnStmt([], SPAN)),
+        SPAN,
+        ir.FunctionType.AIV,
+        attrs={"autosync_analysis_policy": "conservative_prefix"},
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    return function
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["outer-relay", "siblings", "siblings-skipped", "skipped-relay", "early-capture", "recurring-else"],
+)
+def test_ack_omission_checks_feasible_publications(mode):
+    logical = first_visit_transactions(mode)
+    bounds = {0: (0, 2**30), 1: (1, 3), 2: (4, 2**30)}
+    eligible = [0, 2, 3, 5]
+    baseline = testing.lower_sync_schedule(logical, parameter_bounds=bounds, eligible_ids=eligible)
+    result = testing.lower_sync_schedule(
+        logical, parameter_bounds=bounds, eligible_ids=eligible, complete_invocation=True
+    )
+    (case,) = result["physical_cases"]
+    omitted = case["closed_prefix_removed_ack_pairs"]
+    assert (
+        omitted
+        == {
+            "outer-relay": 2,
+            "siblings": 3,
+            "siblings-skipped": 2,
+            "skipped-relay": 1,
+            "early-capture": 0,
+            "recurring-else": 1,
+        }[mode]
+    )
+    assert baseline["set_sites"] - result["set_sites"] == omitted
+    assert baseline["wait_sites"] - result["wait_sites"] == omitted
+    for outer, start, end, active, relay in product((0, 1, 4), (1,), (4,), (False, True), (False, True)):
+        before, after = check_closed_commands(
+            baseline["function"],
+            result["function"],
+            {0: outer, 1: start, 2: end, 3: active, 4: relay},
+            eligible,
+            compare_commands=False,
+        )
+        executed = sum(active and i % 3 != 1 for i in range(outer))
+        if executed > 1:
+            assert after.reuses
+        if not executed:
+            assert not before.publications and not after.publications
+        elif mode == "skipped-relay" and not relay:
+            # Every first visit still needs its own reverse acknowledgment.
+            assert len(after.publications) == len(before.publications) == 2 * executed
+        else:
+            assert len(before.publications) - len(after.publications) == omitted * executed
+
+    if mode in ("siblings", "siblings-skipped"):
+        outer_loop = result["function"].body.stmts[0]
+        middle = outer_loop.body.stmts[0].then_body.stmts[0]
+        first_visit = middle.body.stmts[0].then_body.stmts
+        forward_ids = [
+            statement.expr.kwargs["event_id"]
+            for statement in first_visit
+            if isinstance(statement, ir.EvalStmt)
+            and statement.expr.op.name == opname("system.set_flag")
+            and statement.expr.kwargs["src_pipe"] == int(PIPES[0])
+            and statement.expr.kwargs["dst_pipe"] == int(PIPES[1])
+        ]
+        assert len(forward_ids) == 2 and forward_ids[0] == forward_ids[-1]
+        if mode == "siblings-skipped":
+            # Dropping the first sibling's retained ACK lets the second
+            # publication overtake the previous consuming wait.
+            acknowledgment = first_visit[2:4]
+            assert [stmt.expr.op.name for stmt in acknowledgment] == [
+                opname("system.set_flag"),
+                opname("system.wait_flag"),
+            ]
+
+            class RemoveRequiredAck(ir.IRMutator):
+                def visit_eval_stmt(self, stmt):
+                    return seq() if stmt in acknowledgment else stmt
+
+            illegal = RemoveRequiredAck().visit_function(result["function"])
+            with pytest.raises(AssertionError, match="consumption does not precede republication"):
+                ClosedCommands(illegal, {0: 1, 1: 1, 2: 4, 3: True, 4: False}, eligible).run()
+
+
+def test_ack_omission_single_trip_and_one_id():
+    source, destination = PIPES[:2]
+    iv = ir.Var("only_visit", ir.ScalarType(ir.DataType.INDEX), SPAN)
+    first = ir.ForStmt(
+        iv,
+        ci(0),
+        ci(1),
+        ci(1),
+        [],
+        seq(*Services().closed(source, destination)[:2], ir.YieldStmt([], SPAN)),
+        [],
+        SPAN,
+    )
+    logical = ir.Function(
+        "terminal_ack",
+        [],
+        [],
+        seq(first, ir.ReturnStmt([], SPAN)),
+        SPAN,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    baseline = testing.lower_sync_schedule(logical, eligible_ids=[0])
+    result = testing.lower_sync_schedule(logical, eligible_ids=[0], complete_invocation=True)
+    assert result["physical_cases"][0]["closed_prefix_removed_ack_pairs"] == 1
+    _, actual = check_closed_commands(
+        baseline["function"], result["function"], {}, [0], compare_commands=False
+    )
+    assert len(actual.publications) == len(actual.acquisitions) == 1
+    assert not actual.reuses
+
+    # Omission is a post-allocation certificate. With only one ID per
+    # direction the recurring candidate initially has no legal allocation.
+    with pytest.raises(ValueError, match="role reservation unavailable"):
+        testing.lower_sync_schedule(
+            first_visit_transactions("outer-relay"),
+            parameter_bounds={0: (0, 2**30), 1: (1, 3), 2: (4, 2**30)},
+            eligible_ids=[0],
+            complete_invocation=True,
+        )

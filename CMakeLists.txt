@@ -136,6 +136,8 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/sync_boundary_graph.cpp
     src/ir/transforms/utils/token_sync_lowering.cpp
     src/ir/transforms/utils/closed_prefix_sync.cpp
+    src/ir/transforms/utils/rotating_prefix_sync.cpp
+    src/ir/transforms/utils/rotating_prefix_selection.cpp
     src/ir/transforms/utils/sync_footprint_resolver.cpp
     src/ir/transforms/utils/sync_loop_trip_proof.cpp
     src/ir/transforms/utils/sync_matrix_byte_geometry.cpp

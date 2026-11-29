@@ -10,18 +10,35 @@
 """Check completion and consuming event lifetimes across retained child loops."""
 
 import pytest
+import torch
 from pypto import ir, passes, testing
 
 from .sync_closed_command_oracle import check_closed_commands
 from .sync_matmul_oracle import sequence_stmts
 from .test_closed_prefix_sync import Services, ci
+from .test_tilelang_gemm_sync import (
+    aic_function,
+    jit_tilelang_gate_up_seq_gemm,
+    lower_jit,
+    specialize_launch_bounds,
+)
 from .test_vec_sync_analysis import vec_fixture
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
 @pytest.mark.parametrize(
-    "mode", ["concrete", "unknown_guard", "reuse", "nested", "nested_reuse", "nested_iv_guard"]
+    "mode",
+    [
+        "concrete",
+        "unknown_guard",
+        "reuse",
+        "nested",
+        "nested_reuse",
+        "nested_iv_guard",
+        "budget",
+        "opaque_sibling",
+    ],
 )
 def test_retained_region_handoff_preserves_selected_payload_order(mode):
     original = vec_fixture(operation="buffer.abs")
@@ -93,13 +110,29 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
         first = optional_work(ir.Var("producer_work", worker.type, span), 2, [first])
         successor = [optional_work(iv, 2 if mode == "nested_iv_guard" else 1, successor)]
     statements = [*allocations, first, *successor]
-    if mode == "unknown_guard":
+    if mode == "budget":
+        later_compute = ir.EvalStmt(
+            ir.Call(compute.expr.op, compute.expr.args, compute.expr.type, span), span
+        )
+        statements.extend(services.closed(output, consumer))
+        for _ in range(33):
+            statements.extend(services.closed(consumer, consumer))
+        statements.append(region("over_budget", later_compute))
+    if mode in ("unknown_guard", "opaque_sibling"):
         coordinate = ir.Var("caller_coordinate", ir.ScalarType(ir.DataType.INDEX), span)
         parameters.append((coordinate, ir.ParamDirection.In))
         # A proof must not use x < x+1 as an identity without a bound on x.
         successor = ir.Add(coordinate, ci(1), ir.DataType.INDEX, span)
         guard = ir.Lt(coordinate, successor, ir.DataType.BOOL, span)
-        statements.append(ir.IfStmt(guard, ir.SeqStmts([], span), None, [], span))
+        if mode == "opaque_sibling":
+            # This sibling carries a scalar out through a control join. The
+            # physical proof cannot model it, but can audit safe preceding work.
+            result = ir.Var("sibling_result", coordinate.type, span)
+            statements.append(
+                ir.IfStmt(guard, ir.YieldStmt([ci(0)], span), ir.YieldStmt([ci(1)], span), [result], span)
+            )
+        else:
+            statements.append(ir.IfStmt(guard, ir.SeqStmts([], span), None, [], span))
     logical = ir.Function(
         original.name,
         parameters,
@@ -126,7 +159,7 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
     def handoff(function):
         body = successor_body(function)
         loops = [i for i, stmt in enumerate(body) if isinstance(stmt, ir.ForStmt)]
-        first, last = (-1, loops[0]) if nested else loops
+        first, last = (-1, loops[0]) if nested else loops[:2]
         commands = []
         for stmt in body[first + 1 : last]:
             assert isinstance(stmt, ir.EvalStmt) and isinstance(stmt.expr, ir.Call)
@@ -137,14 +170,14 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
     optimized_handoff = handoff(physical)
     assert baseline_handoff == [barrier, set_flag, wait_flag, set_flag, wait_flag]
     optimized_names = [call.op.name for call in optimized_handoff]
-    if mode == "unknown_guard":
-        # The candidate keeps the whole handoff when the replay cannot resolve
-        # later control for every invocation.
-        assert optimized_names == baseline_handoff
-        return
-
     if mode == "nested_iv_guard":
-        assert optimized_names == baseline_handoff
+        # The unresolved arm can republish, so the reverse pair remains.
+        # The independent, empty vector barrier can still be removed.
+        assert optimized_names == baseline_handoff[1:]
+    elif mode == "opaque_sibling":
+        # Dropping the reverse wait would change the bank state at the
+        # unsupported sibling. The empty vector barrier has no such effect.
+        assert optimized_names == baseline_handoff[1:]
     elif reuse:
         # Both publications use the same MTE2→V bank. The reverse relay
         # conveys consumption of the first wait to the second publication.
@@ -167,7 +200,23 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
             call.kwargs["src_pipe"] == int(source) and call.kwargs["dst_pipe"] == int(consumer)
             for call in optimized_handoff
         )
-    inputs = [{len(parameters) - 1: n} for n in (-1, 0, 1, 2, 3)] if nested else [{}]
+    if mode == "budget":
+
+        def oversized_tail(function):
+            statements = sequence_stmts(function.body)
+            child = next(
+                i
+                for i, stmt in enumerate(statements)
+                if isinstance(stmt, ir.ForStmt) and stmt.loop_var.name_hint == "over_budget"
+            )
+            return [stmt.expr.op.name for stmt in statements[child - 33 : child]]
+
+        assert oversized_tail(baseline) == oversized_tail(physical) == [barrier] * 33
+    inputs = (
+        [{len(parameters) - 1: n} for n in (-1, 0, 1, 2, 3)]
+        if nested or mode in ("unknown_guard", "opaque_sibling")
+        else [{}]
+    )
     for params in inputs:
         check_closed_commands(baseline, physical, params, compare_commands=False)
 
@@ -265,3 +314,311 @@ def test_one_retained_child_distinguishes_cold_and_recurring_entries(skip_altern
         executed = (visits + 1) // 2 if skip_alternate else visits
         assert len(before.publications) - len(after.publications) == executed + min(1, executed)
         assert bool(after.reuses) == (executed > 1)
+
+
+def test_unknown_inner_stride_cannot_inherit_outer_first_visit():
+    original = vec_fixture(operation="buffer.abs")
+    span = original.span
+    *allocations, load, _, compute, _, store, terminal = sequence_stmts(original.body)
+    index = ir.ScalarType(ir.DataType.INDEX)
+    outer, inner, stride, iv = (ir.Var(name, index, span) for name in ("outer", "inner", "stride", "child"))
+    source, consumer, output = ir.PipeType.MTE2, ir.PipeType.V, ir.PipeType.MTE3
+    services = Services()
+
+    def sequence(*statements):
+        return ir.SeqStmts([*statements, ir.YieldStmt([], span)], span)
+
+    child = ir.ForStmt(
+        iv,
+        ci(0),
+        ci(1),
+        ci(1),
+        [],
+        sequence(load),
+        [],
+        span,
+        attrs={"pypto.closed_sync_child": 1},
+    )
+    work = sequence(
+        *services.closed(output, source),
+        child,
+        *services.closed(source, consumer),
+        compute,
+        *services.closed(consumer, output),
+        store,
+    )
+    nested = ir.ForStmt(inner, ci(0), ci(2), stride, [], work, [], span)
+    body = ir.ForStmt(outer, ci(0), ci(2), ci(1), [], sequence(nested), [], span)
+    logical = ir.Function(
+        original.name,
+        [*zip(original.params, original.param_directions, strict=True), (stride, ir.ParamDirection.In)],
+        original.return_types,
+        ir.SeqStmts([*allocations, body, terminal], span),
+        span,
+        type=original.func_type,
+        attrs={"autosync_analysis_policy": "conservative_prefix"},
+        ir_stage=original.ir_stage,
+    )
+    with passes.PassContext([], autosync_policy="conservative_prefix"):
+        baseline = testing.lower_sync_schedule(logical)["function"]
+        physical = passes.lower_sync()(ir.Program([logical], logical.name, span))[logical.name]
+    for step in (1, 2):
+        check_closed_commands(baseline, physical, {3: step}, compare_commands=False)
+
+
+def test_gate_up_entries_retain_distinct_storage_obligations():
+    shapes = [(256, 1024), (1024, 512), (1024, 512), (256, 512), (256, 512)]
+    original = aic_function(
+        lower_jit(jit_tilelang_gate_up_seq_gemm, [(shape, torch.float16) for shape in shapes])
+    )
+    # Each worker has one admitted task. The gate has no predecessor
+    # store, whereas up can overwrite that store's accumulator bytes.
+    worker = specialize_launch_bounds(original, block_idx=0, block_num=8)
+    with passes.PassContext([], autosync_policy="conservative_prefix"):
+        result = testing.analyze_conservative_sync(worker, automatic_children=True)
+    gate, up = [child for child in result["children"] if not child["may_skip"]]
+    assert gate["entry_qualified"] and up["entry_qualified"]
+    fix = 1 << int(ir.PipeType.FIX)
+    assert all((row["pending_mask"] & fix) == 0 for row in gate["entry_uses"])
+    assert any((row["pending_mask"] & fix) != 0 for row in up["entry_uses"])
+    assert gate["exit_effects"] and up["exit_effects"]
+
+
+@pytest.mark.parametrize("visits", [3, 16384])
+def test_child_exit_keeps_last_readers_of_independent_slots(visits):
+    original = vec_fixture(operation="buffer.abs")
+    span = original.span
+    *allocations, load_zero, load_one, compute, _, store, terminal = sequence_stmts(original.body)
+    slot_one = load_one.expr.args[3]
+    read_one = ir.EvalStmt(
+        ir.Call(store.expr.op, [slot_one, *store.expr.args[1:]], store.expr.type, span), span
+    )
+
+    def repeat(name, count, *statements):
+        iv = ir.Var(name, ir.ScalarType(ir.DataType.INDEX), span)
+        return ir.ForStmt(
+            iv,
+            ci(0),
+            ci(count),
+            ci(1),
+            [],
+            ir.SeqStmts([*statements, ir.YieldStmt([], span)], span),
+            [],
+            span,
+        )
+
+    def fresh(stmt):
+        return ir.EvalStmt(ir.Call(stmt.expr.op, stmt.expr.args, stmt.expr.type, span), span)
+
+    # The first child reads two different physical slots on different
+    # queues. Its repeated exit must not smear either reader onto the other
+    # slot. The middle child's different slot can be skipped.
+    child = repeat("two_slots", visits, load_zero, load_one, compute, read_one)
+    alternative = ir.Var("execute_middle", ir.ScalarType(ir.DataType.BOOL), span)
+    temp = compute.expr.args[-1]
+    separate = ir.EvalStmt(
+        ir.Call(load_zero.expr.op, [*load_zero.expr.args[:-1], temp], load_zero.expr.type, span), span
+    )
+    middle = ir.IfStmt(
+        alternative,
+        ir.SeqStmts([repeat("optional", 2, separate), ir.YieldStmt([], span)], span),
+        None,
+        [],
+        span,
+    )
+    overwrite_zero, overwrite_one = fresh(load_zero), fresh(load_one)
+    function = ir.Function(
+        original.name,
+        [*zip(original.params, original.param_directions, strict=True), (alternative, ir.ParamDirection.In)],
+        original.return_types,
+        ir.SeqStmts([*allocations, child, middle, overwrite_zero, overwrite_one, terminal], span),
+        span,
+        type=original.func_type,
+        ir_stage=original.ir_stage,
+    )
+    options = {
+        "autosync_policy": "conservative_prefix",
+        "autosync_disjoint_gm": True,
+    }
+    with passes.PassContext([], **options):
+        evidence = testing.analyze_conservative_sync(function, automatic_children=True)
+    entry = next(entry for entry in evidence["children"] if entry["scope"] == child)
+    assert entry["entry_qualified"]
+    assert len(entry["entry_uses"]) == 4
+    assert not entry["may_skip"]
+    readers = {
+        (item["pipe"], item["domain"])
+        for item in entry["exit_effects"]
+        if item["space"] == "Vec" and not item["write"]
+    }
+    assert {pipe for pipe, _ in readers} == {ir.PipeType.V, ir.PipeType.MTE3}
+    assert len({domain for _, domain in readers}) == 2
+    epilogue = evidence["sites"][-2:]
+    assert ir.PipeType.V in epilogue[0]["required_source_pipes"]
+    assert ir.PipeType.MTE3 not in epilogue[0]["required_source_pipes"]
+    assert ir.PipeType.MTE3 in epilogue[1]["required_source_pipes"]
+    assert ir.PipeType.V not in epilogue[1]["required_source_pipes"]
+
+    if visits <= 32:
+        with passes.PassContext([], **options):
+            candidate = ir.Program([function], function.name, span)
+            logical = passes.optimize_sync()(passes.insert_sync()(candidate))
+        with passes.PassContext([], **options):
+            physical = passes.lower_sync()(ir.deserialize(ir.serialize(logical)))
+        for execute in (False, True):
+            check_closed_commands(
+                logical[function.name],
+                physical[function.name],
+                {3: execute},
+                tensor_bases={0: 0, 1: 1 << 20, 2: 2 << 20},
+                compare_commands=False,
+                hardware_source=function,
+            )
+
+
+def test_same_retained_child_protects_either_predecessor_reader():
+    original = vec_fixture(operation="buffer.abs")
+    span = original.span
+    *allocations, load, _, compute, _, store, terminal = sequence_stmts(original.body)
+    slot = load.expr.args[3]
+    store = ir.EvalStmt(ir.Call(store.expr.op, [slot, *store.expr.args[1:]], store.expr.type, span), span)
+    mode = ir.Var("use_vector_reader", ir.ScalarType(ir.DataType.BOOL), span)
+    predecessor = ir.IfStmt(
+        mode,
+        ir.SeqStmts([compute, ir.YieldStmt([], span)], span),
+        ir.SeqStmts([store, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    iv = ir.Var("retained", ir.ScalarType(ir.DataType.INDEX), span)
+    reload = ir.EvalStmt(ir.Call(load.expr.op, load.expr.args, load.expr.type, span), span)
+    child = ir.ForStmt(
+        iv,
+        ci(0),
+        ci(2),
+        ci(1),
+        [],
+        ir.SeqStmts([reload, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    params = [*zip(original.params, original.param_directions, strict=True), (mode, ir.ParamDirection.In)]
+    function = ir.Function(
+        original.name,
+        params,
+        original.return_types,
+        ir.SeqStmts([*allocations, load, predecessor, child, terminal], span),
+        span,
+        type=original.func_type,
+        ir_stage=original.ir_stage,
+    )
+    options = {"autosync_policy": "conservative_prefix", "autosync_disjoint_gm": True}
+    with passes.PassContext([], **options):
+        evidence = testing.analyze_conservative_sync(function, automatic_children=True)
+        candidate = ir.Program([function], function.name, span)
+        logical = passes.optimize_sync()(passes.insert_sync()(candidate))
+    entry = next(entry for entry in evidence["children"] if entry["scope"] == child)
+    assert entry["entry_qualified"]
+    (issue,) = entry["entry_uses"]
+    # The join carries either reader into the same physical overwrite.
+    required = (1 << int(ir.PipeType.V)) | (1 << int(ir.PipeType.MTE3))
+    assert issue["pending_mask"] & required == required
+    with passes.PassContext([], **options):
+        physical = passes.lower_sync()(ir.deserialize(ir.serialize(logical)))
+    for use_vector in (False, True):
+        check_closed_commands(
+            logical[function.name],
+            physical[function.name],
+            {len(params) - 1: use_vector},
+            tensor_bases={0: 0, 1: 1 << 20, 2: 2 << 20},
+            compare_commands=False,
+            hardware_source=function,
+        )
+
+
+def test_ack_removal_precedes_payload_handoff_reduction():
+    original = vec_fixture(operation="buffer.abs")
+    span = original.span
+    *allocations, load, _, compute, _, _, terminal = sequence_stmts(original.body)
+    source, destination = ir.PipeType.MTE2, ir.PipeType.V
+    index = ir.ScalarType(ir.DataType.INDEX)
+    services = Services()
+
+    def loop(name, body, retained=False):
+        attrs = (
+            {"pypto.closed_sync_child": 1, "pypto.closed_sync_child_first_visit": True} if retained else {}
+        )
+        return ir.ForStmt(
+            ir.Var(name, index, span),
+            ci(0),
+            ci(1),
+            ci(1),
+            [],
+            ir.SeqStmts([*body, ir.YieldStmt([], span)], span),
+            [],
+            span,
+            attrs=attrs,
+        )
+
+    one_shot = loop("one_shot", services.closed(source, destination)[:2])
+    overwrite = ir.EvalStmt(ir.Call(load.expr.op, load.expr.args, load.expr.type, span), span)
+    child = loop("child_overwrite", [overwrite], retained=True)
+    logical = ir.Function(
+        original.name,
+        list(zip(original.params, original.param_directions, strict=True)),
+        original.return_types,
+        ir.SeqStmts(
+            [
+                *allocations,
+                load,
+                *services.closed(source, destination)[:2],
+                compute,
+                one_shot,
+                *services.closed(destination, source)[:2],
+                child,
+                terminal,
+            ],
+            span,
+        ),
+        span,
+        type=original.func_type,
+        attrs={"autosync_analysis_policy": "conservative_prefix"},
+        ir_stage=original.ir_stage,
+    )
+    baseline = testing.lower_sync_schedule(logical)
+    candidate = testing.lower_sync_schedule(logical, complete_invocation=True)
+    assert candidate["physical_cases"][0]["closed_prefix_removed_ack_pairs"] == 1
+    assert baseline["set_sites"] - candidate["set_sites"] == 1
+    # The original handoff must still deliver the vector reader before the
+    # child overwrites its bytes. It could only have been elided by relying
+    # on the synthetic ACK that was removed from the preceding one-shot loop.
+    check_closed_commands(
+        baseline["function"], candidate["function"], {}, compare_commands=False, hardware_source=logical
+    )
+
+    class RemoveHandoff(ir.IRMutator):
+        def __init__(self, function):
+            super().__init__()
+            statements = sequence_stmts(function.body)
+            one_shot_index = next(i for i, stmt in enumerate(statements) if isinstance(stmt, ir.ForStmt))
+            self.handoff = statements[one_shot_index + 1 : one_shot_index + 3]
+            assert all(
+                stmt.expr.kwargs["src_pipe"] == int(destination)
+                and stmt.expr.kwargs["dst_pipe"] == int(source)
+                for stmt in self.handoff
+            )
+
+        def visit_eval_stmt(self, stmt):
+            return ir.SeqStmts([], span) if stmt in self.handoff else stmt
+
+    # With the ACK still present, removing the handoff keeps the prefix.
+    without_handoff = RemoveHandoff(baseline["function"]).visit_function(baseline["function"])
+    check_closed_commands(
+        baseline["function"], without_handoff, {}, compare_commands=False, hardware_source=logical
+    )
+    # Removing both drops the required read-before-overwrite edge.
+    illegal = RemoveHandoff(candidate["function"]).visit_function(candidate["function"])
+    with pytest.raises(AssertionError, match="changed actual-token event order"):
+        check_closed_commands(
+            baseline["function"], illegal, {}, compare_commands=False, hardware_source=logical
+        )

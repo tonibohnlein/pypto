@@ -388,6 +388,131 @@ class _RowSubviewCommands(ClosedCommands):
         self.layouts[statement.var] = statement.var.type
 
 
+def _vector_reader_between_tiles(geometry, fresh, epilogue):
+    """One asynchronous store per active tile plus an optional new inner reader."""
+    seed = fixture()
+    input_, _, _ = seed.params
+    input_def, output_def, _, load, *_ = seed.body.stmts
+    src, written = input_def.var, output_def.var
+    fp, idx = ir.DataType.FP32, ir.DataType.INDEX
+    condition = ir.Var("initialize", ir.ScalarType(ir.DataType.BOOL), SPAN)
+    outer, inner = (ir.Var(name, ir.ScalarType(idx), SPAN) for name in ("tile", "fragment"))
+    out = ir.Var("out", ir.TensorType([16, 8], fp), SPAN)
+    row_ty = ir.BufferType([1, 8], fp, ir.MemorySpace.Vec)
+    definitions = [input_def, output_def]
+
+    def ci(n):
+        return ir.ConstInt(n, idx, SPAN)
+
+    def tup(*items):
+        return ir.MakeTuple([ci(item) if isinstance(item, int) else item for item in items], SPAN)
+
+    def payload(op, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(op), list(args), ir.VoidType(), SPAN), SPAN)
+
+    def view(name, root, row):
+        var = ir.Var(name, row_ty, SPAN)
+        call = ir.Call(ir.get_op("buffer.subview"), [root, tup(row, 0), tup(1, 8)], row_ty, SPAN)
+        definitions.append(ir.AssignStmt(var, call, SPAN))
+        return var
+
+    initial_src, initial_dst = src, written
+    if geometry == "partial":
+        initial_src, initial_dst = view("src_row", src, 0), view("dst_row", written, 0)
+    elif geometry == "aliased":
+        initial_dst = ir.Var("other_root", written.type, SPAN)
+        definitions.append(ir.AssignStmt(initial_dst, output_def.value, SPAN))
+
+    def block(*statements):
+        return ir.SeqStmts([*statements, ir.YieldStmt([], SPAN)], SPAN)
+
+    def loop(iv, trips, *statements):
+        return ir.ForStmt(iv, ci(0), ci(trips), ci(1), [], block(*statements), [], SPAN)
+
+    def branch(test, yes, no=None):
+        return ir.IfStmt(test, yes, no, [], SPAN)
+
+    def test_eq(iv, n):
+        return ir.Eq(iv, ci(n), ir.DataType.BOOL, SPAN)
+
+    row = ir.Mul(outer, ci(4), idx, SPAN)
+
+    def store(offset):
+        return payload("buffer.store", written, tup(offset, 0), tup(2, 8), out)
+
+    later = [payload("buffer.abs", src, written)]
+    if fresh:
+        later.insert(0, branch(test_eq(inner, 1), block(store(ir.Add(row, ci(2), idx, SPAN)))))
+    overwrite = branch(
+        ir.And(test_eq(inner, 0), condition, ir.DataType.BOOL, SPAN),
+        block(payload("buffer.abs", initial_src, initial_dst)),
+        block(*later),
+    )
+    skip = 2 if epilogue else 1
+    work = branch(
+        ir.Ne(outer, ci(skip), ir.DataType.BOOL, SPAN), block(loop(inner, 3, overwrite), store(row))
+    )
+    tail = [payload("buffer.abs", src, written)] if epilogue else []
+    body = ir.SeqStmts([*definitions, load, loop(outer, 3, work), *tail, ir.ReturnStmt([out], SPAN)], SPAN)
+    return ir.Function(
+        "vector_reader",
+        [input_, condition, (out, ir.ParamDirection.Out)],
+        [out.type],
+        body,
+        SPAN,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+@pytest.mark.parametrize(
+    ("fresh", "epilogue"),
+    [(False, False), (True, False), (False, True)],
+    ids=["incoming-only", "fresh-inner-reader", "skipped-last-before-epilogue"],
+)
+@pytest.mark.parametrize("geometry", ["direct", "partial", "aliased"])
+def test_vector_first_overwrite_keeps_async_store_order(geometry, fresh, epilogue):
+    original = _vector_reader_between_tiles(geometry, fresh, epilogue)
+    program = ir.Program([original], original.name, original.span)
+    options = {
+        "enable_buffer_ir": True,
+        "memory_planner": passes.MemoryPlanner.PYPTO,
+        "enable_pypto_autosync": True,
+        "autosync_policy": "conservative_prefix",
+        "autosync_disjoint_gm": True,
+    }
+    with passes.PassContext([], **options):
+        logical = passes.insert_sync()(program)
+        realized = passes.realize_sync()(program)[original.name]
+    with passes.PassContext([], **options):
+        lowered = passes.lower_sync()(passes.optimize_sync()(logical))[original.name]
+    assert realized.attrs[PYPTO_AUTOSYNC_ATTR]
+    for initialize in (False, True):
+        ref = _RowSubviewCommands(original, {1: initialize}, range(8))
+        ref.execute(original.body, dict(ref.env))
+        ln = _RowSubviewCommands(logical[original.name], {1: initialize}, range(8))
+        logical_order = ln.run()
+        assert ref.payloads == ln.payloads
+        direct_wait = ("acquire", ir.PipeType.MTE3, ir.PipeType.V)
+        # Skipped work preserves pending debt. Each next active tile acquires
+        # once, even when its first write is partial; the epilogue also
+        # acquires from the most recent store if the last tile was skipped.
+        if not fresh:
+            assert ln.trace.count(direct_wait) == (2 if epilogue else 1)
+
+        for physical in (lowered, realized):
+            commands = _RowSubviewCommands(physical, {1: initialize}, range(8))
+            physical_order = commands.run()
+            assert commands.payloads == ref.payloads
+            for i, (_, destination, _, writes) in enumerate(ref.payloads):
+                if destination != ir.PipeType.V:
+                    continue
+                for j, (_, source, reads, _) in enumerate(ref.payloads[:i]):
+                    if source == ir.PipeType.MTE3 and reads & writes:
+                        edge = (("payload", j, "C"), ("payload", i, "I"))
+                        assert edge in logical_order and edge in physical_order
+
+
 @pytest.mark.parametrize("view", ["direct", "nested_store", "nested_write", "disjoint"])
 def test_affine_row_slice_uses_physical_origin_for_store_before_scalar_write(view: str) -> None:
     # Store odd rows. The nested view reaches those same physical rows through

@@ -12,6 +12,7 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_REGIONAL_SYNC_HANDOFF_H_
 #define SRC_IR_TRANSFORMS_UTILS_REGIONAL_SYNC_HANDOFF_H_
 
+#include <array>
 #include <cstddef>
 #include <map>
 #include <string>
@@ -23,6 +24,7 @@
 namespace pypto::ir::sync {
 
 struct PhysicalSyncRealization;
+class SyncControlRangeProver;
 
 struct HandoffLoop {
   const ForStmt* original;
@@ -41,6 +43,14 @@ struct HandoffEntry {
 void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::string& target,
                                 const std::vector<HandoffEntry>& handoffs,
                                 const std::map<const ForStmt*, HandoffLoop>& loops, size_t guard_node_limit);
+
+// Recheck all allocated directional banks before deleting generated return
+// acknowledgments. The forward logical record and wait are never candidates.
+void ReduceClosedPrefixAcks(PhysicalSyncRealization& result, const std::string& target,
+                            const std::vector<std::array<StmtPtr, 2>>& acks,
+                            const SyncControlRangeProver& prover,
+                            std::vector<HandoffEntry>& handoffs,
+                            std::map<const ForStmt*, HandoffLoop>& loops);
 
 }  // namespace pypto::ir::sync
 

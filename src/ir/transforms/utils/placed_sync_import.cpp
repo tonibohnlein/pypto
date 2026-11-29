@@ -2479,7 +2479,7 @@ SyncLoopFrame NumericalFrame(Importer& importer, const ForStmtPtr& loop,
     return {loop, Checked(count), 0, step, loop->start_};
   }
   const auto start = Constant(loop->start_);
-  const auto count = stop <= start ? 0 : 1 + (stop - start - 1) / step;
+  const auto count = stop <= start ? 0 : Checked(1 + (__int128(stop) - start - 1) / step);
   Checked(__int128(start) + __int128(count) * step);
   return {loop, count, start, step};
 }
