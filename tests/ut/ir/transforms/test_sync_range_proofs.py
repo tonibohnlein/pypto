@@ -450,7 +450,7 @@ def test_default_moving_subviews_prove_ranges_without_replaying_definitions(site
     assert len(summary["sites"]) == sites + 1  # One load, then the static stores in the loop.
     cost = summary["cost"]
     assert sites - 1 <= cost["range_indexed_definitions"] <= 4 * sites
-    assert cost["range_footprint_queries"] == 2 * sites
+    assert cost["range_footprint_queries"] == 2 * (2 * sites + 1)
     assert cost["range_fallback_definitions"] == 0
     if sites == 8:
         before = _RowSubviewCommands(original, {}, range(6))

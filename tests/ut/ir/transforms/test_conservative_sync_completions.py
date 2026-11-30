@@ -14,7 +14,7 @@ from itertools import product
 import pytest
 from pypto import ir, passes, testing
 
-from .sync_closed_command_oracle import ClosedCommands
+from .sync_closed_command_oracle import ClosedCommands, check_closed_commands, opname
 from .test_autosync_switch import clone
 from .test_closed_prefix_sync import Services, lower
 from .test_conservative_sync_dataflow import conservative_fixture
@@ -734,6 +734,238 @@ def test_nested_loop_delivers_idle_store_completion_at_entry(disjoint):
         # store even when an inner loop or an outer arm executes zero trips.
         for after_store in range(per_row, len(execution.payloads), per_row):
             assert (("payload", after_store - 1, "C"), ("payload", after_store, "I")) in execution.order
+
+
+def _paired_consumers(mode):
+    original = fixture((0, 128, 32 if mode == "overlap" else 64))
+    definitions = original.body.stmts[:3]
+    load_a, first_abs, load_b, store, end = original.body.stmts[3:]
+    span = original.span
+    a, b = load_a.expr.args[3], load_b.expr.args[3]
+    z = first_abs.expr.args[1]
+
+    def unary(source, destination):
+        return ir.EvalStmt(ir.Call(first_abs.expr.op, [source, destination], ir.VoidType(), span), span)
+
+    def write(source):
+        return ir.EvalStmt(ir.Call(store.expr.op, [source, *store.expr.args[1:]], ir.VoidType(), span), span)
+
+    if mode in ("store", "native", "inline_store"):
+        consumers = [unary(a, a)]
+        if mode == "native":
+            zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+            extract = ir.Call(ir.get_op("buffer.extract"), [b, zero, zero, z], ir.VoidType(), span)
+            consumers.append(ir.EvalStmt(extract, span))
+        elif mode == "inline_store":
+            consumers.append(unary(b, z))
+        consumers.extend([unary(b, b), write(a), write(b)])
+    else:
+        inputs = {
+            "independent": [a, b],
+            "swapped": [b, a],
+            "shared": [b, b],
+            "overlap": [a, b],
+            "third": [a, a, b],
+        }[mode]
+        consumers = [unary(source, z) for source in inputs] + [store]
+    return clone(original, body=ir.SeqStmts([*definitions, load_a, load_b, *consumers, end], span))
+
+
+def _paired_pipeline(original):
+    program = ir.Program([original], "PairedConsumerPrefixes", original.span)
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+    ):
+        staged = passes.insert_sync()(program)
+        lowered = passes.lower_sync()(passes.optimize_sync()(staged))
+        realized = passes.realize_sync()(program)
+    result = tuple(candidate.get_function(original.name) for candidate in (staged, lowered, realized))
+    assert all(function is not None for function in result)
+    assert result[-1].attrs["pypto_autosync"]
+    return result
+
+
+def _reaching_ranks(commands, source, consumers):
+    payloads = [i for i, (_, pipe, *_rest) in enumerate(commands.payloads) if pipe == source]
+    return [
+        max(
+            (
+                rank
+                for rank, producer in enumerate(payloads, start=1)
+                if (("payload", producer, "C"), ("payload", consumer, "I")) in commands.order
+            ),
+            default=0,
+        )
+        for consumer in consumers
+    ]
+
+
+@pytest.mark.parametrize(
+    "mode, source, consumers, ranks",
+    [
+        ("independent", ir.PipeType.MTE2, [2, 3], [1, 2]),
+        ("swapped", ir.PipeType.MTE2, [2, 3], [2, 2]),
+        ("shared", ir.PipeType.MTE2, [2, 3], [2, 2]),
+        ("overlap", ir.PipeType.MTE2, [2, 3], [2, 2]),
+        ("third", ir.PipeType.MTE2, [2, 3, 4], [1, 1, 2]),
+        ("store", ir.PipeType.V, [4, 5], [1, 2]),
+        ("native", ir.PipeType.V, [5, 6], [2, 3]),
+        ("inline_store", ir.PipeType.V, [5, 6], [1, 3]),
+    ],
+)
+def test_each_consumer_gets_its_own_required_prefix(mode, source, consumers, ranks):
+    original = _paired_consumers(mode)
+    if mode == "inline_store":
+        with passes.PassContext([], autosync_disjoint_gm=False):
+            analysis = testing.analyze_conservative_sync(original, automatic_children=True)
+        assert len(analysis["children"]) == 1
+    logical, lowered, realized = _paired_pipeline(original)
+    original_commands = ClosedCommands(original, {}, range(8))
+    original_commands.run()
+    for candidate in (lowered, realized):
+        actual_logical, actual_physical = check_closed_commands(
+            logical, candidate, {}, compare_commands=False
+        )
+        assert actual_physical.payloads == original_commands.payloads
+        assert _reaching_ranks(actual_logical, source, consumers) == ranks
+        assert _reaching_ranks(actual_physical, source, consumers) == ranks
+        if mode in ("inline_store", "native"):
+            assert _reaching_ranks(actual_logical, ir.PipeType.MTE2, [2, 3, 4]) == [1, 2, 2]
+            assert _reaching_ranks(actual_physical, ir.PipeType.MTE2, [2, 3, 4]) == [1, 2, 2]
+
+
+def test_removing_a_later_consumer_wait_fails_the_independent_byte_oracle():
+    original = _paired_consumers("third")
+    logical, _, _ = _paired_pipeline(original)
+
+    class DropLateWait(ir.IRMutator):
+        encounters = 0
+
+        def visit_eval_stmt(self, stmt):
+            call = stmt.expr
+            if (
+                isinstance(call, ir.Call)
+                and call.op.name == opname("sync.wait")
+                and call.args[0].type.pipe == ir.PipeType.MTE2
+                and ir.PipeType(call.kwargs["dst_pipe"]) == ir.PipeType.V
+            ):
+                self.encounters += 1
+                if self.encounters == 2:
+                    return ir.SeqStmts([], stmt.span)
+            return stmt
+
+    editor = DropLateWait()
+    damaged = editor.visit_function(logical)
+    assert editor.encounters == 2
+    with pytest.raises(AssertionError, match="unordered physical-byte conflict"):
+        check_closed_commands(damaged, damaged, {})
+
+
+def _inline_relay_with_later_destination_issue():
+    template = fixture()
+    span = template.span
+    first_load, compute, second_load = template.body.stmts[3:6]
+    x, z = compute.expr.args
+    y = second_load.expr.args[3]
+    local_type, index_type = x.type, ir.DataType.INDEX
+    extra, outer = [ir.Var(name, local_type, span) for name in ("extra", "outer")]
+    offset = ir.Var("offset", ir.ScalarType(index_type), span)
+
+    def payload(op, args):
+        return ir.EvalStmt(ir.Call(op, args, ir.VoidType(), span), span)
+
+    def load(destination):
+        return payload(second_load.expr.op, [*second_load.expr.args[:3], destination])
+
+    def compute_to(source, destination):
+        return payload(compute.expr.op, [source, destination])
+
+    allocation = template.body.stmts[0].value.op
+    definitions = [
+        ir.AssignStmt(
+            var,
+            ir.Call(
+                allocation, [ir.MakeTuple([], span), ir.ConstInt(address, index_type, span)], local_type, span
+            ),
+            span,
+        )
+        for var, address in [(extra, 256), (outer, 384)]
+    ]
+    body = ir.SeqStmts(
+        [
+            *template.body.stmts[:3],
+            *definitions,
+            first_load,
+            compute,
+            compute_to(x, z),
+            load(x),
+            load(y),
+            load(extra),
+            # This escaping pure definition ends the automatic inline window.
+            ir.AssignStmt(offset, ir.ConstInt(0, index_type, span), span),
+            compute_to(x, outer),
+            compute_to(y, outer),
+            ir.ReturnStmt([offset], span),
+        ],
+        span,
+    )
+    return ir.Function(
+        "inline_relay",
+        template.params[:2],
+        [offset.type],
+        body,
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+def test_inline_capture_does_not_complete_a_later_destination_issue():
+    original = _inline_relay_with_later_destination_issue()
+    with passes.PassContext([], autosync_disjoint_gm=False):
+        retained = testing.analyze_conservative_sync(original, automatic_children=True)["children"]
+    assert len(retained) == 1
+    final_child_load = retained[0]["entry_uses"][-1]
+    assert final_child_load["pipe"] == ir.PipeType.MTE2
+    # The child has already relayed its V work to MTE2. Its capture still
+    # cannot complete the external V issue that happens after publication.
+    assert final_child_load["acquired_mask"] & (1 << int(ir.PipeType.V))
+
+    logical, lowered, realized = _paired_pipeline(original)
+    for candidate in (lowered, realized):
+        expected, actual = check_closed_commands(logical, candidate, {}, compare_commands=False)
+        for commands in (expected, actual):
+            assert _reaching_ranks(commands, ir.PipeType.MTE2, [6, 7]) == [2, 3]
+            assert (("payload", 6, "C"), ("payload", 7, "I")) in commands.order
+
+    class DropOuterBarrier(ir.IRMutator):
+        issue_count = 0
+        removed = False
+
+        def visit_eval_stmt(self, stmt):
+            call = stmt.expr
+            if isinstance(call, ir.Call) and call.op.name == opname("buffer.abs"):
+                self.issue_count += 1
+            if (
+                self.issue_count == 3
+                and isinstance(call, ir.Call)
+                and call.op.name == opname("sync.wait")
+                and call.args[0].type.pipe == ir.PipeType.V
+                and ir.PipeType(call.kwargs["dst_pipe"]) == ir.PipeType.V
+            ):
+                self.removed = True
+                return ir.SeqStmts([], stmt.span)
+            return stmt
+
+    editor = DropOuterBarrier()
+    damaged = editor.visit_function(logical)
+    assert editor.removed
+    with pytest.raises(AssertionError, match="unordered physical-byte conflict"):
+        check_closed_commands(damaged, damaged, {})
 
 
 if __name__ == "__main__":

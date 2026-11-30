@@ -34,9 +34,69 @@ Section 8 of the draft distinguishes selective composition, conservative prefix 
 
 **Implemented today.** The compact exact analysis selects boundary readers and writers, reduces crossing demands and answers reachability between issue and completion events. For a qualified inlined or retained child, conservative analysis checks incoming completion at each conflicting issue. It snapshots completion at each record and intersects must-deliveries on joins and skipped visits. At exit it projects outstanding readers and writers onto known physical slots. It retains effects from skipped and partial-write paths and widens slot phases that cannot be expressed in the caller. The parent uses these facts to certify entry-service deletions and to select services for later issues. [Compact composition](../../../../src/ir/transforms/utils/compact_sync_analysis.cpp) · [Completion summary](../../../../src/ir/transforms/utils/conservative_sync_completion.h) · [Entry and exit analysis](../../../../src/ir/transforms/utils/conservative_sync_dataflow.cpp)
 
+For adjacent straight-line runs on different pipes, conservative analysis can
+choose an earlier source prefix at each consumer. It tests the consumer's
+physical effects against a bounded source suffix. One wait covers subsequent
+consumers on the same pipe until a later conflicting producer requires a longer
+prefix. An opaque native claim, scalar payload or control boundary ends the
+scan. Within the source run a cross-pipe acquire bounds which record can relay
+the required completion. The whole control-flow replay checks for dependencies
+that previously relied on the longer prefix, including uses beyond the two
+runs. The full-prefix schedule remains available if replay or physical event
+allocation rejects the split. A successful split can require an additional
+publication and wait. [Consumer prefix tests](../../../../tests/ut/ir/transforms/test_conservative_sync_completions.py)
+
+A qualified inlined straight-line child can publish a completion from its
+trailing producer run for a consumer immediately outside the child. The
+parent proof credits earlier work on the source pipe and other pipes whose
+full prefix the child has already acquired at that cut. The child's internal
+waits and entry services keep their original positions.
+
 For primitive loops, conservative analysis can distinguish entry from backedge visits at a write that reuses storage read by an incoming asynchronous pipe. It carries pending storage facts across skipped arms and zero-trip loops and uses the same physical footprint and slot overlap checks on both visits. An earlier delivery covers the reader only on the receiving pipe. A new read creates a new obligation. The solver checks all proposed guards together against the other payload demands before emitting a matched record and wait at the original write cut. It keeps the original services if the phase or resource proof fails. [Persistent lookahead regression](../../../../tests/ut/ir/transforms/test_tilelang_gemm_sync.py)
 
 When a repeated producer feeds different physical slots on the current and next visits, insertion can record each required source prefix at its producing cut. The qualification uses the analyzed access sites, canonical storage roots, and slot coordinates. A loop argument carries the next completion, and a skipped last prefetch produces a completed fact. Standalone lowering matches the actual token uses and reserves alternating directional IDs where a forward or reverse consumption spans a recurrence. The reverse handoff and forward record stay at their original cuts. A fill of an unused destination slot can issue early, with any previously relayed same-pipe completion delivered at its actual consumer. [Producer capture tests](../../../../tests/ut/ir/transforms/test_rotating_prefix_capture.py)
+
+### Composing a fixed-trip inner loop across an outer backedge
+
+A writer that wraps around a slot ring needs the last reader of the slot it will
+overwrite. A later reader on the same pipe can still be working on another slot.
+This optimization applies to a rotating region with disjoint GM inputs and no
+retained child. Both loops have literal bounds, start at zero and advance by
+one. The outer loop has at least two visits. Within this domain the planner
+computes the boundary in four steps.
+
+1. Identify the physical cells by allocation and slot. Require disjoint partitions,
+   full-slot overwrites, and the same known number of reader issues on every path. The
+   first reader on every path must acquire all operand slots written in its fragment.
+2. Project the previous and current outer visits into the existing straight-line
+   storage analysis. Each visit contributes up to eight literal inner iterations
+   (fragments), with up to eight reader issues per fragment. Alternative arms
+   contribute the union of their reads at the same issue position. Two visits
+   expose both overwrites within a visit and the wrap across the outer backedge.
+   The compiler expands these occurrences only for analysis. Generated payloads
+   keep their loops.
+3. For each overwrite in the current visit, find the latest conflicting reader
+   on the reader pipe. Reuse a completion already acquired by the writer when it
+   covers that reader. Otherwise the current transport needs a publication at the
+   end of the reader's fragment and a consuming wait at the overwrite. If the
+   reader belongs to the previous outer visit, carry the publication across the
+   backedge. On first entry there is no publication from a previous visit.
+4. Lower the selected handoffs only after checking record/wait pairing and
+   consumption before each reuse of a directional event ID. A partial overwrite,
+   an ambiguous slot, a skipped reader that changes the issue count, or a demand
+   for a capture earlier in the fragment keeps the existing release schedule.
+   When releases prove a uniform two-fragment lag, operand readiness can use
+   alternating IDs, with the reverse handoff proving consumption before reuse.
+
+For example, suppose consecutive fragments use slots 0 and 1, with two matrix
+issues reading each slot. The first overwrite of slot 0 can proceed after matrix
+issue 2. Waiting for issue 4 would also complete both readers of slot 1. In the
+two-reader regression the required matrix ranks at the first wrap and the next
+outer entry are 2 and 6. Adding a third reader changes the ranks. The separate
+slot-order and event-reuse checks catch a release that arrives too early.
+[Reader selection](../../../../src/ir/transforms/utils/rotating_prefix_selection.cpp) · [Finite storage analysis](../../../../src/ir/transforms/utils/finite_sync_analysis.cpp) · [Executable examples](../../../../tests/ut/ir/transforms/test_rotating_prefix_capture.py)
+
+### Retained children and physical handoffs
 
 For retained children, the physical handoff query compares the original and candidate schedules. It composes first, backedge and skipped visits using the relative order of live payload and wait occurrences. It checks the prefix at every issue and consuming-event reuse before deleting or guarding a generated entry service. An opaque sibling requires equal queue and event state at its entry and blocks changes beyond it on that path. Physical rearm obligations remain separate from storage completion. [Retained child handoffs](../../../../src/ir/transforms/utils/regional_sync_handoff.cpp)
 
@@ -54,6 +114,52 @@ The command scheduler can translate first, last, previous and next visit constra
 
 **Two-stage receive pipeline.** With two local Mat slots, executed pop number `k` (counting from zero) writes the slot at `base + (k % 2) * slot_stride`. A view of the popped tile keeps that binding when the cursor advances. An MTE1 move reading slot 0 must finish before a later MTE2 pop overwrites slot 0, even when that pop is in the epilogue. Free closes the logical borrow while its asynchronous reader may still be active. A skipped pop leaves the cursor in place. The current planner can deliver completion after the last reader. A more selective plan would capture there and wait at the first actual overwrite, provided it can prove the correct slot and safe event reuse on every path. Test an unrelated move that should remain in flight as well as the required reader-before-overwrite edge. [Slot-order regressions](../../../../tests/ut/ir/transforms/test_peer_loop_slot_order.py)
 
+## Pre-emission verification
+
+The finite token lowerer freezes the target, owning core, native event
+reservations, assigned IDs and local barriers before constructing physical
+commands. A portable copy embeds the original logical function in the
+standard IR serialization. Reload compares the full original function and
+binds the numbered logical cuts to the supplied owner. It then checks
+consuming uses, legal IDs, native reservations and wait-to-republication
+order against the actual tokens. Emission uses the verified IDs directly.
+
+The structured materializer consumes assigned families and selected guard
+descriptors. Bounded literal-loop schedules with one original copy of each
+payload may also freeze detached command recipes by original payload cut.
+Reload binds the original variables from the supplied logical function and
+qualifies both arms of every recipe, including skipped arms. It checks the
+target, native claims and eligible directional IDs, then replays exact
+original visits and distinct consuming token uses. Verification never calls
+the allocator or the schedule selector. Case versioning, payload clones,
+loop-boundary commands and unqualified control continue through their
+in-memory plan. [Guarded replay tests](../../../../tests/ut/ir/transforms/test_structured_token_sync.py)
+
+For a nonrotating closed-prefix function without retained children, the
+planner also selects acknowledgment and equivalent-arm edits before emission.
+It stores the commands by original statement cut and command slot. Rebinding
+checks the target and original owner, then verifies the supplied IDs and
+matching token uses directly. The bounded path check tracks the publication
+that each wait must consume and the causal path to the next publication on
+the same bank. A complete invocation carries its required terminal drain
+through to the ownership check.
+[Closed-prefix replay tests](../../../../tests/ut/ir/transforms/test_closed_prefix_plan.py)
+
+The finite and closed-prefix planners export native reservations and
+generated consuming banks separately. A parent binds this inventory to the
+original retained child cut and checks it against the child's commands.
+Entry qualification and replay use that same inventory. The assigned bank
+identifies the destination wait that must be visible to the next producer.
+The inventory alone gives no causal guarantee, and a skipped child
+contributes no consumption. An empty terminal operation delegates the
+invocation drain to the enclosing owner.
+
+Retained children and rotating streams continue to use their qualified
+lowering routes. Their current representations do not supply complete
+portable cut and resource bindings. Portable closed-prefix snapshots also
+refuse control that the bounded consuming-event verifier cannot interpret.
+[Physical plan representation](../../../../src/ir/transforms/utils/physical_sync_plan.h)
+
 ## Alignment with the synchronization draft
 
 The reference is *Synchronization for Reused Physical Storage*, manuscript revision `7f2f244`, main sections 3–8 under `paper/sections/`. Sections 3–5 fix the payload program, define the required completion-to-issue relation and reduce exact demands. The direct-insertion leastness result has premises, including adjacency of indispensable same-pipe requirements. Section 6 gives conservative coverage and explains why omitting child-entry synchronization using internal deliveries needs a stronger interface than a union of accesses. Section 7 separates fixed-plan allocation from repairs that may add order. Section 8 composes the logical and physical phases. The branch implements qualified instances of these constructions. Global minimality across all admitted conservative and finite-resource plans remains unproved. [Draft repository](https://github.com/tonibohnlein/synchronization_draft)
@@ -66,6 +172,6 @@ Compare plans at fixed payload order, operands, physical placement, alias assump
 | --- | --- |
 | Capture and normalization | In the RFC, `with pl.sync.record(after=t) as done:` captures a body. The optional `after` constrains entry, and `done` denotes its completion. Tokens from different pipes can be joined. The branch exposes pipe-prefix records and same-pipe joins. General composition of user records with automatic constraints remains open. Authored transport commands already survive local planning. |
 | Dependency construction and simplification | The branch builds demands after placement and simplifies logical tokens. The RFC separates region normalization, dependency insertion, local canonicalization and control-flow simplification, then repeats canonicalization. Minimum-demand reduction belongs to analysis. RFC canonicalization uses local token equivalences. |
-| Binding, planning and lowering | The branch selects native pipes during qualification and plans resources inside physical lowering or the finite peer route. The RFC assigns pipe binding to `BindSyncPipes`, resource planning to `PlanSyncResources`, and emission of the verified placement to `LowerSync`. A shared region contract is the next step. A target-qualified, serializable placement with ordered actions and guards is a later milestone. |
+| Binding, planning and lowering | The branch selects native pipes during qualification and plans resources inside physical lowering or the finite peer route. The RFC assigns pipe binding to `BindSyncPipes`, resource planning to `PlanSyncResources`, and emission of the verified placement to `LowerSync`. Finite and bounded guarded token plans and qualified closed-prefix plans carry target-qualified ordered actions. Their verifiers bind each plan to the supplied original before emission. General case, phase and retained-child transport still use in-memory bindings. |
 
 Preserve independent checks at each boundary. Compare equivalent views and alias controls at the effect boundary, replay payload order and event lifetimes at the plan boundary, and check the emitted ownership manifest against compilation with downstream insertion disabled. Device goldens and timings then test the code that actually ran. [RFC #3375](https://github.com/hw-native-sys/pypto/issues/3375) · [Ownership tests](../../../../tests/ut/ir/transforms/test_whole_module_sync_ownership.py)

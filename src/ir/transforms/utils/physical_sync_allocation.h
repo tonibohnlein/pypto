@@ -26,7 +26,7 @@
 
 namespace pypto::ir::sync {
 using SyncDirection = std::pair<PipeType, PipeType>;
-using SyncNativeReservations = std::map<SyncDirection, std::set<int>>;
+using SyncNativeReservations = SyncEventBankMap;
 
 // Record emitted occurrence counts and explicit guarded fallback when no loop
 // candidate exists. This census neither changes IR nor reconstructs demands.

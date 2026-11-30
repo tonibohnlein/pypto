@@ -149,6 +149,8 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/scoped_token_order.cpp
     src/ir/transforms/utils/scoped_sync_palette.cpp
     src/ir/transforms/utils/physical_sync_allocation.cpp
+    src/ir/transforms/utils/physical_sync_plan.cpp
+    src/ir/transforms/utils/physical_sync_tape.cpp
     src/ir/transforms/utils/physical_sync_commands.cpp
     src/ir/transforms/utils/physical_sync_schedule.cpp
     src/ir/transforms/utils/physical_sync_materialization.cpp

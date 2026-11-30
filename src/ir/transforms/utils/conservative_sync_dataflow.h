@@ -162,6 +162,7 @@ struct ConservativeLoopEntryServices {
 struct ConservativePrefixCapture {
   StmtPtr consumer;
   PipeType destination;
+  bool inside_inline_child = false;
 };
 
 struct ConservativeGuardedCapture {
@@ -272,6 +273,9 @@ class ConservativeSyncAnalysis {
  public:
   const FunctionPtr& Function() const { return function_; }
   const std::vector<ConservativeSyncSite>& Sites() const { return sites_; }
+  const std::optional<std::vector<ConservativeSyncSite>>& ConsumerPrefixes() const {
+    return consumer_prefix_sites_;
+  }
   const std::vector<ConservativeSyncChildEntry>& ChildEntries() const { return children_; }
   const AutomaticSyncChildren& ChildSelection() const { return selection_; }
   const ConservativeAccessSet& ExitEffects() const { return exit_; }
@@ -287,13 +291,14 @@ class ConservativeSyncAnalysis {
       const FunctionPtr&, const std::string&, const std::vector<std::shared_ptr<const NativeSyncChild>>&,
       const std::vector<std::shared_ptr<const EventfulSyncChild>>&, bool, bool, bool,
       const SyncParameterBounds&, const std::optional<std::pair<int64_t, int64_t>>&, bool,
-      const ImportedLocalSync*, bool);
+      const ImportedLocalSync*, bool, bool);
   ConservativeSyncAnalysis(FunctionPtr function, std::vector<ConservativeSyncSite> sites,
                            ConservativeAccessSet exit, ConservativeSyncCost cost,
                            std::vector<ConservativeSyncChildEntry> children,
                            std::vector<ConservativeStorageDomain> domains, bool incoming_diagnostics,
                            bool disjoint_gm, bool refresh_kill, AutomaticSyncChildren selection,
-                           std::optional<RotatingPrefixCapturePlan> captures)
+                           std::optional<RotatingPrefixCapturePlan> captures,
+                           std::optional<std::vector<ConservativeSyncSite>> consumer_prefix_sites)
       : function_(std::move(function)),
         sites_(std::move(sites)),
         exit_(std::move(exit)),
@@ -304,7 +309,8 @@ class ConservativeSyncAnalysis {
         disjoint_gm_(disjoint_gm),
         refresh_kill_(refresh_kill),
         selection_(std::move(selection)),
-        captures_(std::move(captures)) {}
+        captures_(std::move(captures)),
+        consumer_prefix_sites_(std::move(consumer_prefix_sites)) {}
   FunctionPtr function_;
   std::vector<ConservativeSyncSite> sites_;
   ConservativeAccessSet exit_;
@@ -316,6 +322,7 @@ class ConservativeSyncAnalysis {
   bool refresh_kill_;
   AutomaticSyncChildren selection_;
   std::optional<RotatingPrefixCapturePlan> captures_;
+  std::optional<std::vector<ConservativeSyncSite>> consumer_prefix_sites_;
 };
 
 // May-dataflow over the original structured IR with certified full-overwrite KILL
@@ -328,11 +335,13 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
     bool retain_incoming_diagnostics = false, bool automatic_children = false,
     bool enable_refresh_kill = true, const SyncParameterBounds& parameters = {},
     const std::optional<std::pair<int64_t, int64_t>>& blocks = std::nullopt, bool enable_loop_prefixes = true,
-    const ImportedLocalSync* imported = nullptr, bool enable_precise_captures = false);
+    const ImportedLocalSync* imported = nullptr, bool enable_precise_captures = false,
+    bool choose_consumer_prefixes = false);
 // Explicit policy construction. Acknowledgment-induced order is represented
 // here in logical tokens before LowerSync; no physical resource is assigned.
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
-                                       const std::vector<EarlierReaderRelease>& releases = {});
+                                       const std::vector<EarlierReaderRelease>& releases = {},
+                                       bool use_consumer_prefixes = false);
 bool CertifyEarlierPeerPrefixes(const ConservativeSyncAnalysis& baseline, const ImportedLocalSync& imported,
                                 const std::string& target, const SyncParameterBounds& parameters,
                                 const std::vector<EarlierPeerPrefix>& moves);

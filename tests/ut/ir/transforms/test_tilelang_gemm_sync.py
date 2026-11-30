@@ -1513,13 +1513,23 @@ def test_tilelang_lookahead_four_modes_and_ptoas_1519_guard(cfg: LookaheadConfig
                 assert (metrics["set_flag"], metrics["wait_flag"]) == (8, 8)
                 assert metrics["event_ids"] == [0, 1]
             else:
-                # Producer-visit selection emits two literal recurring IDs
-                # per capture and a separate seed site. The lifetime proof
-                # removes three static ACK pairs while retaining every
-                # producer-specific forward capture.
-                assert metrics["phys_if"] == base_ifs + 12
-                assert (metrics["set_flag"], metrics["wait_flag"]) == (15, 13)
+                # Operand readiness and release each select between two
+                # fragment-parity IDs. The extra static arms replace the
+                # per-fragment reverse acknowledgment at run time.
+                # Disjoint next-slot loads remove an unguarded MTE2 barrier.
+                # Native continuation removes the guarded M barrier before
+                # TMATMUL_ACC. The initialization arm retains its site.
+                assert metrics["phys_if"] == base_ifs + 17
+                assert (metrics["set_flag"], metrics["wait_flag"]) == (18, 16)
                 assert metrics["event_ids"] == [0, 1, 2, 3]
+                local_barriers = [
+                    stmt.expr.op.name
+                    for stmt in walk_stmts(fn.body)
+                    if isinstance(stmt, ir.EvalStmt)
+                    and isinstance(stmt.expr, ir.Call)
+                    and stmt.expr.op.name in LOCAL_BARRIER_PIPES
+                ]
+                assert local_barriers == [opname("system.bar_m")]
             assert metrics["bar_all"] == 1
             pto_text = codegen.PTOCodegen().generate(
                 ir.Program([fn], fn.name + "_owned", fn.span), emit_tile_addr=True, emit_source_loc=False

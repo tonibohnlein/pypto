@@ -418,10 +418,10 @@ PhysicalSyncRealization EmitBoundaries(const FunctionPtr& owner,
   SyncTokenNames names(owner);
   ++work.schedule_name_scans;
   work.schedule_name_visits += names.visits;
-  physical::PreparedLoops loops;
   auto plans = physical::PlanCommandBoundaries(owner, inventory, enabled, work, arena);
-  work.function =
-      physical::MaterializeSelectedSchedule(owner, nullptr, inventory, loops, plans, {}, work, names);
+  const physical::SelectedSyncSchedule selected{owner, nullptr,         {}, std::move(inventory),
+                                                {},    std::move(plans)};
+  work.function = physical::MaterializeSelectedSchedule(selected, work, names);
   return work;
 }
 namespace {

@@ -334,11 +334,14 @@ Clusters with unsupported layouts or too many physical byte runs use the
 coarser enclosure.
 
 Dynamic valid-state updates, runtime view offsets, unproved selectors and
-noncontiguous reshapes require their own importer and readiness proofs. GM
-view/stride support remains subject to the existing
-importer and emitter contracts: this extension does not turn a pitched GM view
-into a packed one or infer alias guarantees from SSA identity. Static full-valid
-local views do not establish general dynamic metadata support.
+noncontiguous reshapes require their own importer and readiness proofs. For
+qualified A2/A3 dense Vec transfers through the same unchanged rank-two GM
+descriptor, conservative dataflow can distinguish disjoint row or column
+windows using the tensor pitch, bounded origins, and proved loop strides.
+These bounds describe possible accesses across all visits. Distinct GM formals
+still require the caller's disjointness contract to establish independence.
+The exact route continues to use its per-occurrence GM rectangles under that
+contract.
 
 A same-MTE2 demand can have valid minimum-demand analysis but no qualified local
 barrier mechanism. That is an executable-export refusal, not an empty demand.

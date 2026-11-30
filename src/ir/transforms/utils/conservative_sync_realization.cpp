@@ -86,7 +86,8 @@ class FreshChildTokens : public IRMutator {
 
 class Insert : public IRMutator {
  public:
-  Insert(const ConservativeSyncAnalysis& analysis, const std::vector<EarlierReaderRelease>& releases)
+  Insert(const ConservativeSyncAnalysis& analysis, const std::vector<EarlierReaderRelease>& releases,
+         bool use_consumer_prefixes)
       : names_(analysis.Function()) {
     // Build the full replacement inventory first. Ordinary services use
     // the consumer's current cut. A certified eager service runs in its
@@ -100,17 +101,25 @@ class Insert : public IRMutator {
       INTERNAL_CHECK(release_waits_.emplace(std::make_pair(delivery.consumer, delivery.source), token).second)
           << "Internal error: reader release replaces the same service twice";
     }
-    std::map<const Stmt*, StmtPtr> records, waits;
-    for (const auto& site : analysis.Sites()) {
+    const auto& alternate = analysis.ConsumerPrefixes();
+    const auto& sites = use_consumer_prefixes && alternate ? *alternate : analysis.Sites();
+    std::map<const Stmt*, StmtPtr> records, child_records, waits;
+    for (const auto& site : sites) {
       if (!site.precise_capture) continue;
-      const auto& [consumer, destination] = *site.precise_capture;
+      const auto& [consumer, destination, inside_inline_child] = *site.precise_capture;
       std::vector<StmtPtr> commands;
       const auto token = Record(site.pipe, commands, site.cut->span_);
       Wait(token, destination, commands, consumer->span_);
-      records.emplace(site.cut.get(), commands.front());
-      waits.emplace(consumer.get(), commands.back());
+      auto& inventory = inside_inline_child ? child_records : records;
+      INTERNAL_CHECK(inventory.emplace(site.cut.get(), commands.front()).second)
+          << "Internal error: a precise prefix shares a capture cut";
+      INTERNAL_CHECK(waits.emplace(consumer.get(), commands.back()).second)
+          << "Internal error: a precise prefix shares a consumer cut";
     }
-    for (const auto& site : analysis.Sites()) {
+    for (const auto& site : sites) {
+      if (site.precise_capture && site.precise_capture->inside_inline_child) {
+        continue;
+      }
       const auto destination = site.pipe;
       std::vector<std::pair<PipeType, PipeType>> services;
       for (const auto source : site.source_pipes) {
@@ -145,9 +154,15 @@ class Insert : public IRMutator {
           const auto forward = Record(source, statements, first_stmt->span_);
           Wait(forward, destination, statements, first_stmt->span_);
         }
-        const auto fresh_spliced = FreshChildTokens(names_).VisitStmt(block.spliced_seq);
-        if (const auto sseq = As<SeqStmts>(fresh_spliced)) {
-          statements.insert(statements.end(), sseq->stmts_.begin(), sseq->stmts_.end());
+        const auto recipe = As<SeqStmts>(block.spliced_seq);
+        INTERNAL_CHECK(recipe) << "Internal error: inline child requires a straight-line recipe";
+        FreshChildTokens fresh(names_);
+        for (const auto& statement : recipe->stmts_) {
+          if (const auto record = child_records.find(statement.get()); record != child_records.end()) {
+            statements.push_back(record->second);
+            child_records.erase(record);
+          }
+          statements.push_back(fresh.VisitStmt(statement));
         }
         CHECK(replacements_
                   .emplace(first_stmt.get(),
@@ -196,6 +211,7 @@ class Insert : public IRMutator {
         Wrap(entry.scope, entry.services, recipe);
       }
     }
+    INTERNAL_CHECK(child_records.empty()) << "Internal error: capture has no original inline child cut";
   }
   StmtPtr VisitStmt(const StmtPtr& statement) override {
     if (auto replacement = replacements_.find(statement.get()); replacement != replacements_.end())
@@ -321,8 +337,9 @@ class Insert : public IRMutator {
 }  // namespace
 
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
-                                       const std::vector<EarlierReaderRelease>& releases) {
-  const auto result = Insert(analysis, releases).VisitFunction(analysis.Function());
+                                       const std::vector<EarlierReaderRelease>& releases,
+                                       bool use_consumer_prefixes) {
+  const auto result = Insert(analysis, releases, use_consumer_prefixes).VisitFunction(analysis.Function());
   CheckLogicalSync(result);
   auto reported = std::make_shared<Function>(*result);
   reported->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string("conservative_prefix"));

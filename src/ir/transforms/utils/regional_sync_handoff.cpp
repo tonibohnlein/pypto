@@ -42,11 +42,14 @@ using replay::QueryQueues;
 using replay::Step;
 using replay::StepKind;
 using Units = std::vector<std::vector<StmtPtr>>;
+using ReassignedIds = std::map<ClosedPrefixCommandSite, int>;
+using CandidateBits = std::map<ClosedPrefixCommandSite, uint32_t>;
 
 // Bound construction and each relational query before publishing a change.
 // Sequential composition shares a work budget even for nested regions.
 constexpr size_t kReplayWorkLimit = 32768;
 constexpr size_t kReplayCandidateLimit = 32;
+constexpr size_t kReassignmentQueryLimit = 8;
 constexpr size_t kReplayDepthLimit = 128;
 constexpr size_t kRegionalStateLimit = 32;
 constexpr size_t kConcreteVisitLimit = 64;
@@ -110,7 +113,7 @@ struct RegionOp {
   Kind kind = Kind::Command;
   Step step{};
   uint32_t candidate = 0;
-  const Stmt* original_command = nullptr;
+  ClosedPrefixCommandSite original_command;
   uint32_t first_visit_candidates = 0;
   bool may_skip = false;
   bool at_most_one = false;
@@ -127,12 +130,21 @@ using Region = std::vector<RegionOp>;
 // event paths or a state-space limit conservatively decline the optimization.
 class RegionalProgram {
  public:
-  RegionalProgram(FunctionType core, const std::string& target, const std::map<const Stmt*, uint32_t>& bits,
+  RegionalProgram(FunctionType core, const std::string& target, const CandidateBits& bits,
                   const std::map<const ForStmt*, HandoffLoop>& loops,
                   const std::map<const ForStmt*, uint32_t>& visit_candidates,
-                  const SyncControlRangeProver* ack_prover = nullptr)
-      : core_(core), target_(target), bits_(bits), loops_(loops), visit_candidates_(visit_candidates),
-        ack_prover_(ack_prover) {}
+                  const SyncControlRangeProver* ack_prover = nullptr,
+                  const ClosedPrefixCommandOverlay* overlay = nullptr, bool verify_only = false,
+                  const RetainedRegionResourceContracts* retained = nullptr)
+      : core_(core),
+        target_(target),
+        bits_(bits),
+        loops_(loops),
+        visit_candidates_(visit_candidates),
+        ack_prover_(ack_prover),
+        overlay_(overlay),
+        verify_only_(verify_only),
+        retained_(retained) {}
 
   bool Build(const SeqStmtsPtr& body) {
     if (!body || body->stmts_.empty()) return false;
@@ -143,6 +155,9 @@ class RegionalProgram {
     }
     for (size_t i = 0; i + 1 < body->stmts_.size(); ++i) {
       ReadOrBoundary(body->stmts_[i], region, 0);
+      if (verify_only_ && has_opaque) {
+        return false;
+      }
     }
     return work_ < kReplayWorkLimit;
   }
@@ -151,11 +166,11 @@ class RegionalProgram {
   uint32_t hidden_candidates = 0;
   bool has_opaque = false;
 
-  std::set<const Stmt*> InspectedCommands() const {
-    std::set<const Stmt*> commands;
+  std::set<ClosedPrefixCommandSite> InspectedCommands() const {
+    std::set<ClosedPrefixCommandSite> commands;
     const auto collect = [&](const auto& visit, const Region& scope) -> void {
       for (const auto& op : scope) {
-        if (op.original_command) {
+        if (op.candidate && op.original_command.cut) {
           commands.insert(op.original_command);
         }
         visit(visit, op.body);
@@ -170,10 +185,13 @@ class RegionalProgram {
  private:
   FunctionType core_;
   const std::string& target_;
-  const std::map<const Stmt*, uint32_t>& bits_;
+  const CandidateBits& bits_;
   const std::map<const ForStmt*, HandoffLoop>& loops_;
   const std::map<const ForStmt*, uint32_t>& visit_candidates_;
   const SyncControlRangeProver* ack_prover_;
+  const ClosedPrefixCommandOverlay* overlay_;
+  bool verify_only_;
+  const RetainedRegionResourceContracts* retained_;
   struct VisitPhase {
     const ForStmt* loop;
     bool first;
@@ -251,12 +269,13 @@ class RegionalProgram {
 
   class HiddenCommands : public IRVisitor {
    public:
-    explicit HiddenCommands(const std::map<const Stmt*, uint32_t>& bits) : bits_(bits) {}
+    explicit HiddenCommands(const CandidateBits& bits) : bits_(bits) {}
 
     uint32_t found = 0;
 
     void VisitStmt(const StmtPtr& statement) override {
-      if (const auto bit = bits_.find(statement.get()); bit != bits_.end()) {
+      for (auto bit = bits_.lower_bound({statement.get(), 0});
+           bit != bits_.end() && bit->first.cut == statement.get(); ++bit) {
         found |= bit->second;
       }
       IRVisitor::VisitStmt(statement);
@@ -266,7 +285,7 @@ class RegionalProgram {
     void VisitExpr(const ExprPtr&) override {}
 
    private:
-    const std::map<const Stmt*, uint32_t>& bits_;
+    const CandidateBits& bits_;
   };
 
   void ReadOrBoundary(const StmtPtr& statement, Region& region, size_t depth) {
@@ -279,9 +298,11 @@ class RegionalProgram {
     } catch (const pypto::ValueError&) {
       // The logical/physical owner still executes this unsupported operation.
     }
-    HiddenCommands hidden(bits_);
-    hidden.VisitStmt(statement);
-    hidden_candidates |= hidden.found;
+    if (!bits_.empty()) {
+      HiddenCommands hidden(bits_);
+      hidden.VisitStmt(statement);
+      hidden_candidates |= hidden.found;
+    }
     has_opaque = true;
     region.resize(previous_size);
     Restore(previous_bindings);
@@ -292,6 +313,14 @@ class RegionalProgram {
 
   bool Read(const StmtPtr& stmt, Region& region, size_t depth = 0) {
     if (++work_ > kReplayWorkLimit || depth == kReplayDepthLimit) return false;
+    if (overlay_) {
+      if (const auto commands = overlay_->find(stmt.get()); commands != overlay_->end()) {
+        for (size_t slot = 0; slot < commands->second.size(); ++slot) {
+          AppendCommand(commands->second[slot], {stmt.get(), slot}, region);
+        }
+        return true;
+      }
+    }
     if (const auto seq = As<SeqStmts>(stmt)) {
       for (const auto& child : seq->stmts_) {
         if (work_ >= kReplayWorkLimit) {
@@ -506,22 +535,31 @@ class RegionalProgram {
         const auto payload = backend::QualifyBufferSyncOperation(call, core_, target_);
         const auto& impl = payload.Implementation();
         const auto pipe = impl.Pipe();
-        if (static_cast<size_t>(pipe) >= kPipeCount || !impl.Claims().empty() ||
-            !impl.ImplicitEffects().empty())
+        if (static_cast<size_t>(pipe) >= kPipeCount ||
+            (!verify_only_ && (!impl.Claims().empty() || !impl.ImplicitEffects().empty())))
           return false;
         qualified = Step{StepKind::Payload, {pipe, pipe}};
       }
       found = calls_.emplace(call.get(), qualified).first;
     }
     if (found->second && (!ack_prover_ || found->second->kind != StepKind::Payload)) {
-      const auto candidate = bits_.find(stmt.get());
-      RegionOp command;
-      command.step = *found->second;
-      command.candidate = candidate == bits_.end() ? 0 : candidate->second;
-      command.original_command = command.candidate ? stmt.get() : nullptr;
-      region.push_back(std::move(command));
+      if (retained_ && !retained_->Allows(stmt.get(), *found->second)) {
+        return false;
+      }
+      AppendCommand(*found->second, {stmt.get(), 0}, region);
     }
     return true;
+  }
+
+  void AppendCommand(const Step& step, ClosedPrefixCommandSite site, Region& region) const {
+    const auto candidate = bits_.find(site);
+    RegionOp command;
+    command.step = step;
+    command.candidate = candidate == bits_.end() ? 0 : candidate->second;
+    if (command.candidate || ack_prover_) {
+      command.original_command = site;
+    }
+    region.push_back(std::move(command));
   }
 };
 
@@ -537,9 +575,14 @@ class RegionalProof {
  public:
   RegionalProof(uint32_t removed, uint32_t removed_on_first_visit)
       : removed_(removed), removed_on_first_visit_(removed_on_first_visit) {}
+  RegionalProof(uint32_t removed, const ReassignedIds& reassigned)
+      : removed_(removed), removed_on_first_visit_(0), reassigned_(&reassigned) {}
+  explicit RegionalProof(const std::map<ClosedPrefixCommandSite, size_t>& original_pairs)
+      : removed_(0), removed_on_first_visit_(0), original_pairs_(&original_pairs) {}
 
   bool Accepts(const Region& program, bool scalar_serial) {
-    States exits{{QueryQueues(scalar_serial), QueryQueues(scalar_serial)}};
+    States exits{{QueryQueues(scalar_serial, reassigned_ != nullptr),
+                  QueryQueues(scalar_serial, reassigned_ != nullptr)}};
     return Transfer(program, exits, 0) && std::all_of(exits.begin(), exits.end(), [](const auto& state) {
              return state.opaque || (state.baseline.AllConsumed() && state.candidate.AllConsumed());
            });
@@ -547,6 +590,8 @@ class RegionalProof {
 
  private:
   uint32_t removed_, removed_on_first_visit_;
+  const ReassignedIds* reassigned_ = nullptr;
+  const std::map<ClosedPrefixCommandSite, size_t>* original_pairs_ = nullptr;
   size_t work_ = 0;
 
   bool Transfer(const Region& region, States& states, uint32_t first_visits) {
@@ -579,6 +624,20 @@ class RegionalProof {
   bool Issue(const RegionOp& op, States& states, uint32_t first_visits) const {
     const auto& step = op.step;
     const auto removed = removed_ | (removed_on_first_visit_ & first_visits);
+    auto replacement = step;
+    size_t pair = 0;
+    if (original_pairs_ && (step.kind == StepKind::Set || step.kind == StepKind::Wait)) {
+      const auto found = original_pairs_->find(op.original_command);
+      if (found == original_pairs_->end()) {
+        return false;
+      }
+      pair = found->second;
+    }
+    if (reassigned_) {
+      if (const auto id = reassigned_->find(op.original_command); id != reassigned_->end()) {
+        replacement.id = id->second;
+      }
+    }
     for (auto& state : states) {
       if (state.opaque) {
         if (removed & op.candidate) {
@@ -590,10 +649,16 @@ class RegionalProof {
                                                 state.candidate.IssuePrefix(step.direction.second)) {
         return false;
       }
-      if (!state.baseline.Apply(step)) return false;
+      // A recolored bank must still deliver the exact dynamic publication
+      // at each kept wait. The induced graph can then only lose ACK edges.
+      if (reassigned_ && step.kind == StepKind::Wait && !(removed & op.candidate) &&
+          state.baseline.PublicationCut(step) != state.candidate.PublicationCut(replacement)) {
+        return false;
+      }
+      if (!state.baseline.Apply(step, nullptr, 0, nullptr, 0, pair)) return false;
       if (removed & op.candidate) {
         state.candidate.Skip();
-      } else if (!state.candidate.Apply(step)) {
+      } else if (!state.candidate.Apply(replacement, nullptr, 0, nullptr, 0, pair)) {
         return false;
       }
     }
@@ -605,6 +670,8 @@ class RegionalProof {
     bool Include(States& pending) {
       States added;
       for (auto& state : pending) {
+        // The transfer owns pending. Normalize each reaching state here so
+        // both the exit copy and the next iteration see the same bank ranks.
         auto key = QueryQueues::Canonicalize(state.baseline, state.candidate);
         key.push_back(state.opaque);
         if (!keys_.insert(std::move(key)).second) continue;
@@ -655,16 +722,30 @@ class RegionalProof {
 
 class RemoveHandoffCommands : public SyncStatementMutator {
  public:
-  RemoveHandoffCommands(const std::map<const Stmt*, uint32_t>& bits, uint32_t removed,
-                        const std::map<const Stmt*, const ForStmt*>& guarded)
-      : bits_(bits), removed_(removed), guarded_(guarded) {}
+  using Replacements = std::map<const Stmt*, StmtPtr>;
+
+  RemoveHandoffCommands(const CandidateBits& bits, uint32_t removed,
+                        const std::map<const Stmt*, const ForStmt*>& guarded,
+                        const Replacements* replacements = nullptr)
+      : bits_(bits), removed_(removed), guarded_(guarded), replacements_(replacements) {}
 
   size_t RemovedSites() const { return removed_sites_; }
+  size_t ReassignedSites() const { return reassigned_sites_; }
   size_t GuardedSites() const { return guarded_sites_; }
   size_t GuardNodes() const { return guards_ * kFirstVisitGuardNodes; }
   std::map<const ForStmt*, const ForStmt*> rewritten_loops;
 
  protected:
+  StmtPtr VisitStmt_(const EvalStmtPtr& statement) override {
+    if (replacements_) {
+      if (const auto found = replacements_->find(statement.get()); found != replacements_->end()) {
+        ++reassigned_sites_;
+        return found->second;
+      }
+    }
+    return statement;
+  }
+
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
     auto rewritten = SyncStatementMutator::VisitStmt_(loop);
     if (rewritten != loop) {
@@ -690,7 +771,7 @@ class RemoveHandoffCommands : public SyncStatementMutator {
       ++guards_;
     };
     for (const auto& stmt : sequence->stmts_) {
-      const auto bit = bits_.find(stmt.get());
+      const auto bit = bits_.find({stmt.get(), 0});
       if (bit != bits_.end() && (bit->second & removed_) != 0) {
         ++removed_sites_;
         changed = true;
@@ -717,19 +798,204 @@ class RemoveHandoffCommands : public SyncStatementMutator {
   }
 
  private:
-  const std::map<const Stmt*, uint32_t>& bits_;
+  const CandidateBits& bits_;
   uint32_t removed_;
   const std::map<const Stmt*, const ForStmt*>& guarded_;
+  const Replacements* replacements_;
   size_t removed_sites_ = 0;
+  size_t reassigned_sites_ = 0;
   size_t guarded_sites_ = 0;
   size_t guards_ = 0;
 };
 
+struct ForwardPair {
+  ClosedPrefixSitePair sites;
+  Step publication;
+};
+
+struct Reassignment {
+  ReassignedIds ids;
+  std::vector<SyncAllocationAttemptReceipt> receipts;
+};
+
+Reassignment TryReassignForAckRemoval(const FunctionPtr& function, const std::string& target,
+                                      const std::vector<ForwardPair>& pairs,
+                                      const std::vector<std::optional<Step>>& acknowledgments,
+                                      SyncNativeReservations unavailable,
+                                      const std::optional<std::vector<int>>& restricted_ids,
+                                      uint32_t eligible, const Region& region, bool scalar_serial,
+                                      uint32_t& removed) {
+  std::map<SyncDirection, std::vector<const ForwardPair*>> pairs_by_direction;
+  std::map<std::pair<SyncDirection, int>, size_t> bank_uses;
+  for (const auto& pair : pairs) {
+    const auto& set = pair.publication;
+    pairs_by_direction[set.direction].push_back(&pair);
+    ++bank_uses[{set.direction, set.id}];
+  }
+
+  Reassignment selected;
+  size_t remaining_queries = kReassignmentQueryLimit;
+  for (size_t i = 0; i < std::min(acknowledgments.size(), kReplayCandidateLimit) && remaining_queries; ++i) {
+    const auto bit = uint32_t{1} << i;
+    if (!(eligible & ~removed & bit)) continue;
+    const auto& ack = acknowledgments[i];
+    if (!ack || ack->kind != StepKind::Set) continue;
+    const SyncDirection direction{ack->direction.second, ack->direction.first};
+    const auto pairs = pairs_by_direction.find(direction);
+    if (pairs == pairs_by_direction.end()) continue;
+    // Any free ID has the same replay behavior. The target/user palette
+    // order supplies a deterministic representative.
+    const auto free = SyncEligibleIds(function, target, direction, restricted_ids, unavailable);
+    if (free.empty()) continue;
+    const auto id = free.front();
+    for (const auto* pair : pairs->second) {
+      const auto& [set, wait] = pair->sites;
+      const auto old_id = pair->publication.id;
+      // Moving all visits of the only site on a bank cannot break its
+      // self-recurrence. Try splitting banks shared by different sites.
+      if (bank_uses.at({direction, old_id}) < 2 || selected.ids.count(set)) continue;
+      auto trial = selected.ids;
+      trial.emplace(set, id);
+      trial.emplace(wait, id);
+      --remaining_queries;
+      if (RegionalProof(removed | bit, trial).Accepts(region, scalar_serial)) {
+        removed |= bit;
+        unavailable[direction].insert(id);
+        --bank_uses.at({direction, old_id});
+        selected.ids = std::move(trial);
+        selected.receipts.push_back(
+            {direction.first, direction.second, "closed_prefix_rearm_alternative",
+             "Reassigned " + std::to_string(old_id) + " to free ID " + std::to_string(id)});
+        break;
+      }
+      if (!remaining_queries) break;
+    }
+  }
+  return selected;
+}
+
+ClosedPrefixAckSelection SelectAckEdits(
+    const FunctionPtr& function, const std::string& target, const SyncControlRangeProver& prover,
+    const std::vector<ClosedPrefixSitePair>& acks, const std::vector<ForwardPair>& forward_pairs,
+    const std::vector<std::optional<Step>>& publications, const SyncNativeReservations& unavailable_ids,
+    const std::optional<std::vector<int>>& restricted_ids, const ClosedPrefixCommandOverlay* overlay,
+    const RetainedRegionResourceContracts* retained = nullptr) {
+  if (acks.empty()) return {};
+  const auto& contract = backend::RequireLocalSyncExecutionContract(target);
+  if (!contract.set_completes_source_prefix || !contract.wait_consumes_before_advance) return {};
+  const auto body = As<SeqStmts>(function->body_);
+  if (!body) return {};
+
+  CandidateBits bits;
+  const auto count = std::min(acks.size(), kReplayCandidateLimit);
+  for (size_t i = 0; i < count; ++i) {
+    for (const auto& site : acks[i]) {
+      if (!bits.emplace(site, uint32_t{1} << i).second) return {};
+    }
+  }
+  const std::map<const ForStmt*, HandoffLoop> no_loops;
+  const std::map<const ForStmt*, uint32_t> no_visit_candidates;
+  RegionalProgram program(function->func_type_, target, bits, no_loops, no_visit_candidates, &prover, overlay,
+                          false, retained);
+  if (!program.Build(body) || program.has_opaque) return {};
+
+  uint32_t eligible = 0;
+  const auto inspected = program.InspectedCommands();
+  for (size_t i = 0; i < count; ++i) {
+    if (inspected.count(acks[i][0]) && inspected.count(acks[i][1])) {
+      eligible |= uint32_t{1} << i;
+    }
+  }
+  if (!eligible) return {};
+
+  const auto accepts = [&](uint32_t proposed) {
+    return RegionalProof(proposed, 0).Accepts(program.region, contract.scalar_prefix_serialized);
+  };
+  auto removed = eligible;
+  if (!accepts(removed)) {
+    removed = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const auto bit = uint32_t{1} << i;
+      if ((eligible & bit) && accepts(removed | bit)) removed |= bit;
+    }
+  }
+  auto reassigned = removed == eligible
+                        ? Reassignment{}
+                        : TryReassignForAckRemoval(function, target, forward_pairs, publications,
+                                                   unavailable_ids, restricted_ids, eligible, program.region,
+                                                   contract.scalar_prefix_serialized, removed);
+  ClosedPrefixAckSelection selected;
+  selected.reassigned = std::move(reassigned.ids);
+  selected.receipts = std::move(reassigned.receipts);
+  for (size_t i = 0; i < count; ++i) {
+    if (removed & (uint32_t{1} << i)) {
+      selected.removed.push_back(acks[i]);
+    }
+  }
+  return selected;
+}
+
+RemoveHandoffCommands::Replacements RebindFlags(const ClosedPrefixEventAlternatives& alternatives,
+                                                const ReassignedIds& ids) {
+  RemoveHandoffCommands::Replacements replacements;
+  if (ids.empty()) return replacements;
+  for (const auto& pair : alternatives.forward_pairs) {
+    for (const auto& statement : pair) {
+      const auto id = ids.find({statement.get(), 0});
+      if (id == ids.end()) continue;
+      const auto call = EvalCall(statement);
+      auto kwargs = call->kwargs_;
+      for (auto& [name, value] : kwargs) {
+        if (name == "event_id") {
+          value = id->second;
+          break;
+        }
+      }
+      auto replacement = OpRegistry::GetInstance().Create(call->op_->name_, call->args_, kwargs, call->span_);
+      replacements.emplace(statement.get(),
+                           std::make_shared<EvalStmt>(std::move(replacement), statement->span_));
+    }
+  }
+  return replacements;
+}
+
 }  // namespace
+
+bool RetainedRegionResourceContracts::Allows(const Stmt* command, const replay::Step& step) const {
+  const auto owner = command_owners.find(command);
+  if (owner == command_owners.end() ||
+      (step.kind != replay::StepKind::Set && step.kind != replay::StepKind::Wait)) {
+    return true;
+  }
+  const auto& resource = scopes.at(owner->second);
+  const auto direction = resource.consuming.find(step.direction);
+  return direction != resource.consuming.end() && direction->second.count(step.id);
+}
+
+bool VerifyClosedPrefixEventPlan(const FunctionPtr& function, const std::string& target,
+                                 const SyncControlRangeProver& prover,
+                                 const ClosedPrefixCommandOverlay& overlay,
+                                 const std::map<ClosedPrefixCommandSite, size_t>& original_pairs) {
+  const auto& contract = backend::RequireLocalSyncExecutionContract(target);
+  if (!contract.set_completes_source_prefix || !contract.wait_consumes_before_advance) {
+    return false;
+  }
+  const auto body = As<SeqStmts>(function->body_);
+  const CandidateBits no_candidates;
+  const std::map<const ForStmt*, HandoffLoop> no_loops;
+  const std::map<const ForStmt*, uint32_t> no_visit_candidates;
+  // Native banks are already excluded from the overlay. Omitting native
+  // payloads here cannot create a causal relay for a synthetic lane.
+  RegionalProgram program(function->func_type_, target, no_candidates, no_loops, no_visit_candidates, &prover,
+                          &overlay, true);
+  return program.Build(body) && !program.has_opaque &&
+         RegionalProof(original_pairs).Accepts(program.region, contract.scalar_prefix_serialized);
+}
 
 void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::string& target,
                                 const std::vector<HandoffEntry>& handoffs,
-                                const std::map<const ForStmt*, HandoffLoop>& loops, size_t guard_node_limit) {
+                                const std::map<const ForStmt*, HandoffLoop>& loops, size_t guard_node_limit,
+                                const RetainedRegionResourceContracts* retained) {
   if (handoffs.empty()) return;
   const auto body = As<SeqStmts>(result.function->body_);
   if (!body) return;
@@ -754,16 +1020,16 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   }
   if (candidates.empty()) return;
 
-  std::map<const Stmt*, uint32_t> bits;
+  CandidateBits bits;
   std::map<const ForStmt*, uint32_t> visit_candidates;
   for (size_t i = 0; i < candidates.size(); ++i) {
     const auto bit = uint32_t{1} << i;
     for (const auto& stmt : candidates[i].commands) {
-      if (!bits.emplace(stmt.get(), bit).second) return;
+      if (!bits.emplace(ClosedPrefixCommandSite{stmt.get(), 0}, bit).second) return;
     }
     if (const auto parent = candidates[i].repeated_parent) visit_candidates[parent] |= bit;
   }
-  RegionalProgram program(core, target, bits, loops, visit_candidates);
+  RegionalProgram program(core, target, bits, loops, visit_candidates, nullptr, nullptr, false, retained);
   try {
     if (!program.Build(body)) return;
   } catch (const pypto::ValueError&) {
@@ -776,9 +1042,8 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   uint32_t eligible = 0;
   for (size_t i = 0; i < candidates.size(); ++i) {
     const auto& commands = candidates[i].commands;
-    if (std::all_of(commands.begin(), commands.end(), [&](const StmtPtr& stmt) {
-          return inspected.count(stmt.get()) != 0;
-        })) {
+    if (std::all_of(commands.begin(), commands.end(),
+                    [&](const StmtPtr& stmt) { return inspected.count({stmt.get(), 0}) != 0; })) {
       eligible |= uint32_t{1} << i;
     }
   }
@@ -862,59 +1127,86 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   result.schedule_control_growth_debit += rewrite.GuardNodes();
 }
 
+ClosedPrefixAckSelection SelectClosedPrefixAcks(const FunctionPtr& function, const std::string& target,
+                                                const SyncControlRangeProver& prover,
+                                                const ClosedPrefixCommandOverlay& overlay,
+                                                const std::vector<ClosedPrefixSitePair>& acks,
+                                                const std::vector<ClosedPrefixSitePair>& forward_pairs,
+                                                const SyncNativeReservations& unavailable_ids,
+                                                const std::optional<std::vector<int>>& restricted_ids) {
+  const auto step_at = [&](ClosedPrefixCommandSite site) -> std::optional<Step> {
+    const auto cut = overlay.find(site.cut);
+    if (cut == overlay.end() || site.slot >= cut->second.size()) {
+      return std::nullopt;
+    }
+    return cut->second[site.slot];
+  };
+  std::vector<std::optional<Step>> publications;
+  const auto count = std::min(acks.size(), kReplayCandidateLimit);
+  for (size_t i = 0; i < count; ++i) {
+    publications.push_back(step_at(acks[i][0]));
+  }
+  std::vector<ForwardPair> pairs;
+  for (const auto& pair : forward_pairs) {
+    const auto set = step_at(pair[0]);
+    const auto wait = step_at(pair[1]);
+    if (!set || !wait || set->kind != StepKind::Set || wait->kind != StepKind::Wait ||
+        set->direction != wait->direction || set->id != wait->id) {
+      return {};
+    }
+    pairs.push_back({pair, *set});
+  }
+  return SelectAckEdits(function, target, prover, acks, pairs, publications, unavailable_ids, restricted_ids,
+                        &overlay);
+}
+
 void ReduceClosedPrefixAcks(PhysicalSyncRealization& result, const std::string& target,
                             const std::vector<std::array<StmtPtr, 2>>& acks,
                             const SyncControlRangeProver& prover,
-                            std::vector<HandoffEntry>& handoffs,
-                            std::map<const ForStmt*, HandoffLoop>& loops) {
+                            const ClosedPrefixEventAlternatives& alternatives,
+                            std::vector<HandoffEntry>& handoffs, std::map<const ForStmt*, HandoffLoop>& loops,
+                            const RetainedRegionResourceContracts* retained) {
   if (acks.empty()) return;
-  const auto& contract = backend::RequireLocalSyncExecutionContract(target);
-  if (!contract.set_completes_source_prefix || !contract.wait_consumes_before_advance) return;
   const auto body = As<SeqStmts>(result.function->body_);
   if (!body) return;
-
-  std::map<const Stmt*, uint32_t> bits;
+  const auto core = result.function->func_type_;
+  std::vector<ClosedPrefixSitePair> sites;
+  std::vector<std::optional<Step>> publications;
   const auto count = std::min(acks.size(), kReplayCandidateLimit);
   for (size_t i = 0; i < count; ++i) {
-    for (const auto& command : acks[i]) {
-      if (!bits.emplace(command.get(), uint32_t{1} << i).second) return;
-    }
+    const auto& pair = acks[i];
+    sites.push_back({ClosedPrefixCommandSite{pair[0].get(), 0}, ClosedPrefixCommandSite{pair[1].get(), 0}});
+    publications.push_back(ReadCommand(EvalCall(pair[0]), core));
   }
-  const std::map<const ForStmt*, HandoffLoop> no_loops;
-  const std::map<const ForStmt*, uint32_t> no_visit_candidates;
-  RegionalProgram program(result.function->func_type_, target, bits, no_loops, no_visit_candidates, &prover);
-  if (!program.Build(body) || program.has_opaque) return;
-
-  uint32_t eligible = 0;
-  const auto inspected = program.InspectedCommands();
-  for (size_t i = 0; i < count; ++i) {
-    if (inspected.count(acks[i][0].get()) && inspected.count(acks[i][1].get())) {
-      eligible |= uint32_t{1} << i;
+  std::vector<ForwardPair> forward_pairs;
+  for (const auto& pair : alternatives.forward_pairs) {
+    const auto set = ReadCommand(EvalCall(pair[0]), core);
+    const auto wait = ReadCommand(EvalCall(pair[1]), core);
+    if (!set || !wait || set->kind != StepKind::Set || wait->kind != StepKind::Wait ||
+        set->direction != wait->direction || set->id != wait->id) {
+      forward_pairs.clear();
+      break;
     }
+    forward_pairs.push_back(
+        {{ClosedPrefixCommandSite{pair[0].get(), 0}, ClosedPrefixCommandSite{pair[1].get(), 0}}, *set});
   }
-  if (!eligible) return;
-  const auto accepts = [&](uint32_t proposed) {
-    return RegionalProof(proposed, 0).Accepts(program.region, contract.scalar_prefix_serialized);
-  };
-  auto removed = eligible;
-  if (!accepts(removed)) {
-    removed = 0;
-    for (size_t i = 0; i < count; ++i) {
-      const auto bit = uint32_t{1} << i;
-      if ((eligible & bit) && accepts(removed | bit)) removed |= bit;
+  const auto selected =
+      SelectAckEdits(result.function, target, prover, sites, forward_pairs, publications,
+                     alternatives.unavailable_ids, alternatives.restricted_ids, nullptr, retained);
+  const auto removed_pairs = selected.removed.size();
+  if (!removed_pairs) return;
+  CandidateBits bits;
+  for (const auto& ack : selected.removed) {
+    for (const auto& site : ack) {
+      bits.emplace(site, uint32_t{1});
     }
-  }
-  if (!removed) return;
-
-  size_t removed_pairs = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (removed & (uint32_t{1} << i)) ++removed_pairs;
   }
   const std::map<const Stmt*, const ForStmt*> no_guards;
-  RemoveHandoffCommands rewrite(bits, removed, no_guards);
+  const auto replacements = RebindFlags(alternatives, selected.reassigned);
+  RemoveHandoffCommands rewrite(bits, 1, no_guards, &replacements);
   const auto reduced = rewrite.VisitStmt(body);
   if (rewrite.RemovedSites() != 2 * removed_pairs || removed_pairs > result.set_sites ||
-      removed_pairs > result.wait_sites) {
+      removed_pairs > result.wait_sites || rewrite.ReassignedSites() != replacements.size()) {
     return;
   }
   auto function = MutableCopy(result.function);
@@ -923,6 +1215,9 @@ void ReduceClosedPrefixAcks(PhysicalSyncRealization& result, const std::string& 
   result.set_sites -= removed_pairs;
   result.wait_sites -= removed_pairs;
   result.closed_prefix_removed_ack_pairs += removed_pairs;
+  result.reserved_lanes += selected.receipts.size();
+  result.allocation_attempts.insert(result.allocation_attempts.end(), selected.receipts.begin(),
+                                    selected.receipts.end());
 
   // Subsequent payload-preserving handoff reduction must start from this
   // schedule. It cannot assume completion from the removed acknowledgments.
@@ -934,11 +1229,17 @@ void ReduceClosedPrefixAcks(PhysicalSyncRealization& result, const std::string& 
   }
   for (auto& handoff : handoffs) {
     auto& commands = handoff.commands;
-    commands.erase(std::remove_if(commands.begin(), commands.end(), [&](const StmtPtr& command) {
-                     const auto bit = bits.find(command.get());
-                     return bit != bits.end() && (bit->second & removed);
-                   }),
+    commands.erase(std::remove_if(commands.begin(), commands.end(),
+                                  [&](const StmtPtr& command) {
+                                    const auto bit = bits.find({command.get(), 0});
+                                    return bit != bits.end();
+                                  }),
                    commands.end());
+    for (auto& command : commands) {
+      if (const auto replacement = replacements.find(command.get()); replacement != replacements.end()) {
+        command = replacement->second;
+      }
+    }
   }
 }
 

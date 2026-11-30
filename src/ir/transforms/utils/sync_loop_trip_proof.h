@@ -50,6 +50,10 @@ struct SymbolicIntRange {
   int64_t affine_base = 0;
   int64_t modulus = 0;
   ExprPtr symbolic_base;
+  // Invocation-wide congruence: value = congruence_base + congruence_step * k.
+  // A step of one carries no alignment evidence.
+  int64_t congruence_step = 1;
+  int64_t congruence_base = 0;
 
   bool is_const() const { return lo == hi; }
 };

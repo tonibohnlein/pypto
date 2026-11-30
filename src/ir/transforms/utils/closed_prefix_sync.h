@@ -11,6 +11,7 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_CLOSED_PREFIX_SYNC_H_
 #define SRC_IR_TRANSFORMS_UTILS_CLOSED_PREFIX_SYNC_H_
 
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -31,6 +32,8 @@ const char* RequireLocalSyncBarrier(PipeType pipe, FunctionType core);
 // bound recovery when the actual program uses only current-cut transactions.
 bool HasOnlyClosedPrefixSyntax(const FunctionPtr& function);
 bool HasClosedSyncChild(const FunctionPtr& function);
+// Compare a claimed literal bank inventory with a bound retained recipe.
+void CheckRetainedRecipeBanks(const StmtPtr& recipe, const SyncEventBankMap& banks);
 // For an unmarked retained recipe under the conservative-prefix policy,
 // report generated event directions (including synthesized reverse ACKs)
 // before lane allocation. A structured token recipe can require another route.
@@ -53,5 +56,20 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
     const std::optional<std::pair<int64_t, int64_t>>& blocks = std::nullopt,
     const ImportedLocalSync* imported = nullptr, const SyncSchedulePolicy& schedule_policy = {},
     bool complete_invocation = false);
+
+// Qualified original-cut snapshot, before materialization. The portable
+// subset is childless and nonrotating. When complete_invocation is supplied
+// the caller still owes the target-qualified terminal completion operation.
+std::vector<uint8_t> FreezeClosedPrefixSyncPlan(const FunctionPtr& original, const std::string& target,
+                                                const std::optional<std::vector<int>>& eligible,
+                                                const SyncParameterBounds& parameters,
+                                                const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                                bool complete_invocation);
+PhysicalSyncRealization RebindClosedPrefixSyncPlan(const FunctionPtr& original, const std::string& target,
+                                                   const std::optional<std::vector<int>>& eligible,
+                                                   const SyncParameterBounds& parameters,
+                                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                                   bool complete_invocation,
+                                                   const std::vector<uint8_t>& bytes);
 }  // namespace pypto::ir::sync
 #endif  // SRC_IR_TRANSFORMS_UTILS_CLOSED_PREFIX_SYNC_H_

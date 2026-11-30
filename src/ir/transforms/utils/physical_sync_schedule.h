@@ -73,15 +73,23 @@ struct PreparedLoopSchedule {
 using PreparedLoops = std::map<const ForStmt*, PreparedLoopSchedule>;
 using BoundarySchedules = std::map<const ForStmt*, BoundarySchedule>;
 
+// The selected command forests retain the original loop/cut identity. Bind
+// once at the allocator boundary and consume the same descriptors for every
+// version; the emitter cannot allocate, select a policy, or substitute an owner.
+struct SelectedSyncSchedule {
+  FunctionPtr owner;
+  ExprPtr block;
+  std::pair<int64_t, int64_t> blocks;
+  CutInventory cuts;
+  PreparedLoops loops;
+  BoundarySchedules boundaries;
+};
+
 // Synchronous compile transaction: borrowed inputs/maps outlive planning and emission.
 FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vector<AssignedSyncCase>& cases,
-                                        std::pair<int64_t, int64_t> blocks, const SyncSchedulePolicy& policy);
-// Consume only selected descriptors and the already cached launch coordinate.
-// The caller owns one function-wide name reservation through all nested copies.
-FunctionPtr MaterializeSelectedSchedule(const FunctionPtr& owner, const ExprPtr& block,
-                                        const CutInventory& cuts, const PreparedLoops& loops,
-                                        const BoundarySchedules& boundaries,
-                                        std::pair<int64_t, int64_t> blocks, PhysicalSyncRealization& work,
+                                        std::pair<int64_t, int64_t> blocks, const SyncSchedulePolicy& policy,
+                                        std::vector<uint8_t>* guarded_archive = nullptr);
+FunctionPtr MaterializeSelectedSchedule(const SelectedSyncSchedule& selected, PhysicalSyncRealization& work,
                                         SyncTokenNames& names);
 ExprPtr InvocationGroupGuard(const ExprPtr& block, std::pair<int64_t, int64_t> domain,
                              const Intervals& intervals, const Span& span);

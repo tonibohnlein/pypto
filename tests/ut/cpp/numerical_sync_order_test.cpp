@@ -24,6 +24,7 @@
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
 #include "src/ir/transforms/utils/numerical_sync_merge.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
+#include "src/ir/transforms/utils/physical_sync_replay.h"
 
 namespace {
 using pypto::ir::sync::CompactSyncBuilder;
@@ -114,6 +115,46 @@ void CheckPublishedLifetime() {
   auto distinct = std::move(another).Publish();
   assert(&distinct.State() != &retained.State());
   assert(retained.State().input.hardware_target == "a2a3");
+}
+
+void CheckCanonicalizedConsumingQueues() {
+  using pypto::ir::PipeType;
+  using pypto::ir::sync::replay::QueryQueues;
+  using pypto::ir::sync::replay::Step;
+  using pypto::ir::sync::replay::StepKind;
+  const Step set_a{StepKind::Set, {PipeType::MTE2, PipeType::MTE1}, 1};
+  const Step set_b{StepKind::Set, {PipeType::FIX, PipeType::M}, 2};
+  const Step wait_a{StepKind::Wait, set_a.direction, set_a.id};
+  const Step wait_b{StepKind::Wait, set_b.direction, set_b.id};
+  QueryQueues first(false), second(false);
+  assert(first.Apply(set_a) && first.Apply(set_b));
+  assert(second.Apply(set_b) && second.Apply(set_a));
+  auto first_copy = first;
+  auto second_copy = second;
+  const auto canonical = QueryQueues::Canonicalize(first, first_copy);
+  assert(canonical == QueryQueues::Canonicalize(second, second_copy));
+  assert(canonical == QueryQueues::Canonicalize(first, first_copy));
+  assert(first.SameState(second));
+  assert(!first.AllConsumed() && !second.AllConsumed());
+  assert(first.Apply(wait_a) && first.Apply(wait_b) && first.AllConsumed());
+  assert(second.Apply(wait_b) && second.Apply(wait_a) && second.AllConsumed());
+
+  // Tracked publications include their actual dynamic SET even when the
+  // captured payload prefix is empty. Normalization must preserve that rank.
+  QueryQueues baseline(false, true), candidate(false, true);
+  baseline.Skip();
+  candidate.Skip();
+  assert(baseline.Apply(set_a) && baseline.Apply(set_b));
+  assert(candidate.Apply(set_b) && candidate.Apply(set_a));
+  const auto staged = QueryQueues::Canonicalize(baseline, candidate);
+  assert(staged == QueryQueues::Canonicalize(baseline, candidate));
+  assert(baseline.PublicationCut(wait_a) < baseline.PublicationCut(wait_b));
+  assert(candidate.PublicationCut(wait_a) > candidate.PublicationCut(wait_b));
+  assert(!baseline.SameState(candidate));
+  assert(baseline.Apply(wait_a) && baseline.PublicationCut(wait_a) == 0);
+  // Consumption alone is not a return witness at the publisher.
+  assert(!baseline.Apply(set_a));
+  assert(baseline.Apply(wait_b) && baseline.AllConsumed());
 }
 void CheckFamilyEndpointCoordinates() {
   using pypto::ir::sync::DecodeSyncFamilyEndpoint;
@@ -321,6 +362,7 @@ struct Fixture {
 int main() {
   CheckCompletionCover();
   CheckPublishedLifetime();
+  CheckCanonicalizedConsumingQueues();
   CheckFamilyEndpointCoordinates();
   size_t comparisons = 0;
   for (uint32_t seed = 0; seed < 2000; ++seed) {

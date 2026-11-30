@@ -226,6 +226,7 @@ class PhysicalSyncRealization(TypedDict):
 
     function: Function
     families: list[PhysicalSyncFamily]
+    site_counts_scope: str
     set_sites: int
     wait_sites: int
     barrier_sites: int
@@ -240,6 +241,7 @@ class PhysicalSyncRealization(TypedDict):
     reuse_queries: int
     reserved_lanes: int
     native_reserved_ids: list[tuple[PipeType, PipeType, int]]
+    terminal_completion_op: str
     finite_minimum: bool
     guarantee: str
     native_mode: str
@@ -512,10 +514,78 @@ class SyncScheduleLoweringResult(TypedDict):
     function: Function
     set_sites: int
     wait_sites: int
+    barrier_sites: int
+    if_sites: int
     physical_cases: list[dict[str, Any]]
-    # choices carry standalone model_scope; parent_gaps certify subsequent sharing.
+    # Choices carry standalone model_scope and parent_gaps certify subsequent
+    # sharing. The emitted site counts describe the final shared body.
     schedule: dict[str, Any]
     schedule_policy: dict[str, Any]
+
+def freeze_finite_sync_plan(
+    function: Function, target: str = "a2a3", *, eligible_ids: list[int] | None = None
+) -> bytes:
+    """Serialize a verified finite physical plan before emission."""
+    ...
+
+def emit_finite_sync_plan(
+    function: Function, plan: bytes, target: str = "a2a3", *, eligible_ids: list[int] | None = None
+) -> Function:
+    """Verify and emit a portable finite plan without reallocating."""
+    ...
+
+def corrupt_finite_sync_plan(function: Function, plan: bytes, mutation: str) -> bytes:
+    """Create a malformed serialized plan for verifier regression tests."""
+    ...
+
+def freeze_closed_prefix_sync_plan(
+    function: Function,
+    target: str = "a2a3",
+    *,
+    eligible_ids: list[int] | None = None,
+    parameter_bounds: dict[int, tuple[int, int]] = {},
+    block_bounds: tuple[int, int] | None = None,
+    complete_invocation: bool = False,
+) -> bytes:
+    """Freeze a qualified childless original-cut overlay before emission."""
+    ...
+
+def emit_closed_prefix_sync_plan(
+    function: Function,
+    plan: bytes,
+    target: str = "a2a3",
+    *,
+    eligible_ids: list[int] | None = None,
+    parameter_bounds: dict[int, tuple[int, int]] = {},
+    block_bounds: tuple[int, int] | None = None,
+    complete_invocation: bool = False,
+) -> Function:
+    """Rebind checked commands. The caller owns any promised terminal drain."""
+    ...
+
+def edit_closed_prefix_sync_plan(
+    plan: bytes,
+    source: PipeType,
+    target: PipeType,
+    old_id: int,
+    new_id: int | None = None,
+) -> bytes:
+    """Replace the requested directional ID or remove its first consuming wait."""
+    ...
+
+def check_retained_recipe_banks(recipe: Stmt, claims: list[tuple[PipeType, PipeType, int]]) -> None:
+    """Check a bound retained recipe's literal directional bank claims."""
+    ...
+
+def freeze_guarded_sync_plan(function: Function, target: str = "a2a3") -> tuple[bytes, Function]:
+    """Freeze a bounded guarded schedule and return its emitted function."""
+    ...
+
+def emit_guarded_sync_plan(
+    function: Function, plan: bytes, target: str = "a2a3", *, eligible_ids: list[int] | None = None
+) -> Function:
+    """Verify a guarded plan and bind its original without reallocation."""
+    ...
 
 def lower_sync_schedule(
     function: Function,

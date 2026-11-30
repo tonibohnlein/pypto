@@ -52,6 +52,8 @@ struct Prefix {
 struct Bank {
   std::optional<Prefix> published;
   size_t last_wait = 0;
+  size_t published_at = 0;
+  size_t publication_owner = 0;
 };
 
 // SET snapshots completion, WAIT gates future issue, and a previous WAIT is
@@ -59,15 +61,23 @@ struct Bank {
 // gate the following payload on its source.
 class QueryQueues {
  public:
-  explicit QueryQueues(bool scalar_serial) : scalar_serial_(scalar_serial) {}
+  explicit QueryQueues(bool scalar_serial, bool track_publications = false)
+      : scalar_serial_(scalar_serial), track_publications_(track_publications) {}
 
   size_t Cut() const { return cut_; }
   // A deletion proof keeps original tape positions so ranks remain comparable.
   void Skip() { ++cut_; }
   const Ranks& IssuePrefix(PipeType pipe) const { return gates_[pipe].payload; }
 
+  // Optional rank of the issuing SET, even for an empty captured prefix.
+  size_t PublicationCut(const Step& wait) const {
+    const auto& [source, target] = wait.direction;
+    const auto bank = banks_.find({source, target, wait.id});
+    return bank == banks_.end() ? 0 : bank->second.published_at;
+  }
+
   bool Apply(const Step& step, const Ranks* required = nullptr, size_t base = 0, const Ranks* older = nullptr,
-             size_t older_base = 0) {
+             size_t older_base = 0, size_t owner = 0) {
     ++cut_;
     const auto [source, target] = step.direction;
     if (step.kind == StepKind::Payload) {
@@ -94,14 +104,18 @@ class QueryQueues {
         return false;
       }
       bank.published = commands_[source] = captured;
+      if (track_publications_) bank.published_at = cut_;
+      bank.publication_owner = owner;
       return true;
     }
-    if (!bank.published) {
+    if (!bank.published || (owner && bank.publication_owner != owner)) {
       return false;
     }
     auto consumed = gates_[target];
     consumed.Include(*bank.published);
     bank.published.reset();
+    bank.published_at = 0;
+    bank.publication_owner = 0;
     consumed.wait[target] = bank.last_wait = cut_;
     gates_[target] = consumed;
     commands_[target].Include(consumed);
@@ -125,6 +139,8 @@ class QueryQueues {
     for (const auto& [key, bank] : banks_) {
       const auto& [other_key, other_bank] = *right++;
       if (key != other_key || bank.last_wait != other_bank.last_wait ||
+          bank.published_at != other_bank.published_at ||
+          bank.publication_owner != other_bank.publication_owner ||
           bank.published.has_value() != other_bank.published.has_value()) {
         return false;
       }
@@ -174,7 +190,11 @@ class QueryQueues {
       key.insert(key.end(), {static_cast<size_t>(source), static_cast<size_t>(target),
                              static_cast<size_t>(id), bank.published.has_value()});
       ranks.push_back(&bank.last_wait);
-      if (bank.published) collect_prefix(*bank.published);
+      if (bank.published) {
+        key.push_back(bank.publication_owner);
+        if (track_publications_) ranks.push_back(&bank.published_at);
+        collect_prefix(*bank.published);
+      }
     }
   }
 
@@ -195,6 +215,7 @@ class QueryQueues {
   }
 
   bool scalar_serial_;
+  bool track_publications_;
   size_t cut_ = 0;
   Ranks outstanding_{};
   std::array<Prefix, kPipeCount> gates_{}, commands_{};

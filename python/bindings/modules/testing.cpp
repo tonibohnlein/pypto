@@ -51,6 +51,8 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/serialization/deserializer.h"
+#include "pypto/ir/serialization/serializer.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
@@ -64,11 +66,16 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/sync.h"
 #include "python/bindings/modules/testing_sync_support.h"
+#include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/compact_sync_builder.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_commands.h"
+#include "src/ir/transforms/utils/physical_sync_plan.h"
+#include "src/ir/transforms/utils/physical_sync_replay.h"
+#include "src/ir/transforms/utils/physical_sync_schedule.h"
+#include "src/ir/transforms/utils/physical_sync_tape.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
 #include "src/ir/transforms/utils/scoped_sync_palette.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
@@ -741,9 +748,9 @@ class PhysicalControlCensus : public ir::IRVisitor {
     const auto call = ir::As<ir::Call>(statement->expr_);
     if (ir::IsOp(call, "system.set_flag")) ++sets;
     if (ir::IsOp(call, "system.wait_flag")) ++waits;
-    if (ir::IsOp(call, "system.bar_m") || ir::IsOp(call, "system.bar_v")) ++barriers;
-    ir::IRVisitor::VisitStmt_(statement);
+    if (ir::core_affinity::IsPipeBarrier(call)) ++barriers;
   }
+  void VisitExpr(const ir::ExprPtr&) override {}
 };
 
 size_t DescribeEmittedPhysicalControl(nb::dict& out, const ir::FunctionPtr& function) {
@@ -804,19 +811,52 @@ nb::dict DescribeSchedule(const ir::sync::PhysicalSyncRealization& result) {
   out["inspected_expressions"] = result.schedule_inspected_expressions;
   out["emitted_payload_sites"] = result.schedule_emitted_payload_sites;
   out["emitted_control_nodes"] = result.schedule_emitted_control_nodes;
+  out["emitted_if_sites"] = result.schedule_emitted_if_sites;
+  out["emitted_set_sites"] = result.schedule_emitted_set_sites;
+  out["emitted_wait_sites"] = result.schedule_emitted_wait_sites;
+  out["emitted_barrier_sites"] = result.schedule_emitted_barrier_sites;
   out["payload_growth_debit"] = result.schedule_payload_growth_debit;
   out["control_growth_debit"] = result.schedule_control_growth_debit;
   return out;
 }
 nb::dict DescribeScopedPalette(const ir::sync::ScopedPaletteResult& result);
 
+nb::dict DescribeRegionResources(const ir::sync::SyncRegionResourceSummary& summary) {
+  const auto bank_list = [](const ir::sync::SyncEventBankMap& claims) {
+    nb::list banks;
+    for (const auto& [direction, ids] : claims) {
+      for (const auto id : ids) {
+        banks.append(nb::make_tuple(direction.first, direction.second, id));
+      }
+    }
+    return banks;
+  };
+  nb::dict out;
+  out["target"] = summary.target;
+  out["core"] = summary.core;
+  out["native"] = bank_list(summary.native);
+  out["consuming"] = bank_list(summary.consuming);
+  nb::list dynamic;
+  for (const auto& direction : summary.dynamic_consuming) {
+    dynamic.append(nb::make_tuple(direction.first, direction.second));
+  }
+  out["dynamic_consuming"] = dynamic;
+  out["terminal_completion_op"] = summary.terminal_completion_op;
+  return out;
+}
+
 nb::dict DescribePhysicalSync(const ir::sync::PhysicalSyncRealization& result) {
   nb::dict out;
   out["function"] = result.function;
   out["schedule"] = DescribeSchedule(result);
-  out["set_sites"] = result.set_sites;
-  out["wait_sites"] = result.wait_sites;
-  out["barrier_sites"] = result.barrier_sites;
+  // A standalone realization owns its emitted body. In a shared invocation
+  // the individual case receipts describe allocation and the caller reports
+  // the shared function's static sites once.
+  const bool owns_body = result.function && result.schedule_emitted_control_nodes != 0;
+  out["site_counts_scope"] = owns_body ? "emitted_body" : "allocation_case";
+  out["set_sites"] = owns_body ? result.schedule_emitted_set_sites : result.set_sites;
+  out["wait_sites"] = owns_body ? result.schedule_emitted_wait_sites : result.wait_sites;
+  out["barrier_sites"] = owns_body ? result.schedule_emitted_barrier_sites : result.barrier_sites;
   out["guard_sites"] = result.guard_sites;
   out["constructed_guard_sites"] =
       result.guard_sites + result.shared_guard_sites + result.simplified_guard_sites;
@@ -866,6 +906,15 @@ nb::dict DescribePhysicalSync(const ir::sync::PhysicalSyncRealization& result) {
   out["reuse_queries"] = result.reuse_queries;
   out["reserved_lanes"] = result.reserved_lanes;
   out["native_reserved_ids"] = result.native_reserved_ids;
+  out["terminal_completion_op"] = result.terminal_completion_op;
+  if (result.region_resources) {
+    out["region_resources"] = DescribeRegionResources(*result.region_resources);
+  }
+  nb::list retained;
+  for (const auto& child : result.retained_region_resources) {
+    retained.append(DescribeRegionResources(child));
+  }
+  out["retained_region_resources"] = retained;
   out["finite_minimum"] = result.finite_minimum;
   nb::list families;
   static const std::vector<ir::sync::PhysicalSyncFamily> empty_families;
@@ -1387,6 +1436,171 @@ void BindTesting(nb::module_& m) {
   testing.def("check_generated_logical_sync", &ir::sync::CheckGeneratedLogicalSync, nb::arg("function"),
               "Check insertion-owned logical IR using the production internal-error boundary");
   testing.def(
+      "freeze_finite_sync_plan",
+      [](const ir::FunctionPtr& owner, const std::string& target,
+         const std::optional<std::vector<int>>& eligible) {
+        const auto data = ir::sync::FreezeFiniteLogicalSyncPlan(owner, target, eligible);
+        return nb::bytes(reinterpret_cast<const char*>(data.data()), data.size());
+      },
+      nb::arg("function"), nb::arg("target") = "a2a3", nb::kw_only(), nb::arg("eligible_ids") = nb::none(),
+      "Serialize a verified finite physical plan before emission");
+  testing.def(
+      "emit_finite_sync_plan",
+      [](const ir::FunctionPtr& owner, const nb::bytes& plan, const std::string& target,
+         const std::optional<std::vector<int>>& eligible) {
+        const auto* bytes = static_cast<const uint8_t*>(plan.data());
+        const std::vector<uint8_t> data(bytes, bytes + plan.size());
+        return ir::sync::EmitFiniteLogicalSyncPlan(owner, target, eligible, data).function;
+      },
+      nb::arg("function"), nb::arg("plan"), nb::arg("target") = "a2a3", nb::kw_only(),
+      nb::arg("eligible_ids") = nb::none(), "Verify and emit a portable finite plan without reallocating");
+  testing.def(
+      "corrupt_finite_sync_plan",
+      [](const ir::FunctionPtr& owner, const nb::bytes& plan, const std::string& mutation) {
+        const auto* bytes = static_cast<const uint8_t*>(plan.data());
+        const std::vector<uint8_t> saved(bytes, bytes + plan.size());
+        auto parsed = ir::sync::RebindFlatPhysicalSyncPlan(owner, saved);
+        if (mutation == "remove_barrier") {
+          CHECK(!parsed.barriers.empty()) << "Expected an original barrier";
+          parsed.barriers.pop_back();
+        } else if (mutation == "reuse_unconsumed") {
+          CHECK(parsed.handoffs.size() == 2) << "Expected two original uses";
+          parsed.handoffs[1].id = parsed.handoffs[0].id;
+        } else {
+          CHECK(mutation == "native_id" && parsed.handoffs.size() == 1)
+              << "Unknown physical plan test mutation";
+          auto& handoff = parsed.handoffs.front();
+          const auto reserved = parsed.resources.reservations.find({handoff.source, handoff.destination});
+          CHECK(reserved != parsed.resources.reservations.end() && !reserved->second.empty())
+              << "Expected a native reservation";
+          handoff.id = *reserved->second.begin();
+        }
+        const auto data = ir::sync::SerializeFlatPhysicalSyncPlan(owner, parsed);
+        return nb::bytes(reinterpret_cast<const char*>(data.data()), data.size());
+      },
+      nb::arg("function"), nb::arg("plan"), nb::arg("mutation"),
+      "Create a malformed serialized plan for verifier regression tests");
+  testing.def(
+      "freeze_closed_prefix_sync_plan",
+      [](const ir::FunctionPtr& owner, const std::string& target,
+         const std::optional<std::vector<int>>& eligible, const ir::sync::SyncParameterBounds& parameters,
+         const std::optional<std::pair<int64_t, int64_t>>& blocks, bool complete_invocation) {
+        auto data = ir::sync::FreezeClosedPrefixSyncPlan(owner, target, eligible, parameters, blocks,
+                                                         complete_invocation);
+        return nb::bytes(reinterpret_cast<const char*>(data.data()), data.size());
+      },
+      nb::arg("function"), nb::arg("target") = "a2a3", nb::kw_only(), nb::arg("eligible_ids") = nb::none(),
+      nb::arg("parameter_bounds") = ir::sync::SyncParameterBounds{}, nb::arg("block_bounds") = nb::none(),
+      nb::arg("complete_invocation") = false,
+      "Freeze a qualified original-cut overlay before any physical command emission");
+  testing.def(
+      "emit_closed_prefix_sync_plan",
+      [](const ir::FunctionPtr& owner, const nb::bytes& plan, const std::string& target,
+         const std::optional<std::vector<int>>& eligible, const ir::sync::SyncParameterBounds& parameters,
+         const std::optional<std::pair<int64_t, int64_t>>& blocks, bool complete_invocation) {
+        const auto* bytes = static_cast<const uint8_t*>(plan.data());
+        const std::vector<uint8_t> data(bytes, bytes + plan.size());
+        return ir::sync::RebindClosedPrefixSyncPlan(owner, target, eligible, parameters, blocks,
+                                                    complete_invocation, data)
+            .function;
+      },
+      nb::arg("function"), nb::arg("plan"), nb::arg("target") = "a2a3", nb::kw_only(),
+      nb::arg("eligible_ids") = nb::none(), nb::arg("parameter_bounds") = ir::sync::SyncParameterBounds{},
+      nb::arg("block_bounds") = nb::none(), nb::arg("complete_invocation") = false,
+      "Rebind an original-cut overlay and emit the verified commands");
+  testing.def(
+      "check_retained_recipe_banks",
+      [](const ir::StmtPtr& recipe, const std::vector<std::tuple<ir::PipeType, ir::PipeType, int>>& claims) {
+        ir::sync::SyncEventBankMap banks;
+        for (const auto& [source, destination, id] : claims) {
+          banks[{source, destination}].insert(id);
+        }
+        ir::sync::CheckRetainedRecipeBanks(recipe, banks);
+      },
+      nb::arg("recipe"), nb::arg("claims"), "Check a bound child recipe's literal directional bank claims");
+  testing.def(
+      "edit_closed_prefix_sync_plan",
+      [](const nb::bytes& plan, ir::PipeType source, ir::PipeType target, int old_id,
+         const std::optional<int>& new_id) {
+        const auto* bytes = static_cast<const uint8_t*>(plan.data());
+        const auto envelope = ir::As<ir::Function>(
+            ir::serialization::Deserialize(std::vector<uint8_t>(bytes, bytes + plan.size())));
+        constexpr char commands_key[] = "pypto.closed_prefix_plan.commands";
+        CHECK(envelope && envelope->HasAttr(commands_key)) << "Expected a closed-prefix plan";
+        auto commands = envelope->GetAttr<std::vector<int32_t>>(commands_key);
+        bool changed = false;
+        for (size_t i = 0; i < commands.size();) {
+          CHECK(commands.size() - i >= 2) << "Invalid test plan cut";
+          const auto count_index = i + 1;
+          const auto count = commands[count_index];
+          i += 2;
+          CHECK(count >= 0 && static_cast<size_t>(count) <= (commands.size() - i) / 4)
+              << "Invalid test plan command count";
+          for (int slot = 0; slot < count; ++slot) {
+            const auto kind = static_cast<ir::sync::replay::StepKind>(commands[i]);
+            if (commands[i + 1] == static_cast<int32_t>(source) &&
+                commands[i + 2] == static_cast<int32_t>(target) && commands[i + 3] == old_id) {
+              if (new_id) {
+                commands[i + 3] = *new_id;
+                changed = true;
+              } else if (!changed && kind == ir::sync::replay::StepKind::Wait) {
+                auto first = commands.begin() + static_cast<std::ptrdiff_t>(i);
+                commands.erase(first, first + 4);
+                --commands[count_index];
+                changed = true;
+                continue;
+              }
+            }
+            i += 4;
+          }
+        }
+        CHECK(changed) << "Expected a matching directional command";
+        auto edited = std::make_shared<ir::Function>(*envelope);
+        for (auto& [key, value] : edited->attrs_) {
+          if (key == commands_key) {
+            value = std::move(commands);
+            break;
+          }
+        }
+        const auto data = ir::serialization::Serialize(edited);
+        return nb::bytes(reinterpret_cast<const char*>(data.data()), data.size());
+      },
+      nb::arg("plan"), nb::arg("source"), nb::arg("target"), nb::arg("old_id"),
+      nb::arg("new_id") = nb::none(), "Change a directional ID or drop the matching WAIT in a test archive");
+  const auto guarded_protocol = [](const ir::FunctionPtr& owner, const std::string& target) {
+    ir::CheckLogicalSync(owner);
+    const auto stripped = ir::sync::StripStructuredLogicalSync(owner, true);
+    auto input = ir::sync::ImportSyncPayloads(stripped.function, target);
+    return ir::sync::ParseScopedTokenProtocol(owner, std::move(input), stripped.loops);
+  };
+  testing.def(
+      "freeze_guarded_sync_plan",
+      [guarded_protocol](const ir::FunctionPtr& owner, const std::string& target) {
+        const auto order = ir::sync::PrepareScopedTokenOrder(guarded_protocol(owner, target));
+        const auto& input = order->Input();
+        auto work =
+            ir::sync::AllocateDirectSync(input, order->Families(), order->View(), target, std::nullopt);
+        const ir::sync::SyncSchedulePolicy policy{"guarded", 0, 0, true, false};
+        std::vector<uint8_t> archive;
+        const auto function = ir::sync::physical::CompileAssignedSyncSchedule(
+            input.owner, {{&input, work.assignment, &work}}, {0, 0}, policy, &archive);
+        return nb::make_tuple(nb::bytes(reinterpret_cast<const char*>(archive.data()), archive.size()),
+                              function);
+      },
+      nb::arg("function"), nb::arg("target") = "a2a3",
+      "Freeze a bounded verified guarded schedule at its original payload cuts");
+  testing.def(
+      "emit_guarded_sync_plan",
+      [guarded_protocol](const ir::FunctionPtr& owner, const nb::bytes& plan, const std::string& target,
+                         const std::optional<std::vector<int>>& eligible) {
+        const auto* bytes = static_cast<const uint8_t*>(plan.data());
+        return ir::sync::RebindGuardedSyncPlan(*guarded_protocol(owner, target), target, eligible,
+                                               std::vector<uint8_t>(bytes, bytes + plan.size()));
+      },
+      nb::arg("function"), nb::arg("plan"), nb::arg("target") = "a2a3", nb::kw_only(),
+      nb::arg("eligible_ids") = nb::none(),
+      "Rebind a guarded plan to the supplied original and verify without scheduling or allocating");
+  testing.def(
       "lower_sync_schedule",
       [](const ir::FunctionPtr& function, const std::string& target,
          const ir::sync::SyncParameterBounds& parameters, std::optional<std::pair<int64_t, int64_t>> blocks,
@@ -1398,8 +1612,7 @@ void BindTesting(nb::module_& m) {
                                        /*dry_run_only=*/false, complete_invocation);
         nb::dict out;
         out["function"] = result.function;
-        out["set_sites"] = result.set_sites;
-        out["wait_sites"] = result.wait_sites;
+        DescribeEmittedPhysicalControl(out, result.function);
         nb::list cases;
         for (const auto& item : result.physical_cases) cases.append(DescribePhysicalSync(item));
         out["physical_cases"] = cases;

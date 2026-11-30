@@ -16,7 +16,7 @@ order, not silently replaced by minimum demands for the underlying accesses.
 """
 
 import pytest
-from pypto import codegen, ir, passes
+from pypto import codegen, ir, passes, testing
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.op import sync
@@ -580,3 +580,75 @@ def test_optimize_sync_iter_arg_carried_alias_and_wait_bundle():
     # Inside the loop only one sync.wait(t_iter, ...) remains, plus wait(t_out) and 1 surviving bundle wait.
     assert text.count("sync.wait") == 3
     assert "sync.join" not in text
+
+
+def test_finite_physical_plan_rebinds_original_cuts_and_emits_same_order():
+    original, logical = _two_streams(imported_prefix=True, repeated_wait=True, joined=True)
+    plan = testing.freeze_finite_sync_plan(logical)
+    independent_owner = ir.deserialize(ir.serialize(logical))
+    assert isinstance(independent_owner, ir.Function)
+    assert testing.freeze_finite_sync_plan(independent_owner) == plan
+    physical = testing.emit_finite_sync_plan(independent_owner, plan)
+    staged = testing.lower_sync_schedule(logical)["function"]
+    ir.assert_structural_equal(staged, physical)
+    _check_actual_tokens(original, logical, physical)
+
+
+@pytest.mark.parametrize("change", ["target", "payload", "use"])
+def test_finite_physical_plan_rejects_foreign_original(change):
+    _, logical = _two_streams(joined=True)
+    plan = testing.freeze_finite_sync_plan(logical)
+    if change == "target":
+        with pytest.raises(ValueError, match="target differs"):
+            testing.emit_finite_sync_plan(logical, plan, "a5")
+        return
+
+    class ChangeOriginal(ir.IRMutator):
+        def visit_eval_stmt(self, stmt):
+            call = stmt.expr
+            if change == "payload" and call.op.name == ir.get_op("buffer.abs").name:
+                other = ir.Call(ir.get_op("buffer.relu"), call.args, call.type, stmt.span)
+                return ir.EvalStmt(other, stmt.span)
+            if change == "use" and call.op.name == ir.get_op("sync.wait").name:
+                wait = sync.wait(call.args[0], ir.PipeType.MTE3)
+                return ir.EvalStmt(wait, stmt.span)
+            return stmt
+
+    foreign = ChangeOriginal().visit_function(logical)
+    with pytest.raises(ValueError, match="different original function"):
+        testing.emit_finite_sync_plan(foreign, plan)
+
+
+@pytest.mark.parametrize("mutation", ["remove_barrier", "reuse_unconsumed", "native_id"])
+def test_finite_physical_plan_rejects_corrupt_command_inventory(mutation):
+    original, _ = _two_streams()
+    assert isinstance(original.body, ir.SeqStmts)
+    definitions = original.body.stmts[:2]
+    load, compute = original.body.stmts[2:4]
+    span = original.span
+    pipe = ir.PipeType.MTE2 if mutation == "reuse_unconsumed" else ir.PipeType.V
+    token = ir.Var("tracked_prefix", ir.SyncTokenType(pipe), span)
+    record = ir.AssignStmt(token, sync.record(pipe), span)
+
+    def wait(destination):
+        return ir.EvalStmt(sync.wait(token, destination), span)
+
+    if mutation == "reuse_unconsumed":
+        body = [*definitions, load, record, wait(ir.PipeType.V), wait(ir.PipeType.V), compute]
+        message = "before consumption"
+    elif mutation == "remove_barrier":
+        duplicate = ir.Call(compute.expr.op, compute.expr.args, ir.VoidType(), span)
+        repeated = ir.EvalStmt(duplicate, span)
+        body = [*definitions, compute, record, wait(ir.PipeType.V), repeated]
+        message = "omits or adds an original wait or barrier"
+    else:
+        x, y = [stmt.var for stmt in definitions]
+        index = ir.ConstInt(0, ir.DataType.INDEX, span)
+        extract = ir.Call(ir.get_op("buffer.extract"), [x, index, index, y], ir.VoidType(), span)
+        body = [*definitions, ir.EvalStmt(extract, span), record, wait(ir.PipeType.S)]
+        message = "unavailable or native-reserved ID"
+    logical = clone(original, body=ir.SeqStmts([*body, original.body.stmts[-1]], span))
+    plan = testing.freeze_finite_sync_plan(logical)
+    corrupt = testing.corrupt_finite_sync_plan(logical, plan, mutation)
+    with pytest.raises(ValueError, match=message):
+        testing.emit_finite_sync_plan(logical, corrupt)

@@ -136,11 +136,22 @@ bool HasPhysicalCommands(const sync::LoweredLogicalSync& result) {
 // discharge that obligation using the existing A2/A3 ALL-pipe primitive.
 // Internal child lowering never calls this wrapper: a child may return pending
 // payloads. This changes the invocation boundary, not the internal demand set.
-FunctionPtr CompleteOwnedInvocation(const FunctionPtr& function, const std::string& target) {
+FunctionPtr CompleteOwnedInvocation(const sync::LoweredLogicalSync& physical, const std::string& target) {
+  const auto& function = physical.function;
   CHECK_SPAN(GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS, function->span_)
       << "Synchronization ownership requires PyPTO-placed storage";
   sync::CheckPhysicalSyncResult(function);
   const auto& execution = backend::RequireLocalSyncExecutionContract(target);
+  for (const auto& plan : physical.physical_cases) {
+    if (plan.region_resources) {
+      CHECK(plan.region_resources->target == target && plan.region_resources->core == function->func_type_ &&
+            plan.region_resources->terminal_completion_op == plan.terminal_completion_op)
+          << "Physical synchronization resource summary differs from the invocation owner";
+    }
+    CHECK(plan.terminal_completion_op.empty() ||
+          plan.terminal_completion_op == execution.terminal_completion_op)
+        << "Physical synchronization plan names an incompatible terminal drain";
+  }
   // Current leaf import admits a canonical terminal return. Reject fallthrough
   // rather than publish an ownership marker with an uncovered exit.
   auto body = As<SeqStmts>(function->body_);
@@ -234,19 +245,60 @@ FunctionPtr RefineRegionalCaptures(const FunctionPtr& logical, const sync::Conse
   if (!analysis.RotatingCaptures()) {
     return logical;
   }
-  try {
-    const auto revised = sync::CaptureRotatingPrefixes(logical, *analysis.RotatingCaptures());
-    if (revised != logical) {
-      sync::CheckGeneratedLogicalSync(revised);
-      const auto optimized = sync::OptimizeLogicalSync(revised);
-      sync::LowerLogicalSync(optimized, target, std::nullopt, parameters, blocks, {},
-                             sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
-      return revised;
+  const auto& capture = *analysis.RotatingCaptures();
+  for (const bool reader_releases : {true, false}) {
+    if (!reader_releases && capture.reader_releases.empty()) {
+      break;
     }
-  } catch (const pypto::ValueError&) {
-    // The ordinary plan remains usable when placement or token lifetimes refuse.
+    try {
+      const auto revised = sync::CaptureRotatingPrefixes(logical, capture, reader_releases);
+      if (revised != logical) {
+        sync::CheckGeneratedLogicalSync(revised);
+        const auto optimized = sync::OptimizeLogicalSync(revised);
+        sync::LowerLogicalSync(optimized, target, std::nullopt, parameters, blocks, {},
+                               sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
+        return revised;
+      }
+    } catch (const pypto::ValueError&) {
+      // Retain the earlier plan when the advanced releases or readiness
+      // transport cannot be allocated with the rest of the function.
+    }
   }
   return logical;
+}
+
+// A separate completion may need another directional event while the first
+// is still live. Keep the full-prefix candidate if the palette or reuse
+// certificate cannot realize the independently certified consumer choices.
+FunctionPtr RefineConsumerPrefixes(const FunctionPtr& baseline,
+                                   const sync::ConservativeSyncAnalysis& analysis, const std::string& target,
+                                   const sync::SyncParameterBounds& parameters,
+                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                   std::optional<int64_t> launch_count) {
+  if (!analysis.ConsumerPrefixes()) {
+    return baseline;
+  }
+  try {
+    const auto logical = sync::InsertConservativePrefixes(analysis, {}, /*use_consumer_prefixes=*/true);
+    sync::CheckGeneratedLogicalSync(logical);
+    sync::LowerLogicalSync(sync::OptimizeLogicalSync(logical), target, std::nullopt, parameters, blocks, {},
+                           sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
+    return logical;
+  } catch (const pypto::ValueError&) {
+    return baseline;
+  }
+}
+
+FunctionPtr RefineConservativePrefixes(const FunctionPtr& baseline,
+                                       const sync::ConservativeSyncAnalysis& analysis,
+                                       const std::string& target, const sync::SyncParameterBounds& parameters,
+                                       const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                       std::optional<int64_t> launch_count) {
+  const auto rotating = RefineRegionalCaptures(baseline, analysis, target, parameters, blocks, launch_count);
+  if (rotating != baseline) {
+    return rotating;
+  }
+  return RefineConsumerPrefixes(baseline, analysis, target, parameters, blocks, launch_count);
 }
 
 // Unified region-tree dispatcher (`AnalyzeRegion(U)` from Draft Section 8):
@@ -287,12 +339,14 @@ FunctionPtr AnalyzeRegionSync(
   }
   CHECK(allow_regional_fallback) << "Regional synchronization fallback is unavailable under exact policy";
   const auto regional_analysis =
-      sync::AnalyzeConservativeSync(function, target, {}, {}, false, true, true, parameters, blocks);
+      sync::AnalyzeConservativeSync(function, target, {}, {}, false, true, true, parameters, blocks,
+                                    /*enable_loop_prefixes=*/true, nullptr, /*enable_precise_captures=*/false,
+                                    /*choose_consumer_prefixes=*/true);
   const auto regional = sync::InsertConservativePrefixes(regional_analysis);
   try {
     sync::LowerLogicalSync(sync::OptimizeLogicalSync(regional), target, std::nullopt, parameters, blocks, {},
                            sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
-    return RefineRegionalCaptures(regional, regional_analysis, target, parameters, blocks, launch_count);
+    return RefineConservativePrefixes(regional, regional_analysis, target, parameters, blocks, launch_count);
   } catch (const pypto::ValueError&) {
     return sync::InsertConservativePrefixes(sync::AnalyzeConservativeSync(function, target, {}, {}, false,
                                                                           false, true, parameters, blocks,
@@ -512,7 +566,7 @@ Pass LowerSync(bool require_whole_module) {
                                            "Candidate has no SET/WAIT marker; preserve lowered barriers");
             }
           } else {
-            function = CompleteOwnedInvocation(result.function, target);
+            function = CompleteOwnedInvocation(result, target);
           }
         }
         auto result = std::make_shared<Program>(functions, program->name_, program->span_);
@@ -608,7 +662,7 @@ Pass RealizeSync(bool require_whole_module) {
       if (require_whole_module && !sync::QualifyLocalSyncInvocation(optimized, target) &&
           !HasPhysicalCommands(physical))
         return sync::SyncOutcome(physical.function, true, "");
-      return CompleteOwnedInvocation(physical.function, target);
+      return CompleteOwnedInvocation(physical, target);
     };
     try {
       const auto candidate = ElideDominatedValidityGuards(function);
@@ -628,11 +682,13 @@ Pass RealizeSync(bool require_whole_module) {
         }
       }
       try {
-        const auto regional_analysis =
-            sync::AnalyzeConservativeSync(candidate, target, {}, {}, false, true, true, bounds, block_bounds);
+        const auto regional_analysis = sync::AnalyzeConservativeSync(
+            candidate, target, {}, {}, false, true, true, bounds, block_bounds,
+            /*enable_loop_prefixes=*/true, nullptr,
+            /*enable_precise_captures=*/false, /*choose_consumer_prefixes=*/true);
         const auto regional_logical = sync::InsertConservativePrefixes(regional_analysis);
-        const auto refined = RefineRegionalCaptures(regional_logical, regional_analysis, target, bounds,
-                                                    block_bounds, block_count);
+        const auto refined = RefineConservativePrefixes(regional_logical, regional_analysis, target, bounds,
+                                                        block_bounds, block_count);
         if (refined != regional_logical) {
           try {
             return realize_logical(refined);

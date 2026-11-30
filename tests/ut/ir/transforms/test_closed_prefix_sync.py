@@ -1634,7 +1634,7 @@ def test_ack_omission_checks_feasible_publications(mode):
         == {
             "outer-relay": 2,
             "siblings": 3,
-            "siblings-skipped": 2,
+            "siblings-skipped": 3,
             "skipped-relay": 1,
             "early-capture": 0,
             "recurring-else": 1,
@@ -1673,11 +1673,20 @@ def test_ack_omission_checks_feasible_publications(mode):
             and statement.expr.kwargs["src_pipe"] == int(PIPES[0])
             and statement.expr.kwargs["dst_pipe"] == int(PIPES[1])
         ]
-        assert len(forward_ids) == 2 and forward_ids[0] == forward_ids[-1]
+        assert len(forward_ids) == 2
         if mode == "siblings-skipped":
-            # Dropping the first sibling's retained ACK lets the second
-            # publication overtake the previous consuming wait.
-            acknowledgment = first_visit[2:4]
+            assert forward_ids[0] != forward_ids[1]
+            assert any(
+                attempt["status"] == "closed_prefix_rearm_alternative"
+                for attempt in case["allocation_attempts"]
+            )
+            # In the original realization, the siblings share a bank.
+            # Removing the ACK without rebinding a forward pair lets the
+            # second publication overtake the previous consuming wait.
+            old_outer_loop = baseline["function"].body.stmts[0]
+            old_middle = old_outer_loop.body.stmts[0].then_body.stmts[0]
+            old_first_visit = old_middle.body.stmts[0].then_body.stmts
+            acknowledgment = old_first_visit[2:4]
             assert [stmt.expr.op.name for stmt in acknowledgment] == [
                 opname("system.set_flag"),
                 opname("system.wait_flag"),
@@ -1687,9 +1696,11 @@ def test_ack_omission_checks_feasible_publications(mode):
                 def visit_eval_stmt(self, stmt):
                     return seq() if stmt in acknowledgment else stmt
 
-            illegal = RemoveRequiredAck().visit_function(result["function"])
+            illegal = RemoveRequiredAck().visit_function(baseline["function"])
             with pytest.raises(AssertionError, match="consumption does not precede republication"):
                 ClosedCommands(illegal, {0: 1, 1: 1, 2: 4, 3: True, 4: False}, eligible).run()
+        else:
+            assert forward_ids[0] == forward_ids[1]
 
 
 def test_ack_omission_single_trip_and_one_id():

@@ -27,6 +27,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -42,6 +43,7 @@
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
+#include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -149,14 +151,47 @@ class FiniteLowering {
       }
     }
   }
+  FlatPhysicalSyncPlan Freeze() {
+    const auto reservations = ReadOriginal();
+    Allocate(reservations);
+    auto plan = Describe(reservations);
+    Verify(plan, reservations);
+    return plan;
+  }
+
   PhysicalSyncRealization Run(bool dry_run_only = false) {
+    const auto plan = Freeze();
+    if (dry_run_only) {
+      result_.barrier_sites = plan.barriers.size();
+      result_.function = function_;
+      return std::move(result_);
+    }
+    return EmitPlan(plan);
+  }
+
+  PhysicalSyncRealization Run(const FlatPhysicalSyncPlan& plan) {
+    const auto reservations = ReadOriginal();
+    Verify(plan, reservations);
+    return EmitPlan(plan);
+  }
+
+ private:
+  SyncNativeReservations ReadOriginal() {
     scalar_native_order_ = backend::RequireLocalSyncExecutionContract(target_).scalar_prefix_serialized;
     Read(function_->body_);
     auto reservations = SyncNativeClaims(input_, target_);
-    for (const auto& [direction, ids] : reservations)
-      for (int id : ids) result_.native_reserved_ids.emplace_back(direction.first, direction.second, id);
-    for (const auto& [direction, ids] : extra_reservations_)
+    for (const auto& [direction, ids] : reservations) {
+      for (int id : ids) {
+        result_.native_reserved_ids.emplace_back(direction.first, direction.second, id);
+      }
+    }
+    for (const auto& [direction, ids] : extra_reservations_) {
       reservations[direction].insert(ids.begin(), ids.end());
+    }
+    return reservations;
+  }
+
+  void Allocate(const SyncNativeReservations& reservations) {
     std::map<SyncDirection, std::vector<size_t>> directions;
     for (size_t i = 0; i < handoffs_.size(); ++i)
       directions[{records_[handoffs_[i].record].pipe, handoffs_[i].destination}].push_back(i);
@@ -178,22 +213,89 @@ class FiniteLowering {
           SyncEligibleIds(input_, target_, direction, eligible_, reservations), true);
       for (size_t i = 0; i < lanes.size(); ++i) handoffs_[lanes[i]].id = colors[i];
     }
-    if (dry_run_only) {
-      result_.function = function_;
-      return std::move(result_);
-    }
-    std::map<const Stmt*, std::vector<StmtPtr>> emitted;
-    for (const auto& record : records_) emitted[record.cut.get()];
+  }
+
+  FlatPhysicalSyncPlan Describe(const SyncNativeReservations& reservations) const {
+    FlatPhysicalSyncPlan plan{{target_, function_->func_type_, reservations}, {}, {}};
     for (const auto& handoff : handoffs_) {
       const auto& record = records_[handoff.record];
-      emitted[record.cut.get()].push_back(Flag("system.set_flag", record.pipe, handoff, record.cut->span_));
-      emitted[handoff.cut.get()].push_back(
-          Flag("system.wait_flag", record.pipe, handoff, handoff.cut->span_));
-      ++result_.set_sites;
-      ++result_.wait_sites;
-      ++result_.reserved_lanes;
+      plan.handoffs.push_back({token_cuts_.at(record.cut.get()), token_cuts_.at(handoff.cut.get()),
+                               record.pipe, handoff.destination, handoff.id});
     }
-    for (const auto& [cut, statement] : barriers_) emitted[cut].push_back(statement);
+    plan.barriers.assign(barriers_.begin(), barriers_.end());
+    return plan;
+  }
+
+  void Verify(const FlatPhysicalSyncPlan& plan, const SyncNativeReservations& reservations) const {
+    CHECK(plan.resources.target == target_ && plan.resources.core == function_->func_type_)
+        << "Physical synchronization plan target or core differs from lowering";
+    CHECK(plan.resources.reservations == reservations)
+        << "Physical synchronization plan native reservations changed";
+    CHECK(plan.handoffs.size() == handoffs_.size() && plan.barriers.size() == barriers_.size() &&
+          std::equal(plan.barriers.begin(), plan.barriers.end(), barriers_.begin(),
+                     [](const auto& a, const auto& b) { return a.first == b.first && a.second == b.second; }))
+        << "Physical synchronization plan omits or adds an original wait or barrier";
+    std::map<SyncDirection, std::vector<int>> pools;
+    std::vector<std::vector<size_t>> publishing(records_.size());
+    for (size_t index = 0; index < handoffs_.size(); ++index) {
+      const auto& logical = handoffs_[index];
+      const auto& record = records_[logical.record];
+      const auto& command = plan.handoffs[index];
+      CHECK(command.publication == token_cuts_.at(record.cut.get()) &&
+            command.consumption == token_cuts_.at(logical.cut.get()) && command.source == record.pipe &&
+            command.destination == logical.destination)
+          << "Physical synchronization plan changes an original token use";
+      const SyncDirection direction{command.source, command.destination};
+      const auto [pool, created] = pools.try_emplace(direction);
+      if (created) {
+        pool->second = SyncEligibleIds(input_, target_, direction, eligible_, reservations);
+      }
+      CHECK(plan.resources.Allows(direction, command.id, pool->second))
+          << "Physical synchronization plan uses an unavailable or native-reserved ID";
+      publishing[logical.record].push_back(index);
+    }
+    std::map<std::tuple<PipeType, PipeType, int>, size_t> previous;
+    for (size_t record = 0; record < publishing.size(); ++record) {
+      for (const auto index : publishing[record]) {
+        const auto& command = plan.handoffs[index];
+        const auto key = std::make_tuple(command.source, command.destination, command.id);
+        const auto [publication, first] = previous.try_emplace(key, index);
+        if (!first) {
+          const auto& wait = handoffs_[publication->second];
+          CHECK(records_[record].ancestors[wait.destination] >= wait.wait_rank)
+              << "Physical synchronization plan reuses an event before consumption";
+          publication->second = index;
+        }
+      }
+    }
+  }
+
+  PhysicalSyncRealization EmitPlan(const FlatPhysicalSyncPlan& plan) {
+    SyncRegionResourceSummary resources{target_, function_->func_type_, {}, {}, {}, {}};
+    for (const auto& [source, destination, id] : result_.native_reserved_ids) {
+      resources.native[{source, destination}].insert(id);
+    }
+    for (const auto& handoff : plan.handoffs) {
+      resources.consuming[{handoff.source, handoff.destination}].insert(handoff.id);
+    }
+    result_.region_resources = std::make_shared<const SyncRegionResourceSummary>(std::move(resources));
+    std::map<const Stmt*, std::vector<StmtPtr>> emitted;
+    for (const auto& handoff : plan.handoffs) {
+      const auto& record = original_cuts_.at(handoff.publication);
+      const auto& wait = original_cuts_.at(handoff.consumption);
+      emitted[record.get()].push_back(Flag("system.set_flag", handoff, record->span_));
+      emitted[wait.get()].push_back(Flag("system.wait_flag", handoff, wait->span_));
+    }
+    for (const auto& [cut, pipe] : plan.barriers) {
+      const auto& wait = original_cuts_.at(cut);
+      const auto barrier = OpRegistry::GetInstance().Create(
+          pipe == PipeType::M ? "system.bar_m" : "system.bar_v", {},
+          {{"core_type", std::string(function_->func_type_ == FunctionType::AIV ? "aiv" : "aic")}},
+          wait->span_);
+      emitted[wait.get()].push_back(std::make_shared<EvalStmt>(barrier, wait->span_));
+    }
+    result_.set_sites = result_.wait_sites = result_.reserved_lanes = plan.handoffs.size();
+    result_.barrier_sites = plan.barriers.size();
     class Emit : public FiniteStatements {
      public:
       explicit Emit(const std::map<const Stmt*, std::vector<StmtPtr>>& replacements)
@@ -227,12 +329,13 @@ class FiniteLowering {
   std::map<const Call*, PipeType> pipes_;
   std::map<const Var*, Token> variables_;
   std::map<const Expr*, Token> values_;
-  std::set<const Stmt*> token_cuts_;
+  std::map<const Stmt*, size_t> token_cuts_;
+  std::vector<StmtPtr> original_cuts_;
   std::array<Row, kPipeCount> starts_{}, completions_{}, gates_{};
   std::array<size_t, kPipeCount> payloads_{}, wait_ranks_{};
   std::vector<Record> records_;
   std::vector<Handoff> handoffs_;
-  std::map<const Stmt*, StmtPtr> barriers_;
+  std::map<size_t, PipeType> barriers_;
   PhysicalSyncRealization result_;
   bool returned_ = false;
   bool scalar_native_order_ = false;
@@ -263,6 +366,14 @@ class FiniteLowering {
     values_.emplace(expression.get(), result);
     return result;
   }
+  size_t AddCut(const StmtPtr& statement) {
+    const auto index = original_cuts_.size();
+    CHECK(token_cuts_.emplace(statement.get(), index).second)
+        << "LowerSync requires distinct token occurrence cuts";
+    original_cuts_.push_back(statement);
+    return index;
+  }
+
   void Read(const StmtPtr& statement) {
     if (auto seq = As<SeqStmts>(statement)) {
       for (const auto& child : seq->stmts_) Read(child);
@@ -273,8 +384,7 @@ class FiniteLowering {
       returned_ = true;
     } else if (auto assign = As<AssignStmt>(statement)) {
       if (!As<SyncTokenType>(assign->var_->GetType())) return;
-      CHECK(token_cuts_.insert(statement.get()).second)
-          << "LowerSync requires distinct token occurrence cuts";
+      AddCut(statement);
       auto call = As<Call>(assign->value_);
       Token token;
       if (IsOp(call, "sync.record")) {
@@ -296,8 +406,7 @@ class FiniteLowering {
     } else if (auto eval = As<EvalStmt>(statement)) {
       const auto call = As<Call>(eval->expr_);
       if (IsOp(call, "sync.wait")) {
-        CHECK(token_cuts_.insert(statement.get()).second)
-            << "LowerSync requires distinct token occurrence cuts";
+        const auto cut = AddCut(statement);
         const auto token = Value(call->args_[0]);
         if (!token) return;  // No completion obligation, and no consuming event.
         const auto destination = RequireSyncPipeKwarg(call, "dst_pipe");
@@ -317,10 +426,7 @@ class FiniteLowering {
           if ((destination == PipeType::S && scalar_native_order_) || !payloads_[destination]) return;
           CHECK(destination == PipeType::M || destination == PipeType::V)
               << "LowerSync same-pipe barrier mechanism is unavailable";
-          const auto barrier = OpRegistry::GetInstance().Create(
-              destination == PipeType::M ? "system.bar_m" : "system.bar_v", {}, {}, statement->span_);
-          barriers_.emplace(statement.get(), std::make_shared<EvalStmt>(barrier, statement->span_));
-          ++result_.barrier_sites;
+          barriers_.emplace(cut, destination);
         } else {
           handoffs_.push_back({*token, eval, destination, wait_ranks_[destination], -1});
         }
@@ -338,10 +444,10 @@ class FiniteLowering {
       }
     }
   }
-  StmtPtr Flag(const char* name, PipeType source, const Handoff& handoff, const Span& span) const {
+  StmtPtr Flag(const char* name, const FlatPhysicalHandoff& handoff, const Span& span) const {
     const auto call = OpRegistry::GetInstance().Create(
         name, {},
-        {{"src_pipe", static_cast<int>(source)},
+        {{"src_pipe", static_cast<int>(handoff.source)},
          {"dst_pipe", static_cast<int>(handoff.destination)},
          {"event_id", handoff.id},
          {"core_type", std::string(function_->func_type_ == FunctionType::AIV ? "aiv" : "aic")}},
@@ -796,6 +902,30 @@ FunctionPtr OptimizeLogicalSync(const FunctionPtr& function) {
       function->requires_runtime_binding_, function->ir_stage_);
   CheckLogicalSync(result);
   return result;
+}
+
+std::vector<uint8_t> FreezeFiniteLogicalSyncPlan(const FunctionPtr& owner, const std::string& target,
+                                                 const std::optional<std::vector<int>>& eligible) {
+  CheckLogicalSync(owner);
+  RequireBufferSyncScalarLayout(owner);
+  RequireBufferRuntimeValid(owner);
+  const auto payloads = StripTokens().VisitFunction(owner);
+  auto plan = FiniteLowering(owner, ImportSyncPayloads(payloads, target), target, eligible).Freeze();
+  return SerializeFlatPhysicalSyncPlan(owner, plan);
+}
+
+PhysicalSyncRealization EmitFiniteLogicalSyncPlan(const FunctionPtr& owner, const std::string& target,
+                                                  const std::optional<std::vector<int>>& eligible,
+                                                  const std::vector<uint8_t>& data) {
+  const auto plan = RebindFlatPhysicalSyncPlan(owner, data);
+  CHECK(plan.resources.target == target) << "Physical synchronization plan target differs from lowering";
+  CheckLogicalSync(owner);
+  RequireBufferSyncScalarLayout(owner);
+  RequireBufferRuntimeValid(owner);
+  const auto payloads = StripTokens().VisitFunction(owner);
+  auto physical = FiniteLowering(owner, ImportSyncPayloads(payloads, target), target, eligible).Run(plan);
+  CheckPhysicalSyncResult(physical.function);
+  return physical;
 }
 
 LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::string& target,

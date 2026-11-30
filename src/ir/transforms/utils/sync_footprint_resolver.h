@@ -92,6 +92,28 @@ struct StridedByteFootprint {
   static bool MayOverlap(const StridedByteFootprint& a, const StridedByteFootprint& b);
 };
 
+// A packed rank-two GM transfer, expressed in one unchanged tensor descriptor's
+// coordinates. Different GM descriptors may alias even when their relative
+// rectangles are disjoint.
+struct GmTransferFootprint {
+  struct Axis {
+    int64_t begin;
+    int64_t end;  // Upper bound including transfer extent, exclusive.
+    int64_t width;
+    int64_t step;  // Congruence of starts, zero for a fixed start.
+    int64_t residue;
+    auto Fields() const { return std::tie(begin, end, width, step, residue); }
+  };
+
+  ExprPtr descriptor;
+  Axis rows;
+  Axis columns;
+  auto Fields() const { return std::tuple{descriptor, rows.Fields(), columns.Fields()}; }
+  bool operator==(const GmTransferFootprint& other) const { return Fields() == other.Fields(); }
+  bool operator<(const GmTransferFootprint& other) const { return Fields() < other.Fields(); }
+  bool MayOverlap(const GmTransferFootprint& other) const;
+};
+
 // Canonical 2D box footprint in Mat/Left/Right/Acc (after undoing `axis_swapped`).
 struct MatrixBoxFootprint {
   size_t root_id = 0;
@@ -176,6 +198,8 @@ struct SyncResolvedView {
   std::optional<MatrixBoxFootprint> matrix_box;
   IterationFiber slot_fiber;
   IterationFiber fiber;
+  // Original GM formal after only descriptor-preserving SSA aliases.
+  ExprPtr gm_descriptor;
 };
 
 // Within-slot rectangle in canonical matrix axes. Its origin may move with
@@ -194,6 +218,7 @@ struct ResolvedOperandFootprint {
   bool write = false;
   size_t root_id = 0;
   ExprPtr gm_root;
+  std::optional<GmTransferFootprint> gm_transfer;
   // Possible touches span all proved visits. A definite overwrite denotes
   // bytes written on every execution of this cut, even when a selector moves.
   std::optional<backend::BufferSyncByteWindow> byte_hull;

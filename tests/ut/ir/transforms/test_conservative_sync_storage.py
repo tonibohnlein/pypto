@@ -142,6 +142,163 @@ def test_distinct_gm_parameters_with_shared_allocation_do_not_become_disjoint():
     assert ir.PipeType.MTE2 in summary["sites"][3]["source_pipes"]
 
 
+def paired_gm_stores(
+    column_delta, *, distinct_formals=False, repeated=False, nested_moduli=(), partitioned=False
+):
+    fp, idx = ir.DataType.FP32, ir.DataType.INDEX
+    columns = 320 if partitioned else 64 if repeated else 128
+    tensor = ir.TensorType([8 if nested_moduli else 2, columns], fp)
+    out = ir.Var("out", tensor, SPAN)
+    other = ir.Var("other", tensor, SPAN) if distinct_formals else out
+    local = ir.BufferType([2, 16], fp, ir.MemorySpace.Vec)
+    x, y = [ir.Var(name, local, SPAN) for name in ("x", "y")]
+    i = ir.Var("i", ir.ScalarType(idx), SPAN)
+
+    def ci(n):
+        return ir.ConstInt(n, idx, SPAN)
+
+    def tup(*values):
+        return ir.MakeTuple([ci(v) if isinstance(v, int) else v for v in values], SPAN)
+
+    def call(op, args, result=None):
+        return ir.Call(ir.get_op(op), args, result or ir.VoidType(), SPAN)
+
+    def payload(op, *args):
+        return ir.EvalStmt(call(op, list(args)), SPAN)
+
+    params = [(out, ir.ParamDirection.InOut)]
+    if distinct_formals:
+        params.append((other, ir.ParamDirection.InOut))
+    definitions = [
+        ir.AssignStmt(v, call("buffer.alloc", [tup(), ci(addr)], local), SPAN)
+        for v, addr in [(x, 0), (y, 128)]
+    ]
+    first_col = ir.Mul(i, ci(16), idx, SPAN) if repeated else ci(0)
+    if partitioned:
+        block = ir.Var("block", ir.ScalarType(idx), SPAN)
+        definitions.append(ir.AssignStmt(block, call("buffer.get_block_idx", [], block.type), SPAN))
+        first_col = ir.Add(ir.Mul(block, ci(64), idx, SPAN), first_col, idx, SPAN)
+    second_col = ir.Add(first_col, ci(column_delta), idx, SPAN) if repeated else ci(column_delta)
+    first_offset = tup(i, 0) if nested_moduli else tup(0, first_col)
+    second_offset = tup(1, 0) if nested_moduli else tup(0, second_col)
+    steps = [
+        payload("buffer.full", ir.ConstFloat(1.0, fp, SPAN), x),
+        payload("buffer.full", ir.ConstFloat(2.0, fp, SPAN), y),
+        payload("buffer.store", x, first_offset, tup(2, 16), out),
+        payload("buffer.store", y, second_offset, tup(2, 16), other),
+    ]
+    if repeated or nested_moduli:
+        for modulus in reversed(nested_moduli):
+            guard = ir.Eq(ir.FloorMod(i, ci(modulus), idx, SPAN), ci(1), ir.DataType.BOOL, SPAN)
+            arm = ir.SeqStmts([*steps, ir.YieldStmt([], SPAN)], SPAN)
+            steps = [ir.IfStmt(guard, arm, None, [], SPAN)]
+        body = ir.SeqStmts([*steps, ir.YieldStmt([], SPAN)], SPAN)
+        steps = [ir.ForStmt(i, ci(0), ci(4), ci(1 if nested_moduli else 2), [], body, [], SPAN)]
+    return ir.Function(
+        "paired_gm_stores",
+        params,
+        [],
+        ir.SeqStmts([*definitions, *steps, ir.ReturnStmt([], SPAN)], SPAN),
+        SPAN,
+        type=ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+@pytest.mark.parametrize("column_delta,conflict", [(8, True), (16, False)])
+def test_same_root_pitched_transfers_preserve_only_overlapping_store_order(column_delta, conflict):
+    original = paired_gm_stores(column_delta)
+    summary = analyze(original)
+    assert not domains_for(summary, "DDR")
+    assert (ir.PipeType.MTE3 in summary["sites"][3]["required_source_pipes"]) == conflict
+    assert (ir.PipeType.MTE3 in summary["sites"][3]["source_pipes"]) == conflict
+    # The finite route already uses each transfer's rectangle when the caller
+    # supplies its required disjoint-formal contract. There is only one formal.
+    exact = testing.analyze_placed_sync(original, True)
+    assert exact.precedes((0, 0, 2), True, (0, 0, 3), False) == conflict
+
+
+def test_disjoint_relative_windows_of_distinct_gm_formals_still_may_alias():
+    original = paired_gm_stores(16, distinct_formals=True)
+    assert ir.PipeType.MTE3 in analyze(original)["sites"][3]["source_pipes"]
+    assert ir.PipeType.MTE3 not in analyze(original, disjoint=True)["sites"][3]["source_pipes"]
+
+
+@pytest.mark.parametrize("column_delta,conflict", [(8, True), (16, False)])
+def test_pitched_transfer_congruence_controls_emitted_store_order(column_delta, conflict):
+    original = paired_gm_stores(column_delta, repeated=True)
+    with passes.PassContext([], autosync_disjoint_gm=False):
+        logical = testing.insert_conservative_prefixes(original)
+        physical = lower(logical)
+    original_commands = ClosedCommands(original, {}, range(6))
+    actual_commands = ClosedCommands(physical, {}, range(6))
+    original_commands.run()
+    order = actual_commands.run()
+    assert actual_commands.payloads == original_commands.payloads
+    # The ranges of the two columns overlap across visits even in the disjoint
+    # case. The loop's step distinguishes the two 16-column residues.
+    for first in (2, 6):
+        assert ((("payload", first, "C"), ("payload", first + 1, "I")) in order) == conflict
+
+
+def test_unrepresentable_nested_gm_congruence_preserves_overlapping_store_order():
+    original = paired_gm_stores(0, nested_moduli=(4_000_000_001, 4_000_000_003))
+    with passes.PassContext([], autosync_disjoint_gm=False):
+        logical = testing.insert_conservative_prefixes(original)
+        physical = lower(logical)
+    before = ClosedCommands(original, {}, range(6))
+    after = ClosedCommands(physical, {}, range(6))
+    before.run()
+    order = after.run()
+    assert after.payloads == before.payloads
+    assert len(after.payloads) == 4
+    # Both guards hold at i=1, where the two stores write the same GM bytes.
+    assert after.payloads[2][3] == after.payloads[3][3]
+    assert (("payload", 2, "C"), ("payload", 3, "I")) in order
+
+
+def test_pitched_worker_stripes_use_the_original_launch_range():
+    worker = paired_gm_stores(16, repeated=True, partitioned=True)
+    assert ir.PipeType.MTE3 in analyze(worker)["sites"][3]["required_source_pipes"]
+    operators = (
+        ("wrapper", ir.FunctionType.Spmd, worker.name),
+        ("dispatch", ir.FunctionType.Orchestration, "wrapper"),
+    )
+    functions = [worker]
+    for name, kind, callee in operators:
+        out = ir.Var(f"{name}_out", worker.params[0].type, SPAN)
+        invoke = ir.Call(ir.GlobalVar(callee), [out], ir.VoidType(), SPAN)
+        attrs = {"core_num": ir.ConstInt(5, ir.DataType.INDEX, SPAN)} if kind == ir.FunctionType.Spmd else {}
+        functions.append(
+            ir.Function(
+                name,
+                [(out, ir.ParamDirection.InOut)],
+                [],
+                ir.SeqStmts([ir.EvalStmt(invoke, SPAN), ir.ReturnStmt([], SPAN)], SPAN),
+                SPAN,
+                kind,
+                attrs=attrs,
+            )
+        )
+    program = ir.Program(functions, "PitchedWorkerStripes", SPAN)
+    assert testing.sync_invocation_evidence(program)["block_indices"][worker.name] == (0, 4)
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        autosync_disjoint_gm=False,
+        autosync_policy="conservative_prefix",
+    ):
+        logical = passes.insert_sync()(program)
+        physical = passes.lower_sync()(passes.optimize_sync()(logical)).get_function(worker.name)
+    assert physical is not None
+    for block in (0, 4):
+        oracle = ClosedCommands(physical, {}, range(6), block_index=block)
+        order = oracle.run()
+        assert len(oracle.payloads) == 8
+        assert (("payload", 2, "C"), ("payload", 3, "I")) not in order
+
+
 def test_selected_native_workspace_effects_share_the_ordinary_class_universe():
     function, _, _ = independent_broadcasts(("sub", "div"))
     summary = analyze(function)

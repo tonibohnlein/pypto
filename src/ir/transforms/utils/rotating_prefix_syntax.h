@@ -24,6 +24,7 @@ namespace pypto::ir::sync::rotating_prefix {
 
 inline constexpr auto kRecord = LogicalSyncKind::Record;
 inline constexpr auto kWait = LogicalSyncKind::Wait;
+inline constexpr int64_t kMaxFixedReaderPhases = 8;
 
 inline CallPtr SyncCall(const StmtPtr& statement, LogicalSyncKind kind) {
   if (kind == kWait ? !As<EvalStmt>(statement) : !As<AssignStmt>(statement)) {
@@ -60,6 +61,20 @@ inline bool FirstVisit(const IfStmtPtr& gate, const ForStmtPtr& loop) {
   const auto eq = As<Eq>(gate->condition_);
   return eq && eq->left_ == loop->loop_var_ && SameIndex(eq->right_, loop->start_) && !gate->else_body_ &&
          gate->return_vars_.empty();
+}
+
+inline ExprPtr ReaderPhaseGuard(const ForStmtPtr& visits, const ForStmtPtr& uses, int64_t phase,
+                                bool crosses_visit, bool publish, const Span& span) {
+  const auto value = std::make_shared<ConstInt>(phase, DataType::INDEX, span);
+  const auto at_phase = MakeEq(uses->loop_var_, value, span);
+  if (!crosses_visit) {
+    return at_phase;
+  }
+  const auto last =
+      std::make_shared<ConstInt>(As<ConstInt>(visits->stop_)->value_ - 1, DataType::INDEX, span);
+  const auto active =
+      publish ? MakeLt(visits->loop_var_, last, span) : MakeNe(visits->loop_var_, visits->start_, span);
+  return MakeAnd(at_phase, active, span);
 }
 
 inline bool NextVisit(const IfStmtPtr& branch, const ForStmtPtr& loop, const std::vector<StmtPtr>& body) {

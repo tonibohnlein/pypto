@@ -40,6 +40,19 @@ struct RotatingPrefixRearm {
   std::array<int, 2> ids{};
 };
 
+struct ClosedReaderRelease {
+  PipeType source;
+  PipeType destination;
+  ExprPtr publish;
+  ExprPtr consume;
+  StmtPtr overwrite;
+  int64_t reader_phase;
+  int64_t overwrite_phase;
+  bool crosses_visit;
+  size_t lane = 0;
+  std::array<int, 1> ids{};
+};
+
 // One positive sequential loop with lag-one completion bindings. Each
 // destination wait executes exactly once before the loop proceeds. The
 // next-visit record executes only when there will be a consuming visit.
@@ -49,10 +62,20 @@ struct ClosedRotatingPrefixes {
   ForStmtPtr first_use;
   std::vector<RotatingPrefixStream> streams;
   std::array<RotatingPrefixRearm, 2> rearms;
+  std::vector<ClosedReaderRelease> releases;
+  StmtPtr reader_latch;
+  std::vector<RotatingPrefixRearm> reader_readiness;
 };
 
 struct ConservativeSyncSite;
 class SyncFootprintResolver;
+
+struct FixedTripReaderRelease {
+  int64_t reader_phase;
+  int64_t overwrite_phase;
+  bool crosses_visit;
+  StmtPtr overwrite;
+};
 
 struct RotatingPrefixCapturePlan {
   ForStmtPtr visits;
@@ -63,12 +86,15 @@ struct RotatingPrefixCapturePlan {
   int64_t first_wrap = 0;
   bool source_at_entry = false;
   std::vector<StmtPtr> local_completion_cuts;
+  std::vector<FixedTripReaderRelease> reader_releases;
+  StmtPtr redundant_next_load_barrier_cut;
 };
 
 std::optional<RotatingPrefixCapturePlan> PlanRotatingPrefixes(const FunctionPtr& owner,
                                                               const std::vector<ConservativeSyncSite>& sites,
                                                               const SyncFootprintResolver& resolver);
-FunctionPtr CaptureRotatingPrefixes(const FunctionPtr& logical, const RotatingPrefixCapturePlan& plan);
+FunctionPtr CaptureRotatingPrefixes(const FunctionPtr& logical, const RotatingPrefixCapturePlan& plan,
+                                    bool enable_reader_releases = true);
 std::optional<ClosedRotatingPrefixes> ParseClosedRotatingPrefixes(const FunctionPtr& function);
 struct EmittedRotatingPrefixes {
   FunctionPtr function;

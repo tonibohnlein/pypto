@@ -10,7 +10,7 @@
 """Independent original-frame checks for canonical structured token transport."""
 
 import pytest
-from pypto import codegen, ir, passes
+from pypto import codegen, ir, passes, testing
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.op import sync
@@ -62,6 +62,136 @@ def test_structured_serialization_without_sidecar(tmp_path):
     assert isinstance(restored, ir.Function)
     physical = _apply(passes.lower_sync, restored)
     _check_actual_tokens(original, restored, physical)
+
+
+def _guarded_plan_fixture(count=3, *, store=True):
+    class UnconditionalMatmul(ir.IRMutator):
+        def visit_if_stmt(self, stmt):
+            return stmt.then_body
+
+    flat = UnconditionalMatmul().visit_function(staged_fixture(count, stages=1))
+    span = flat.span
+    index = ir.DataType.INDEX
+    iv = ir.Var("outer_visit", ir.ScalarType(index), span)
+    assert isinstance(flat.body, ir.SeqStmts)
+    inner = next(stmt for stmt in flat.body.stmts if isinstance(stmt, ir.ForStmt))
+    body = ir.SeqStmts([inner, ir.YieldStmt([], span)], span)
+    one_visit = ir.ForStmt(
+        iv,
+        ir.ConstInt(0, index, span),
+        ir.ConstInt(1, index, span),
+        ir.ConstInt(1, index, span),
+        [],
+        body,
+        [],
+        span,
+    )
+    statements = [one_visit if stmt.same_as(inner) else stmt for stmt in flat.body.stmts]
+    if not store:
+        statements = [
+            stmt
+            for stmt in statements
+            if not isinstance(stmt, ir.EvalStmt) or stmt.expr.op.name != "buffer.store"
+        ]
+    original = clone(flat, body=ir.SeqStmts(statements, span))
+    logical = _apply(passes.insert_sync, original)
+    return original, logical
+
+
+@pytest.mark.parametrize("count", [0, 3])
+def test_guarded_physical_plan_rebinds_supplied_original(tmp_path, count):
+    original, logical = _guarded_plan_fixture(count)
+    archive, baseline = testing.freeze_guarded_sync_plan(logical)
+    archive_path = tmp_path / "guarded.msgpack"
+    archive_path.write_bytes(archive)
+    supplied = ir.deserialize(ir.serialize(logical))
+    assert isinstance(supplied, ir.Function)
+    physical = testing.emit_guarded_sync_plan(supplied, archive_path.read_bytes())
+    assert physical.params[0].same_as(supplied.params[0])
+    ir.assert_structural_equal(baseline, physical)
+    _check_actual_tokens(original, supplied, physical)
+
+
+def test_guarded_physical_plan_public_schedule_reuses_verifier():
+    original, logical = _guarded_plan_fixture(store=False)
+    result = testing.lower_sync_schedule(logical)
+    selected = [row for row in result["schedule"]["choices"] if row["selected"]]
+    reason = next(
+        row["reason"] for row in selected if "Bounded guarded recipe replay verified" in row["reason"]
+    )
+    checked = int(reason.rsplit("(", 1)[1].split(" ", 1)[0])
+    assert 0 < checked <= 5 * 4096
+    _check_actual_tokens(original, logical, result["function"])
+
+
+@pytest.mark.parametrize(
+    "mutation", ["omit_guard", "omit_wait", "inactive_payload", "bool_overflow", "modify_author", "target"]
+)
+def test_guarded_physical_plan_rejects_changed_recipe_or_original(mutation):
+    _, logical = _guarded_plan_fixture()
+    saved, _ = testing.freeze_guarded_sync_plan(logical)
+    if mutation == "target":
+        with pytest.raises(ValueError, match="different target"):
+            testing.emit_guarded_sync_plan(logical, saved, "a5")
+        return
+    archive = ir.deserialize(saved)
+    assert isinstance(archive, ir.Program)
+    recipe_name = "pypto_guarded_sync_recipes"
+    name = recipe_name if mutation != "modify_author" else logical.name
+
+    class Corrupt(ir.IRMutator):
+        changed = False
+
+        def visit_stmt(self, stmt):
+            if mutation == "modify_author":
+                return super().visit_stmt(stmt)
+            return self.rewrite_recipe(stmt)
+
+        def rewrite_recipe(self, stmt):
+            if isinstance(stmt, ir.SeqStmts):
+                return ir.SeqStmts([self.rewrite_recipe(child) for child in stmt.stmts], stmt.span)
+            if isinstance(stmt, ir.IfStmt):
+                if self.changed or mutation not in ("omit_guard", "inactive_payload", "bool_overflow"):
+                    then_body = self.rewrite_recipe(stmt.then_body)
+                    else_body = self.rewrite_recipe(stmt.else_body) if stmt.else_body else None
+                    return ir.IfStmt(stmt.condition, then_body, else_body, [], stmt.span)
+                self.changed = True
+                if mutation == "omit_guard":
+                    return stmt.then_body
+                if mutation == "inactive_payload":
+                    branch = ir.IfStmt(
+                        ir.ConstBool(False, stmt.span), ir.ReturnStmt([], stmt.span), None, [], stmt.span
+                    )
+                    return ir.SeqStmts([branch, stmt], stmt.span)
+                one = ir.ConstBool(True, stmt.span)
+                condition = ir.Add(one, one, ir.DataType.BOOL, stmt.span)
+                return ir.IfStmt(condition, stmt.then_body, stmt.else_body, [], stmt.span)
+            if isinstance(stmt, ir.EvalStmt):
+                return self.visit_eval_stmt(stmt)
+            return stmt
+
+        def visit_eval_stmt(self, stmt):
+            if mutation == "omit_wait" and not self.changed and stmt.expr.op.name == "system.wait_flag":
+                self.changed = True
+                return ir.SeqStmts([], stmt.span)
+            if mutation == "modify_author" and stmt.expr.op.name == "buffer.matmul":
+                self.changed = True
+                call = ir.Call(ir.get_op("buffer.matmul_acc"), stmt.expr.args, stmt.expr.type, stmt.span)
+                return ir.EvalStmt(call, stmt.span)
+            return stmt
+
+    edit = Corrupt()
+    owners = [edit.visit_function(fn) if fn.name == name else fn for fn in archive.functions.values()]
+    assert edit.changed
+    malformed = ir.serialize(ir.Program(owners, archive.name, archive.span))
+    if mutation == "modify_author":
+        message = "different original function"
+    elif mutation in ("inactive_payload", "bool_overflow"):
+        message = "Invalid guarded physical plan recipe"
+    else:
+        message = "fails original-cut or event replay"
+    with pytest.raises(ValueError, match=message):
+        testing.emit_guarded_sync_plan(logical, malformed)
 
 
 def test_actual_repeated_waits_are_distinct_consuming_handoffs():

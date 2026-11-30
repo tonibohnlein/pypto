@@ -12,6 +12,7 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_TOKEN_SYNC_LOWERING_H_
 #define SRC_IR_TRANSFORMS_UTILS_TOKEN_SYNC_LOWERING_H_
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -65,6 +66,14 @@ LoweredLogicalSync LowerStructuredLogicalSync(
     SyncExternalPolicy external_policy = SyncExternalPolicy::Geometry,
     std::optional<int64_t> launch_count = std::nullopt, const SyncNativeReservations& extra_reservations = {},
     bool dry_run_only = false);
+// Freeze or rebind the actual finite commands without reassigning IDs.
+// Rebind checks the original function and target and then independently
+// validates the selected uses, barriers, reservations and event lifetime.
+std::vector<uint8_t> FreezeFiniteLogicalSyncPlan(const FunctionPtr& owner, const std::string& target,
+                                                 const std::optional<std::vector<int>>& eligible);
+PhysicalSyncRealization EmitFiniteLogicalSyncPlan(const FunctionPtr& owner, const std::string& target,
+                                                  const std::optional<std::vector<int>>& eligible,
+                                                  const std::vector<uint8_t>& data);
 // Interpret actual logical token uses without substituting minimum demands.
 // The finite adapter keeps actual command cuts and has no payload families;
 // canonical structured transport certifies and retains direct-cut families.

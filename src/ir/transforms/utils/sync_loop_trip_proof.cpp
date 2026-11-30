@@ -19,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -1118,6 +1119,25 @@ class SyncControlRangeProver::Impl {
       }
       auto& result = footprint_ranges_[cut][i];
       result = {operands[i].get(), EvaluateWithAnalyzer(operands[i], *analyzer_, ready_, active_loops_)};
+      if (result.range && (IsOp(call, "buffer.load") || IsOp(call, "buffer.store"))) {
+        auto& range = *result.range;
+        const auto ordinary = analyzer_->modular_set(operands[i]);
+        range.congruence_step = ordinary.coeff;
+        range.congruence_base = ordinary.base;
+        // A loop's normalized stride can yield stronger alignment than a
+        // generic modular analysis of its induction variable.
+        if (range.affine_frame && range.modulus == 0 &&
+            range.affine_coeff != std::numeric_limits<int64_t>::min()) {
+          const auto invariant =
+              range.symbolic_base ? analyzer_->modular_set(range.symbolic_base) : arith::ModularSet{0, 0};
+          const auto step = std::gcd(range.affine_coeff, invariant.coeff);
+          if (step > range.congruence_step) {
+            range.congruence_step = step;
+            range.congruence_base =
+                static_cast<int64_t>(FloorMod128(__int128(range.affine_base) + invariant.base, step));
+          }
+        }
+      }
       ++work_.footprint_queries;
     }
   }
@@ -1372,6 +1392,12 @@ class SyncControlRangeProver::Impl {
           hi = std::min<__int128>(kBoundPosInf - 1, stop_b->hi - 1);
         }
         if (lo <= hi) {
+          if (start_b && start_b->is_const() && stop_b && stop_b->is_const() && step_b->is_const()) {
+            // The last coordinate belongs to the original stride lattice.
+            // A stop-minus-one hull can falsely put the final DMA stripe
+            // beyond its allocation even though every executed visit fits.
+            hi = lo + (hi - lo) / step_b->lo * step_b->lo;
+          }
           iv_bound = ToConstIntBound(Bound128{lo, hi});
         } else {
           // Loop body is unreachable (e.g. 0-trip constant loop); keep wide bound to avoid invalid analyzer

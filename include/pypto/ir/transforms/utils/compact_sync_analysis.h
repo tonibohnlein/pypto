@@ -523,6 +523,7 @@ struct AssignedRawPalette {
 class AssignedSyncPlan {
  public:
   const std::vector<PhysicalSyncFamily>& Families() const;
+  const std::map<std::pair<PipeType, PipeType>, std::vector<int>>& EligibleIds() const;
   const std::shared_ptr<const ScopedSyncProtocol>& Protocol() const;
   const std::vector<size_t>& ProtocolAssignments() const;
   const std::vector<AssignedScopedPalette>& Palettes() const;
@@ -578,6 +579,22 @@ struct SyncAllocationAttemptReceipt {
   std::string status, reason;
   size_t reuse_queries = 0;
 };
+
+using SyncEventBankMap = std::map<std::pair<PipeType, PipeType>, std::set<int>>;
+
+// A generated bank may require the old consumer WAIT to reach a new
+// producer SET at a region boundary. This inventory grants no such causal
+// fact and claims no consumption when the region is skipped. Native banks
+// are exclusions, never synthesized logical publications or consumptions.
+struct SyncRegionResourceSummary {
+  std::string target;
+  FunctionType core;
+  SyncEventBankMap native;
+  SyncEventBankMap consuming;
+  std::set<std::pair<PipeType, PipeType>> dynamic_consuming;
+  std::string terminal_completion_op;  // Empty for a borrowed region.
+};
+
 struct PhysicalSyncRealization {
   std::vector<SyncAllocationAttemptReceipt> allocation_attempts;
   std::vector<std::shared_ptr<const ScopedPaletteResult>> palette_attempts;
@@ -605,6 +622,11 @@ struct PhysicalSyncRealization {
   std::vector<SyncScheduleParentGapReceipt> schedule_parent_gaps;
   size_t schedule_inspected_descriptors = 0, schedule_inspected_expressions = 0;
   size_t schedule_emitted_payload_sites = 0, schedule_emitted_control_nodes = 0;
+  // Count the final emitted body once, even when it represents several
+  // allocation cases. Per-case planning counts refer to the selected plans.
+  size_t schedule_emitted_if_sites = 0;
+  size_t schedule_emitted_set_sites = 0, schedule_emitted_wait_sites = 0;
+  size_t schedule_emitted_barrier_sites = 0;
   // Growth debits are shared across retained children of the same owner.
   size_t schedule_payload_growth_debit = 0, schedule_control_growth_debit = 0;
   size_t regular_schedule_candidates = 0, regular_schedule_loops = 0, regular_schedule_boundaries = 0;
@@ -621,6 +643,11 @@ struct PhysicalSyncRealization {
   size_t closed_prefix_removed_ack_pairs = 0;
   size_t reuse_queries = 0, reserved_lanes = 0;
   std::vector<std::tuple<PipeType, PipeType, int>> native_reserved_ids;  // Fixed macro owners.
+  // A nonempty claim requires this target operation at the invocation
+  // boundary before the compiler publishes whole-unit ownership.
+  std::string terminal_completion_op;
+  std::shared_ptr<const SyncRegionResourceSummary> region_resources;
+  std::vector<SyncRegionResourceSummary> retained_region_resources;
   bool finite_minimum = true;
 };
 }  // namespace pypto::ir::sync

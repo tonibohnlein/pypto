@@ -53,6 +53,57 @@ bool IsMatrixSpace(MemorySpace space) {
          space == MemorySpace::Acc;
 }
 
+bool IsGmDma(const CallPtr& call) { return IsOp(call, "buffer.load") || IsOp(call, "buffer.store"); }
+
+// Intersect two periodic families of half-open intervals by projecting onto
+// a common period. A wide interval covers the whole period.
+bool PeriodicIntervalsMayOverlap(int64_t a, int64_t a_width, int64_t b, int64_t b_width, int64_t period) {
+  if (period == 0 || a_width >= period || b_width >= period) return true;
+  const int64_t delta = PositiveMod64(PositiveMod64(b, period) - PositiveMod64(a, period), period);
+  return delta < a_width || __int128(delta) + b_width > period;
+}
+
+std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, size_t arg_idx,
+                                                          const SyncResolvedView* view, const Stmt* cut,
+                                                          const SyncControlRangeProver& prover) {
+  if (!view || !view->gm_descriptor || !IsGmDma(call) || call->args_.size() != 4) return std::nullopt;
+  const bool load = IsOp(call, "buffer.load");
+  if (arg_idx != (load ? 0 : 3)) return std::nullopt;
+  const auto tensor = As<TensorType>(view->gm_descriptor->GetType());
+  const auto buffer = As<BufferType>(call->args_[load ? 3 : 0]->GetType());
+  const auto extents = As<MakeTuple>(call->args_[2]);
+  if (!tensor || tensor->tensor_view_ || tensor->shape_.size() != 2 || !buffer ||
+      buffer->dtype_ != tensor->dtype_ || !backend::IsDenseBufferTransferDtype(tensor->dtype_) ||
+      !backend::IsAlignedDenseVecBufferGeometry(buffer) || buffer->shape_ != buffer->valid_shape_ ||
+      !extents || extents->elements_.size() != 2)
+    return std::nullopt;
+  const auto offsets = FootprintRangeOperands(call);
+  std::array<GmTransferFootprint::Axis, 2> axes{};
+  for (size_t axis = 0; axis < axes.size(); ++axis) {
+    const auto capacity = As<ConstInt>(tensor->shape_[axis]);
+    const auto extent = As<ConstInt>(extents->elements_[axis]);
+    const auto range = prover.LookupAtCut(cut, offsets[axis]);
+    if (!capacity || !extent || !range || extent->value_ != buffer->shape_[axis] || range->lo < 0)
+      return std::nullopt;
+    const __int128 end = __int128(range->hi) + extent->value_;
+    if (end > capacity->value_) return std::nullopt;
+    axes[axis] = {range->lo, static_cast<int64_t>(end), extent->value_,
+                  range->is_const() ? 0 : range->congruence_step,
+                  range->is_const() ? range->lo : range->congruence_base};
+  }
+  const auto width = As<ConstInt>(tensor->shape_[1])->value_;
+  const auto element_bytes = tensor->dtype_.GetByte();
+  const auto block_elements = 32 / element_bytes;
+  const auto& columns = axes[1];
+  // Full aligned rows use the dense Vec transfer burst. Preserve the packed
+  // tensor's real row pitch, including the gaps between successive rows.
+  const __int128 end = __int128(axes[0].end - 1) * width + columns.end;
+  if (width % block_elements || columns.residue % block_elements || columns.step % block_elements ||
+      end > std::numeric_limits<int64_t>::max() / element_bytes)
+    return std::nullopt;
+  return GmTransferFootprint{view->gm_descriptor, axes[0], columns};
+}
+
 bool FitsAffineByteInterval(__int128 origin, __int128 extent) {
   constexpr auto kMax = std::numeric_limits<int64_t>::max();
   // The constant origin can be negative when the symbolic base adds a displacement.
@@ -186,18 +237,16 @@ bool StridedByteFootprint::MayOverlap(const StridedByteFootprint& a, const Strid
 
   const int64_t p1 = a.rows > 1 ? a.pitch : 0;
   const int64_t p2 = b.rows > 1 ? b.pitch : 0;
-  if (p1 == 0 && p2 == 0) return true;  // Both are contiguous intervals with overlapping hulls.
+  return PeriodicIntervalsMayOverlap(a.base, a.width, b.base, b.width, std::gcd(p1, p2));
+}
 
-  const int64_t g = std::gcd(p1, p2);
-  if (g > 0 && a.width < g && b.width < g) {
-    // Project both periodic sets onto Z_g and test circular interval intersection.
-    const int64_t r1 = PositiveMod64(a.base, g);
-    const int64_t r2 = PositiveMod64(b.base, g);
-    const int64_t d = PositiveMod64(r2 - r1, g);
-    // I1 = [0, a.width), I2 = [d, d + b.width) mod g.
-    return d < a.width || __int128(d) + b.width > g;
-  }
-  return true;
+bool GmTransferFootprint::MayOverlap(const GmTransferFootprint& other) const {
+  if (descriptor != other.descriptor) return true;
+  const auto intersects = [](const Axis& a, const Axis& b) {
+    if (a.end <= b.begin || b.end <= a.begin) return false;
+    return PeriodicIntervalsMayOverlap(a.residue, a.width, b.residue, b.width, std::gcd(a.step, b.step));
+  };
+  return intersects(rows, other.rows) && intersects(columns, other.columns);
 }
 
 bool MatrixBoxFootprint::MayOverlap(const MatrixBoxFootprint& a, const MatrixBoxFootprint& b,
@@ -259,7 +308,8 @@ bool ResolvedOperandFootprint::MayOverlap(const ResolvedOperandFootprint& other,
     return false;
   }
   if (space == MemorySpace::DDR) {
-    return !gm_root || !other.gm_root || gm_root == other.gm_root;
+    if (gm_root && other.gm_root && gm_root != other.gm_root) return false;
+    return !gm_transfer || !other.gm_transfer || gm_transfer->MayOverlap(*other.gm_transfer);
   }
   if (!byte_hull || !other.byte_hull) {
     return true;
@@ -293,7 +343,7 @@ std::array<ExprPtr, 2> FootprintRangeOperands(const CallPtr& call) {
   if (IsOp(call, "buffer.slot") && call->args_.size() == 2) {
     return {call->args_[1], nullptr};
   }
-  if (IsOp(call, "buffer.subview") && call->args_.size() >= 2) {
+  if ((IsOp(call, "buffer.subview") || IsGmDma(call)) && call->args_.size() >= 2) {
     if (const auto offsets = As<MakeTuple>(call->args_[1]); offsets && offsets->elements_.size() == 2) {
       return {offsets->elements_[0], offsets->elements_[1]};
     }
@@ -471,6 +521,7 @@ void SyncFootprintResolver::WalkFunction(const FunctionPtr& owner) {
       SyncResolvedView view;
       view.kind = SyncViewKind::ExternalTensor;
       view.space = MemorySpace::DDR;
+      view.gm_descriptor = param;
       views_.emplace(param.get(), std::move(view));
     }
   }
@@ -508,6 +559,7 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
       if (copy.vec_lattice) copy.vec_lattice->exact = copy.static_full_valid;
       if (copy.matrix_box) copy.matrix_box->exact = copy.static_full_valid;
     }
+    if (copy.gm_descriptor && var->GetType() != value->GetType()) copy.gm_descriptor.reset();
     views_.emplace(var.get(), std::move(copy));
     return;
   }
@@ -989,6 +1041,9 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
       if (const auto found = gm_roots_.find(operand.get()); found != gm_roots_.end()) {
         out.gm_root = found->second;
       }
+    }
+    if (target_ == "a2a3") {
+      out.gm_transfer = ResolveDenseGmTransfer(call, arg_idx, ViewOf(operand), cut, *prover_);
     }
     return out;
   }

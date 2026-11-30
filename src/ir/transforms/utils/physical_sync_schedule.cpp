@@ -30,6 +30,8 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
+#include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
+#include "src/ir/transforms/utils/physical_sync_tape.h"
 #include "src/ir/transforms/utils/scoped_sync_palette.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
@@ -1722,6 +1724,7 @@ class CommandSeams {
 class ScheduleTreeSize : public IRVisitor {
  public:
   size_t nodes = 0, payloads = 0, commands = 0, expressions = 0, statements = 0;
+  size_t if_sites = 0, sets = 0, waits = 0, barriers = 0;
   size_t inspected_expressions = 0;
   bool overflow = false;
   void VisitExpr(const ExprPtr& expression) override {
@@ -1749,11 +1752,24 @@ class ScheduleTreeSize : public IRVisitor {
   }
   void VisitStmt_(const EvalStmtPtr& statement) override {
     const auto call = As<Call>(statement->expr_);
-    if (call && !IsOp(call, "system.set_flag") && !IsOp(call, "system.wait_flag") &&
-        !core_affinity::IsPipeBarrier(call))
-      Add(payloads, 1);
-    else if (call)
-      Add(commands, 1);
+    if (call) {
+      if (IsOp(call, "system.set_flag")) {
+        Add(sets, 1);
+        Add(commands, 1);
+      } else if (IsOp(call, "system.wait_flag")) {
+        Add(waits, 1);
+        Add(commands, 1);
+      } else if (core_affinity::IsPipeBarrier(call)) {
+        Add(barriers, 1);
+        Add(commands, 1);
+      } else {
+        Add(payloads, 1);
+      }
+    }
+    IRVisitor::VisitStmt_(statement);
+  }
+  void VisitStmt_(const IfStmtPtr& statement) override {
+    Add(if_sites, 1);
     IRVisitor::VisitStmt_(statement);
   }
 
@@ -2617,8 +2633,8 @@ class SelectedCutPhases : public IRVisitor {
 };
 
 FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vector<AssignedSyncCase>& cases,
-                                        std::pair<int64_t, int64_t> blocks,
-                                        const SyncSchedulePolicy& policy) {
+                                        std::pair<int64_t, int64_t> blocks, const SyncSchedulePolicy& policy,
+                                        std::vector<uint8_t>* guarded_archive) {
   AssignedRegionSchedule schedule(owner, cases);
   // All invocation cases share one emitted body and one growth budget. Store
   // the complete expenditure on its first case so callers charge it once.
@@ -2654,9 +2670,33 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
   if (policy.mode == "auto_boundary" && (!cuts.empty() || !boundary.plans.empty())) {
     SelectedCutPhases(cuts, boundary.plans, policy.max_extra_control_nodes, work).VisitStmt(owner->body_);
   }
-  auto function = MaterializeSelectedSchedule(schedule.owner, schedule.block, cuts, plans, boundary.plans,
-                                              blocks, work, names);
+  const SelectedSyncSchedule selected_plan{schedule.owner,  schedule.block,   blocks,
+                                           std::move(cuts), std::move(plans), std::move(boundary.plans)};
+  std::optional<FunctionPtr> portable;
+  size_t guarded_work = 0;
+  const auto& original = schedule.cases.front();
+  if (schedule.cases.size() == 1 && original.assignment->Protocol()) {
+    PhysicalSyncResources resources{original.input->hardware_target, owner->func_type_, {}};
+    for (const auto& [source, destination, id] : work.native_reserved_ids)
+      resources.reservations[{source, destination}].insert(id);
+    portable = TryEmitGuardedSyncPlan(*original.assignment->Protocol(), selected_plan, resources,
+                                      original.assignment->EligibleIds(), work, names, guarded_work,
+                                      guarded_archive);
+  }
+  CHECK(!guarded_archive || portable) << "Selected schedule exceeds guarded-plan proof domain";
+  auto function = portable ? *portable : MaterializeSelectedSchedule(selected_plan, work, names);
+  function = FoldEquivalentSyncBranches(function, schedule.cases.front().input->hardware_target, work);
   FinishSyncScheduleReceipt(function, work, policy);
+  if (portable) {
+    for (auto& receipt : work.schedule_choices) {
+      if (receipt.selected) {
+        if (!receipt.reason.empty()) receipt.reason += ". ";
+        receipt.reason += "Bounded guarded recipe replay verified (" + std::to_string(guarded_work) +
+                          " checked descriptors and dynamic steps)";
+        break;
+      }
+    }
+  }
   return function;
 }
 
@@ -2706,6 +2746,10 @@ void FinishSyncScheduleReceipt(const FunctionPtr& function, PhysicalSyncRealizat
   work.schedule_inspected_expressions += measured.inspected_expressions;
   work.schedule_emitted_payload_sites = measured.payloads;
   work.schedule_emitted_control_nodes = measured.nodes;
+  work.schedule_emitted_if_sites = measured.if_sites;
+  work.schedule_emitted_set_sites = measured.sets;
+  work.schedule_emitted_wait_sites = measured.waits;
+  work.schedule_emitted_barrier_sites = measured.barriers;
   for (auto& receipt : work.schedule_choices) {
     if (receipt.loop != "<function>" || !receipt.selected) continue;
     receipt.payload_sites = measured.payloads;

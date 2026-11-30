@@ -292,12 +292,11 @@ class ScheduleMaterializer : public IRMutator {
         blocks_(blocks) {}
 };
 
-FunctionPtr MaterializeSelectedSchedule(const FunctionPtr& owner, const ExprPtr& block,
-                                        const CutInventory& cuts, const PreparedLoops& loops,
-                                        const BoundarySchedules& boundaries,
-                                        std::pair<int64_t, int64_t> blocks, PhysicalSyncRealization& work,
+FunctionPtr MaterializeSelectedSchedule(const SelectedSyncSchedule& selected, PhysicalSyncRealization& work,
                                         SyncTokenNames& names) {
-  return ScheduleMaterializer(cuts, block, loops, boundaries, blocks, work, names).VisitFunction(owner);
+  return ScheduleMaterializer(selected.cuts, selected.block, selected.loops, selected.boundaries,
+                              selected.blocks, work, names)
+      .VisitFunction(selected.owner);
 }
 
 }  // namespace physical

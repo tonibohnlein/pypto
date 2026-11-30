@@ -32,6 +32,7 @@
 #include "pypto/sync/isa_macro_resources.h"
 #include "pypto/sync/resource_catalog.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
+#include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/scoped_sync_palette.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
@@ -536,14 +537,13 @@ std::vector<RegionKey> AssignmentRegions(const CompactSyncInput& input) {
 struct AssignedSyncPlan::State {
   const CompactSyncInput* input;
   FunctionPtr owner;
-  std::string target;
+  PhysicalSyncResources resources;
   SyncParameterBounds parameters;
   std::optional<std::pair<int64_t, int64_t>> blocks;
   std::vector<SegmentKey> segments;
   std::vector<RegionKey> regions;
   std::vector<PhysicalSyncFamily> families;
   std::map<SyncDirection, std::vector<int>> eligible;
-  std::vector<std::tuple<PipeType, PipeType, int>> reservations;
   std::shared_ptr<const ScopedSyncProtocol> protocol;
   std::vector<size_t> protocol_assignments;
   std::vector<AssignedScopedPalette> palettes;
@@ -554,16 +554,19 @@ AssignedSyncPlan::AssignedSyncPlan(const CompactSyncInput& input, std::vector<Ph
                                    std::vector<std::tuple<PipeType, PipeType, int>> reservations,
                                    std::shared_ptr<const ScopedSyncProtocol> protocol,
                                    std::vector<AssignedScopedPalette> palettes) {
+  PhysicalSyncResources resources{input.hardware_target, input.owner->func_type_, {}};
+  for (const auto& [source, destination, id] : reservations) {
+    resources.reservations[{source, destination}].insert(id);
+  }
   auto state = std::make_shared<State>(State{&input,
                                              input.owner,
-                                             input.hardware_target,
+                                             std::move(resources),
                                              input.parameter_bounds,
                                              input.block_bounds,
                                              AssignmentSegments(input),
                                              AssignmentRegions(input),
                                              std::move(families),
                                              std::move(eligible),
-                                             std::move(reservations),
                                              std::move(protocol),
                                              {},
                                              std::move(palettes),
@@ -605,10 +608,7 @@ AssignedSyncPlan::AssignedSyncPlan(const CompactSyncInput& input, std::vector<Ph
       std::set<int> unique;
       const auto& eligible = state->eligible.at(direction);
       for (int id : palette.ids)
-        INTERNAL_CHECK(
-            unique.insert(id).second && std::find(eligible.begin(), eligible.end(), id) != eligible.end() &&
-            std::find(state->reservations.begin(), state->reservations.end(),
-                      std::make_tuple(direction.first, direction.second, id)) == state->reservations.end())
+        INTERNAL_CHECK(unique.insert(id).second && state->resources.Allows(direction, id, eligible))
             << "Palette ID collision or ineligible resource";
       for (size_t i = 0; i < schedule.Pieces().size(); ++i) {
         const auto raw = schedule.Pieces()[i].raw_use;
@@ -644,16 +644,15 @@ AssignedSyncPlan::AssignedSyncPlan(const CompactSyncInput& input, std::vector<Ph
     const auto found = state_->eligible.find(direction);
     INTERNAL_CHECK(found != state_->eligible.end() && !family.ids.empty()) << "Missing assigned palette";
     for (int id : family.ids) {
-      INTERNAL_CHECK(std::find(found->second.begin(), found->second.end(), id) != found->second.end())
-          << "Assigned flag is outside the qualified directional pool";
-      INTERNAL_CHECK(std::find(state_->reservations.begin(), state_->reservations.end(),
-                               std::make_tuple(direction.first, direction.second, id)) ==
-                     state_->reservations.end())
-          << "Assigned flag collides with a native owner";
+      INTERNAL_CHECK(state_->resources.Allows(direction, id, found->second))
+          << "Assigned flag is outside the qualified directional pool or collides with a native owner";
     }
   }
 }
 const std::vector<PhysicalSyncFamily>& AssignedSyncPlan::Families() const { return state_->families; }
+const std::map<SyncDirection, std::vector<int>>& AssignedSyncPlan::EligibleIds() const {
+  return state_->eligible;
+}
 const std::shared_ptr<const ScopedSyncProtocol>& AssignedSyncPlan::Protocol() const {
   return state_->protocol;
 }
@@ -665,7 +664,8 @@ const std::vector<AssignedRawPalette>& AssignedSyncPlan::RawPalettes() const { r
 void AssignedSyncPlan::ValidateFor(const CompactSyncInput& input, const std::string& target) const {
   CHECK(state_->input == &input) << "Assigned synchronization plan belongs to a different input case";
   CHECK(state_->owner == input.owner) << "Assigned synchronization plan has a foreign original owner";
-  CHECK(state_->target == target && input.hardware_target == target)
+  CHECK(state_->resources.target == target && input.hardware_target == target &&
+        state_->resources.core == input.owner->func_type_)
       << "Assigned synchronization target differs from its certificate";
   CHECK(state_->parameters == input.parameter_bounds && state_->blocks == input.block_bounds)
       << "Assigned synchronization invocation domain changed";

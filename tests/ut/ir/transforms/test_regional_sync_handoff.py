@@ -13,7 +13,7 @@ import pytest
 import torch
 from pypto import ir, passes, testing
 
-from .sync_closed_command_oracle import check_closed_commands
+from .sync_closed_command_oracle import ClosedCommands, check_closed_commands, opname
 from .sync_matmul_oracle import sequence_stmts
 from .test_closed_prefix_sync import Services, ci
 from .test_tilelang_gemm_sync import (
@@ -622,3 +622,135 @@ def test_ack_removal_precedes_payload_handoff_reduction():
         check_closed_commands(
             baseline["function"], illegal, {}, compare_commands=False, hardware_source=logical
         )
+
+
+@pytest.mark.parametrize(
+    ("trips", "second", "palette", "removed", "reassigned"),
+    [
+        (1, True, [0, 1], 2, True),
+        (1, True, [0], 1, False),
+        (2, True, [0, 1], 1, True),
+        (2, True, [0], 0, False),
+        (2, False, [0, 1], 0, False),
+    ],
+    ids=["spare-id", "one-id", "recurrent-two-sites", "recurrent-one-id", "self-recurrence"],
+)
+def test_ack_removal_compares_directional_bank_realizations(trips, second, palette, removed, reassigned):
+    original = vec_fixture(operation="buffer.abs")
+    span = original.span
+    *allocations, load, _, compute, _, _, terminal = sequence_stmts(original.body)
+    source, consumer = ir.PipeType.MTE2, ir.PipeType.V
+    index = ir.ScalarType(ir.DataType.INDEX)
+    enabled = ir.Var("enabled", ir.ScalarType(ir.DataType.BOOL), span)
+    services = Services()
+    first = services.closed(source, consumer)[:2]
+    next_pair = services.closed(source, consumer)[:2] if second else []
+    loop = ir.ForStmt(
+        ir.Var("i", index, span),
+        ci(0),
+        ci(trips),
+        ci(1),
+        [],
+        ir.SeqStmts(
+            [*first, compute, *services.closed(consumer, consumer), *next_pair, ir.YieldStmt([], span)],
+            span,
+        ),
+        [],
+        span,
+    )
+    branch = ir.IfStmt(enabled, ir.SeqStmts([loop], span), None, [], span)
+    logical = ir.Function(
+        "shared_forward_bank",
+        [*zip(original.params, original.param_directions, strict=True), (enabled, ir.ParamDirection.In)],
+        original.return_types,
+        ir.SeqStmts([*allocations, load, branch, terminal], span),
+        span,
+        type=original.func_type,
+        attrs={"autosync_analysis_policy": "conservative_prefix"},
+        ir_stage=original.ir_stage,
+    )
+    arguments = {len(original.params): True}
+    baseline = testing.lower_sync_schedule(logical, eligible_ids=palette)
+    result = testing.lower_sync_schedule(logical, eligible_ids=palette, complete_invocation=True)
+    (case,) = result["physical_cases"]
+    assert case["closed_prefix_removed_ack_pairs"] == removed
+    assignments = case["allocation_attempts"]
+    assert any(row["status"] == "closed_prefix_rearm_alternative" for row in assignments) == reassigned
+    _, physical = check_closed_commands(
+        logical, result["function"], arguments, palette, compare_commands=False
+    )
+    assert physical.ids[source, consumer] == ({0, 1} if reassigned else {0})
+    assert (
+        len(physical.publications) == len(physical.acquisitions) == (baseline["set_sites"] - removed) * trips
+    )
+    assert physical.barriers == trips
+    _, skipped = check_closed_commands(
+        logical, result["function"], {len(original.params): False}, palette, compare_commands=False
+    )
+    assert not skipped.publications
+
+    if not reassigned:
+        return
+
+    # With the old IDs, deleting the first ACK leaves an unproved wait-to-set
+    # edge before the second original forward publication.
+    physical_branch = next(
+        stmt for stmt in sequence_stmts(baseline["function"].body) if isinstance(stmt, ir.IfStmt)
+    )
+    (physical_loop,) = sequence_stmts(physical_branch.then_body)
+    reverse = [
+        stmt
+        for stmt in sequence_stmts(physical_loop.body)
+        if isinstance(stmt, ir.EvalStmt)
+        and stmt.expr.op.name in (opname("system.set_flag"), opname("system.wait_flag"))
+        and stmt.expr.kwargs["src_pipe"] == int(consumer)
+    ][:2]
+    assert len(reverse) == 2
+
+    class RemoveRequiredAck(ir.IRMutator):
+        def visit_eval_stmt(self, stmt):
+            return ir.SeqStmts([], span) if stmt in reverse else stmt
+
+    illegal = RemoveRequiredAck().visit_function(baseline["function"])
+    with pytest.raises(AssertionError, match="consumption does not precede republication"):
+        ClosedCommands(illegal, arguments, palette).run()
+
+    # The staged public token path and direct realization should agree.
+    program = ir.deserialize(ir.serialize(ir.Program([logical], "DirectionalAlternative", span)))
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        staged = passes.lower_sync()(program)[logical.name]
+    check_closed_commands(result["function"], staged, arguments, compare_commands=True)
+
+
+def test_ack_removal_does_not_rebind_to_reserved_scalar_vector_id():
+    span = ir.Span.unknown()
+    source, destination = ir.PipeType.S, ir.PipeType.V
+    services = Services()
+    calls = [*services.closed(source, destination)[:2], *services.closed(source, destination)[:2]]
+    loop = ir.ForStmt(
+        ir.Var("i", ir.ScalarType(ir.DataType.INDEX), span),
+        ci(0),
+        ci(1),
+        ci(1),
+        [],
+        ir.SeqStmts([*calls, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    logical = ir.Function(
+        "reserved_scalar_bank",
+        [],
+        [],
+        ir.SeqStmts([loop, ir.ReturnStmt([], span)], span),
+        span,
+        type=ir.FunctionType.AIV,
+        attrs={"autosync_analysis_policy": "conservative_prefix"},
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    # ID7 exists in hardware but is reserved in both scalar/vector directions.
+    result = testing.lower_sync_schedule(logical, eligible_ids=[0, 7], complete_invocation=True)
+    (case,) = result["physical_cases"]
+    assert case["closed_prefix_removed_ack_pairs"] == 1
+    assert not case["allocation_attempts"]
+    _, physical = check_closed_commands(logical, result["function"], {}, [0], compare_commands=False)
+    assert physical.ids[source, destination] == {0}
