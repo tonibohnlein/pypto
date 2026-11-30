@@ -3741,6 +3741,19 @@ class Builder {
     }
   }
 
+  static bool IsBlockingScalarReader(const ConservativeSyncSite& site) {
+    if (site.pipe != PipeType::S || !site.buffer_operation) {
+      return false;
+    }
+    const auto& operation = *site.buffer_operation;
+    const auto& native = operation.Implementation();
+    return native.ProducesReadyScalar() && native.ImplicitEffects().empty() && native.Claims().empty() &&
+           std::all_of(operation.ArgumentEffects().begin(), operation.ArgumentEffects().end(),
+                       [](const auto& effect) {
+                         return effect.data == BufferAccess::None || effect.data == BufferAccess::Read;
+                       });
+  }
+
   void AddLoopEntryPhase(const ForStmtPtr& loop, const ForStmtPtr& top_level, LoopEntryPhases& phases) {
     if (!CanDistinguishLoopEntry(loop)) {
       return;
@@ -3772,7 +3785,16 @@ class Builder {
     if (body_sites.front().second) return;
     const size_t head = body_sites.front().first;
     const auto& site = sites[head];
-    if (site.source_pipes.empty() || site.pipe == PipeType::S) {
+    if (site.source_pipes.empty()) {
+      return;
+    }
+    // A blocking read needs producer readiness, but its result and the
+    // subsequent scalar control complete on S. Admit only read-only scalar
+    // bodies here. A write through any alias keeps the original per-visit
+    // services. The phase replay still has to prove every read and later cut.
+    if (site.pipe == PipeType::S && !std::all_of(body_sites.begin(), body_sites.end(), [&](const auto& cut) {
+          return IsBlockingScalarReader(sites[cut.first]);
+        })) {
       return;
     }
     PipeMask body_pipes = 0;

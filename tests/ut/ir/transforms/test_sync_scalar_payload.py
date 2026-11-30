@@ -10,7 +10,7 @@
 """Blocking local scalar values remain payloads through prefix/token lowering."""
 
 import pytest
-from pypto import codegen, ir, passes
+from pypto import codegen, ir, passes, testing
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.pypto_core import ir as core_ir
@@ -112,6 +112,108 @@ def scalar_pipeline(optimize):
     with passes.PassContext([]):
         physical = passes.lower_sync()(logical)
     return logical, physical
+
+
+def _scalar_scan_fixture(refill_in_scan):
+    span = ir.Span.unknown()
+    index, fp = ir.DataType.INDEX, ir.DataType.FP32
+    gm = ir.TensorType([1, 8], fp)
+    local = ir.BufferType([1, 8], fp, ir.MemorySpace.Vec)
+    source = ir.Var("source", gm, span)
+    refill = ir.Var("refill", gm, span)
+    count = ir.Var("count", ir.ScalarType(index), span)
+    visits = ir.Var("visits", ir.ScalarType(index), span)
+    tile = ir.Var("tile", local, span)
+    alias = ir.Var("alias", local, span)
+    scalar = ir.Var("element", ir.ScalarType(fp), span)
+
+    def ci(number):
+        return ir.ConstInt(number, index, span)
+
+    def tup(*numbers):
+        return ir.MakeTuple([ci(number) for number in numbers], span)
+
+    def call(name, args, result=None):
+        return ir.Call(ir.get_op(name), args, result or ir.VoidType(), span)
+
+    def load(argument, target):
+        return ir.EvalStmt(call("buffer.load", [argument, tup(0, 0), tup(1, 8), target]), span)
+
+    def seq(*statements):
+        return ir.SeqStmts(statements, span)
+
+    def loop(name, stop, body):
+        iv = ir.Var(name, ir.ScalarType(index), span)
+        return ir.ForStmt(iv, ci(0), stop, ci(1), [], seq(*body, ir.YieldStmt([], span)), [], span)
+
+    scan_body = [ir.AssignStmt(scalar, call("buffer.read", [tile, tup(0, 0)], scalar.type), span)]
+    if refill_in_scan:
+        negative = ir.Lt(scalar, ir.ConstFloat(0.0, fp, span), ir.DataType.BOOL, span)
+        scan_body.append(ir.IfStmt(negative, load(refill, alias), None, [], span))
+    scan = loop("column", count, scan_body)
+    outer = loop("invocation", visits, [load(source, tile), scan, load(refill, alias)])
+    # The two independent descriptors intentionally bind the same placed bytes.
+    allocations = [
+        ir.AssignStmt(var, call("buffer.alloc", [tup(), ci(0)], local), span) for var in (tile, alias)
+    ]
+    return ir.Function(
+        "scalar_scan",
+        [source, refill, count, visits],
+        [],
+        seq(*allocations, outer, ir.ReturnStmt([], span)),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+@pytest.mark.parametrize("refill_in_scan", [False, True])
+@pytest.mark.parametrize("count,visits", [(0, 0), (0, 2), (1, 1), (4, 2)])
+@pytest.mark.parametrize("initial", [-1.0, 1.0])
+def test_scalar_scan_readiness_is_retained_only_for_stable_storage(refill_in_scan, count, visits, initial):
+    source = _scalar_scan_fixture(refill_in_scan)
+    program = ir.Program([source], "ScalarScan", source.span)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        analysis = testing.analyze_conservative_sync(source)
+        logical = passes.optimize_sync()(passes.insert_sync()(program))
+    (site,) = [row for row in analysis["sites"] if row["operation"].op.name == "buffer.read"]
+    assert site["entry_only_source_pipes"] == ([] if refill_in_scan else [ir.PipeType.MTE2])
+    logical = ir.deserialize(ir.serialize(logical))
+    assert isinstance(logical, ir.Program)
+    (logical_owner,) = logical.functions.values()
+    with passes.PassContext([], enable_pypto_autosync=True):
+        (physical_owner,) = passes.lower_sync()(logical).functions.values()
+
+    inputs = {
+        ("gm", offset): float(sign)
+        for start, sign in [(0, initial), (4096, 1.0)]
+        for offset in range(start, start + 32)
+    }
+    states = [
+        ClosedCommands(f, {2: count, 3: visits}, range(8), scalar_memory=inputs)
+        for f in (source, logical_owner, physical_owner)
+    ]
+    for state in states:
+        state.run()
+    original, inserted, emitted = states
+    assert original.payloads == inserted.payloads == emitted.payloads
+    assert original.scalar_memory == inserted.scalar_memory == emitted.scalar_memory
+    readiness = ("acquire", ir.PipeType.MTE2, ir.PipeType.S)
+    expected_pairs = visits * (count if refill_in_scan else int(count > 0))
+    assert inserted.trace.count(readiness) == expected_pairs
+    # The later writer acquires reader completion in the opposite direction.
+    # Its physical return acknowledgment adds one MTE2-to-S pair per outer visit.
+    assert emitted.trace.count(readiness) == expected_pairs + visits
+    for i, (_, _, reads, writes) in enumerate(original.payloads):
+        for j, (_, _, earlier_reads, earlier_writes) in enumerate(original.payloads[:i]):
+            if earlier_writes & (reads | writes) or earlier_reads & writes:
+                assert (("payload", j, "C"), ("payload", i, "I")) in emitted.order
+    if refill_in_scan:
+        assert sum(call.op.name == "buffer.load" for call, *_ in emitted.calls) == visits * (
+            2 + int(count > 0 and initial < 0)
+        )
+    if visits > 1 and count:
+        assert emitted.reuses
 
 
 @pytest.mark.parametrize("optimize", [False, True])
