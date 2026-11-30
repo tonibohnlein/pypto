@@ -13,6 +13,7 @@
 #define SRC_IR_TRANSFORMS_UTILS_SYNC_GM_INVOCATION_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -44,6 +45,11 @@ class GmAliasPartition {
   std::set<size_t> isolated_;
 };
 
+struct DmaOffsetProof {
+  bool aligned = false;
+  std::map<VarPtr, int64_t> caller_multiples;
+};
+
 // Allocation origins at dispatch, shared by ordinary Buffer leaves and peer protocol checks.
 class InvocationGmEvidence {
  public:
@@ -51,6 +57,8 @@ class InvocationGmEvidence {
   ~InvocationGmEvidence();
 
   const std::set<std::string>& CallersOf(const std::string& callee) const;
+  // Alignment is in elements of the GM tensor, proved across every known caller.
+  const DmaOffsetProof& ProveDmaOffsetAlignment(const ExprPtr& offset, int64_t divisor);
   GmAliasPartition OrdinaryGmPartition(const FunctionPtr& leaf);
   void Check(const FunctionPtr& group, const std::set<size_t>& ordinary_formals, size_t workspace_formal);
   // After Check has qualified every caller and every ordinary formal in this endpoint.

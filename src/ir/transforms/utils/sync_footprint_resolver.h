@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,6 +41,10 @@ void RequireBufferSyncScalarLayout(const FunctionPtr& owner);
 // Coordinates whose ranges the footprint resolver may request at a call cut.
 // Null entries indicate that the call does not supply that coordinate.
 std::array<ExprPtr, 2> FootprintRangeOperands(const CallPtr& call);
+
+// Optional closed-program proof for a DMA column in logical elements. Range,
+// layout and physical overlap are still established by the footprint resolver.
+using OffsetAlignmentQuery = std::function<bool(const ExprPtr&, int64_t)>;
 
 // Canonical storage root shared by Exact and Conservative engines.
 struct SyncCanonicalRoot {
@@ -252,7 +257,7 @@ class SyncFootprintResolver {
  public:
   explicit SyncFootprintResolver(const FunctionPtr& owner, const SyncControlRangeProver* prover = nullptr,
                                  bool run_scalar_layout_check = true, std::string target = "",
-                                 bool resolve_peer_slots = false);
+                                 bool resolve_peer_slots = false, OffsetAlignmentQuery aligned_offset = {});
 
   const std::vector<SyncCanonicalRoot>& Roots() const { return roots_; }
   const SyncCanonicalRoot* Root(size_t root_id) const;
@@ -278,6 +283,7 @@ class SyncFootprintResolver {
   void ResolveAssign(const AssignStmtPtr& assign);
   bool IsDynamicValidTouched(const Expr* expr) const;
 
+  OffsetAlignmentQuery aligned_offset_;
   std::unique_ptr<SyncControlRangeProver> owned_prover_;
   const SyncControlRangeProver* prover_ = nullptr;
   std::string target_;

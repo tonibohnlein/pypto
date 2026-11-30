@@ -65,7 +65,8 @@ bool PeriodicIntervalsMayOverlap(int64_t a, int64_t a_width, int64_t b, int64_t 
 
 std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, size_t arg_idx,
                                                           const SyncResolvedView* view, const Stmt* cut,
-                                                          const SyncControlRangeProver& prover) {
+                                                          const SyncControlRangeProver& prover,
+                                                          const OffsetAlignmentQuery& aligned_offset) {
   if (!view || !view->gm_descriptor || !IsGmDma(call) || call->args_.size() != 4) return std::nullopt;
   const bool load = IsOp(call, "buffer.load");
   if (arg_idx != (load ? 0 : 3)) return std::nullopt;
@@ -94,13 +95,17 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
   const auto width = As<ConstInt>(tensor->shape_[1])->value_;
   const auto element_bytes = tensor->dtype_.GetByte();
   const auto block_elements = 32 / element_bytes;
-  const auto& columns = axes[1];
+  auto& columns = axes[1];
   // Full aligned rows use the dense Vec transfer burst. Preserve the packed
   // tensor's real row pitch, including the gaps between successive rows.
   const __int128 end = __int128(axes[0].end - 1) * width + columns.end;
-  if (width % block_elements || columns.residue % block_elements || columns.step % block_elements ||
-      end > std::numeric_limits<int64_t>::max() / element_bytes)
+  if (width % block_elements || end > std::numeric_limits<int64_t>::max() / element_bytes)
     return std::nullopt;
+  if (columns.residue % block_elements || columns.step % block_elements) {
+    if (!aligned_offset || !aligned_offset(offsets[1], block_elements)) return std::nullopt;
+    columns.step = block_elements;
+    columns.residue = 0;
+  }
   return GmTransferFootprint{view->gm_descriptor, axes[0], columns};
 }
 
@@ -356,8 +361,10 @@ std::array<ExprPtr, 2> FootprintRangeOperands(const CallPtr& call) {
 
 SyncFootprintResolver::SyncFootprintResolver(const FunctionPtr& owner, const SyncControlRangeProver* prover,
                                              bool run_scalar_layout_check, std::string target,
-                                             bool resolve_peer_slots)
-    : target_(std::move(target)), resolve_peer_slots_(resolve_peer_slots) {
+                                             bool resolve_peer_slots, OffsetAlignmentQuery aligned_offset)
+    : aligned_offset_(std::move(aligned_offset)),
+      target_(std::move(target)),
+      resolve_peer_slots_(resolve_peer_slots) {
   if (run_scalar_layout_check) RequireBufferSyncScalarLayout(owner);
   if (prover) {
     prover_ = prover;
@@ -1043,7 +1050,8 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
       }
     }
     if (target_ == "a2a3") {
-      out.gm_transfer = ResolveDenseGmTransfer(call, arg_idx, ViewOf(operand), cut, *prover_);
+      out.gm_transfer =
+          ResolveDenseGmTransfer(call, arg_idx, ViewOf(operand), cut, *prover_, aligned_offset_);
     }
     return out;
   }

@@ -524,6 +524,96 @@ class CallerStorage:
             assert ((("payload", 2, "C"), ("payload", 3, "I")) in order) == bc
 
 
+@pytest.mark.parametrize(
+    "columns,second_row,ordered",
+    [((0, 32), 2, False), ((0, 4, 32), 2, True), ((0, 32), 0, True), ((32,), 0, False)],
+    ids=["all-callers-aligned", "misaligned-caller", "overlapping-stores", "singleton-bound"],
+)
+@pytest.mark.parametrize("shift,scale", [(0, 1), (8, 1), (8, 2)], ids=["formal", "local-offset", "quotient"])
+def test_caller_alignment_controls_dense_gm_store_order(columns, second_row, ordered, shift, scale):
+    def source(columns):
+        tensor = "pl.Out[pl.Tensor[[4, 64], pl.FP32]]"
+        formals = ", ".join(f"out{i}: {tensor}" for i in range(len(columns)))
+        calls = "\n".join(f"        self.grid(out{i}, {column})" for i, column in enumerate(columns))
+        offset = "column" if not shift else "offset"
+        definition = "" if not shift else f"        offset = column // {scale} + {shift}\n"
+        return pl.parse_program(f"""
+@pl.program
+class PitchedStores:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, out: pl.Out[pl.Tensor[[4, 64], pl.FP32]], column: pl.Scalar[pl.INDEX]):
+        tile = pl.tile.full([2, 8], pl.FP32, 1.0)
+{definition}        out = pl.store(tile, [0, {offset}], out)
+        out = pl.store(tile, [{second_row}, {shift}], out)
+
+    @pl.function(type=pl.FunctionType.Spmd)
+    def grid(self, out: pl.Out[pl.Tensor[[4, 64], pl.FP32]], column: pl.Scalar[pl.INDEX]):
+        self.kernel(out, column)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, {formals}):
+{calls}
+""")
+
+    placed = []
+
+    def capture(transform, program):
+        if transform.get_name() == "RealizeSync":
+            placed.append(program)
+
+    with passes.PassContext(
+        [passes.CallbackInstrument(before_pass=capture)],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=False,
+    ):
+        realized = PassManager(OptimizationStrategy.Default).run_passes(source(columns))
+        (original,) = placed
+        logical = passes.optimize_sync()(ir.deserialize(ir.serialize(passes.insert_sync()(original))))
+        verify(logical.get_function("kernel"))
+        staged = passes.lower_sync()(logical)
+        if not ordered:
+            specialized = logical.get_function("kernel")
+            # Recheck the required divisor of the formal, including the stronger
+            # divisor for a quotient, independently of its recorded interval.
+            rebindings = [
+                ((0, 4 * scale, 32), False),
+                ((0, 48), False),
+                ((8 * scale, 16 * scale), True),
+            ]
+            if len(columns) == 1:
+                # Column zero would overwrite the first store's bytes. Its
+                # alignment is fine, but the original singleton bound is lost.
+                rebindings = [((0,), False), (columns, True)]
+            for args, valid in rebindings:
+                PassManager(OptimizationStrategy.Default).run_passes(source(args))
+                changed = placed[-1]
+                rebound = ir.Program(
+                    [specialized if fn.name == "kernel" else fn for fn in changed.functions.values()],
+                    "Rebound",
+                    SPAN,
+                )
+                if valid:
+                    assert passes.lower_sync()(rebound).get_function("kernel").attrs[PYPTO_AUTOSYNC_ATTR]
+                else:
+                    with pytest.raises(ValueError, match="caller-proved DMA offset"):
+                        passes.lower_sync()(rebound)
+
+    for column in columns:
+        before = ClosedCommands(original.get_function("kernel"), {1: column}, range(8))
+        before.run()
+        assert [p for _, p, _, _ in before.payloads] == [ir.PipeType.V, ir.PipeType.MTE3, ir.PipeType.MTE3]
+        for lowered in (realized, staged):
+            leaf = lowered.get_function("kernel")
+            assert leaf.attrs[PYPTO_AUTOSYNC_ATTR]
+            after = ClosedCommands(leaf, {1: column}, range(8))
+            order = after.run()
+            assert before.payloads == after.payloads
+            assert ((("payload", 1, "C"), ("payload", 2, "I")) in order) == ordered
+
+
 @pytest.mark.parametrize("column_delta,conflict", [(8, True), (16, False)])
 def test_pitched_transfer_congruence_controls_emitted_store_order(column_delta, conflict):
     original = paired_gm_stores(column_delta, repeated=True)

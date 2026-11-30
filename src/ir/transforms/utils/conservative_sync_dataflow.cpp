@@ -1063,11 +1063,11 @@ class Builder {
           bool retain_incoming_diagnostics, bool enable_refresh_kill, const SyncParameterBounds& parameters,
           const std::optional<std::pair<int64_t, int64_t>>& blocks, bool enable_loop_prefixes,
           const ImportedLocalSync* imported, bool enable_precise_captures,
-          const GmAliasPartition& gm_partition = {})
+          const GmAliasPartition& gm_partition = {}, const OffsetAlignmentQuery& aligned_offset = {})
       : function_(function),
         target_(std::move(target)),
         trip_prover_(function, parameters, blocks),
-        resolver_(function, &trip_prover_, /*run_scalar_layout_check=*/true, target_),
+        resolver_(function, &trip_prover_, /*run_scalar_layout_check=*/true, target_, false, aligned_offset),
         retain_incoming_diagnostics_(retain_incoming_diagnostics),
         enable_refresh_kill_(enable_refresh_kill),
         enable_loop_prefixes_(enable_loop_prefixes),
@@ -4883,7 +4883,8 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
     bool retain_incoming_diagnostics, bool automatic_children, bool enable_refresh_kill,
     const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
     bool enable_loop_prefixes, const ImportedLocalSync* imported, bool enable_precise_captures,
-    bool choose_consumer_prefixes, const GmAliasPartition& gm_partition) {
+    bool choose_consumer_prefixes, const GmAliasPartition& gm_partition,
+    const OffsetAlignmentQuery& aligned_offset) {
   CHECK(function && function->ir_stage_ == FunctionIRStage::Buffer)
       << "Conservative synchronization requires Buffer IR";
   CHECK(function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV)
@@ -4906,8 +4907,8 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
       if (attempt.child) selected.push_back(attempt.child);
   }
   Builder builder(function, target, children, selected, retain_incoming_diagnostics, enable_refresh_kill,
-                  parameters, blocks, enable_loop_prefixes, imported, enable_precise_captures,
-                  gm_partition);
+                  parameters, blocks, enable_loop_prefixes, imported, enable_precise_captures, gm_partition,
+                  aligned_offset);
   if (automatic_children && !selection.inline_subblocks.empty()) {
     builder.RegisterInlineSubblocks(selection.inline_subblocks);
   }

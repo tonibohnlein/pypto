@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "src/ir/transforms/utils/peer_local_effects.h"
@@ -797,6 +798,8 @@ GmAliasPartition GmAliasPartition::FromEvidence(const FunctionPtr& function,
 
 struct InvocationGmEvidence::State {
   ProgramPtr program;
+  std::optional<scalar_offset_facts::ScalarOffsetFactStore> offset_facts;
+  std::map<std::pair<ExprPtr, int64_t>, DmaOffsetProof> offset_alignments;
   const SyncInvocationEvidence& invocation;
   std::optional<codegen::gm_pipe::LayoutEvidence> layout;
   std::set<std::string> launches;
@@ -824,6 +827,23 @@ struct InvocationGmEvidence::State {
     }
   }
 };
+
+const DmaOffsetProof& InvocationGmEvidence::ProveDmaOffsetAlignment(const ExprPtr& offset, int64_t divisor) {
+  auto [it, fresh] = state_->offset_alignments.try_emplace({offset, divisor});
+  if (fresh) {
+    if (!state_->offset_facts) state_->offset_facts.emplace(state_->program);
+    int budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
+    auto facts = state_->offset_facts->Facts();
+    auto& proof = it->second;
+    facts.on_parameter_multiple = [&](const VarPtr& param, int64_t multiple) {
+      auto& required = proof.caller_multiples[param];
+      required = std::max(required, multiple);
+    };
+    proof.aligned = scalar_offset_facts::IsProvableMultipleOf(offset, divisor, facts, &budget);
+    if (!proof.aligned) proof.caller_multiples.clear();
+  }
+  return it->second;
+}
 
 InvocationGmEvidence::InvocationGmEvidence(const ProgramPtr& program,
                                            const SyncInvocationEvidence& invocation)

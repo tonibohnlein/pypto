@@ -45,7 +45,16 @@ can therefore establish a numeric bound without losing their shared operands.
 Every original intermediate must first pass its machine-width checks; algebraic
 cancellation cannot repair an earlier overflow. Branch-local evidence does not
 escape its arm, and an unqualified caller invalidates a joined parameter bound.
-This exports numerical intervals, not a general relational shape contract.
+For dense rank-two GM loads and stores in ordinary Buffer leaves, the conservative
+planner also queries the scalar offset facts shared with NZ and MX lowering.
+For example, FP32 column offsets of 0 and 32 both start on a 32-byte boundary,
+although the interval between them includes unaligned values. The footprint
+resolver uses this fact only after checking capacity, row pitch and transfer size.
+A staged regional plan records the bounds of its scalar parameters and launch
+index, including singleton bounds. When a computed offset depends on caller
+alignment, it also records the required divisor of the corresponding scalar
+parameter. Standalone `LowerSync` rechecks these requirements against the
+current program.
 
 A successful attempt publishes its complete body and the boolean
 `pypto_autosync=True` attribute. With per-function ownership, the compiler runs

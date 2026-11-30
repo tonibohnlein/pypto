@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -23,6 +24,7 @@
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
@@ -80,6 +82,63 @@ std::optional<int64_t> FixedLaunchCount(const sync::SyncInvocationEvidence& evid
 // Staged logical IR may be serialized or moved into another program. Record the
 // required caller facts and re-establish them before the independent LowerSync.
 constexpr const char* kRequiredGmIsolation = "autosync_required_isolated_gm_formals";
+
+constexpr const char* kRequiredDmaOffsets = "autosync_required_dma_offset_facts";
+
+using Bounds = std::pair<int64_t, int64_t>;
+
+// Numeric pairs identify leaf formals and their required element alignment.
+// Triples retain inclusive caller bounds (-1 is the launch index). A proof for
+// a body-local expression can depend on formals; only the latter live at entry.
+ExprPtr OffsetRequirements(const FunctionPtr& function, const std::map<VarPtr, int64_t>& multiples,
+                           const sync::SyncParameterBounds& parameters, const std::optional<Bounds>& blocks) {
+  const auto& span = function->span_;
+  std::vector<ExprPtr> rows;
+  for (size_t i = 0; i < function->params_.size(); ++i) {
+    auto it = multiples.find(function->params_[i]);
+    if (it != multiples.end()) {
+      rows.push_back(std::make_shared<MakeTuple>(
+          std::vector<ExprPtr>{MakeIndexConst(i), MakeIndexConst(it->second)}, span));
+    }
+  }
+  auto add_hull = [&](int64_t key, Bounds hull) {
+    rows.push_back(std::make_shared<MakeTuple>(
+        std::vector<ExprPtr>{MakeIndexConst(key), MakeIndexConst(hull.first), MakeIndexConst(hull.second)},
+        span));
+  };
+  for (const auto& [index, hull] : parameters) add_hull(index, hull);
+  if (blocks) add_hull(-1, *blocks);
+  return rows.empty() ? nullptr : std::make_shared<MakeTuple>(std::move(rows), span);
+}
+
+bool ProvesOffsetRequirements(const FunctionPtr& function, const sync::SyncParameterBounds& parameters,
+                              const std::optional<Bounds>& blocks, sync::InvocationGmEvidence& gm) {
+  const auto required = As<MakeTuple>(function->GetAttr<ExprPtr>(kRequiredDmaOffsets));
+  if (!required || required->elements_.empty()) return false;
+  for (const auto& entry : required->elements_) {
+    const auto row = As<MakeTuple>(entry);
+    if (!row || (row->elements_.size() != 2 && row->elements_.size() != 3)) return false;
+    const auto value = As<ConstInt>(row->elements_[1]);
+    const auto index = As<ConstInt>(row->elements_[0]);
+    if (!index || !value) return false;
+    if (row->elements_.size() == 2) {
+      const int64_t divisor = value->value_;
+      if (divisor <= 0 || (divisor & (divisor - 1)) || index->value_ < 0 ||
+          static_cast<size_t>(index->value_) >= function->params_.size() ||
+          !gm.ProveDmaOffsetAlignment(function->params_[index->value_], divisor).aligned)
+        return false;
+    } else {
+      const auto hi = As<ConstInt>(row->elements_[2]);
+      if (!hi || index->value_ < -1 || value->value_ > hi->value_) return false;
+      const auto it = parameters.find(static_cast<size_t>(index->value_));
+      const auto hull = index->value_ == -1      ? blocks
+                        : it == parameters.end() ? std::nullopt
+                                                 : std::optional(it->second);
+      if (!hull || hull->first < value->value_ || hull->second > hi->value_) return false;
+    }
+  }
+  return true;
+}
 
 bool IsOwnedLeaf(const FunctionPtr& function) {
   return (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV) &&
@@ -319,7 +378,7 @@ FunctionPtr AnalyzeRegionSync(
     std::optional<int64_t> launch_count,
     const std::vector<std::shared_ptr<const sync::NativeSyncChild>>& accepted_children,
     const std::vector<std::shared_ptr<const sync::EventfulSyncChild>>& eventful_children,
-    const sync::GmAliasPartition& gm_partition) {
+    const sync::GmAliasPartition& gm_partition, sync::InvocationGmEvidence& gm) {
   if (!accepted_children.empty() || !eventful_children.empty()) {
     return sync::InsertConservativePrefixes(
         sync::AnalyzeConservativeSync(function, target, accepted_children, eventful_children, false, false));
@@ -344,27 +403,42 @@ FunctionPtr AnalyzeRegionSync(
     }
   }
   CHECK(allow_regional_fallback) << "Regional synchronization fallback is unavailable under exact policy";
+  std::map<VarPtr, int64_t> multiples;
+  const auto aligned = [&](const ExprPtr& offset, int64_t divisor) {
+    const auto& proof = gm.ProveDmaOffsetAlignment(offset, divisor);
+    for (const auto& [formal, multiple] : proof.caller_multiples) {
+      auto& required = multiples[formal];
+      required = std::max(required, multiple);
+    }
+    return proof.aligned;
+  };
   const auto regional_analysis =
       sync::AnalyzeConservativeSync(function, target, {}, {}, false, true, true, parameters, blocks,
                                     /*enable_loop_prefixes=*/true, nullptr, /*enable_precise_captures=*/false,
-                                    /*choose_consumer_prefixes=*/true, gm_partition);
+                                    /*choose_consumer_prefixes=*/true, gm_partition, aligned);
   const auto regional = sync::InsertConservativePrefixes(regional_analysis);
+  FunctionPtr logical;
+  std::set<size_t> isolated_gm;
   try {
     sync::LowerLogicalSync(sync::OptimizeLogicalSync(regional), target, std::nullopt, parameters, blocks, {},
                            sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
-    const auto logical =
+    logical =
         RefineConservativePrefixes(regional, regional_analysis, target, parameters, blocks, launch_count);
-    const auto& isolated_gm = gm_partition.IsolatedFormals();
-    if (isolated_gm.empty()) return logical;
-    auto specialized = std::make_shared<Function>(*logical);
+    isolated_gm = gm_partition.IsolatedFormals();
+  } catch (const pypto::ValueError&) {
+    multiples.clear();
+    logical = sync::InsertConservativePrefixes(sync::AnalyzeConservativeSync(function, target, {}, {}, false,
+                                                                             false, true, parameters, blocks,
+                                                                             /*enable_loop_prefixes=*/false));
+  }
+  const auto required = OffsetRequirements(function, multiples, parameters, blocks);
+  if (!required && isolated_gm.empty()) return logical;
+  auto specialized = std::make_shared<Function>(*logical);
+  if (required) specialized->attrs_.emplace_back(kRequiredDmaOffsets, required);
+  if (!isolated_gm.empty())
     specialized->attrs_.emplace_back(kRequiredGmIsolation,
                                      std::vector<int32_t>(isolated_gm.begin(), isolated_gm.end()));
-    return specialized;
-  } catch (const pypto::ValueError&) {
-    return sync::InsertConservativePrefixes(sync::AnalyzeConservativeSync(function, target, {}, {}, false,
-                                                                          false, true, parameters, blocks,
-                                                                          /*enable_loop_prefixes=*/false));
-  }
+  return specialized;
 }
 }  // namespace
 
@@ -502,9 +576,9 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
               prefix && !context->GetAutoSyncDisjointGM() && children.empty() && eventful.empty()
                   ? gm.OrdinaryGmPartition(function)
                   : sync::GmAliasPartition{};
-          function =
-              AnalyzeRegionSync(owner, target, context->GetAutoSyncDisjointGM(), prefix, parameters, blocks,
-                                FixedLaunchCount(evidence, global->name_), children, eventful, gm_partition);
+          function = AnalyzeRegionSync(owner, target, context->GetAutoSyncDisjointGM(), prefix, parameters,
+                                       blocks, FixedLaunchCount(evidence, global->name_), children, eventful,
+                                       gm_partition, gm);
           sync::CheckGeneratedLogicalSync(function);
         }
         return std::make_shared<Program>(functions, program->name_, program->span_);
@@ -534,7 +608,8 @@ Pass LowerSync(bool require_whole_module) {
         const bool disjoint_gm = context->GetAutoSyncDisjointGM();
         bool needs_occurrences = false;
         for (const auto& [global, function] : program->functions_)
-          needs_occurrences |= function->HasAttr(kRequiredGmIsolation) ||
+          needs_occurrences |= function->HasAttr(kRequiredDmaOffsets) ||
+                               function->HasAttr(kRequiredGmIsolation) ||
                                (IsOwnedLeaf(function) && sync::HasLogicalSync(function) &&
                                 (disjoint_gm || !sync::HasOnlyClosedPrefixSyntax(function) ||
                                  sync::HasClosedSyncChild(function)));
@@ -551,16 +626,6 @@ Pass LowerSync(bool require_whole_module) {
             CHECK(!required.empty() &&
                   std::includes(proved.begin(), proved.end(), required.begin(), required.end()))
                 << "LowerSync requires original caller-proved GM separation";
-            auto checked = std::make_shared<Function>(*function);
-            auto& attrs = checked->attrs_;
-            attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
-                                       [](const auto& a) { return a.first == kRequiredGmIsolation; }),
-                        attrs.end());
-            function = std::move(checked);
-          }
-          if (!require_whole_module && function->GetAttr<bool>(kAttrPyptoAutosync) &&
-              !sync::HasLogicalSync(function)) {
-            continue;
           }
           auto bound = evidence.parameters.find(global->name_);
           const auto parameters =
@@ -568,6 +633,25 @@ Pass LowerSync(bool require_whole_module) {
           auto block = evidence.block_indices.find(global->name_);
           const auto blocks =
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second);
+          if (function->HasAttr(kRequiredDmaOffsets)) {
+            CHECK(ProvesOffsetRequirements(function, parameters, blocks, gm))
+                << "LowerSync requires original caller-proved DMA offset alignment and bounds";
+          }
+          if (function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kRequiredGmIsolation)) {
+            auto checked = std::make_shared<Function>(*function);
+            auto& attrs = checked->attrs_;
+            attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                                       [](const auto& a) {
+                                         return a.first == kRequiredDmaOffsets ||
+                                                a.first == kRequiredGmIsolation;
+                                       }),
+                        attrs.end());
+            function = std::move(checked);
+          }
+          if (!require_whole_module && function->GetAttr<bool>(kAttrPyptoAutosync) &&
+              !sync::HasLogicalSync(function)) {
+            continue;
+          }
           const bool payloads =
               require_whole_module &&
               sync::QualifyLocalSyncInvocation(function, context->GetBackendHandler()->GetPtoTargetArch());
@@ -721,7 +805,10 @@ Pass RealizeSync(bool require_whole_module) {
         const auto regional_analysis = sync::AnalyzeConservativeSync(
             candidate, target, {}, {}, false, true, true, bounds, block_bounds,
             /*enable_loop_prefixes=*/true, nullptr,
-            /*enable_precise_captures=*/false, /*choose_consumer_prefixes=*/true, gm_partition);
+            /*enable_precise_captures=*/false, /*choose_consumer_prefixes=*/true, gm_partition,
+            [&](const ExprPtr& offset, int64_t divisor) {
+              return gm.ProveDmaOffsetAlignment(offset, divisor).aligned;
+            });
         const auto regional_logical = sync::InsertConservativePrefixes(regional_analysis);
         const auto refined = RefineConservativePrefixes(regional_logical, regional_analysis, target, bounds,
                                                         block_bounds, block_count);

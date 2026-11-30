@@ -19,17 +19,26 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _get_ptoas_flags, _run_ptoas
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
+from .sync_closed_command_oracle import ClosedCommands
+
 pytestmark = [
     pytest.mark.usefixtures("ascend_backend"),
     pytest.mark.parametrize("enable_buffer_ir", [False, True], ids=["functional", "buffer"]),
 ]
 
 
-def _lower(program: ir.Program, enable_buffer_ir: bool, *, buffer_eligible: bool = True) -> ir.Program:
+def _lower(
+    program: ir.Program,
+    enable_buffer_ir: bool,
+    *,
+    buffer_eligible: bool = True,
+    autosync_policy: str = "exact",
+) -> ir.Program:
     with passes.PassContext(
         [],
         enable_buffer_ir=enable_buffer_ir,
         enable_pypto_autosync=enable_buffer_ir,
+        autosync_policy=autosync_policy,
         memory_planner=passes.MemoryPlanner.PYPTO,
     ):
         lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
@@ -87,6 +96,44 @@ class Broadcast:
         result = pl.tile.col_expand_mul(source, row)
         return pl.store(result, [0, 0], out)
 """)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("operands", ["x, c", "c, x"])
+def test_tensor_column_multiply_preserves_native_operands_and_dependencies(
+    enable_buffer_ir, operands, tmp_path
+):
+    program = pl.parse_program(f"""
+@pl.program
+class Multiply:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[8, 32], pl.FP32],
+               c: pl.Tensor[[1, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+        product = pl.mul({operands})
+        return product
+
+    @pl.function
+    def main(self, x: pl.Tensor[[8, 32], pl.FP32],
+               c: pl.Tensor[[1, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+        result = self.kernel(x, c)
+        return result
+""")
+    lowered = _lower(program, enable_buffer_ir, autosync_policy="conservative_prefix")
+    leaf = lowered.get_function("kernel")
+    unit = ir.Program([leaf], "Multiply", leaf.span)
+    assert "TCOLEXPANDMUL(" in _compile_native(unit, tmp_path)
+    if enable_buffer_ir:
+        assert leaf.attrs["pypto_autosync"], leaf.attrs
+        commands = ClosedCommands(leaf, {}, range(8))
+        order = commands.run()
+        assert [pipe for _, pipe, _, _ in commands.payloads] == [
+            ir.PipeType.MTE2,
+            ir.PipeType.MTE2,
+            ir.PipeType.V,
+            ir.PipeType.MTE3,
+        ]
+        for source, consumer in ((0, 2), (1, 2), (2, 3)):
+            assert (("payload", source, "C"), ("payload", consumer, "I")) in order
 
 
 @pytest.mark.ptoas_compile
