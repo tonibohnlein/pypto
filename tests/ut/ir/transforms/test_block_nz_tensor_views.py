@@ -2647,7 +2647,8 @@ def test_oversized_gm_gap_uses_target_capability(backend):
 
 
 @pytest.mark.parametrize("rows", [65712, 65728, 152064])
-def test_a5_bf16_nz_load_encodes_parent_pitch(rows):
+@pytest.mark.parametrize("backend", [BackendType.Ascend910, BackendType.Ascend950])
+def test_bf16_nz_load_encodes_parent_pitch(rows, backend):
     """The blocked descriptor's column stride is in BF16 elements, including for a nonzero row offset."""
 
     @pl.program
@@ -2663,7 +2664,7 @@ def test_a5_bf16_nz_load_encodes_parent_pitch(rows):
             tb = pl.load(b, [1024, 0], [192, 512], target_memory=pl.Mem.Mat)
             return pl.store(pl.matmul(ta, tb), [0, 0], out)
 
-    text = _emit_pto(WideWeight, BackendType.Ascend950)
+    text = _emit_pto(WideWeight, backend)
     view = next(line for line in text.splitlines() if "make_tensor_view" in line and "layout<nz>" in line)
     assert f"%c{rows * 16}_index, %c256_index" in view
     assert any("partition_view" in line and "%c64_index" in line for line in text.splitlines())
