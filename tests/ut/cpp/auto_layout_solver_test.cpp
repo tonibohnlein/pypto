@@ -128,6 +128,56 @@ double BruteForceExactBest(const al::LayoutProblemInstance& instance) {
   }
 }
 
+void TestNzMatLoadEncoding() {
+  using pypto::backend::NzMatLoadEncoding;
+  using pypto::backend::NzMatLoadInstructions;
+  using pypto::backend::NzMatLoadWindow;
+  al::LayoutCostModel a2, a5;
+  a2.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend910));
+  a5.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
+  const auto gap = a2.GetNzMatLoadEncoding();
+  const auto pitch = a5.GetNzMatLoadEncoding();
+  Require(NzMatLoadInstructions(gap, {65712, 192, 32}) == 1, "16-bit gap fits");
+  Require(NzMatLoadInstructions(gap, {65728, 192, 32}) == 32, "A2/A3 splits 65536-block gap");
+  Require(NzMatLoadInstructions(pitch, {65728, 192, 32}) == 1, "A5 encodes byte pitch");
+  Require(NzMatLoadInstructions(gap, {65712, 176, 32}) == 32, "narrowing valid rows changes DMA route");
+  Require(NzMatLoadInstructions(NzMatLoadEncoding::Gap16, {65712, 0, 1}) == 1,
+          "single burst needs no stride");
+  Require(!NzMatLoadInstructions(NzMatLoadEncoding::Gap16, {65712, 0, 2}), "unproven symbolic gap");
+  constexpr int64_t boundary = int64_t{1} << 35;  // parent rows times 32 bytes
+  Require(NzMatLoadInstructions(pitch, {boundary - 16, 192, 32}) == 1, "40-bit pitch fits");
+  Require(NzMatLoadInstructions(pitch, {boundary, 192, 32}) == 32, "40-bit pitch overflow splits");
+
+  auto gm = MakeValue("weights");
+  gm.shape = {152064, 512};
+  gm.dtype = DataType::BF16;
+  auto mat = MakeValue("tile", "op", MemorySpace::Mat, false, false, {al::LayoutSpec::FractalNZ()});
+  mat.dtype = gm.dtype;
+  mat.shape = {192, 512};
+  const NzMatLoadWindow window{152064, 192, 32};
+  // A nonzero override makes a mismatched pricing path visible even though
+  // current calibration assigns no incremental cost to the separate issues.
+  auto costs = a2.GmToMatCosts();
+  costs.nz_extra_burst_cycles = 3;
+  a2.gm_to_mat_override = a5.gm_to_mat_override = costs;
+  const auto split = a2.PlanLoad(gm, mat, al::LayoutSpec::NZ(), al::LayoutSpec::FractalNZ(), window);
+  const auto direct = a5.PlanLoad(gm, mat, al::LayoutSpec::NZ(), al::LayoutSpec::FractalNZ(), window);
+  Require(split && direct, "Qwen NZ pitch must be legal on both targets");
+  RequireNear(split->cycles - direct->cycles, 31 * 3., 1e-9, "price the selected DMA route");
+  al::OperatorConfig cfg{};
+  cfg.op_cost_cycles = split->cycles;
+  cfg.issue_cycles = split->issue_cycles;
+  RequireNear(cfg.RepeatedCost(2, 1.3), 1.3 * direct->cycles + 2 * 31 * 3., 1e-9,
+              "L2 rereads still issue every split DMA instruction");
+
+  mat.shape = {64, 32};
+  const auto nd = a2.PlanLoad(gm, mat, al::LayoutSpec::ND(), mat.current_layout, std::nullopt);
+  mat.shape = {2, 64, 32};
+  const auto batched = a2.PlanLoad(gm, mat, al::LayoutSpec::ND(), mat.current_layout, std::nullopt);
+  Require(nd && batched, "strided ND loads are legal");
+  RequireNear(batched->cycles, 2 * nd->cycles, 1e-9, "charge strided rows for every matrix");
+}
+
 void TestCostModelHardwareEquations() {
   al::LayoutCostModel a2a3;
   a2a3.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend910));
@@ -145,13 +195,13 @@ void TestCostModelHardwareEquations() {
   gm_nd.shape = {64, 128};
   auto mat_tile = MakeValue("xt", "op0", MemorySpace::Mat, false, false, {al::LayoutSpec::FractalNZ()});
   mat_tile.shape = {64, 128};
-  Require(a2a3.IsValidLoadConfig(gm_nd, mat_tile, al::LayoutSpec::NZ(), al::LayoutSpec::FractalNZ()),
-          "Mat load NZ2NZ must be legal");
-  const double nd_cost =
-      a2a3.EstimateLoadCost(gm_nd, mat_tile, al::LayoutSpec::ND(), al::LayoutSpec::FractalNZ());
-  const double nz_cost =
-      a2a3.EstimateLoadCost(gm_nd, mat_tile, al::LayoutSpec::NZ(), al::LayoutSpec::FractalNZ());
-  Require(nz_cost < nd_cost, "Contiguous NZ2NZ load should be cheaper than ND2NZ");
+  const auto nd =
+      a2a3.PlanLoad(gm_nd, mat_tile, al::LayoutSpec::ND(), al::LayoutSpec::FractalNZ(), std::nullopt);
+  const auto nz_plan =
+      a2a3.PlanLoad(gm_nd, mat_tile, al::LayoutSpec::NZ(), al::LayoutSpec::FractalNZ(),
+                    pypto::backend::NzMatLoadWindow{64, 64, 128 / al::C0Elements(mat_tile.dtype)});
+  Require(nd && nz_plan && nz_plan->cycles < nd->cycles,
+          "Contiguous NZ2NZ load should be cheaper than ND2NZ");
 
   // Acc -> NZ store is supported on a2a3 FP32 16-aligned, rejected on a5.
   auto acc_tile = MakeValue("acc", "mm", MemorySpace::Acc, false, false, {al::LayoutSpec::FractalAccNZ()});
@@ -1714,6 +1764,7 @@ void TestIfJoinAndClassFCrossLoopForbidden() {
 
 int main() {
   try {
+    TestNzMatLoadEncoding();
     TestCostModelHardwareEquations();
     TestSingleBlockInputPacking();
     TestSteadyStateInputPacking();

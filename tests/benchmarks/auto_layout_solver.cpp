@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
   pypto::backend::BackendConfig::SetBackendType(target);
   const auto problem = al::ExtractLayoutInstance(program);
   if (dump_costs) {
-    std::cout << "backend\top_id\top_name\tinputs\toutput\tinvocations\tcycles_per_invocation\n";
+    std::cout << "backend\top_id\top_name\tinputs\toutput\tinvocations\tcycles_per_invocation\tnotes\n";
     for (const auto& op : problem.operations) {
       for (const auto& config : op.configs) {
         std::cout << pypto::backend::BackendTypeToString(target) << '\t' << op.op_id << '\t' << op.op_name
@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
           std::cout << config.input_layouts[i].ShortName();
         }
         std::cout << '\t' << config.output_layout.ShortName() << '\t' << op.invocations << '\t'
-                  << std::setprecision(10) << config.op_cost_cycles << '\n';
+                  << std::setprecision(10) << config.op_cost_cycles << '\t' << config.notes << '\n';
       }
     }
     return 0;

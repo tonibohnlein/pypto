@@ -206,7 +206,8 @@ void TestHostMatrixLayout(HostMatrixDispatch dispatch, std::optional<int64_t> wo
   const auto load_shape = wide ? tuple({index(192), index(512)}) : tuple(device_type->shape_);
   const auto offsets = wide ? tuple({index(192), index(512)}) : tuple({index(0), index(0)});
   const auto& registry = ir::OpRegistry::GetInstance();
-  const auto load = registry.Create("tile.load", {kernel_param, offsets, load_shape, load_shape},
+  const auto valid = wide ? tuple({index(176), index(512)}) : load_shape;
+  const auto load = registry.Create("tile.load", {kernel_param, offsets, load_shape, valid},
                                     {{"target_memory", ir::MemorySpace::Mat}}, span);
   const auto loaded = std::make_shared<ir::Var>("loaded", load->GetType(), span);
   const auto function = [&](const char* name, std::vector<ir::VarPtr> params,
@@ -264,6 +265,26 @@ void TestHostMatrixLayout(HostMatrixDispatch dispatch, std::optional<int64_t> wo
   // Force NZ where legal so this checks writeback as well as extraction.
   options.cost_model.gm_pack_fixed_cycles = 0;
   options.cost_model.gm_pack_bytes_per_cycle = 1e12;
+  if (wide) {
+    auto instance = al::ExtractLayoutInstance(program, options.cost_model, {"weight"}, {"weight"});
+    assert(instance.operations.size() == 1);
+    const auto& configs = instance.operations.front().configs;
+    const auto nz = std::find_if(configs.begin(), configs.end(), [](const al::OperatorConfig& cfg) {
+      return cfg.input_layouts == std::vector{al::LayoutSpec::NZ()};
+    });
+    assert(nz != configs.end());
+    const double expected_cycles = 176 * 512 * 2 / options.cost_model.GmToMatCosts().nz_bytes_per_cycle;
+    assert(std::abs(nz->op_cost_cycles - expected_cycles) < 1e-9);
+    // Two transferred partitions exactly cover the source bytes. Counting the
+    // larger allocation as traffic would incorrectly apply a reread discount.
+    auto& op = instance.operations.front();
+    assert(op.mte2_partition_bytes == 176 * 512 * 2);
+    op.invocations = 2;
+    op.projected_mte2_source_bytes = 2.0 * 176 * 512 * 2;
+    assert(al::OperatorCostMultiplier(instance, op) == 2.0);
+    const bool split = nz->notes.find("split bursts") != std::string::npos;
+    assert(split == (backend == pypto::backend::BackendType::Ascend910));
+  }
   const auto rewritten = ir::pass::AutoLayout(options)(program);
   const auto host_out = rewritten->GetFunction("host");
   assert(al::detail::TensorTypeLayout(ir::As<ir::TensorType>(host_out->params_[0]->GetType())) ==
@@ -396,8 +417,8 @@ void TestHostInputProjectionCost(bool same_rank, int64_t layers, int64_t configu
     assert(std::abs(solution.conversion_cost_cycles - pack) < 1e-9);
     const double loads =
         layers * model.expected_uses * (same_rank ? 1 + model.mte2_l2_reread_discount : launches);
-    const double bandwidth =
-        selected == nd ? model.mte2_nd2nz_contiguous_bytes_per_cycle : model.mte2_nz2nz_bytes_per_cycle;
+    const double bandwidth = selected == nd ? model.GmToMatCosts().nd_contiguous_bytes_per_cycle
+                                            : model.GmToMatCosts().nz_bytes_per_cycle;
     assert(std::abs(solution.operator_cost_cycles - loads * matrix_bytes / bandwidth) < 1e-9);
   }
   assert(solutions[0].assignment.value_layouts.at("weight") !=

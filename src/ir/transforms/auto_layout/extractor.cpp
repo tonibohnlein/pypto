@@ -62,6 +62,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/nz_mat_load_window.h"
 
 namespace pypto {
 namespace ir {
@@ -756,6 +757,26 @@ bool IsNzCompatibleValidShape(const ExprPtr& valid_arg, size_t rank, int c0,
   return tensor_view_semantics::IsProvableMultipleOf(v_rows, 16, facts, &budget);
 }
 
+// Codegen reads valid_shape, which may describe fewer elements than the
+// allocated tile. Use the nominal extent as an upper bound on a symbolic tail.
+std::optional<std::vector<int64_t>> MatLoadShape(const TensorTypePtr& tensor, const MakeTuplePtr& nominal,
+                                                 const MakeTuplePtr& valid) {
+  if (!tensor || !nominal || !valid || valid->elements_.size() != nominal->elements_.size()) {
+    return std::nullopt;
+  }
+  auto shape = StaticShape(nominal->elements_);
+  if (!shape) return std::nullopt;
+  for (size_t i = 0; i < shape->size(); ++i) {
+    if (const auto extent = As<ConstInt>(valid->elements_[i])) (*shape)[i] = extent->value_;
+  }
+  if (tensor_view_semantics::IsNzBlocked(*tensor)) {
+    if (shape->size() != tensor_view_semantics::kNzBlockedRank) return std::nullopt;
+    const auto& dims = *shape;
+    return std::vector<int64_t>{dims[0], dims[2] * dims[3], dims[1] * dims[4]};
+  }
+  return shape;
+}
+
 bool IsNzCompatibleTileLoadCall(const CallPtr& call, const TypePtr& tensor_type,
                                 const tensor_view_semantics::NzOffsetFacts& facts,
                                 const LayoutCostModel& model) {
@@ -812,14 +833,11 @@ bool IsNzCompatibleTileLoadCall(const CallPtr& call, const TypePtr& tensor_type,
       part_tuple = As<MakeTuple>(call->args_[3]);
     }
   }
-  const int64_t col_blocks = As<ConstInt>(part_tuple->elements_[rank - 1])
-                                 ? (As<ConstInt>(part_tuple->elements_[rank - 1])->value_ / c0)
-                                 : 2;
-  const int64_t loaded_rows = As<ConstInt>(part_tuple->elements_[rank - 2])
-                                  ? As<ConstInt>(part_tuple->elements_[rank - 2])->value_
-                                  : 0;
-  return (target_mem == MemorySpace::Mat && model.SupportsWideNzMatLoad()) ||
-         !(col_blocks > 1 && ((*shape)[rank - 2] - loaded_rows) > 65535);
+  const auto window = NzLoadWindow(tt, part_tuple);
+  // Vec transfers keep their independent conservative gap restriction.
+  const auto encoding =
+      target_mem == MemorySpace::Mat ? model.GetNzMatLoadEncoding() : backend::NzMatLoadEncoding::Gap16;
+  return window && backend::NzMatLoadInstructions(encoding, *window).has_value();
 }
 
 bool IsNzCompatibleVecTileStoreCall(const CallPtr& call, const TypePtr& tensor_type,
@@ -3061,9 +3079,26 @@ class PostInferInstanceExtractor {
       }
     }
 
+    const auto tensor = AsTensorTypeLike(src_arg->GetType());
+    const auto part = rhs->args_.size() >= 4 ? As<MakeTuple>(rhs->args_[3]) : nullptr;
+    const auto nominal = rhs->args_.size() >= 3 ? As<MakeTuple>(rhs->args_[2]) : nullptr;
+    const auto window = NzLoadWindow(tensor, part ? part : nominal);
+    // Price the transferred partition consistently for ND and NZ. Preserve
+    // the allocation shape on the solver value for capacity and writeback.
+    std::optional<ValueNode> valid_tile;
+    if (dst_node->memory_space == MemorySpace::Mat) {
+      if (auto shape = MatLoadShape(tensor, nominal, part ? part : nominal);
+          shape && *shape != dst_node->shape) {
+        valid_tile = *dst_node;
+        valid_tile->shape = std::move(*shape);
+      }
+    }
+    if (valid_tile) op_node.mte2_partition_bytes = valid_tile->ByteSize();
+    const auto& load_tile = valid_tile ? *valid_tile : *dst_node;
     for (const auto& s_lay : src_node->admissible_layouts) {
       for (const auto& d_lay : dst_node->admissible_layouts) {
-        if (!model_.IsValidLoadConfig(load_source, *dst_node, s_lay, d_lay)) {
+        const auto plan = model_.PlanLoad(load_source, load_tile, s_lay, d_lay, window);
+        if (!plan) {
           continue;
         }
         if (!dst_node->dtype.IsPackedFp4() && dst_node->memory_space == MemorySpace::Vec &&
@@ -3071,23 +3106,15 @@ class PostInferInstanceExtractor {
             !IsNzCompatibleTileLoadCall(rhs, src_arg->GetType(), facts, model_)) {
           continue;
         }
-        const double cost = model_.EstimateLoadCost(load_source, *dst_node, s_lay, d_lay);
-        std::string kind = "ND2NZ";
-        if (s_lay == LayoutSpec::NZ()) {
-          kind = "NZ2NZ";
-        } else if (s_lay == LayoutSpec::DN()) {
-          kind = "DN2CM";
-        } else if (dst_node->memory_space == MemorySpace::Vec) {
-          kind = "ND2RM";
-        }
         op_node.configs.push_back(OperatorConfig{op_id,
                                                  rhs->op_->name_,
                                                  {s_lay},
                                                  d_lay,
-                                                 cost,
+                                                 plan->cycles,
                                                  "GM(" + s_lay.ShortName() + ")->" +
                                                      MemorySpaceToString(dst_node->memory_space) + " (" +
-                                                     kind + ")"});
+                                                     plan->transfer + ")"});
+        op_node.configs.back().issue_cycles = plan->issue_cycles;
       }
     }
     AddOperation(std::move(op_node));
