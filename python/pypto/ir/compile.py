@@ -682,8 +682,6 @@ def _compile_to_files(  # noqa: PLR0913
     )
     from .param_info import _extract_func_param_infos  # noqa: PLC0415
 
-    if _explicit_comm_contexts and contract is not ArtifactExecutionMode.KERNEL:
-        raise ValueError("Explicit communication contexts require the kernel contract")
     logical, aliases = analyze_contract(program, contract, explicit_comm_contexts=_explicit_comm_contexts)
     comm_context_bindings = None
     backend_type, mode = _resolve_target(backend_type, execution_mode, platform)
