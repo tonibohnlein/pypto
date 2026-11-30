@@ -21,6 +21,8 @@
 
 namespace pypto::ir::sync {
 
+class InvocationGmEvidence;
+
 // The backend has one switch for local insertion per emitted translation unit.
 struct PeerLocalDecision {
   FunctionPtr function;  // Original on delegation, physically synchronized on publication.
@@ -28,7 +30,8 @@ struct PeerLocalDecision {
 };
 
 std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
-                                                  const SyncInvocationEvidence& invocation);
+                                                  const SyncInvocationEvidence& invocation,
+                                                  InvocationGmEvidence& gm);
 
 // Explicit diagnostic for the authored protocol. RealizeSync does not call it.
 std::map<std::string, std::string> InspectPeerFifoProtocols(const ProgramPtr& program);

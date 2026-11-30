@@ -36,9 +36,9 @@
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
-#include "src/ir/transforms/utils/peer_gm_invocation.h"
 #include "src/ir/transforms/utils/peer_local_effects.h"
 #include "src/ir/transforms/utils/peer_local_plan.h"
+#include "src/ir/transforms/utils/sync_gm_invocation.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 
 namespace pypto::ir::sync {
@@ -625,8 +625,22 @@ FormalPositions IndexFormals(const FunctionPtr& group) {
   return positions;
 }
 
+void RemapGmPartition(const WrapperCallInfo& endpoint, const FormalPositions& positions,
+                      const GmAliasPartition& partition, const std::set<size_t>& formals,
+                      ImportedLocalSync& imported) {
+  if (partition.IsolatedFormals().empty()) {
+    return;
+  }
+  // Evidence is indexed by Group formal. Both endpoint plans keep that
+  // representative identity while indexing the accesses by endpoint formal.
+  for (const auto formal : formals) {
+    const auto actual = AsVarLike(endpoint.inner_call->args_.at(formal));
+    imported.gm_domains.emplace(formal, partition.Representative(positions.at(actual.get())));
+  }
+}
+
 FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& group,
-                              const SyncInvocationEvidence& invocation, PeerInvocationGmEvidence& gm,
+                              const SyncInvocationEvidence& invocation, InvocationGmEvidence& gm,
                               codegen::gm_pipe::LayoutEvidence& layout, PeerGmEffects& group_effects) {
   const auto fn = DistinctIssueCuts().Run(call.inner_callee);
   CHECK(!fn->requires_runtime_binding_ && !fn->HasAttr(kAttrExternalSource) &&
@@ -692,13 +706,8 @@ FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& gr
   }
   gm.Check(group, touched, workspace_formal);
   if (local.structured) {
-    const auto domains = gm.FifoGmDomains(group, touched);
-    if (!domains.empty()) {
-      for (const auto formal : local.gm.formals) {
-        const auto actual = AsVarLike(call.inner_call->args_[formal]);
-        local.structured->gm_domains.emplace(formal, domains.at(positions.at(actual.get())));
-      }
-    }
+    RemapGmPartition(call, positions, gm.FifoGmPartition(group, touched), local.gm.formals,
+                     *local.structured);
   }
   for (const auto index : local.gm.host_extent_requirements) {
     const auto argument = AsVarLike(call.inner_call->args_[index]);
@@ -734,7 +743,7 @@ void MergeAuthoredGMEffects(const WrapperCallInfo& endpoint, const FormalPositio
 
 std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
                                                   const SyncInvocationEvidence& invocation,
-                                                  PeerInvocationGmEvidence& gm, bool disjoint_gm) {
+                                                  InvocationGmEvidence& gm, bool disjoint_gm) {
   CHECK(!dispatch.has_fifo) << "Combined authored GM and managed FIFO synchronization is unqualified";
   const auto positions = IndexFormals(dispatch.group);
   std::vector<PeerLocalEffects> endpoints;
@@ -769,17 +778,12 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
     endpoints.push_back(std::move(local));
   }
   CHECK(workspace) << "Authored FFTS setup requires a Group workspace";
-  const auto domains = gm.CheckAuthoredGM(dispatch.group, *workspace, phases, disjoint_gm);
+  const auto partition = gm.CheckAuthoredGM(dispatch.group, *workspace, phases, disjoint_gm);
   std::vector<PeerLocalDecision> decisions;
   for (size_t index = 0; index < endpoints.size(); ++index) {
     auto& endpoint = endpoints[index];
-    if (!domains.empty()) {
-      for (const auto& phase : endpoint.gm_phases) {
-        for (const auto formal : phase.formals) {
-          const auto actual = MapAuthoredFormal(dispatch.endpoints[index], positions, formal);
-          endpoint.structured->gm_domains.emplace(formal, domains.at(actual));
-        }
-      }
+    for (const auto& phase : endpoint.gm_phases) {
+      RemapGmPartition(dispatch.endpoints[index], positions, partition, phase.formals, *endpoint.structured);
     }
     decisions.push_back({RealizePeerLocalPlan(endpoint), {}});
   }
@@ -789,12 +793,12 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
 }  // namespace
 
 std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
-                                                  const SyncInvocationEvidence& invocation) {
+                                                  const SyncInvocationEvidence& invocation,
+                                                  InvocationGmEvidence& gm) {
   const auto dispatches = CollectPeerDispatches(program);
   std::vector<PeerLocalDecision> decisions;
   if (dispatches.empty()) return decisions;
   codegen::gm_pipe::LayoutEvidence layout(program);
-  PeerInvocationGmEvidence gm(program, invocation);
   const auto* context = PassContext::Current();
   const bool disjoint_gm = context && context->GetAutoSyncDisjointGM();
   for (const auto& dispatch : dispatches) {

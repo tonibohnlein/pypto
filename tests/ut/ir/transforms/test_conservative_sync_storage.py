@@ -10,6 +10,7 @@
 """Storage-domain refinement is independent of structured may-dataflow."""
 
 from itertools import product
+from textwrap import indent
 
 import pypto.language as pl
 import pytest
@@ -31,7 +32,7 @@ pytestmark = pytest.mark.usefixtures("ascend_backend")
 SPAN = ir.Span.unknown()
 
 
-def fixture(addresses=(0, 128, 64), *, unknown=False, same_gm_root=False, shared_gm_allocation=False):
+def fixture(addresses=(0, 128, 64), *, unknown=False, same_gm_root=False, shared_gm_formals=()):
     def ci(number):
         return ir.ConstInt(number, ir.DataType.INDEX, SPAN)
 
@@ -44,11 +45,13 @@ def fixture(addresses=(0, 128, 64), *, unknown=False, same_gm_root=False, shared
     def payload(name, args):
         return ir.EvalStmt(call(name, args), SPAN)
 
-    shared = (
-        ir.MemRef(ir.Var("shared_gm_base", ir.PtrType(), SPAN), 0, 64, SPAN) if shared_gm_allocation else None
-    )
-    gm = ir.TensorType([2, 8], ir.DataType.FP32, shared)
-    a, b, out = [ir.Var(name, gm, SPAN) for name in ("a", "b", "out")]
+    shared = ir.MemRef(ir.Var("shared_gm_base", ir.PtrType(), SPAN), 0, 64, SPAN)
+    a, b, out = [
+        ir.Var(
+            name, ir.TensorType([2, 8], ir.DataType.FP32, shared if i in shared_gm_formals else None), SPAN
+        )
+        for i, name in enumerate(("a", "b", "out"))
+    ]
     local = ir.BufferType([2, 8], ir.DataType.FP32, ir.MemorySpace.Vec)
     x, z, y = [ir.Var(name, local, SPAN) for name in ("x", "z", "y")]
     definitions = [
@@ -137,9 +140,66 @@ def test_static_storage_classification_does_not_change_original_input():
 
 
 def test_distinct_gm_parameters_with_shared_allocation_do_not_become_disjoint():
-    summary = analyze(fixture(shared_gm_allocation=True), disjoint=True)
+    summary = analyze(fixture(shared_gm_formals=(0, 1, 2)), disjoint=True)
     assert len(domains_for(summary, "DDR")) == 1
     assert ir.PipeType.MTE2 in summary["sites"][3]["source_pipes"]
+
+
+@pytest.mark.parametrize(
+    "shared_formals",
+    [
+        pytest.param((), id="distinct-placed-roots"),
+        pytest.param((1, 2), id="reader-and-writer-share-base"),
+        pytest.param((0, 1), id="shared-base-also-conflicts-with-other-roots"),
+    ],
+)
+def test_caller_proved_gm_classes_respect_placed_bases(shared_formals):
+    leaf = fixture(shared_gm_formals=shared_formals)
+    tensor = ir.TensorType([2, 8], ir.DataType.FP32)
+    first, second, output = [ir.Var(name, tensor, SPAN) for name in ("first", "second", "output")]
+    shape = ir.MakeTuple(list(tensor.shape), SPAN)
+    create = ir.get_op("tensor.create")
+    call = ir.Call(ir.GlobalVar(leaf.name), [first, second, output], tensor, SPAN)
+    dispatch = ir.Function(
+        "dispatch",
+        [(output, ir.ParamDirection.InOut)],
+        [],
+        ir.SeqStmts(
+            [
+                ir.AssignStmt(first, ir.Call(create, [shape], tensor, SPAN), SPAN),
+                ir.AssignStmt(second, ir.Call(create, [shape], tensor, SPAN), SPAN),
+                ir.EvalStmt(call, SPAN),
+                ir.ReturnStmt([], SPAN),
+            ],
+            SPAN,
+        ),
+        SPAN,
+        ir.FunctionType.Orchestration,
+    )
+    program = ir.Program([leaf, dispatch], "PlacedGmBases", SPAN)
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=False,
+    ):
+        realized = passes.realize_sync()(program).get_function(leaf.name)
+
+    assert realized.attrs[PYPTO_AUTOSYNC_ATTR]
+    # The second load has no local dependency on the store. Once two
+    # caller-proved classes share one placed base, loads from that base
+    # must conservatively conflict with the store even at a different base.
+    bases = dict.fromkeys(shared_formals, 0x8000)
+    before = ClosedCommands(leaf, {}, range(8), tensor_bases=bases)
+    before.run()
+    after = ClosedCommands(realized, {}, range(8), tensor_bases=bases)
+    order = after.run()
+    assert after.payloads == before.payloads
+    assert (("payload", 0, "C"), ("payload", 1, "I")) in order
+    assert (("payload", 1, "C"), ("payload", 3, "I")) in order
+    assert ((("payload", 2, "C"), ("payload", 3, "I")) in order) == bool(shared_formals)
 
 
 def paired_gm_stores(
@@ -205,6 +265,132 @@ def paired_gm_stores(
     )
 
 
+def _check_caller_gm_store_order(program, leaf, *, may_alias):
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=False,
+    ):
+        physical = passes.realize_sync()(program).get_function(leaf.name)
+
+    assert physical.attrs[PYPTO_AUTOSYNC_ATTR]
+    bases = {0: 0, 1: 0} if may_alias else None
+    commands = ClosedCommands(physical, {}, range(8), tensor_bases=bases)
+    order = commands.run()
+    assert [pipe for _, pipe, _, _ in commands.payloads] == [ir.PipeType.V] * 2 + [ir.PipeType.MTE3] * 2
+    assert ((("payload", 2, "C"), ("payload", 3, "I")) in order) == may_alias
+
+
+@pytest.mark.parametrize("returns_agree", [True, False])
+def test_caller_gm_proof_requires_consistent_returns(returns_agree):
+    leaf = paired_gm_stores(0, distinct_formals=True)
+    tensor = leaf.params[0].type
+    boolean = ir.ScalarType(ir.DataType.BOOL)
+    left, right = [ir.Var(name, tensor, SPAN) for name in ("left", "right")]
+    condition = ir.Var("condition", boolean, SPAN)
+    first_return = ir.ReturnStmt([left if returns_agree else right], SPAN)
+    choose = ir.Function(
+        "choose",
+        [left, right, condition],
+        [tensor],
+        ir.SeqStmts(
+            [ir.IfStmt(condition, first_return, None, [], SPAN), ir.ReturnStmt([left], SPAN)],
+            SPAN,
+        ),
+        SPAN,
+        ir.FunctionType.Orchestration,
+    )
+
+    output, fresh, selected = [ir.Var(name, tensor, SPAN) for name in ("output", "fresh", "selected")]
+    flag = ir.Var("flag", boolean, SPAN)
+    shape = ir.MakeTuple(list(tensor.shape), SPAN)
+    create = ir.Call(ir.get_op("tensor.create"), [shape], tensor, SPAN)
+    selection = ir.Call(ir.GlobalVar(choose.name), [fresh, output, flag], tensor, SPAN)
+    launch = ir.Call(ir.GlobalVar(leaf.name), [selected, output], ir.VoidType(), SPAN)
+    dispatch = ir.Function(
+        "dispatch",
+        [(output, ir.ParamDirection.InOut), flag],
+        [],
+        ir.SeqStmts(
+            [
+                ir.AssignStmt(fresh, create, SPAN),
+                ir.AssignStmt(selected, selection, SPAN),
+                ir.EvalStmt(launch, SPAN),
+                ir.ReturnStmt([], SPAN),
+            ],
+            SPAN,
+        ),
+        SPAN,
+        ir.FunctionType.Orchestration,
+    )
+    # Exercise the public pass directly on IR with an early return. Selecting
+    # the trailing return alone would incorrectly prove that both stores use
+    # separate allocations even on the branch that returns the output itself.
+    program = ir.Program([leaf, choose, dispatch], "UnnormalizedReturnOrigins", SPAN)
+    _check_caller_gm_store_order(program, leaf, may_alias=not returns_agree)
+
+
+@pytest.mark.parametrize("use_submit", [False, True], ids=["call", "submit"])
+@pytest.mark.parametrize("complete_binding", [True, False], ids=["complete", "partial"])
+def test_caller_gm_proof_requires_complete_tuple_tensor_bindings(complete_binding, use_submit):
+    leaf = paired_gm_stores(0, distinct_formals=True)
+    tensor = leaf.params[0].type
+    shape = ir.MakeTuple(list(tensor.shape), SPAN)
+    create = ir.get_op("tensor.create")
+    left, right, local = [ir.Var(name, tensor, SPAN) for name in ("left", "right", "local")]
+    values = [ir.ReturnStmt([right, left if complete_binding else local], SPAN)]
+    if not complete_binding:
+        values.insert(0, ir.AssignStmt(local, ir.Call(create, [shape], tensor, SPAN), SPAN))
+    producer = ir.Function(
+        "produce",
+        [(left, ir.ParamDirection.InOut), (right, ir.ParamDirection.InOut)],
+        [tensor, tensor],
+        ir.SeqStmts(values, SPAN),
+        SPAN,
+        ir.FunctionType.AIV,
+    )
+
+    output, fresh, selected = [ir.Var(name, tensor, SPAN) for name in ("output", "fresh", "selected")]
+    result_types = [tensor, tensor]
+    if use_submit:
+        result_types.append(ir.ScalarType(ir.DataType.TASK_ID))
+    result_type = ir.TupleType(result_types)
+    result = ir.Var("result", result_type, SPAN)
+    callee = ir.GlobalVar(producer.name)
+    actuals = [output, fresh]
+    production = (
+        ir.Submit(callee, actuals, [], result_type, SPAN)
+        if use_submit
+        else ir.Call(callee, actuals, result_type, SPAN)
+    )
+    launch = ir.Call(ir.GlobalVar(leaf.name), [selected, output], ir.VoidType(), SPAN)
+    dispatch = ir.Function(
+        "dispatch",
+        [(output, ir.ParamDirection.InOut)],
+        [],
+        ir.SeqStmts(
+            [
+                ir.AssignStmt(fresh, ir.Call(create, [shape], tensor, SPAN), SPAN),
+                ir.AssignStmt(result, production, SPAN),
+                ir.AssignStmt(selected, ir.TupleGetItemExpr(result, 0, SPAN), SPAN),
+                ir.EvalStmt(launch, SPAN),
+                ir.ReturnStmt([], SPAN),
+            ],
+            SPAN,
+        ),
+        SPAN,
+        ir.FunctionType.Orchestration,
+    )
+    # A complete map identifies the first result as the second input. A
+    # partial map lets the host use positional output binding for the tuple,
+    # in which case the first result can be the first input instead.
+    program = ir.Program([leaf, producer, dispatch], "TupleReturnOrigins", SPAN)
+    _check_caller_gm_store_order(program, leaf, may_alias=not complete_binding)
+
+
 @pytest.mark.parametrize("column_delta,conflict", [(8, True), (16, False)])
 def test_same_root_pitched_transfers_preserve_only_overlapping_store_order(column_delta, conflict):
     original = paired_gm_stores(column_delta)
@@ -222,6 +408,120 @@ def test_disjoint_relative_windows_of_distinct_gm_formals_still_may_alias():
     original = paired_gm_stores(16, distinct_formals=True)
     assert ir.PipeType.MTE3 in analyze(original)["sites"][3]["source_pipes"]
     assert ir.PipeType.MTE3 not in analyze(original, disjoint=True)["sites"][3]["source_pipes"]
+
+
+@pytest.mark.parametrize(
+    "calls,ordered_ab,ordered_bc",
+    [
+        pytest.param("self.grid(view, x, y)", False, True, id="fresh-view"),
+        pytest.param("self.grid(x, y, x)", True, True, id="external-formals"),
+        pytest.param("self.grid(view, alias, y)", True, None, id="views-of-one-allocation"),
+        pytest.param(
+            "self.grid(view, x, y)\nother = pl.create_tensor([8, 8], dtype=pl.FP32)\n"
+            "same_bc = pl.create_tensor([8, 8], dtype=pl.FP32)\n"
+            "self.grid(other, same_bc, same_bc)",
+            False,
+            True,
+            id="different-fresh-allocations-across-invocations",
+        ),
+        pytest.param(
+            "self.grid(view, x, y)\nother = pl.create_tensor([8, 8], dtype=pl.FP32)\n"
+            "self.grid(other, other, other)",
+            True,
+            True,
+            id="one-conflicting-invocation",
+        ),
+        pytest.param(
+            "if flag:\n    selected = alias\nelse:\n    selected = x\nself.grid(view, selected, y)",
+            True,
+            True,
+            id="unknown-origin-can-alias-fresh",
+        ),
+    ],
+)
+def test_ordinary_leaf_replays_caller_proved_gm_separation(calls, ordered_ab, ordered_bc):
+    program = pl.parse_program(f"""
+@pl.program
+class CallerStorage:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, a: pl.Out[pl.Tensor[[8, 8], pl.FP32]], b: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+               c: pl.Out[pl.Tensor[[8, 8], pl.FP32]]):
+        data = pl.tile.full([8, 8], pl.FP32, 1.0)
+        a = pl.store(data, [0, 0], a)
+        b = pl.store(data, [0, 0], b)
+        c = pl.store(data, [0, 0], c)
+
+    @pl.function(type=pl.FunctionType.Spmd)
+    def grid(self, a: pl.Out[pl.Tensor[[8, 8], pl.FP32]], b: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+             c: pl.Out[pl.Tensor[[8, 8], pl.FP32]]):
+        self.kernel(a, b, c)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Out[pl.Tensor[[8, 8], pl.FP32]], y: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+             flag: pl.Scalar[pl.BOOL]):
+        fresh = pl.create_tensor([16, 8], dtype=pl.FP32)
+        view = pl.slice(fresh, [8, 8], [0, 0])
+        alias = pl.slice(fresh, [8, 8], [1, 0])
+{indent(calls, "        ")}
+""")
+    placed = []
+
+    def capture(transform, before):
+        if transform.get_name() == "RealizeSync":
+            placed.append(before)
+
+    with passes.PassContext(
+        [passes.CallbackInstrument(before_pass=capture)],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=False,
+    ):
+        realized = PassManager(OptimizationStrategy.Default).run_passes(program)
+        (original,) = placed
+        leaf = original.get_function("kernel")
+        assert leaf.ir_stage == ir.FunctionIRStage.Buffer
+        logical = passes.optimize_sync()(ir.deserialize(ir.serialize(passes.insert_sync()(original))))
+        staged = passes.lower_sync()(logical)
+        if not ordered_ab:
+            # This logical plan omitted a store dependency. Lowering the same
+            # archived tokens requires proof from the program that now owns them.
+            specialized = logical.get_function("kernel")
+            detached = ir.Program([specialized], "Detached", SPAN)
+            shared = ir.Var("shared", specialized.params[0].type, SPAN)
+            invoke = ir.Call(ir.GlobalVar("kernel"), [shared] * 3, ir.VoidType(), SPAN)
+            aliasing_root = ir.Function(
+                "main",
+                [(shared, ir.ParamDirection.InOut)],
+                [],
+                ir.SeqStmts([ir.EvalStmt(invoke, SPAN), ir.ReturnStmt([], SPAN)], SPAN),
+                SPAN,
+                ir.FunctionType.Orchestration,
+            )
+            rebound = ir.Program([specialized, aliasing_root], "Rebound", SPAN)
+            for changed in (detached, rebound):
+                with pytest.raises(ValueError, match="caller-proved GM separation"):
+                    passes.lower_sync()(changed)
+        standalone = passes.realize_sync()(ir.Program([leaf], "Standalone", SPAN))
+
+    before = ClosedCommands(leaf, {}, range(8))
+    before.run()
+    assert [p for _, p, _, _ in before.payloads] == [ir.PipeType.V, *[ir.PipeType.MTE3] * 3]
+    for lowered, ab, bc in (
+        (realized, ordered_ab, ordered_bc),
+        (staged, ordered_ab, ordered_bc),
+        (standalone, True, True),
+    ):
+        function = lowered.get_function("kernel")
+        assert function.attrs[PYPTO_AUTOSYNC_ATTR]
+        commands = ClosedCommands(function, {}, range(8))
+        order = commands.run()
+        assert commands.payloads == before.payloads
+        assert (("payload", 0, "C"), ("payload", 1, "I")) in order
+        assert ((("payload", 1, "C"), ("payload", 2, "I")) in order) == ab
+        if bc is not None:
+            assert ((("payload", 2, "C"), ("payload", 3, "I")) in order) == bc
 
 
 @pytest.mark.parametrize("column_delta,conflict", [(8, True), (16, False)])

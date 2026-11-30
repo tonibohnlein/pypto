@@ -9,8 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef SRC_IR_TRANSFORMS_UTILS_PEER_GM_INVOCATION_H_
-#define SRC_IR_TRANSFORMS_UTILS_PEER_GM_INVOCATION_H_
+#ifndef SRC_IR_TRANSFORMS_UTILS_SYNC_GM_INVOCATION_H_
+#define SRC_IR_TRANSFORMS_UTILS_SYNC_GM_INVOCATION_H_
 
 #include <cstddef>
 #include <map>
@@ -28,18 +28,33 @@ namespace pypto::ir::sync {
 struct SyncInvocationEvidence;
 struct PeerGmEffects;
 
-// Checks each endpoint's separation from its compiler-allocated FIFO workspace.
-// Ordinary tensor arguments may alias one another. Index caller edges once and inspect only relevant root
-// bodies.
-class PeerInvocationGmEvidence {
+// Alias classes established for a particular function's tensor formals at every launch.
+// Unknown formals and partitions without caller proof use the GM wildcard.
+class GmAliasPartition {
  public:
-  PeerInvocationGmEvidence(const ProgramPtr& program, const SyncInvocationEvidence& invocation);
-  ~PeerInvocationGmEvidence();
+  ExprPtr Representative(size_t formal) const;
+  const std::set<size_t>& IsolatedFormals() const { return isolated_; }
+
+ private:
+  friend class InvocationGmEvidence;
+
+  static GmAliasPartition FromEvidence(const FunctionPtr& function, const std::set<size_t>& participating,
+                                       std::set<size_t> isolated);
+  std::map<size_t, ExprPtr> representatives_;
+  std::set<size_t> isolated_;
+};
+
+// Allocation origins at dispatch, shared by ordinary Buffer leaves and peer protocol checks.
+class InvocationGmEvidence {
+ public:
+  InvocationGmEvidence(const ProgramPtr& program, const SyncInvocationEvidence& invocation);
+  ~InvocationGmEvidence();
 
   const std::set<std::string>& CallersOf(const std::string& callee) const;
+  GmAliasPartition OrdinaryGmPartition(const FunctionPtr& leaf);
   void Check(const FunctionPtr& group, const std::set<size_t>& ordinary_formals, size_t workspace_formal);
   // After Check has qualified every caller and every ordinary formal in this endpoint.
-  std::map<size_t, ExprPtr> FifoGmDomains(const FunctionPtr& group, const std::set<size_t>& ordinary) const;
+  GmAliasPartition FifoGmPartition(const FunctionPtr& group, const std::set<size_t>& ordinary) const;
   std::optional<SyncDispatchCoordinates> TryLaunchCoordinates(const FunctionPtr& group,
                                                               size_t workspace_formal);
   void CheckHostRankOneExtent(const FunctionPtr& group, size_t formal) const;
@@ -48,8 +63,8 @@ class PeerInvocationGmEvidence {
   // GM tensors are disjoint. Check the raw readers against concurrent writes
   // in each phase and prove the hidden FFTS scratch is isolated.
   // Return a GM partition valid at every launch, keyed by Group formal.
-  std::map<size_t, ExprPtr> CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
-                                            const std::vector<PeerGmEffects>& phases, bool disjoint_gm);
+  GmAliasPartition CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
+                                   const std::vector<PeerGmEffects>& phases, bool disjoint_gm);
 
  private:
   struct State;
@@ -58,4 +73,4 @@ class PeerInvocationGmEvidence {
 
 }  // namespace pypto::ir::sync
 
-#endif  // SRC_IR_TRANSFORMS_UTILS_PEER_GM_INVOCATION_H_
+#endif  // SRC_IR_TRANSFORMS_UTILS_SYNC_GM_INVOCATION_H_

@@ -41,6 +41,7 @@
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
+#include "src/ir/transforms/utils/sync_gm_invocation.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
@@ -76,6 +77,10 @@ std::optional<int64_t> FixedLaunchCount(const sync::SyncInvocationEvidence& evid
     return std::nullopt;
   return count->second.first;
 }
+// Staged logical IR may be serialized or moved into another program. Record the
+// required caller facts and re-establish them before the independent LowerSync.
+constexpr const char* kRequiredGmIsolation = "autosync_required_isolated_gm_formals";
+
 bool IsOwnedLeaf(const FunctionPtr& function) {
   return (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV) &&
          !function->requires_runtime_binding_ && !function->HasAttr(kAttrExternalSource) &&
@@ -313,7 +318,8 @@ FunctionPtr AnalyzeRegionSync(
     const sync::SyncParameterBounds& parameters, std::optional<std::pair<int64_t, int64_t>> blocks,
     std::optional<int64_t> launch_count,
     const std::vector<std::shared_ptr<const sync::NativeSyncChild>>& accepted_children,
-    const std::vector<std::shared_ptr<const sync::EventfulSyncChild>>& eventful_children) {
+    const std::vector<std::shared_ptr<const sync::EventfulSyncChild>>& eventful_children,
+    const sync::GmAliasPartition& gm_partition) {
   if (!accepted_children.empty() || !eventful_children.empty()) {
     return sync::InsertConservativePrefixes(
         sync::AnalyzeConservativeSync(function, target, accepted_children, eventful_children, false, false));
@@ -341,12 +347,19 @@ FunctionPtr AnalyzeRegionSync(
   const auto regional_analysis =
       sync::AnalyzeConservativeSync(function, target, {}, {}, false, true, true, parameters, blocks,
                                     /*enable_loop_prefixes=*/true, nullptr, /*enable_precise_captures=*/false,
-                                    /*choose_consumer_prefixes=*/true);
+                                    /*choose_consumer_prefixes=*/true, gm_partition);
   const auto regional = sync::InsertConservativePrefixes(regional_analysis);
   try {
     sync::LowerLogicalSync(sync::OptimizeLogicalSync(regional), target, std::nullopt, parameters, blocks, {},
                            sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
-    return RefineConservativePrefixes(regional, regional_analysis, target, parameters, blocks, launch_count);
+    const auto logical =
+        RefineConservativePrefixes(regional, regional_analysis, target, parameters, blocks, launch_count);
+    const auto& isolated_gm = gm_partition.IsolatedFormals();
+    if (isolated_gm.empty()) return logical;
+    auto specialized = std::make_shared<Function>(*logical);
+    specialized->attrs_.emplace_back(kRequiredGmIsolation,
+                                     std::vector<int32_t>(isolated_gm.begin(), isolated_gm.end()));
+    return specialized;
   } catch (const pypto::ValueError&) {
     return sync::InsertConservativePrefixes(sync::AnalyzeConservativeSync(function, target, {}, {}, false,
                                                                           false, true, parameters, blocks,
@@ -464,6 +477,7 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
         const std::vector<std::shared_ptr<const sync::NativeSyncChild>> no_children;
         const std::vector<std::shared_ptr<const sync::EventfulSyncChild>> no_eventful;
         const auto evidence = sync::CollectSyncInvocationEvidence(program);
+        sync::InvocationGmEvidence gm(program, evidence);
         auto functions = program->functions_;
         for (auto& [global, function] : functions) {
           CheckLogicalSync(function);
@@ -484,8 +498,13 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second);
           const auto owner =
               children.empty() && eventful.empty() ? ElideDominatedValidityGuards(function) : function;
-          function = AnalyzeRegionSync(owner, target, context->GetAutoSyncDisjointGM(), prefix, parameters,
-                                       blocks, FixedLaunchCount(evidence, global->name_), children, eventful);
+          const auto gm_partition =
+              prefix && !context->GetAutoSyncDisjointGM() && children.empty() && eventful.empty()
+                  ? gm.OrdinaryGmPartition(function)
+                  : sync::GmAliasPartition{};
+          function =
+              AnalyzeRegionSync(owner, target, context->GetAutoSyncDisjointGM(), prefix, parameters, blocks,
+                                FixedLaunchCount(evidence, global->name_), children, eventful, gm_partition);
           sync::CheckGeneratedLogicalSync(function);
         }
         return std::make_shared<Program>(functions, program->name_, program->span_);
@@ -515,14 +534,30 @@ Pass LowerSync(bool require_whole_module) {
         const bool disjoint_gm = context->GetAutoSyncDisjointGM();
         bool needs_occurrences = false;
         for (const auto& [global, function] : program->functions_)
-          needs_occurrences |= IsOwnedLeaf(function) && sync::HasLogicalSync(function) &&
-                               (disjoint_gm || !sync::HasOnlyClosedPrefixSyntax(function) ||
-                                sync::HasClosedSyncChild(function));
+          needs_occurrences |= function->HasAttr(kRequiredGmIsolation) ||
+                               (IsOwnedLeaf(function) && sync::HasLogicalSync(function) &&
+                                (disjoint_gm || !sync::HasOnlyClosedPrefixSyntax(function) ||
+                                 sync::HasClosedSyncChild(function)));
         const auto evidence =
             needs_occurrences ? sync::CollectSyncInvocationEvidence(program) : sync::SyncInvocationEvidence{};
+        sync::InvocationGmEvidence gm(program, evidence);
         auto functions = program->functions_;
         for (auto& [global, function] : functions) {
           if (!IsOwnedLeaf(function)) continue;
+          if (function->HasAttr(kRequiredGmIsolation)) {
+            const auto required = function->GetAttr<std::vector<int32_t>>(kRequiredGmIsolation);
+            const auto partition = gm.OrdinaryGmPartition(function);
+            const auto& proved = partition.IsolatedFormals();
+            CHECK(!required.empty() &&
+                  std::includes(proved.begin(), proved.end(), required.begin(), required.end()))
+                << "LowerSync requires original caller-proved GM separation";
+            auto checked = std::make_shared<Function>(*function);
+            auto& attrs = checked->attrs_;
+            attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                                       [](const auto& a) { return a.first == kRequiredGmIsolation; }),
+                        attrs.end());
+            function = std::move(checked);
+          }
           if (!require_whole_module && function->GetAttr<bool>(kAttrPyptoAutosync) &&
               !sync::HasLogicalSync(function)) {
             continue;
@@ -614,10 +649,10 @@ std::string PlacedBufferFallback(const FunctionPtr& function, const PassContext*
 }  // namespace
 
 Pass RealizeSync(bool require_whole_module) {
-  auto transform = [require_whole_module](const FunctionPtr& function,
-                                          const sync::SyncParameterBounds& bounds,
-                                          const std::optional<std::pair<int64_t, int64_t>>& block_bounds,
-                                          std::optional<int64_t> block_count) -> FunctionPtr {
+  auto transform = [require_whole_module](
+                       const FunctionPtr& function, const sync::SyncParameterBounds& bounds,
+                       const std::optional<std::pair<int64_t, int64_t>>& block_bounds,
+                       std::optional<int64_t> block_count, sync::InvocationGmEvidence& gm) -> FunctionPtr {
     if (!IsInCoreType(function->func_type_)) return function;
     // These functions do not enter PTO code generation; their external owner
     // remains responsible for synchronization. Do not claim PTOAS delegation.
@@ -682,10 +717,11 @@ Pass RealizeSync(bool require_whole_module) {
         }
       }
       try {
+        const auto gm_partition = disjoint_gm ? sync::GmAliasPartition{} : gm.OrdinaryGmPartition(function);
         const auto regional_analysis = sync::AnalyzeConservativeSync(
             candidate, target, {}, {}, false, true, true, bounds, block_bounds,
             /*enable_loop_prefixes=*/true, nullptr,
-            /*enable_precise_captures=*/false, /*choose_consumer_prefixes=*/true);
+            /*enable_precise_captures=*/false, /*choose_consumer_prefixes=*/true, gm_partition);
         const auto regional_logical = sync::InsertConservativePrefixes(regional_analysis);
         const auto refined = RefineConservativePrefixes(regional_logical, regional_analysis, target, bounds,
                                                         block_bounds, block_count);
@@ -721,6 +757,7 @@ Pass RealizeSync(bool require_whole_module) {
               << "RealizeSync cannot reprocess an owned physical plan";
         }
         auto evidence = sync::CollectSyncInvocationEvidence(program);
+        sync::InvocationGmEvidence gm(program, evidence);
         auto functions = program->functions_;
         std::set<std::string> paired;
         const auto* context = PassContext::Current();
@@ -728,7 +765,7 @@ Pass RealizeSync(bool require_whole_module) {
             context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
             context->GetMemoryPlanner() != MemoryPlanner::PtoAS &&
             context->GetAutoSyncPolicy() == "conservative_prefix") {
-          for (const auto& decision : sync::PlanPeerLocalUnits(program, evidence)) {
+          for (const auto& decision : sync::PlanPeerLocalUnits(program, evidence, gm)) {
             const auto& fn = decision.function;
             if (!IsOwnedLeaf(fn)) continue;
             paired.insert(fn->name_);
@@ -744,7 +781,7 @@ Pass RealizeSync(bool require_whole_module) {
           function = transform(
               function, evidence.parameters[global->name_],
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second),
-              FixedLaunchCount(evidence, global->name_));
+              FixedLaunchCount(evidence, global->name_), gm);
         }
         auto result = std::make_shared<Program>(functions, program->name_, program->span_);
         return require_whole_module ? PublishWholeModuleOutcome(result) : result;

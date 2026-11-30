@@ -131,6 +131,20 @@ loops retain zero-trip and backedge facts without unfolding trip counts. No
 possible write kills older obligations. Unsupported effects, scalar-memory
 readiness and compound transport still refuse transactionally.
 
+For an ordinary placed Buffer leaf, the conservative planner checks the tensor
+arguments at every orchestration call, including calls through a positional SPMD
+wrapper. The ordinary, managed FIFO, and authored GM routes use the same
+partition of participating formals. A formal gets its own GM conflict domain
+when every call supplies a fresh allocation separate from the other participating
+tensors. The remaining known formals share a may-alias domain. Views retain
+their allocation origin. A returned tensor has a known origin only when its
+binding agrees across exits and the host calling convention can identify it
+unambiguously. Missing caller evidence or an unknown actual keeps wildcard
+aliasing. If distinct domains share a placed base, accesses to that base use
+the wildcard as well. Staged logical IR records the formals the proof relies
+on. Standalone `LowerSync` verifies them against its current callers before
+allocating events.
+
 A consumer normally waits for the current prefix of the source pipe. This can
 delay storage reuse if an unrelated operation on that pipe follows the last
 access to the storage. For a recurring overwrite in a sequential loop, the planner can
@@ -338,8 +352,9 @@ noncontiguous reshapes require their own importer and readiness proofs. For
 qualified A2/A3 dense Vec transfers through the same unchanged rank-two GM
 descriptor, conservative dataflow can distinguish disjoint row or column
 windows using the tensor pitch, bounded origins, and proved loop strides.
-These bounds describe possible accesses across all visits. Distinct GM formals
-still require the caller's disjointness contract to establish independence.
+These bounds describe possible accesses across all visits. Independence across GM
+formals requires an all-caller allocation proof or the explicit disjointness
+contract.
 The exact route continues to use its per-occurrence GM rectangles under that
 contract.
 

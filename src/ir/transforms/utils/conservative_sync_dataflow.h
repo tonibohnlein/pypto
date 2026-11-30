@@ -31,6 +31,7 @@
 #include "src/ir/transforms/utils/retained_sync_child.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
+#include "src/ir/transforms/utils/sync_gm_invocation.h"
 
 namespace pypto::ir::sync {
 
@@ -291,7 +292,7 @@ class ConservativeSyncAnalysis {
       const FunctionPtr&, const std::string&, const std::vector<std::shared_ptr<const NativeSyncChild>>&,
       const std::vector<std::shared_ptr<const EventfulSyncChild>>&, bool, bool, bool,
       const SyncParameterBounds&, const std::optional<std::pair<int64_t, int64_t>>&, bool,
-      const ImportedLocalSync*, bool, bool);
+      const ImportedLocalSync*, bool, bool, const GmAliasPartition&);
   ConservativeSyncAnalysis(FunctionPtr function, std::vector<ConservativeSyncSite> sites,
                            ConservativeAccessSet exit, ConservativeSyncCost cost,
                            std::vector<ConservativeSyncChildEntry> children,
@@ -336,7 +337,7 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
     bool enable_refresh_kill = true, const SyncParameterBounds& parameters = {},
     const std::optional<std::pair<int64_t, int64_t>>& blocks = std::nullopt, bool enable_loop_prefixes = true,
     const ImportedLocalSync* imported = nullptr, bool enable_precise_captures = false,
-    bool choose_consumer_prefixes = false);
+    bool choose_consumer_prefixes = false, const GmAliasPartition& gm_partition = {});
 // Explicit policy construction. Acknowledgment-induced order is represented
 // here in logical tokens before LowerSync; no physical resource is assigned.
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,

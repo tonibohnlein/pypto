@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "src/ir/transforms/utils/peer_gm_invocation.h"
+#include "src/ir/transforms/utils/sync_gm_invocation.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,6 +27,7 @@
 #include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
@@ -41,20 +42,6 @@
 
 namespace pypto::ir::sync {
 namespace {
-
-std::map<size_t, ExprPtr> MakeGmDomains(const FunctionPtr& group, const std::set<size_t>& ordinary,
-                                        const std::set<size_t>& isolated) {
-  std::map<size_t, ExprPtr> domains;
-  if (!isolated.empty()) {
-    ExprPtr other;
-    for (const auto formal : ordinary) {
-      const auto& parameter = group->params_.at(formal);
-      if (!isolated.count(formal) && !other) other = parameter;
-      domains.emplace(formal, isolated.count(formal) ? parameter : other);
-    }
-  }
-  return domains;
-}
 
 bool IsPlainTensor(const VarPtr& value) {
   const auto tensor = value ? As<TensorType>(value->GetType()) : nullptr;
@@ -132,6 +119,69 @@ const Expr* KnownAliasIdentity(const Origin& origin) {
   return memref && memref->base_ ? memref->base_.get() : origin.root;
 }
 
+using ReturnParamCache = std::unordered_map<const Function*, std::vector<std::optional<size_t>>>;
+
+std::vector<std::optional<size_t>> QualifiedReturnParams(const FunctionPtr& callee) {
+  if (!callee->body_) {
+    return {};
+  }
+  if (callee->HasAttr(kAttrExternalSource)) {
+    return return_lineage::ExplicitReturnedParamIndices(callee);
+  }
+  // Public sync passes can see early returns. Visit statements alone so
+  // finding those exits does not walk shared expression DAGs.
+  class ReturnSites final : public IRVisitor {
+   public:
+    std::vector<ReturnStmtPtr> statements;
+    void VisitExpr(const ExprPtr&) override {}
+
+   protected:
+    void VisitStmt_(const ReturnStmtPtr& statement) override { statements.push_back(statement); }
+  } exits;
+  exits.VisitStmt(callee->body_);
+  if (exits.statements.empty()) {
+    return {};
+  }
+  std::unordered_map<const Var*, size_t> positions;
+  for (size_t i = 0; i < callee->params_.size(); ++i) {
+    positions.emplace(callee->params_[i].get(), i);
+  }
+  const auto& first = exits.statements.front()->value_;
+  std::vector<std::optional<size_t>> parameters(first.size());
+  for (size_t i = 0; i < first.size(); ++i) {
+    if (const auto position = positions.find(AsVarLike(first[i]).get()); position != positions.end()) {
+      parameters[i] = position->second;
+    }
+  }
+  for (const auto& statement : exits.statements) {
+    if (statement->value_.size() != parameters.size()) {
+      return {};
+    }
+    for (size_t i = 0; i < parameters.size(); ++i) {
+      if (parameters[i] && statement->value_[i] != callee->params_.at(*parameters[i])) {
+        parameters[i].reset();
+      }
+    }
+  }
+
+  // Host tuple aliases use the structural parameter map only when it covers
+  // every tensor result. A positional fallback otherwise affects the whole
+  // tuple, including slots with known returns. The callee's signature does
+  // not include the TaskId appended to a Submit result.
+  const auto& results = callee->return_types_;
+  if (results.size() > 1) {
+    if (parameters.size() < results.size()) {
+      return {};
+    }
+    for (size_t i = 0; i < results.size(); ++i) {
+      if (AsTensorTypeLike(results[i]) && !parameters[i]) {
+        return {};
+      }
+    }
+  }
+  return parameters;
+}
+
 // A root inventory records exact storage-origin equations at lexical cuts.
 // Tensor creates name fresh allocations. Formal names and memrefs cannot prove
 // separation of externally supplied buffers. Each equation propagates at
@@ -139,8 +189,8 @@ const Expr* KnownAliasIdentity(const Origin& origin) {
 class RootInventory final : public IRVisitor {
  public:
   RootInventory(const FunctionPtr& root, const std::set<std::string>& launches, const ProgramPtr& program,
-                bool allow_slice_origins = false)
-      : launches_(launches), program_(program), allow_slice_origins_(allow_slice_origins) {
+                ReturnParamCache& returns, bool allow_slice_origins = false)
+      : launches_(launches), program_(program), returns_(returns), allow_slice_origins_(allow_slice_origins) {
     for (const auto& formal : root->params_) {
       formal_names_.insert(formal->name_hint_);
       live_.insert(formal.get());
@@ -264,12 +314,24 @@ class RootInventory final : public IRVisitor {
 
   void RetainIsolatedFresh(const FunctionPtr& launch, const std::set<size_t>& ordinary,
                            std::set<size_t>& isolated) const {
-    // Both invocation checkers have established known origins for every
-    // ordinary actual. Intersect the fresh, singly bound roots at every call.
-    for (const auto& site : calls_.at(launch->name_)) {
+    const auto found = calls_.find(launch->name_);
+    if (found == calls_.end()) {
+      isolated.clear();
+      return;
+    }
+    for (const auto& site : found->second) {
+      if (!site.qualified) {
+        isolated.clear();
+        return;
+      }
       std::unordered_map<const Var*, size_t> first_fresh;
       for (const auto formal : ordinary) {
         const auto actual = StorageOf(site.arguments.at(formal).value);
+        // An opaque actual could itself be a view of any fresh allocation at this site.
+        if (!actual.Known()) {
+          isolated.clear();
+          return;
+        }
         if (actual.kind != OriginKind::Fresh) {
           isolated.erase(formal);
           continue;
@@ -406,6 +468,7 @@ class RootInventory final : public IRVisitor {
 
   const std::set<std::string>& launches_;
   ProgramPtr program_;
+  ReturnParamCache& returns_;
   bool allow_slice_origins_;
   bool qualified_ = true;
   const Expr* direct_ = nullptr;
@@ -418,7 +481,6 @@ class RootInventory final : public IRVisitor {
   std::unordered_map<const Var*, Flow> flows_;
   std::unordered_map<const Var*, AssignStmtPtr> assignments_;
   std::unordered_map<const Var*, ExprPtr> tuples_;
-  std::unordered_map<const Function*, std::vector<std::optional<size_t>>> returns_;
   std::unordered_map<const Var*, std::pair<const SeqStmts*, AssignStmtPtr>> active_creates_;
   std::unordered_map<const Var*, size_t> uses_, definitions_;
   std::map<std::string, std::vector<Site>> calls_;
@@ -510,18 +572,20 @@ class RootInventory final : public IRVisitor {
     const auto callee = global ? program_->GetFunction(global->name_) : nullptr;
     if (!callee || callee->func_type_ == FunctionType::Opaque) return nullptr;
     auto [entry, first] = returns_.try_emplace(callee.get());
-    if (first) entry->second = return_lineage::ExplicitReturnedParamIndices(callee);
+    if (first) {
+      entry->second = QualifiedReturnParams(callee);
+    }
     if (index >= entry->second.size() || !entry->second[index]) return nullptr;
     return LiveVar(transform_utils::CallerSuppliedArg(call, callee, *entry->second[index]));
   }
 
   const Var* SourceOf(const ExprPtr& expression) {
     if (const auto call = transform_utils::AsCallOrSubmitView(expression)) {
-      // The authored proof uses only storage identity from a host view,
+      // The allocation proof uses only storage identity from a host view,
       // never its projected box. Keep the existing managed-workspace proof's
       // stricter original-argument scope for the separate FIFO route.
-      const bool authored_slice = allow_slice_origins_ && IsOp(call, "tensor.slice");
-      if ((IsOp(call, "tensor.reshape") || IsOp(call, "tensor.assemble") || authored_slice) &&
+      const bool host_slice = allow_slice_origins_ && IsOp(call, "tensor.slice");
+      if ((IsOp(call, "tensor.reshape") || IsOp(call, "tensor.assemble") || host_slice) &&
           !call->args_.empty()) {
         return LiveVar(call->args_.front());
       }
@@ -630,12 +694,19 @@ class RootInventory final : public IRVisitor {
   }
 };
 
-// This is the simple SPMD wrapper unwrapped by mixed-launch codegen. Every
-// Group operand must keep its ABI position, in particular the managed pipe
-// tensor. A conditional or another call could change the concrete consumer.
-bool DirectForwarding(const FunctionPtr& wrapper, const FunctionPtr& group) {
+// Each tensor must reach the same formal position at the inner call. A mixed
+// launch also requires the explicit return recognized by its code generator.
+bool DirectForwarding(const FunctionPtr& wrapper, const FunctionPtr& callee_fn) {
   const auto body = transform_utils::FlattenToStmts(wrapper->body_);
-  if (body.size() < 2 || !As<ReturnStmt>(body.back())) return false;
+  if (body.empty()) return false;
+  const bool has_return = As<ReturnStmt>(body.back()) != nullptr;
+  const bool ordinary = callee_fn->func_type_ != FunctionType::Group;
+  if (!has_return && (!ordinary || body.size() != 1 || !As<EvalStmt>(body.front()))) return false;
+  if (ordinary && has_return) {
+    // A nested second call in a return expression is not positional forwarding.
+    for (const auto& value : As<ReturnStmt>(body.back())->value_)
+      if (!AsVarLike(value)) return false;
+  }
   ExprPtr expression;
   VarPtr result;
   if (const auto assignment = As<AssignStmt>(body.front())) {
@@ -646,9 +717,10 @@ bool DirectForwarding(const FunctionPtr& wrapper, const FunctionPtr& group) {
   }
   const auto call = As<Call>(expression);
   const auto callee = call ? As<GlobalVar>(call->op_) : nullptr;
-  if (!callee || callee->name_ != group->name_ || call->HasAttr(kAttrCoreNum) ||
+  if (!callee || callee->name_ != callee_fn->name_ || call->HasAttr(kAttrCoreNum) ||
       call->HasAttr(kAttrPredicate) || call->HasAttr(kAttrSyncStart) ||
-      wrapper->params_.size() != group->params_.size() || call->args_.size() != group->params_.size()) {
+      wrapper->params_.size() != callee_fn->params_.size() ||
+      call->args_.size() != callee_fn->params_.size()) {
     return false;
   }
   // Outlined multi-result wrappers can retain pure output projections, even
@@ -665,8 +737,8 @@ bool DirectForwarding(const FunctionPtr& wrapper, const FunctionPtr& group) {
   for (size_t i = 0; i < call->args_.size(); ++i) {
     if (call->args_[i] != wrapper->params_[i]) return false;
     if (const auto scalar = As<ScalarType>(wrapper->params_[i]->GetType());
-        scalar && (!As<ScalarType>(group->params_[i]->GetType()) ||
-                   scalar->dtype_ != GetScalarDtype(group->params_[i]))) {
+        scalar && (!As<ScalarType>(callee_fn->params_[i]->GetType()) ||
+                   scalar->dtype_ != GetScalarDtype(callee_fn->params_[i]))) {
       return false;
     }
   }
@@ -696,22 +768,52 @@ bool HasNativeSharding(const FunctionPtr& group, const ProgramPtr& program) {
 
 }  // namespace
 
-struct PeerInvocationGmEvidence::State {
+ExprPtr GmAliasPartition::Representative(size_t formal) const {
+  const auto found = representatives_.find(formal);
+  return found == representatives_.end() ? nullptr : found->second;
+}
+
+GmAliasPartition GmAliasPartition::FromEvidence(const FunctionPtr& function,
+                                                const std::set<size_t>& participating,
+                                                std::set<size_t> isolated) {
+  GmAliasPartition partition;
+  if (isolated.empty()) {
+    return partition;
+  }
+  partition.isolated_ = std::move(isolated);
+  // Only an isolated formal gets a class of its own. Other participating
+  // formals can alias each other at a launch and share one representative.
+  ExprPtr remainder;
+  for (const auto formal : participating) {
+    const auto& parameter = function->params_.at(formal);
+    const bool is_isolated = partition.isolated_.count(formal) != 0;
+    if (!is_isolated && !remainder) {
+      remainder = parameter;
+    }
+    partition.representatives_.emplace(formal, is_isolated ? ExprPtr(parameter) : remainder);
+  }
+  return partition;
+}
+
+struct InvocationGmEvidence::State {
   ProgramPtr program;
   const SyncInvocationEvidence& invocation;
-  codegen::gm_pipe::LayoutEvidence layout;
+  std::optional<codegen::gm_pipe::LayoutEvidence> layout;
   std::set<std::string> launches;
   std::map<std::string, std::set<std::string>> callers;
+  // Both inventory modes analyze the same original callees; share the
+  // structural return proof across callers and policies.
+  ReturnParamCache returns;
   std::map<std::string, std::unique_ptr<RootInventory>> roots;
-  std::map<std::string, std::unique_ptr<RootInventory>> authored_roots;
+  std::map<std::string, std::unique_ptr<RootInventory>> view_roots;
   std::map<std::string, std::vector<std::pair<RootInventory*, FunctionPtr>>> qualified;
   std::map<std::string, bool> sharding;
   std::map<std::string, std::optional<SyncDispatchCoordinates>> coordinates;
 
-  State(const ProgramPtr& owner, const SyncInvocationEvidence& proof)
-      : program(owner), invocation(proof), layout(owner) {
+  State(const ProgramPtr& owner, const SyncInvocationEvidence& proof) : program(owner), invocation(proof) {
     for (const auto& [global, function] : program->functions_) {
-      if (function->func_type_ == FunctionType::Group || function->func_type_ == FunctionType::Spmd) {
+      if (function->func_type_ == FunctionType::Group || function->func_type_ == FunctionType::Spmd ||
+          function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV) {
         launches.insert(global->name_);
       }
     }
@@ -723,20 +825,58 @@ struct PeerInvocationGmEvidence::State {
   }
 };
 
-PeerInvocationGmEvidence::PeerInvocationGmEvidence(const ProgramPtr& program,
-                                                   const SyncInvocationEvidence& invocation)
+InvocationGmEvidence::InvocationGmEvidence(const ProgramPtr& program,
+                                           const SyncInvocationEvidence& invocation)
     : state_(std::make_unique<State>(program, invocation)) {}
 
-PeerInvocationGmEvidence::~PeerInvocationGmEvidence() = default;
+InvocationGmEvidence::~InvocationGmEvidence() = default;
 
-const std::set<std::string>& PeerInvocationGmEvidence::CallersOf(const std::string& callee) const {
+const std::set<std::string>& InvocationGmEvidence::CallersOf(const std::string& callee) const {
   static const std::set<std::string> empty;
   const auto found = state_->callers.find(callee);
   return found == state_->callers.end() ? empty : found->second;
 }
 
-void PeerInvocationGmEvidence::Check(const FunctionPtr& group, const std::set<size_t>& ordinary_formals,
-                                     size_t workspace_formal) {
+GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& leaf) {
+  std::set<size_t> tensors;
+  for (size_t i = 0; i < leaf->params_.size(); ++i) {
+    const auto& type = leaf->params_[i]->GetType();
+    if (As<TensorType>(type))
+      tensors.insert(i);
+    else if (!As<ScalarType>(type))
+      return {};  // Unqualified ABI storage could alias a tensor.
+  }
+  const auto& callers = CallersOf(leaf->name_);
+  if (tensors.size() < 2 || callers.empty()) return {};
+  auto isolated = tensors;
+  for (const auto& caller : callers) {
+    const auto enclosing = state_->program->GetFunction(caller);
+    const bool spmd = enclosing->func_type_ == FunctionType::Spmd;
+    // A positional wrapper has a single global callee. Use the call index
+    // before scanning its body, which could otherwise be repeated per leaf.
+    if (spmd && (state_->invocation.callees.at(caller).size() != 1 || !DirectForwarding(enclosing, leaf))) {
+      return {};
+    }
+    const auto& launch = spmd ? enclosing : leaf;
+    const auto roots = spmd ? CallersOf(caller) : std::set<std::string>{caller};
+    if (roots.empty()) return {};
+    for (const auto& name : roots) {
+      const auto root = state_->program->GetFunction(name);
+      if (root->func_type_ != FunctionType::Orchestration || !CallersOf(name).empty()) return {};
+      auto& inventory = state_->view_roots[name];
+      if (!inventory) {
+        inventory =
+            std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns, true);
+      }
+      inventory->RetainIsolatedFresh(launch, tensors, isolated);
+      if (isolated.empty()) return {};
+    }
+  }
+  return GmAliasPartition::FromEvidence(leaf, tensors, std::move(isolated));
+}
+
+void InvocationGmEvidence::Check(const FunctionPtr& group, const std::set<size_t>& ordinary_formals,
+                                 size_t workspace_formal) {
   CHECK(group && workspace_formal < group->params_.size() && IsPlainTensor(group->params_[workspace_formal]))
       << "Peer Group has no plain managed workspace formal";
   for (const auto formal : ordinary_formals) {
@@ -752,7 +892,8 @@ void PeerInvocationGmEvidence::Check(const FunctionPtr& group, const std::set<si
   }
   const auto& callers = CallersOf(group->name_);
   CHECK(!callers.empty()) << "Peer Group has no root managed workspace allocation";
-  const auto group_layout = state_->layout.BindRoot(group);
+  if (!state_->layout) state_->layout.emplace(state_->program);
+  const auto group_layout = state_->layout->BindRoot(group);
   std::vector<std::pair<RootInventory*, FunctionPtr>> qualified;
   std::optional<SyncDispatchCoordinates> coordinates;
   bool complete_coordinates = true;
@@ -765,7 +906,7 @@ void PeerInvocationGmEvidence::Check(const FunctionPtr& group, const std::set<si
     if (spmd) {
       CHECK(DirectForwarding(launch, group))
           << "Peer Group SPMD wrapper must directly forward the dispatch ABI";
-      launch_layout = state_->layout.BindRoot(launch);
+      launch_layout = state_->layout->BindRoot(launch);
       CHECK(launch_layout->Layout().offsets == group_layout->Layout().offsets &&
             launch_layout->Layout().bytes == group_layout->Layout().bytes)
           << "Peer Group SPMD wrapper uses another workspace layout";
@@ -783,7 +924,9 @@ void PeerInvocationGmEvidence::Check(const FunctionPtr& group, const std::set<si
       CHECK(root && root->func_type_ == FunctionType::Orchestration && CallersOf(name).empty())
           << "Peer Group GM forwarding requires a direct root orchestration";
       auto& inventory = state_->roots[name];
-      if (!inventory) inventory = std::make_unique<RootInventory>(root, state_->launches, state_->program);
+      if (!inventory) {
+        inventory = std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns);
+      }
       inventory->Check(launch, ordinary_formals, workspace_formal, launch_layout->Layout().Elements(),
                        state_->invocation, sharded);
       if (complete_coordinates) {
@@ -803,8 +946,8 @@ void PeerInvocationGmEvidence::Check(const FunctionPtr& group, const std::set<si
   }
 }
 
-std::optional<SyncDispatchCoordinates> PeerInvocationGmEvidence::TryLaunchCoordinates(
-    const FunctionPtr& group, size_t workspace_formal) {
+std::optional<SyncDispatchCoordinates> InvocationGmEvidence::TryLaunchCoordinates(const FunctionPtr& group,
+                                                                                  size_t workspace_formal) {
   const auto& callers = CallersOf(group->name_);
   if (callers.empty() || !std::all_of(callers.begin(), callers.end(), [&](const auto& caller) {
         const auto function = state_->program->GetFunction(caller);
@@ -823,7 +966,7 @@ std::optional<SyncDispatchCoordinates> PeerInvocationGmEvidence::TryLaunchCoordi
   return found == state_->coordinates.end() ? std::nullopt : found->second;
 }
 
-void PeerInvocationGmEvidence::CheckHostRankOneExtent(const FunctionPtr& group, size_t formal) const {
+void InvocationGmEvidence::CheckHostRankOneExtent(const FunctionPtr& group, size_t formal) const {
   const auto expected = As<TensorType>(group->params_.at(formal)->GetType());
   const auto extent = expected && expected->shape_.size() == 1 ? As<Var>(expected->shape_.front()) : nullptr;
   CHECK(expected && !expected->tensor_view_ && extent && GetScalarDtype(extent) == DataType::INDEX)
@@ -833,10 +976,9 @@ void PeerInvocationGmEvidence::CheckHostRankOneExtent(const FunctionPtr& group, 
   }
 }
 
-std::map<size_t, ExprPtr> PeerInvocationGmEvidence::CheckAuthoredGM(const FunctionPtr& group,
-                                                                    size_t workspace_formal,
-                                                                    const std::vector<PeerGmEffects>& phases,
-                                                                    bool disjoint_gm) {
+GmAliasPartition InvocationGmEvidence::CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
+                                                       const std::vector<PeerGmEffects>& phases,
+                                                       bool disjoint_gm) {
   std::set<size_t> ordinary;
   for (const auto& phase : phases) ordinary.insert(phase.formals.begin(), phase.formals.end());
   // A fresh allocation at one call cannot establish separation at a different
@@ -857,28 +999,29 @@ std::map<size_t, ExprPtr> PeerInvocationGmEvidence::CheckAuthoredGM(const Functi
       const auto root = state_->program->GetFunction(name);
       CHECK(root && root->func_type_ == FunctionType::Orchestration && CallersOf(name).empty())
           << "Authored GM synchronization requires direct root orchestration";
-      auto& inventory = state_->authored_roots[name];
+      auto& inventory = state_->view_roots[name];
       if (!inventory) {
-        inventory = std::make_unique<RootInventory>(root, state_->launches, state_->program, true);
+        inventory =
+            std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns, true);
       }
       inventory->CheckAuthoredGM(launch, workspace_formal, phases, ordinary, disjoint_gm);
       inventory->RetainIsolatedFresh(launch, ordinary, isolated);
     }
   }
-  return MakeGmDomains(group, ordinary, isolated);
+  return GmAliasPartition::FromEvidence(group, ordinary, std::move(isolated));
 }
 
-std::map<size_t, ExprPtr> PeerInvocationGmEvidence::FifoGmDomains(const FunctionPtr& group,
-                                                                  const std::set<size_t>& ordinary) const {
+GmAliasPartition InvocationGmEvidence::FifoGmPartition(const FunctionPtr& group,
+                                                       const std::set<size_t>& ordinary) const {
   auto isolated = ordinary;
   for (const auto& [inventory, launch] : state_->qualified.at(group->name_)) {
     inventory->RetainIsolatedFresh(launch, ordinary, isolated);
   }
-  return MakeGmDomains(group, ordinary, isolated);
+  return GmAliasPartition::FromEvidence(group, ordinary, std::move(isolated));
 }
 
-void PeerInvocationGmEvidence::CheckScalarReads(const FunctionPtr& group, const PeerGmEffects& effects,
-                                                bool disjoint_gm) const {
+void InvocationGmEvidence::CheckScalarReads(const FunctionPtr& group, const PeerGmEffects& effects,
+                                            bool disjoint_gm) const {
   if (effects.scalar_reads.empty() || effects.writes.empty()) {
     return;
   }

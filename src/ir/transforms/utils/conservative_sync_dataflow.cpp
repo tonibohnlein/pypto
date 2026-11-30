@@ -1062,7 +1062,8 @@ class Builder {
           const std::vector<std::shared_ptr<const EventfulSyncChild>>& eventful,
           bool retain_incoming_diagnostics, bool enable_refresh_kill, const SyncParameterBounds& parameters,
           const std::optional<std::pair<int64_t, int64_t>>& blocks, bool enable_loop_prefixes,
-          const ImportedLocalSync* imported, bool enable_precise_captures)
+          const ImportedLocalSync* imported, bool enable_precise_captures,
+          const GmAliasPartition& gm_partition = {})
       : function_(function),
         target_(std::move(target)),
         trip_prover_(function, parameters, blocks),
@@ -1075,7 +1076,8 @@ class Builder {
     const auto* context = PassContext::Current();
     disjoint_gm_ = context && context->GetAutoSyncDisjointGM();
     scopes_.emplace_back();
-    for (const auto& parameter : function->params_) {
+    for (size_t i = 0; i < function->params_.size(); ++i) {
+      const auto& parameter = function->params_[i];
       const auto& type = parameter->GetType();
       CHECK_SPAN(
           As<ScalarType>(type) || As<TensorType>(type) || As<BufferType>(type) || As<MultiBufferType>(type),
@@ -1084,7 +1086,17 @@ class Builder {
       Bind(parameter);
       if (const auto tensor = As<TensorType>(type)) {
         const auto memory = tensor->memref_.value_or(nullptr);
-        gm_roots_.emplace(parameter.get(), memory ? ExprPtr(memory->base_) : ExprPtr(parameter));
+        const ExprPtr root = memory ? ExprPtr(memory->base_) : ExprPtr(parameter);
+        gm_roots_.emplace(parameter.get(), root);
+        if (root && !gm_partition.IsolatedFormals().empty()) {
+          const auto representative = gm_partition.Representative(i);
+          auto [entry, inserted] = caller_gm_domains_.emplace(root.get(), representative);
+          // Conflicting identities for one placed base make it a wildcard.
+          // Once set, the wildcard stays even if another formal agrees.
+          if (!inserted && entry->second != representative) {
+            entry->second = nullptr;
+          }
+        }
       }
     }
     for (const auto& child : retained) {
@@ -4366,6 +4378,7 @@ class Builder {
     constexpr size_t kMaxGmFootprints = 32;
     std::map<GmTransferFootprint, std::shared_ptr<const GmTransferFootprint>> gm_footprints;
     bool refine_gm = true;
+    const bool use_gm_roots = disjoint_gm_ || !caller_gm_domains_.empty();
     for (size_t site = 0; site < sites.size(); ++site) {
       const auto append = [&](PipeType pipe, const ResolvedOperandFootprint& resolved) {
         const auto subtile = resolved.matrix_subtile
@@ -4414,11 +4427,15 @@ class Builder {
         const auto space = Space(operand);
         if (space != MemorySpace::DDR) ++cost.enclosure_lookups;
         auto resolved =
-            resolver_.ResolveOperand(sites[site].cut.get(), call, index, mode, space, disjoint_gm_);
-        if (space == MemorySpace::DDR && disjoint_gm_ && !resolved.gm_root) {
+            resolver_.ResolveOperand(sites[site].cut.get(), call, index, mode, space, use_gm_roots);
+        if (space == MemorySpace::DDR && use_gm_roots && !resolved.gm_root) {
           if (const auto found = gm_roots_.find(operand.get()); found != gm_roots_.end()) {
             resolved.gm_root = found->second;
           }
+        }
+        if (space == MemorySpace::DDR && !caller_gm_domains_.empty()) {
+          const auto group = caller_gm_domains_.find(resolved.gm_root.get());
+          resolved.gm_root = group == caller_gm_domains_.end() ? nullptr : group->second;
         }
         append(pipe, resolved);
       }
@@ -4817,6 +4834,7 @@ class Builder {
   std::unordered_map<size_t, size_t> reader_record_vertices_;
   std::unordered_map<size_t, std::vector<size_t>> reader_record_dependents_;
   std::unordered_map<const Expr*, ExprPtr> gm_roots_;
+  std::unordered_map<const Expr*, ExprPtr> caller_gm_domains_;
   std::unordered_map<const Var*, ExprPtr> ssa_defs_;
   std::vector<std::vector<const Var*>> scopes_;
   std::unordered_set<const Var*> ready_;
@@ -4865,7 +4883,7 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
     bool retain_incoming_diagnostics, bool automatic_children, bool enable_refresh_kill,
     const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
     bool enable_loop_prefixes, const ImportedLocalSync* imported, bool enable_precise_captures,
-    bool choose_consumer_prefixes) {
+    bool choose_consumer_prefixes, const GmAliasPartition& gm_partition) {
   CHECK(function && function->ir_stage_ == FunctionIRStage::Buffer)
       << "Conservative synchronization requires Buffer IR";
   CHECK(function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV)
@@ -4888,7 +4906,8 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
       if (attempt.child) selected.push_back(attempt.child);
   }
   Builder builder(function, target, children, selected, retain_incoming_diagnostics, enable_refresh_kill,
-                  parameters, blocks, enable_loop_prefixes, imported, enable_precise_captures);
+                  parameters, blocks, enable_loop_prefixes, imported, enable_precise_captures,
+                  gm_partition);
   if (automatic_children && !selection.inline_subblocks.empty()) {
     builder.RegisterInlineSubblocks(selection.inline_subblocks);
   }
