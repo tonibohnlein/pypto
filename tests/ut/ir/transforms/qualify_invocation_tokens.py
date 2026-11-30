@@ -147,7 +147,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    backend.set_backend_type(backend.BackendType.Ascend910B)
+    backend.set_backend_type(backend.BackendType.Ascend910)
     cases = [measure(name, hidden) for name in ("output", "gate_up") for hidden in (512, 2048, 8192)]
     sources = subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines()
     sources += [

@@ -63,7 +63,7 @@ def test_original_matmuls(name):
     assert result["wait_sites"] == text.count("pto.wait_flag[")
 
 
-@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910B], indirect=True)
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
 def test_autotile_mat_split_k_orders_each_operand_pair_at_its_consumer():
     function = capture_mat_split_k()
     program = ir.Program([function], "MatSplitKOverlap", function.span)

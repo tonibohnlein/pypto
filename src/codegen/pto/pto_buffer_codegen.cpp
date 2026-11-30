@@ -806,8 +806,8 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
       std::pair<std::string, std::string> valid;
       if (type->valid_shape_ != type->shape_) {
         const auto extents = As<ir::MakeTuple>(call->args_[1]);
-        valid.first = EmitBufferIntegerOperand(extents->elements_[0], DataType::INDEX);
-        valid.second = EmitBufferIntegerOperand(extents->elements_[1], DataType::INDEX);
+        valid.first = EmitArithOperand(extents->elements_[0], "index");
+        valid.second = EmitArithOperand(extents->elements_[1], "index");
       }
       backend::pto_ops_detail::EmitBufferPeerTransport(call, *this, valid);
     }
@@ -852,7 +852,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
         return constant->value_ == 0 ? std::string{}
                                      : GetOrEmitConstant(constant->value_ * stride, DataType::INDEX);
       }
-      const auto value = EmitBufferIntegerOperand(coordinate, DataType::INDEX);
+      const auto value = EmitArithOperand(coordinate, "index");
       if (stride == 1) return value;
       const auto factor = GetOrEmitConstant(stride, DataType::INDEX);
       const auto result = NewTemp();
@@ -890,8 +890,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: multi-buffer allocation needs an SSA result";
     const auto multi = As<ir::MultiBufferType>(result->GetType());
     INTERNAL_CHECK_SPAN(multi, call->span_) << "Internal error: multi-buffer allocation has wrong result";
-    const std::string address =
-        call->args_.size() == 2 ? EmitBufferIntegerOperand(call->args_[1], DataType::INT64) : "";
+    const std::string address = call->args_.size() == 2 ? EmitArithOperand(call->args_[1], "i64") : "";
     const std::string name = NewNamedTemp(result->name_hint_);
     const std::string element = BufferTypeString(multi->element_type_, call->span_);
     // A one-slot family is still useful to the analysis, but PTOAS's multi
@@ -916,7 +915,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
       const auto normalized = fs_.normalized_slot_indices.find(result.get());
       const auto& slot_index =
           normalized == fs_.normalized_slot_indices.end() ? call->args_[1] : normalized->second;
-      const std::string index = EmitBufferIntegerOperand(slot_index, DataType::INDEX);
+      const std::string index = EmitArithOperand(slot_index, "index");
       const std::string name = NewNamedTemp(result->name_hint_);
       Emit(name + " = pto.multi_tile_get " + source + "[" + index +
            "] : " + FormatMultiTileBufTypeString(element, static_cast<uint64_t>(multi->slot_count_)) +

@@ -245,7 +245,7 @@ def main():
     args = parser.parse_args()
     directory = args.output.parent / "token-production-artifacts"
     directory.mkdir(exist_ok=True, parents=True)
-    backend.set_backend_type(backend.BackendType.Ascend910B)
+    backend.set_backend_type(backend.BackendType.Ascend910)
     cases = [(name, program_of(capture(name)), [({}, None)]) for name in CASES]
     cases += [
         ("vec", program_of(vec_fixture()), [({}, None)]),

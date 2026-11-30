@@ -2150,14 +2150,15 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     const bool needs_new_buffer = !result_type.empty() && existing_type != result_type;
 
     if (codegen.GetBackendHandler()->GetPtoTargetArch() == "a2a3") {
-      const auto source_tile = op->args_[source_index] ? As<ir::TileType>(op->args_[source_index]->GetType()) : nullptr;
-      const auto shape = As<ir::MakeTuple>(op->args_[source_index + 3]);
+      const auto source_tile = As<ir::TileType>(op->args_[source_index]->GetType());
+      const auto result_tile = As<ir::TileType>(op->GetType());
       INTERNAL_CHECK_SPAN(
-          source_tile && source_tile->shape_.size() == 2 && shape && shape->elements_.size() == 2, op->span_)
-          << "Internal error: tile.extract requires a rank-two source tile and window shape";
+          source_tile && source_tile->shape_.size() == 2 && result_tile && result_tile->shape_.size() == 2,
+          op->span_)
+          << "Internal error: tile.extract requires a rank-two source tile and result";
       const auto check_coordinate = [&](size_t dim, std::string_view axis) {
         const auto source_extent = As<ir::ConstInt>(source_tile->shape_[dim]);
-        const auto window_extent = As<ir::ConstInt>(shape->elements_[dim]);
+        const auto window_extent = As<ir::ConstInt>(result_tile->shape_[dim]);
         pto_ops_detail::CheckA2A3ExtractCoordinate(op->args_[source_index + dim + 1], axis,
                                                    source_extent ? source_extent->value_ : 0,
                                                    window_extent ? window_extent->value_ : 0);

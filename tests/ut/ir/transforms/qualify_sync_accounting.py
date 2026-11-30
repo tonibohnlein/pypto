@@ -323,7 +323,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    backend.set_backend_type(backend.BackendType.Ascend910B)
+    backend.set_backend_type(backend.BackendType.Ascend910)
     rows = []
     for name, program, valuations, independent in fixtures():
         try:

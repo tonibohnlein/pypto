@@ -27,7 +27,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    backend.set_backend_type(backend.BackendType.Ascend910B)
+    backend.set_backend_type(backend.BackendType.Ascend910)
     cases = []
     for name, count in [("matmul", None), ("gemm", 4), ("gemm", 64), ("gemm", 1000000)]:
         program = capture_prefill(name, count)

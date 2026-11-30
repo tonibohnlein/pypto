@@ -224,7 +224,7 @@ def main():
     parser.add_argument("--case", action="append", help="Run only these existing fixture names (repeatable)")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    backend.set_backend_type(backend.BackendType.Ascend910B)
+    backend.set_backend_type(backend.BackendType.Ascend910)
     rows = []
     selected = set(args.case or [])
     for name, program, values, independent in fixtures():

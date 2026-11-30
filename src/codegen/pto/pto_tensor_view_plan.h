@@ -53,7 +53,8 @@ struct EntryParameterPlan {
 };
 
 EntryParameterPlan PrepareEntryParameters(const ir::Function& func,
-                                          const std::set<const ir::Var*>& ffts_workspaces, const ir::Var* gm_pipe_workspace);
+                                          const std::set<const ir::Var*>& ffts_workspaces,
+                                          const ir::Var* gm_pipe_workspace);
 
 }  // namespace pypto::codegen
 

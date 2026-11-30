@@ -268,6 +268,8 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   std::vector<std::string> offset_codes = GetIndexOffsetCodes(offsets_tuple->elements_, codegen);
   std::vector<std::string> size_codes = GetSizeCodes(valid_shape_tuple->elements_, codegen);
   std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  if (ir::tile_view_semantics::HasZeroValidExtent(valid_shape_tuple->elements_)) return "";
+  std::string tensor_view;
   const auto rows =
       shapes_tuple->elements_.size() == 2 ? As<ir::ConstInt>(shapes_tuple->elements_[0]) : nullptr;
   if (pto_layout == "mx_a_nd" && tensor_type->tensor_view_.has_value() && rows && rows->value_ == 1) {
@@ -287,10 +289,10 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
                  shape[0] + ", " + shape[1] + "], strides = [" + strides[0] + ", " + strides[1] +
                  "] {layout = #pto.layout<nd>} : " + tensor_view_type);
     pto_layout = "nd";
+  } else {
+    tensor_view = GetTransferTensorView(tensor, op, codegen);
   }
 
-  if (ir::tile_view_semantics::HasZeroValidExtent(valid_shape_tuple->elements_)) return "";
-  std::string tensor_view = GetTransferTensorView(tensor, op, codegen);
   const bool guarded = BeginNonEmptyRegion(valid_shape_tuple->elements_, codegen, size_codes);
   std::string partition_type = MakePartitionTensorViewType(partition_dims, dtype_str);
   std::string partition_view = EmitPartitionViewPTO(tensor->name_hint_, tensor_view, tensor_view_type,
