@@ -158,6 +158,9 @@ struct ConservativeLoopEntryServices {
   std::vector<PipeType> backedge_only;
   // A steady service can be unguarded when its first publication is empty.
   std::vector<PipeType> empty_entry_sources;
+  // An entry-only service may record before this parent payload. Consumption
+  // stays at the loop entry. Such a record requires a proved nonempty entry.
+  std::map<PipeType, StmtPtr> captures{};
 };
 
 struct ConservativePrefixCapture {

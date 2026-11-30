@@ -1486,6 +1486,7 @@ class Builder {
     CertifyChildEntryOmissions(cfg, rpo, rpo_pos);
     if (choose_consumer_prefixes) {
       TryConsumerPrefixes(cfg, rpo, rpo_pos);
+      TryEarlierEntryCaptures();
     }
     return retain_incoming_diagnostics_ ? live_out[cfg_exit].ToAccessSet() : ConservativeAccessSet{};
   }
@@ -4391,6 +4392,231 @@ class Builder {
     baseline.source_pipes = std::move(selected);
     baseline.loop_entry = ConservativeLoopEntryServices{loop, guard_nonempty, std::move(entry_only),
                                                         std::move(backedge_only), std::move(empty_entry)};
+  }
+
+  struct EntryCaptureCandidate {
+    size_t head;
+    PipeType source;
+    std::vector<size_t> suffix;
+  };
+
+  bool CanCrossForEntryCapture(const ConservativeSyncSite& site) const {
+    if (!site.buffer_operation || site.pipe == PipeType::S || site.loop_entry || site.post_destination ||
+        !site.source_pipes.empty()) {
+      return false;
+    }
+    const auto& native = site.buffer_operation->Implementation();
+    return native.ImplicitEffects().empty() && native.Claims().empty();
+  }
+
+  // Nominate a bounded straight-line suffix in the immediate parent sequence.
+  // A branch or another loop ends the suffix even when a control-flow edge
+  // could join it to the next payload. Both legs must execute together.
+  void CollectEntryCaptures(const StmtPtr& statement, const std::map<const ForStmt*, size_t>& entries,
+                            std::vector<EntryCaptureCandidate>& candidates) const {
+    if (const auto seq = As<SeqStmts>(statement)) {
+      constexpr size_t kMaxDisplaced = 8;
+      std::vector<size_t> suffix;
+      for (const auto& child : transform_utils::FlattenToStmts(seq)) {
+        if (const auto found = site_index_.find(child.get()); found != site_index_.end()) {
+          const auto& site = sites[found->second];
+          if (!CanCrossForEntryCapture(site)) {
+            suffix.clear();
+            continue;
+          }
+          if (!suffix.empty() && sites[suffix.back()].pipe != site.pipe) {
+            suffix.clear();
+          }
+          if (suffix.size() == kMaxDisplaced) {
+            suffix.erase(suffix.begin());
+          }
+          suffix.push_back(found->second);
+          continue;
+        }
+        if (const auto loop = As<ForStmt>(child); loop && !suffix.empty()) {
+          const auto entry = entries.find(loop.get());
+          const auto source = sites[suffix.back()].pipe;
+          if (entry != entries.end()) {
+            const auto& phase = *sites[entry->second].loop_entry;
+            if (!phase.guard_nonempty && source != sites[entry->second].pipe &&
+                std::binary_search(phase.entry_only.begin(), phase.entry_only.end(), source)) {
+              candidates.push_back({entry->second, source, suffix});
+            }
+          }
+        }
+        if (!PrefixMetadata(child)) {
+          suffix.clear();
+          CollectEntryCaptures(child, entries, candidates);
+        }
+      }
+    } else if (const auto branch = As<IfStmt>(statement)) {
+      CollectEntryCaptures(branch->then_body_, entries, candidates);
+      if (branch->else_body_) {
+        CollectEntryCaptures(*branch->else_body_, entries, candidates);
+      }
+    } else if (const auto loop = As<ForStmt>(statement)) {
+      CollectEntryCaptures(loop->body_, entries, candidates);
+    } else if (const auto loop = As<WhileStmt>(statement)) {
+      CollectEntryCaptures(loop->body_, entries, candidates);
+    }
+  }
+
+  LoopEntryPhases ReplaySelectedLoopEntries() {
+    LoopEntryPhases phases{{}, std::vector<std::optional<size_t>>(sites.size()), {}};
+    VisitLeafLoops(function_->body_, [&](const ForStmtPtr& loop) {
+      std::vector<std::pair<size_t, bool>> body;
+      CollectLoopEntrySites(loop->body_, false, body);
+      if (body.empty() || body.front().second) {
+        return;
+      }
+      const auto head = body.front().first;
+      const auto& phase = sites[head].loop_entry;
+      if (phase && phase->loop == loop) {
+        phases.heads.emplace(loop, LoopEntryPhases::Head{head, 0});
+        SaveLoopEntryPhase(body, phases);
+      }
+    });
+    return phases;
+  }
+
+  static void SetEntryService(std::vector<PipeType>& pipes, PipeType pipe, bool enabled) {
+    const auto at = std::lower_bound(pipes.begin(), pipes.end(), pipe);
+    if (enabled && (at == pipes.end() || *at != pipe)) {
+      pipes.insert(at, pipe);
+    } else if (!enabled && at != pipes.end() && *at == pipe) {
+      pipes.erase(at);
+    }
+  }
+
+  void ApplyReplayLoopEntries(const LoopEntryPhases& phases) {
+    for (const auto& [loop, head] : phases.heads) {
+      const auto& phase = *sites[head.site].loop_entry;
+      auto& first = sites[*phases.first_sites[head.site]].source_pipes;
+      auto& steady = sites[head.site].source_pipes;
+      for (const auto source : phase.entry_only) {
+        SetEntryService(first, source, true);
+        SetEntryService(steady, source, false);
+      }
+      for (const auto source : phase.backedge_only) {
+        SetEntryService(first, source, false);
+        SetEntryService(steady, source, true);
+      }
+    }
+  }
+
+  bool TryEntryCaptureAt(const EntryCaptureCandidate& candidate, size_t first, size_t receiver,
+                         const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
+                         const std::vector<size_t>& positions, DebtReplayBudget& budget,
+                         std::vector<ConservativeSyncSite>& proposed) {
+    // The first-visit node's predecessors must be exactly the nominated
+    // parent suffix. This binds the capture to a particular loop occurrence,
+    // not any earlier visit with the same static payload identity.
+    auto vertex = receiver;
+    std::vector<size_t> records;
+    for (auto site = candidate.suffix.rbegin(); site != candidate.suffix.rend(); ++site) {
+      const auto& preds = cfg[vertex].preds;
+      if (preds.size() != 1 || cfg[preds.front()].kind != CfgVertex::Kind::Site ||
+          cfg[preds.front()].index != *site || cfg[preds.front()].preds.size() != 1) {
+        break;
+      }
+      vertex = preds.front();
+      records.push_back(vertex);
+    }
+    while (!records.empty() && budget.remaining) {
+      const auto record = cfg[records.back()].preds.front();
+      DebtState excluded;
+      for (const auto displaced : records) {
+        excluded.AddEffects(site_effect_fibers_[cfg[displaced].index]);
+      }
+      earlier_deliveries_.emplace(first, EarlierPrefixDelivery{candidate.source, std::move(excluded), {}});
+      reader_record_vertices_.emplace(first, record);
+      auto& affected = reader_record_dependents_[record];
+      affected.push_back(receiver);
+      if (CoversFixedDebts(cfg, rpo, positions, &budget)) {
+        proposed[candidate.head].loop_entry->captures.emplace(candidate.source,
+                                                              sites[cfg[records.back()].index].cut);
+        return true;
+      }
+      affected.pop_back();
+      reader_record_vertices_.erase(first);
+      earlier_deliveries_.erase(first);
+      records.pop_back();
+    }
+    return false;
+  }
+
+  void TryEarlierEntryCaptures() {
+    // This alternate preserves all preselected services, including eager
+    // completions. Imported captures and guarded overwrites need separate
+    // occurrence bindings and do not enter this proof.
+    constexpr size_t kMaxCaptureSites = 512;
+    if (imported_ || consumer_prefix_sites || !children.empty() || sites.size() > kMaxCaptureSites ||
+        std::any_of(sites.begin(), sites.end(), [](const auto& site) {
+          return site.precise_capture || site.guarded_capture || !site.guarded_services.empty();
+        })) {
+      return;
+    }
+    const auto phase_count = std::count_if(sites.begin(), sites.end(),
+                                           [](const auto& site) { return site.loop_entry.has_value(); });
+    if (phase_count == 0) {
+      return;
+    }
+    const auto phases = ReplaySelectedLoopEntries();
+    if (phases.heads.size() != static_cast<size_t>(phase_count)) {
+      return;
+    }
+    std::map<const ForStmt*, size_t> entries;
+    for (const auto& [loop, head] : phases.heads) {
+      entries.emplace(loop.get(), head.site);
+    }
+    std::vector<EntryCaptureCandidate> candidates;
+    CollectEntryCaptures(function_->body_, entries, candidates);
+    if (candidates.empty()) {
+      return;
+    }
+    auto proposed = sites;
+    const auto original_size = sites.size();
+    AppendFirstVisitSites(phases);
+    ApplyReplayLoopEntries(phases);
+    std::vector<CfgVertex> cfg{{CfgVertex::Kind::Nop, 0, {}, {}}};
+    BuildSubCfg(function_->body_, 0, cfg, &phases);
+    std::vector<size_t> rpo, positions;
+    ComputeRpo(cfg, 0, rpo, positions);
+    std::map<size_t, size_t> first_vertices;
+    std::set<size_t> ambiguous;
+    for (const auto vertex : rpo) {
+      const auto& node = cfg[vertex];
+      if (node.kind == CfgVertex::Kind::Site && node.index >= original_size &&
+          !first_vertices.emplace(node.index, vertex).second) {
+        ambiguous.insert(node.index);
+      }
+    }
+    DebtReplayBudget budget;
+    bool changed = false;
+    for (const auto& candidate : candidates) {
+      if (!budget.remaining) {
+        break;
+      }
+      const auto first = *phases.first_sites[candidate.head];
+      const auto vertex = first_vertices.find(first);
+      if (vertex != first_vertices.end() && !ambiguous.count(first)) {
+        changed |= TryEntryCaptureAt(candidate, first, vertex->second, cfg, rpo, positions, budget, proposed);
+      }
+    }
+    earlier_deliveries_.clear();
+    reader_record_vertices_.clear();
+    reader_record_dependents_.clear();
+    sites.resize(original_size);
+    site_effect_fibers_.resize(original_size);
+    site_refresh_fibers_.resize(original_size);
+    // Restore the unchanged baseline for the allocator's fallback.
+    for (const auto& [loop, head] : phases.heads) {
+      sites[head.site].source_pipes = proposed[head.site].source_pipes;
+    }
+    cost.certificate_visits += budget.visits;
+    if (changed) {
+      consumer_prefix_sites = std::move(proposed);
+    }
   }
 
   void RefineStorage() {

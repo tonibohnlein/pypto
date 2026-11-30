@@ -103,6 +103,17 @@ class Insert : public IRMutator {
     }
     const auto& alternate = analysis.ConsumerPrefixes();
     const auto& sites = use_consumer_prefixes && alternate ? *alternate : analysis.Sites();
+    for (const auto& site : sites) {
+      if (!site.loop_entry) {
+        continue;
+      }
+      for (const auto& [source, cut] : site.loop_entry->captures) {
+        const auto token = Record(source, entry_records_[cut.get()], cut->span_);
+        INTERNAL_CHECK(
+            entry_tokens_.emplace(std::make_pair(site.loop_entry->loop.get(), source), token).second)
+            << "Internal error: duplicate parent capture for a child entry";
+      }
+    }
     std::map<const Stmt*, StmtPtr> records, child_records, waits;
     for (const auto& site : sites) {
       if (!site.precise_capture) continue;
@@ -249,6 +260,8 @@ class Insert : public IRMutator {
   std::map<const ForStmt*, StmtPtr> entries_;
   std::unordered_map<const Stmt*, std::vector<StmtPtr>> release_records_;
   std::map<std::pair<const Stmt*, PipeType>, VarPtr> release_waits_;
+  std::unordered_map<const Stmt*, std::vector<StmtPtr>> entry_records_;
+  std::map<std::pair<const ForStmt*, PipeType>, VarPtr> entry_tokens_;
   static bool IsPhaseOnly(const ConservativeLoopEntryServices& phase, PipeType source) {
     return std::binary_search(phase.entry_only.begin(), phase.entry_only.end(), source) ||
            std::binary_search(phase.backedge_only.begin(), phase.backedge_only.end(), source);
@@ -261,7 +274,18 @@ class Insert : public IRMutator {
       for (const auto source : sources) AppendPair(source, destination, statements, span);
       return std::make_shared<SeqStmts>(std::move(statements), span);
     };
-    auto entry = pairs(phase.entry_only);
+    std::vector<StmtPtr> entry_commands;
+    for (const auto source : phase.entry_only) {
+      const auto token = entry_tokens_.find({loop.get(), source});
+      if (token == entry_tokens_.end()) {
+        AppendPair(source, destination, entry_commands, span);
+      } else {
+        INTERNAL_CHECK(!phase.guard_nonempty)
+            << "Internal error: unguarded parent capture for a skipped loop";
+        Wait(token->second, destination, entry_commands, span);
+      }
+    }
+    StmtPtr entry = std::make_shared<SeqStmts>(std::move(entry_commands), span);
     if (phase.guard_nonempty) {
       entry = std::make_shared<IfStmt>(MakeLt(loop->start_, loop->stop_, span), entry, std::nullopt,
                                        std::vector<VarPtr>{}, span);
@@ -280,6 +304,9 @@ class Insert : public IRMutator {
             StmtPtr phased = nullptr, StmtPtr record = nullptr, StmtPtr wait = nullptr,
             const std::vector<ConservativeGuardedService>& guarded = {}) {
     std::vector<StmtPtr> statements;
+    if (const auto records = entry_records_.find(cut.get()); records != entry_records_.end()) {
+      statements.insert(statements.end(), records->second.begin(), records->second.end());
+    }
     if (const auto recipe = As<SeqStmts>(retained)) {
       CHECK(!recipe->stmts_.empty()) << "Eventful child recipe has no whole invocation";
       statements.insert(statements.end(), recipe->stmts_.begin(), recipe->stmts_.end() - 1);

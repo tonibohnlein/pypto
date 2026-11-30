@@ -646,6 +646,126 @@ def test_steady_wait_does_not_capture_independent_pre_loop_store():
     assert (("payload", 5, "C"), ("payload", 6, "I")) in actual.order
 
 
+def _parent_capture_fixture(kind: str) -> ir.Function:
+    original = fixture()
+    alloc_x, alloc_z, alloc_y, load, read_x, store, ret = loop_fixture_parts(original)
+    span, index = original.span, ir.DataType.INDEX
+    count = ir.Var("count", ir.ScalarType(index), span)
+    group = ir.Var("group", count.type, span)
+    chunk = ir.Var("chunk", count.type, span)
+    x, y = alloc_x.var, alloc_y.var
+
+    def ci(value):
+        return ir.ConstInt(value, index, span)
+
+    def payload(name, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), span), span)
+
+    child_load = payload("buffer.load", *load.expr.args)
+    child_store = payload("buffer.store", x, *store.args[1:])
+    tail = [payload("buffer.store", y, *store.args[1:])] if kind == "relay" else []
+    child = ir.ForStmt(
+        chunk,
+        ci(0),
+        count if kind == "empty" else ci(3),
+        ci(1),
+        [],
+        ir.SeqStmts([child_load, child_store, *tail, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    definitions = [alloc_x, alloc_z, alloc_y]
+    fill_target = y
+    if kind == "overlap":
+        fill_target = ir.Var("x_alias", x.type, span)
+        definitions.append(ir.AssignStmt(fill_target, alloc_x.value, span))
+    fill = payload("buffer.full", ir.ConstFloat(0.0, ir.DataType.FP32, span), fill_target)
+    active = ir.Ne(group, ci(1), ir.DataType.BOOL, span)
+    work = ir.IfStmt(active, ir.SeqStmts([read_x, fill, child], span), None, [], span)
+    outer = ir.ForStmt(
+        group,
+        ci(0),
+        ci(3),
+        ci(1),
+        [],
+        ir.SeqStmts([work, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    return ir.Function(
+        "parent_capture",
+        [*zip(original.params, original.param_directions, strict=True), count],
+        original.return_types,
+        ir.SeqStmts([*definitions, load, outer, ret], span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+@pytest.mark.parametrize("kind", ["disjoint", "overlap", "relay", "empty"])
+def test_parent_capture_keeps_child_entry_consumption_and_original_debts(kind):
+    function = _parent_capture_fixture(kind)
+    program = ir.Program([function], "ParentCapture", function.span)
+    with passes.PassContext(
+        [], autosync_policy="conservative_prefix", autosync_disjoint_gm=True, enable_pypto_autosync=True
+    ):
+        logical = passes.optimize_sync()(passes.insert_sync()(program))
+        selected = passes.realize_sync()(program)
+    logical_owner = logical.get_function("parent_capture")
+    physical_owner = selected.get_function("parent_capture")
+    assert physical_owner.attrs["pypto_autosync"]
+    restored = ir.deserialize(ir.serialize(logical_owner))
+    assert isinstance(restored, ir.Function)
+    with passes.PassContext([], autosync_disjoint_gm=True):
+        baseline = testing.insert_conservative_prefixes(function)
+        replay = testing.lower_sync_schedule(restored, complete_invocation=True)["function"]
+
+    class CommandsAtCuts(ClosedCommands):
+        def __init__(self, owner, count):
+            super().__init__(owner, {3: count}, range(8))
+            self.direction = []
+
+        def physical(self, call):
+            kwargs = call.kwargs
+            if kwargs.get("src_pipe") == int(ir.PipeType.V) and kwargs.get("dst_pipe") == int(
+                ir.PipeType.MTE2
+            ):
+                self.direction.append((call.op.name, len(self.payloads)))
+            super().physical(call)
+
+    for count in (0, 1, 3) if kind == "empty" else (0,):
+        original, old, new, rebuilt = [
+            CommandsAtCuts(f, count) for f in (function, baseline, physical_owner, replay)
+        ]
+        for state in (original, old, new, rebuilt):
+            state.run()
+        assert original.payloads == old.payloads == new.payloads == rebuilt.payloads
+        assert new.direction == rebuilt.direction
+        n = count if kind == "empty" else 3
+        increment = 2 + n * (3 if kind == "relay" else 2)
+        for i, (_, _, reads, writes) in enumerate(original.payloads):
+            for j, (_, _, earlier_reads, earlier_writes) in enumerate(original.payloads[:i]):
+                if earlier_writes & (reads | writes) or earlier_reads & writes:
+                    assert (("payload", j, "C"), ("payload", i, "I")) in new.order
+                    assert (("payload", j, "C"), ("payload", i, "I")) in rebuilt.order
+        if not n:
+            # A reciprocal ACK can precede read_x. The skipped child must
+            # contribute no publication of its own.
+            assert all(cut in (1, 1 + increment) for _, cut in new.direction)
+            continue
+        for start in (1, 1 + increment):
+            fill, consumer = ("payload", start + 1, "C"), ("payload", start + 2, "I")
+            assert new.reuses and rebuilt.reuses
+            assert (("payload", start, "C"), consumer) in new.order
+            assert (fill, consumer) in old.order
+            assert ((fill, consumer) in new.order) == (kind != "disjoint")
+            assert ((fill, consumer) in rebuilt.order) == (kind != "disjoint")
+            set_cut = start + 1 if kind == "disjoint" else start + 2
+            assert (opname("system.set_flag"), set_cut) in new.direction
+            assert (opname("system.wait_flag"), start + 2) in new.direction
+
+
 def nested_loop_entry_fixture():
     source = fixture()
     alloc_x, alloc_z, _, load, read_x, store, ret = loop_fixture_parts(source)

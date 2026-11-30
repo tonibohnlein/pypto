@@ -52,6 +52,18 @@ parent proof credits earlier work on the source pipe and other pipes whose
 full prefix the child has already acquired at that cut. The child's internal
 waits and entry services keep their original positions.
 
+An entry-only wait on the first payload of a primitive loop can consume a
+prefix recorded earlier in its parent. For example, a child load may need the
+previous vector read to finish before overwriting its storage. A subsequent
+vector fill of disjoint storage can remain in flight. The plan identifies
+the parent record cut independently of the child's entry wait. Moving the
+record requires both cuts to execute together and the child to have a proved
+positive trip count whenever reached. Replay checks the prefix available at
+the record against all downstream demands on first entry, on backedges and
+through skipped paths. A possibly empty child keeps its guarded entry pair.
+Physical lowering can use the original pair if event allocation refuses the
+earlier record. [Loop entry regression](../../../../tests/ut/ir/transforms/test_conservative_sync_completions.py)
+
 For primitive loops, conservative analysis can distinguish entry from backedge visits at a write that reuses storage read by an incoming asynchronous pipe. It carries pending storage facts across skipped arms and zero-trip loops and uses the same physical footprint and slot overlap checks on both visits. An earlier delivery covers the reader only on the receiving pipe. A new read creates a new obligation. The solver checks all proposed guards together against the other payload demands before emitting a matched record and wait at the original write cut. It keeps the original services if the phase or resource proof fails. [Persistent lookahead regression](../../../../tests/ut/ir/transforms/test_tilelang_gemm_sync.py)
 
 When a repeated producer feeds different physical slots on the current and next visits, insertion can record each required source prefix at its producing cut. The qualification uses the analyzed access sites, canonical storage roots, and slot coordinates. A loop argument carries the next completion, and a skipped last prefetch produces a completed fact. Standalone lowering matches the actual token uses and reserves alternating directional IDs where a forward or reverse consumption spans a recurrence. The reverse handoff and forward record stay at their original cuts. A fill of an unused destination slot can issue early, with any previously relayed same-pipe completion delivered at its actual consumer. [Producer capture tests](../../../../tests/ut/ir/transforms/test_rotating_prefix_capture.py)
