@@ -738,6 +738,48 @@ void TestRepeatedGapDecision() {
   assert(!FactorCommandGap(different, work));
 }
 
+void TestExhaustiveCommandGuardsPreserveTheOrderedBody() {
+  using pypto::ir::sync::physical::ControlSequence;
+  using pypto::ir::sync::physical::FoldExhaustiveCommandGuards;
+  PhysicalSyncRealization work;
+  const auto span = Span::unknown();
+  const auto loop = MakeTestLoop("i", 5, 20, 3);
+  const auto arena = std::make_shared<GuardDomainArena>();
+  const auto axis = arena->RegisterLoopFrame({loop, 5, 5, 3, nullptr});
+  const auto guard = [&](int64_t first, int64_t end) {
+    return RadixBoxGuard::FromBox(arena, RadixBox{{AxisConstraint{axis, {first, end, 1}}}, {}});
+  };
+  const auto flag = [&](int id) {
+    return ControlCommand(MakeFlag("system.set_flag", PipeType::MTE2, PipeType::M, id), span, work);
+  };
+  const auto a = flag(0), b = flag(1), fence = flag(2);
+  const auto body = ControlSequence({a, b, a}, span, work);
+  const auto arm = [&](int64_t first, int64_t end, const ControlPtr& commands) {
+    return ControlBranch(guard(first, end), commands, std::nullopt, span, work);
+  };
+  const auto early = arm(1, 3, body), late = arm(3, 5, body);
+  const auto phase = guard(1, 5);
+  ControlForest exhaustive{early, late, fence};
+  FoldExhaustiveCommandGuards(exhaustive, phase, work);
+  assert((exhaustive == ControlForest{body, fence}));
+  ControlForest three_arms{early, arm(3, 4, body), arm(4, 5, body)};
+  FoldExhaustiveCommandGuards(three_arms, phase, work);
+  assert((three_arms == ControlForest{body}));
+  ControlForest missing_first{early, late};
+  FoldExhaustiveCommandGuards(missing_first, RadixBoxGuard::True(), work);
+  assert((missing_first == ControlForest{early, late}));
+
+  for (const auto& control :
+       {ControlForest{early, arm(2, 5, body)},                                        // Overlap.
+        ControlForest{early, arm(3, 5, ControlSequence({a, fence, a}, span, work))},  // Different ID.
+        ControlForest{early, arm(3, 5, ControlSequence({a, a, b}, span, work))},      // Different order.
+        ControlForest{early, fence, late}}) {                                         // Intervening command.
+    auto unchanged = control;
+    FoldExhaustiveCommandGuards(unchanged, phase, work);
+    assert(unchanged == control);
+  }
+}
+
 void TestLaunchBlockCommutationFence() {
   using pypto::ir::sync::physical::ControlSequence;
   PhysicalSyncRealization work;
@@ -984,6 +1026,7 @@ int main() {
   TestNormalizeNodesLatentBugAndNonAdjacent();
   TestScheduleCasesAndHashing();
   TestRepeatedGapDecision();
+  TestExhaustiveCommandGuardsPreserveTheOrderedBody();
   TestLaunchBlockCommutationFence();
   TestRefactorAAuditFixes();
   return 0;

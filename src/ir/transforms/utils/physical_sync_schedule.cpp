@@ -2133,16 +2133,19 @@ CandidateSchedule PrepareOrderPreservingBoundary(const CandidateSchedule& baseli
     PreparedSchedulePhase phase{first, end, 1, false, {}};
     auto& cuts = phase.visits.emplace_back(CopyScheduleCuts(guarded.visits.front()));
     const AxisAP range{first, end, 1};
+    const auto scope = RadixBoxGuard::FromBox(arena, RadixBox{{AxisConstraint{axis, range}}, {}});
     std::set<const PhysicalCuts*> seen;
     for (auto& [anchor, cut] : cuts) {
       if (!seen.insert(cut.get()).second) {
         continue;
       }
-      // Restrict the final guarded forest in place order. Normalizing a
-      // fresh forest after projection could commute independent commands
-      // whose guards now make that profitable, changing their source order.
+      // Project the guarded schedule in place. Projection can expose adjacent
+      // exhaustive arms. Fold only these identical bodies so the candidate
+      // retains the guarded schedule's literal command order.
       cut->before = RestrictForestAxis(cut->before, axis, range, arena, candidate.work);
       cut->after = RestrictForestAxis(cut->after, axis, range, arena, candidate.work);
+      FoldExhaustiveCommandGuards(cut->before, scope, candidate.work);
+      FoldExhaustiveCommandGuards(cut->after, scope, candidate.work);
     }
     phases.push_back(std::move(phase));
   }

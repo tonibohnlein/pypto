@@ -19,9 +19,11 @@ import pytest
 from pypto import ir, passes, testing
 
 from .sync_control_metrics import COMMANDS, statements, trace_control
-from .sync_physical_oracle import run_physical
+from .sync_matmul_cases import staged_fixture
+from .sync_physical_oracle import PhysicalExecution, checked_payload_calls, run_physical
 from .sync_qwen_prefill_cases import capture_qwen_projection
 from .test_autosync_switch import clone
+from .test_finite_sync_analysis import closure
 from .test_nested_sync_repetition import BOUNDS as NESTED_DMA_BOUNDS
 from .test_nested_sync_repetition import nested_fixture
 from .test_parameterized_token_sync import check, worker
@@ -394,6 +396,125 @@ def test_retained_projection_children_share_a_payload_growth_budget():
     assert {gap["loop"] for gap in schedule["parent_gaps"]}.issubset(labels)
     for block in (0, 7, 23):
         assert trace_control(before, {3: 1}, block).trace == trace_control(after, {3: 1}, block).trace
+
+
+def _nested_staged_matmul():
+    original = staged_fixture(3, start=3, step=2, n=160)
+    outer = next(stmt for stmt in original.body.stmts if isinstance(stmt, ir.ForStmt))
+    load_a, load_b, move_a, move_b, init, load_c, load_d, move_c, move_d, accumulate, loop_yield = (
+        outer.body.stmts
+    )
+    span, index = outer.span, ir.DataType.INDEX
+
+    def inner_counter(name):
+        return ir.Var(name, ir.ScalarType(index), span)
+
+    def inner_loop(counter, *payloads):
+        return ir.ForStmt(
+            counter,
+            ir.ConstInt(5, index, span),
+            ir.ConstInt(17, index, span),
+            ir.ConstInt(4, index, span),
+            [],
+            seq(*payloads, loop_yield),
+            [],
+            span,
+        )
+
+    def copy_payload(stmt, args=None):
+        call = stmt.expr
+        return ir.EvalStmt(ir.Call(call.op, call.args if args is None else args, call.type, span), span)
+
+    inner = inner_counter("inner")
+    first = ir.And(
+        init.condition,
+        ir.Eq(inner, ir.ConstInt(5, index, span), ir.DataType.BOOL, span),
+        ir.DataType.BOOL,
+        span,
+    )
+    repeated = ir.ForStmt(
+        outer.loop_var,
+        outer.start,
+        outer.stop,
+        outer.step,
+        [],
+        seq(
+            load_a,
+            load_b,
+            load_c,
+            load_d,
+            inner_loop(
+                inner,
+                move_a,
+                move_b,
+                ir.IfStmt(first, init.then_body, init.else_body, [], span),
+                copy_payload(move_c, [move_a.expr.args[0], move_c.expr.args[1]]),
+                copy_payload(move_d, [move_b.expr.args[0], move_d.expr.args[1]]),
+                accumulate,
+            ),
+            inner_loop(
+                inner_counter("second"),
+                copy_payload(move_a, [move_c.expr.args[0], move_a.expr.args[1]]),
+                copy_payload(move_b, [move_d.expr.args[0], move_b.expr.args[1]]),
+                copy_payload(init.else_body),
+                copy_payload(move_c),
+                copy_payload(move_d),
+                copy_payload(accumulate),
+            ),
+            loop_yield,
+        ),
+        [],
+        span,
+    )
+    return clone(
+        original, body=seq(*(repeated if stmt.same_as(outer) else stmt for stmt in original.body.stmts))
+    )
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_nested_nonunit_boundary_schedule_preserves_order_after_roundtrip(retain):
+    original = _nested_staged_matmul()
+    program = ir.Program([original], "NestedMatmul", original.span)
+    outer = next(stmt for stmt in original.body.stmts if isinstance(stmt, ir.ForStmt))
+    with passes.PassContext(
+        [],
+        enable_pypto_autosync=True,
+        autosync_disjoint_gm=True,
+        autosync_policy="conservative_prefix" if retain else "exact",
+    ):
+        children = passes.prepare_eventful_sync_children(original, [outer]) if retain else []
+        inserted = passes.insert_sync(eventful_children=children)(program)
+        logical = worker(passes.optimize_sync()(inserted), original.name)
+    replay_owner = ir.deserialize(ir.serialize(logical))
+    assert isinstance(replay_owner, ir.Function)
+
+    def replay(function):
+        _, payloads = checked_payload_calls(original, function)
+        vertices = [(i, kind) for i in range(len(payloads)) for kind in (False, True)]
+        state = PhysicalExecution(payloads, vertices, range(8))
+        state.execute(function.body, {})
+        assert state.payload_count == len(payloads)
+        assert not state.live
+        assert state.reuses
+        order = closure(state.vertices, state.edges)
+        assert all(pair in order for pair in state.reuses)
+        return state.handoffs, state.reuses
+
+    baseline = lower(logical, "guarded", complete_invocation=True)["function"]
+    expected = trace_control(baseline)
+    lifetimes = replay(baseline)
+    for owner in (logical, replay_owner):
+        result = lower(owner, "auto_boundary", complete_invocation=True)
+        assert selected(result)
+        assert all(
+            row["mode"] == "boundary" and row["loop"].startswith("retained[0]:") == retain
+            for row in selected(result)
+        )
+        physical = result["function"]
+        observed = trace_control(physical)
+        assert observed.trace == expected.trace
+        assert observed.counts["conditions"] < expected.counts["conditions"]
+        assert replay(physical) == lifetimes
 
 
 @pytest.mark.parametrize("count", [2, 7])

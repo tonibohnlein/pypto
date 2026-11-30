@@ -1402,6 +1402,16 @@ bool AreDisjointGuardsInScope(const RadixBoxGuard& a, const RadixBoxGuard& b, co
   return IntersectGuards(a_eff, b_eff).IsEmpty();
 }
 
+namespace {
+std::optional<RadixBoxGuard> UnionDisjointGuards(const RadixBoxGuard& a, const RadixBoxGuard& b) {
+  if (a.IsOpaque() || b.IsOpaque() || (a.Arena() && b.Arena() && a.Arena() != b.Arena()) ||
+      !IntersectGuards(a, b).IsEmpty()) {
+    return std::nullopt;
+  }
+  return UnionGuards(a, b);
+}
+}  // namespace
+
 bool AreComplementaryGuardsInScope(const RadixBoxGuard& a, const RadixBoxGuard& b,
                                    const RadixBoxGuard& scope) {
   if (a.IsOpaque() || b.IsOpaque() || scope.IsOpaque()) return false;
@@ -2862,9 +2872,8 @@ class CommandGuards {
           if (!SameNodeList(nodes[i].children, nodes[j].children)) continue;
           if (j > i + 1 && !CommutesAcross(nodes[i].guard, nodes[i].children, nodes, i + 1, j, scope))
             continue;
-          if (!AreDisjointGuardsInScope(nodes[i].guard, nodes[j].guard, scope)) continue;
-          const auto u_opt =
-              UnionGuards(IntersectGuards(scope, nodes[i].guard), IntersectGuards(scope, nodes[j].guard));
+          const auto u_opt = UnionDisjointGuards(IntersectGuards(scope, nodes[i].guard),
+                                                 IntersectGuards(scope, nodes[j].guard));
           if (!u_opt) continue;
           const RadixBoxGuard u_simp = SimplifyGuardGiven(*u_opt, scope);
           if (EquivalentGuardsInScope(u_simp, RadixBoxGuard::True(), scope)) {
@@ -4381,6 +4390,62 @@ void FactorCommandPhases(ControlForest& forest, size_t control_growth_limit, Phy
 ControlForest ShareCommandGuards(const ControlForest& commands, PhysicalSyncRealization& work, bool endpoint,
                                  bool pair_else_branches, const RadixBoxGuard& scope) {
   return CommandGuards().Build(commands, work, endpoint, pair_else_branches, scope);
+}
+
+void FoldExhaustiveCommandGuards(ControlForest& forest, const RadixBoxGuard& scope,
+                                 PhysicalSyncRealization& work) {
+  const auto is_arm = [](const ControlPtr& node) {
+    return !node->command && !node->guard.IsTautology() && !node->guard.IsOpaque() &&
+           node->alternative.empty();
+  };
+  ControlForest result;
+  bool changed = false;
+  for (auto first = forest.begin(); first != forest.end();) {
+    auto next = first + 1;
+    if (is_arm(*first)) {
+      auto covered = IntersectGuards(scope, (*first)->guard);
+      // An analytical guard can represent at most this many boxes. Bound
+      // the number of arms inspected even if their union compresses early.
+      for (size_t arms = 1; next != forest.end() && arms < RadixBoxGuard::kMaxGuardBoxes; ++arms, ++next) {
+        ++work.schedule_descriptor_visits;
+        if (!is_arm(*next) ||
+            !std::equal((*first)->body.begin(), (*first)->body.end(), (*next)->body.begin(),
+                        (*next)->body.end(),
+                        [](const ControlPtr& lhs, const ControlPtr& rhs) { return SameControl(lhs, rhs); })) {
+          break;
+        }
+        const auto combined = UnionDisjointGuards(covered, IntersectGuards(scope, (*next)->guard));
+        if (!combined) {
+          break;
+        }
+        covered = *combined;
+        if (!EquivalentGuardsInScope(covered, RadixBoxGuard::True(), scope)) {
+          continue;
+        }
+        // Each visit executes exactly one identical body. Keep every command
+        // in that body, with its original order and multiplicity.
+        const CaseCodeSize before(ControlForest(first, next + 1), scope);
+        const CaseCodeSize after((*first)->body, scope);
+        work.schedule_inspected_descriptors += before.statements + after.statements;
+        work.schedule_inspected_expressions += before.expressions + after.expressions;
+        if (after.commands <= before.commands && after.guards < before.guards &&
+            after.expressions <= before.expressions && after.statements <= before.statements) {
+          result.insert(result.end(), (*first)->body.begin(), (*first)->body.end());
+          work.shared_composed_guard_sites += before.guards - after.guards;
+          changed = true;
+          first = next;
+        }
+        break;
+      }
+    }
+    if (first != next) {
+      result.push_back(*first);
+    }
+    ++first;
+  }
+  if (changed) {
+    forest = std::move(result);
+  }
 }
 
 }  // namespace physical

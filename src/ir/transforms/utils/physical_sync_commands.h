@@ -344,6 +344,9 @@ void FlattenControlSequence(const ControlPtr& node, ControlForest& commands, Phy
 ControlForest ShareCommandGuards(const ControlForest& commands, PhysicalSyncRealization& work,
                                  bool endpoint = true, bool pair_else_branches = true,
                                  const RadixBoxGuard& scope = RadixBoxGuard::True());
+// Replace contiguous disjoint, exhaustive arms of the same ordered body.
+void FoldExhaustiveCommandGuards(ControlForest& forest, const RadixBoxGuard& scope,
+                                 PhysicalSyncRealization& work);
 // Share a repeated decision across a single intervening command in a gap
 // with no payload. Every path retains its literal command sequence.
 bool FactorCommandGap(ControlForest& normalized, PhysicalSyncRealization& work);
