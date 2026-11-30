@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
@@ -165,6 +166,9 @@ struct OperatorConfig {
   // into the layout used by the mutable result and its aliases.
   std::optional<LayoutSpec> local_vec_load_layout = std::nullopt;
 
+  // Portion of op_cost_cycles paid on each invocation even on an L2 reread.
+  double issue_cycles = 0.0;
+  [[nodiscard]] double RepeatedCost(int64_t invocations, double effective_invocations) const;
   [[nodiscard]] LayoutSpec ExecutionInputLayout(size_t index) const;
 
   bool operator==(const OperatorConfig& other) const;
@@ -186,6 +190,8 @@ struct OperationNode {
   std::vector<OperatorConfig> configs;
   // Per forward, across the projected matrices and devices that can read them.
   std::optional<double> projected_mte2_source_bytes = std::nullopt;
+  // Present for Mat loads whose transferred partition differs from the allocated tile.
+  std::optional<int64_t> mte2_partition_bytes = std::nullopt;
 };
 
 /// Calibratable analytical cost model for GM, L1 (`Mat`), UB (`Vec`), and L0 (`Left`/`Right`/`Acc`).
@@ -200,11 +206,11 @@ struct LayoutCostModel {
   [[nodiscard]] const backend::Backend* GetBackend() const { return backend_; }
   [[nodiscard]] bool IsA5() const { return is_a5_; }
 
-  double mte2_nz2nz_bytes_per_cycle = 123.0;
-  double mte2_nd2nz_bytes_per_cycle = 77.0;
-  double mte2_nd2nz_contiguous_bytes_per_cycle = 102.0;
-  double mte2_nd2nz_row_penalty_cycles = 0.0;
-  double mte2_nd2nz_sub512b_penalty_cycles = 2.5;
+  // A calibration experiment can replace the target coefficients without changing legality.
+  std::optional<backend::GmToMatCostModel> gm_to_mat_override;
+  [[nodiscard]] const backend::GmToMatCostModel& GmToMatCosts() const {
+    return gm_to_mat_override ? *gm_to_mat_override : gm_to_mat_costs_;
+  }
   double mte2_l2_reread_discount = 0.30;
   double mte2_vec_bytes_per_cycle = 192.0;
   double mte2_vec_strided_bytes_per_cycle = 96.0;
@@ -240,23 +246,28 @@ struct LayoutCostModel {
 
   void ValidateUseHorizon() const;
   [[nodiscard]] int64_t GmAccessGranularityBytes() const;
-  [[nodiscard]] bool SupportsWideNzMatLoad() const;
+  [[nodiscard]] backend::NzMatLoadEncoding GetNzMatLoadEncoding() const;
 
   [[nodiscard]] bool SupportsAccNzStoreColumns(int64_t columns) const;
   [[nodiscard]] bool SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const;
   [[nodiscard]] double EstimateVbrcbCost(int64_t rows) const;
 
-  [[nodiscard]] bool IsValidLoadConfig(const ValueNode& src_node, const ValueNode& dst_node,
-                                       const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
+  struct LoadPlan {
+    double cycles;
+    std::string transfer;
+    double issue_cycles = 0.0;
+  };
+  [[nodiscard]] std::optional<LoadPlan> PlanLoad(const ValueNode& source, const ValueNode& tile,
+                                                 const LayoutSpec& source_layout,
+                                                 const LayoutSpec& tile_layout,
+                                                 std::optional<backend::NzMatLoadWindow> nz_window) const;
   [[nodiscard]] bool IsValidVecStoreConfig(const ValueNode& src_node, const ValueNode& dst_node,
                                            const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
   [[nodiscard]] bool IsValidMoveConfig(const ValueNode& src_node, const ValueNode& dst_node,
                                        const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
 
-  [[nodiscard]] double EffectiveMte2LoadMultiplier(double source_bytes, const ValueNode& dst_node,
+  [[nodiscard]] double EffectiveMte2LoadMultiplier(double source_bytes, double partition_bytes,
                                                    double per_run_inv) const;
-  [[nodiscard]] double EstimateLoadCost(const ValueNode& src_node, const ValueNode& dst_node,
-                                        const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
   [[nodiscard]] double EstimateMoveCost(const ValueNode& src_node, const ValueNode& dst_node,
                                         const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
   [[nodiscard]] double EstimateMatmulCost(const ValueNode& lhs_node, const ValueNode& rhs_node,
@@ -273,8 +284,13 @@ struct LayoutCostModel {
                                               const LayoutSpec& dst_layout) const;
 
  private:
+  [[nodiscard]] bool IsValidLoadConfig(const ValueNode& src_node, const ValueNode& dst_node,
+                                       const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
+
   // A standalone, unconfigured model retains the conservative NZ legality rule.
   const backend::Backend* backend_ = nullptr;
+  backend::GmToMatCostModel gm_to_mat_costs_;
+  backend::NzMatLoadEncoding nz_mat_load_encoding_ = backend::NzMatLoadEncoding::Gap16;
   bool is_a5_ = false;
   backend::L0CostModel l0_costs_;
 };

@@ -256,7 +256,12 @@ bool OperatorConfig::operator==(const OperatorConfig& other) const {
   return op_id == other.op_id && op_name == other.op_name && input_layouts == other.input_layouts &&
          output_layout == other.output_layout && op_cost_cycles == other.op_cost_cycles &&
          notes == other.notes && local_vec_conversions == other.local_vec_conversions &&
-         local_vec_load_layout == other.local_vec_load_layout;
+         local_vec_load_layout == other.local_vec_load_layout && issue_cycles == other.issue_cycles;
+}
+
+double OperatorConfig::RepeatedCost(int64_t invocations, double effective_invocations) const {
+  return effective_invocations * op_cost_cycles +
+         (static_cast<double>(invocations) - effective_invocations) * issue_cycles;
 }
 
 LayoutSpec OperatorConfig::ExecutionInputLayout(size_t index) const {
@@ -278,15 +283,15 @@ void LayoutCostModel::SetBackend(const backend::Backend& target) {
   const auto& spec = target.RequireExtension<backend::AscendTargetSpec>();
   is_a5_ = spec.toolchain.pto_target_arch == "a5";
   l0_costs_ = handler->GetL0CostModel();
+  gm_to_mat_costs_ = spec.layout.gm_to_mat_costs;
+  nz_mat_load_encoding_ = spec.layout.nz_mat_load_encoding;
 }
 
 int64_t LayoutCostModel::GmAccessGranularityBytes() const {
   return backend_ ? backend_->GetHandler()->GetGmAccessGranularityBytes() : 512;
 }
 
-bool LayoutCostModel::SupportsWideNzMatLoad() const {
-  return backend_ && backend_->RequireExtension<backend::AscendTargetSpec>().layout.supports_wide_nz_mat_load;
-}
+backend::NzMatLoadEncoding LayoutCostModel::GetNzMatLoadEncoding() const { return nz_mat_load_encoding_; }
 
 bool LayoutCostModel::SupportsAccNzStoreColumns(int64_t columns) const {
   return columns > 0 && columns <= backend::GetAscend910L0Spec().acc_to_nz_gm_store_max_cols;
@@ -324,19 +329,8 @@ bool LayoutCostModel::IsValidLoadConfig(const ValueNode& src_node, const ValueNo
     if (src_layout == src_node.current_layout && src_node.admissible_layouts.size() == 1) {
       return dst_layout == dst_node.current_layout;
     }
-    if (src_layout == LayoutSpec::NZ()) {
-      if (!IsNzCompatibleShape(dst_node.shape, dst_node.dtype)) {
-        return false;
-      }
-      const int c0 = C0Elements(dst_node.dtype);
-      if (c0 > 0 && dst_node.shape.size() >= 2 && src_node.shape.size() >= 2) {
-        const int64_t col_blocks = dst_node.shape.back() / c0;
-        const int64_t gap =
-            src_node.shape[src_node.shape.size() - 2] - dst_node.shape[dst_node.shape.size() - 2];
-        if (!SupportsWideNzMatLoad() && col_blocks > 1 && gap > 65535) {
-          return false;
-        }
-      }
+    if (src_layout == LayoutSpec::NZ() && !IsNzCompatibleShape(dst_node.shape, dst_node.dtype)) {
+      return false;
     }
     return (src_layout == LayoutSpec::ND() || src_layout == LayoutSpec::NZ()) &&
            (dst_layout == dst_node.current_layout);
@@ -420,49 +414,66 @@ bool LayoutCostModel::IsValidMoveConfig(const ValueNode& src_node, const ValueNo
   return true;
 }
 
-double LayoutCostModel::EffectiveMte2LoadMultiplier(double source_bytes, const ValueNode& dst_node,
+double LayoutCostModel::EffectiveMte2LoadMultiplier(double source_bytes, double partition_bytes,
                                                     double per_run_inv) const {
   if (per_run_inv <= 1.0 || mte2_l2_reread_discount >= 1.0) {
     return 1.0;
   }
-  const double tile_b = static_cast<double>(dst_node.ByteSize());
-  const double load_b = per_run_inv * tile_b;
+  const double load_b = per_run_inv * partition_bytes;
   if (load_b <= source_bytes || load_b <= 0.0) {
     return 1.0;
   }
   return (source_bytes + mte2_l2_reread_discount * (load_b - source_bytes)) / load_b;
 }
 
-double LayoutCostModel::EstimateLoadCost(const ValueNode& src_node, const ValueNode& dst_node,
-                                         const LayoutSpec& src_layout,
-                                         const LayoutSpec& /*dst_layout*/) const {
-  const double total_bytes = static_cast<double>(dst_node.ByteSize());
-  if (dst_node.memory_space == MemorySpace::Mat) {
-    if (src_layout == LayoutSpec::NZ()) {
-      return total_bytes / mte2_nz2nz_bytes_per_cycle;
-    }
-    const int64_t rows = dst_node.shape.size() >= 2 ? dst_node.shape[dst_node.shape.size() - 2] : 1;
-    const int64_t cols = !dst_node.shape.empty() ? dst_node.shape.back() : 1;
-    const int64_t parent_cols = !src_node.shape.empty() ? src_node.shape.back() : cols;
-    const int bpe = DTypeByteWidth(dst_node.dtype);
-    const int64_t row_bytes = cols * bpe;
-    const double gran_b = static_cast<double>(std::max<int64_t>(1, GmAccessGranularityBytes()));
-    const bool strided = cols < parent_cols;
-    const double nd_bw = strided
-                             ? mte2_nd2nz_bytes_per_cycle
-                             : std::max(mte2_nd2nz_bytes_per_cycle, mte2_nd2nz_contiguous_bytes_per_cycle);
-    const int c0 = C0Elements(dst_node.dtype);
-    const int64_t col_blocks = std::max<int64_t>(1, (cols + c0 - 1) / c0);
-    const double sub512_penalty =
-        strided
-            ? static_cast<double>(rows) * std::max(0.0, (gran_b - static_cast<double>(row_bytes)) / gran_b) *
-                  mte2_nd2nz_sub512b_penalty_cycles
-            : 0.0;
-    return total_bytes / nd_bw + static_cast<double>(rows * col_blocks) * mte2_nd2nz_row_penalty_cycles +
-           sub512_penalty;
+std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
+    const ValueNode& source, const ValueNode& tile, const LayoutSpec& source_layout,
+    const LayoutSpec& tile_layout, std::optional<backend::NzMatLoadWindow> nz_window) const {
+  if (!IsValidLoadConfig(source, tile, source_layout, tile_layout)) return std::nullopt;
+  double matrices = 1;
+  for (size_t i = 0; i + 2 < tile.shape.size(); ++i) matrices *= tile.shape[i];
+  if (source_layout == LayoutSpec::NZ() && tile.memory_space == MemorySpace::Mat) {
+    if (!nz_window || tile.shape.size() < 2) return std::nullopt;
+    const auto instructions = backend::NzMatLoadInstructions(GetNzMatLoadEncoding(), *nz_window);
+    if (!instructions) return std::nullopt;
+    // The batch dimensions repeat the PTO load once per matrix. For a
+    // symbolic valid row count the nominal tile height bounds the payload.
+    const auto rows = nz_window->valid_rows ? nz_window->valid_rows : tile.shape[tile.shape.size() - 2];
+    const double bytes = matrices * rows * nz_window->column_blocks * 32;
+    const double issue_cycles = matrices * (*instructions - 1) * GmToMatCosts().nz_extra_burst_cycles;
+    return LoadPlan{bytes / GmToMatCosts().nz_bytes_per_cycle + issue_cycles,
+                    *instructions == 1 ? "NZ2NZ" : "NZ2NZ split bursts", issue_cycles};
   }
-  return EstimateVecGmTransferCost(*this, dst_node, src_node, src_layout, mte2_vec_bytes_per_cycle,
-                                   mte2_vec_strided_bytes_per_cycle);
+  if (tile.memory_space != MemorySpace::Mat) {
+    const double cycles = EstimateVecGmTransferCost(
+        *this, tile, source, source_layout, mte2_vec_bytes_per_cycle, mte2_vec_strided_bytes_per_cycle);
+    if (source_layout == LayoutSpec::NZ()) return LoadPlan{cycles, "NZ2NZ"};
+    if (source_layout == LayoutSpec::DN()) return LoadPlan{cycles, "DN2CM"};
+    return LoadPlan{cycles, "ND2RM"};
+  }
+
+  const int64_t rows = tile.shape.size() >= 2 ? tile.shape[tile.shape.size() - 2] : 1;
+  const int64_t cols = !tile.shape.empty() ? tile.shape.back() : 1;
+  const int64_t parent_cols = !source.shape.empty() ? source.shape.back() : cols;
+  const int bpe = DTypeByteWidth(tile.dtype);
+  const int64_t row_bytes = cols * bpe;
+  const double gran_b = static_cast<double>(std::max<int64_t>(1, GmAccessGranularityBytes()));
+  const bool strided = cols < parent_cols;
+  const double nd_bw =
+      strided ? GmToMatCosts().nd_bytes_per_cycle
+              : std::max(GmToMatCosts().nd_bytes_per_cycle, GmToMatCosts().nd_contiguous_bytes_per_cycle);
+  const int c0 = C0Elements(tile.dtype);
+  const int64_t col_blocks = std::max<int64_t>(1, (cols + c0 - 1) / c0);
+  const double sub512_penalty = strided
+                                    ? static_cast<double>(rows) *
+                                          std::max(0.0, (gran_b - static_cast<double>(row_bytes)) / gran_b) *
+                                          GmToMatCosts().nd_short_row_penalty_cycles
+                                    : 0.0;
+  const double cycles =
+      static_cast<double>(tile.ByteSize()) / nd_bw +
+      matrices *
+          (static_cast<double>(rows) * col_blocks * GmToMatCosts().nd_row_penalty_cycles + sub512_penalty);
+  return LoadPlan{cycles, source_layout == LayoutSpec::DN() ? "DN2ZN" : "ND2NZ"};
 }
 
 double LayoutCostModel::EstimateMoveCost(const ValueNode& src_node, const ValueNode& dst_node,
@@ -690,7 +701,9 @@ double OperatorCostMultiplier(const LayoutProblemInstance& instance, const Opera
                                  static_cast<double>(std::max<int64_t>(1, instance.cost_model.expected_uses));
       const double source_bytes =
           op.projected_mte2_source_bytes.value_or(static_cast<double>(src_val->ByteSize()));
-      load_scale = instance.cost_model.EffectiveMte2LoadMultiplier(source_bytes, *dst_val, per_run_inv);
+      const auto partition_bytes = op.mte2_partition_bytes ? *op.mte2_partition_bytes : dst_val->ByteSize();
+      load_scale =
+          instance.cost_model.EffectiveMte2LoadMultiplier(source_bytes, partition_bytes, per_run_inv);
     }
   }
   return static_cast<double>(op.invocations) * load_scale;
@@ -758,6 +771,10 @@ static CostBreakdown EvaluateAssignmentImpl(const LayoutProblemInstance& instanc
       throw pypto::ValueError("Operation '" + op.op_id + "' has no legal configurations");
     }
     const OperatorConfig* chosen_cfg = nullptr;
+    const double effective_invocations = OperatorCostMultiplier(instance, op);
+    const auto repeated_cost = [&](const OperatorConfig* cfg) {
+      return cfg->RepeatedCost(op.invocations, effective_invocations);
+    };
     auto cfg_it = assignment.op_configs.find(op.op_id);
     if (cfg_it != assignment.op_configs.end()) {
       auto match_it = std::find(op.configs.begin(), op.configs.end(), cfg_it->second);
@@ -802,13 +819,13 @@ static CostBreakdown EvaluateAssignmentImpl(const LayoutProblemInstance& instanc
         }
       }
       chosen_cfg = *std::min_element(matching.begin(), matching.end(),
-                                     [](const OperatorConfig* a, const OperatorConfig* b) {
-                                       return a->op_cost_cycles < b->op_cost_cycles;
+                                     [&](const OperatorConfig* a, const OperatorConfig* b) {
+                                       return repeated_cost(a) < repeated_cost(b);
                                      });
     }
 
     resolved_configs[op.op_id] = *chosen_cfg;
-    const double cost = OperatorCostMultiplier(instance, op) * chosen_cfg->op_cost_cycles;
+    const double cost = repeated_cost(chosen_cfg);
     per_op_costs[op.op_id] = cost;
     op_cost_total += cost;
     produced_layout[op.output] = chosen_cfg->output_layout;

@@ -2261,8 +2261,8 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
       }
       check_admissible(op.output, cfg.output_layout);
 
-      op_info.costs.push_back(
-          RequireFiniteNonNegative(cost_mult * cfg.op_cost_cycles, "Cost of '" + op.op_id + "'"));
+      op_info.costs.push_back(RequireFiniteNonNegative(cfg.RepeatedCost(op.invocations, cost_mult),
+                                                       "Cost of '" + op.op_id + "'"));
       op_info.incompatible_configs.push_back(instance_.forbid_unmaterializable_gm_conversions &&
                                              HasIncompatibleJoinLayouts(cfg));
       const int out_lay_idx = values_[out_vid].FindLayoutIndex(cfg.output_layout);

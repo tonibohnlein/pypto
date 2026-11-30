@@ -60,6 +60,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/vec_nz_store.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/nz_mat_load_window.h"
 
 namespace pypto {
 namespace ir {
@@ -169,57 +170,6 @@ bool IsWholeTensorFlatten(const CallPtr& op) {
     logical_elements *= extent->value_;
   }
   return logical_elements == flat_extent->value_;
-}
-
-/// Positions in a blocked NZ shape ``[B, C/c0, R/16, 16, c0]``.
-constexpr size_t kNzColumnBlockDim = 1;
-constexpr size_t kNzRowFractalDim = 2;
-
-/// Largest inter-burst source gap the strided GM->L1 copy can encode: its
-/// ``srcStride`` operand is a 16-bit field counting 32-byte blocks.
-constexpr int64_t kNzMaxGmGapBlocks = 65535;
-
-/// Without a backend guarantee for wide NZ Mat loads, require the source gap
-/// to fit the conservative 16-bit DMA encoding.
-/// In a dense NZ view one logical row occupies one 32-byte block per C0.
-void CheckNzGmGapFitsBurstStride(const std::vector<ExprPtr>& blocked_shape, const ExprPtr& blocked_partition,
-                                 const Span& span) {
-  auto sizes = As<MakeTuple>(blocked_partition);
-  INTERNAL_CHECK_SPAN(sizes && sizes->elements_.size() == tensor_view_semantics::kNzBlockedRank, span)
-      << "Internal error: the blocked tile.load partition must be a rank-"
-      << tensor_view_semantics::kNzBlockedRank << " MakeTuple";
-  INTERNAL_CHECK_SPAN(blocked_shape.size() == tensor_view_semantics::kNzBlockedRank, span)
-      << "Internal error: the NZ tensor shape must be blocked before the GM gap check";
-
-  // ``BlockNzShape`` rejects a dynamic ``shape[-2]`` on the tensor, so its
-  // row-fractal extent is a constant. The loaded extent is dynamic when a
-  // valid_shape narrows a ragged last tile; the gap only grows as fewer rows
-  // load, so the proof takes the worst case -- nothing loaded -- and a load that
-  // fits then fits for every run-time width.
-  auto whole = As<ConstInt>(blocked_shape[kNzRowFractalDim]);
-  INTERNAL_CHECK_SPAN(whole, span)
-      << "Internal error: the blocked NZ tensor row-fractal extent must be static";
-  auto loaded = As<ConstInt>(sizes->elements_[kNzRowFractalDim]);
-
-  // ``TLoadGm2L1Nz2nz`` passes the load's column-block extent as ``nBurst``,
-  // and the DMA applies ``gmGap`` only when stepping from one burst to the
-  // next. At one burst the field is never read, so the truncation cannot reach
-  // any source address and the load is correct however large the gap is.
-  // Confirmed on device: the 65536-block gap that corrupts a two-column-block
-  // load returns bit-exact data at one (pto-isa tload_gm2mat ST, NZ int16
-  // 1_1_8_16_16 / 1_1_4104_16_16).
-  auto column_blocks = As<ConstInt>(sizes->elements_[kNzColumnBlockDim]);
-  INTERNAL_CHECK_SPAN(column_blocks, span)
-      << "Internal error: the blocked NZ column-block extent must be static";
-  if (column_blocks->value_ <= 1) return;
-
-  const int64_t whole_rows = whole->value_ * tensor_view_semantics::kNzFractalRow;
-  const int64_t loaded_rows = loaded ? loaded->value_ * tensor_view_semantics::kNzFractalRow : 0;
-  const int64_t gap = whole_rows - loaded_rows;
-  CHECK_SPAN(gap <= kNzMaxGmGapBlocks, span)
-      << "NZ layout: the multi-burst tile.load requires a GM row gap of " << gap
-      << " 32-byte blocks, exceeding the 16-bit stride supported for this target."
-      << " Load more rows per tile or keep the weight in ND.";
 }
 
 /// Rewrite the elements of a ``MakeTuple`` coordinate argument into blocked NZ
@@ -645,9 +595,13 @@ class BlockNzMutator : public IRMutator {
     // larger gap than shapes alone would suggest.
     const auto* target_backend = GetConfiguredBackend();
     const auto* spec = target_backend ? target_backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
-    if (!spec || !spec->layout.supports_wide_nz_mat_load) {
-      CheckNzGmGapFitsBurstStride(tensor_type->shape_, args.size() >= 4 ? args[3] : args[2], op->span_);
-    }
+    const auto encoding = spec ? spec->layout.nz_mat_load_encoding : backend::NzMatLoadEncoding::Gap16;
+    const auto window = NzLoadWindow(tensor_type, As<MakeTuple>(args.size() >= 4 ? args[3] : args[2]));
+    CHECK_SPAN(window, op->span_) << "NZ layout: invalid source shape or load partition";
+    CHECK_SPAN(backend::NzMatLoadInstructions(encoding, *window).has_value(), op->span_)
+        << "NZ layout: the multi-burst tile.load requires a GM row gap of "
+        << window->parent_rows - window->valid_rows << " 32-byte blocks, unsupported for this target."
+        << " Load more rows per tile or keep the weight in ND.";
     return args;
   }
 
