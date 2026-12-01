@@ -47,6 +47,27 @@ static pair suffices without a return acknowledgment. A binding refusal leaves
 the original demand certificate available in the audit.
 [Analysis and export](../../../../src/ir/transforms/utils/exact_sync_chain.cpp)
 
+The exact structured chain extends this certificate to guarded sequences and
+forward sequential loops. It qualifies DMA and scalar payloads using bytes
+that the selected implementation must touch in placed Vec memory. At each
+payload, every possible preceding effect needs an overlapping byte and at
+least one writer. Analysis retains the incoming alternatives through skipped
+arms and zero-trip loops, and includes the last effects of nonempty visits at
+each loop entry. Per pipe and access mode, the interval with the smallest
+end and the interval with the largest start suffice to prove overlap with
+every possible predecessor. Consecutive scalar payloads can use qualified
+native scalar order. A failed adjacency proof leaves the other synchronization
+routes available.
+
+The exported plan carries the last executed pipe through ordinary branch
+results and loop arguments. At each payload, it issues a record and wait
+from the actual preceding pipe only when crossing pipes. The commands are
+together at the consumer cut, where the execution of that consumer is already
+known. Lowering checks the matched commands, the native resource claims and
+the order from each consuming wait to the next publication before sharing a
+directional event ID. Both logical export and physical binding retain their
+own refusal stages. [Structured analysis and export](../../../../src/ir/transforms/utils/exact_structured_sync_chain.cpp)
+
 For a qualified nested A2/A3 vector loop, the parent can request the last reader
 of a fixed local byte slot on one pipe before an overwrite from a different
 pipe. The child supports a zero-based unit-stride loop with a constant-period

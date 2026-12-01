@@ -132,9 +132,12 @@ def test_exact_local_chain_is_independent_of_gm_alias_and_event_binding():
         refused = testing.audit_ordinary_sync(program, original.name, bind_physical=True, eligible_ids=[])
     assert report["attempts"][-1]["candidate"] == "exact local chain", report["attempts"]
     assert report["attempts"][-1]["stage"] == "ready", report["attempts"]
-    attempt = refused["attempts"][-1]
+    attempt = next(item for item in refused["attempts"] if item["candidate"] == "exact local chain")
     assert (attempt["candidate"], attempt["stage"]) == ("exact local chain", "physical binding")
     assert attempt["mathematics"] is not None and attempt["logical"] is not None
+    for item in refused["attempts"]:
+        if item["candidate"] == "exact structured chain" and item["mathematics"] is not None:
+            assert item["stage"] == "physical binding" and item["logical"] is not None
     assert not refused["function"].attrs["pypto_autosync"]
     ir.assert_structural_equal(refused["function"].body, original.body)
     for bases in (None, {0: 0, 2: 0}, {0: 0, 2: 32}):

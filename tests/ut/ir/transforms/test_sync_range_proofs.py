@@ -166,8 +166,13 @@ def test_unknown_and_wrapping_callers_remain_unproved(unknown, overflow, missing
     with passes.PassContext([], enable_pypto_autosync=True, autosync_disjoint_gm=True):
         output = passes.realize_sync()(program)
     actual = next(f for f in output.functions.values() if f.name == function.name)
-    assert not dict(actual.attrs).get("pypto_autosync", False)
-    ir.assert_structural_equal(actual.body, function.body)
+    # The placed-coordinate proof still lacks the caller bound. The load and
+    # store share the entire local tile, so their exact order is independent
+    # of both GM coordinates and of the external allocation size.
+    assert actual.attrs["autosync_analysis_policy"] == "exact_structured_chain"
+    assert actual.attrs["pypto_autosync"]
+    for rows, offset in [(32, 0), (128, 16)]:
+        run_physical(function, actual, range(6), parameters={1: offset, 3: rows})
 
 
 @pytest.mark.ptoas_compile

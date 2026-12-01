@@ -30,7 +30,8 @@ struct OrdinarySyncAttempt {
   std::string candidate;
   OrdinarySyncStage stage = OrdinarySyncStage::Analysis;
   std::string reason;
-  std::variant<std::monostate, sync::CompactSyncResult, sync::SyncInvocationAnalysis, sync::ExactSyncChain>
+  std::variant<std::monostate, sync::CompactSyncResult, sync::SyncInvocationAnalysis, sync::ExactSyncChain,
+               sync::ExactStructuredSyncChain>
       mathematics;
   FunctionPtr logical;
 };

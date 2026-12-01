@@ -665,19 +665,27 @@ bool NeedsLocalBarrier(FunctionType core, PipeType pipe, bool scalar_serial) {
   return RequireLocalSyncBarrier(pipe, core) != nullptr;
 }
 
-bool HasExactChainRecurrence(const FunctionPtr& owner, const Discover& discovered) {
+enum class ChainBanks { Unproven, PerTransaction, SharedByDirection };
+
+ChainBanks ProveChainBanks(const FunctionPtr& owner, const Discover& discovered) {
   if (!owner->HasAttr(kAttrAutosyncAnalysisPolicy) ||
-      owner->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) != kExactLocalChainPolicy ||
       !discovered.children.empty() || !discovered.local.empty()) {
-    return false;
+    return ChainBanks::Unproven;
   }
+  const auto policy = owner->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy);
+  if (policy != kExactLocalChainPolicy && policy != kExactStructuredChainPolicy) return ChainBanks::Unproven;
   std::vector<ExactSyncChainTokenPair> pairs;
   pairs.reserve(discovered.one_way.size());
   for (const auto& transaction : discovered.one_way) {
     pairs.push_back({transaction.record_cut.get(), transaction.wait_cut.get(), transaction.source,
                      transaction.destination});
   }
-  return ProveExactSyncChainTokenRecurrence(owner, pairs);
+  if (policy == kExactStructuredChainPolicy) {
+    return ProveStructuredSyncChainRecurrence(owner, pairs) ? ChainBanks::SharedByDirection
+                                                           : ChainBanks::Unproven;
+  }
+  return ProveExactSyncChainTokenRecurrence(owner, pairs) ? ChainBanks::PerTransaction
+                                                         : ChainBanks::Unproven;
 }
 
 class Assignment {
@@ -686,10 +694,9 @@ class Assignment {
   // independently of their lane assignment. Retained children use the same
   // decision before the parent plans its entry protocols.
   static size_t PlanOneWayClosure(const FunctionPtr& owner, Discover& discovered,
-                                  const SyncControlRangeProver& prover) {
-    if (HasExactChainRecurrence(owner, discovered)) {
-      // The proof closes each original transaction's recurrence. Leave the
-      // cross-site reach masks empty, so same-direction sites get distinct IDs.
+                                  const SyncControlRangeProver& prover, ChainBanks banks) {
+    if (banks != ChainBanks::Unproven) {
+      // The certificate closes the recurrence at every original transaction.
       for (auto& transaction : discovered.one_way) {
         transaction.needs_return_ack = false;
         transaction.loop_pre_reach = 0;
@@ -833,7 +840,8 @@ class Assignment {
     }
     native_exclusions_ = reservations_;
 
-    suffix_visits_ = PlanOneWayClosure(owner, discovered, prover);
+    const auto chain_banks = ProveChainBanks(owner, discovered);
+    suffix_visits_ = PlanOneWayClosure(owner, discovered, prover, chain_banks);
 
     // Allocate directional IDs for all 1-way transactions (both 2-cmd and 4-cmd fallback),
     // tracking in-flight lifetimes so concurrent operations never share a flag ID and
@@ -1297,7 +1305,20 @@ class Assignment {
         return;
       }
     };
-    allocate_walk(owner->body_);
+    if (chain_banks == ChainBanks::SharedByDirection) {
+      // On every path the previous consuming wait is issued on the next
+      // publishing pipe. That order composes through arbitrarily many pairs,
+      // including skipped branches and loop backedges.
+      for (auto& transaction : discovered.one_way) {
+        const SyncDirection direction{transaction.source, transaction.destination};
+        const auto& pool = pool_for(direction);
+        CHECK(!pool.empty()) << "No eligible directional event for structured completion chain";
+        transaction.forward_id = pool.front();
+        if (reservations_[direction].insert(pool.front()).second) ++roles_count_;
+      }
+    } else {
+      allocate_walk(owner->body_);
+    }
 
     for (const auto& w : discovered.erased_waits) {
       commands_.emplace(w.get(), AssignedCommand{CommandKind::Erase, {}, -1});
@@ -1664,8 +1685,9 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
         << "Closed-prefix plan changes an authored local barrier";
   }
 
-  result.closed_prefix_suffix_visits = Assignment::PlanOneWayClosure(original, discovered, prover);
-  bool verified_chain_banks = HasExactChainRecurrence(original, discovered);
+  const auto recurrence = ProveChainBanks(original, discovered);
+  result.closed_prefix_suffix_visits = Assignment::PlanOneWayClosure(original, discovered, prover, recurrence);
+  bool verified_chain_banks = recurrence != ChainBanks::Unproven;
   std::set<std::pair<SyncDirection, int>> chain_banks;
   std::map<ClosedPrefixCommandSite, size_t> pairs;
   size_t family = 0;
@@ -1684,7 +1706,9 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
         << "Closed-prefix plan changes an authored publication or consuming wait";
     register_pair({transaction.record_cut.get(), 0}, {transaction.wait_cut.get(), 0});
     if (verified_chain_banks) {
-      verified_chain_banks = wait.size() == 1 && chain_banks.emplace(direction, record[0].id).second;
+      verified_chain_banks = wait.size() == 1 &&
+                             (recurrence == ChainBanks::SharedByDirection ||
+                              chain_banks.emplace(direction, record[0].id).second);
     }
     if (wait.size() == 3) {
       const SyncDirection reverse{direction.second, direction.first};
@@ -2253,7 +2277,8 @@ bool HasOnlyClosedPrefixSyntax(const FunctionPtr& function) {
   if (!HasMatchingClosedPrefixUses(function, discovered)) return false;
   if (function->HasAttr(kAttrAutosyncAnalysisPolicy)) {
     const auto policy = function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy);
-    if (policy == "conservative_prefix" || policy == kExactLocalChainPolicy) {
+    if (policy == "conservative_prefix" || policy == kExactLocalChainPolicy ||
+        policy == kExactStructuredChainPolicy) {
       return true;
     }
   }
@@ -2270,7 +2295,7 @@ std::optional<std::set<SyncDirection>> PlanClosedPrefixEventDirections(
   if (!HasMatchingClosedPrefixUses(function, discovered) || !discovered.children.empty()) {
     return std::nullopt;
   }
-  Assignment::PlanOneWayClosure(function, discovered, prover);
+  Assignment::PlanOneWayClosure(function, discovered, prover, ProveChainBanks(function, discovered));
   std::set<SyncDirection> directions;
   for (const auto& transaction : discovered.one_way) {
     directions.emplace(transaction.source, transaction.destination);

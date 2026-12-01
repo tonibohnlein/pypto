@@ -13,6 +13,8 @@
 #define SRC_IR_TRANSFORMS_UTILS_EXACT_SYNC_CHAIN_H_
 
 #include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +24,7 @@
 namespace pypto::ir::sync {
 
 inline constexpr char kExactLocalChainPolicy[] = "exact_local_chain";
+inline constexpr char kExactStructuredChainPolicy[] = "exact_structured_chain";
 
 struct ExactSyncChainDemand {
   EvalStmtPtr source, target;
@@ -58,6 +61,40 @@ class ExactSyncChain {
 ExactSyncChain AnalyzeExactSyncChain(const FunctionPtr& function, const std::string& target);
 FunctionPtr RealizeExactSyncChain(const ExactSyncChain& analysis);
 
+// One extremal byte witness at an original payload cut. Each source pipe and
+// read/write mode needs at most two witnesses to prove overlap with all
+// admitted predecessors. The dynamic source is the last executed payload.
+struct ExactStructuredChainAdjacency {
+  StmtPtr target;
+  PipeType source_pipe, target_pipe;
+  std::pair<int64_t, int64_t> source_bytes, conflicting_bytes;
+  bool source_writes;
+};
+
+struct ExactStructuredChainCut {
+  PipeType target_pipe;
+  std::set<PipeType> source_pipes;
+  bool can_start;
+};
+
+class ExactStructuredSyncChain {
+ public:
+  const std::vector<ExactStructuredChainAdjacency>& Adjacencies() const { return adjacencies_; }
+
+ private:
+  friend ExactStructuredSyncChain AnalyzeExactStructuredSyncChain(const FunctionPtr&, const std::string&);
+  friend FunctionPtr RealizeExactStructuredSyncChain(const ExactStructuredSyncChain&);
+  ExactStructuredSyncChain() = default;
+
+  FunctionPtr owner_;
+  std::vector<ExactStructuredChainAdjacency> adjacencies_;
+  std::map<const Stmt*, ExactStructuredChainCut> cuts_;
+  std::set<const ForStmt*> payload_loops_;
+};
+
+ExactStructuredSyncChain AnalyzeExactStructuredSyncChain(const FunctionPtr& function, const std::string& target);
+FunctionPtr RealizeExactStructuredSyncChain(const ExactStructuredSyncChain& analysis);
+
 // The binder supplies its actual matched pairs. This independent check uses
 // control and token directions only, including after a standalone round trip.
 // It proves safe recurrence of each pair on its own directional event bank.
@@ -67,6 +104,11 @@ struct ExactSyncChainTokenPair {
   PipeType source, destination;
 };
 bool ProveExactSyncChainTokenRecurrence(const FunctionPtr& owner,
+                                        const std::vector<ExactSyncChainTokenPair>& pairs);
+
+// Proves that each adjacent transaction begins on the preceding consuming
+// wait's pipe across structured scalar control, including zero loop visits.
+bool ProveStructuredSyncChainRecurrence(const FunctionPtr& owner,
                                         const std::vector<ExactSyncChainTokenPair>& pairs);
 
 // Internal input to the proof above. Callers supply a checked source shape;

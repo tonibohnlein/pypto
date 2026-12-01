@@ -22,6 +22,27 @@
 #include "pypto/ir/type.h"
 
 namespace pypto::ir::sync {
+// Enumerate operands whose readiness suffices for this non-variable expression.
+template <typename Visit>
+void VisitSyncScalarOperands(const ExprPtr& current, Visit visit) {
+  if (As<ConstInt>(current) || As<ConstFloat>(current) || As<ConstBool>(current)) {
+    return;
+  } else if (const auto binary = As<BinaryExpr>(current)) {
+    visit(binary->left_);
+    visit(binary->right_);
+  } else if (const auto unary = As<UnaryExpr>(current)) {
+    visit(unary->operand_);
+  } else if (const auto tuple = As<MakeTuple>(current)) {
+    for (const auto& element : tuple->elements_) visit(element);
+  } else if (const auto item = As<TupleGetItemExpr>(current)) {
+    visit(item->tuple_);
+  } else {
+    CHECK_SPAN(false, current->span_)
+        << "Synchronization: control/metadata expression requires an explicit readiness and visibility "
+           "contract (nested calls and scalar memory reads are unavailable)";
+  }
+}
+
 // Readiness is distinct from a numerical range. Pure original machine
 // expressions keep their original semantics; scalar memory reads and nested
 // calls need a separate visibility contract and are never admitted here.
@@ -37,21 +58,8 @@ inline size_t CheckSyncScalarReadiness(const ExprPtr& expression,
     if (const auto variable = AsVarLike(current)) {
       CHECK_SPAN(ready(variable), current->span_)
           << "Synchronization: scalar or descriptor use lacks a ready definition";
-    } else if (As<ConstInt>(current) || As<ConstFloat>(current) || As<ConstBool>(current)) {
-      continue;
-    } else if (const auto binary = As<BinaryExpr>(current)) {
-      pending.push_back(binary->left_);
-      pending.push_back(binary->right_);
-    } else if (const auto unary = As<UnaryExpr>(current)) {
-      pending.push_back(unary->operand_);
-    } else if (const auto tuple = As<MakeTuple>(current)) {
-      pending.insert(pending.end(), tuple->elements_.begin(), tuple->elements_.end());
-    } else if (const auto item = As<TupleGetItemExpr>(current)) {
-      pending.push_back(item->tuple_);
     } else {
-      CHECK_SPAN(false, current->span_)
-          << "Synchronization: control/metadata expression requires an explicit readiness and visibility "
-             "contract (nested calls and scalar memory reads are unavailable)";
+      VisitSyncScalarOperands(current, [&](const ExprPtr& child) { pending.push_back(child); });
     }
   }
   return visited.size();

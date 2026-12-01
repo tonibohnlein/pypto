@@ -709,6 +709,7 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
     view.type = elem_type;
     view.byte_hull = backend::BufferSyncByteWindow{*address, static_cast<int64_t>(end)};
     view.base_byte_offset = *address;
+    view.fixed_vec_origin = view.space == MemorySpace::Vec && !multi && !peer_pop;
     view.peer_borrow = peer_pop ? var.get() : nullptr;
     view.peer_reserve = peer_reserve;
     view.axis_swapped = axis_swapped;
@@ -765,6 +766,7 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
     view.axis_swapped = parent->axis_swapped;
     view.valid_matrix_coords = parent->valid_matrix_coords && IsMatrixSpace(dst_type->memory_space_);
     const bool is_const_slot = idx_range->is_const();
+    view.fixed_vec_origin = view.space == MemorySpace::Vec && is_const_slot && !root.peer_borrow;
     view.static_full_valid =
         is_const_slot && HasFullStaticValidShape(dst_type) && !IsDynamicValidTouched(var.get());
 
@@ -891,6 +893,7 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
           const bool proved_offsets = r_opt && c_opt && r_opt->is_const() && c_opt->is_const() &&
                                       r_opt->lo >= 0 && r_opt->hi <= max_r && c_opt->lo >= 0 &&
                                       c_opt->hi <= max_c;
+          view.fixed_vec_origin = parent->fixed_vec_origin && proved_offsets;
           view.static_full_valid = parent->static_full_valid && proved_offsets && full_valid_operand &&
                                    HasFullStaticValidShape(dst_type) && !IsDynamicValidTouched(var.get());
           if (const_offsets) {
@@ -1019,6 +1022,7 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
             StridedByteFootprint{parent->byte_hull->begin, view.row_pitch_bytes, dst_type->shape_[0],
                                  view.row_pitch_bytes, view.static_full_valid};
       } else {
+        view.fixed_vec_origin = false;
         view.row_pitch_bytes = 0;
         view.vec_lattice.reset();
       }

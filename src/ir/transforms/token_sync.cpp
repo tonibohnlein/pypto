@@ -461,7 +461,18 @@ class OrdinarySyncDriver {
     }
     // This proof uses the original owner and needs no caller alias or scalar
     // facts. Keep its reduced families when a later binding stage refuses.
-    if (TryExactChain(owner) || stop_owner_ || !prefix_) {
+    if (TryExactChain(owner, "exact local chain", sync::AnalyzeExactSyncChain, sync::RealizeExactSyncChain) ||
+        stop_owner_) {
+      return;
+    }
+    if (owner->func_type_ == FunctionType::AIV) {
+      if (TryExactChain(owner, "exact structured chain", sync::AnalyzeExactStructuredSyncChain,
+                        sync::RealizeExactStructuredSyncChain, /*report_refusal=*/true) ||
+          stop_owner_) {
+        return;
+      }
+    }
+    if (!prefix_) {
       return;
     }
     if (!TryRegional(owner) && !stop_owner_) {
@@ -469,17 +480,22 @@ class OrdinarySyncDriver {
     }
   }
 
-  bool TryExactChain(const FunctionPtr& owner) {
-    std::optional<sync::ExactSyncChain> mathematics;
+  template <typename Analyze, typename Realize>
+  bool TryExactChain(const FunctionPtr& owner, const char* candidate, Analyze analyze, Realize realize,
+                     bool report_refusal = false) {
+    using Mathematics = decltype(analyze(owner, target_));
+    std::optional<Mathematics> mathematics;
     try {
-      mathematics = sync::AnalyzeExactSyncChain(owner, target_);
-    } catch (const pypto::ValueError&) {
-      return false;  // The owner does not establish the serial-chain premise.
+      mathematics = analyze(owner, target_);
+    } catch (const pypto::ValueError& error) {
+      if (report_refusal) {
+        Refuse(Begin(candidate), error);
+      }
+      return false;
     }
-    auto& attempt = Begin("exact local chain");
+    auto& attempt = Begin(candidate);
     attempt.mathematics = std::move(*mathematics);
-    return TryExport(attempt,
-                     [&] { return sync::RealizeExactSyncChain(std::get<sync::ExactSyncChain>(attempt.mathematics)); }) &&
+    return TryExport(attempt, [&] { return realize(std::get<Mathematics>(attempt.mathematics)); }) &&
            UseExport(attempt, sync::SyncExternalPolicy::Geometry, {}, nullptr, /*bind_gm_requirements=*/false);
   }
 

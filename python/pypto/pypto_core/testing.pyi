@@ -449,12 +449,24 @@ class ExactSyncChainAnalysis(TypedDict):
     activation: IfStmt | None
     demands: list[ExactSyncChainDemand]
 
+class ExactStructuredChainAdjacency(TypedDict):
+    target: Stmt
+    source_pipe: PipeType
+    target_pipe: PipeType
+    source_bytes: tuple[int, int]
+    source_writes: bool
+    conflicting_bytes: tuple[int, int]
+
+class ExactStructuredSyncChainAnalysis(TypedDict):
+    adjacencies: list[ExactStructuredChainAdjacency]
+    demands: list[ExactStructuredChainAdjacency]
+
 class OrdinarySyncAttempt(TypedDict):
     candidate: str
     stage: str
     reason: str
     logical: Function | None
-    mathematics: CompactSyncAnalysis | SyncInvocationAnalysis | ExactSyncChainAnalysis | None
+    mathematics: CompactSyncAnalysis | SyncInvocationAnalysis | ExactSyncChainAnalysis | ExactStructuredSyncChainAnalysis | None
 
 class OrdinarySyncReport(TypedDict):
     function: Function | None

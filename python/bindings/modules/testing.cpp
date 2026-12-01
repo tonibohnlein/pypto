@@ -117,6 +117,28 @@ static nb::dict DescribeExactSyncChain(const ir::sync::ExactSyncChain& analysis)
   return result;
 }
 
+static nb::dict DescribeExactStructuredSyncChain(const ir::sync::ExactStructuredSyncChain& analysis) {
+  nb::dict result;
+  nb::list adjacencies;
+  nb::list demands;
+  for (const auto& adjacency : analysis.Adjacencies()) {
+    nb::dict row;
+    row["target"] = adjacency.target;
+    row["source_pipe"] = adjacency.source_pipe;
+    row["target_pipe"] = adjacency.target_pipe;
+    row["source_bytes"] = adjacency.source_bytes;
+    row["source_writes"] = adjacency.source_writes;
+    row["conflicting_bytes"] = adjacency.conflicting_bytes;
+    adjacencies.append(row);
+    if (adjacency.source_pipe != adjacency.target_pipe) {
+      demands.append(row);
+    }
+  }
+  result["adjacencies"] = adjacencies;
+  result["demands"] = demands;
+  return result;
+}
+
 nb::dict DescribeCompactSync(const ir::sync::CompactSyncView& result) {
   nb::dict out;
   nb::list unavailable_spaces;
@@ -1826,6 +1848,8 @@ void BindTesting(nb::module_& m) {
                   return nb::none();
                 } else if constexpr (std::is_same_v<Result, ir::sync::ExactSyncChain>) {
                   return DescribeExactSyncChain(result);
+                } else if constexpr (std::is_same_v<Result, ir::sync::ExactStructuredSyncChain>) {
+                  return DescribeExactStructuredSyncChain(result);
                 } else {
                   return nb::cast(result);
                 }
