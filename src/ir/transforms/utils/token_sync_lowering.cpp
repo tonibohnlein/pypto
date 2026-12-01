@@ -417,13 +417,9 @@ class FiniteLowering {
         row[destination] = ++wait_ranks_[destination];
         gates_[destination] = row;
         if (record.pipe == destination) {
-          // A hardware barrier completes the entire destination prefix. It
-          // implements this token wait exactly only if no later payload was
-          // issued on that pipe, except the natively serial scalar pipeline.
-          CHECK((destination == PipeType::S && scalar_native_order_) ||
-                record.payload == payloads_[destination])
-              << "LowerSync same-pipe barrier would strengthen the recorded prefix";
-          if ((destination == PipeType::S && scalar_native_order_) || !payloads_[destination]) return;
+          // The wait cut dominates following issues on this pipe. A barrier
+          // here also completes payloads issued since the record.
+          if ((destination == PipeType::S && scalar_native_order_) || !record.payload) return;
           CHECK(destination == PipeType::M || destination == PipeType::V)
               << "LowerSync same-pipe barrier mechanism is unavailable";
           barriers_.emplace(cut, destination);
@@ -970,7 +966,16 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   if (structure.loop) {
     auto result = LowerStructuredLogicalSync(function, target, eligible_ids, parameters, blocks, policy,
                                              external_policy, launch_count, extra_reservations, dry_run_only);
-    if (!dry_run_only) CheckPhysicalSyncResult(result.function);
+    if (!dry_run_only) {
+      CheckPhysicalSyncResult(result.function);
+      // All invocation cases share one emitted body. Its first receipt counts
+      // the literal commands after loop specialization and guard folding.
+      // The construction counts can be zero even when that body owns events.
+      INTERNAL_CHECK(!result.physical_cases.empty());
+      const auto& emitted = result.physical_cases.front();
+      result.set_sites = emitted.schedule_emitted_set_sites;
+      result.wait_sites = emitted.schedule_emitted_wait_sites;
+    }
     return result;
   }
   auto stripped = StripTokens().VisitFunction(function);

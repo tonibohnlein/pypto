@@ -1686,7 +1686,7 @@ JIT_SUITE_SPECS: tuple[tuple[str, Any, list[tuple[tuple[int, ...], torch.dtype]]
         "tilelang_gemm_2tile",
         jit_tilelang_gemm_2tile,
         [((256, 4096), torch.float16), ((4096, 256), torch.float16), ((256, 256), torch.float16)],
-        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (17, 17)},
+        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (16, 16)},
     ),
     (
         "tilelang_gemm_grid",
@@ -1722,7 +1722,16 @@ JIT_SUITE_SPECS: tuple[tuple[str, Any, list[tuple[tuple[int, ...], torch.dtype]]
         "tilelang_pipelined_gemm",
         jit_tilelang_pipelined_gemm,
         [((1024, 1024), torch.float16)] * 3,
-        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 4, "m1_sw": (18, 18)},
+        # A regional child is available, but the whole leaf now qualifies for
+        # exact analysis even with unknown GM bases.
+        {
+            "m1_children": 1,
+            "m1_retained": None,
+            "m2_route": "whole-exact",
+            "m3_owned": True,
+            "m1_max_ids": 4,
+            "m1_sw": (19, 17),
+        },
     ),
     (
         "tilelang_dual_gemm",
@@ -1821,7 +1830,7 @@ def test_tilelang_jit_gemm_suite_across_four_modes(
         assert "% 15" not in str(fn)
 
         if mode_name == "M1_prefix_safe":
-            assert fn.attrs.get("autosync_retained_child_count") == spec["m1_children"]
+            assert fn.attrs.get("autosync_retained_child_count") == spec.get("m1_retained", spec["m1_children"])
             assert (metrics["set_flag"], metrics["wait_flag"]) == spec["m1_sw"]
             assert metrics["event_id_count"] <= spec["m1_max_ids"]
         elif spec["m2_route"] == "whole-exact":

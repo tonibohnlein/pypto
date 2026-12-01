@@ -16,11 +16,34 @@ This page defines the design baseline for the branch. **Implemented** describes 
 
 ## From accesses to an executable plan
 
+Ordinary placed Buffer leaves try exact demand with either GM alias policy. Caller evidence determines which pairs of tensor arguments can overlap. With unknown relative base addresses, a single schedule must satisfy the union of the conflicts possible across those placements. Accesses through one argument retain their relative byte offsets. When the exact analysis cannot represent the effects or the target cannot realize its plan, the selected fallback policy governs the next attempt. [Exact import and regional fallback](../passes/59-realize_sync.md)
+
 1. **Construct demands.** For each admitted execution, an earlier conflicting access must complete before the later payload issues. Conflicts include read-after-write, write-after-read and write-after-write on overlapping physical bytes, subject to the selected native guarantees. Include supplied ordering constraints. The exact route reduces demands relative to its admitted access model and native order. The conservative route propagates possible outstanding accesses and guaranteed deliveries across branches and loop backedges, including the zero-trip path.
 2. **Choose captures and waits.** A logical completion token can serve several consumers. A pipe-prefix record captures the work issued on its pipe up to that cut and the completions already acquired there. The consumer must receive the required prefix before its first conflicting issue. An earlier capture can free later independent producers, but every subsequent consumer that relied on the original prefix still needs its prerequisite. A same-pipe hazard may require a local barrier.
 3. **Allocate and emit.** A hardware wait consumes a publication. Reuse of an event ID requires the previous consumption to precede the next publication on that direction and execution instance. Account for native reservations, generated reverse acknowledgments, skipped visits and invocation closure. A repair that adds order or guarded commands needs a new feasibility check. Ownership is transactional on refusal. In per-function mode PTOAS may still run with insertion enabled and skip explicitly synchronized functions. [Physical realization](15-physical-demand-realization.md) · [RealizeSync](../passes/59-realize_sync.md)
 
-**Implemented routes.** The public token route uses `InsertSync → OptimizeSync → LowerSync`, coordinated by `RealizeSync`. Lowering interprets the actual tokens and performs physical planning. Peer planning also has a finite route that allocates directly and a structured route that exports logical prefixes. A change to storage, native variant, payload order, control or target invalidates any proof that depends on it. [Logical stages](../passes/60-logical_sync_pipeline.md) · [Peer planning](../../../../src/ir/transforms/utils/peer_local_plan.cpp)
+**Implemented routes.** The public token route uses `InsertSync → OptimizeSync → LowerSync`. The ordinary-leaf driver shared with `RealizeSync` exports the first valid logical plan independently of event capacity. Both entry points use the same initial payload and caller evidence. Lowering interprets the actual tokens and performs physical planning. The fused driver can try a permitted replacement after a binding refusal, while preserving the earlier analysis and reporting the failed stage. Peer planning also has a finite route that allocates directly and a structured route that exports logical prefixes. A change to storage, native variant, payload order, control or target invalidates any proof that depends on it. [Logical stages](../passes/60-logical_sync_pipeline.md) · [Peer planning](../../../../src/ir/transforms/utils/peer_local_plan.cpp)
+
+For a qualified nested A2/A3 vector loop, the parent can request the last reader
+of a fixed local byte slot on one pipe before an overwrite from a different
+pipe. The child supports a zero-based unit-stride loop with a constant-period
+residue guard and an optional ready Boolean gate. The transfer selects the last
+taken read. A false or skipped visit leaves the incoming reader unchanged,
+including a zero-trip loop and visits after a previously taken read. If neither
+the incoming arm nor the child reads, the invocation has no crossing. An
+unproved guard or a potentially aliasing later access retains the conservative
+prefix.
+
+The parent checks the replacement against all outstanding storage debts.
+It credits only reads of the requested slot, so completion of unrelated bytes
+or an incidental relay cannot justify the change. Where the wider prefix
+covered an existing same-pipe requirement, the parent can restore that service
+at its original consumer and recheck the result. Existing retained child
+fragments keep their internal commands. The logical fragment carries the
+selected token to the overwrite. Physical lowering rechecks the supplied token
+carry and activation, then reserves a directional ID for the guarded SET and
+WAIT. An existing reverse acquire can prove reuse across outer visits.
+Otherwise, a guarded reverse acknowledgment closes that lifetime.
 
 ## Contract between a region and its parent
 
@@ -64,7 +87,7 @@ through skipped paths. A possibly empty child keeps its guarded entry pair.
 Physical lowering can use the original pair if event allocation refuses the
 earlier record. [Loop entry regression](../../../../tests/ut/ir/transforms/test_conservative_sync_completions.py)
 
-For primitive loops, conservative analysis can distinguish entry from backedge visits at a write that reuses storage read by an incoming asynchronous pipe. It carries pending storage facts across skipped arms and zero-trip loops and uses the same physical footprint and slot overlap checks on both visits. An earlier delivery covers the reader only on the receiving pipe. A new read creates a new obligation. The solver checks all proposed guards together against the other payload demands before emitting a matched record and wait at the original write cut. It keeps the original services if the phase or resource proof fails. [Persistent lookahead regression](../../../../tests/ut/ir/transforms/test_tilelang_gemm_sync.py)
+For primitive loops, conservative analysis can distinguish entry from backedge visits at a write that reuses storage read by an incoming asynchronous pipe. It carries pending storage facts across skipped arms and zero-trip loops and uses the same physical footprint and slot overlap checks on both visits. An earlier delivery covers the reader only on the receiving pipe. A new read creates a new obligation. The solver checks all proposed guards together against the other payload demands before emitting a matched record and wait at the original write cut. If the phase proof fails, insertion keeps the original services. The fused driver can try the original services if allocation refuses the refined plan. [Persistent lookahead regression](../../../../tests/ut/ir/transforms/test_tilelang_gemm_sync.py)
 
 When a repeated producer feeds different physical slots on the current and next visits, insertion can record each required source prefix at its producing cut. The qualification uses the analyzed access sites, canonical storage roots, and slot coordinates. A loop argument carries the next completion, and a skipped last prefetch produces a completed fact. Standalone lowering matches the actual token uses and reserves alternating directional IDs where a forward or reverse consumption spans a recurrence. The reverse handoff and forward record stay at their original cuts. A fill of an unused destination slot can issue early, with any previously relayed same-pipe completion delivered at its actual consumer. [Producer capture tests](../../../../tests/ut/ir/transforms/test_rotating_prefix_capture.py)
 
@@ -115,6 +138,11 @@ For retained children, the physical handoff query compares the original and cand
 The closed-prefix allocator can emit an immediate reverse acknowledgment as a fallback. For a complete invocation, a bounded replay may remove that pair after allocation. The replay follows the first and recurring visits of qualified induction-variable guards and checks every reuse of the allocated directional event ID, including reuse by a different static publication. It checks terminal consumption and keeps all logical records and waits at their original cuts. The allocated IDs and reservations stay valid even when an acknowledgment is removed.
 
 The command scheduler can translate first, last, previous and next visit constraints on an original loop to comparisons on its induction variable. Each launch arm must prove the exact trip count for that frame. First and previous use the original start without adding an offset. Last and next use the constant threshold `stop - step`, checked in wide arithmetic. Dynamic bounds or strides without that proof keep the incumbent recipe. The scheduler can also intersect nested then-only guards at a command cut and compare the ordered guarded leaves across launch arms. Commands with different IDs, barriers or order remain distinct. It selects a trial only when the lowered scalar recipes and emitted control improve. Existing scalar bindings share repeated pure expressions within their original command scope.
+
+**Implemented boundary subset.** The fixed-slot guarded reader transfer above
+supports last-reader selection and incoming identity across a nested loop. Its
+qualification and consuming-event replay are separate from general regional
+composition.
 
 **Proposed common contract.** A result identifies its physical storage partition, original occurrence coordinates, admitted execution context and the order that a query describes (required payload order, selected logical order or emitted command order). A selector can return an occurrence, prove its absence or report missing evidence. Reachability between present endpoints is a separate question. Reuse the exact selectors and the conservative summaries through this interface. Return an unmet obligation when a structurally applicable route lacks a requested proof. [Regional query contracts](39-regional-sync-architecture.md)
 
@@ -175,6 +203,8 @@ refuse control that the bounded consuming-event verifier cannot interpret.
 ## Alignment with the synchronization draft
 
 The reference is *Synchronization for Reused Physical Storage*, manuscript revision `7f2f244`, main sections 3–8 under `paper/sections/`. Sections 3–5 fix the payload program, define the required completion-to-issue relation and reduce exact demands. The direct-insertion leastness result has premises, including adjacency of indispensable same-pipe requirements. Section 6 gives conservative coverage and explains why omitting child-entry synchronization using internal deliveries needs a stronger interface than a union of accesses. Section 7 separates fixed-plan allocation from repairs that may add order. Section 8 composes the logical and physical phases. The branch implements qualified instances of these constructions. Global minimality across all admitted conservative and finite-resource plans remains unproved. [Draft repository](https://github.com/tonibohnlein/synchronization_draft)
+
+For a supported same-pipe demand, lowering places the local barrier at the consumer. If the pipe issued independent work after the producer, the barrier completes that work too. The access analysis keeps the original demand so the extra ordering remains measurable.
 
 Compare plans at fixed payload order, operands, physical placement, alias assumptions and invocation boundaries. For execution `e`, consumer occurrence `b` and pipe `p`, `K(e,b,p)` is the rank of the last payload on `p` whose completion must precede `b`’s issue, or zero for an empty prefix. The draft calls the required profile `K₀` and the profile induced by plan `Σ` `KΣ`. A plan dominates another when every such entry is at most the corresponding entry in the other plan. Sum the difference against the required profile to measure excess when that profile is known. Against stock, report separately the pairs each plan adds over the other. A plan that frees a pop while delaying a later load can have a smaller total and still be incomparable. Report static and executed flags, barriers and guards separately. Device timing answers the latency question.
 

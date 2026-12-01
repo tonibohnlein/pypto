@@ -38,7 +38,9 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "../module.h"
@@ -69,6 +71,7 @@
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/compact_sync_builder.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/ordinary_sync.h"
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_commands.h"
@@ -244,7 +247,8 @@ nb::dict DescribeCompactSync(const ir::sync::CompactSyncView& result) {
   for (const auto& s : result.State().input.storage) {
     nb::dict item;
     item["name"] = s.name;
-    item["boundary_available"] = s.boundary_available;
+    item["boundary_available"] = s.HasPhysicalBoundary();
+    item["gm_alias_domain"] = s.gm_coordinates == ir::sync::SyncStorage::GmCoordinates::WriterDomain;
     item["space"] = s.space;
     item["address"] = s.address;
     item["rows"] = s.rows;
@@ -1411,8 +1415,7 @@ void BindTesting(nb::module_& m) {
       .def_prop_ro("binary_probes", &ir::sync::ScopedTokenOrder::BinaryProbes)
       .def("reuse",
            [](const ir::sync::ScopedTokenOrder& order, size_t i) { return order.View().scoped_reuse(i); })
-      .def("barrier",
-           [](const ir::sync::ScopedTokenOrder& order, size_t i) { return order.View().scoped_barrier(i); })
+      .def("barrier", &ir::sync::ScopedTokenOrder::HasAdjacentBarrierSource)
       .def(
           "realize_legacy",
           [](const ir::sync::ScopedTokenOrder& order, const std::optional<std::vector<int>>& eligible_ids) {
@@ -1775,6 +1778,37 @@ void BindTesting(nb::module_& m) {
           },
           "Inspect exhaustive invocation partition without constructing exports");
   testing.def(
+      "audit_ordinary_sync",
+      [](const ir::ProgramPtr& program, const std::string& function_name, bool bind_physical,
+         const std::optional<std::vector<int>>& eligible_ids) {
+        const auto report = ir::pass::AuditOrdinarySync(program, function_name, bind_physical, eligible_ids);
+        nb::list attempts;
+        for (const auto& attempt : report.attempts) {
+          nb::dict row;
+          row["candidate"] = attempt.candidate;
+          row["stage"] = ir::pass::OrdinarySyncStageName(attempt.stage);
+          row["reason"] = attempt.reason;
+          row["logical"] = attempt.logical;
+          row["mathematics"] = std::visit(
+              [](const auto& result) -> nb::object {
+                if constexpr (std::is_same_v<std::decay_t<decltype(result)>, std::monostate>) {
+                  return nb::none();
+                } else {
+                  return nb::cast(result);
+                }
+              },
+              attempt.mathematics);
+          attempts.append(row);
+        }
+        nb::dict result;
+        result["function"] = report.function;
+        result["attempts"] = attempts;
+        return result;
+      },
+      nb::arg("program"), nb::arg("function_name"), nb::kw_only(), nb::arg("bind_physical") = false,
+      nb::arg("eligible_ids") = nb::none(),
+      "Run the ordinary Buffer leaf driver with the current caller facts and an optional event palette");
+  testing.def(
       "analyze_sync_invocation",
       [](const ir::FunctionPtr& function, bool disjoint_gm, const std::string& target,
          const ir::sync::SyncParameterBounds& parameters, std::pair<int64_t, int64_t> blocks,
@@ -1944,7 +1978,8 @@ void BindTesting(nb::module_& m) {
           entry["entry_qualified"] = child.boundary.qualified;
           entry["may_skip"] = child.boundary.may_skip;
           entry["rearm_services"] = child.rearm_services;
-          entry["exit_effects"] = facts(child.boundary.qualified ? child.boundary.exit_effects : child.effects);
+          entry["exit_effects"] =
+              facts(child.boundary.qualified ? child.boundary.exit_effects : child.effects);
           entry["exit_delivered"] = child.boundary.entry_delivered;
           entry["exit_post_write_safe"] = child.completion.post_write_safe;
           nb::list uses;

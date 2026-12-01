@@ -29,7 +29,17 @@ A new insertion request must not contain existing synchronization.
 
 Exactness is relative to the admitted access model. Scratch enclosures, native
 hardware rules and the explicit GM alias contract retain their existing scope.
-No physical event IDs are assigned at this stage.
+Both GM alias policies try exact demand first. The `conservative_prefix` policy may continue
+to a read-only projection or to regional prefix candidates if exact geometry cannot export.
+If a regional refinement passes its logical checks, insertion can select it without
+consulting the directional event palette. Allocation happens only in physical lowering.
+
+A qualified regional last-reader transfer carries the latest completion token
+across the child loop and supplies it at the parent overwrite. A skipped read
+yields the incoming token. A completed initializer represents absence when
+there is no preceding reader. The physical consumer rechecks this token
+structure and derives matching activation guards before allocating a consuming
+event.
 
 ## OptimizeSync
 
@@ -53,9 +63,13 @@ interval exports or storage startup summaries. Unused scalar formals need no
 range proof, and unused tensor formals need no access-model geometry. Native
 layout, placement, extraction and arithmetic qualifications remain required;
 coordinates actually used by those checks still require current caller evidence.
-Insertion and lowering each collect caller parameter
-and block-bound evidence from their current Program, through the existing closed
-call/submit graph collector. Lowering never retains insertion's old proof domain. It interprets actual `sync.record`, `sync.completed`,
+Insertion and lowering collect caller parameter and block-bound evidence from their current
+Program through the existing closed call/submit graph collector. For an ordinary inserted
+candidate, lowering uses its recorded payload qualification mode and rechecks any required
+caller proofs against the current Program. Parameter and block-index ranges may narrow.
+A launch count folded into the payload must match exactly. Plans exported under a
+disjoint-GM promise require that promise or equivalent caller-proved separation on replay.
+Lowering interprets actual `sync.record`, `sync.completed`,
 `sync.join` and `sync.wait` definitions and uses. A record captures the source
 pipe prefix, including prior imported waits. Same-pipe joins denote conjunction;
 for finite ordered records, the latest prefix subsumes earlier prefixes.
@@ -76,10 +90,11 @@ barrier-only plan at their lowered positions. A caller can therefore order
 independent operations with a same-pipe wait while PTOAS adds synchronization
 for storage hazards elsewhere in the kernel.
 This applies even when a caller built the token program with `InsertSync`.
-The Default pipeline calls `RealizeSync` once. It uses the same logical
-optimizer and physical lowering, and still has the original placed kernel.
-When its automatic plan contains only local barriers, it hands that original
-kernel to PTOAS for synchronization.
+The Default pipeline calls `RealizeSync` once. It sends the first exportable candidate
+through the same optimizer and physical lowering. If binding refuses and the policy
+allows recovery, it can try another candidate and record the failed stage and replacement.
+When an automatic plan contains only local barriers, it hands the original placed kernel
+to PTOAS for synchronization.
 
 ## Finite validity argument and costs
 
@@ -98,8 +113,10 @@ rank appears in the later publication's row. For a fixed direction these legal
 reuse positions form a suffix of the ordered publications. This supplies the
 premises of the existing lifetime-chain coloring sweep. Its finite minimum
 claim concerns this selected per-use command plan, not all possible realizations
-of a non-consuming token. A same-pipe barrier additionally requires that its
-whole completed prefix equals the token prefix; older prefixes refuse.
+of a non-consuming token. A supported same-pipe wait emits a local barrier at
+the wait. If A writes a buffer, independent B follows on the same pipe, and C
+needs A, that barrier completes both A and B before C starts. The logical
+demand only requires A to complete before C.
 
 New token interpretation costs are proportional to distinct expression nodes,
 statement occurrences and token uses, with a fixed number of pipes. Indexed
@@ -128,7 +145,7 @@ the existing checked importer; no representative execution supplies a premise.
 These checks justify translating each use to a direct completion-to-start
 family. The order owner constructs periodic frontiers from those supplied
 families without extracting covers. The original physical emitter consumes the
-same families; same-pipe barriers still require the established placement proof.
+same families. A supported same-pipe barrier executes at the consumer cut.
 For reuse, a proved `C_consumer(h) -> I_source(g)` yields
 `WAIT(h) -> C_consumer(h) -> I_source(g) -> SET(g)` at the certified cuts.
 This sufficient test can refuse feasible plans; structured lowering does not
@@ -294,8 +311,9 @@ repeat cannot leave it and return. Translating that representative path therefor
 proves every successor in the class. A clipped handoff can use such a uniform
 witness even when its own edge was excluded from the proof graph. At direct cuts,
 `C_consumer(h) -> I_source(g)` establishes `WAIT(h) -> SET(g)`. Failure reports
-insufficient evidence and does not establish scarcity. Same-pipe barriers require
-an independent immediate native-predecessor check in the complete payload schedule.
+insufficient evidence and does not establish scarcity. For same-pipe barriers,
+the scoped protocol proves that each producer precedes its consumer on every
+selected visit. Native adjacency is an optional order-precision diagnostic.
 
 The actual family inventory, including duplicates and exceptional uses, reaches
 the unchanged allocator. No commands are removed to satisfy a proof or pool limit.
@@ -477,7 +495,7 @@ with passes.PassContext([], autosync_policy="conservative_prefix"):
 
 `prepare_native_sync_children` performs one existing exact analysis of the whole
 original placed Buffer function, then exports the explicitly requested loop scopes.
-It uses the active context's target and named disjoint-GM premise; it does not
+It uses the active context's target and GM alias policy, including possible overlap. It does not
 analyze detached children or search for candidates automatically. Unsupported
 whole roots or exports raise before any capability list is returned. An empty
 scope list skips analysis and returns no evidence. Each immutable

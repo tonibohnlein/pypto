@@ -115,7 +115,25 @@ def check_order(logical, *, physical=True):
 
         boundary = TerminalDrain()
         internal = boundary.visit_function(lowered)
-        assert ir.python_print(diagnostic.body, format=False) == ir.python_print(internal.body, format=False)
+        # Production can specialize loop boundaries while the diagnostic keeps
+        # the original loops. Compare every executed command at its payload cut,
+        # including its directional event ID, across both encodings.
+        class CommandTrace(PhysicalExecution):
+            def __init__(self, emitted):
+                _, payloads = checked_payload_calls(original, emitted)
+                super().__init__(payloads, reference[0], range(6))
+                self.trace = []
+
+            def command(self, call):
+                self.trace.append((self.payload_count, call.op.name, dict(call.kwargs)))
+                super().command(call)
+
+        traces = []
+        for emitted in (diagnostic, internal):
+            execution = CommandTrace(emitted)
+            execution.execute(emitted.body, {})
+            traces.append(execution.trace)
+        assert traces[0] == traces[1]
         _, emitted_calls = checked_payload_calls(original, lowered)
         flags = PhysicalExecution(emitted_calls, reference[0], range(6))
         flags.execute(lowered.body, {})

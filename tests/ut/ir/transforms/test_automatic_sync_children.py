@@ -132,21 +132,25 @@ def test_failed_native_export_retains_successful_mathematics():
     assert "owns flags" in attempt["reason"]
     assert attempt["child"] is None
     assert attempt["mathematics"].describe()["regions"]
-    # Failure preserves an explicit conservative request, not an invented
-    # resource-free child or a weakened exact result.
+    # Refusing the child export still permits exact analysis of its enclosing function.
     logical, physical = construct(original)
-    assert dict(logical.attrs)["autosync_retained_child_count"] == 0
+    assert "autosync_analysis_policy" not in logical.attrs
     check_closed_commands(logical, physical, {}, range(6), tensor_bases=BASES, compare_commands=False)
 
 
-def test_external_write_is_an_effect_refusal_without_invented_alias_premises():
+def test_retained_child_with_gm_writes_models_overlapping_arguments():
     original = vec_fixture(count=2)
-    attempt = inspect(original)["child_attempts"][0]
-    assert attempt["stage"] == "effects"
-    assert "not uniformly read-only" in attempt["reason"]
-    assert attempt["mathematics"] is None and attempt["child"] is None
-    logical, _ = construct(original)
-    assert dict(logical.attrs)["autosync_retained_child_count"] == 0
+    (attempt,) = inspect(original)["child_attempts"]
+    assert attempt["stage"] == "logical_export_ready"
+    child = attempt["child"]
+    assert child is not None
+    program = ir.Program([original], "WithWrites", original.span)
+    with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=False):
+        logical = passes.insert_sync(eventful_children=[child])(program)
+        physical = passes.lower_sync()(logical)
+    for bases in (BASES, {0: 0, 1: 32, 2: 0}, {0: 0, 1: 32, 2: 32}):
+        check_closed_commands(logical.get_function(original.name), physical.get_function(original.name),
+                              {}, range(8), tensor_bases=bases, compare_commands=False, hardware_source=original)
 
 
 def test_automatic_preparation_does_not_unfold_count():
@@ -830,7 +834,8 @@ def test_local_only_and_readonly_children_receive_caller_bounds_without_disjoint
         p1 = passes.realize_sync()(prog)
 
     log_fn = next(f for g, f in opt.functions.items() if g.name == "worker_caller_bounds_no_disjoint")
-    assert dict(log_fn.attrs)["autosync_retained_child_count"] == 1
+    # The caller bound now qualifies the complete exact region.
+    assert "autosync_analysis_policy" not in log_fn.attrs
     for phys_prog in (p3, p1):
         pf = next(f for g, f in phys_prog.functions.items() if g.name == "worker_caller_bounds_no_disjoint")
         assert dict(pf.attrs)["pypto_autosync"] is True
@@ -839,13 +844,16 @@ def test_local_only_and_readonly_children_receive_caller_bounds_without_disjoint
 
 @pytest.mark.parametrize("count", [None, 3], ids=["straight-line", "loop"])
 def test_inline_entry_reuses_delivered_completions(count):
-    # The two exact slices use overlapping Vec windows. A may-alias GM store
-    # separates the slices and publishes completions the next slice inherits.
+    # A GM store can occur inside a finite exact region. Repeated children
+    # must still carry its completion into the next region.
     fn = vec_fixture(count=count, visits=2, view="overlap")
     analysis = inspect(fn)
-    assert len(analysis["children"]) == 2
-    assert all(child["scope"] is None for child in analysis["children"])
-    assert any(len(c["services"]) < len(c["required_services"]) for c in analysis["children"])
+    if count is None:
+        (child,) = analysis["children"]
+        assert child["scope"] is None and not child["services"]
+    else:
+        assert len(analysis["children"]) == 2
+        assert any(len(c["services"]) < len(c["required_services"]) for c in analysis["children"])
     logical, physical = construct(fn)
     for output in (0, 1 << 20, 2 << 20):
         check_closed_commands(

@@ -28,6 +28,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/stmt.h"
 #include "src/ir/transforms/utils/conservative_sync_completion.h"
+#include "src/ir/transforms/utils/regional_reader_sync.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
@@ -292,6 +293,7 @@ class ConservativeSyncAnalysis {
   bool SuppliedDisjointGM() const { return disjoint_gm_; }
   bool HasRefreshKill() const { return refresh_kill_; }
   const std::optional<RotatingPrefixCapturePlan>& RotatingCaptures() const { return captures_; }
+  const RegionalReaderBoundary& ReaderBoundary() const { return reader_boundary_; }
 
  private:
   friend ConservativeSyncAnalysis AnalyzeConservativeSync(
@@ -305,7 +307,8 @@ class ConservativeSyncAnalysis {
                            std::vector<ConservativeStorageDomain> domains, bool incoming_diagnostics,
                            bool disjoint_gm, bool refresh_kill, AutomaticSyncChildren selection,
                            std::optional<RotatingPrefixCapturePlan> captures,
-                           std::optional<std::vector<ConservativeSyncSite>> consumer_prefix_sites)
+                           std::optional<std::vector<ConservativeSyncSite>> consumer_prefix_sites,
+                           RegionalReaderBoundary reader_boundary)
       : function_(std::move(function)),
         sites_(std::move(sites)),
         exit_(std::move(exit)),
@@ -317,7 +320,8 @@ class ConservativeSyncAnalysis {
         refresh_kill_(refresh_kill),
         selection_(std::move(selection)),
         captures_(std::move(captures)),
-        consumer_prefix_sites_(std::move(consumer_prefix_sites)) {}
+        consumer_prefix_sites_(std::move(consumer_prefix_sites)),
+        reader_boundary_(std::move(reader_boundary)) {}
   FunctionPtr function_;
   std::vector<ConservativeSyncSite> sites_;
   ConservativeAccessSet exit_;
@@ -330,6 +334,7 @@ class ConservativeSyncAnalysis {
   AutomaticSyncChildren selection_;
   std::optional<RotatingPrefixCapturePlan> captures_;
   std::optional<std::vector<ConservativeSyncSite>> consumer_prefix_sites_;
+  RegionalReaderBoundary reader_boundary_;
 };
 
 // May-dataflow over the original structured IR with certified full-overwrite KILL
@@ -349,7 +354,8 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
 // here in logical tokens before LowerSync; no physical resource is assigned.
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
                                        const std::vector<EarlierReaderRelease>& releases = {},
-                                       bool use_consumer_prefixes = false);
+                                       bool use_consumer_prefixes = false,
+                                       bool use_reader_boundary = false);
 bool CertifyEarlierPeerPrefixes(const ConservativeSyncAnalysis& baseline, const ImportedLocalSync& imported,
                                 const std::string& target, const SyncParameterBounds& parameters,
                                 const std::vector<EarlierPeerPrefix>& moves);

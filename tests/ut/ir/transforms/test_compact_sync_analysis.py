@@ -23,8 +23,8 @@ def test_original_matmul_examples(name):
     function = capture(name)
     result = testing.analyze_placed_sync(function, True)
     validate(function, result)
-    with pytest.raises(ValueError, match="Disjoint GM argument contract"):
-        testing.analyze_placed_sync(function, False)
+    may_alias = testing.analyze_placed_sync(function, False).describe()
+    assert any(domain["gm_alias_domain"] for domain in may_alias["storage"])
     assert result.boundary(999, 0, 0) is None
 
 

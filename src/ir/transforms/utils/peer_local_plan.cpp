@@ -196,7 +196,7 @@ FunctionPtr PlanLane(const PeerLocalLane& lane, const backend::LocalSyncExecutio
     const auto& phase = phases[phase_by_segment[r]];
     return phase.math.State().segments.at(r - phase.first).Threshold(a, true, b, false);
   };
-  order.allow_stronger_barriers = true;
+  order.allow_transfer_barriers = true;
   order.finite_minimum = input.segments.size() == 1;
   order.imported_native_claims = &lane.reservations;
   SyncNativeReservations seam_reservations;

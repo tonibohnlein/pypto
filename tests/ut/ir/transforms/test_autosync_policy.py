@@ -177,7 +177,9 @@ def test_realize_policy_is_explicit_and_default_body_is_preserved(kind):
     with context("exact"):
         exact = only_function(passes.realize_sync()(program(original)))
     assert not dict(exact.attrs)["pypto_autosync"]
-    assert "Disjoint GM" in dict(exact.attrs)["autosync_fallback_reason"]
+    reason = exact.attrs["autosync_fallback_reason"]
+    assert reason.startswith("exact geometry analysis:")
+    assert "Invocation coordinate has no established caller range" in reason
     ir.assert_structural_equal(exact.body, original.body)
     with context():
         logical = only_function(passes.insert_sync()(program(original)))

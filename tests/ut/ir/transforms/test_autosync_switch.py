@@ -137,14 +137,11 @@ def apply_hybrid(functions, **kwargs):
     return {f.name: f for f in program.functions.values()}
 
 
-def test_missing_contract_and_placement_delegate_without_insertion():
+def test_may_alias_gm_accepts_placed_matmul_and_still_requires_placement():
     original = capture("matmul_64")
     with passes.PassContext([], enable_pypto_autosync=True):
         result = passes.realize_sync()(ir.Program([original], "no_contract", original.span))
-    unchanged = next(iter(result.functions.values()))
-    assert not dict(unchanged.attrs)[PYPTO_AUTOSYNC_ATTR]
-    assert "contract was not supplied" in dict(unchanged.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
-    ir.assert_structural_equal(original.body, unchanged.body)
+    assert result.get_function(original.name).attrs[PYPTO_AUTOSYNC_ATTR]
     unchanged = apply_hybrid([original], memory_planner=passes.MemoryPlanner.PTOAS)[original.name]
     assert "physically placed" in dict(unchanged.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
     ir.assert_structural_equal(original.body, unchanged.body)
@@ -250,10 +247,9 @@ def test_real_ptoas_skips_owned_function_only(tmp_path):
     assert "wait_flag(" in cpp_body(delegated, "delegated")
 
 
-def test_late_realization_refusal_keeps_original_body():
+def test_nonadjacent_accumulator_overwrite_uses_consumer_barrier():
     # Three M operations: first/last overwrite one accumulator while the
-    # middle operation uses another. A local barrier would add payload order,
-    # so mathematics succeeds but the physical realization must refuse.
+    # middle operation uses another. Only the emitted barrier orders its completion.
     class Nonadjacent(ir.IRMutator):
         def visit_eval_stmt(self, op):
             call = op.expr
@@ -281,20 +277,19 @@ def test_late_realization_refusal_keeps_original_body():
 
     original = Nonadjacent().visit_function(capture("matmul_64"))
     retained = testing.analyze_placed_sync(original, True)
-    before = retained.describe()
-    with pytest.raises(ValueError, match="same-pipe barrier would strengthen the recorded prefix"):
-        retained.realize_physical("a2a3")
-    assert retained.describe() == before
-    # Insertion succeeds; physical consumption of its actual tokens refuses.
-    # The production transaction must discard those intermediate tokens.
+    physical = retained.realize_physical("a2a3")["function"]
     with context():
         logical = passes.insert_sync()(ir.Program([original], "late", original.span))
-        with pytest.raises(ValueError, match="[Ss]ame.pipe|[Pp]refix"):
-            passes.lower_sync()(logical)
-    result = apply_hybrid([original])[original.name]
-    assert not dict(result.attrs)[PYPTO_AUTOSYNC_ATTR]
-    assert dict(result.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
-    ir.assert_structural_equal(original.body, result.body)
+        staged = passes.lower_sync()(passes.optimize_sync()(logical)).get_function(original.name)
+    fused = apply_hybrid([original])[original.name]
+    assert staged.attrs[PYPTO_AUTOSYNC_ATTR] and fused.attrs[PYPTO_AUTOSYNC_ATTR]
+    for emitted in (physical, staged, fused):
+        state, _, projected = run_physical(original, emitted, consumer_barriers=True)
+        a, b, c = [i for i, call in enumerate(state.original_calls) if call[2] == ir.PipeType.M]
+        required = state.required_reference[2]
+        assert ((a, True), (c, False)) in required
+        assert ((b, True), (c, False)) in projected - required
+        assert ((a, True), (b, False)) not in projected
 
 
 @pytest.mark.parametrize("attribute", ["external_source", "builtin_template_dir"])

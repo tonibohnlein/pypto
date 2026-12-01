@@ -50,8 +50,11 @@ namespace {
 class Operations : public IRVisitor {
  public:
   Operations(const CompactSyncResult& mathematics, const std::string& target, NativeSyncChildExport& result,
-             bool allow_disjoint_gm = false)
-      : mathematics_(mathematics), target_(target), result_(result), allow_disjoint_gm_(allow_disjoint_gm) {
+             bool allow_external_geometry = false)
+      : mathematics_(mathematics),
+        target_(target),
+        result_(result),
+        allow_external_geometry_(allow_external_geometry) {
     for (const auto& segment : mathematics.State().input.segments)
       for (const auto& site : segment.sites) {
         modeled_.insert(site.original.get());
@@ -121,7 +124,7 @@ class Operations : public IRVisitor {
         const auto buffer = As<BufferType>(type);
         const bool projected = mathematics_.State().input.unavailable_storage_spaces.count(MemorySpace::DDR);
         const bool external = As<TensorType>(type) || (buffer && buffer->memory_space_ == MemorySpace::DDR);
-        if (external && (allow_disjoint_gm_ ||
+        if (external && (allow_external_geometry_ ||
                          (projected && operation.ArgumentEffects()[index].data == BufferAccess::Read)))
           continue;
         if (!buffer || buffer->memory_space_ == MemorySpace::DDR) {
@@ -139,7 +142,7 @@ class Operations : public IRVisitor {
       }
       for (const auto& effect : operation.Implementation().ImplicitEffects()) {
         if (effect.space == MemorySpace::DDR &&
-            (allow_disjoint_gm_ ||
+            (allow_external_geometry_ ||
              (mathematics_.State().input.unavailable_storage_spaces.count(MemorySpace::DDR) &&
               effect.data == BufferAccess::Read)))
           continue;
@@ -165,7 +168,7 @@ class Operations : public IRVisitor {
   NativeSyncChildExport& result_;
   std::unordered_set<const Call*> modeled_;
   std::unordered_set<const Expr*> seen_;
-  bool allow_disjoint_gm_ = false;
+  bool allow_external_geometry_ = false;
 };
 }  // namespace
 
@@ -284,13 +287,11 @@ NativeSyncChildExport ExportNativeSyncChild(const CompactSyncResult& mathematics
 }
 namespace {
 bool CheckReadonlyExternalEffects(const StmtPtr* stmts, size_t count, FunctionType core,
-                                  const std::string& target, SyncChildEffectWork* work,
-                                  bool allow_disjoint_gm_writes) {
+                                  const std::string& target, SyncChildEffectWork* work) {
   class Effects : public IRVisitor {
    public:
-    Effects(FunctionType core, const std::string& target, SyncChildEffectWork* work,
-            bool allow_disjoint_gm_writes)
-        : core_(core), target_(target), work_(work), allow_disjoint_gm_writes_(allow_disjoint_gm_writes) {}
+    Effects(FunctionType core, const std::string& target, SyncChildEffectWork* work)
+        : core_(core), target_(target), work_(work) {}
     bool external = false;
     bool has_write = false;
     void VisitStmt(const StmtPtr& statement) override {
@@ -316,7 +317,6 @@ bool CheckReadonlyExternalEffects(const StmtPtr* stmts, size_t count, FunctionTy
         const auto buffer = As<BufferType>(type);
         if (As<TensorType>(type) || (buffer && buffer->memory_space_ == MemorySpace::DDR)) {
           if (effect != BufferAccess::Read) {
-            CHECK(allow_disjoint_gm_writes_) << "Closed child external effects are not uniformly read-only";
             has_write = true;
           }
           external = true;
@@ -325,7 +325,6 @@ bool CheckReadonlyExternalEffects(const StmtPtr* stmts, size_t count, FunctionTy
       for (const auto& effect : operation.Implementation().ImplicitEffects()) {
         if (effect.space != MemorySpace::DDR) continue;
         if (effect.data != BufferAccess::Read) {
-          CHECK(allow_disjoint_gm_writes_) << "Closed child implicit external effect is not read-only";
           has_write = true;
         }
         external = true;
@@ -337,25 +336,23 @@ bool CheckReadonlyExternalEffects(const StmtPtr* stmts, size_t count, FunctionTy
     const std::string& target_;
     std::unordered_set<const Expr*> seen_;
     SyncChildEffectWork* work_;
-    bool allow_disjoint_gm_writes_;
-  } effects(core, target, work, allow_disjoint_gm_writes);
+  } effects(core, target, work);
   for (size_t i = 0; i < count; ++i) effects.VisitStmt(stmts[i]);
   return effects.external && !effects.has_write;
 }
 }  // namespace
 
 bool HasReadonlyExternalSyncEffects(const ForStmtPtr& scope, FunctionType core, const std::string& target,
-                                    SyncChildEffectWork* work, bool allow_disjoint_gm_writes) {
+                                    SyncChildEffectWork* work) {
   StmtPtr stmt = scope;
-  return CheckReadonlyExternalEffects(&stmt, 1, core, target, work, allow_disjoint_gm_writes);
+  return CheckReadonlyExternalEffects(&stmt, 1, core, target, work);
 }
 
 bool HasReadonlyExternalSyncEffectsInSlice(const SeqStmtsPtr& seq, size_t begin, size_t end,
                                            FunctionType core, const std::string& target,
-                                           SyncChildEffectWork* work, bool allow_disjoint_gm_writes) {
+                                           SyncChildEffectWork* work) {
   CHECK(seq && begin <= end && end <= seq->stmts_.size()) << "Invalid statement slice for effect check";
-  return CheckReadonlyExternalEffects(seq->stmts_.data() + begin, end - begin, core, target, work,
-                                      allow_disjoint_gm_writes);
+  return CheckReadonlyExternalEffects(seq->stmts_.data() + begin, end - begin, core, target, work);
 }
 
 SyncParameterBounds ProjectSyncParameterBounds(const FunctionPtr& owner, const FunctionPtr& binding_owner,
@@ -661,11 +658,11 @@ struct RetainedSyncChildDetail {
                                                        CompactSyncResult mathematics, StmtPtr logical_recipe,
                                                        std::string target,
                                                        std::vector<SyncDirection> resource_dirs,
-                                                       SeqStmtsPtr window_seq, size_t window_begin,
-                                                       size_t window_end) {
+                                                       bool requires_disjoint_gm, SeqStmtsPtr window_seq,
+                                                       size_t window_begin, size_t window_end) {
     return std::shared_ptr<const EventfulSyncChild>(new EventfulSyncChild(
         std::move(context), std::move(mathematics), std::move(logical_recipe), std::move(target),
-        std::move(resource_dirs), std::move(window_seq), window_begin, window_end));
+        std::move(resource_dirs), requires_disjoint_gm, std::move(window_seq), window_begin, window_end));
   }
 };
 namespace {
@@ -704,11 +701,11 @@ void FinalizeEventfulSyncChild(const FunctionPtr& owner, const ForStmtPtr& scope
     attempt.mathematics = std::make_shared<const CompactSyncResult>(
         AnalyzeCompactSync(policy == SyncExternalPolicy::ReadOnlyProjection
                                ? ImportReadonlyExternalSync(import_owner, target, child_bounds, blocks)
-                               : ImportPlacedSync(import_owner, true, target, child_bounds, blocks)));
+                               : ImportPlacedSync(import_owner, disjoint_gm, target, child_bounds, blocks)));
     const auto& mathematics = *attempt.mathematics;
     enter_phase(EventfulSyncChildStage::Qualification);
     NativeSyncChildExport qualification;
-    Operations operations(mathematics, target, qualification, disjoint_gm);
+    Operations operations(mathematics, target, qualification, policy == SyncExternalPolicy::Geometry);
     operations.VisitStmt(scope);
     CHECK(operations.available) << "Eventful child native/effect qualification unavailable: "
                                 << qualification.reason;
@@ -775,10 +772,13 @@ void FinalizeEventfulSyncChild(const FunctionPtr& owner, const ForStmtPtr& scope
         resource_dirs.insert(dir);
       }
     }
-    attempt.child =
-        RetainedSyncChildDetail::Make(std::move(context), mathematics, logical_recipe, target,
-                                      std::vector<SyncDirection>(resource_dirs.begin(), resource_dirs.end()),
-                                      std::move(window_seq), window_begin, window_end);
+    attempt.child = RetainedSyncChildDetail::Make(
+        std::move(context), mathematics, logical_recipe, target,
+        std::vector<SyncDirection>(resource_dirs.begin(), resource_dirs.end()),
+        disjoint_gm && policy == SyncExternalPolicy::Geometry &&
+            std::count_if(import_owner->params_.begin(), import_owner->params_.end(),
+                          [](const auto& var) { return As<TensorType>(var->GetType()) != nullptr; }) > 1,
+        std::move(window_seq), window_begin, window_end);
     enter_phase(EventfulSyncChildStage::Ready);
   } catch (const pypto::ValueError& error) {
     finish_phase();
@@ -806,10 +806,9 @@ EventfulSyncChildAttempt TryPrepareEventfulSyncChild(
   try {
     const auto* ctx = PassContext::Current();
     const bool disjoint_gm = ctx && ctx->GetAutoSyncDisjointGM();
-    const auto policy =
-        HasReadonlyExternalSyncEffects(scope, owner->func_type_, target, &attempt.effect_work, disjoint_gm)
-            ? SyncExternalPolicy::ReadOnlyProjection
-            : SyncExternalPolicy::Geometry;
+    const auto policy = HasReadonlyExternalSyncEffects(scope, owner->func_type_, target, &attempt.effect_work)
+                            ? SyncExternalPolicy::ReadOnlyProjection
+                            : SyncExternalPolicy::Geometry;
     enter_phase(EventfulSyncChildStage::Binding);
     auto context = bindings.Bind(scope, policy, &attempt.binding_work);
     CHECK(context.original_owner == owner)
@@ -855,17 +854,11 @@ namespace {
 struct SlicePrescreenSummary {
   bool has_payload = false;
   bool has_disqualifying_control = false;
-  bool has_ddr_write = false;
-  bool has_unqualified_call = false;
-  bool is_alloc = false;
   bool is_pure_def = false;
   bool is_payload_eval = false;
-  bool is_exact_for = false;
   void MergeFrom(const SlicePrescreenSummary& other) {
     has_payload |= other.has_payload;
     has_disqualifying_control |= other.has_disqualifying_control;
-    has_ddr_write |= other.has_ddr_write;
-    has_unqualified_call |= other.has_unqualified_call;
   }
 };
 
@@ -876,10 +869,10 @@ std::optional<InlineExactSubBlock> TryPrepareInlineExactSubBlock(
     const std::function<const SyncFootprintResolver&()>& ensure_resolver,
     std::map<SyncDirection, size_t>* scope_dir_peak) {
   try {
-    const auto policy = HasReadonlyExternalSyncEffectsInSlice(seq, win_a, win_b, owner->func_type_, target,
-                                                              nullptr, disjoint_gm)
-                            ? SyncExternalPolicy::ReadOnlyProjection
-                            : SyncExternalPolicy::Geometry;
+    const auto policy =
+        HasReadonlyExternalSyncEffectsInSlice(seq, win_a, win_b, owner->func_type_, target, nullptr)
+            ? SyncExternalPolicy::ReadOnlyProjection
+            : SyncExternalPolicy::Geometry;
     const auto span = seq->span_;
     auto win_iv = std::make_shared<Var>("_sync_win_iv", std::make_shared<ScalarType>(DataType::INDEX), span);
     std::vector<StmtPtr> win_stmts(seq->stmts_.begin() + win_a, seq->stmts_.begin() + win_b);
@@ -897,7 +890,7 @@ std::optional<InlineExactSubBlock> TryPrepareInlineExactSubBlock(
     auto mathematics = std::make_shared<const CompactSyncResult>(AnalyzeCompactSync(
         policy == SyncExternalPolicy::ReadOnlyProjection
             ? ImportReadonlyExternalSync(context.binding_owner, target, child_bounds, blocks)
-            : ImportPlacedSync(context.binding_owner, true, target, child_bounds, blocks)));
+            : ImportPlacedSync(context.binding_owner, disjoint_gm, target, child_bounds, blocks)));
     const auto& input = mathematics->State().input;
     const auto& result_segments = mathematics->State().segments;
     if (input.segments.size() != 1 || result_segments.size() != 1) return std::nullopt;
@@ -1133,7 +1126,7 @@ EventfulSyncChildAttempt TryPrepareSubblockWindow(const FunctionPtr& owner, cons
                                               decltype(ForStmt::attrs_){{kClosedSyncChildSubblockAttr, 1}});
     attempt.scope = win_loop;
     const auto policy = HasReadonlyExternalSyncEffectsInSlice(seq, win_a, win_b, owner->func_type_, target,
-                                                              &attempt.effect_work, disjoint_gm)
+                                                              &attempt.effect_work)
                             ? SyncExternalPolicy::ReadOnlyProjection
                             : SyncExternalPolicy::Geometry;
     enter_phase(EventfulSyncChildStage::Binding);
@@ -1177,8 +1170,6 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
       const auto body_sum = prescreen(loop->body_);
       sum = body_sum;
       if (loop->kind_ != ForKind::Sequential) sum.has_disqualifying_control = true;
-      sum.is_exact_for = loop->kind_ == ForKind::Sequential && !sum.has_disqualifying_control &&
-                         sum.has_payload && (!sum.has_ddr_write || sum.has_unqualified_call || disjoint_gm);
       stmt_summaries.emplace(stmt.get(), sum);
       return sum;
     }
@@ -1193,48 +1184,28 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
       stmt_summaries.emplace(stmt.get(), sum);
       return sum;
     }
-    auto scan_call = [&](const CallPtr& call) {
-      if (!call || GetLogicalSyncKind(call->op_) != LogicalSyncKind::None) return;
-      try {
-        if (backend::QualifyBufferSyncNonPayload(call, target)) return;
-        sum.has_payload = true;
-        const auto operation = backend::QualifyBufferSyncOperation(call, owner->func_type_, target);
-        for (size_t i = 0; i < operation.ArgumentEffects().size(); ++i) {
-          const auto eff = operation.ArgumentEffects()[i].data;
-          if (eff == BufferAccess::None || eff == BufferAccess::Read) continue;
-          const auto type = call->args_[i]->GetType();
-          const auto buf = As<BufferType>(type);
-          if (As<TensorType>(type) || (buf && buf->memory_space_ == MemorySpace::DDR)) {
-            sum.has_ddr_write = true;
-          }
-        }
-        for (const auto& eff : operation.Implementation().ImplicitEffects()) {
-          if (eff.space == MemorySpace::DDR && eff.data != BufferAccess::Read) sum.has_ddr_write = true;
-        }
-      } catch (const pypto::ValueError&) {
-        sum.has_unqualified_call = true;
-      }
-    };
     if (const auto eval = As<EvalStmt>(stmt)) {
       if (const auto call = As<Call>(eval->expr_)) {
         if (GetLogicalSyncKind(call->op_) != LogicalSyncKind::None ||
             backend::QualifyBufferSyncNonPayload(call, target)) {
           sum.has_disqualifying_control = true;
         } else {
-          scan_call(call);
-          if (sum.has_payload && !sum.has_unqualified_call) sum.is_payload_eval = true;
+          sum.has_payload = true;
+          try {
+            (void)backend::QualifyBufferSyncOperation(call, owner->func_type_, target);
+            sum.is_payload_eval = true;
+          } catch (const pypto::ValueError&) {
+            // Keep the enclosing loop eligible for its own qualification diagnostic.
+          }
         }
       } else if (As<Submit>(eval->expr_)) {
         sum.has_disqualifying_control = true;
       }
     } else if (const auto assign = As<AssignStmt>(stmt)) {
       if (const auto call = As<Call>(assign->value_)) {
-        if (IsOp(call, "buffer.alloc") || IsOp(call, "buffer.alloc_multi")) {
-          sum.is_alloc = true;
-        } else if (backend::QualifyBufferSyncNonPayload(call, target)) {
-          sum.is_pure_def = true;
-        } else {
-          sum.has_disqualifying_control = true;
+        if (!IsOp(call, "buffer.alloc") && !IsOp(call, "buffer.alloc_multi")) {
+          sum.is_pure_def = backend::QualifyBufferSyncNonPayload(call, target).has_value();
+          sum.has_disqualifying_control = !sum.is_pure_def;
         }
       } else if (As<Submit>(assign->value_)) {
         sum.has_disqualifying_control = true;
@@ -1273,176 +1244,139 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
     return collector.var_uses.count(var.get()) != 0;
   };
 
-  std::function<void(const StmtPtr&, bool, const Stmt*)> discover = [&](const StmtPtr& statement,
-                                                                        bool inside_unpromoted,
-                                                                        const Stmt* scope_key) {
-    if (!statement) return;
-    ++result.discovery_nodes;
-    if (const auto seq = As<SeqStmts>(statement)) {
-      auto is_win_eligible = [&](size_t idx) -> bool {
-        const auto& s = seq->stmts_[idx];
-        const auto it = stmt_summaries.find(s.get());
-        if (it == stmt_summaries.end()) return false;
-        const auto& sum = it->second;
-        if (sum.is_pure_def) return true;
-        if (sum.is_payload_eval) return !sum.has_ddr_write || disjoint_gm;
-        if (const auto loop = As<ForStmt>(s)) {
-          return loop->kind_ == ForKind::Sequential && !sum.has_disqualifying_control && sum.has_payload;
-        }
-        return false;
-      };
+  auto promote_loop = [&](const ForStmtPtr& loop) {
+    const auto& summary = stmt_summaries.at(loop.get());
+    if (summary.has_disqualifying_control || !summary.has_payload) return false;
+    auto attempt = TryPrepareEventfulSyncChild(owner, loop, target, ensure_bindings(), parameters, blocks);
+    const bool promoted = static_cast<bool>(attempt.child);
+    result.attempts.push_back(std::move(attempt));
+    return promoted;
+  };
 
-      auto try_tier1_for = [&](const ForStmtPtr& loop) {
-        const auto it = stmt_summaries.find(loop.get());
-        const SlicePrescreenSummary sub = it != stmt_summaries.end() ? it->second : SlicePrescreenSummary{};
-        if (!sub.has_disqualifying_control && sub.has_payload) {
-          if (sub.has_ddr_write && !sub.has_unqualified_call && !disjoint_gm) {
-            EventfulSyncChildAttempt failed;
-            failed.scope = loop;
-            failed.stage = EventfulSyncChildStage::Effects;
-            failed.reason = "Closed child external effects are not uniformly read-only";
-            result.attempts.push_back(std::move(failed));
-          } else {
-            auto attempt =
-                TryPrepareEventfulSyncChild(owner, loop, target, ensure_bindings(), parameters, blocks);
-            const bool promoted = static_cast<bool>(attempt.child);
-            result.attempts.push_back(std::move(attempt));
-            if (promoted) return;
-          }
-        }
-        discover(loop->body_, true, loop.get());
-      };
-
-      auto process_clean_slice = [&](auto& self, size_t a, size_t b) -> void {
-        while (a < b) {
-          const auto a_sum = stmt_summaries.find(seq->stmts_[a].get());
-          if (a_sum != stmt_summaries.end() && a_sum->second.is_pure_def) {
-            ++a;
-            continue;
-          }
-          break;
-        }
-        while (b > a) {
-          const auto b_sum = stmt_summaries.find(seq->stmts_[b - 1].get());
-          if (b_sum != stmt_summaries.end() && b_sum->second.is_pure_def) {
-            --b;
-            continue;
-          }
-          break;
-        }
-        if (a >= b) return;
-
-        // Split on any interior pure def whose SSA var is used after `b`.
-        for (size_t k = a; k < b; ++k) {
-          if (const auto assign = As<AssignStmt>(seq->stmts_[k])) {
-            if (has_var_use_after(seq, b, assign->var_)) {
-              self(self, a, k);
-              self(self, k + 1, b);
-              return;
+  std::function<void(const StmtPtr&, bool, const Stmt*)> discover =
+      [&](const StmtPtr& statement, bool inside_unpromoted, const Stmt* scope_key) {
+        if (!statement) return;
+        ++result.discovery_nodes;
+        if (const auto seq = As<SeqStmts>(statement)) {
+          auto is_win_eligible = [&](size_t idx) -> bool {
+            const auto& s = seq->stmts_[idx];
+            const auto it = stmt_summaries.find(s.get());
+            if (it == stmt_summaries.end()) return false;
+            const auto& sum = it->second;
+            if (sum.is_pure_def) return true;
+            if (sum.is_payload_eval) return true;
+            if (const auto loop = As<ForStmt>(s)) {
+              return loop->kind_ == ForKind::Sequential && !sum.has_disqualifying_control && sum.has_payload;
             }
-          }
-        }
+            return false;
+          };
 
-        size_t num_fors = 0, num_payloads = 0;
-        for (size_t k = a; k < b; ++k) {
-          if (As<ForStmt>(seq->stmts_[k]))
-            ++num_fors;
-          else if (As<EvalStmt>(seq->stmts_[k]))
-            ++num_payloads;
-        }
+          auto try_tier1_for = [&](const ForStmtPtr& loop) {
+            if (promote_loop(loop)) return;
+            discover(loop->body_, true, loop.get());
+          };
 
-        if (num_fors == 1 && b - a == 1) {
-          try_tier1_for(As<ForStmt>(seq->stmts_[a]));
-          return;
-        }
+          auto process_clean_slice = [&](auto& self, size_t a, size_t b) -> void {
+            while (a < b) {
+              const auto a_sum = stmt_summaries.find(seq->stmts_[a].get());
+              if (a_sum != stmt_summaries.end() && a_sum->second.is_pure_def) {
+                ++a;
+                continue;
+              }
+              break;
+            }
+            while (b > a) {
+              const auto b_sum = stmt_summaries.find(seq->stmts_[b - 1].get());
+              if (b_sum != stmt_summaries.end() && b_sum->second.is_pure_def) {
+                --b;
+                continue;
+              }
+              break;
+            }
+            if (a >= b) return;
 
-        if (num_fors >= 1) {
-          if (inside_unpromoted && b - a >= 2) {
-            // Check whether every ForStmt in [a, b) lacks DDR writes unless disjoint_gm.
-            bool all_ok = true;
+            // Split on any interior pure def whose SSA var is used after `b`.
             for (size_t k = a; k < b; ++k) {
-              if (const auto loop = As<ForStmt>(seq->stmts_[k])) {
-                const auto& lsum = stmt_summaries.at(loop.get());
-                if (lsum.has_ddr_write && !lsum.has_unqualified_call && !disjoint_gm) {
-                  all_ok = false;
-                  break;
+              if (const auto assign = As<AssignStmt>(seq->stmts_[k])) {
+                if (has_var_use_after(seq, b, assign->var_)) {
+                  self(self, a, k);
+                  self(self, k + 1, b);
+                  return;
                 }
               }
             }
-            if (all_ok) {
-              auto attempt = TryPrepareSubblockWindow(owner, seq, a, b, target, ensure_bindings(), parameters,
-                                                      blocks, disjoint_gm);
-              if (attempt.child) {
-                result.attempts.push_back(std::move(attempt));
-                return;
+
+            size_t num_fors = 0, num_payloads = 0;
+            for (size_t k = a; k < b; ++k) {
+              if (As<ForStmt>(seq->stmts_[k]))
+                ++num_fors;
+              else if (As<EvalStmt>(seq->stmts_[k]))
+                ++num_payloads;
+            }
+
+            if (num_fors == 1 && b - a == 1) {
+              try_tier1_for(As<ForStmt>(seq->stmts_[a]));
+              return;
+            }
+
+            if (num_fors >= 1) {
+              if (inside_unpromoted && b - a >= 2) {
+                auto attempt = TryPrepareSubblockWindow(owner, seq, a, b, target, ensure_bindings(),
+                                                        parameters, blocks, disjoint_gm);
+                if (attempt.child) {
+                  result.attempts.push_back(std::move(attempt));
+                  return;
+                }
+              }
+              // Split on inner ForStmt boundaries: promote each ForStmt via Tier 1 and try
+              // straight-line gaps between them via Class B.
+              size_t seg_start = a;
+              for (size_t k = a; k < b; ++k) {
+                if (const auto loop = As<ForStmt>(seq->stmts_[k])) {
+                  if (seg_start < k) self(self, seg_start, k);
+                  try_tier1_for(loop);
+                  seg_start = k + 1;
+                }
+              }
+              if (seg_start < b) self(self, seg_start, b);
+              return;
+            }
+
+            // Pure straight-line slice: Class B (`InlineExactSubBlock`).
+            if (num_payloads >= 2) {
+              if (auto inline_block = TryPrepareInlineExactSubBlock(
+                      owner, seq, a, b, target, ensure_bindings(), parameters, blocks, disjoint_gm,
+                      ensure_resolver, &scope_dir_peaks[scope_key])) {
+                result.inline_subblocks.push_back(std::move(*inline_block));
               }
             }
-          }
-          // Split on inner ForStmt boundaries: promote each ForStmt via Tier 1 and try
-          // straight-line gaps between them via Class B.
-          size_t seg_start = a;
-          for (size_t k = a; k < b; ++k) {
-            if (const auto loop = As<ForStmt>(seq->stmts_[k])) {
-              if (seg_start < k) self(self, seg_start, k);
-              try_tier1_for(loop);
-              seg_start = k + 1;
+          };
+
+          const size_t n = seq->stmts_.size();
+          size_t idx = 0;
+          while (idx < n) {
+            if (is_win_eligible(idx)) {
+              size_t end = idx + 1;
+              while (end < n && is_win_eligible(end)) ++end;
+              process_clean_slice(process_clean_slice, idx, end);
+              idx = end;
+            } else {
+              discover(seq->stmts_[idx], inside_unpromoted, scope_key);
+              ++idx;
             }
           }
-          if (seg_start < b) self(self, seg_start, b);
-          return;
-        }
-
-        // Pure straight-line slice: Class B (`InlineExactSubBlock`).
-        if (num_payloads >= 2) {
-          if (auto inline_block = TryPrepareInlineExactSubBlock(
-                  owner, seq, a, b, target, ensure_bindings(), parameters, blocks, disjoint_gm,
-                  ensure_resolver, &scope_dir_peaks[scope_key])) {
-            result.inline_subblocks.push_back(std::move(*inline_block));
+        } else if (const auto branch = As<IfStmt>(statement)) {
+          discover(branch->then_body_, true, scope_key);
+          if (branch->else_body_) discover(*branch->else_body_, true, scope_key);
+        } else if (const auto loop = As<ForStmt>(statement)) {
+          if (loop->kind_ == ForKind::Sequential) {
+            if (promote_loop(loop)) return;
           }
+          discover(loop->body_, true, loop.get());
+        } else if (const auto loop = As<WhileStmt>(statement)) {
+          discover(loop->body_, true, loop.get());
         }
       };
-
-      const size_t n = seq->stmts_.size();
-      size_t idx = 0;
-      while (idx < n) {
-        if (is_win_eligible(idx)) {
-          size_t end = idx + 1;
-          while (end < n && is_win_eligible(end)) ++end;
-          process_clean_slice(process_clean_slice, idx, end);
-          idx = end;
-        } else {
-          discover(seq->stmts_[idx], inside_unpromoted, scope_key);
-          ++idx;
-        }
-      }
-    } else if (const auto branch = As<IfStmt>(statement)) {
-      discover(branch->then_body_, true, scope_key);
-      if (branch->else_body_) discover(*branch->else_body_, true, scope_key);
-    } else if (const auto loop = As<ForStmt>(statement)) {
-      if (loop->kind_ == ForKind::Sequential) {
-        const auto it = stmt_summaries.find(loop.get());
-        const SlicePrescreenSummary sub = it != stmt_summaries.end() ? it->second : SlicePrescreenSummary{};
-        if (!sub.has_disqualifying_control && sub.has_payload) {
-          if (sub.has_ddr_write && !sub.has_unqualified_call && !disjoint_gm) {
-            EventfulSyncChildAttempt failed;
-            failed.scope = loop;
-            failed.stage = EventfulSyncChildStage::Effects;
-            failed.reason = "Closed child external effects are not uniformly read-only";
-            result.attempts.push_back(std::move(failed));
-          } else {
-            auto attempt =
-                TryPrepareEventfulSyncChild(owner, loop, target, ensure_bindings(), parameters, blocks);
-            const bool promoted = static_cast<bool>(attempt.child);
-            result.attempts.push_back(std::move(attempt));
-            if (promoted) return;
-          }
-        }
-      }
-      discover(loop->body_, true, loop.get());
-    } else if (const auto loop = As<WhileStmt>(statement)) {
-      discover(loop->body_, true, loop.get());
-    }
-  };
   discover(owner->body_, false, owner->body_.get());
   return result;
 }
@@ -1461,6 +1395,9 @@ std::map<std::string, size_t> EventfulSyncChild::Describe() const {
 void EventfulSyncChild::ValidateFor(const FunctionPtr& owner, const std::string& target) const {
   CHECK(owner == Owner() && target == target_)
       << "Eventful child belongs to a different original owner or native context";
+  const auto* context = PassContext::Current();
+  CHECK(!requires_disjoint_gm_ || (context && context->GetAutoSyncDisjointGM()))
+      << "Eventful child requires its original disjoint GM contract";
   // The original owner is immutable. Identity and target bind the retained
   // original scope/ancestor proof without rescanning the entire owner per use.
 }

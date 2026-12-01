@@ -60,6 +60,8 @@ def value(expr, env):
         return env[expr]
     if isinstance(expr, ir.Call) and expr.op.name == ir.get_op("buffer.get_block_idx").name:
         return env["__block_index__"]
+    if isinstance(expr, ir.Not):
+        return not value(expr.operand, env)
     if isinstance(expr, ir.And):
         return bool(value(expr.left, env)) and bool(value(expr.right, env))
     if isinstance(expr, ir.Or):

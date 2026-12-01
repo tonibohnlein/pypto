@@ -436,11 +436,28 @@ def test_alternating_matrix_readiness_requires_the_reverse_release():
 )
 def test_reader_release_leaves_unqualified_loops_on_the_existing_path(settings):
     program, options = _capture_cube(**settings)
-    _check_reader_release_fallback(program, options)
+    _check_reader_release_fallback(program, options, expect_refusal=settings.get("k_tiles") == 1)
 
 
-def _check_reader_release_fallback(program, options):
-    _, optimized, lowered, _ = _pipeline(program, options)
+def _check_reader_release_fallback(program, options, *, expect_refusal=False):
+    if expect_refusal:
+        owner = aic_function(program)
+        with passes.PassContext([], **options):
+            inserted = passes.insert_sync()(program)
+            first = passes.optimize_sync()(ir.deserialize(ir.serialize(inserted)))
+            with pytest.raises(
+                ValueError, match="Closed child readonly projection policy is no longer valid"
+            ):
+                passes.lower_sync()(first)
+            audit = testing.audit_ordinary_sync(program, owner.name, bind_physical=True)
+            winner = audit["attempts"][-1]
+            assert winner["stage"] == "ready" and winner["logical"] is not None
+            functions = [winner["logical"] if f.name == owner.name else f for f in program.functions.values()]
+            replay = ir.Program(functions, program.name, program.span)
+            optimized = passes.optimize_sync()(ir.deserialize(ir.serialize(replay)))
+            lowered = passes.lower_sync()(optimized)
+    else:
+        _, optimized, lowered, _ = _pipeline(program, options)
     logical = aic_function(optimized)
     assert not any(
         isinstance(op, ir.ForStmt)

@@ -799,6 +799,7 @@ const std::vector<PhysicalSyncFamily>& ScopedTokenOrder::Families() const { retu
 bool ScopedTokenOrder::Precedes(const Occurrence& a, bool ac, const Occurrence& b, bool bc) const {
   return state_->Query(a, ac, b, bc);
 }
+bool ScopedTokenOrder::HasAdjacentBarrierSource(size_t i) const { return state_->Barrier(i); }
 bool ScopedTokenOrder::Uniform(size_t i) const { return state_->uniform.at(i); }
 bool ScopedTokenOrder::ProveTransition(const ScopedEventTransition& transition) const {
   return state_->ProveTransition(transition);
@@ -816,7 +817,6 @@ DirectSyncOrder ScopedTokenOrder::View() const {
           [this](const Occurrence& a, const Occurrence& b) { return state_->Encode(a) < state_->Encode(b); },
           [](size_t, size_t, size_t) -> std::optional<__int128> { return std::nullopt; },
           [this](size_t i) { return state_->Reuse(i); },
-          [this](size_t i) { return state_->Barrier(i); },
           false,
           state_->protocol,
           [this](const std::vector<PhysicalSyncFamily>& families) { state_->ValidateFamilies(families); },

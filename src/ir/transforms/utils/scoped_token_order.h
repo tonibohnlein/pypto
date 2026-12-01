@@ -46,6 +46,7 @@ class ScopedTokenOrder {
   // False means unproved in the selected subgraph, not absent in actual IR.
   bool Precedes(const Occurrence& source, bool completion_source, const Occurrence& target,
                 bool completion_target) const;
+  bool HasAdjacentBarrierSource(size_t index) const;
   bool Uniform(size_t family) const;
   // Prove reuse for a proposed physical family against retained actual tokens.
   // The caller separately proves that the candidate preserves token uses.

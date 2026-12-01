@@ -42,7 +42,7 @@ struct DirectSyncOrder {
   std::function<bool(const Occurrence&, const Occurrence&)> reference_before;
   // Minimum uniform C(source)->I(target) displacement within one region.
   std::function<std::optional<__int128>(size_t, size_t, size_t)> threshold;
-  std::function<bool(size_t)> scoped_reuse, scoped_barrier;
+  std::function<bool(size_t)> scoped_reuse;
   bool finite_minimum = false;
   std::shared_ptr<const ScopedSyncProtocol> protocol;
   std::function<void(const std::vector<PhysicalSyncFamily>&)> validate_families;
@@ -52,8 +52,8 @@ struct DirectSyncOrder {
   // Some native endpoint cuts are Tile operations. Their importer has already
   // collected every local claim using the selected target implementation.
   const SyncNativeReservations* imported_native_claims = nullptr;
-  // A conservative plan may complete intervening issues on the same pipe.
-  bool allow_stronger_barriers = false;
+  // The peer importer also qualifies DMA and FIX barriers for its endpoint.
+  bool allow_transfer_barriers = false;
 };
 PhysicalSyncRealization RealizeDirectSync(const CompactSyncInput& input,
                                           std::vector<PhysicalSyncFamily> families,

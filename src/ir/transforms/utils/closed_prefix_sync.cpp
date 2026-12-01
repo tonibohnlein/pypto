@@ -46,6 +46,7 @@
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/regional_sync_handoff.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
+#include "src/ir/transforms/utils/regional_reader_sync.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -290,9 +291,6 @@ CallPtr SyncWait(const StmtPtr& statement) {
 struct LocalCompletion {
   PipeType pipe;
   std::array<StmtPtr, 2> cuts;
-  const SeqStmts* parent_seq = nullptr;
-  size_t rec_idx = 0;
-  size_t wait_idx = 0;
 };
 
 // #3375 1-way logical synchronization edge (`tok = record(src); ...; wait(tok, dst)`).
@@ -500,8 +498,7 @@ class Discover : public IRVisitor {
           const auto dst = Pipe(w0, "dst_pipe");
           const auto t0 = As<AssignStmt>(statements[index])->var_;
           if (src == dst && w0->args_.size() == 1 && w0->args_[0] == t0) {
-            local.push_back(
-                {src, {statements[index], statements[index + 1]}, sequence.get(), index, index + 1});
+            local.push_back({src, {statements[index], statements[index + 1]}});
             index += 1;
             continue;
           }
@@ -541,12 +538,7 @@ class Discover : public IRVisitor {
         const auto src = rec_it->second.pipe;
         const auto dst = Pipe(w, "dst_pipe");
         if (src == dst) {
-          const bool same_seq = rec_it->second.seq == sequence.get();
-          local.push_back({src,
-                           {rec_it->second.stmt, statements[index]},
-                           same_seq ? sequence.get() : nullptr,
-                           same_seq ? rec_it->second.index_in_seq : 0,
-                           same_seq ? index : 0});
+          local.push_back({src, {rec_it->second.stmt, statements[index]}});
         } else {
           const bool same_seq = rec_it->second.seq == sequence.get();
           one_way.push_back({src, dst, rec_it->second.stmt, statements[index], loop_stack_,
@@ -588,19 +580,14 @@ class Discover : public IRVisitor {
 
 class NativeOperations : public IRVisitor {
  public:
-  NativeOperations(FunctionType core, std::string target, bool track_payload_pipes = false,
-                   const ImportedLocalSync* imported = nullptr)
-      : core_(core),
-        target_(std::move(target)),
-        track_payload_pipes_(track_payload_pipes),
-        imported_(imported) {
+  NativeOperations(FunctionType core, std::string target, const ImportedLocalSync* imported = nullptr)
+      : target_(std::move(target)), imported_(imported) {
     CHECK(core == FunctionType::AIC || core == FunctionType::AIV)
         << "Closed prefix protocols require one AIC/AIV invocation owner";
   }
   bool HasImportedNativeCuts() const { return imported_ != nullptr; }
   std::vector<CallPtr> payloads;
   std::vector<CallPtr> all_native_payloads;
-  std::unordered_map<const Stmt*, RelayMask> subtree_payload_pipes;
 
  protected:
   void VisitExpr(const ExprPtr& expression) override {
@@ -614,14 +601,7 @@ class NativeOperations : public IRVisitor {
             As<YieldStmt>(statement) || As<ReturnStmt>(statement))
           << "Closed prefix protocols require local structured sequential control";
     }
-    stmt_pipe_stack_.push_back(0);
     IRVisitor::VisitStmt(statement);
-    const RelayMask mask = stmt_pipe_stack_.back();
-    stmt_pipe_stack_.pop_back();
-    if (mask != 0) {
-      subtree_payload_pipes[statement.get()] = mask;
-      if (!stmt_pipe_stack_.empty()) stmt_pipe_stack_.back() |= mask;
-    }
   }
   void VisitStmt_(const ForStmtPtr& loop) override {
     if (loop->HasAttr(kClosedSyncChildAttr)) {
@@ -646,9 +626,6 @@ class NativeOperations : public IRVisitor {
         const auto found = imported_->calls.find(call.get());
         CHECK_SPAN(found != imported_->calls.end(), call->span_)
             << "Closed prefix protocols require the original imported native cuts";
-        if (found->second.pipe && !stmt_pipe_stack_.empty()) {
-          stmt_pipe_stack_.back() |= RelayPipeBit(*found->second.pipe);
-        }
       } else if (in_child_scope_ == 0) {
         CHECK(call->attrs_.empty())
             << "Closed prefix operation attributes require an explicit native execution contract";
@@ -657,29 +634,18 @@ class NativeOperations : public IRVisitor {
         } else {
           payloads.push_back(call);
           all_native_payloads.push_back(call);
-          if (track_payload_pipes_ && !stmt_pipe_stack_.empty()) {
-            stmt_pipe_stack_.back() |= RelayPipeBit(
-                backend::QualifyBufferSyncOperation(call, core_, target_).Implementation().Pipe());
-          }
         }
       } else if (!backend::QualifyBufferSyncNonPayload(call, target_)) {
         all_native_payloads.push_back(call);
-        if (track_payload_pipes_ && !stmt_pipe_stack_.empty()) {
-          stmt_pipe_stack_.back() |=
-              RelayPipeBit(backend::QualifyBufferSyncOperation(call, core_, target_).Implementation().Pipe());
-        }
       }
     }
     IRVisitor::VisitExpr_(call);
   }
 
  private:
-  FunctionType core_;
   std::string target_;
-  bool track_payload_pipes_ = false;
   const ImportedLocalSync* imported_;
   size_t in_child_scope_ = 0;
-  std::vector<RelayMask> stmt_pipe_stack_;
   std::set<const Expr*> visited_;
 };
 
@@ -692,48 +658,10 @@ struct AssignedCommand {
   int ack_id = -1;
 };
 
-// A local barrier at the wait must not complete extra issues on that pipe.
-bool VerifyLocalCompletion(const FunctionPtr& owner, const LocalCompletion& local,
-                           const NativeOperations& native_ops, bool scalar_serial) {
-  const auto* barrier = RequireLocalSyncBarrier(local.pipe, owner->func_type_);
-  CHECK(local.pipe != PipeType::S || scalar_serial)
-      << "Scalar current-prefix completion lacks native order evidence";
-  if (local.pipe != PipeType::S || !scalar_serial) {
-    RelayMask intervening_pipes = 0;
-    if (local.parent_seq) {
-      for (size_t i = local.rec_idx + 1; i < local.wait_idx; ++i) {
-        const auto pit = native_ops.subtree_payload_pipes.find(local.parent_seq->stmts_[i].get());
-        if (pit != native_ops.subtree_payload_pipes.end()) intervening_pipes |= pit->second;
-      }
-    } else {
-      enum class ScanState { Before, Inside, Done };
-      ScanState state = ScanState::Before;
-      std::function<void(const StmtPtr&)> scan = [&](const StmtPtr& s) {
-        if (!s || state == ScanState::Done) return;
-        if (s == local.cuts[0]) {
-          state = ScanState::Inside;
-          return;
-        }
-        if (s == local.cuts[1]) {
-          state = ScanState::Done;
-          return;
-        }
-        if (const auto seq = As<SeqStmts>(s)) {
-          for (const auto& child : seq->stmts_) {
-            scan(child);
-            if (state == ScanState::Done) return;
-          }
-        } else if (state == ScanState::Inside) {
-          const auto pit = native_ops.subtree_payload_pipes.find(s.get());
-          if (pit != native_ops.subtree_payload_pipes.end()) intervening_pipes |= pit->second;
-        }
-      };
-      scan(owner->body_);
-    }
-    CHECK((intervening_pipes & RelayPipeBit(local.pipe)) == 0)
-        << "LowerSync same-pipe barrier would strengthen the recorded prefix";
-  }
-  return barrier != nullptr;
+// Discovery has matched this wait to an earlier record in the same control scope.
+bool NeedsLocalBarrier(FunctionType core, PipeType pipe, bool scalar_serial) {
+  CHECK(pipe != PipeType::S || scalar_serial) << "Scalar current-prefix completion lacks native order evidence";
+  return RequireLocalSyncBarrier(pipe, core) != nullptr;
 }
 
 class Assignment {
@@ -1377,7 +1305,7 @@ class Assignment {
       }
     }
     for (const auto& local : discovered.local) {
-      const bool barrier = VerifyLocalCompletion(owner, local, native_ops, native.scalar_prefix_serialized);
+      const bool barrier = NeedsLocalBarrier(owner->func_type_, local.pipe, native.scalar_prefix_serialized);
       CHECK(commands_.emplace(local.cuts[0].get(), AssignedCommand{CommandKind::Erase, {}, -1}).second)
           << "Local completion reuses an original static cut";
       CHECK(
@@ -1682,7 +1610,7 @@ std::string ClosedPlanEvidence(const ClosedPrefixPlan& plan, const std::optional
 }
 
 void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan& plan, Discover& discovered,
-                            const NativeOperations& native, const SyncControlRangeProver& prover,
+                            const SyncControlRangeProver& prover,
                             const std::optional<std::vector<int>>& eligible, bool complete_invocation,
                             PhysicalSyncRealization& result) {
   using replay::StepKind;
@@ -1703,7 +1631,7 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
   for (const auto& local : discovered.local) {
     CHECK(commands_at(local.cuts[0]).empty()) << "Closed-prefix local record unexpectedly emits a command";
     const auto& wait = commands_at(local.cuts[1]);
-    const bool barrier = VerifyLocalCompletion(original, local, native, contract.scalar_prefix_serialized);
+    const bool barrier = NeedsLocalBarrier(original->func_type_, local.pipe, contract.scalar_prefix_serialized);
     CHECK((!barrier && wait.empty()) ||
           (barrier && wait.size() == 1 && wait.front().kind == StepKind::Barrier &&
            wait.front().direction == SyncDirection(local.pipe, local.pipe) && wait.front().id == 0))
@@ -2017,9 +1945,13 @@ bool QualifyLocalSyncInvocation(const FunctionPtr& function, const std::string& 
 }
 
 namespace {
-bool HasMatchingClosedPrefixUses(const FunctionPtr& function, const Discover& discovered) {
+bool HasMatchingClosedPrefixUses(const FunctionPtr& function, const Discover& discovered,
+                                 bool has_boundary_reader = false) {
   if (discovered.unsupported_syntax) return false;
-  if (discovered.local.empty() && discovered.one_way.empty() && discovered.children.empty()) return false;
+  if (!has_boundary_reader && discovered.local.empty() && discovered.one_way.empty() &&
+      discovered.children.empty()) {
+    return false;
+  }
 
   // Reject token fanout, carried iter_args, or non-trivial token containers (e.g. TupleType([SyncTokenType]))
   // so both HasOnlyClosedPrefixSyntax and TryLowerClosedPrefixSync agree on finite/exact shapes.
@@ -2280,7 +2212,7 @@ void CheckRetainedRecipeBanks(const StmtPtr& recipe, const SyncEventBankMap& ban
 }
 
 bool HasOnlyClosedPrefixSyntax(const FunctionPtr& function) {
-  if (ParseClosedRotatingPrefixes(function)) {
+  if (HasRegionalReaderProtocol(function) || ParseClosedRotatingPrefixes(function)) {
     return true;
   }
   Discover discovered;
@@ -2341,13 +2273,14 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
     const ImportedLocalSync* imported, const SyncSchedulePolicy& schedule_policy, bool complete_invocation,
     std::vector<uint8_t>* frozen) {
-  auto carried = imported ? std::nullopt : ParseClosedRotatingPrefixes(original);
-  const auto& function = carried ? carried->stripped : original;
+  auto boundary = imported ? std::nullopt : ParseRegionalReaderProtocol(original);
+  auto carried = imported || boundary ? std::nullopt : ParseClosedRotatingPrefixes(original);
+  const auto& function = boundary ? boundary->stripped : carried ? carried->stripped : original;
   const SyncControlRangeProver prover(function, parameters, blocks);
   Discover discovered(&prover);
   discovered.VisitFunction(function);
-  if (!HasMatchingClosedPrefixUses(function, discovered)) return std::nullopt;
-  CHECK(!frozen || (!imported && !carried && discovered.children.empty()))
+  if (!HasMatchingClosedPrefixUses(function, discovered, boundary.has_value())) return std::nullopt;
+  CHECK(!frozen || (!imported && !carried && !boundary && discovered.children.empty()))
       << "Closed-prefix plan serialization requires a complete childless, nonrotating owner";
   CHECK(!imported ||
         (discovered.children.empty() && imported->owner && imported->owner->name_ == function->name_ &&
@@ -2358,9 +2291,17 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
         !function->HasAttr(kAttrBuiltinTemplateDir))
       << "Closed prefix protocols cannot replace an external invocation owner";
 
-  NativeOperations native(function->func_type_, target, /*track_payload_pipes=*/true, imported);
+  NativeOperations native(function->func_type_, target, imported);
   native.VisitFunction(function);
   auto reservations = extra_reservations;
+  PhysicalSyncRealization boundary_resources;
+  if (boundary) {
+    auto unavailable = SyncNativeClaims(function, native.all_native_payloads, target);
+    for (const auto& [direction, ids] : extra_reservations) {
+      unavailable[direction].insert(ids.begin(), ids.end());
+    }
+    ReserveRegionalReaderProtocol(*boundary, target, eligible_ids, unavailable, reservations, boundary_resources);
+  }
   std::vector<SyncAllocationAttemptReceipt> carry_receipts;
   size_t carry_lanes = 0;
   if (carried) {
@@ -2451,8 +2392,6 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
       discovered.children.empty()
           ? std::optional<SyncRegionBindings>{}
           : std::optional<SyncRegionBindings>{std::in_place, function, target, parameters, blocks};
-  const auto* ctx = PassContext::Current();
-  const bool disjoint_gm = ctx && ctx->GetAutoSyncDisjointGM();
   auto remaining_schedule = schedule_policy;
   PhysicalSyncRealization result;
   for (size_t ordinal = 0; ordinal < discovered.children.size(); ++ordinal) {
@@ -2461,20 +2400,19 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     if (child->HasAttr(kClosedSyncChildExternalPolicyAttr)) {
       const auto policy_attr = child->GetAttr<std::string>(kClosedSyncChildExternalPolicyAttr);
       if (policy_attr == "readonly_projection") {
-        CHECK(HasReadonlyExternalSyncEffects(child, function->func_type_, target, nullptr, false))
+        CHECK(HasReadonlyExternalSyncEffects(child, function->func_type_, target))
             << "Closed child readonly projection policy is no longer valid";
         external_policy = SyncExternalPolicy::ReadOnlyProjection;
       } else if (policy_attr == "geometry") {
-        (void)HasReadonlyExternalSyncEffects(child, function->func_type_, target, nullptr, true);
+        (void)HasReadonlyExternalSyncEffects(child, function->func_type_, target);
         external_policy = SyncExternalPolicy::Geometry;
       } else {
         CHECK(false) << "Unsupported closed child external policy: " << policy_attr;
       }
     } else {
-      external_policy =
-          HasReadonlyExternalSyncEffects(child, function->func_type_, target, nullptr, disjoint_gm)
-              ? SyncExternalPolicy::ReadOnlyProjection
-              : SyncExternalPolicy::Geometry;
+      external_policy = HasReadonlyExternalSyncEffects(child, function->func_type_, target)
+                            ? SyncExternalPolicy::ReadOnlyProjection
+                            : SyncExternalPolicy::Geometry;
     }
     auto context = bindings->Bind(child, external_policy);
     CheckLogicalSync(context.binding_owner);
@@ -2578,7 +2516,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     ChildEntryVerifier(discovered, retained).VisitFunction(function);
   }
   const bool reduce_handoffs =
-      complete_invocation && !imported && !discovered.children.empty() &&
+      complete_invocation && !boundary && !imported && !discovered.children.empty() &&
       function->HasAttr(kAttrAutosyncAnalysisPolicy) &&
       function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == "conservative_prefix";
   result.set_sites = assignment.OneWaySites() + assignment.OneWayFallbackSites() + child_sets;
@@ -2591,7 +2529,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
   result.schedule_control_growth_debit =
       schedule_policy.max_extra_control_nodes - remaining_schedule.max_extra_control_nodes;
   result.native_reserved_ids = assignment.NativeClaimed();
-  if (!imported && !carried && children.empty()) {
+  if (!imported && !carried && !boundary && children.empty()) {
     auto selected = SelectClosedPrefixPlan(function, target, assignment, discovered, prover, eligible_ids,
                                            complete_invocation, result);
     result.terminal_completion_op = selected.terminal_completion;
@@ -2601,7 +2539,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
         return IsClosedPlanAttribute(attr.first);
       })) << "Original closed-prefix owner has plan-envelope attributes";
       PhysicalSyncRealization verified;
-      VerifyClosedPrefixPlan(function, selected, discovered, native, prover, eligible_ids,
+      VerifyClosedPrefixPlan(function, selected, discovered, prover, eligible_ids,
                              complete_invocation, verified);
       ClosedPrefixCutInventory cuts;
       cuts.VisitStmt(function->body_);
@@ -2654,6 +2592,19 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
   if (reduce_handoffs) {
     ReduceRegionalSyncHandoffs(result, target, emit.handoffs, emit.handoff_loops,
                                remaining_schedule.max_extra_control_nodes, &retained);
+  }
+  if (boundary) {
+    const std::string core = function->func_type_ == FunctionType::AIC ? "aic" : "aiv";
+    const auto flag = [&](bool set, SyncDirection direction, int id, const Span& span) {
+      return ClosedPrefixFlag(set ? "system.set_flag" : "system.wait_flag", direction, id, core, span);
+    };
+    result.function = EmitRegionalReaderProtocol(result.function, *boundary, flag, result);
+    result.reserved_lanes += boundary_resources.reserved_lanes;
+    auto& attempts = boundary_resources.allocation_attempts;
+    result.allocation_attempts.insert(result.allocation_attempts.end(),
+                                      std::make_move_iterator(attempts.begin()),
+                                      std::make_move_iterator(attempts.end()));
+    return result;
   }
   if (complete_invocation) {
     result.function = FoldEquivalentSyncBranches(result.function, target, result);
@@ -2720,7 +2671,7 @@ PhysicalSyncRealization RebindClosedPrefixSyncPlan(const FunctionPtr& original, 
         !ParseClosedRotatingPrefixes(original) && !original->requires_runtime_binding_ &&
         !original->HasAttr(kAttrExternalSource) && !original->HasAttr(kAttrBuiltinTemplateDir))
       << "Closed-prefix plan serialization requires a complete childless, nonrotating owner";
-  NativeOperations native(original->func_type_, target, /*track_payload_pipes=*/true);
+  NativeOperations native(original->func_type_, target);
   native.VisitFunction(original);
   const auto& contract = backend::RequireLocalSyncExecutionContract(target);
   ClosedPrefixPlan plan{
@@ -2737,7 +2688,7 @@ PhysicalSyncRealization RebindClosedPrefixSyncPlan(const FunctionPtr& original, 
                               envelope->GetAttr<std::vector<int32_t>>(kClosedPlanArms)};
   DecodeClosedPrefix(plan, wire, cuts);
   PhysicalSyncRealization result;
-  VerifyClosedPrefixPlan(original, plan, discovered, native, prover, eligible, complete_invocation, result);
+  VerifyClosedPrefixPlan(original, plan, discovered, prover, eligible, complete_invocation, result);
   result.terminal_completion_op = plan.terminal_completion;
   for (const auto& [direction, ids] : plan.resources.reservations) {
     for (const auto id : ids) {

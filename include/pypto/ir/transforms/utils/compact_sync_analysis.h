@@ -52,8 +52,8 @@ struct SyncInvocationEvidence {
 SyncInvocationEvidence CollectSyncInvocationEvidence(const ProgramPtr& program,
                                                      SyncParameterWork* work = nullptr);
 
-// Research provider contract: static placed local writes, affine read
-// rectangles, disjoint ND GM arguments, sequential constant-bound loops.
+// Placed local writes, affine read rectangles, ND GM arguments, and
+// qualified structured loops. GM base separation is an input to hazard analysis.
 // Matrix/GM geometry uses logical element coordinates in a retained layout,
 // never an absolute GM address. Placed dense Vec views instead share a physical
 // byte domain (byte_coordinates), so typed aliases cannot hide overlapping bytes.
@@ -79,6 +79,14 @@ struct SyncStorage {
   // False means geometry/selectors for this original domain are unavailable,
   // never an empty footprint. Unavailable extents need not contain numeric bounds.
   bool boundary_available = true;
+  // An unresolved formal has exact offsets within itself, but a point query
+  // cannot locate other formals' accesses to that physical byte. WriterDomain
+  // is a separate, analysis-only domain encoding those cross-formal conflicts.
+  enum class GmCoordinates { Independent, UnresolvedFormal, WriterDomain };
+  GmCoordinates gm_coordinates = GmCoordinates::Independent;
+  bool HasPhysicalBoundary() const {
+    return boundary_available && gm_coordinates == GmCoordinates::Independent;
+  }
 };
 // Checked source-coordinate DAG. Loop nodes denote the ORIGINAL induction
 // value, not a flattened visit ordinal. A dynamic start is a dependency in
@@ -275,9 +283,20 @@ struct CompactSyncInput {
   size_t coordinate_nodes = 0, coordinate_flatten_visits = 0, coordinate_coefficient_entries = 0;
   size_t interval_access_visits = 0, qualified_intervals = 0;
 };
+// Formal positions proved separate from every other argument at every caller.
+struct SyncGmSeparation {
+  bool all_disjoint;
+  std::set<size_t> isolated;
+};
+
 // Explicit qualification, not a default alias assumption. Unsupported input
 // throws a documented ValueError; no effects are skipped. Enclosures are explicit
 // in SyncAccess and remain selected-model, not exact physical, footprints.
+CompactSyncInput ImportPlacedSync(const FunctionPtr& function, const SyncGmSeparation& gm,
+                                  const std::string& target, const SyncParameterBounds& parameters,
+                                  const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                  std::shared_ptr<const SyncInvocationCoordinate> coordinate,
+                                  SyncExternalPolicy external_policy);
 CompactSyncInput ImportPlacedSync(
     const FunctionPtr& function, bool disjoint_gm, const std::string& target = "a2a3",
     const SyncParameterBounds& parameter_bounds = {},
@@ -461,6 +480,11 @@ struct SyncInvocationAnalysis {
   size_t coordinate_nodes = 0, coordinate_pieces = 0;
   std::shared_ptr<const SyncInvocationCoordinate> coordinate;
 };
+SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, const SyncGmSeparation& gm,
+                                             const std::string& target, const SyncParameterBounds& parameters,
+                                             std::pair<int64_t, int64_t> blocks,
+                                             std::optional<int64_t> launch_count,
+                                             SyncExternalPolicy external_policy);
 SyncInvocationAnalysis AnalyzeSyncInvocation(
     const FunctionPtr& function, bool disjoint_gm, const std::string& target,
     const SyncParameterBounds& parameters, std::pair<int64_t, int64_t> block_bounds,

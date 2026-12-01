@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -87,7 +88,7 @@ class FreshChildTokens : public IRMutator {
 class Insert : public IRMutator {
  public:
   Insert(const ConservativeSyncAnalysis& analysis, const std::vector<EarlierReaderRelease>& releases,
-         bool use_consumer_prefixes)
+         bool use_consumer_prefixes, bool use_reader_boundary)
       : names_(analysis.Function()) {
     // Build the full replacement inventory first. Ordinary services use
     // the consumer's current cut. A certified eager service runs in its
@@ -103,6 +104,13 @@ class Insert : public IRMutator {
     }
     const auto& alternate = analysis.ConsumerPrefixes();
     const auto& sites = use_consumer_prefixes && alternate ? *alternate : analysis.Sites();
+    const auto& reader_boundary = analysis.ReaderBoundary();
+    std::unordered_set<const Stmt*> restored_local_services;
+    if (use_reader_boundary) {
+      for (const auto& cut : reader_boundary.restore_local_services) {
+        restored_local_services.insert(cut.get());
+      }
+    }
     for (const auto& site : sites) {
       if (!site.loop_entry) {
         continue;
@@ -134,8 +142,15 @@ class Insert : public IRMutator {
       const auto destination = site.pipe;
       std::vector<std::pair<PipeType, PipeType>> services;
       for (const auto source : site.source_pipes) {
+        if (use_reader_boundary && site.cut == reader_boundary.overwrite && source == reader_boundary.source) {
+          continue;
+        }
         if (site.loop_entry && IsPhaseOnly(*site.loop_entry, source)) continue;
         services.emplace_back(source, destination);
+      }
+      if (restored_local_services.count(site.cut.get())) {
+        const auto local = std::make_pair(destination, destination);
+        services.insert(std::lower_bound(services.begin(), services.end(), local), local);
       }
       const auto phased = site.loop_entry ? PrepareLoopEntry(*site.loop_entry, destination) : nullptr;
       const auto post = site.post_destination
@@ -365,8 +380,15 @@ class Insert : public IRMutator {
 
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
                                        const std::vector<EarlierReaderRelease>& releases,
-                                       bool use_consumer_prefixes) {
-  const auto result = Insert(analysis, releases, use_consumer_prefixes).VisitFunction(analysis.Function());
+                                       bool use_consumer_prefixes, bool use_reader_boundary) {
+  auto result = Insert(analysis, releases, use_consumer_prefixes, use_reader_boundary)
+                    .VisitFunction(analysis.Function());
+  if (use_reader_boundary) {
+    result = ExportRegionalReaderBoundary(result, analysis.ReaderBoundary());
+    if (!result) {
+      return nullptr;
+    }
+  }
   CheckLogicalSync(result);
   auto reported = std::make_shared<Function>(*result);
   reported->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string("conservative_prefix"));

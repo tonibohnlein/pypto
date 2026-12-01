@@ -483,7 +483,21 @@ class CallerStorage:
         leaf = original.get_function("kernel")
         assert leaf.ir_stage == ir.FunctionIRStage.Buffer
         logical = passes.optimize_sync()(ir.deserialize(ir.serialize(passes.insert_sync()(original))))
-        staged = passes.lower_sync()(logical)
+        if calls == "self.grid(x, y, x)":
+            with pytest.raises(ValueError, match="same-pipe barrier mechanism"):
+                passes.lower_sync()(logical)
+            assert (
+                "exact geometry physical binding"
+                in realized.get_function("kernel").attrs["autosync_recovery"]
+            )
+            report = testing.audit_ordinary_sync(original, "kernel", bind_physical=True)
+            winner = report["attempts"][-1]
+            assert winner["stage"] == "ready" and winner["logical"] is not None
+            functions = [winner["logical"] if f.name == "kernel" else f for f in original.functions.values()]
+            rebound = ir.Program(functions, original.name, original.span)
+            staged = passes.lower_sync()(passes.optimize_sync()(rebound))
+        else:
+            staged = passes.lower_sync()(logical)
         if not ordered_ab:
             # This logical plan omitted a store dependency. Lowering the same
             # archived tokens requires proof from the program that now owns them.
@@ -598,7 +612,7 @@ class PitchedStores:
                 if valid:
                     assert passes.lower_sync()(rebound).get_function("kernel").attrs[PYPTO_AUTOSYNC_ATTR]
                 else:
-                    with pytest.raises(ValueError, match="caller-proved DMA offset"):
+                    with pytest.raises(ValueError, match="established caller range, launch count and DMA alignment"):
                         passes.lower_sync()(rebound)
 
     for column in columns:

@@ -1154,7 +1154,7 @@ def test_ten_sequential_unpromoted_loops_reuse_single_event_id(kind):
 
 
 @pytest.mark.parametrize("control", ["straight", "while", "if"])
-def test_closed_prefix_refuses_stale_same_pipe_barrier_with_intervening_payload(control):
+def test_closed_prefix_completes_earlier_and_intervening_loads_at_wait(control):
     span = ir.Span.unknown()
     idx = ir.DataType.INDEX
 
@@ -1179,11 +1179,22 @@ def test_closed_prefix_refuses_stale_same_pipe_barrier_with_intervening_payload(
             ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), z], ir.VoidType(), span), span
         ),
         ir.EvalStmt(sync.wait(tok, ir.PipeType.MTE2), span),
+        ir.EvalStmt(
+            ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span), span
+        ),
     )
     if control == "straight":
         middle = stale_seq
     elif control == "while":
-        middle = ir.WhileStmt(cond, [], seq(*stale_seq.stmts, ir.YieldStmt([], span)), [], span)
+        active = ir.IterArg("active", cond.type, cond, span)
+        done = ir.Var("done", cond.type, span)
+        middle = ir.WhileStmt(
+            active,
+            [active],
+            seq(*stale_seq.stmts, ir.YieldStmt([ir.ConstBool(False, span)], span)),
+            [done],
+            span,
+        )
     else:
         middle = ir.IfStmt(cond, stale_seq, None, [], span)
 
@@ -1206,11 +1217,19 @@ def test_closed_prefix_refuses_stale_same_pipe_barrier_with_intervening_payload(
         attrs={"autosync_analysis_policy": "conservative_prefix"},
         ir_stage=ir.FunctionIRStage.Buffer,
     )
-    before = ir.serialize(fn)
-    with pytest.raises(ValueError, match="LowerSync same-pipe barrier would strengthen the recorded prefix"):
-        with passes.PassContext([]):
-            passes.lower_sync()(ir.Program([fn], "StaleSamePipe", span))
-    assert ir.serialize(fn) == before
+    with passes.PassContext([]):
+        physical = passes.lower_sync()(ir.Program([fn], "SamePipe", span)).get_function(fn.name)
+    for taken in (False, True):
+        state = ClosedCommands(physical, {1: taken}, range(8))
+        order = state.run()
+        if control == "straight" or taken:
+            assert len(state.payloads) == 3
+            assert (("payload", 0, "C"), ("payload", 2, "I")) in order
+            assert (("payload", 1, "C"), ("payload", 2, "I")) in order
+            assert (("payload", 0, "C"), ("payload", 1, "I")) not in order
+        else:
+            assert len(state.payloads) == 1
+            assert state.barriers == 0
 
 
 @pytest.mark.parametrize("in_loop", [False, True])

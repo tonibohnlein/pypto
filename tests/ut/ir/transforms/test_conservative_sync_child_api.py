@@ -152,11 +152,11 @@ def test_public_insert_program_failure_does_not_publish_partial_child_import():
     assert ir.serialize(program) == before
 
 
-def test_public_prepare_requires_explicit_context_and_placed_owned_leaf():
+def test_public_prepare_uses_active_alias_contract_and_requires_placement():
     function, scope = resident_child_fixture()
     with passes.PassContext([]):
-        with pytest.raises(ValueError, match="explicit disjoint GM"):
-            passes.prepare_native_sync_children(function, [scope])
+        (child,) = passes.prepare_native_sync_children(function, [scope])
+        assert child is not None
     with passes.PassContext([], autosync_disjoint_gm=True, memory_planner=passes.MemoryPlanner.PTOAS):
         with pytest.raises(ValueError, match="physically placed Buffer"):
             passes.prepare_native_sync_children(function, [scope])

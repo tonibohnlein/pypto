@@ -13,6 +13,7 @@
 import pytest
 from pypto import ir, testing
 
+from .sync_control_metrics import trace_control
 from .sync_matmul_oracle import sequence_stmts, validate
 from .sync_physical_oracle import assert_same_family_maps, run_physical
 from .sync_qwen_prefill_cases import capture_qwen_projection
@@ -50,7 +51,7 @@ def test_scoped_physical_matching_and_reuse_across_every_carry(kind, inner, oute
     if unsupported_barriers:
         # Independent cover validation above establishes these obligations.
         # The admitted target has no qualified DMA/FIX barrier in this path.
-        with pytest.raises(ValueError, match="Scoped same-pipe barrier mechanism"):
+        with pytest.raises(ValueError, match="Unavailable same-pipe barrier mechanism"):
             retained.realize_physical("a2a3", list(range(6)))
         return
     physical = retained.realize_physical("a2a3", list(range(6)))
@@ -117,7 +118,12 @@ def test_scoped_palette_refusal_is_not_claimed_as_minimum_capacity():
         list(range(6)),
         schedule_policy=testing.SyncSchedulePolicy(mode="boundary", no_clone=False),
     )
-    assert specialized["set_sites"] == specialized["wait_sites"] == 29
+    # Branch specialization can duplicate a publication at mutually exclusive
+    # cuts. Compare executed flags and payloads on both sides of the split.
+    assert (specialized["set_sites"], specialized["wait_sites"]) == (31, 29)
+    for layer, block in ((0, 0), (1, 19)):
+        expected = trace_control(result["function"], {3: layer}, block).trace
+        assert trace_control(specialized["function"], {3: layer}, block).trace == expected
     assert not specialized["cases"][0]["finite_minimum"]
     assert len(specialized["cases"]) == len(result["cases"])
     for specialized_case, baseline_case in zip(specialized["cases"], result["cases"], strict=True):
@@ -180,7 +186,7 @@ def test_scoped_reuse_proof_and_command_size_do_not_unfold_trip_counts():
 
 
 @pytest.mark.parametrize("intervening", [False, True])
-def test_scoped_barrier_requires_native_adjacency(intervening):
+def test_scoped_barrier_completes_the_pipe_at_each_consumer(intervening):
     base = vec_fixture(count=2)
     span, dtype = base.span, ir.DataType.INDEX
 
@@ -241,10 +247,7 @@ def test_scoped_barrier_requires_native_adjacency(intervening):
     retained = testing.analyze_placed_sync(original, True)
     assert retained.describe()["source_region_nodes"] > 0
     validate(original, retained)
-    if intervening:
-        with pytest.raises(ValueError, match="Scoped same-pipe barrier adjacency is unproved"):
-            retained.realize_physical("a2a3", list(range(6)))
-    else:
-        physical = retained.realize_physical("a2a3", list(range(6)))
-        assert physical["barrier_sites"] > 0
-        run_physical(original, physical["function"], range(6))
+    physical = retained.realize_physical("a2a3", list(range(6)))
+    assert physical["barrier_sites"] > 0
+    state, _, projected = run_physical(original, physical["function"], range(6), consumer_barriers=True)
+    assert bool(projected - state.required_reference[2]) == intervening

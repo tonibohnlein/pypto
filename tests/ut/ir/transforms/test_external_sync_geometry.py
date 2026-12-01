@@ -57,8 +57,8 @@ def test_row_major_external_accesses_and_retained_order(count, visits):
             assert answer["first_writer"] is not None
 
 
-def test_row_major_external_domains_require_explicit_alias_contract():
-    with pytest.raises(ValueError, match="Disjoint GM argument contract"):
+def test_injective_output_export_refuses_a_possible_alias_reader():
+    with pytest.raises(ValueError, match="External output ownership requires one complete write family and no other accesses"):
         testing.analyze_placed_sync(nested_matrix_fixture(2, visits=3, tile_columns=2), False)
 
 

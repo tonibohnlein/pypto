@@ -64,9 +64,10 @@ int64_t Checked(__int128 value) {
 // No enclosure or partial boxed layout is flattened into an exact interval.
 std::optional<std::pair<int64_t, int64_t>> PhysicalInterval(const SyncStorage& storage,
                                                             const SyncAccess& access) {
-  if (access.external || !access.exact_footprint || access.row_step || access.column_step ||
-      access.after_first || !storage.row_parameters.empty() || !storage.column_parameters.empty() ||
-      storage.row_block || storage.column_block || storage.row_extent_parameter)
+  if (storage.gm_coordinates == SyncStorage::GmCoordinates::WriterDomain || access.external ||
+      !access.exact_footprint || access.row_step || access.column_step || access.after_first ||
+      !storage.row_parameters.empty() || !storage.column_parameters.empty() || storage.row_block ||
+      storage.column_block || storage.row_extent_parameter)
     return std::nullopt;
   const auto row_end = __int128(access.row) + access.rows;
   const auto column_end = __int128(access.column) + access.columns;
@@ -882,22 +883,26 @@ class Importer {
 
   bool DeferredCoordinates() const { return readonly_external || disjoint_readonly; }
 
-  // Only original, nonaliasing formal roots are admitted for selective
-  // projection. Actual operand effects are checked separately at every site.
-  void RegisterExternalFormals(const FunctionPtr& owner) {
-    std::set<const Expr*> bases;
+  // Project only original read-only formals separated from every possible writer.
+  void RegisterExternalFormals(const FunctionPtr& owner, const SyncGmSeparation& gm) {
+    // Every projected input is checked read-only at its actual uses. A projected
+    // input cannot disappear if a non-isolated output might write its bytes.
+    bool unresolved_output = false;
+    for (size_t i = 0; i < owner->params_.size(); ++i)
+      if (As<TensorType>(owner->params_[i]->GetType()) && owner->param_directions_[i] != ParamDirection::In &&
+          !gm.isolated.count(i))
+        unresolved_output = true;
     for (size_t i = 0; i < owner->params_.size(); ++i) {
       const auto& var = owner->params_[i];
       const auto tensor = As<TensorType>(var->GetType());
       if (!tensor) {
         continue;
       }
-      const auto memref = tensor->memref_.value_or(nullptr);
-      const auto* base = memref ? memref->base_.get() : var.get();
-      CHECK(base && bases.insert(base).second)
-          << "Disjoint read-only projection requires distinct original GM bases";
       external_formals.insert(var.get());
-      if (owner->param_directions_[i] == ParamDirection::In) {
+      // Token lowering reads operand types and scalar readiness only. It
+      // obtains ordering from the supplied tokens and never infers GM hazards.
+      if (owner->param_directions_[i] == ParamDirection::In &&
+          (!recover_accesses || gm.all_disjoint || gm.isolated.count(i) || !unresolved_output)) {
         projected_formals.insert(var.get());
       }
     }
@@ -3300,11 +3305,72 @@ static void QualifyPhysicalIntervals(CompactSyncInput& input) {
   }
 }
 
+// Compute the union of mandatory hazards over unknown relative GM base addresses.
+// Each written formal keeps its own coordinate system. A different possible
+// alias can touch any byte written there, irrespective of its own offset. Model
+// this on a separate analysis domain so the physical footprints stay intact.
+// Other formals only READ the domain: two such probes never order one another.
+// Two writes to disjoint windows of the *same* formal remain independent.
+static void AddGmAliasDemands(Importer& importer, const SyncGmSeparation& gm) {
+  if (gm.all_disjoint) return;
+  auto& input = importer.result;
+  std::set<size_t> roots;
+  for (size_t i = 0; i < input.owner->params_.size(); ++i) {
+    const auto& param = input.owner->params_[i];
+    if (!gm.isolated.count(i) && As<TensorType>(param->GetType()) && !importer.ProjectsExternal(param))
+      roots.insert(importer.objects.at(param.get()));
+  }
+  if (roots.size() < 2) return;
+  std::set<size_t> touched, written;
+  for (const auto& segment : input.segments)
+    for (const auto& site : segment.sites)
+      for (const auto& access : site.accesses)
+        if (roots.count(access.storage)) {
+          touched.insert(access.storage);
+          if (access.write) written.insert(access.storage);
+        }
+  for (auto root : roots) {
+    if (touched.size() > touched.count(root))
+      input.storage[root].gm_coordinates = SyncStorage::GmCoordinates::UnresolvedFormal;
+  }
+  if (touched.size() < 2 || written.empty()) return;
+  std::map<size_t, size_t> domains;
+  for (auto root : written) {
+    auto domain = input.storage[root];
+    domain.name += " (possible GM alias)";
+    domain.gm_coordinates = SyncStorage::GmCoordinates::WriterDomain;
+    domains.emplace(root, input.storage.size());
+    input.storage.push_back(std::move(domain));
+  }
+  for (auto& segment : input.segments)
+    for (auto& site : segment.sites) {
+      const auto count = site.accesses.size();
+      for (size_t i = 0; i < count; ++i) {
+        const auto access = site.accesses[i];
+        if (!touched.count(access.storage)) continue;
+        for (const auto& [writer, domain] : domains) {
+          if (writer == access.storage) {
+            if (access.write) {
+              auto shadow = access;
+              shadow.storage = domain;
+              site.accesses.push_back(std::move(shadow));
+            }
+          } else {
+            const auto& storage = input.storage[writer];
+            SyncAccess probe{domain, false, 0, 0, 0, 0, storage.rows, storage.columns};
+            probe.after_first = access.after_first;
+            site.accesses.push_back(std::move(probe));
+          }
+        }
+      }
+    }
+}
+
 static CompactSyncInput ImportQualifiedSync(
     const FunctionPtr& function, const std::string& target, const SyncParameterBounds& parameter_bounds,
     const std::optional<std::pair<int64_t, int64_t>>& block_bounds, bool recover_accesses,
-    SyncExternalPolicy external_policy,
-    std::shared_ptr<const SyncInvocationCoordinate> coordinate = nullptr) {
+    SyncExternalPolicy external_policy, std::shared_ptr<const SyncInvocationCoordinate> coordinate = nullptr,
+    const SyncGmSeparation& gm = {}) {
   CHECK(function && (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV))
       << "Synchronization prototype requires one AIC or AIV leaf";
   if (recover_accesses) {
@@ -3327,7 +3393,7 @@ static CompactSyncInput ImportQualifiedSync(
   Importer importer(recover_accesses, external_policy);
   if (importer.readonly_external) importer.result.unavailable_storage_spaces.insert(MemorySpace::DDR);
   if (importer.disjoint_readonly) {
-    importer.RegisterExternalFormals(function);
+    importer.RegisterExternalFormals(function, gm);
   }
   importer.result.owner = function;
   importer.result.hardware_target = target;
@@ -3421,6 +3487,7 @@ static CompactSyncInput ImportQualifiedSync(
   if (shape.second) {
     std::vector<SyncLoopFrame> frames;
     importer.result.region_tree = ImportStructuredBody(importer, function->body_, frames, nested);
+    if (recover_accesses) AddGmAliasDemands(importer, gm);
     CanonicalizeMatrixSyncStorage(importer.result);
     if (recover_accesses) {
       std::set<const ForStmt*> phase_scopes;
@@ -3481,6 +3548,7 @@ static CompactSyncInput ImportQualifiedSync(
             << "Rotating family requires one common stride within a region";
       }
   }
+  if (recover_accesses) AddGmAliasDemands(importer, gm);
   CanonicalizeMatrixSyncStorage(importer.result);
   if (recover_accesses) QualifyPhysicalIntervals(importer.result);
   return std::move(importer.result);
@@ -3490,12 +3558,34 @@ CompactSyncInput ImportPlacedSync(const FunctionPtr& function, bool disjoint_gm,
                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
                                   std::shared_ptr<const SyncInvocationCoordinate> coordinate,
                                   SyncExternalPolicy external_policy) {
-  CHECK(disjoint_gm)
-      << "Disjoint GM argument contract must be explicitly supplied; may-alias import unavailable";
+  return ImportPlacedSync(function, SyncGmSeparation{disjoint_gm, {}}, target, parameters, blocks,
+                          std::move(coordinate), external_policy);
+}
+CompactSyncInput ImportPlacedSync(const FunctionPtr& function, const SyncGmSeparation& gm,
+                                  const std::string& target, const SyncParameterBounds& parameters,
+                                  const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                  std::shared_ptr<const SyncInvocationCoordinate> coordinate,
+                                  SyncExternalPolicy external_policy) {
   INTERNAL_CHECK(external_policy == SyncExternalPolicy::Geometry ||
                  external_policy == SyncExternalPolicy::DisjointReadOnlyProjection);
+  // A caller proof cannot override conflicting placement in the callee. In
+  // that case analyze under unrestricted bases, as for an unknown caller.
+  CHECK(function) << "Expected a placed function for synchronization";
+  std::map<const Expr*, bool> separated_bases;
+  for (size_t i = 0; i < function->params_.size(); ++i) {
+    const auto& param = function->params_[i];
+    const auto tensor = As<TensorType>(param->GetType());
+    if (!tensor) continue;
+    const auto memory = tensor->memref_.value_or(nullptr);
+    const auto* base = memory ? memory->base_.get() : param.get();
+    const bool separate = gm.all_disjoint || gm.isolated.count(i);
+    const auto [entry, inserted] = separated_bases.emplace(base, separate);
+    if (!inserted && (entry->second || separate))
+      return ImportQualifiedSync(function, target, parameters, blocks, true, external_policy,
+                                 std::move(coordinate), {false, {}});
+  }
   return ImportQualifiedSync(function, target, parameters, blocks, true, external_policy,
-                             std::move(coordinate));
+                             std::move(coordinate), gm);
 }
 CompactSyncInput ImportSyncPayloads(const FunctionPtr& function, const std::string& target,
                                     const SyncParameterBounds& parameters,

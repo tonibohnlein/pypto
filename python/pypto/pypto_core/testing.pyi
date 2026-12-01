@@ -434,6 +434,24 @@ class SyncInvocationAnalysis:
         """Inspect exhaustive disjoint cases and construction work."""
         ...
 
+class OrdinarySyncAttempt(TypedDict):
+    candidate: str
+    stage: str
+    reason: str
+    logical: Function | None
+    mathematics: CompactSyncAnalysis | SyncInvocationAnalysis | None
+
+class OrdinarySyncReport(TypedDict):
+    function: Function | None
+    attempts: list[OrdinarySyncAttempt]
+
+def audit_ordinary_sync(
+    program: Program,
+    function_name: str,
+    *,
+    bind_physical: bool = False,
+    eligible_ids: list[int] | None = None,
+) -> OrdinarySyncReport: ...
 def analyze_sync_invocation(
     function: Function,
     disjoint_gm: bool,

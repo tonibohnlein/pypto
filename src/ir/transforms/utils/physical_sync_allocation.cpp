@@ -263,54 +263,23 @@ class Allocator {
     return it->second;
   }
   void QualifyBarriers() {
-    if (input_.region_tree) {
-      for (size_t i = 0; i < families_.size(); ++i) {
-        const auto [source, target] = SyncFamilyPipes(input_, families_[i]);
-        if (source != target) continue;
-        CHECK(target == PipeType::M || target == PipeType::V)
-            << "Scoped same-pipe barrier mechanism is unavailable; scalar barriers are forbidden";
-        CHECK(order_.scoped_barrier && order_.scoped_barrier(i))
-            << "Scoped same-pipe barrier adjacency is unproved";
-      }
-      return;
-    }
-    // Predecessor lookup is indexed by region and pipe. For repeated bodies,
-    // check both startup and steady-state; no trip count is unfolded.
-    std::vector<std::array<std::optional<Occurrence>, kPipeCount>> before(input_.segments.size());
-    std::array<std::optional<Occurrence>, kPipeCount> previous{};
-    std::vector<std::vector<std::optional<size_t>>> local(input_.segments.size());
-    std::vector<std::array<std::optional<size_t>, kPipeCount>> last(input_.segments.size());
-    for (size_t r = 0; r < input_.segments.size(); ++r) {
-      before[r] = previous;
-      local[r].resize(input_.segments[r].sites.size());
-      if (!input_.segments[r].count) continue;
-      for (size_t s = 0; s < input_.segments[r].sites.size(); ++s) {
-        auto pipe = input_.segments[r].sites[s].pipe;
-        local[r][s] = last[r][pipe];
-        last[r][pipe] = s;
-        previous[pipe] = Occurrence{r, input_.segments[r].count - 1, s};
-      }
-    }
     for (const auto& f : families_) {
-      auto [src, dst] = SyncFamilyPipes(input_, f);
+      const auto [src, dst] = SyncFamilyPipes(input_, f);
       if (src != dst) continue;
       CHECK(dst != PipeType::S) << "Scalar barriers are forbidden; require qualified native scalar order";
-      CHECK((order_.allow_stronger_barriers || dst == PipeType::M || dst == PipeType::V) &&
+      CHECK((dst == PipeType::M || dst == PipeType::V || order_.allow_transfer_barriers) &&
             RequireLocalSyncBarrier(dst, input_.owner->func_type_))
           << "Unavailable same-pipe barrier mechanism";
-      for (int64_t offset : std::set<int64_t>{0, f.count - 1}) {
-        auto [r, v, s] = Target(f, offset);
-        std::optional<Occurrence> pred;
-        if (local[r][s])
-          pred = Occurrence{r, v, *local[r][s]};
-        else if (v)
-          pred = Occurrence{r, v - 1, *last[r][dst]};
-        else
-          pred = before[r][dst];
-        CHECK(pred &&
-              (order_.allow_stronger_barriers ? order_.reference_before(Source(f, offset), Target(f, offset))
-                                              : Reaches(*pred, Target(f, offset))))
-            << "Unavailable order-equal same-pipe barrier placement";
+      // The barrier at the consumer completes the pipe through the producer.
+      // A scoped protocol checked every translated pair in its original frames.
+      if (input_.region_tree) {
+        CHECK(order_.protocol) << "Missing reference-forward scoped protocol";
+      } else {
+        // Flat families advance both endpoints by one visit per occurrence.
+        for (int64_t offset : {int64_t{0}, f.count - 1}) {
+          CHECK(order_.reference_before(Source(f, offset), Target(f, offset)))
+              << "Same-pipe barrier requires the producer to precede its consumer";
+        }
       }
     }
   }

@@ -170,7 +170,9 @@ def checked_payload_calls(original, emitted, parameters=None, *, block_index=Non
     return calls, emitted_calls
 
 
-def run_physical(original, emitted, eligible=range(8), parameters=None, *, block_index=None):
+def run_physical(
+    original, emitted, eligible=range(8), parameters=None, *, block_index=None, consumer_barriers=False
+):
     parameters = parameters or {}
     calls, emitted_calls = checked_payload_calls(original, emitted, parameters, block_index=block_index)
     ref = hardware_reference(original, calls)
@@ -222,7 +224,18 @@ def run_physical(original, emitted, eligible=range(8), parameters=None, *, block
     vertices = set(ref[0])
     projected = {(a, b) for a, b in order if a in vertices and b in vertices}
     assert ref[2] <= projected, ("missing physical coverage", ref[2] - projected)
-    assert projected == ref[2], ("extra physical payload order", projected - ref[2])
+    expected_order = ref[2]
+    if consumer_barriers:
+        # Price each demanded same-pipe barrier at its consumer. Include only
+        # the extra prefix ordered by those cuts, even for a nested loop.
+        consumers = {j for i, j in ref[3] if calls[i][2] == calls[j][2]}
+        prefix_edges, previous = set(), {}
+        for j, (_, _, pipe, _, _) in enumerate(calls):
+            if j in consumers:
+                prefix_edges.add(((previous[pipe], True), (j, False)))
+            previous[pipe] = j
+        expected_order = closure(vertices, expected_order | prefix_edges)
+    assert projected == expected_order, ("unexpected physical payload order", projected ^ expected_order)
     expected = {(a, b) for a, b in ref[3] if calls[a][2] != calls[b][2]}
     assert state.matched == expected, ("wrong handoff identities", state.matched ^ expected)
     assert len(state.waits) == len(expected), "duplicate physical handoff"

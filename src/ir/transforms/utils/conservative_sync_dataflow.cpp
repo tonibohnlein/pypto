@@ -871,6 +871,25 @@ class DebtState {
     }
   }
 
+  // Only these origin reads are covered on all paths by the selected
+  // last-reader transfer. Incidental relay state and every other byte stay
+  // pending, including effects issued after the selected source prefix.
+  void DeliverBoundaryReader(const RegionalReaderBoundary& boundary) {
+    const auto bit = PipeToMask(boundary.destination);
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      const auto& key = it->first;
+      if (key.space == boundary.space && key.domain == boundary.domain && !key.write &&
+          key.src == boundary.source) {
+        it->second &= ~bit;
+      }
+      if (it->second == 0) {
+        it = pending_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   // Apply a precomputed sequential relay matrix in one pass over `pending_`.
   void ApplyServiceMatrix(const std::array<PipeMask, kPhysicalPipeCount>& matrix) {
     for (auto it = pending_.begin(); it != pending_.end();) {
@@ -1485,6 +1504,7 @@ class Builder {
     TryBorrowReleases(cfg, rpo, rpo_pos);
     CertifyChildEntryOmissions(cfg, rpo, rpo_pos);
     if (choose_consumer_prefixes) {
+      TryRegionalReaderBoundary(cfg, rpo, rpo_pos);
       TryConsumerPrefixes(cfg, rpo, rpo_pos);
       TryEarlierEntryCaptures();
       TryFanoutReaderReleases();
@@ -1539,6 +1559,7 @@ class Builder {
   std::vector<ConservativeSyncChildEntry> children;
   ConservativeSyncCost cost;
   std::vector<ConservativeStorageDomain> domains;
+  RegionalReaderBoundary reader_boundary;
   bool disjoint_gm_ = false;
 
  private:
@@ -1712,8 +1733,61 @@ class Builder {
     return CoversFixedDebts(cfg, rpo, rpo_pos);
   }
 
+  void TryRegionalReaderBoundary(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
+                                   const std::vector<size_t>& rpo_pos) {
+    if (imported_ || !enable_loop_prefixes_ ||
+        std::any_of(sites.begin(), sites.end(), [](const auto& site) {
+          return site.loop_entry || site.precise_capture || site.guarded_capture ||
+                 !site.guarded_services.empty();
+        })) {
+      return;
+    }
+    reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains);
+    if (reader_boundary.status != RegionalReaderBoundary::Status::LastReader) {
+      return;
+    }
+    // On every path reaching the overwrite the selected record covers all
+    // current reads of its slot. Earlier visits have already closed their own
+    // obligation. Replay still checks every other byte and relay.
+    replay_reader_boundary_ = site_index_.at(reader_boundary.overwrite.get());
+    DebtReplayBudget budget;
+    std::set<size_t> missing_local;
+    bool covered = CoversFixedDebts(cfg, rpo, rpo_pos, &budget, &missing_local);
+    if (!covered && budget.remaining && !missing_local.empty()) {
+      ConservativeAccessSet seam_effects;
+      std::vector<size_t> seam_sites;
+      CollectChildEffects(reader_boundary.parent, seam_effects, seam_sites);
+      std::sort(seam_sites.begin(), seam_sites.end());
+      const auto source = reader_boundary.source;
+      // Restore only named, unresolved original requirements inside the seam.
+      // An uncovered relay, child entry or sibling requirement refuses.
+      const bool eligible = std::all_of(missing_local.begin(), missing_local.end(), [&](size_t i) {
+        return !inside_child_[i] && !sites[i].post_destination &&
+               std::binary_search(seam_sites.begin(), seam_sites.end(), i);
+      });
+      if (eligible) {
+        for (const auto i : missing_local) {
+          SetEntryService(sites[i].source_pipes, source, true);
+        }
+        covered = CoversFixedDebts(cfg, rpo, rpo_pos, &budget);
+        for (const auto i : missing_local) {
+          SetEntryService(sites[i].source_pipes, source, false);
+          if (covered) {
+            reader_boundary.restore_local_services.push_back(sites[i].cut);
+          }
+        }
+      }
+    }
+    replay_reader_boundary_.reset();
+    cost.certificate_visits += budget.visits;
+    if (!covered) {
+      reader_boundary.status = RegionalReaderBoundary::Status::Unknown;
+    }
+  }
+
   bool CoversFixedDebts(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
-                        const std::vector<size_t>& rpo_pos, DebtReplayBudget* budget = nullptr) {
+                        const std::vector<size_t>& rpo_pos, DebtReplayBudget* budget = nullptr,
+                        std::set<size_t>* missing_same_pipe = nullptr) {
     std::vector<DebtState> in, out;
     std::vector<bool> visited;
     if (!SolveDebtFixedPoint(/*use_selected=*/true, cfg, rpo, rpo_pos, in, out, visited, budget)) {
@@ -1724,6 +1798,9 @@ class Builder {
         const size_t index = cfg[vertex].index;
         in[vertex].ApplyServiceMatrix(child_service_matrices_[index]);
         if (!CoversChildEntry(index, in[vertex])) {
+          if (missing_same_pipe) {
+            missing_same_pipe->clear();
+          }
           return false;
         }
         continue;
@@ -1736,12 +1813,21 @@ class Builder {
       auto known = std::move(in[vertex]);
       ApplySelectedDeliveries(known, index, site.source_pipes, &out, cfg[vertex].withheld_services);
       for (const auto required : site.required_source_pipes) {
-        if (!known.CoversConflicts(required, site.pipe, site_effect_fibers_[index])) {
+        if (known.CoversConflicts(required, site.pipe, site_effect_fibers_[index])) {
+          continue;
+        }
+        if (!missing_same_pipe) {
           return false;
         }
+        if (required != reader_boundary.source || required != site.pipe ||
+            std::binary_search(site.source_pipes.begin(), site.source_pipes.end(), required)) {
+          missing_same_pipe->clear();
+          return false;
+        }
+        missing_same_pipe->insert(index);
       }
     }
-    return true;
+    return !missing_same_pipe || missing_same_pipe->empty();
   }
 
   std::optional<bool> EvaluateVisitCondition(const ExprPtr& condition,
@@ -2940,6 +3026,10 @@ class Builder {
       }
       state.DeliverSources(mask & early, destination, &move->second.excluded, snapshot);
       mask &= ~early;
+    }
+    if (replay_reader_boundary_ == index) {
+      state.DeliverBoundaryReader(reader_boundary);
+      mask &= ~PipeToMask(reader_boundary.source);
     }
     state.DeliverSources(mask, destination);
   }
@@ -5317,6 +5407,7 @@ class Builder {
   std::unordered_map<const Var*, std::pair<const ForStmt*, size_t>> prefix_phase_loops_;
   std::unordered_map<size_t, EarlierPrefixDelivery> earlier_deliveries_;
   std::unordered_map<size_t, ConsumerPrefixDelivery> consumer_prefix_deliveries_;
+  std::optional<size_t> replay_reader_boundary_;
   std::unordered_map<size_t, size_t> reader_record_vertices_;
   std::unordered_map<size_t, std::vector<size_t>> reader_record_dependents_;
   std::unordered_map<const Expr*, ExprPtr> gm_roots_;
@@ -5410,6 +5501,7 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
   return ConservativeSyncAnalysis(
       function, builder.PrimitiveSites(), std::move(exit), builder.cost, std::move(builder.children),
       std::move(builder.domains), retain_incoming_diagnostics, builder.disjoint_gm_, enable_refresh_kill,
-      std::move(selection), std::move(captures), std::move(builder.consumer_prefix_sites));
+      std::move(selection), std::move(captures), std::move(builder.consumer_prefix_sites),
+      std::move(builder.reader_boundary));
 }
 }  // namespace pypto::ir::sync

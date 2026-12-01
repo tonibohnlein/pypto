@@ -712,6 +712,13 @@ def test_parent_capture_keeps_child_entry_consumption_and_original_debts(kind):
     ):
         logical = passes.optimize_sync()(passes.insert_sync()(program))
         selected = passes.realize_sync()(program)
+        if kind == "relay":
+            with pytest.raises(ValueError, match="same-pipe barrier mechanism"):
+                passes.lower_sync()(logical)
+            audit = testing.audit_ordinary_sync(program, function.name, bind_physical=True)
+            winner = audit["attempts"][-1]
+            assert winner["stage"] == "ready" and winner["logical"] is not None
+            logical = passes.optimize_sync()(ir.Program([winner["logical"]], program.name, program.span))
     logical_owner = logical.get_function("parent_capture")
     physical_owner = selected.get_function("parent_capture")
     assert physical_owner.attrs["pypto_autosync"]
@@ -1008,7 +1015,7 @@ def _paired_consumers(mode):
     return clone(original, body=ir.SeqStmts([*definitions, load_a, load_b, *consumers, end], span))
 
 
-def _paired_pipeline(original):
+def _paired_pipeline(original, *, expect_binding_refusal=False):
     program = ir.Program([original], "PairedConsumerPrefixes", original.span)
     with passes.PassContext(
         [],
@@ -1018,12 +1025,21 @@ def _paired_pipeline(original):
         autosync_policy="conservative_prefix",
     ):
         staged = passes.insert_sync()(program)
-        lowered = passes.lower_sync()(passes.optimize_sync()(staged))
-        realized = passes.realize_sync()(program)
-    result = tuple(candidate.get_function(original.name) for candidate in (staged, lowered, realized))
-    assert all(function is not None for function in result)
-    assert result[-1].attrs["pypto_autosync"]
-    return result
+        optimized = passes.optimize_sync()(staged)
+        realized = passes.realize_sync()(program).get_function(original.name)
+        assert realized.attrs["pypto_autosync"]
+        if expect_binding_refusal:
+            with pytest.raises(ValueError, match="same-pipe barrier mechanism"):
+                passes.lower_sync()(optimized)
+            assert "exact geometry physical binding" in realized.attrs["autosync_recovery"]
+            report = testing.audit_ordinary_sync(program, original.name, bind_physical=True)
+            winner = report["attempts"][-1]
+            assert winner["stage"] == "ready" and winner["logical"] is not None
+            replay = ir.Program([winner["logical"]], program.name, program.span)
+            lowered = passes.lower_sync()(passes.optimize_sync()(replay)).get_function(original.name)
+            return winner["logical"], [lowered, realized]
+        lowered = passes.lower_sync()(optimized).get_function(original.name)
+        return staged.get_function(original.name), [lowered, realized]
 
 
 def _reaching_ranks(commands, source, consumers):
@@ -1050,7 +1066,9 @@ def _reaching_ranks(commands, source, consumers):
         ("overlap", ir.PipeType.MTE2, [2, 3], [2, 2]),
         ("third", ir.PipeType.MTE2, [2, 3, 4], [1, 1, 2]),
         ("store", ir.PipeType.V, [4, 5], [1, 2]),
-        ("native", ir.PipeType.V, [5, 6], [2, 3]),
+        # The first store reads only the first V result. The recovered
+        # regional program lets it proceed before the native extract's result.
+        ("native", ir.PipeType.V, [5, 6], [1, 3]),
         ("inline_store", ir.PipeType.V, [5, 6], [1, 3]),
     ],
 )
@@ -1060,10 +1078,12 @@ def test_each_consumer_gets_its_own_required_prefix(mode, source, consumers, ran
         with passes.PassContext([], autosync_disjoint_gm=False):
             analysis = testing.analyze_conservative_sync(original, automatic_children=True)
         assert len(analysis["children"]) == 1
-    logical, lowered, realized = _paired_pipeline(original)
+    logical, candidates = _paired_pipeline(
+        original, expect_binding_refusal=mode in ("overlap", "store", "native", "inline_store")
+    )
     original_commands = ClosedCommands(original, {}, range(8))
     original_commands.run()
-    for candidate in (lowered, realized):
+    for candidate in candidates:
         actual_logical, actual_physical = check_closed_commands(
             logical, candidate, {}, compare_commands=False
         )
@@ -1077,7 +1097,7 @@ def test_each_consumer_gets_its_own_required_prefix(mode, source, consumers, ran
 
 def test_removing_a_later_consumer_wait_fails_the_independent_byte_oracle():
     original = _paired_consumers("third")
-    logical, _, _ = _paired_pipeline(original)
+    logical, _ = _paired_pipeline(original)
 
     class DropLateWait(ir.IRMutator):
         encounters = 0
@@ -1172,8 +1192,8 @@ def test_inline_capture_does_not_complete_a_later_destination_issue():
     # cannot complete the external V issue that happens after publication.
     assert final_child_load["acquired_mask"] & (1 << int(ir.PipeType.V))
 
-    logical, lowered, realized = _paired_pipeline(original)
-    for candidate in (lowered, realized):
+    logical, candidates = _paired_pipeline(original)
+    for candidate in candidates:
         expected, actual = check_closed_commands(logical, candidate, {}, compare_commands=False)
         for commands in (expected, actual):
             assert _reaching_ranks(commands, ir.PipeType.MTE2, [6, 7]) == [2, 3]

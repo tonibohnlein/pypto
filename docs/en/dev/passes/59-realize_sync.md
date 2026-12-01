@@ -18,10 +18,11 @@ with passes.PassContext([], enable_pypto_autosync=False):
     baseline = kernel.compile(a, b, c, config=config)
 ```
 
-PyPTO runs the shared `InsertSync` producer, logical token simplification and verification
-in `OptimizeSync`, and actual-token `LowerSync` consumer for physically placed Buffer IR on the
-qualified AIC matmul and AIV Vec fragments, using manual a2a3 macro variants. Missing placement,
-GM disjointness, target, access, control, endpoint or resource qualifications
+For ordinary leaves, PyPTO shares candidate construction with `InsertSync`, logical token
+simplification and verification with `OptimizeSync`, and actual-token lowering with `LowerSync`.
+The route requires physically placed Buffer IR for qualified AIC matmul and AIV Vec fragments
+using manual A2/A3 macro variants. Missing placement,
+target, access, control, endpoint or resource qualifications
 leave the **original kernel body** for PTOAS. This delegation does not promise
 that PTOAS supports every input; its failures still propagate. Internal compiler
 errors are not converted into fallback. Verification of insertion-owned logical output preserves this boundary:
@@ -33,20 +34,43 @@ them to bypass a token-export refusal. Preexisting logical synchronization and
 already-owned physical plans are rejected before any eligibility/delegation
 exit. Use standalone `LowerSync` for existing token IR.
 
+Both GM alias policies try exact demand first on ordinary placed leaves.
+The disjoint option supplies a caller promise. Without it, the compiler uses
+separation proved across every caller and otherwise permits the tensor bases
+to overlap. Within each formal, accesses retain their original offsets.
+Across possibly overlapping formals, every cross-formal pair with a writer
+must be safe for an unknown relative base displacement. The exact reducer
+computes the order required of **one unconditional schedule** across these
+placements. A particular disjoint launch can require fewer dependencies.
+
+The importer adds an analysis-only domain for each potentially aliased written
+formal. Its own writes use their usual coordinates. An access to a different
+possibly overlapping formal reads the entire domain. This captures both
+read/write directions and write/write conflicts without ordering disjoint
+windows of the same formal or making two reads conflict. These domains do
+not describe physical allocations. Analysis, logical export, physical binding and ownership can each refuse a candidate.
+Successful exact analysis remains available to the diagnostic caller if a later stage refuses.
+`InsertSync` returns the first exportable candidate. `RealizeSync` starts with that same candidate
+and tries to bind it. The `conservative_prefix` policy permits trying another exact projection
+or a conservative prefix candidate after refusal. If every candidate fails, the delegation reason
+identifies the first failed stage. When binding or ownership refuses a candidate and a later
+candidate acquires ownership, `autosync_recovery` identifies the failed attempt and selected replacement.
+
 The transaction collects caller evidence once. Logical insertion preserves the
 original call graph, signatures, scalar definitions and payload control, so its
 own lowering can reuse that evidence. Standalone `LowerSync` re-establishes it
 from its current Program, including serialized or edited tokens. A later failure
 publishes no intermediate token IR.
 
-Before dependency analysis, `RealizeSync` can select an explicit FP32 Mode1
+Before dependency analysis, both ordinary-leaf entry points can select an explicit FP32 Mode1
 workspace for one A2/A3 row broadcast per function. The selection requires two
 consecutive broadcasts with disjoint results and no conflicting payload accesses,
 followed immediately by a native vector operation consuming both results.
 The workspace occupies a proved free span of ordinary vector storage, below
 the native reserved region. The effect model and native emitter consume the
-same placed operand. If selection or realization fails, planning retries the
-original implementation. Standalone `LowerSync` preserves the native variant
+same placed operand. If the workspace variant cannot export logical tokens, both entry points may retry the original
+implementation. `RealizeSync` may also retry it after binding or ownership refuses. Standalone
+`LowerSync` preserves the native variant
 already specified by the supplied token and Buffer IR.
 
 Caller-range recovery retains qualified SSA definitions and scoped integer
@@ -415,7 +439,9 @@ startup-only internal demands need a richer family activity contract. Unknown
 targets receive no exemption, and physical lowering rejects a target different
 from the retained analysis contract. Minimum-demand and order-equality statements
 refer to this selected hardware/effect contract, not every possible native
-optimization.
+optimization. A local barrier at the consumer can complete intervening work on
+the same pipe. In that case the physical command enforces a stronger order
+than the exact demand.
 
 `PIPE_S` barriers are forbidden. Physical qualification and emission admit local
 barriers only on M or V. The numerical service can consume explicitly supplied

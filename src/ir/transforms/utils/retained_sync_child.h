@@ -93,12 +93,10 @@ struct SyncChildEffectWork {
   size_t statements = 0, expressions = 0, native_qualifications = 0;
 };
 bool HasReadonlyExternalSyncEffects(const ForStmtPtr& scope, FunctionType core, const std::string& target,
-                                    SyncChildEffectWork* work = nullptr,
-                                    bool allow_disjoint_gm_writes = false);
+                                    SyncChildEffectWork* work = nullptr);
 bool HasReadonlyExternalSyncEffectsInSlice(const SeqStmtsPtr& seq, size_t begin, size_t end,
                                            FunctionType core, const std::string& target,
-                                           SyncChildEffectWork* work = nullptr,
-                                           bool allow_disjoint_gm_writes = false);
+                                           SyncChildEffectWork* work = nullptr);
 SyncParameterBounds ProjectSyncParameterBounds(const FunctionPtr& owner, const FunctionPtr& binding_owner,
                                                const SyncParameterBounds& owner_bounds);
 
@@ -174,17 +172,19 @@ class EventfulSyncChild {
   StmtPtr logical_recipe_;
   std::string target_;
   std::vector<SyncDirection> resource_dirs_;
+  bool requires_disjoint_gm_;
   SeqStmtsPtr window_seq_;
   size_t window_begin_ = 0;
   size_t window_end_ = 0;
   EventfulSyncChild(SyncRegionContext context, CompactSyncResult mathematics, StmtPtr logical_recipe,
-                    std::string target, std::vector<SyncDirection> resource_dirs,
+                    std::string target, std::vector<SyncDirection> resource_dirs, bool requires_disjoint_gm,
                     SeqStmtsPtr window_seq = nullptr, size_t window_begin = 0, size_t window_end = 0)
       : context_(std::move(context)),
         mathematics_(std::move(mathematics)),
         logical_recipe_(std::move(logical_recipe)),
         target_(std::move(target)),
         resource_dirs_(std::move(resource_dirs)),
+        requires_disjoint_gm_(requires_disjoint_gm),
         window_seq_(std::move(window_seq)),
         window_begin_(window_begin),
         window_end_(window_end) {}

@@ -525,7 +525,6 @@ class Order {
             [](const Occurrence& a, const Occurrence& b) { return a < b; },
             [&](size_t r, size_t a, size_t b) { return segments_[r].Threshold(a, true, b, false); },
             {},
-            {},
             false};
   }
 

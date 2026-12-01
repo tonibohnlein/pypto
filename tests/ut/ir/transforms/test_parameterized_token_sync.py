@@ -17,7 +17,7 @@ from pypto.backend.pto_backend import _run_ptoas
 
 from .sync_logical_oracle import CommandExecution, same_payload
 from .sync_matmul_cases import capture
-from .sync_matmul_oracle import hardware_reference, interpret, validate
+from .sync_matmul_oracle import hardware_reference, validate
 from .sync_physical_oracle import PhysicalExecution, checked_payload_calls
 from .sync_prefill_cases import capture_prefill
 from .test_nested_sync_repetition import BOUNDS, caller_program, nested_fixture, resident_pipeline_tree
@@ -386,14 +386,9 @@ def test_caller_reactivation_does_not_regenerate_missing_tokens():
     # Editing callers can invalidate demand coverage of already inserted IR.
     # LowerSync is a token interpreter, not a fresh dependence analysis.
     active = callers(supplied, (0, 8))
-    lowered = worker(apply(passes.lower_sync, active), original.name)
-    _, calls = interpret(original, {2: 0})
-    reference = hardware_reference(original, calls)
-    flags = PhysicalExecution(calls, reference[0], range(6))
-    flags.execute(lowered.body, {lowered.params[2]: 0})
-    _, actual = _project(flags.vertices, flags.edges, reference[0])
-    assert reference[2] - actual
-    assert not dict(lowered.attrs).get("pypto_autosync", False)
+    with pytest.raises(ValueError, match="established caller range"):
+        apply(passes.lower_sync, active)
+    apply(passes.lower_sync, callers(supplied, (10, 11)))
 
 
 @pytest.mark.parametrize("counts", [(0, 2), (2, 0), (1, 1), (2, 3), (2, 1, 3)])
@@ -713,6 +708,11 @@ def test_launch_count_stride_uses_all_caller_evidence(blocks):
             {len(original.params) - 1: 0},
             block=block,
         )
+    archived = ir.deserialize(ir.serialize(worker(logical, original.name)))
+    # Narrower block indices fit the old hull, but get_block_num was folded
+    # into the loop step. This requires equality of the launch counts.
+    with pytest.raises(ValueError, match="launch count"):
+        apply(passes.lower_sync, callers(archived, blocks=blocks - 1))
     unbound = ir.Program([dynamic], "NoCaller", dynamic.span)
     with pytest.raises(ValueError, match="caller range|constant|step|loop"):
         apply(passes.insert_sync, unbound)

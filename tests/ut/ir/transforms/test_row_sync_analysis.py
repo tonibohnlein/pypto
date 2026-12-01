@@ -475,6 +475,15 @@ def test_independent_broadcasts_select_the_explicit_native_workspace(tmp_path):
     function, pto, second, gap = broadcast_schedule(original)
     assert "row_broadcast_workspace_" in second
     assert all("pto.barrier <PIPE_V>" not in line for line in gap)
+    program = ir.Program([original], "BroadcastWorkspace", original.span)
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_policy="conservative_prefix", autosync_disjoint_gm=True
+    ):
+        logical = passes.insert_sync()(program)
+        staged = passes.lower_sync()(passes.optimize_sync()(logical)).get_function(original.name)
+        fused = passes.realize_sync()(program).get_function(original.name)
+    assert "row_expand_mul_workspace" in str(logical.get_function(original.name))
+    ir.assert_structural_equal(staged, fused)
     # PyPTO and debug compilation consume the same operand placement. The
     # four-argument native overload adds temporary storage only.
     a = torch.arange(1.0, 65.0).reshape(8, 8)
@@ -558,7 +567,11 @@ def test_row_broadcast_workspace_preserves_attributed_calls_on_refusal():
         [], enable_pypto_autosync=True, autosync_disjoint_gm=False, autosync_policy="conservative_prefix"
     ):
         result = passes.realize_sync()(program).get_function(original.name)
+        audit = testing.audit_ordinary_sync(program, original.name, bind_physical=True)
     attrs = dict(result.attrs)
     assert not attrs[PYPTO_AUTOSYNC_ATTR]
-    assert "operation attributes require an execution contract" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+    first, *remaining = audit["attempts"]
+    assert first["stage"] == "physical binding"
+    assert first["reason"] in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+    assert any("operation attributes require an execution contract" in row["reason"] for row in remaining)
     ir.assert_structural_equal(result.body, original.body)

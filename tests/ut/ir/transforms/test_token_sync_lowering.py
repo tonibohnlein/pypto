@@ -21,6 +21,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.op import sync
 
+from .sync_closed_command_oracle import ClosedCommands
 from .sync_logical_oracle import CommandExecution, Token, value
 from .sync_matmul_cases import capture, staged_fixture
 from .sync_matmul_oracle import hardware_reference
@@ -279,7 +280,7 @@ def test_noncanonical_structured_guard_refuses_without_mutation():
     assert str(logical) == before
 
 
-def test_same_pipe_stale_prefix_refuses_instead_of_completing_later_work():
+def test_same_pipe_wait_on_earlier_record_completes_intervening_work():
     _, logical = _two_streams()
     assert isinstance(logical.body, ir.SeqStmts)
     statements = list(logical.body.stmts)
@@ -303,19 +304,19 @@ def test_same_pipe_stale_prefix_refuses_instead_of_completing_later_work():
         ir.Call(ir.get_op("buffer.abs"), [stored_buffer, stored_buffer], ir.VoidType(), span), span
     )
     stale_wait = ir.EvalStmt(sync.wait(computed, ir.PipeType.V), span)
-    # The earlier V record excludes later_work. A barrier after later_work
-    # would wait for more than the input token requests. The initial lowering
-    # has no selective same-pipe completion primitive and must refuse.
     following_work = ir.EvalStmt(
         ir.Call(ir.get_op("buffer.abs"), [stored_buffer, stored_buffer], ir.VoidType(), span), span
     )
     statements[store_index:store_index] = [later_work, stale_wait, following_work]
     logical = clone(logical, body=ir.SeqStmts(statements, span))
     verify(logical)
-    before = str(logical)
-    with pytest.raises(ValueError, match="[Ss]ame.pipe|[Pp]refix"):
-        _apply(passes.lower_sync, logical)
-    assert str(logical) == before, "failed physical qualification mutated the source token program"
+    physical = _apply(passes.lower_sync, logical)
+    state = ClosedCommands(physical, {}, range(8))
+    order = state.run()
+    a, b, c = [i for i, (_, pipe, _, _) in enumerate(state.payloads) if pipe == ir.PipeType.V]
+    assert (("payload", a, "C"), ("payload", c, "I")) in order
+    assert (("payload", b, "C"), ("payload", c, "I")) in order
+    assert (("payload", a, "C"), ("payload", b, "I")) not in order
 
 
 @pytest.mark.parametrize(

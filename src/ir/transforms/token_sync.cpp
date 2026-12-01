@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/common/backend_handler.h"
@@ -38,6 +39,7 @@
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/ordinary_sync.h"
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
@@ -49,6 +51,29 @@
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
 namespace pypto::ir::pass {
+
+const char* OrdinarySyncStageName(OrdinarySyncStage stage) {
+  switch (stage) {
+    case OrdinarySyncStage::Analysis:
+      return "analysis";
+    case OrdinarySyncStage::LogicalExport:
+      return "logical export";
+    case OrdinarySyncStage::PhysicalBinding:
+      return "physical binding";
+    case OrdinarySyncStage::Ownership:
+      return "ownership";
+    case OrdinarySyncStage::Ready:
+      return "ready";
+  }
+  INTERNAL_UNREACHABLE << "Unknown ordinary synchronization stage";
+}
+
+const OrdinarySyncAttempt* OrdinarySyncReport::FirstRefusal() const {
+  const auto found = std::find_if(attempts.begin(), attempts.end(),
+                                  [](const auto& attempt) { return !attempt.reason.empty(); });
+  return found == attempts.end() ? nullptr : &*found;
+}
+
 namespace {
 
 // Fold only a singleton cardinality proved across every caller. This is
@@ -85,14 +110,18 @@ std::optional<int64_t> FixedLaunchCount(const sync::SyncInvocationEvidence& evid
 constexpr const char* kRequiredGmIsolation = "autosync_required_isolated_gm_formals";
 
 constexpr const char* kRequiredDmaOffsets = "autosync_required_dma_offset_facts";
+constexpr const char* kLogicalExternalProjection = "autosync_logical_external_projection";
+constexpr const char* kAutosyncRecovery = "autosync_recovery";
 
 using Bounds = std::pair<int64_t, int64_t>;
 
 // Numeric pairs identify leaf formals and their required element alignment.
-// Triples retain inclusive caller bounds (-1 is the launch index). A proof for
+// Triples retain inclusive caller bounds (-1 is the launch index and -2 the exact launch count). A proof for
 // a body-local expression can depend on formals; only the latter live at entry.
-ExprPtr OffsetRequirements(const FunctionPtr& function, const std::map<VarPtr, int64_t>& multiples,
-                           const sync::SyncParameterBounds& parameters, const std::optional<Bounds>& blocks) {
+ExprPtr InvocationRequirements(const FunctionPtr& function, const std::map<VarPtr, int64_t>& multiples,
+                               const sync::SyncParameterBounds& parameters,
+                               const std::optional<Bounds>& blocks,
+                               std::optional<int64_t> launch_count = std::nullopt) {
   const auto& span = function->span_;
   std::vector<ExprPtr> rows;
   for (size_t i = 0; i < function->params_.size(); ++i) {
@@ -109,11 +138,13 @@ ExprPtr OffsetRequirements(const FunctionPtr& function, const std::map<VarPtr, i
   };
   for (const auto& [index, hull] : parameters) add_hull(index, hull);
   if (blocks) add_hull(-1, *blocks);
+  if (launch_count) add_hull(-2, {*launch_count, *launch_count});
   return rows.empty() ? nullptr : std::make_shared<MakeTuple>(std::move(rows), span);
 }
 
-bool ProvesOffsetRequirements(const FunctionPtr& function, const sync::SyncParameterBounds& parameters,
-                              const std::optional<Bounds>& blocks, sync::InvocationGmEvidence& gm) {
+bool ProvesInvocationRequirements(const FunctionPtr& function, const sync::SyncParameterBounds& parameters,
+                                  const std::optional<Bounds>& blocks, std::optional<int64_t> launch_count,
+                                  sync::InvocationGmEvidence& gm) {
   const auto required = As<MakeTuple>(function->GetAttr<ExprPtr>(kRequiredDmaOffsets));
   if (!required || required->elements_.empty()) return false;
   for (const auto& entry : required->elements_) {
@@ -130,7 +161,11 @@ bool ProvesOffsetRequirements(const FunctionPtr& function, const sync::SyncParam
         return false;
     } else {
       const auto hi = As<ConstInt>(row->elements_[2]);
-      if (!hi || index->value_ < -1 || value->value_ > hi->value_) return false;
+      if (!hi || index->value_ < -2 || value->value_ > hi->value_) return false;
+      if (index->value_ == -2) {
+        if (!launch_count || *launch_count != value->value_ || *launch_count != hi->value_) return false;
+        continue;
+      }
       const auto it = parameters.find(static_cast<size_t>(index->value_));
       const auto hull = index->value_ == -1      ? blocks
                         : it == parameters.end() ? std::nullopt
@@ -139,6 +174,19 @@ bool ProvesOffsetRequirements(const FunctionPtr& function, const sync::SyncParam
     }
   }
   return true;
+}
+
+void BindGmRequirements(const FunctionPtr& original, Function& staged, bool all_disjoint,
+                        std::set<size_t> required = {}) {
+  if (all_disjoint) {
+    for (size_t i = 0; i < original->params_.size(); ++i) {
+      if (As<TensorType>(original->params_[i]->GetType())) required.insert(i);
+    }
+    if (required.size() < 2) return;
+  }
+  if (!required.empty()) {
+    staged.attrs_.emplace_back(kRequiredGmIsolation, std::vector<int32_t>(required.begin(), required.end()));
+  }
 }
 
 bool IsOwnedLeaf(const FunctionPtr& function) {
@@ -284,170 +332,364 @@ class NativeChildScopeRequests : public IRVisitor {
   bool inside_selected_ = false;
 };
 
-FunctionPtr InsertLogicalSync(const FunctionPtr& function, const std::string& target,
-                              const sync::SyncParameterBounds& parameters,
-                              std::optional<std::pair<int64_t, int64_t>> blocks,
-                              std::optional<int64_t> launch_count,
-                              sync::SyncExternalPolicy external_policy = sync::SyncExternalPolicy::Geometry) {
-  if (blocks) {
-    const auto invocation = sync::AnalyzeSyncInvocation(function, true, target, parameters, *blocks,
-                                                        launch_count, external_policy);
-    return invocation.cases.size() == 1
-               ? sync::RealizeCompactSync(*invocation.cases.front().mathematics).function
-               : sync::RealizeLogicalInvocation(invocation).function;
-  }
-  auto input = sync::ImportPlacedSync(function, true, target, parameters, blocks, nullptr, external_policy);
-  return sync::RealizeCompactSync(sync::AnalyzeCompactSync(std::move(input))).function;
+// The staged and fused entry points consume the same candidate order and caller
+// facts. Only the fused entry point advances past a successfully exported plan
+// on a physical refusal. Separate stage boundaries retain completed proofs.
+struct OrdinarySyncEvidence {
+  const sync::SyncParameterBounds& parameters;
+  const std::optional<Bounds>& blocks;
+  std::optional<int64_t> launch_count;
+  sync::InvocationGmEvidence& gm;
+};
+
+std::string DescribeRefusal(const OrdinarySyncAttempt& attempt) {
+  return attempt.candidate + " " + OrdinarySyncStageName(attempt.stage) + ": " + attempt.reason;
 }
 
-// Keep the selected conservative plan as the fallback for a refused rotating
-// capture. In particular, an event palette refusal must retain previously
-// proved first-overwrite services.
-FunctionPtr RefineRegionalCaptures(const FunctionPtr& logical, const sync::ConservativeSyncAnalysis& analysis,
-                                   const std::string& target, const sync::SyncParameterBounds& parameters,
-                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
-                                   std::optional<int64_t> launch_count) {
-  if (!analysis.RotatingCaptures()) {
-    return logical;
+class OrdinarySyncDriver {
+ public:
+  OrdinarySyncDriver(const PassContext& context, OrdinarySyncEvidence evidence, bool bind_physical,
+                     bool require_whole_module, std::optional<std::vector<int>> eligible_ids)
+      : context_(context),
+        evidence_(evidence),
+        target_(context.GetBackendHandler()->GetPtoTargetArch()),
+        prefix_(context.GetAutoSyncPolicy() == "conservative_prefix"),
+        bind_physical_(bind_physical),
+        require_whole_module_(require_whole_module),
+        eligible_ids_(std::move(eligible_ids)) {}
+
+  OrdinarySyncReport Run(const FunctionPtr& original) {
+    const auto owner = ElideDominatedValidityGuards(original);
+    try {
+      if (!context_.GetAutoSyncDisjointGM()) {
+        gm_partition_ = evidence_.gm.OrdinaryGmPartition(original);
+      }
+    } catch (const pypto::ValueError& error) {
+      auto& attempt = Begin("caller GM separation");
+      Refuse(attempt, error);
+      if (bind_physical_) {
+        report_.function = sync::SyncOutcome(original, false, DescribeRefusal(attempt));
+      }
+      return std::move(report_);
+    }
+
+    FunctionPtr workspace;
+    try {
+      workspace = sync::SelectRowBroadcastWorkspace(owner, *context_.GetBackend());
+    } catch (const pypto::ValueError& error) {
+      Refuse(Begin("row broadcast workspace"), error);
+    }
+    if (workspace) {
+      workspace_ = true;
+      TryOwner(workspace);
+    }
+    if (!report_.function) {
+      workspace_ = false;
+      TryOwner(owner);
+    }
+
+    const auto* refusal = report_.FirstRefusal();
+    if (bind_physical_ && refusal) {
+      if (report_.function) {
+        const auto physical_refusal =
+            std::find_if(report_.attempts.begin(), report_.attempts.end(),
+                         [](const auto& attempt) { return attempt.logical && !attempt.reason.empty(); });
+        if (physical_refusal != report_.attempts.end()) {
+          auto recovered = MutableCopy(report_.function);
+          recovered->attrs_.emplace_back(
+              kAutosyncRecovery,
+              DescribeRefusal(*physical_refusal) + "\nRecovered with " + report_.attempts.back().candidate);
+          report_.function = std::move(recovered);
+        }
+      } else {
+        auto reason = DescribeRefusal(*refusal);
+        const auto& last = report_.attempts.back();
+        if (&last != refusal && last.stage == OrdinarySyncStage::Ownership) {
+          reason += "\n" + DescribeRefusal(last);
+        }
+        report_.function = sync::SyncOutcome(original, false, reason);
+      }
+    }
+    return std::move(report_);
   }
-  const auto& capture = *analysis.RotatingCaptures();
-  for (const bool reader_releases : {true, false}) {
-    if (!reader_releases && capture.reader_releases.empty()) {
-      break;
+
+ private:
+  OrdinarySyncAttempt& Begin(std::string candidate) {
+    if (workspace_) {
+      candidate += " with row broadcast workspace";
+    }
+    report_.attempts.emplace_back();
+    auto& attempt = report_.attempts.back();
+    attempt.candidate = std::move(candidate);
+    return attempt;
+  }
+
+  static void Refuse(OrdinarySyncAttempt& attempt, const pypto::ValueError& error) {
+    attempt.reason = error.what();
+  }
+
+  // The next candidate is always selected outside the exception boundary of
+  // the previous stage. CheckGeneratedLogicalSync classifies malformed output
+  // as a compiler error before it can reach the physical refusal boundary.
+  template <typename Export>
+  bool TryExport(OrdinarySyncAttempt& attempt, Export exporter) {
+    attempt.stage = OrdinarySyncStage::LogicalExport;
+    try {
+      attempt.logical = exporter();
+    } catch (const pypto::ValueError& error) {
+      Refuse(attempt, error);
+      return false;
+    }
+    if (!attempt.logical) {
+      report_.attempts.pop_back();
+      return false;
+    }
+    sync::CheckGeneratedLogicalSync(attempt.logical);
+    return true;
+  }
+
+  void TryOwner(const FunctionPtr& owner) {
+    stop_owner_ = false;
+    const auto exact_owner = BindLaunchCount(owner, evidence_.launch_count);
+    if (TryExact(exact_owner, sync::SyncExternalPolicy::Geometry, exact_owner != owner) || stop_owner_ ||
+        !prefix_) {
+      return;
+    }
+    if (TryExact(exact_owner, sync::SyncExternalPolicy::DisjointReadOnlyProjection, exact_owner != owner) ||
+        stop_owner_) {
+      return;
+    }
+    if (!TryRegional(owner) && !stop_owner_) {
+      TryPlain(owner);
+    }
+  }
+
+  bool TryExact(const FunctionPtr& owner, sync::SyncExternalPolicy policy, bool folded_launch) {
+    const bool geometry = policy == sync::SyncExternalPolicy::Geometry;
+    auto& attempt = Begin(geometry ? "exact geometry" : "exact read-only projection");
+    const sync::SyncGmSeparation gm{context_.GetAutoSyncDisjointGM(), gm_partition_.IsolatedFormals()};
+    try {
+      if (evidence_.blocks) {
+        attempt.mathematics = sync::AnalyzeSyncInvocation(owner, gm, target_, evidence_.parameters,
+                                                          *evidence_.blocks, evidence_.launch_count, policy);
+      } else {
+        auto input = sync::ImportPlacedSync(owner, gm, target_, evidence_.parameters, evidence_.blocks,
+                                            nullptr, policy);
+        attempt.mathematics = sync::AnalyzeCompactSync(std::move(input));
+      }
+    } catch (const pypto::ValueError& error) {
+      Refuse(attempt, error);
+      return false;
+    }
+    const auto* invocation = std::get_if<sync::SyncInvocationAnalysis>(&attempt.mathematics);
+    const auto count =
+        folded_launch || (invocation && invocation->coordinate) ? evidence_.launch_count : std::nullopt;
+    return TryExport(attempt,
+                     [&] {
+                       if (invocation) {
+                         if (invocation->cases.size() == 1) {
+                           return sync::RealizeCompactSync(*invocation->cases.front().mathematics).function;
+                         }
+                         return sync::RealizeLogicalInvocation(*invocation).function;
+                       }
+                       return sync::RealizeCompactSync(std::get<sync::CompactSyncResult>(attempt.mathematics))
+                           .function;
+                     }) &&
+           UseExport(attempt, policy, gm.isolated,
+                     InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count));
+  }
+
+  bool TryRegional(const FunctionPtr& owner) {
+    auto& baseline = Begin("regional prefixes");
+    std::map<VarPtr, int64_t> multiples;
+    std::optional<sync::ConservativeSyncAnalysis> analysis;
+    try {
+      analysis = sync::AnalyzeConservativeSync(
+          owner, target_, {}, {}, false, true, true, evidence_.parameters, evidence_.blocks,
+          /*enable_loop_prefixes=*/true, nullptr, /*enable_precise_captures=*/false,
+          /*choose_consumer_prefixes=*/true, gm_partition_, [&](const ExprPtr& offset, int64_t divisor) {
+            const auto& proof = evidence_.gm.ProveDmaOffsetAlignment(offset, divisor);
+            for (const auto& [formal, multiple] : proof.caller_multiples) {
+              auto& required = multiples[formal];
+              required = std::max(required, multiple);
+            }
+            return proof.aligned;
+          });
+    } catch (const pypto::ValueError& error) {
+      Refuse(baseline, error);
+      return false;
+    }
+    // All refinements derive from this same analyzed baseline. Keep it private
+    // until its position in the candidate order is reached.
+    if (!TryExport(baseline, [&] { return sync::InsertConservativePrefixes(*analysis); })) {
+      return false;
+    }
+    const auto logical = baseline.logical;
+    report_.attempts.pop_back();
+    const auto required = InvocationRequirements(owner, multiples, evidence_.parameters, evidence_.blocks);
+    const auto& isolated = gm_partition_.IsolatedFormals();
+    const auto geometry = sync::SyncExternalPolicy::Geometry;
+    if (analysis->ReaderBoundary().status == sync::RegionalReaderBoundary::Status::LastReader) {
+      auto& attempt = Begin("regional last reader");
+      if (TryExport(attempt, [&] { return sync::InsertConservativePrefixes(*analysis, {}, false, true); }) &&
+          UseExport(attempt, geometry, isolated, required)) {
+        return true;
+      }
+      if (stop_owner_) {
+        return false;
+      }
+    }
+    if (analysis->RotatingCaptures()) {
+      const auto& captures = *analysis->RotatingCaptures();
+      for (const bool readers : {true, false}) {
+        if (!readers && captures.reader_releases.empty()) {
+          break;
+        }
+        auto& attempt = Begin(readers ? "rotating prefixes with reader releases" : "rotating prefixes");
+        if (TryExport(attempt,
+                      [&] {
+                        auto revised = sync::CaptureRotatingPrefixes(logical, captures, readers);
+                        return revised != logical ? revised : nullptr;
+                      }) &&
+            UseExport(attempt, geometry, isolated, required)) {
+          return true;
+        }
+        if (stop_owner_) {
+          return false;
+        }
+      }
+    }
+    if (analysis->ConsumerPrefixes()) {
+      auto& attempt = Begin("consumer prefixes");
+      if (TryExport(attempt, [&] { return sync::InsertConservativePrefixes(*analysis, {}, true); }) &&
+          UseExport(attempt, geometry, isolated, required)) {
+        return true;
+      }
+      if (stop_owner_) {
+        return false;
+      }
+    }
+    auto& attempt = Begin("regional prefixes");
+    attempt.logical = logical;
+    return UseExport(attempt, geometry, isolated, required);
+  }
+
+  void TryPlain(const FunctionPtr& owner) {
+    auto& attempt = Begin("plain conservative prefixes");
+    std::optional<sync::ConservativeSyncAnalysis> analysis;
+    try {
+      analysis = sync::AnalyzeConservativeSync(owner, target_, {}, {}, false, false, true,
+                                               evidence_.parameters, evidence_.blocks,
+                                               /*enable_loop_prefixes=*/false);
+    } catch (const pypto::ValueError& error) {
+      Refuse(attempt, error);
+      return;
+    }
+    if (TryExport(attempt, [&] { return sync::InsertConservativePrefixes(*analysis); })) {
+      UseExport(attempt, sync::SyncExternalPolicy::Geometry, {},
+                InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks));
+    }
+  }
+
+  bool UseExport(OrdinarySyncAttempt& attempt, sync::SyncExternalPolicy policy,
+                 const std::set<size_t>& isolated, const ExprPtr& required = nullptr) {
+    const auto logical = attempt.logical;
+    auto staged = MutableCopy(logical);
+    staged->attrs_.emplace_back(kLogicalExternalProjection,
+                                policy == sync::SyncExternalPolicy::DisjointReadOnlyProjection);
+    if (required) {
+      staged->attrs_.emplace_back(kRequiredDmaOffsets, required);
+    }
+    BindGmRequirements(logical, *staged, context_.GetAutoSyncDisjointGM(), isolated);
+    attempt.logical = std::move(staged);
+    if (!bind_physical_) {
+      attempt.stage = OrdinarySyncStage::Ready;
+      report_.function = attempt.logical;
+      return true;
+    }
+
+    attempt.stage = OrdinarySyncStage::PhysicalBinding;
+    const auto optimized = sync::OptimizeLogicalSync(logical);
+    sync::CheckGeneratedLogicalSync(optimized);
+    std::optional<sync::LoweredLogicalSync> physical;
+    try {
+      physical = sync::LowerLogicalSync(optimized, target_, eligible_ids_, evidence_.parameters,
+                                        evidence_.blocks, sync::physical::LocalSyncSchedulePolicy(), policy,
+                                        evidence_.launch_count, {},
+                                        /*dry_run_only=*/false, /*complete_invocation=*/true);
+    } catch (const pypto::ValueError& error) {
+      Refuse(attempt, error);
+      return false;
+    }
+    return ClaimOwnership(attempt, optimized, *physical);
+  }
+
+  bool ClaimOwnership(OrdinarySyncAttempt& attempt, const FunctionPtr& optimized,
+                      const sync::LoweredLogicalSync& physical) {
+    attempt.stage = OrdinarySyncStage::Ownership;
+    // Per-kernel PTOAS ownership requires literal SET/WAIT. A barrier-only
+    // automatic plan delegates the original payload body.
+    if (!require_whole_module_ && (!physical.set_sites || !physical.wait_sites)) {
+      attempt.reason = "Candidate has no SET/WAIT marker; delegate the original kernel";
+      stop_owner_ = true;
+      return false;
     }
     try {
-      const auto revised = sync::CaptureRotatingPrefixes(logical, capture, reader_releases);
-      if (revised != logical) {
-        sync::CheckGeneratedLogicalSync(revised);
-        const auto optimized = sync::OptimizeLogicalSync(revised);
-        sync::LowerLogicalSync(optimized, target, std::nullopt, parameters, blocks, {},
-                               sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
-        return revised;
-      }
-    } catch (const pypto::ValueError&) {
-      // Retain the earlier plan when the advanced releases or readiness
-      // transport cannot be allocated with the rest of the function.
+      report_.function = require_whole_module_ && !sync::QualifyLocalSyncInvocation(optimized, target_) &&
+                                 !HasPhysicalCommands(physical)
+                             ? sync::SyncOutcome(physical.function, true, "")
+                             : CompleteOwnedInvocation(physical, target_);
+    } catch (const pypto::ValueError& error) {
+      Refuse(attempt, error);
+      return false;
     }
+    attempt.stage = OrdinarySyncStage::Ready;
+    return true;
   }
-  return logical;
-}
 
-// A separate completion may need another directional event while the first
-// is still live. Keep the full-prefix candidate if the palette or reuse
-// certificate cannot realize the independently certified consumer choices.
-FunctionPtr RefineConsumerPrefixes(const FunctionPtr& baseline,
-                                   const sync::ConservativeSyncAnalysis& analysis, const std::string& target,
-                                   const sync::SyncParameterBounds& parameters,
-                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
-                                   std::optional<int64_t> launch_count) {
-  if (!analysis.ConsumerPrefixes()) {
-    return baseline;
-  }
-  try {
-    const auto logical = sync::InsertConservativePrefixes(analysis, {}, /*use_consumer_prefixes=*/true);
-    sync::CheckGeneratedLogicalSync(logical);
-    sync::LowerLogicalSync(sync::OptimizeLogicalSync(logical), target, std::nullopt, parameters, blocks, {},
-                           sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
-    return logical;
-  } catch (const pypto::ValueError&) {
-    return baseline;
-  }
-}
-
-FunctionPtr RefineConservativePrefixes(const FunctionPtr& baseline,
-                                       const sync::ConservativeSyncAnalysis& analysis,
-                                       const std::string& target, const sync::SyncParameterBounds& parameters,
-                                       const std::optional<std::pair<int64_t, int64_t>>& blocks,
-                                       std::optional<int64_t> launch_count) {
-  const auto rotating = RefineRegionalCaptures(baseline, analysis, target, parameters, blocks, launch_count);
-  if (rotating != baseline) {
-    return rotating;
-  }
-  return RefineConsumerPrefixes(baseline, analysis, target, parameters, blocks, launch_count);
-}
-
-// Unified region-tree dispatcher (`AnalyzeRegion(U)` from Draft Section 8):
-// - Explicit supplied children route straight to MixedCompose with those children.
-// - When disjoint GM is proven, Exact runs first (supporting guarded static
-//   IfStmts); if allow_regional_fallback is enabled and whole-function Exact
-//   rejects any construct, MixedCompose promotes maximal Exact subregions cleanly.
-// - Without disjoint GM under regional fallback, MixedCompose runs directly with
-//   ReadOnlyProjection child discovery.
-FunctionPtr AnalyzeRegionSync(
-    const FunctionPtr& function, const std::string& target, bool disjoint_gm, bool allow_regional_fallback,
-    const sync::SyncParameterBounds& parameters, std::optional<std::pair<int64_t, int64_t>> blocks,
-    std::optional<int64_t> launch_count,
-    const std::vector<std::shared_ptr<const sync::NativeSyncChild>>& accepted_children,
-    const std::vector<std::shared_ptr<const sync::EventfulSyncChild>>& eventful_children,
-    const sync::GmAliasPartition& gm_partition, sync::InvocationGmEvidence& gm) {
-  if (!accepted_children.empty() || !eventful_children.empty()) {
-    return sync::InsertConservativePrefixes(
-        sync::AnalyzeConservativeSync(function, target, accepted_children, eventful_children, false, false));
-  }
-  if (disjoint_gm) {
-    if (!allow_regional_fallback) {
-      return InsertLogicalSync(BindLaunchCount(function, launch_count), target, parameters, blocks,
-                               launch_count);
-    }
-    const auto owner = BindLaunchCount(function, launch_count);
-    for (const auto policy :
-         {sync::SyncExternalPolicy::Geometry, sync::SyncExternalPolicy::DisjointReadOnlyProjection}) {
-      try {
-        const auto logical = InsertLogicalSync(owner, target, parameters, blocks, launch_count, policy);
-        // Prove physical realizability before selecting the precise owner.
-        sync::LowerLogicalSync(sync::OptimizeLogicalSync(logical), target, std::nullopt, parameters, blocks,
-                               {}, policy, launch_count, {}, /*dry_run_only=*/true);
-        return logical;
-      } catch (const pypto::ValueError&) {
-        // Try the next qualified route before regional fallback.
-      }
-    }
-  }
-  CHECK(allow_regional_fallback) << "Regional synchronization fallback is unavailable under exact policy";
-  std::map<VarPtr, int64_t> multiples;
-  const auto aligned = [&](const ExprPtr& offset, int64_t divisor) {
-    const auto& proof = gm.ProveDmaOffsetAlignment(offset, divisor);
-    for (const auto& [formal, multiple] : proof.caller_multiples) {
-      auto& required = multiples[formal];
-      required = std::max(required, multiple);
-    }
-    return proof.aligned;
-  };
-  const auto regional_analysis =
-      sync::AnalyzeConservativeSync(function, target, {}, {}, false, true, true, parameters, blocks,
-                                    /*enable_loop_prefixes=*/true, nullptr, /*enable_precise_captures=*/false,
-                                    /*choose_consumer_prefixes=*/true, gm_partition, aligned);
-  const auto regional = sync::InsertConservativePrefixes(regional_analysis);
-  FunctionPtr logical;
-  std::set<size_t> isolated_gm;
-  try {
-    sync::LowerLogicalSync(sync::OptimizeLogicalSync(regional), target, std::nullopt, parameters, blocks, {},
-                           sync::SyncExternalPolicy::Geometry, launch_count, {}, /*dry_run_only=*/true);
-    logical =
-        RefineConservativePrefixes(regional, regional_analysis, target, parameters, blocks, launch_count);
-    isolated_gm = gm_partition.IsolatedFormals();
-  } catch (const pypto::ValueError&) {
-    multiples.clear();
-    logical = sync::InsertConservativePrefixes(sync::AnalyzeConservativeSync(function, target, {}, {}, false,
-                                                                             false, true, parameters, blocks,
-                                                                             /*enable_loop_prefixes=*/false));
-  }
-  const auto required = OffsetRequirements(function, multiples, parameters, blocks);
-  if (!required && isolated_gm.empty()) return logical;
-  auto specialized = std::make_shared<Function>(*logical);
-  if (required) specialized->attrs_.emplace_back(kRequiredDmaOffsets, required);
-  if (!isolated_gm.empty())
-    specialized->attrs_.emplace_back(kRequiredGmIsolation,
-                                     std::vector<int32_t>(isolated_gm.begin(), isolated_gm.end()));
-  return specialized;
-}
+  const PassContext& context_;
+  OrdinarySyncEvidence evidence_;
+  std::string target_;
+  bool prefix_;
+  bool bind_physical_;
+  bool require_whole_module_;
+  std::optional<std::vector<int>> eligible_ids_;
+  sync::GmAliasPartition gm_partition_;
+  OrdinarySyncReport report_;
+  bool workspace_ = false;
+  bool stop_owner_ = false;
+};
 }  // namespace
+
+OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::string& function_name,
+                                     bool bind_physical,
+                                     const std::optional<std::vector<int>>& eligible_ids) {
+  const auto* context = PassContext::Current();
+  CHECK(context) << "Ordinary synchronization audit requires an active pass context";
+  CHECK(program) << "Ordinary synchronization audit requires a program";
+  const auto function = program->GetFunction(function_name);
+  CHECK(function) << "No function named " << function_name;
+  CHECK_SPAN(IsOwnedLeaf(function) && function->ir_stage_ == FunctionIRStage::Buffer &&
+                 GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS,
+             function->span_)
+      << "Ordinary synchronization audit requires an owned, physically placed Buffer leaf";
+  CheckLogicalSync(function);
+  CHECK_SPAN(!sync::HasLogicalSync(function) && !function->GetAttr<bool>(kAttrPyptoAutosync), function->span_)
+      << "Ordinary synchronization audit requires an unsynchronized input";
+  auto invocation = sync::CollectSyncInvocationEvidence(program);
+  sync::InvocationGmEvidence gm(program, invocation);
+  const auto block = invocation.block_indices.find(function_name);
+  const std::optional<Bounds> blocks =
+      block == invocation.block_indices.end() ? std::nullopt : std::make_optional(block->second);
+  const OrdinarySyncEvidence facts{invocation.parameters[function_name], blocks,
+                                   FixedLaunchCount(invocation, function_name), gm};
+  return OrdinarySyncDriver(*context, facts, bind_physical, false, eligible_ids).Run(function);
+}
 
 std::vector<std::shared_ptr<const sync::NativeSyncChild>> PrepareNativeSyncChildren(
     const FunctionPtr& function, const std::vector<ForStmtPtr>& scopes) {
   auto* context = PassContext::Current();
-  CHECK(context && context->GetAutoSyncDisjointGM())
-      << "Native child preparation requires the explicit disjoint GM argument contract";
+  CHECK(context) << "Native child preparation requires an active pass context";
   CHECK(function) << "Native child preparation requires an original function";
   CHECK_SPAN(IsOwnedLeaf(function), function->span_)
       << "Native child preparation requires an owned local leaf";
@@ -508,9 +750,7 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
       [accepted_children = std::move(accepted_children),
        eventful_children = std::move(eventful_children)](const ProgramPtr& program) {
         auto* context = PassContext::Current();
-        CHECK(context &&
-              (context->GetAutoSyncPolicy() == "conservative_prefix" || context->GetAutoSyncDisjointGM()))
-            << "InsertSync requires the explicit disjoint GM argument contract";
+        CHECK(context) << "InsertSync requires an active pass context";
         const auto target = context->GetBackendHandler()->GetPtoTargetArch();
         const bool prefix = context->GetAutoSyncPolicy() == "conservative_prefix";
         CHECK(prefix || (accepted_children.empty() && eventful_children.empty()))
@@ -571,16 +811,23 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
           auto block = evidence.block_indices.find(global->name_);
           const auto blocks =
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second);
-          const auto owner =
-              children.empty() && eventful.empty() ? ElideDominatedValidityGuards(function) : function;
-          const auto gm_partition =
-              prefix && !context->GetAutoSyncDisjointGM() && children.empty() && eventful.empty()
-                  ? gm.OrdinaryGmPartition(function)
-                  : sync::GmAliasPartition{};
-          function = AnalyzeRegionSync(owner, target, context->GetAutoSyncDisjointGM(), prefix, parameters,
-                                       blocks, FixedLaunchCount(evidence, global->name_), children, eventful,
-                                       gm_partition, gm);
-          sync::CheckGeneratedLogicalSync(function);
+          if (!children.empty() || !eventful.empty()) {
+            function = sync::InsertConservativePrefixes(
+                sync::AnalyzeConservativeSync(function, target, children, eventful, false, false));
+            auto staged = MutableCopy(function);
+            BindGmRequirements(function, *staged, context->GetAutoSyncDisjointGM());
+            function = std::move(staged);
+            sync::CheckGeneratedLogicalSync(function);
+            continue;
+          }
+          const OrdinarySyncEvidence facts{parameters, blocks, FixedLaunchCount(evidence, global->name_), gm};
+          auto plan = OrdinarySyncDriver(*context, facts, false, false, std::nullopt).Run(function);
+          if (!plan.function) {
+            const auto* refusal = plan.FirstRefusal();
+            INTERNAL_CHECK(refusal);
+            throw pypto::ValueError(DescribeRefusal(*refusal));
+          }
+          function = std::move(plan.function);
         }
         return std::make_shared<Program>(functions, program->name_, program->span_);
       },
@@ -606,21 +853,21 @@ Pass LowerSync(bool require_whole_module) {
         for (const auto& [global, function] : program->functions_) CheckLogicalSync(function);
         auto* context = PassContext::Current();
         CHECK(context) << "LowerSync requires a target PassContext";
-        const bool disjoint_gm = context->GetAutoSyncDisjointGM();
         bool needs_occurrences = false;
         for (const auto& [global, function] : program->functions_)
-          needs_occurrences |= function->HasAttr(kRequiredDmaOffsets) ||
-                               function->HasAttr(kRequiredGmIsolation) ||
-                               (IsOwnedLeaf(function) && sync::HasLogicalSync(function) &&
-                                (disjoint_gm || !sync::HasOnlyClosedPrefixSyntax(function) ||
-                                 sync::HasClosedSyncChild(function)));
+          needs_occurrences |=
+              function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kRequiredGmIsolation) ||
+              function->HasAttr(kLogicalExternalProjection) ||
+              (IsOwnedLeaf(function) && sync::HasLogicalSync(function) &&
+               (!function->HasAttr(kAttrAutosyncAnalysisPolicy) ||
+                !sync::HasOnlyClosedPrefixSyntax(function) || sync::HasClosedSyncChild(function)));
         const auto evidence =
             needs_occurrences ? sync::CollectSyncInvocationEvidence(program) : sync::SyncInvocationEvidence{};
         sync::InvocationGmEvidence gm(program, evidence);
         auto functions = program->functions_;
         for (auto& [global, function] : functions) {
           if (!IsOwnedLeaf(function)) continue;
-          if (function->HasAttr(kRequiredGmIsolation)) {
+          if (function->HasAttr(kRequiredGmIsolation) && !context->GetAutoSyncDisjointGM()) {
             const auto required = function->GetAttr<std::vector<int32_t>>(kRequiredGmIsolation);
             const auto partition = gm.OrdinaryGmPartition(function);
             const auto& proved = partition.IsolatedFormals();
@@ -634,17 +881,22 @@ Pass LowerSync(bool require_whole_module) {
           auto block = evidence.block_indices.find(global->name_);
           const auto blocks =
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second);
+          const auto launch_count = FixedLaunchCount(evidence, global->name_);
           if (function->HasAttr(kRequiredDmaOffsets)) {
-            CHECK(ProvesOffsetRequirements(function, parameters, blocks, gm))
-                << "LowerSync requires original caller-proved DMA offset alignment and bounds";
+            CHECK(ProvesInvocationRequirements(function, parameters, blocks, launch_count, gm))
+                << "LowerSync requires the established caller range, launch count and DMA alignment used by InsertSync";
           }
-          if (function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kRequiredGmIsolation)) {
+          const bool has_export_policy = function->HasAttr(kLogicalExternalProjection);
+          const bool projected = function->GetAttr<bool>(kLogicalExternalProjection);
+          if (function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kRequiredGmIsolation) ||
+              has_export_policy) {
             auto checked = std::make_shared<Function>(*function);
             auto& attrs = checked->attrs_;
             attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
                                        [](const auto& a) {
                                          return a.first == kRequiredDmaOffsets ||
-                                                a.first == kRequiredGmIsolation;
+                                                a.first == kRequiredGmIsolation ||
+                                                a.first == kLogicalExternalProjection;
                                        }),
                         attrs.end());
             function = std::move(checked);
@@ -657,17 +909,20 @@ Pass LowerSync(bool require_whole_module) {
               require_whole_module &&
               sync::QualifyLocalSyncInvocation(function, context->GetBackendHandler()->GetPtoTargetArch());
           const auto target = context->GetBackendHandler()->GetPtoTargetArch();
-          const auto launch_count = FixedLaunchCount(evidence, global->name_);
           const auto lower = [&](sync::SyncExternalPolicy policy) {
             return sync::LowerLogicalSync(function, target, std::nullopt, parameters, blocks,
                                           sync::physical::LocalSyncSchedulePolicy(), policy, launch_count, {},
                                           /*dry_run_only=*/false, /*complete_invocation=*/true);
           };
           const auto result = [&] {
+            if (has_export_policy) {
+              return lower(projected ? sync::SyncExternalPolicy::DisjointReadOnlyProjection
+                                     : sync::SyncExternalPolicy::Geometry);
+            }
             try {
               return lower(sync::SyncExternalPolicy::Geometry);
             } catch (const pypto::ValueError&) {
-              if (!disjoint_gm || context->GetAutoSyncPolicy() != "conservative_prefix" ||
+              if (context->GetAutoSyncPolicy() != "conservative_prefix" ||
                   sync::HasClosedSyncChild(function)) {
                 throw;
               }
@@ -752,95 +1007,14 @@ Pass RealizeSync(bool require_whole_module) {
         GetFunctionMemoryPlanner(function) == MemoryPlanner::PtoAS) {
       return sync::SyncOutcome(function, false, PlacedBufferFallback(function, ctx));
     }
-    const bool prefix = ctx->GetAutoSyncPolicy() == "conservative_prefix";
-    const bool disjoint_gm = ctx->GetAutoSyncDisjointGM();
-    if (!prefix && !disjoint_gm)
-      return sync::SyncOutcome(function, false, "Disjoint GM argument contract was not supplied");
-    auto target = ctx->GetBackendHandler()->GetPtoTargetArch();
-    if (target != "a2a3")
+    if (ctx->GetBackendHandler()->GetPtoTargetArch() != "a2a3") {
       return sync::SyncOutcome(function, false,
                                "PyPTO physical synchronization supports only manual a2a3 macros");
-    // Only publish after complete analysis AND realization. A qualification or
-    // resource refusal returns the original body, never partially emitted IR.
-    // Internal errors are deliberately not caught. The strict retained-result
-    // APIs still throw on these user-facing input/proof refusals.
-    auto realize_logical = [&](const FunctionPtr& logical,
-                               sync::SyncExternalPolicy policy =
-                                   sync::SyncExternalPolicy::Geometry) -> FunctionPtr {
-      sync::CheckGeneratedLogicalSync(logical);
-      const auto optimized = sync::OptimizeLogicalSync(logical);
-      sync::CheckGeneratedLogicalSync(optimized);
-      const auto physical =
-          sync::LowerLogicalSync(optimized, target, std::nullopt, bounds, block_bounds,
-                                 sync::physical::LocalSyncSchedulePolicy(), policy, block_count, {},
-                                 /*dry_run_only=*/false, /*complete_invocation=*/true);
-      // PTOAS recognizes literal flags, not empty plans or barriers, as manual
-      // ownership. Do not fabricate a dummy flag or mix partial ownership.
-      if (!require_whole_module && (!physical.set_sites || !physical.wait_sites))
-        return sync::SyncOutcome(function, false,
-                                 "Candidate has no SET/WAIT marker; delegate the original kernel");
-      if (require_whole_module && !sync::QualifyLocalSyncInvocation(optimized, target) &&
-          !HasPhysicalCommands(physical))
-        return sync::SyncOutcome(physical.function, true, "");
-      return CompleteOwnedInvocation(physical, target);
-    };
-    auto realize = [&](const FunctionPtr& candidate) -> FunctionPtr {
-      if (disjoint_gm) {
-        const auto owner = BindLaunchCount(candidate, block_count);
-        try {
-          return realize_logical(InsertLogicalSync(owner, target, bounds, block_bounds, block_count));
-        } catch (const pypto::ValueError&) {
-          if (!prefix) throw;
-        }
-        constexpr auto projection = sync::SyncExternalPolicy::DisjointReadOnlyProjection;
-        try {
-          return realize_logical(
-              InsertLogicalSync(owner, target, bounds, block_bounds, block_count, projection), projection);
-        } catch (const pypto::ValueError&) {
-          // Fall through to the conservative regional policy.
-        }
-      }
-      try {
-        const auto gm_partition = disjoint_gm ? sync::GmAliasPartition{} : gm.OrdinaryGmPartition(function);
-        const auto regional_analysis = sync::AnalyzeConservativeSync(
-            candidate, target, {}, {}, false, true, true, bounds, block_bounds,
-            /*enable_loop_prefixes=*/true, nullptr,
-            /*enable_precise_captures=*/false, /*choose_consumer_prefixes=*/true, gm_partition,
-            [&](const ExprPtr& offset, int64_t divisor) {
-              return gm.ProveDmaOffsetAlignment(offset, divisor).aligned;
-            });
-        const auto regional_logical = sync::InsertConservativePrefixes(regional_analysis);
-        const auto refined = RefineConservativePrefixes(regional_logical, regional_analysis, target, bounds,
-                                                        block_bounds, block_count);
-        if (refined != regional_logical) {
-          try {
-            return realize_logical(refined);
-          } catch (const pypto::ValueError&) {
-            // Keep independently certified regional services if realization refuses the refinement.
-          }
-        }
-        return realize_logical(regional_logical);
-      } catch (const pypto::ValueError&) {
-        const auto fallback_logical = sync::InsertConservativePrefixes(
-            sync::AnalyzeConservativeSync(candidate, target, {}, {}, false, false, true, bounds, block_bounds,
-                                          /*enable_loop_prefixes=*/false));
-        return realize_logical(fallback_logical);
-      }
-    };
-    try {
-      const auto candidate = ElideDominatedValidityGuards(function);
-      try {
-        if (auto selected = sync::SelectRowBroadcastWorkspace(candidate, *ctx->GetBackend())) {
-          auto physical = realize(selected);
-          if (physical->GetAttr<bool>(kAttrPyptoAutosync)) return physical;
-        }
-      } catch (const pypto::ValueError&) {
-        // Retry the original native calls if selection or realization refuses.
-      }
-      return realize(candidate);
-    } catch (const pypto::ValueError& error) {
-      return sync::SyncOutcome(function, false, error.what());
     }
+    const OrdinarySyncEvidence facts{bounds, block_bounds, block_count, gm};
+    auto plan = OrdinarySyncDriver(*ctx, facts, true, require_whole_module, std::nullopt).Run(function);
+    INTERNAL_CHECK(plan.function);
+    return plan.function;
   };
   // Range evidence belongs to this closed program's call sites, not mutable
   // function metadata. Do not infer bounds when the standalone API has none.

@@ -515,7 +515,7 @@ std::optional<std::pair<int64_t, int64_t>> OriginalAccessPointVisits(const SyncA
 std::optional<PointBoundary> RelativeBoundary(const CompactSyncView& view, size_t storage, int64_t row,
                                               int64_t column, std::optional<size_t> leaf = std::nullopt) {
   if (storage < view.State().input.storage.size() &&
-      (!view.State().input.storage[storage].boundary_available ||
+      (!view.State().input.storage[storage].HasPhysicalBoundary() ||
        view.State().input.unavailable_storage_spaces.count(view.State().input.storage[storage].space)))
     return std::nullopt;
   if (storage >= view.State().input.storage.size() || row < 0 || column < 0 ||
@@ -572,7 +572,7 @@ PointBoundary LeafPointBoundary(const CompactSyncView& view, size_t region, size
                                 int64_t column) {
   CHECK(region < view.State().segments.size()) << "Invalid compact leaf";
   CHECK(storage < view.State().input.storage.size() &&
-        view.State().input.storage[storage].boundary_available &&
+        view.State().input.storage[storage].HasPhysicalBoundary() &&
         !view.State().input.unavailable_storage_spaces.count(view.State().input.storage[storage].space))
       << "Leaf storage selector unavailable for this storage domain";
   for (const auto& site : view.State().input.segments[region].sites)
@@ -858,7 +858,8 @@ std::optional<PointBoundary> BoundarySlot(const CompactSyncView& view, size_t st
       return std::nullopt;
   }
   const auto& domain = view.State().input.storage[storage];
-  if (!domain.boundary_available || view.State().input.unavailable_storage_spaces.count(domain.space))
+  if (!domain.HasPhysicalBoundary() ||
+      view.State().input.unavailable_storage_spaces.count(domain.space))
     return std::nullopt;
   if (domain.row_extent_parameter) {
     const auto parameter = *domain.row_extent_parameter;

@@ -264,6 +264,18 @@ def test_realization_refusal_retains_mathematics():
     assert retained.describe() == before
     assert retained.precedes((0, 0, 0), False, (0, 0, 0), True)
 
+    program = ir.Program([f], "SharedPayload", f.span)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_disjoint_gm=True):
+        with pytest.raises(ValueError, match="exact geometry logical export: .*Shared payload call"):
+            passes.insert_sync()(program)
+        report = testing.audit_ordinary_sync(program, f.name, bind_physical=True)
+    assert len(report["attempts"]) == 1
+    attempt = report["attempts"][0]
+    assert attempt["stage"] == "logical export"
+    assert attempt["logical"] is None
+    assert isinstance(attempt["mathematics"], testing.CompactSyncAnalysis)
+    assert attempt["mathematics"].precedes((0, 0, 0), False, (0, 0, 0), True)
+
 
 def test_campaign_retains_analysis_on_logical_refusal(monkeypatch):
     f = staged_fixture(2)
