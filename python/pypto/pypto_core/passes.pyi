@@ -700,6 +700,7 @@ def auto_layout(
     nz_inputs: Sequence[str] = (),
     host_world_size: int | None = None,
     steady_state: bool = False,
+    joint_matmul: bool = False,
 ) -> Pass:
     """Select GM and on-chip layouts with the native solver, requiring a writable assignment.
 
@@ -1144,6 +1145,11 @@ class l0_tile_chooser:
         allow_k_boundary: bool
         def __init__(self) -> None: ...
 
+    class L0CycleBreakdown:
+        mat_to_l0: float
+        cube: int
+        drain: float
+
     class L0TileResult:
         """Output of choose_l0_tile: the chosen design point plus diagnostics."""
 
@@ -1152,6 +1158,7 @@ class l0_tile_chooser:
         k: int
         estimated_traffic_bytes: int
         estimated_cost_cycles: int
+        phases: l0_tile_chooser.L0CycleBreakdown
         padded_compute_volume: int
         stationarity: l0_tile_chooser.Stationarity
         os_holds_a: bool

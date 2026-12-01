@@ -278,6 +278,25 @@ Tile *parameters* are handled by function type, at the start of Phase 1:
 
 A parameter's space is part of the signature — the caller decides where the tile lives — so this pass never infers it. An `AIC`/`AIV` tile parameter that omits its space is a user error, reported with the annotation to add.
 
+
+### Joint matmul layout and L0 tiling
+
+Select `ir.OptimizationStrategy.JointAutoLayout` in `ir.compile` to choose private GM layouts and the associated matmul schedules together. External inputs use the same named loader permissions as `AutoLayoutIntermediates`. On Ascend910 the compiler recognizes straight-line InCore kernels with two private static rank-two Mat loads, one plain matmul and one direct GM store whose result is returned. Other kernels use ordinary L0 tiling and participate in the same layout solve.
+
+AutoTile caches the cheapest supported schedule for each direct ND or NZ output contract. Its roofline uses that destination's FIXPIPE throughput, per-tile geometry and buffering to price the drain. The two original GM load operations retain their own transfer costs and invocation counts. Each winning call-site specialization emits its saved tile dimensions, stationarity and buffering. The `PH-AL-003` performance hint records the selected output layout, L0 dimensions and estimated local cycles.
+
+For an isolated direct matmul with one invocation, the modeled time in cycles is the sum of the two GM-to-Mat loads and the chosen L0 schedule. The L0 score already includes Mat-to-L0 transfers, Cube execution, their overlap, and the output-layout-dependent FIXPIPE drain. The hint reports these phase times before overlap. Use the local total when adding the two GM loads.
+
+To calibrate this model on Ascend910, run the following commands from the checkout with its matching PTOAS. The sweep compiles all eight fixed ND/NZ A, B and C combinations for each static geometry (BF16 inputs, FP32 output). The four default geometries use whole matrix loads. Use a new directory for each campaign.
+
+```bash
+python tests/benchmarks/matmul_layout_sweep.py plan build/layout-sweep
+python tests/benchmarks/matmul_layout_sweep.py measure build/layout-sweep --device 0
+python tests/benchmarks/matmul_layout_sweep.py fit build/layout-sweep --holdout 192x512x64 --mhz "$MEASURED_CORE_MHZ"
+```
+
+Measurement uses four matched blocks, ten warmups and ten timed device-wall samples per arm per block. Consecutive blocks reverse the arm order. Each arm uses the same seeded logical matrices and checks the decoded output against a CPU matmul. Packing and uploading are outside the device metric. The fit uses paired differences between layouts with the same schedule on training shapes. It estimates an end-to-end ND-to-NZ timing correction per KiB for each port and reports the original and corrected errors on the held-out shape. These corrections are workload diagnostics. They do not identify physical port bandwidths or automatically update compiler coefficients.
+
 ## Optional layout selection in a native pipeline
 
 After `InferTileMemorySpace`, the C++ pass `pypto::ir::pass::AutoLayout()` can select layouts for GM tensors and on-chip tiles. Run `BlockNzTensorViews()` again after selection to lower newly annotated NZ tensors, then continue to backend layout legalization.

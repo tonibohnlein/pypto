@@ -1252,3 +1252,18 @@ def test_padding_respects_auxiliary_n_cap():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("double_buffer", [False, True])
+def test_phase_costs_reconstruct_winning_schedule(double_buffer):
+    cfg = _default_config(256, 16, 128)
+    cfg.allow_double_buffer_c = double_buffer
+    result = passes.l0_tile_chooser.choose_l0_tile(cfg)
+    phases = result.phases
+    assert min(phases.mat_to_l0, phases.cube, phases.drain) > 0
+    compute = max(phases.mat_to_l0, phases.cube)
+    wall = compute + phases.drain
+    if result.double_buffer_c:
+        grid = ((cfg.M + result.m - 1) // result.m) * ((cfg.N + result.n - 1) // result.n)
+        wall = max(compute, phases.drain) + min(compute, phases.drain) / grid
+    assert result.estimated_cost_cycles == pytest.approx(wall, abs=0.5)

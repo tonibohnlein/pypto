@@ -1952,51 +1952,52 @@ StmtPtr DropDeadViews(const StmtPtr& body, const SliceCollector& collector,
 
 }  // namespace
 
+FunctionPtr CanonicalizeFunctionTileSlices(const FunctionPtr& func) {
+  if (!func || !func->body_) return func;
+  if (!IsInCoreType(func->func_type_)) return func;
+
+  // Phase 1 — index every canonical tile.slice.
+  auto collector = std::make_unique<SliceCollector>();
+  auto new_body = func->body_;
+  collector->VisitStmt(new_body);
+
+  // Row-wise quantization and dequantization can read the original coefficient storage directly,
+  // even when a transpose or other intermediate view is not independently
+  // representable by PTOAS. Drop its dead pure views before the generic
+  // slice materializer could try to allocate or lower them.
+  if (collector->HasCoefficientOperands() &&
+      (!collector->windows.empty() || !collector->coefficient_views.empty())) {
+    auto normalized = RowWiseCoefficientMutator(*collector).VisitStmt(new_body);
+    if (normalized.get() != new_body.get()) {
+      auto coefficient_views = collector->CoefficientViewChain();
+      new_body = DropDeadViews(normalized, *collector, &coefficient_views);
+      collector = std::make_unique<SliceCollector>();
+      collector->VisitStmt(new_body);
+    }
+  }
+
+  // Phase 2 — materialize Vec slices at their definition where that is
+  // provably equivalent, then fold or materialize the remaining consumers.
+  if (!collector->windows.empty()) {
+    SliceStorageAnalysis storage;
+    storage.VisitStmt(new_body);
+    CanonicalizeMutator mutator(*collector);
+    mutator.CheckDirectBf16WritebackDestinations(storage, collector->windows);
+    if (!collector->slice_order.empty()) {
+      mutator.PlanDefinitionSiteExtracts(collector->slice_order, storage);
+      new_body = mutator.VisitStmt(new_body);
+      new_body = DropDeadViews(new_body, *collector);
+    }
+  }
+
+  if (new_body.get() == func->body_.get()) return func;
+  auto new_func = MutableCopy(func);
+  new_func->body_ = new_body;
+  return new_func;
+}
+
 Pass CanonicalizeTileSlice() {
-  auto pass_func = [](const FunctionPtr& func) -> FunctionPtr {
-    if (!func || !func->body_) return func;
-    if (!IsInCoreType(func->func_type_)) return func;
-
-    // Phase 1 — index every canonical tile.slice.
-    auto collector = std::make_unique<SliceCollector>();
-    auto new_body = func->body_;
-    collector->VisitStmt(new_body);
-
-    // Row-wise quantization and dequantization can read the original coefficient storage directly,
-    // even when a transpose or other intermediate view is not independently
-    // representable by PTOAS. Drop its dead pure views before the generic
-    // slice materializer could try to allocate or lower them.
-    if (collector->HasCoefficientOperands() &&
-        (!collector->windows.empty() || !collector->coefficient_views.empty())) {
-      auto normalized = RowWiseCoefficientMutator(*collector).VisitStmt(new_body);
-      if (normalized.get() != new_body.get()) {
-        auto coefficient_views = collector->CoefficientViewChain();
-        new_body = DropDeadViews(normalized, *collector, &coefficient_views);
-        collector = std::make_unique<SliceCollector>();
-        collector->VisitStmt(new_body);
-      }
-    }
-
-    // Phase 2 — materialize Vec slices at their definition where that is
-    // provably equivalent, then fold or materialize the remaining consumers.
-    if (!collector->windows.empty()) {
-      SliceStorageAnalysis storage;
-      storage.VisitStmt(new_body);
-      CanonicalizeMutator mutator(*collector);
-      mutator.CheckDirectBf16WritebackDestinations(storage, collector->windows);
-      if (!collector->slice_order.empty()) {
-        mutator.PlanDefinitionSiteExtracts(collector->slice_order, storage);
-        new_body = mutator.VisitStmt(new_body);
-        new_body = DropDeadViews(new_body, *collector);
-      }
-    }
-
-    if (new_body.get() == func->body_.get()) return func;
-    auto new_func = MutableCopy(func);
-    new_func->body_ = new_body;
-    return new_func;
-  };
-  return CreateFunctionPass(pass_func, kPassName, kCanonicalizeTileSliceProperties);
+  return CreateFunctionPass(CanonicalizeFunctionTileSlices, kPassName, kCanonicalizeTileSliceProperties);
 }
 
 }  // namespace pass

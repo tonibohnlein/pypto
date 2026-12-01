@@ -33,7 +33,6 @@
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -50,7 +49,6 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/auto_layout/model.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
@@ -63,6 +61,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/joint_matmul.h"
 #include "src/ir/transforms/utils/nz_mat_load_window.h"
 
 namespace pypto {
@@ -354,11 +353,6 @@ class VarUnionFind {
  private:
   std::unordered_map<const Var*, const Var*> parent_;
 };
-
-const backend::Backend* GetConfiguredBackend() {
-  if (const auto* context = PassContext::Current()) return context->TryGetBackend();
-  return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
-}
 
 std::pair<std::vector<int64_t>, bool> TensorShapeWithDynamicFallback(const std::vector<ExprPtr>& exprs,
                                                                      int64_t default_dyn = 128) {
@@ -2192,6 +2186,9 @@ class PostInferInstanceExtractor {
     const size_t begin = instance_.operations.size();
     vec_memory_.first_operation = begin;
     WalkStmt(func->body_);
+    if (bindings && bindings->joint_plans) {
+      bindings->joint_plans->ConfigureSite(func, tile_prefix_, begin, instance_);
+    }
     FinalizeMutableVecConfigs(begin);
     if (backend_) {
       vec_memory_.capacity = backend_->GetMemSize(MemorySpace::Vec);
@@ -4532,9 +4529,7 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
   if (resolved_model.host_world_size && *resolved_model.host_world_size < 1) {
     throw ValueError("AutoLayout host_world_size must be positive");
   }
-  if (resolved_model.GetBackend() == nullptr) {
-    if (const auto* target = GetConfiguredBackend()) resolved_model.SetBackend(*target);
-  }
+  resolved_model.BindConfiguredBackend();
   const auto* be = resolved_model.GetBackend();
   if (bindings) bindings->backend = be;
 

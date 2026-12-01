@@ -54,7 +54,7 @@ def counts(body, repetitions=1):
     return result
 
 
-def check_emitted(out, name, plan, outer_dims):
+def check_emitted(out, name, plan, outer_dims, pass_name="AutoTileMatmulL0"):
     m, n, k, stat, double_c, holds_a, _ = plan
     full_m, full_n, full_k = outer_dims
     cpp = (out / "kernels" / "aic" / (name + ".cpp")).read_text()
@@ -62,7 +62,7 @@ def check_emitted(out, name, plan, outer_dims):
         types = re.findall(rf"Tile<TileType::{space}, [^,]+, (\d+), (\d+),", cpp)
         assert {tuple(map(int, dims)) for dims in types} == {expected}, (out, space, expected, types)
     assert all(op in cpp for op in ("TLOAD(", "TSTORE(", "TMATMUL"))
-    dump = next((out / "passes_dump").glob("*_after_AutoTileMatmulL0.py")).read_text()
+    dump = next((out / "passes_dump").glob(f"*_after_{pass_name}.py")).read_text()
     (fn,) = [
         node for node in ast.walk(ast.parse(dump)) if isinstance(node, ast.FunctionDef) and node.name == name
     ]
@@ -174,14 +174,17 @@ def before_autotile(program):
     raise RuntimeError("AutoTileMatmulL0 missing from pipeline")
 
 
-def compile_case(prog, out, policy=None):
+def compile_case(prog, out, policy=None, *, strategy=None):
     ir.compile(
         prog,
         output_dir=str(out),
         backend_type=backend.BackendType.Ascend910,
-        strategy=ir.OptimizationStrategy.Default
-        if policy is None
-        else ir.OptimizationStrategy.AutoLayoutIntermediates,
+        strategy=strategy
+        or (
+            ir.OptimizationStrategy.Default
+            if policy is None
+            else ir.OptimizationStrategy.AutoLayoutIntermediates
+        ),
         input_layout_policy=policy,
         memory_planner=passes.MemoryPlanner.PYPTO,
         skip_ptoas=False,
@@ -211,16 +214,16 @@ def main():
     (root / "plans.tsv").write_text(run.stdout)
     print(run.stdout, end="")
     plans = {}
-    selected = set()
+    winners = {}
     for line in run.stdout.splitlines():
         kind, *data = line.split("\t")
         if kind == "plan":
             name, layout, *values = data
             plans[name, layout] = tuple(map(int, values))
         elif kind == "winner" and data[1] == "DP":
-            selected.add((data[2], data[3]))
+            winners[int(data[0])] = (data[2], data[3])
     assert plans["producer", "ND"][:3] != plans["producer", "NZ"][:3]
-    contracts = itertools.product(("ND", "NZ"), repeat=2) if args.check_all else sorted(selected)
+    contracts = itertools.product(("ND", "NZ"), repeat=2) if args.check_all else sorted(set(winners.values()))
     for weight, middle in contracts:
         out = root / f"{weight}-{middle}"
         compile_case(program(weight, middle), out)
@@ -262,6 +265,19 @@ def main():
                 path = Path("kernels", "aic", kernel)
                 assert (out / path).read_bytes() == (root / f"{weight}-{middle}" / path).read_bytes(), path
             print("sequential", horizon, weight, middle)
+            joint = root / f"joint-{horizon}"
+            compile_case(program("ND", "ND"), joint, policy, strategy=ir.OptimizationStrategy.JointAutoLayout)
+            joint_meta = json.loads((joint / "compiled_meta.json").read_text())
+            (joint_w,) = [v["layout"] for v in joint_meta["lowered_params"] if v["name"] == "w"]
+            joint_dump = next((joint / "passes_dump").glob("*_after_JointAutoLayout.py"))
+            joint_c = intermediate(read_program(joint_dump))
+            assert (joint_w, joint_c) == winners[horizon], (joint, joint_w, joint_c, winners[horizon])
+            for name, layout, dims in (
+                ("producer", joint_c, (192, 512, 64)),
+                ("consumer", "ND", (192, 32, 512)),
+            ):
+                check_emitted(joint, name, plans[name, layout], dims, "JointAutoLayout")
+            print("joint", horizon, joint_w, joint_c)
 
 
 if __name__ == "__main__":

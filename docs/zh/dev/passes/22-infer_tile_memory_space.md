@@ -277,6 +277,25 @@ tile *参数* 在阶段 1 起始处按函数类型分别处理：
 
 参数的 space 属于签名的一部分 —— 由调用方决定该 tile 位于何处 —— 因此本 pass 从不推断它。`AIC` / `AIV` 的 tile 参数若省略 space，属于用户错误，报错会给出应补充的标注。
 
+
+### 联合选择矩阵布局与 L0 分块
+
+在 `ir.compile` 中选择 `ir.OptimizationStrategy.JointAutoLayout` 可联合优化私有 GM 布局与矩阵乘调度。外部输入沿用 `AutoLayoutIntermediates` 的具名加载权限。Ascend910 目前支持两个独立的静态二维 Mat 加载、一个普通矩阵乘以及一次直接写入 GM 并返回写入结果的直线 InCore 函数。其他内核沿用常规 L0 分块并参与同一次布局求解。
+
+AutoTile 为每个可用的 ND 或 NZ 输出保留开销最低的调度。屋顶线模型使用目标布局的 FIXPIPE 吞吐率、分块尺寸与缓冲方式估算写出开销。两个原始 GM 加载各自保留传输开销和调用次数。每个调用点的特化函数直接使用求解时保留的分块尺寸、驻留方式与缓冲方案生成代码。`PH-AL-003` 性能提示记录被选中的输出布局、L0 分块尺寸与局部模型周期数。
+
+对于单次调用的直接矩阵乘法，模型周期数等于两次 GM 到 Mat 加载开销加上选定的 L0 调度开销。L0 开销已包含 Mat 到 L0 传输、Cube 计算、流水重叠和取决于输出布局的 FIXPIPE 写回。性能提示还给出重叠前各阶段的周期数。
+
+在 Ascend910 上，可从仓库根目录用匹配的 PTOAS 运行以下命令。每种静态形状都会编译 BF16 输入、FP32 输出的全部八种 A、B、C 固定 ND/NZ 布局组合。每次实验使用新目录。
+
+```bash
+python tests/benchmarks/matmul_layout_sweep.py plan build/layout-sweep
+python tests/benchmarks/matmul_layout_sweep.py measure build/layout-sweep --device 0
+python tests/benchmarks/matmul_layout_sweep.py fit build/layout-sweep --holdout 192x512x64 --mhz "$MEASURED_CORE_MHZ"
+```
+
+默认采用四个配对区组，相邻区组反转布局顺序，每组每个布局预热十次、计时十次。所有布局使用相同逻辑输入，并将解码结果与 CPU 矩阵乘法对比。设备耗时不含主机打包和上传。拟合仅使用训练形状中调度相同的布局对，估算每个端口从 ND 改为 NZ 时每 KiB 的端到端耗时修正，并报告留出形状上修正前后的误差。该结果不能单独确定物理带宽，也不会自动更新编译器系数。
+
 ## 原生流水线中的可选布局选择
 
 `InferTileMemorySpace` 之后，可调用 C++ pass `pypto::ir::pass::AutoLayout()` 为 GM 张量和片上 tile 选择布局。随后再次运行 `BlockNzTensorViews()`，降低新标注的 NZ 张量，再继续后端布局合法化。

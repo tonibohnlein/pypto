@@ -122,7 +122,10 @@ struct OrchCallAnalysis {
 };
 
 /// IR identities used to write a solved instance back to the same normalized program.
+class JointMatmulPlans;
+
 struct LayoutWritebackBindings {
+  JointMatmulPlans* joint_plans = nullptr;  ///< Owned by the enclosing joint pass invocation.
   struct Site {
     std::unordered_map<const Var*, std::string> value_names;
     size_t begin = 0;

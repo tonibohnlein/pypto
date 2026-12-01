@@ -198,6 +198,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/joint_matmul.h"
 #include "src/ir/transforms/auto_tile_matmul_l0/internal.h"
 
 namespace pypto {
@@ -2724,6 +2725,49 @@ FunctionPtr TransformFunction(const FunctionPtr& func, std::vector<Diagnostic>& 
 }
 
 }  // namespace
+
+namespace auto_tile_matmul_l0 {
+FunctionPtr TileOrdinaryFunction(const FunctionPtr& func, std::vector<Diagnostic>& hints) {
+  return TransformFunction(func, hints);
+}
+
+FunctionPtr EmitDirectPlan(const FunctionPtr& func, const MatmulTiling& selected, TensorLayout output) {
+  const auto seq = As<SeqStmts>(func->body_);
+  INTERNAL_CHECK(seq && seq->stmts_.size() == 5) << "Joint matmul body changed before emission";
+  auto mm = As<AssignStmt>(seq->stmts_[2]);
+  auto store = As<AssignStmt>(seq->stmts_[3]);
+  const auto call = mm ? As<Call>(mm->value_) : nullptr;
+  const auto route = store ? AnalyzeDirectGmStore(As<Call>(store->value_)) : std::nullopt;
+  INTERNAL_CHECK(IsOp(call, "tile.matmul") && route) << "Joint matmul lost its direct store";
+  INTERNAL_CHECK(route->is_nz() == (output == TensorLayout::NZ))
+      << "Direct matmul store layout differs from the selected plan in " << func->name_;
+  // Specialization clones the formals and SSA operands. Keep every chosen
+  // schedule field and rebind the instruction to these particular Mat values.
+  auto plan = selected;
+  plan.assign = mm;
+  plan.lhs = AsVarLike(call->args_[0]);
+  plan.rhs = AsVarLike(call->args_[1]);
+  if (!plan.needs_mn_tiling() && plan.k == plan.K) return func;
+  std::vector<StmtPtr> stmts{seq->stmts_[0], seq->stmts_[1]};
+  std::unordered_map<const Var*, VarPtr> subst;
+  if (plan.needs_mn_tiling()) {
+    std::vector<Diagnostic> hints;
+    auto fold = TryFoldMNTiling(plan, 1, store.get(), hints);
+    INTERNAL_CHECK(fold) << "Selected direct matmul plan could not be emitted";
+    stmts.insert(stmts.end(), fold->stmts.begin(), fold->stmts.end());
+    subst.emplace(store->var_.get(), fold->return_var);
+  } else {
+    auto loop = BuildKLoopRewrite(MakeKLoop(plan, nullptr, nullptr, plan.m, plan.n, ""));
+    stmts.insert(stmts.end(), loop.stmts.begin(), loop.stmts.end());
+    subst.emplace(mm->var_.get(), loop.return_var);
+    stmts.push_back(transform_utils::Substitute(store, subst));
+  }
+  stmts.push_back(transform_utils::Substitute(seq->stmts_[4], subst));
+  auto result = MutableCopy(func);
+  result->body_ = SeqStmts::Flatten(std::move(stmts), seq->span_);
+  return result;
+}
+}  // namespace auto_tile_matmul_l0
 
 namespace pass {
 

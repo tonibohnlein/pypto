@@ -35,6 +35,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/auto_layout/model.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
@@ -102,7 +103,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment,
     const DirectDefMap* direct_defs, bool restrict_output_grid, bool keep_output_shape,
     const ForStmtPtr& source_reduction, int64_t fixed_output_m, const char* full_output_reason,
-    MatmulPlanQuery query) {
+    MatmulPlanQuery query, std::optional<double> direct_store_bandwidth) {
   auto call = As<Call>(assign->value_);
   if (!call || !call->op_) return std::nullopt;
 
@@ -283,7 +284,13 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   const auto& cost_model = l0.cost_model;
   cfg.bw_a = cost_model.bw_l0a;
   cfg.bw_b = cost_model.bw_l0b;
-  cfg.bw_drain = cost_model.bw_drain;
+  // A supported full-row NZ contract writes blocked GM. Use the layout model's
+  // FIXPIPE throughput in the existing per-subtile drain and overlap formula.
+  // Other routes retain their architecture-specific rate unless supplied by
+  // the joint planner. GM input loads are separate from the L1-to-L0 ports.
+  const bool direct_nz = fixed_output_m > 0 && handler->GetAccToNzGmStoreMaxCols() > 0;
+  cfg.bw_drain = direct_store_bandwidth.value_or(
+      direct_nz ? auto_layout::LayoutCostModel::kAccToNzBytesPerCycle : cost_model.bw_drain);
   cfg.drain_fixed_cycles = cost_model.drain_fixed_cycles;
   cfg.drain_row_cycles = cost_model.drain_row_cycles;
   cfg.drain_penalty_cycles = cost_model.drain_penalty_cycles;
@@ -579,7 +586,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
       std::vector<Diagnostic> fallback_hints;
       if (auto k_only = AnalyzeMatmul(assign, fallback_hints, true, output_box_alignment, direct_defs,
                                       restrict_output_grid, true, source_reduction, fixed_output_m,
-                                      full_output_reason, query)) {
+                                      full_output_reason, query, direct_store_bandwidth)) {
         for (const auto& hint : fallback_hints) hints.push_back(hint);
         return k_only;
       }
@@ -622,6 +629,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   t.N = N;
   t.K = K;
   t.estimated_cost_cycles = res.estimated_cost_cycles;
+  t.phases = res.phases;
   t.m = res.m;
   t.n = res.n;
   t.k = res.k;

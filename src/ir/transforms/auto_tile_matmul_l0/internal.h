@@ -75,6 +75,7 @@ struct MatmulTiling {
   int64_t m = 0, n = 0, k = 0;
   /// Per-invocation chooser cost for this schedule, including its accumulator drain.
   int64_t estimated_cost_cycles = 0;
+  utils::L0CycleBreakdown phases;
   /// Work bounds shared by selection and M/N emission. M/N retain the original
   /// physical boxes for input contracts and Mat-scratch allocation.
   int64_t grid_m = 0, grid_n = 0;
@@ -174,7 +175,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment = std::nullopt,
     const DirectDefMap* direct_defs = nullptr, bool restrict_output_grid = false,
     bool keep_output_shape = false, const ForStmtPtr& source_reduction = nullptr, int64_t fixed_output_m = 0,
-    const char* full_output_reason = nullptr, MatmulPlanQuery query = MatmulPlanQuery::kRewrite);
+    const char* full_output_reason = nullptr, MatmulPlanQuery query = MatmulPlanQuery::kRewrite,
+    std::optional<double> direct_store_bandwidth = std::nullopt);
 
 /// Matmuls whose deferred direct-store grid would read an overwritten operand.
 /// Tracks declared slots and ordinary storage aliases before InitMemRef.

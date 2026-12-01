@@ -28,6 +28,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/auto_layout/joint_matmul.h"
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/l0_tile_chooser.h"
@@ -667,7 +668,7 @@ void BindPass(nb::module_& m) {
       "auto_layout",
       [](bool allow_external_input_relayout, const std::vector<std::string>& reusable_tensors,
          int64_t expected_uses, bool reselect_internal_layouts, const std::vector<std::string>& nz_inputs,
-         std::optional<int64_t> host_world_size, bool steady_state) {
+         std::optional<int64_t> host_world_size, bool steady_state, bool joint_matmul) {
         if (host_world_size && *host_world_size < 1)
           throw ValueError("AutoLayout host_world_size must be positive");
         pass::AutoLayoutOptions options;
@@ -679,12 +680,14 @@ void BindPass(nb::module_& m) {
         options.cost_model.reselect_internal_layouts = reselect_internal_layouts;
         options.nz_inputs.insert(nz_inputs.begin(), nz_inputs.end());
         options.reusable_tensors.insert(reusable_tensors.begin(), reusable_tensors.end());
-        return pass::AutoLayout(std::move(options));
+        return joint_matmul ? pass::JointAutoLayout(std::move(options))
+                            : pass::AutoLayout(std::move(options));
       },
       nb::kw_only(), nb::arg("allow_external_input_relayout") = false,
       nb::arg("reusable_tensors") = std::vector<std::string>{}, nb::arg("expected_uses") = 1,
       nb::arg("reselect_internal_layouts") = false, nb::arg("nz_inputs") = std::vector<std::string>{},
       nb::arg("host_world_size") = nb::none(), nb::arg("steady_state") = false,
+      nb::arg("joint_matmul") = false,
       "Select native layouts. External input relayout requires caller-side packing.");
   passes.def("infer_tile_memory_space", &pass::InferTileMemorySpace,
              "Create a pass that infers memory_space for TileType variables in InCore functions");
@@ -1017,6 +1020,11 @@ void BindPass(nb::module_& m) {
       .def_rw("allow_padding", &utils::L0TileConfig::allow_padding)
       .def_rw("allow_k_boundary", &utils::L0TileConfig::allow_k_boundary);
 
+  nb::class_<utils::L0CycleBreakdown>(l0_tile, "L0CycleBreakdown")
+      .def_ro("mat_to_l0", &utils::L0CycleBreakdown::mat_to_l0)
+      .def_ro("cube", &utils::L0CycleBreakdown::cube)
+      .def_ro("drain", &utils::L0CycleBreakdown::drain);
+
   nb::class_<utils::L0TileResult>(l0_tile, "L0TileResult",
                                   "Output of ChooseL0Tile: the chosen (m, n, k) plus diagnostics")
       .def_ro("m", &utils::L0TileResult::m)
@@ -1024,6 +1032,7 @@ void BindPass(nb::module_& m) {
       .def_ro("k", &utils::L0TileResult::k)
       .def_ro("estimated_traffic_bytes", &utils::L0TileResult::estimated_traffic_bytes)
       .def_ro("estimated_cost_cycles", &utils::L0TileResult::estimated_cost_cycles)
+      .def_ro("phases", &utils::L0TileResult::phases)
       .def_ro("padded_compute_volume", &utils::L0TileResult::padded_compute_volume)
       .def_ro("stationarity", &utils::L0TileResult::stationarity)
       .def_ro("os_holds_a", &utils::L0TileResult::os_holds_a)

@@ -135,6 +135,7 @@ class OptimizationStrategy(Enum):
 
     Default = "Default"  # Full tensor-oriented PTO pipeline
     AutoLayout = "AutoLayout"  # Default pipeline with native layout selection
+    JointAutoLayout = "JointAutoLayout"  # Select layouts and direct matmul schedules together
     AutoLayoutIntermediates = "AutoLayoutIntermediates"  # Select layouts before logical NZ is blocked
 
 
@@ -201,6 +202,7 @@ class PassManager:
             OptimizationStrategy.Default,
             OptimizationStrategy.AutoLayout,
             OptimizationStrategy.AutoLayoutIntermediates,
+            OptimizationStrategy.JointAutoLayout,
         ):
             raise ValueError(f"Unsupported optimization strategy: {strategy!r}")
         tensor_prefix_passes: tuple[PassFactory, ...] = (
@@ -230,7 +232,8 @@ class PassManager:
             passes.convert_tensor_to_tile_ops,
             passes.optimize_orch_tensors,
         )
-        reselect_intermediates = strategy == OptimizationStrategy.AutoLayoutIntermediates
+        joint_matmul = strategy == OptimizationStrategy.JointAutoLayout
+        reselect_intermediates = joint_matmul or strategy == OptimizationStrategy.AutoLayoutIntermediates
         layout_factory = passes.auto_layout
         if input_layout_policy is not None:
             if strategy == OptimizationStrategy.Default:
@@ -243,20 +246,22 @@ class PassManager:
                 steady_state=input_layout_policy.steady_state,
                 host_world_size=host_world_size,
                 reselect_internal_layouts=reselect_intermediates,
+                joint_matmul=joint_matmul,
             )
         elif reselect_intermediates:
-            layout_factory = partial(passes.auto_layout, reselect_internal_layouts=True)
+            layout_factory = partial(
+                passes.auto_layout, reselect_internal_layouts=True, joint_matmul=joint_matmul
+            )
         layout_passes = (
-            (layout_factory, passes.block_nz_tensor_views)
-            if strategy in (OptimizationStrategy.AutoLayout, OptimizationStrategy.AutoLayoutIntermediates)
-            else ()
+            (layout_factory, passes.block_nz_tensor_views) if strategy != OptimizationStrategy.Default else ()
         )
+        # Joint planning needs the logical matrix windows even for fixed NZ ports.
         # The named-input solver first proves storage and use compatibility in
         # logical coordinates. Its subsequent blocking pass handles fixed and
         # selected layouts together, including any authored NZ views it kept.
         early_gm_layout_passes = (
             ()
-            if input_layout_policy is not None and input_layout_policy.nz_inputs
+            if joint_matmul or (input_layout_policy is not None and input_layout_policy.nz_inputs)
             else (
                 passes.prepare_intermediate_tensor_layouts
                 if reselect_intermediates
@@ -281,9 +286,15 @@ class PassManager:
             # cast chains (e.g. A5 INT32→FP16 → INT32→FP32→FP16) before
             # AutoTileMatmulL0 may FIXPIPE-fold already-native f32→bf16/f16.
             passes.legalize_tile_cast,
-            passes.auto_tile_matmul_l0,
-            passes.canonicalize_tile_slice,
-            passes.infer_tile_memory_space,
+            *(
+                ()
+                if joint_matmul
+                else (
+                    passes.auto_tile_matmul_l0,
+                    passes.canonicalize_tile_slice,
+                    passes.infer_tile_memory_space,
+                )
+            ),
             *layout_passes,
             passes.insert_mx_scale_addr,
             passes.resolve_backend_op_layouts,

@@ -60,7 +60,42 @@ def _compile(
         dump_passes=ir.PassDumpLevel.EXPLICIT,
         output_dir=str(output),
     )
-    return next((output / "passes_dump").glob("*_after_AutoLayout.py")).read_text()
+    pass_name = "JointAutoLayout" if strategy == ir.OptimizationStrategy.JointAutoLayout else "AutoLayout"
+    return next((output / "passes_dump").glob(f"*_after_{pass_name}.py")).read_text()
+
+
+def test_joint_matmul_specializes_store_layout_per_call(tmp_path, ascend_backend):
+    # The same helper writes a reusable private intermediate and a fixed ND output.
+    # Each specialization must emit the plan selected for its own GM destination.
+    dump = _compile(
+        tmp_path,
+        _matmul()
+        + _ENTRY
+        + """\
+    mid = pl.tensor.create([64,64], dtype=pl.FP32)
+    mid = self.mm(x, w, mid)
+    for i in pl.range(64):
+        dst = self.mm(mid, w, dst)
+    return dst
+""",
+        strategy=ir.OptimizationStrategy.JointAutoLayout,
+    )
+    assert "mm_site1" in dump and "layout=pl.TensorLayout.NZ" in dump
+    hints = (tmp_path / "report" / "perf_hints.log").read_text()
+    assert "Selected direct matmul in mm with NZ output" in hints
+    assert "Selected direct matmul in mm_site1 with ND output" in hints
+
+
+def test_joint_fixed_nz_input_uses_matmul_operand_order(tmp_path, ascend_backend):
+    functions = _matmul() + _ENTRY + "    return self.mm(x, w, dst)\n"
+    functions = functions.replace("w: pl.Tensor[[64,64], pl.FP32]", "w: pl.Tensor[[64,64], pl.FP32, pl.NZ]")
+    lines = functions.splitlines()
+    a = next(i for i, line in enumerate(lines) if "ta = pl.load" in line)
+    lines[a], lines[a + 1] = lines[a + 1], lines[a]
+    _compile(tmp_path, "\n".join(lines), strategy=ir.OptimizationStrategy.JointAutoLayout)
+    hints = (tmp_path / "report" / "perf_hints.log").read_text()
+    assert "Selected direct matmul in mm with ND output" in hints
+    assert "A=ND B=NZ" in hints
 
 
 @pytest.mark.parametrize("local", ["x", "fresh"])

@@ -186,6 +186,14 @@ struct L0TileConfig {
   bool allow_k_boundary = false;
 };
 
+// Full-region phase times before pipeline overlap; the two GM input loads are
+// outside the L0 schedule. Keep these for calibration against the selected plan.
+struct L0CycleBreakdown {
+  double mat_to_l0 = 0;
+  int64_t cube = 0;
+  double drain = 0;
+};
+
 /**
  * @brief Output of ChooseL0Tile.
  *
@@ -211,6 +219,7 @@ struct L0TileResult {
   //                              + min(compute, C_drain)/T      (drain hidden except
   //                              the one-tile pipeline fill/drain bubble; T = tiles)
   int64_t estimated_cost_cycles = 0;
+  L0CycleBreakdown phases;
 
   // Padded work = ceil(M/m)*m * ceil(N/n)*n * ceil(K/k)*k,
   // multiplied by max(1, reduction_iterations). Used as a tie-breaker.

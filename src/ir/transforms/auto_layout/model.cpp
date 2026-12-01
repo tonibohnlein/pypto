@@ -30,10 +30,12 @@
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/type.h"
 
@@ -277,6 +279,15 @@ void LayoutCostModel::ValidateUseHorizon() const {
   if (steady_state && expected_uses != 1) {
     throw pypto::ValueError("AutoLayout steady_state requires expected_uses=1");
   }
+}
+
+void LayoutCostModel::BindConfiguredBackend() {
+  if (backend_) return;
+  const auto* ctx = PassContext::Current();
+  const auto* target =
+      ctx ? ctx->TryGetBackend()
+          : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  if (target) SetBackend(*target);
 }
 
 void LayoutCostModel::SetBackend(const backend::Backend& target) {

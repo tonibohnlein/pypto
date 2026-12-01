@@ -1261,7 +1261,9 @@ class TileMemorySpaceMutator : public IRMutator {
 // Transform: combine analysis, move collection, and mutation
 // ============================================================================
 
-FunctionPtr TransformInferTileMemorySpace(const FunctionPtr& func, const ProgramPtr& program) {
+}  // namespace
+
+FunctionPtr InferFunctionTileMemory(const FunctionPtr& func, const ProgramPtr& program) {
   // Phase 0: Collect backward demand from op input_constraints; propagate
   // through OutputMemoryInheritsInput() ops so demand reaches retargetable
   // producers (tile.load/tile.create) even through view chains (slice/fillpad).
@@ -1297,8 +1299,6 @@ FunctionPtr TransformInferTileMemorySpace(const FunctionPtr& func, const Program
   return inferred_func;
 }
 
-}  // namespace
-
 // ============================================================================
 // Pass factory function
 // ============================================================================
@@ -1316,7 +1316,7 @@ Pass InferTileMemorySpace() {
       // tiles unset, and InitMemRef then defaulted them to DDR -- yielding a
       // vector op reading a DDR operand, which no hardware does.
       if (IsInCoreType(func->func_type_) || func->func_type_ == FunctionType::VF) {
-        new_functions[gvar] = TransformInferTileMemorySpace(func, program);
+        new_functions[gvar] = InferFunctionTileMemory(func, program);
       } else {
         new_functions[gvar] = func;
       }

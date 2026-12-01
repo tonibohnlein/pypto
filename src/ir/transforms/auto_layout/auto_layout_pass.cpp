@@ -19,12 +19,14 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/auto_layout/extractor.h"
+#include "pypto/ir/transforms/auto_layout/joint_matmul.h"
 #include "pypto/ir/transforms/auto_layout/model.h"
 #include "pypto/ir/transforms/auto_layout/solver.h"
 #include "pypto/ir/transforms/auto_layout/writer.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "src/ir/transforms/auto_layout/joint_matmul.h"
 
 namespace pypto {
 namespace ir {
@@ -78,18 +80,25 @@ std::string HostInputLayouts(const auto_layout::LayoutWritebackBindings& binding
 
 }  // namespace
 
-Pass AutoLayout(AutoLayoutOptions options) {
+static Pass MakeLayoutPass(AutoLayoutOptions options, bool joint) {
   options.cost_model.ValidateUseHorizon();
   if (options.solver != "auto" && options.solver != "greedy" && options.solver != "treewidth_dp") {
     throw ValueError("Unknown AutoLayout solver '" + options.solver +
                      "'; expected 'auto', 'greedy', or 'treewidth_dp'");
   }
-  const std::string pass_name = options.name.empty() ? std::string("AutoLayout") : options.name;
+  const std::string pass_name = joint                  ? "JointAutoLayout"
+                                : options.name.empty() ? std::string("AutoLayout")
+                                                       : options.name;
   return CreateProgramPass(
-      [opts = std::move(options)](const ProgramPtr& program) -> ProgramPtr {
+      [opts = std::move(options), joint](const ProgramPtr& original) -> ProgramPtr {
+        auto_layout::JointMatmulPlans plans;
+        auto model = opts.cost_model;
+        model.BindConfiguredBackend();
+        const auto program = joint ? plans.Prepare(original, model) : original;
         auto_layout::LayoutWritebackBindings bindings;
+        if (joint) bindings.joint_plans = &plans;
         auto_layout::LayoutProblemInstance instance = auto_layout::ExtractLayoutInstance(
-            program, opts.cost_model, opts.reusable_tensors, opts.nz_inputs, &bindings);
+            program, model, opts.reusable_tensors, opts.nz_inputs, &bindings);
         instance.custom_conversion_costs = opts.custom_conversion_costs;
         auto_layout::LayoutSolverConfig solver_cfg;
         solver_cfg.max_treewidth = opts.max_treewidth;
@@ -104,7 +113,11 @@ Pass AutoLayout(AutoLayoutOptions options) {
           result = auto_layout::SolveAutoLayout(instance, std::nullopt, solver_cfg);
         }
         if (!opts.fail_on_writeback_issues && !result.writeback_issues.empty()) {
-          return PublishHostInputLayouts(program, bindings.host_input_entry,
+          // Joint preparation deferred tiling of direct matmuls. Complete the ordinary
+          // pipeline from the original functions when no assignment can be emitted.
+          auto fallback =
+              joint ? auto_layout::JointMatmulPlans{}.Prepare(original, model, false) : program;
+          return PublishHostInputLayouts(fallback, bindings.host_input_entry,
                                          HostInputLayouts(bindings, instance, nullptr));
         }
         const auto& assignment = result.WritebackAssignment();
@@ -113,8 +126,15 @@ Pass AutoLayout(AutoLayoutOptions options) {
         auto rewritten = auto_layout::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
         return PublishHostInputLayouts(rewritten, entry, layouts);
       },
-      pass_name, kAutoLayoutProperties);
+      pass_name,
+      joint ? PassProperties{.required = kAutoTileMatmulL0Properties.required,
+                             .produced = kInferTileMemorySpaceProperties.produced,
+                             .invalidated = kInferTileMemorySpaceProperties.invalidated}
+            : kAutoLayoutProperties);
 }
+
+Pass AutoLayout(AutoLayoutOptions options) { return MakeLayoutPass(std::move(options), false); }
+Pass JointAutoLayout(AutoLayoutOptions options) { return MakeLayoutPass(std::move(options), true); }
 
 }  // namespace pass
 }  // namespace ir

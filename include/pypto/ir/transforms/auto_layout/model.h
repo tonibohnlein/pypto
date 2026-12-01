@@ -203,6 +203,7 @@ struct LayoutCostModel {
   // Bind the target once during extraction. Explicit coefficient overrides take
   // precedence over the backend's calibrated defaults.
   void SetBackend(const backend::Backend& target);
+  void BindConfiguredBackend();
   [[nodiscard]] const backend::Backend* GetBackend() const { return backend_; }
   [[nodiscard]] bool SupportsStridedVecRelayout() const {
     return layout_spec_->supports_strided_vec_relayout;
@@ -234,7 +235,8 @@ struct LayoutCostModel {
   double vec_row_expand_issue_cycles = 4.0;
   double vec_unsupported_conversion_cycles = 1e12;
   std::optional<double> fixpipe_acc_to_nd_bytes_per_cycle;
-  double fixpipe_acc_to_nz_bytes_per_cycle = 122.0;
+  static constexpr double kAccToNzBytesPerCycle = 122.0;
+  double fixpipe_acc_to_nz_bytes_per_cycle = kAccToNzBytesPerCycle;
   std::optional<double> fixpipe_drain_fixed_cycles;
   std::optional<double> fixpipe_odd_n1_penalty_cycles;
   double gm_pack_bytes_per_cycle = 64.0;

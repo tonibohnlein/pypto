@@ -52,6 +52,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/joint_matmul.h"
 
 namespace pypto {
 namespace ir {
@@ -552,6 +553,10 @@ class LayoutAssignmentWriter : public IRMutator {
     bool changed = !extra_incore.empty();
     auto rewrite = [&](const FunctionPtr& func) {
       auto rewritten = VisitFunction(func);
+      if (bindings_.joint_plans && IsInCoreType(func->func_type_)) {
+        rewritten =
+            bindings_.joint_plans->Emit(rewritten, tile_prefixes_.at(func->name_), op_configs_, program);
+      }
       changed |= rewritten.get() != func.get();
       new_funcs.push_back(std::move(rewritten));
     };

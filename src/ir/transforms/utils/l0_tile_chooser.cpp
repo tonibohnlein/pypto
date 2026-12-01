@@ -100,8 +100,8 @@ struct Candidate {
   int64_t traffic = 0;
   int64_t cost_cycles = 0;
   int64_t padded_compute = 0;
-  double load_cycles = 0;  // C_load — a wall-tie-break (hidden under max() when MAD-bound)
-  Regime regime;           // the (stationarity, dbC) this tile was scored under
+  L0CycleBreakdown phases;
+  Regime regime;  // the (stationarity, dbC) this tile was scored under
 };
 
 // All legal k values for a fixed (m, n), ascending. k is a REAL search axis:
@@ -377,10 +377,9 @@ double DrainCycles(int m, int n, const L0TileConfig& cfg) {
 // average tile (C_tile=compute/T, D_tile=drain/T); on a peeled-tail grid the actual
 // exposed tile is smaller, so this is a slight -- and safe (conservative) --
 // over-correction. Tail-accurate pricing is a follow-up (see docs).
-int64_t WallCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r) {
-  const double compute = std::max(LoadCycles(m, n, k, cfg, r) * ReductionRepetitions(cfg),
-                                  static_cast<double>(MadCycles(m, n, k, cfg)));
-  const double drain = DrainCycles(m, n, cfg);
+int64_t WallCycles(int m, int n, const L0TileConfig& cfg, const Regime& r, const L0CycleBreakdown& phases) {
+  const double compute = std::max(phases.mat_to_l0, static_cast<double>(phases.cube));
+  const double drain = phases.drain;
   double wall;
   if (r.dbc) {
     const double num_tiles = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));
@@ -409,7 +408,7 @@ bool Better(const Candidate& a, const Candidate& b, const L0TileConfig& cfg) {
   // MAD-bound knee. This disambiguates aspect-swapped (m,n)<->(n,m) tiles that the
   // symmetric area/k keys below cannot -- otherwise the ascending-m scan would
   // pick the load-suboptimal small-m aspect.
-  if (a.load_cycles != b.load_cycles) return a.load_cycles < b.load_cycles;
+  if (a.phases.mat_to_l0 != b.phases.mat_to_l0) return a.phases.mat_to_l0 < b.phases.mat_to_l0;
   const int64_t a_area = static_cast<int64_t>(a.m) * a.n;
   const int64_t b_area = static_cast<int64_t>(b.m) * b.n;
   if (a_area != b_area) return a_area > b_area;  // larger area preferred
@@ -447,9 +446,10 @@ std::optional<Candidate> MakeCandidate(int m, int n, int k, const L0TileConfig& 
   c.n = n;
   c.k = k;
   c.traffic = EstimateTraffic(m, n, k, cfg, regime);
-  c.cost_cycles = WallCycles(m, n, k, cfg, regime);
+  c.phases = {LoadCycles(m, n, k, cfg, regime) * ReductionRepetitions(cfg), MadCycles(m, n, k, cfg),
+              DrainCycles(m, n, cfg)};
+  c.cost_cycles = WallCycles(m, n, cfg, regime, c.phases);
   c.padded_compute = PaddedComputeVolume(m, n, k, cfg);
-  c.load_cycles = LoadCycles(m, n, k, cfg, regime) * ReductionRepetitions(cfg);
   c.regime = regime;
   return c;
 }
@@ -701,6 +701,7 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   result.k = best->k;
   result.estimated_traffic_bytes = best->traffic;
   result.estimated_cost_cycles = best->cost_cycles;
+  result.phases = best->phases;
   result.padded_compute_volume = best->padded_compute;
   result.stationarity = best->regime.stat;
   result.double_buffer_c = best->regime.dbc;

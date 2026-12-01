@@ -240,9 +240,9 @@ void TestConditionalDirectStorePlans() {
                                                std::nullopt, ir::MemorySpace::Mat);
     return std::make_shared<ir::Var>(name, type, span);
   };
-  const auto matmul = [&](int64_t rows) {
+  const auto matmul = [&](int64_t rows, int64_t cols = 64) {
     auto call = ir::OpRegistry::GetInstance().Create(
-        "tile.matmul", {operand("a", rows, 32), operand("b", 32, 64)}, {}, span);
+        "tile.matmul", {operand("a", rows, 32), operand("b", 32, cols)}, {}, span);
     return std::make_shared<ir::AssignStmt>(std::make_shared<ir::Var>("c", call->GetType(), span), call,
                                             span);
   };
@@ -255,6 +255,15 @@ void TestConditionalDirectStorePlans() {
   assert(!tile::AnalyzeMatmul(small, hints));
   auto whole = candidate(small, 32);
   assert(whole && whole->m == 32 && whole->n == 64 && whole->k == 32 && whole->estimated_cost_cycles > 0);
+
+  // Both layouts fit as a single tile. Isolate the FIXPIPE bandwidth
+  // difference from any change in geometry or number of drains.
+  auto wide = matmul(16, 256);
+  const auto wide_nd = candidate(wide, 0);
+  const auto wide_nz = candidate(wide, 16);
+  assert(wide_nd && wide_nz && wide_nd->n == 256 && wide_nz->n == 256);
+  assert(wide_nd->m == wide_nz->m && wide_nd->k == wide_nz->k);
+  assert(wide_nz->estimated_cost_cycles < wide_nd->estimated_cost_cycles);
 
   // A direct NZ store would require more than one full L0A allocation even at
   // minimum K. M subdivision still leaves an admissible ND plan.
