@@ -310,6 +310,9 @@ class PassContext {
    * @param enable_software_pipeline Lower eligible pipeline loops to rotating
    *        slots with explicit prefetch (default: false). Requires PyPTO memory
    *        planning and the tile IR pipeline.
+   * @param backend Compiler-owned binding to the configured target, which must
+   *        outlive this context. When omitted, inherit the enclosing context's
+   *        binding while active.
    */
   explicit PassContext(std::vector<PassInstrumentPtr> instruments,
                        VerificationLevel verification_level = VerificationLevel::Basic,
@@ -319,7 +322,7 @@ class PassContext {
                        bool enable_pypto_l0c_double_buffer = false, RuntimeKind runtime = kDefaultRuntimeKind,
                        bool enable_buffer_ir = true, bool enable_software_pipeline = false,
                        bool report_hardware_loops = false,
-                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event);
+                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event, const backend::Backend* backend = nullptr);
 
   /**
    * @brief Push this context onto the thread-local stack
@@ -411,7 +414,7 @@ class PassContext {
   /// Access the backend configured for pass execution.
   [[nodiscard]] const backend::Backend* GetBackend() const;
 
-  /// Return the configured backend, or nullptr when target selection is optional.
+  /// Return the bound or configured target, or nullptr when neither is available.
   [[nodiscard]] const backend::Backend* TryGetBackend() const;
 
   /// Host-only codegen may run without a device backend; its profile is unsupported.
@@ -439,6 +442,8 @@ class PassContext {
   bool enable_buffer_ir_;
   bool enable_software_pipeline_;
   AutoSyncStrategy sync_strategy_;
+  const backend::Backend* backend_;
+  const backend::Backend* bound_backend_;
   PassContext* previous_;
 
   static thread_local PassContext* current_;

@@ -80,6 +80,11 @@ void BindBackend(nb::module_& m) {
                          "Backend type for passes and codegen (use Instance internally)")
       .value("Ascend910", BackendType::Ascend910, "910 backend (A2/A3 PTO assembly codegen)")
       .value("Ascend950", BackendType::Ascend950, "950 PTO backend");
+  // Platform parsing needs the same wire names as codegen before it selects a
+  // backend instance. Reading the toolchain specs does not configure a target.
+  backend_mod.attr("_PTO_TARGET_ARCHES") = nb::make_tuple(
+      nb::make_tuple(BackendType::Ascend910, backend::GetAscend910TargetSpec().toolchain.pto_target_arch),
+      nb::make_tuple(BackendType::Ascend950, backend::GetAscend950TargetSpec().toolchain.pto_target_arch));
 
   // ========== Mem class ==========
   nb::class_<Mem>(backend_mod, "Mem", "Memory component")

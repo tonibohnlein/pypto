@@ -9,7 +9,7 @@
 
 """Type stubs for backend module."""
 
-from typing import ClassVar, overload
+from typing import ClassVar, Final, overload
 
 from pypto import ir
 from pypto.pypto_core.passes import MemoryPlanner, Pass, PassPipeline
@@ -30,6 +30,8 @@ class BackendType:
     def value(self) -> int:
         """The underlying integer value of the enum member."""
         ...
+
+_PTO_TARGET_ARCHES: Final[tuple[tuple[BackendType, str], ...]]
 
 class Mem:
     """Memory component."""

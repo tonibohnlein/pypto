@@ -309,7 +309,7 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
                          DiagnosticPhase diagnostic_phase, DiagnosticCheckSet disabled_diagnostics,
                          MemoryPlanner memory_planner, bool enable_pypto_l0c_double_buffer,
                          RuntimeKind runtime, bool enable_buffer_ir, bool enable_software_pipeline,
-                         bool report_hardware_loops, AutoSyncStrategy sync_strategy)
+                         bool report_hardware_loops, AutoSyncStrategy sync_strategy, const backend::Backend* backend)
     : report_hardware_loops_(report_hardware_loops),
       instruments_(std::move(instruments)),
       verification_level_(verification_level),
@@ -321,6 +321,8 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
       enable_buffer_ir_(enable_buffer_ir),
       enable_software_pipeline_(enable_software_pipeline),
       sync_strategy_(sync_strategy),
+      backend_(backend),
+      bound_backend_(backend),
       previous_(nullptr) {
   CHECK(!enable_software_pipeline_ || memory_planner_ == MemoryPlanner::PyPTO)
       << "enable_software_pipeline requires memory_planner=PYPTO";
@@ -349,6 +351,9 @@ const DiagnosticCheckSet& PassContext::GetDisabledDiagnostics() const { return d
 const std::vector<PassInstrumentPtr>& PassContext::GetInstruments() const { return instruments_; }
 
 void PassContext::EnterContext() {
+  // Inherit explicit bindings only. Standalone contexts keep looking up the
+  // process config at access time, even if they were entered before selection.
+  if (backend_ == nullptr && current_ != nullptr) bound_backend_ = current_->bound_backend_;
   previous_ = current_;
   current_ = this;
 }
@@ -358,6 +363,7 @@ void PassContext::ExitContext() {
       << "PassContext::ExitContext called out of order or without a matching EnterContext";
   current_ = previous_;
   previous_ = nullptr;
+  bound_backend_ = backend_;
 }
 
 void PassContext::RunBeforePass(const Pass& pass, const ProgramPtr& program) {
@@ -388,9 +394,13 @@ const backend::Backend* PassContext::CurrentBackend() {
   return ctx ? ctx->GetBackend() : backend::BackendConfig::GetBackend();
 }
 
-const backend::Backend* PassContext::GetBackend() const { return backend::BackendConfig::GetBackend(); }
+const backend::Backend* PassContext::GetBackend() const {
+  if (bound_backend_ != nullptr) return bound_backend_;
+  return backend::BackendConfig::GetBackend();
+}
 
 const backend::Backend* PassContext::TryGetBackend() const {
+  if (bound_backend_ != nullptr) return bound_backend_;
   return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
 }
 

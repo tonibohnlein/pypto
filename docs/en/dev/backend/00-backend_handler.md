@@ -15,8 +15,10 @@ the target, family, and missing type.
 
 The Ascend layer defines `AscendTargetSpec` in `backend/ascend/` and shares
 one immutable spec per target. The op rules and extensions are available
-through `PassContext::GetBackend()`. `PassContext::TryGetBackend()` returns
-`nullptr` when no target is configured.
+through `PassContext::GetBackend()`. Compilation and JIT lowering bind the
+resolved backend to their pass contexts. Nested contexts inherit that binding
+while active. Standalone contexts query the process configuration on access,
+and `PassContext::TryGetBackend()` returns `nullptr` if no target is available.
 
 Concrete Ascend backends live in `backend/ascend/910/` and `backend/ascend/950/`.
 Each registers its singleton getter, serialized type name, and enum name with
@@ -130,10 +132,9 @@ MemRef alias checks in `validate_func`. `PTOCodegen` invokes the validator befor
 Tile PTO emission. Both backends share `pto_ops_select.cpp`, with target-local
 rules bound once at registration.
 
-Passes use `PassContext::GetBackend()` to query operator rules. This accessor
-retains the existing global target resolution; it does not introduce per-context
-target ownership. Standalone select lowering with no configured backend retains
-its historical A5 scratch geometry and ungated dtype behavior.
+Passes use `PassContext::GetBackend()` to query operator rules. Standalone select
+lowering with no configured backend retains its historical A5 scratch geometry
+and ungated dtype behavior.
 
 ```python
 from pypto import DataType, backend

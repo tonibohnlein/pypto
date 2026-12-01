@@ -15,13 +15,15 @@ import re
 import warnings
 from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
+import pypto.language as pl
 import pytest
 from pypto import DataType, LogLevel, get_log_level, ir, set_log_level
 from pypto.compile_profiling import CompileProfiler
 from pypto.ir.compile import _run_pass_pipeline
-from pypto.pypto_core import passes
-from pypto.runtime import ExecutionMode
+from pypto.pypto_core import backend, passes
+from pypto.runtime import ExecutionMode, RunConfig
 
 
 def _scalar_program() -> ir.Program:
@@ -32,6 +34,106 @@ def _scalar_program() -> ir.Program:
     body = ir.SeqStmts([ir.AssignStmt(y, x, span), ir.ReturnStmt(span)], span)
     fn = ir.Function("main", [x], [], body, span)
     return ir.Program([fn], "lower_test", span)
+
+
+@pytest.fixture
+def backend_selection(monkeypatch):
+    set_backend_type = backend.set_backend_type
+    lookup = Mock(wraps=backend.get_backend_instance)
+    configure = Mock(wraps=set_backend_type)
+    monkeypatch.setattr(backend, "get_backend_instance", lookup)
+    monkeypatch.setattr(backend, "set_backend_type", configure)
+    return lookup, configure, set_backend_type
+
+
+def _probe_backend_binding(backend_type, set_backend_type):
+    target = backend.get_backend_instance(backend_type)
+    nested = passes.PassContext([])
+    inspected: list[bool] = []
+
+    def observe(_pass, _program):
+        if inspected:
+            return
+        active = passes.PassContext.current()
+        assert active is not None
+        # Clear the process setting only during inspection. This distinguishes
+        # a native handle carried by the pipeline from a fresh global lookup.
+        backend.reset_for_testing()
+        try:
+            assert active.try_get_backend() is active.get_backend() is target
+            with nested:
+                assert nested.try_get_backend() is nested.get_backend() is target
+            assert nested.try_get_backend() is None
+        finally:
+            set_backend_type(backend_type)
+        inspected.append(True)
+
+    return passes.CallbackInstrument(before_pass=observe, name="ObserveBackend"), inspected
+
+
+@pytest.mark.parametrize(
+    ("dump_passes", "profiling", "platform", "backend_type"),
+    [
+        (False, False, None, backend.BackendType.Ascend910),
+        (True, False, "a5sim", backend.BackendType.Ascend950),
+        (False, True, "a5", backend.BackendType.Ascend950),
+        (True, True, None, backend.BackendType.Ascend910),
+    ],
+)
+def test_compile_binds_one_native_backend(
+    tmp_path, backend_selection, dump_passes, profiling, platform, backend_type
+):
+    lookup, configure, set_backend_type = backend_selection
+    instrument, inspected = _probe_backend_binding(backend_type, set_backend_type)
+    lookup.reset_mock()
+    warning = pytest.warns(DeprecationWarning, match=r"ir.compile\(platform=") if platform else nullcontext()
+    with passes.PassContext([instrument]), warning:
+        compiled = ir.compile(
+            _scalar_program(),
+            output_dir=str(tmp_path),
+            dump_passes=dump_passes,
+            profiling=profiling,
+            platform=platform,
+            skip_ptoas=True,
+        )
+    assert inspected
+    assert compiled.platform == (platform or "a2a3sim")
+    configure.assert_called_once_with(backend_type)
+    lookup.assert_called_once_with(backend_type)
+
+
+def test_jit_lower_binds_one_native_backend(backend_selection):
+    @pl.jit
+    def double(x: pl.Tensor[[32, 32], pl.FP32]) -> pl.Tensor[[32, 32], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            result = pl.add(x, x)
+        return result
+
+    lookup, configure, set_backend_type = backend_selection
+    backend_type = backend.BackendType.Ascend950
+    config = RunConfig(backend_type=backend_type, execution_mode=ExecutionMode.ONBOARD)
+    instrument, inspected = _probe_backend_binding(backend_type, set_backend_type)
+    lookup.reset_mock()
+    with passes.PassContext([instrument]):
+        lowered = double.lower(config=config)
+    assert isinstance(lowered, ir.Program)
+    assert inspected
+    configure.assert_called_once_with(backend_type)
+    lookup.assert_called_once_with(backend_type)
+
+
+def test_run_pass_pipeline_resolves_legacy_platform_directly(backend_selection):
+    lookup, configure, set_backend_type = backend_selection
+    backend_type = backend.BackendType.Ascend950
+    instrument, inspected = _probe_backend_binding(backend_type, set_backend_type)
+    lookup.reset_mock()
+    result = _run_pass_pipeline(
+        _scalar_program(), operation="lower", platform="a5sim", extra_instruments=(instrument,)
+    )
+    assert result.backend_type == backend_type
+    assert inspected
+    configure.assert_called_once_with(backend_type)
+    lookup.assert_called_once_with(backend_type)
 
 
 def test_run_pass_pipeline_orders_outer_before_extra_instruments():

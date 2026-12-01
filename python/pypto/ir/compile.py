@@ -141,9 +141,10 @@ def _add_headers_to_file(cpp_file: str) -> None:
         f.write("".join(lines))
 
 
-def _backend_type_for_platform(platform: str | None, fallback: BackendType) -> BackendType:
-    """Return the codegen backend selected by a runtime platform string."""
-    return _resolve_target(fallback, platform=platform)[0]
+class _CompilationTarget(NamedTuple):
+    backend_type: BackendType
+    execution_mode: ExecutionMode
+    backend: _backend_core.Backend
 
 
 class _DriverOverrides(TypedDict, total=False):
@@ -205,11 +206,14 @@ def _host_input_layout_config(
     return replace(config, device_ids=list(config.device_ids))
 
 
-def _select_backend(*, backend_type: BackendType, platform: str | None) -> BackendType:
-    """Select and configure the backend before compilation creates artifacts."""
-    effective_backend_type = _backend_type_for_platform(platform, backend_type)
-    _backend_core.set_backend_type(effective_backend_type)
-    return effective_backend_type
+def _configure_target(
+    backend_type: BackendType, execution_mode: ExecutionMode | None, platform: str | None
+) -> _CompilationTarget:
+    """Resolve one target for the pass context and configure legacy compiler callers."""
+    effective_type, mode = _resolve_target(backend_type, execution_mode, platform)
+    backend = _backend_core.get_backend_instance(effective_type)
+    _backend_core.set_backend_type(effective_type)
+    return _CompilationTarget(effective_type, mode, backend)
 
 
 def _validate_pass_context_conflicts(
@@ -264,6 +268,8 @@ def _run_pass_pipeline(  # noqa: PLR0913
     strategy: OptimizationStrategy = OptimizationStrategy.Default,
     backend_type: BackendType = BackendType.Ascend910,
     platform: str | None = None,
+    execution_mode: ExecutionMode | None = None,
+    target: _CompilationTarget | None = None,
     verification_level: _passes.VerificationLevel | None = None,
     diagnostic_phase: _passes.DiagnosticPhase | None = None,
     disabled_diagnostics: _passes.DiagnosticCheckSet | None = None,
@@ -281,7 +287,8 @@ def _run_pass_pipeline(  # noqa: PLR0913
     passes_dump_dir: str | None = None,
 ) -> _PassPipelineResult:
     """Resolve pass settings and run the configured pass pipeline."""
-    effective_backend_type = _select_backend(backend_type=backend_type, platform=platform)
+    if target is None:
+        target = _configure_target(backend_type, execution_mode, platform)
     outer = _validate_pass_context_conflicts(
         operation=operation,
         verification_level=verification_level,
@@ -333,7 +340,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
         # IR selection enabled for compilations that do not request this opt-in.
         buffer_ir = not software_pipeline
         sync = sync_strategy if sync_strategy is not None else _passes.AutoSyncStrategy.EVENT
-    validate_sync_strategy(sync, effective_backend_type)
+    validate_sync_strategy(sync, target.backend_type)
     if mplan == _passes.MemoryPlanner.PTOAS and uses_mx_cube(program):
         raise ValueError(
             "MemoryPlanner.PTOAS does not support MX Cube operators: "
@@ -351,6 +358,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
         buffer_ir,
         software_pipeline,
         sync_strategy=sync,
+        _backend=target.backend,
     )
 
     if mplan == _passes.MemoryPlanner.PTOAS:
@@ -368,7 +376,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
     with ctx:
         pm = PassManager.get_strategy(
             strategy,
-            backend=_backend_core.get_backend_instance(effective_backend_type),
+            backend=target.backend,
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
             input_layout_policy=input_layout_policy,
             host_world_size=host_world_size,
@@ -380,7 +388,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
                 output_dir=passes_dump_dir,
             )
 
-    return _PassPipelineResult(transformed_program, mplan, effective_backend_type, rt, sync)
+    return _PassPipelineResult(transformed_program, mplan, target.backend_type, rt, sync)
 
 
 def make_default_output_dir(name: str) -> str:
@@ -742,9 +750,8 @@ def _compile_to_files(  # noqa: PLR0913
         raise TypeError("allow_reg_spill must be a bool")
     logical, aliases = analyze_contract(program, contract, explicit_comm_contexts=_explicit_comm_contexts)
     comm_context_bindings = None
-    backend_type, mode = _resolve_target(backend_type, execution_mode, platform)
-    platform = _platform_string(backend_type, mode)
-    _select_backend(backend_type=backend_type, platform=platform)
+    target = _configure_target(backend_type, execution_mode, platform)
+    platform = _platform_string(target.backend_type, target.execution_mode)
 
     if output_dir is None:
         output_dir = make_default_output_dir(program.name)
@@ -792,8 +799,7 @@ def _compile_to_files(  # noqa: PLR0913
             program,
             operation="compile",
             strategy=strategy,
-            backend_type=backend_type,
-            platform=platform,
+            target=target,
             verification_level=verification_level,
             diagnostic_phase=diagnostic_phase,
             disabled_diagnostics=disabled_diagnostics,
@@ -853,7 +859,7 @@ def _compile_to_files(  # noqa: PLR0913
         if _is_distributed(transformed_program):
             _invalidate_distributed_build(Path(output_dir))
 
-        driver = get_compile_driver(_backend_core.get_backend_instance(effective_backend_type))
+        driver = get_compile_driver(target.backend)
         overrides = _driver_overrides(kernel_scalar_count, pipeline.sync_strategy)
         output_path = Path(output_dir)
         invalidated_layout_entry = _invalidate_layout_entry(output_path, selected=bool(distributed_layouts))

@@ -12,8 +12,10 @@
 目标、架构族和缺少的类型。
 
 Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共享一份
-不可变规格。通过 `PassContext::GetBackend()` 可查询算子规则和扩展。
-未配置目标时，`PassContext::TryGetBackend()` 返回 `nullptr`。
+不可变规格。通过 `PassContext::GetBackend()` 可查询算子规则和扩展。编译与 JIT
+降低将解析出的后端绑定到其 pass 上下文，嵌套上下文在活动期间继承此绑定。
+独立上下文在查询时读取进程配置。没有可用目标时，`PassContext::TryGetBackend()`
+返回 `nullptr`。
 
 Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
 每个后端向 `BackendRegistry` 注册单例访问函数、序列化类型名及枚举名。
@@ -112,8 +114,7 @@ A5 上的 PReLU 禁止输入 0 和 1 与输出共用存储。Cast 在两个目�
 `GetTselScratchSpec`、`GetTselsScratchSpec`、`SupportsTselDataType` 和
 `SupportsTselsDataType` 已移除。
 
-Pass 使用 `PassContext::GetBackend()` 查询算子规则。该接口保留现有的全局目标
-解析方式，无需由各上下文持有目标。未配置目标的独立 select 降低保留原有的 A5
+Pass 使用 `PassContext::GetBackend()` 查询算子规则。未配置目标的独立 select 降低保留原有的 A5
 临时空间规格和 dtype 处理行为。
 
 ```python
