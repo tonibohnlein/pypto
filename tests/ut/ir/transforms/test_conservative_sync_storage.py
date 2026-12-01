@@ -20,7 +20,7 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 from .sync_closed_command_oracle import ClosedCommands, check_closed_commands, opname
 from .sync_logical_oracle import value
-from .sync_matmul_oracle import hardware_reference
+from .sync_matmul_oracle import hardware_reference, validate
 from .sync_physical_oracle import checked_payload_calls
 from .test_closed_prefix_sync import lower
 from .test_conservative_sync_dataflow import conservative_fixture
@@ -203,11 +203,17 @@ def test_caller_proved_gm_classes_respect_placed_bases(shared_formals):
 
 
 def paired_gm_stores(
-    column_delta, *, distinct_formals=False, repeated=False, nested_moduli=(), partitioned=False
+    column_delta,
+    *,
+    distinct_formals=False,
+    repeated=False,
+    nested_moduli=(),
+    partitioned=False,
+    worker_translation=None,
 ):
     fp, idx = ir.DataType.FP32, ir.DataType.INDEX
-    columns = 320 if partitioned else 64 if repeated else 128
-    tensor = ir.TensorType([8 if nested_moduli else 2, columns], fp)
+    columns = 320 if partitioned or worker_translation else 64 if repeated else 128
+    tensor = ir.TensorType([8 if nested_moduli or worker_translation else 2, columns], fp)
     out = ir.Var("out", tensor, SPAN)
     other = ir.Var("other", tensor, SPAN) if distinct_formals else out
     local = ir.BufferType([2, 16], fp, ir.MemorySpace.Vec)
@@ -239,8 +245,23 @@ def paired_gm_stores(
         definitions.append(ir.AssignStmt(block, call("buffer.get_block_idx", [], block.type), SPAN))
         first_col = ir.Add(ir.Mul(block, ci(64), idx, SPAN), first_col, idx, SPAN)
     second_col = ir.Add(first_col, ci(column_delta), idx, SPAN) if repeated else ci(column_delta)
-    first_offset = tup(i, 0) if nested_moduli else tup(0, first_col)
-    second_offset = tup(1, 0) if nested_moduli else tup(0, second_col)
+    row = ci(0)
+    if worker_translation:
+        block = ir.Var("worker", ir.ScalarType(idx), SPAN)
+        definitions.append(ir.AssignStmt(block, call("buffer.get_block_idx", [], block.type), SPAN))
+
+        def translated(offset, divisor, source):
+            # Build separate but structurally equal expressions for shared translations.
+            digit = ir.FloorMod(ir.Add(source, ci(1), idx, SPAN), ci(divisor), idx, SPAN)
+            return ir.Add(ir.Mul(digit, ci(64), idx, SPAN), offset, idx, SPAN)
+
+        row = ir.Mul(ir.FloorDiv(block, ci(2), idx, SPAN), ci(2), idx, SPAN)
+        first_col = translated(first_col, 4, block)
+        second_source = ir.Add(block, i, idx, SPAN) if worker_translation == "mixed" else block
+        second_divisor = 3 if worker_translation == "different" else 4
+        second_col = translated(second_col, second_divisor, second_source)
+    first_offset = tup(i, 0) if nested_moduli else tup(row, first_col)
+    second_offset = tup(1, 0) if nested_moduli else tup(row, second_col)
     steps = [
         payload("buffer.full", ir.ConstFloat(1.0, fp, SPAN), x),
         payload("buffer.full", ir.ConstFloat(2.0, fp, SPAN), y),
@@ -265,6 +286,56 @@ def paired_gm_stores(
     )
 
 
+@pytest.mark.parametrize("block_index", [1, 2, 3, 4])
+def test_common_nonlinear_worker_translation_preserves_original_gm_boundaries(block_index):
+    source = paired_gm_stores(16, repeated=True, worker_translation="shared")
+    result = testing.analyze_placed_sync(source, False, block_bounds=(1, 4))
+    description = result.describe()
+    output = next(i for i, domain in enumerate(description["storage"]) if domain["name"] == "out")
+    translation = description["storage"][output]["invocation_translation"]
+    assert translation["column_terms"] and translation["row_terms"]
+    for region in description["regions"]:
+        for site in region["sites"]:
+            for access, interval in zip(site["accesses"], site["physical_intervals"], strict=True):
+                if access[0] == output:
+                    assert interval is None
+    assert validate(source, result, block_index=block_index)["boundary_checks"]
+    row = (block_index // 2) * 2
+    column = ((block_index + 1) % 4) * 64
+    assert result.boundary(output, row, column, block_index=block_index)["first_writer"] == (0, 0, 2)
+    assert result.boundary(output, row, column, block_index=0) is None
+    assert result.boundary(output, row, column) is None
+
+
+@pytest.mark.parametrize(
+    "translation,reason",
+    [
+        ("different", "common invocation translation"),
+        ("mixed", "cannot mix with external coordinate geometry"),
+    ],
+)
+def test_nonlinear_worker_translation_requires_one_form_for_all_accesses(translation, reason):
+    source = paired_gm_stores(16, repeated=True, worker_translation=translation)
+    with pytest.raises(ValueError, match=reason):
+        testing.analyze_placed_sync(source, False, block_bounds=(1, 4))
+
+
+def test_worker_translation_preserves_unknown_cross_formal_alias_hazards():
+    source = paired_gm_stores(16, distinct_formals=True, worker_translation="shared")
+    may_alias = testing.analyze_placed_sync(source, False, block_bounds=(1, 4))
+    disjoint = testing.analyze_placed_sync(source, True, block_bounds=(1, 4))
+    assert may_alias.precedes((0, 0, 2), True, (0, 0, 3), False)
+    assert not disjoint.precedes((0, 0, 2), True, (0, 0, 3), False)
+    assert may_alias.boundary(0, 0, 128, block_index=1) is None
+    assert disjoint.boundary(0, 0, 128, block_index=1)["first_writer"] == (0, 0, 2)
+    description = disjoint.describe()
+    for region in description["regions"]:
+        for site in region["sites"]:
+            for access, interval in zip(site["accesses"], site["physical_intervals"], strict=True):
+                if description["storage"][access[0]]["invocation_translation"] is not None:
+                    assert interval is None
+
+
 def _check_caller_gm_store_order(program, leaf, *, may_alias):
     with passes.PassContext(
         [],
@@ -282,6 +353,90 @@ def _check_caller_gm_store_order(program, leaf, *, may_alias):
     order = commands.run()
     assert [pipe for _, pipe, _, _ in commands.payloads] == [ir.PipeType.V] * 2 + [ir.PipeType.MTE3] * 2
     assert ((("payload", 2, "C"), ("payload", 3, "I")) in order) == may_alias
+
+
+@pytest.mark.parametrize(
+    "scenario,may_alias",
+    [
+        ("distinct", False),
+        ("shared-branch", True),
+        ("shared-zero-trip", True),
+        ("mixed-branch", False),
+        ("opaque-branch", True),
+        ("eight-roots", False),
+        ("nine-roots", True),
+    ],
+)
+def test_caller_gm_proof_requires_separation_from_every_loop_and_branch_origin(scenario, may_alias):
+    leaf = paired_gm_stores(0, distinct_formals=True)
+    tensor = leaf.params[0].type
+    output, independent, alternative, opaque, joined, selected = [
+        ir.Var(name, tensor, SPAN)
+        for name in ("output", "independent", "alternative", "opaque", "joined", "selected")
+    ]
+    flag = ir.Var("flag", ir.ScalarType(ir.DataType.BOOL), SPAN)
+    trip_count = ir.Var("trip_count", ir.ScalarType(ir.DataType.INDEX), SPAN)
+    i = ir.Var("i", trip_count.type, SPAN)
+    create = ir.Call(ir.get_op("tensor.create"), [ir.MakeTuple(list(tensor.shape), SPAN)], tensor, SPAN)
+    opaque_function = ir.Function(
+        "opaque_result",
+        [opaque],
+        [tensor],
+        ir.ReturnStmt([opaque], SPAN),
+        SPAN,
+        ir.FunctionType.Opaque,
+    )
+    actual = ir.Var("actual", tensor, SPAN)
+    extra_count = {"eight-roots": 6, "nine-roots": 7}.get(scenario, 0)
+    extra_roots = [ir.Var(f"root_{j}", tensor, SPAN) for j in range(extra_count)]
+    extra_carries = [ir.IterArg(f"carry_{j}", tensor, root, SPAN) for j, root in enumerate(extra_roots)]
+    extra_results = [ir.Var(f"result_{j}", tensor, SPAN) for j in range(extra_count)]
+    left = output if scenario == "shared-branch" else independent
+    if extra_carries:
+        left = extra_carries[0]
+    right = {
+        "mixed-branch": actual,
+        "opaque-branch": ir.Call(ir.GlobalVar(opaque_function.name), [output], tensor, SPAN),
+    }.get(scenario, alternative)
+    # The first operand may be any known root yielded by the branch or the
+    # zero-trip initializer. The second operand is always the fresh output.
+    init = output if scenario == "shared-zero-trip" else independent
+    carry = ir.IterArg("carry", tensor, init, SPAN)
+    branch = ir.IfStmt(flag, ir.YieldStmt([left], SPAN), ir.YieldStmt([right], SPAN), [joined], SPAN)
+    # Additional roots reach the first carry over successive backedges.
+    shifted = extra_carries[1:] + extra_carries[-1:]
+    loop = ir.ForStmt(
+        i,
+        ir.ConstInt(0, ir.DataType.INDEX, SPAN),
+        trip_count,
+        ir.ConstInt(1, ir.DataType.INDEX, SPAN),
+        [carry, *extra_carries],
+        ir.SeqStmts([branch, ir.YieldStmt([joined, *shifted], SPAN)], SPAN),
+        [selected, *extra_results],
+        SPAN,
+    )
+    launch = ir.Call(ir.GlobalVar(leaf.name), [selected, output], ir.VoidType(), SPAN)
+    allocations = [
+        ir.AssignStmt(root, create, SPAN) for root in (output, independent, alternative, *extra_roots)
+    ]
+    dispatch = ir.Function(
+        "dispatch",
+        [actual, flag, trip_count],
+        [],
+        ir.SeqStmts(
+            [
+                *allocations,
+                loop,
+                ir.EvalStmt(launch, SPAN),
+                ir.ReturnStmt([], SPAN),
+            ],
+            SPAN,
+        ),
+        SPAN,
+        ir.FunctionType.Orchestration,
+    )
+    program = ir.Program([leaf, opaque_function, dispatch], "BranchAndLoopOrigins", SPAN)
+    _check_caller_gm_store_order(program, leaf, may_alias=may_alias)
 
 
 @pytest.mark.parametrize("returns_agree", [True, False])

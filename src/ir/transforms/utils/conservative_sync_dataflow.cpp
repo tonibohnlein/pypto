@@ -890,6 +890,26 @@ class DebtState {
     }
   }
 
+  // The source FIFO covers the conflicting origin reads. The actual child
+  // acquire may also prove completion of earlier conflicting destination
+  // accesses, e.g. the fill whose bytes the selected store reads.
+  void DeliverRetainedReader(const ConservativeRetainedReaderExit& exit, PipeType destination,
+                             const std::vector<SiteEffectFiber>& overwrite) {
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      const auto& key = it->first;
+      const bool covered =
+          (key.src == exit.source && !key.write) || (exit.acquires_destination && key.src == destination);
+      if (covered && ConflictsAny(key, overwrite)) {
+        it->second &= ~PipeToMask(destination);
+      }
+      if (it->second == 0) {
+        it = pending_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   // Apply a precomputed sequential relay matrix in one pass over `pending_`.
   void ApplyServiceMatrix(const std::array<PipeMask, kPhysicalPipeCount>& matrix) {
     for (auto it = pending_.begin(); it != pending_.end();) {
@@ -1479,6 +1499,7 @@ class Builder {
       CheckCaptureObservers();
       CertifyChildEntryOmissions(cfg, rpo, rpo_pos);
       if (choose_consumer_prefixes) {
+        TryRetainedReaderExits(cfg, rpo, rpo_pos);
         TryConsumerPrefixes(cfg, rpo, rpo_pos);
       }
       return exit;
@@ -1508,6 +1529,7 @@ class Builder {
       TryConsumerPrefixes(cfg, rpo, rpo_pos);
       TryEarlierEntryCaptures();
       TryFanoutReaderReleases();
+      TryRetainedReaderExits(cfg, rpo, rpo_pos);
     }
     return retain_incoming_diagnostics_ ? live_out[cfg_exit].ToAccessSet() : ConservativeAccessSet{};
   }
@@ -1733,13 +1755,17 @@ class Builder {
     return CoversFixedDebts(cfg, rpo, rpo_pos);
   }
 
+  bool RequiresPhasedDebtReplay() const {
+    // The original CFG cannot grant a delivery whose activation or capture
+    // cut exists only in a separate phase-expanded proof.
+    return std::any_of(sites.begin(), sites.end(), [](const auto& site) {
+      return site.loop_entry || site.precise_capture || site.guarded_capture || !site.guarded_services.empty();
+    });
+  }
+
   void TryRegionalReaderBoundary(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
-                                   const std::vector<size_t>& rpo_pos) {
-    if (imported_ || !enable_loop_prefixes_ ||
-        std::any_of(sites.begin(), sites.end(), [](const auto& site) {
-          return site.loop_entry || site.precise_capture || site.guarded_capture ||
-                 !site.guarded_services.empty();
-        })) {
+                                 const std::vector<size_t>& rpo_pos) {
+    if (imported_ || !enable_loop_prefixes_ || RequiresPhasedDebtReplay()) {
       return;
     }
     reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains);
@@ -1783,6 +1809,144 @@ class Builder {
     if (!covered) {
       reader_boundary.status = RegionalReaderBoundary::Status::Unknown;
     }
+  }
+
+  std::optional<ConservativeRetainedReaderExit> FindRetainedReaderExit(
+      const ConservativeSyncChildEntry& child, size_t consumer) const {
+    if (!child.eventful || child.IsSubblockSlice() || !child.boundary.qualified || child.boundary.may_skip) {
+      return std::nullopt;
+    }
+    auto recipe = child.eventful->LogicalRecipe();
+    if (const auto sequence = As<SeqStmts>(recipe); sequence && !sequence->stmts_.empty()) {
+      recipe = sequence->stmts_.back();
+    }
+    const auto loop = As<ForStmt>(recipe);
+    if (!LiteralIndexLoop::From(loop.get(), std::numeric_limits<int64_t>::max())) {
+      return std::nullopt;
+    }
+    const auto captures = FindRetainedReaderCaptures(loop);
+    if (captures.empty()) {
+      return std::nullopt;
+    }
+    const auto& site = sites[consumer];
+    const auto& overwrite = site_effect_fibers_[consumer];
+    const auto conflicts = [&](const SiteEffectFiber& access, const SiteEffectFiber& target) {
+      // Compare the placed storage domains across the exit. An
+      // occurrence-relative selector cannot exclude a parent hazard.
+      return access.space == target.space && (access.write || target.write) &&
+             (access.domain == target.domain || access.domain == 0 || target.domain == 0);
+    };
+    CallPtr last_destination_conflict;
+    for (const auto& use : child.boundary.uses) {
+      if (use.destination == site.pipe &&
+          std::any_of(site_effect_fibers_[use.site].begin(), site_effect_fibers_[use.site].end(),
+                      [&](const auto& access) {
+                        return std::any_of(overwrite.begin(), overwrite.end(),
+                                           [&](const auto& target) { return conflicts(access, target); });
+                      })) {
+        last_destination_conflict = sites[use.site].operation;
+      }
+    }
+    for (const auto source : site.source_pipes) {
+      if (source == site.pipe || source == PipeType::S || site.pipe == PipeType::S) {
+        continue;
+      }
+      const ConservativeSyncSite* last_conflict = nullptr;
+      bool read = false, disjoint_tail = false;
+      for (const auto& use : child.boundary.uses) {
+        if (use.destination != source) {
+          continue;
+        }
+        bool conflict = false, known_read = false;
+        for (const auto& effect : site_effect_fibers_[use.site]) {
+          for (const auto& destination : overwrite) {
+            if (conflicts(effect, destination)) {
+              conflict = true;
+              known_read |= !effect.write && effect.domain != 0 && destination.domain != 0;
+            }
+          }
+        }
+        if (conflict) {
+          last_conflict = &sites[use.site];
+          read = known_read;
+          disjoint_tail = false;
+        } else {
+          disjoint_tail = true;
+        }
+      }
+      if (!last_conflict || !read || !disjoint_tail) {
+        continue;
+      }
+      for (size_t result = 0; result < captures.size(); ++result) {
+        const auto& capture = captures[result];
+        if (capture && capture->source == source &&
+            transform_utils::GetCallFromStmt(capture->reader) == last_conflict->operation) {
+          return ConservativeRetainedReaderExit{
+              child.scope, result, source,
+              RetainedReaderAcquires(loop, *capture, site.pipe, last_destination_conflict)};
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  void TryRetainedReaderExits(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
+                              const std::vector<size_t>& rpo_pos) {
+    const auto root = As<SeqStmts>(function_->body_);
+    if (imported_ || !enable_loop_prefixes_ || children.empty() || !root || RequiresPhasedDebtReplay()) {
+      return;
+    }
+    // Each transport has one publication and one consumption per invocation.
+    // Keep both in the root sequence until repeated region lifetimes can be
+    // proved. An immediate CFG predecessor excludes intervening payload work.
+    std::unordered_set<const Stmt*> root_cuts;
+    for (const auto& statement : root->stmts_) {
+      root_cuts.insert(statement.get());
+    }
+    std::vector<size_t> candidates;
+    for (const size_t vertex : rpo) {
+      const auto& node = cfg[vertex];
+      if (node.kind != CfgVertex::Kind::Site || node.preds.size() != 1) {
+        continue;
+      }
+      const auto& predecessor = cfg[node.preds.front()];
+      auto& site = sites[node.index];
+      if (predecessor.kind != CfgVertex::Kind::Child || !root_cuts.count(site.cut.get())) {
+        continue;
+      }
+      const auto& child = children[predecessor.index];
+      if (!root_cuts.count(child.scope.get())) {
+        continue;
+      }
+      if (auto candidate = FindRetainedReaderExit(child, node.index)) {
+        site.retained_reader_exit = std::move(candidate);
+        candidates.push_back(node.index);
+      }
+    }
+    if (candidates.empty()) {
+      return;
+    }
+    // Replay jointly so subsequent relays and child entry removals are checked
+    // against the early snapshots. A rejected seam does not invalidate an
+    // independently certifiable sibling.
+    replay_retained_reader_exits_ = true;
+    DebtReplayBudget budget;
+    if (!CoversFixedDebts(cfg, rpo, rpo_pos, &budget)) {
+      std::vector<ConservativeRetainedReaderExit> proposals;
+      for (const auto candidate : candidates) {
+        proposals.push_back(*sites[candidate].retained_reader_exit);
+        sites[candidate].retained_reader_exit.reset();
+      }
+      for (size_t i = 0; i < candidates.size() && budget.remaining; ++i) {
+        auto& proposal = sites[candidates[i]].retained_reader_exit;
+        proposal = std::move(proposals[i]);
+        if (!CoversFixedDebts(cfg, rpo, rpo_pos, &budget)) {
+          proposal.reset();
+        }
+      }
+    }
+    replay_retained_reader_exits_ = false;
+    cost.certificate_visits += budget.visits;
   }
 
   bool CoversFixedDebts(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
@@ -3026,6 +3190,10 @@ class Builder {
       }
       state.DeliverSources(mask & early, destination, &move->second.excluded, snapshot);
       mask &= ~early;
+    }
+    if (const auto& exit = sites[index].retained_reader_exit; replay_retained_reader_exits_ && exit) {
+      state.DeliverRetainedReader(*exit, destination, site_effect_fibers_[index]);
+      mask &= ~PipeToMask(exit->source);
     }
     if (replay_reader_boundary_ == index) {
       state.DeliverBoundaryReader(reader_boundary);
@@ -5408,6 +5576,7 @@ class Builder {
   std::unordered_map<size_t, EarlierPrefixDelivery> earlier_deliveries_;
   std::unordered_map<size_t, ConsumerPrefixDelivery> consumer_prefix_deliveries_;
   std::optional<size_t> replay_reader_boundary_;
+  bool replay_retained_reader_exits_ = false;
   std::unordered_map<size_t, size_t> reader_record_vertices_;
   std::unordered_map<size_t, std::vector<size_t>> reader_record_dependents_;
   std::unordered_map<const Expr*, ExprPtr> gm_roots_;

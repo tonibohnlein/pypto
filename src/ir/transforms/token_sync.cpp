@@ -451,17 +451,36 @@ class OrdinarySyncDriver {
   void TryOwner(const FunctionPtr& owner) {
     stop_owner_ = false;
     const auto exact_owner = BindLaunchCount(owner, evidence_.launch_count);
-    if (TryExact(exact_owner, sync::SyncExternalPolicy::Geometry, exact_owner != owner) || stop_owner_ ||
-        !prefix_) {
+    if (TryExact(exact_owner, sync::SyncExternalPolicy::Geometry, exact_owner != owner) || stop_owner_) {
       return;
     }
-    if (TryExact(exact_owner, sync::SyncExternalPolicy::DisjointReadOnlyProjection, exact_owner != owner) ||
-        stop_owner_) {
+    if (prefix_ &&
+        (TryExact(exact_owner, sync::SyncExternalPolicy::DisjointReadOnlyProjection, exact_owner != owner) ||
+         stop_owner_)) {
+      return;
+    }
+    // This proof uses the original owner and needs no caller alias or scalar
+    // facts. Keep its reduced families when a later binding stage refuses.
+    if (TryExactChain(owner) || stop_owner_ || !prefix_) {
       return;
     }
     if (!TryRegional(owner) && !stop_owner_) {
       TryPlain(owner);
     }
+  }
+
+  bool TryExactChain(const FunctionPtr& owner) {
+    std::optional<sync::ExactSyncChain> mathematics;
+    try {
+      mathematics = sync::AnalyzeExactSyncChain(owner, target_);
+    } catch (const pypto::ValueError&) {
+      return false;  // The owner does not establish the serial-chain premise.
+    }
+    auto& attempt = Begin("exact local chain");
+    attempt.mathematics = std::move(*mathematics);
+    return TryExport(attempt,
+                     [&] { return sync::RealizeExactSyncChain(std::get<sync::ExactSyncChain>(attempt.mathematics)); }) &&
+           UseExport(attempt, sync::SyncExternalPolicy::Geometry, {}, nullptr, /*bind_gm_requirements=*/false);
   }
 
   bool TryExact(const FunctionPtr& owner, sync::SyncExternalPolicy policy, bool folded_launch) {
@@ -539,6 +558,18 @@ class OrdinarySyncDriver {
         return false;
       }
     }
+    if (std::any_of(analysis->Sites().begin(), analysis->Sites().end(),
+                    [](const auto& site) { return site.retained_reader_exit.has_value(); })) {
+      auto& attempt = Begin("retained child reader exits");
+      if (TryExport(attempt,
+                    [&] { return sync::InsertConservativePrefixes(*analysis, {}, false, false, true); }) &&
+          UseExport(attempt, geometry, isolated, required)) {
+        return true;
+      }
+      if (stop_owner_) {
+        return false;
+      }
+    }
     if (analysis->RotatingCaptures()) {
       const auto& captures = *analysis->RotatingCaptures();
       for (const bool readers : {true, false}) {
@@ -592,7 +623,8 @@ class OrdinarySyncDriver {
   }
 
   bool UseExport(OrdinarySyncAttempt& attempt, sync::SyncExternalPolicy policy,
-                 const std::set<size_t>& isolated, const ExprPtr& required = nullptr) {
+                 const std::set<size_t>& isolated, const ExprPtr& required = nullptr,
+                 bool bind_gm_requirements = true) {
     const auto logical = attempt.logical;
     auto staged = MutableCopy(logical);
     staged->attrs_.emplace_back(kLogicalExternalProjection,
@@ -600,7 +632,9 @@ class OrdinarySyncDriver {
     if (required) {
       staged->attrs_.emplace_back(kRequiredDmaOffsets, required);
     }
-    BindGmRequirements(logical, *staged, context_.GetAutoSyncDisjointGM(), isolated);
+    if (bind_gm_requirements) {
+      BindGmRequirements(logical, *staged, context_.GetAutoSyncDisjointGM(), isolated);
+    }
     attempt.logical = std::move(staged);
     if (!bind_physical_) {
       attempt.stage = OrdinarySyncStage::Ready;

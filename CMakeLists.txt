@@ -111,6 +111,7 @@ set(PYPTO_SOURCES
 
     # IR - Core
     src/ir/transforms/utils/finite_sync_analysis.cpp
+    src/ir/transforms/utils/exact_sync_chain.cpp
     src/ir/transforms/utils/compact_sync_analysis.cpp
     src/ir/transforms/utils/conservative_sync_completion.cpp
     src/ir/transforms/utils/conservative_sync_dataflow.cpp

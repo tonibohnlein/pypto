@@ -176,11 +176,14 @@ readiness and compound transport still refuse transactionally.
 
 For an ordinary placed Buffer leaf, the conservative planner checks the tensor
 arguments at every orchestration call, including calls through a positional SPMD
-wrapper. The ordinary, managed FIFO, and authored GM routes use the same
-partition of participating formals. A formal gets its own GM conflict domain
-when every call supplies a fresh allocation separate from the other participating
-tensors. The remaining known formals share a may-alias domain. Views retain
-their allocation origin. A returned tensor has a known origin only when its
+wrapper. A formal gets its own GM conflict domain when every call supplies a
+fresh allocation separate from the other participating tensors. Ordinary leaves
+can track up to eight possible allocation origins per argument through branches
+and loop carries, including the zero-trip value. Every origin of an isolated
+argument must be fresh and absent from every other argument at that call.
+Managed FIFO and authored GM proofs require a single known origin. The
+remaining known formals share a may-alias domain. Views retain their allocation
+origin. A returned tensor has a known origin only when its
 binding agrees across exits and the host calling convention can identify it
 unambiguously. Missing caller evidence or an unknown actual keeps wildcard
 aliasing. If distinct domains share a placed base, accesses to that base use
@@ -476,10 +479,13 @@ contract; integration of that API does not silently admit its padding as data.
 
 The pass gathers bounded integer coordinates from the compiled program's direct
 Call/Submit sites before analyzing kernels. It joins all sites, preserves original
-formal positions, and leaves unknown bounds unproved. The importer admits a common
-parameter translation of each GM domain with checked arithmetic and allocation
-bounds; numerical analysis is retained without specializing to one tile offset.
-Storage queries require the corresponding original coordinate bindings.
+formal positions, and leaves unknown bounds unproved. The importer can factor a
+common translation out of every access to a GM domain after checking the original
+arithmetic and allocation bounds. The translation may contain loop-invariant
+quotients and remainders of caller parameters or the launch index. The planner
+compares the remaining relative accesses under the existing GM alias policy.
+Physical storage queries evaluate the translation at the supplied original
+coordinate bindings.
 See the [parameterized prefill contract and checkpoint](https://github.com/tonibohnlein/pypto/blob/365b803a45072f1c00e8eca5da9942bd9828685f/docs/en/dev/ir/16-parameterized-prefill-checkpoint.md).
 Explicit bounded INDEX formals may name a dynamic leading GM extent; accesses
 must fit its smallest admitted size and selectors require its actual value.

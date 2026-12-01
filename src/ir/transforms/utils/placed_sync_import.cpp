@@ -48,6 +48,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/exact_sync_chain.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_matrix_byte_geometry.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
@@ -67,7 +68,7 @@ std::optional<std::pair<int64_t, int64_t>> PhysicalInterval(const SyncStorage& s
   if (storage.gm_coordinates == SyncStorage::GmCoordinates::WriterDomain || access.external ||
       !access.exact_footprint || access.row_step || access.column_step || access.after_first ||
       !storage.row_parameters.empty() || !storage.column_parameters.empty() || storage.row_block ||
-      storage.column_block || storage.row_extent_parameter)
+      storage.column_block || storage.row_extent_parameter || storage.invocation_translation)
     return std::nullopt;
   const auto row_end = __int128(access.row) + access.rows;
   const auto column_end = __int128(access.column) + access.columns;
@@ -126,6 +127,7 @@ struct AffineCoordinate {
   SyncTranslation parameters;
   int64_t block = 0;
   std::map<const ForStmt*, int64_t> frames;
+  SyncTranslation invariant_terms;
 };
 using ParameterIndices = std::unordered_map<const Expr*, size_t>;
 // Retain checked scalar definitions as a DAG. Coefficients are only materialized
@@ -138,6 +140,15 @@ class CoordinateGraph {
   std::unordered_map<const Expr*, size_t> definitions_;
   std::unordered_map<const Expr*, ExprPtr> remainders_;
   std::vector<bool> affine_;
+  struct RelativeFact {
+    std::optional<size_t> invariant;
+    bool affine = false;
+  };
+  // Keys contain the operation and canonical dependency IDs, so matching
+  // separately built expressions visits each DAG node only once.
+  using InvariantKey = std::tuple<Kind, int64_t, int64_t, int64_t, size_t, size_t, size_t, size_t>;
+  std::map<InvariantKey, size_t> invariant_nodes_;
+  std::vector<RelativeFact> relative_;
   struct CoordinateContext {
     ForStmtPtr original_loop;
     int64_t count, start, step;
@@ -157,6 +168,55 @@ class CoordinateGraph {
   std::map<ContextKey, std::shared_ptr<const CoordinateContext>> contexts_;
   std::unordered_map<const Expr*, Deferred> deferred_;
   std::unordered_map<const Expr*, DeferredSelect> deferred_selects_;
+
+  std::optional<InvariantKey> InvariantExpression(const Node& node) const {
+    if (node.kind == Kind::Loop) {
+      return std::nullopt;
+    }
+    size_t left = 0, right = 0, condition = 0;
+    if (node.kind != Kind::Parameter && node.kind != Kind::Block && node.kind != Kind::Constant) {
+      const auto& key = relative_.at(node.left).invariant;
+      if (!key) {
+        return std::nullopt;
+      }
+      left = *key;
+    }
+    if (node.kind == Kind::Select) {
+      const auto& key = relative_.at(node.condition).invariant;
+      if (!key) {
+        return std::nullopt;
+      }
+      condition = *key;
+    }
+    if (node.kind != Kind::Parameter && node.kind != Kind::Block && node.kind != Kind::Constant &&
+        node.kind != Kind::Scale && node.kind != Kind::ModularShift && node.kind != Kind::Not) {
+      const auto& key = relative_.at(node.right).invariant;
+      if (!key) {
+        return std::nullopt;
+      }
+      right = *key;
+    }
+    return InvariantKey{node.kind, node.lower, node.upper, node.factor, node.parameter, left, right,
+                        condition};
+  }
+
+  void CollectRelativeFacts(size_t root) {
+    while (relative_.size() <= root) {
+      const auto id = relative_.size();
+      const auto& node = nodes_[id];
+      std::optional<size_t> invariant;
+      if (auto key = InvariantExpression(node)) {
+        invariant = invariant_nodes_.try_emplace(*key, id).first->second;
+      }
+      const bool affine =
+          affine_[id] || invariant ||
+          (node.kind == Kind::Loop && node.dynamic_start && relative_.at(node.left).affine) ||
+          ((node.kind == Kind::Scale || node.kind == Kind::ModularShift) && relative_.at(node.left).affine) ||
+          ((node.kind == Kind::Add || node.kind == Kind::Sub) && relative_.at(node.left).affine &&
+           relative_.at(node.right).affine);
+      relative_.push_back({invariant, affine});
+    }
+  }
 
   std::shared_ptr<const CoordinateContext> ContextFor(const SyncSegment& segment) {
     std::vector<FrameKey> frames;
@@ -602,7 +662,15 @@ class CoordinateGraph {
     }
     definitions_.emplace(var.get(), Build(value, segment, parameters, input));
   }
-  bool IsAffine(size_t root) const { return affine_.at(root); }
+  bool IsRelativeGmAffine(size_t root) {
+    if (affine_.at(root)) {
+      return true;
+    }
+    CollectRelativeFacts(root);
+    return relative_[root].affine;
+  }
+
+  const std::shared_ptr<const SyncCoordinateProgram> Program() const { return program_; }
   int64_t Upper(size_t root) const { return nodes_.at(root).upper; }
   void CheckScope(size_t root, const SyncSegment& segment) const {
     std::set<const ForStmt*> active;
@@ -811,7 +879,7 @@ class CoordinateGraph {
     }
     return out;
   }
-  AffineCoordinate Flatten(size_t root, CompactSyncInput& input) const {
+  AffineCoordinate Flatten(size_t root, CompactSyncInput& input, bool relative_gm = false) const {
     // Construction IDs are topological. Propagate aggregate weights once per
     // reachable node, avoiding path enumeration through shared subexpressions.
     std::map<size_t, int64_t, std::greater<size_t>> pending{{root, 1}};
@@ -857,13 +925,17 @@ class CoordinateGraph {
       } else if (n.kind == Kind::Sub) {
         add(n.left, weight);
         add(n.right, -weight);
+      } else if (relative_gm && relative_.at(id).invariant) {
+        const auto term = *relative_[id].invariant;
+        auto& coefficient = result.invariant_terms[term];
+        coefficient = Checked(__int128(coefficient) + weight);
       } else {
         CHECK(false) << "Nonlinear coordinate requires an exact external footprint export";
       }
     }
     result.first = Checked(origin);
     input.coordinate_coefficient_entries +=
-        result.parameters.size() + result.frames.size() + (result.block != 0);
+        result.parameters.size() + result.frames.size() + result.invariant_terms.size() + (result.block != 0);
     return result;
   }
 };
@@ -875,13 +947,14 @@ class Importer {
  public:
   // Native instruction, descriptor and control qualification is shared. Only
   // dependence clients construct storage effects and their selector evidence.
-  Importer(bool recover_accesses, SyncExternalPolicy policy)
+  Importer(bool recover_accesses, SyncExternalPolicy policy, bool chain_local_effects)
       : recover_accesses(recover_accesses),
         readonly_external(policy == SyncExternalPolicy::ReadOnlyProjection),
-        disjoint_readonly(policy == SyncExternalPolicy::DisjointReadOnlyProjection) {}
-  const bool recover_accesses, readonly_external, disjoint_readonly;
+        disjoint_readonly(policy == SyncExternalPolicy::DisjointReadOnlyProjection),
+        chain_local_effects(chain_local_effects) {}
+  const bool recover_accesses, readonly_external, disjoint_readonly, chain_local_effects;
 
-  bool DeferredCoordinates() const { return readonly_external || disjoint_readonly; }
+  bool DeferredCoordinates() const { return readonly_external || disjoint_readonly || chain_local_effects; }
 
   // Project only original read-only formals separated from every possible writer.
   void RegisterExternalFormals(const FunctionPtr& owner, const SyncGmSeparation& gm) {
@@ -910,7 +983,8 @@ class Importer {
   }
 
   bool ProjectsExternal(const ExprPtr& expr) const {
-    return readonly_external || projected_formals.count(expr.get()) != 0;
+    return readonly_external || projected_formals.count(expr.get()) != 0 ||
+           (chain_local_effects && external_formals.count(expr.get()) != 0);
   }
   std::set<const Expr*> external_formals, projected_formals;
   std::set<const Var*> ready_scalars;
@@ -943,7 +1017,7 @@ class Importer {
   std::unique_ptr<SyncFootprintResolver> resolver;
   ParameterIndices parameters;
   CoordinateGraph coordinates;
-  std::set<size_t> translated_storage;
+  std::set<size_t> translated_storage, external_storage;
   std::vector<std::pair<VarPtr, ExprPtr>> scalar_defs;
 
   static bool SameControlExpr(const ExprPtr& a, const ExprPtr& b) {
@@ -1130,9 +1204,9 @@ class Importer {
     };
     return eval(normalized);
   }
-  AffineCoordinate Coordinate(const ExprPtr& e, const SyncSegment& segment) {
+  AffineCoordinate Coordinate(const ExprPtr& e, const SyncSegment& segment, bool relative_gm = false) {
     RequireIndex(e);
-    auto out = coordinates.Flatten(coordinates.Build(e, segment, parameters, result), result);
+    auto out = coordinates.Flatten(coordinates.Build(e, segment, parameters, result), result, relative_gm);
     for (auto [frame, coefficient] : out.frames)
       CHECK(frame == segment.original_loop.get() ||
             std::any_of(segment.nested_frames.begin(), segment.nested_frames.end(),
@@ -1463,6 +1537,11 @@ class Importer {
   // dispatch does not admit an allocation inside a previously qualified leaf.
   void Definition(const AssignStmtPtr& assign, const SyncSegment& segment, bool allocations = false) {
     const auto call = As<Call>(assign->value_);
+    if (chain_local_effects && call && !As<ScalarType>(assign->var_->GetType())) {
+      const auto descriptor = backend::QualifyBufferSyncNonPayload(call, result.hardware_target);
+      CHECK(descriptor && descriptor->SignalFree())
+          << "Exact local chain requires a signal-free definition rather than an untracked payload";
+    }
     if (IsOp(call, "buffer.slot"))
       SelectSlot(assign, segment);
     else if (IsOp(call, "buffer.subview") || IsOp(call, "buffer.reshape"))
@@ -1709,6 +1788,33 @@ class Importer {
     access.coordinate_frame = coordinate_frame;
     return access;
   }
+  void SetGmTranslation(size_t id, const AffineCoordinate& row, const AffineCoordinate& column) {
+    auto& storage = result.storage[id];
+    const bool has_terms = !row.invariant_terms.empty() || !column.invariant_terms.empty();
+    const bool existing_external = external_storage.count(id);
+    CHECK(!has_terms || !existing_external)
+        << "A GM invocation translation cannot mix with external coordinate geometry";
+    if (translated_storage.insert(id).second) {
+      storage.row_parameters = row.parameters;
+      storage.column_parameters = column.parameters;
+      storage.row_block = row.block;
+      storage.column_block = column.block;
+      if (has_terms) {
+        storage.invocation_translation = std::make_shared<const SyncGmInvocationTranslation>(
+            SyncGmInvocationTranslation{coordinates.Program(), row.invariant_terms, column.invariant_terms});
+      }
+      return;
+    }
+    const auto& previous = storage.invocation_translation;
+    const bool same_terms = previous ? row.invariant_terms == previous->row_terms &&
+                                          column.invariant_terms == previous->column_terms
+                                     : !has_terms;
+    CHECK(same_terms && storage.row_parameters == row.parameters &&
+          storage.column_parameters == column.parameters && storage.row_block == row.block &&
+          storage.column_block == column.block)
+        << "GM accesses need a common invocation translation; parameter-dependent overlap is unproved";
+  }
+
   void CheckExternalEffects(const backend::BufferSyncOperation& operation, const CallPtr& call) {
     if (!DeferredCoordinates()) {
       return;
@@ -1720,12 +1826,14 @@ class Importer {
       const auto buffer = As<BufferType>(type);
       if (!As<TensorType>(type) && (!buffer || buffer->memory_space_ != MemorySpace::DDR)) continue;
       const auto& operand = call->args_[index];
-      if (disjoint_readonly) {
+      if (disjoint_readonly || chain_local_effects) {
         CHECK(external_formals.count(operand.get()) &&
               (IsOp(call, "buffer.load") || IsOp(call, "buffer.store")))
-            << "Disjoint read-only projection requires direct original GM operands on qualified DMA";
+            << (chain_local_effects
+                    ? "Exact local chain requires direct original GM operands on qualified DMA"
+                    : "Disjoint read-only projection requires direct original GM operands on qualified DMA");
       }
-      if (ProjectsExternal(operand)) {
+      if (ProjectsExternal(operand) && !chain_local_effects) {
         CHECK(effect == BufferAccess::Read) << "Read-only external projection cannot omit an external write";
         CHECK(!disjoint_readonly || IsOp(call, "buffer.load"))
             << "Disjoint read-only projection requires a qualified DMA load";
@@ -1736,7 +1844,9 @@ class Importer {
     }
     for (const auto& effect : operation.Implementation().ImplicitEffects()) {
       if (effect.space == MemorySpace::DDR) {
-        CHECK(!disjoint_readonly) << "Disjoint read-only projection requires explicit GM effects";
+        CHECK(!disjoint_readonly && !chain_local_effects)
+            << (chain_local_effects ? "Exact local chain requires explicit GM effects"
+                                    : "Disjoint read-only projection requires explicit GM effects");
         CHECK(effect.data == BufferAccess::Read)
             << "Read-only external projection cannot omit an implicit external write";
       }
@@ -1927,7 +2037,8 @@ class Importer {
         RequireIndex(offsets->elements_[0]);
         RequireIndex(offsets->elements_[1]);
         if (projected) {
-          CHECK(load && gm_read && !gm_write) << "Read-only external projection requires a read-only DMA";
+          CHECK(chain_local_effects || (load && gm_read && !gm_write))
+              << "Read-only external projection requires a read-only DMA";
           ReadyScalar(offsets->elements_[0], segment);
           ReadyScalar(offsets->elements_[1], segment);
         } else {
@@ -1947,9 +2058,9 @@ class Importer {
                   __int128(coordinates.Upper(column_root)) + columns <= storage.columns)
                 << "Synchronization access exceeds its proved allocation";
             std::optional<AffineCoordinate> row, column;
-            if (coordinates.IsAffine(row_root) && coordinates.IsAffine(column_root)) {
-              row = Coordinate(offsets->elements_[0], segment);
-              column = Coordinate(offsets->elements_[1], segment);
+            if (coordinates.IsRelativeGmAffine(row_root) && coordinates.IsRelativeGmAffine(column_root)) {
+              row = Coordinate(offsets->elements_[0], segment, /*relative_gm=*/true);
+              column = Coordinate(offsets->elements_[1], segment, /*relative_gm=*/true);
             }
             std::set<const ForStmt*> moving;
             if (row && column) {
@@ -1961,22 +2072,14 @@ class Importer {
             }
             if (!row || !column || moving.size() > 1) {
               CHECK(storage.space == MemorySpace::DDR) << "External coordinate needs a global storage domain";
+              CHECK(!storage.invocation_translation)
+                  << "A GM invocation translation cannot mix with external coordinate geometry";
+              external_storage.insert(id);
               SyncAccess access{id, gm_write, 0, 0, 0, 0, rows, columns};
               access.external = coordinates.External(row_root, column_root, storage, rows, columns);
               site.accesses.push_back(std::move(access));
             } else {
-              if (translated_storage.insert(id).second) {
-                storage.row_parameters = row->parameters;
-                storage.column_parameters = column->parameters;
-                storage.row_block = row->block;
-                storage.column_block = column->block;
-              } else {
-                CHECK(storage.row_parameters == row->parameters &&
-                      storage.column_parameters == column->parameters && storage.row_block == row->block &&
-                      storage.column_block == column->block)
-                    << "GM accesses need a common invocation translation; parameter-dependent overlap is "
-                       "unproved";
-              }
+              SetGmTranslation(id, *row, *column);
               site.accesses.push_back(Access(id, gm_write, *row, *column, rows, columns, segment));
             }
             if (gm_read && gm_write) {
@@ -3370,7 +3473,8 @@ static CompactSyncInput ImportQualifiedSync(
     const FunctionPtr& function, const std::string& target, const SyncParameterBounds& parameter_bounds,
     const std::optional<std::pair<int64_t, int64_t>>& block_bounds, bool recover_accesses,
     SyncExternalPolicy external_policy, std::shared_ptr<const SyncInvocationCoordinate> coordinate = nullptr,
-    const SyncGmSeparation& gm = {}) {
+    const SyncGmSeparation& gm = {}, const ForStmtPtr& chain_loop = nullptr,
+    const StmtPtr& chain_body = nullptr) {
   CHECK(function && (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV))
       << "Synchronization prototype requires one AIC or AIV leaf";
   if (recover_accesses) {
@@ -3390,7 +3494,7 @@ static CompactSyncInput ImportQualifiedSync(
     for (const auto& diagnostic : diagnostics)
       CHECK(diagnostic.severity != DiagnosticSeverity::Error) << diagnostic.message;
   }
-  Importer importer(recover_accesses, external_policy);
+  Importer importer(recover_accesses, external_policy, static_cast<bool>(chain_loop));
   if (importer.readonly_external) importer.result.unavailable_storage_spaces.insert(MemorySpace::DDR);
   if (importer.disjoint_readonly) {
     importer.RegisterExternalFormals(function, gm);
@@ -3426,11 +3530,11 @@ static CompactSyncInput ImportQualifiedSync(
   for (size_t index = 0; index < function->params_.size(); ++index) {
     const auto& param = function->params_[index];
     if (As<ScalarType>(param->GetType())) {
-      if (recover_accesses && !importer.DeferredCoordinates()) {
-        CHECK(SyncCoordinateMaximum(param)) << "Unavailable invocation coordinate type";
-        CHECK(parameter_bounds.count(index)) << "Invocation coordinate has no established caller range";
-      }
+      // Coordinate construction checks the range when a scalar contributes to
+      // geometry. Other ABI arguments impose no bounds on the demand graph.
       importer.parameters.emplace(param.get(), index);
+    } else if (chain_loop && As<TensorType>(param->GetType())) {
+      importer.external_formals.insert(param.get());
     }
   }
   for (const auto& param : function->params_) {
@@ -3470,9 +3574,12 @@ static CompactSyncInput ImportQualifiedSync(
       RequireIndex(t->shape_[0]);
       auto bound = importer.parameters.find(t->shape_[0].get());
       CHECK(bound != importer.parameters.end())
-          << "Dynamic allocation extent has no established caller range";
+          << "Dynamic allocation extent has no established caller range for " << param->name_hint_
+          << ": row dimension is not an original scalar formal";
       const auto extent = parameter_bounds.find(bound->second);
-      CHECK(extent != parameter_bounds.end()) << "Dynamic allocation extent has no established caller range";
+      CHECK(extent != parameter_bounds.end())
+          << "Dynamic allocation extent has no established caller range for " << param->name_hint_
+          << " at scalar formal " << bound->second;
       row_parameter = bound->second;
       rows = extent->second.second;
     }
@@ -3481,6 +3588,26 @@ static CompactSyncInput ImportQualifiedSync(
     importer.result.storage.push_back({param->name_hint_, MemorySpace::DDR, 0, rows, cols,
                                        Checked(__int128(rows) * cols * t->dtype_.GetByte()), nullptr});
     importer.result.storage.back().row_extent_parameter = row_parameter;
+  }
+  // Only the serial-chain prover may consume this local-effects input. A
+  // complete order on original payloads must be proved before dropping GM
+  // conflict candidates. This mode never supplies external storage selectors.
+  if (chain_loop) {
+    for (const auto& stmt : Statements(function->body_)) {
+      if (const auto assign = As<AssignStmt>(stmt)) {
+        importer.Definition(assign, SyncSegment{}, true);
+      }
+    }
+    const auto frame = NumericalFrame(importer, chain_loop, {});
+    SyncSegment segment;
+    segment.original_loop = chain_loop;
+    segment.start = frame.start;
+    segment.step = frame.step;
+    segment.count = frame.count;
+    importer.Body(chain_body, segment);
+    importer.result.segments.push_back(std::move(segment));
+    QualifyPhysicalIntervals(importer.result);
+    return std::move(importer.result);
   }
   std::map<const ForStmt*, bool> nested;
   const auto shape = NestedShape(function->body_, nested);
@@ -3600,5 +3727,11 @@ CompactSyncInput ImportReadonlyExternalSync(const FunctionPtr& function, const s
                                             const std::optional<std::pair<int64_t, int64_t>>& blocks) {
   return ImportQualifiedSync(function, target, parameters, blocks, true,
                              SyncExternalPolicy::ReadOnlyProjection);
+}
+
+CompactSyncInput ImportExactSyncChainLocalEffects(const FunctionPtr& function, const std::string& target,
+                                                  const ForStmtPtr& loop, const StmtPtr& active_body) {
+  return ImportQualifiedSync(function, target, {}, std::nullopt, true, SyncExternalPolicy::Geometry,
+                             nullptr, {}, loop, active_body);
 }
 }  // namespace pypto::ir::sync

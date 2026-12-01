@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -20,12 +21,16 @@
 
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
@@ -785,6 +790,360 @@ FunctionPtr EmitRegionalReaderProtocol(const FunctionPtr& physical, const Region
   CHECK(apply.visited.size() == replacements.size())
       << "Regional reader physical plan changed an original command cut";
   return emitted;
+}
+
+namespace {
+bool RetainedReaderFrameMustReachYield(const StmtPtr& statement) {
+  if (const auto body = As<SeqStmts>(statement)) {
+    return std::all_of(body->stmts_.begin(), body->stmts_.end(), RetainedReaderFrameMustReachYield);
+  }
+  if (const auto branch = As<IfStmt>(statement)) {
+    return RetainedReaderFrameMustReachYield(branch->then_body_) &&
+           (!branch->else_body_ || RetainedReaderFrameMustReachYield(*branch->else_body_));
+  }
+  return As<AssignStmt>(statement) || As<EvalStmt>(statement) || As<YieldStmt>(statement);
+}
+
+bool HasRetainedReaderRearm(const std::vector<StmtPtr>& statements, size_t first, size_t end,
+                            SyncDirection direction, bool physical) {
+  // The destination FIFO executes this reverse SET after the parent wait.
+  // The source FIFO then executes its consuming WAIT before the next child
+  // can publish. Lexical host enqueue order alone cannot establish reuse.
+  const auto [source, destination] = direction;
+  for (size_t i = first + 1; i < end; ++i) {
+    if (!physical) {
+      const auto record = AssignedCall(statements[i - 1], "sync.record");
+      if (!record || RequireSyncPipeKwarg(record, "pipe") != destination) {
+        continue;
+      }
+      const auto wait = WaitCall(statements[i], As<AssignStmt>(statements[i - 1])->var_);
+      if (wait && RequireSyncPipeKwarg(wait, "dst_pipe") == source) {
+        return true;
+      }
+      continue;
+    }
+    const auto set = transform_utils::GetCallFromStmt(statements[i - 1]);
+    const auto wait = transform_utils::GetCallFromStmt(statements[i]);
+    if (IsOp(set, "system.set_flag") && IsOp(wait, "system.wait_flag") && set->args_.empty() &&
+        wait->args_.empty() && TryGetSyncPipeKwarg(set, "src_pipe") == destination &&
+        TryGetSyncPipeKwarg(wait, "src_pipe") == destination &&
+        TryGetSyncPipeKwarg(set, "dst_pipe") == source && TryGetSyncPipeKwarg(wait, "dst_pipe") == source &&
+        set->GetKwarg<int>("event_id", -1) >= 0 &&
+        set->GetKwarg<int>("event_id", -1) == wait->GetKwarg<int>("event_id", -2)) {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
+std::vector<std::optional<RetainedReaderCapture>> FindRetainedReaderCaptures(const ForStmtPtr& loop) {
+  if (!loop || !loop->HasAttr(kClosedSyncChildAttr) ||
+      loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto) {
+    return {};
+  }
+  const auto body = As<SeqStmts>(loop->body_);
+  const auto yield = body && !body->stmts_.empty() ? As<YieldStmt>(body->stmts_.back()) : nullptr;
+  if (!yield || yield->value_.size() != loop->return_vars_.size() ||
+      !RetainedReaderFrameMustReachYield(body)) {
+    return {};
+  }
+  std::vector<std::optional<RetainedReaderCapture>> results(loop->return_vars_.size());
+  std::unordered_map<const Var*, std::vector<size_t>> yielded;
+  for (size_t result = 0; result < results.size(); ++result) {
+    if (const auto value = As<Var>(yield->value_[result]);
+        value && As<SyncTokenType>(loop->return_vars_[result]->GetType())) {
+      yielded[value.get()].push_back(result);
+    }
+  }
+  for (size_t i = 1; i + 1 < body->stmts_.size(); ++i) {
+    const auto record = AssignedCall(body->stmts_[i], "sync.record");
+    if (!record) {
+      continue;
+    }
+    const auto& reader = body->stmts_[i - 1];
+    const auto payload = transform_utils::GetCallFromStmt(reader);
+    const auto matches = yielded.find(As<AssignStmt>(body->stmts_[i])->var_.get());
+    // A direct record on the final iteration is a must definition. Phi
+    // results, incoming iteration values and conditional readers need a
+    // separate activation proof.
+    if (matches != yielded.end() && payload && GetLogicalSyncKind(payload->op_) == LogicalSyncKind::None) {
+      for (const size_t result : matches->second) {
+        results[result] = RetainedReaderCapture{reader, RequireSyncPipeKwarg(record, "pipe")};
+      }
+    }
+  }
+  return results;
+}
+
+bool RetainedReaderAcquires(const ForStmtPtr& loop, const RetainedReaderCapture& capture, PipeType origin,
+                            const CallPtr& last_conflict) {
+  bool after_conflict = !last_conflict;
+  VarPtr recorded;
+  // Both commands must execute on the selected final visit. Track only
+  // direct cuts after the last conflicting origin access.
+  for (const auto& statement : As<SeqStmts>(loop->body_)->stmts_) {
+    if (statement == capture.reader) {
+      break;
+    }
+    if (!after_conflict) {
+      after_conflict = transform_utils::GetCallFromStmt(statement) == last_conflict;
+      continue;
+    }
+    if (const auto record = AssignedCall(statement, "sync.record");
+        record && RequireSyncPipeKwarg(record, "pipe") == origin) {
+      recorded = As<AssignStmt>(statement)->var_;
+    }
+    if (recorded) {
+      if (const auto wait = WaitCall(statement, recorded);
+          wait && RequireSyncPipeKwarg(wait, "dst_pipe") == capture.source) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::optional<RetainedReaderProtocol> ParseRetainedReaderProtocol(const FunctionPtr& function) {
+  if (!function->GetAttr<bool>(kRetainedReaderExports)) {
+    return std::nullopt;
+  }
+  const auto root = As<SeqStmts>(function->body_);
+  CHECK(root) << "Retained reader exports require a single-invocation root sequence";
+  auto statements = root->stmts_;
+  std::map<VarPtr, std::pair<ForStmtPtr, size_t>> results;
+  RetainedReaderProtocol protocol;
+  std::vector<std::optional<RetainedReaderCapture>> captures;
+  for (size_t i = 0; i < statements.size(); ++i) {
+    auto& statement = statements[i];
+    if (const auto child = As<ForStmt>(statement); child && child->HasAttr(kClosedSyncChildAttr)) {
+      results.clear();
+      captures = FindRetainedReaderCaptures(child);
+      for (size_t result = 0; result < child->return_vars_.size(); ++result) {
+        results.emplace(child->return_vars_[result], std::make_pair(child, result));
+      }
+      continue;
+    }
+    const auto eval = As<EvalStmt>(statement);
+    if (!eval && !As<AssignStmt>(statement)) {
+      results.clear();
+    }
+    const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+    if (!IsOp(call, "sync.wait") || call->args_.size() != 1) {
+      continue;
+    }
+    const auto match = results.find(As<Var>(call->args_.front()));
+    if (match == results.end()) {
+      continue;
+    }
+    const auto& [loop, result] = match->second;
+    const auto capture = result < captures.size() ? captures[result] : std::nullopt;
+    const auto visits = LiteralIndexLoop::From(loop.get(), std::numeric_limits<int64_t>::max());
+    const auto destination = RequireSyncPipeKwarg(call, "dst_pipe");
+    CHECK_SPAN(capture && visits && capture->source != destination && capture->source != PipeType::S &&
+                   destination != PipeType::S,
+               statement->span_)
+        << "Retained reader result needs an unconditional record in a nonempty loop";
+    const auto& span = statement->span_;
+    auto final_visit =
+        visits->count == 1 ? nullptr : MakeEq(loop->loop_var_, visits->At(visits->count - 1, span), span);
+    // The placeholder owns the precise parent wait cut while ordinary prefix
+    // lowering plans the remaining tokens and child recipes independently.
+    statement = std::make_shared<EvalStmt>(std::make_shared<ConstInt>(0, DataType::INDEX, span), span);
+    protocol.transports.push_back(
+        {loop, capture->reader, statement, {capture->source, destination}, std::move(final_visit)});
+    results.erase(match);
+  }
+  CHECK(!protocol.transports.empty()) << "Retained reader protocol has no matching result use";
+  auto stripped = MutableCopy(function);
+  auto& attrs = stripped->attrs_;
+  attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                             [](const auto& attr) { return attr.first == kRetainedReaderExports; }),
+              attrs.end());
+  stripped->body_ = std::make_shared<SeqStmts>(std::move(statements), root->span_);
+  protocol.stripped = std::move(stripped);
+  return protocol;
+}
+
+void ReserveRetainedReaderProtocol(RetainedReaderProtocol& protocol, const std::string& target,
+                                   const std::optional<std::vector<int>>& eligible,
+                                   SyncNativeReservations& unavailable, SyncNativeReservations& reservations,
+                                   PhysicalSyncRealization& result) {
+  const auto& contract = backend::RequireLocalSyncExecutionContract(target);
+  CHECK(contract.set_completes_source_prefix && contract.wait_consumes_before_advance)
+      << "Retained reader transport requires consuming directional events";
+  const auto& statements = As<SeqStmts>(protocol.stripped->body_)->stmts_;
+  std::map<const Stmt*, size_t> position;
+  for (size_t i = 0; i < statements.size(); ++i) {
+    position.emplace(statements[i].get(), i);
+  }
+  std::map<SyncDirection, std::map<int, size_t>> consumers;
+  for (auto& transport : protocol.transports) {
+    const auto& direction = transport.direction;
+    auto& history = consumers[direction];
+    const size_t publisher = position.at(transport.loop.get());
+    const auto reusable = std::find_if(history.begin(), history.end(), [&](const auto& previous) {
+      return previous.second < publisher &&
+             HasRetainedReaderRearm(statements, previous.second + 1, publisher, direction, false);
+    });
+    if (reusable != history.end()) {
+      transport.id = reusable->first;
+    } else {
+      const auto available = SyncEligibleIds(protocol.stripped, target, direction, eligible, unavailable);
+      CHECK(!available.empty()) << "No eligible directional event ID for a retained reader result";
+      transport.id = available.front();
+      unavailable[direction].insert(transport.id);
+      reservations[direction].insert(transport.id);
+      ++result.reserved_lanes;
+    }
+    history[transport.id] = position.at(transport.wait.get());
+    result.allocation_attempts.push_back({direction.first, direction.second, "retained_reader_exit",
+                                          "Directional ID " + std::to_string(transport.id)});
+  }
+}
+
+namespace {
+std::optional<bool> FinalReaderBranch(const IfStmtPtr& branch, const VarPtr& iv,
+                                      const LiteralIndexLoop& visits) {
+  if (!branch || visits.count < 2) {
+    return std::nullopt;
+  }
+  const auto comparison = As<BinaryExpr>(branch->condition_);
+  const auto simple = [&](const ExprPtr& value) { return value == iv || As<ConstInt>(value); };
+  if (!comparison || !simple(comparison->left_) || !simple(comparison->right_)) {
+    return std::nullopt;
+  }
+  // Try substituting the last ordinal and bounding all preceding visits.
+  // If the predicate is complementary on that entire enclosure, merging
+  // these guards changes neither activation nor any command order.
+  const auto penultimate = As<ConstInt>(visits.At(visits.count - 2, iv->span_))->value_;
+  const auto last = As<ConstInt>(visits.At(visits.count - 1, iv->span_))->value_;
+  try {
+    arith::Analyzer earlier, final;
+    earlier.Bind(iv, visits.start, penultimate + 1);
+    final.Bind(iv, last, last + 1);
+    if (final.CanProve(branch->condition_) && earlier.CanProve(MakeNot(branch->condition_))) {
+      return true;
+    }
+    if (final.CanProve(MakeNot(branch->condition_)) && earlier.CanProve(branch->condition_)) {
+      return false;
+    }
+  } catch (const StructuralComparisonUnsupported&) {
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+IfStmtPtr AddReaderPublication(const IfStmtPtr& branch, bool on_true, const StmtPtr& publication) {
+  auto result = MutableCopy(branch);
+  const auto& span = publication->span_;
+  if (on_true) {
+    result->then_body_ = SeqStmts::Flatten({publication, branch->then_body_}, span);
+  } else {
+    result->else_body_ =
+        branch->else_body_ ? SeqStmts::Flatten({publication, *branch->else_body_}, span) : publication;
+  }
+  return result;
+}
+}  // namespace
+
+FunctionPtr EmitRetainedReaderProtocol(const FunctionPtr& physical, const RetainedReaderProtocol& protocol,
+                                       const RegionalReaderFlag& build_flag,
+                                       PhysicalSyncRealization& result) {
+  const auto root = As<SeqStmts>(physical->body_);
+  CHECK(root) << "Retained reader transport lost its single-invocation sequence";
+  std::map<const Var*, std::vector<const RetainedReaderTransport*>> children;
+  std::map<const Stmt*, const RetainedReaderTransport*> waits;
+  for (const auto& transport : protocol.transports) {
+    children[transport.loop->loop_var_.get()].push_back(&transport);
+    waits.emplace(transport.wait.get(), &transport);
+  }
+  const auto flag = [&](const RetainedReaderTransport& transport, bool set, const Span& span) {
+    return std::make_shared<EvalStmt>(build_flag(set, transport.direction, transport.id, span), span);
+  };
+  auto statements = root->stmts_;
+  std::map<std::pair<SyncDirection, int>, size_t> consumed;
+  std::set<std::pair<SyncDirection, int>> published;
+  size_t publications = 0, consumptions = 0;
+  for (size_t i = 0; i < statements.size(); ++i) {
+    auto& statement = statements[i];
+    if (const auto wait = waits.find(statement.get()); wait != waits.end()) {
+      const auto key = std::make_pair(wait->second->direction, wait->second->id);
+      CHECK(published.erase(key) == 1) << "Retained reader result has no preceding publication";
+      consumed[key] = i;
+      ++consumptions;
+      statement = flag(*wait->second, false, statement->span_);
+      continue;
+    }
+    const auto loop = As<ForStmt>(statement);
+    const auto child = loop ? children.find(loop->loop_var_.get()) : children.end();
+    if (child == children.end()) {
+      continue;
+    }
+    const auto original =
+        LiteralIndexLoop::From(child->second.front()->loop.get(), std::numeric_limits<int64_t>::max());
+    const auto emitted = LiteralIndexLoop::From(loop.get(), std::numeric_limits<int64_t>::max());
+    const auto body = As<SeqStmts>(loop->body_);
+    CHECK_SPAN(body && emitted && emitted->start == original->start && emitted->step == original->step &&
+                   emitted->count == original->count,
+               loop->span_)
+        << "Retained reader publication moved out of its final-visit frame";
+    std::map<const Stmt*, std::vector<const RetainedReaderTransport*>> readers;
+    for (const auto transport : child->second) {
+      const auto key = std::make_pair(transport->direction, transport->id);
+      const auto previous = consumed.find(key);
+      CHECK_SPAN(published.insert(key).second &&
+                     (previous == consumed.end() || HasRetainedReaderRearm(statements, previous->second + 1,
+                                                                           i, transport->direction, true)),
+                 loop->span_)
+          << "Retained reader event reuse lost its consuming reverse acquire during emission";
+      readers[transport->reader.get()].push_back(transport);
+    }
+    std::vector<StmtPtr> commands;
+    for (size_t j = 0; j < body->stmts_.size(); ++j) {
+      const auto& item = body->stmts_[j];
+      commands.push_back(item);
+      const auto match = readers.find(item.get());
+      if (match == readers.end()) {
+        continue;
+      }
+      const auto& span = item->span_;
+      const auto next = j + 1 < body->stmts_.size() ? As<IfStmt>(body->stmts_[j + 1]) : nullptr;
+      const auto final_arm = FinalReaderBranch(next, loop->loop_var_, *emitted);
+      auto branch = next;
+      for (const auto transport : match->second) {
+        StmtPtr command = flag(*transport, true, span);
+        if (final_arm) {
+          branch = AddReaderPublication(branch, *final_arm, command);
+        } else {
+          if (transport->final_visit) {
+            command = std::make_shared<IfStmt>(transport->final_visit, command, std::nullopt,
+                                               std::vector<VarPtr>{}, span);
+          }
+          commands.push_back(std::move(command));
+        }
+        ++publications;
+      }
+      if (final_arm) {
+        commands.push_back(branch);
+        ++j;
+      }
+    }
+    auto updated = MutableCopy(loop);
+    updated->body_ = std::make_shared<SeqStmts>(std::move(commands), body->span_);
+    auto& attrs = updated->attrs_;
+    attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                               [](const auto& attr) { return attr.first == kRetainedReaderExports; }),
+                attrs.end());
+    statement = std::move(updated);
+  }
+  CHECK(publications == protocol.transports.size() && consumptions == protocol.transports.size())
+      << "Retained reader transport could not rebind its original publication and wait cuts";
+  auto updated = MutableCopy(physical);
+  updated->body_ = std::make_shared<SeqStmts>(std::move(statements), root->span_);
+  result.set_sites += publications;
+  result.wait_sites += consumptions;
+  return updated;
 }
 
 }  // namespace pypto::ir::sync

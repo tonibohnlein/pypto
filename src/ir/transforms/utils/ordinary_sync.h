@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
+#include "src/ir/transforms/utils/exact_sync_chain.h"
 
 namespace pypto::ir::pass {
 
@@ -29,7 +30,8 @@ struct OrdinarySyncAttempt {
   std::string candidate;
   OrdinarySyncStage stage = OrdinarySyncStage::Analysis;
   std::string reason;
-  std::variant<std::monostate, sync::CompactSyncResult, sync::SyncInvocationAnalysis> mathematics;
+  std::variant<std::monostate, sync::CompactSyncResult, sync::SyncInvocationAnalysis, sync::ExactSyncChain>
+      mathematics;
   FunctionPtr logical;
 };
 

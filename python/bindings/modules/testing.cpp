@@ -98,6 +98,25 @@ struct RetainedSyncChildDiagnostics {
 namespace pypto {
 namespace python {
 
+static nb::dict DescribeExactSyncChain(const ir::sync::ExactSyncChain& analysis) {
+  nb::dict result;
+  result["loop"] = analysis.Loop();
+  result["activation"] = analysis.Activation();
+  nb::list demands;
+  for (const auto& demand : analysis.Demands()) {
+    nb::dict row;
+    row["source"] = demand.source;
+    row["target"] = demand.target;
+    row["source_pipe"] = demand.source_pipe;
+    row["target_pipe"] = demand.target_pipe;
+    row["distance"] = demand.distance;
+    row["conflicting_bytes"] = demand.conflicting_bytes;
+    demands.append(row);
+  }
+  result["demands"] = demands;
+  return result;
+}
+
 nb::dict DescribeCompactSync(const ir::sync::CompactSyncView& result) {
   nb::dict out;
   nb::list unavailable_spaces;
@@ -117,14 +136,11 @@ nb::dict DescribeCompactSync(const ir::sync::CompactSyncView& result) {
   out["coordinate_coefficient_entries"] = result.State().input.coordinate_coefficient_entries;
   nb::list storage, regions, coordinate_programs;
   std::map<const ir::sync::SyncCoordinateProgram*, size_t> coordinate_program_ids;
-  auto external_geometry = [&](const ir::sync::SyncAccess& access) -> nb::object {
-    if (!access.external) return nb::none();
-    const auto& footprint = *access.external;
-    auto [entry, fresh] =
-        coordinate_program_ids.emplace(footprint.program.get(), coordinate_program_ids.size());
+  auto coordinate_program = [&](const ir::sync::SyncCoordinateProgram& program) {
+    auto [entry, fresh] = coordinate_program_ids.emplace(&program, coordinate_program_ids.size());
     if (fresh) {
       nb::list nodes;
-      for (const auto& node : footprint.program->nodes) {
+      for (const auto& node : program.nodes) {
         using Kind = ir::sync::SyncCoordinateNode::Kind;
         const char* kind = nullptr;
         switch (node.kind) {
@@ -208,8 +224,13 @@ nb::dict DescribeCompactSync(const ir::sync::CompactSyncView& result) {
       }
       coordinate_programs.append(nodes);
     }
+    return entry->second;
+  };
+  auto external_geometry = [&](const ir::sync::SyncAccess& access) -> nb::object {
+    if (!access.external) return nb::none();
+    const auto& footprint = *access.external;
     nb::dict value;
-    value["program"] = entry->second;
+    value["program"] = coordinate_program(*footprint.program);
     value["row"] = footprint.row;
     value["column"] = footprint.column;
     value["row_major_tiles"] = nb::none();
@@ -263,6 +284,15 @@ nb::dict DescribeCompactSync(const ir::sync::CompactSyncView& result) {
     item["row_block"] = s.row_block;
     item["column_block"] = s.column_block;
     item["block_origin"] = result.State().input.block_bounds ? result.State().input.block_bounds->first : 0;
+    item["invocation_translation"] = nb::none();
+    if (const auto& translation = s.invocation_translation) {
+      nb::dict value;
+      value["program"] = coordinate_program(*translation->program);
+      value["row_terms"] = translation->row_terms;
+      value["column_terms"] = translation->column_terms;
+      item["invocation_translation"] = value;
+    }
+
     storage.append(item);
   }
   for (size_t r = 0; r < result.State().input.segments.size(); ++r) {
@@ -1791,8 +1821,11 @@ void BindTesting(nb::module_& m) {
           row["logical"] = attempt.logical;
           row["mathematics"] = std::visit(
               [](const auto& result) -> nb::object {
-                if constexpr (std::is_same_v<std::decay_t<decltype(result)>, std::monostate>) {
+                using Result = std::decay_t<decltype(result)>;
+                if constexpr (std::is_same_v<Result, std::monostate>) {
                   return nb::none();
+                } else if constexpr (std::is_same_v<Result, ir::sync::ExactSyncChain>) {
+                  return DescribeExactSyncChain(result);
                 } else {
                   return nb::cast(result);
                 }

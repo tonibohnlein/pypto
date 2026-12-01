@@ -601,8 +601,13 @@ def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_chi
         optimized = passes.optimize_sync()(logical)
     with passes.PassContext([], autosync_disjoint_gm=True):
         physical_3pass = passes.lower_sync()(optimized)
+        archived = ir.deserialize(ir.serialize(optimized))
+        physical_standalone = passes.lower_sync()(archived)
+    # The caller forwards two external tensors. Serialization preserves the
+    # required separation but supplies no evidence that the actuals are disjoint.
     with passes.PassContext([], autosync_disjoint_gm=False):
-        physical_standalone = passes.lower_sync()(optimized)
+        with pytest.raises(ValueError, match="caller-proved GM separation"):
+            passes.lower_sync()(archived)
     with passes.PassContext(
         [], enable_pypto_autosync=True, autosync_disjoint_gm=True, autosync_policy="conservative_prefix"
     ):
@@ -616,7 +621,7 @@ def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_chi
     assert dict(p3.attrs)["pypto_autosync"] is True
     assert dict(ps.attrs)["pypto_autosync"] is True
     assert dict(p1.attrs)["pypto_autosync"] is True
-    ir.assert_structural_equal(p3.body, ps.body)
+    ir.assert_structural_equal(p3.body, ps.body, enable_auto_mapping=True)
     for phys in (p3, p1):
         check_closed_commands(
             log_fn,

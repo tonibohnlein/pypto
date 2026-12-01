@@ -71,6 +71,37 @@ using RegionalReaderFlag = std::function<CallPtr(bool, SyncDirection, int, const
 FunctionPtr EmitRegionalReaderProtocol(const FunctionPtr& physical, const RegionalReaderProtocol& protocol,
                                        const RegionalReaderFlag& flag, PhysicalSyncRealization& result);
 
+// A positive, single-invocation retained loop exports the recorded prefix
+// yielded by its final visit. These cuts are recovered from the actual SSA
+// result, so LowerSync can check the binding after serialization or rewriting.
+inline constexpr char kRetainedReaderExports[] = "autosync_retained_reader_exports";
+struct RetainedReaderCapture {
+  StmtPtr reader;
+  PipeType source;
+};
+std::vector<std::optional<RetainedReaderCapture>> FindRetainedReaderCaptures(const ForStmtPtr& loop);
+bool RetainedReaderAcquires(const ForStmtPtr& loop, const RetainedReaderCapture& capture, PipeType origin,
+                            const CallPtr& last_conflict);
+
+struct RetainedReaderTransport {
+  ForStmtPtr loop;
+  StmtPtr reader, wait;
+  SyncDirection direction;
+  ExprPtr final_visit;  // Null when the child has exactly one visit.
+  int id = -1;
+};
+struct RetainedReaderProtocol {
+  FunctionPtr stripped;
+  std::vector<RetainedReaderTransport> transports;
+};
+std::optional<RetainedReaderProtocol> ParseRetainedReaderProtocol(const FunctionPtr& function);
+void ReserveRetainedReaderProtocol(RetainedReaderProtocol& protocol, const std::string& target,
+                                   const std::optional<std::vector<int>>& eligible,
+                                   SyncNativeReservations& unavailable, SyncNativeReservations& reservations,
+                                   PhysicalSyncRealization& result);
+FunctionPtr EmitRetainedReaderProtocol(const FunctionPtr& physical, const RetainedReaderProtocol& protocol,
+                                       const RegionalReaderFlag& flag, PhysicalSyncRealization& result);
+
 }  // namespace pypto::ir::sync
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_REGIONAL_READER_SYNC_H_

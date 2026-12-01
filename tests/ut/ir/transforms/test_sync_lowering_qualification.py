@@ -51,9 +51,13 @@ def test_unused_formal_does_not_require_dependence_admission(structured, unused)
     assert physical.params[-1].same_as(extra)
     assert "sync.record" not in str(physical)
     assert "system.set_flag" in str(physical)
-    # This deliberately does not expand insertion's access-model admission.
-    with pytest.raises(ValueError, match="coordinate|tensor arguments"):
-        _apply(passes.insert_sync, append_parameter(original))
+    if unused == "tensor":
+        with pytest.raises(ValueError, match="tensor arguments"):
+            _apply(passes.insert_sync, append_parameter(original))
+    else:
+        baseline = _apply(passes.insert_sync, original)
+        inserted = _apply(passes.insert_sync, append_parameter(original))
+        ir.assert_structural_equal(inserted.body, baseline.body, enable_auto_mapping=True)
 
 
 def test_generated_verification_is_internal_but_user_validation_is_not():
@@ -105,6 +109,9 @@ def test_token_lowering_does_not_require_a_common_gm_translation():
         )
 
     original, logical = translate(original), translate(logical)
+    # The same unbounded scalar now changes a GM address.
+    with pytest.raises(ValueError, match="Invocation coordinate has no established caller range"):
+        _apply(passes.insert_sync, original)
     physical = worker(apply(passes.lower_sync, callers(logical, starts=(0, 1))), logical.name)
     for value in (0, 1):
         check(original, logical, physical, {3: value}, minimum_protocol=False)

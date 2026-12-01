@@ -57,6 +57,7 @@ SyncInvocationEvidence CollectSyncInvocationEvidence(const ProgramPtr& program,
 // Matrix/GM geometry uses logical element coordinates in a retained layout,
 // never an absolute GM address. Placed dense Vec views instead share a physical
 // byte domain (byte_coordinates), so typed aliases cannot hide overlapping bytes.
+struct SyncGmInvocationTranslation;
 struct SyncStorage {
   std::string name;
   MemorySpace space;
@@ -84,6 +85,7 @@ struct SyncStorage {
   // is a separate, analysis-only domain encoding those cross-formal conflicts.
   enum class GmCoordinates { Independent, UnresolvedFormal, WriterDomain };
   GmCoordinates gm_coordinates = GmCoordinates::Independent;
+  std::shared_ptr<const SyncGmInvocationTranslation> invocation_translation;
   bool HasPhysicalBoundary() const {
     return boundary_available && gm_coordinates == GmCoordinates::Independent;
   }
@@ -123,6 +125,13 @@ struct SyncCoordinateNode {
 };
 struct SyncCoordinateProgram {
   std::vector<SyncCoordinateNode> nodes;
+};
+// Additional invocation-invariant terms shared by every access to a GM domain.
+// Each key is a root of the checked source DAG. The coefficients are applied
+// to the original parameter and worker values when locating a physical point.
+struct SyncGmInvocationTranslation {
+  std::shared_ptr<const SyncCoordinateProgram> program;
+  SyncTranslation row_terms, column_terms;
 };
 struct SyncRowMajorTileMap {
   ForStmtPtr frame;

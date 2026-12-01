@@ -40,6 +40,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/exact_sync_chain.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
@@ -664,6 +665,21 @@ bool NeedsLocalBarrier(FunctionType core, PipeType pipe, bool scalar_serial) {
   return RequireLocalSyncBarrier(pipe, core) != nullptr;
 }
 
+bool HasExactChainRecurrence(const FunctionPtr& owner, const Discover& discovered) {
+  if (!owner->HasAttr(kAttrAutosyncAnalysisPolicy) ||
+      owner->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) != kExactLocalChainPolicy ||
+      !discovered.children.empty() || !discovered.local.empty()) {
+    return false;
+  }
+  std::vector<ExactSyncChainTokenPair> pairs;
+  pairs.reserve(discovered.one_way.size());
+  for (const auto& transaction : discovered.one_way) {
+    pairs.push_back({transaction.record_cut.get(), transaction.wait_cut.get(), transaction.source,
+                     transaction.destination});
+  }
+  return ProveExactSyncChainTokenRecurrence(owner, pairs);
+}
+
 class Assignment {
  public:
   // The loop-closure decision determines which physical directions exist,
@@ -671,6 +687,16 @@ class Assignment {
   // decision before the parent plans its entry protocols.
   static size_t PlanOneWayClosure(const FunctionPtr& owner, Discover& discovered,
                                   const SyncControlRangeProver& prover) {
+    if (HasExactChainRecurrence(owner, discovered)) {
+      // The proof closes each original transaction's recurrence. Leave the
+      // cross-site reach masks empty, so same-direction sites get distinct IDs.
+      for (auto& transaction : discovered.one_way) {
+        transaction.needs_return_ack = false;
+        transaction.loop_pre_reach = 0;
+        transaction.loop_post_reach = 0;
+      }
+      return 0;
+    }
     // Fall back to the 4-command protocol when a 1-way loop edge lacks an
     // unconditional reverse cycle.
     std::unordered_map<const SeqStmts*, std::vector<SeqWaitEdge>> seq_wait_edges;
@@ -1639,6 +1665,8 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
   }
 
   result.closed_prefix_suffix_visits = Assignment::PlanOneWayClosure(original, discovered, prover);
+  bool verified_chain_banks = HasExactChainRecurrence(original, discovered);
+  std::set<std::pair<SyncDirection, int>> chain_banks;
   std::map<ClosedPrefixCommandSite, size_t> pairs;
   size_t family = 0;
   const auto register_pair = [&](ClosedPrefixCommandSite set, ClosedPrefixCommandSite wait) {
@@ -1655,6 +1683,9 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
           wait[0].direction == direction && wait[0].id == record[0].id)
         << "Closed-prefix plan changes an authored publication or consuming wait";
     register_pair({transaction.record_cut.get(), 0}, {transaction.wait_cut.get(), 0});
+    if (verified_chain_banks) {
+      verified_chain_banks = wait.size() == 1 && chain_banks.emplace(direction, record[0].id).second;
+    }
     if (wait.size() == 3) {
       const SyncDirection reverse{direction.second, direction.first};
       CHECK(transaction.needs_return_ack && wait[1].kind == StepKind::Set && wait[2].kind == StepKind::Wait &&
@@ -1690,7 +1721,8 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
       result.wait_sites += command.kind == StepKind::Wait;
     }
   }
-  CHECK(VerifyClosedPrefixEventPlan(original, plan.resources.target, prover, plan.commands, pairs))
+  CHECK(verified_chain_banks ||
+        VerifyClosedPrefixEventPlan(original, plan.resources.target, prover, plan.commands, pairs))
       << "Closed-prefix plan cannot prove consuming-event reuse on every path";
   if (!plan.equivalent_arms.empty()) {
     CHECK(complete_invocation) << "Closed-prefix plan changes guard encoding at a partial boundary";
@@ -2212,15 +2244,19 @@ void CheckRetainedRecipeBanks(const StmtPtr& recipe, const SyncEventBankMap& ban
 }
 
 bool HasOnlyClosedPrefixSyntax(const FunctionPtr& function) {
-  if (HasRegionalReaderProtocol(function) || ParseClosedRotatingPrefixes(function)) {
+  if (HasRegionalReaderProtocol(function) || function->GetAttr<bool>(kRetainedReaderExports) ||
+      ParseClosedRotatingPrefixes(function)) {
     return true;
   }
   Discover discovered;
   discovered.VisitFunction(function);
   if (!HasMatchingClosedPrefixUses(function, discovered)) return false;
-  if (function->HasAttr(kAttrAutosyncAnalysisPolicy) &&
-      function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == "conservative_prefix")
-    return true;
+  if (function->HasAttr(kAttrAutosyncAnalysisPolicy)) {
+    const auto policy = function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy);
+    if (policy == "conservative_prefix" || policy == kExactLocalChainPolicy) {
+      return true;
+    }
+  }
   if (discovered.has_closed_pair || !discovered.children.empty()) return true;
   return discovered.has_while || !discovered.has_payload || (discovered.has_if && !discovered.has_for);
 }
@@ -2274,8 +2310,13 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     const ImportedLocalSync* imported, const SyncSchedulePolicy& schedule_policy, bool complete_invocation,
     std::vector<uint8_t>* frozen) {
   auto boundary = imported ? std::nullopt : ParseRegionalReaderProtocol(original);
-  auto carried = imported || boundary ? std::nullopt : ParseClosedRotatingPrefixes(original);
-  const auto& function = boundary ? boundary->stripped : carried ? carried->stripped : original;
+  auto retained_readers = imported || boundary ? std::nullopt : ParseRetainedReaderProtocol(original);
+  auto carried =
+      imported || boundary || retained_readers ? std::nullopt : ParseClosedRotatingPrefixes(original);
+  const auto& function = boundary           ? boundary->stripped
+                         : retained_readers ? retained_readers->stripped
+                         : carried          ? carried->stripped
+                                            : original;
   const SyncControlRangeProver prover(function, parameters, blocks);
   Discover discovered(&prover);
   discovered.VisitFunction(function);
@@ -2295,12 +2336,18 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
   native.VisitFunction(function);
   auto reservations = extra_reservations;
   PhysicalSyncRealization boundary_resources;
-  if (boundary) {
+  if (boundary || retained_readers) {
     auto unavailable = SyncNativeClaims(function, native.all_native_payloads, target);
     for (const auto& [direction, ids] : extra_reservations) {
       unavailable[direction].insert(ids.begin(), ids.end());
     }
-    ReserveRegionalReaderProtocol(*boundary, target, eligible_ids, unavailable, reservations, boundary_resources);
+    if (boundary) {
+      ReserveRegionalReaderProtocol(*boundary, target, eligible_ids, unavailable, reservations,
+                                    boundary_resources);
+    } else {
+      ReserveRetainedReaderProtocol(*retained_readers, target, eligible_ids, unavailable, reservations,
+                                    boundary_resources);
+    }
   }
   std::vector<SyncAllocationAttemptReceipt> carry_receipts;
   size_t carry_lanes = 0;
@@ -2392,6 +2439,12 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
       discovered.children.empty()
           ? std::optional<SyncRegionBindings>{}
           : std::optional<SyncRegionBindings>{std::in_place, function, target, parameters, blocks};
+  std::unordered_set<const ForStmt*> reader_children;
+  if (retained_readers) {
+    for (const auto& transport : retained_readers->transports) {
+      reader_children.insert(transport.loop.get());
+    }
+  }
   auto remaining_schedule = schedule_policy;
   PhysicalSyncRealization result;
   for (size_t ordinal = 0; ordinal < discovered.children.size(); ++ordinal) {
@@ -2426,6 +2479,12 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
                                                    attribute.first == kClosedSyncChildSubblockAttr;
                                           }),
                            unmarked->attrs_.end());
+    if (reader_children.count(child.get())) {
+      // This loop's final-visit capture is bound to the original payload
+      // occurrence. The regular scheduler excludes attributed loops from
+      // its cloning path, including identity schedules that rename the IV.
+      unmarked->attrs_.emplace_back(kRetainedReaderExports, true);
+    }
     class Replace : public SyncStatementMutator {
      public:
       Replace(ForStmtPtr before, ForStmtPtr after) : before_(std::move(before)), after_(std::move(after)) {}
@@ -2574,6 +2633,18 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     result.wait_sites += selected.waits;
     result.reserved_lanes += carry_lanes;
     result.allocation_attempts = std::move(carry_receipts);
+  }
+  if (retained_readers) {
+    const std::string core = function->func_type_ == FunctionType::AIC ? "aic" : "aiv";
+    const auto flag = [&](bool set, SyncDirection direction, int id, const Span& span) {
+      return ClosedPrefixFlag(set ? "system.set_flag" : "system.wait_flag", direction, id, core, span);
+    };
+    result.function = EmitRetainedReaderProtocol(result.function, *retained_readers, flag, result);
+    result.reserved_lanes += boundary_resources.reserved_lanes;
+    auto& attempts = boundary_resources.allocation_attempts;
+    result.allocation_attempts.insert(result.allocation_attempts.end(),
+                                      std::make_move_iterator(attempts.begin()),
+                                      std::make_move_iterator(attempts.end()));
   }
   // The logical deliveries stay fixed while proving consuming reuse. Do
   // this before any physical rewrite can use an ACK to cover a payload.

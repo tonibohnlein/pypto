@@ -183,6 +183,15 @@ struct ConservativeGuardedService {
   ExprPtr condition;
 };
 
+// Replace one selected source prefix by the named result of the original child
+// loop. The parent debt replay certifies exactly which read hazards it covers.
+struct ConservativeRetainedReaderExit {
+  ForStmtPtr child;
+  size_t result;
+  PipeType source;
+  bool acquires_destination;
+};
+
 struct ConservativeSyncSite {
   StmtPtr cut;  // Original statement, immediately before its payload call.
   CallPtr operation;
@@ -208,6 +217,7 @@ struct ConservativeSyncSite {
   std::optional<ConservativeGuardedCapture> guarded_capture;
   // Pairs guarded at the original payload cut, with each token scoped to its guard.
   std::vector<ConservativeGuardedService> guarded_services{};
+  std::optional<ConservativeRetainedReaderExit> retained_reader_exit = std::nullopt;
 };
 
 // A static issue can be the first conflict on a reaching slot history.
@@ -354,8 +364,8 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
 // here in logical tokens before LowerSync; no physical resource is assigned.
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
                                        const std::vector<EarlierReaderRelease>& releases = {},
-                                       bool use_consumer_prefixes = false,
-                                       bool use_reader_boundary = false);
+                                       bool use_consumer_prefixes = false, bool use_reader_boundary = false,
+                                       bool use_retained_reader_exits = false);
 bool CertifyEarlierPeerPrefixes(const ConservativeSyncAnalysis& baseline, const ImportedLocalSync& imported,
                                 const std::string& target, const SyncParameterBounds& parameters,
                                 const std::vector<EarlierPeerPrefix>& moves);

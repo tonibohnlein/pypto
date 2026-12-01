@@ -70,12 +70,48 @@ bool IsManagedCreate(const AssignStmtPtr& statement) {
          call->GetKwarg<bool>("manual_dep", false);
 }
 
-enum class OriginKind { Pending, Formal, Fresh, Unknown };
+enum class OriginKind { Formal, Fresh, Unknown };
 struct Origin {
   const Var* root = nullptr;
-  OriginKind kind = OriginKind::Pending;
+  OriginKind kind = OriginKind::Unknown;
 
-  bool Known() const { return kind == OriginKind::Formal || kind == OriginKind::Fresh; }
+  bool Known() const { return kind != OriginKind::Unknown; }
+  bool operator==(const Origin& other) const { return root == other.root && kind == other.kind; }
+};
+
+// Empty alternatives start at the fixed point's bottom. An opaque origin or
+// a union beyond the bound moves to top and can alias any actual.
+struct OriginAlternatives {
+  static constexpr size_t kMaxRoots = 8;
+
+  bool unknown = false;
+  std::vector<Origin> roots;
+
+  bool Join(const OriginAlternatives& incoming) {
+    if (unknown || this == &incoming) {
+      return false;
+    }
+    if (incoming.unknown) {
+      *this = {true, {}};
+      return true;
+    }
+    const auto before = roots.size();
+    for (const auto& origin : incoming.roots) {
+      const bool already_present = std::find(roots.begin(), roots.end(), origin) != roots.end();
+      if (already_present) {
+        continue;
+      }
+      const bool at_capacity = roots.size() == kMaxRoots;
+      if (at_capacity) {
+        *this = {true, {}};
+        return true;
+      }
+      roots.push_back(origin);
+    }
+    return roots.size() != before;
+  }
+
+  Origin Singleton() const { return roots.size() == 1 ? roots.front() : Origin{}; }
 };
 struct Site {
   struct Actual {
@@ -185,8 +221,9 @@ std::vector<std::optional<size_t>> QualifiedReturnParams(const FunctionPtr& call
 
 // A root inventory records exact storage-origin equations at lexical cuts.
 // Tensor creates name fresh allocations. Formal names and memrefs cannot prove
-// separation of externally supplied buffers. Each equation propagates at
-// most two transitions (pending -> known -> unknown), including loop cycles.
+// separation of externally supplied buffers. The bounded union grows
+// monotonically through joins and loop cycles. Peer checks use its singleton
+// projection and ordinary GM separation can use every enumerated origin.
 class RootInventory final : public IRVisitor {
  public:
   RootInventory(const FunctionPtr& root, const std::set<std::string>& launches, const ProgramPtr& program,
@@ -197,14 +234,16 @@ class RootInventory final : public IRVisitor {
       live_.insert(formal.get());
       if (IsPlainTensor(formal)) {
         flows_.try_emplace(formal.get());
-        Update(formal.get(), {formal.get(), OriginKind::Formal});
+        Update(formal.get(), {false, {{formal.get(), OriginKind::Formal}}});
       }
     }
     VisitStmt(root->body_);
     Propagate(0);
     const size_t settled = pending_.size();
     for (const auto& [value, flow] : flows_) {
-      if (flow.origin.kind == OriginKind::Pending) Update(value, kUnknown);
+      if (!flow.origins.unknown && flow.origins.roots.empty()) {
+        Update(value, kUnknown);
+      }
     }
     Propagate(settled);
   }
@@ -314,7 +353,7 @@ class RootInventory final : public IRVisitor {
   }
 
   void RetainIsolatedFresh(const FunctionPtr& launch, const std::set<size_t>& ordinary,
-                           std::set<size_t>& isolated) const {
+                           std::set<size_t>& isolated, bool allow_alternatives = false) const {
     const auto found = calls_.find(launch->name_);
     if (found == calls_.end()) {
       isolated.clear();
@@ -327,20 +366,23 @@ class RootInventory final : public IRVisitor {
       }
       std::unordered_map<const Var*, size_t> first_fresh;
       for (const auto formal : ordinary) {
-        const auto actual = StorageOf(site.arguments.at(formal).value);
+        const auto& actual = StorageAlternativesOf(site.arguments.at(formal).value);
         // An opaque actual could itself be a view of any fresh allocation at this site.
-        if (!actual.Known()) {
+        const bool singleton = actual.roots.size() == 1;
+        if (actual.unknown || (!allow_alternatives && !singleton)) {
           isolated.clear();
           return;
         }
-        if (actual.kind != OriginKind::Fresh) {
-          isolated.erase(formal);
-          continue;
-        }
-        const auto [prior, unique] = first_fresh.emplace(actual.root, formal);
-        if (!unique) {
-          isolated.erase(prior->second);
-          isolated.erase(formal);
+        for (const auto& origin : actual.roots) {
+          if (origin.kind != OriginKind::Fresh) {
+            isolated.erase(formal);
+            continue;
+          }
+          const auto [prior, unique] = first_fresh.emplace(origin.root, formal);
+          if (!unique) {
+            isolated.erase(prior->second);
+            isolated.erase(formal);
+          }
         }
       }
     }
@@ -388,7 +430,7 @@ class RootInventory final : public IRVisitor {
     assignments_.emplace(variable.get(), assignment);
     if (As<TensorType>(variable->GetType())) {
       if (IsOp(call, "tensor.create") && IsPlainTensor(variable)) {
-        Update(variable.get(), {variable.get(), OriginKind::Fresh});
+        Update(variable.get(), {false, {{variable.get(), OriginKind::Fresh}}});
       } else {
         DependOn(variable, source);
       }
@@ -463,7 +505,7 @@ class RootInventory final : public IRVisitor {
 
  private:
   struct Flow {
-    Origin origin;
+    OriginAlternatives origins;
     std::vector<const Var*> users;
   };
 
@@ -486,26 +528,21 @@ class RootInventory final : public IRVisitor {
   std::unordered_map<const Var*, size_t> uses_, definitions_;
   std::map<std::string, std::vector<Site>> calls_;
 
-  static constexpr Origin kUnknown{nullptr, OriginKind::Unknown};
+  inline static const OriginAlternatives kUnknown{true, {}};
 
   void Propagate(size_t from) {
     for (size_t i = from; i < pending_.size(); ++i) {
       const auto& flow = flows_.at(pending_[i]);
-      const auto origin = flow.origin;
-      for (const auto* user : flow.users) Update(user, origin);
+      for (const auto* user : flow.users) {
+        Update(user, flow.origins);
+      }
     }
   }
 
-  void Update(const Var* value, Origin incoming) {
-    if (incoming.kind == OriginKind::Pending) return;
-    auto& current = flows_.at(value).origin;
-    if (current.kind == OriginKind::Unknown) return;
-    if (current.kind != OriginKind::Pending) {
-      if (current.root == incoming.root && current.kind == incoming.kind) return;
-      incoming = kUnknown;
+  void Update(const Var* value, const OriginAlternatives& incoming) {
+    if (flows_.at(value).origins.Join(incoming)) {
+      pending_.push_back(value);
     }
-    current = incoming;
-    pending_.push_back(value);
   }
 
   void Define(const VarPtr& variable) {
@@ -524,10 +561,12 @@ class RootInventory final : public IRVisitor {
     }
   }
 
-  Origin StorageOf(const Var* value) const {
+  const OriginAlternatives& StorageAlternativesOf(const Var* value) const {
     const auto found = flows_.find(value);
-    return found == flows_.end() ? kUnknown : found->second.origin;
+    return found == flows_.end() ? kUnknown : found->second.origins;
   }
+
+  Origin StorageOf(const Var* value) const { return StorageAlternativesOf(value).Singleton(); }
 
   const Var* LiveVar(const ExprPtr& expression) const {
     const auto value = AsVarLike(expression);
@@ -888,7 +927,7 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
         inventory =
             std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns, true);
       }
-      inventory->RetainIsolatedFresh(launch, tensors, isolated);
+      inventory->RetainIsolatedFresh(launch, tensors, isolated, /*allow_alternatives=*/true);
       if (isolated.empty()) return {};
     }
   }

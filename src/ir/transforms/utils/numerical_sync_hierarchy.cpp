@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/kind_traits.h"
 #include "src/ir/transforms/utils/numerical_sync_merge.h"
 #include "src/ir/transforms/utils/numerical_sync_phase.h"
 #include "src/ir/transforms/utils/rotating_sync_analysis.h"
@@ -33,6 +34,7 @@ using Ordinal = NumericalOrdinal;
 using Node = NumericalNode;
 using NodePtr = std::shared_ptr<const Node>;
 using Row = NumericalRow;
+using Effect = std::pair<const SyncSegment*, const SyncAccess*>;
 Ordinal Length(int64_t count, size_t sites) { return Ordinal(count) * sites; }
 int64_t Scope(const SyncSegment& segment) {
   if (!segment.original_loop) return 1;
@@ -172,10 +174,78 @@ std::optional<CollectiveSyncDomain> CollectiveDomain(const CompactSyncInput& inp
   proof.witness_columns.assign(witnesses.begin(), witnesses.end());
   return proof;
 }
+void CheckVisitOwnedFrame(const SyncSegment& region) {
+  const bool own_frame =
+      region.nested_frames.size() == 1 && region.nested_frames.front().loop == region.original_loop &&
+      region.nested_frames.front().count == region.count && region.reset_period == region.count;
+  // An ancestor may replay the same physical bytes after an inner reset.
+  CHECK(region.nested_frames.empty() || own_frame)
+      << "Visit-owned storage cannot be omitted across repeated or reset invocations";
+}
+
+bool OmitVisitOwnedDomain(const SyncSegment& region, const std::vector<Effect>& effects,
+                          CompactSyncBuilder& result) {
+  bool private_domain = true;
+  for (const auto& [segment, access] : effects) {
+    ++result.Diagnostics().interface_access_visits;
+    if (segment == &region) {
+      CHECK((!access->row_step && !access->column_step) || access->coordinate_frame == region.original_loop)
+          << "Visit-owned translation belongs to another occurrence frame";
+    } else if (segment->count) {
+      private_domain = false;
+    }
+  }
+  return private_domain;
+}
+
+// A translated crossing domain needs complete cuts at the actual access
+// endpoints. Keep the periodic analysis of each leaf intact and enumerate
+// only this bounded interface. The point at each cell origin then has the
+// exact same ordered access membership as every byte in that cell.
+constexpr size_t kMaxTranslatedInterfaceEntries = 4096;
+
+void InsertInterfaceCuts(const SyncSegment& segment, const SyncAccess& access, const SyncStorage& domain,
+                         std::set<int64_t>& rows, std::set<int64_t>& columns, size_t& remaining,
+                         CompactSyncBuilder& result) {
+  const bool moving = access.row_step || access.column_step;
+  const int64_t count = moving ? Scope(segment) : 1;
+  if (moving) {
+    const auto& loop = segment.original_loop;
+    CHECK(access.exact_footprint && loop && access.coordinate_frame == loop &&
+          As<ConstInt>(loop->start_) && As<ConstInt>(loop->stop_) && As<ConstInt>(loop->step_))
+        << "Visit-owned crossing selector requires exact geometry in a fixed source loop";
+    CHECK(count >= 0 && Ordinal(count) <= remaining)
+        << "Visit-owned crossing selector exceeds its translated endpoint budget";
+    remaining -= static_cast<size_t>(count);
+  }
+  for (int64_t visit = 0; visit < count; ++visit) {
+    if (moving) {
+      ++result.Diagnostics().interface_access_visits;
+    }
+    const Ordinal row = Ordinal(access.row) + Ordinal(visit) * access.row_step;
+    const Ordinal column = Ordinal(access.column) + Ordinal(visit) * access.column_step;
+    const Ordinal row_end = row + access.rows;
+    const Ordinal column_end = column + access.columns;
+    if (moving) {
+      CHECK(row >= 0 && row < row_end && row_end <= domain.rows && column >= 0 && column < column_end &&
+            column_end <= domain.columns)
+          << "Translated crossing selector rectangle exceeds the supplied physical domain";
+    } else {
+      CHECK(row_end >= std::numeric_limits<int64_t>::min() && row_end <= std::numeric_limits<int64_t>::max() &&
+            column_end >= std::numeric_limits<int64_t>::min() &&
+            column_end <= std::numeric_limits<int64_t>::max())
+          << "Stationary crossing selector endpoint exceeds its coordinate range";
+    }
+    rows.insert(static_cast<int64_t>(row));
+    rows.insert(static_cast<int64_t>(row_end));
+    columns.insert(static_cast<int64_t>(column));
+    columns.insert(static_cast<int64_t>(column_end));
+  }
+}
+
 std::vector<NumericalCell> InterfaceCells(CompactSyncBuilder& result, NumericalSyncHierarchy& hierarchy) {
   const auto& input = result.State().input;
   std::vector<bool> written(input.storage.size());
-  using Effect = std::pair<const SyncSegment*, const SyncAccess*>;
   std::map<size_t, std::vector<Effect>> effects;
   for (const auto& segment : input.segments)
     for (const auto& site : segment.sites)
@@ -192,37 +262,27 @@ std::vector<NumericalCell> InterfaceCells(CompactSyncBuilder& result, NumericalS
       hierarchy.collective_domains.emplace(storage, std::move(*proof));
     }
   }
-  std::map<size_t, size_t> private_owner;
+  std::map<size_t, size_t> visit_owner;
   for (size_t region = 0; region < result.State().segments.size(); ++region)
     for (const auto& [storage, certificate] : result.State().segments[region].visit_owned) {
       if (hierarchy.collective_domains.count(storage)) continue;
-      const auto [owner, inserted] = private_owner.emplace(storage, region);
-      CHECK(inserted || owner->second == region)
-          << "Visit-owned storage has multiple region owners; cross-reset selector export unavailable";
+      CheckVisitOwnedFrame(input.segments[region]);
+      // One candidate owner is sufficient to decide whether any sibling
+      // touches the domain and thus requires materialized interface cells.
+      visit_owner.try_emplace(storage, region);
     }
   std::vector<NumericalCell> cells;
+  size_t remaining_endpoints = kMaxTranslatedInterfaceEntries;
+  size_t remaining_cells = kMaxTranslatedInterfaceEntries;
   for (const auto& [storage, domain_effects] : effects) {
     if (const auto proof = hierarchy.collective_domains.find(storage);
         proof != hierarchy.collective_domains.end()) {
       for (auto column : proof->second.witness_columns) cells.push_back({storage, 0, 0, column});
       continue;
     }
-    if (const auto owner = private_owner.find(storage); owner != private_owner.end()) {
-      const auto& region = input.segments[owner->second];
-      const bool own_frame =
-          region.nested_frames.size() == 1 && region.nested_frames.front().loop == region.original_loop &&
-          region.nested_frames.front().count == region.count && region.reset_period == region.count;
-      // A leaf's own ordinal frame is not an enclosing replay. No ancestor,
-      // including a singleton ancestor, may borrow this visit-local proof.
-      CHECK(region.nested_frames.empty() || own_frame)
-          << "Visit-owned storage cannot be omitted across repeated or reset invocations";
-      for (const auto& [segment, access] : domain_effects) {
-        ++result.Diagnostics().interface_access_visits;
-        CHECK(segment == &region)
-            << "Visit-owned storage has an outside read or write; crossing selector export unavailable";
-        CHECK((!access->row_step && !access->column_step) || access->coordinate_frame == region.original_loop)
-            << "Visit-owned translation belongs to another occurrence frame";
-      }
+    const auto owner = visit_owner.find(storage);
+    const bool visit_owned = owner != visit_owner.end();
+    if (visit_owned && OmitVisitOwnedDomain(input.segments[owner->second], domain_effects, result)) {
       ++result.Diagnostics().omitted_bridge_domains;
       continue;
     }
@@ -235,12 +295,10 @@ std::vector<NumericalCell> InterfaceCells(CompactSyncBuilder& result, NumericalS
       const auto& access = *pointer;
       if (!segment->count) continue;
       const auto count = Scope(*segment);
-      CHECK(!access.row_step && !access.column_step)
+      CHECK((!access.row_step && !access.column_step) || visit_owned)
           << "Moving geometry sharing a written regional domain lacks a complete selector partition";
-      rows.insert(access.row);
-      rows.insert(access.row + access.rows);
-      columns.insert(access.column);
-      columns.insert(access.column + access.columns);
+      InsertInterfaceCuts(*segment, access, input.storage[storage], rows, columns, remaining_endpoints,
+                          result);
       const int64_t banks = input.storage[storage].slot_count;
       const int64_t period = banks / std::gcd(access.slot_step, banks);
       // Explicit complete-interface output work. Enumerate visited physical
@@ -249,6 +307,12 @@ std::vector<NumericalCell> InterfaceCells(CompactSyncBuilder& result, NumericalS
         ++result.Diagnostics().interface_slot_visits;
         slots.insert(Mod(Ordinal(access.slot_first) + Ordinal(visit) * access.slot_step, banks));
       }
+    }
+    if (visit_owned && !slots.empty()) {
+      const auto entries = Ordinal(slots.size()) * (rows.size() - 1) * (columns.size() - 1);
+      CHECK(entries <= remaining_cells)
+          << "Visit-owned crossing selector exceeds its storage cell budget";
+      remaining_cells -= static_cast<size_t>(entries);
     }
     std::vector<int64_t> r(rows.begin(), rows.end()), c(columns.begin(), columns.end());
     for (int64_t slot : slots)

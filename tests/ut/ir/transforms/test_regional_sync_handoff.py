@@ -17,6 +17,7 @@ from .sync_closed_command_oracle import ClosedCommands, check_closed_commands, o
 from .sync_matmul_oracle import sequence_stmts
 from .test_closed_prefix_sync import Services, ci
 from .test_tilelang_gemm_sync import (
+    MultiSlotClosedCommands,
     aic_function,
     jit_tilelang_gate_up_seq_gemm,
     lower_jit,
@@ -371,17 +372,45 @@ def test_gate_up_entries_retain_distinct_storage_obligations():
     original = aic_function(
         lower_jit(jit_tilelang_gate_up_seq_gemm, [(shape, torch.float16) for shape in shapes])
     )
-    # Each worker has one admitted task. The gate has no predecessor
-    # store, whereas up can overwrite that store's accumulator bytes.
+    # Within one task, the up initialization overwrites the accumulator
+    # read by the gate store. Automatic discovery can keep both in one window.
     worker = specialize_launch_bounds(original, block_idx=0, block_num=8)
     with passes.PassContext([], autosync_policy="conservative_prefix"):
         result = testing.analyze_conservative_sync(worker, automatic_children=True)
-    gate, up = [child for child in result["children"] if not child["may_skip"]]
-    assert gate["entry_qualified"] and up["entry_qualified"]
-    fix = 1 << int(ir.PipeType.FIX)
-    assert all((row["pending_mask"] & fix) == 0 for row in gate["entry_uses"])
-    assert any((row["pending_mask"] & fix) != 0 for row in up["entry_uses"])
-    assert gate["exit_effects"] and up["exit_effects"]
+    (window,) = [attempt["mathematics"] for attempt in result["child_attempts"] if attempt["child"]]
+    regions = window.describe()["regions"]
+
+    def first_visits(operation):
+        return [
+            (region, 0, site)
+            for region, body in enumerate(regions)
+            for site, payload in enumerate(body["sites"])
+            if payload["original"].op.name == opname(operation)
+        ]
+
+    gate_store, _ = first_visits("buffer.store")
+    _, up_init = first_visits("buffer.matmul")
+    assert window.precedes(gate_store, True, up_init, False)
+
+    # Request the original children separately to exercise the parent handoff.
+    # Disjoint GM inputs let the first up load proceed while the store is live.
+    task = next(stmt for stmt in sequence_stmts(worker.body) if isinstance(stmt, ir.ForStmt))
+    gate, up = [stmt for stmt in sequence_stmts(task.body) if isinstance(stmt, ir.ForStmt)]
+    program = ir.Program([worker], worker.name, worker.span)
+    with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
+        children = passes.prepare_eventful_sync_children(worker, [gate, up])
+        logical = passes.insert_sync(eventful_children=children)(program)
+        assert logical[worker.name].attrs["autosync_retained_child_count"] == 2
+        physical = passes.lower_sync()(passes.optimize_sync()(ir.deserialize(ir.serialize(logical))))
+    replay = MultiSlotClosedCommands(physical[worker.name], {}, range(8), {i: i << 21 for i in range(5)})
+    order = replay.run()
+    gate_store, _ = [i for i, (call, *_) in enumerate(replay.calls) if call.op.name == opname("buffer.store")]
+    _, up_init = [i for i, (call, *_) in enumerate(replay.calls) if call.op.name == opname("buffer.matmul")]
+    up_load = gate_store + 1
+    assert replay.calls[up_load][0].op.name == opname("buffer.load")
+    assert replay.payloads[gate_store][2] & replay.payloads[up_init][3]
+    assert (("payload", gate_store, "C"), ("payload", up_init, "I")) in order
+    assert (("payload", gate_store, "C"), ("payload", up_load, "I")) not in order
 
 
 @pytest.mark.parametrize("visits", [3, 16384])

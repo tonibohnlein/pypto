@@ -41,6 +41,36 @@ there is no preceding reader. The physical consumer rechecks this token
 structure and derives matching activation guards before allocating a consuming
 event.
 
+At a retained child exit, the first following overwrite in a straight-line
+parent can use a completion token yielded by the final visit of a proven
+nonempty counted loop. The token records the last source
+access that reads the overwritten bytes, so a later store to disjoint bytes can
+remain in flight. The parent replays its hazards with this narrower prefix,
+including any dependencies the earlier wait had provided through another pipe.
+If the read may be skipped, the byte overlap is unresolved, or the narrower
+prefix leaves another hazard uncovered, the parent keeps its conservative
+services. Physical lowering rechecks the record and wait cuts. Sibling
+transfers reuse a directional ID only when an intervening reverse acquire
+orders consumption before the next publication.
+
+When two fixed-count child regions touch the same storage, a write private to
+one visit of the first child may still matter at the second child's entry.
+For a qualified moving rectangle the numerical composer partitions the shared
+storage at its row and column endpoints across the original visits and slots.
+Every point in one cell has the same access membership. The composer uses the
+children's first and last readers and writers on these cells to derive crossing
+demands. Bounds on endpoint enumeration and cell count limit analysis work.
+Exceeding either bound declines this proof. The emitted payload loops keep
+their original trip counts.
+
+GM accesses within one invocation may share a worker-dependent origin, such as
+a tile column computed with the remainder of the block index. The importer
+checks each original address against its allocation and compares the common
+translation across accesses to the same storage. Their relative windows then
+suffice to derive demand. A physical point query restores the translation for
+the supplied worker and scalar arguments. Potential aliases between different GM
+formals remain subject to the caller's alias contract.
+
 ## OptimizeSync
 
 Optimization verifies token schemas, execution ownership and lexical SSA uses.

@@ -88,7 +88,7 @@ class FreshChildTokens : public IRMutator {
 class Insert : public IRMutator {
  public:
   Insert(const ConservativeSyncAnalysis& analysis, const std::vector<EarlierReaderRelease>& releases,
-         bool use_consumer_prefixes, bool use_reader_boundary)
+         bool use_consumer_prefixes, bool use_reader_boundary, bool use_retained_reader_exits)
       : names_(analysis.Function()) {
     // Build the full replacement inventory first. Ordinary services use
     // the consumer's current cut. A certified eager service runs in its
@@ -105,6 +105,18 @@ class Insert : public IRMutator {
     const auto& alternate = analysis.ConsumerPrefixes();
     const auto& sites = use_consumer_prefixes && alternate ? *alternate : analysis.Sites();
     const auto& reader_boundary = analysis.ReaderBoundary();
+    // Every selected result must refer to the very same freshly named child
+    // recipe that will be spliced into the parent. Reuse one fresh recipe per
+    // child even when more than one directional use is exported.
+    std::map<const ForStmt*, StmtPtr> recipes;
+    std::map<const ForStmt*, const EventfulSyncChild*> eventful;
+    if (use_retained_reader_exits) {
+      for (const auto& entry : analysis.ChildEntries()) {
+        if (entry.eventful && !entry.IsSubblockSlice()) {
+          eventful.emplace(entry.scope.get(), entry.eventful.get());
+        }
+      }
+    }
     std::unordered_set<const Stmt*> restored_local_services;
     if (use_reader_boundary) {
       for (const auto& cut : reader_boundary.restore_local_services) {
@@ -140,11 +152,30 @@ class Insert : public IRMutator {
         continue;
       }
       const auto destination = site.pipe;
+      const auto exit = use_retained_reader_exits ? site.retained_reader_exit : std::nullopt;
+      StmtPtr exit_wait;
+      if (exit) {
+        const auto child = exit->child.get();
+        auto [recipe, inserted] = recipes.try_emplace(child);
+        if (inserted) {
+          recipe->second = FreshChildTokens(names_).VisitStmt(eventful.at(child)->LogicalRecipe());
+        }
+        auto loop = As<ForStmt>(recipe->second);
+        if (const auto seq = As<SeqStmts>(recipe->second); seq && !seq->stmts_.empty()) {
+          loop = As<ForStmt>(seq->stmts_.back());
+        }
+        INTERNAL_CHECK(loop && exit->result < loop->return_vars_.size())
+            << "Internal error: a retained reader export has no corresponding fresh completion result";
+        std::vector<StmtPtr> commands;
+        Wait(loop->return_vars_[exit->result], destination, commands, site.cut->span_);
+        exit_wait = commands.front();
+      }
       std::vector<std::pair<PipeType, PipeType>> services;
       for (const auto source : site.source_pipes) {
         if (use_reader_boundary && site.cut == reader_boundary.overwrite && source == reader_boundary.source) {
           continue;
         }
+        if (exit && source == exit->source) continue;
         if (site.loop_entry && IsPhaseOnly(*site.loop_entry, source)) continue;
         services.emplace_back(source, destination);
       }
@@ -168,7 +199,7 @@ class Insert : public IRMutator {
                                                       std::nullopt, std::vector<VarPtr>{}, span);
         capture = capture ? SeqStmts::Flatten({capture, guarded}, span) : StmtPtr(guarded);
       }
-      Wrap(site.cut, services, nullptr, post, phased, capture, wait == waits.end() ? nullptr : wait->second,
+      Wrap(site.cut, services, nullptr, post, phased, capture, wait == waits.end() ? exit_wait : wait->second,
            site.guarded_services);
     }
     for (const auto& entry : analysis.ChildEntries()) {
@@ -205,8 +236,10 @@ class Insert : public IRMutator {
         continue;
       }
 
-      auto recipe = entry.eventful ? FreshChildTokens(names_).VisitStmt(entry.eventful->LogicalRecipe())
-                                   : StmtPtr(entry.scope);
+      const auto reused = recipes.find(entry.scope.get());
+      auto recipe = reused != recipes.end() ? reused->second
+                    : entry.eventful ? FreshChildTokens(names_).VisitStmt(entry.eventful->LogicalRecipe())
+                                     : StmtPtr(entry.scope);
       if (entry.first_visit && entry.eventful) {
         if (const auto marked = As<ForStmt>(recipe); marked && marked->HasAttr(kClosedSyncChildAttr)) {
           auto updated = std::make_shared<ForStmt>(*marked);
@@ -380,9 +413,11 @@ class Insert : public IRMutator {
 
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
                                        const std::vector<EarlierReaderRelease>& releases,
-                                       bool use_consumer_prefixes, bool use_reader_boundary) {
-  auto result = Insert(analysis, releases, use_consumer_prefixes, use_reader_boundary)
-                    .VisitFunction(analysis.Function());
+                                       bool use_consumer_prefixes, bool use_reader_boundary,
+                                       bool use_retained_reader_exits) {
+  auto result =
+      Insert(analysis, releases, use_consumer_prefixes, use_reader_boundary, use_retained_reader_exits)
+          .VisitFunction(analysis.Function());
   if (use_reader_boundary) {
     result = ExportRegionalReaderBoundary(result, analysis.ReaderBoundary());
     if (!result) {
@@ -391,6 +426,9 @@ FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
   }
   CheckLogicalSync(result);
   auto reported = std::make_shared<Function>(*result);
+  if (use_retained_reader_exits) {
+    reported->attrs_.emplace_back(kRetainedReaderExports, true);
+  }
   reported->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string("conservative_prefix"));
   reported->attrs_.emplace_back(kAttrAutosyncAccessPrecision, std::string("qualified_storage_enclosures"));
   reported->attrs_.emplace_back(kAttrAutosyncRealizationOrder, std::string("preserves_selected_token_order"));

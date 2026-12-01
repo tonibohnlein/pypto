@@ -16,13 +16,36 @@ This page defines the design baseline for the branch. **Implemented** describes 
 
 ## From accesses to an executable plan
 
-Ordinary placed Buffer leaves try exact demand with either GM alias policy. Caller evidence determines which pairs of tensor arguments can overlap. With unknown relative base addresses, a single schedule must satisfy the union of the conflicts possible across those placements. Accesses through one argument retain their relative byte offsets. When the exact analysis cannot represent the effects or the target cannot realize its plan, the selected fallback policy governs the next attempt. [Exact import and regional fallback](../passes/59-realize_sync.md)
+Ordinary placed Buffer leaves try exact demand with either GM alias policy. The importer requires a scalar range when it uses that argument as an address coordinate or a dynamic allocation extent. Caller evidence determines which pairs of tensor arguments can overlap. With unknown relative base addresses, a single schedule must satisfy the union of the conflicts possible across those placements. Accesses through one argument retain their relative byte offsets. When the exact analysis cannot represent the effects or the target cannot realize its plan, the selected fallback policy governs the next attempt. [Exact import and regional fallback](../passes/59-realize_sync.md)
 
 1. **Construct demands.** For each admitted execution, an earlier conflicting access must complete before the later payload issues. Conflicts include read-after-write, write-after-read and write-after-write on overlapping physical bytes, subject to the selected native guarantees. Include supplied ordering constraints. The exact route reduces demands relative to its admitted access model and native order. The conservative route propagates possible outstanding accesses and guaranteed deliveries across branches and loop backedges, including the zero-trip path.
 2. **Choose captures and waits.** A logical completion token can serve several consumers. A pipe-prefix record captures the work issued on its pipe up to that cut and the completions already acquired there. The consumer must receive the required prefix before its first conflicting issue. An earlier capture can free later independent producers, but every subsequent consumer that relied on the original prefix still needs its prerequisite. A same-pipe hazard may require a local barrier.
 3. **Allocate and emit.** A hardware wait consumes a publication. Reuse of an event ID requires the previous consumption to precede the next publication on that direction and execution instance. Account for native reservations, generated reverse acknowledgments, skipped visits and invocation closure. A repair that adds order or guarded commands needs a new feasibility check. Ownership is transactional on refusal. In per-function mode PTOAS may still run with insertion enabled and skip explicitly synchronized functions. [Physical realization](15-physical-demand-realization.md) · [RealizeSync](../passes/59-realize_sync.md)
 
 **Implemented routes.** The public token route uses `InsertSync → OptimizeSync → LowerSync`. The ordinary-leaf driver shared with `RealizeSync` exports the first valid logical plan independently of event capacity. Both entry points use the same initial payload and caller evidence. Lowering interprets the actual tokens and performs physical planning. The fused driver can try a permitted replacement after a binding refusal, while preserving the earlier analysis and reporting the failed stage. Peer planning also has a finite route that allocates directly and a structured route that exports logical prefixes. A change to storage, native variant, payload order, control or target invalidates any proof that depends on it. [Logical stages](../passes/60-logical_sync_pipeline.md) · [Peer planning](../../../../src/ir/transforms/utils/peer_local_plan.cpp)
+
+The exact local chain route covers an AIV leaf with one sequential,
+constant-trip payload loop. Its body is straight-line or runs only on a suffix
+selected by comparing the original induction variable with a ready invariant
+threshold. Each payload has one exact stationary Vec byte interval. At every
+adjacent pair, including the end-to-start edge across visits, the intervals
+overlap, at least one access writes, and the endpoints use different pipes.
+Every such pair requires completion before the next issue. Since these edges
+already order every pair of executed payloads, any possible GM conflict is
+transitive. This proof leaves original DMA operations and their readiness and
+native contracts in place. It supplies demand families and local byte
+witnesses. GM point selectors remain unavailable on this route.
+
+`InsertSync` exports one current-cut record and wait for each demand family.
+The loop-back pair is active only when the preceding visit exists and ran the
+body. The `exact_local_chain` policy marker selects the current-cut token
+binder after serialization. It checks the actual token uses, native resources,
+and event reuse. When the handoffs form a pipe cycle, each consuming wait
+precedes the next publication on that same pipe. The verified suffix and
+history guards extend this order across visits, so one directional bank per
+static pair suffices without a return acknowledgment. A binding refusal leaves
+the original demand certificate available in the audit.
+[Analysis and export](../../../../src/ir/transforms/utils/exact_sync_chain.cpp)
 
 For a qualified nested A2/A3 vector loop, the parent can request the last reader
 of a fixed local byte slot on one pipe before an overwrite from a different

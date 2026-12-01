@@ -20,10 +20,12 @@ from .ir import (
     BufferAccess,
     BufferResultBehavior,
     Call,
+    EvalStmt,
     Expr,
     ForStmt,
     Function,
     FunctionType,
+    IfStmt,
     OpIRStage,
     PipeType,
     Program,
@@ -434,12 +436,25 @@ class SyncInvocationAnalysis:
         """Inspect exhaustive disjoint cases and construction work."""
         ...
 
+class ExactSyncChainDemand(TypedDict):
+    source: EvalStmt
+    target: EvalStmt
+    source_pipe: PipeType
+    target_pipe: PipeType
+    distance: int
+    conflicting_bytes: tuple[int, int]
+
+class ExactSyncChainAnalysis(TypedDict):
+    loop: ForStmt
+    activation: IfStmt | None
+    demands: list[ExactSyncChainDemand]
+
 class OrdinarySyncAttempt(TypedDict):
     candidate: str
     stage: str
     reason: str
     logical: Function | None
-    mathematics: CompactSyncAnalysis | SyncInvocationAnalysis | None
+    mathematics: CompactSyncAnalysis | SyncInvocationAnalysis | ExactSyncChainAnalysis | None
 
 class OrdinarySyncReport(TypedDict):
     function: Function | None

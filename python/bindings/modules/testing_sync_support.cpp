@@ -901,6 +901,28 @@ std::optional<PointBoundary> BoundarySlot(const CompactSyncView& view, size_t st
     r = static_cast<int64_t>(row_shift);
     c = static_cast<int64_t>(column_shift);
   }
+  if (const auto& translation = domain.invocation_translation) {
+    auto bind_terms = [&](const ir::sync::SyncTranslation& terms, int64_t shift) -> std::optional<int64_t> {
+      for (const auto& [node, coefficient] : terms) {
+        const auto value =
+            EvaluateSyncCoordinate(*translation->program, node, {}, parameters, block_index);
+        if (!value) {
+          return std::nullopt;
+        }
+        const auto sum = __int128(shift) + __int128(coefficient) * *value;
+        if (sum < 0 || sum > std::numeric_limits<int64_t>::max()) {
+          return std::nullopt;
+        }
+        shift = static_cast<int64_t>(sum);
+      }
+      return shift;
+    };
+    r = bind_terms(translation->row_terms, *r);
+    c = bind_terms(translation->column_terms, *c);
+    if (!r || !c) {
+      return std::nullopt;
+    }
+  }
   if (row < *r || column < *c) return PointBoundary{};
   if (view.State().hierarchy && view.State().input.region_tree) {
     const auto& index = view.State().storage_access_index.at(storage);

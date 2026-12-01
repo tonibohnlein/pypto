@@ -541,6 +541,16 @@ def translate_access_description(description, parameters, block_index):
                     assert block_index is not None
                     row += domain["row_block"] * (block_index - domain.get("block_origin", 0))
                     col += domain["column_block"] * (block_index - domain.get("block_origin", 0))
+                if translation := domain.get("invocation_translation"):
+                    env = {"__block_index__": block_index}
+                    row += sum(
+                        coefficient * external_coordinate(description, translation, node, env, parameters)
+                        for node, coefficient in translation["row_terms"].items()
+                    )
+                    col += sum(
+                        coefficient * external_coordinate(description, translation, node, env, parameters)
+                        for node, coefficient in translation["column_terms"].items()
+                    )
                 accesses.append((aid, write, row, col, dr, dc, rows, cols, after_first))
             site["accesses"] = accesses
 

@@ -91,7 +91,9 @@ std::optional<VisitOwnedStorage> VisitOwnership(const SyncStorage& storage,
   for (const auto& [site, pointer] : accesses) {
     const auto& access = *pointer;
     CHECK(access.row_step == proof.row_step && access.column_step == proof.column_step)
-        << "Visit-owned storage requires common translation across every read and write";
+        << "Visit-owned storage requires common translation across every read and write in " << storage.name
+        << ": first step (" << proof.row_step << ", " << proof.column_step << "), site " << site
+        << " step (" << access.row_step << ", " << access.column_step << ")";
     CHECK(access.row >= 0 && access.column >= 0 && access.rows > 0 && access.columns > 0 &&
           Wide(access.row) + access.rows <= storage.rows &&
           Wide(access.column) + access.columns <= storage.columns)
