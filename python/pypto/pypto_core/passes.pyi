@@ -313,6 +313,8 @@ class PassContext:
         enable_buffer_ir: bool = True,
         enable_software_pipeline: bool = False,
         report_hardware_loops: bool = False,
+        *,
+        _backend: Backend | None = None,
     ) -> None:
         """Create a PassContext with instruments and pass configuration (incl. memory planner).
 
@@ -332,6 +334,10 @@ class PassContext:
         ``enable_software_pipeline`` uses explicit prefetch and rotating slots for
         eligible pipeline loops. It requires ``PYPTO`` memory planning and cannot
         be combined with ``enable_buffer_ir``. The default keeps unroll lowering.
+
+        ``_backend`` is the compiler's binding to the configured target.
+        Nested contexts inherit the binding while active. Standalone contexts
+        look up the process configuration when queried.
         """
         ...
 
@@ -355,11 +361,14 @@ class PassContext:
         ...
 
     def get_backend(self) -> Backend:
-        """Return the configured backend; raise ValueError when none is configured."""
+        """Return the context's backend or the process-configured backend.
+
+        Raise ValueError if neither is available.
+        """
         ...
 
     def try_get_backend(self) -> Backend | None:
-        """Return the configured backend, or None if no target has been selected."""
+        """Return the context's backend or the process-configured backend, if available."""
         ...
 
     def get_memory_planner(self) -> MemoryPlanner:

@@ -378,20 +378,22 @@ void BindPass(nb::module_& m) {
                           "verification and the diagnostic channel (warnings + performance\n"
                           "hints) for PassPipeline.")
       .def(nb::init<std::vector<PassInstrumentPtr>, VerificationLevel, DiagnosticPhase, DiagnosticCheckSet,
-                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool>(),
+                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, const backend::Backend*>(),
            nb::arg("instruments"), nb::arg("verification_level") = VerificationLevel::Basic,
            nb::arg("diagnostic_phase") = DiagnosticPhase::PrePipeline,
            nb::arg("disabled_diagnostics") = DiagnosticCheckSet{DiagnosticCheck::UnusedControlFlowResult},
            nb::arg("memory_planner") = MemoryPlanner::PyPTO,
            nb::arg("enable_pypto_l0c_double_buffer") = false, nb::arg("runtime") = kDefaultRuntimeKind,
            nb::arg("enable_buffer_ir") = true, nb::arg("enable_software_pipeline") = false,
-           nb::arg("report_hardware_loops") = false,
+           nb::arg("report_hardware_loops") = false, nb::kw_only(), nb::arg("_backend").none() = nb::none(),
+           nb::keep_alive<1, 12>(),
            "Create a PassContext with instruments, verification level, diagnostic phase gate, "
            "optional disabled diagnostic checks, memory planner selection, the stored legacy "
            "L0C double-buffer compatibility flag, the target Simpler runtime ABI, and default-on "
            "whole-kernel Buffer IR selection, plus software pipeline opt-in. Automatic dbC remains disabled "
            "for PyPTO and DSA-RP; "
-           "PTOAS retains its existing selection regardless of the flag")
+           "PTOAS retains its existing selection regardless of the flag. The compiler binds the configured "
+           "target for this context and its nested contexts through _backend.")
       .def(
           "__enter__",
           [](PassContext& self) -> PassContext& {
@@ -407,12 +409,10 @@ void BindPass(nb::module_& m) {
       .def("get_disabled_diagnostics", &PassContext::GetDisabledDiagnostics,
            "Get the diagnostic checks suppressed by this context")
       .def("get_instruments", &PassContext::GetInstruments, "Get the instruments registered on this context")
-      .def(
-          "get_backend", [](const PassContext& ctx) -> const backend::Backend* { return ctx.GetBackend(); },
-          nb::rv_policy::reference,
-          "Get the configured backend for operator queries; does not bind a new target")
+      .def("get_backend", &PassContext::GetBackend, nb::rv_policy::reference,
+           "Get the context's backend or the process-configured backend")
       .def("try_get_backend", &PassContext::TryGetBackend, nb::rv_policy::reference,
-           "Get the configured backend, or None if no target has been selected")
+           "Get the context's backend or the process-configured backend, or None if neither exists")
       .def("get_memory_planner", &PassContext::GetMemoryPlanner,
            "Get the memory planner selection for this context")
       .def("get_enable_pypto_l0c_double_buffer", &PassContext::GetEnablePyptoL0cDoubleBuffer,
