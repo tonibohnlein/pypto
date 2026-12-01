@@ -111,8 +111,13 @@ set(PYPTO_SOURCES
 
     # IR - Core
     src/ir/transforms/utils/finite_sync_analysis.cpp
+    src/ir/transforms/utils/finite_vec_activation_guard.cpp
+    src/ir/transforms/utils/finite_vec_token_binding.cpp
+    src/ir/transforms/utils/exact_finite_vec_sync.cpp
+    src/ir/transforms/utils/exact_finite_vec_export.cpp
     src/ir/transforms/utils/exact_sync_chain.cpp
     src/ir/transforms/utils/exact_structured_sync_chain.cpp
+    src/ir/transforms/utils/compact_structured_chain.cpp
     src/ir/transforms/utils/sync_chain_recurrence.cpp
     src/ir/transforms/utils/compact_sync_analysis.cpp
     src/ir/transforms/utils/conservative_sync_completion.cpp

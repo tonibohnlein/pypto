@@ -97,6 +97,9 @@ def point_chain(shape, *, disjoint=False, extra_reader=False):
             body.extend([ir.AssignStmt(shadow, literal(0), span), guard(shared, limit, load_id(0))])
         elif shape == "guarded_lookup":
             body.append(loop(guard(visit, limit, load_id(visit), get_row, *transfer)))
+        elif shape == "holey_lookup":
+            parity = ir.FloorMod(visit, literal(2), index, span)
+            body.append(loop(guard(parity, limit, load_id(visit), get_row, *transfer)))
         elif shape == "data_guarded_lookup":
             length, get_length = read("length")
             active = guard(literal(0), ir.Cast(length, index, span), load_id(visit), get_row, *transfer)
@@ -165,6 +168,63 @@ def test_exact_demand_for_optional_point_dma_chains(shape):
                 assert payload_count == 2 * limit + 4 * (limit // 2)
             for source, target in combinations(range(payload_count), 2):
                 assert (("payload", source, "C"), ("payload", target, "I")) in observed
+
+
+class OrderedPhysicalCommands(ClosedCommands):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.tape = []
+
+    def physical(self, call):
+        name = call.op.name
+        # The archived emitter leaves the terminal drain to its caller.
+        if name != "system.bar_all":
+            self.tape.append((name, tuple(sorted(call.kwargs.items()))))
+        super().physical(call)
+
+    def payload(self, call, env):
+        previous = len(self.payloads)
+        super().payload(call, env)
+        self.tape.extend(self.payloads[previous:])
+
+
+@pytest.mark.parametrize(
+    ("shape", "compact"),
+    [
+        ("lookup_then_loop", True),
+        ("guarded_lookup", True),
+        ("data_guarded_lookup", True),
+        ("holey_lookup", False),
+    ],
+)
+def test_physical_chain_compaction_preserves_the_ordered_tape(shape, compact):
+    program = point_chain(shape)
+    with passes.PassContext([], enable_pypto_autosync=True):
+        logical = passes.insert_sync()(program).get_function("worker")
+        bound = testing.audit_ordinary_sync(program, "worker", bind_physical=True, eligible_ids=[2])
+    assert bound["attempts"][-1]["candidate"] == "exact structured chain", bound["attempts"]
+    assert bound["attempts"][-1]["stage"] == "ready", bound["attempts"]
+    original = testing.emit_closed_prefix_sync_plan(
+        logical,
+        testing.freeze_closed_prefix_sync_plan(logical, eligible_ids=[2], complete_invocation=True),
+        eligible_ids=[2],
+        complete_invocation=True,
+    )
+    assert "sync_history_" in ir.python_print(original)
+    assert ("sync_history_" not in ir.python_print(bound["function"])) == compact
+    for limit in (-1, 0, 1, 2, 4, (1 << 63) - 1):
+        for invert in (False, True) if shape == "data_guarded_lookup" else (False,):
+            memory = row_inputs()
+            if invert:
+                # Flip which chunks end in a scalar read or a store, including the final chunk.
+                for byte in range(32):
+                    memory["gm", byte] ^= 1
+            before = OrderedPhysicalCommands(original, {3: limit}, [2], scalar_memory=memory)
+            after = OrderedPhysicalCommands(bound["function"], {3: limit}, [2], scalar_memory=memory)
+            before.run()
+            after.run()
+            assert before.tape == after.tape
+            assert before.scalar_memory == after.scalar_memory
 
 
 def test_shared_operand_cannot_outlive_lexical_binding():

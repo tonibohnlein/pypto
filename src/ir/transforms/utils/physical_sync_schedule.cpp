@@ -43,21 +43,30 @@ namespace pypto::ir::sync {
 namespace physical {
 using Family = PhysicalSyncFamily;
 using AbsentLoops = std::map<const ForStmt*, Intervals>;
+struct AbsentBranchArms {
+  Intervals then_arm, else_arm;
+};
+using AbsentBranches = std::map<const IfStmt*, AbsentBranchArms>;
+
+void AppendCaseInterval(Intervals& ranges, std::pair<int64_t, int64_t> blocks) {
+  // Supplied invocation cases are sorted and disjoint.
+  if (!ranges.empty() && ranges.back().second + 1 == blocks.first) {
+    ranges.back().second = blocks.second;
+  } else {
+    ranges.push_back(blocks);
+  }
+}
+
 void RetainAbsentLoops(const SyncRegion& region, std::pair<int64_t, int64_t> blocks, AbsentLoops& absent) {
   if (region.repetition && !region.repetition->count) {
-    auto& ranges = absent[region.repetition->loop.get()];
-    // Cases arrive in increasing order; retain a normalized union without
-    // visiting any dynamic occurrence or the body of an absent loop.
-    if (!ranges.empty() && ranges.back().second + 1 == blocks.first)
-      ranges.back().second = blocks.second;
-    else
-      ranges.push_back(blocks);
+    AppendCaseInterval(absent[region.repetition->loop.get()], blocks);
     return;
   }
   for (const auto& child : region.children) RetainAbsentLoops(child, blocks, absent);
 }
 class CutDomains : public IRVisitor {
   const AbsentLoops& absent_;
+  const AbsentBranches& branches_;
   CutInventory& cuts_;
   Intervals domain_;
   PhysicalSyncRealization& work_;
@@ -89,23 +98,47 @@ class CutDomains : public IRVisitor {
   }
   void VisitStmt_(const AssignStmtPtr& statement) override { QualifyCut(As<Call>(statement->value_)); }
   void VisitStmt_(const IfStmtPtr& branch) override {
+    const auto found = branches_.find(branch.get());
+    const auto saved = domain_;
+    auto visit = [&](const StmtPtr& body, const Intervals& absent) {
+      work_.cut_domain_interval_visits += saved.size() + absent.size();
+      domain_ = SubtractIntervals(saved, absent);
+      VisitStmt(body);
+    };
     ++conditional_depth_;
-    VisitStmt(branch->then_body_);
-    if (branch->else_body_) VisitStmt(*branch->else_body_);
+    if (found == branches_.end()) {
+      VisitStmt(branch->then_body_);
+      if (branch->else_body_) {
+        VisitStmt(*branch->else_body_);
+      }
+    } else {
+      // The importer proved these whole cases select a specific original
+      // arm. Coordinates without such a proof remain possible in both arms.
+      visit(branch->then_body_, found->second.then_arm);
+      if (branch->else_body_) {
+        visit(*branch->else_body_, found->second.else_arm);
+      }
+    }
     --conditional_depth_;
+    domain_ = saved;
   }
   void VisitStmt_(const EvalStmtPtr& statement) override { QualifyCut(As<Call>(statement->expr_)); }
   void QualifyCut(const CallPtr& call) {
     if (auto found = cuts_.find(call.get()); found != cuts_.end()) {
       work_.cut_domain_interval_visits += domain_.size();
-      found->second->domain = domain_;
       // A branch could correlate a loop digit with the launch coordinate.
       // Without that branch, literal-bound IV domains are identical in every
       // launch case that reaches this cut. Do not infer this from sample runs.
       auto& cut = *found->second;
       if (!cut.predicate_scope) {
+        cut.domain = domain_;
         cut.predicate_scope = scope_;
       } else {
+        // The initialized/continuation macro can share one command cut.
+        // Its active launches are the union over every original anchor.
+        auto missing = SubtractIntervals(domain_, cut.domain);
+        cut.domain.insert(cut.domain.end(), missing.begin(), missing.end());
+        std::sort(cut.domain.begin(), cut.domain.end());
         // Repeated static anchors can only use coordinates ready at every use.
         auto& ready = cut.predicate_scope->ready;
         for (auto it = ready.begin(); it != ready.end();) {
@@ -133,9 +166,11 @@ class CutDomains : public IRVisitor {
   }
 
  public:
-  CutDomains(const FunctionPtr& owner, const AbsentLoops& absent, CutInventory& cuts,
-             std::pair<int64_t, int64_t> blocks, PhysicalSyncRealization& work, ExprPtr coordinate = nullptr)
-      : absent_(absent), cuts_(cuts), domain_{blocks}, work_(work), scope_{owner, nullptr, {}} {
+  CutDomains(const FunctionPtr& owner, const AbsentLoops& absent, const AbsentBranches& branches,
+             CutInventory& cuts, std::pair<int64_t, int64_t> blocks, PhysicalSyncRealization& work,
+             ExprPtr coordinate = nullptr)
+      : absent_(absent), branches_(branches), cuts_(cuts), domain_{blocks},
+        work_(work), scope_{owner, nullptr, {}} {
     auto entry = std::make_shared<std::set<const Var*>>();
     for (const auto& parameter : owner->params_) {
       const auto type = As<ScalarType>(parameter->GetType());
@@ -2644,15 +2679,23 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
   auto& work = *schedule.cases.front().work;
   CutInventory domains;
   AbsentLoops absent;
-  for (const auto& c : schedule.cases)
-    if (c.input->region_tree)
-      RetainAbsentLoops(*c.input->region_tree, c.input->block_bounds.value_or(blocks), absent);
+  AbsentBranches branches;
+  for (const auto& c : schedule.cases) {
+    const auto domain = c.input->block_bounds.value_or(blocks);
+    if (c.input->region_tree) {
+      RetainAbsentLoops(*c.input->region_tree, domain, absent);
+    }
+    for (const auto& [branch, taken] : c.input->static_branches) {
+      auto& exclusions = branches[branch];
+      AppendCaseInterval(taken ? exclusions.else_arm : exclusions.then_arm, domain);
+    }
+  }
   for (const auto& cut : schedule.cuts) {
     auto& facts = domains[cut.original.get()];
     if (!facts) facts = std::make_shared<PhysicalCuts>();
     if (cut.continuation) domains[cut.continuation.get()] = facts;
   }
-  CutDomains(schedule.owner, absent, domains, blocks, work, schedule.block).VisitStmt(schedule.owner->body_);
+  CutDomains(schedule.owner, absent, branches, domains, blocks, work, schedule.block).VisitStmt(schedule.owner->body_);
   const auto inventory = CollectRegularLoops(schedule, work);
   auto plans = PlanLoopSchedules(schedule, domains, inventory, blocks, work, policy);
   std::set<const Call*> specialized;
@@ -2708,7 +2751,7 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
 
 void PopulateCutDomains(const FunctionPtr& owner, CutInventory& cuts, PhysicalSyncRealization& work) {
   const AbsentLoops absent;
-  CutDomains(owner, absent, cuts, {0, 0}, work).VisitStmt(owner->body_);
+  CutDomains(owner, absent, AbsentBranches{}, cuts, {0, 0}, work).VisitStmt(owner->body_);
 }
 
 BoundarySchedules PlanCommandBoundaries(const FunctionPtr& owner, CutInventory& cuts, bool enabled,

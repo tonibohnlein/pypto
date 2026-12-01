@@ -42,6 +42,9 @@
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
+#include "src/ir/transforms/utils/exact_finite_vec_sync.h"
+#include "src/ir/transforms/utils/exact_sync_chain.h"
+#include "src/ir/transforms/utils/finite_vec_token_binding.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
@@ -135,12 +138,13 @@ class FiniteLowering {
  public:
   FiniteLowering(const FunctionPtr& function, CompactSyncInput input, const std::string& target,
                  const std::optional<std::vector<int>>& eligible,
-                 SyncNativeReservations extra_reservations = {})
+                 SyncNativeReservations extra_reservations = {}, bool allow_vec_transfer_barriers = false)
       : function_(function),
         input_(std::move(input)),
         target_(target),
         eligible_(eligible),
-        extra_reservations_(std::move(extra_reservations)) {
+        extra_reservations_(std::move(extra_reservations)),
+        allow_vec_transfer_barriers_(allow_vec_transfer_barriers) {
     for (const auto& segment : input_.segments) {
       CHECK(!segment.original_loop && segment.nested_frames.empty() && segment.count == 1)
           << "LowerSync structured token transport is unavailable";
@@ -289,7 +293,7 @@ class FiniteLowering {
     for (const auto& [cut, pipe] : plan.barriers) {
       const auto& wait = original_cuts_.at(cut);
       const auto barrier = OpRegistry::GetInstance().Create(
-          pipe == PipeType::M ? "system.bar_m" : "system.bar_v", {},
+          RequireLocalSyncBarrier(pipe, function_->func_type_), {},
           {{"core_type", std::string(function_->func_type_ == FunctionType::AIV ? "aiv" : "aic")}},
           wait->span_);
       emitted[wait.get()].push_back(std::make_shared<EvalStmt>(barrier, wait->span_));
@@ -326,6 +330,7 @@ class FiniteLowering {
   std::string target_;
   const std::optional<std::vector<int>>& eligible_;
   SyncNativeReservations extra_reservations_;
+  bool allow_vec_transfer_barriers_;
   std::map<const Call*, PipeType> pipes_;
   std::map<const Var*, Token> variables_;
   std::map<const Expr*, Token> values_;
@@ -420,7 +425,10 @@ class FiniteLowering {
           // The wait cut dominates following issues on this pipe. A barrier
           // here also completes payloads issued since the record.
           if ((destination == PipeType::S && scalar_native_order_) || !record.payload) return;
-          CHECK(destination == PipeType::M || destination == PipeType::V)
+          const bool vec_transfer = allow_vec_transfer_barriers_ &&
+                                    function_->func_type_ == FunctionType::AIV &&
+                                    (destination == PipeType::MTE2 || destination == PipeType::MTE3);
+          CHECK(destination == PipeType::M || destination == PipeType::V || vec_transfer)
               << "LowerSync same-pipe barrier mechanism is unavailable";
           barriers_.emplace(cut, destination);
         } else {
@@ -949,10 +957,23 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                                blocks, nullptr, dry_run_only ? SyncSchedulePolicy{} : policy,
                                                complete_invocation && !dry_run_only)) {
       if (dry_run_only) return {closed->function, closed->set_sites, closed->wait_sites, {}};
+      closed->function = CompactBoundStructuredChain(closed->function, target, parameters, blocks);
       CheckPhysicalSyncResult(closed->function);
       FinishSyncScheduleReceipt(closed->function, *closed, policy);
       return {closed->function, closed->set_sites, closed->wait_sites, {std::move(*closed)}};
     }
+  }
+  if (function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == kExactFiniteVecPolicy) {
+    auto result = BindFiniteVecCaptures(function, target, blocks, [&](const auto& flat, auto input) {
+      return FiniteLowering(flat, std::move(input), target, eligible_ids, extra_reservations,
+                            /*allow_vec_transfer_barriers=*/true).Freeze();
+    });
+    if (!dry_run_only) {
+      CheckPhysicalSyncResult(result.function);
+      FinishSyncScheduleReceipt(result.function, result, policy);
+    }
+    return {dry_run_only ? function : result.function,
+            result.set_sites, result.wait_sites, {std::move(result)}};
   }
   class Structure : public IRVisitor {
    public:

@@ -59,11 +59,13 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
   explicit BufferRuntimeValidAnalysis(
       const FunctionPtr& function, bool collect_guards = false, bool check_payload_capacity = false,
       const std::vector<int>& positive_loop_parameters = {},
-      const std::map<size_t, std::pair<int64_t, int64_t>>& parameter_bounds = {})
+      const std::map<size_t, std::pair<int64_t, int64_t>>& parameter_bounds = {},
+      bool collect_nonempty_operands = false)
       : analyzer_(std::make_shared<arith::Analyzer>()),
         collect_tail_bounds_(!parameter_bounds.empty()),
         collect_guards_(collect_guards),
-        check_payload_capacity_(check_payload_capacity) {
+        check_payload_capacity_(check_payload_capacity),
+        collect_nonempty_operands_(collect_nonempty_operands) {
     if (function) {
       core_ = function->func_type_;
       dual_aiv_ = core_ == FunctionType::AIV && function->GetAttr<bool>(kAttrDualAivDispatch);
@@ -101,6 +103,10 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
       if (positive) proved.insert(call);
     return proved;
   }
+  bool ProvesNonemptyVecOperands(const CallPtr& call) const {
+    const auto found = operand_guards_.find(call.get());
+    return found != operand_guards_.end() && found->second;
+  }
 
  protected:
   void VisitVarLike_(const VarPtr&) override {}
@@ -108,6 +114,13 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& statement) override {
     const auto call = As<Call>(statement->value_);
     const auto type = As<BufferType>(statement->var_->GetType());
+    if (collect_nonempty_operands_ && call && type && IsOp(call, "buffer.subview") &&
+        call->args_.size() == 3) {
+      const auto valid = As<MakeTuple>(call->args_[2]);
+      if (valid && valid->elements_.size() == 2) {
+        subview_extents_[statement->var_.get()] = {valid->elements_[0], valid->elements_[1]};
+      }
+    }
     if (call && type && IsOp(call, "buffer.alloc")) {
       owners_.insert(statement->var_.get());
       if (call->args_.size() == 2) addressed_.insert(statement->var_.get());
@@ -217,6 +230,14 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
     ++epoch_;
   }
   void VisitStmt_(const IfStmtPtr& branch) override {
+    // Sync-only control may inspect an immutable guard and transport logical
+    // tokens, but cannot replace a Buffer descriptor or its valid extents.
+    // Preserve incoming metadata across that scope. Payload arms still use
+    // the normal epoch invalidation, including when only one arm mutates.
+    if (IsTokenOnlyBody(branch->then_body_) &&
+        (!branch->else_body_ || IsTokenOnlyBody(*branch->else_body_))) {
+      return;
+    }
     const auto checkpoint = scalar_definitions_.size();
     if (collect_guards_ && !branch->else_body_ && branch->return_vars_.empty() &&
         branch->leading_comments_.empty()) {
@@ -259,6 +280,30 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
   }
 
  private:
+  static bool IsTokenOnlyBody(const StmtPtr& statement) {
+    if (const auto sequence = As<SeqStmts>(statement)) {
+      return std::all_of(sequence->stmts_.begin(), sequence->stmts_.end(), IsTokenOnlyBody);
+    }
+    if (const auto evaluation = As<EvalStmt>(statement)) {
+      const auto call = As<Call>(evaluation->expr_);
+      return IsOp(call, "sync.wait") || IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
+             IsOp(call, "system.bar_v") || IsOp(call, "system.bar_mte2") || IsOp(call, "system.bar_mte3");
+    }
+    if (const auto assignment = As<AssignStmt>(statement)) {
+      if (!As<SyncTokenType>(assignment->var_->GetType())) {
+        return false;
+      }
+      const auto call = As<Call>(assignment->value_);
+      return AsVarLike(assignment->value_) || IsOp(call, "sync.record") ||
+             IsOp(call, "sync.completed") || IsOp(call, "sync.join");
+    }
+    if (const auto yield = As<YieldStmt>(statement)) {
+      return std::all_of(yield->value_.begin(), yield->value_.end(),
+                         [](const auto& value) { return As<SyncTokenType>(value->GetType()) != nullptr; });
+    }
+    return false;
+  }
+
   struct State {
     uint64_t epoch;
     std::array<ExprPtr, 2> extents;
@@ -462,7 +507,30 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
       Refuse(call, call->op_->name_ + " requires positive runtime rows within physical capacity");
     }
   }
+  void CheckNonemptyVecOperands(const CallPtr& call) {
+    auto entry = operand_guards_.try_emplace(call.get(), true).first;
+    if (!entry->second) {
+      return;
+    }
+    for (const auto& argument : call->args_) {
+      const auto type = As<BufferType>(argument->GetType());
+      if (type && type->memory_space_ == MemorySpace::Vec) {
+        auto extents = Extents(argument);
+        const auto subview = subview_extents_.find(argument.get());
+        if (!extents && subview != subview_extents_.end()) {
+          extents = subview->second;
+        }
+        if (!extents || !Positive((*extents)[0]) || !Positive((*extents)[1])) {
+          entry->second = false;
+          return;
+        }
+      }
+    }
+  }
   void CheckCall(const CallPtr& call) {
+    if (collect_nonempty_operands_) {
+      CheckNonemptyVecOperands(call);
+    }
     const bool logical_point = IsOp(call, "tile.read") || IsOp(call, "tile.write");
     const bool physical_point = IsOp(call, "buffer.read") || IsOp(call, "buffer.write");
     if ((logical_point || physical_point) && call->args_.size() >= 2) {
@@ -582,6 +650,7 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
     if (IsOp(call, "buffer.set_validshape") && call->args_.size() == 2) {
       const auto handle = AsVarLike(call->args_[0]);
       immutable_rank_one_extents_.erase(handle.get());
+      subview_extents_.erase(handle.get());
       const auto values = As<MakeTuple>(call->args_[1]);
       if (check_payload_capacity_) {
         CheckCapacity(call, As<BufferType>(call->args_[0]->GetType()), values);
@@ -733,6 +802,10 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
   // have the witness before a pointer-keyed rewrite or emission can use it.
   std::unordered_map<const IfStmt*, bool> redundant_guards_;
   std::unordered_map<const Call*, bool> transfer_guards_;
+  bool collect_nonempty_operands_;
+  // Explicit subview validity belongs to the newly created descriptor.
+  std::unordered_map<const Expr*, std::array<ExprPtr, 2>> subview_extents_;
+  std::unordered_map<const Call*, bool> operand_guards_;
 };
 
 // Remove only validity guards whose exact predicates follow from original

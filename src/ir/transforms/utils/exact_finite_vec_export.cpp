@@ -1,0 +1,407 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+// Original-cut logical export for the bounded exact Vec activation proof.
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <utility>
+#include <vector>
+
+#include "pypto/core/logging.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
+#include "src/ir/transforms/utils/exact_finite_vec_sync.h"
+#include "src/ir/transforms/utils/finite_vec_activation_guard.h"
+#include "src/ir/transforms/utils/sync_statement_rewrite.h"
+#include "src/ir/transforms/utils/sync_token_names.h"
+
+namespace pypto::ir::sync {
+namespace {
+using PipeSet = std::set<PipeType>;
+
+struct CutPlan {
+  StmtPtr cut;
+  ForStmtPtr loop;
+  PipeType destination;
+  // Only masks that execute this payload are populated.
+  std::array<std::map<size_t, PipeSet>, 2> visits;
+};
+
+using CutPlans = std::map<const Stmt*, CutPlan>;
+
+bool AddCaseCuts(const ExactFiniteVecCase& activation, size_t mask, CutPlans& plans) {
+  const auto& trace = activation.occurrences;
+  std::vector<PipeSet> waits(trace.size());
+  std::array<std::optional<size_t>, kPipeCount> latest;
+  auto edge = activation.order.demands.begin();
+  for (size_t i = 0; i < trace.size(); ++i) {
+    const auto& target = trace[i];
+    while (edge != activation.order.demands.end() && edge->second == i) {
+      const auto source = trace[edge->first].pipe;
+      // A current-cut record covers the whole issued source prefix. Do
+      // not export this cover if that prefix also contains a later issue.
+      if (latest[static_cast<size_t>(source)] != edge->first) {
+        return false;
+      }
+      waits[i].insert(source);
+      ++edge;
+    }
+    latest[static_cast<size_t>(target.pipe)] = i;
+    auto& plan =
+        plans.try_emplace(target.cut.get(), CutPlan{target.cut, target.loop, target.pipe, {}}).first->second;
+    auto& by_mask = plan.visits[target.visit != 0];
+    const auto [pos, inserted] = by_mask.try_emplace(mask, waits[i]);
+    if (!inserted && pos->second != waits[i]) {
+      return false;
+    }
+  }
+  INTERNAL_CHECK(edge == activation.order.demands.end()) << "Finite demand order has an unmatched issue";
+  return true;
+}
+
+ExprPtr Combine(ExprPtr a, ExprPtr b, bool conjunction, const Span& span) {
+  if (!a || !b) {
+    return a ? a : b;
+  }
+  if (conjunction) {
+    return std::make_shared<And>(a, b, DataType::BOOL, span);
+  }
+  return std::make_shared<Or>(a, b, DataType::BOOL, span);
+}
+
+ExprPtr CasePredicate(const ExactFiniteVecSync& analysis, size_t case_index, const Span& span) {
+  const auto& activation = analysis.cases.at(case_index);
+  ExprPtr condition;
+  if (activation.block) {
+    const auto value = std::make_shared<ConstInt>(*activation.block, DataType::INDEX, span);
+    condition = std::make_shared<Eq>(analysis.block, value, DataType::BOOL, span);
+  }
+  for (size_t i = 0; i < analysis.predicates.size(); ++i) {
+    auto term = analysis.predicates[i];
+    if (!(activation.predicate_mask & (size_t{1} << i))) {
+      term = std::make_shared<Not>(term, DataType::BOOL, span);
+    }
+    condition = Combine(condition, term, true, span);
+  }
+  return condition;
+}
+
+class Export final : public SyncStatementMutator {
+ public:
+  Export(const ExactFiniteVecSync& analysis, const CutPlans& plans)
+      : analysis_(analysis), plans_(plans), names_(analysis.owner) {}
+
+  StmtPtr VisitStmt(const StmtPtr& stmt) override {
+    const auto found = plans_.find(stmt.get());
+    if (found == plans_.end()) {
+      return SyncStatementMutator::VisitStmt(stmt);
+    }
+    const auto& plan = found->second;
+    const auto& span = stmt->span_;
+    std::vector<StmtPtr> statements;
+    if (plan.visits[1].empty() || plan.visits[0] == plan.visits[1]) {
+      Emit(plan.visits[0], plan.destination, span, statements);
+    } else {
+      INTERNAL_CHECK(plan.loop) << "A repeated synchronization cut requires its original frame";
+      std::vector<StmtPtr> first, steady;
+      Emit(plan.visits[0], plan.destination, span, first);
+      Emit(plan.visits[1], plan.destination, span, steady);
+      auto condition = std::make_shared<Eq>(plan.loop->loop_var_, plan.loop->start_, DataType::BOOL, span);
+      if (first.empty()) {
+        statements.push_back(Guard(std::make_shared<Not>(condition, DataType::BOOL, span), steady, span));
+      } else {
+        statements.push_back(std::make_shared<IfStmt>(
+            condition, SeqStmts::Flatten(first, span),
+            steady.empty() ? std::nullopt : std::optional<StmtPtr>(SeqStmts::Flatten(steady, span)),
+            std::vector<VarPtr>{}, span));
+      }
+    }
+    statements.push_back(stmt);
+    return SeqStmts::Flatten(statements, span);
+  }
+
+ private:
+  const ExactFiniteVecSync& analysis_;
+  const CutPlans& plans_;
+  SyncTokenNames names_;
+
+  static StmtPtr Guard(const ExprPtr& condition, const std::vector<StmtPtr>& body, const Span& span) {
+    return std::make_shared<IfStmt>(condition, SeqStmts::Flatten(body, span), std::nullopt,
+                                    std::vector<VarPtr>{}, span);
+  }
+
+  void Emit(const std::map<size_t, PipeSet>& by_mask, PipeType destination, const Span& span,
+            std::vector<StmtPtr>& output) {
+    std::map<PipeType, std::vector<size_t>> active;
+    for (const auto& [mask, pipes] : by_mask) {
+      for (auto pipe : pipes) {
+        active[pipe].push_back(mask);
+      }
+    }
+    for (const auto& [source, masks] : active) {
+      auto& registry = OpRegistry::GetInstance();
+      const auto record = registry.Create("sync.record", {}, {{"pipe", static_cast<int>(source)}}, span);
+      const auto token = std::make_shared<Var>(names_.Next(), record->GetType(), span);
+      const auto wait =
+          registry.Create("sync.wait", {token}, {{"dst_pipe", static_cast<int>(destination)}}, span);
+      const std::vector<StmtPtr> commands{std::make_shared<AssignStmt>(token, record, span),
+                                          std::make_shared<EvalStmt>(wait, span)};
+      if (masks.size() == by_mask.size()) {
+        output.insert(output.end(), commands.begin(), commands.end());
+      } else {
+        ExprPtr condition;
+        for (auto mask : masks) {
+          condition = Combine(condition, CasePredicate(analysis_, mask, span), false, span);
+        }
+        output.push_back(Guard(condition, commands, span));
+      }
+    }
+  }
+};
+
+// A producer's completion fact survives intervening issues on its pipe. The
+// bounded traces first check that the source is the latest occurrence of its
+// own static cut. A token then carries precisely that fact through the
+// original source control; the physical binder independently checks reuse.
+using ActivationVisits = FiniteVecActivationVisits;
+using Tokens = std::vector<ExprPtr>;
+
+struct Capture {
+  PipeType pipe;
+  ForStmtPtr loop;
+  bool escapes_visit = false;
+};
+
+struct CapturedWaits {
+  PipeType pipe;
+  ForStmtPtr loop;
+  ActivationVisits active;
+  std::map<size_t, ActivationVisits> waits;
+};
+
+class CapturePlan {
+ public:
+  std::map<const Stmt*, size_t> records;
+  std::vector<Capture> sources;
+  std::map<const Stmt*, CapturedWaits> targets;
+
+  explicit CapturePlan(const ExactFiniteVecSync& analysis) {
+    for (const auto& activation : analysis.cases) {
+      Append(activation);
+    }
+  }
+
+ private:
+  void Append(const ExactFiniteVecCase& activation) {
+    const auto& trace = activation.occurrences;
+    std::map<const Stmt*, size_t> latest;
+    auto edge = activation.order.demands.begin();
+    for (size_t i = 0; i < trace.size(); ++i) {
+      const auto& target = trace[i];
+      auto& recipe = targets.try_emplace(target.cut.get(), CapturedWaits{target.pipe, target.loop, {}, {}})
+                         .first->second;
+      const FiniteVecActivation key{activation.block.value_or(0), activation.predicate_mask};
+      recipe.active[key].insert(target.visit);
+      while (edge != activation.order.demands.end() && edge->second == i) {
+        const auto& source = trace[edge->first];
+        CHECK_SPAN(latest.at(source.cut.get()) == edge->first, target.cut->span_)
+            << "Exact finite demand needs an older occurrence of the same producer cut";
+        const auto [id, inserted] = records.try_emplace(source.cut.get(), sources.size());
+        if (inserted) {
+          sources.push_back({source.pipe, source.loop});
+        }
+        auto& capture = sources[id->second];
+        capture.escapes_visit |= source.loop != target.loop || source.visit != target.visit;
+        recipe.waits[id->second][key].insert(target.visit);
+        ++edge;
+      }
+      latest[target.cut.get()] = i;
+    }
+    CHECK(sources.size() <= 32) << "Exact finite completion history exceeds its source budget";
+  }
+};
+
+class CaptureExport {
+ public:
+  CaptureExport(const ExactFiniteVecSync& analysis, const CapturePlan& plan)
+      : analysis_(analysis), plan_(plan), names_(analysis.owner) {}
+
+  StmtPtr Run() {
+    const auto& span = analysis_.owner->span_;
+    std::vector<StmtPtr> statements;
+    Tokens tokens;
+    for (const auto& source : plan_.sources) {
+      const auto call = Token("sync.completed", source.pipe, span);
+      const auto variable = std::make_shared<Var>(names_.Next(), call->GetType(), span);
+      statements.push_back(std::make_shared<AssignStmt>(variable, call, span));
+      tokens.push_back(variable);
+    }
+    statements.push_back(Rewrite(analysis_.owner->body_, tokens));
+    return SeqStmts::Flatten(statements, span);
+  }
+
+ private:
+  const ExactFiniteVecSync& analysis_;
+  const CapturePlan& plan_;
+  SyncTokenNames names_;
+  size_t guard_budget_ = 1024;
+
+  static CallPtr Token(const char* op, PipeType pipe, const Span& span) {
+    return OpRegistry::GetInstance().Create(op, {}, {{"pipe", static_cast<int>(pipe)}}, span);
+  }
+
+  static StmtPtr Yield(const StmtPtr& body, const Tokens& facts) {
+    const auto seq = As<SeqStmts>(body);
+    std::vector<StmtPtr> statements = seq ? seq->stmts_ : std::vector<StmtPtr>{body};
+    const auto original = statements.empty() ? nullptr : As<YieldStmt>(statements.back());
+    Tokens values = original ? original->value_ : Tokens{};
+    if (original) {
+      statements.pop_back();
+    }
+    values.insert(values.end(), facts.begin(), facts.end());
+    statements.push_back(std::make_shared<YieldStmt>(values, body->span_));
+    return SeqStmts::Flatten(statements, body->span_);
+  }
+
+  StmtPtr Rewrite(const StmtPtr& stmt, Tokens& tokens) {
+    if (const auto seq = As<SeqStmts>(stmt)) {
+      return RewriteSyncSequence(seq, [&](const StmtPtr& child) { return Rewrite(child, tokens); });
+    }
+    if (const auto branch = As<IfStmt>(stmt)) {
+      return RewriteBranch(branch, tokens);
+    }
+    if (const auto loop = As<ForStmt>(stmt)) {
+      return RewriteLoop(loop, tokens);
+    }
+    return RewriteCut(stmt, tokens);
+  }
+
+  StmtPtr RewriteBranch(const IfStmtPtr& branch, Tokens& tokens) {
+    auto then_tokens = tokens;
+    auto else_tokens = tokens;
+    auto then_body = Rewrite(branch->then_body_, then_tokens);
+    auto else_body = branch->else_body_;
+    if (else_body) {
+      else_body = Rewrite(*else_body, else_tokens);
+    }
+    auto outputs = branch->return_vars_;
+    const auto& span = branch->span_;
+    Tokens then_yields, else_yields;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (then_tokens[i] == else_tokens[i]) {
+        continue;
+      }
+      const auto output = std::make_shared<Var>(names_.Next(), tokens[i]->GetType(), span);
+      outputs.push_back(output);
+      then_yields.push_back(then_tokens[i]);
+      else_yields.push_back(else_tokens[i]);
+      tokens[i] = output;
+    }
+    if (!then_yields.empty()) {
+      then_body = Yield(then_body, then_yields);
+      const auto missing = std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span);
+      else_body = Yield(else_body.value_or(missing), else_yields);
+    }
+    return std::make_shared<IfStmt>(branch->condition_, then_body, else_body, outputs, span,
+                                    branch->leading_comments_);
+  }
+
+  StmtPtr RewriteLoop(const ForStmtPtr& loop, Tokens& tokens) {
+    const auto& span = loop->span_;
+    auto inside = tokens;
+    auto arguments = loop->iter_args_;
+    auto outputs = loop->return_vars_;
+    std::vector<size_t> carried;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const auto& source = plan_.sources[i];
+      if (source.loop != loop || !source.escapes_visit) {
+        continue;
+      }
+      const auto iter = std::make_shared<IterArg>(names_.Next(), tokens[i]->GetType(), tokens[i], span);
+      const auto output = std::make_shared<Var>(names_.Next(), tokens[i]->GetType(), span);
+      arguments.push_back(iter);
+      outputs.push_back(output);
+      inside[i] = iter;
+      tokens[i] = output;
+      carried.push_back(i);
+    }
+    auto rewritten = Rewrite(loop->body_, inside);
+    if (!carried.empty()) {
+      Tokens yields;
+      for (auto id : carried) {
+        yields.push_back(inside[id]);
+      }
+      rewritten = Yield(rewritten, yields);
+    }
+    return std::make_shared<ForStmt>(loop->loop_var_, loop->start_, loop->stop_, loop->step_, arguments,
+                                     rewritten, outputs, span, loop->kind_, loop->attrs_,
+                                     loop->leading_comments_, loop->hardware_loop_policy_);
+  }
+
+  StmtPtr RewriteCut(const StmtPtr& stmt, Tokens& tokens) {
+    const auto found = plan_.targets.find(stmt.get());
+    if (found == plan_.targets.end()) {
+      return stmt;
+    }
+    const auto& cut = found->second;
+    const auto& span = stmt->span_;
+    std::vector<StmtPtr> statements;
+    for (const auto& [source, selected] : cut.waits) {
+      const auto wait = OpRegistry::GetInstance().Create("sync.wait", {tokens[source]},
+                                                         {{"dst_pipe", static_cast<int>(cut.pipe)}}, span);
+      const auto eval = std::make_shared<EvalStmt>(wait, span);
+      const auto blocks = analysis_.block ? *analysis_.block_bounds : std::pair<int64_t, int64_t>{0, 0};
+      if (auto guard = FiniteVecActivationGuard(analysis_.block, blocks, analysis_.predicates, cut.loop,
+                                                selected, cut.active, span, guard_budget_)) {
+        statements.push_back(
+            std::make_shared<IfStmt>(guard, eval, std::nullopt, std::vector<VarPtr>{}, span));
+      } else {
+        statements.push_back(eval);
+      }
+    }
+    statements.push_back(stmt);
+    if (const auto record = plan_.records.find(stmt.get()); record != plan_.records.end()) {
+      const auto call = Token("sync.record", cut.pipe, span);
+      const auto variable = std::make_shared<Var>(names_.Next(), call->GetType(), span);
+      statements.push_back(std::make_shared<AssignStmt>(variable, call, span));
+      tokens[record->second] = variable;
+    }
+    return SeqStmts::Flatten(statements, span);
+  }
+};
+
+}  // namespace
+
+FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
+  CutPlans plans;
+  bool prefixes = true;
+  for (size_t mask = 0; mask < analysis.cases.size(); ++mask) {
+    if (!AddCaseCuts(analysis.cases[mask], mask, plans)) {
+      prefixes = false;
+      break;
+    }
+  }
+  auto result = MutableCopy(analysis.owner);
+  if (prefixes) {
+    result->body_ = Export(analysis, plans).VisitStmt(result->body_);
+  } else {
+    const CapturePlan captures(analysis);
+    result->body_ = CaptureExport(analysis, captures).Run();
+  }
+  result->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string(kExactFiniteVecPolicy));
+  return result;
+}
+
+}  // namespace pypto::ir::sync

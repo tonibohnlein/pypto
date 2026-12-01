@@ -59,6 +59,7 @@ class Erase : public SyncStatementMutator {
  public:
   explicit Erase(bool allow_nested = false) : allow_nested_(allow_nested) {}
   std::map<const ForStmt*, ForStmtPtr> loops;
+  std::map<const IfStmt*, IfStmtPtr> branches;
 
  protected:
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {
@@ -87,12 +88,16 @@ class Erase : public SyncStatementMutator {
     auto body = VisitStmt(op->then_body_);
     auto other = op->else_body_ ? VisitStmt(*op->else_body_) : nullptr;
     if (EmptyBody(body) && (!other || EmptyBody(other))) return Empty(op->span_);
-    // Keeping the original macro after stripping only part of its arms would
-    // resurrect token uses whose enclosing carries were removed. Refuse this
-    // unsupported cut before importing the erased payload; never publish invalid SSA.
-    CHECK_SPAN(erased_tokens_ == before, op->span_)
-        << "Scalar or payload effects in a guarded logical-token cut are unavailable";
-    // Non-token branches remain original macros, including both arms.
+    if (erased_tokens_ != before) {
+      CHECK_SPAN(allow_nested_ && op->return_vars_.empty() && op->else_body_, op->span_)
+          << "Scalar or payload effects in a guarded logical-token cut are unavailable";
+      // The importer must resolve this original payload branch in every
+      // invocation case. Preserve both erased arms until that proof exists.
+      const auto branch = std::make_shared<IfStmt>(op->condition_, body, other, op->return_vars_,
+                                                    op->span_, op->leading_comments_);
+      branches.emplace(op.get(), branch);
+      return branch;
+    }
     return op;
   }
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
@@ -537,8 +542,18 @@ StrippedLogicalSync StripStructuredLogicalSync(const FunctionPtr& function, bool
   Erase erase(allow_nested);
   auto stripped = MutableCopy(function);
   stripped->body_ = erase.VisitStmt(function->body_);
-  return {std::move(stripped), std::move(erase.loops)};
+  return {std::move(stripped), std::move(erase.loops), std::move(erase.branches)};
 }
+namespace {
+void RestoreOriginalBranchFacts(CompactSyncInput& input, const StrippedLogicalSync& stripped) {
+  for (const auto& [original, erased] : stripped.branches) {
+    const auto resolved = input.static_branches.find(erased.get());
+    CHECK(resolved != input.static_branches.end())
+        << "Guarded payload selection is not resolved on the original invocation case";
+    input.static_branches.emplace(original, resolved->second);
+  }
+}
+}  // namespace
 LoweredLogicalSync LowerStructuredLogicalSync(
     const FunctionPtr& function, const std::string& target, const std::optional<std::vector<int>>& eligible,
     const SyncParameterBounds& parameters, std::optional<std::pair<int64_t, int64_t>> blocks,
@@ -556,6 +571,7 @@ LoweredLogicalSync LowerStructuredLogicalSync(
       for (const auto& domain : partition.intervals) {
         auto input = ImportSyncPayloads(stripped.function, target, parameters, domain, external_policy,
                                         partition.coordinate);
+        RestoreOriginalBranchFacts(input, stripped);
         auto families = ParseScopedTokenProtocol(function, std::move(input), stripped.loops);
         owners.push_back(PrepareScopedTokenOrder(std::move(families)));
         const auto& order = *owners.back();
@@ -575,6 +591,7 @@ LoweredLogicalSync LowerStructuredLogicalSync(
     }
   }
   auto input = ImportSyncPayloads(stripped.function, target, parameters, blocks, external_policy);
+  RestoreOriginalBranchFacts(input, stripped);
   if (input.region_tree) {
     auto families = ParseScopedTokenProtocol(function, std::move(input), stripped.loops);
     auto prepared = PrepareScopedTokenOrder(std::move(families));

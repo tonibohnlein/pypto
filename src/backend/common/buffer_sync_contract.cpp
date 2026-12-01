@@ -130,6 +130,11 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.pipe_ = load                                       ? PipeType::MTE2
                    : local->memory_space_ == MemorySpace::Vec ? PipeType::MTE3
                                                               : PipeType::FIX;
+    if (target == "a2a3" && local->memory_space_ == MemorySpace::Vec) {
+      // The Vec DMA starts at the local origin. Padded ends of a load
+      // do not change the guaranteed first element.
+      result.vec_first_element_ = VecFirstElement::NonEmptyTransfer;
+    }
     if (!load && call->GetKwarg<int>("atomic", 0) != 0) {
       const auto tensor = As<ir::TensorType>(call->args_[3]->GetType());
       CHECK(target == "a2a3" && tensor &&
@@ -236,6 +241,10 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
       // strides, including runtime-row descriptors. Integer scratch/event
       // branches are not selected. Retain existing conservative catalog claims.
       CHECK(target == "a2a3") << "Direct BF16/FP32 conversion requires a qualified native implementation";
+      if (IsAlignedDenseVecBufferGeometry(source, source->pad_) &&
+          IsAlignedDenseVecBufferGeometry(target_type, target_type->pad_)) {
+        result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
+      }
     }
   }
   if (IsOp(call, "buffer.fillpad")) {
@@ -245,6 +254,14 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     // duplication on explicit operands. The one-byte helper with a private
     // V-to-S event is excluded by the registered dtype contract.
     result.vec_fillpad_non_byte_ = true;
+    const auto source = As<BufferType>(call->args_[0]->GetType());
+    const auto destination = As<BufferType>(call->args_[1]->GetType());
+    if (source && destination && IsAlignedDenseVecBufferGeometry(source, source->pad_) &&
+        IsAlignedDenseVecBufferGeometry(destination, destination->pad_)) {
+      // With an active source, the explicit copy starts with its first
+      // element and writes the first element of the padded destination.
+      result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
+    }
   }
   if (IsOp(call, "buffer.rsqrt") || IsOp(call, "buffer.rsqrt_workspace")) {
     CHECK(target == "a2a3") << "Rsqrt requires a qualified native implementation";
@@ -274,6 +291,14 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     // function boundary by BufferRuntimeValidAnalysis; -1 fields prove none.
     // pto-isa 5487a6b0: a2a3/TColExpandMul.hpp and TColExpandBinOp.hpp.
     result.audited_signal_free_variant_ = true;
+    result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
+  }
+  if ((IsOp(call, "buffer.full") || IsOp(call, "buffer.add")) && target == "a2a3") {
+    const auto destination = As<BufferType>(call->args_.back()->GetType());
+    if (destination && IsAlignedDenseVecBufferGeometry(destination, destination->pad_)) {
+      // Dense scalar broadcast and addition operate on the first active element.
+      result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
+    }
   }
   if (const auto axis = FindBufferAxisRecipe(call->op_->name_); axis && !axis->reduction && axis->axis == 1) {
     CHECK(target == "a2a3" && core == FunctionType::AIV &&

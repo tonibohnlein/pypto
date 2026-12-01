@@ -378,6 +378,10 @@ class Parser {
         } else if (branch->else_body_) {
           Read(*branch->else_body_, cursor);
         }
+        if (cursor.yield) {
+          CHECK(cursor.yield->value_.empty()) << "Resolved scoped branch has an unexpected token result";
+          cursor.yield.reset();
+        }
         return;
       }
     }

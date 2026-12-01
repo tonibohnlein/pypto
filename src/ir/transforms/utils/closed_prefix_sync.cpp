@@ -40,6 +40,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
@@ -2278,7 +2279,7 @@ bool HasOnlyClosedPrefixSyntax(const FunctionPtr& function) {
   if (function->HasAttr(kAttrAutosyncAnalysisPolicy)) {
     const auto policy = function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy);
     if (policy == "conservative_prefix" || policy == kExactLocalChainPolicy ||
-        policy == kExactStructuredChainPolicy) {
+        policy == kExactStructuredChainPolicy || policy == kExactFiniteVecPolicy) {
       return true;
     }
   }

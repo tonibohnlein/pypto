@@ -34,6 +34,46 @@ to a read-only projection or to regional prefix candidates if exact geometry can
 If a regional refinement passes its logical checks, insertion can select it without
 consulting the directional event palette. Allocation happens only in physical lowering.
 
+Small placed Vec regions can also prove exact demand with unresolved GM
+addresses. The finite provider checks all truth valuations of admitted
+invocation-invariant guards and proves the visit count over the established
+launch domain. At each original cut the native implementation and valid-shape
+analysis establish mandatory physical byte accesses. Local enclosures and
+potential GM aliases supply the possible conflicts. When every possible
+completion-to-issue edge is already reachable through mandatory conflicts and
+native issue/completion order, the two conflict closures have the same covers.
+This certificate concerns order and supplies no storage boundary selectors.
+A current-prefix export additionally checks that each selected producer is
+the latest issued payload on its pipe at the consumer cut. Physical binding
+checks matching, barriers and ID reuse independently. Its acknowledgments may
+strengthen the exact logical order.
+
+When caller origin information separates the buffers, the finite proof may
+also rule out cross-formal conflicts. Same-descriptor stores in disjoint
+affine bands remain independent across visits. A saved plan revalidates the
+caller ranges and allocation identities that justified these omissions at
+every launch. Footprint proofs can depend on a caller's block range even when
+the loop bounds are literals. A later issue on the same pipe can make a
+current-prefix record too broad. The optional completion history captures the
+selected producer at its original cut and carries its token through branches and
+loop visits. The bounded binder interprets actual token uses in every admitted
+activation and uses the existing finite allocator. It groups equal command
+sequences at their original cuts and verifies the emitted guards by replay
+against the allocated traces. Binding can refuse for unsupported control or
+insufficient directional event capacity.
+
+For matrix roots the numerical composer uses the same original loop and
+accumulator rules. A singleton visit can partition on a direct counter
+threshold and retain each selected child with its following transfer. If
+each case has one GM store and the last DMA load completes before that
+store issues, native load completion order covers all potential GM
+read-to-write conflicts. Compact order can then be exact under unresolved
+external addresses. When an admitted invocation case selects one original
+arm, command placement uses that fact at cuts inside the arm. In caller-qualified roots, each isolated output band
+can instead be projected when one static store has disjoint rectangles
+throughout its original visits, including atomic read and write effects at
+the same occurrence. Projected GM storage has no point selectors.
+
 A qualified regional last-reader transfer carries the latest completion token
 across the child loop and supplies it at the parent overwrite. A skipped read
 yields the incoming token. A completed initializer represents absence when
@@ -541,6 +581,22 @@ closed notifications do not imply completed payloads. Zero-trip child visits can
 still pay entry-service overhead. Transport composition and automatic JIT child
 discovery remain unavailable. Exact storage selectors
 are neither required nor fabricated by this import.
+
+### Compact predecessor selection after binding
+
+An exact structured chain can carry its most recent native pipe through a
+loop and select the next SET/WAIT direction from that history. For a terminal
+loop with a proved contiguous active prefix, lowering clamps the original
+loop bound to that prefix and places each already allocated pair at the end of
+its matching predecessor arm. That pair executes only if another active visit
+follows. When a scalar read and a store end different arms, each arm keeps
+its own pair. The transformation crosses only checked scalar index work and
+preserves the ordered native payloads and physical commands, including IDs.
+
+For a small unconditional chain with a distinct entering pipe, lowering can
+emit one initial body and a steady loop with a fixed pair. The initial body
+duplicates at most two static payload sites. Noncontiguous activity, unproved
+arithmetic, or unsupported command cuts keep the original bound encoding.
 
 ### Explicit eventful regional children
 

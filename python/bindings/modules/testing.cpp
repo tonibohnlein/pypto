@@ -1850,6 +1850,20 @@ void BindTesting(nb::module_& m) {
                   return DescribeExactSyncChain(result);
                 } else if constexpr (std::is_same_v<Result, ir::sync::ExactStructuredSyncChain>) {
                   return DescribeExactStructuredSyncChain(result);
+                } else if constexpr (std::is_same_v<Result, ir::sync::ExactFiniteVecSync>) {
+                  nb::list cases;
+                  for (const auto& activation : result.cases) {
+                    nb::dict item;
+                    item["payloads"] = activation.occurrences.size();
+                    item["demands"] = activation.order.demands;
+                    item["possible_conflicts"] = activation.possible_conflicts;
+                    cases.append(item);
+                  }
+                  nb::dict item;
+                  item["cases"] = cases;
+                  item["exact_order"] = true;
+                  item["block_bounds"] = result.block_bounds;
+                  return item;
                 } else {
                   return nb::cast(result);
                 }

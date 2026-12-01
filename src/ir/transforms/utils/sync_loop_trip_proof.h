@@ -114,6 +114,8 @@ class SyncControlRangeProver {
   // Bounds-only clients select their original scalar operands before the walk.
   // Reading that index never replays definitions or performs affine extraction.
   std::optional<std::pair<int64_t, int64_t>> LookupScalarBounds(const Stmt* cut, const Expr* expr) const;
+  // Returns the supplied interval once the prover has used it to bound a block-index observation.
+  std::optional<std::pair<int64_t, int64_t>> AppliedBlockBounds() const;
   SyncControlRangeWork Work() const;
 
  private:

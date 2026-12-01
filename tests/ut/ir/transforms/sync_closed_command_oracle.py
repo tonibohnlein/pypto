@@ -41,6 +41,8 @@ LOCAL_BARRIER_PIPES = {
 
 
 class ClosedCommands:
+    max_loop_visits = 32
+
     def __init__(
         self,
         function,
@@ -549,7 +551,7 @@ class ClosedCommands:
             assert isinstance(start, int) and isinstance(stop, int) and isinstance(step, int)
             assert step > 0
             indices = range(start, stop, step)
-            assert len(indices) <= 32, "bounded oracle trip limit"
+            assert len(indices) <= self.max_loop_visits, "bounded oracle trip limit"
         else:
             indices = range(33)
         for index in indices:

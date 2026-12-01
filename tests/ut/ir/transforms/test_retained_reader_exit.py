@@ -135,11 +135,17 @@ def case_parameters(function, parameters):
     return {**defaults, **parameters}
 
 
+class ReaderCommands(ClosedCommands):
+    # The regression includes one child whose visit count is outside the
+    # whole-root Vec expansion limit.
+    max_loop_visits = 65
+
+
 def replay(original, physical, parameters, *, tensor_bases=None):
     parameters = case_parameters(original, parameters)
-    before = ClosedCommands(original, parameters, range(8), tensor_bases=tensor_bases)
+    before = ReaderCommands(original, parameters, range(8), tensor_bases=tensor_bases)
     before.run()
-    after = ClosedCommands(physical, parameters, range(8), tensor_bases=tensor_bases)
+    after = ReaderCommands(physical, parameters, range(8), tensor_bases=tensor_bases)
     order = after.run()
     assert before.payloads == after.payloads
     assert before.descriptors == after.descriptors
@@ -173,9 +179,14 @@ def test_exact_composition_keeps_the_translated_child_and_parent_windows():
         check_exit_orders(replay(original, fused, {}, tensor_bases=bases), visits)
 
 
+# Keep the sibling reader-exit path exercised on a final child that exceeds
+# the bounded whole-root Vec expansion. Earlier child windows are unchanged.
+REGIONAL_VISITS = (2, 3, 4, 65)
+
+
 @pytest.mark.parametrize("slot", [0, 1])
 def test_uses_the_exit_result_for_the_bytes_overwritten_by_the_parent(slot):
-    visits = (2, 3, 4, 2)
+    visits = REGIONAL_VISITS
     original = fixture(target_slot=slot, visits=visits)
     logical, standalone, fused, report = compile_family(original)
     assert report["attempts"][-1]["candidate"] == "retained child reader exits", report["attempts"]
@@ -184,6 +195,16 @@ def test_uses_the_exit_result_for_the_bytes_overwritten_by_the_parent(slot):
     for bases in (None, dict.fromkeys(range(len(visits)), 0)):
         outcome = replay(original, fused, {}, tensor_bases=bases)
         check_exit_orders(outcome, visits)
+
+
+def test_finite_vec_capture_keeps_the_precise_reader_cut():
+    visits = (2, 3, 4, 2)
+    original = fixture(visits=visits)
+    _, standalone, physical, report = compile_family(original)
+    assert report["attempts"][-1]["candidate"] == "exact finite Vec"
+    ir.assert_structural_equal(standalone, physical, enable_auto_mapping=True)
+    for bases in (None, dict.fromkeys(range(len(visits)), 0)):
+        check_exit_orders(replay(original, physical, {}, tensor_bases=bases), visits)
 
 
 @pytest.mark.parametrize("control", ["overlapping", "empty", "skipped", "late_destination"])
@@ -201,7 +222,7 @@ def test_retains_the_baseline_when_the_exit_result_cannot_cover_the_overwrite(co
 
 
 def test_retained_reader_events_respect_the_supplied_palette():
-    original = fixture(seams=1)
+    original = fixture(seams=1, visits=(3, REGIONAL_VISITS[-1]))
     logical, _, _, _ = compile_family(original)
     with passes.PassContext([], **OPTIONS):
         with pytest.raises(ValueError, match="No eligible directional event ID for a retained reader result"):
@@ -212,7 +233,7 @@ def test_retained_reader_events_respect_the_supplied_palette():
     plan = receipt["physical_cases"][0]
     transport = [a for a in plan["allocation_attempts"] if a["status"] == "retained_reader_exit"]
     assert len(transport) == 1 and int(transport[0]["reason"].split()[-1]) in ids
-    commands = ClosedCommands(plan["function"], case_parameters(original, {}), ids)
+    commands = ReaderCommands(plan["function"], case_parameters(original, {}), ids)
     commands.run()
 
 
@@ -232,7 +253,7 @@ def test_more_seams_than_event_ids_use_the_existing_reverse_acquire():
 
 
 def test_final_reader_publication_shares_the_existing_backedge_condition():
-    original = fixture(visits=(2, 3, 4, 2))
+    original = fixture(visits=REGIONAL_VISITS)
     _, _, selected, _ = compile_family(original)
     program = ir.Program([original], "ReaderGuardCost", original.span)
     with passes.PassContext([], **OPTIONS):
@@ -245,7 +266,7 @@ def test_final_reader_publication_shares_the_existing_backedge_condition():
         )
     assert len(children) == 4
 
-    class GuardCount(ClosedCommands):
+    class GuardCount(ReaderCommands):
         guards = 0
 
         def conditional(self, statement, env):

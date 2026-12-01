@@ -111,6 +111,10 @@ class SyncControlRangeProver::Impl {
     return work;
   }
 
+  std::optional<std::pair<int64_t, int64_t>> AppliedBlockBounds() const {
+    return applied_block_bounds_.load(std::memory_order_relaxed) ? blocks_ : std::nullopt;
+  }
+
   std::optional<std::pair<int64_t, int64_t>> LookupScalarBounds(const Stmt* cut, const Expr* expr) const {
     const auto site = scalar_bounds_.find(cut);
     if (site == scalar_bounds_.end() || ambiguous_cuts_.count(cut)) {
@@ -302,6 +306,7 @@ class SyncControlRangeProver::Impl {
   FunctionPtr function_;
   SyncParameterBounds parameters_;
   std::optional<std::pair<int64_t, int64_t>> blocks_;
+  mutable std::atomic<bool> applied_block_bounds_{false};
   std::optional<SyncDispatchCoordinates> dispatch_;
   ScalarBoundOperands scalar_bound_operands_;
 
@@ -501,6 +506,9 @@ class SyncControlRangeProver::Impl {
       } else if (IsOp(call, "buffer.get_block_idx") && call->args_.empty()) {
         if (blocks_) {
           result = ClampToType(expr, blocks_->first, blocks_->second);
+          if (result) {
+            applied_block_bounds_.store(true, std::memory_order_relaxed);
+          }
         } else {
           result = ClampToType(expr, 0, kBoundPosInf - 1);
         }
@@ -1544,6 +1552,10 @@ std::optional<SymbolicIntRange> SyncControlRangeProver::LookupAtCut(const Stmt* 
 std::optional<std::pair<int64_t, int64_t>> SyncControlRangeProver::LookupScalarBounds(
     const Stmt* cut, const Expr* expr) const {
   return impl_ ? impl_->LookupScalarBounds(cut, expr) : std::nullopt;
+}
+
+std::optional<std::pair<int64_t, int64_t>> SyncControlRangeProver::AppliedBlockBounds() const {
+  return impl_ ? impl_->AppliedBlockBounds() : std::nullopt;
 }
 
 }  // namespace pypto::ir::sync

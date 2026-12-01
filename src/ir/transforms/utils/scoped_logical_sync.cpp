@@ -98,7 +98,21 @@ class ScopedRealizer : public IRMutator {
   }
   void Append(const CompactSyncResult& analysis, const ExprPtr& guard = nullptr) {
     CHECK(analysis.State().input.region_tree) << "Scoped logical transport requires an original region tree";
-    static_branches_ = analysis.State().input.static_branches;
+    if (!seen_case_) {
+      static_branches_ = analysis.State().input.static_branches;
+      seen_case_ = true;
+    } else {
+      // Case-local decisions cannot erase an arm used by another worker.
+      const auto& resolved = analysis.State().input.static_branches;
+      for (auto it = static_branches_.begin(); it != static_branches_.end();) {
+        const auto other = resolved.find(it->first);
+        if (other == resolved.end() || other->second != it->second) {
+          it = static_branches_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
     for (const auto& segment : analysis.State().input.segments)
       for (const auto& frame : segment.nested_frames)
         if (frame.count) active_loops_.insert(frame.loop.get());
@@ -139,7 +153,7 @@ class ScopedRealizer : public IRMutator {
           for (const auto& child : sequence->stmts_) find(child);
         } else if (auto eval = As<EvalStmt>(statement)) {
           const auto call = As<Call>(eval->expr_);
-          if (cuts_.count(call.get())) {
+          if (initialization_calls_.count(call.get())) {
             CHECK(!found) << "Scoped logical macro has multiple certified payload cuts";
             found = call.get();
           }
@@ -149,7 +163,14 @@ class ScopedRealizer : public IRMutator {
       return found;
     };
     auto found = cuts_.find(arm(op->then_body_));
-    if (found == cuts_.end()) return op;
+    if (found == cuts_.end()) {
+      // Branch yields belong to the branch. Any nested loop installs its
+      // own scope during traversal and publishes only its own token carries.
+      const auto previous = std::exchange(active_, nullptr);
+      const auto branch = IRMutator::VisitStmt_(op);
+      active_ = previous;
+      return branch;
+    }
     CHECK(op->else_body_) << "Scoped logical macro requires original initialization alternatives";
     const auto other = cuts_.find(arm(*op->else_body_));
     CHECK(other != cuts_.end() && other->second == found->second)
@@ -188,7 +209,9 @@ class ScopedRealizer : public IRMutator {
     return SeqStmts::Flatten(statements, op->span_);
   }
   StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
-    CHECK(active_) << "Scoped token yield has no original loop frame";
+    if (!active_) {
+      return op;
+    }
     std::vector<StmtPtr> statements;
     std::vector<ExprPtr> values = op->value_;
     for (const auto& transport : transports_[active_]) {
@@ -211,6 +234,8 @@ class ScopedRealizer : public IRMutator {
   SyncTokenNames names_;
   const ForStmt* active_ = nullptr;
   std::set<const ForStmt*> active_loops_;
+  std::set<const Call*> initialization_calls_;
+  bool seen_case_ = false;
   std::map<const IfStmt*, bool> static_branches_;
   std::map<const Call*, std::shared_ptr<LogicalCut>> cuts_;
   std::map<const ForStmt*, std::vector<Transport>> transports_;
@@ -267,6 +292,8 @@ class ScopedRealizer : public IRMutator {
     if (!cut) cut = std::make_shared<LogicalCut>(LogicalCut{site.pipe, {}, {}});
     CHECK(cut->pipe == site.pipe) << "Invocation cases disagree on original payload pipe";
     if (site.continuation) {
+      initialization_calls_.insert(site.original.get());
+      initialization_calls_.insert(site.continuation.get());
       auto& continuation = cuts_[site.continuation.get()];
       CHECK(!continuation || continuation == cut) << "Invocation cases disagree on original macro cut";
       continuation = cut;

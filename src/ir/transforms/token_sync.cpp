@@ -47,6 +47,7 @@
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
+#include "src/ir/transforms/utils/sync_invocation_domains.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
@@ -454,6 +455,11 @@ class OrdinarySyncDriver {
     if (TryExact(exact_owner, sync::SyncExternalPolicy::Geometry, exact_owner != owner) || stop_owner_) {
       return;
     }
+    if (exact_owner->func_type_ == FunctionType::AIC && evidence_.blocks &&
+        (TryExact(exact_owner, sync::SyncExternalPolicy::DisjointReadOnlyProjection, exact_owner != owner,
+                  /*terminal=*/true) || stop_owner_)) {
+      return;
+    }
     if (prefix_ &&
         (TryExact(exact_owner, sync::SyncExternalPolicy::DisjointReadOnlyProjection, exact_owner != owner) ||
          stop_owner_)) {
@@ -469,6 +475,15 @@ class OrdinarySyncDriver {
       if (TryExactChain(owner, "exact structured chain", sync::AnalyzeExactStructuredSyncChain,
                         sync::RealizeExactStructuredSyncChain, /*report_refusal=*/true) ||
           stop_owner_) {
+        return;
+      }
+    }
+    if (owner->func_type_ == FunctionType::AIV) {
+      if (TryExactFiniteVec(owner, {}) || stop_owner_) {
+        return;
+      }
+      const auto& isolated = gm_partition_.IsolatedFormals();
+      if (!isolated.empty() && (TryExactFiniteVec(owner, isolated) || stop_owner_)) {
         return;
       }
     }
@@ -499,12 +514,33 @@ class OrdinarySyncDriver {
            UseExport(attempt, sync::SyncExternalPolicy::Geometry, {}, nullptr, /*bind_gm_requirements=*/false);
   }
 
-  bool TryExact(const FunctionPtr& owner, sync::SyncExternalPolicy policy, bool folded_launch) {
+  bool TryExactFiniteVec(const FunctionPtr& owner, const std::set<size_t>& isolated) {
+    auto& attempt = Begin(isolated.empty() ? "exact finite Vec" : "exact caller Vec");
+    const auto bounds = isolated.empty() ? sync::SyncParameterBounds{} : evidence_.parameters;
+    try {
+      attempt.mathematics = sync::AnalyzeExactFiniteVecSync(owner, target_, evidence_.blocks, bounds, isolated);
+    } catch (const pypto::ValueError& error) {
+      Refuse(attempt, error);
+      return false;
+    }
+    const auto& analysis = std::get<sync::ExactFiniteVecSync>(attempt.mathematics);
+    return TryExport(attempt, [&] { return sync::RealizeExactFiniteVecSync(analysis); }) &&
+           UseExport(attempt, sync::SyncExternalPolicy::Geometry, isolated,
+                     InvocationRequirements(owner, {}, bounds, analysis.block_bounds),
+                     /*bind_gm_requirements=*/!isolated.empty());
+  }
+
+  bool TryExact(const FunctionPtr& owner, sync::SyncExternalPolicy policy, bool folded_launch,
+                bool terminal = false) {
     const bool geometry = policy == sync::SyncExternalPolicy::Geometry;
-    auto& attempt = Begin(geometry ? "exact geometry" : "exact read-only projection");
+    auto& attempt = Begin(terminal ? "exact terminal GM projection"
+                                   : geometry ? "exact geometry" : "exact read-only projection");
     const sync::SyncGmSeparation gm{context_.GetAutoSyncDisjointGM(), gm_partition_.IsolatedFormals()};
     try {
-      if (evidence_.blocks) {
+      if (terminal) {
+        attempt.mathematics = sync::AnalyzeTerminalGmSyncInvocation(owner, target_, evidence_.parameters,
+                                                                    *evidence_.blocks, evidence_.launch_count);
+      } else if (evidence_.blocks) {
         attempt.mathematics = sync::AnalyzeSyncInvocation(owner, gm, target_, evidence_.parameters,
                                                           *evidence_.blocks, evidence_.launch_count, policy);
       } else {
@@ -531,7 +567,8 @@ class OrdinarySyncDriver {
                            .function;
                      }) &&
            UseExport(attempt, policy, gm.isolated,
-                     InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count));
+                     InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count),
+                     /*bind_gm_requirements=*/!terminal);
   }
 
   bool TryRegional(const FunctionPtr& owner) {

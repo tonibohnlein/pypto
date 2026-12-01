@@ -315,8 +315,8 @@ struct PhysicalCuts {
   ControlForest before, after;
   std::vector<CaseCommands> before_cases, after_cases;
   // Upper bound on the invocation coordinates reaching this ORIGINAL cut.
-  // Only a retained zero-visit proof removes coordinates. Missing evidence
-  // leaves the full domain; a present cut with no commands is never absence.
+  // Retained zero-visit and static-arm proofs can exclude coordinates.
+  // Missing evidence leaves the full domain; a cut with no commands is still present.
   std::vector<std::pair<int64_t, int64_t>> domain;
   std::set<const Var*> uniform_variables;
   bool uniform_checked = false;

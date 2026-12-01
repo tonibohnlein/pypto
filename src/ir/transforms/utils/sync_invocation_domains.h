@@ -29,6 +29,12 @@ struct SyncInvocationDomains {
 SyncInvocationDomains PartitionSyncInvocation(const FunctionPtr& owner, const SyncParameterBounds& parameters,
                                               std::pair<int64_t, int64_t> blocks,
                                               std::optional<int64_t> launch_count = std::nullopt);
+// Speculatively project external geometry and discharge every possible GM
+// conflict against one terminal transfer on each complete invocation case.
+SyncInvocationAnalysis AnalyzeTerminalGmSyncInvocation(const FunctionPtr& owner, const std::string& target,
+                                                        const SyncParameterBounds& parameters,
+                                                        std::pair<int64_t, int64_t> blocks,
+                                                        std::optional<int64_t> launch_count);
 ExprPtr DominatingSyncBlock(const FunctionPtr& owner);
 ExprPtr SyncInvocationGuard(const ExprPtr& block, std::pair<int64_t, int64_t> all,
                             std::pair<int64_t, int64_t> selected, const Span& span);

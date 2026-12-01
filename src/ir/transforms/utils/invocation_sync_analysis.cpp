@@ -48,6 +48,7 @@ class SourceIndex : public IRVisitor {
  public:
   std::map<const Expr*, ExprPtr> definitions;
   std::vector<ForStmtPtr> loops;
+  std::map<const Expr*, std::vector<int64_t>> literal_loop_branch_cuts;
   // The index owns statement definitions and loop identities, not scalar
   // evaluation. Expression DAGs are inspected by their memoized consumers.
   void VisitExpr(const ExprPtr&) override {}
@@ -59,6 +60,16 @@ class SourceIndex : public IRVisitor {
   void VisitStmt_(const ForStmtPtr& loop) override {
     loops.push_back(loop);
     VisitStmt(loop->body_);
+  }
+  void VisitStmt_(const IfStmtPtr& branch) override {
+    if (branch->return_vars_.empty()) {
+      if (const auto less = As<Lt>(branch->condition_)) {
+        if (const auto bound = As<ConstInt>(less->right_)) {
+          literal_loop_branch_cuts[less->left_.get()].push_back(bound->value_);
+        }
+      }
+    }
+    IRVisitor::VisitStmt_(branch);
   }
 };
 // Block-independent starts keep the existing full-domain range qualification.
@@ -239,6 +250,19 @@ class ActivationPartition {
           const auto cut = threshold - piece.constant;
           CHECK(cut > piece.lo && cut <= piece.hi) << "Invalid invocation quotient threshold";
           cuts.insert(static_cast<int64_t>(cut));
+        }
+        // An original counter in a provably singleton visit equals its
+        // invocation start. Partition direct threshold branches before
+        // compact import so each complete case retains the selected arm.
+        const auto branches = source_.literal_loop_branch_cuts.find(loop->loop_var_.get());
+        if (branches != source_.literal_loop_branch_cuts.end() && piece.coefficient == 1 &&
+            count(lo) == 1 && count(hi) == 1) {
+          for (const auto bound : branches->second) {
+            const auto cut = Wide(bound) - piece.constant;
+            if (cut > piece.lo && cut <= piece.hi) {
+              cuts.insert(static_cast<int64_t>(cut));
+            }
+          }
         }
       }
     }
@@ -435,11 +459,43 @@ SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, bool d
   return AnalyzeSyncInvocation(function, SyncGmSeparation{disjoint_gm, {}}, target, parameters, blocks,
                                launch_count, external_policy);
 }
-SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, const SyncGmSeparation& gm,
-                                             const std::string& target, const SyncParameterBounds& parameters,
-                                             std::pair<int64_t, int64_t> blocks,
-                                             std::optional<int64_t> launch_count,
-                                             SyncExternalPolicy external_policy) {
+namespace {
+void RequireTerminalGmOrder(const CompactSyncResult& analysis) {
+  std::optional<Occurrence> last_load, terminal_store;
+  const auto& segments = analysis.State().input.segments;
+  for (size_t r = 0; r < segments.size(); ++r) {
+    const auto& region = segments[r];
+    if (!region.count) {
+      continue;
+    }
+    for (size_t s = 0; s < region.sites.size(); ++s) {
+      const auto& site = region.sites[s];
+      if (IsOp(site.original, "buffer.store")) {
+        CHECK(region.count == 1 && !terminal_store)
+            << "Terminal GM projection requires exactly one active store";
+        terminal_store = Occurrence{r, 0, s};
+      }
+      if (IsOp(site.original, "buffer.load")) {
+        CHECK(site.pipe == PipeType::MTE2) << "Terminal GM projection needs native DMA completion order";
+        const auto candidate = Occurrence{r, region.count - 1, s};
+        if (!last_load || analysis.ReferenceBefore(*last_load, candidate)) {
+          last_load = candidate;
+        }
+      }
+    }
+  }
+  // Earlier DMA loads complete before the last MTE2 load completes.
+  // Reachability from that completion to the sole store issue discharges
+  // every possible GM conflict, even when its output aliases an input.
+  CHECK(last_load && terminal_store && analysis.Precedes(*last_load, true, *terminal_store, false))
+      << "Terminal GM store is not ordered after all potentially aliased input loads";
+}
+
+SyncInvocationAnalysis AnalyzeInvocation(const FunctionPtr& function, const SyncGmSeparation& gm,
+                                         const std::string& target, const SyncParameterBounds& parameters,
+                                         std::pair<int64_t, int64_t> blocks,
+                                         std::optional<int64_t> launch_count,
+                                         SyncExternalPolicy external_policy, bool terminal) {
   CHECK(function && blocks.first >= 0 && blocks.second >= blocks.first &&
         blocks.second < std::numeric_limits<int64_t>::max())
       << "Invalid invocation launch contract";
@@ -450,12 +506,40 @@ SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, const 
   result.coordinate_pieces = domains.coordinate_pieces;
   for (const auto& domain : domains.intervals) {
     // Publish the whole owner only when EVERY nonempty case is qualified.
-    // No successful subcase is a substitute for the original caller contract.
     auto input =
         ImportPlacedSync(function, gm, target, parameters, domain, domains.coordinate, external_policy);
+    if (terminal) {
+      for (auto& storage : input.storage) {
+        if (storage.space == MemorySpace::DDR) {
+          storage.boundary_available = false;
+        }
+      }
+    }
     auto mathematics = std::make_shared<CompactSyncResult>(AnalyzeCompactSync(std::move(input)));
+    if (terminal) {
+      RequireTerminalGmOrder(*mathematics);
+    }
     result.cases.push_back({domain.first, domain.second, std::move(mathematics)});
   }
   return result;
+}
+}  // namespace
+
+SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, const SyncGmSeparation& gm,
+                                             const std::string& target, const SyncParameterBounds& parameters,
+                                             std::pair<int64_t, int64_t> blocks,
+                                             std::optional<int64_t> launch_count,
+                                             SyncExternalPolicy external_policy) {
+  return AnalyzeInvocation(function, gm, target, parameters, blocks, launch_count, external_policy, false);
+}
+
+SyncInvocationAnalysis AnalyzeTerminalGmSyncInvocation(const FunctionPtr& function, const std::string& target,
+                                                        const SyncParameterBounds& parameters,
+                                                        std::pair<int64_t, int64_t> blocks,
+                                                        std::optional<int64_t> launch_count) {
+  CHECK(function && function->func_type_ == FunctionType::AIC)
+      << "Terminal GM projection requires a matrix owner";
+  return AnalyzeInvocation(function, SyncGmSeparation{true, {}}, target, parameters, blocks, launch_count,
+                           SyncExternalPolicy::DisjointReadOnlyProjection, true);
 }
 }  // namespace pypto::ir::sync

@@ -49,6 +49,11 @@ struct BufferSyncImplicitEffect {
 // target execution, aliases, readiness or synchronization ownership.
 const char* BufferNativeOperation(const ir::CallPtr& call);
 
+// The native variant touches the first element in each explicit Vec operand
+// under the specified nonempty transfer or runtime descriptor premise.
+// The certificate says nothing about dynamic extent bounds or GM addresses.
+enum class VecFirstElement { Unavailable, NonEmptyTransfer, NonEmptyOperands };
+
 // Factory-owned variant evidence. Resource lookup cannot rebind a selection to
 // another core/target or fabricate an audited signal-free macro.
 class BufferSyncImplementation {
@@ -59,6 +64,7 @@ class BufferSyncImplementation {
   // after the protected payload cut. NoAccess or Value alone proves readiness.
   bool ProducesReadyScalar() const { return produces_ready_scalar_; }
   bool RequiresReadOnlyGM() const { return requires_read_only_gm_; }
+  VecFirstElement FirstElement() const { return vec_first_element_; }
   std::vector<sync::IsaResourceClaim> Claims() const;
   const std::vector<BufferSyncImplicitEffect>& ImplicitEffects() const { return implicit_effects_; }
 
@@ -80,6 +86,7 @@ class BufferSyncImplementation {
   bool vec_fp32_row_reduction_ = false;
   bool vec_concat_full_blocks_ = false;
   bool audited_signal_free_variant_ = false;
+  VecFirstElement vec_first_element_ = VecFirstElement::Unavailable;
   std::vector<BufferSyncImplicitEffect> implicit_effects_;
 };
 // Input is a registry-validated Buffer call. Select only existing single-pipe

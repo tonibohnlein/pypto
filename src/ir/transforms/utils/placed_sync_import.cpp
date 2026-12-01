@@ -986,7 +986,14 @@ class Importer {
     return readonly_external || projected_formals.count(expr.get()) != 0 ||
            (chain_local_effects && external_formals.count(expr.get()) != 0);
   }
+  void RecordStaticBranch(const IfStmtPtr& branch, bool taken) {
+    const auto [entry, inserted] = result.static_branches.try_emplace(branch.get(), taken);
+    CHECK_SPAN(inserted || entry->second == taken, branch->span_)
+        << "A static synchronization branch has inconsistent original occurrences";
+  }
+
   std::set<const Expr*> external_formals, projected_formals;
+  std::map<const Call*, const Stmt*> external_cuts;
   std::set<const Var*> ready_scalars;
   std::set<const Expr*> external_roots;
   CompactSyncInput result;
@@ -2049,6 +2056,9 @@ class Importer {
           if (recover_accesses) {
             const auto id = Storage(call->args_[load ? 0 : 3]);
             auto& storage = result.storage[id];
+            if (disjoint_readonly && gm_write) {
+              external_cuts.try_emplace(call.get(), cut);
+            }
             const auto rows = Constant(shape->elements_[0]), columns = Constant(shape->elements_[1]);
             CHECK(rows > 0 && columns > 0 &&
                   __int128(coordinates.Upper(row_root)) + rows <=
@@ -2059,8 +2069,18 @@ class Importer {
                 << "Synchronization access exceeds its proved allocation";
             std::optional<AffineCoordinate> row, column;
             if (coordinates.IsRelativeGmAffine(row_root) && coordinates.IsRelativeGmAffine(column_root)) {
-              row = Coordinate(offsets->elements_[0], segment, /*relative_gm=*/true);
-              column = Coordinate(offsets->elements_[1], segment, /*relative_gm=*/true);
+              try {
+                row = Coordinate(offsets->elements_[0], segment, /*relative_gm=*/true);
+                column = Coordinate(offsets->elements_[1], segment, /*relative_gm=*/true);
+              } catch (const pypto::ValueError&) {
+                // The checked DAG can retain a nonnegative actual address
+                // even when its affine decomposition has a signed origin.
+                if (!disjoint_readonly || !gm_write || result.owner->func_type_ != FunctionType::AIC) {
+                  throw;
+                }
+                row.reset();
+                column.reset();
+              }
             }
             std::set<const ForStmt*> moving;
             if (row && column) {
@@ -2419,7 +2439,7 @@ class Importer {
         if (!branch->return_vars_.empty() && TryPureScalarBranch(branch, segment)) continue;
         if (branch->return_vars_.empty() && !IsInitializationContinuationBranch(branch)) {
           if (const auto verdict = EvaluateStaticBranchCondition(branch->condition_, segment)) {
-            result.static_branches[branch.get()] = *verdict;
+            RecordStaticBranch(branch, *verdict);
             if (*verdict) {
               Body(branch->then_body_, segment);
             } else if (branch->else_body_) {
@@ -2651,7 +2671,7 @@ SyncRegion ImportStructuredBody(Importer& importer, const StmtPtr& statement,
       importer.QualifyBranchCondition(branch->condition_, finite);
       if (branch->return_vars_.empty() && !Importer::IsInitializationContinuationBranch(branch)) {
         if (const auto verdict = importer.EvaluateStaticBranchCondition(branch->condition_, finite)) {
-          importer.result.static_branches[branch.get()] = *verdict;
+          importer.RecordStaticBranch(branch, *verdict);
           const std::optional<StmtPtr> live_arm =
               *verdict ? std::optional<StmtPtr>(branch->then_body_) : branch->else_body_;
           if (live_arm) {
@@ -3469,6 +3489,85 @@ static void AddGmAliasDemands(Importer& importer, const SyncGmSeparation& gm) {
     }
 }
 
+// An isolated output with one static transfer site contributes no
+// synchronization if the rectangles at different visits are disjoint.
+// Keep stationary exact geometries as selectors. Moving output bands can
+// be projected before composing native matrix continuation with local effects.
+static bool IsDisjointOutputBand(const Importer& importer, const SyncSegment& segment, const SyncSite& site,
+                                  const SyncAccess& access) {
+  if (!access.write || !IsOp(site.original, "buffer.store") ||
+      (!access.external && !access.row_step && !access.column_step)) {
+    return false;
+  }
+  const auto cut = importer.external_cuts.find(site.original.get());
+  if (cut == importer.external_cuts.end()) {
+    return false;
+  }
+  const ForStmt* frame = nullptr;
+  for (const auto& nested : segment.nested_frames) {
+    if (nested.count > 1) {
+      if (frame) {
+        return false;
+      }
+      frame = nested.loop.get();
+    }
+  }
+  if (!frame) {
+    return segment.count <= 1;
+  }
+  const auto operands = FootprintRangeOperands(site.original);
+  const std::array<int64_t, 2> sizes{access.rows, access.columns};
+  for (size_t axis = 0; axis < operands.size(); ++axis) {
+    const auto range = importer.prover->LookupAtCut(cut->second, operands[axis]);
+    if (range && range->affine_frame == frame && !range->modulus &&
+        (range->affine_coeff >= sizes[axis] || __int128(range->affine_coeff) <= -__int128(sizes[axis]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void ProjectDisjointOutputBands(Importer& importer, const SyncGmSeparation& gm) {
+  auto& input = importer.result;
+  std::set<size_t> isolated;
+  for (size_t i = 0; i < input.owner->params_.size(); ++i) {
+    const auto& parameter = input.owner->params_[i];
+    if (As<TensorType>(parameter->GetType()) && !importer.ProjectsExternal(parameter) &&
+        (gm.all_disjoint || gm.isolated.count(i))) {
+      isolated.insert(importer.objects.at(parameter.get()));
+    }
+  }
+  // The read and write of one atomic store share an occurrence. A second
+  // site on that storage must stay visible, even when it only reads.
+  std::map<size_t, const SyncSite*> sites;
+  std::set<size_t> qualified;
+  for (const auto& segment : input.segments) {
+    for (const auto& site : segment.sites) {
+      for (const auto& access : site.accesses) {
+        if (!isolated.count(access.storage)) {
+          continue;
+        }
+        const auto known = sites.try_emplace(access.storage, &site).first;
+        if (known->second != &site) {
+          qualified.erase(access.storage);
+        } else if (access.write && IsDisjointOutputBand(importer, segment, site, access)) {
+          qualified.insert(access.storage);
+        }
+      }
+    }
+  }
+  for (auto storage : qualified) {
+    input.storage[storage].boundary_available = false;
+  }
+  for (auto& segment : input.segments) {
+    for (auto& site : segment.sites) {
+      site.accesses.erase(std::remove_if(site.accesses.begin(), site.accesses.end(),
+                                        [&](const auto& effect) { return qualified.count(effect.storage); }),
+                          site.accesses.end());
+    }
+  }
+}
+
 static CompactSyncInput ImportQualifiedSync(
     const FunctionPtr& function, const std::string& target, const SyncParameterBounds& parameter_bounds,
     const std::optional<std::pair<int64_t, int64_t>>& block_bounds, bool recover_accesses,
@@ -3614,7 +3713,12 @@ static CompactSyncInput ImportQualifiedSync(
   if (shape.second) {
     std::vector<SyncLoopFrame> frames;
     importer.result.region_tree = ImportStructuredBody(importer, function->body_, frames, nested);
-    if (recover_accesses) AddGmAliasDemands(importer, gm);
+    if (recover_accesses) {
+      AddGmAliasDemands(importer, gm);
+      if (importer.disjoint_readonly && function->func_type_ == FunctionType::AIC) {
+        ProjectDisjointOutputBands(importer, gm);
+      }
+    }
     CanonicalizeMatrixSyncStorage(importer.result);
     if (recover_accesses) {
       std::set<const ForStmt*> phase_scopes;

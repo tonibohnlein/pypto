@@ -1,0 +1,424 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Finite Vec demand remains exact when mandatory/native paths cover all possible hazards."""
+
+from itertools import combinations
+
+import pytest
+from pypto import ir, passes, testing
+
+from .test_compact_sync_analysis import placed_tile
+
+pytestmark = pytest.mark.usefixtures("ascend_backend")
+
+
+def finite_vec(*, separate_output=False, unguarded_cast=False):
+    span = ir.Span.unknown()
+    index, bf16, fp32 = ir.DataType.INDEX, ir.DataType.BF16, ir.DataType.FP32
+
+    def number(n):
+        return ir.ConstInt(n, index, span)
+
+    def coords(*values):
+        return ir.MakeTuple([number(v) if isinstance(v, int) else v for v in values], span)
+
+    def payload(op, *args, **kwargs):
+        return ir.EvalStmt(ir.Call(ir.get_op(op), list(args), kwargs, ir.VoidType(), span), span)
+
+    def guarded(statement):
+        predicate = ir.Gt(rows, number(0), ir.DataType.BOOL, span)
+        return ir.IfStmt(predicate, statement, None, [], span)
+
+    def allocate(name, dtype, address, *, dynamic):
+        shape = [4, 32] if dynamic else [1, 32]
+        valid = [-1, -1] if dynamic else shape
+        kind = ir.BufferType(shape, dtype, ir.MemorySpace.Vec, valid_shape=valid)
+        tile, alloc = placed_tile(name, kind, address, span)
+        if dynamic:
+            alloc = ir.AssignStmt(
+                tile, ir.Call(ir.get_op("buffer.alloc"), [coords(*shape), number(address)], kind, span), span
+            )
+        return tile, alloc
+
+    def set_rows(tile):
+        return payload("buffer.set_validshape", tile, coords(rows, 32))
+
+    source = ir.Var("source", ir.TensorType([4, 96], bf16), span)
+    weights = ir.Var("weights", ir.TensorType([1, 96], fp32), span)
+    output = ir.Var("output", ir.TensorType([4, 96], bf16), span)
+    rows = ir.Var("rows", ir.ScalarType(index), span)
+    visit = ir.Var("visit", ir.ScalarType(index), span)
+    column = ir.Mul(visit, number(32), index, span)
+    a, allocate_a = allocate("a", bf16, 0, dynamic=True)
+    b, allocate_b = allocate("b", fp32, 256, dynamic=True)
+    weight, allocate_weight = allocate("weight", fp32, 768, dynamic=False)
+    # Different handles at the same physical origin must still conflict. The
+    # negative variant moves the output and removes store-to-next-load order.
+    c, allocate_c = allocate("c", bf16, 896 if separate_output else 0, dynamic=True)
+    cast_up = payload("buffer.cast", a, b, mode=1, saturation_mode=0)
+    loop = ir.ForStmt(
+        visit,
+        number(0),
+        number(3),
+        number(1),
+        [],
+        ir.SeqStmts(
+            [
+                set_rows(a),
+                guarded(payload("buffer.load", source, coords(0, column), coords(rows, 32), a)),
+                set_rows(a),
+                set_rows(b),
+                cast_up if unguarded_cast else guarded(cast_up),
+                payload("buffer.load", weights, coords(0, column), coords(1, 32), weight),
+                set_rows(b),
+                guarded(payload("buffer.col_expand_mul", b, weight, b)),
+                set_rows(b),
+                set_rows(c),
+                guarded(payload("buffer.cast", b, c, mode=1, saturation_mode=0)),
+                set_rows(c),
+                guarded(payload("buffer.store", c, coords(0, column), coords(rows, 32), output)),
+                ir.YieldStmt([], span),
+            ],
+            span,
+        ),
+        [],
+        span,
+    )
+    worker = ir.Function(
+        "worker",
+        [source, weights, (output, ir.ParamDirection.Out), rows],
+        [],
+        ir.SeqStmts(
+            [allocate_a, allocate_b, allocate_weight, allocate_c, loop, ir.ReturnStmt([], span)], span
+        ),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    return ir.Program([worker], "FiniteVec", span)
+
+
+def explicit_graph(payloads):
+    """Create a separate two-event graph from physical conflict classes."""
+    edges = {(2 * i, 2 * i + 1) for i in range(len(payloads))}
+    for a, b in combinations(range(len(payloads)), 2):
+        pipe_a, reads_a, writes_a = payloads[a]
+        pipe_b, reads_b, writes_b = payloads[b]
+        if pipe_a == pipe_b:
+            edges.update(((2 * a, 2 * b), (2 * a + 1, 2 * b + 1)))
+        if (writes_a & (reads_b | writes_b)) or (reads_a & writes_b):
+            edges.add((2 * a + 1, 2 * b))
+    return edges
+
+
+def closure(edges, length):
+    reached = [set() for _ in range(2 * length)]
+    for a, b in edges:
+        reached[a].add(b)
+    for row in reversed(reached):
+        for successor in tuple(row):
+            row.update(reached[successor])
+    return reached
+
+
+@pytest.mark.parametrize("policy", ["exact", "conservative_prefix"])
+def test_native_issue_order_discharges_possible_gm_alias(policy):
+    program = finite_vec()
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_policy=policy, autosync_disjoint_gm=False
+    ):
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+        selected = audit["attempts"][-1]
+        assert selected["candidate"] == "exact finite Vec", audit["attempts"]
+        assert selected["stage"] == "ready"
+        assert audit["function"].attrs["pypto_autosync"]
+        public = passes.insert_sync()(program).get_function("worker")
+        assert public.attrs["autosync_analysis_policy"] == "exact_finite_vec"
+
+    math = selected["mathematics"]
+    assert math["exact_order"]
+    zero, positive = math["cases"]
+    assert zero["demands"] == [(0, 1), (1, 2)]
+    assert positive["payloads"] == 18
+    assert positive["possible_conflicts"] > 0
+    payloads = [
+        (pipe, set(reads), set(writes))
+        for pipe, reads, writes in [
+            ("mte2", ["gm"], ["a"]),
+            ("v", ["a"], ["b"]),
+            ("mte2", ["gm"], ["weight"]),
+            ("v", ["b", "weight"], ["b"]),
+            ("v", ["b"], ["a"]),
+            ("mte3", ["a"], ["gm"]),
+        ]
+    ] * 3
+    native = explicit_graph([(pipe, set(), set()) for pipe, _, _ in payloads])
+    # The lower graph uses only local conflicts. Treating all external
+    # accesses as one shared GM cell must leave that closure intact.
+    local = [(pipe, r - {"gm"}, w - {"gm"}) for pipe, r, w in payloads]
+    lower = explicit_graph(local)
+    upper = explicit_graph(payloads)
+    assert (2 * 5 + 1, 2 * 8) in upper - lower  # Previous store to next weight-load issue.
+    logical = native | {(2 * a + 1, 2 * b) for a, b in positive["demands"]}
+    assert closure(lower, 18) == closure(upper, 18) == closure(logical, 18)
+    assert len(positive["demands"]) == 17
+
+
+def test_possible_store_to_next_load_requires_fallback():
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        audit = testing.audit_ordinary_sync(finite_vec(separate_output=True), "worker", bind_physical=True)
+    finite = next(attempt for attempt in audit["attempts"] if attempt["candidate"] == "exact finite Vec")
+    assert finite["stage"] == "analysis"
+    assert finite["mathematics"] is None
+    assert "outside the mandatory/native closure" in finite["reason"]
+    assert audit["attempts"][-1]["candidate"] == "regional prefixes"
+
+
+def test_unprotected_zero_row_cast_cannot_supply_a_mandatory_byte():
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(finite_vec(unguarded_cast=True), "worker")
+    finite = next(attempt for attempt in audit["attempts"] if attempt["candidate"] == "exact finite Vec")
+    assert finite["stage"] == "analysis"
+    assert finite["mathematics"] is None
+    assert "positive" in finite["reason"]
+
+
+def test_exact_analysis_survives_physical_palette_refusal():
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(finite_vec(), "worker", bind_physical=True, eligible_ids=[])
+    finite = next(attempt for attempt in audit["attempts"] if attempt["candidate"] == "exact finite Vec")
+    assert finite["stage"] == "physical binding"
+    assert finite["mathematics"]["exact_order"]
+    assert finite["logical"].attrs["autosync_analysis_policy"] == "exact_finite_vec"
+
+
+def dispatch_fixture(worker, *, alias_output=False):
+    span = worker.span
+    source_ty, weights_ty, output_ty = (param.type for param in worker.params[:3])
+    source = ir.Var("source", source_ty, span)
+    weights = ir.Var("weights", weights_ty, span)
+    output = ir.Var("output", output_ty, span)
+
+    def alloc(tensor):
+        shape = ir.MakeTuple(list(tensor.type.shape), span)
+        return ir.AssignStmt(tensor, ir.Call(ir.get_op("tensor.create"), [shape], tensor.type, span), span)
+
+    def launch(target):
+        params = [source, weights, target, ir.ConstInt(4, ir.DataType.INDEX, span)]
+        return ir.EvalStmt(ir.Call(ir.GlobalVar(worker.name), params, ir.VoidType(), span), span)
+
+    calls = [launch(output), *([launch(source)] if alias_output else [])]
+    driver = ir.Function(
+        "main",
+        [],
+        [],
+        ir.SeqStmts([alloc(source), alloc(weights), alloc(output), *calls, ir.ReturnStmt([], span)], span),
+        span,
+        ir.FunctionType.Orchestration,
+    )
+    return ir.Program([worker, driver], "CallerVec", span)
+
+
+def test_captured_exact_demand_revalidates_all_dispatch_origins():
+    worker = finite_vec(separate_output=True).get_function("worker")
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        original = dispatch_fixture(worker)
+        audit = testing.audit_ordinary_sync(original, "worker")
+        exact = audit["attempts"][-1]
+        assert exact["candidate"] == "exact caller Vec"
+        assert exact["stage"] == "ready"
+        assert exact["mathematics"]["exact_order"]
+        saved = ir.deserialize(ir.serialize(passes.insert_sync()(original))).get_function("worker")
+        # A new dispatch shares an input and output. Replaying a previously
+        # recorded exact plan must not use its stale allocation certificate.
+        with pytest.raises(ValueError, match="caller-proved GM separation"):
+            passes.lower_sync()(dispatch_fixture(saved, alias_output=True))
+        rejected = testing.audit_ordinary_sync(dispatch_fixture(worker, alias_output=True), "worker")
+        assert rejected["attempts"][-1]["candidate"] == "regional prefixes"
+        attempt = next(row for row in rejected["attempts"] if row["candidate"] == "exact caller Vec")
+        assert "outside the mandatory/native closure" in attempt["reason"]
+
+
+def test_captured_vec_binding_consumes_serialized_logical_uses():
+    worker = finite_vec(separate_output=True).get_function("worker")
+    program = dispatch_fixture(worker)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        bound = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+        assert bound["attempts"][-1]["candidate"] == "exact caller Vec"
+        assert bound["attempts"][-1]["stage"] == "ready"
+        scarce = testing.audit_ordinary_sync(program, "worker", bind_physical=True, eligible_ids=[])
+        refused = next(row for row in scarce["attempts"] if row["candidate"] == "exact caller Vec")
+        assert refused["stage"] == "physical binding"
+        assert refused["mathematics"]["exact_order"]
+        assert "scarcity" in refused["reason"].lower()
+
+        logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+        original = logical.get_function("worker")
+        lowered = passes.lower_sync()(logical).get_function("worker")
+        assert lowered.attrs["pypto_autosync"]
+
+        class CompleteOneUse(ir.IRMutator):
+            changed = False
+
+            def visit_eval_stmt(self, op):
+                call = op.expr
+                if self.changed or not isinstance(call, ir.Call) or call.op.name != "sync.wait":
+                    return op
+                token = call.args[0]
+                if not isinstance(token.type, ir.SyncTokenType):
+                    return op
+                completed = ir.Call(
+                    ir.get_op("sync.completed"), [], {"pipe": int(token.type.pipe)}, token.type, op.span
+                )
+                self.changed = True
+                return ir.EvalStmt(ir.Call(call.op, [completed], call.kwargs, call.type, op.span), op.span)
+
+        edit = CompleteOneUse()
+        edited = edit.visit_function(original)
+        assert edit.changed
+        modified = passes.lower_sync()(dispatch_fixture(edited)).get_function("worker")
+        assert not ir.structural_equal(lowered.body, modified.body)
+
+
+def test_captured_vec_rejects_an_unknown_scalar_payload_definition():
+    worker = finite_vec(separate_output=True).get_function("worker")
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        original = passes.insert_sync()(dispatch_fixture(worker)).get_function("worker")
+
+        class InjectScalarPayload(ir.IRMutator):
+            def visit_for_stmt(self, loop):
+                # A tagged archived plan still cannot drop an authored
+                # scalar-producing payload that the allocator never sees.
+                shape = ir.BufferType([1, 8], ir.DataType.FP32, ir.MemorySpace.Vec)
+                local, alloc = placed_tile("local", shape, 2048, loop.span)
+                scalar = ir.Var("sample", ir.ScalarType(ir.DataType.FP32), loop.span)
+                point = ir.MakeTuple([ir.ConstInt(0, ir.DataType.INDEX, loop.span)] * 2, loop.span)
+                read = ir.Call(ir.get_op("buffer.read"), [local, point], scalar.type, loop.span)
+                return ir.SeqStmts([alloc, ir.AssignStmt(scalar, read, loop.span), loop], loop.span)
+
+        modified = InjectScalarPayload().visit_function(original)
+        with pytest.raises(ValueError, match="descriptor or pure scalar assignment"):
+            passes.lower_sync()(dispatch_fixture(modified))
+
+
+def block_column_worker(*, use_block_column=True):
+    span = ir.Span.unknown()
+    index, fp32 = ir.DataType.INDEX, ir.DataType.FP32
+    scalar = ir.ScalarType(index)
+
+    def number(n):
+        return ir.ConstInt(n, index, span)
+
+    def point(column):
+        return ir.MakeTuple([number(0), column], span)
+
+    def payload(op, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(op), list(args), ir.VoidType(), span), span)
+
+    tensor = ir.Var("tensor", ir.TensorType([1, 16], fp32), span)
+    enabled = ir.Var("enabled", scalar, span)
+    block = ir.Var("block", scalar, span)
+    block_def = ir.AssignStmt(block, ir.Call(ir.get_op("buffer.get_block_idx"), [], scalar, span), span)
+    column = ir.Mul(block, number(8), index, span) if use_block_column else number(0)
+    ty = ir.BufferType([1, 8], fp32, ir.MemorySpace.Vec)
+    a, alloc_a = placed_tile("a", ty, 0, span)
+    b, alloc_b = placed_tile("b", ty, 32, span)
+    shape = ir.MakeTuple([number(1), number(8)], span)
+    loop_body = [
+        payload("buffer.load", tensor, point(number(0)), shape, a),
+        payload("buffer.store", a, point(column), shape, tensor),
+        ir.IfStmt(
+            ir.Gt(enabled, number(0), ir.DataType.BOOL, span),
+            ir.SeqStmts(
+                [
+                    payload("buffer.load", tensor, point(number(8)), shape, b),
+                    ir.YieldStmt([], span),
+                ],
+                span,
+            ),
+            None,
+            [],
+            span,
+        ),
+        ir.YieldStmt([], span),
+    ]
+    loop = ir.ForStmt(
+        ir.Var("visit", scalar, span),
+        number(0),
+        number(1),
+        number(1),
+        [],
+        ir.SeqStmts(loop_body, span),
+        [],
+        span,
+    )
+    return ir.Function(
+        "worker",
+        [(tensor, ir.ParamDirection.InOut), enabled],
+        [],
+        ir.SeqStmts(
+            [alloc_a, alloc_b, *([block_def] if use_block_column else []), loop, ir.ReturnStmt([], span)],
+            span,
+        ),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+def launch_block_column_worker(worker, cores):
+    span = worker.span
+
+    def forward(name, target, kind, attrs):
+        tensor = ir.Var("tensor", worker.params[0].type, span)
+        enabled = ir.Var("enabled", worker.params[1].type, span)
+        call = ir.Call(ir.GlobalVar(target), [tensor, enabled], ir.VoidType(), span)
+        return ir.Function(
+            name,
+            [(tensor, ir.ParamDirection.InOut), enabled],
+            [],
+            ir.SeqStmts([ir.EvalStmt(call, span), ir.ReturnStmt([], span)], span),
+            span,
+            kind,
+            attrs=attrs,
+        )
+
+    wrapper = forward(
+        "wrapper",
+        worker.name,
+        ir.FunctionType.Spmd,
+        {"core_num": ir.ConstInt(cores, ir.DataType.INDEX, span)},
+    )
+    main = forward("main", wrapper.name, ir.FunctionType.Orchestration, {})
+    return ir.Program([worker, wrapper, main], "BlockColumnVec", span)
+
+
+@pytest.mark.parametrize("use_block_column", [False, True])
+def test_finite_vec_revalidates_launch_bounds_used_in_footprints(use_block_column):
+    worker = block_column_worker(use_block_column=use_block_column)
+    program = launch_block_column_worker(worker, 1)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker")
+        assert audit["attempts"][-1]["candidate"] == "exact finite Vec", audit["attempts"]
+        assert audit["attempts"][-1]["stage"] == "ready", audit["attempts"]
+        logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+        staged = logical.get_function("worker")
+        assert passes.lower_sync()(logical).get_function("worker").attrs["pypto_autosync"]
+
+        # Worker 1 writes the same column that the following load reads.
+        # The original one-worker proof can omit this completion edge.
+        widened = launch_block_column_worker(staged, 2)
+        standalone = ir.Program([staged], "StandaloneVec", staged.span)
+        for changed in (widened, standalone):
+            if use_block_column:
+                with pytest.raises(ValueError, match="established caller range"):
+                    passes.lower_sync()(changed)
+            else:
+                assert passes.lower_sync()(changed).get_function("worker").attrs["pypto_autosync"]
