@@ -75,7 +75,7 @@ FACTORY_INCLUDE_ALLOWLIST = {
 }
 ASCEND_IDENTIFIERS = re.compile(
     r"\b(?:AscendTargetSpec|AscendKernelAbi|Ascend910Handler|Ascend950Handler|"
-    r"AscendMemorySpec|AscendL0Spec|AscendL0CostModel|AscendCrossCoreSpec|AscendSimtSpec|"
+    r"AscendMemorySpec|AscendL0Spec|AscendL0CostModel|AscendLayoutSpec|AscendCrossCoreSpec|AscendSimtSpec|"
     r"AscendRegSpec|AscendUrmaSpec|AscendMxSpec|AscendBufferIrSpec|AscendLocalSoftwarePipelineSpec|"
     r"pto_target_arch|extra_ptoas_flags|L0CostModel|SimtLimits|TcvtAdjacency)\b"
 )

@@ -454,6 +454,7 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_cross_core_plan.cpp
     src/backend/ascend/ascend_kernel_abi.cpp
     src/backend/ascend/ascend_l0_spec.cpp
+    src/backend/ascend/ascend_layout_spec.cpp
     src/backend/ascend/ascend_local_software_pipeline_spec.cpp
     src/backend/ascend/ascend_mx_spec.cpp
     src/backend/ascend/ascend_reg_spec.cpp

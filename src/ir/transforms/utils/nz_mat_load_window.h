@@ -12,12 +12,16 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_NZ_MAT_LOAD_WINDOW_H_
 #define SRC_IR_TRANSFORMS_UTILS_NZ_MAT_LOAD_WINDOW_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
-#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir {
 

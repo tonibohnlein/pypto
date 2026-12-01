@@ -41,6 +41,9 @@ Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共�
   `memory` 提供 GM 访问粒度、L2 缓存行大小与最内维性能提示阈值。
 - `AscendL0Spec` 提供 Cube 分块约束、累加器对齐、Mat 临时缓冲区精度和经过标定的
   `AscendL0CostModel`。分块选择与物理空间分配使用同一条 L0C 对齐规则。
+- `AscendLayoutSpec` 提供 NZ GM 到 Mat 传输编码、GM 到 Mat 成本、带步长的 Vec
+  视图布局转换支持、Vec 广播成本及 Acc 到 ND 写回模型的选择。AutoLayout 和 NZ
+  分块通过当前 pass 上下文绑定的后端读取已注册的扩展。
 - `AscendCrossCoreSpec` 描述传输环和本地环、传输布局、Fixpipe 尾处理及同步规避措施。
   传输视图与消费者环槽位规划函数显式接收该规格。
 - `sync::ResourceCatalog` 提供事件、信号及缓冲区信用池。`sync::FindResourceCatalog(target)`

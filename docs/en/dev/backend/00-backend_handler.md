@@ -51,6 +51,10 @@ Both targets register the following contracts in `backend/ascend/`.
 - `AscendL0Spec` supplies cube tiling constraints, accumulator alignment,
   Mat scratch precision, and the calibrated `AscendL0CostModel`. The tile
   chooser and physical allocator use the same L0C alignment rule.
+- `AscendLayoutSpec` supplies the NZ GM-to-Mat transfer encoding, GM-to-Mat
+  costs, strided Vec relayout support, Vec broadcast costs, and Acc-to-ND
+  drain model selection. AutoLayout and NZ blocking read the registered
+  extension through the backend bound to the active pass context.
 - `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
   Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
   and consumer-ring planners take this spec explicitly.
