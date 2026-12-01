@@ -250,7 +250,7 @@ struct ResolvedOperandFootprint {
   bool DefinitelyOverwrites(const ResolvedOperandFootprint& other) const;
 };
 
-// Single O(N) unified storage, view, slot, and subtile resolver shared by
+// Unified storage, view, slot, and subtile resolver shared by
 // Exact import (PlacedSyncImport), Conservative dataflow (ConservativeSyncDataflow),
 // and PhysicalSyncAllocation (SyncNativeClaims).
 class SyncFootprintResolver {
@@ -295,7 +295,8 @@ class SyncFootprintResolver {
   std::unordered_map<const Expr*, backend::BufferSyncByteWindow> peer_reserves_;
   std::unordered_set<const Expr*> dynamic_valid_targets_;
   std::unordered_set<MemorySpace> dynamic_valid_unbounded_spaces_;
-  std::vector<std::pair<MemorySpace, backend::BufferSyncByteWindow>> dynamic_valid_windows_;
+  // Disjoint half-open windows in increasing physical address order, per memory space.
+  std::unordered_map<MemorySpace, std::vector<backend::BufferSyncByteWindow>> dynamic_valid_windows_;
 };
 
 }  // namespace pypto::ir::sync

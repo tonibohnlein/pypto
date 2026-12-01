@@ -12,8 +12,9 @@
 import pytest
 from pypto import ir, testing
 
-from .sync_closed_command_oracle import LOCAL_BARRIER_PIPES, ClosedCommands, check_closed_commands
+from .sync_closed_command_oracle import LOCAL_BARRIER_PIPES, ClosedCommands, check_closed_commands, opname
 from .test_closed_prefix_sync import Services, ci, seq
+from .test_structured_token_sync import _guarded_plan_fixture
 from .test_sync_schedule_ablation import invocation_scaling_fixture
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
@@ -33,6 +34,24 @@ class LiteralCommandTrace(ClosedCommands):
     def physical(self, call):
         self.literal_commands.append((len(self.payloads), call.op.name, dict(call.kwargs)))
         return super().physical(call)
+
+
+def _event_statement(command, source, destination, event, span):
+    return ir.EvalStmt(
+        ir.Call(
+            ir.get_op(f"system.{command}"),
+            [],
+            {
+                "core_type": "aiv",
+                "src_pipe": int(source),
+                "dst_pipe": int(destination),
+                "event_id": event,
+            },
+            ir.UnknownType(),
+            span,
+        ),
+        span,
+    )
 
 
 def assert_physical_site_counts(result):
@@ -148,6 +167,256 @@ def test_fold_uniform_physical_guard_arms(mode):
             assert after.visited_ifs < before.visited_ifs
         else:
             assert after.visited_ifs == before.visited_ifs
+
+
+@pytest.mark.parametrize(
+    "mode", ["equal", "different", "authored", "result", "native-scratch", "no-clone", "zero-budget"]
+)
+def test_factor_generated_guards_across_one_payload(mode):
+    span = ir.Span.unknown()
+    selector = ir.Var("selector", ir.ScalarType(ir.DataType.INDEX), span)
+    buffer_type = ir.BufferType([1, 8], ir.DataType.FP32, ir.MemorySpace.Vec)
+    tile = ir.Var("tile", buffer_type, span)
+    alloc = ir.Call(ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), ci(0)], buffer_type, span)
+    definitions = [ir.AssignStmt(tile, alloc, span)]
+    if mode == "result":
+        scalar = ir.ScalarType(ir.DataType.FP32)
+        read = ir.Call(ir.get_op("buffer.read"), [tile, ir.MakeTuple([ci(0), ci(0)], span)], scalar, span)
+        issue = ir.AssignStmt(ir.Var("read", scalar, span), read, span)
+        payload = read
+    elif mode == "native-scratch":
+        column_type = ir.BufferType(
+            [1, 1], ir.DataType.FP32, ir.MemorySpace.Vec, blayout=ir.TileLayout.col_major
+        )
+        column = ir.Var("column", column_type, span)
+        column_alloc = ir.Call(
+            ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), ci(512)], column_type, span
+        )
+        definitions.append(ir.AssignStmt(column, column_alloc, span))
+        payload = ir.Call(ir.get_op("buffer.row_expand_mul"), [tile, column, tile], ir.VoidType(), span)
+        issue = ir.EvalStmt(payload, span)
+    else:
+        zero = ir.ConstFloat(0, ir.DataType.FP32, span)
+        payload = ir.Call(ir.get_op("buffer.full"), [zero, tile], ir.VoidType(), span)
+        issue = ir.EvalStmt(payload, span)
+
+    def group(value, source, destination, event):
+        predicate = ir.Eq(selector, ci(value), ir.DataType.BOOL, span)
+        flags = [
+            _event_statement(name, source, destination, event, span) for name in ("set_flag", "wait_flag")
+        ]
+        return ir.IfStmt(predicate, seq(*flags), None, [], span)
+
+    before = group(1, ir.PipeType.MTE2, ir.PipeType.V, 0)
+    after = group(2 if mode == "different" else 1, ir.PipeType.V, ir.PipeType.MTE3, 1)
+    prefix = [before] if mode == "authored" else []
+    owner = ir.Function(
+        "guarded_payload",
+        [selector],
+        [],
+        seq(*definitions, *prefix, issue, ir.ReturnStmt([], span)),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    cuts = [(payload, seq() if prefix else before, after)]
+    options = dict(enabled=False, validate_scope=True)
+    baseline = testing.emit_sync_boundary_commands(owner, cuts, **options)
+    budget = None if mode == "no-clone" else (0 if mode == "zero-budget" else 1)
+    encoded = testing.emit_sync_boundary_commands(owner, cuts, payload_growth_limit=budget, **options)
+    assert encoded["schedule"]["payload_growth_debit"] == (mode == "equal")
+    if budget is not None and mode != "result":
+        assert encoded["schedule"]["emitted_payload_sites"] == (2 if mode == "equal" else 1)
+    if mode == "equal":
+        factored = next(
+            statement for statement in encoded["function"].body.stmts if isinstance(statement, ir.IfStmt)
+        )
+        assert factored.else_body is not None
+        then_payload = next(
+            statement
+            for statement in factored.then_body.stmts
+            if statement.expr.op.name == opname("buffer.full")
+        )
+        assert then_payload.expr.op.name == factored.else_body.expr.op.name
+        assert not then_payload.expr.same_as(factored.else_body.expr)
+    else:
+        ir.assert_structural_equal(baseline["function"], encoded["function"])
+    if mode not in ("result", "native-scratch"):
+        for selection in (0, 1, 2):
+            previous = LiteralCommandTrace(baseline["function"], {0: selection})
+            actual = LiteralCommandTrace(encoded["function"], {0: selection})
+            previous.run()
+            actual.run()
+            assert len(actual.payloads) == 1
+            assert previous.payloads == actual.payloads
+            assert previous.literal_commands == actual.literal_commands
+            assert previous.visited_ifs - actual.visited_ifs == (mode == "equal")
+
+
+@pytest.mark.parametrize(
+    "mode", ["selected", "authored", "two-flags", "zero-budget", "unit-priority", "shared-dag"]
+)
+def test_factor_generated_guards_across_one_payload_and_flag(mode):
+    span = ir.Span.unknown()
+    index = ir.ScalarType(ir.DataType.INDEX)
+    selector, visit = [ir.Var(name, index, span) for name in ("selector", "visit")]
+    buffer_type = ir.BufferType([1, 8], ir.DataType.FP32, ir.MemorySpace.Vec)
+    tile = ir.Var("tile", buffer_type, span)
+    alloc = ir.Call(ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), ci(0)], buffer_type, span)
+    condition = ir.Eq(selector, ci(1), ir.DataType.BOOL, span)
+    vec, load, store = ir.PipeType.V, ir.PipeType.MTE2, ir.PipeType.MTE3
+
+    def payload(value):
+        return ir.EvalStmt(
+            ir.Call(
+                ir.get_op("buffer.full"),
+                [ir.ConstFloat(value, ir.DataType.FP32, span), tile],
+                ir.VoidType(),
+                span,
+            ),
+            span,
+        )
+
+    def flag(command, source, destination):
+        # The directions use the same numeric ID. The V→MTE2 ID is also
+        # consumed and republished on the taken arm and across visits.
+        return _event_statement(command, source, destination, 0, span)
+
+    def pair(source, destination):
+        return [flag("set_flag", source, destination), flag("wait_flag", source, destination)]
+
+    def exchange(source, destination):
+        return seq(*pair(source, destination), *pair(destination, source))
+
+    issue, continuation = payload(1), payload(2)
+    before = ir.IfStmt(condition, exchange(vec, load), None, [], span)
+    after = ir.IfStmt(condition, exchange(vec, store), None, [], span)
+    set_flag = flag("set_flag", vec, load)
+    gap = [] if mode == "authored" else [set_flag]
+    close = [flag("wait_flag", vec, load)]
+    if mode == "two-flags":
+        gap.extend(close)
+        close = []
+    steps = [issue, *([set_flag] if mode == "authored" else []), continuation]
+    loop = ir.ForStmt(visit, ci(0), ci(3), ci(1), [], seq(*steps, ir.YieldStmt([], span)), [], span)
+    cuts = [(issue.expr, before, seq(*gap)), (continuation.expr, seq(after, *close, *pair(load, vec)), seq())]
+    owner_issues = [loop]
+    if mode == "shared-dag":
+        # The deferred statement rewrite must preserve this unrelated scalar
+        # DAG by identity. A recursive expression walk would visit 2**40 leaves.
+        expression = selector
+        for _ in range(40):
+            expression = ir.Add(expression, expression, ir.DataType.INDEX, span)
+        dead = ir.AssignStmt(ir.Var("unused", index, span), expression, span)
+        unrelated = ir.IfStmt(ir.ConstBool(False, span), dead, None, [], span)
+        owner_issues.append(unrelated)
+    if mode == "unit-priority":
+        # A later, cheaper fold claims the only credit even though the
+        # wider candidate appears sooner and its loop executes three times.
+        later = payload(3)
+        owner_issues.append(later)
+        cuts.append((later.expr, before, after))
+    owner = ir.Function(
+        "guarded_payload_and_flag",
+        [selector],
+        [],
+        seq(ir.AssignStmt(tile, alloc, span), *owner_issues, ir.ReturnStmt([], span)),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    options = dict(enabled=False, validate_scope=True)
+    baseline = testing.emit_sync_boundary_commands(owner, cuts, payload_growth_limit=0, **options)
+    encoded = testing.emit_sync_boundary_commands(
+        owner, cuts, payload_growth_limit=0 if mode == "zero-budget" else 1, **options
+    )
+    folded = mode in ("selected", "shared-dag")
+    unit = mode == "unit-priority"
+    if mode == "shared-dag":
+        assert encoded["schedule"]["emitted_control_nodes"] > 1 << 40
+        assert any(stmt.same_as(unrelated) for stmt in encoded["function"].body.stmts)
+    assert encoded["schedule"]["payload_growth_debit"] == folded + unit
+    assert encoded["schedule"]["emitted_payload_sites"] == 2 + folded + 2 * unit
+    assert encoded["schedule"]["control_growth_debit"] == 7 * folded + 5 * unit
+    assert encoded["schedule"]["emitted_set_sites"] == baseline["schedule"]["emitted_set_sites"] + folded
+    assert encoded["schedule"]["emitted_wait_sites"] == baseline["schedule"]["emitted_wait_sites"]
+    if not folded and not unit:
+        ir.assert_structural_equal(baseline["function"], encoded["function"])
+    for selection in (0, 1):
+        previous = LiteralCommandTrace(baseline["function"], {0: selection})
+        actual = LiteralCommandTrace(encoded["function"], {0: selection})
+        previous.run()
+        actual.run()
+        assert previous.payloads == actual.payloads
+        assert len(actual.payloads) == 6 + unit
+        assert previous.literal_commands == actual.literal_commands
+        assert previous.visited_ifs - actual.visited_ifs == 3 * folded + unit
+        assert actual.reuses
+
+
+@pytest.mark.parametrize("shape_depth,expected_debit", [(0, 13), (3, 27), (4, 0)])
+def test_payload_copy_debits_tensor_dimensions(shape_depth, expected_debit):
+    span = ir.Span.unknown()
+    selector = ir.Var("select", ir.ScalarType(ir.DataType.INDEX), span)
+    rows = ci(1)
+    for _ in range(shape_depth):
+        rows = ir.Add(rows, rows, ir.DataType.INDEX, span)
+    source = ir.Var("source", ir.TensorType([rows, ci(8)], ir.DataType.FP32), span)
+    tile_type = ir.BufferType([1, 8], ir.DataType.FP32, ir.MemorySpace.Vec)
+    tile = ir.Var("tile", tile_type, span)
+    alloc = ir.Call(ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), ci(0)], tile_type, span)
+    payload = ir.Call(
+        ir.get_op("buffer.load"),
+        [source, ir.MakeTuple([ci(0), ci(0)], span), ir.MakeTuple([ci(1), ci(8)], span), tile],
+        ir.VoidType(),
+        span,
+    )
+    owner = ir.Function(
+        "load_shape_cost",
+        [selector, source],
+        [],
+        seq(ir.AssignStmt(tile, alloc, span), ir.EvalStmt(payload, span), ir.ReturnStmt([], span)),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    predicate = ir.Eq(selector, ci(1), ir.DataType.BOOL, span)
+
+    def guarded(command):
+        flag = _event_statement(command, ir.PipeType.MTE2, ir.PipeType.V, 0, span)
+        return ir.IfStmt(predicate, flag, None, [], span)
+
+    result = testing.emit_sync_boundary_commands(
+        owner,
+        [(payload, guarded("set_flag"), guarded("wait_flag"))],
+        enabled=False,
+        validate_scope=True,
+        payload_growth_limit=1,
+    )
+    # Both dimensions count on each use of the tensor variable. Depth three
+    # exhausts the 24 operand nodes; depth four exceeds the cutoff.
+    assert result["schedule"]["control_growth_debit"] == expected_debit
+    assert result["schedule"]["payload_growth_debit"] == int(expected_debit != 0)
+
+
+def test_portable_guarded_archive_keeps_original_cut_encoding():
+    _, logical = _guarded_plan_fixture(store=False)
+    archive, frozen = testing.freeze_guarded_sync_plan(logical)
+    rebound = testing.emit_guarded_sync_plan(ir.deserialize(ir.serialize(logical)), archive)
+    policy = testing.SyncSchedulePolicy(
+        mode="guarded",
+        max_extra_payload_sites=1,
+        max_extra_control_nodes=64,
+        no_clone=False,
+        boundary_motion=False,
+    )
+    selected = testing.lower_sync_schedule(logical, schedule_policy=policy)
+    assert any(
+        "Bounded guarded recipe replay verified" in row["reason"] for row in selected["schedule"]["choices"]
+    )
+    assert selected["schedule"]["payload_growth_debit"] == 0
+    ir.assert_structural_equal(frozen, rebound)
+    ir.assert_structural_equal(frozen.body, selected["function"].body, True)
 
 
 def test_shared_invocation_counts_one_emitted_body():

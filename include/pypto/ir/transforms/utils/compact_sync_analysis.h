@@ -554,6 +554,9 @@ struct SyncSchedulePolicy {
   size_t max_extra_control_nodes = 65536;
   bool no_clone = true;
   bool boundary_motion = true;
+  // Internal handoff from retained recipes. The complete owner applies these
+  // encodings only after all retained regions pay their regular growth.
+  bool defer_payload_flag_folds = false;
 };
 struct SyncScheduleCandidateReceipt {
   std::string loop, mode, status, reason;
@@ -629,6 +632,9 @@ struct PhysicalSyncRealization {
   size_t schedule_emitted_barrier_sites = 0;
   // Growth debits are shared across retained children of the same owner.
   size_t schedule_payload_growth_debit = 0, schedule_control_growth_debit = 0;
+  // Exact generated occurrences, in original issue order, for the optional
+  // payload-plus-flag encoding at whole-owner materialization.
+  std::vector<std::array<StmtPtr, 4>> deferred_payload_flag_folds;
   size_t regular_schedule_candidates = 0, regular_schedule_loops = 0, regular_schedule_boundaries = 0;
   size_t regular_schedule_body_copies = 0, regular_schedule_payload_copies = 0,
          regular_schedule_model_saving = 0;

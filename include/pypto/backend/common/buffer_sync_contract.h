@@ -161,6 +161,7 @@ struct LocalSyncExecutionContract {
   const char* terminal_completion_op;
   bool set_completes_source_prefix;
   bool wait_consumes_before_advance;
+  bool vector_gm_fence_completes_local_pipes;
 };
 // A missing target contract never certifies completion or physical ownership.
 const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::string& target);

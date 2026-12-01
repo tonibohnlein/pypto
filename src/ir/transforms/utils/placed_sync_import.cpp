@@ -2159,6 +2159,10 @@ class Importer {
       } else if (recipe->InputCount() > 1) {
         whole(1, false);
       }
+      if (recipe->explicit_workspace) {
+        enclosure(2, false);
+        enclosure(2, true);
+      }
       whole(recipe->InputCount(), true);
     } else if (auto recipe = backend::FindBufferElementwiseRecipe(call->op_->name_)) {
       CHECK(result.owner->func_type_ == FunctionType::AIV) << "Vec synchronization requires an AIV leaf";

@@ -766,6 +766,123 @@ def test_parent_capture_keeps_child_entry_consumption_and_original_debts(kind):
             assert (opname("system.wait_flag"), start + 2) in new.direction
 
 
+def _fanout_reader_fixture(mode):
+    original = fixture()
+    alloc_x, alloc_z, alloc_y, load, _, store, ret = loop_fixture_parts(original)
+    span, index = original.span, ir.DataType.INDEX
+    count, group = (ir.Var(name, ir.ScalarType(index), span) for name in ("count", "group"))
+    x, z, y = (stmt.var for stmt in (alloc_x, alloc_z, alloc_y))
+    norm, reduced = (ir.Var(name, x.type, span) for name in ("scale", "reduced"))
+
+    def ci(value):
+        return ir.ConstInt(value, index, span)
+
+    def payload(name, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), span), span)
+
+    def fill(tile, value=1.0):
+        return payload("buffer.full", ir.ConstFloat(value, ir.DataType.FP32, span), tile)
+
+    def loop(var, stop, *body):
+        return ir.ForStmt(var, ci(0), stop, ci(1), [], ir.SeqStmts(list(body), span), [], span)
+
+    def visit(name):
+        return ir.Var(name, count.type, span)
+
+    definitions = [alloc_x, alloc_z, alloc_y]
+    for address, slot in zip((4096, 8192), (norm, reduced), strict=True):
+        allocation = ir.Call(ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), ci(address)], x.type, span)
+        definitions.append(ir.AssignStmt(slot, allocation, span))
+    reduction = loop(
+        visit("reduction"),
+        ci(2),
+        load,
+        payload("buffer.abs", x, x),
+        payload("buffer.abs", x, reduced),
+        payload("buffer.add", norm, reduced, norm),
+    )
+    chunk = visit("chunk")
+    late_reader = []
+    if mode == "later-alias":
+        alias = ir.Var("weight_alias", y.type, span)
+        definitions.append(ir.AssignStmt(alias, alloc_y.value, span))
+        participating = ir.Ne(chunk, ci(1), ir.DataType.BOOL, span)
+        late_reader.append(ir.IfStmt(participating, payload("buffer.abs", alias, alias), None, [], span))
+    update = loop(
+        chunk,
+        count if mode == "skippable" else ci(3),
+        payload("buffer.load", *load.expr.args),
+        payload("buffer.load", *load.expr.args[:-1], y),
+        payload("buffer.add", x, norm, x),
+        payload("buffer.abs", x, z),
+        payload("buffer.muls", y, ir.ConstFloat(2.0, ir.DataType.FP32, span), y),
+        *late_reader,
+        ir.EvalStmt(store, span),
+    )
+    active = ir.Ne(group, ci(1), ir.DataType.BOOL, span)
+    work = ir.SeqStmts([fill(x if mode == "outer-alias" else norm), reduction, fill(norm, 2.0), update], span)
+    outer = loop(group, ci(3), ir.IfStmt(active, work, None, [], span))
+    return ir.Function(
+        "two_reader_loops",
+        [*zip(original.params, original.param_directions, strict=True), count],
+        original.return_types,
+        ir.SeqStmts([*definitions, fill(norm, 0.0), outer, ret], span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+@pytest.mark.parametrize("mode", ["disjoint", "later-alias", "outer-alias", "skippable"])
+def test_fanout_reader_release_reuses_previous_loop_delivery(mode):
+    original = _fanout_reader_fixture(mode)
+    with passes.PassContext(
+        [], autosync_policy="conservative_prefix", autosync_disjoint_gm=True, enable_pypto_autosync=True
+    ):
+        baseline = testing.lower_sync_schedule(
+            testing.insert_conservative_prefixes(original), complete_invocation=True
+        )["function"]
+        logical = testing.insert_conservative_prefixes(original, refine=True)
+        physical = testing.lower_sync_schedule(logical, complete_invocation=True)["function"]
+
+    class Trace(ClosedCommands):
+        def __init__(self, function, count):
+            super().__init__(function, {3: count}, range(8))
+            self.releases = []
+
+        def physical(self, call):
+            kwargs = call.kwargs
+            if (
+                call.op.name == opname("system.set_flag")
+                and kwargs["src_pipe"] == int(ir.PipeType.V)
+                and kwargs["dst_pipe"] == int(ir.PipeType.MTE2)
+            ):
+                self.releases.append(len(self.payloads))
+            super().physical(call)
+
+    for count in (0, 1, 3) if mode == "skippable" else (3,):
+        old, new = Trace(baseline, count), Trace(physical, count)
+        old.run()
+        new.run()
+        assert new.payloads == old.payloads
+        assert new.reuses
+        for i, (_, _, reads, writes) in enumerate(new.payloads):
+            for j, (_, _, prior_reads, prior_writes) in enumerate(new.payloads[:i]):
+                if prior_writes & (reads | writes) or prior_reads & writes:
+                    assert (("payload", j, "C"), ("payload", i, "I")) in new.order
+        tails = [i for i, (call, *_) in enumerate(new.calls) if call.op.name == opname("buffer.muls")]
+        assert len(tails) == 2 * count
+        if mode in ("disjoint", "outer-alias"):
+            assert all(tail + 1 in new.releases for tail in tails)
+            assert all(tail + 1 not in old.releases for tail in tails)
+        if mode in ("disjoint", "outer-alias"):
+            work_length = 10 + 6 * count
+            for first_reduction_load in (2, 2 + work_length):
+                assert (first_reduction_load in new.releases) == (mode == "outer-alias")
+        if mode == "later-alias":
+            assert all(tail + 1 not in new.releases for tail in tails)
+
+
 def nested_loop_entry_fixture():
     source = fixture()
     alloc_x, alloc_z, _, load, read_x, store, ret = loop_fixture_parts(source)

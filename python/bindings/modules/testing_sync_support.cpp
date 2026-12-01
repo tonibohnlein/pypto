@@ -108,6 +108,7 @@ void CollectOwnerLoopAxes(const FunctionPtr& owner, const std::shared_ptr<GuardD
     Collector(const std::shared_ptr<GuardDomainArena>& arena, std::map<const Var*, AxisId>& loop_vars,
               std::set<const Var*>& duplicate_vars)
         : arena_(arena), loop_vars_(loop_vars), duplicate_vars_(duplicate_vars) {}
+    void VisitExpr(const ir::ExprPtr&) override {}  // Only loop statements carry axes.
     void VisitStmt_(const ir::ForStmtPtr& loop) override {
       if (loop->kind_ == ir::ForKind::Sequential && loop->iter_args_.empty() && loop->return_vars_.empty() &&
           loop->attrs_.empty() && loop->hardware_loop_policy_ == ir::HardwareLoopPolicy::Auto) {
@@ -388,7 +389,8 @@ std::pair<std::vector<Intervals>, PhysicalSyncRealization> InspectGroups(
 PhysicalSyncRealization EmitBoundaries(const FunctionPtr& owner,
                                        const std::vector<std::tuple<CallPtr, StmtPtr, StmtPtr>>& supplied,
                                        bool enabled, bool validate_scope,
-                                       std::optional<size_t> phase_growth_limit) {
+                                       std::optional<size_t> phase_growth_limit,
+                                       std::optional<size_t> payload_growth_limit) {
   PhysicalSyncRealization work;
   auto arena = std::make_shared<GuardDomainArena>();
   std::map<const Var*, AxisId> loop_vars;
@@ -421,7 +423,15 @@ PhysicalSyncRealization EmitBoundaries(const FunctionPtr& owner,
   auto plans = physical::PlanCommandBoundaries(owner, inventory, enabled, work, arena);
   const physical::SelectedSyncSchedule selected{owner, nullptr,         {}, std::move(inventory),
                                                 {},    std::move(plans)};
-  work.function = physical::MaterializeSelectedSchedule(selected, work, names);
+  SyncSchedulePolicy policy;
+  if (payload_growth_limit) {
+    CHECK(validate_scope) << "Guard factoring requires validated cut scope";
+    policy.no_clone = false;
+    policy.max_extra_payload_sites = *payload_growth_limit;
+  }
+  work.function = physical::MaterializeSelectedSchedule(selected, work, names, "a2a3", policy);
+  work.function = physical::ApplyDeferredPayloadFlagFolds(work.function, "a2a3", policy, work);
+  if (payload_growth_limit) FinishSyncScheduleReceipt(work.function, work, policy);
   return work;
 }
 namespace {

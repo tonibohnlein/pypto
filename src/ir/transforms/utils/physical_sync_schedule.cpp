@@ -2687,8 +2687,11 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
                                       guarded_archive);
   }
   CHECK(!guarded_archive || portable) << "Selected schedule exceeds guarded-plan proof domain";
-  auto function = portable ? *portable : MaterializeSelectedSchedule(selected_plan, work, names);
+  auto function = portable ? *portable
+                           : MaterializeSelectedSchedule(selected_plan, work, names,
+                                                         original.input->hardware_target, policy);
   function = FoldEquivalentSyncBranches(function, schedule.cases.front().input->hardware_target, work);
+  function = ApplyDeferredPayloadFlagFolds(function, original.input->hardware_target, policy, work);
   FinishSyncScheduleReceipt(function, work, policy);
   if (portable) {
     for (auto& receipt : work.schedule_choices) {

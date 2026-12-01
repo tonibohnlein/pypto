@@ -1487,6 +1487,7 @@ class Builder {
     if (choose_consumer_prefixes) {
       TryConsumerPrefixes(cfg, rpo, rpo_pos);
       TryEarlierEntryCaptures();
+      TryFanoutReaderReleases();
     }
     return retain_incoming_diagnostics_ ? live_out[cfg_exit].ToAccessSet() : ConservativeAccessSet{};
   }
@@ -3535,7 +3536,7 @@ class Builder {
   }
 
   std::optional<ProducerPrefix> NominateProducerPrefix(const ForStmtPtr& loop, size_t first, size_t end,
-                                                       bool head_only = false) {
+                                                       bool head_only = false, bool fanout = false) {
     if (!loop || loop->kind_ != ForKind::Sequential) return std::nullopt;
     std::vector<std::optional<PathGuard>> paths(end - first);
     if (!CollectProducerPaths(loop->body_, {}, paths, first)) return std::nullopt;
@@ -3547,7 +3548,7 @@ class Builder {
       sites_by_pipe[pipe].push_back(i);
     }
     for (const auto& targets : sites_by_pipe) {
-      if (targets.size() != 1) continue;
+      if (fanout ? targets.size() < 2 : targets.size() != 1) continue;
       const auto consumer = targets.front();
       if (head_only && consumer != first) continue;
       const auto destination = sites[consumer].pipe;
@@ -3555,14 +3556,16 @@ class Builder {
       // Buffer payload site. It cannot be shown idle from this inventory.
       if (destination == PipeType::S) continue;
       // Reuse the same conservative wildcard/domain conflict index. The
-      // footprint of a single native payload is bounded by its fixed effect
-      // operands; only the number of original sites grows with IR size.
+      // target inventory includes every original destination access; a later
+      // load can overwrite bytes read after the first load's last reader.
       LiveStorageState target_accesses, placed_target_accesses;
-      target_accesses.AddEffects(sites[consumer].effects);
       ConservativeAccessSet placed;
-      for (const auto& effect : sites[consumer].effects) {
-        const auto& [space, pipe, write, domain] = effect;
-        if (domain != 0 && space != MemorySpace::DDR) placed.insert(effect);
+      for (const auto target : targets) {
+        target_accesses.AddEffects(sites[target].effects);
+        for (const auto& effect : sites[target].effects) {
+          const auto& [space, pipe, write, domain] = effect;
+          if (domain != 0 && space != MemorySpace::DDR) placed.insert(effect);
+        }
       }
       placed_target_accesses.AddEffects(placed);
       auto conflict = [&](const ConservativeSyncSite& site, bool require_placed) {
@@ -3598,7 +3601,8 @@ class Builder {
           // No later conflicting producer may be skipped, even with a
           // different guard or an alias that has no matching SSA handle.
           if (conflict(sites[i], false)) {
-            if (later_compatible && matches_consumer(*paths[i - first]) && conflict(sites[i], true)) {
+            if ((later_compatible || fanout) && matches_consumer(*paths[i - first]) &&
+                conflict(sites[i], true)) {
               ProducerPrefix result{i, consumer, std::vector<bool>(sites.size())};
               result.can_relay_destination[consumer] = true;
               for (size_t j = consumer + 1; j <= i; ++j) {
@@ -3887,6 +3891,10 @@ class Builder {
         };
         if (site.pipe == destination && receives(source)) continue;
         if (site.pipe == destination || receives(destination)) return false;
+        if (site.post_destination == destination) {
+          if (site.pipe != source) return false;
+          continue;
+        }
       }
       work.insert(work.end(), node.succs.begin(), node.succs.end());
     }
@@ -3975,6 +3983,235 @@ class Builder {
       ++cost.additional_phase_services;
     } else {
       erase_pipe(head.source_pipes, source);
+    }
+  }
+
+  void CollectReaderReleasePreheaders(const StmtPtr& statement,
+                                      std::map<const ForStmt*, size_t>& preheaders) const {
+    if (const auto seq = As<SeqStmts>(statement)) {
+      std::optional<size_t> previous;
+      for (const auto& child : transform_utils::FlattenToStmts(seq)) {
+        if (const auto site = site_index_.find(child.get()); site != site_index_.end()) {
+          previous = site->second;
+        } else if (!PrefixMetadata(child)) {
+          if (const auto loop = As<ForStmt>(child); loop && previous) {
+            preheaders.emplace(loop.get(), *previous);
+          }
+          previous.reset();
+          CollectReaderReleasePreheaders(child, preheaders);
+        }
+      }
+    } else if (const auto branch = As<IfStmt>(statement)) {
+      CollectReaderReleasePreheaders(branch->then_body_, preheaders);
+      if (branch->else_body_) CollectReaderReleasePreheaders(*branch->else_body_, preheaders);
+    } else if (const auto loop = As<ForStmt>(statement)) {
+      CollectReaderReleasePreheaders(loop->body_, preheaders);
+    } else if (const auto loop = As<WhileStmt>(statement)) {
+      CollectReaderReleasePreheaders(loop->body_, preheaders);
+    }
+  }
+
+  std::optional<size_t> LocalReleaseRepair(const ForStmtPtr& loop, size_t preheader, size_t head,
+                                           PipeType source, PipeType destination,
+                                           const std::vector<std::pair<size_t, bool>>& body) const {
+    const auto eligible_cut = [&](const ConservativeSyncSite& site) {
+      if (!site.buffer_operation || site.post_destination) return false;
+      const auto& native = site.buffer_operation->Implementation();
+      return native.Claims().empty() && native.ImplicitEffects().empty();
+    };
+    const auto& incoming = sites[preheader];
+    if (!trip_prover_.IsPositiveTrip(loop.get()) || incoming.pipe != source || !incoming.buffer_operation ||
+        incoming.post_destination)
+      return std::nullopt;
+    // The local repair is after the macro. An already issued source/S
+    // protocol keeps its literal commands and reserved IDs; the new same-pipe
+    // barrier cannot consume or republish any of them.
+    for (const auto& claim : incoming.buffer_operation->Implementation().Claims()) {
+      const auto& pool = claim.pool;
+      if (pool.kind != pypto::sync::ResourceKind::PipelineEvent ||
+          (pool.src != source && pool.src != PipeType::S) || (pool.dst != source && pool.dst != PipeType::S))
+        return std::nullopt;
+    }
+    // The old head sent this source prefix to the initial destination
+    // payloads and their first acquire relayed it back. A preheader barrier
+    // can preserve the second leg when there are no other source observers
+    // between it and that original consumer.
+    for (const auto& [index, guarded] : body) {
+      if (guarded) return std::nullopt;
+      const auto& site = sites[index];
+      if (site.pipe == source) {
+        return std::binary_search(site.source_pipes.begin(), site.source_pipes.end(), destination)
+                   ? std::make_optional(preheader)
+                   : std::nullopt;
+      }
+      if (site.pipe != destination || !eligible_cut(site) ||
+          (index != head && std::binary_search(site.source_pipes.begin(), site.source_pipes.end(), source))) {
+        return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void TryFanoutReaderReleases() {
+    constexpr size_t kMaxReplaySites = 512;
+    if (imported_ || !enable_loop_prefixes_ || !children.empty() || sites.size() > kMaxReplaySites ||
+        std::any_of(sites.begin(), sites.end(), [](const auto& site) {
+          return !site.buffer_operation || site.precise_capture || site.guarded_capture ||
+                 !site.guarded_services.empty();
+        }))
+      return;
+    const auto has_capture = [](const auto& site) {
+      return site.loop_entry && !site.loop_entry->captures.empty();
+    };
+    // The only earlier alternate admitted is the existing parent capture.
+    // It must be eliminated by a proved entry omission before publication.
+    if (consumer_prefix_sites &&
+        std::none_of(consumer_prefix_sites->begin(), consumer_prefix_sites->end(), has_capture))
+      return;
+
+    struct Release {
+      size_t producer, consumer;
+      std::optional<size_t> local_repair;
+    };
+    LoopEntryPhases phases{{}, std::vector<std::optional<size_t>>(sites.size()), {}};
+    std::vector<Release> releases;
+    std::map<const ForStmt*, size_t> preheaders;
+    CollectReaderReleasePreheaders(function_->body_, preheaders);
+    size_t replayed_entries = 0;
+    VisitLeafLoops(function_->body_, [&](const ForStmtPtr& loop) {
+      std::vector<std::pair<size_t, bool>> body;
+      CollectLoopEntrySites(loop->body_, false, body);
+      if (body.empty() || body.front().second) return;
+      const auto head = body.front().first;
+      auto release = CanDistinguishLoopEntry(loop)
+                         ? NominateProducerPrefix(loop, head, body.back().first + 1, true, true)
+                         : std::nullopt;
+      if (release &&
+          (sites[release->producer].post_destination || !NativeQueuesAreIndependent(sites[head].pipe))) {
+        release.reset();
+      }
+      if (release) {
+        const auto preheader = preheaders.find(loop.get());
+        const auto repair = preheader == preheaders.end()
+                                ? std::nullopt
+                                : LocalReleaseRepair(loop, preheader->second, head,
+                                                     sites[release->producer].pipe, sites[head].pipe, body);
+        releases.push_back({release->producer, head, repair});
+      }
+      const auto& entry = sites[head].loop_entry;
+      const bool selected_entry = entry && entry->loop == loop;
+      if (selected_entry) ++replayed_entries;
+      if (selected_entry || release) {
+        phases.heads.emplace(loop, LoopEntryPhases::Head{head, 0});
+        SaveLoopEntryPhase(body, phases);
+      }
+    });
+    if (releases.empty() || replayed_entries != static_cast<size_t>(std::count_if(
+                                                    sites.begin(), sites.end(), [](const auto& site) {
+                                                      return site.loop_entry.has_value();
+                                                    }))) {
+      return;
+    }
+    auto baseline = sites;
+    auto proposed = baseline;
+    AppendFirstVisitSites(phases);
+    ApplyReplayLoopEntries(phases);
+    std::vector<CfgVertex> cfg{{CfgVertex::Kind::Nop, 0, {}, {}}};
+    BuildSubCfg(function_->body_, 0, cfg, &phases);
+    std::vector<size_t> rpo, positions;
+    ComputeRpo(cfg, 0, rpo, positions);
+    DebtReplayBudget budget;
+    std::set<std::pair<PipeType, PipeType>> delivered;
+    for (const auto& release : releases) {
+      if (!budget.remaining) break;
+      const auto producer = release.producer, consumer = release.consumer;
+      const auto first_producer = *phases.first_sites[producer],
+                 first_consumer = *phases.first_sites[consumer];
+      const auto source = sites[producer].pipe, destination = sites[consumer].pipe;
+      if (!DestinationIdleUntilDelivery(cfg, producer, first_producer, source, destination)) continue;
+      const auto steady_services = sites[consumer].source_pipes;
+      const auto first_services = sites[first_consumer].source_pipes;
+      sites[producer].post_destination = sites[first_producer].post_destination = destination;
+      SetEntryService(sites[consumer].source_pipes, source, false);
+      SetEntryService(sites[first_consumer].source_pipes, source, false);
+      bool proven = CoversFixedDebts(cfg, rpo, positions, &budget);
+      if (!proven && release.local_repair && budget.remaining &&
+          !sites[*release.local_repair].post_destination) {
+        sites[*release.local_repair].post_destination = source;
+        proven = CoversFixedDebts(cfg, rpo, positions, &budget);
+        if (proven) {
+          proposed[*release.local_repair].post_destination = source;
+        } else {
+          sites[*release.local_repair].post_destination.reset();
+        }
+      }
+      if (!proven) {
+        sites[producer].post_destination.reset();
+        sites[first_producer].post_destination.reset();
+        sites[consumer].source_pipes = steady_services;
+        sites[first_consumer].source_pipes = first_services;
+        continue;
+      }
+      proposed[producer].post_destination = destination;
+      SetEntryService(proposed[consumer].source_pipes, source, false);
+      delivered.emplace(source, destination);
+    }
+    // A sibling loop's entry-only pair may now be redundant. Check the exact
+    // first visit, including bypasses of other loops and earlier chosen posts.
+    for (const auto& [loop, head] : phases.heads) {
+      auto& entry = proposed[head.site].loop_entry;
+      if (!entry) continue;
+      const auto sources = entry->entry_only;
+      const auto first = *phases.first_sites[head.site];
+      for (const auto source : sources) {
+        if (!budget.remaining || !delivered.count({source, sites[head.site].pipe})) continue;
+        const auto initial = sites[first].source_pipes;
+        SetEntryService(sites[first].source_pipes, source, false);
+        if (CoversFixedDebts(cfg, rpo, positions, &budget)) {
+          SetEntryService(proposed[head.site].source_pipes, source, false);
+          SetEntryService(entry->entry_only, source, false);
+          entry->captures.erase(source);
+        } else {
+          sites[first].source_pipes = initial;
+        }
+      }
+      if (entry->entry_only.empty() && entry->backedge_only.empty() && entry->empty_entry_sources.empty()) {
+        entry.reset();
+      }
+    }
+    const bool covers_existing_captures = !consumer_prefix_sites || [&]() {
+      for (size_t index = 0; index < proposed.size(); ++index) {
+        const auto& existing = (*consumer_prefix_sites)[index].loop_entry;
+        if (!existing) continue;
+        for (const auto& [source, cut] : existing->captures) {
+          if (std::binary_search(proposed[index].source_pipes.begin(), proposed[index].source_pipes.end(),
+                                 source))
+            return false;
+        }
+      }
+      return true;
+    }();
+    const bool matches_replay = std::all_of(proposed.begin(), proposed.end(), [&](const auto& site) {
+      const size_t index = &site - proposed.data();
+      auto steady = site.source_pipes;
+      auto first = steady;
+      if (site.loop_entry) {
+        for (const auto source : site.loop_entry->entry_only) SetEntryService(steady, source, false);
+        for (const auto source : site.loop_entry->backedge_only) SetEntryService(first, source, false);
+      }
+      if (sites[index].source_pipes != steady || sites[index].post_destination != site.post_destination) {
+        return false;
+      }
+      const auto copy = phases.first_sites[index];
+      return !copy ||
+             (sites[*copy].source_pipes == first && sites[*copy].post_destination == site.post_destination);
+    });
+    sites = std::move(baseline);
+    site_effect_fibers_.resize(sites.size());
+    site_refresh_fibers_.resize(sites.size());
+    cost.certificate_visits += budget.visits;
+    if (!delivered.empty() && covers_existing_captures && matches_replay) {
+      consumer_prefix_sites = std::move(proposed);
     }
   }
 
@@ -4490,14 +4727,15 @@ class Builder {
 
   void ApplyReplayLoopEntries(const LoopEntryPhases& phases) {
     for (const auto& [loop, head] : phases.heads) {
-      const auto& phase = *sites[head.site].loop_entry;
+      const auto& phase = sites[head.site].loop_entry;
+      if (!phase) continue;
       auto& first = sites[*phases.first_sites[head.site]].source_pipes;
       auto& steady = sites[head.site].source_pipes;
-      for (const auto source : phase.entry_only) {
+      for (const auto source : phase->entry_only) {
         SetEntryService(first, source, true);
         SetEntryService(steady, source, false);
       }
-      for (const auto source : phase.backedge_only) {
+      for (const auto source : phase->backedge_only) {
         SetEntryService(first, source, false);
         SetEntryService(steady, source, true);
       }

@@ -68,7 +68,9 @@ const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::s
   // ordered acknowledgment protocols, not a device/wrapper qualification result.
   // CANN SetFlag/WaitFlag contract (including consuming flag clear):
   // https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/ascendcopapi/atlasascendc_api_07_0181.html
-  static const LocalSyncExecutionContract contract{true, "system.bar_all", true, true};
+  // On AIV, PTO's GM fence lowers to PIPE_ALL followed by DSB. The
+  // mixed-core rendezvous is a separate command.
+  static const LocalSyncExecutionContract contract{true, "system.bar_all", true, true, true};
   return contract;
 }
 
@@ -274,40 +276,25 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.audited_signal_free_variant_ = true;
   }
   if (const auto axis = FindBufferAxisRecipe(call->op_->name_); axis && !axis->reduction && axis->axis == 1) {
-    CHECK(target == "a2a3" && (IsOp(call, "buffer.row_expand_add") || IsOp(call, "buffer.row_expand_sub") ||
-                               IsOp(call, "buffer.row_expand_mul") || IsOp(call, "buffer.row_expand_div") ||
-                               IsOp(call, "buffer.row_expand_max") || IsOp(call, "buffer.row_expand_min")))
-        << "Row broadcast implicit effects require a qualified native implementation";
-    // PTO-ISA 45435c06: the qualified FP32 Mode1 helpers use TMP_UB_OFFSET.
-    // Retain the native workspace reservation independently of payload effects.
-    constexpr int64_t kScratchStart = 184 * 1024;
-    constexpr int64_t kScratchEnd = 192 * 1024;
-    constexpr int64_t kRowsPerBroadcast = 8;
-    constexpr int64_t kBlockBytes = 32;
-    constexpr int64_t kSmallRowCapacityLimit = 256;
-    int64_t effect_end = kScratchEnd;
-    if (call->args_.size() == 3) {
-      const auto dst = As<BufferType>(call->args_[2]->GetType());
-      const auto carrier = As<BufferType>(call->args_[1]->GetType());
-      if (dst && dst->shape_.size() == 2 && dst->dtype_ == DataType::FP32 &&
-          dst->memory_space_ == MemorySpace::Vec && dst->blayout_ == ir::TileLayout::row_major &&
-          IsColumnVectorBufferGeometry(carrier) && dst->shape_[0] == carrier->shape_[0] &&
-          dst->shape_[0] < kSmallRowCapacityLimit) {
-        // vbrcb uses dst block/repeat strides 1/8 in TRowExpandBinOp.hpp.
-        // The six vector arithmetic wrappers use scratch block stride 0.
-        // NormMode advances one scratch block per row, even for a full mask.
-        // CountMode fixes the base for each row and uses scratch repeat stride
-        // 0, so increasing the column count does not advance the scratch read.
-        // Immutable row capacity bounds both paths, including mutable validity
-        // and the rounded final broadcast group.
-        const auto groups = (dst->shape_[0] + kRowsPerBroadcast - 1) / kRowsPerBroadcast;
-        effect_end = kScratchStart + groups * kRowsPerBroadcast * kBlockBytes;
-      }
+    CHECK(target == "a2a3" && core == FunctionType::AIV &&
+          (axis->explicit_workspace || axis->explicit_workspace_op))
+        << (axis->explicit_workspace ? "Row broadcast explicit workspace requires"
+                                     : "Row broadcast implicit effects require")
+        << " a qualified native implementation";
+    // PTO-ISA 45435c06: both overloads use the same FP32 Mode1 helper.
+    // The three-argument overload points into TMP_UB_OFFSET. The four-argument
+    // overload supplies the same broadcast/read workspace as an explicit tile.
+    if (!axis->explicit_workspace) {
+      constexpr int64_t kScratchEnd = 192 * 1024;
+      const auto bytes = A2A3RowBroadcastWorkspaceBytes(As<BufferType>(call->args_[1]->GetType()),
+                                                        As<BufferType>(call->args_.back()->GetType()),
+                                                        /*explicit_workspace=*/false);
+      const int64_t effect_end = bytes ? kA2A3OrdinaryVecBytes + bytes : kScratchEnd;
+      result.implicit_effects_.push_back({MemorySpace::Vec, kA2A3OrdinaryVecBytes, effect_end,
+                                          ir::BufferAccess::ReadWrite,
+                                          "a2a3-row-broadcast-mode1-implicit-scratch", false,
+                                          BufferSyncByteWindow{kA2A3OrdinaryVecBytes, kScratchEnd}});
     }
-    result.implicit_effects_.push_back({MemorySpace::Vec, kScratchStart, effect_end,
-                                        ir::BufferAccess::ReadWrite,
-                                        "a2a3-row-broadcast-mode1-implicit-scratch", false,
-                                        BufferSyncByteWindow{kScratchStart, kScratchEnd}});
     // These six selected wrappers and their shared Mode1 helper contain
     // PIPE_V barriers, but no SET/WAIT or compiler-allocated event operations.
     // This positive source audit, not absence from the signal catalog, supplies
@@ -330,6 +317,22 @@ void RequireBufferSyncWorkspaceSeparation(
     const BufferSyncOperation& operation,
     const std::function<std::optional<BufferSyncByteWindow>(const ir::ExprPtr&)>& window) {
   const auto& call = operation.Operation();
+  const auto* axis = FindBufferAxisRecipe(call->op_->name_);
+  if (axis && axis->explicit_workspace) {
+    const auto scratch = window(call->args_[2]);
+    const auto bytes = A2A3RowBroadcastWorkspaceBytes(ir::As<ir::BufferType>(call->args_[1]->GetType()),
+                                                      ir::As<ir::BufferType>(call->args_.back()->GetType()),
+                                                      /*explicit_workspace=*/true);
+    CHECK_SPAN(bytes > 0 && scratch && scratch->begin >= 0 && scratch->begin % 32 == 0 &&
+                   scratch->end <= kA2A3OrdinaryVecBytes && scratch->end - scratch->begin == bytes,
+               call->span_)
+        << "Explicit row broadcast workspace requires a placed ordinary Vec window";
+    for (size_t arg : {size_t{0}, size_t{1}, size_t{3}}) {
+      const auto operand = window(call->args_[arg]);
+      CHECK_SPAN(operand && (scratch->end <= operand->begin || operand->end <= scratch->begin), call->span_)
+          << "Explicit row broadcast workspace overlaps or has unproved separation from a payload operand";
+    }
+  }
   for (const auto& implicit : operation.Implementation().ImplicitEffects()) {
     const auto reservation = implicit.reserved_workspace;
     for (size_t arg = 0; arg < call->args_.size(); ++arg) {

@@ -305,7 +305,12 @@ class BufferIRVisitor : public IRVisitor {
           }
           const auto& destination = op->args_[axis_recipe->InputCount()];
           CheckWindowPair(op, op->args_[0], destination, !axis_recipe->reduction);
-          if (axis_recipe->InputCount() == 2) CheckWindowPair(op, op->args_[1], destination, false);
+          if (axis_recipe->InputCount() >= 2) CheckWindowPair(op, op->args_[1], destination, false);
+          if (axis_recipe->explicit_workspace) {
+            CheckWindowPair(op, op->args_[2], op->args_[0], false);
+            CheckWindowPair(op, op->args_[2], op->args_[1], false);
+            CheckWindowPair(op, op->args_[2], destination, false);
+          }
           if (axis_recipe->HasScratch()) CheckWindowPair(op, op->args_[0], op->args_[1], false);
         }
         if (IsOp(op, "buffer.transpose")) {

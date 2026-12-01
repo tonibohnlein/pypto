@@ -336,15 +336,18 @@ FunctionPtr PlanStructuredEndpoint(const PeerLocalEffects& effects) {
                 : physical;
     return RefineLocalCompletionPlan(moved, imported.calls, target, reserved);
   };
+  const auto omit_drained_entries = [&](const FunctionPtr& physical) {
+    return OmitDrainedWorkEntryPairs(physical, imported.calls, target, reserved, effects.parameters);
+  };
   const auto baseline = refine(plan->first.function, {});
   if (const auto release = TryEarlierReaderReleases(plan->first, plan->second, imported, target, reserved,
                                                     effects.parameters)) {
     const auto candidate = refine(release->function, release->moves);
     if (OnlyAdvancesReaderRelease(baseline, candidate)) {
-      return candidate;
+      return omit_drained_entries(candidate);
     }
   }
-  return baseline;
+  return omit_drained_entries(baseline);
 }
 
 }  // namespace

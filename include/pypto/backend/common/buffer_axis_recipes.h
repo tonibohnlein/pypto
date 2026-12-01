@@ -31,15 +31,21 @@ struct BufferAxisRecipe {
   const char* native_op;
   bool reduction;
   int axis = 1;
+  const char* explicit_workspace_op = nullptr;
+  bool explicit_workspace = false;
 
   [[nodiscard]] bool HasScratch() const { return reduction && axis == 1; }
-  [[nodiscard]] size_t InputCount() const { return reduction && axis == 0 ? 1 : 2; }
+  [[nodiscard]] size_t InputCount() const { return explicit_workspace ? 3 : reduction && axis == 0 ? 1 : 2; }
 };
 
 const std::vector<BufferAxisRecipe>& GetBufferAxisRecipes();
 const BufferAxisRecipe* FindLogicalBufferAxisRecipe(const std::string& name);
 const BufferAxisRecipe* FindBufferAxisRecipe(const std::string& name);
 bool SupportsLogicalBufferAxis(const BufferAxisRecipe& recipe, const ir::CallPtr& call);
+// Ordinary A2/A3 vector storage ends before the native scratch reservation.
+inline constexpr int64_t kA2A3OrdinaryVecBytes = 184 * 1024;
+int64_t A2A3RowBroadcastWorkspaceBytes(const ir::BufferTypePtr& carrier, const ir::BufferTypePtr& dst,
+                                       bool explicit_workspace);
 void ValidateBufferAxisOperands(const BufferAxisRecipe& recipe, const std::vector<ir::ExprPtr>& args);
 
 /// A2/A3 binary column broadcasts share a native implementation. A negative

@@ -37,53 +37,68 @@
 namespace pypto::backend {
 
 const std::vector<BufferAxisRecipe>& GetBufferAxisRecipes() {
-  static const std::vector<BufferAxisRecipe> recipes = {
-      {"tile.row_max", "buffer.row_max", GetPtoNativeOpSpec("tile.row_max").native_op, true},
-      {"tile.row_sum", "buffer.row_sum", GetPtoNativeOpSpec("tile.row_sum").native_op, true},
-      {"tile.row_min", "buffer.row_min", GetPtoNativeOpSpec("tile.row_min").native_op, true},
-      {"tile.row_prod", "buffer.row_prod", GetPtoNativeOpSpec("tile.row_prod").native_op, true},
-      {"tile.row_expand_add", "buffer.row_expand_add", GetPtoNativeOpSpec("tile.row_expand_add").native_op,
-       false},
-      {"tile.row_expand_sub", "buffer.row_expand_sub", GetPtoNativeOpSpec("tile.row_expand_sub").native_op,
-       false},
-      {"tile.row_expand_mul", "buffer.row_expand_mul", GetPtoNativeOpSpec("tile.row_expand_mul").native_op,
-       false},
-      {"tile.row_expand_div", "buffer.row_expand_div", GetPtoNativeOpSpec("tile.row_expand_div").native_op,
-       false},
-      {"tile.row_expand_max", "buffer.row_expand_max", GetPtoNativeOpSpec("tile.row_expand_max").native_op,
-       false},
-      {"tile.row_expand_min", "buffer.row_expand_min", GetPtoNativeOpSpec("tile.row_expand_min").native_op,
-       false},
-      {"tile.col_sum", "buffer.col_sum", GetPtoNativeOpSpec("tile.col_sum").native_op, true, 0},
-      {"tile.col_max", "buffer.col_max", GetPtoNativeOpSpec("tile.col_max").native_op, true, 0},
-      {"tile.col_min", "buffer.col_min", GetPtoNativeOpSpec("tile.col_min").native_op, true, 0},
-      {"tile.col_prod", "buffer.col_prod", GetPtoNativeOpSpec("tile.col_prod").native_op, true, 0},
-      {"tile.col_expand_add", "buffer.col_expand_add", GetPtoNativeOpSpec("tile.col_expand_add").native_op,
-       false, 0},
-      {"tile.col_expand_sub", "buffer.col_expand_sub", GetPtoNativeOpSpec("tile.col_expand_sub").native_op,
-       false, 0},
-      {"tile.col_expand_mul", "buffer.col_expand_mul", GetPtoNativeOpSpec("tile.col_expand_mul").native_op,
-       false, 0},
-      {"tile.col_expand_div", "buffer.col_expand_div", GetPtoNativeOpSpec("tile.col_expand_div").native_op,
-       false, 0},
-      {"tile.col_expand_max", "buffer.col_expand_max", GetPtoNativeOpSpec("tile.col_expand_max").native_op,
-       false, 0},
-      {"tile.col_expand_min", "buffer.col_expand_min", GetPtoNativeOpSpec("tile.col_expand_min").native_op,
-       false, 0},
-  };
+  static const auto recipes = [] {
+    std::vector<BufferAxisRecipe> result = {
+        {"tile.row_max", "buffer.row_max", GetPtoNativeOpSpec("tile.row_max").native_op, true},
+        {"tile.row_sum", "buffer.row_sum", GetPtoNativeOpSpec("tile.row_sum").native_op, true},
+        {"tile.row_min", "buffer.row_min", GetPtoNativeOpSpec("tile.row_min").native_op, true},
+        {"tile.row_prod", "buffer.row_prod", GetPtoNativeOpSpec("tile.row_prod").native_op, true},
+        {"tile.row_expand_add", "buffer.row_expand_add", GetPtoNativeOpSpec("tile.row_expand_add").native_op,
+         false, 1, "buffer.row_expand_add_workspace"},
+        {"tile.row_expand_sub", "buffer.row_expand_sub", GetPtoNativeOpSpec("tile.row_expand_sub").native_op,
+         false, 1, "buffer.row_expand_sub_workspace"},
+        {"tile.row_expand_mul", "buffer.row_expand_mul", GetPtoNativeOpSpec("tile.row_expand_mul").native_op,
+         false, 1, "buffer.row_expand_mul_workspace"},
+        {"tile.row_expand_div", "buffer.row_expand_div", GetPtoNativeOpSpec("tile.row_expand_div").native_op,
+         false, 1, "buffer.row_expand_div_workspace"},
+        {"tile.row_expand_max", "buffer.row_expand_max", GetPtoNativeOpSpec("tile.row_expand_max").native_op,
+         false, 1, "buffer.row_expand_max_workspace"},
+        {"tile.row_expand_min", "buffer.row_expand_min", GetPtoNativeOpSpec("tile.row_expand_min").native_op,
+         false, 1, "buffer.row_expand_min_workspace"},
+        {"tile.col_sum", "buffer.col_sum", GetPtoNativeOpSpec("tile.col_sum").native_op, true, 0},
+        {"tile.col_max", "buffer.col_max", GetPtoNativeOpSpec("tile.col_max").native_op, true, 0},
+        {"tile.col_min", "buffer.col_min", GetPtoNativeOpSpec("tile.col_min").native_op, true, 0},
+        {"tile.col_prod", "buffer.col_prod", GetPtoNativeOpSpec("tile.col_prod").native_op, true, 0},
+        {"tile.col_expand_add", "buffer.col_expand_add", GetPtoNativeOpSpec("tile.col_expand_add").native_op,
+         false, 0},
+        {"tile.col_expand_sub", "buffer.col_expand_sub", GetPtoNativeOpSpec("tile.col_expand_sub").native_op,
+         false, 0},
+        {"tile.col_expand_mul", "buffer.col_expand_mul", GetPtoNativeOpSpec("tile.col_expand_mul").native_op,
+         false, 0},
+        {"tile.col_expand_div", "buffer.col_expand_div", GetPtoNativeOpSpec("tile.col_expand_div").native_op,
+         false, 0},
+        {"tile.col_expand_max", "buffer.col_expand_max", GetPtoNativeOpSpec("tile.col_expand_max").native_op,
+         false, 0},
+        {"tile.col_expand_min", "buffer.col_expand_min", GetPtoNativeOpSpec("tile.col_expand_min").native_op,
+         false, 0},
+    };
+    const auto ordinary_count = result.size();
+    for (size_t i = 0; i < ordinary_count; ++i) {
+      if (result[i].explicit_workspace_op) {
+        auto variant = result[i];
+        variant.buffer_op = variant.explicit_workspace_op;
+        variant.explicit_workspace_op = nullptr;
+        variant.explicit_workspace = true;
+        result.push_back(variant);
+      }
+    }
+    return result;
+  }();
   return recipes;
 }
 
 static bool AllowsMinimumPaddedRows(const BufferAxisRecipe& recipe, size_t operand) {
-  const std::string_view operation = recipe.buffer_op;
-  return ((operation == "buffer.row_max" || operation == "buffer.row_sum") && operand == 0) ||
-         (operation == "buffer.row_expand_sub" && (operand == 0 || operand == 2));
+  const std::string_view operation = recipe.logical_op;
+  return ((operation == "tile.row_max" || operation == "tile.row_sum") && operand == 0) ||
+         (operation == "tile.row_expand_sub" && (operand == 0 || operand == 2));
 }
 
 const BufferAxisRecipe* FindLogicalBufferAxisRecipe(const std::string& name) {
   static const auto index = [] {
     std::unordered_map<std::string, const BufferAxisRecipe*> result;
-    for (const auto& recipe : GetBufferAxisRecipes()) result.emplace(recipe.logical_op, &recipe);
+    for (const auto& recipe : GetBufferAxisRecipes()) {
+      if (!recipe.explicit_workspace) result.emplace(recipe.logical_op, &recipe);
+    }
     return result;
   }();
   const auto found = index.find(name);
@@ -382,15 +397,45 @@ bool SupportsLogicalBufferAxis(const BufferAxisRecipe& recipe, const ir::CallPtr
   return OperandError(recipe, types) == nullptr && RuntimeRowEncodingError(recipe, types) == nullptr;
 }
 
+int64_t A2A3RowBroadcastWorkspaceBytes(const ir::BufferTypePtr& carrier, const ir::BufferTypePtr& dst,
+                                       bool explicit_workspace) {
+  constexpr int64_t kRowsPerBroadcast = 8;
+  constexpr int64_t kBlockBytes = 32;
+  constexpr int64_t kSmallRowCapacityLimit = 256;
+  if (!dst || dst->shape_.size() != 2 || dst->dtype_ != DataType::FP32 ||
+      dst->memory_space_ != ir::MemorySpace::Vec || dst->blayout_ != ir::TileLayout::row_major ||
+      !IsColumnVectorBufferGeometry(carrier) || dst->shape_[0] != carrier->shape_[0] || dst->shape_[0] < 1 ||
+      dst->shape_[0] >= kSmallRowCapacityLimit) {
+    return 0;
+  }
+  // PTOAS checks the full 8 KiB allocation when the explicit overload's
+  // destination has a runtime row count, independently of its physical rows.
+  if (explicit_workspace && dst->valid_shape_[0] < 0) {
+    return kSmallRowCapacityLimit * kBlockBytes;
+  }
+  // The Mode1 helper broadcasts a full group and advances one 32-byte block
+  // per physical row. This bounds both fixed and dynamic valid row paths.
+  return ((dst->shape_[0] + kRowsPerBroadcast - 1) / kRowsPerBroadcast) * kRowsPerBroadcast * kBlockBytes;
+}
+
 void ValidateBufferAxisOperands(const BufferAxisRecipe& recipe, const std::vector<ir::ExprPtr>& args) {
   CHECK(args.size() == recipe.InputCount() + 1)
-      << recipe.buffer_op
-      << (recipe.InputCount() == 2 ? " requires two inputs and an explicit destination"
-                                   : " requires one input and an explicit destination");
+      << recipe.buffer_op << " requires " << recipe.InputCount() << " inputs and an explicit destination";
   std::vector<ir::BufferTypePtr> types;
   for (const auto& arg : args) {
     CHECK(arg) << recipe.buffer_op << " operands must not be null";
     types.push_back(ir::As<ir::BufferType>(arg->GetType()));
+  }
+  if (recipe.explicit_workspace) {
+    const auto scratch = types[2];
+    const auto bytes = A2A3RowBroadcastWorkspaceBytes(types[1], types.back(), /*explicit_workspace=*/true);
+    CHECK(bytes && scratch && scratch->shape_ == std::vector<int64_t>({1, bytes / 4}) &&
+          scratch->valid_shape_ == scratch->shape_ && scratch->dtype_ == DataType::FP32 &&
+          scratch->memory_space_ == ir::MemorySpace::Vec && scratch->blayout_ == ir::TileLayout::row_major &&
+          scratch->slayout_ == ir::TileLayout::none_box && scratch->fractal_ == 512 &&
+          scratch->pad_ == ir::PadValue::null && scratch->compact_ == ir::CompactMode::null)
+        << recipe.buffer_op << " requires a full-valid Mode1 workspace";
+    types.erase(types.begin() + 2);
   }
   const auto* error = OperandError(recipe, types);
   CHECK(!error) << recipe.buffer_op << " " << error;

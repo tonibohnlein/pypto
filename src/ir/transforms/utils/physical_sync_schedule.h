@@ -90,7 +90,10 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
                                         std::pair<int64_t, int64_t> blocks, const SyncSchedulePolicy& policy,
                                         std::vector<uint8_t>* guarded_archive = nullptr);
 FunctionPtr MaterializeSelectedSchedule(const SelectedSyncSchedule& selected, PhysicalSyncRealization& work,
-                                        SyncTokenNames& names);
+                                        SyncTokenNames& names, const std::string& target,
+                                        const SyncSchedulePolicy& policy);
+FunctionPtr ApplyDeferredPayloadFlagFolds(const FunctionPtr& function, const std::string& target,
+                                          const SyncSchedulePolicy& policy, PhysicalSyncRealization& work);
 ExprPtr InvocationGroupGuard(const ExprPtr& block, std::pair<int64_t, int64_t> domain,
                              const Intervals& intervals, const Span& span);
 std::vector<InvocationScheduleGroup> GroupInvocationSchedules(

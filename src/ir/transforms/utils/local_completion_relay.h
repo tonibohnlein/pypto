@@ -27,6 +27,13 @@ FunctionPtr RefineLocalCompletionPlan(const FunctionPtr& physical, const Importe
                                       const std::string& target,
                                       const SyncNativeReservations& native_reservations);
 
+// Omit a matched first-visit pair from an already qualified allocation when
+// the original target fence orders the complete incoming queue prefix.
+FunctionPtr OmitDrainedWorkEntryPairs(const FunctionPtr& physical, const ImportedLocalCuts& cuts,
+                                      const std::string& target,
+                                      const SyncNativeReservations& native_reservations,
+                                      const SyncParameterBounds& parameters);
+
 }  // namespace pypto::ir::sync
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_LOCAL_COMPLETION_RELAY_H_

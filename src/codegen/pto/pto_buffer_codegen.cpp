@@ -68,6 +68,7 @@
 #include "src/backend/ascend/pto_ops_internal.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
+#include "src/ir/transforms/utils/sync_footprint_resolver.h"
 
 namespace pypto {
 namespace codegen {
@@ -500,6 +501,19 @@ class BufferEmissionPreflight : public ir::IRVisitor {
                                                         "indexed operations currently supports A2/A3 only";
     }
     if (const auto* axis = backend::FindBufferAxisRecipe(call->op_->name_); axis) {
+      CHECK_SPAN(!axis->explicit_workspace ||
+                     (conversion_supported_ && function_->func_type_ == ir::FunctionType::AIV),
+                 call->span_)
+          << "Explicit row broadcast workspace requires the qualified A2/A3 AIV implementation";
+      if (axis->explicit_workspace) {
+        if (!workspace_footprints_) {
+          workspace_footprints_ =
+              std::make_unique<ir::sync::SyncFootprintResolver>(function_, nullptr, false, "a2a3");
+        }
+        const auto operation =
+            backend::QualifyBufferSyncOperation(call, function_->func_type_, "a2a3", false);
+        workspace_footprints_->RequireWorkspaceSeparation(operation);
+      }
       if (conversion_supported_) {
         backend::ValidateA2A3BufferAxisEncoding(*axis, call);
       }
@@ -630,6 +644,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   std::pair<ir::ReturnStmtPtr, ir::ReturnStmtPtr> lane_returns_;
   bool conversion_supported_;
   const backend::Backend* backend_;
+  std::unique_ptr<ir::sync::SyncFootprintResolver> workspace_footprints_;
   std::unordered_map<const ir::Var*, ir::ParamDirection> tensor_parameters_;
   std::unordered_set<const ir::BufferType*> descriptors_;
   std::unordered_set<const ir::Var*> peer_reserves_;

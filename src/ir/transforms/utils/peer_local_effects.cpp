@@ -1437,8 +1437,19 @@ class LaneImporter {
       if (statement.get() == authored_acquire_) {
         authored_phase_ = 1;
       }
-      // The peer owns the authored event and cache protocol. Preserve the
-      // command verbatim and do not credit it with any local storage completion.
+      // Local completion is distinct from the peer's event and cache
+      // protocol, which stays at its original cuts.
+      if (result_.input.owner->func_type_ == FunctionType::AIV) {
+        using Completion = ImportedLocalCut::LocalCompletion;
+        auto& cut = structured_->calls.at(call.get());
+        if (IsOp(call, "system.fence") &&
+            backend::RequireLocalSyncExecutionContract(result_.input.hardware_target)
+                .vector_gm_fence_completes_local_pipes) {
+          cut.local_completion = Completion::Drain;
+        } else if (IsOp(call, "system.cacheinvalid") || cross_core_pipe::IsHardMixedSyncAll(call)) {
+          cut.local_completion = Completion::Preserve;
+        }
+      }
       return;
     }
     CHECK_SPAN(!IsOp(call, "system.syncall"), statement->span_)

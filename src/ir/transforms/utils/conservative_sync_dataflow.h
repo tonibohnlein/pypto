@@ -102,6 +102,8 @@ struct ImportedLocalEffect {
   std::optional<size_t> gm_formal = std::nullopt;
 };
 struct ImportedLocalCut {
+  enum class LocalCompletion { Opaque, Preserve, Drain };
+
   const Stmt* statement;
   std::optional<PipeType> pipe;
   std::vector<ImportedLocalEffect> effects;
@@ -113,6 +115,7 @@ struct ImportedLocalCut {
   // For a receive, last local reader on each pipe of the tile borrowed at
   // this cut. Borrow qualification forbids a live borrow at control joins.
   std::map<PipeType, const Stmt*> last_borrow_readers{};
+  LocalCompletion local_completion = LocalCompletion::Opaque;
 
   bool HasOpaqueProtocol() const { return is_transport || has_native_claims; }
 };

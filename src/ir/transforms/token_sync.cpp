@@ -41,6 +41,7 @@
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
+#include "src/ir/transforms/utils/placed_native_workspace.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
@@ -783,8 +784,7 @@ Pass RealizeSync(bool require_whole_module) {
         return sync::SyncOutcome(physical.function, true, "");
       return CompleteOwnedInvocation(physical, target);
     };
-    try {
-      const auto candidate = ElideDominatedValidityGuards(function);
+    auto realize = [&](const FunctionPtr& candidate) -> FunctionPtr {
       if (disjoint_gm) {
         const auto owner = BindLaunchCount(candidate, block_count);
         try {
@@ -826,6 +826,18 @@ Pass RealizeSync(bool require_whole_module) {
                                           /*enable_loop_prefixes=*/false));
         return realize_logical(fallback_logical);
       }
+    };
+    try {
+      const auto candidate = ElideDominatedValidityGuards(function);
+      try {
+        if (auto selected = sync::SelectRowBroadcastWorkspace(candidate, *ctx->GetBackend())) {
+          auto physical = realize(selected);
+          if (physical->GetAttr<bool>(kAttrPyptoAutosync)) return physical;
+        }
+      } catch (const pypto::ValueError&) {
+        // Retry the original native calls if selection or realization refuses.
+      }
+      return realize(candidate);
     } catch (const pypto::ValueError& error) {
       return sync::SyncOutcome(function, false, error.what());
     }

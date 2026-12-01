@@ -229,10 +229,11 @@ def test_authored_gm_pair_requires_original_publication_and_readonly_storage(opt
 class _AuthoredCommands(ClosedCommands):
     """Replay local storage and event lifetimes while recording authored cuts."""
 
-    def __init__(self, function, *, scalar_memory=None):
+    def __init__(self, function, *, scalar_memory=None, model_fence=False):
         super().__init__(function, {}, range(6), scalar_memory=scalar_memory)
         self.authored = []
         self.local_flags = []
+        self.model_fence = model_fence
 
     def assign(self, statement, env):
         call = statement.value
@@ -254,6 +255,8 @@ class _AuthoredCommands(ClosedCommands):
             opname("system.sync_wait"),
         }:
             self.authored.append((len(self.payloads), call.op.name, call.kwargs))
+            if self.model_fence and call.op.name == opname("system.fence"):
+                self.complete_all()
             return
         if call.op.name in (opname("system.set_flag"), opname("system.wait_flag")):
             self.local_flags.append(
@@ -511,6 +514,116 @@ def test_authored_gm_first_loop_wait_keeps_only_the_needed_prefix(alias_tail):
                 assert (("payload", previous + 1, "C"), ("payload", current, "I")) in order
         else:
             assert ("acquire", ir.PipeType.V, ir.PipeType.MTE2) not in actual.trace
+
+
+def _drained_work_loop_program(boundary):
+    program = _lower(_mixed_program())
+    vec = program.get_function("vec")
+    assert isinstance(vec.body, ir.SeqStmts)
+    span = vec.span
+    index = ir.DataType.INDEX
+    setup, seam, definitions, payloads = [], [], [], {}
+    for statement in vec.body.stmts[:-1]:
+        if isinstance(statement, ir.EvalStmt):
+            name = statement.expr.op.name
+            if name == opname("system.set_ffts"):
+                setup.append(statement)
+            elif name in (opname("system.cacheinvalid"), opname("system.fence"), opname("system.syncall")):
+                seam.append(statement)
+            else:
+                payloads[name] = statement
+        else:
+            definitions.append(statement)
+    read = next(
+        statement
+        for statement in definitions
+        if isinstance(statement.value, ir.Call) and statement.value.op.name == opname("buffer.gm_read")
+    )
+    load, store, peer_wait = (
+        payloads[opname(name)] for name in ("buffer.load", "buffer.store", "system.sync_wait")
+    )
+    visits = ir.Var("visits", ir.ScalarType(index), span)
+    visit = ir.Var("visit", visits.type, span)
+    child = ir.Var("child", visits.type, span)
+    zero, one, two = (ir.ConstInt(n, index, span) for n in range(3))
+    nested = ir.ForStmt(child, zero, ir.FloorMod(visit, two, index, span), one, [], store, [], span)
+    work = ir.ForStmt(visit, zero, visits, one, [], ir.SeqStmts([load, nested], span), [], span)
+    define_visits = ir.AssignStmt(visits, ir.Cast(read.var, index, span), span)
+    if boundary == "before-fence":
+        cuts = [load, store, work, *seam]
+    elif boundary == "intervening":
+        cuts = [load, store, *seam, store, work]
+    else:
+        cuts = [load, store, *seam, work]
+    patched = ir.Function(
+        vec.name,
+        list(zip(vec.params, vec.param_directions, strict=True)),
+        vec.return_types,
+        ir.SeqStmts([*setup, *definitions, define_visits, *cuts, peer_wait, vec.body.stmts[-1]], span),
+        span,
+        vec.func_type,
+        vec.level,
+        vec.role,
+        vec.attrs,
+        vec.requires_runtime_binding,
+        vec.ir_stage,
+    )
+    return ir.Program(
+        [patched if f.name == vec.name else f for f in program.functions.values()], program.name, program.span
+    )
+
+
+@pytest.mark.parametrize("boundary", ["drained", "before-fence", "intervening"])
+def test_authored_fence_completes_only_the_first_work_entry(boundary):
+    program = _drained_work_loop_program(boundary)
+    unqualified = _drained_work_loop_program("before-fence") if boundary == "drained" else None
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+    ):
+        vec = passes.realize_sync()(program).get_function("vec")
+        allocated_baseline = passes.realize_sync()(unqualified).get_function("vec") if unqualified else None
+    assert vec.attrs["pypto_autosync"], vec.attrs
+    table = next(i for i, var in enumerate(vec.params) if var.name_hint.startswith("table"))
+    for trips in (0, 1, 6):
+        memory = {("gm", table * 4096 + byte): trips for byte in range(4)}
+        original = _AuthoredCommands(program.get_function("vec"), scalar_memory=memory, model_fence=True)
+        actual = _AuthoredCommands(vec, scalar_memory=memory, model_fence=True)
+        original.run()
+        order = actual.run()
+        assert actual.authored == original.authored
+        assert actual.payloads == original.payloads
+        loads = [i for i, (_, pipe, _, _) in enumerate(actual.payloads) if pipe == ir.PipeType.MTE2][1:]
+        assert len(loads) == trips
+        waits = {
+            cut
+            for cut, op, source, destination, _ in actual.local_flags
+            if op == opname("system.wait_flag")
+            and source == ir.PipeType.MTE3
+            and destination == ir.PipeType.MTE2
+        }
+        if loads:
+            assert (loads[0] in waits) == (boundary != "drained")
+            assert all(load in waits for load in loads[1:])
+        if allocated_baseline is not None:
+            baseline = _AuthoredCommands(allocated_baseline, scalar_memory=memory, model_fence=True)
+            baseline.run()
+            omitted = [
+                command
+                for command in baseline.local_flags
+                if loads and command[0] == loads[0] and command[2:4] == (ir.PipeType.MTE3, ir.PipeType.MTE2)
+            ]
+            assert len(omitted) == (2 if loads else 0)
+            assert actual.local_flags == [c for c in baseline.local_flags if c not in omitted]
+        if trips == 6:
+            assert actual.reuses
+        for index, (_, _, reads, writes) in enumerate(actual.payloads):
+            for earlier, (_, _, old_reads, old_writes) in enumerate(actual.payloads[:index]):
+                if old_writes & (reads | writes) or old_reads & writes:
+                    assert (("payload", earlier, "C"), ("payload", index, "I")) in order
 
 
 @pytest.mark.parametrize("boundary", ["sibling", "latch"])

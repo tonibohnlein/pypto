@@ -66,7 +66,8 @@ std::pair<std::vector<physical::Intervals>, PhysicalSyncRealization> InspectGrou
     const FunctionPtr&, const std::vector<CommandCase>&);
 PhysicalSyncRealization EmitBoundaries(const FunctionPtr&,
                                        const std::vector<std::tuple<CallPtr, StmtPtr, StmtPtr>>&, bool,
-                                       bool = false, std::optional<size_t> phase_growth_limit = std::nullopt);
+                                       bool = false, std::optional<size_t> phase_growth_limit = std::nullopt,
+                                       std::optional<size_t> payload_growth_limit = std::nullopt);
 std::optional<ir::sync::PointBoundary> BoundaryAt(const ir::sync::CompactSyncView& view, size_t storage,
                                                   int64_t row, int64_t column,
                                                   const std::map<size_t, int64_t>& parameters,

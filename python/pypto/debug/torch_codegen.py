@@ -1720,8 +1720,10 @@ def _register_ops() -> None:  # noqa: PLR0915
         ("row_expand_div", "/"),
     ):
         m[f"buffer.{suffix}"] = lambda a, _kw, op=operation: (
-            f"_buffer_write({a[2]}, _buffer_active({a[0]}) {op} _buffer_active({a[1]}))"
+            f"_buffer_write({a[-1]}, _buffer_active({a[0]}) {op} _buffer_active({a[1]}))"
         )
+        if suffix.startswith("row_expand_"):
+            m[f"buffer.{suffix}_workspace"] = m[f"buffer.{suffix}"]
 
     for suffix, operation in (
         ("row_expand_max", "maximum"),
@@ -1730,8 +1732,10 @@ def _register_ops() -> None:  # noqa: PLR0915
         ("col_expand_min", "minimum"),
     ):
         m[f"buffer.{suffix}"] = lambda a, _kw, op=operation: (
-            f"_buffer_write({a[2]}, torch.{op}(_buffer_active({a[0]}), _buffer_active({a[1]})))"
+            f"_buffer_write({a[-1]}, torch.{op}(_buffer_active({a[0]}), _buffer_active({a[1]})))"
         )
+        if suffix.startswith("row_expand_"):
+            m[f"buffer.{suffix}_workspace"] = m[f"buffer.{suffix}"]
     m["buffer.transpose"] = lambda a, _kw: (f"_buffer_write({a[2]}, _buffer_active({a[0]}).transpose(0, 1))")
 
     m["buffer.get_block_idx"] = lambda _a, _kw: "0"

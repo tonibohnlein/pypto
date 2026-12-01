@@ -658,7 +658,8 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
       return;
     }
     const auto* recipe = backend::FindBufferAxisRecipe(call->op_->name_);
-    if (!recipe || call->args_.size() != 3 || (recipe->axis == 0 && recipe->reduction)) return;
+    if (!recipe || call->args_.size() != recipe->InputCount() + 1 || (recipe->axis == 0 && recipe->reduction))
+      return;
     bool dynamic = false;
     for (const auto& arg : call->args_) {
       if (const auto type = As<BufferType>(arg->GetType())) {
@@ -670,7 +671,7 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
     if (recipe->axis == 0 && std::string_view(recipe->buffer_op) != "buffer.col_expand_mul") return;
     const auto source = Extents(call->args_[0]);
     const auto carrier = Extents(call->args_[1]);
-    const auto target = Extents(call->args_[2]);
+    const auto target = Extents(call->args_.back());
     if (!source || !target || (!recipe->reduction && !carrier)) {
       Refuse(call,
              "Row operation runtime valid metadata is unavailable at this use; restore owned "

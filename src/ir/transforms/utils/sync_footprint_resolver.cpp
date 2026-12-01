@@ -23,12 +23,15 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/buffer_view_semantics.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
@@ -36,7 +39,11 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/placed_native_workspace.h"
+#include "src/ir/transforms/utils/sync_statement_rewrite.h"
+#include "src/ir/transforms/utils/sync_token_names.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
 
 namespace pypto::ir::sync {
@@ -377,7 +384,7 @@ SyncFootprintResolver::SyncFootprintResolver(const FunctionPtr& owner, const Syn
   WalkFunction(owner);
   for (const auto* target : dynamic_valid_targets_) {
     if (const auto* v = ViewOf(target); v && v->byte_hull) {
-      dynamic_valid_windows_.push_back({v->space, *v->byte_hull});
+      dynamic_valid_windows_[v->space].push_back(*v->byte_hull);
       if (v->root_id > 0 && v->root_id <= roots_.size()) {
         roots_[v->root_id - 1].touched_by_set_validshape = true;
       }
@@ -390,6 +397,19 @@ SyncFootprintResolver::SyncFootprintResolver(const FunctionPtr& owner, const Syn
         dynamic_valid_unbounded_spaces_.insert(mt->element_type_->memory_space_);
       }
     }
+  }
+  for (auto& entry : dynamic_valid_windows_) {
+    auto& windows = entry.second;
+    std::sort(windows.begin(), windows.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+    size_t count = 0;
+    for (const auto& window : windows) {
+      if (count && window.begin <= windows[count - 1].end) {
+        windows[count - 1].end = std::max(windows[count - 1].end, window.end);
+      } else {
+        windows[count++] = window;
+      }
+    }
+    windows.resize(count);
   }
   for (auto& [expr_ptr, view] : views_) {
     if (IsDynamicValidTouched(expr_ptr) || dynamic_valid_unbounded_spaces_.count(view.space) != 0 ||
@@ -428,12 +448,12 @@ bool SyncFootprintResolver::IsDynamicValidTouched(const Expr* expr) const {
 bool SyncFootprintResolver::OverlapsDynamicValid(MemorySpace space,
                                                  const backend::BufferSyncByteWindow& window) const {
   if (dynamic_valid_unbounded_spaces_.count(space) != 0) return true;
-  for (const auto& entry : dynamic_valid_windows_) {
-    if (entry.first == space && entry.second.begin < window.end && window.begin < entry.second.end) {
-      return true;
-    }
-  }
-  return false;
+  const auto found = dynamic_valid_windows_.find(space);
+  if (found == dynamic_valid_windows_.end()) return false;
+  const auto& windows = found->second;
+  const auto first = std::upper_bound(windows.begin(), windows.end(), window.begin,
+                                      [](int64_t begin, const auto& other) { return begin < other.end; });
+  return first != windows.end() && first->begin < window.end;
 }
 
 std::optional<backend::BufferSyncByteWindow> SyncFootprintResolver::ExactFullWindow(
@@ -1181,6 +1201,247 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
   }
 
   return out;
+}
+
+// Offer one explicit workspace per leaf at consecutive broadcasts immediately
+// followed by a common consumer. A consumer of just one result can move the old
+// barrier behind the other broadcast, introducing a new order with no savings.
+// The planner sees the selected operand when solving every visit, including
+// dependencies across a loop backedge.
+FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
+                                        const backend::Backend& selected_target) {
+  const auto& target = *selected_target.GetHandler();
+  const std::string arch = target.GetPtoTargetArch();
+  if (function->func_type_ != FunctionType::AIV || arch != "a2a3") return nullptr;
+  using Window = backend::BufferSyncByteWindow;
+  struct Pair {
+    EvalStmtPtr second;
+    CallPtr first_call;
+    CallPtr second_call;
+    CallPtr join;
+    const backend::BufferAxisRecipe* recipe;
+  };
+  class Pairs : public IRVisitor {
+   public:
+    std::vector<Pair> pairs;
+    std::unordered_map<const EvalStmt*, size_t> occurrences;
+    void VisitExpr(const ExprPtr&) override {}
+    void VisitStmt_(const EvalStmtPtr& stmt) override { ++occurrences[stmt.get()]; }
+    void VisitStmt_(const SeqStmtsPtr& sequence) override {
+      const auto payload = [](const StmtPtr& stmt) {
+        const auto eval = As<EvalStmt>(stmt);
+        return eval ? As<Call>(eval->expr_) : nullptr;
+      };
+      CallPtr previous;
+      for (size_t i = 0; i + 1 < sequence->stmts_.size(); ++i) {
+        const auto& stmt = sequence->stmts_[i];
+        const auto call = payload(stmt);
+        const auto* axis = call ? backend::FindBufferAxisRecipe(call->op_->name_) : nullptr;
+        if (!axis || !axis->explicit_workspace_op || call->args_.size() != 3) {
+          previous.reset();
+          continue;
+        }
+        // An attributed call needs its own execution contract. Substituting
+        // an attribute-free native call would bypass that qualification.
+        if (previous && call->attrs_.empty()) {
+          const auto join = payload(sequence->stmts_[i + 1]);
+          const auto* elementwise = join ? backend::FindBufferElementwiseRecipe(join->op_->name_) : nullptr;
+          if (elementwise && elementwise->inputs.size() == 2 &&
+              elementwise->inputs[0].kind == backend::BufferElementwiseOperandKind::Buffer &&
+              elementwise->inputs[1].kind == backend::BufferElementwiseOperandKind::Buffer) {
+            pairs.push_back({As<EvalStmt>(stmt), previous, call, join, axis});
+          }
+        }
+        previous = call;
+      }
+      IRVisitor::VisitStmt_(sequence);
+    }
+  } candidates;
+  candidates.VisitFunction(function);
+  if (candidates.pairs.empty()) return nullptr;
+
+  const SyncFootprintResolver footprints(function, nullptr, false, arch);
+  // Include the complete reservation of every allocation (including all
+  // slots), and every native reservation, throughout this whole function.
+  // Only known placed Vec data and modeled calls can use this allocation.
+  class Reservations : public IRVisitor {
+   public:
+    Reservations(const SyncFootprintResolver& footprints, const std::string& arch)
+        : footprints_(footprints), arch_(arch) {}
+    std::vector<Window> spans;
+    void VisitExpr(const ExprPtr& expr) override {
+      if (expr && seen_.insert(expr.get()).second) {
+        IRVisitor::VisitExpr(expr);
+      }
+    }
+    void VisitExpr_(const CallPtr& call) override {
+      if (IsOp(call, "tensor.view") || IsOp(call, "tensor.reshape")) {
+        IRVisitor::VisitExpr_(call);
+        return;
+      }
+      if (const auto metadata = backend::QualifyBufferSyncNonPayload(call, arch_)) {
+        IRVisitor::VisitExpr_(call);
+        return;
+      }
+      const auto payload = backend::QualifyBufferSyncOperation(call, FunctionType::AIV, arch_, true);
+      for (const auto& effect : payload.Implementation().ImplicitEffects()) {
+        if (effect.space == MemorySpace::Vec) spans.push_back(effect.reserved_workspace);
+      }
+      IRVisitor::VisitExpr_(call);
+    }
+    void VisitVarLike_(const VarPtr& var) override {
+      const auto multi = As<MultiBufferType>(var->GetType());
+      const auto type = multi ? multi->element_type_ : As<BufferType>(var->GetType());
+      if (type && type->memory_space_ == MemorySpace::Vec) {
+        const auto window = footprints_.ByteHull(var);
+        CHECK(window && window->begin >= 0 && window->end > window->begin)
+            << "New native workspace requires placed Vec storage";
+      }
+    }
+
+   private:
+    const SyncFootprintResolver& footprints_;
+    const std::string& arch_;
+    std::unordered_set<const Expr*> seen_;
+  } reservations(footprints, arch);
+  reservations.VisitFunction(function);
+  for (const auto& root : footprints.Roots()) {
+    if (root.space == MemorySpace::Vec) {
+      CHECK(root.placed && !root.peer_borrow && root.address >= 0 && root.bytes > 0 &&
+            root.address <= std::numeric_limits<int64_t>::max() - root.bytes)
+          << "New native workspace requires an ordinary placed Vec allocation";
+      reservations.spans.push_back({root.address, root.address + root.bytes});
+    }
+  }
+  const auto capacity =
+      std::min<uint64_t>(target.GetCapacityBytes(MemorySpace::Vec), backend::kA2A3OrdinaryVecBytes);
+  for (const auto& reservation : reservations.spans) {
+    CHECK(reservation.begin >= 0 && reservation.end > reservation.begin)
+        << "Invalid native workspace reservation";
+  }
+  std::sort(reservations.spans.begin(), reservations.spans.end(),
+            [](const Window& a, const Window& b) { return a.begin < b.begin; });
+  const auto placement = selected_target.CreateMemoryAllocatorPolicy();
+  if (!placement) return nullptr;
+
+  // Keep the first gap that can satisfy each new maximum size. A size
+  // lookup then gives the earliest aligned placement, even under pressure.
+  struct Gap {
+    uint64_t bytes;
+    uint64_t address;
+  };
+  std::vector<Gap> first_gaps;
+  uint64_t next = 0;
+  const auto record_gap = [&](uint64_t end) {
+    if (next < end && (first_gaps.empty() || first_gaps.back().bytes < end - next)) {
+      first_gaps.push_back({end - next, next});
+    }
+  };
+  for (const auto& occupied : reservations.spans) {
+    record_gap(std::min<uint64_t>(occupied.begin, capacity));
+    const auto end = std::min<uint64_t>(occupied.end, capacity);
+    next = placement->AlignAddress(std::max(next, end), MemorySpace::Vec);
+  }
+  record_gap(capacity);
+  if (first_gaps.empty()) return nullptr;
+
+  auto overlap = [](const Window& a, const Window& b) { return a.begin < b.end && b.begin < a.end; };
+  for (const auto& pair : candidates.pairs) {
+    if (candidates.occurrences.at(pair.second.get()) != 1) continue;
+    const auto& first = pair.first_call;
+    const auto& second = pair.second_call;
+    const auto scratch_bytes = [](const CallPtr& call) {
+      return backend::A2A3RowBroadcastWorkspaceBytes(As<BufferType>(call->args_[1]->GetType()),
+                                                     As<BufferType>(call->args_.back()->GetType()),
+                                                     /*explicit_workspace=*/true);
+    };
+    const auto bytes = scratch_bytes(second);
+    if (!bytes || !scratch_bytes(first)) continue;
+    std::array<std::optional<Window>, 3> lhs, rhs;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      lhs[i] = footprints.ExactFullWindow(first->args_[i]);
+      rhs[i] = footprints.ExactFullWindow(second->args_[i]);
+    }
+    if (!lhs[2] || !rhs[2]) continue;
+    bool independent = true;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      independent &= lhs[i] && rhs[i] && !overlap(*lhs[i], *rhs[2]) && !overlap(*rhs[i], *lhs[2]);
+    }
+    if (!independent) continue;
+
+    // Only a whole-buffer native reader of both independently produced
+    // windows supplies the already-required completion immediately after them.
+    const auto join0 = footprints.ExactFullWindow(pair.join->args_[0]);
+    const auto join1 = footprints.ExactFullWindow(pair.join->args_[1]);
+    const auto matches = [](const Window& a, const Window& b) {
+      return a.begin == b.begin && a.end == b.end;
+    };
+    if (!join0 || !join1 ||
+        !((matches(*join0, *lhs[2]) && matches(*join1, *rhs[2])) ||
+          (matches(*join1, *lhs[2]) && matches(*join0, *rhs[2])))) {
+      continue;
+    }
+
+    const auto gap = std::lower_bound(first_gaps.begin(), first_gaps.end(), static_cast<uint64_t>(bytes),
+                                      [](const Gap& free, uint64_t needed) { return free.bytes < needed; });
+    if (gap == first_gaps.end()) continue;
+    const auto address = gap->address;
+    const auto& span = second->span_;
+    auto scratch_type =
+        std::make_shared<BufferType>(std::vector<int64_t>{1, bytes / 4}, DataType::FP32, MemorySpace::Vec);
+    SyncTokenNames names(function);
+    auto scratch = std::make_shared<Var>(names.Next("row_broadcast_workspace_"), scratch_type, span);
+    auto& registry = OpRegistry::GetInstance();
+    auto alloc = registry.CreateInternal(
+        "buffer.alloc",
+        {std::make_shared<MakeTuple>(std::vector<ExprPtr>{}, span), MakeIndexConst(address, span)}, {},
+        scratch_type, span);
+    auto explicit_call = registry.CreateInternal(
+        pair.recipe->explicit_workspace_op, {second->args_[0], second->args_[1], scratch, second->args_[2]},
+        second->kwargs_, span);
+    const auto qualified = backend::QualifyBufferSyncOperation(explicit_call, FunctionType::AIV, arch, true);
+    backend::RequireBufferSyncWorkspaceSeparation(
+        qualified, [&](const ExprPtr& expr) -> std::optional<Window> {
+          if (expr == scratch)
+            return Window{static_cast<int64_t>(address), static_cast<int64_t>(address) + bytes};
+          return footprints.ByteHull(expr);
+        });
+    class ReplaceBroadcast : public SyncStatementMutator {
+     public:
+      ReplaceBroadcast(const EvalStmt* cut, CallPtr replacement)
+          : cut_(cut), replacement_(std::move(replacement)) {}
+      bool replaced = false;
+      StmtPtr VisitStmt_(const SeqStmtsPtr& sequence) override {
+        std::shared_ptr<SeqStmts> changed;
+        for (size_t i = 0; i < sequence->stmts_.size(); ++i) {
+          const auto child = VisitStmt(sequence->stmts_[i]);
+          if (child != sequence->stmts_[i]) {
+            if (!changed) changed = MutableCopy(sequence);
+            changed->stmts_[i] = child;
+          }
+        }
+        return changed ? changed : sequence;
+      }
+      StmtPtr VisitStmt_(const EvalStmtPtr& stmt) override {
+        if (stmt.get() != cut_) return stmt;
+        replaced = true;
+        auto result = MutableCopy(stmt);
+        result->expr_ = replacement_;
+        return result;
+      }
+
+     private:
+      const EvalStmt* cut_;
+      CallPtr replacement_;
+    } rewrite(pair.second.get(), explicit_call);
+    const auto body = rewrite.VisitStmt(function->body_);
+    if (!rewrite.replaced) return nullptr;
+    auto result = MutableCopy(function);
+    result->body_ = std::make_shared<SeqStmts>(
+        std::vector<StmtPtr>{std::make_shared<AssignStmt>(scratch, alloc, span), body}, function->span_);
+    return result;
+  }
+  return nullptr;
 }
 
 }  // namespace pypto::ir::sync

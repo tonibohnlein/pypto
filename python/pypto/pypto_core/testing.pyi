@@ -387,7 +387,7 @@ def analyze_conservative_sync(
     ...
 
 def insert_conservative_prefixes(
-    function: Function, target: str = "a2a3", *, children: list[NativeSyncChild] = []
+    function: Function, target: str = "a2a3", *, children: list[NativeSyncChild] = [], refine: bool = False
 ) -> Function:
     """Explicit research request for conservative logical prefix protocols; production dispatch unchanged."""
     ...
@@ -625,8 +625,9 @@ def emit_sync_boundary_commands(
     enabled: bool = True,
     validate_scope: bool = False,
     phase_growth_limit: int | None = None,
+    payload_growth_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Test command cuts with optional scope checks and bounded phase factoring."""
+    """Test command cuts with optional scope checks and bounded guard factoring."""
     ...
 
 class SyncInvocationGroups(TypedDict):

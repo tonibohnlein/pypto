@@ -43,6 +43,7 @@
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
+#include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/regional_sync_handoff.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
@@ -2155,6 +2156,9 @@ void AppendChildScheduleReceipt(PhysicalSyncRealization& parent, PhysicalSyncRea
     gap.loop = region + gap.loop;
     parent.schedule_parent_gaps.push_back(std::move(gap));
   }
+  for (auto& fold : child.deferred_payload_flag_folds) {
+    parent.deferred_payload_flag_folds.push_back(std::move(fold));
+  }
   // Add schedule work for each invocation case. The shared schedule compiler
   // charges invocation-wide work to the first case. Growth uses the budget
   // debits below, and the final census measures the composed function.
@@ -2502,7 +2506,9 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     // with per-direction parent reservations instead of a flat global subtraction.
     auto child_bounds = ProjectSyncParameterBounds(function, actual, parameters);
     child_bounds = ProjectEnclosingLoopBounds(context, bindings->Prover(), child, child_bounds);
-    auto lowered = LowerLogicalSync(actual, target, eligible_ids, child_bounds, blocks, remaining_schedule,
+    auto child_policy = remaining_schedule;
+    child_policy.defer_payload_flag_folds = true;
+    auto lowered = LowerLogicalSync(actual, target, eligible_ids, child_bounds, blocks, child_policy,
                                     external_policy, std::nullopt, assignment.Reservations());
     const auto original_body = As<SeqStmts>(actual->body_);
     const auto lowered_body = As<SeqStmts>(lowered.function->body_);
@@ -2652,6 +2658,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
   if (complete_invocation) {
     result.function = FoldEquivalentSyncBranches(result.function, target, result);
   }
+  result.function = physical::ApplyDeferredPayloadFlagFolds(result.function, target, schedule_policy, result);
   return result;
 }
 }  // namespace

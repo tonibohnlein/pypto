@@ -39,6 +39,16 @@ own lowering can reuse that evidence. Standalone `LowerSync` re-establishes it
 from its current Program, including serialized or edited tokens. A later failure
 publishes no intermediate token IR.
 
+Before dependency analysis, `RealizeSync` can select an explicit FP32 Mode1
+workspace for one A2/A3 row broadcast per function. The selection requires two
+consecutive broadcasts with disjoint results and no conflicting payload accesses,
+followed immediately by a native vector operation consuming both results.
+The workspace occupies a proved free span of ordinary vector storage, below
+the native reserved region. The effect model and native emitter consume the
+same placed operand. If selection or realization fails, planning retries the
+original implementation. Standalone `LowerSync` preserves the native variant
+already specified by the supplied token and Buffer IR.
+
 Caller-range recovery retains qualified SSA definitions and scoped integer
 comparisons through the existing arithmetic analyzer. Correlated expressions
 can therefore establish a numeric bound without losing their shared operands.
@@ -485,6 +495,14 @@ Between two adjacent payloads, the scheduler can evaluate a shared slot or loop 
 for both synchronization decisions. It may copy one intervening local synchronization command
 into the two mutually exclusive arms. Each path executes that command in its original position
 and preserves every payload and event ID.
+
+In a regular loop, the same predicate can also guard commands on either side
+of a result-free Buffer operation. The scheduler can copy the operation into
+both arms so each visit evaluates the predicate once and executes the operation
+once. It can also copy an immediately following, unconditional SET or WAIT
+with its allocated event ID. Across the function, folds that copy only the
+payload get first use of the code-growth budget. Each copy is charged for its
+expanded operands, including tensor dimensions and loop-carried initializers.
 
 For an already selected command cut, the scheduler can also compare its
 original guard forest with a shared decision for an endpoint interval or

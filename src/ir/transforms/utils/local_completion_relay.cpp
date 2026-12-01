@@ -23,9 +23,12 @@
 
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
 
@@ -169,6 +172,148 @@ std::optional<SyncDirection> GeneratedPair(const std::vector<StmtPtr>& body, siz
              ? std::optional<SyncDirection>(set->direction)
              : std::nullopt;
 }
+
+class DrainedEntries final : public SyncStatementMutator {
+ public:
+  DrainedEntries(const FunctionPtr& owner, const ImportedLocalCuts& cuts, const std::string& target,
+                 const SyncNativeReservations& native, const SyncParameterBounds& parameters)
+      : owner_(owner), cuts_(cuts), target_(target), native_(native), parameters_(parameters) {}
+
+  FunctionPtr Run() {
+    const auto candidate = VisitFunction(owner_);
+    return changed_ && !BufferRuntimeValidAnalysis(candidate).issue() ? candidate : owner_;
+  }
+
+  StmtPtr VisitStmt(const StmtPtr& statement) override {
+    if (As<SeqStmts>(statement) || As<ForStmt>(statement) || As<WhileStmt>(statement) ||
+        As<IfStmt>(statement)) {
+      return SyncStatementMutator::VisitStmt(statement);
+    }
+    const auto call = transform_utils::GetCallFromStmt(statement);
+    const auto cut = cuts_.find(call.get());
+    drained_ = (cut != cuts_.end() && cut->second.local_completion == Completion::Drain) ||
+               (drained_ && PreservesDrain(statement));
+    return statement;
+  }
+
+ private:
+  using Completion = ImportedLocalCut::LocalCompletion;
+  const FunctionPtr& owner_;
+  const ImportedLocalCuts& cuts_;
+  const std::string& target_;
+  const SyncNativeReservations& native_;
+  const SyncParameterBounds& parameters_;
+  std::optional<SyncControlRangeProver> ranges_;
+  bool drained_ = false;
+  bool changed_ = false;
+
+  bool PreservesDrain(const StmtPtr& statement) const {
+    const auto call = transform_utils::GetCallFromStmt(statement);
+    if (!call) return static_cast<bool>(As<AssignStmt>(statement));
+    const auto cut = cuts_.find(call.get());
+    if (cut == cuts_.end() || cut->second.pipe || cut->second.HasOpaqueProtocol()) return false;
+    if (cut->second.local_completion == Completion::Preserve) return true;
+    const auto descriptor = backend::QualifyBufferSyncNonPayload(call, target_);
+    return descriptor && descriptor->SignalFree();
+  }
+
+  bool IsEntryMetadata(const StmtPtr& statement) const {
+    if (PreservesDrain(statement)) return true;
+    const auto call = transform_utils::GetCallFromStmt(statement);
+    // A generated same-pipe barrier in the otherwise empty entry prefix
+    // owns no flag and completes no payload newer than the drain.
+    return !cuts_.count(call.get()) &&
+           (IsOp(call, "system.bar_mte2") || IsOp(call, "system.bar_mte3") || IsOp(call, "system.bar_v"));
+  }
+
+  StmtPtr VisitStmt_(const SeqStmtsPtr& sequence) override {
+    std::vector<StmtPtr> statements;
+    statements.reserve(sequence->stmts_.size());
+    for (const auto& child : sequence->stmts_) statements.push_back(VisitStmt(child));
+    if (statements == sequence->stmts_) return sequence;
+    return std::make_shared<SeqStmts>(std::move(statements), sequence->span_);
+  }
+
+  StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
+    const bool incoming = drained_;
+    const auto then_body = VisitStmt(branch->then_body_);
+    const bool then_drained = std::exchange(drained_, incoming);
+    auto else_body = branch->else_body_;
+    if (else_body) else_body = VisitStmt(*else_body);
+    drained_ &= then_drained;
+    if (then_body == branch->then_body_ && else_body == branch->else_body_) return branch;
+    auto result = MutableCopy(branch);
+    result->then_body_ = then_body;
+    result->else_body_ = std::move(else_body);
+    return result;
+  }
+
+  StmtPtr VisitStmt_(const WhileStmtPtr& loop) override {
+    drained_ = false;
+    const auto rewritten = SyncStatementMutator::VisitStmt_(loop);
+    drained_ = false;
+    return rewritten;
+  }
+
+  StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
+    const bool entry_drained = std::exchange(drained_, false);
+    const auto rewritten = As<ForStmt>(SyncStatementMutator::VisitStmt_(loop));
+    // A child may skip, or finish with more work in flight.
+    drained_ = false;
+    return entry_drained ? OmitFirstPair(loop, rewritten) : rewritten;
+  }
+
+  bool IsEntryPair(const std::vector<StmtPtr>& body, size_t end, PipeType destination) const {
+    for (size_t i = end; i < body.size(); ++i) {
+      if (IsEntryMetadata(body[i])) continue;
+      const auto cut = cuts_.find(transform_utils::GetCallFromStmt(body[i]).get());
+      if (cut != cuts_.end()) {
+        return cut->second.statement == body[i].get() && cut->second.pipe == destination &&
+               !cut->second.HasOpaqueProtocol();
+      }
+      if (!ReadFlag(body[i])) return false;
+    }
+    return false;
+  }
+
+  ForStmtPtr OmitFirstPair(const ForStmtPtr& original, const ForStmtPtr& loop) {
+    if (loop->kind_ != ForKind::Sequential || loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto ||
+        GetScalarDtype(loop->loop_var_) != DataType::INDEX ||
+        GetScalarDtype(loop->start_) != DataType::INDEX || GetScalarDtype(loop->stop_) != DataType::INDEX ||
+        (!As<ConstInt>(loop->start_) && !AsVarLike(loop->start_))) {
+      return loop;
+    }
+    auto body = transform_utils::FlattenToStmts(loop->body_);
+    const auto first = std::find_if(body.begin(), body.end(),
+                                    [&](const StmtPtr& statement) { return !IsEntryMetadata(statement); });
+    const size_t at = first - body.begin();
+    const auto direction = GeneratedPair(body, at, body.size(), cuts_, native_);
+    if (!direction || !IsEntryPair(body, at + 2, direction->second)) return loop;
+
+    if (!ranges_) ranges_.emplace(owner_, parameters_);
+    const auto step = As<ConstInt>(original->step_);
+    const bool safe_step = step && step->value_ == 1;
+    if (!safe_step && !ranges_->HasSafeNonnegativeLoopBounds(original.get())) return loop;
+    const auto& span = body[at]->span_;
+    if (!ranges_->IsAtMostOneTrip(original.get())) {
+      const auto pair = std::make_shared<SeqStmts>(std::vector<StmtPtr>{body[at], body[at + 1]}, span);
+      body[at] = std::make_shared<IfStmt>(MakeNe(loop->loop_var_, loop->start_, span), pair, std::nullopt,
+                                          std::vector<VarPtr>{}, span);
+      body.erase(body.begin() + at + 1);
+    } else {
+      body.erase(body.begin() + at, body.begin() + at + 2);
+    }
+    // On the omitted visit, all incoming asynchronous predecessors are before
+    // the drain. This includes earlier issued WAITs, whose completion must
+    // precede reuse. The drain does not consume any published flag. Bypassing
+    // both commands leaves their bank's state unchanged, and any surviving
+    // reuse route through the omitted pair is already covered by the drain.
+    changed_ = true;
+    auto result = MutableCopy(loop);
+    result->body_ = std::make_shared<SeqStmts>(std::move(body), loop->body_->span_);
+    return result;
+  }
+};
 
 class AllocatedEvents final : public IRVisitor {
  public:
@@ -626,5 +771,17 @@ FunctionPtr RefineLocalCompletionPlan(const FunctionPtr& physical, const Importe
     selected = std::move(result);
   }
   return SplitCaptures(selected, cuts, target, native_reservations).VisitFunction(selected);
+}
+
+FunctionPtr OmitDrainedWorkEntryPairs(const FunctionPtr& physical, const ImportedLocalCuts& cuts,
+                                      const std::string& target,
+                                      const SyncNativeReservations& native_reservations,
+                                      const SyncParameterBounds& parameters) {
+  if (std::none_of(cuts.begin(), cuts.end(), [](const auto& original) {
+        return original.second.local_completion == ImportedLocalCut::LocalCompletion::Drain;
+      })) {
+    return physical;
+  }
+  return DrainedEntries(physical, cuts, target, native_reservations, parameters).Run();
 }
 }  // namespace pypto::ir::sync

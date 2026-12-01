@@ -9,14 +9,17 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/op_registry.h"
@@ -24,13 +27,282 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
+#include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 
 namespace pypto::ir::sync {
 namespace physical {
-// Installs preselected descriptors. This class makes no transformation choices.
+// Encode two equal generated command guards surrounding a native payload
+// and, optionally, the allocated flag immediately after it.
+// Record only verified command recipes, never original branch statements.
+class PayloadGuardEncoding {
+ public:
+  PayloadGuardEncoding(FunctionType core, const std::string& target, const SyncSchedulePolicy& policy,
+                       PhysicalSyncRealization& work)
+      : core_(core), target_(target), policy_(policy), work_(work) {}
+  void Record(const StmtPtr& statement);
+  StmtPtr Fold(const StmtPtr& sequence);
+  StmtPtr Apply(const std::array<StmtPtr, 4>& cuts);
+
+ private:
+  FunctionType core_;
+  const std::string& target_;
+  const SyncSchedulePolicy& policy_;
+  PhysicalSyncRealization& work_;
+  std::set<IfStmtPtr> command_guards_;
+  std::set<EvalStmtPtr> allocated_flags_;
+
+  bool CanCopyPayload() const;
+  void NominateFlagGaps(const SeqStmtsPtr& sequence);
+  std::optional<size_t> PayloadCopyCost(const EvalStmtPtr& eval) const;
+  StmtPtr FactorPayloadGuard(const StmtPtr& first, const StmtPtr& gap, const EvalStmtPtr& flag,
+                             const StmtPtr& second);
+};
+
+bool PayloadGuardEncoding::CanCopyPayload() const {
+  return !policy_.no_clone && work_.schedule_payload_growth_debit < policy_.max_extra_payload_sites &&
+         work_.schedule_control_growth_debit < policy_.max_extra_control_nodes;
+}
+
+void PayloadGuardEncoding::Record(const StmtPtr& statement) {
+  if (!CanCopyPayload()) return;
+  if (const auto branch = As<IfStmt>(statement)) {
+    command_guards_.insert(branch);
+  } else if (const auto sequence = As<SeqStmts>(statement)) {
+    for (const auto& child : sequence->stmts_) Record(child);
+  } else if (const auto eval = As<EvalStmt>(statement)) {
+    const auto call = As<Call>(eval->expr_);
+    if ((IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) && call->args_.empty() &&
+        call->attrs_.empty() && eval->leading_comments_.empty() && call->kwargs_.size() == 4 &&
+        call->GetKwarg<int>("src_pipe", -1) >= 0 && call->GetKwarg<int>("dst_pipe", -1) >= 0 &&
+        call->GetKwarg<int>("event_id", -1) >= 0 &&
+        call->GetKwarg<std::string>("core_type", "") == (core_ == FunctionType::AIC ? "aic" : "aiv")) {
+      allocated_flags_.insert(eval);
+    }
+  }
+}
+
+static bool IsSimpleValue(const ExprPtr& value, size_t& remaining, bool predicate) {
+  if (!value || !remaining) return false;
+  --remaining;
+  if (predicate) {
+    const auto scalar = As<ScalarType>(value->GetType());
+    if (!scalar ||
+        (scalar->dtype_ != DataType::BOOL && scalar->dtype_ != DataType::INDEX && !scalar->dtype_.IsInt())) {
+      return false;
+    }
+  }
+  if (AsVarLike(value)) {
+    if (predicate) return true;
+    // The expanded schedule census counts a tensor variable's dimensions
+    // and a loop-carried variable's initializer at each operand occurrence.
+    if (const auto tensor = As<TensorType>(value->GetType());
+        tensor && !std::all_of(tensor->shape_.begin(), tensor->shape_.end(),
+                               [&](const ExprPtr& dim) { return IsSimpleValue(dim, remaining, false); })) {
+      return false;
+    }
+    const auto carried = As<IterArg>(value);
+    return !carried || IsSimpleValue(carried->initValue_, remaining, false);
+  }
+  if (As<ConstInt>(value) || As<ConstBool>(value) || As<ConstFloat>(value)) return true;
+  if (const auto tuple = As<MakeTuple>(value); !predicate && tuple) {
+    return std::all_of(tuple->elements_.begin(), tuple->elements_.end(),
+                       [&](const ExprPtr& element) { return IsSimpleValue(element, remaining, false); });
+  }
+  if (const auto cast = As<Cast>(value)) return IsSimpleValue(cast->operand_, remaining, predicate);
+  if (const auto negation = As<Not>(value)) return IsSimpleValue(negation->operand_, remaining, predicate);
+  if (!As<Eq>(value) && !As<Ne>(value) && !As<Lt>(value) && !As<Le>(value) && !As<Gt>(value) &&
+      !As<Ge>(value) && !As<And>(value) && !As<Or>(value) &&
+      (predicate || (!As<Add>(value) && !As<Sub>(value) && !As<Mul>(value)))) {
+    return false;
+  }
+  const auto binary = As<BinaryExpr>(value);
+  return IsSimpleValue(binary->left_, remaining, predicate) &&
+         IsSimpleValue(binary->right_, remaining, predicate);
+}
+
+static bool FlatCommands(const StmtPtr& statement, size_t& remaining, std::vector<StmtPtr>& commands) {
+  if (!remaining || !statement->leading_comments_.empty()) return false;
+  --remaining;
+  if (const auto seq = As<SeqStmts>(statement)) {
+    return std::all_of(seq->stmts_.begin(), seq->stmts_.end(),
+                       [&](const StmtPtr& child) { return FlatCommands(child, remaining, commands); });
+  }
+  const auto eval = As<EvalStmt>(statement);
+  const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+  if (!IsOp(call, "system.set_flag") && !IsOp(call, "system.wait_flag") &&
+      !core_affinity::IsPipeBarrier(call))
+    return false;
+  commands.push_back(statement);
+  return true;
+}
+
+std::optional<size_t> PayloadGuardEncoding::PayloadCopyCost(const EvalStmtPtr& eval) const {
+  constexpr size_t kOperandNodes = 24;
+  const auto call = As<Call>(eval->expr_);
+  if (!call || !As<VoidType>(call->GetType()) || !call->attrs_.empty() ||
+      !backend::BufferNativeOperation(call)) {
+    return std::nullopt;
+  }
+  size_t remaining = kOperandNodes;
+  if (!std::all_of(call->args_.begin(), call->args_.end(),
+                   [&](const ExprPtr& arg) { return IsSimpleValue(arg, remaining, false); })) {
+    return std::nullopt;
+  }
+  try {
+    const auto operation = backend::QualifyBufferSyncOperation(call, core_, target_);
+    const auto& native = operation.Implementation();
+    if (operation.Result().behavior != BufferResultBehavior::None || native.ProducesReadyScalar() ||
+        native.Pipe() == PipeType::S || !native.ImplicitEffects().empty() || !native.Claims().empty() ||
+        std::any_of(operation.ArgumentEffects().begin(), operation.ArgumentEffects().end(),
+                    [](const BufferArgEffect& effect) {
+                      return effect.metadata == BufferAccess::Write ||
+                             effect.metadata == BufferAccess::ReadWrite;
+                    })) {
+      return std::nullopt;
+    }
+  } catch (const pypto::ValueError&) {
+    return std::nullopt;
+  }
+  // One extra evaluation and call, with a conservative allowance for
+  // the new arm's sequence wrapper.
+  return kOperandNodes - remaining + 3;
+}
+
+StmtPtr PayloadGuardEncoding::FactorPayloadGuard(const StmtPtr& first, const StmtPtr& gap,
+                                                 const EvalStmtPtr& flag, const StmtPtr& second) {
+  const auto left = As<IfStmt>(first), right = As<IfStmt>(second);
+  const auto payload = As<EvalStmt>(gap);
+  if (!left || !right || !payload || !command_guards_.count(left) || !command_guards_.count(right) ||
+      left->else_body_ || right->else_body_ || !left->leading_comments_.empty() ||
+      !right->leading_comments_.empty() || !payload->leading_comments_.empty())
+    return nullptr;
+  size_t predicate_room = 16;
+  if (!IsSimpleValue(left->condition_, predicate_room, true) ||
+      !SameControl(left->condition_, right->condition_))
+    return nullptr;
+  std::vector<StmtPtr> before, after;
+  size_t command_room = 16;
+  if (!FlatCommands(left->then_body_, command_room, before) || before.empty() ||
+      !FlatCommands(right->then_body_, command_room, after) || after.empty())
+    return nullptr;
+  const auto copy_cost = PayloadCopyCost(payload);
+  constexpr size_t kFlagCopyCost = 2;  // One evaluation and call, without operands.
+  const size_t control_cost = copy_cost.value_or(0) + (flag ? kFlagCopyCost : 0);
+  if (!copy_cost || control_cost > policy_.max_extra_control_nodes - work_.schedule_control_growth_debit)
+    return nullptr;
+
+  // The same ready predicate is evaluated once. Both arms execute a
+  // distinct occurrence of the payload and its optional flag, with literal
+  // operands, direction and ID preserved.
+  before.push_back(payload);
+  if (flag) before.push_back(flag);
+  before.insert(before.end(), after.begin(), after.end());
+  const auto clone = [](const EvalStmtPtr& original) {
+    return std::make_shared<EvalStmt>(MutableCopy(As<Call>(original->expr_)), original->span_);
+  };
+  StmtPtr otherwise = clone(payload);
+  if (flag) {
+    otherwise = std::make_shared<SeqStmts>(std::vector<StmtPtr>{otherwise, clone(flag)}, payload->span_);
+  }
+  ++work_.simplified_guard_sites;
+  ++work_.schedule_payload_growth_debit;
+  work_.schedule_control_growth_debit += control_cost;
+  return std::make_shared<IfStmt>(left->condition_,
+                                  std::make_shared<SeqStmts>(std::move(before), left->span_), otherwise,
+                                  std::vector<VarPtr>{}, left->span_);
+}
+
+StmtPtr PayloadGuardEncoding::Fold(const StmtPtr& materialized) {
+  const auto stmts = As<SeqStmts>(materialized);
+  if (!stmts || !CanCopyPayload() || command_guards_.empty()) return materialized;
+  std::vector<StmtPtr> output;
+  for (size_t i = 0; i < stmts->stmts_.size();) {
+    const auto encoded =
+        i + 2 < stmts->stmts_.size() && CanCopyPayload()
+            ? FactorPayloadGuard(stmts->stmts_[i], stmts->stmts_[i + 1], nullptr, stmts->stmts_[i + 2])
+            : nullptr;
+    if (encoded) {
+      if (output.empty()) output.insert(output.end(), stmts->stmts_.begin(), stmts->stmts_.begin() + i);
+      output.push_back(encoded);
+      i += 3;
+    } else {
+      if (!output.empty()) output.push_back(stmts->stmts_[i]);
+      ++i;
+    }
+  }
+  const auto selected = output.empty() ? stmts : std::make_shared<SeqStmts>(std::move(output), stmts->span_);
+  if (CanCopyPayload()) NominateFlagGaps(selected);
+  return selected;
+}
+
+void PayloadGuardEncoding::NominateFlagGaps(const SeqStmtsPtr& sequence) {
+  const auto& body = sequence->stmts_;
+  for (size_t i = 0; i + 3 < body.size(); ++i) {
+    const auto left = As<IfStmt>(body[i]), right = As<IfStmt>(body[i + 3]);
+    const auto flag = As<EvalStmt>(body[i + 2]);
+    if (left && right && As<EvalStmt>(body[i + 1]) && flag && command_guards_.count(left) &&
+        command_guards_.count(right) && allocated_flags_.count(flag) &&
+        SameControl(left->condition_, right->condition_)) {
+      work_.deferred_payload_flag_folds.push_back({left, body[i + 1], flag, right});
+    }
+  }
+}
+
+StmtPtr PayloadGuardEncoding::Apply(const std::array<StmtPtr, 4>& cuts) {
+  if (!CanCopyPayload()) return nullptr;
+  Record(cuts[0]);
+  Record(cuts[2]);
+  Record(cuts[3]);
+  const auto flag = As<EvalStmt>(cuts[2]);
+  return flag && allocated_flags_.count(flag) ? FactorPayloadGuard(cuts[0], cuts[1], flag, cuts[3]) : nullptr;
+}
+
+// DeepClone may flatten sequences while rebinding loop coordinates. Preserve
+// deferred provenance only when the sequence of non-wrapper statements
+// still corresponds by occurrence and kind.
+static void RebindDeferredFlagGaps(const StmtPtr& original, const StmtPtr& clone, size_t first,
+                                   PhysicalSyncRealization& work) {
+  auto& gaps = work.deferred_payload_flag_folds;
+  if (first == gaps.size()) return;
+  class Occurrences final : public IRVisitor {
+   public:
+    std::vector<StmtPtr> statements;
+    void VisitStmt(const StmtPtr& statement) override {
+      if (!As<SeqStmts>(statement)) statements.push_back(statement);
+      IRVisitor::VisitStmt(statement);
+    }
+    void VisitExpr(const ExprPtr&) override {}
+  } prior, rebound;
+  prior.VisitStmt(original);
+  rebound.VisitStmt(clone);
+  std::map<const Stmt*, StmtPtr> clones;
+  if (prior.statements.size() == rebound.statements.size()) {
+    for (size_t i = 0; i < prior.statements.size(); ++i) {
+      const auto& before = prior.statements[i];
+      const auto& after = rebound.statements[i];
+      if (before->GetKind() != after->GetKind() || !clones.emplace(before.get(), after).second) {
+        clones.clear();
+        break;
+      }
+    }
+  }
+  auto output = gaps.begin() + first;
+  for (auto it = output; it != gaps.end(); ++it) {
+    if (std::all_of(it->begin(), it->end(), [&](const StmtPtr& cut) { return clones.count(cut.get()); })) {
+      for (size_t i = 0; i < it->size(); ++i) (*output)[i] = clones.at((*it)[i].get());
+      ++output;
+    }
+  }
+  gaps.erase(output, gaps.end());
+}
+
+// Bind already selected physical cuts. The only local encoding choice
+// preserves the exact per-visit payload and flag word.
 class ScheduleMaterializer : public IRMutator {
   struct LoopRange {
     VarPtr var;
@@ -39,12 +311,20 @@ class ScheduleMaterializer : public IRMutator {
   const CutInventory& inventory_;
   SyncTokenNames& names_;
   PhysicalSyncRealization& work_;
+  FunctionType core_;
+  const std::string& target_;
+  const SyncSchedulePolicy& policy_;
+  PayloadGuardEncoding encoding_;
   const BoundarySchedule* schedule_ = nullptr;
   ExprPtr block_;
   const PreparedLoops* regular_ = nullptr;
   const BoundarySchedules* boundary_ = nullptr;
   std::pair<int64_t, int64_t> blocks_{};
   std::vector<LoopRange> loop_ranges_;
+
+  StmtPtr VisitStmt_(const SeqStmtsPtr& sequence) override {
+    return encoding_.Fold(IRMutator::VisitStmt_(sequence));
+  }
 
   static std::optional<bool> ProvePredicate(arith::Analyzer& analyzer, const ExprPtr& predicate) {
     auto simplified = analyzer.Simplify(predicate);
@@ -81,7 +361,8 @@ class ScheduleMaterializer : public IRMutator {
         const auto copies = period;
         for (int64_t residue = 0; residue < copies; ++residue) {
           const auto& cuts = prepared.visits[residue];
-          ScheduleMaterializer payload(cuts, names_, work_);
+          ScheduleMaterializer payload(cuts, names_, work_, core_, target_, policy_);
+          const size_t first_deferred = work_.deferred_payload_flag_folds.size();
           if (copies == 1 && (end - first) >= 2 && plan.loop->loop_var_) {
             const int64_t loop_start =
                 static_cast<int64_t>(__int128(plan.start) + __int128(first) * plan.step);
@@ -107,10 +388,12 @@ class ScheduleMaterializer : public IRMutator {
                 plan.loop->span_));
             coordinate = variable;
           }
-          bodies.push_back(
+          const auto cloned =
               DeepClone(body, {{plan.loop->loop_var_.get(), coordinate}}, true, [&](const std::string& name) {
                 return names_.Next(name + "_sync_visit_");
-              }).cloned_body);
+              }).cloned_body;
+          RebindDeferredFlagGaps(body, cloned, first_deferred, work_);
+          bodies.push_back(cloned);
           ++work_.regular_schedule_body_copies;
           work_.regular_schedule_payload_copies += plan.payloads;
         }
@@ -148,8 +431,10 @@ class ScheduleMaterializer : public IRMutator {
   }
   StmtPtr WrapForests(const StmtPtr& payload, const ControlForest& before, const ControlForest& after) {
     auto statements = MaterializeFrozenCommands(before, names_, work_);
-    statements.push_back(payload);
     const auto tail = MaterializeFrozenCommands(after, names_, work_);
+    for (const auto& command : statements) encoding_.Record(command);
+    for (const auto& command : tail) encoding_.Record(command);
+    statements.push_back(payload);
     statements.insert(statements.end(), tail.begin(), tail.end());
     return std::make_shared<SeqStmts>(statements, payload->span_);
   }
@@ -278,14 +563,25 @@ class ScheduleMaterializer : public IRMutator {
 
  public:
   ScheduleMaterializer(const CutInventory& inventory, SyncTokenNames& names, PhysicalSyncRealization& work,
-                       const BoundarySchedules* boundaries = nullptr)
-      : inventory_(inventory), names_(names), work_(work), boundary_(boundaries) {}
-  ScheduleMaterializer(const CutInventory& inventory, const ExprPtr& block, const PreparedLoops& regular,
-                       const BoundarySchedules& boundaries, std::pair<int64_t, int64_t> blocks,
-                       PhysicalSyncRealization& work, SyncTokenNames& names)
+                       FunctionType core, const std::string& target, const SyncSchedulePolicy& policy)
       : inventory_(inventory),
         names_(names),
         work_(work),
+        core_(core),
+        target_(target),
+        policy_(policy),
+        encoding_(core, target, policy, work) {}
+  ScheduleMaterializer(const CutInventory& inventory, const ExprPtr& block, const PreparedLoops& regular,
+                       const BoundarySchedules& boundaries, std::pair<int64_t, int64_t> blocks,
+                       PhysicalSyncRealization& work, SyncTokenNames& names, FunctionType core,
+                       const std::string& target, const SyncSchedulePolicy& policy)
+      : inventory_(inventory),
+        names_(names),
+        work_(work),
+        core_(core),
+        target_(target),
+        policy_(policy),
+        encoding_(core, target, policy, work),
         block_(block),
         regular_(&regular),
         boundary_(&boundaries),
@@ -293,10 +589,68 @@ class ScheduleMaterializer : public IRMutator {
 };
 
 FunctionPtr MaterializeSelectedSchedule(const SelectedSyncSchedule& selected, PhysicalSyncRealization& work,
-                                        SyncTokenNames& names) {
+                                        SyncTokenNames& names, const std::string& target,
+                                        const SyncSchedulePolicy& policy) {
   return ScheduleMaterializer(selected.cuts, selected.block, selected.loops, selected.boundaries,
-                              selected.blocks, work, names)
+                              selected.blocks, work, names, selected.owner->func_type_, target, policy)
       .VisitFunction(selected.owner);
+}
+
+FunctionPtr ApplyDeferredPayloadFlagFolds(const FunctionPtr& function, const std::string& target,
+                                          const SyncSchedulePolicy& policy, PhysicalSyncRealization& work) {
+  if (policy.defer_payload_flag_folds || work.deferred_payload_flag_folds.empty()) return function;
+  const auto candidates = std::exchange(work.deferred_payload_flag_folds, {});
+  if (policy.no_clone || work.schedule_payload_growth_debit >= policy.max_extra_payload_sites ||
+      work.schedule_control_growth_debit >= policy.max_extra_control_nodes)
+    return function;
+
+  class DeferredFolds final : public SyncStatementMutator {
+   public:
+    DeferredFolds(const FunctionPtr& owner, const std::string& target, const SyncSchedulePolicy& policy,
+                  PhysicalSyncRealization& work, const std::vector<std::array<StmtPtr, 4>>& candidates)
+        : encoding_(owner->func_type_, target, policy, work) {
+      for (const auto& candidate : candidates) roots_.emplace(candidate[0].get(), &candidate);
+    }
+
+   protected:
+    StmtPtr VisitStmt_(const SeqStmtsPtr& sequence) override {
+      // Resolve inner candidates first. Preserve sequence boundaries and
+      // occurrence identity when rebuilding ancestors of a selected fold.
+      auto body = sequence->stmts_;
+      for (auto& statement : body) statement = VisitStmt(statement);
+      std::vector<StmtPtr> output;
+      for (size_t i = 0; i < body.size();) {
+        StmtPtr folded;
+        if (i + 3 < body.size()) {
+          const auto root = roots_.find(body[i].get());
+          if (root != roots_.end() &&
+              std::equal(root->second->begin(), root->second->end(), body.begin() + i)) {
+            folded = encoding_.Apply(*root->second);
+          }
+        }
+        if (folded) {
+          if (output.empty()) output.insert(output.end(), body.begin(), body.begin() + i);
+          output.push_back(folded);
+          i += 4;
+        } else {
+          if (!output.empty()) output.push_back(body[i]);
+          ++i;
+        }
+      }
+      if (output.empty() && body == sequence->stmts_) return sequence;
+      return std::make_shared<SeqStmts>(output.empty() ? std::move(body) : std::move(output),
+                                        sequence->span_);
+    }
+
+   private:
+    PayloadGuardEncoding encoding_;
+    std::map<const Stmt*, const std::array<StmtPtr, 4>*> roots_;
+  };
+  auto body = DeferredFolds(function, target, policy, work, candidates).VisitStmt(function->body_);
+  if (body == function->body_) return function;
+  auto rewritten = MutableCopy(function);
+  rewritten->body_ = std::move(body);
+  return rewritten;
 }
 
 }  // namespace physical

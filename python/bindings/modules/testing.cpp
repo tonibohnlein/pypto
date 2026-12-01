@@ -1166,13 +1166,14 @@ void BindTesting(nb::module_& m) {
       "emit_sync_boundary_commands",
       [](const ir::FunctionPtr& owner,
          const std::vector<std::tuple<ir::CallPtr, ir::StmtPtr, ir::StmtPtr>>& cuts, bool enabled,
-         bool validate_scope, std::optional<size_t> phase_growth_limit) {
-        return DescribePhysicalSync(
-            sync_testing::EmitBoundaries(owner, cuts, enabled, validate_scope, phase_growth_limit));
+         bool validate_scope, std::optional<size_t> phase_growth_limit,
+         std::optional<size_t> payload_growth_limit) {
+        return DescribePhysicalSync(sync_testing::EmitBoundaries(owner, cuts, enabled, validate_scope,
+                                                                 phase_growth_limit, payload_growth_limit));
       },
       nb::arg("owner"), nb::arg("cuts"), nb::arg("enabled") = true, nb::arg("validate_scope") = false,
-      nb::arg("phase_growth_limit") = nb::none(),
-      "Emitter-only boundary schedule and optional local phase factoring for original cuts");
+      nb::arg("phase_growth_limit") = nb::none(), nb::arg("payload_growth_limit") = nb::none(),
+      "Emitter-only boundary schedule and optional guard factoring for original cuts");
 
   testing.def("validate_buffer_op_contract", &ValidateBufferOpContractForTesting, nb::arg("stage"),
               nb::arg("arity").none(), nb::arg("args"), nb::arg("result_type"), nb::arg("effects"),
@@ -2023,12 +2024,16 @@ void BindTesting(nb::module_& m) {
   testing.def(
       "insert_conservative_prefixes",
       [](const ir::FunctionPtr& function, const std::string& target,
-         const std::vector<std::shared_ptr<const ir::sync::NativeSyncChild>>& children) {
-        return ir::sync::InsertConservativePrefixes(
-            ir::sync::AnalyzeConservativeSync(function, target, children));
+         const std::vector<std::shared_ptr<const ir::sync::NativeSyncChild>>& children, bool refine) {
+        auto analysis = ir::sync::AnalyzeConservativeSync(
+            function, target, children, {}, /*retain_incoming_diagnostics=*/false,
+            /*automatic_children=*/false, /*enable_refresh_kill=*/true, {}, std::nullopt,
+            /*enable_loop_prefixes=*/true, nullptr, /*enable_precise_captures=*/false, refine);
+        return ir::sync::InsertConservativePrefixes(analysis, {}, refine);
       },
       nb::arg("function"), nb::arg("target") = "a2a3", nb::kw_only(),
       nb::arg("children") = std::vector<std::shared_ptr<const ir::sync::NativeSyncChild>>{},
+      nb::arg("refine") = false,
       "Explicit research request for conservative logical prefix protocols; production dispatch unchanged");
   testing.def("inspect_eventful_sync_child", &ir::sync::RetainedSyncChildDiagnostics::Mathematics,
               nb::arg("child"), "Inspect the child's actual retained immutable mathematics without analysis");
