@@ -18,6 +18,7 @@
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_flat_gather_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_reg_spec.h"
 #include "pypto/backend/ascend/ascend_simt_spec.h"
@@ -42,6 +43,7 @@ Backend950::Backend950() : Backend(Create950SoC()) {
                                                  /*same_dtype_relu=*/true};
   RegisterExtension(&mat_writeback);
   RegisterExtension(&GetAscend950L0Spec());
+  RegisterExtension(&GetAscend950LayoutSpec());
   RegisterExtension(&GetAscend950CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend950SyncResourceCatalog());
   RegisterExtension(&GetAscend950SimtSpec());

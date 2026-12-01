@@ -18,6 +18,7 @@
 #include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
@@ -38,6 +39,7 @@ Backend910::Backend910() : Backend(Create910SoC()) {
                                                  /*same_dtype_relu=*/false};
   RegisterExtension(&mat_writeback);
   RegisterExtension(&GetAscend910L0Spec());
+  RegisterExtension(&GetAscend910LayoutSpec());
   RegisterExtension(&GetAscend910CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend910SyncResourceCatalog());
   RegisterExtension(&GetAscend910BufferIrSpec());

@@ -26,8 +26,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/memory_space.h"
@@ -277,41 +280,44 @@ void LayoutCostModel::ValidateUseHorizon() const {
 }
 
 void LayoutCostModel::SetBackend(const backend::Backend& target) {
+  const auto& layout = target.RequireExtension<backend::AscendLayoutSpec>();
+  const auto& l0 = target.RequireExtension<backend::AscendL0Spec>();
+  const auto& memory = target.RequireExtension<backend::AscendTargetSpec>().memory;
   backend_ = &target;
-  const auto* handler = target.GetHandler();
-  const auto& spec = target.RequireExtension<backend::AscendTargetSpec>();
-  is_a5_ = spec.toolchain.pto_target_arch == "a5";
-  l0_costs_ = handler->GetL0CostModel();
-  gm_to_mat_costs_ = spec.layout.gm_to_mat_costs;
-  nz_mat_load_encoding_ = spec.layout.nz_mat_load_encoding;
+  layout_spec_ = &layout;
+  l0_costs_ = l0.cost_model;
+  gm_access_granularity_bytes_ = memory.gm_access_granularity_bytes;
+  acc_nz_store_max_columns_ = l0.acc_to_nz_gm_store_max_cols;
 }
 
-int64_t LayoutCostModel::GmAccessGranularityBytes() const {
-  return backend_ ? backend_->GetHandler()->GetGmAccessGranularityBytes() : 512;
+int64_t LayoutCostModel::GmAccessGranularityBytes() const { return gm_access_granularity_bytes_; }
+
+backend::NzMatLoadEncoding LayoutCostModel::GetNzMatLoadEncoding() const {
+  return layout_spec_->nz_mat_load_encoding;
 }
 
-backend::NzMatLoadEncoding LayoutCostModel::GetNzMatLoadEncoding() const { return nz_mat_load_encoding_; }
+bool LayoutCostModel::SupportsAccNzStoreColumns(int64_t columns) const {
+  return columns > 0 && (!acc_nz_store_max_columns_ || columns <= *acc_nz_store_max_columns_);
+}
 
 bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const {
-  if (IsA5()) {
-    return false;
-  }
   if (dst_node.shape.size() != 2 && dst_node.shape.size() != 3) {
     return false;
   }
   const int64_t rows = dst_node.shape[dst_node.shape.size() - 2];
   const int64_t cols = dst_node.shape.back();
   return src_node.memory_space == MemorySpace::Acc && src_node.shape.size() >= 2 &&
+         SupportsAccNzStoreColumns(src_node.shape.back()) &&
          src_node.shape[src_node.shape.size() - 2] == rows && src_node.dtype == DataType::FP32 &&
          dst_node.dtype == DataType::FP32 && (rows % 16) == 0 && (cols % 16) == 0 &&
          IsNzCompatibleShape(dst_node.shape, dst_node.dtype);
 }
 
 double LayoutCostModel::EstimateVbrcbCost(int64_t rows) const {
-  if (!IsA5()) {
-    return vec_vbrcb_fixed_cycles + static_cast<double>(rows) * vec_vbrcb_cycles_per_row;
-  }
-  return 0.0;
+  const auto& costs = layout_spec_->vec_broadcast_costs;
+  if (!costs) return 0.0;
+  return vec_vbrcb_fixed_cycles.value_or(costs->fixed_cycles) +
+         static_cast<double>(rows) * vec_vbrcb_cycles_per_row.value_or(costs->cycles_per_row);
 }
 
 bool LayoutCostModel::IsValidLoadConfig(const ValueNode& src_node, const ValueNode& dst_node,
@@ -425,7 +431,9 @@ std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
     const LayoutSpec& tile_layout, std::optional<backend::NzMatLoadWindow> nz_window) const {
   if (!IsValidLoadConfig(source, tile, source_layout, tile_layout)) return std::nullopt;
   double matrices = 1;
-  for (size_t i = 0; i + 2 < tile.shape.size(); ++i) matrices *= tile.shape[i];
+  for (size_t i = 0; i + 2 < tile.shape.size(); ++i) {
+    matrices *= static_cast<double>(tile.shape[i]);
+  }
   if (source_layout == LayoutSpec::NZ() && tile.memory_space == MemorySpace::Mat) {
     if (!nz_window || tile.shape.size() < 2) return std::nullopt;
     const auto instructions = backend::NzMatLoadInstructions(GetNzMatLoadEncoding(), *nz_window);
@@ -433,8 +441,10 @@ std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
     // The batch dimensions repeat the PTO load once per matrix. For a
     // symbolic valid row count the nominal tile height bounds the payload.
     const auto rows = nz_window->valid_rows ? nz_window->valid_rows : tile.shape[tile.shape.size() - 2];
-    const double bytes = matrices * rows * nz_window->column_blocks * 32;
-    const double issue_cycles = matrices * (*instructions - 1) * GmToMatCosts().nz_extra_burst_cycles;
+    const double bytes =
+        matrices * static_cast<double>(rows) * static_cast<double>(nz_window->column_blocks) * 32;
+    const double issue_cycles =
+        matrices * static_cast<double>(*instructions - 1) * GmToMatCosts().nz_extra_burst_cycles;
     return LoadPlan{bytes / GmToMatCosts().nz_bytes_per_cycle + issue_cycles,
                     *instructions == 1 ? "NZ2NZ" : "NZ2NZ split bursts", issue_cycles};
   }
@@ -463,10 +473,10 @@ std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
                                           std::max(0.0, (gran_b - static_cast<double>(row_bytes)) / gran_b) *
                                           GmToMatCosts().nd_short_row_penalty_cycles
                                     : 0.0;
-  const double cycles =
-      static_cast<double>(tile.ByteSize()) / nd_bw +
-      matrices *
-          (static_cast<double>(rows) * col_blocks * GmToMatCosts().nd_row_penalty_cycles + sub512_penalty);
+  const double cycles = static_cast<double>(tile.ByteSize()) / nd_bw +
+                        matrices * (static_cast<double>(rows) * static_cast<double>(col_blocks) *
+                                        GmToMatCosts().nd_row_penalty_cycles +
+                                    sub512_penalty);
   return LoadPlan{cycles, source_layout == LayoutSpec::DN() ? "DN2ZN" : "ND2NZ"};
 }
 
@@ -528,11 +538,10 @@ double LayoutCostModel::EstimateStoreCost(const ValueNode& src_node, const Value
   const double odd_penalty = static_cast<double>(m_rows) *
                              fixpipe_odd_n1_penalty_cycles.value_or(l0_costs_.drain_penalty_cycles) *
                              static_cast<double>(odd_n1 - 1);
-  // The A5 FIXP fit includes a per-row issue floor for narrow Acc drains.
-  // The A2/A3 layout model retains its existing byte-throughput estimate.
-  const bool a5_drain = IsA5() && src_node.memory_space == MemorySpace::Acc && dst_layout == LayoutSpec::ND();
-  const double row_floor = a5_drain ? static_cast<double>(m_rows) * l0_costs_.drain_row_cycles : 0.0;
-  return fixpipe_drain_fixed_cycles.value_or(a5_drain ? l0_costs_.drain_fixed_cycles : 0.0) +
+  const bool drain_overhead = layout_spec_->models_acc_to_nd_drain_overhead &&
+                              src_node.memory_space == MemorySpace::Acc && dst_layout == LayoutSpec::ND();
+  const double row_floor = drain_overhead ? static_cast<double>(m_rows) * l0_costs_.drain_row_cycles : 0.0;
+  return fixpipe_drain_fixed_cycles.value_or(drain_overhead ? l0_costs_.drain_fixed_cycles : 0.0) +
          std::max(total_bytes / bw, row_floor) + odd_penalty;
 }
 
@@ -547,7 +556,7 @@ std::optional<VecConversionStorage> LayoutCostModel::GetVecConversionStorage(
   // A2/A3 non-Mat TMOV requires identical physical shapes. A strided subview
   // retains its backing pitch in PTOAS, while the writer allocates a compact
   // conversion destination.
-  if (val_node.is_strided_subview && !IsA5()) {
+  if (val_node.is_strided_subview && !SupportsStridedVecRelayout()) {
     return std::nullopt;
   }
   if (src_layout == LayoutSpec::FractalNZ() || dst_layout == LayoutSpec::FractalNZ()) {
@@ -662,7 +671,8 @@ double LayoutProblemInstance::EstimateConversionCost(const ValueNode& val_node, 
     if (pair_it != val_it->second.end()) {
       // Measured costs override prices only for materializable conversions.
       if (val_node.memory_space == MemorySpace::Vec &&
-          (forbid_unmaterializable_gm_conversions || (val_node.is_strided_subview && !cost_model.IsA5()) ||
+          (forbid_unmaterializable_gm_conversions ||
+           (val_node.is_strided_subview && !cost_model.SupportsStridedVecRelayout()) ||
            val_node.vec_conversion_headroom.has_value()) &&
           !cost_model.SupportsVecTileConversion(val_node, src_layout, dst_layout)) {
         return cost_model.vec_unsupported_conversion_cycles;
@@ -696,8 +706,8 @@ double OperatorCostMultiplier(const LayoutProblemInstance& instance, const Opera
       const double source_bytes =
           op.projected_mte2_source_bytes.value_or(static_cast<double>(src_val->ByteSize()));
       const auto partition_bytes = op.mte2_partition_bytes ? *op.mte2_partition_bytes : dst_val->ByteSize();
-      load_scale =
-          instance.cost_model.EffectiveMte2LoadMultiplier(source_bytes, partition_bytes, per_run_inv);
+      load_scale = instance.cost_model.EffectiveMte2LoadMultiplier(
+          source_bytes, static_cast<double>(partition_bytes), per_run_inv);
     }
   }
   return static_cast<double>(op.invocations) * load_scale;

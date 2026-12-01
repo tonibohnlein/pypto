@@ -56,6 +56,10 @@ Both targets register the following contracts in `backend/ascend/`.
   chooser and physical allocator use the same L0C alignment rule.
   `SupportsMatToBiasMove` checks source and bias dtypes. The Acc-to-NZ GM
   store limit `acc_to_nz_gm_store_max_cols` is 4095 columns on 910 and zero on 950.
+- `AscendLayoutSpec` supplies the NZ GM-to-Mat transfer encoding, GM-to-Mat
+  costs, strided Vec relayout support, Vec broadcast costs, and Acc-to-ND
+  drain model selection. AutoLayout and NZ blocking read the registered
+  extension through the backend bound to the active pass context.
 - `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
   Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
   and consumer-ring planners take this spec explicitly.

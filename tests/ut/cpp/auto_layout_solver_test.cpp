@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -184,8 +185,8 @@ void TestCostModelHardwareEquations() {
   al::LayoutCostModel a5;
   a5.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
 
-  Require(!a2a3.IsA5(), "Ascend910 should resolve to a2a3");
-  Require(a5.IsA5(), "Ascend950 should resolve to a5");
+  Require(!a2a3.SupportsStridedVecRelayout(), "A2/A3 requires the existing pitch for strided Vec subviews");
+  Require(a5.SupportsStridedVecRelayout(), "A5 allows a new pitch for strided Vec subviews");
   Require(a2a3.GmAccessGranularityBytes() == 512, "a2a3 granularity should be 512");
   Require(a5.GmAccessGranularityBytes() == 128, "a5 granularity should be 128");
   RequireNear(a2a3.EstimateVbrcbCost(32), 4.0 + 32 * 0.5, 1e-9, "a2a3 vbrcb cost mismatch");
@@ -212,6 +213,15 @@ void TestCostModelHardwareEquations() {
   gm_out.dtype = DataType::FP32;
   Require(a2a3.SupportsAccNzStore(acc_tile, gm_out), "a2a3 must support FP32 64x64 Acc->NZ store");
   Require(!a5.SupportsAccNzStore(acc_tile, gm_out), "a5 must reject Acc->NZ store");
+  auto wide_destination = gm_out;
+  wide_destination.shape = {16, 8192};
+  auto column_tile = acc_tile;
+  column_tile.shape = {16, 4080};
+  Require(a2a3.SupportsAccNzStore(column_tile, wide_destination),
+          "a legal full-row window can write a wider NZ destination");
+  column_tile.shape.back() = 4096;
+  Require(!a2a3.SupportsAccNzStore(column_tile, wide_destination),
+          "the emitted Acc tile must fit the store instruction column field");
 
   // MTE1 L0A vs L0B and Cube FP32 passes (a2a3 vs a5).
   auto l0a = MakeValue("l0a", "mv0", MemorySpace::Left, false, false, {al::LayoutSpec::FractalNZ()});

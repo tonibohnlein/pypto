@@ -29,6 +29,7 @@
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_flat_gather_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_reg_spec.h"
@@ -451,12 +452,17 @@ int main() {
   try {
     TestBuiltInBackends();
     TestExtensionRegistration();
+    using pypto::backend::AscendLayoutSpec;
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;
+    using pypto::backend::GetAscend910LayoutSpec;
     using pypto::backend::GetAscend910TargetSpec;
+    using pypto::backend::GetAscend950LayoutSpec;
     using pypto::backend::GetAscend950TargetSpec;
     TestTargetSpec(Backend910::Instance(), GetAscend910TargetSpec(), "910", "a2a3", "a3", "a2a3sim", true);
     TestTargetSpec(Backend950::Instance(), GetAscend950TargetSpec(), "950", "a5", "a5", "a5sim", false);
+    assert(Backend910::Instance().GetExtension<AscendLayoutSpec>() == &GetAscend910LayoutSpec());
+    assert(Backend950::Instance().GetExtension<AscendLayoutSpec>() == &GetAscend950LayoutSpec());
   } catch (const std::exception& error) {
     std::cerr << "Backend extension test failed: " << error.what() << '\n';
     return 1;

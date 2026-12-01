@@ -33,22 +33,6 @@ OpSupportResult CheckAscendIncoreDataTypeSupport(const AscendTargetSpec& spec, c
                           "4-bit load/store and carrier ABI are unavailable")};
 }
 
-std::optional<int64_t> NzMatLoadInstructions(NzMatLoadEncoding encoding, const NzMatLoadWindow& window) {
-  const auto [rows, valid_rows, bursts] = window;
-  if (bursts < 1 || rows < 1 || valid_rows < 0 || valid_rows > rows) return std::nullopt;
-  // A single burst never advances the source pointer.
-  if (bursts == 1) return 1;
-  if (encoding == NzMatLoadEncoding::BytePitch40WithSplit) {
-    // TLoadCubeInstr compares the start-to-start pitch in bytes. Compare in
-    // rows to avoid overflowing when converting the parent pitch to bytes.
-    constexpr int64_t kMaxPitchRows = ((int64_t{1} << 40) - 1) / 32;
-    return rows <= kMaxPitchRows ? 1 : bursts;
-  }
-  if (rows - valid_rows <= UINT16_MAX) return 1;
-  if (encoding == NzMatLoadEncoding::Gap16WithSplit) return bursts;
-  return std::nullopt;
-}
-
 // Function-local statics let backend registration query the specs during
 // static initialization in any translation unit.
 const AscendTargetSpec& GetAscend910TargetSpec() {
@@ -71,7 +55,6 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
       },
       {/*gm_access_granularity_bytes=*/512, /*l2_cache_line_bytes=*/512,
        /*recommended_innermost_dim_bytes=*/512},
-      {NzMatLoadEncoding::Gap16WithSplit, {}},
   };
   return spec;
 }
@@ -97,7 +80,6 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
       },
       {/*gm_access_granularity_bytes=*/128, /*l2_cache_line_bytes=*/512,
        /*recommended_innermost_dim_bytes=*/128},
-      {NzMatLoadEncoding::BytePitch40WithSplit, {}},
   };
   return spec;
 }

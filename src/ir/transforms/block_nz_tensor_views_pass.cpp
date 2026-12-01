@@ -87,7 +87,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_l0_spec.h"
-#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
@@ -240,8 +240,13 @@ ExprPtr BlockTupleArg(const ExprPtr& arg, const std::vector<ExprPtr>& parent_sha
 
 class BlockNzMutator : public IRMutator {
  public:
-  BlockNzMutator(tensor_view_semantics::NzOffsetFacts facts, NzTypeRewriter& types, bool legacy_blocked)
-      : facts_(std::move(facts)), types_(types), legacy_blocked_(legacy_blocked) {}
+  BlockNzMutator(tensor_view_semantics::NzOffsetFacts facts, NzTypeRewriter& types, bool legacy_blocked,
+                 const backend::Backend* target, backend::NzMatLoadEncoding mat_load_encoding)
+      : facts_(std::move(facts)),
+        types_(types),
+        legacy_blocked_(legacy_blocked),
+        target_(target),
+        mat_load_encoding_(mat_load_encoding) {}
 
   void AddSubstitution(const VarPtr& old_var, const VarPtr& new_var) { var_cache_[old_var] = new_var; }
 
@@ -377,11 +382,6 @@ class BlockNzMutator : public IRMutator {
   }
 
  private:
-  static const backend::Backend* GetConfiguredBackend() {
-    if (const auto* ctx = PassContext::Current()) return ctx->TryGetBackend();
-    return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
-  }
-
   /// Lower a proven Acc or supported Vec -> NZ store. Reuse the existing fourth operand
   /// for the physical partition; deriving it in the emitter from the 2-D tile
   /// would lose the NZ column-block / row-fractal axes.
@@ -389,7 +389,6 @@ class BlockNzMutator : public IRMutator {
                                           const std::vector<ExprPtr>& logical_shape) {
     INTERNAL_CHECK_SPAN(args.size() == 3 || args.size() == 4, op->span_)
         << "Internal error: tile.store expects (tile, offsets, tensor[, shapes])";
-    const auto* backend = GetConfiguredBackend();
     auto tile = As<TileType>(op->args_[0]->GetType());
     auto tensor = AsTensorTypeLike(op->args_[2]->GetType());
     INTERNAL_CHECK_SPAN(tile && tensor, op->span_)
@@ -398,8 +397,8 @@ class BlockNzMutator : public IRMutator {
     const auto& valid = view.valid_shape;
     const bool vector_store = tile->GetMemorySpace() == MemorySpace::Vec;
     if (vector_store) {
-      CHECK_SPAN(backend, op->span_) << "Vec NZ tile.store requires the A5 FP8 NZ store capability";
-      ValidateVecFp8NzStore(op, tile, tensor, *backend);
+      CHECK_SPAN(target_, op->span_) << "Vec NZ tile.store requires the A5 FP8 NZ store capability";
+      ValidateVecFp8NzStore(op, tile, tensor, *target_);
     } else {
       CHECK_SPAN(tile->dtype_ == DataType::FP32 && tensor->dtype_ == DataType::FP32 &&
                      tile->GetMemorySpace() == MemorySpace::Acc,
@@ -407,7 +406,7 @@ class BlockNzMutator : public IRMutator {
           << "NZ tile.store supports only an FP32 Acc tile into an FP32 NZ tensor. "
           << "Use an FP32 matmul accumulator, or store to pl.ND.";
       CHECK_SPAN(
-          backend && backend->RequireExtension<backend::AscendL0Spec>().acc_to_nz_gm_store_max_cols > 0,
+          target_ && target_->RequireExtension<backend::AscendL0Spec>().acc_to_nz_gm_store_max_cols > 0,
           op->span_)
           << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
       CHECK_SPAN(tile->shape_.size() == 2 && valid.size() == 2, op->span_)
@@ -674,12 +673,9 @@ class BlockNzMutator : public IRMutator {
     // otherwise (``src/backend/ascend/pto_ops_memory.cpp``). Measure the same
     // tuple: a narrowed valid_shape loads fewer row fractals and leaves a
     // larger gap than shapes alone would suggest.
-    const auto* target_backend = GetConfiguredBackend();
-    const auto* spec = target_backend ? target_backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
-    const auto encoding = spec ? spec->layout.nz_mat_load_encoding : backend::NzMatLoadEncoding::Gap16;
     const auto window = NzLoadWindow(tensor_type, As<MakeTuple>(args.size() >= 4 ? args[3] : args[2]));
     CHECK_SPAN(window, op->span_) << "NZ layout: invalid source shape or load partition";
-    CHECK_SPAN(backend::NzMatLoadInstructions(encoding, *window).has_value(), op->span_)
+    CHECK_SPAN(backend::NzMatLoadInstructions(mat_load_encoding_, *window).has_value(), op->span_)
         << "NZ layout: the multi-burst tile.load requires a GM row gap of "
         << window->parent_rows - window->valid_rows << " 32-byte blocks, unsupported for this target."
         << " Load more rows per tile or keep the weight in ND.";
@@ -689,12 +685,16 @@ class BlockNzMutator : public IRMutator {
   tensor_view_semantics::NzOffsetFacts facts_;
   NzTypeRewriter& types_;
   bool legacy_blocked_;
+  const backend::Backend* target_;
+  backend::NzMatLoadEncoding mat_load_encoding_;
   std::unordered_map<VarPtr, VarPtr> var_cache_;
 };
 
 /// Block one function: params, return types, body. Returns the input unchanged
 /// when the function carries no NZ tensor.
-FunctionPtr TransformFunction(const FunctionPtr& func, const scalar_offset_facts::ScalarOffsetFacts& facts) {
+FunctionPtr TransformFunction(const FunctionPtr& func, const scalar_offset_facts::ScalarOffsetFacts& facts,
+                              const backend::Backend* target,
+                              backend::NzMatLoadEncoding mat_load_encoding) {
   const bool legacy_blocked = func->GetAttr<bool>(kAttrNzTensorViewsBlocked, false);
   NzTypeRewriter types(legacy_blocked);
   bool params_changed = false;
@@ -722,7 +722,7 @@ FunctionPtr TransformFunction(const FunctionPtr& func, const scalar_offset_facts
     new_return_types.push_back(std::move(new_rt));
   }
 
-  BlockNzMutator mutator(facts, types, legacy_blocked);
+  BlockNzMutator mutator(facts, types, legacy_blocked, target, mat_load_encoding);
   for (const auto& [old_var, new_var] : param_substitutions) {
     mutator.AddSubstitution(old_var, new_var);
   }
@@ -759,8 +759,11 @@ ProgramPtr tensor_view_semantics::RestoreLegacyBlockedNzViews(const ProgramPtr& 
   std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> functions;
   bool changed = false;
   for (const auto& [gv, func] : program->functions_) {
-    auto restored =
-        func->GetAttr<bool>(kAttrNzTensorViewsBlocked, false) ? TransformFunction(func, {}) : func;
+    // Legacy restoration changes the type markers without validating new NZ accesses.
+    auto restored = func->GetAttr<bool>(kAttrNzTensorViewsBlocked, false)
+                        ? TransformFunction(func, {}, nullptr,
+                                            backend::kUnconfiguredAscendLayoutSpec.nz_mat_load_encoding)
+                        : func;
     changed |= restored.get() != func.get();
     functions.emplace(gv, std::move(restored));
   }
@@ -770,13 +773,21 @@ ProgramPtr tensor_view_semantics::RestoreLegacyBlockedNzViews(const ProgramPtr& 
 
 namespace {
 
+const backend::Backend* GetConfiguredBackend() {
+  if (const auto* ctx = PassContext::Current()) return ctx->TryGetBackend();
+  return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
+}
+
 ProgramPtr BlockProgramNzViews(const ProgramPtr& program) {
+  const auto* target = GetConfiguredBackend();
+  const auto* spec = target ? target->GetExtension<backend::AscendLayoutSpec>() : nullptr;
+  const auto& layout = spec ? *spec : backend::kUnconfiguredAscendLayoutSpec;
   scalar_offset_facts::ScalarOffsetFactStore fact_store(program);
   const auto facts = fact_store.Facts();
   bool modified = false;
   std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;
   for (const auto& [gvar, func] : program->functions_) {
-    auto new_func = TransformFunction(func, facts);
+    auto new_func = TransformFunction(func, facts, target, layout.nz_mat_load_encoding);
     if (new_func.get() != func.get()) modified = true;
     new_functions[gvar] = std::move(new_func);
   }
