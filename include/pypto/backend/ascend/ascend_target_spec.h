@@ -13,7 +13,6 @@
 #define PYPTO_BACKEND_ASCEND_ASCEND_TARGET_SPEC_H_
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,42 +69,10 @@ struct AscendMemorySpec {
   [[nodiscard]] bool SupportsNzDmaDataType(DataType dtype) const;
 };
 
-/// Recurring GM-to-Mat load costs; bandwidth is bytes per core cycle.
-struct GmToMatCostModel {
-  double nz_bytes_per_cycle = 123.0;
-  double nd_bytes_per_cycle = 77.0;
-  double nd_contiguous_bytes_per_cycle = 102.0;
-  double nd_row_penalty_cycles = 0.0;
-  double nd_short_row_penalty_cycles = 2.5;
-  // No calibrated incremental issue charge for split NZ loads yet.
-  double nz_extra_burst_cycles = 0.0;
-};
-
-/// Dense NZ stores one 32-byte C0 block per row in each column block. Offsets
-/// change the base pointer, not the distance between successive column blocks.
-struct NzMatLoadWindow {
-  int64_t parent_rows;
-  int64_t valid_rows;  // Zero gives the worst-case gap for a symbolic row count.
-  int64_t column_blocks;
-};
-
-/// Encoding used by the pinned PTO-ISA GM-to-Mat NZ load.
-enum class NzMatLoadEncoding { Gap16, Gap16WithSplit, BytePitch40WithSplit };
-
-/// Number of DMA instructions per matrix (upper bound for symbolic valid rows).
-/// An empty result means the selected encoding cannot represent the window.
-std::optional<int64_t> NzMatLoadInstructions(NzMatLoadEncoding encoding, const NzMatLoadWindow& window);
-
-struct AscendLayoutSpec {
-  NzMatLoadEncoding nz_mat_load_encoding = NzMatLoadEncoding::Gap16;
-  GmToMatCostModel gm_to_mat_costs;
-};
-
 struct AscendTargetSpec {
   AscendToolchainSpec toolchain;
   AscendKernelAbiSpec kernel_abi;
   AscendMemorySpec memory;
-  AscendLayoutSpec layout;
 };
 
 [[nodiscard]] OpSupportResult CheckAscendIncoreDataTypeSupport(const AscendTargetSpec& spec,

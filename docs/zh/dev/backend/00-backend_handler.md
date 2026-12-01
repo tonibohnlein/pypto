@@ -45,6 +45,9 @@ Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
   表示 Acc 写入 NZ 格式 GM 的最大列数，910 和 950 均为 4095。
   `AscendFixpipeSpec` 描述写回转换模式，包括 950 上带系数的 FP32 到 FP32 TSTORE
   （不适用于 TMOV、TINSERT 或 TEXTRACT）。
+- `AscendLayoutSpec` 提供 NZ GM 到 Mat 传输编码、GM 到 Mat 成本、带步长的 Vec
+  视图布局转换支持、Vec 广播成本及 Acc 到 ND 写回模型的选择。AutoLayout 和 NZ
+  分块通过当前 pass 上下文绑定的后端读取已注册的扩展。
 - `AscendCrossCoreSpec` 描述传输环和本地环、传输布局、Fixpipe 尾处理及同步规避措施。
   传输视图与消费者环槽位规划函数显式接收该规格。
 - `sync::ResourceCatalog` 提供事件、信号及缓冲区信用池。`sync::FindResourceCatalog(target)`

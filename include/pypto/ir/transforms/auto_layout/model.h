@@ -20,9 +20,9 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
@@ -204,12 +204,14 @@ struct LayoutCostModel {
   // precedence over the backend's calibrated defaults.
   void SetBackend(const backend::Backend& target);
   [[nodiscard]] const backend::Backend* GetBackend() const { return backend_; }
-  [[nodiscard]] bool IsA5() const { return is_a5_; }
+  [[nodiscard]] bool SupportsStridedVecRelayout() const {
+    return layout_spec_->supports_strided_vec_relayout;
+  }
 
   // A calibration experiment can replace the target coefficients without changing legality.
   std::optional<backend::GmToMatCostModel> gm_to_mat_override;
   [[nodiscard]] const backend::GmToMatCostModel& GmToMatCosts() const {
-    return gm_to_mat_override ? *gm_to_mat_override : gm_to_mat_costs_;
+    return gm_to_mat_override ? *gm_to_mat_override : layout_spec_->gm_to_mat_costs;
   }
   double mte2_l2_reread_discount = 0.30;
   double mte2_vec_bytes_per_cycle = 192.0;
@@ -227,8 +229,8 @@ struct LayoutCostModel {
   double vec_elements_per_cycle = 128.0;
   double vec_reshape_metadata_cycles = 1.0;
   double vec_transpose_fixed_cycles = 0.0;
-  double vec_vbrcb_fixed_cycles = 4.0;
-  double vec_vbrcb_cycles_per_row = 0.5;
+  std::optional<double> vec_vbrcb_fixed_cycles;
+  std::optional<double> vec_vbrcb_cycles_per_row;
   double vec_row_expand_issue_cycles = 4.0;
   double vec_unsupported_conversion_cycles = 1e12;
   std::optional<double> fixpipe_acc_to_nd_bytes_per_cycle;
@@ -287,12 +289,12 @@ struct LayoutCostModel {
   [[nodiscard]] bool IsValidLoadConfig(const ValueNode& src_node, const ValueNode& dst_node,
                                        const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
 
-  // A standalone, unconfigured model retains the conservative NZ legality rule.
   const backend::Backend* backend_ = nullptr;
-  backend::GmToMatCostModel gm_to_mat_costs_;
-  backend::NzMatLoadEncoding nz_mat_load_encoding_ = backend::NzMatLoadEncoding::Gap16;
-  bool is_a5_ = false;
-  backend::L0CostModel l0_costs_;
+  const backend::AscendLayoutSpec* layout_spec_ = &backend::kUnconfiguredAscendLayoutSpec;
+  backend::AscendL0CostModel l0_costs_ = backend::GetAscend910L0Spec().cost_model;
+  int64_t gm_access_granularity_bytes_ = 512;
+  // An unbound model has no target-specific instruction width limit.
+  std::optional<int> acc_nz_store_max_columns_;
 };
 
 using CustomConversionCostMap =

@@ -53,6 +53,10 @@ Both targets register the following contracts in `backend/ascend/`.
   store limit `acc_to_nz_gm_store_max_cols` is 4095 columns on both 910 and 950.
   `AscendFixpipeSpec` describes the writeback conversion modes, including
   scaled FP32-to-FP32 TSTORE on 950 (not TMOV, TINSERT or TEXTRACT).
+- `AscendLayoutSpec` supplies the NZ GM-to-Mat transfer encoding, GM-to-Mat
+  costs, strided Vec relayout support, Vec broadcast costs, and Acc-to-ND
+  drain model selection. AutoLayout and NZ blocking read the registered
+  extension through the backend bound to the active pass context.
 - `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
   Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
   and consumer-ring planners take this spec explicitly.

@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -34,6 +35,7 @@
 #include "pypto/ir/transforms/auto_layout/extractor.h"
 #include "pypto/ir/transforms/auto_layout/solver.h"
 #include "pypto/ir/transforms/auto_layout/writer.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
@@ -44,7 +46,26 @@ using pypto::DataType;
 
 namespace {
 
-void TestAccNzStoreWindow(int64_t columns, int64_t column_offset, bool expect_nz) {
+void TestContextBoundLayoutBackend() {
+  using pypto::backend::BackendConfig;
+  using pypto::backend::BackendType;
+  const auto* target = pypto::backend::GetBackendInstance(BackendType::Ascend950);
+  assert(!BackendConfig::IsConfigured());
+  ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
+                          ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, true, false, false,
+                          target);
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{}, "bound_target", ir::Span::unknown());
+  al::LayoutWritebackBindings bindings;
+  context.EnterContext();
+  const auto instance = al::ExtractLayoutInstance(program, {}, {}, {}, &bindings);
+  context.ExitContext();
+  assert(instance.cost_model.GetBackend() == target);
+  assert(instance.cost_model.GmAccessGranularityBytes() == 128);
+  assert(bindings.backend == target);
+}
+
+void TestAccNzStoreWidth(int64_t columns, bool expect_nz) {
   const auto span = ir::Span::unknown();
   const auto source_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, columns}, DataType::FP32,
                                                           std::nullopt, std::nullopt, ir::MemorySpace::Acc);
@@ -53,7 +74,7 @@ void TestAccNzStoreWindow(int64_t columns, int64_t column_offset, bool expect_nz
   const auto source = std::make_shared<ir::Var>("acc", source_type, span);
   const auto output = std::make_shared<ir::Var>("out", output_type, span);
   const auto offsets = std::make_shared<ir::MakeTuple>(
-      std::vector<ir::ExprPtr>{ir::MakeIndexConst(0, span), ir::MakeIndexConst(column_offset, span)}, span);
+      std::vector<ir::ExprPtr>{ir::MakeIndexConst(0, span), ir::MakeIndexConst(4096, span)}, span);
   const auto store = ir::OpRegistry::GetInstance().Create("tile.store", {source, offsets, output}, {}, span);
   const auto kernel = std::make_shared<ir::Function>(
       "kernel", std::vector<ir::VarPtr>{source, output},
@@ -1500,10 +1521,12 @@ void TestFloorDivisionAlignment() {
 }  // namespace
 
 int main() {
+  TestContextBoundLayoutBackend();
   pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend910);
-  TestAccNzStoreWindow(4080, 4096, true);
-  TestAccNzStoreWindow(4096, 4096, false);
-  TestAccNzStoreWindow(64, 8128, true);
+  // The GM parent is wider than either source tile. Only the emitted tile's
+  // column count is limited by the hardware's 12-bit FIXPIPE width field.
+  TestAccNzStoreWidth(4080, true);
+  TestAccNzStoreWidth(4096, false);
   TestTransitiveParameterAlignment(true, false);
   TestTransitiveParameterAlignment(false, false);
   TestTransitiveParameterAlignment(true, true);

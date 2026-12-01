@@ -46,13 +46,13 @@ def backend_selection(monkeypatch):
     return lookup, configure, set_backend_type
 
 
-def _probe_backend_binding(backend_type, set_backend_type):
+def _probe_backend_binding(backend_type, set_backend_type, *, pass_name=None):
     target = backend.get_backend_instance(backend_type)
     nested = passes.PassContext([])
     inspected: list[bool] = []
 
-    def observe(_pass, _program):
-        if inspected:
+    def observe(pass_obj, _program):
+        if inspected or (pass_name is not None and pass_obj.get_name() != pass_name):
             return
         active = passes.PassContext.current()
         assert active is not None
@@ -98,6 +98,61 @@ def test_compile_binds_one_native_backend(
         )
     assert inspected
     assert compiled.platform == (platform or "a2a3sim")
+    configure.assert_called_once_with(backend_type)
+    lookup.assert_called_once_with(backend_type)
+
+
+@pytest.mark.parametrize("backend_type", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+def test_dumped_auto_layout_binds_one_backend_for_shared_weight(tmp_path, backend_selection, backend_type):
+    @pl.program
+    class SharedWeight:
+        @pl.function(type=pl.FunctionType.InCore)
+        def mm(
+            self,
+            x: pl.Tensor[[64, 64], pl.FP32],
+            w: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+        ) -> pl.Tensor[[64, 64], pl.FP32]:
+            lhs = pl.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            rhs = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            return pl.store(pl.matmul(lhs, rhs), [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            x: pl.Tensor[[64, 64], pl.FP32],
+            w: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+        ) -> pl.Tensor[[64, 64], pl.FP32]:
+            out = self.mm(x, w, out)
+            return self.mm(x, w, out)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Tensor[[64, 64], pl.FP32],
+            w: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+        ) -> pl.Tensor[[64, 64], pl.FP32]:
+            return self.chip(x, w, out)
+
+    lookup, configure, set_backend_type = backend_selection
+    instrument, inspected = _probe_backend_binding(backend_type, set_backend_type, pass_name="AutoLayout")
+    lookup.reset_mock()
+    with passes.PassContext([instrument]):
+        compiled = ir.compile(
+            SharedWeight,
+            output_dir=str(tmp_path),
+            strategy=ir.OptimizationStrategy.AutoLayout,
+            backend_type=backend_type,
+            input_layout_policy=ir.InputLayoutPolicy(("w",), ("w",), expected_uses=100),
+            dump_passes=True,
+            skip_ptoas=True,
+        )
+    assert isinstance(compiled, ir.DistributedCompiledProgram)
+    assert compiled.input_layouts[1].layout == "NZ"
+    assert inspected
+    assert len(list((tmp_path / "passes_dump").glob("*_after_AutoLayout.py"))) == 1
     configure.assert_called_once_with(backend_type)
     lookup.assert_called_once_with(backend_type)
 

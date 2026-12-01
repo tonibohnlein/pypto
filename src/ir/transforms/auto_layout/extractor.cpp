@@ -30,6 +30,7 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
@@ -353,11 +354,9 @@ class VarUnionFind {
   std::unordered_map<const Var*, const Var*> parent_;
 };
 
-const backend::Backend* ResolveBackend(const LayoutCostModel& model) {
-  if (const auto* target = model.GetBackend()) return target;
-  if (!backend::BackendConfig::IsConfigured()) return nullptr;
-  if (auto* context = PassContext::Current()) return context->GetBackend();
-  return backend::BackendConfig::GetBackend();
+const backend::Backend* GetConfiguredBackend() {
+  if (const auto* context = PassContext::Current()) return context->TryGetBackend();
+  return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
 }
 
 std::pair<std::vector<int64_t>, bool> TensorShapeWithDynamicFallback(const std::vector<ExprPtr>& exprs,
@@ -900,9 +899,6 @@ bool IsNzCompatibleTileStoreCall(const CallPtr& call, const TypePtr& tensor_type
   if (!shape.has_value() || !tt || (call->args_.size() != 3 && call->args_.size() != 4)) {
     return false;
   }
-  if (model.IsA5()) {
-    return false;
-  }
   if (!tile_type || tile_type->dtype_ != DataType::FP32 || tt->dtype_ != DataType::FP32 ||
       tile_type->GetMemorySpace() != MemorySpace::Acc ||
       EffectiveTileLayout(tile_type) != LayoutSpec::FractalAccNZ()) {
@@ -917,6 +913,8 @@ bool IsNzCompatibleTileStoreCall(const CallPtr& call, const TypePtr& tensor_type
     return false;
   }
   const size_t rank = shape->size();
+  // AutoLayout runs after matmul tiling. Bound the tile written by this call,
+  // which may cover only part of a wider destination's column axis.
   if ((*tile_shape)[0] <= 0 || ((*tile_shape)[0] % 16) != 0 || (*tile_shape)[0] > 65535 ||
       !model.SupportsAccNzStoreColumns((*tile_shape)[1]) || ((*tile_shape)[1] % 16) != 0 ||
       (*tile_shape)[0] != (*shape)[rank - 2]) {
@@ -2415,7 +2413,7 @@ class PostInferInstanceExtractor {
         node.is_strided_subview |= strided;
         node.is_vec_slice |= slice;
         node.has_dense_vec_span &= dense;
-        if (strided && !model_.IsA5()) node.admissible_layouts = {node.current_layout};
+        if (strided && !model_.SupportsStridedVecRelayout()) node.admissible_layouts = {node.current_layout};
       }
     }
     for (size_t index = first_op; index < instance_.operations.size(); ++index) {
@@ -3003,7 +3001,7 @@ class PostInferInstanceExtractor {
     // A pinned slot exposes its representation to other handles. Strided
     // views also retain it when the target cannot materialize the relayout.
     if ((space == MemorySpace::Vec && GetDeclaredAlloc(tile_type)) ||
-        (is_strided_subview && !model_.IsA5())) {
+        (is_strided_subview && !model_.SupportsStridedVecRelayout())) {
       admissible = {cur_layout};
     } else if (space == MemorySpace::Vec) {
       admissible = AdmissibleVecTileLayouts(var);
@@ -4538,9 +4536,11 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
   if (resolved_model.host_world_size && *resolved_model.host_world_size < 1) {
     throw ValueError("AutoLayout host_world_size must be positive");
   }
-  const backend::Backend* be = ResolveBackend(resolved_model);
+  if (resolved_model.GetBackend() == nullptr) {
+    if (const auto* target = GetConfiguredBackend()) resolved_model.SetBackend(*target);
+  }
+  const auto* be = resolved_model.GetBackend();
   if (bindings) bindings->backend = be;
-  if (be) resolved_model.SetBackend(*be);
 
   LayoutProblemInstance instance;
   instance.cost_model = resolved_model;
