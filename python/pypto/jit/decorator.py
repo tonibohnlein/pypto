@@ -202,6 +202,8 @@ class _Specialization(NamedTuple):
 def _run_config_lower_kwargs(run_config: Any, program: _ir.Program) -> dict[str, Any]:
     """Extract pass-only keyword arguments from a ``pypto.runtime.RunConfig``."""
     kwargs: dict[str, Any] = {
+        "backend_type": run_config.backend_type,
+        "execution_mode": run_config.execution_mode,
         "strategy": run_config.strategy,
         "diagnostic_phase": run_config.diagnostic_phase,
         "disabled_diagnostics": run_config.disabled_diagnostics,
@@ -1620,7 +1622,7 @@ class JITFunction:
         """Specialize this JIT function and return its post-pass IR.
 
         A ``config=RunConfig(...)`` keyword controls pass execution through its
-        strategy, diagnostics, dependency-analysis, memory-planner, and platform
+        strategy, diagnostics, dependency-analysis, memory-planner, and target
         fields. Named HOST input layout selection uses the configured device
         count. Runtime and artifact fields are otherwise ignored. This method does not
         run code generation, invoke ``ptoas``, execute on a device, write
@@ -1652,12 +1654,10 @@ class JITFunction:
             pl,
         )
         lower_kwargs = _run_config_lower_kwargs(run_config, pre_pass) if run_config is not None else {}
-        platform = run_config.platform if run_config is not None else None
         try:
             return _run_pass_pipeline(
                 pre_pass,
                 operation="lower",
-                platform=platform,
                 inherit_outer_report_instruments=False,
                 **lower_kwargs,
             ).transformed_program

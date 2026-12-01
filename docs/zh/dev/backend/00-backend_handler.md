@@ -12,8 +12,10 @@
 目标、架构族和缺少的类型。
 
 Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共享一份
-不可变规格。通过 `PassContext::GetBackend()` 可查询算子规则和扩展。
-未配置目标时，`PassContext::TryGetBackend()` 返回 `nullptr`。
+不可变规格。通过 `PassContext::GetBackend()` 可查询算子规则和扩展。编译与 JIT
+降低将解析出的后端绑定到其 pass 上下文，嵌套上下文在活动期间继承此绑定。
+独立上下文在查询时读取进程配置。没有可用目标时，`PassContext::TryGetBackend()`
+返回 `nullptr`。
 
 `BackendHandler` 是原有的行为分发接口。`Backend910` 和 `Backend950`
 通过 `GetHandler()` 分别暴露 `Ascend910Handler` 和 `Ascend950Handler` 单例。
@@ -107,8 +109,7 @@ lane 下发且读取运行时 lane 的内核，包装器移除 PTOAS 生成的�
 `GetTselScratchSpec`、`GetTselsScratchSpec`、`SupportsTselDataType` 和
 `SupportsTselsDataType` 已移除。
 
-Pass 使用 `PassContext::GetBackend()` 查询算子规则。该接口保留现有的全局目标
-解析方式，无需由各上下文持有目标。未配置目标的独立 select 降低保留原有的 A5
+Pass 使用 `PassContext::GetBackend()` 查询算子规则。未配置目标的独立 select 降低保留原有的 A5
 临时空间规格和 dtype 处理行为。
 
 ```python

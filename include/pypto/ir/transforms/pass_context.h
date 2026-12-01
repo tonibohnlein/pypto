@@ -311,6 +311,9 @@ class PassContext {
    * @param enable_software_pipeline Lower eligible pipeline loops to rotating
    *        slots with explicit prefetch (default: false). Requires PyPTO memory
    *        planning and the tile IR pipeline.
+   * @param backend Compiler-owned binding to the configured target, which must
+   *        outlive this context. When omitted, inherit the enclosing context's
+   *        binding while active.
    */
   explicit PassContext(std::vector<PassInstrumentPtr> instruments,
                        VerificationLevel verification_level = VerificationLevel::Basic,
@@ -319,7 +322,7 @@ class PassContext {
                        MemoryPlanner memory_planner = MemoryPlanner::PyPTO,
                        bool enable_pypto_l0c_double_buffer = false, RuntimeKind runtime = kDefaultRuntimeKind,
                        bool enable_buffer_ir = true, bool enable_software_pipeline = false,
-                       bool report_hardware_loops = false);
+                       bool report_hardware_loops = false, const backend::Backend* backend = nullptr);
 
   /**
    * @brief Push this context onto the thread-local stack
@@ -401,20 +404,16 @@ class PassContext {
    */
   static PassContext* Current();
 
-  /// Access registered operator rules through the same target resolution as
-  /// GetBackendHandler; this does not introduce per-context target ownership.
+  /// Return the bound target, or query the process configuration for standalone use.
   [[nodiscard]] const backend::Backend* GetBackend() const;
 
-  /// Return the configured backend, or nullptr when target selection is optional.
+  /// Return the bound or configured target, or nullptr when neither is available.
   [[nodiscard]] const backend::Backend* TryGetBackend() const;
 
   /**
-   * @brief Convenience accessor for the currently configured BackendHandler.
+   * @brief Convenience accessor for the target's BackendHandler.
    *
-   * Equivalent to `BackendConfig::GetBackend()->GetHandler()`. Provided so
-   * that passes can dispatch backend-specific behaviour through the
-   * PassContext (per the `pass-context-config` rule) without taking a
-   * direct dependency on the global BackendConfig from every call site.
+   * Equivalent to `GetBackend()->GetHandler()`.
    *
    * @return Pointer to the active backend handler (never null).
    * @throws pypto::ValueError if backend type has not been configured.
@@ -445,6 +444,8 @@ class PassContext {
   RuntimeKind runtime_;
   bool enable_buffer_ir_;
   bool enable_software_pipeline_;
+  const backend::Backend* backend_;
+  const backend::Backend* bound_backend_;
   PassContext* previous_;
 
   static thread_local PassContext* current_;

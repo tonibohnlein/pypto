@@ -11,6 +11,7 @@
 
 import warnings
 from enum import Enum, auto
+from types import MappingProxyType
 
 from pypto.backend import BackendType
 from pypto.pypto_core import backend as _backend_core
@@ -42,36 +43,22 @@ class ExecutionMode(Enum):
     SIM = auto()
 
 
-_ARCHES: tuple[BackendType, ...] = (BackendType.Ascend910, BackendType.Ascend950)
-
-
-def _arch_name(arch: BackendType) -> str:
-    """Return the wire name of an architecture (``"a2a3"`` / ``"a5"``).
-
-    Asks the backend handler rather than mapping it here: the C++ side already
-    owns this string — it is what codegen stamps as ``pto.target_arch`` — and a
-    second copy in Python is a second thing to keep in step.
-    """
-    return _backend_core.get_backend_instance(arch).get_handler().get_pto_target_arch()
+_ARCH_NAMES = MappingProxyType(dict(_backend_core._PTO_TARGET_ARCHES))
 
 
 def _platform_string(arch: BackendType, execution_mode: ExecutionMode) -> str:
     """Join the two axes into the wire spelling the runtime and CLI take."""
-    return f"{_arch_name(arch)}{'sim' if execution_mode is ExecutionMode.SIM else ''}"
+    return f"{_ARCH_NAMES[arch]}{'sim' if execution_mode is ExecutionMode.SIM else ''}"
 
 
 def _parse_platform(platform: str) -> tuple[BackendType, ExecutionMode]:
-    """Split a wire platform string back into its two axes.
-
-    The single place that sniffs the string. Everything else asks the axes.
-    """
-    for arch in _ARCHES:
-        name = _arch_name(arch)
+    """Split a wire platform string back into its two axes."""
+    for arch, name in _ARCH_NAMES.items():
         if platform == name:
             return arch, ExecutionMode.ONBOARD
         if platform == f"{name}sim":
             return arch, ExecutionMode.SIM
-    expected = ", ".join(f"{_arch_name(a)!r}, {_arch_name(a) + 'sim'!r}" for a in _ARCHES)
+    expected = ", ".join(f"{name!r}, {name + 'sim'!r}" for name in _ARCH_NAMES.values())
     raise ValueError(f"Invalid platform {platform!r}. Expected {expected}.")
 
 

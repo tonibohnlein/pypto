@@ -15,8 +15,10 @@ the target, family, and missing type.
 
 The Ascend layer defines `AscendTargetSpec` in `backend/ascend/` and shares
 one immutable spec per target. The op rules and extensions are available
-through `PassContext::GetBackend()`. `PassContext::TryGetBackend()` returns
-`nullptr` when no target is configured.
+through `PassContext::GetBackend()`. Compilation and JIT lowering bind the
+resolved backend to their pass contexts. Nested contexts inherit that binding
+while active. Standalone contexts query the process configuration on access,
+and `PassContext::TryGetBackend()` returns `nullptr` if no target is available.
 
 `BackendHandler` is the legacy dispatch interface. `Backend910` and
 `Backend950` expose the `Ascend910Handler` and `Ascend950Handler` singletons
@@ -127,10 +129,9 @@ rules bound once at registration. The four select-specific handler virtuals
 (`GetTselScratchSpec`, `GetTselsScratchSpec`, `SupportsTselDataType`, and
 `SupportsTselsDataType`) have been removed.
 
-Passes use `PassContext::GetBackend()` to query operator rules. This accessor
-retains the existing global target resolution; it does not introduce per-context
-target ownership. Standalone select lowering with no configured backend retains
-its historical A5 scratch geometry and ungated dtype behavior.
+Passes use `PassContext::GetBackend()` to query operator rules. Standalone select
+lowering with no configured backend retains its historical A5 scratch geometry
+and ungated dtype behavior.
 
 ```python
 from pypto import DataType, backend
