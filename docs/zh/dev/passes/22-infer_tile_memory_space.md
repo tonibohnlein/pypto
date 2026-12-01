@@ -296,6 +296,18 @@ python tests/benchmarks/matmul_layout_sweep.py fit build/layout-sweep --holdout 
 
 默认采用四个配对区组，相邻区组反转布局顺序，每组每个布局预热十次、计时十次。所有布局使用相同逻辑输入，并将解码结果与 CPU 矩阵乘法对比。设备耗时不含主机打包和上传。拟合仅使用训练形状中调度相同的布局对，估算每个端口从 ND 改为 NZ 时每 KiB 的端到端耗时修正，并报告留出形状上修正前后的误差。该结果不能单独确定物理带宽，也不会自动更新编译器系数。
 
+固定三个 GM 布局可以单独比较调度。以下命令对每个布局组合编译最多六种调度，检查生成的分块和循环，再在一张 910B2 卡上计时。
+
+```sh
+python tests/benchmarks/matmul_layout_sweep.py plan-schedules build/schedules --shapes 192x512x64 --layouts ND-ND-ND NZ-ND-NZ --limit 6
+python tests/benchmarks/matmul_layout_sweep.py measure build/schedules --device 0 --blocks 4 --warmup 10 --rounds 10
+python tests/benchmarks/matmul_layout_sweep.py rank-schedules build/schedules > build/schedules/ranking.json
+```
+
+每份目录记录选择器在指定形状、布局和内存规划器下允许的所有候选项。即使自动选择器选择整块，扫描仍评估其他可用的驻留模式。汇编失败的候选项保留在目录中，不参与计时。自动选择的调度始终参与比较。`--limit 0` 编译所有候选项；对单个布局组合可用 `--indices` 指定从零开始的候选编号。默认 PyPTO 内存规划器禁用累加器双缓冲。可在单独目录用 `--planner PTOAS` 测量 PTOAS 分配器支持的调度。
+
+测量使用相同逻辑输入，按 CPU 参考结果验证输出，记录设备端执行时间。打包在计时之前完成。报告在每个布局组合内按相对于自动调度的配对耗时中位数排序，给出自动调度相对不同 PTO 内核中最快实测候选的耗时比。若多个调度生成相同的 PTO，则优先使用自动调度作为该内核的代表。不同 PTO 的代表之间每对只比较一次，区分所有测量块排序一致、排序相反、结果混合及模型预测相等。生成相同 PTO 的其他调度作为单独的对照，记录每个测量块的耗时比。
+
 ## 原生流水线中的可选布局选择
 
 `InferTileMemorySpace` 之后，可调用 C++ pass `pypto::ir::pass::AutoLayout()` 为 GM 张量和片上 tile 选择布局。随后再次运行 `BlockNzTensorViews()`，降低新标注的 NZ 张量，再继续后端布局合法化。

@@ -32,8 +32,8 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/utils/l0_tile_chooser.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/l0_schedule_exploration.h"
 
 namespace pypto {
 namespace ir {
@@ -176,7 +176,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     const DirectDefMap* direct_defs = nullptr, bool restrict_output_grid = false,
     bool keep_output_shape = false, const ForStmtPtr& source_reduction = nullptr, int64_t fixed_output_m = 0,
     const char* full_output_reason = nullptr, MatmulPlanQuery query = MatmulPlanQuery::kRewrite,
-    std::optional<double> direct_store_bandwidth = std::nullopt);
+    std::optional<double> direct_store_bandwidth = std::nullopt,
+    utils::L0ScheduleExploration* exploration = nullptr);
 
 /// Matmuls whose deferred direct-store grid would read an overwritten operand.
 /// Tracks declared slots and ordinary storage aliases before InitMemRef.

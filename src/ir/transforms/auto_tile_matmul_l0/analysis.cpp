@@ -103,7 +103,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment,
     const DirectDefMap* direct_defs, bool restrict_output_grid, bool keep_output_shape,
     const ForStmtPtr& source_reduction, int64_t fixed_output_m, const char* full_output_reason,
-    MatmulPlanQuery query, std::optional<double> direct_store_bandwidth) {
+    MatmulPlanQuery query, std::optional<double> direct_store_bandwidth,
+    utils::L0ScheduleExploration* exploration) {
   auto call = As<Call>(assign->value_);
   if (!call || !call->op_) return std::nullopt;
 
@@ -539,8 +540,9 @@ std::optional<MatmulTiling> AnalyzeMatmul(
 
   utils::L0TileResult res;
   try {
-    res = utils::ChooseL0Tile(cfg);
+    res = utils::ExploreL0Tiles(cfg, exploration);
   } catch (const pypto::ValueError& e) {
+    if (exploration) throw;
     if (query == MatmulPlanQuery::kCandidate) return std::nullopt;
     CHECK_SPAN(!full_output_reason, assign->span_)
         << "AutoTile cannot tile '" << assign->var_->name_hint_ << "' while preserving " << full_output_reason

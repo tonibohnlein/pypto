@@ -113,3 +113,144 @@ def test_device_runner_pairs_and_checks_packed_buffers(tmp_path, monkeypatch):
     keys = [r["key"] for r in receipts]
     assert len(receipts) == 16 and keys[:8] == list(reversed(keys[8:]))
     assert all(len(r["device_us"]) == 4 for r in receipts)
+
+
+def test_sample_schedule_catalog_includes_winner_and_supported_regimes():
+    catalog = [
+        (16, 16, 16, 0, 0, 110),
+        (16, 32, 32, 0, 0, 90),
+        (32, 16, 32, 1, 0, 70),
+        (32, 16, 32, 1, 1, 65),
+        (16, 32, 32, 2, 0, 80),
+        (32, 32, 32, 0, 0, 100),
+    ]
+    sample = SWEEP["sample_indices"]
+    assert sample(catalog, 3, 0, 32) == list(range(6))
+    assert sample(catalog, 3, 1, 32) == [3]
+    assert set(sample(catalog, 3, 5, 32)) == set(range(5))
+
+
+def test_forced_schedule_ranking_uses_within_block_ratios(tmp_path, capsys):
+    plans, receipts = [], []
+    for key, cost, times, auto in (
+        ("ordinary", 100, (10, 100), True),
+        ("forced", 110, (8, 80), False),
+        ("clone", 100, (6, 65), False),
+    ):
+        plans.append(
+            dict(
+                key=key,
+                shape="32x32x32",
+                layouts=["ND"] * 3,
+                planner="PYPTO",
+                automatic=auto,
+                requested=3,
+                catalog_size=5,
+                codegen_failures=0,
+                tile=[16] * 3,
+                stationarity="C",
+                dbC=False,
+                total_cycles=cost,
+                local_cycles=cost,
+                digest=key,
+                pto_sha256="distinct" if key == "forced" else "same",
+            )
+        )
+        receipts.extend(
+            dict(key=key, digest=key, blocks=2, block=i, warmup=1, seed=101, device=0, device_us=[t])
+            for i, t in enumerate(times)
+        )
+    (tmp_path / "plans.json").write_text(json.dumps(plans))
+    (tmp_path / "samples.jsonl").write_text("\n".join(map(json.dumps, receipts)))
+    SWEEP["rank"](SimpleNamespace(directory=tmp_path))
+    (result,) = json.loads(capsys.readouterr().out)
+    assert result["automatic"] == "ordinary" and result["measured_fastest"] == "forced"
+    assert result["observed_regret"] == pytest.approx(1.25)
+    assert result["distinct_pto"] == 2
+    assert result["pairwise_blocks"]["reversed"] == 1
+    assert sum(result["pairwise_blocks"].values()) == 1
+    assert result["identical_pto_controls"] == [
+        {"key": "clone", "representative": "ordinary", "paired_ratios": [0.6, 0.65]}
+    ]
+
+
+def test_schedule_request_outside_native_catalog_rejected(tmp_path):
+    source = SWEEP["source"]("32x32x32", ("ND",) * 3, schedule_index=10000)
+    ir = SWEEP["ir"]
+    with pytest.raises(ValueError, match="outside catalog"):
+        ir.compile(
+            SWEEP["pl"].parse(source),
+            output_dir=str(tmp_path),
+            strategy=ir.OptimizationStrategy.JointAutoLayout,
+            backend_type=SWEEP["BackendType"].Ascend910,
+            skip_ptoas=True,
+        )
+
+
+def test_catalog_winner_matches_ordinary_and_replay_changes_split_k(tmp_path):
+    ir = SWEEP["ir"]
+    layouts = ("ND", "NZ", "ND")
+    shape = "32x32x32"
+
+    def compile_hint(label, index):
+        path = tmp_path / label
+        ir.compile(
+            SWEEP["pl"].parse(SWEEP["source"](shape, layouts, index)),
+            output_dir=str(path),
+            strategy=ir.OptimizationStrategy.JointAutoLayout,
+            backend_type=SWEEP["BackendType"].Ascend910,
+            skip_ptoas=True,
+            dump_passes=ir.PassDumpLevel.EXPLICIT,
+        )
+        hints = (path / "report/perf_hints.log").read_text()
+        (match,) = SWEEP["HINT"].findall(hints)
+        return match, hints
+
+    ordinary, _ = compile_hint("ordinary", None)
+    automatic, hints = compile_hint("catalog", -1)
+    assert automatic == ordinary
+    candidates = SWEEP["read_catalog"](hints)
+    index = next(i for i, c in enumerate(candidates) if c[2] < 32)
+    forced, _ = compile_hint("forced", index)
+    assert tuple(int(forced[i]) for i in (1, 2, 3, 9, 10, 4)) == candidates[index]
+    assert forced != automatic
+    row = dict(
+        key="forced",
+        shape=shape,
+        tile=list(candidates[index][:3]),
+        dbC=False,
+        stationarity="C",
+        holds_a=bool(int(forced[11])),
+    )
+    SWEEP["verify_loop_schedule"](tmp_path / "forced", row)
+
+
+def test_failed_assembly_keeps_receipt_and_remaining_schedule(tmp_path, monkeypatch):
+    action = SWEEP["schedule_plan"]
+
+    def compile_trial(directory, key, shape, layouts, planner, index):
+        if index == 1:
+            raise SWEEP["PartialCodegenError"]("PTOAS timeout", {})
+        cycles = 20 if index == -1 else 30
+        tile = [32, 32, 32] if index == -1 else [16, 32, 32]
+        row = dict(key=key, tile=tile, stationarity="C", dbC=False, local_cycles=cycles)
+        return row, "Direct L0 candidates for mm: 32,32,32,0,0,20 32,16,32,0,0,24 16,32,32,0,0,30"
+
+    monkeypatch.setitem(action.__globals__, "compile_plan", compile_trial)
+    monkeypatch.setitem(action.__globals__, "verify_loop_schedule", lambda directory, row: None)
+    directory = tmp_path / "sweep"
+    action(
+        SimpleNamespace(
+            directory=directory,
+            shapes=["32x32x32"],
+            layouts=["ND-ND-ND"],
+            planner="PYPTO",
+            limit=0,
+            indices=None,
+        )
+    )
+    catalog = json.loads(next(directory.glob("*_catalog.json")).read_text())
+    assert catalog["codegen_failures"] == {"1": "PTOAS timeout"}
+    plans = json.loads((directory / "plans.json").read_text())
+    assert [p["schedule_index"] for p in plans] == [0, 2]
+    assert all(p["codegen_failures"] == 1 and p["requested"] == 3 for p in plans)

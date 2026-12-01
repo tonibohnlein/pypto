@@ -22,6 +22,7 @@
 
 #include "pypto/core/logging.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
+#include "src/ir/transforms/utils/l0_schedule_exploration.h"
 
 namespace pypto {
 namespace ir {
@@ -476,7 +477,8 @@ std::optional<Candidate> MakeCandidate(int m, int n, int k, const L0TileConfig& 
 // runs once per matmul op (matmul ops are O(N)), so the pass stays linear in
 // the IR.
 std::optional<Candidate> EnumerateBest(const L0TileConfig& cfg, const Regime& regime, int64_t A0, int64_t B0,
-                                       int64_t C0, bool require_inner_pair, bool require_full_k) {
+                                       int64_t C0, bool require_inner_pair, bool require_full_k,
+                                       L0ScheduleExploration* exploration, std::optional<Candidate>& forced) {
   const int64_t m_min = AlignUp(static_cast<int64_t>(cfg.min_m), cfg.align_m);
   const int64_t n_min = AlignUp(static_cast<int64_t>(cfg.min_n), cfg.align_n);
   const int64_t m_hi =
@@ -530,7 +532,14 @@ std::optional<Candidate> EnumerateBest(const L0TileConfig& cfg, const Regime& re
           continue;
         }
         auto c = MakeCandidate(static_cast<int>(m), static_cast<int>(n), k, cfg, C0, regime);
-        if (c && (!best || Better(*c, *best, cfg))) best = c;
+        if (!c) continue;
+        if (exploration) {
+          if (exploration->index >= 0 &&
+              static_cast<size_t>(exploration->index) == exploration->catalog.size())
+            forced = c;
+          exploration->catalog.push_back({c->m, c->n, c->k, regime.stat, regime.dbc, c->cost_cycles});
+        }
+        if (!best || Better(*c, *best, cfg)) best = c;
       }
     }
   }
@@ -554,7 +563,11 @@ int64_t L0cBudget(const L0TileConfig& cfg, const Regime& r) {
 
 }  // namespace
 
-L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
+L0TileResult ChooseL0Tile(const L0TileConfig& cfg) { return ExploreL0Tiles(cfg, nullptr); }
+
+L0TileResult ExploreL0Tiles(const L0TileConfig& cfg, L0ScheduleExploration* exploration) {
+  std::optional<Candidate> forced;
+  if (exploration) exploration->catalog.clear();
   // 1. Validate inputs.
   CHECK(cfg.M > 0 && cfg.N > 0 && cfg.K > 0)
       << "ChooseL0Tile: M, N, K must all be positive (got " << cfg.M << ", " << cfg.N << ", " << cfg.K << ")";
@@ -650,7 +663,7 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   //    per-tile MAD head and ceil waste), so we score every legal tile.
   std::optional<Candidate> best =
       EnumerateBest(cfg, base_regime, A0, B0, C0_base, /*require_inner_pair=*/false,
-                    /*require_full_k=*/false);
+                    /*require_full_k=*/false, exploration, forced);
   // Explore the rest of the design space when the baseline tiles or has no
   // legal candidate. A full [M, N, K] tile that fits one L0C is "already L0-sized":
   // the caller skips tiling, so no richer algorithm (operand-stationary, dbC=2)
@@ -659,7 +672,9 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   // by the realizable mask and adopted only on a STRICTLY lower wall (ties keep
   // the simpler, earlier regime -- the baseline first).
   const bool is_tiled = !best || !(best->m == cfg.M && best->n == cfg.N && best->k == cfg.K);
-  if (is_tiled && !cfg.independent_output_tiles) {
+  // The sweep can also test the whole-tile shortcut against smaller legal
+  // schedules. Only normal search regimes can displace the automatic winner.
+  if ((is_tiled || exploration) && !cfg.independent_output_tiles) {
     std::vector<Stationarity> stats = {Stationarity::kOutputStationary};
     if (cfg.allow_a_stationary) stats.push_back(Stationarity::kAStationary);
     if (cfg.allow_b_stationary) stats.push_back(Stationarity::kBStationary);
@@ -680,13 +695,14 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
         // loop. The stationary outer axis may contain a single tile.
         const bool require_full_k = !is_os || r.dbc;
         const bool require_inner_pair = r.dbc;
-        auto cand = EnumerateBest(cfg, r, a0, b0, c0, require_inner_pair, require_full_k);
+        auto cand =
+            EnumerateBest(cfg, r, a0, b0, c0, require_inner_pair, require_full_k, exploration, forced);
         // Cross-regime tie policy: a non-baseline regime is adopted only on a
         // STRICTLY lower wall, so an equal-wall A/B-stationary or dbC=2 candidate
         // never displaces the already-scored output-stationary baseline. This is
         // a deterministic "prefer the simpler lowering" rule, not enumeration
         // order. (Within a regime, Better() applies the full lexicographic key.)
-        if (cand && (!best || cand->cost_cycles < best->cost_cycles)) best = cand;
+        if (is_tiled && cand && (!best || cand->cost_cycles < best->cost_cycles)) best = cand;
       }
     }
   }
@@ -695,6 +711,11 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
               << ", K=" << cfg.K << ". This indicates the hardware capacity is below the configured "
               << "minimum tile shape; check L0a/L0b/L0c bytes and min_m/min_n/min_k.";
 
+  if (exploration && exploration->index >= 0) {
+    CHECK(forced) << "Requested L0 schedule index " << exploration->index << " outside catalog of "
+                  << exploration->catalog.size() << " candidates";
+    best = forced;
+  }
   L0TileResult result;
   result.m = best->m;
   result.n = best->n;

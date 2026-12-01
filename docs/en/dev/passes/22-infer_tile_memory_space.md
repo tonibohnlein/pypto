@@ -297,6 +297,18 @@ python tests/benchmarks/matmul_layout_sweep.py fit build/layout-sweep --holdout 
 
 Measurement uses four matched blocks, ten warmups and ten timed device-wall samples per arm per block. Consecutive blocks reverse the arm order. Each arm uses the same seeded logical matrices and checks the decoded output against a CPU matmul. Packing and uploading are outside the device metric. The fit uses paired differences between layouts with the same schedule on training shapes. It estimates an end-to-end ND-to-NZ timing correction per KiB for each port and reports the original and corrected errors on the held-out shape. These corrections are workload diagnostics. They do not identify physical port bandwidths or automatically update compiler coefficients.
 
+For a schedule comparison, keep the three GM layouts fixed. The following commands compile up to six distinct schedules for each listed contract, verify the emitted tiles and loop schedule, and measure them on one 910B2 card.
+
+```sh
+python tests/benchmarks/matmul_layout_sweep.py plan-schedules build/schedules --shapes 192x512x64 --layouts ND-ND-ND NZ-ND-NZ --limit 6
+python tests/benchmarks/matmul_layout_sweep.py measure build/schedules --device 0 --blocks 4 --warmup 10 --rounds 10
+python tests/benchmarks/matmul_layout_sweep.py rank-schedules build/schedules > build/schedules/ranking.json
+```
+
+Each catalog records the schedules admitted by the chooser for that shape, layout and memory planner. Discovery also explores stationary alternatives when the automatic chooser takes its whole-tile shortcut. Assembly failures remain in the catalog and are excluded from timing. The automatic winner is always included. Use `--limit 0` to compile every candidate or `--indices` to replay specific zero-based indices for a single contract. The default PyPTO memory planner disables accumulator double buffering. Use a separate directory and `--planner PTOAS` to exercise the regimes enabled by PTOAS allocation.
+
+Measurement uses identical logical inputs, checks each output against the CPU golden, and records device-wall time. Packing takes place before timing. The report ranks schedules within each contract by their median paired time relative to the automatic winner. Observed regret is the winner's time divided by the fastest sampled time among distinct PTO kernels. The automatic arm represents its own PTO whenever several schedules produce identical code. Pairwise counts compare each pair of distinct PTO representatives once and distinguish consistent order across all blocks, reversals, mixed results and modeled ties. Each duplicate provides a separate same-PTO control with a time ratio per block. These are descriptive comparisons.
+
 ## Optional layout selection in a native pipeline
 
 After `InferTileMemorySpace`, the C++ pass `pypto::ir::pass::AutoLayout()` can select layouts for GM tensors and on-chip tiles. Run `BlockNzTensorViews()` again after selection to lower newly annotated NZ tensors, then continue to backend layout legalization.

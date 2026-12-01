@@ -31,6 +31,15 @@ namespace pypto::ir::auto_layout {
 namespace {
 namespace tile = auto_tile_matmul_l0;
 
+// Diagnostic controls on a single fixed-layout direct region. Discovery and
+// replay use the same chooser and emitter as ordinary joint optimization.
+constexpr char kCatalog[] = "joint_l0_catalog";
+constexpr char kScheduleIndex[] = "joint_l0_schedule_index";
+
+bool IsScheduleSweep(const FunctionPtr& func) {
+  return func->GetAttr<bool>(kCatalog, false) || func->HasAttr(kScheduleIndex);
+}
+
 // Static in-bounds windows preserve the Mat representation and the GM load
 // count for every tiling. The layout extractor owns stride and NZ eligibility.
 bool IsMatrixWindow(const VarPtr& tensor, const TileTypePtr& tile_type, const ExprPtr& offsets) {
@@ -108,10 +117,29 @@ std::map<TensorLayout, tile::MatmulTiling> PlanRegion(const FunctionPtr& f, cons
                offsets[1] % 8))
       continue;
     std::vector<Diagnostic> hints;
+    utils::L0ScheduleExploration exploration;
+    const bool sweep = IsScheduleSweep(f);
+    if (sweep && layout != declared) continue;
+    if (f->HasAttr(kScheduleIndex)) {
+      exploration.index = f->GetAttr<int>(kScheduleIndex);
+      CHECK(exploration.index >= 0) << "Invalid joint L0 schedule index";
+    }
     auto candidate = tile::AnalyzeMatmul(
         mm, hints, false, std::nullopt, nullptr, true, false, nullptr, nz ? dims[0] : 0, nullptr,
         tile::MatmulPlanQuery::kCandidate,
-        nz ? model.fixpipe_acc_to_nz_bytes_per_cycle : model.fixpipe_acc_to_nd_bytes_per_cycle);
+        nz ? model.fixpipe_acc_to_nz_bytes_per_cycle : model.fixpipe_acc_to_nd_bytes_per_cycle,
+        sweep ? &exploration : nullptr);
+    if (sweep && exploration.index == -1 && candidate) {
+      std::ostringstream catalog;
+      catalog << "Direct L0 candidates for " << f->name_ << ":";
+      for (const auto& s : exploration.catalog) {
+        catalog << " " << s.m << "," << s.n << "," << s.k << "," << static_cast<int>(s.stationarity) << ","
+                << s.double_buffer_c << "," << s.cycles;
+      }
+      EmitDiagnostics({Diagnostic(DiagnosticSeverity::PerfHint, "JointAutoLayout", 0, "PH-AL-004",
+                                  catalog.str(), f->span_)},
+                      "JointAutoLayout");
+    }
     if (candidate) plans.emplace(layout, std::move(*candidate));
   }
   if (!plans.count(declared)) plans.clear();
@@ -134,6 +162,8 @@ ProgramPtr JointMatmulPlans::Prepare(const ProgramPtr& program, const LayoutCost
         continue;
       }
     }
+    CHECK(!IsScheduleSweep(func)) << "L0 schedule sweep requires a supported direct matmul region in "
+                                  << func->name_;
     func = pass::CanonicalizeFunctionTileSlices(tile::TileOrdinaryFunction(func, hints));
   }
   if (!hints.empty()) EmitDiagnostics(hints, "AutoTileMatmulL0");
