@@ -145,6 +145,13 @@ def check_cycles_and_disassembly() -> None:
         "[info] [0000006506] [TASK_DONE] RTSQ_2 ACSQ_0 stream_id:1, task_id:0 TASK_DONE\n"
     )
     assert parse_cycles(raw, 2) == [4271, 1639]
+    trailing_begin = "[info] [7000] [TASK_BEGIN] stream_id:1, task_id:1"
+    try:
+        parse_cycles(raw + trailing_begin, 2)
+    except ValueError as error:
+        assert "unpaired TASK_BEGIN for stream 1, task 1" in str(error)
+    else:
+        raise AssertionError("accepted a trailing unpaired task")
     for invalid in (
         raw + raw,
         raw.replace("[TASK_DONE]", "[MISSING]", 1),

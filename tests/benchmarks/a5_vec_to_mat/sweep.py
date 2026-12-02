@@ -79,7 +79,13 @@ def parse_cycles(line_dump: str, launches: int) -> list[int]:
             active = None
         else:
             raise ValueError("overlapping, duplicate, or unpaired camodel tasks")
-    if active or len(cycles) != launches:
+    if active is not None:
+        start, (stream, task) = active
+        raise ValueError(
+            f"unpaired TASK_BEGIN for stream {stream}, task {task} at cycle {start} "
+            f"after {len(cycles)} completed pairs (expected {launches})"
+        )
+    if len(cycles) != launches:
         raise ValueError(f"expected {launches} camodel task pairs, found {len(cycles)}")
     return cycles
 
