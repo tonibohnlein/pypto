@@ -25,6 +25,7 @@
 namespace pypto::ir::sync {
 
 inline constexpr char kExactFiniteVecPolicy[] = "exact_finite_vec";
+inline constexpr char kFiniteVecScalarScans[] = "pypto.finite_vec_scalar_scans";
 inline constexpr char kFiniteVecNestedRows[] = "pypto.finite_vec_nested_rows";
 inline constexpr char kFiniteVecRepeatedMasks[] = "pypto.finite_vec_repeated_masks";
 
@@ -55,6 +56,7 @@ struct ExactFiniteVecSync {
   // older opaque straight-line arm, no original induction digits can skip.
   bool nested_active_rows = false;
   bool masked_repeated_region = false;
+  bool scalar_scans = false;
   ExprPtr block;
   // Launch interval required by loop or footprint proofs. Only `block` selects per-worker activations.
   std::optional<std::pair<int64_t, int64_t>> block_bounds;

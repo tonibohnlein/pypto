@@ -103,6 +103,10 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
       if (positive) proved.insert(call);
     return proved;
   }
+  bool ProvesExactVecTransferShape(const CallPtr& call) const {
+    const auto found = exact_transfer_shapes_.find(call.get());
+    return found != exact_transfer_shapes_.end() && found->second;
+  }
   bool ProvesNonemptyVecOperands(const CallPtr& call) const {
     const auto found = operand_guards_.find(call.get());
     return found != operand_guards_.end() && found->second;
@@ -294,8 +298,8 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
         return false;
       }
       const auto call = As<Call>(assignment->value_);
-      return AsVarLike(assignment->value_) || IsOp(call, "sync.record") ||
-             IsOp(call, "sync.completed") || IsOp(call, "sync.join");
+      return AsVarLike(assignment->value_) || IsOp(call, "sync.record") || IsOp(call, "sync.completed") ||
+             IsOp(call, "sync.join");
     }
     if (const auto yield = As<YieldStmt>(statement)) {
       return std::all_of(yield->value_.begin(), yield->value_.end(),
@@ -590,6 +594,13 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
       }
       const auto& local = call->args_[load ? 3 : 0];
       const auto type = As<BufferType>(local->GetType());
+      if (collect_nonempty_operands_ && type && type->memory_space_ == MemorySpace::Vec && extents &&
+          extents->elements_.size() == 2) {
+        const auto active = Extents(local);
+        auto entry = exact_transfer_shapes_.try_emplace(call.get(), true).first;
+        entry->second &= active && Equal((*active)[0], extents->elements_[0]) &&
+                         Equal((*active)[1], extents->elements_[1]);
+      }
       if (type && type->valid_shape_.size() == 2 && type->valid_shape_[1] == -1 && extents &&
           extents->elements_.size() == 1 && backend::SupportsBufferVector1DTransfer(call->args_, load)) {
         const auto active = RankOneTransferExtents(local);
@@ -806,6 +817,7 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
   // Explicit subview validity belongs to the newly created descriptor.
   std::unordered_map<const Expr*, std::array<ExprPtr, 2>> subview_extents_;
   std::unordered_map<const Call*, bool> operand_guards_;
+  std::unordered_map<const Call*, bool> exact_transfer_shapes_;
 };
 
 // Remove only validity guards whose exact predicates follow from original

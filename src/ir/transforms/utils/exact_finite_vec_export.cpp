@@ -224,6 +224,8 @@ struct CapturedWaits {
   bool nested;
   ActivationVisits active;
   std::map<size_t, ActivationVisits> waits;
+  std::map<PipeType, ActivationVisits> current;
+  std::map<PipeType, ActivationVisits> after;
 };
 
 class CapturePlan {
@@ -234,9 +236,10 @@ class CapturePlan {
 
   explicit CapturePlan(const ExactFiniteVecSync& analysis) {
     for (const auto& activation : analysis.cases) {
-      Append(activation, analysis.nested_active_rows);
+      Append(activation, analysis.nested_active_rows, analysis.scalar_scans);
     }
     if (analysis.masked_repeated_region) MakeVisitInvariant(analysis);
+    if (analysis.scalar_scans) WidenLocalBarriers(analysis);
   }
 
  private:
@@ -264,21 +267,76 @@ class CapturePlan {
     }
   }
 
-  void Append(const ExactFiniteVecCase& activation, bool nested_active_rows) {
+  // Once a source-prefix wait is at its own pipe, an earlier barrier
+  // establishes no fact beyond the prefix already seen by all records on
+  // that pipe. Execute it throughout the source cut's visit domain when the
+  // next issue already requires that completion, including the final seam.
+  void WidenLocalBarriers(const ExactFiniteVecSync& analysis) {
+    for (const auto& activation : analysis.cases) {
+      const auto& trace = activation.occurrences;
+      std::array<std::optional<size_t>, kPipeCount> next;
+      for (size_t i = trace.size(); i-- > 0;) {
+        const auto& occurrence = trace[i];
+        auto& cut = targets.at(occurrence.cut.get());
+        auto& issue = next[static_cast<size_t>(occurrence.pipe)];
+        if (auto local = cut.after.find(occurrence.pipe);
+            local != cut.after.end() && issue && activation.order.Precedes(i, true, *issue, false)) {
+          local->second[{0, activation.predicate_mask}].insert(occurrence.visit);
+        }
+        issue = i;
+      }
+    }
+  }
+
+  void Append(const ExactFiniteVecCase& activation, bool nested_active_rows, bool use_current) {
     const auto& trace = activation.occurrences;
     std::map<const Stmt*, size_t> latest;
+    std::array<std::optional<size_t>, kPipeCount> latest_on_pipe;
+    std::array<std::vector<size_t>, kPipeCount> issues, observing_targets;
+    if (use_current) {
+      for (size_t i = 0; i < trace.size(); ++i) issues[static_cast<size_t>(trace[i].pipe)].push_back(i);
+      for (const auto& [source, target] : activation.order.demands) {
+        observing_targets[static_cast<size_t>(trace[source].pipe)].push_back(target);
+      }
+    }
     auto edge = activation.order.demands.begin();
     for (size_t i = 0; i < trace.size(); ++i) {
       const auto& target = trace[i];
       const bool nested = nested_active_rows && target.frames.size() > 1;
       auto& recipe =
-          targets.try_emplace(target.cut.get(), CapturedWaits{target.pipe, target.loop, nested, {}, {}})
+          targets
+              .try_emplace(target.cut.get(), CapturedWaits{target.pipe, target.loop, nested, {}, {}, {}, {}})
               .first->second;
       const auto coordinate = nested ? target.frames.front().second : activation.block.value_or(0);
       const FiniteVecActivation key{coordinate, activation.predicate_mask};
       recipe.active[key].insert(target.visit);
       while (edge != activation.order.demands.end() && edge->second == i) {
         const auto& source = trace[edge->first];
+        if (use_current && source.loop && source.loop == target.loop && source.visit + 1 == target.visit) {
+          const auto destination = static_cast<size_t>(target.pipe);
+          const auto& queue = issues[destination];
+          const auto next_issue = std::upper_bound(queue.begin(), queue.end(), edge->first);
+          const auto& readers = observing_targets[destination];
+          const auto observer = std::upper_bound(readers.begin(), readers.end(), edge->first);
+          // Moving a cross-visit wait to the publication removes an entry
+          // test. No intervening destination issue can see the wait; a
+          // cross-pipe wait must also precede no observer of that queue.
+          if (next_issue != queue.end() && *next_issue == i &&
+              (source.pipe == target.pipe || observer == readers.end() || *observer >= i)) {
+            targets.at(source.cut.get()).after[target.pipe][key].insert(source.visit);
+            ++edge;
+            continue;
+          }
+        }
+        if (use_current && latest_on_pipe[static_cast<size_t>(source.pipe)] == edge->first) {
+          // A consumer can materialize the same producer prefix if no later
+          // source payload has issued. Original waits are just before a
+          // payload on their destination pipe, so this cut also has no
+          // intervening imported waits on that source.
+          recipe.current[source.pipe][key].insert(target.visit);
+          ++edge;
+          continue;
+        }
         CHECK_SPAN(latest.at(source.cut.get()) == edge->first, target.cut->span_)
             << "Exact finite demand needs an older occurrence of the same producer cut";
         const auto [id, inserted] = records.try_emplace(source.cut.get(), sources.size());
@@ -295,6 +353,7 @@ class CapturePlan {
         ++edge;
       }
       latest[target.cut.get()] = i;
+      latest_on_pipe[static_cast<size_t>(target.pipe)] = i;
     }
     CHECK(sources.size() <= 32) << "Exact finite completion history exceeds its source budget";
   }
@@ -432,10 +491,7 @@ class CaptureExport {
     const auto& cut = found->second;
     const auto& span = stmt->span_;
     std::vector<StmtPtr> statements;
-    for (const auto& [source, selected] : cut.waits) {
-      const auto wait = OpRegistry::GetInstance().Create("sync.wait", {tokens[source]},
-                                                         {{"dst_pipe", static_cast<int>(cut.pipe)}}, span);
-      const auto eval = std::make_shared<EvalStmt>(wait, span);
+    auto emit = [&](const ActivationVisits& selected, const std::vector<StmtPtr>& commands) {
       auto blocks = analysis_.block ? *analysis_.block_bounds : std::pair<int64_t, int64_t>{0, 0};
       ExprPtr selector = analysis_.block;
       if (cut.nested) {
@@ -444,15 +500,40 @@ class CaptureExport {
         selector = std::make_shared<FloorDiv>(offset, outer->step_, DataType::INDEX, span);
         blocks = {0, rows_->count - 1};
       }
+      const auto body = SeqStmts::Flatten(commands, span);
       if (auto guard = FiniteVecActivationGuard(selector, blocks, analysis_.predicates, cut.loop, selected,
                                                 cut.active, span, guard_budget_)) {
         statements.push_back(
-            std::make_shared<IfStmt>(guard, eval, std::nullopt, std::vector<VarPtr>{}, span));
+            std::make_shared<IfStmt>(guard, body, std::nullopt, std::vector<VarPtr>{}, span));
       } else {
-        statements.push_back(eval);
+        statements.push_back(body);
       }
+    };
+    auto wait = [&](const ExprPtr& value, PipeType destination) {
+      const auto call = OpRegistry::GetInstance().Create("sync.wait", {value},
+                                                         {{"dst_pipe", static_cast<int>(destination)}}, span);
+      return std::make_shared<EvalStmt>(call, span);
+    };
+    // Take each current record before applying waits to the current pipe,
+    // so even a same-pipe record sees the original issue cut.
+    const auto current = [&](PipeType pipe, const ActivationVisits& selected) {
+      const auto record = Token("sync.record", pipe, span);
+      const auto variable = std::make_shared<Var>(names_.Next(), record->GetType(), span);
+      emit(selected, {std::make_shared<AssignStmt>(variable, record, span), wait(variable, cut.pipe)});
+    };
+    if (const auto local = cut.current.find(cut.pipe); local != cut.current.end()) {
+      current(local->first, local->second);
     }
+    for (const auto& [pipe, selected] : cut.current) {
+      if (pipe != cut.pipe) current(pipe, selected);
+    }
+    for (const auto& [source, selected] : cut.waits) emit(selected, {wait(tokens[source], cut.pipe)});
     statements.push_back(stmt);
+    for (const auto& [destination, selected] : cut.after) {
+      const auto record = Token("sync.record", cut.pipe, span);
+      const auto variable = std::make_shared<Var>(names_.Next(), record->GetType(), span);
+      emit(selected, {std::make_shared<AssignStmt>(variable, record, span), wait(variable, destination)});
+    }
     if (const auto record = plan_.records.find(stmt.get()); record != plan_.records.end()) {
       const auto call = Token("sync.record", cut.pipe, span);
       const auto variable = std::make_shared<Var>(names_.Next(), call->GetType(), span);
@@ -468,6 +549,12 @@ class CaptureExport {
 FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
   auto result = MutableCopy(analysis.owner);
   result->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string(kExactFiniteVecPolicy));
+  if (analysis.scalar_scans) {
+    result->attrs_.emplace_back(kFiniteVecScalarScans, true);
+    const CapturePlan captures(analysis);
+    result->body_ = CaptureExport(analysis, captures).Run();
+    return result;
+  }
   if (analysis.nested_active_rows) {
     result->attrs_.emplace_back(kFiniteVecNestedRows, true);
     const CapturePlan captures(analysis);

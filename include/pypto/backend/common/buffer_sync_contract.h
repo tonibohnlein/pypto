@@ -108,6 +108,10 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
 // normalized occurrence frame in this contract.
 enum class BufferSyncOperationKind { Payload, Descriptor, ReadyScalar };
 
+// Requested descriptor/placement evidence for a stronger local byte window.
+// The operation selection alone does not establish any of these windows.
+enum class VecNativeBytePattern { Enclosure, ScalarPoint, Transfer, InsertRow, StaticDense, PaddedSingleRow };
+
 class BufferSyncOperation {
  public:
   const ir::CallPtr& Operation() const { return operation_; }
@@ -119,6 +123,7 @@ class BufferSyncOperation {
     return *implementation_;
   }
   const std::vector<ir::BufferArgEffect>& ArgumentEffects() const { return argument_effects_; }
+  VecNativeBytePattern VecBytePattern(size_t argument) const;
   const ir::BufferResultSpec& Result() const { return result_; }
 
  private:

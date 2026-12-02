@@ -92,6 +92,25 @@ allocated directional flags can relay the captured fact through an async
 queue. Full completion-to-issue replay must match the original token order,
 including when the relay queue also issues payloads.
 
+Finite Vec scalar scans admit fixed source bounds, blocking local reads and
+writes at proven original byte coordinates, and scalar-only value selection
+and recurrences. A value-only branch can carry an opaque scalar result
+without choosing a payload path. A data-dependent payload choice inside a
+scan requires its direction to follow from the original coordinate or scalar
+facts. An invocation-level payload choice can retain separate exact command
+tapes. A selector must be available at its actual command cut.
+Local DMA byte windows require equality of the active descriptor extents and
+the original transfer shape. A qualified dense insertion uses the selected
+source row length and its placed destination coordinates. All unproved GM
+aliases remain possible hazards, and native scalar issues inherit completion
+of earlier scalar instructions.
+
+At each issue, the finite proof checks the latest required or possible
+completion on each source pipe. Audit `possible_conflicts` counts the
+unresolved possible frontier representatives checked in this step. If the
+symbolic GM search exhausts its work budget, the upper graph retains an
+untested candidate and still requires equality with the lower closure.
+
 When caller origin information separates the buffers, the finite proof may
 also rule out cross-formal conflicts. Same-descriptor stores in disjoint
 affine bands remain independent across visits. A saved plan revalidates the

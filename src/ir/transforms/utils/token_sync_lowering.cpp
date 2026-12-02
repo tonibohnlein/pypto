@@ -1398,7 +1398,8 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     }
     return std::nullopt;
   };
-  if (function->GetAttr<bool>(kFiniteVecRepeatedMasks)) return bind_finite();
+  if (function->GetAttr<bool>(kFiniteVecRepeatedMasks) || function->GetAttr<bool>(kFiniteVecScalarScans))
+    return bind_finite();
   // A complete finite owner can allocate its actual record/wait occurrences
   // directly. The allocator proves consumption before every same-ID reuse.
   // Partial regions also owe their parent a composable resource summary.

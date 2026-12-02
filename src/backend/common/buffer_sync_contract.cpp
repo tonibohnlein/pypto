@@ -373,6 +373,36 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
   return result;
 }
 
+VecNativeBytePattern BufferSyncOperation::VecBytePattern(size_t argument) const {
+  using ir::IsOp;
+  using ir::PipeType;
+  const auto& implementation = Implementation();
+  const auto& call = Operation();
+  if (implementation.FirstElement() == VecFirstElement::NonEmptyTransfer)
+    return VecNativeBytePattern::Transfer;
+  if (implementation.Pipe() == PipeType::S && (IsOp(call, "buffer.read") || IsOp(call, "buffer.write")))
+    return VecNativeBytePattern::ScalarPoint;
+  if (implementation.Pipe() != PipeType::V) return VecNativeBytePattern::Enclosure;
+  // ND TINSERT reads exactly the active source row and writes the selected row
+  // interval when the original placement proves block geometry and no overlap.
+  if (IsOp(call, "buffer.insert")) return VecNativeBytePattern::InsertRow;
+  // Dense broadcast and the qualified FP32 reduction inputs touch every
+  // full-valid element. Scratch and reduction outputs retain their contracts.
+  if (implementation.FirstElement() != VecFirstElement::Unavailable &&
+      (IsOp(call, "buffer.full") ||
+       (argument == 0 &&
+        (IsOp(call, "buffer.row_max") || IsOp(call, "buffer.row_min") || IsOp(call, "buffer.row_sum"))))) {
+    return VecNativeBytePattern::StaticDense;
+  }
+  // A2/A3 TFillPad.hpp: positive source rows are copied and padded. A full
+  // single-row destination writes its entire row in the non-byte Vec path.
+  if (argument == 1 && IsOp(call, "buffer.fillpad") &&
+      implementation.FirstElement() == VecFirstElement::NonEmptyOperands) {
+    return VecNativeBytePattern::PaddedSingleRow;
+  }
+  return VecNativeBytePattern::Enclosure;
+}
+
 void RequireBufferSyncWorkspaceSeparation(
     const BufferSyncOperation& operation,
     const std::function<std::optional<BufferSyncByteWindow>(const ir::ExprPtr&)>& window) {

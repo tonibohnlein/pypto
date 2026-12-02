@@ -39,7 +39,9 @@
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
 #include "src/ir/transforms/utils/finite_vec_active_rows.h"
 #include "src/ir/transforms/utils/finite_vec_repeated_region.h"
+#include "src/ir/transforms/utils/finite_vec_scalar_flow.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
+#include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
@@ -86,6 +88,10 @@ class Control final : public IRVisitor {
   Control(const FunctionPtr& owner, const std::string& target,
           const std::optional<std::pair<int64_t, int64_t>>& blocks)
       : owner_(owner), target_(target) {
+    scalar_scans = owner->GetAttr<bool>(kFiniteVecScalarScans);
+    if (scalar_scans) {
+      for (const auto& param : owner->params_) ready_.insert(param.get());
+    }
     if (owner->GetAttr<bool>(kFiniteVecNestedRows)) {
       active_rows = RecognizeFiniteVecActiveRows(owner, blocks);
       CHECK(active_rows && active_rows->count <= static_cast<int64_t>(kFiniteVecPredicateLimit))
@@ -106,6 +112,7 @@ class Control final : public IRVisitor {
   }
 
   std::vector<ExprPtr> predicates;
+  bool scalar_scans = false;
   VarPtr block;
   std::optional<FiniteVecActiveRows> active_rows;
   std::optional<FiniteVecRepeatedRegion> repeated;
@@ -117,6 +124,34 @@ class Control final : public IRVisitor {
     IRVisitor::VisitStmt(stmt);
   }
   void VisitExpr(const ExprPtr&) override {}
+
+  std::optional<bool> ScalarTaken(const ExprPtr& condition, const FiniteScalarFacts& facts, size_t mask,
+                                  size_t& work) const {
+    Debit(work);
+    if (const auto mode = Predicate(condition)) return (mask & (size_t{1} << *mode)) != 0;
+    if (const auto neg = As<Not>(condition)) {
+      const auto inner = ScalarTaken(neg->operand_, facts, mask, work);
+      return inner ? std::optional<bool>(!*inner) : std::nullopt;
+    }
+    if (const auto binary = As<BinaryExpr>(condition); binary && (As<And>(condition) || As<Or>(condition))) {
+      const auto lhs = ScalarTaken(binary->left_, facts, mask, work);
+      const auto rhs = ScalarTaken(binary->right_, facts, mask, work);
+      if (lhs && rhs) return As<And>(condition) ? *lhs && *rhs : *lhs || *rhs;
+      return std::nullopt;
+    }
+    const auto value = As<ConstBool>(FiniteScalarValue(condition, facts));
+    return value ? std::optional<bool>(value->value_) : std::nullopt;
+  }
+
+  void RequireAvailableAtCut(const StmtPtr& statement, const ExprPtr& condition) const {
+    if (!scalar_scans) return;
+    const auto& ready = cut_ready_.at(statement.get());
+    CheckSyncScalarReadiness(condition, [&](const auto& var) {
+      CHECK_SPAN(ready.count(var.get()), statement->span_)
+          << "Finite scan event selector is unavailable at its source cut: " << var->name_hint_;
+      return true;
+    });
+  }
 
   bool Taken(const ExprPtr& condition, const ValueMap& values, size_t mask, size_t& work) const {
     Debit(work);
@@ -201,6 +236,21 @@ class Control final : public IRVisitor {
  protected:
   void VisitStmt_(const AssignStmtPtr& statement) override {
     if (IsToken(statement->var_)) {
+      if (scalar_scans) {
+        CaptureReadiness(statement);
+        ready_.insert(statement->var_.get());
+      }
+      return;
+    }
+    if (scalar_scans && IsOp(As<Call>(statement->value_), "buffer.read")) {
+      const auto call = As<Call>(statement->value_);
+      CHECK(As<ScalarType>(statement->var_->GetType()) &&
+            backend::QualifyBufferSyncOperation(call, FunctionType::AIV, target_)
+                .Implementation()
+                .ProducesReadyScalar())
+          << "Finite token scan needs a qualified blocking scalar read";
+      PureOperands(call);
+      ready_.insert(statement->var_.get());
       return;
     }
     if (const auto call = As<Call>(statement->value_)) {
@@ -218,12 +268,16 @@ class Control final : public IRVisitor {
             << "Finite active rows require original unique scalar definitions";
       }
     }
+    if (scalar_scans) ready_.insert(statement->var_.get());
   }
 
   void VisitStmt_(const EvalStmtPtr& statement) override {
     const auto call = As<Call>(statement->expr_);
     CHECK(call) << "Finite tokens require original direct operations";
     if (!IsOp(call, "sync.wait")) {
+      PureOperands(call);
+    } else if (scalar_scans) {
+      CaptureReadiness(statement);
       PureOperands(call);
     }
   }
@@ -237,6 +291,21 @@ class Control final : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& branch) override {
     RequirePure(branch->condition_);
+    if (scalar_scans) {
+      if (depth_ == 0 && HasNativePayload(branch) && !Predicate(branch->condition_)) {
+        CHECK(predicates.size() < kFiniteVecPredicateLimit) << "Finite scan scalar mode budget exceeded";
+        predicates.push_back(branch->condition_);
+      }
+      const auto incoming = ready_;
+      ++depth_;
+      VisitStmt(branch->then_body_);
+      ready_ = incoming;
+      if (branch->else_body_) VisitStmt(*branch->else_body_);
+      ready_ = incoming;
+      --depth_;
+      for (const auto& result : branch->return_vars_) ready_.insert(result.get());
+      return;
+    }
     if (!active_rows) {
       if (!masks.count(branch->condition_.get())) Register(branch->condition_);
       ++depth_;
@@ -274,11 +343,32 @@ class Control final : public IRVisitor {
     RequirePure(loop->start_);
     RequirePure(loop->stop_);
     RequirePure(loop->step_);
+    if (scalar_scans) {
+      CHECK(As<ConstInt>(loop->start_) && As<ConstInt>(loop->stop_) && As<ConstInt>(loop->step_))
+          << "Finite token scalar scans need fixed original loop bounds";
+      auto incoming = ready_;
+      ready_.insert(loop->loop_var_.get());
+      for (const auto& carry : loop->iter_args_) {
+        RequirePure(carry->initValue_);
+        ready_.insert(carry.get());
+      }
+      ++depth_;
+      VisitStmt(loop->body_);
+      --depth_;
+      ready_ = std::move(incoming);
+      for (const auto& result : loop->return_vars_) ready_.insert(result.get());
+      return;
+    }
     ++depth_;
     CHECK(active_coordinates_.insert(loop->loop_var_.get()).second) << "Duplicate finite token loop variable";
     IRVisitor::VisitStmt_(loop);
     active_coordinates_.erase(loop->loop_var_.get());
     --depth_;
+  }
+
+  void VisitStmt_(const YieldStmtPtr& yield) override {
+    if (scalar_scans)
+      for (const auto& result : yield->value_) RequirePure(result);
   }
 
  private:
@@ -288,9 +378,36 @@ class Control final : public IRVisitor {
   std::set<const Expr*> scanned_;
   std::map<const Expr*, ExprPtr> scalar_definitions_;
   std::set<const Var*> active_coordinates_;
+  std::set<const Var*> ready_;
+  std::map<const Stmt*, std::set<const Var*>> cut_ready_;
+  size_t readiness_work_ = 0;
   size_t active_rows_depth_ = 0;
   size_t depth_ = 0;
   size_t scalar_work_ = 0;
+
+  void CaptureReadiness(const StmtPtr& statement) {
+    readiness_work_ += ready_.size();
+    CHECK(readiness_work_ <= kTraceLimit) << "Finite scalar scan cut readiness exceeds its proof budget";
+    cut_ready_.emplace(statement.get(), ready_);
+  }
+
+  bool HasNativePayload(const StmtPtr& statement) const {
+    if (!statement) return false;
+    if (const auto seq = As<SeqStmts>(statement)) {
+      return std::any_of(seq->stmts_.begin(), seq->stmts_.end(),
+                         [&](const auto& child) { return HasNativePayload(child); });
+    }
+    if (const auto loop = As<ForStmt>(statement)) return HasNativePayload(loop->body_);
+    if (const auto branch = As<IfStmt>(statement)) {
+      return HasNativePayload(branch->then_body_) || HasNativePayload(branch->else_body_.value_or(nullptr));
+    }
+    if (const auto assign = As<AssignStmt>(statement)) return IsOp(As<Call>(assign->value_), "buffer.read");
+    if (const auto eval = As<EvalStmt>(statement)) {
+      const auto call = As<Call>(eval->expr_);
+      return call && !IsOp(call, "sync.wait") && !backend::QualifyBufferSyncNonPayload(call, target_);
+    }
+    return false;
+  }
 
   static YieldStmtPtr TerminalYield(const StmtPtr& statement) {
     if (const auto sequence = As<SeqStmts>(statement)) {
@@ -331,7 +448,8 @@ class Control final : public IRVisitor {
   }
 
   void RequirePure(const ExprPtr& expression) {
-    scalar_work_ += CheckSyncScalarReadiness(expression, [](const auto&) { return true; });
+    scalar_work_ += CheckSyncScalarReadiness(
+        expression, [&](const auto& var) { return !scalar_scans || ready_.count(var.get()); });
     CHECK(scalar_work_ <= kTraceLimit) << "Finite token scalar expression DAG exceeds its work budget";
   }
 
@@ -419,6 +537,73 @@ std::optional<Command> ReadCommand(const CallPtr& call) {
 
 using Ranks = std::array<size_t, kPipeCount>;
 
+// A positive literal scan can issue its first-only synchronization
+// commands once, before entering the loop. Descriptor/coordinate setup
+// before the leading commands issues no payload. Keep the original tape
+// comparison after emission, including the allocator's ID lifetime proof.
+class HoistScanEntryCommands final : public SyncStatementMutator {
+ public:
+  explicit HoistScanEntryCommands(const std::string& target) : target_(target) {}
+
+ protected:
+  StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
+    const auto rewritten = As<ForStmt>(SyncStatementMutator::VisitStmt_(loop));
+    const auto frame = LiteralIndexLoop::From(loop.get(), kFiniteScalarScanVisits);
+    const auto body = As<SeqStmts>(rewritten->body_);
+    if (!frame || frame->count <= 1 || !body) return rewritten;
+    std::vector<StmtPtr> before, retained;
+    bool at_entry = true;
+    for (const auto& statement : body->stmts_) {
+      if (at_entry) {
+        const auto branch = As<IfStmt>(statement);
+        if (branch && !branch->else_body_ && branch->return_vars_.empty() &&
+            CommandsOnly(branch->then_body_) && FirstVisit(branch, loop, *frame)) {
+          before.push_back(branch->then_body_);
+          continue;
+        }
+        at_entry = ReadySetup(statement);
+      }
+      retained.push_back(statement);
+    }
+    if (before.empty()) return rewritten;
+    auto steady = MutableCopy(rewritten);
+    steady->body_ = SeqStmts::Flatten(std::move(retained), loop->span_);
+    before.push_back(steady);
+    return SeqStmts::Flatten(std::move(before), loop->span_);
+  }
+
+ private:
+  const std::string& target_;
+
+  bool ReadySetup(const StmtPtr& statement) const {
+    if (const auto assign = As<AssignStmt>(statement)) {
+      const auto call = As<Call>(assign->value_);
+      return !call || static_cast<bool>(backend::QualifyBufferSyncNonPayload(call, target_));
+    }
+    const auto eval = As<EvalStmt>(statement);
+    const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+    return call && backend::QualifyBufferSyncNonPayload(call, target_);
+  }
+
+  static bool CommandsOnly(const StmtPtr& statement) {
+    if (const auto seq = As<SeqStmts>(statement)) {
+      return !seq->stmts_.empty() && std::all_of(seq->stmts_.begin(), seq->stmts_.end(), CommandsOnly);
+    }
+    const auto eval = As<EvalStmt>(statement);
+    return eval && As<Call>(eval->expr_) && ReadCommand(As<Call>(eval->expr_)).has_value();
+  }
+
+  static bool FirstVisit(const IfStmtPtr& branch, const ForStmtPtr& loop, const LiteralIndexLoop& frame) {
+    FiniteScalarFacts facts;
+    for (int64_t i = 0; i < frame.count; ++i) {
+      facts[loop->loop_var_.get()] = frame.At(i, branch->span_);
+      const auto taken = As<ConstBool>(FiniteScalarValue(branch->condition_, facts));
+      if (!taken || taken->value_ != (i == 0)) return false;
+    }
+    return true;
+  }
+};
+
 struct CompletionFrontiers {
   std::array<Ranks, kPipeCount> gates{};
   Ranks issued{};
@@ -438,6 +623,7 @@ struct CompletionFrontiers {
 
   void Payload(PipeType pipe) {
     const auto p = static_cast<size_t>(pipe);
+    if (pipe == PipeType::S) gates[p][p] = issued[p];
     starts.push_back(gates[p]);
     ++issued[p];
   }
@@ -533,6 +719,7 @@ class Trace {
   int64_t visit_ = 0;
   std::optional<int64_t> outer_visit_;
   ValueMap values_;
+  FiniteScalarFacts scalar_facts_;
   TokenMap tokens_;
   std::map<const Expr*, std::pair<PipeType, Ranks>> facts_;
   std::set<const Expr*> completed_;
@@ -571,7 +758,7 @@ class Trace {
       const auto name = "finite_sync_value_" + std::to_string(cuts.size());
       const auto var = std::make_shared<Var>(name, statement->var_->GetType(), statement->span_);
       tokens_[statement->var_.get()] = var;
-      if (control_.repeated) {
+      if (control_.repeated || control_.scalar_scans) {
         if (IsOp(call, "sync.record")) {
           const auto pipe = RequireSyncPipeKwarg(call, "pipe");
           facts_.emplace(var.get(), std::make_pair(pipe, logical_order.Capture(pipe)));
@@ -584,6 +771,11 @@ class Trace {
         }
       }
       AddCut(statement, std::make_shared<AssignStmt>(var, value, statement->span_));
+    } else if (control_.scalar_scans && As<ScalarType>(statement->var_->GetType())) {
+      if (const auto call = As<Call>(statement->value_); IsOp(call, "buffer.read")) {
+        NativePayload(call, statement->span_);
+      }
+      scalar_facts_[statement->var_.get()] = FiniteScalarValue(statement->value_, scalar_facts_);
     } else if (statement->var_ == control_.block) {
       const auto worker = control_.repeated ? control_.repeated->workers.first : activation_.first;
       values_.emplace(statement->var_.get(), worker);
@@ -597,7 +789,7 @@ class Trace {
       CHECK(!replay_) << "A logical wait survived physical emission";
       auto wait = MutableCopy(call);
       wait->args_[0] = Value(call->args_[0]);
-      if (control_.repeated) {
+      if (control_.repeated || control_.scalar_scans) {
         if (const auto fact = facts_.find(wait->args_[0].get()); fact != facts_.end()) {
           const auto& [source, ranks] = fact->second;
           const auto destination = RequireSyncPipeKwarg(call, "dst_pipe");
@@ -617,6 +809,10 @@ class Trace {
     if (backend::QualifyBufferSyncNonPayload(call, target_)) {
       return;
     }
+    NativePayload(call, statement->span_);
+  }
+
+  void NativePayload(const CallPtr& call, const Span& span) {
     if (replay_) {
       if (const auto command = ReadCommand(call)) {
         events.emplace_back(nullptr, *command);
@@ -628,11 +824,11 @@ class Trace {
       const auto operation = backend::QualifyBufferSyncOperation(call, FunctionType::AIV, target_);
       const auto pipe = operation.Implementation().Pipe();
       input.segments.front().sites.push_back({native, nullptr, pipe, {}});
-      if (control_.repeated) {
+      if (control_.repeated || control_.scalar_scans) {
         logical_order.Payload(pipe);
         pipes.emplace(call.get(), pipe);
       }
-      flat_.push_back(std::make_shared<EvalStmt>(native, statement->span_));
+      flat_.push_back(std::make_shared<EvalStmt>(native, span));
       positions.emplace_back(call.get(), std::nullopt);
       if (control_.repeated) position_visits.push_back(loop_ ? visit_ : -1);
     }
@@ -651,6 +847,7 @@ class Trace {
 
   ExprPtr CarryValue(const ExprPtr& value) const {
     if (IsToken(value)) return Value(value);
+    if (control_.scalar_scans) return FiniteScalarValue(value, scalar_facts_);
     CHECK(control_.repeated && replay_) << "Finite token regions require token-only result transport";
     return std::make_shared<ConstInt>(control_.Coordinate(value, values_, work_), DataType::INDEX,
                                       value->span_);
@@ -659,6 +856,8 @@ class Trace {
   void BindCarry(const VarPtr& result, const ExprPtr& value) {
     if (IsToken(result)) {
       tokens_[result.get()] = value;
+    } else if (control_.scalar_scans) {
+      scalar_facts_[result.get()] = value;
     } else {
       values_[result.get()] = As<ConstInt>(value)->value_;
     }
@@ -693,8 +892,13 @@ class Trace {
       outer_visit_ = previous_visit;
     }
     for (auto coordinate = start; coordinate < stop; coordinate = Index(__int128(coordinate) + step)) {
-      CHECK(visit_ < kVisitLimit) << "Finite token loop visit budget exceeded";
+      const auto limit = control_.scalar_scans ? kFiniteScalarScanVisits : kVisitLimit;
+      CHECK(visit_ < limit) << "Finite token loop visit budget exceeded";
       values_[loop->loop_var_.get()] = coordinate;
+      if (control_.scalar_scans) {
+        scalar_facts_[loop->loop_var_.get()] =
+            std::make_shared<ConstInt>(coordinate, DataType::INDEX, loop->span_);
+      }
       for (size_t i = 0; i < carries.size(); ++i) {
         BindCarry(loop->iter_args_[i], carries[i]);
       }
@@ -712,6 +916,26 @@ class Trace {
     }
   }
 
+  void ScalarBranch(const IfStmtPtr& branch) {
+    auto evaluate = [&](const StmtPtr& arm) {
+      const auto yielded = arm ? Read(arm) : nullptr;
+      return YieldValues(yielded, branch->return_vars_.size());
+    };
+    std::vector<ExprPtr> values;
+    const auto taken = control_.ScalarTaken(branch->condition_, scalar_facts_, activation_.second, work_);
+    if (taken) {
+      values = evaluate(*taken ? branch->then_body_ : branch->else_body_.value_or(nullptr));
+    } else {
+      CHECK(IsFiniteScalarValueRegion(branch)) << "Finite token scan has a data-dependent payload guard";
+      const auto incoming = scalar_facts_;
+      auto then_values = evaluate(branch->then_body_);
+      scalar_facts_ = incoming;
+      values = JoinFiniteScalarValues(std::move(then_values), evaluate(branch->else_body_.value_or(nullptr)));
+      scalar_facts_ = incoming;
+    }
+    for (size_t i = 0; i < values.size(); ++i) BindCarry(branch->return_vars_[i], values[i]);
+  }
+
   YieldStmtPtr Read(const StmtPtr& stmt) {
     Control::Debit(work_);
     CHECK(!returned_) << "Finite token owner has statements after its terminal return";
@@ -724,6 +948,10 @@ class Trace {
       return result;
     }
     if (const auto branch = As<IfStmt>(stmt)) {
+      if (control_.scalar_scans) {
+        ScalarBranch(branch);
+        return nullptr;
+      }
       const bool masked = control_.repeated && control_.masks.count(branch->condition_.get());
       const auto taken =
           masked ? MaskTaken() : control_.Taken(branch->condition_, values_, activation_.second, work_);
@@ -995,11 +1223,12 @@ class Emit final : public SyncStatementMutator {
         domain.second = control_.active_rows->count - 1;
       }
     }
-    return EmitVariants(placement.variants, block, domain, loop, span);
+    return EmitVariants(placement.variants, block, domain, loop, span, placement.cut);
   }
 
   StmtPtr EmitVariants(const std::map<Commands, FiniteVecActivationVisits>& variants_by_script,
-                       const ExprPtr& block, Interval domain, const ForStmtPtr& loop, const Span& span) {
+                       const ExprPtr& block, Interval domain, const ForStmtPtr& loop, const Span& span,
+                       const StmtPtr& cut = {}) {
     FiniteVecActivationVisits active;
     for (const auto& [commands, variants] : variants_by_script) {
       for (const auto& [activation, visits] : variants) {
@@ -1029,6 +1258,7 @@ class Emit final : public SyncStatementMutator {
       auto sequence = SeqStmts::Flatten(body, span);
       if (const auto condition = FiniteVecActivationGuard(block, domain, control_.predicates, loop, variants,
                                                           active, span, guard_budget_)) {
+        control_.RequireAvailableAtCut(cut, condition);
         sequence = std::make_shared<IfStmt>(condition, sequence, std::nullopt, std::vector<VarPtr>{}, span);
       }
       commands.push_back(sequence);
@@ -1094,7 +1324,12 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
   auto bind = [&](Activation activation) {
     Trace trace(owner, control, target, activation, work, false);
     const auto plan = allocate(trace.flat_owner, std::move(trace.input));
-    proof.emplace(activation, AddPlan(trace, plan, activation, placements, control.active_rows.has_value()));
+    auto events = AddPlan(trace, plan, activation, placements, control.active_rows.has_value());
+    if (control.scalar_scans) {
+      CHECK(PhysicalFrontiers(events, trace.pipes) == trace.logical_order.starts)
+          << "Scalar scan literal commands cannot realize the exact captured completion frontier";
+    }
+    proof.emplace(activation, std::move(events));
   };
   if (control.active_rows) {
     const auto workers = control.active_rows->block ? domain : Interval{0, 0};
@@ -1133,6 +1368,9 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
   Emit emitter(owner, control, domain, placements, drains);
   auto physical = MutableCopy(owner);
   physical->body_ = emitter.VisitStmt(owner->body_);
+  if (control.scalar_scans) {
+    physical->body_ = HoistScanEntryCommands(target).VisitStmt(physical->body_);
+  }
   emitter.result.function = FoldEquivalentSyncBranches(physical, target, &emitter.result);
   // Re-read the emitted guards; exact equality with the allocated tape
   // preserves both the actual token cuts and the allocator's reuse proof.
