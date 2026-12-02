@@ -6728,12 +6728,9 @@ class TestAscend910LoadTpopHazard:
             # Placement alone cannot distinguish a hard hazard edge from a soft
             # reuse penalty: DSA may prefer separate addresses in either case.
             function = next(iter(prepared.functions.values()))
-            soft_pairs = {
-                frozenset((edge["first_name"], edge["second_name"]))
-                for edge in testing.recognize_dsa_reuse_penalties(function)
-            }
+            hard_pairs = {frozenset(pair) for pair in testing.get_dsa_target_hazard_pairs(function)}
             hazardous = ascend_backend == BackendType.Ascend910 and split
-            assert (frozenset(("down_prev", "down_next")) not in soft_pairs) == hazardous
+            assert (frozenset(("down_prev", "down_next")) in hard_pairs) == hazardous
             if planner == passes.MemoryPlanner.PYPTO:
                 prepared = passes.memory_reuse()(prepared)
                 bases = _collect_tile_memref_bases(prepared)
@@ -6761,16 +6758,16 @@ class TestAscend910LoadTpopHazard:
 
         def analyze_without_context():
             assert passes.PassContext.current() is None
-            edges = testing.recognize_dsa_reuse_penalties(function)
+            pairs = testing.get_dsa_target_hazard_pairs(function)
             # This entry point calls BuildDsaAllocationPlan directly. In
             # contrast, MemoryReuse installs a BufferIRFunctionScope itself.
             assert passes.PassContext.current() is None
-            return {frozenset((edge["first_name"], edge["second_name"])) for edge in edges}
+            return {frozenset(pair) for pair in pairs}
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            soft_pairs = executor.submit(analyze_without_context).result()
+            hard_pairs = executor.submit(analyze_without_context).result()
         assert passes.PassContext.current() is outer
-        assert (frozenset(("down_prev", "down_next")) not in soft_pairs) == (
+        assert (frozenset(("down_prev", "down_next")) in hard_pairs) == (
             ascend_backend == BackendType.Ascend910
         )
 
