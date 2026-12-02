@@ -208,6 +208,13 @@ class Insert : public IRMutator {
         const auto first_stmt = entry.window_seq->stmts_[entry.window_begin];
         std::vector<StmtPtr> statements;
         for (const auto& [source, destination] : entry.services) {
+          if (auto capture = waits.find(first_stmt.get()); capture != waits.end()) {
+            INTERNAL_CHECK(entry.services.size() == 1)
+                << "Internal error: an earlier child capture must identify its entry service";
+            statements.push_back(capture->second);
+            waits.erase(capture);
+            continue;
+          }
           const auto forward = Record(source, statements, first_stmt->span_);
           Wait(forward, destination, statements, first_stmt->span_);
         }

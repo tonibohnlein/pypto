@@ -1147,6 +1147,75 @@ def test_removing_a_later_consumer_wait_fails_the_independent_byte_oracle():
         check_closed_commands(damaged, damaged, {})
 
 
+@pytest.mark.parametrize("overlap", [False, True])
+def test_parent_capture_for_inline_child(overlap):
+    base = fixture()
+    span = base.span
+    allocations = base.body.stmts[:3]
+    x, z, y = [allocation.var for allocation in allocations]
+    load = base.body.stmts[3]
+    index = ir.ScalarType(ir.DataType.INDEX)
+    n, escaped = [ir.Var(name, index, span) for name in ("n", "escaped")]
+    zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+
+    def compute(src, dst):
+        return ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [src, dst], ir.VoidType(), span), span)
+
+    def fill(dst):
+        value = ir.ConstFloat(1.0, ir.DataType.FP32, span)
+        return ir.EvalStmt(ir.Call(ir.get_op("buffer.full"), [value, dst], ir.VoidType(), span), span)
+
+    # Only the destination of the second fill differs between the two cases.
+    guard = ir.IfStmt(ir.Gt(n, zero, ir.DataType.BOOL, span), fill(x), None, [], span)
+    definition = ir.AssignStmt(escaped, zero, span)
+    body = ir.SeqStmts(
+        [
+            *allocations,
+            guard,
+            fill(x if overlap else z),
+            definition,
+            load,
+            compute(x, y),
+            compute(x, y),
+            ir.EvalStmt(ir.Call(load.expr.op, list(load.expr.args), ir.VoidType(), span), span),
+            ir.ReturnStmt([escaped], span),
+        ],
+        span,
+    )
+    original = ir.Function(
+        "worker",
+        [base.params[0], n],
+        [index],
+        body,
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    program = ir.Program([original], "ParentCapture", span)
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        memory_planner=passes.MemoryPlanner.PYPTO,
+    ):
+        (child,) = testing.analyze_conservative_sync(original, automatic_children=True)["children"]
+        assert child["entry_qualified"] and child["services"] == [(ir.PipeType.V, ir.PipeType.MTE2)]
+        report = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+    winner = report["attempts"][-1]
+    assert winner["stage"] == "ready"
+    for count in (0, 1):
+        _, commands = check_closed_commands(
+            winner["logical"], report["function"], {1: count}, compare_commands=False
+        )
+        load_index = 1 + count
+        before_load = ("payload", load_index, "I")
+        if count:
+            assert (("payload", 0, "C"), before_load) in commands.order
+        assert ((("payload", load_index - 1, "C"), before_load) in commands.order) == overlap
+    assert winner["candidate"] == ("regional prefixes" if overlap else "consumer prefixes")
+
+
 def _inline_relay_with_later_destination_issue():
     template = fixture()
     span = template.span

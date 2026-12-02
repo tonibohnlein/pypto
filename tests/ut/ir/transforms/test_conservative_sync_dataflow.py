@@ -154,6 +154,40 @@ def _coverage(sites, trace, overlap):
             imported.setdefault(destination, set()).update(publication(pipe))
 
 
+@pytest.mark.parametrize("independent_reader", [False, True])
+def test_repeated_predicate_preserves_completed_load(independent_reader):
+    # A vector read observes the first load and releases its slot to the next
+    # load. With a separate predicate, both loads can run with no reader.
+    base = conservative_fixture()
+    span = base.span
+    count, visits = base.params[3:5]
+    definitions, first_load = list(base.body.stmts[:3]), base.body.stmts[3]
+    x, alias, z = (definition.var for definition in definitions)
+    first = first_load.expr
+    reader = ir.Call(ir.get_op("buffer.abs"), [x, z], ir.VoidType(), span)
+    overwrite = ir.Call(ir.get_op("buffer.load"), [*first.args[:-1], alias], ir.VoidType(), span)
+
+    def guarded(value, payload):
+        zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+        condition = ir.Gt(value, zero, ir.DataType.BOOL, span)
+        return ir.IfStmt(condition, payload, None, [], span)
+
+    body = ir.SeqStmts(
+        [
+            *definitions,
+            guarded(count, first_load),
+            guarded(visits if independent_reader else count, ir.EvalStmt(reader, span)),
+            guarded(count, ir.EvalStmt(overwrite, span)),
+            base.body.stmts[-1],
+        ],
+        span,
+    )
+    sites = testing.analyze_conservative_sync(clone(base, body=body))["sites"]
+    assert ir.PipeType.MTE2 in sites[1]["source_pipes"]
+    assert ir.PipeType.V in sites[2]["source_pipes"]
+    assert (ir.PipeType.MTE2 in sites[2]["source_pipes"]) == independent_reader
+
+
 @pytest.mark.parametrize("kind", ["for", "while"])
 def test_structural_services_cover_independent_effects(kind):
     function = conservative_fixture(kind)

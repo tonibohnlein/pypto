@@ -1967,7 +1967,7 @@ class Builder {
     for (const size_t vertex : rpo) {
       if (cfg[vertex].kind == CfgVertex::Kind::Child) {
         const size_t index = cfg[vertex].index;
-        in[vertex].ApplyServiceMatrix(child_service_matrices_[index]);
+        ApplyChildEntry(in[vertex], index);
         if (!CoversChildEntry(index, in[vertex])) {
           if (missing_same_pipe) {
             missing_same_pipe->clear();
@@ -2054,6 +2054,37 @@ class Builder {
     return std::nullopt;
   }
 
+  size_t BuildSequenceRange(const std::vector<StmtPtr>& stmts, size_t begin, size_t end, size_t entry,
+                            std::vector<CfgVertex>& cfg, const LoopEntryPhases* phases, bool first_visit,
+                            OverwritePhases* overwrite) const {
+    for (auto i = begin; i < end;) {
+      auto branch = As<IfStmt>(stmts[i]);
+      if (overwrite || !branch || child_index_.count(stmts[i].get())) {
+        entry = BuildSubCfg(stmts[i++], entry, cfg, phases, first_visit, overwrite);
+        continue;
+      }
+      // Read() qualified a pure condition over immutable SSA values. Repeated
+      // tests in this visit take the same arm, including across descriptor
+      // updates. Join once, before a different decision or an ordinary issue.
+      const auto condition = branch->condition_;
+      size_t taken = entry, skipped = entry;
+      do {
+        taken = BuildSubCfg(branch->then_body_, taken, cfg, phases, first_visit);
+        if (branch->else_body_) skipped = BuildSubCfg(*branch->else_body_, skipped, cfg, phases, first_visit);
+        ++i;
+        while (i < end && !site_index_.count(stmts[i].get()) && !child_index_.count(stmts[i].get()) &&
+               PrefixMetadata(stmts[i]))
+          ++i;
+        branch = i < end && !child_index_.count(stmts[i].get()) ? As<IfStmt>(stmts[i]) : nullptr;
+      } while (branch && structural_equal(condition, branch->condition_));
+      entry = cfg.size();
+      cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
+      AddCfgEdge(cfg, taken, entry);
+      AddCfgEdge(cfg, skipped, entry);
+    }
+    return entry;
+  }
+
   size_t BuildSubCfg(const StmtPtr& statement, size_t entry, std::vector<CfgVertex>& cfg,
                      const LoopEntryPhases* phases = nullptr, bool first_visit = false,
                      OverwritePhases* overwrite = nullptr) const {
@@ -2076,29 +2107,19 @@ class Builder {
     if (const auto seq = As<SeqStmts>(statement)) {
       size_t cur = entry;
       const auto wit = window_slices_by_seq_.find(seq.get());
-      if (wit == window_slices_by_seq_.end() || wit->second.empty()) {
-        for (const auto& child : seq->stmts_) {
-          cur = BuildSubCfg(child, cur, cfg, phases, first_visit, overwrite);
-        }
-        return cur;
-      }
-      const auto& slices = wit->second;
-      size_t slice_idx = 0;
-      size_t i = 0;
-      while (i < seq->stmts_.size()) {
-        if (slice_idx < slices.size() && i == slices[slice_idx].begin) {
+      size_t begin = 0;
+      if (wit != window_slices_by_seq_.end()) {
+        for (const auto& slice : wit->second) {
+          cur = BuildSequenceRange(seq->stmts_, begin, slice.begin, cur, cfg, phases, first_visit, overwrite);
           const size_t node = cfg.size();
-          cfg.push_back({CfgVertex::Kind::Child, slices[slice_idx].child_idx, {}, {}});
+          cfg.push_back({CfgVertex::Kind::Child, slice.child_idx, {}, {}});
           AddCfgEdge(cfg, cur, node);
           cur = node;
-          i = slices[slice_idx].end;
-          ++slice_idx;
-        } else {
-          cur = BuildSubCfg(seq->stmts_[i], cur, cfg, phases, first_visit, overwrite);
-          ++i;
+          begin = slice.end;
         }
       }
-      return cur;
+      return BuildSequenceRange(seq->stmts_, begin, seq->stmts_.size(), cur, cfg, phases, first_visit,
+                                overwrite);
     }
     if (const auto branch = As<IfStmt>(statement)) {
       if (overwrite && !overwrite->active.empty()) {
@@ -2936,7 +2957,7 @@ class Builder {
                          const std::vector<DebtState>* debt_out = nullptr) const {
     if (vertex.kind == CfgVertex::Kind::Child) {
       const auto& entry = children[vertex.index];
-      state.ApplyServiceMatrix(child_service_matrices_[vertex.index]);
+      ApplyChildEntry(state, vertex.index);
       if (entry.boundary.qualified) {
         state.ApplyServiceMatrix(entry.boundary.entry_delivered);
       } else {
@@ -3418,6 +3439,51 @@ class Builder {
     SelectConsumerPrefixes(sources, consumers, &block);
   }
 
+  // A transparent child's first acquire can use a record in the parent.
+  // Displace one adjacent producer at a time. It may issue after the record,
+  // so none of its effects can contribute to the child's incoming completion.
+  bool TryChildEntryCaptures(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
+                             const std::vector<size_t>& positions, DebtReplayBudget& budget) {
+    bool changed = false;
+    for (size_t i = 0; i < children.size() && budget.remaining; ++i) {
+      const auto& child = children[i];
+      if (!child.inline_subblock || !child.boundary.qualified || child.services.size() != 1 ||
+          !child.rearm_services.empty())
+        continue;
+      const auto [source, destination] = child.services.front();
+      if (source == destination) continue;
+      const auto& stmts = child.window_seq->stmts_;
+      auto pos = child.window_begin;
+      while (pos && PrefixMetadata(stmts[pos - 1])) --pos;
+      if (!pos) continue;
+      const auto prev = site_index_.find(stmts[pos - 1].get());
+      if (prev == site_index_.end() || inside_child_[prev->second] || !CanCaptureAcross(prev->second))
+        continue;
+      auto& producer = sites[prev->second];
+      if (producer.pipe != source || producer.precise_capture ||
+          !producer.buffer_operation->Implementation().ImplicitEffects().empty())
+        continue;
+      auto& excluded = displaced_child_inputs_[i];
+      excluded.AddEffects(site_effect_fibers_[prev->second], scalar_serial_);
+      if (CoversFixedDebts(cfg, rpo, positions, &budget)) {
+        producer.precise_capture = ConservativePrefixCapture{stmts[child.window_begin], destination, false};
+        changed = true;
+      } else {
+        displaced_child_inputs_.erase(i);
+      }
+    }
+    return changed;
+  }
+
+  void ApplyChildEntry(DebtState& state, size_t index) const {
+    if (const auto early = displaced_child_inputs_.find(index); early != displaced_child_inputs_.end()) {
+      const auto [source, destination] = children[index].services.front();
+      state.DeliverSources(PipeToMask(source), destination, &early->second);
+    } else {
+      state.ApplyServiceMatrix(child_service_matrices_[index]);
+    }
+  }
+
   void TryConsumerPrefixes(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
                            const std::vector<size_t>& rpo_pos) {
     // Replay the same CFG as the emitted plan. Phase-dependent services
@@ -3445,6 +3511,11 @@ class Builder {
       }
       accepted = CoversFixedDebts(cfg, rpo, rpo_pos, &budget);
     }
+    if (!accepted && !children.empty() && budget.remaining) {
+      sites = baseline;
+      consumer_prefix_deliveries_.clear();
+      accepted = !RequiresPhasedDebtReplay() && TryChildEntryCaptures(cfg, rpo, rpo_pos, budget);
+    }
     if (accepted) {
       auto& candidate = consumer_prefix_sites.emplace();
       for (size_t i = 0; i < sites.size(); ++i) {
@@ -3455,6 +3526,7 @@ class Builder {
     }
     cost.certificate_visits += budget.visits;
     consumer_prefix_deliveries_.clear();
+    displaced_child_inputs_.clear();
     sites = std::move(baseline);
   }
 
@@ -3925,9 +3997,16 @@ class Builder {
     const auto has_source = [](const std::vector<PipeType>& pipes, PipeType pipe) {
       return std::find(pipes.begin(), pipes.end(), pipe) != pipes.end();
     };
+    // The original acquire at the reuser and the return transfer into the
+    // first source-pipe issue already ordered that entire source prefix.
+    // Replacing this relay with a local barrier preserves its payload order.
+    const bool local_return = can_relay_destination[producer] && has_source(baseline[producer], destination) &&
+        std::none_of(sites.begin() + consumer + 1, sites.begin() + producer,
+                     [&](const auto& site) { return site.pipe == source; });
     bool accepted = !has_source(sites[consumer].source_pipes, source);
     for (size_t i = 0; accepted && i < sites.size(); ++i) {
       for (const auto pipe : sites[i].source_pipes) {
+        if (i == producer && pipe == source && local_return) continue;
         if (!has_source(baseline[i], pipe) || (pipe == destination && !can_relay_destination[i])) {
           accepted = false;
           break;
@@ -5595,6 +5674,7 @@ class Builder {
   std::unordered_map<const Var*, std::pair<const ForStmt*, size_t>> prefix_phase_loops_;
   std::unordered_map<size_t, EarlierPrefixDelivery> earlier_deliveries_;
   std::unordered_map<size_t, ConsumerPrefixDelivery> consumer_prefix_deliveries_;
+  std::unordered_map<size_t, DebtState> displaced_child_inputs_;
   std::optional<size_t> replay_reader_boundary_;
   bool replay_retained_reader_exits_ = false;
   std::unordered_map<size_t, size_t> reader_record_vertices_;
