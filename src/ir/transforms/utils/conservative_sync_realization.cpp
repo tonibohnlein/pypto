@@ -215,8 +215,17 @@ class Insert : public IRMutator {
             waits.erase(capture);
             continue;
           }
-          const auto forward = Record(source, statements, first_stmt->span_);
-          Wait(forward, destination, statements, first_stmt->span_);
+          if (use_consumer_prefixes && entry.guarded_entry_service &&
+              entry.guarded_entry_service->direction == std::make_pair(source, destination)) {
+            std::vector<StmtPtr> pair;
+            const auto& span = first_stmt->span_;
+            AppendPair(source, destination, pair, span);
+            statements.push_back(std::make_shared<IfStmt>(entry.guarded_entry_service->condition,
+                                                          SeqStmts::Flatten(std::move(pair), span),
+                                                          std::nullopt, std::vector<VarPtr>{}, span));
+          } else {
+            AppendPair(source, destination, statements, first_stmt->span_);
+          }
         }
         const auto recipe = As<SeqStmts>(block.spliced_seq);
         INTERNAL_CHECK(recipe) << "Internal error: inline child requires a straight-line recipe";

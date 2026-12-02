@@ -239,6 +239,11 @@ struct ConservativeChildBoundary {
   bool qualified = false;
 };
 
+struct ConservativeGuardedChildService {
+  std::pair<PipeType, PipeType> direction;
+  ExprPtr condition;
+};
+
 struct ConservativeSyncChildEntry {
   ForStmtPtr scope;
   ConservativeAccessSet incoming, effects;  // incoming requires HasIncomingDiagnostics().
@@ -254,6 +259,8 @@ struct ConservativeSyncChildEntry {
   std::optional<InlineExactSubBlock> inline_subblock;
   ConservativeChildBoundary boundary{};
   std::vector<std::pair<PipeType, PipeType>> rearm_services{};
+  // Only the consumer-prefix alternative uses this fallback pair.
+  std::optional<ConservativeGuardedChildService> guarded_entry_service{};
   bool IsSubblockSlice() const { return static_cast<bool>(window_seq); }
 };
 

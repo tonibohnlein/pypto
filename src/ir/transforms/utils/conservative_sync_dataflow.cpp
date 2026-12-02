@@ -1092,6 +1092,11 @@ struct CfgVertex {
   std::vector<size_t> succs;
   const ForStmt* loop = nullptr;
   PipeMask withheld_services = 0;
+  // The two predecessor entries of a predicate run precede its merge in
+  // taken/skipped order. They remain separate for a guarded child certificate.
+  ExprPtr branch_condition{};
+  size_t branch_entry = 0;
+  std::optional<std::pair<PipeType, PipeType>> withheld_child_service{};
 };
 
 struct End {
@@ -1967,7 +1972,7 @@ class Builder {
     for (const size_t vertex : rpo) {
       if (cfg[vertex].kind == CfgVertex::Kind::Child) {
         const size_t index = cfg[vertex].index;
-        ApplyChildEntry(in[vertex], index);
+        ApplyChildEntry(in[vertex], cfg[vertex]);
         if (!CoversChildEntry(index, in[vertex])) {
           if (missing_same_pipe) {
             missing_same_pipe->clear();
@@ -2067,6 +2072,7 @@ class Builder {
       // tests in this visit take the same arm, including across descriptor
       // updates. Join once, before a different decision or an ordinary issue.
       const auto condition = branch->condition_;
+      const size_t branch_entry = entry;
       size_t taken = entry, skipped = entry;
       do {
         taken = BuildSubCfg(branch->then_body_, taken, cfg, phases, first_visit);
@@ -2079,6 +2085,8 @@ class Builder {
       } while (branch && structural_equal(condition, branch->condition_));
       entry = cfg.size();
       cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
+      cfg.back().branch_condition = condition;
+      cfg.back().branch_entry = branch_entry;
       AddCfgEdge(cfg, taken, entry);
       AddCfgEdge(cfg, skipped, entry);
     }
@@ -2653,9 +2661,13 @@ class Builder {
 
   using ServiceList = std::vector<std::pair<PipeType, PipeType>>;
 
-  static std::array<PipeMask, kPhysicalPipeCount> ServiceMatrix(const ServiceList& services) {
+  static std::array<PipeMask, kPhysicalPipeCount> ServiceMatrix(
+      const ServiceList& services, std::optional<std::pair<PipeType, PipeType>> withheld = std::nullopt) {
     std::array<PipeMask, kPhysicalPipeCount> matrix{};
     for (const auto& [source, destination] : services) {
+      if (withheld == std::make_pair(source, destination)) {
+        continue;
+      }
       const auto from = PipeToMask(source);
       const auto to = PipeToMask(destination);
       for (size_t p = 0; p < matrix.size(); ++p) {
@@ -2957,7 +2969,7 @@ class Builder {
                          const std::vector<DebtState>* debt_out = nullptr) const {
     if (vertex.kind == CfgVertex::Kind::Child) {
       const auto& entry = children[vertex.index];
-      ApplyChildEntry(state, vertex.index);
+      ApplyChildEntry(state, vertex);
       if (entry.boundary.qualified) {
         state.ApplyServiceMatrix(entry.boundary.entry_delivered);
       } else {
@@ -3475,13 +3487,124 @@ class Builder {
     return changed;
   }
 
-  void ApplyChildEntry(DebtState& state, size_t index) const {
-    if (const auto early = displaced_child_inputs_.find(index); early != displaced_child_inputs_.end()) {
+  void ApplyChildEntry(DebtState& state, const CfgVertex& vertex) const {
+    const auto index = vertex.index;
+    if (vertex.withheld_child_service) {
+      state.ApplyServiceMatrix(ServiceMatrix(children[index].services, vertex.withheld_child_service));
+    } else if (const auto early = displaced_child_inputs_.find(index); early != displaced_child_inputs_.end()) {
       const auto [source, destination] = children[index].services.front();
       state.DeliverSources(PipeToMask(source), destination, &early->second);
     } else {
       state.ApplyServiceMatrix(child_service_matrices_[index]);
     }
+  }
+
+  bool HasBranchHandoff(const std::vector<CfgVertex>& cfg, size_t vertex, size_t entry,
+                        const std::pair<PipeType, PipeType>& service) const {
+    // Limit the nomination walk to the selected arm of the adjacent branch
+    // run. Coverage itself uses all CFG edges and checks the entire function.
+    for (size_t cuts = 0; vertex != entry && cuts < kMaxDisplacedPayloads; ++cuts) {
+      const auto& node = cfg[vertex];
+      if (node.kind == CfgVertex::Kind::Site) {
+        const auto& site = sites[node.index];
+        if ((site.pipe == service.second &&
+             std::binary_search(site.source_pipes.begin(), site.source_pipes.end(), service.first)) ||
+            (site.pipe == service.first && site.post_destination == service.second)) {
+          return true;
+        }
+      }
+      if (node.preds.size() != 1) {
+        break;
+      }
+      vertex = node.preds.front();
+    }
+    return false;
+  }
+
+  static void SplitGuardedChild(std::vector<CfgVertex>& cfg, size_t child, size_t merge, size_t arm,
+                                const std::pair<PipeType, PipeType>& service) {
+    const auto replace_edge = [](std::vector<size_t>& edges, size_t old_end, size_t new_end) {
+      const auto edge = std::find(edges.begin(), edges.end(), old_end);
+      INTERNAL_CHECK(edge != edges.end()) << "Internal error: missing guarded child CFG edge";
+      *edge = new_end;
+    };
+    const auto arm_exits = cfg[merge].preds;
+    const size_t alternate = cfg.size();
+    cfg.push_back({CfgVertex::Kind::Child, cfg[child].index, {}, {}});
+    cfg[alternate].withheld_child_service = service;
+    for (const auto successor : cfg[child].succs) {
+      replace_edge(cfg[successor].preds, child, merge);
+    }
+    // Move the join past the child. The backedge and every later consumer
+    // now see both entry transfers, with the old pair on the fallback arm.
+    cfg[merge] = {CfgVertex::Kind::BranchMerge, 0, {}, std::move(cfg[child].succs)};
+    cfg[child].preds.clear();
+    cfg[child].succs.clear();
+    for (size_t i = 0; i < arm_exits.size(); ++i) {
+      const auto predecessor = arm_exits[i];
+      const auto invocation = i == arm ? alternate : child;
+      replace_edge(cfg[predecessor].succs, merge, invocation);
+      cfg[invocation].preds.push_back(predecessor);
+      AddCfgEdge(cfg, invocation, merge);
+    }
+  }
+
+  bool TryGuardedChildEntryReuse(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
+                                 DebtReplayBudget& budget) {
+    std::optional<std::vector<CfgVertex>> selected;
+    for (const auto vertex : rpo) {
+      if (!budget.remaining) {
+        break;
+      }
+      const auto& graph = selected ? *selected : cfg;
+      const auto& node = graph[vertex];
+      if (node.kind != CfgVertex::Kind::Child || node.preds.size() != 1) {
+        continue;
+      }
+      auto& child = children[node.index];
+      if (!child.inline_subblock || !child.boundary.qualified || !child.rearm_services.empty() ||
+          displaced_child_inputs_.count(node.index)) {
+        continue;
+      }
+      const auto merge = node.preds.front();
+      const auto& branch = graph[merge];
+      if (!branch.branch_condition || branch.preds.size() != 2 || branch.succs.size() != 1) {
+        continue;
+      }
+      // A service to the first issuing pipe can unnecessarily serialize the
+      // entire leading run. Reuse a handoff from the immediately preceding
+      // branch arm when it covers that run and all downstream obligations.
+      const auto first_pipe = child.boundary.uses.front().destination;
+      for (const auto& service : child.services) {
+        if (service.first == service.second || service.second != first_pipe) {
+          continue;
+        }
+        const auto trial = [&](size_t arm) {
+          if (!HasBranchHandoff(graph, branch.preds[arm], branch.branch_entry, service) ||
+              !budget.Charge(graph.size())) {
+            return false;
+          }
+          auto proposal = graph;
+          SplitGuardedChild(proposal, vertex, merge, arm, service);
+          std::vector<size_t> visits, positions;
+          ComputeRpo(proposal, 0, visits, positions);
+          if (!CoversFixedDebts(proposal, visits, positions, &budget)) {
+            return false;
+          }
+          // Both flag commands stay together in the fallback arm. No token
+          // needs to cross a control join or be carried into the next visit.
+          child.guarded_entry_service = ConservativeGuardedChildService{
+              service, arm == 0 ? MakeNot(branch.branch_condition, branch.branch_condition->span_)
+                                : branch.branch_condition};
+          selected = std::move(proposal);
+          return true;
+        };
+        if (trial(0) || trial(1)) {
+          break;
+        }
+      }
+    }
+    return selected.has_value();
   }
 
   void TryConsumerPrefixes(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
@@ -3493,6 +3616,7 @@ class Builder {
         })) {
       return;
     }
+    const bool try_guarded_entry_reuse = !children.empty() && !RequiresPhasedDebtReplay();
     auto baseline = sites;
     for (const auto& child : children) {
       NominateInlineConsumerPrefixes(child);
@@ -3515,6 +3639,14 @@ class Builder {
       sites = baseline;
       consumer_prefix_deliveries_.clear();
       accepted = !RequiresPhasedDebtReplay() && TryChildEntryCaptures(cfg, rpo, rpo_pos, budget);
+    }
+    if (!accepted) {
+      sites = baseline;
+      consumer_prefix_deliveries_.clear();
+    }
+    if (try_guarded_entry_reuse && budget.remaining &&
+        TryGuardedChildEntryReuse(cfg, rpo, budget)) {
+      accepted = true;
     }
     if (accepted) {
       auto& candidate = consumer_prefix_sites.emplace();

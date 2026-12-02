@@ -1319,5 +1319,113 @@ def test_inline_capture_does_not_complete_a_later_destination_issue():
         check_closed_commands(damaged, damaged, {})
 
 
+def _guarded_inline_entry_fixture(mode):
+    base = fixture()
+    span = base.span
+    allocations = base.body.stmts[:3]
+    x, z, y = [assignment.var for assignment in allocations]
+    original_load = base.body.stmts[3].expr
+
+    def ci(value):
+        return ir.ConstInt(value, ir.DataType.INDEX, span)
+
+    def load(dst):
+        return ir.EvalStmt(
+            ir.Call(original_load.op, [*original_load.args[:3], dst], ir.VoidType(), span), span
+        )
+
+    def fill(dst):
+        value = ir.ConstFloat(1.0, ir.DataType.FP32, span)
+        return ir.EvalStmt(ir.Call(ir.get_op("buffer.full"), [value, dst], ir.VoidType(), span), span)
+
+    count = ir.Var("count", ir.ScalarType(ir.DataType.INDEX), span)
+    visit = ir.Var("visit", count.type, span)
+    active = ir.Ne(visit, ci(1), ir.DataType.BOOL, span)
+    active_fill = ir.IfStmt(active, fill(x), None, [], span)
+    load_guard = ir.Gt(visit, ci(0), ir.DataType.BOOL, span) if mode == "separate-guard" else active
+    active_load = ir.IfStmt(load_guard, load(x), None, [], span)
+    late_fill = ir.IfStmt(active, fill(y if mode == "overlap" else z), fill(y), [], span)
+
+    def abs_y():
+        return ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [y, x], ir.VoidType(), span), span)
+
+    # The trailing fill creates the next visit's outstanding V producer.
+    loop = ir.ForStmt(
+        visit,
+        ci(0),
+        count,
+        ci(1),
+        [],
+        ir.SeqStmts(
+            [
+                active_fill,
+                active_load,
+                late_fill,
+                load(y),
+                abs_y(),
+                abs_y(),
+                load(y),
+                fill(y),
+                ir.YieldStmt([], span),
+            ],
+            span,
+        ),
+        [],
+        span,
+    )
+    return ir.Function(
+        "guarded_inline_entry",
+        [base.params[0], count],
+        [],
+        ir.SeqStmts([*allocations, fill(y), loop, ir.ReturnStmt([], span)], span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+@pytest.mark.parametrize("mode", ["disjoint", "overlap", "separate-guard"])
+def test_inline_entry_uses_existing_handoff_only_on_covering_arm(mode):
+    original = _guarded_inline_entry_fixture(mode)
+    program = ir.Program([original], "GuardedInlineEntry", original.span)
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        memory_planner=passes.MemoryPlanner.PYPTO,
+    ):
+        (child,) = testing.analyze_conservative_sync(original, automatic_children=True)["children"]
+        assert child["entry_qualified"]
+        assert child["services"] == [(ir.PipeType.V, ir.PipeType.MTE2)]
+        report = testing.audit_ordinary_sync(program, original.name, bind_physical=True)
+    winner = report["attempts"][-1]
+    assert winner["stage"] == "ready"
+    assert winner["candidate"] == ("consumer prefixes" if mode == "disjoint" else "regional prefixes")
+    for count in range(4):
+        before = ClosedCommands(original, {1: count}, range(8))
+        before.run()
+        _, commands = check_closed_commands(
+            winner["logical"], report["function"], {1: count}, compare_commands=False
+        )
+        assert before.payloads == commands.payloads
+        at = 1
+        for visit in range(count):
+            active = visit != 1
+            load_active = visit > 0 if mode == "separate-guard" else active
+            first_load = at + int(active)
+            late_fill = first_load + int(load_active)
+            consumer = late_fill + 1
+            # The previous iteration's fill of the consumer slot has to
+            # complete even when the late fill in this visit can overlap.
+            assert (("payload", at - 1, "C"), ("payload", consumer, "I")) in commands.order
+            if active and load_active:
+                assert (("payload", at - 1, "C"), ("payload", first_load, "I")) in commands.order
+            assert ((("payload", late_fill, "C"), ("payload", consumer, "I")) in commands.order) == (
+                mode != "disjoint" or not active
+            )
+            at = consumer + 5
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

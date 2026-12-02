@@ -119,6 +119,14 @@ parent proof credits earlier work on the source pipe and other pipes whose
 full prefix the child has already acquired at that cut. The child's internal
 waits and entry services keep their original positions.
 
+An inlined child can also reuse a handoff from an adjacent branch arm when
+the handoff covers the incoming storage conflicts of the child's leading
+pipe. The proof keeps both arms distinct through the child and checks later
+conflicts to the loop fixed point. A newer producer on the same pipe can
+still require the original pair. On the other arm both commands stay
+together under the original predicate or its negation. Physical lowering
+checks event reuse and can fall back to the unconditional entry plan.
+
 An entry-only wait on the first payload of a primitive loop can consume a
 prefix recorded earlier in its parent. For example, a child load may need the
 previous vector read to finish before overwriting its storage. A subsequent
