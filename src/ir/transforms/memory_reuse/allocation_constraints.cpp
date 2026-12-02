@@ -308,7 +308,13 @@ class ForbidAliasCollector : public IRVisitor {
     if (const auto get_item = As<TupleGetItemExpr>(op->value_)) {
       if (const VarPtr tuple = AsVarLike(get_item->tuple_)) {
         const auto pending = tuple_forbidden_.find(tuple.get());
-        if (pending != tuple_forbidden_.end()) RecordForOutput(op->var_, pending->second);
+        if (pending != tuple_forbidden_.end()) {
+          RecordForOutput(op->var_, pending->second, forbidden_, tuple_forbidden_);
+        }
+        const auto same_base = tuple_same_base_or_disjoint_.find(tuple.get());
+        if (same_base != tuple_same_base_or_disjoint_.end()) {
+          RecordForOutput(op->var_, same_base->second, same_base_or_disjoint_, tuple_same_base_or_disjoint_);
+        }
       }
     }
 
@@ -317,7 +323,9 @@ class ForbidAliasCollector : public IRVisitor {
       if (reg.IsRegistered(call->op_->name_)) {
         const auto& entry = reg.GetEntry(call->op_->name_);
         std::vector<VarPtr> forbidden_inputs;
+        std::set<size_t> forbidden_indices;
         auto forbid_arg = [&](size_t i) {
+          forbidden_indices.insert(i);
           if (i < call->args_.size()) {
             if (auto v = AsVarLike(call->args_[i])) forbidden_inputs.push_back(v);
           }
@@ -372,7 +380,18 @@ class ForbidAliasCollector : public IRVisitor {
           const auto source = GetTypeMemRef(call->args_[1]->GetType()).value_or(nullptr);
           if (target && source && target->base_ != source->base_) forbid_arg(1);
         }
-        RecordForOutput(op->var_, forbidden_inputs);
+        std::vector<VarPtr> same_base_inputs;
+        if (entry.IsInplaceSafe() &&
+            entry.GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional) {
+          for (size_t i = 0; i < call->args_.size(); ++i) {
+            if (forbidden_indices.count(i) != 0) continue;
+            if (auto input = AsVarLike(call->args_[i]); input && As<TileType>(input->GetType())) {
+              same_base_inputs.push_back(std::move(input));
+            }
+          }
+        }
+        RecordForOutput(op->var_, forbidden_inputs, forbidden_, tuple_forbidden_);
+        RecordForOutput(op->var_, same_base_inputs, same_base_or_disjoint_, tuple_same_base_or_disjoint_);
         if (const auto tuple = tuples_.Get(op->var_)) {
           for (const auto& output : tuple->outputs) {
             auto forbidden = forbidden_inputs;
@@ -380,7 +399,7 @@ class ForbidAliasCollector : public IRVisitor {
             for (const auto& other : tuple->outputs) {
               if (other != output) forbidden.push_back(other);
             }
-            RecordForOutput(output, forbidden);
+            RecordForOutput(output, forbidden, forbidden_, tuple_forbidden_);
           }
         }
         // tile.transpose is registered not_inplace_safe(), so its output is
@@ -392,25 +411,30 @@ class ForbidAliasCollector : public IRVisitor {
   }
 
   ForbidAliasMap Take() { return std::move(forbidden_); }
+  AllocationSameBaseOrDisjointMap TakeSameBaseOrDisjoint() { return std::move(same_base_or_disjoint_); }
 
  private:
-  void RecordForOutput(const VarPtr& output, const std::vector<VarPtr>& forbidden_inputs) {
-    if (!output || forbidden_inputs.empty()) return;
+  void RecordForOutput(const VarPtr& output, const std::vector<VarPtr>& inputs,
+                       std::map<const Var*, std::vector<VarPtr>>& by_output,
+                       std::map<const Var*, std::vector<VarPtr>>& by_tuple) {
+    if (!output || inputs.empty()) return;
     if (As<TupleType>(output->GetType())) {
-      tuple_forbidden_[output.get()] = forbidden_inputs;
+      by_tuple[output.get()] = inputs;
       return;
     }
     if (!As<TileType>(output->GetType())) return;
     const auto rep_it = member_to_rep_.find(output.get());
     const Var* out_key = rep_it != member_to_rep_.end() ? rep_it->second : output.get();
-    auto& recorded = forbidden_[out_key];
-    recorded.insert(recorded.end(), forbidden_inputs.begin(), forbidden_inputs.end());
+    auto& recorded = by_output[out_key];
+    recorded.insert(recorded.end(), inputs.begin(), inputs.end());
   }
 
   ForbidAliasMap forbidden_;
+  AllocationSameBaseOrDisjointMap same_base_or_disjoint_;
   const BufferViewAnalysis* views_;
   BufferTupleResults tuples_;
   std::map<const Var*, std::vector<VarPtr>> tuple_forbidden_;
+  std::map<const Var*, std::vector<VarPtr>> tuple_same_base_or_disjoint_;
   std::map<const Var*, const Var*> member_to_rep_;  ///< sharing-group member -> representative
 };
 
@@ -984,6 +1008,7 @@ void CollectAccessConstraints(const FunctionPtr& func,
   ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr, func->body_);
   forbid_collector.VisitStmt(func->body_);
   result.forbid_alias = forbid_collector.Take();
+  result.same_base_or_disjoint_alias = forbid_collector.TakeSameBaseOrDisjoint();
 }
 
 }  // namespace

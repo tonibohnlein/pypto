@@ -22,8 +22,6 @@ The feature spans three passes, so the tests are grouped by what they pin down:
   * ``TestRejects``      — declarations the compiler must refuse
 """
 
-import re
-
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
@@ -65,22 +63,6 @@ def _const_offset(memref: ir.MemRef) -> int:
     offset = memref.byte_offset_
     assert isinstance(offset, ir.ConstInt), f"expected a constant offset, got {type(offset).__name__}"
     return offset.value
-
-
-def _tile_byte_ranges(program: ir.Program) -> list[tuple[str, str, int, int]]:
-    """(tile name, base name, start, end) for every addressed on-chip tile MemRef.
-
-    Read off the printed program because after AllocateMemoryAddr the address IS
-    the MemRef's byte offset, and the printed form names the base it belongs to.
-    """
-    pattern = re.compile(r"(\w+): pl\.Tile\[.*?pl\.MemRef\((\w+), pl\.const\((\d+), pl\.INT64\), (\d+)\)")
-    ranges = []
-    for line in program.as_python().splitlines():
-        m = pattern.search(line)
-        if m:
-            offset, size = int(m.group(3)), int(m.group(4))
-            ranges.append((m.group(1), m.group(2), offset, offset + size))
-    return ranges
 
 
 def _alloc_lines(program: ir.Program) -> list[str]:
@@ -1397,18 +1379,23 @@ class TestSlots:
             "DSA_RP": _run_dsa_rp_pipeline(Before),
         }
         for planner, after in placements.items():
-            ranges = _tile_byte_ranges(after)
-            assert len(ranges) >= 4, f"{planner}: expected addressed tiles, got {ranges}"
-            # Slot 1 must sit inside its own allocation's reservation, so nothing
-            # on a different base may overlap it.
-            for name_a, base_a, start_a, end_a in ranges:
-                for name_b, base_b, start_b, end_b in ranges:
-                    if base_a >= base_b:
-                        continue
-                    assert not (start_a < end_b and start_b < end_a), (
-                        f"{planner}: {name_a} [{start_a}, {end_a}) on '{base_a}' overlaps "
-                        f"{name_b} [{start_b}, {end_b}) on '{base_b}'"
-                    )
+            memrefs = _tile_memrefs(after)
+            first, second = memrefs["m0"], memrefs["m1"]
+            assert first.base_ is second.base_
+            slot_bytes = 64 * 64 * 4
+            base_start = _const_offset(first)
+            assert first.size_ == second.size_ == slot_bytes
+            assert _const_offset(second) == base_start + slot_bytes
+            reservation_end = base_start + 2 * slot_bytes
+            for name, memref in memrefs.items():
+                if name in {"m0", "m1"}:
+                    continue
+                start = _const_offset(memref)
+                end = start + memref.size_
+                assert end <= base_start or start >= reservation_end, (
+                    f"{planner}: {name} [{start}, {end}) overlaps declared slots "
+                    f"[{base_start}, {reservation_end})"
+                )
 
     def test_slots_round_trip(self):
         """The printed form carries both `slots=` and the subscript.
