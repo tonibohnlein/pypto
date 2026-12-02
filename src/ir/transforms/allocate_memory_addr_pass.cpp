@@ -262,7 +262,16 @@ class MemRefUpdateMutator : public IRMutator {
       }
     }
 
-    if (args_changed || kwargs_changed) {
+    auto new_attrs = op->attrs_;
+    bool attrs_changed = false;
+    for (auto& [key, value] : new_attrs) {
+      auto remapped = MapAttrExprs(value, [this](const ExprPtr& expr) { return VisitExpr(expr); });
+      if (remapped) {
+        value = std::move(*remapped);
+        attrs_changed = true;
+      }
+    }
+    if (args_changed || kwargs_changed || attrs_changed) {
       // Register writebacks alias their declared destination, including its
       // resolved MemRef. The destination is not necessarily argument zero.
       auto result_type = op->GetType();
@@ -273,8 +282,8 @@ class MemRefUpdateMutator : public IRMutator {
           result_type = new_args[*reuse]->GetType();
         }
       }
-      return std::make_shared<Call>(op->op_, std::move(new_args), std::move(new_kwargs), result_type,
-                                    op->span_);
+      return std::make_shared<Call>(op->op_, std::move(new_args), std::move(new_kwargs), std::move(new_attrs),
+                                    result_type, op->span_);
     }
     return op;
   }

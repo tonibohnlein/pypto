@@ -32,8 +32,6 @@ struct AscendCrossCoreSpec {
   bool c2v_consumer_ring_uses_transport_slots = false;
   /// Keep split AIV loads and tpop destinations from aliasing in-place.
   bool requires_split_load_tpop_workaround = false;
-  /// Mixed-kernel expansion cannot distribute a BF16 NZ Vec-to-Mat insert.
-  bool rejects_mixed_bf16_nz_vec_to_mat_assemble = false;
 };
 
 [[nodiscard]] const AscendCrossCoreSpec& GetAscend910CrossCoreSpec();

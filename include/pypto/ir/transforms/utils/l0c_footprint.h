@@ -61,6 +61,15 @@ inline std::optional<uint64_t> L0cPhysicalBytes(int64_t m, int64_t n, uint64_t e
   return *elements * element_bytes;
 }
 
+/// Physical allocation bytes for a validated Vec NZ RowPlusOne descriptor.
+inline std::optional<uint64_t> VecRowPlusOnePhysicalBytes(uint64_t rows, uint64_t cols, DataType dtype) {
+  if (rows == 0 || rows % 16 != 0 || cols == 0 || rows == std::numeric_limits<uint64_t>::max() ||
+      rows + 1 > std::numeric_limits<uint64_t>::max() / cols) {
+    return std::nullopt;
+  }
+  return storage_size::StaticStorageBytes((rows + 1) * cols, dtype);
+}
+
 namespace detail {
 
 inline std::optional<uint64_t> PhysicalAllocationBytes(const ShapedTypePtr& type, MemorySpace space,
@@ -78,10 +87,8 @@ inline std::optional<uint64_t> PhysicalAllocationBytes(const ShapedTypePtr& type
       tile && tile->tile_view_ && tile->tile_view_->compact == CompactMode::row_plus_one) {
     // The public RowPlusOne shape has complete 16-row NZ blocks. Each column
     // panel adds a 32-byte row without changing the logical tile dimensions.
-    if (space != MemorySpace::Vec || extents.size() != 2 || extents[0] % 16 != 0) {
-      return std::nullopt;
-    }
-    ++extents[0];
+    if (space != MemorySpace::Vec || extents.size() != 2) return std::nullopt;
+    return VecRowPlusOnePhysicalBytes(extents[0], extents[1], type->dtype_);
   }
 
   if (const auto tile = As<TileType>(type); tile && space == MemorySpace::Vec) {

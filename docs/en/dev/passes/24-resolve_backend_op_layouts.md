@@ -12,12 +12,14 @@ After `FlattenTileNdTo2D` and `InferTileMemorySpace`, every tile op is in 2-D fo
 4. For other non-row-major tile inputs, insert `tile.move(arg, target_memory=<same>, blayout=row_major, slayout=none_box)` before the call.
 5. For `AssignStmt` results whose original result type is not row-major, assign the repaired call to a row-major temporary, then restore the original result layout with either `tile.reshape` for column vectors or `tile.move` for general matrix tiles.
 
-The pass is **backend-driven**: the set of constrained ops and their per-input requirements come from each op's `BackendOpRegistryEntry` (see `set_input_layout` / `set_output_layout` in `pto_ops_elementwise.cpp`). The pass code itself stays backend-agnostic — adding a new constrained op only requires registering its layout spec, not editing this pass.
+Elementwise layout requirements come from each op's `BackendOpRegistryEntry` (see `set_input_layout` and `set_output_layout` in `pto_ops_elementwise.cpp`). The `AscendLayoutSpec` extension also classifies native Vec-to-Mat insertions.
+
+For an explicit A5 AIV `tile.assemble` into a canonical NZ Mat tile, a full, aligned FP16 or BF16 ND source can use the native insert directly when both physical widths are 16 elements. The layouts have the same byte order within that single NZ panel. For wider tiles, the pass inserts a Vec-to-Vec `tile.move` that packs the source into NZ before insertion. Authored plain NZ and RowPlusOne sources use their own panel pitches. With static pipeline flags, place any needed Vec repack before signaling MTE3.
 
 **Requirements**:
 
 - Run after `FlattenTileNdTo2D` (assumes 2-D tile ops).
-- Function must be `InCore` — Orchestration / Group functions are skipped.
+- The function must be a device kernel. The Vec-to-Mat repair applies to explicit AIV functions.
 - A backend must be configured via `BackendConfig::Set(...)`. Otherwise the pass is a no-op.
 
 **When to use**: As part of the `Default` tile-PTO pipeline, after layout-altering passes (`FlattenTileNdTo2D`, `InferTileMemorySpace`) and before `ExpandMixedKernel`. The pass manager already places it in the correct slot.

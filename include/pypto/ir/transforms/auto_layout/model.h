@@ -44,6 +44,7 @@ struct LayoutSpec {
   TileLayout slayout = TileLayout::none_box;
   int32_t fractal = 512;
   std::string tag;
+  CompactMode compact = CompactMode::null;
 
   static LayoutSpec Tensor(TensorLayout layout) {
     LayoutSpec spec;
@@ -73,6 +74,12 @@ struct LayoutSpec {
     return Tile(TileLayout::row_major, TileLayout::none_box, 512, "row_bcast");
   }
   static LayoutSpec FractalNZ() { return Tile(TileLayout::col_major, TileLayout::row_major, 512); }
+  static LayoutSpec FractalNZRowPlusOne() {
+    auto spec = FractalNZ();
+    spec.compact = CompactMode::row_plus_one;
+    return spec;
+  }
+  [[nodiscard]] bool IsVecToMatNz() const { return *this == FractalNZ() || *this == FractalNZRowPlusOne(); }
   static LayoutSpec FractalZN() { return Tile(TileLayout::row_major, TileLayout::col_major, 512); }
   static LayoutSpec FractalAccNZ() { return Tile(TileLayout::col_major, TileLayout::row_major, 1024); }
 
@@ -140,8 +147,12 @@ struct ValueNode {
   // A write through a tile or any of its aliases prevents cached copies.
   bool has_mutable_vec_backing = false;
 
+  // An eligible Vec-to-Mat consumer can materialize a separate NZ copy of this backing.
+  bool allows_vec_to_mat_repack = false;
+
   [[nodiscard]] int64_t NumElements() const;
   [[nodiscard]] int64_t ByteSize() const;
+  [[nodiscard]] int64_t PhysicalVecByteSize(const LayoutSpec& layout) const;
 };
 
 struct VecConversionStorage {
@@ -165,6 +176,9 @@ struct OperatorConfig {
   // A load may need its GM layout's native Vec representation before copying
   // into the layout used by the mutable result and its aliases.
   std::optional<LayoutSpec> local_vec_load_layout = std::nullopt;
+
+  // Input slot whose selected representation must reach the native handoff.
+  std::optional<size_t> vec_to_mat_source = std::nullopt;
 
   // Portion of op_cost_cycles paid on each invocation even on an L2 reread.
   double issue_cycles = 0.0;
@@ -207,6 +221,27 @@ struct LayoutCostModel {
   [[nodiscard]] bool SupportsStridedVecRelayout() const {
     return layout_spec_->supports_strided_vec_relayout;
   }
+
+  // C++ compiler experiments can qualify specific geometries.
+  struct VecToMatCalibration {
+    std::vector<backend::VecToMatRepackCosts> repacks;
+    std::vector<backend::VecToMatInsertCosts> inserts;
+  };
+  std::optional<VecToMatCalibration> vec_to_mat_override;
+
+  // Test-only compiler probes can fix one legal route even without prices.
+  struct VecToMatForce {
+    backend::VecToMatProtocol protocol;
+    LayoutSpec source;
+  };
+  std::optional<VecToMatForce> vec_to_mat_force;
+  [[nodiscard]] bool PlansVecToMat(backend::VecToMatProtocol protocol) const;
+  [[nodiscard]] bool HasVecToMatPrices() const;
+  [[nodiscard]] const backend::VecToMatInsertCosts* FindVecToMatInsertCosts(
+      backend::VecToMatProtocol protocol, const ValueNode& source, const ValueNode& target,
+      int64_t row_offset, int64_t col_offset) const;
+  [[nodiscard]] std::optional<double> FindVecToMatRepackCost(const ValueNode& source,
+                                                             const LayoutSpec& target) const;
 
   // A calibration experiment can replace the target coefficients without changing legality.
   std::optional<backend::GmToMatCostModel> gm_to_mat_override;
@@ -316,6 +351,10 @@ struct VecMemoryRegion {
   std::unordered_map<std::string, size_t> copy_positions;
   std::unordered_map<std::string, size_t> last_uses;
   std::unordered_map<std::string, std::vector<std::string>> backings;
+  // Independent allocations that can end before their original consumers when
+  // writeback redirects all remaining reads to a shared repack.
+  std::unordered_map<std::string, size_t> allocation_definitions;
+  std::unordered_map<std::string, size_t> other_uses;
   std::vector<LoopScope> loops;  // In increasing order of body entry.
 
   /// A value defined before a loop and read inside it is live through the backedge.

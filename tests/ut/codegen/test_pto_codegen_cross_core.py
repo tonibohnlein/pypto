@@ -32,6 +32,7 @@ import pypto.language as pl
 import pytest
 from pypto import backend, codegen, ir, passes
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _build_group_mapping
 from pypto.runtime import RunConfig
 
@@ -45,6 +46,108 @@ def _extract_func_section(mlir_code: str, func_name: str) -> str:
     if next_start == -1:
         return mlir_code[start:]
     return mlir_code[start:next_start]
+
+
+class _SelectVecToMatSource(ir.IRMutator):
+    def visit_call(self, op):
+        move_to_mat = (
+            op.op.name == ir.get_op("tile.move").name and op.kwargs.get("target_memory") == pl.Mem.Mat
+        )
+        if move_to_mat or op.op.name == ir.get_op("tile.aic_gather").name:
+            return ir.Call(
+                op.op,
+                op.args,
+                op.kwargs,
+                {**op.attrs, "vec_to_mat_source_selected": True},
+                op.type,
+                op.span,
+            )
+        return super().visit_call(op)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("width", "selected", "direct"),
+    [(16, False, False), (16, True, True), (64, True, False)],
+    ids=["incumbent", "one_panel", "unsafe_wide_marker"],
+)
+def test_a5_automatic_vec_to_mat_handoff_rechecks_fifo_parent(tmp_path, width, selected, direct):
+    """The final FIFO lowering accepts a selected ND source only when the Mat bytes match."""
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    backend.set_backend_type(BackendType.Ascend950)
+    program = pl.parse_program(
+        f"""@pl.program
+class Handoff:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, source: pl.Tensor[[16, {width}], pl.FP16],
+               weights: pl.Tensor[[{width}, 16], pl.FP16],
+               out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+        vec = pl.tile.load(source, [0, 0], [16, {width}], target_memory=pl.Mem.Vec)
+        prepared = pl.tile.adds(vec, 1.0)
+        lhs = pl.tile.move(prepared, target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(weights, [0, 0], [{width}, 16], target_memory=pl.Mem.Mat)
+        result = pl.tile.matmul(lhs, rhs)
+        return pl.tile.store(result, [0, 0], out)
+"""
+    )
+    if selected:
+        # Supply a solver selection directly so this regression isolates the
+        # FIFO proof, including an obsolete or inconsistent wide selection.
+        program = _SelectVecToMatSource().visit_program(program)
+    ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, dump_passes=False)
+    mlir = "\n".join(path.read_text() for path in (tmp_path / "ptoas").glob("*.pto"))
+    push = next(line for line in mlir.splitlines() if "pto.tpush_to_aic" in line)
+    pop = next(line for line in mlir.splitlines() if "pto.tpop_from_aiv" in line)
+    assert "split = 0" in push and "split = 0" in pop
+    assert f"loc=mat, dtype=f16, rows=16, cols={width}" in pop
+    assert "blayout=col_major, slayout=row_major" in pop
+    push_layout = "blayout=row_major, slayout=none_box" if direct else "blayout=col_major, slayout=row_major"
+    assert push_layout in push
+    assert re.search(rf"slot_size\s*=\s*{16 * width * 2}\b", mlir)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("mode", "split", "offset", "box"),
+    [("UP_DOWN", 1, "lane * 16, 0", "16, 32"), ("LEFT_RIGHT", 2, "0, lane * 16", "32, 16")],
+)
+def test_a5_split_vec_to_mat_ignores_stale_source_selection(tmp_path, mode, split, offset, box):
+    """Authored split gathers retain their NZ adapter and full Mat FIFO slot."""
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    backend.set_backend_type(BackendType.Ascend950)
+    program = pl.parse_program(
+        f"""@pl.program
+class SplitHandoff:
+    @pl.function
+    def kernel(self, source: pl.Tensor[[32, 32], pl.FP16],
+               weights: pl.Tensor[[32, 16], pl.FP16],
+               out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]) -> pl.Tensor[[32, 16], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.{mode}):
+                vec = pl.tile.load(source, [{offset}], [{box}], target_memory=pl.Mem.Vec)
+                prepared = pl.tile.adds(vec, 1.0)
+                lhs = pl.aic_gather(prepared)
+            rhs = pl.tile.load(weights, [0, 0], [32, 16], target_memory=pl.Mem.Mat)
+            out = pl.tile.store(pl.tile.matmul(lhs, rhs), [0, 0], out)
+        return out
+"""
+    )
+    marked = _SelectVecToMatSource().visit_program(program)
+    # The stale compiler field cannot be authored on a split gather. Skip
+    # textual roundtrip only for this deliberately invalid metadata injection.
+    with passes.PassContext([]):
+        ir.compile(marked, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, dump_passes=False)
+    mlir = "\n".join(path.read_text() for path in (tmp_path / "ptoas").glob("*.pto"))
+    push = next(line for line in mlir.splitlines() if "pto.tpush_to_aic" in line)
+    pop = next(line for line in mlir.splitlines() if "pto.tpop_from_aiv" in line)
+    assert f"split = {split}" in push and f"split = {split}" in pop
+    assert "pto.tmov" in mlir
+    assert "blayout=col_major, slayout=row_major" in push
+    assert "loc=mat, dtype=f16, rows=32, cols=32" in pop
+    assert "blayout=col_major, slayout=row_major" in pop
+    assert re.search(r"slot_size\s*=\s*2048\b", mlir)
 
 
 # ============================================================================

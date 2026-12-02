@@ -11,10 +11,180 @@
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 
+#include <any>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "pypto/backend/common/backend.h"
+#include "pypto/core/dtype.h"
+#include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::backend {
+
+namespace {
+
+bool IsNZ(const ir::TileView& view) {
+  return view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::row_major &&
+         view.fractal == 512;
+}
+
+}  // namespace
+
+bool IsNativeVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
+                             const ir::TileType& target) {
+  if (!spec.supports_vec_to_mat_handoff || source.memory_space_ != ir::MemorySpace::Vec ||
+      target.memory_space_ != ir::MemorySpace::Mat || source.dtype_ != target.dtype_ ||
+      (source.dtype_ != DataType::FP16 && source.dtype_ != DataType::BF16)) {
+    return false;
+  }
+  const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(source);
+  const auto target_view = ir::tile_view_semantics::GetEffectiveTileView(target);
+  return IsNZ(target_view) && target_view.compact == ir::CompactMode::null &&
+         (source_view.compact == ir::CompactMode::null ||
+          source_view.compact == ir::CompactMode::row_plus_one);
+}
+
+VecToMatHandoff ClassifyVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
+                                        const ir::TileType& target, const ir::MakeTuple& offsets) {
+  using ir::As;
+  using ir::ConstInt;
+  using ir::tile_view_semantics::GetEffectiveTileView;
+  constexpr int64_t kPanelCols = 16;
+  constexpr int64_t kPanelRows = 16;
+  // TInsertNDImpl / ComputeNZBlockParams use uint16_t arguments for DMA
+  // lengths, counts and gaps in 32-byte blocks, and for indices and validity.
+  constexpr int64_t kMaxField = UINT16_MAX;
+  const auto unsupported = VecToMatHandoff::Unsupported;
+  if (!IsNativeVecToMatHandoff(spec, source, target) || source.shape_.size() != 2 ||
+      target.shape_.size() != 2 || offsets.elements_.size() != 2) {
+    return unsupported;
+  }
+
+  const auto src_view = GetEffectiveTileView(source);
+  const auto dst_view = GetEffectiveTileView(target);
+  if (src_view.valid_shape.size() != 2 || src_view.pad != ir::PadValue::null ||
+      dst_view.pad != ir::PadValue::null || dst_view.compact != ir::CompactMode::null) {
+    return unsupported;
+  }
+
+  const auto src_rows = As<ConstInt>(source.shape_[0]);
+  const auto src_cols = As<ConstInt>(source.shape_[1]);
+  const auto dst_rows = As<ConstInt>(target.shape_[0]);
+  const auto dst_cols = As<ConstInt>(target.shape_[1]);
+  const auto valid_rows = As<ConstInt>(src_view.valid_shape[0]);
+  const auto valid_cols = As<ConstInt>(src_view.valid_shape[1]);
+  const auto row_offset = As<ConstInt>(offsets.elements_[0]);
+  const auto col_offset = As<ConstInt>(offsets.elements_[1]);
+  if (!src_rows || !dst_rows || !src_cols || !dst_cols || !valid_cols || !col_offset) {
+    return unsupported;
+  }
+  const int64_t rows = src_rows->value_;
+  const int64_t cols = src_cols->value_;
+  const int64_t parent_rows = dst_rows->value_;
+  const int64_t parent_cols = dst_cols->value_;
+  const int64_t width = valid_cols->value_;
+  const int64_t col = col_offset->value_;
+  if (rows <= 0 || rows > kMaxField || parent_rows <= 0 || parent_rows > kMaxField ||
+      parent_rows % kPanelRows != 0 || cols <= 0 || cols > kMaxField || parent_cols <= 0 ||
+      parent_cols > kMaxField || parent_cols % kPanelCols != 0 || width <= 0 || width > cols ||
+      width % kPanelCols != 0 || col < 0 || col > parent_cols - width || col % kPanelCols != 0 ||
+      (valid_rows && (valid_rows->value_ <= 0 || valid_rows->value_ > rows)) ||
+      (row_offset && (row_offset->value_ < 0 ||
+                      row_offset->value_ > parent_rows - (valid_rows ? valid_rows->value_ : 1)))) {
+    return unsupported;
+  }
+
+  const bool full_static_window = row_offset && valid_rows && rows == valid_rows->value_ && width == cols;
+  if (IsNZ(src_view) &&
+      (src_view.compact == ir::CompactMode::null || src_view.compact == ir::CompactMode::row_plus_one)) {
+    // The copied region uses valid width and height. The source box defines
+    // panel pitch, even if the valid region is smaller. Existing BF16 NZ
+    // inserts may also use a dynamic row offset that TINSERT checks at run time.
+    // Each burst spans validRows 32-byte blocks; width / 16 is the burst count
+    // and gives at most 4095 bursts. The remaining panel rows form each gap.
+    return cols % kPanelCols == 0 && rows % kPanelRows == 0 &&
+                   (source.dtype_ == DataType::BF16 || full_static_window)
+               ? VecToMatHandoff::DirectNZ
+               : unsupported;
+  }
+
+  if (!full_static_window || src_view.blayout != ir::TileLayout::row_major ||
+      src_view.slayout != ir::TileLayout::none_box || src_view.fractal != 512 ||
+      src_view.compact != ir::CompactMode::null ||
+      (!src_view.stride.empty() &&
+       (src_view.stride.size() != 2 || !ir::IsConstValue(src_view.stride[0], cols) ||
+        !ir::IsConstValue(src_view.stride[1], 1))) ||
+      (src_view.start_offset && !ir::IsConstValue(src_view.start_offset, 0))) {
+    return unsupported;
+  }
+  // TInsertNDImpl uses indexRow * parentCols + indexCol and never repacks.
+  // ND and NZ have identical addresses across complete rows of a single panel.
+  // Here the single burst's length is rows * 16 * 2 / 32 == rows, so the
+  // uint16_t row bound also prevents truncating the DMA length in blocks.
+  if (cols == kPanelCols && parent_cols == kPanelCols) return VecToMatHandoff::DirectND;
+  return rows % kPanelRows == 0 ? VecToMatHandoff::RepackNZ : unsupported;
+}
+
+VecToMatHandoff ClassifyVecToMatFifoHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
+                                            const ir::TileType& target) {
+  using ir::tile_view_semantics::GetEffectiveTileView;
+  using ir::tile_view_semantics::ShapeExprListsEquivalent;
+  if (!IsNativeVecToMatHandoff(spec, source, target) ||
+      !ShapeExprListsEquivalent(source.shape_, target.shape_) ||
+      !ShapeExprListsEquivalent(source.shape_, GetEffectiveTileView(source).valid_shape) ||
+      !ShapeExprListsEquivalent(target.shape_, GetEffectiveTileView(target).valid_shape)) {
+    return VecToMatHandoff::Unsupported;
+  }
+  auto zero = std::make_shared<ir::ConstInt>(0, DataType::INDEX, ir::Span::unknown());
+  ir::MakeTuple offsets({zero, zero}, ir::Span::unknown());
+  return ClassifyVecToMatHandoff(spec, source, target, offsets);
+}
+
+bool IsNativeVecToMatHandoff(const Backend& target, const ir::TileType& source,
+                             const ir::TileType& destination) {
+  const auto* spec = target.GetExtension<AscendLayoutSpec>();
+  return spec && IsNativeVecToMatHandoff(*spec, source, destination);
+}
+
+VecToMatHandoff ClassifyVecToMatHandoff(const Backend& target, const ir::TileType& source,
+                                        const ir::TileType& destination, const ir::MakeTuple& offsets) {
+  const auto* spec = target.GetExtension<AscendLayoutSpec>();
+  return spec ? ClassifyVecToMatHandoff(*spec, source, destination, offsets) : VecToMatHandoff::Unsupported;
+}
+
+VecToMatHandoff ClassifyVecToMatFifoHandoff(const Backend& target, const ir::TileType& source,
+                                            const ir::TileType& destination) {
+  const auto* spec = target.GetExtension<AscendLayoutSpec>();
+  return spec ? ClassifyVecToMatFifoHandoff(*spec, source, destination) : VecToMatHandoff::Unsupported;
+}
+
+ir::CallPtr BuildVecToMatRepack(const ir::ExprPtr& source, ir::CompactMode compact, const ir::Span& span) {
+  INTERNAL_CHECK_SPAN(compact == ir::CompactMode::null || compact == ir::CompactMode::row_plus_one, span)
+      << "Internal error: invalid compact mode for a Vec-to-Mat repack";
+  auto move = ir::As<ir::Call>(ir::OpRegistry::GetInstance().Create("tile.move", {source},
+                                                                    {{"target_memory", ir::MemorySpace::Vec},
+                                                                     {"blayout", ir::TileLayout::col_major},
+                                                                     {"slayout", ir::TileLayout::row_major}},
+                                                                    span));
+  auto type = move ? ir::As<ir::TileType>(move->GetType()) : nullptr;
+  INTERNAL_CHECK_SPAN(type, span) << "Internal error: Vec-to-Mat repack must produce a TileType";
+  auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+  view.compact = compact;
+  auto result_type =
+      std::make_shared<ir::TileType>(type->shape_, type->dtype_, std::nullopt, view, type->memory_space_);
+  return std::make_shared<ir::Call>(
+      move->op_, move->args_, move->kwargs_,
+      std::vector<std::pair<std::string, std::any>>{{kVecToMatRepackAttr, true}}, result_type, span);
+}
 
 std::optional<int64_t> NzMatLoadInstructions(NzMatLoadEncoding encoding, const NzMatLoadWindow& window) {
   const auto [rows, valid_rows, bursts] = window;
@@ -44,6 +214,7 @@ const AscendLayoutSpec& GetAscend950LayoutSpec() {
       /*supports_strided_vec_relayout=*/true,
       /*vec_broadcast_costs=*/std::nullopt,
       /*models_acc_to_nd_drain_overhead=*/true,
+      /*supports_vec_to_mat_handoff=*/true,
   };
   return spec;
 }

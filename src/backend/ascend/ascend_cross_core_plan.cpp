@@ -26,7 +26,6 @@ const AscendCrossCoreSpec& GetAscend910CrossCoreSpec() {
       /*supports_local_pipe_depth=*/true,
       /*c2v_consumer_ring_uses_transport_slots=*/false,
       /*requires_split_load_tpop_workaround=*/true,
-      /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/false,
   };
   return spec;
 }
@@ -40,7 +39,6 @@ const AscendCrossCoreSpec& GetAscend950CrossCoreSpec() {
       /*supports_local_pipe_depth=*/false,
       /*c2v_consumer_ring_uses_transport_slots=*/true,
       /*requires_split_load_tpop_workaround=*/false,
-      /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/true,
   };
   return spec;
 }

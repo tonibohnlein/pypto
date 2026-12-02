@@ -211,7 +211,6 @@ void TestCrossCore(const pypto::backend::Backend& backend, bool is_910) {
   assert(handler.SupportsLocalPipeDepth() == cc.supports_local_pipe_depth);
   assert(cc.requires_split_load_tpop_workaround == is_910);
   assert(handler.RequiresSplitLoadTpopWorkaround() == cc.requires_split_load_tpop_workaround);
-  assert(cc.rejects_mixed_bf16_nz_vec_to_mat_assemble == !is_910);
   assert(cc.c2v_consumer_ring_uses_transport_slots == !is_910);
 
   const int slots = pypto::backend::GetAscendC2VConsumerRingSlotCount(cc, 7, 3);
@@ -463,6 +462,8 @@ int main() {
     TestTargetSpec(Backend950::Instance(), GetAscend950TargetSpec(), "950", "a5", "a5", "a5sim", false);
     assert(Backend910::Instance().GetExtension<AscendLayoutSpec>() == &GetAscend910LayoutSpec());
     assert(Backend950::Instance().GetExtension<AscendLayoutSpec>() == &GetAscend950LayoutSpec());
+    assert(!GetAscend910LayoutSpec().supports_vec_to_mat_handoff);
+    assert(GetAscend950LayoutSpec().supports_vec_to_mat_handoff);
   } catch (const std::exception& error) {
     std::cerr << "Backend extension test failed: " << error.what() << '\n';
     return 1;

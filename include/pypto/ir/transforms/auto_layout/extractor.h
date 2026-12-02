@@ -125,6 +125,7 @@ struct OrchCallAnalysis {
 struct LayoutWritebackBindings {
   struct Site {
     std::unordered_map<const Var*, std::string> value_names;
+    std::unordered_map<const Call*, std::string> standalone_handoffs;
     size_t begin = 0;
     size_t end = 0;  // Half-open range in LayoutProblemInstance::operations.
   };

@@ -12,8 +12,22 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_LAYOUT_SPEC_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_LAYOUT_SPEC_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+
+#include "pypto/backend/common/vec_to_mat_handoff.h"
+#include "pypto/core/dtype.h"
+
+namespace pypto::ir {
+class Call;
+class Expr;
+class MakeTuple;
+class Span;
+class TileType;
+enum class CompactMode;
+}  // namespace pypto::ir
 
 namespace pypto::backend {
 
@@ -49,6 +63,37 @@ struct VecBroadcastCosts {
   double cycles_per_row;
 };
 
+enum class VecToMatProtocol { AivInsert, MixedFifo };
+
+struct VecToMatRepackCosts {
+  DataType dtype;
+  int64_t rows;
+  int64_t columns;
+  std::optional<double> plain_nz_repack;
+  std::optional<double> row_plus_one_repack;
+};
+
+struct VecToMatInsertCosts {
+  VecToMatProtocol protocol;
+  DataType dtype;
+  int64_t rows;
+  int64_t columns;
+  int64_t parent_rows;
+  int64_t parent_columns;
+  int64_t row_offset;
+  int64_t col_offset;
+  std::optional<double> direct_nd_insert;
+  std::optional<double> plain_nz_insert;
+  std::optional<double> row_plus_one_insert;
+};
+
+struct VecToMatCostTable {
+  const VecToMatRepackCosts* repacks = nullptr;
+  size_t num_repacks = 0;
+  const VecToMatInsertCosts* inserts = nullptr;
+  size_t num_inserts = 0;
+};
+
 struct AscendLayoutSpec {
   NzMatLoadEncoding nz_mat_load_encoding = NzMatLoadEncoding::Gap16;
   GmToMatCostModel gm_to_mat_costs{};
@@ -58,7 +103,33 @@ struct AscendLayoutSpec {
   std::optional<VecBroadcastCosts> vec_broadcast_costs = VecBroadcastCosts{4.0, 0.5};
   /// Include the L0 drain's fixed cost and narrow-row floor in Acc-to-ND estimates.
   bool models_acc_to_nd_drain_overhead = false;
+  /// Native AIV MTE3 insert into a canonical NZ Mat tile.
+  bool supports_vec_to_mat_handoff = false;
+  /// Exact, measured per-instruction prices. Missing geometry retains the
+  /// target's existing handoff lowering.
+  VecToMatCostTable vec_to_mat_costs = {};
 };
+
+/// The AIV-only FP16/BF16 insertion family handled by native MTE3. Callers
+/// separately enforce core placement, in-place Mat storage and source alignment.
+[[nodiscard]] bool IsNativeVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
+                                           const ir::TileType& target);
+
+/// Classify the current source layout and insertion window. RepackNZ requires
+/// a separate Vec allocation before insertion, with identical logical extents.
+[[nodiscard]] VecToMatHandoff ClassifyVecToMatHandoff(const AscendLayoutSpec& spec,
+                                                      const ir::TileType& source, const ir::TileType& target,
+                                                      const ir::MakeTuple& offsets);
+
+/// The pinned A5 unsplit V2C pipe derives its Mat slot dimensions from the Vec
+/// box. The paired Mat pop must use that same full box and canonical NZ order.
+[[nodiscard]] VecToMatHandoff ClassifyVecToMatFifoHandoff(const AscendLayoutSpec& spec,
+                                                          const ir::TileType& source,
+                                                          const ir::TileType& target);
+
+/// Repack a full 16-bit ND source into a separate Vec NZ allocation.
+[[nodiscard]] std::shared_ptr<const ir::Call> BuildVecToMatRepack(
+    const std::shared_ptr<const ir::Expr>& source, ir::CompactMode compact, const ir::Span& span);
 
 /// Conservative standalone layout rules when no device target is configured.
 inline constexpr AscendLayoutSpec kUnconfiguredAscendLayoutSpec{};

@@ -18,20 +18,121 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <utility>
 
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/serialization/deserializer.h"
+#include "pypto/ir/serialization/serializer.h"
 #include "pypto/ir/transforms/auto_layout/extractor.h"
 #include "pypto/ir/transforms/auto_layout/solver.h"
 #include "pypto/ir/transforms/auto_layout/writer.h"
+#include "pypto/ir/transforms/base/visitor.h"
 
 namespace al = pypto::ir::auto_layout;
 
+namespace {
+
+namespace ir = pypto::ir;
+using pypto::backend::VecToMatProtocol;
+
+class CheckForcedHandoffs : public ir::IRVisitor {
+ public:
+  CheckForcedHandoffs(VecToMatProtocol protocol, const al::LayoutSpec& source_layout)
+      : insert_(protocol == VecToMatProtocol::AivInsert), source_layout_(source_layout) {}
+
+  void Check(const ir::ProgramPtr& program, bool before_writeback = false) {
+    before_writeback_ = before_writeback;
+    for (const auto& [_, function] : program->functions_) {
+      if (function->func_type_ == (insert_ ? ir::FunctionType::AIV : ir::FunctionType::InCore)) {
+        VisitStmt(function->body_);
+      }
+    }
+    if (count_ == 0)
+      throw pypto::ValueError("Input contains no Vec-to-Mat handoff for the requested protocol");
+  }
+
+ private:
+  void VisitExpr_(const ir::CallPtr& call) override {
+    if (ir::IsOp(call, insert_ ? "tile.assemble" : "tile.move")) {
+      const auto source = ir::As<ir::TileType>(call->args_.at(insert_ ? 1 : 0)->GetType());
+      const auto target = ir::As<ir::TileType>(call->GetType());
+      if (source && source->GetMemorySpace() == ir::MemorySpace::Vec && target &&
+          target->GetMemorySpace() == ir::MemorySpace::Mat) {
+        ++count_;
+        const bool marked = call->GetAttr<bool>(pypto::backend::kVecToMatSourceSelectedAttr);
+        if (before_writeback_ && marked) {
+          throw pypto::ValueError("Input must precede AutoLayout Vec-to-Mat route selection");
+        }
+        if (!before_writeback_ && (!marked || al::EffectiveTileLayout(source) != source_layout_)) {
+          throw pypto::ValueError("Forced Vec-to-Mat layout is unavailable for a handoff in this program");
+        }
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+  bool insert_;
+  bool before_writeback_ = false;
+  al::LayoutSpec source_layout_;
+  size_t count_ = 0;
+};
+
+int ForceVecToMat(int argc, char** argv) {
+  if (argc != 6) {
+    std::cerr << "Usage: auto_layout_solver force-vec-to-mat <input.msgpack> <output.msgpack> "
+                 "<aiv-insert|mixed-fifo> <direct|plain|row-plus-one>\n";
+    return 2;
+  }
+  try {
+    const std::string protocol_name = argv[4];
+    if (protocol_name != "aiv-insert" && protocol_name != "mixed-fifo") {
+      throw pypto::ValueError("Unknown Vec-to-Mat protocol: " + protocol_name);
+    }
+    const auto protocol =
+        protocol_name == "aiv-insert" ? VecToMatProtocol::AivInsert : VecToMatProtocol::MixedFifo;
+    const std::string route = argv[5];
+    al::LayoutSpec layout;
+    if (route == "direct") {
+      layout = al::LayoutSpec::RowMajorFlat();
+    } else if (route == "plain") {
+      layout = al::LayoutSpec::FractalNZ();
+    } else if (route == "row-plus-one") {
+      layout = al::LayoutSpec::FractalNZRowPlusOne();
+    } else {
+      throw pypto::ValueError("Unknown Vec-to-Mat route: " + route);
+    }
+    const auto program =
+        std::dynamic_pointer_cast<const ir::Program>(ir::serialization::DeserializeFromFile(argv[2]));
+    if (!program) throw pypto::ValueError("Expected serialized Program");
+    CheckForcedHandoffs(protocol, layout).Check(program, /*before_writeback=*/true);
+    pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend950);
+    al::LayoutCostModel model;
+    model.vec_to_mat_force = {protocol, layout};
+    al::LayoutWritebackBindings bindings;
+    const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+    const auto result = al::SolveAutoLayout(instance);
+    const auto rewritten =
+        al::detail::ApplySolvedLayout(instance, std::move(bindings), result.WritebackAssignment());
+    CheckForcedHandoffs(protocol, layout).Check(rewritten);
+    ir::serialization::SerializeToFile(rewritten, argv[3]);
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 2;
+  }
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string(argv[1]) == "force-vec-to-mat") return ForceVecToMat(argc, argv);
   using pypto::backend::BackendType;
   BackendType target = BackendType::Ascend910;
   bool dump_costs = false;
