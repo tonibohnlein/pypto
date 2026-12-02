@@ -33,6 +33,7 @@
 #include "src/ir/transforms/utils/physical_sync_replay.h"
 #include "src/ir/transforms/utils/sync_coordinate_eval.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
+#include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 
 namespace pypto::ir::sync {
@@ -114,6 +115,7 @@ struct RegionOp {
   Step step{};
   uint32_t candidate = 0;
   ClosedPrefixCommandSite original_command;
+  const IfStmt* original_choice = nullptr;
   uint32_t first_visit_candidates = 0;
   bool may_skip = false;
   bool at_most_one = false;
@@ -374,6 +376,7 @@ class RegionalProgram {
     }
     RegionOp choice;
     choice.kind = RegionOp::Kind::Choice;
+    choice.original_choice = branch.get();
     if (!Read(branch->then_body_, choice.body, depth)) return false;
     Restore(incoming);
     if (branch->else_body_ && !Read(*branch->else_body_, choice.alternative, depth)) return false;
@@ -469,8 +472,7 @@ class RegionalProgram {
       return ReadRepeatedLoop(loop, region, body_depth, start, first_visit, false, count == 1);
     }
     if (ack_prover_ && ack_prover_->HasSafeNonnegativeLoopBounds(loop.get())) {
-      return ReadRepeatedLoop(loop, region, body_depth, start, 0,
-                              !ack_prover_->IsPositiveTrip(loop.get()),
+      return ReadRepeatedLoop(loop, region, body_depth, start, 0, !ack_prover_->IsPositiveTrip(loop.get()),
                               ack_prover_->IsAtMostOneTrip(loop.get()));
     }
     if (fact == loops_.end()) {
@@ -573,8 +575,8 @@ using States = std::vector<PlanPair>;
 
 class RegionalProof {
  public:
-  RegionalProof(uint32_t removed, uint32_t removed_on_first_visit)
-      : removed_(removed), removed_on_first_visit_(removed_on_first_visit) {}
+  RegionalProof(uint32_t removed, uint32_t removed_on_first_visit, const IfStmt* taken = nullptr)
+      : removed_(removed), removed_on_first_visit_(removed_on_first_visit), taken_(taken) {}
   RegionalProof(uint32_t removed, const ReassignedIds& reassigned)
       : removed_(removed), removed_on_first_visit_(0), reassigned_(&reassigned) {}
   explicit RegionalProof(const std::map<ClosedPrefixCommandSite, size_t>& original_pairs)
@@ -590,6 +592,7 @@ class RegionalProof {
 
  private:
   uint32_t removed_, removed_on_first_visit_;
+  const IfStmt* taken_ = nullptr;
   const ReassignedIds* reassigned_ = nullptr;
   const std::map<ClosedPrefixCommandSite, size_t>* original_pairs_ = nullptr;
   size_t work_ = 0;
@@ -690,6 +693,7 @@ class RegionalProof {
   };
 
   bool Join(const RegionOp& choice, States& states, uint32_t first_visits) {
+    if (taken_ && choice.original_choice == taken_) return Transfer(choice.body, states, first_visits);
     auto alternate = states;
     if (!Transfer(choice.body, states, first_visits) ||
         !Transfer(choice.alternative, alternate, first_visits)) {
@@ -732,7 +736,14 @@ class RemoveHandoffCommands : public SyncStatementMutator {
   size_t RemovedSites() const { return removed_sites_; }
   size_t ReassignedSites() const { return reassigned_sites_; }
   size_t GuardedSites() const { return guarded_sites_; }
-  size_t GuardNodes() const { return guards_ * kFirstVisitGuardNodes; }
+  size_t GuardNodes() const { return guards_ * kFirstVisitGuardNodes + exit_guard_nodes_; }
+  // Commands are dropped on the proved exit only. Keep their original order
+  // and literal bank assignments when that exit was skipped.
+  void GuardOnSkippedExit(uint32_t mask, const ExprPtr& condition, size_t nodes) {
+    exit_mask_ = mask;
+    skipped_exit_ = MakeNot(condition, condition->span_);
+    exit_guard_size_ = nodes + 3;  // if, sequence, negation
+  }
   std::map<const ForStmt*, const ForStmt*> rewritten_loops;
 
  protected:
@@ -763,6 +774,22 @@ class RemoveHandoffCommands : public SyncStatementMutator {
     const auto flush = [&]() {
       if (recurring.empty()) return;
       const auto& span = recurring.front()->span_;
+      if (exit_mask_) {
+        std::vector<StmtPtr> specialized;
+        for (size_t i = 0; i < recurring.size();) {
+          if (!(bits_.at({recurring[i].get(), 0}) & exit_mask_)) {
+            specialized.push_back(recurring[i++]);
+            continue;
+          }
+          const size_t begin = i++;
+          while (i < recurring.size() && (bits_.at({recurring[i].get(), 0}) & exit_mask_)) ++i;
+          std::vector<StmtPtr> skipped(recurring.begin() + begin, recurring.begin() + i);
+          specialized.push_back(std::make_shared<IfStmt>(skipped_exit_, SeqStmts::Flatten(skipped, span),
+                                                         std::nullopt, std::vector<VarPtr>{}, span));
+          exit_guard_nodes_ += exit_guard_size_;
+        }
+        recurring = std::move(specialized);
+      }
       const auto guard = MakeNe(guarded_parent->loop_var_, guarded_parent->start_, span);
       preserved.push_back(std::make_shared<IfStmt>(guard,
                                                    std::make_shared<SeqStmts>(std::move(recurring), span),
@@ -806,7 +833,51 @@ class RemoveHandoffCommands : public SyncStatementMutator {
   size_t reassigned_sites_ = 0;
   size_t guarded_sites_ = 0;
   size_t guards_ = 0;
+  uint32_t exit_mask_ = 0;
+  ExprPtr skipped_exit_;
+  size_t exit_guard_nodes_ = 0, exit_guard_size_ = 0;
 };
+
+struct InvariantExit {
+  const IfStmt* branch;
+  uint32_t recurring_candidates;
+  size_t predicate_nodes;
+};
+
+// Reusing the exit condition at the next entry requires the same truth value
+// on every visit, including the first. Only invocation-ready definitions
+// dominating a top-level repeated region may contribute to that condition.
+std::optional<InvariantExit> FindInvariantExit(const FunctionPtr& function, const SeqStmtsPtr& body,
+                                               const std::map<const ForStmt*, HandoffLoop>& loops,
+                                               const std::map<const ForStmt*, uint32_t>& visit_candidates,
+                                               uint32_t first_only) {
+  constexpr size_t kPredicateBudget = 16;
+  std::set<const Var*> ready;
+  for (const auto& param : function->params_) ready.insert(param.get());
+  for (const auto& stmt : body->stmts_) {
+    size_t remaining = kPredicateBudget;
+    if (const auto assign = As<AssignStmt>(stmt)) {
+      if (IsReadySyncPredicate(assign->value_, ready, remaining, true)) ready.insert(assign->var_.get());
+      continue;
+    }
+    const auto loop = As<ForStmt>(stmt);
+    if (!loop) continue;
+    const auto fact = loops.find(loop.get());
+    if (fact == loops.end()) continue;
+    const auto phases = visit_candidates.find(fact->second.original);
+    if (phases == visit_candidates.end()) continue;
+    const auto local = phases->second & first_only;
+    const auto seq = As<SeqStmts>(loop->body_);
+    if (!local || !seq || seq->stmts_.empty()) continue;
+    auto last = seq->stmts_.rbegin();
+    if (As<YieldStmt>(*last)) ++last;
+    if (last == seq->stmts_.rend()) continue;
+    const auto exit = As<IfStmt>(*last);
+    if (!exit || !IsReadySyncPredicate(exit->condition_, ready, remaining)) continue;
+    return InvariantExit{exit.get(), local, kPredicateBudget - remaining};
+  }
+  return std::nullopt;
+}
 
 struct ForwardPair {
   ClosedPrefixSitePair sites;
@@ -1053,7 +1124,7 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   // Try removing the full handoff and all-but-one before greedy removal.
   // Redundant services can depend on each other as a group.
   const auto all = eligible;
-  const auto accepts = [&](uint32_t mask, uint32_t first = 0) {
+  const auto accepts = [&](uint32_t mask, uint32_t first = 0, const IfStmt* taken = nullptr) {
     if ((mask | first) & ~eligible) {
       return false;
     }
@@ -1063,7 +1134,7 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
     }
     // The optional leaf route needs a literal SET and WAIT ownership marker.
     return removed_pairs < result.set_sites && removed_pairs < result.wait_sites &&
-           RegionalProof(mask, first).Accepts(program.region, serial);
+           RegionalProof(mask, first, taken).Accepts(program.region, serial);
   };
   auto removed = static_cast<uint32_t>(all);
   if (!accepts(removed)) {
@@ -1112,6 +1183,29 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
     }
   }
   RemoveHandoffCommands rewrite(bits, removed, guarded);
+  // A terminal branch controlled by invocation-invariant SSA has the same
+  // outcome on every visit. The existing reduction covers the skipped case.
+  // Re-query the taken exit, retaining the cold entry and every event check.
+  // Spend at most one extra bounded set of subset queries per invocation.
+  if (first_only && guard_budget) {
+    if (const auto exit = FindInvariantExit(result.function, body, loops, visit_candidates, first_only)) {
+      const auto local = exit->recurring_candidates;
+      auto mask = local;
+      if (!accepts(removed | mask, first_only, exit->branch)) {
+        mask = 0;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+          const auto bit = uint32_t{1} << i;
+          if ((local & bit) && accepts(removed | mask | bit, first_only, exit->branch)) mask |= bit;
+        }
+      }
+      const size_t nodes = exit->predicate_nodes;
+      // At most one new branch per unit; adjacent units share a branch.
+      size_t groups = 0;
+      for (size_t i = 0; i < candidates.size(); ++i) groups += (mask >> i) & 1;
+      if (mask && groups * (nodes + 3) <= guard_budget * kFirstVisitGuardNodes)
+        rewrite.GuardOnSkippedExit(mask, exit->branch->condition_, nodes);
+    }
+  }
   auto reduced_body = rewrite.VisitStmt(body);
   if (rewrite.RemovedSites() != 2 * removed_pairs + removed_barriers ||
       rewrite.GuardedSites() != guarded.size() || rewrite.GuardNodes() > guard_node_limit ||

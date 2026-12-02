@@ -13,6 +13,7 @@
 #define SRC_IR_TRANSFORMS_UTILS_SYNC_SCALAR_READINESS_H_
 
 #include <functional>
+#include <set>
 #include <unordered_set>
 #include <vector>
 
@@ -22,6 +23,49 @@
 #include "pypto/ir/type.h"
 
 namespace pypto::ir::sync {
+// A bounded, total integer or boolean expression over already available SSA values.
+inline bool IsSyncPredicateScalar(const ExprPtr& value) {
+  const auto type = As<ScalarType>(value->GetType());
+  return type && (type->dtype_ == DataType::BOOL || type->dtype_ == DataType::INDEX || type->dtype_.IsInt());
+}
+
+inline bool IsReadySyncPredicate(const ExprPtr& value, const std::set<const Var*>& ready, size_t& remaining,
+                                 bool defined_value = false) {
+  if (!value || !remaining) {
+    return false;
+  }
+  --remaining;
+  if (!IsSyncPredicateScalar(value)) {
+    return false;
+  }
+  if (const auto variable = AsVarLike(value)) {
+    return ready.count(variable.get()) != 0;
+  }
+  if (As<ConstInt>(value) || As<ConstBool>(value)) {
+    return true;
+  }
+  if (const auto negation = As<Not>(value)) {
+    return IsReadySyncPredicate(negation->operand_, ready, remaining, defined_value);
+  }
+  if (const auto cast = As<Cast>(value)) {
+    return IsReadySyncPredicate(cast->operand_, ready, remaining, defined_value);
+  }
+  const auto binary = As<BinaryExpr>(value);
+  if (!binary) return false;
+  const auto divisor = As<ConstInt>(binary->right_);
+  const bool fixed_division = (As<FloorDiv>(value) || As<FloorMod>(value)) && divisor && divisor->value_ > 0;
+  // Arithmetic in an earlier SSA definition has already executed. Retain
+  // inline arithmetic guards and definitions with an unproved divisor.
+  const bool ready_arithmetic = defined_value && (As<Add>(value) || As<Sub>(value) || As<Mul>(value) ||
+                                                  As<Min>(value) || As<Max>(value) || fixed_division);
+  if (!As<Eq>(value) && !As<Ne>(value) && !As<Lt>(value) && !As<Le>(value) && !As<Gt>(value) &&
+      !As<Ge>(value) && !As<And>(value) && !As<Or>(value) && !ready_arithmetic) {
+    return false;
+  }
+  return IsReadySyncPredicate(binary->left_, ready, remaining, defined_value) &&
+         IsReadySyncPredicate(binary->right_, ready, remaining, defined_value);
+}
+
 // Enumerate operands whose readiness suffices for this non-variable expression.
 template <typename Visit>
 void VisitSyncScalarOperands(const ExprPtr& current, Visit visit) {

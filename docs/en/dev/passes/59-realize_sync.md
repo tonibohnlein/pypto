@@ -289,7 +289,12 @@ concrete coordinates to resolve phase guards and keep directional event IDs
 distinct. Removing generated entry commands requires equal payload prefixes
 at every issue, consumption before every republication and no live flags at
 exit. If a service is needed on a backedge but first-visit removal passes the
-same checks, its commands execute only after the first iteration. Unsupported
+same checks, its commands execute only after the first iteration. When a repeated
+region ends in a branch on an invocation-invariant scalar, the planner can also
+replay the taken exit separately. The next entry skips each handoff that this
+exit already satisfies. If the exit was skipped, the entry keeps the original
+event IDs and command order. Conditions that depend on the visit remain subject
+to the full backedge proof. Unsupported
 native effects, control or proof limits retain the original handoff.
 
 For A2/A3 FP32 row broadcast with a contiguous column carrier, the native

@@ -30,6 +30,7 @@
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "src/ir/transforms/utils/regional_sync_handoff.h"
+#include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 
 namespace pypto::ir::sync {
@@ -49,7 +50,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
                           const ClosedPrefixUniformArms* requested = nullptr)
       : target_(target), overlay_(overlay), requested_(requested) {
     for (const auto& parameter : function->params_) {
-      if (IsIntegerScalar(parameter)) {
+      if (IsSyncPredicateScalar(parameter)) {
         ready_.insert(parameter.get());
       }
     }
@@ -82,7 +83,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& statement) override {
-    if (!IsIntegerScalar(statement->var_)) {
+    if (!IsSyncPredicateScalar(statement->var_)) {
       return statement;
     }
     // A comparison on a payload result may still impose readiness before
@@ -296,48 +297,11 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
            a->GetKwarg<std::string>("core_type", "") == b->GetKwarg<std::string>("core_type", "");
   }
 
-  static bool IsIntegerScalar(const ExprPtr& value) {
-    const auto type = As<ScalarType>(value->GetType());
-    return type &&
-           (type->dtype_ == DataType::BOOL || type->dtype_ == DataType::INDEX || type->dtype_.IsInt());
-  }
-
   bool TotalPredicate(const ExprPtr& value, size_t& remaining, bool defined_value = false) {
-    if (!value || !remaining) {
-      return false;
-    }
-    --remaining;
-    ++inspected_expressions_;
-    if (!IsIntegerScalar(value)) {
-      return false;
-    }
-    if (const auto variable = AsVarLike(value)) {
-      return ready_.count(variable.get()) != 0;
-    }
-    if (As<ConstInt>(value) || As<ConstBool>(value)) {
-      return true;
-    }
-    if (const auto negation = As<Not>(value)) {
-      return TotalPredicate(negation->operand_, remaining, defined_value);
-    }
-    if (const auto cast = As<Cast>(value)) {
-      return TotalPredicate(cast->operand_, remaining, defined_value);
-    }
-    const auto binary = As<BinaryExpr>(value);
-    if (!binary) return false;
-    const auto divisor = As<ConstInt>(binary->right_);
-    const bool fixed_division =
-        (As<FloorDiv>(value) || As<FloorMod>(value)) && divisor && divisor->value_ > 0;
-    // Arithmetic in an earlier SSA definition has already executed. Retain
-    // inline arithmetic guards and definitions with an unproved divisor.
-    const bool ready_arithmetic =
-        defined_value && (As<Add>(value) || As<Sub>(value) || As<Mul>(value) || fixed_division);
-    if (!As<Eq>(value) && !As<Ne>(value) && !As<Lt>(value) && !As<Le>(value) && !As<Gt>(value) &&
-        !As<Ge>(value) && !As<And>(value) && !As<Or>(value) && !ready_arithmetic) {
-      return false;
-    }
-    return TotalPredicate(binary->left_, remaining, defined_value) &&
-           TotalPredicate(binary->right_, remaining, defined_value);
+    const size_t before = remaining;
+    const bool ready = IsReadySyncPredicate(value, ready_, remaining, defined_value);
+    inspected_expressions_ += before - remaining;
+    return ready;
   }
 };
 

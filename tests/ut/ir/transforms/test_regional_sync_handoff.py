@@ -317,6 +317,69 @@ def test_one_retained_child_distinguishes_cold_and_recurring_entries(skip_altern
         assert bool(after.reuses) == (executed > 1)
 
 
+@pytest.mark.parametrize("invariant", [True, False])
+def test_guarded_exit_relay_at_repeated_child_entry(invariant):
+    original = vec_fixture(operation="buffer.abs")
+    span = original.span
+    *allocations, load, _, compute, _, store, terminal = sequence_stmts(original.body)
+    source, consumer, output = ir.PipeType.MTE2, ir.PipeType.V, ir.PipeType.MTE3
+    index = ir.ScalarType(ir.DataType.INDEX)
+    visits, active, visit, inner = (ir.Var(n, index, span) for n in ("visits", "active", "visit", "inner"))
+    condition = ir.Gt(active if invariant else visit, ci(0), ir.DataType.BOOL, span)
+    services = Services()
+    child = ir.ForStmt(
+        inner,
+        ci(0),
+        ci(1),
+        ci(1),
+        [],
+        ir.SeqStmts([load, ir.YieldStmt([], span)], span),
+        [],
+        span,
+        attrs={"pypto.closed_sync_child": 1},
+    )
+    # When the exit relay runs, the next load already observes the store.
+    # Otherwise the recurring entry must still release the same local bytes.
+    body = [
+        *services.closed(output, source),
+        child,
+        *services.closed(source, consumer),
+        compute,
+        *services.closed(consumer, output),
+        store,
+        ir.IfStmt(condition, ir.SeqStmts(services.closed(output, source), span), None, [], span),
+        ir.YieldStmt([], span),
+    ]
+    stop = ir.FloorMod(visits, ci(1024), ir.DataType.INDEX, span)
+    loop = ir.ForStmt(visit, ci(0), stop, ci(1), [], ir.SeqStmts(body, span), [], span)
+    params = list(zip(original.params, original.param_directions, strict=True))
+    logical = ir.Function(
+        original.name,
+        [*params, (visits, ir.ParamDirection.In), (active, ir.ParamDirection.In)],
+        original.return_types,
+        ir.SeqStmts([*allocations, loop, terminal], span),
+        span,
+        type=original.func_type,
+        attrs={"autosync_analysis_policy": "conservative_prefix"},
+        ir_stage=original.ir_stage,
+    )
+    with passes.PassContext([], autosync_policy="conservative_prefix"):
+        baseline = testing.lower_sync_schedule(logical)["function"]
+        physical = next(
+            iter(passes.lower_sync()(ir.Program([logical], "ExitRelay", span)).functions.values())
+        )
+    assert physical.attrs["pypto_autosync"]
+    for count in (0, 1, 4):
+        for taken in (0, 1):
+            before, after = check_closed_commands(
+                baseline, physical, {len(params): count, len(params) + 1: taken}, compare_commands=False
+            )
+            savings = len(before.publications) - len(after.publications)
+            # The old entry also contained a reverse ACK eliminated on every visit.
+            recurring_omissions = max(0, count - 1) if invariant and taken else 0
+            assert savings == count + min(1, count) + recurring_omissions
+
+
 def test_unknown_inner_stride_cannot_inherit_outer_first_visit():
     original = vec_fixture(operation="buffer.abs")
     span = original.span
