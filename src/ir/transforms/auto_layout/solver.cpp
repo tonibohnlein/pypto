@@ -610,14 +610,69 @@ bool FitsVecCapacity(int64_t occupied, uint64_t capacity, uint64_t extra) {
   return used <= capacity && extra <= capacity - used;
 }
 
+void ReleaseRepackedSources(const LayoutProblemInstance& instance, const LayoutAssignment& assignment,
+                            const VecMemoryRegion& region,
+                            const std::unordered_map<std::string, LayoutSpec>& produced,
+                            std::vector<int64_t>& pressure) {
+  if (region.allocation_definitions.empty()) return;
+  std::unordered_map<std::string, size_t> last_use = region.other_uses;
+  std::unordered_set<std::string> repacked;
+  for (size_t i = 0; i < region.operation_positions.size(); ++i) {
+    const auto& op = instance.operations[region.first_operation + i];
+    const auto selected = assignment.op_configs.find(op.op_id);
+    for (size_t slot = 0; slot < op.inputs.size(); ++slot) {
+      const auto& name = op.inputs[slot];
+      if (!region.allocation_definitions.count(name)) continue;
+      size_t use = region.operation_positions[i];
+      if (selected != assignment.op_configs.end() && selected->second.vec_to_mat_source == slot) {
+        const auto& config = selected->second;
+        const auto& value = instance.values.at(name);
+        const auto production = produced.find(name);
+        const auto source = production == produced.end() ? value.current_layout : production->second;
+        const auto& required = config.input_layouts.at(slot);
+        if (required.IsVecToMatNz() && instance.cost_model.GetVecConversionStorage(value, source, required)) {
+          // The shared TMOV is the remaining read of the original buffer.
+          use = region.copy_positions.at(name);
+          repacked.insert(name);
+        }
+      }
+      auto& last = last_use[name];
+      last = std::max(last, use);
+    }
+  }
+  if (repacked.empty()) return;
+  for (const auto& [_, bases] : region.backings) {
+    for (const auto& base : bases) repacked.erase(base);
+  }
+  std::vector<int64_t> released(pressure.size() + 1, 0);
+  for (const auto& name : repacked) {
+    const size_t original_last = region.last_uses.at(name);
+    const size_t updated_last =
+        region.EffectiveLastUse(region.allocation_definitions.at(name), last_use.at(name));
+    if (updated_last >= original_last) continue;
+    const auto& value = instance.values.at(name);
+    const auto bytes = value.PhysicalVecByteSize(value.current_layout);
+    released.at(updated_last + 1) += bytes;
+    released.at(original_last + 1) -= bytes;
+  }
+  int64_t free_bytes = 0;
+  for (size_t i = 0; i < pressure.size(); ++i) {
+    free_bytes += released[i];
+    pressure[i] -= free_bytes;
+  }
+}
+
 VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& instance,
                                               const LayoutAssignment& assignment) {
   VecCapacityConflicts conflicts;
   if (instance.vec_memory_regions.empty()) return conflicts;
   std::unordered_map<std::string, LayoutSpec> produced;
+  bool has_handoff = false;
   for (const auto& op : instance.operations) {
     const auto config = assignment.op_configs.find(op.op_id);
-    if (config != assignment.op_configs.end()) produced.emplace(op.output, config->second.output_layout);
+    if (config == assignment.op_configs.end()) continue;
+    has_handoff |= config->second.vec_to_mat_source.has_value();
+    produced.emplace(op.output, config->second.output_layout);
   }
   for (const auto& region : instance.vec_memory_regions) {
     if (region.operation_positions.empty()) continue;
@@ -628,6 +683,7 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
     std::map<std::pair<std::string, LayoutSpec>, size_t> copy_by_demand;
     std::vector<VecCopy> copies;
     auto original = region.original_bytes;
+    if (has_handoff) ReleaseRepackedSources(instance, assignment, region, produced, original);
     for (size_t i = 0; i < region.operation_positions.size(); ++i) {
       const auto& op = instance.operations[region.first_operation + i];
       auto selected = assignment.op_configs.find(op.op_id);
@@ -2157,25 +2213,24 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
 
   values_.resize(ordered_names.size());
   value_by_name_.reserve(ordered_names.size() * 2);
+  const auto append_layout = [](ValueInfo& info, const LayoutSpec& layout) {
+    if (info.FindLayoutIndex(layout) >= 0) return;
+    // Each consumer set is a uint64_t mask. Check before building a mask
+    // so a layout index of 64 can never reach a left shift.
+    if (info.layouts.size() == std::numeric_limits<uint64_t>::digits) {
+      throw pypto::ValueError("Value '" + info.name + "' exceeds 64 candidate layouts");
+    }
+    info.layouts.push_back(layout);
+  };
   for (ValueId v = 0; v < static_cast<ValueId>(ordered_names.size()); ++v) {
     const std::string& name = ordered_names[v];
     value_by_name_[name] = v;
     const ValueNode& node = instance_.values.at(name);
     ValueInfo& info = values_[v];
     info.name = name;
-    auto append_layout = [&](const LayoutSpec& lay) {
-      if (info.FindLayoutIndex(lay) < 0) {
-        // Each consumer set is a uint64_t mask. Check before building a mask
-        // so a layout index of 64 can never reach a left shift.
-        if (info.layouts.size() == std::numeric_limits<uint64_t>::digits) {
-          throw pypto::ValueError("Value '" + name + "' exceeds 64 candidate layouts");
-        }
-        info.layouts.push_back(lay);
-      }
-    };
-    append_layout(node.current_layout);
+    append_layout(info, node.current_layout);
     for (const auto& lay : node.admissible_layouts) {
-      append_layout(lay);
+      append_layout(info, lay);
     }
   }
 
@@ -2257,7 +2312,16 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
         }
       };
       for (size_t i = 0; i < op.inputs.size(); ++i) {
-        check_admissible(op.inputs[i], cfg.input_layouts[i]);
+        const auto& value = instance_.values.at(op.inputs[i]);
+        const auto& layout = cfg.input_layouts[i];
+        if (cfg.vec_to_mat_source == i &&
+            instance_.cost_model.GetVecConversionStorage(value, value.current_layout, layout)) {
+          // A handoff may request a physical copy that the producer cannot
+          // emit itself. Index it only as a conversion demand.
+          append_layout(values_[input_ids[i]], layout);
+        } else {
+          check_admissible(op.inputs[i], layout);
+        }
       }
       check_admissible(op.output, cfg.output_layout);
 

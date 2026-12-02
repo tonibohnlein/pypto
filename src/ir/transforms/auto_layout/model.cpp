@@ -12,6 +12,7 @@
 #include "pypto/ir/transforms/auto_layout/model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -35,6 +36,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/storage_size.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -118,7 +120,7 @@ std::string LayoutSpec::ShortName() const {
     return "acc_nz_1024";
   }
   if (fractal == 512 && blayout == TileLayout::col_major && slayout == TileLayout::row_major) {
-    return "fractal_nz";
+    return compact == CompactMode::row_plus_one ? "fractal_nz_row_plus_one" : "fractal_nz";
   }
   if (fractal == 512 && blayout == TileLayout::row_major && slayout == TileLayout::col_major) {
     return "fractal_zn";
@@ -138,7 +140,8 @@ bool LayoutSpec::operator==(const LayoutSpec& other) const {
   if (kind == Kind::kTensor) {
     return tensor_layout == other.tensor_layout;
   }
-  return blayout == other.blayout && slayout == other.slayout && fractal == other.fractal && tag == other.tag;
+  return blayout == other.blayout && slayout == other.slayout && fractal == other.fractal &&
+         tag == other.tag && compact == other.compact;
 }
 
 bool LayoutSpec::operator<(const LayoutSpec& other) const {
@@ -148,8 +151,8 @@ bool LayoutSpec::operator<(const LayoutSpec& other) const {
   if (kind == Kind::kTensor) {
     return static_cast<int>(tensor_layout) < static_cast<int>(other.tensor_layout);
   }
-  return std::tie(blayout, slayout, fractal, tag) <
-         std::tie(other.blayout, other.slayout, other.fractal, other.tag);
+  return std::tie(blayout, slayout, fractal, tag, compact) <
+         std::tie(other.blayout, other.slayout, other.fractal, other.tag, other.compact);
 }
 
 size_t LayoutSpecHash::operator()(const LayoutSpec& spec) const noexcept {
@@ -161,6 +164,7 @@ size_t LayoutSpecHash::operator()(const LayoutSpec& spec) const noexcept {
     HashCombine(seed, std::hash<int>{}(static_cast<int>(spec.slayout)));
     HashCombine(seed, std::hash<int32_t>{}(spec.fractal));
     HashCombine(seed, std::hash<std::string>{}(spec.tag));
+    HashCombine(seed, std::hash<int>{}(static_cast<int>(spec.compact)));
   }
   return seed;
 }
@@ -254,11 +258,22 @@ int64_t ValueNode::ByteSize() const {
   return elements * bytes_per_element;
 }
 
+int64_t ValueNode::PhysicalVecByteSize(const LayoutSpec& layout) const {
+  if (layout.compact != CompactMode::row_plus_one) return ByteSize();
+  INTERNAL_CHECK(shape.size() == 2 && shape[0] > 0 && shape[1] > 0)
+      << "Invalid RowPlusOne Vec NZ storage for '" << name << "'";
+  const auto bytes = utils::VecRowPlusOnePhysicalBytes(shape[0], shape[1], dtype);
+  CHECK(bytes && *bytes <= std::numeric_limits<int64_t>::max())
+      << "RowPlusOne Vec storage size exceeds int64_t for '" << name << "'";
+  return static_cast<int64_t>(*bytes);
+}
+
 bool OperatorConfig::operator==(const OperatorConfig& other) const {
   return op_id == other.op_id && op_name == other.op_name && input_layouts == other.input_layouts &&
          output_layout == other.output_layout && op_cost_cycles == other.op_cost_cycles &&
          notes == other.notes && local_vec_conversions == other.local_vec_conversions &&
-         local_vec_load_layout == other.local_vec_load_layout && issue_cycles == other.issue_cycles;
+         local_vec_load_layout == other.local_vec_load_layout &&
+         vec_to_mat_source == other.vec_to_mat_source && issue_cycles == other.issue_cycles;
 }
 
 double OperatorConfig::RepeatedCost(int64_t invocations, double effective_invocations) const {
@@ -272,7 +287,76 @@ LayoutSpec OperatorConfig::ExecutionInputLayout(size_t index) const {
   return conversion != local_vec_conversions.end() ? conversion->second : input_layouts.at(index);
 }
 
+bool LayoutCostModel::PlansVecToMat(backend::VecToMatProtocol protocol) const {
+  return vec_to_mat_force
+             ? layout_spec_->supports_vec_to_mat_handoff && vec_to_mat_force->protocol == protocol
+             : HasVecToMatPrices();
+}
+
+bool LayoutCostModel::HasVecToMatPrices() const {
+  return layout_spec_->supports_vec_to_mat_handoff &&
+         (vec_to_mat_override ? !vec_to_mat_override->inserts.empty()
+                              : layout_spec_->vec_to_mat_costs.num_inserts != 0);
+}
+
+const backend::VecToMatInsertCosts* LayoutCostModel::FindVecToMatInsertCosts(
+    backend::VecToMatProtocol protocol, const ValueNode& source, const ValueNode& target, int64_t row_offset,
+    int64_t col_offset) const {
+  if (!HasVecToMatPrices() || source.shape.size() != 2 || target.shape.size() != 2) return nullptr;
+  auto table = layout_spec_->vec_to_mat_costs;
+  if (vec_to_mat_override) {
+    table.inserts = vec_to_mat_override->inserts.data();
+    table.num_inserts = vec_to_mat_override->inserts.size();
+  }
+  for (size_t i = 0; i < table.num_inserts; ++i) {
+    const auto& row = table.inserts[i];
+    if (row.protocol == protocol && row.dtype == source.dtype && row.rows == source.shape[0] &&
+        row.columns == source.shape[1] && row.parent_rows == target.shape[0] &&
+        row.parent_columns == target.shape[1] && row.row_offset == row_offset &&
+        row.col_offset == col_offset) {
+      return &row;
+    }
+  }
+  return nullptr;
+}
+
+std::optional<double> LayoutCostModel::FindVecToMatRepackCost(const ValueNode& source,
+                                                              const LayoutSpec& target) const {
+  if (!layout_spec_->supports_vec_to_mat_handoff || source.shape.size() != 2) return std::nullopt;
+  auto table = layout_spec_->vec_to_mat_costs;
+  if (vec_to_mat_override) {
+    table.repacks = vec_to_mat_override->repacks.data();
+    table.num_repacks = vec_to_mat_override->repacks.size();
+  }
+  for (size_t i = 0; i < table.num_repacks; ++i) {
+    const auto& row = table.repacks[i];
+    if (row.dtype == source.dtype && row.rows == source.shape[0] && row.columns == source.shape[1]) {
+      return target.compact == CompactMode::row_plus_one ? row.row_plus_one_repack : row.plain_nz_repack;
+    }
+  }
+  return std::nullopt;
+}
+
 void LayoutCostModel::ValidateUseHorizon() const {
+  if (vec_to_mat_force) {
+    CHECK(vec_to_mat_force->source == LayoutSpec::RowMajorFlat() || vec_to_mat_force->source.IsVecToMatNz())
+        << "Forced Vec-to-Mat source must be ND, plain NZ, or RowPlusOne NZ";
+  }
+  if (vec_to_mat_override) {
+    const auto validate = [](const std::optional<double>& cycles) {
+      CHECK(!cycles || (std::isfinite(*cycles) && *cycles >= 0))
+          << "Vec-to-Mat calibration cycles must be nonnegative and finite";
+    };
+    for (const auto& row : vec_to_mat_override->repacks) {
+      validate(row.plain_nz_repack);
+      validate(row.row_plus_one_repack);
+    }
+    for (const auto& row : vec_to_mat_override->inserts) {
+      validate(row.direct_nd_insert);
+      validate(row.plain_nz_insert);
+      validate(row.row_plus_one_insert);
+    }
+  }
   if (expected_uses < 1) throw pypto::ValueError("AutoLayout expected_uses must be positive");
   if (steady_state && expected_uses != 1) {
     throw pypto::ValueError("AutoLayout steady_state requires expected_uses=1");
@@ -563,7 +647,14 @@ std::optional<VecConversionStorage> LayoutCostModel::GetVecConversionStorage(
   if (val_node.is_strided_subview && !SupportsStridedVecRelayout()) {
     return std::nullopt;
   }
-  if (src_layout == LayoutSpec::FractalNZ() || dst_layout == LayoutSpec::FractalNZ()) {
+  if (layout_spec_->supports_vec_to_mat_handoff && val_node.allows_vec_to_mat_repack &&
+      src_layout == LayoutSpec::RowMajorFlat() && dst_layout.IsVecToMatNz() && val_node.has_dense_vec_span &&
+      !val_node.is_strided_subview && !val_node.is_vec_slice &&
+      (val_node.dtype == DataType::FP16 || val_node.dtype == DataType::BF16) && val_node.shape.size() == 2 &&
+      IsNzCompatibleShape(val_node.shape, val_node.dtype)) {
+    return VecConversionStorage{static_cast<uint64_t>(val_node.PhysicalVecByteSize(dst_layout)), 0};
+  }
+  if (src_layout.IsVecToMatNz() || dst_layout.IsVecToMatNz()) {
     return std::nullopt;
   }
   if (IsFlatVecTransposePair(src_layout, dst_layout)) {
@@ -595,7 +686,9 @@ bool LayoutCostModel::SupportsVecTileConversion(const ValueNode& val_node, const
                 std::make_pair(src_layout, dst_layout)) != val_node.blocked_vec_conversions.end()) {
     return false;
   }
-  if (!val_node.vec_conversion_headroom) return true;
+  // A shared handoff copy can end the original source's lifetime before
+  // later uses. Only the assignment-specific timeline knows that pressure.
+  if (dst_layout.IsVecToMatNz() || !val_node.vec_conversion_headroom) return true;
   const auto headroom = *val_node.vec_conversion_headroom;
   return storage->destination_bytes <= headroom &&
          storage->scratch_bytes <= headroom - storage->destination_bytes;
@@ -619,6 +712,11 @@ double LayoutCostModel::EstimateConversionCost(const ValueNode& val_node, const 
       const int c0 = C0Elements(val_node.dtype);
       return vec_row_expand_issue_cycles + static_cast<double>(rows * c0) / vec_elements_per_cycle +
              EstimateVbrcbCost(rows);
+    }
+    if (dst_layout.IsVecToMatNz()) {
+      // A forced compiler probe compares no handoff routes.
+      if (vec_to_mat_force && vec_to_mat_force->source == dst_layout) return 0.0;
+      return FindVecToMatRepackCost(val_node, dst_layout).value_or(vec_unsupported_conversion_cycles);
     }
     // TTRANS reads the original tile and writes its transposed copy. The
     // companion transpose view simply reinterprets the same allocation.

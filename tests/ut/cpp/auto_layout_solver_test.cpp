@@ -1056,6 +1056,72 @@ void TestSeedComparesPositiveSingleAndFanoutGains() {
   }
 }
 
+void TestVecToMatFanoutAndPhysicalFootprint() {
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto plain = al::LayoutSpec::FractalNZ();
+  const auto compact = al::LayoutSpec::FractalNZRowPlusOne();
+  al::LayoutProblemInstance instance;
+  instance.cost_model.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
+  instance.cost_model.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{
+      {{DataType::FP16, 16, 16, 8, 10}, {DataType::FP16, 32, 32, 8, 10}}, {}};
+  auto source = MakeValue("source", std::nullopt, MemorySpace::Vec, false, false, {row});
+  source.allows_vec_to_mat_repack = true;
+  instance.AddValue(source);
+  for (int i = 0; i < 3; ++i) {
+    const std::string id = "insert" + std::to_string(i);
+    instance.AddValue(MakeValue(id, id, MemorySpace::Mat, false, false, {plain}));
+    instance.operations.push_back(MakeOp(id, {"source"}, id,
+                                         {{{row}, plain, 6}, {{plain}, plain, 2}, {{compact}, plain, 1}}, 1,
+                                         "tile.assemble"));
+    for (auto& config : instance.operations.back().configs) config.vec_to_mat_source = 0;
+  }
+  const auto exact = al::SolveTreewidthDP(instance);
+  RequireNear(exact.TotalCostCycles(), BruteForceExactBest(instance), 1e-9,
+              "Vec-to-Mat choices must match brute force");
+  RequireNear(exact.TotalCostCycles(), 13.0, 1e-9, "Three inserts and one compact repack");
+  Require(exact.conversions.size() == 1 && exact.conversions.front().target_layout == compact &&
+              exact.conversions.front().consumer_op_ids.size() == 3,
+          "A fan-out must share one physical Vec repack");
+
+  source.shape = {32, 32};
+  instance.AddValue(source);
+  Require(instance.cost_model.GetVecConversionStorage(source, row, plain)->destination_bytes == 2048 &&
+              instance.cost_model.GetVecConversionStorage(source, row, compact)->destination_bytes == 2112,
+          "Each of the two compact panels reserves a 32-byte padding row");
+  al::LayoutCostModel a2a3;
+  a2a3.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend910));
+  Require(!a2a3.GetVecConversionStorage(source, row, plain) &&
+              !a2a3.GetVecConversionStorage(source, row, compact),
+          "A2/A3 cannot use A5 repacking");
+
+  // A 32-column handoff has only NZ routes. The allocation must overlap the
+  // original 2048-byte source at TMOV, then remain live through the last insert.
+  for (auto& op : instance.operations) {
+    op.configs.erase(op.configs.begin());
+  }
+  al::VecMemoryRegion region{};
+  region.operation_positions = {2, 3, 4};
+  region.original_bytes = {2048, 2048, 2048, 2048, 2048};
+  region.copy_positions.emplace("source", 1);
+  region.allocation_definitions.emplace("source", 0);
+  region.last_uses.emplace("source", 4);
+  region.capacity = 4160;
+  instance.vec_memory_regions.push_back(region);
+  Require(al::CheckVecConversionCapacity(instance, exact.Assignment()).empty(),
+          "Compact NZ fits exactly with its source at 4160 bytes");
+  instance.vec_memory_regions.front().capacity = 4159;
+  Require(al::CheckVecConversionCapacity(instance, exact.Assignment()).size() == 1,
+          "Reducing capacity by one byte rules out compact NZ");
+  const auto repaired = al::SolveTreewidthDP(instance);
+  Require(repaired.writeback_issues.empty() && repaired.conversions.size() == 1 &&
+              repaired.conversions.front().target_layout == plain,
+          "Capacity repair must retain plain NZ as the legal route");
+  instance.vec_memory_regions.front().capacity = 4096;
+  instance.vec_memory_regions.front().original_bytes.back() += 2048;
+  Require(al::CheckVecConversionCapacity(instance, repaired.Assignment()).empty(),
+          "After the repack, the original source dies and a later tile can reuse its bytes");
+}
+
 void TestCapacityRepairOfExplicitTranspose() {
   const auto row = al::LayoutSpec::RowMajorFlat();
   const auto col = al::LayoutSpec::ColMajorFlat();
@@ -1800,6 +1866,7 @@ int main() {
     TestFMRestartsAtLateFanout();
     TestFMPolishesRetainedPrefix();
     TestCapacityRepairOfExplicitTranspose();
+    TestVecToMatFanoutAndPhysicalFootprint();
     TestUphillFanoutMovesAndRollsBackAtomically();
     TestFMReusesShrinkingFanoutGain();
     TestFanoutBlockChangesSourceAndDemandTogether();

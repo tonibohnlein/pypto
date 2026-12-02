@@ -17,8 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -30,11 +30,13 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -183,6 +185,9 @@ std::vector<ExprPtr> ExpectedRepairedResultShape(const TileTypePtr& result_tile_
 
 class BackendLayoutRepairMutator : public IRMutator {
  public:
+  BackendLayoutRepairMutator(const backend::Backend& backend, bool explicit_aiv)
+      : backend_(backend), explicit_aiv_(explicit_aiv) {}
+
   std::string NextTempName(const std::string& base, const std::vector<std::string>& qualifiers) {
     return auto_name::BuildName(auto_name::GetBaseName(base), qualifiers, "tmp",
                                 static_cast<int>(temp_var_id_++));
@@ -194,7 +199,13 @@ class BackendLayoutRepairMutator : public IRMutator {
       return IRMutator::VisitStmt_(op);
     }
 
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+    if (auto repair = RepackVecToMatSource(call, op->var_->name_hint_)) {
+      auto replacement = MutableCopy(op);
+      replacement->value_ = repair->second;
+      return MakeSeqOrSingle({repair->first, replacement}, op->span_);
+    }
+
+    auto* layout_spec = backend_.GetTileLayoutSpec(call->op_->name_);
     auto result_tile_type = As<TileType>(op->var_->GetType());
     if (!layout_spec || !NeedsRepair(call, result_tile_type, *layout_spec)) {
       return IRMutator::VisitStmt_(op);
@@ -300,7 +311,13 @@ class BackendLayoutRepairMutator : public IRMutator {
       return IRMutator::VisitStmt_(op);
     }
 
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+    if (auto repair = RepackVecToMatSource(call, "assemble")) {
+      auto replacement = MutableCopy(op);
+      replacement->expr_ = repair->second;
+      return MakeSeqOrSingle({repair->first, replacement}, op->span_);
+    }
+
+    auto* layout_spec = backend_.GetTileLayoutSpec(call->op_->name_);
     if (!layout_spec || !NeedsInputRepair(call, *layout_spec)) {
       return IRMutator::VisitStmt_(op);
     }
@@ -342,6 +359,36 @@ class BackendLayoutRepairMutator : public IRMutator {
   }
 
  private:
+  std::optional<std::pair<AssignStmtPtr, CallPtr>> RepackVecToMatSource(const CallPtr& call,
+                                                                        const std::string& name) {
+    if (!explicit_aiv_ || !IsOp(call, "tile.assemble") || call->args_.size() != 3) {
+      return std::nullopt;
+    }
+    const auto* spec = backend_.GetExtension<backend::AscendLayoutSpec>();
+    auto source = As<TileType>(call->args_[1]->GetType());
+    auto target = As<TileType>(call->args_[0]->GetType());
+    auto offsets = As<MakeTuple>(call->args_[2]);
+    if (!spec || !source || !target || !offsets ||
+        backend::ClassifyVecToMatHandoff(*spec, *source, *target, *offsets) !=
+            backend::VecToMatHandoff::RepackNZ) {
+      return std::nullopt;
+    }
+
+    // Wide ND rows do not share the Mat tile's NZ panel order. The Vec
+    // move performs the permutation before MTE3 copies the separate buffer.
+    auto move = backend::BuildVecToMatRepack(call->args_[1], CompactMode::null, call->span_);
+    auto var = std::make_shared<Var>(NextTempName(name, {"nz"}), move->GetType(), call->span_);
+    auto args = call->args_;
+    args[1] = var;
+    // Repacking changes only the source storage. The assembled result's
+    // logical type and the call's other compiler metadata remain valid.
+    auto rewritten = std::make_shared<Call>(call->op_, std::move(args), call->kwargs_, call->attrs_,
+                                            call->GetType(), call->span_);
+    return std::make_pair(std::make_shared<AssignStmt>(var, move, call->span_), rewritten);
+  }
+
+  const backend::Backend& backend_;
+  bool explicit_aiv_;
   size_t temp_var_id_ = 0;
 };
 
@@ -349,11 +396,12 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
   if (!IsInCoreType(func->func_type_)) {
     return func;
   }
-  if (!backend::BackendConfig::IsConfigured()) {
+  const auto* backend = PassContext::Current()->TryGetBackend();
+  if (!backend) {
     return func;
   }
 
-  BackendLayoutRepairMutator mutator;
+  BackendLayoutRepairMutator mutator(*backend, func->func_type_ == FunctionType::AIV);
   auto new_body = mutator.VisitStmt(func->body_);
   if (new_body.get() == func->body_.get()) {
     return func;

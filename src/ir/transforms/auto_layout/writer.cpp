@@ -66,6 +66,7 @@ constexpr const char* kOpTileLoad = "tile.load";
 constexpr const char* kOpTileStore = "tile.store";
 constexpr const char* kOpTileSlice = "tile.slice";
 constexpr const char* kOpTileMove = "tile.move";
+constexpr const char* kOpTileAssemble = "tile.assemble";
 constexpr const char* kOpTileTransposeView = "tile.transpose_view";
 constexpr const char* kOpTileTranspose = "tile.transpose";
 constexpr const char* kOpTileFull = "tile.full";
@@ -970,10 +971,16 @@ class LayoutAssignmentWriter : public IRMutator {
   }
 
   StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
-    if (auto call = As<Call>(op->expr_); IsOp(call, kOpTileStore)) {
-      const auto cfg = standalone_store_cfgs_.find(op.get());
-      const OperatorConfig* cfg_ptr = cfg == standalone_store_cfgs_.end() ? nullptr : &cfg->second.at(0);
-      auto [store_call, pre_stmts, nz_src] = RewriteTileStore(call, cfg_ptr, op->span_);
+    auto call = As<Call>(op->expr_);
+    const auto cfg = standalone_op_cfgs_.find(op.get());
+    const OperatorConfig* config = cfg == standalone_op_cfgs_.end() ? nullptr : &cfg->second.at(0);
+    if (config && config->vec_to_mat_source) {
+      std::vector<StmtPtr> setup;
+      auto value = RewriteVecToMatCall(call, *config, setup);
+      return WithVecOperandSetup(std::move(setup), std::make_shared<EvalStmt>(value, op->span_), op->span_);
+    }
+    if (IsOp(call, kOpTileStore)) {
+      auto [store_call, pre_stmts, nz_src] = RewriteTileStore(call, config, op->span_);
       (void)nz_src;
       if (store_call.get() == call.get() && pre_stmts.empty()) {
         return op;
@@ -989,8 +996,8 @@ class LayoutAssignmentWriter : public IRMutator {
   }
 
   StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
-    const auto configs = standalone_store_cfgs_.find(op.get());
-    if (configs == standalone_store_cfgs_.end()) return IRMutator::VisitStmt_(op);
+    const auto configs = standalone_op_cfgs_.find(op.get());
+    if (configs == standalone_op_cfgs_.end()) return IRMutator::VisitStmt_(op);
     std::vector<ExprPtr> values;
     std::vector<StmtPtr> prefix;
     size_t materialized = 0;
@@ -999,9 +1006,14 @@ class LayoutAssignmentWriter : public IRMutator {
       const auto& old = op->value_[i];
       const auto cfg = configs->second.find(i);
       std::vector<StmtPtr> setup;
-      auto value = cfg == configs->second.end()
-                       ? VisitExpr(old)
-                       : RewriteStoredResult(As<Call>(old), &cfg->second, "returned", op->span_, setup);
+      ExprPtr value;
+      if (cfg == configs->second.end()) {
+        value = VisitExpr(old);
+      } else if (cfg->second.vec_to_mat_source) {
+        value = RewriteVecToMatCall(As<Call>(old), cfg->second, setup);
+      } else {
+        value = RewriteStoredResult(As<Call>(old), &cfg->second, "returned", op->span_, setup);
+      }
       changed |= value != old;
       if (!setup.empty()) {
         // Preserve left-to-right return evaluation before a later NZ store
@@ -1062,6 +1074,13 @@ class LayoutAssignmentWriter : public IRMutator {
       if (prefix.empty()) return assign;
       prefix.push_back(std::move(assign));
       return std::make_shared<SeqStmts>(std::move(prefix), op->span_);
+    }
+
+    if (cfg && cfg->vec_to_mat_source) {
+      std::vector<StmtPtr> setup;
+      auto value = RewriteVecToMatCall(rhs, *cfg, setup);
+      auto assignment = FinishVecAssign(op->var_, std::move(value), std::nullopt, op->span_, op);
+      return WithVecOperandSetup(std::move(setup), std::move(assignment), op->span_);
     }
 
     if (IsOp(rhs, kOpTileMove) && As<TileType>(op->var_->GetType())) {
@@ -1444,12 +1463,13 @@ class LayoutAssignmentWriter : public IRMutator {
   void ClearPrescanState() {
     assign_op_cfg_.clear();
     if_join_cfgs_.clear();
-    standalone_store_cfgs_.clear();
+    standalone_op_cfgs_.clear();
     vec_prod_lay_.clear();
     vec_alias_roots_.clear();
     vec_loop_inits_.clear();
     vec_slices_.clear();
     vec_demanded_.clear();
+    vec_repack_demands_.clear();
     vec_conv_vars_.clear();
     vec_logical_shapes_.clear();
     orig_tile_shapes_.clear();
@@ -1690,8 +1710,9 @@ class LayoutAssignmentWriter : public IRMutator {
       }
     }
     auto prod_it = vec_prod_lay_.find(tile_var);
+    const bool planned_repack = vec_repack_demands_.count({tile_var, req_lay}) != 0;
     if (prod_it == vec_prod_lay_.end() || prod_it->second == req_lay ||
-        prod_it->second == LayoutSpec::FractalNZ() || req_lay == LayoutSpec::FractalNZ()) {
+        (!planned_repack && (prod_it->second.IsVecToMatNz() || req_lay.IsVecToMatNz()))) {
       return;
     }
     auto& demanded = vec_demanded_[tile_var];
@@ -1713,7 +1734,7 @@ class LayoutAssignmentWriter : public IRMutator {
     if (lhs_var) {
       assign_op_cfg_.emplace(lhs_var.get(), cfg);
     } else {
-      standalone_store_cfgs_[stmt.get()].emplace(result_index, cfg);
+      standalone_op_cfgs_[stmt.get()].emplace(result_index, cfg);
     }
     if (!lhs_var) {
       return;
@@ -1737,6 +1758,15 @@ class LayoutAssignmentWriter : public IRMutator {
   }
 
   void RecordPrescanCallDemands(const CallPtr& rhs, const VarPtr& lhs_var, const OperatorConfig& cfg) {
+    if (cfg.vec_to_mat_source) {
+      const auto slot = *cfg.vec_to_mat_source;
+      const auto operands = detail::TileOperands(rhs);
+      const auto& source = operands.at(slot).second;
+      const auto& required = cfg.input_layouts[slot];
+      if (required.IsVecToMatNz()) vec_repack_demands_.emplace(VecAliasRoot(source.get()), required);
+      RecordVecDemand(source, required);
+      return;
+    }
     if (IsOp(rhs, kOpTileLoad) && !rhs->args_.empty()) {
       if (auto gm_var = AsVarLike(rhs->args_[0]);
           gm_var && !UsesBlockedNzCoordinates(gm_var->GetType()) && lhs_var &&
@@ -1849,6 +1879,9 @@ class LayoutAssignmentWriter : public IRMutator {
             dst == site.value_names.end() || dst->second != modeled_dst) {
           return nullptr;
         }
+      } else if (name == kOpTileAssemble && !output) {
+        const auto it = site.standalone_handoffs.find(call.get());
+        if (it == site.standalone_handoffs.end() || it->second != op.op_id) return nullptr;
       } else if (output) {
         auto it = site.value_names.find(output.get());
         if (it == site.value_names.end() || it->second != op.output) return nullptr;
@@ -2077,12 +2110,12 @@ class LayoutAssignmentWriter : public IRMutator {
         }
         return;
       } else if (auto es = As<EvalStmt>(stmt)) {
-        if (auto c = As<Call>(es->expr_); IsOp(c, kOpTileStore)) {
+        if (auto c = As<Call>(es->expr_); IsOp(c, kOpTileStore) || IsOp(c, kOpTileAssemble)) {
           handle_call(stmt, c, nullptr);
         }
       } else if (auto rs = As<ReturnStmt>(stmt)) {
         for (size_t i = 0; i < rs->value_.size(); ++i) {
-          if (auto c = As<Call>(rs->value_[i]); IsOp(c, kOpTileStore)) {
+          if (auto c = As<Call>(rs->value_[i]); IsOp(c, kOpTileStore) || IsOp(c, kOpTileAssemble)) {
             handle_call(stmt, c, nullptr, i);
           }
         }
@@ -2176,7 +2209,7 @@ class LayoutAssignmentWriter : public IRMutator {
                                                             const LayoutSpec& prod_lay,
                                                             const LayoutSpec& target_lay,
                                                             const std::vector<int64_t>& orig_shape,
-                                                            const Span& span) {
+                                                            const Span& span, bool vec_to_mat = false) {
     // A null key denotes a private read of mutable storage. Its contents are
     // specific to this use and must never be entered in the SSA copy cache.
     if (orig_var) {
@@ -2194,6 +2227,14 @@ class LayoutAssignmentWriter : public IRMutator {
 
     std::vector<StmtPtr> stmts;
     const std::string base_name = detail::CleanName(src_var->name_hint_);
+
+    if (vec_to_mat && prod_lay == LayoutSpec::RowMajorFlat() && target_lay.IsVecToMatNz()) {
+      auto move = backend::BuildVecToMatRepack(src_var, target_lay.compact, span);
+      auto result = std::make_shared<Var>(base_name + "_" + target_lay.ShortName(), move->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(result, std::move(move), span));
+      if (orig_var) vec_conv_vars_.emplace(std::make_pair(orig_var, target_lay), result);
+      return {result, std::move(stmts)};
+    }
 
     if (target_lay == LayoutSpec::RowBcastFlat()) {
       if (prod_lay != LayoutSpec::ColMajorFlat()) return {src_var, {}};
@@ -2246,7 +2287,9 @@ class LayoutAssignmentWriter : public IRMutator {
     }
     std::vector<StmtPtr> stmts;
     for (const auto& target_lay : dem_it->second) {
-      auto [conv, extra] = EmitVecConversion(orig_var, prod_var, prod_lay, target_lay, *orig_shape, span);
+      const bool vec_to_mat = vec_repack_demands_.count({orig_var, target_lay}) != 0;
+      auto [conv, extra] =
+          EmitVecConversion(orig_var, prod_var, prod_lay, target_lay, *orig_shape, span, vec_to_mat);
       (void)conv;
       stmts.insert(stmts.end(), std::make_move_iterator(extra.begin()), std::make_move_iterator(extra.end()));
     }
@@ -2274,10 +2317,31 @@ class LayoutAssignmentWriter : public IRMutator {
     const auto shape = type ? detail::StaticShape(type->shape_) : std::nullopt;
     INTERNAL_CHECK_SPAN(shape && EffectiveTileLayout(type) == backing_layout, span)
         << "Mutable Vec read does not have its modeled backing layout";
-    auto [copy, setup] = EmitVecConversion(nullptr, source, backing_layout, target, *shape, span);
+    auto [copy, setup] = EmitVecConversion(nullptr, source, backing_layout, target, *shape, span,
+                                           cfg.vec_to_mat_source == index);
     INTERNAL_CHECK_SPAN(!setup.empty(), span) << "Could not materialize the modeled mutable Vec read";
     prefix.insert(prefix.end(), std::make_move_iterator(setup.begin()), std::make_move_iterator(setup.end()));
     return copy;
+  }
+
+  CallPtr RewriteVecToMatCall(const CallPtr& call, const OperatorConfig& config,
+                              std::vector<StmtPtr>& setup) {
+    const size_t slot = *config.vec_to_mat_source;
+    const auto operands = detail::TileOperands(call);
+    const auto& [argument, original] = operands.at(slot);
+    auto source = GetVecOperand(original, config.input_layouts.at(slot), config, slot, call->span_, setup);
+    const auto type = As<TileType>(source->GetType());
+    INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == config.ExecutionInputLayout(slot), call->span_)
+        << "Vec-to-Mat handoff did not receive its selected source layout";
+    auto args = call->args_;
+    for (size_t index = 0; index < args.size(); ++index) {
+      args[index] = index == argument ? source : VisitExpr(args[index]);
+    }
+    auto attrs = ReplaceOrInsertKwarg(call->attrs_, backend::kVecToMatSourceSelectedAttr, true);
+    // The Mat result keeps its original descriptor and backing. Only the
+    // source operand changes, and mixed expansion inspects its real Vec type.
+    auto rebuilt = CreateOpCallWithAttrs(call->op_->name_, args, call->kwargs_, attrs, call->span_);
+    return WithCallType(rebuilt, RemapTypeViaVisitor(call->GetType()));
   }
 
   static StmtPtr WithVecOperandSetup(std::vector<StmtPtr> setup, StmtPtr statement, const Span& span) {
@@ -2888,12 +2952,13 @@ class LayoutAssignmentWriter : public IRMutator {
   // Per-function prescan state.
   std::unordered_map<const Var*, OperatorConfig> assign_op_cfg_;
   std::unordered_map<const IfStmt*, std::unordered_map<size_t, OperatorConfig>> if_join_cfgs_;
-  std::unordered_map<const Stmt*, std::unordered_map<size_t, OperatorConfig>> standalone_store_cfgs_;
+  std::unordered_map<const Stmt*, std::unordered_map<size_t, OperatorConfig>> standalone_op_cfgs_;
   std::unordered_map<const Var*, LayoutSpec> vec_prod_lay_;
   std::unordered_map<const Var*, const Var*> vec_alias_roots_;
   std::unordered_set<const Var*> vec_loop_inits_;
   std::unordered_set<const Var*> vec_slices_;
   std::unordered_map<const Var*, std::vector<LayoutSpec>> vec_demanded_;
+  std::unordered_set<std::pair<const Var*, LayoutSpec>, LayoutSpecKeyHash> vec_repack_demands_;
   std::unordered_map<std::pair<const Var*, LayoutSpec>, VarPtr, LayoutSpecKeyHash> vec_conv_vars_;
   std::unordered_map<const Var*, std::vector<int64_t>> vec_logical_shapes_;
   std::unordered_map<const Var*, std::vector<int64_t>> orig_tile_shapes_;

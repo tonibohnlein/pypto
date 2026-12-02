@@ -596,12 +596,22 @@ class PTOCodegen : public CodegenBase {
   /// FIXPIPE moves and NZ stores read the live Acc descriptor. Its valid
   /// shape must agree with the source handle at the writeback.
   void RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span);
+  /// Require all live valid-column updates of this BF16 NZ insert source to
+  /// remain multiples of 16 and fit the destination window. Checked after the whole function is emitted so
+  /// aliases, branches, and loop backedges cannot evade the requirement.
+  void RequireNZInsertSourceAlignment(const std::string& ssa_name, int64_t max_cols, const ir::Span& span);
+  void RequireDirectNDHandoffSource(const ir::ExprPtr& source, const ir::Span& span);
+  void RequireFullHandoffSource(const std::string& ssa_name, const ir::TileType& type, const ir::Span& span,
+                                bool synthesized_repack);
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
   /// This does not grant user-facing mutation of arbitrary derived views.
   void RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe = -1);
   /// Model returning a VF-borrowed slot on PIPE_V for PTOAS dependency insertion.
   void EmitVFC2VRelease(const ir::ExprPtr& tile);
-  void RecordExplicitPipeFlag() { fs_.has_explicit_pipe_flags = true; }
+  void RecordExplicitPipeFlag(bool is_static = true) {
+    fs_.has_explicit_pipe_flags = true;
+    fs_.has_static_pipe_flags |= is_static;
+  }
   void RecordManualBufferToken() { fs_.has_manual_buffer_tokens = true; }
   void RecordVecReservation(const std::string& handle, int base, int size) {
     fs_.vec_reservations[handle] = {base, static_cast<int64_t>(base) + size};
@@ -1312,7 +1322,7 @@ class PTOCodegen : public CodegenBase {
       int64_t column_block;
       ir::Span span;
     };
-    std::map<std::string, NZInsertAlignment> nz_insert_sources;
+    std::map<std::string, NZInsertAlignment> nz_insert_alignments;
     // Node zero is function entry. Writes name the emitted descriptor. Empty
     // names are joins with predecessors from both branches or a loop backedge.
     struct ShapeNode {
@@ -1335,6 +1345,21 @@ class PTOCodegen : public CodegenBase {
     size_t shape_position = 0;
     std::vector<WritebackShape> writeback_shapes;
     std::vector<ScaledInsertShape> scaled_insert_shapes;
+    struct NZInsertSource {
+      std::string ssa_name;
+      int64_t max_cols;
+      ir::Span span;
+    };
+    std::vector<NZInsertSource> nz_insert_sources;
+    struct FullHandoffSource {
+      std::string ssa_name;
+      std::pair<int64_t, int64_t> shape;
+      ir::Span span;
+      bool synthesized_repack;
+    };
+    std::vector<FullHandoffSource> full_handoff_sources;
+    // An unknown dimension is represented by -1.
+    std::map<std::string, std::set<std::pair<int64_t, int64_t>>> tile_valid_shape_updates;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
     std::set<std::string> tpop_tile_names;
     struct C2VView {
@@ -1353,6 +1378,7 @@ class PTOCodegen : public CodegenBase {
     std::set<std::string> vf_received_tiles;
     bool has_explicit_pipe_flags = false;
     bool has_manual_buffer_tokens = false;
+    bool has_static_pipe_flags = false;
     /// Subview roots eligible for descriptor initialization, not general mutation.
     /// Cached at emission time independently of full-span storage alias identity.
     std::set<std::string> locally_bound_subview_names;
@@ -1492,10 +1518,13 @@ class PTOCodegen : public CodegenBase {
       loop_update_emptiness.clear();
       inside_repeating_shape_loop = false;
       nz_insert_sources.clear();
+      nz_insert_alignments.clear();
       shape_nodes.assign(1, ShapeNode{});
       shape_position = 0;
       writeback_shapes.clear();
       scaled_insert_shapes.clear();
+      full_handoff_sources.clear();
+      tile_valid_shape_updates.clear();
       tpop_tile_names.clear();
       c2v_views.clear();
       vec_reservations.clear();
@@ -1503,6 +1532,7 @@ class PTOCodegen : public CodegenBase {
       vf_received_tiles.clear();
       has_explicit_pipe_flags = false;
       has_manual_buffer_tokens = false;
+      has_static_pipe_flags = false;
       locally_bound_subview_names.clear();
 
       temp_counter = 0;

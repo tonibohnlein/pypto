@@ -143,9 +143,9 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
 
   const auto& view = *tile_view;
   CHECK((!memory_space || *memory_space == MemorySpace::Vec) &&
-        (dtype == DataType::FP8E4M3FN || dtype == DataType::BF16 || dtype == DataType::FP32) &&
+        (dtype == DataType::FP8E4M3FN || dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32) &&
         view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major && view.fractal == 512)
-      << "RowPlusOne requires a BF16, FP32 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
+      << "RowPlusOne requires an FP16, BF16, FP32 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
   // The native NZ descriptor derives its padded panel pitch from the tile shape.
   CHECK(view.stride.empty()) << "RowPlusOne requires an implicit panel pitch. Omit TileView.stride";
   CHECK(shape.size() == 2) << "RowPlusOne requires a static 2D tile shape";
@@ -157,7 +157,7 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
       << "RowPlusOne requires positive static rows divisible by 16 and columns divisible by " << panel_cols;
   // The native Vec-to-Mat insert addresses panels relative to the full UB tile.
   // A shifted origin would change which row is padding.
-  if ((dtype == DataType::BF16 || dtype == DataType::FP32) && view.start_offset) {
+  if ((dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32) && view.start_offset) {
     const auto origin = As<ConstInt>(view.start_offset);
     CHECK(origin && origin->value_ == 0)
         << DataTypeToString(dtype) << " RowPlusOne requires zero start_offset";

@@ -40,6 +40,7 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
@@ -2040,6 +2041,7 @@ struct UnmodeledVecTile {
   int64_t bytes;
   int64_t conversion_invocations;
   std::optional<std::string> registered_name;
+  size_t execution_domain;
 };
 
 // A projected tuple slot may select several physical allocations across
@@ -2077,6 +2079,9 @@ void RecordVecMemoryRegion(LayoutProblemInstance& instance, VecMemoryRegion regi
     if (op.op_name != "tile.store") record(op.output, position);
   }
   for (const auto& [name, position] : other_uses) record(name, position);
+  const bool track_repack_sources = instance.cost_model.PlansVecToMat(backend::VecToMatProtocol::AivInsert) ||
+                                    instance.cost_model.PlansVecToMat(backend::VecToMatProtocol::MixedFifo);
+  if (track_repack_sources) region.other_uses = other_uses;
   if (first_uses.empty()) return;
   for (const auto& [_, group] : projected_storage) {
     size_t last = 0;
@@ -2131,7 +2136,9 @@ void RecordVecMemoryRegion(LayoutProblemInstance& instance, VecMemoryRegion regi
     const size_t copy = definition == 0 ? 0 : definition + 1;
     region.copy_positions.emplace(name, copy);
     if (region.backings.count(name) == 0) {
-      const int64_t bytes = instance.values.at(name).ByteSize();
+      const auto& value = instance.values.at(name);
+      const int64_t bytes = value.PhysicalVecByteSize(value.current_layout);
+      if (track_repack_sources) region.allocation_definitions.emplace(name, definition);
       original_bytes[definition] += bytes;
       original_bytes[last + 1] -= bytes;
     }
@@ -2146,6 +2153,25 @@ void RecordVecMemoryRegion(LayoutProblemInstance& instance, VecMemoryRegion regi
   region.original_bytes = std::move(original_bytes);
   instance.vec_memory_regions.push_back(std::move(region));
 }
+
+class VecToMatPlacementConstraints : public IRVisitor {
+ public:
+  bool uses_manual_flags = false;
+  bool uses_explicit_split_or_pipe = false;
+
+ private:
+  void VisitExpr_(const CallPtr& call) override {
+    uses_manual_flags |= IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag");
+    uses_explicit_split_or_pipe |=
+        IsOp(call, "system.aic_initialize_pipe") || IsOp(call, "system.aiv_initialize_pipe");
+    IRVisitor::VisitExpr_(call);
+  }
+
+  void VisitStmt_(const SplitAivScopeStmtPtr& stmt) override {
+    uses_explicit_split_or_pipe = true;
+    IRVisitor::VisitStmt_(stmt);
+  }
+};
 
 class PostInferInstanceExtractor {
  public:
@@ -2184,6 +2210,21 @@ class PostInferInstanceExtractor {
         param_steps_(param_steps) {}
 
   void Extract(const FunctionPtr& func, LayoutWritebackBindings* bindings) {
+    const auto* spec = backend_ ? backend_->GetExtension<backend::AscendLayoutSpec>() : nullptr;
+    // Keep the backend's established lowering until the target supplies
+    // prices for competing routes. The test fixture explicitly enables them.
+    using Protocol = backend::VecToMatProtocol;
+    if (spec && (model_.PlansVecToMat(Protocol::AivInsert) || model_.PlansVecToMat(Protocol::MixedFifo))) {
+      VecToMatPlacementConstraints constraints;
+      constraints.VisitStmt(func->body_);
+      can_plan_aiv_insert_ = model_.PlansVecToMat(Protocol::AivInsert) &&
+                             func->func_type_ == FunctionType::AIV && !constraints.uses_manual_flags;
+      const auto split = func->GetSplitMode();
+      can_plan_mixed_fifo_ = model_.PlansVecToMat(Protocol::MixedFifo) &&
+                             func->func_type_ == FunctionType::InCore && !constraints.uses_manual_flags &&
+                             !constraints.uses_explicit_split_or_pipe &&
+                             (!split || *split == SplitMode::None);
+    }
     for (size_t i = 0; i < func->params_.size(); ++i) {
       RegisterGmVar(func->params_[i], true, i);
     }
@@ -2235,6 +2276,7 @@ class PostInferInstanceExtractor {
     if (bindings) {
       auto& site = bindings->sites[tile_prefix_];
       site.value_names = std::move(var_to_name_);
+      site.standalone_handoffs = std::move(standalone_handoffs_);
       site.begin = begin;
       site.end = instance_.operations.size();
     }
@@ -2423,6 +2465,16 @@ class PostInferInstanceExtractor {
       const bool control =
           op.op_name == "control.if_join" || op.op_name == kVecLoopInitOp || op.op_name == kVecLoopYieldOp;
       auto configure = [&](OperatorConfig& cfg) {
+        if (cfg.vec_to_mat_source) {
+          const size_t slot = *cfg.vec_to_mat_source;
+          const auto& input = instance_.values.at(op.inputs[slot]);
+          const auto execution = cfg.ExecutionInputLayout(slot);
+          if (input.is_strided_subview || input.is_vec_slice ||
+              (execution != input.current_layout &&
+               !model_.SupportsVecTileConversion(input, input.current_layout, execution))) {
+            return false;
+          }
+        }
         if (op.op_name == "tile.move" && !op.inputs.empty() && pinned.count(op.inputs.front()) &&
             !model_.IsValidMoveConfig(instance_.values.at(op.inputs.front()), output,
                                       cfg.input_layouts.front(), cfg.output_layout)) {
@@ -3031,6 +3083,9 @@ class PostInferInstanceExtractor {
     node.has_dense_vec_span =
         space == MemorySpace::Vec && detail::VecTransposeGeometry(tile_type).has_dense_vec_span;
     node.is_vec_slice = is_vec_slice;
+    const bool track_conversion_domain =
+        space == MemorySpace::Vec && (can_plan_aiv_insert_ || can_plan_mixed_fifo_);
+    if (track_conversion_domain) vec_definition_domains_.emplace(name, vec_execution_domain_);
     if (space == MemorySpace::Vec && !producer_op_id) {
       node.conversion_invocations = InvocationCount(model_.expected_uses, loop_multiplier_);
       // A generic consumer can introduce an operand whose producer has no layout factor.
@@ -3042,6 +3097,7 @@ class PostInferInstanceExtractor {
           return instance_.FindValue(*tile.registered_name);
         }
         definition = tile.definition;
+        if (track_conversion_domain) vec_definition_domains_.at(name) = tile.execution_domain;
         // Writeback places a shared conversion at the definition, which may
         // execute less often than the consumer that first registers the tile.
         node.conversion_invocations = tile.conversion_invocations;
@@ -3202,6 +3258,99 @@ class PostInferInstanceExtractor {
     AddOperation(std::move(op_node));
   }
 
+  bool AddVecToMatConfigs(OperationNode& op, const CallPtr& call, size_t source_slot,
+                          const VarPtr& source_var, const ValueNode& output,
+                          const MakeTuplePtr& offsets = nullptr) {
+    if (offsets ? !can_plan_aiv_insert_ : !can_plan_mixed_fifo_) return false;
+    const auto source = As<TileType>(source_var->GetType());
+    const auto target = As<TileType>(call->GetType());
+    const auto* spec = backend_->GetExtension<backend::AscendLayoutSpec>();
+    if (!source || !target || !backend::IsNativeVecToMatHandoff(*spec, *source, *target)) return false;
+    auto& value = instance_.values.at(op.inputs[source_slot]);
+    const auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
+    const auto target_view = tile_view_semantics::GetEffectiveTileView(*target);
+    if (value.is_strided_subview || value.is_vec_slice || source_view.start_offset ||
+        !source_view.stride.empty() ||
+        !tile_view_semantics::ShapeExprListsEquivalent(source_view.valid_shape, source->shape_) ||
+        !tile_view_semantics::ShapeExprListsEquivalent(target_view.valid_shape, target->shape_) ||
+        (offsets && !StaticShape(offsets->elements_))) {
+      return false;
+    }
+
+    const auto classify = [&](const TileType& tile) {
+      return offsets ? backend::ClassifyVecToMatHandoff(*spec, tile, *target, *offsets)
+                     : backend::ClassifyVecToMatFifoHandoff(*spec, tile, *target);
+    };
+    using Route = backend::VecToMatHandoff;
+    const auto incumbent = classify(*source);
+    if (incumbent == Route::Unsupported) return false;
+    const auto protocol =
+        offsets ? backend::VecToMatProtocol::AivInsert : backend::VecToMatProtocol::MixedFifo;
+    const auto window = offsets ? StaticShape(offsets->elements_).value() : std::vector<int64_t>{0, 0};
+    const auto* costs = model_.FindVecToMatInsertCosts(protocol, value, output, window[0], window[1]);
+    const auto& force = model_.vec_to_mat_force;
+    if (!costs && !force) return false;
+    const auto insert_cost = [&](const LayoutSpec& layout) -> std::optional<double> {
+      if (force) return force->source == layout ? std::optional<double>(0.0) : std::nullopt;
+      if (layout == LayoutSpec::RowMajorFlat()) return costs->direct_nd_insert;
+      return layout.compact == CompactMode::row_plus_one ? costs->row_plus_one_insert
+                                                         : costs->plain_nz_insert;
+    };
+    // A5 mixed expansion's incumbent adapts all ND producers to plain NZ,
+    // including the one-panel geometry for which direct ND is also legal.
+    const bool uses_plain_repack = incumbent == Route::RepackNZ || (!offsets && incumbent == Route::DirectND);
+    const auto plain = LayoutSpec::FractalNZ();
+    if (!force &&
+        ((uses_plain_repack && (!model_.FindVecToMatRepackCost(value, plain) || !insert_cost(plain))) ||
+         (!uses_plain_repack && !insert_cost(value.current_layout)))) {
+      return false;
+    }
+    auto append = [&](const LayoutSpec& execution, double insert_cost) {
+      std::vector<LayoutSpec> inputs;
+      for (const auto& name : op.inputs) inputs.push_back(instance_.values.at(name).current_layout);
+      inputs[source_slot] = execution;
+      OperatorConfig config{op.op_id,          op.op_name,
+                            std::move(inputs), output.current_layout,
+                            insert_cost,       "Vec-to-Mat " + execution.ShortName()};
+      config.vec_to_mat_source = source_slot;
+      // The shared-copy writer inserts at the definition. A branch- or
+      // loop-local read cannot speculate a repack into its enclosing scope.
+      if (execution != value.current_layout &&
+          vec_definition_domains_.at(value.name) != vec_execution_domain_) {
+        config.input_layouts[source_slot] = value.current_layout;
+        config.local_vec_conversions.emplace_back(source_slot, execution);
+        config.op_cost_cycles += model_.EstimateConversionCost(value, value.current_layout, execution);
+      }
+      op.configs.push_back(std::move(config));
+    };
+
+    const bool direct_nd =
+        incumbent == Route::DirectND && (offsets || HasPackedFifoSource(source_var, *source));
+    if (direct_nd || incumbent == Route::DirectNZ) {
+      if (const auto cost = insert_cost(value.current_layout)) append(value.current_layout, *cost);
+    }
+
+    if (value.current_layout == LayoutSpec::RowMajorFlat()) {
+      for (const auto& layout : {LayoutSpec::FractalNZ(), LayoutSpec::FractalNZRowPlusOne()}) {
+        auto view = source_view;
+        view.blayout = layout.blayout;
+        view.slayout = layout.slayout;
+        view.compact = layout.compact;
+        const TileType repacked(source->shape_, source->dtype_, std::nullopt, view, MemorySpace::Vec);
+        if (classify(repacked) != Route::DirectNZ) continue;
+        value.allows_vec_to_mat_repack = true;
+        if (!model_.SupportsVecTileConversion(value, value.current_layout, layout)) continue;
+        const auto cost = insert_cost(layout);
+        if (cost && (force || model_.FindVecToMatRepackCost(value, layout))) append(layout, *cost);
+      }
+    }
+    if (force) {
+      CHECK_SPAN(!op.configs.empty(), call->span_)
+          << "Forced Vec-to-Mat layout is unavailable for this insertion geometry";
+    }
+    return !op.configs.empty();
+  }
+
   void ExtractMove(const AssignStmtPtr& op, const CallPtr& rhs) {
     if (rhs->args_.empty()) return;
     auto src_arg = AsVarLike(rhs->args_[0]);
@@ -3211,15 +3360,18 @@ class PostInferInstanceExtractor {
     const ValueNode* dst_node = RegisterTileVar(op->var_, op_id, {src_name});
     const ValueNode* src_node = instance_.FindValue(src_name);
     if (!src_node || !dst_node) return;
-    // Cross-space move and extract do not lower private Vec operands.
-    if (dst_node->memory_space != MemorySpace::Vec) vec_storage_inputs_[op_id].insert(0);
-
     OperationNode op_node;
     op_node.op_id = op_id;
     op_node.op_name = rhs->op_->name_;
     op_node.inputs = {src_name};
     op_node.output = dst_node->name;
     op_node.invocations = InvocationCount(model_.expected_uses, loop_multiplier_);
+    if (IsOp(rhs, "tile.move") && AddVecToMatConfigs(op_node, rhs, 0, src_arg, *dst_node)) {
+      AddOperation(std::move(op_node));
+      return;
+    }
+    // Other cross-space moves and extracts do not lower private Vec operands.
+    if (dst_node->memory_space != MemorySpace::Vec) vec_storage_inputs_[op_id].insert(0);
     const bool packed = src_node->dtype.IsPackedFp4() || dst_node->dtype.IsPackedFp4();
     for (const auto& s_lay : src_node->admissible_layouts) {
       if ((s_lay == LayoutSpec::RowBcastFlat() || (!packed && s_lay == LayoutSpec::FractalNZ())) &&
@@ -3525,7 +3677,51 @@ class PostInferInstanceExtractor {
     return *shape != source.shape;
   }
 
+  bool ExtractVecToMatInsert(const CallPtr& call, const VarPtr& result = nullptr) {
+    if (!can_plan_aiv_insert_ || !IsOp(call, "tile.assemble") || call->args_.size() != 3) return false;
+    auto target = AsVarLike(call->args_[0]);
+    auto source = AsVarLike(call->args_[1]);
+    auto offsets = As<MakeTuple>(call->args_[2]);
+    auto source_type = source ? As<TileType>(source->GetType()) : nullptr;
+    auto target_type = target ? As<TileType>(target->GetType()) : nullptr;
+    const auto* spec = backend_->GetExtension<backend::AscendLayoutSpec>();
+    if (!source_type || !target_type || !offsets ||
+        !backend::IsNativeVecToMatHandoff(*spec, *source_type, *target_type)) {
+      return false;
+    }
+    for (const auto& operand : {target, source}) {
+      if (!LookupTileValue(operand.get())) RegisterTileVar(operand, std::nullopt);
+    }
+    const auto* parent = LookupTileValue(target.get());
+    const auto* input = LookupTileValue(source.get());
+    if (!parent || !input) return false;
+
+    const auto id = MakeOpId(result ? result->name_hint_ : "assemble", "tile_assemble");
+    OperationNode op{id,
+                     call->op_->name_,
+                     {parent->name, input->name},
+                     {},
+                     InvocationCount(model_.expected_uses, loop_multiplier_),
+                     {}};
+    if (!AddVecToMatConfigs(op, call, 1, source, *parent, offsets)) return false;
+    if (result) {
+      const auto* output = RegisterTileVar(result, id, op.inputs);
+      if (!output) return false;
+      op.output = output->name;
+    } else {
+      auto synthetic = *parent;
+      synthetic.name = FreshValueName(id + "_result");
+      synthetic.producer_op_id = id;
+      op.output = synthetic.name;
+      instance_.AddValue(std::move(synthetic));
+      standalone_handoffs_.emplace(call.get(), id);
+    }
+    AddOperation(std::move(op));
+    return true;
+  }
+
   void ExtractGenericTileOp(const AssignStmtPtr& op, const CallPtr& rhs) {
+    if (ExtractVecToMatInsert(rhs, op->var_)) return;
     if (!As<TileType>(op->var_->GetType())) return;
     const std::string& op_name = rhs->op_->name_;
 
@@ -3663,7 +3859,33 @@ class PostInferInstanceExtractor {
     implicit_vec_scratch_.emplace_back(position, static_cast<int64_t>(std::min(bytes, capacity)));
   }
 
+  bool HasPackedFifoSource(const VarPtr& var, const TileType& tile) const {
+    if (tile.memref_ && *tile.memref_) {
+      const auto address = As<ConstInt>((*tile.memref_)->byte_offset_);
+      if (!address || address->value_ < 0 || address->value_ % 32 != 0) return false;
+    }
+    return packed_fifo_sources_.count(var.get()) != 0;
+  }
+
+  void RecordPackedFifoSource(const AssignStmtPtr& assign) {
+    if (!can_plan_mixed_fifo_) return;
+    const auto tile = As<TileType>(assign->var_->GetType());
+    if (!tile || tile->GetMemorySpace() != MemorySpace::Vec) return;
+
+    // Match mixed expansion's producer proof. An ordinary SSA alias of a
+    // fresh allocation retains its packing. A view or an unknown producer
+    // can disguise a larger parent pitch behind a one-panel logical shape.
+    if (auto var = AsVarLike(assign->value_)) {
+      if (packed_fifo_sources_.count(var.get())) packed_fifo_sources_.insert(assign->var_.get());
+    } else if (auto call = As<Call>(assign->value_);
+               call && OpRegistry::GetInstance().IsRegistered(call->op_->name_) &&
+               !op_predicates::IsTPop(call) && !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
+      packed_fifo_sources_.insert(assign->var_.get());
+    }
+  }
+
   void WalkAssignStmt(const AssignStmtPtr& op) {
+    RecordPackedFifoSource(op);
     if (As<ScalarType>(op->var_->GetType())) {
       scalar_defs_[op->var_.get()] = op->value_;
     }
@@ -3755,7 +3977,10 @@ class PostInferInstanceExtractor {
     const size_t previous = vec_position_;
     if (auto call = As<Call>(expr)) {
       RecordVecAccesses(call);
-      if (IsOp(call, "tile.store")) ExtractStore(call);
+      if (IsOp(call, "tile.store"))
+        ExtractStore(call);
+      else
+        ExtractVecToMatInsert(call);
     }
     if (vec_position_ == previous) RecordOtherVecUse(expr, ++vec_position_);
   }
@@ -3799,6 +4024,7 @@ class PostInferInstanceExtractor {
     const auto& backedge = body->yield_values_;
     const auto parent_scope = vec_loop_scope_;
     const size_t loop_index = vec_memory_.loops.size();
+    const size_t body_domain = ++next_vec_execution_domain_;
     if (may_repeat) {
       vec_loop_scope_ = loop_index;
       vec_memory_.loops.push_back({++vec_position_, 0, parent_scope});
@@ -3830,12 +4056,17 @@ class PostInferInstanceExtractor {
         vec_iterations[i] =
             AddVecLoopTransfer(ia, init_node, nullptr, kVecLoopInitOp, EffectiveTileLayout(type), entry_count,
                                body_count, /*may_execute_body=*/true);
+        if (vec_iterations[i] && (can_plan_aiv_insert_ || can_plan_mixed_fifo_)) {
+          // Writeback materializes a carried value's copies in the body
+          // prologue once per iteration, after the current binding is known.
+          vec_definition_domains_.at(vec_iterations[i]->name) = body_domain;
+        }
       } else if (init_node) {
         var_to_name_[ia.get()] = init_node->name;
       }
     }
     loop_multiplier_ = body_mult;
-    WalkStmt(body->stmts_);
+    WalkInVecExecutionDomain(body->stmts_, body_domain);
     if (may_repeat) {
       vec_memory_.loops[loop_index].end = vec_position_;
       vec_loop_scope_ = parent_scope;
@@ -3857,6 +4088,13 @@ class PostInferInstanceExtractor {
     }
   }
 
+  void WalkInVecExecutionDomain(const StmtPtr& stmt, size_t domain) {
+    const auto previous = vec_execution_domain_;
+    vec_execution_domain_ = domain;
+    WalkStmt(stmt);
+    vec_execution_domain_ = previous;
+  }
+
   void WalkStmt(const StmtPtr& stmt) {
     if (!stmt) return;
     if (auto as = As<AssignStmt>(stmt)) {
@@ -3873,9 +4111,11 @@ class PostInferInstanceExtractor {
             node.shape = *shape;
             node.dtype = tile->dtype_;
             unmodeled_vec_vars_.emplace(as->var_.get(), unmodeled_vec_tiles_.size());
-            unmodeled_vec_tiles_.push_back({vec_position_, vec_position_, node.ByteSize(),
+            node.name = as->var_->name_hint_;
+            unmodeled_vec_tiles_.push_back({vec_position_, vec_position_,
+                                            node.PhysicalVecByteSize(EffectiveTileLayout(tile)),
                                             InvocationCount(model_.expected_uses, loop_multiplier_),
-                                            std::nullopt});
+                                            std::nullopt, vec_execution_domain_});
             ++vec_position_;  // A later modeled consumer can request a copy after this definition.
           }
         }
@@ -3894,8 +4134,8 @@ class PostInferInstanceExtractor {
     } else if (auto rs = As<ReturnStmt>(stmt)) {
       for (const auto& val : rs->value_) WalkEffect(val);
     } else if (auto ifs = As<IfStmt>(stmt)) {
-      WalkStmt(ifs->then_body_->stmts_);
-      if (ifs->HasElse()) WalkStmt(ifs->else_body_->stmts_);
+      WalkInVecExecutionDomain(ifs->then_body_->stmts_, ++next_vec_execution_domain_);
+      if (ifs->HasElse()) WalkInVecExecutionDomain(ifs->else_body_->stmts_, ++next_vec_execution_domain_);
       for (size_t i = 0; i < ifs->return_vars_.size(); ++i) {
         const auto& rv = ifs->return_vars_[i];
         if (AsTensorTypeLike(rv->GetType())) continue;
@@ -4035,6 +4275,13 @@ class PostInferInstanceExtractor {
   std::unordered_set<const Var*> inline_vec_sources_;
   std::unordered_map<std::string, std::unordered_set<size_t>> vec_storage_inputs_;
   VecMemoryRegion vec_memory_{};
+  bool can_plan_aiv_insert_ = false;
+  bool can_plan_mixed_fifo_ = false;
+  std::unordered_set<const Var*> packed_fifo_sources_;
+  size_t vec_execution_domain_ = 0;
+  size_t next_vec_execution_domain_ = 0;
+  std::unordered_map<std::string, size_t> vec_definition_domains_;
+  std::unordered_map<const Call*, std::string> standalone_handoffs_;
   std::optional<size_t> vec_loop_scope_;
   bool has_reserve_buffer_ = false;
   std::vector<UnmodeledVecTile> unmodeled_vec_tiles_;
@@ -4070,6 +4317,16 @@ class OrchestrationCallees : public IRVisitor {
     IRVisitor::VisitExpr_(op);
   }
 };
+
+bool IsConfigInputRepresentable(const LayoutProblemInstance& instance, const OperatorConfig& config,
+                                size_t slot, const ValueNode* value) {
+  if (!value) return false;
+  const auto& layout = config.input_layouts[slot];
+  return std::find(value->admissible_layouts.begin(), value->admissible_layouts.end(), layout) !=
+             value->admissible_layouts.end() ||
+         (config.vec_to_mat_source == slot &&
+          instance.cost_model.GetVecConversionStorage(*value, value->current_layout, layout).has_value());
+}
 
 bool IsGmLayoutSupportedByOps(const std::string& val_name, const LayoutSpec& lay,
                               const std::vector<const OperationNode*>& participating) {
@@ -4164,9 +4421,7 @@ void PruneUnsupportedGmAndFractalLayouts(LayoutProblemInstance& instance,
         bool all_in = true;
         for (size_t i = 0; i < op.inputs.size(); ++i) {
           const auto* in_node = instance.FindValue(op.inputs[i]);
-          if (in_node == nullptr ||
-              std::find(in_node->admissible_layouts.begin(), in_node->admissible_layouts.end(),
-                        cfg.input_layouts[i]) == in_node->admissible_layouts.end()) {
+          if (!IsConfigInputRepresentable(instance, cfg, i, in_node)) {
             all_in = false;
             break;
           }
@@ -4268,9 +4523,7 @@ void SanitizeInstanceInvariants(LayoutProblemInstance& instance) {
       bool all_in = true;
       for (size_t i = 0; i < op.inputs.size(); ++i) {
         const ValueNode* in_node = instance.FindValue(op.inputs[i]);
-        if (in_node == nullptr ||
-            std::find(in_node->admissible_layouts.begin(), in_node->admissible_layouts.end(),
-                      cfg.input_layouts[i]) == in_node->admissible_layouts.end()) {
+        if (!IsConfigInputRepresentable(instance, cfg, i, in_node)) {
           all_in = false;
           break;
         }
@@ -4373,7 +4626,9 @@ LayoutSpec EffectiveTileLayout(const TileTypePtr& tile_type) {
     if (space == MemorySpace::Right && view.slayout == TileLayout::none_box) {
       return LayoutSpec::FractalZN();
     }
-    return LayoutSpec::Tile(view.blayout, view.slayout, static_cast<int32_t>(view.fractal));
+    auto layout = LayoutSpec::Tile(view.blayout, view.slayout, static_cast<int32_t>(view.fractal));
+    if (space == MemorySpace::Vec && view.compact == CompactMode::row_plus_one) layout.compact = view.compact;
+    return layout;
   }
   if (space == MemorySpace::Mat || space == MemorySpace::Left) {
     return LayoutSpec::FractalNZ();

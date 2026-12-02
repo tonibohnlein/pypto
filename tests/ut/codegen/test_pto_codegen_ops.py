@@ -3258,19 +3258,29 @@ class TestTileAssembleCodegen:
         function_type="AIV",
         before_insert="",
         loop_update="",
+        after_insert="",
+        loop=False,
+        storage=None,
     ):
         """Explicit storage isolates instruction selection from memory planning."""
+        storage = storage or {}
+        source_layout = storage.get("layout", "NZ")
+        target_cols = storage.get("target_cols", 256)
+        source_address = storage.get("source_address", 0)
         layout = "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512"
         element_bytes = getattr(pl, dtype).get_byte()
         source_bytes = 16 * source_cols * element_bytes
         target_type = (
-            f'pl.Tile[[128, 256], pl.{dtype}, pl.MemRef("l1", 0, {128 * 256 * element_bytes}), '
+            f'pl.Tile[[128, {target_cols}], pl.{dtype}, pl.MemRef("l1", 0, {128 * target_cols * element_bytes}), '
             f"pl.Mem.Mat, pl.TileView({layout})]"
         )
         result_type = target_type.replace('"l1"', f'"{result_base}"')
+        source_view = f"{layout}, " if source_layout != "ND" else ""
+        if source_layout == "RowPlusOne":
+            source_view += "compact=pl.CompactMode.row_plus_one, "
         source_type = (
-            f'pl.Tile[[16, {source_cols}], pl.{dtype}, pl.MemRef("ub", 0, {source_bytes}), '
-            f"pl.Mem.Vec, pl.TileView({layout}, valid_shape={list(valid_shape)})]"
+            f'pl.Tile[[16, {source_cols}], pl.{dtype}, pl.MemRef("ub", {source_address}, {source_bytes}), '
+            f"pl.Mem.Vec, pl.TileView({source_view}valid_shape={list(valid_shape)})]"
         )
         # Distinct SSA results reuse the same Mat allocation across all writes.
         writes = []
@@ -3281,15 +3291,15 @@ class TestTileAssembleCodegen:
                 f"        {result}: {result_type} = pl.tile.assemble({target}, source, [{row}, {col}])"
             )
             target = result
-        body = before_insert + "\n".join(writes) + "\n"
-        if loop_update:
+        body = before_insert + "\n".join(writes) + "\n" + after_insert
+        if loop or loop_update:
             body = "        for i in pl.range(2):\n" + textwrap.indent(body + loop_update, "    ")
         return pl.parse_program(
             "@pl.program\n"
             "class Repro:\n"
             f"    @pl.function(type=pl.FunctionType.{function_type})\n"
             "    def kernel(self, width: pl.Scalar[pl.INDEX]):\n"
-            f"        target: {target_type} = pl.tile.create([128, 256], dtype=pl.{dtype}, "
+            f"        target: {target_type} = pl.tile.create([128, {target_cols}], dtype=pl.{dtype}, "
             "target_memory=pl.Mem.Mat)\n"
             f"        source: {source_type} = pl.tile.create([16, {source_cols}], dtype=pl.{dtype}, "
             "target_memory=pl.Mem.Vec)\n" + body
@@ -3565,6 +3575,25 @@ class Program:
         with pytest.raises(ValueError, match="BF16 NZ Vec->Mat.*reuse the Mat target"):
             codegen.PTOCodegen().generate(program)
 
+    def test_a5_bf16_nz_insert_checks_valid_window_and_preserves_physical_pitch(self):
+        """Already-lowered IR can describe a copy whose source box exceeds the valid copy region."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(valid_shape=(16, 128), source_cols=256)
+
+        class ShiftInsert(ir.IRMutator):
+            def visit_call(self, op):
+                if op.op.name != ir.get_op("tile.assemble").name:
+                    return super().visit_call(op)
+                # Keep the existing lowered result type. Frontend deduction
+                # requires the full source box to fit a potential subview.
+                offsets = ir.MakeTuple([ir.ConstInt(v, pl.INDEX, op.span) for v in [16, 128]], op.span)
+                return ir.Call(op.op, [*op.args[:2], offsets], op.kwargs, op.attrs, op.type, op.span)
+
+        mlir = codegen.PTOCodegen().generate(ShiftInsert().visit_program(program))
+        insert = next(line for line in mlir.splitlines() if "pto.tinsert" in line)
+        assert "cols=256" in insert.split("outs(")[0]
+        assert "ins(%source, %c16_index, %c128_index" in insert
+
     @pytest.mark.parametrize("valid_columns", [127, 255])
     def test_a5_bf16_nz_vec_mat_assemble_rejects_unaligned_valid_columns(self, valid_columns):
         """NZ block copies must not overwrite columns beyond the valid window."""
@@ -3587,8 +3616,107 @@ class Program:
         """The new selection must not broaden A2/A3 or other dtype contracts."""
         backend.set_backend_type(backend_type)
         mlir = codegen.PTOCodegen().generate(self._nz_vec_mat_program(dtype=dtype))
-        selected = backend_type == BackendType.Ascend950 and dtype in ("BF16", "FP32")
+        selected = backend_type == BackendType.Ascend950
         assert ("pto.tinsert" in mlir) == selected
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("dtype", ["BF16", "FP16"])
+    @pytest.mark.parametrize(
+        ("source_cols", "target_cols", "col_offset", "repack"),
+        [(16, 16, 0, False), (16, 64, 16, True), (64, 64, 0, True)],
+        ids=["one_panel", "one_panel_in_wide_parent", "multiple_panels"],
+    )
+    def test_a5_nd_vec_mat_assemble_ptoas(
+        self, tmp_path, dtype, source_cols, target_cols, col_offset, repack
+    ):
+        """Raw ND bytes match NZ only when the physical Mat pitch is one panel."""
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            offsets=((16, col_offset),),
+            valid_shape=(16, source_cols),
+            dtype=dtype,
+            source_cols=source_cols,
+            storage={"layout": "ND", "target_cols": target_cols},
+        )
+        ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, dump_passes=False)
+        mlir = (tmp_path / "ptoas" / "kernel.pto").read_text()
+        cpp = (tmp_path / "ptoas" / "kernel.cpp").read_text()
+        insert = next(line for line in mlir.splitlines() if "pto.tinsert" in line)
+        assert "pto.subview" not in mlir
+        assert ("pto.tmov" in mlir) == repack
+        pto_dtype = "bf16" if dtype == "BF16" else "f16"
+        assert re.search(rf"outs\(%\w+ : !pto.tile_buf<loc=mat, dtype={pto_dtype},", insert)
+        assert cpp.count("TINSERT(") == 1
+        assert ("TMOV(" in cpp) == repack
+        if repack:
+            assert "blayout=col_major, slayout=row_major" in insert.split("outs(")[0]
+        else:
+            assert "blayout=row_major, slayout=none_box" in insert.split("outs(")[0]
+
+    @pytest.mark.ptoas_compile
+    def test_a5_fp16_row_plus_one_vec_mat_assemble_ptoas(self, tmp_path):
+        """Padded FP16 has the same 32-byte panel rows as padded BF16."""
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(dtype="FP16", storage={"layout": "RowPlusOne"})
+        ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, dump_passes=False)
+        mlir = (tmp_path / "ptoas" / "kernel.pto").read_text()
+        insert = next(line for line in mlir.splitlines() if "pto.tinsert" in line)
+        assert "compact=2" in insert.split("outs(")[0]
+        assert "pto.tmov" not in mlir
+        assert "CompactMode::RowPlusOne" in (tmp_path / "ptoas" / "kernel.cpp").read_text()
+
+    def test_a5_wide_nd_vec_mat_assemble_requires_authored_repack_with_flags(self):
+        """A synthesized Vec write after a static V->MTE3 event would race the DMA."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            storage={"layout": "ND"},
+            before_insert="        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)\n"
+            "        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)\n",
+        )
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        with pytest.raises(ValueError, match="explicit pipeline flags requires an authored Vec NZ repack"):
+            codegen.PTOCodegen().generate(optimized)
+
+    @pytest.mark.parametrize("cols", [16, 256])
+    def test_a5_nd_vec_mat_assemble_rejects_narrowing_alias(self, cols):
+        """Both routes depend on the full static source extents at execution."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            valid_shape=(16, cols),
+            source_cols=cols,
+            storage={"layout": "ND", "target_cols": cols},
+            before_insert="        alias = source\n        pl.tile.set_validshape(alias, 8, 16)\n",
+        )
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PTOAS):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        with pytest.raises(ValueError, match="every valid shape update.*preserve the full tile"):
+            codegen.PTOCodegen().generate(optimized, emit_tile_addr=False)
+
+    def test_a5_wide_nd_vec_mat_assemble_rejects_unaligned_columns(self):
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            offsets=((16, 1),),
+            valid_shape=(16, 16),
+            source_cols=16,
+            storage={"layout": "ND", "target_cols": 64},
+        )
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        with pytest.raises(ValueError, match="column offset each a compile-time multiple of 16"):
+            codegen.PTOCodegen().generate(optimized)
+
+    def test_a5_direct_nd_vec_mat_assemble_rejects_unaligned_address(self):
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            valid_shape=(16, 16),
+            source_cols=16,
+            storage={"layout": "ND", "target_cols": 16, "source_address": 2},
+        )
+        with pytest.raises(ValueError, match="requires a 32-byte-aligned source address"):
+            codegen.PTOCodegen().generate(program)
 
     def _generate_mlir(self, program_cls) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
