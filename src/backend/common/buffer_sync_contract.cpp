@@ -280,6 +280,21 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.vec_fp32_row_reduction_ =
         core == FunctionType::AIV && src && src->dtype_ == DataType::FP32 &&
         (IsOp(call, "buffer.row_sum") || IsOp(call, "buffer.row_max") || IsOp(call, "buffer.row_min"));
+    const auto scratch = As<BufferType>(call->args_[1]->GetType());
+    const auto dst = As<BufferType>(call->args_.back()->GetType());
+    if (result.vec_fp32_row_reduction_ && IsAlignedDenseVecBufferGeometry(src) &&
+        IsAlignedDenseVecBufferGeometry(scratch) && IsColumnVectorBufferGeometry(dst)) {
+      // FP32 within one repeat uses OneRepeatProc and does not access tmp.
+      // Two complete repeats always write tmp[0] through FillTmp or an
+      // optimized reduction. Dynamic row reductions require full columns.
+      constexpr int64_t kElementsPerRepeat = 256 / 4;
+      const auto columns = src->valid_shape_[1] < 0 ? src->shape_[1] : src->valid_shape_[1];
+      if (columns <= kElementsPerRepeat) {
+        result.vec_first_element_ = VecFirstElement::RowReductionWithoutScratch;
+      } else if (columns >= 2 * kElementsPerRepeat && scratch->shape_[1] >= kElementsPerRepeat) {
+        result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
+      }
+    }
   }
   if (IsOp(call, "buffer.col_expand_mul")) {
     CHECK(target == "a2a3") << "Column broadcast requires a qualified native implementation";
@@ -300,6 +315,22 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
       result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
     }
   }
+  if (core == FunctionType::AIV && target == "a2a3" &&
+      (IsOp(call, "buffer.mul") || IsOp(call, "buffer.muls") || IsOp(call, "buffer.adds") ||
+       IsOp(call, "buffer.sqrt") || IsOp(call, "buffer.recip") || IsOp(call, "buffer.sub") ||
+       IsOp(call, "buffer.maximum") || IsOp(call, "buffer.exp"))) {
+    // Selected FP32 ND pointwise kernels issue their mask/repeat from the
+    // first element of every active data operand, without temporary effects.
+    const auto recipe = FindBufferElementwiseRecipe(call->op_->name_);
+    if (recipe && std::all_of(call->args_.begin(), call->args_.end(), [](const auto& operand) {
+          if (const auto type = As<BufferType>(operand->GetType())) {
+            return type->dtype_ == DataType::FP32 && IsAlignedDenseVecBufferGeometry(type, type->pad_);
+          }
+          return As<ir::ScalarType>(operand->GetType()) != nullptr;
+        })) {
+      result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
+    }
+  }
   if (const auto axis = FindBufferAxisRecipe(call->op_->name_); axis && !axis->reduction && axis->axis == 1) {
     CHECK(target == "a2a3" && core == FunctionType::AIV &&
           (axis->explicit_workspace || axis->explicit_workspace_op))
@@ -309,10 +340,11 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     // PTO-ISA 45435c06: both overloads use the same FP32 Mode1 helper.
     // The three-argument overload points into TMP_UB_OFFSET. The four-argument
     // overload supplies the same broadcast/read workspace as an explicit tile.
+    // Nonempty Mode1 reads the first matrix and column elements, writes the
+    // first destination element, and broadcasts from the base of an explicit
+    // workspace when supplied. The private scratch below remains an enclosure.
+    result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
     if (!axis->explicit_workspace) {
-      // Nonempty Mode1 broadcasts read the first matrix and column elements
-      // and write the first result. The private scratch below is an enclosure.
-      result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
       constexpr int64_t kScratchEnd = 192 * 1024;
       const auto bytes = A2A3RowBroadcastWorkspaceBytes(As<BufferType>(call->args_[1]->GetType()),
                                                         As<BufferType>(call->args_.back()->GetType()),

@@ -216,6 +216,8 @@ std::vector<OverlapGroup> FindOverlaps(const std::vector<SyncStorage>& storage,
       CHECK(head.space != MemorySpace::Acc || common_start < common_end)
           << "Overlapping Acc buffers require pairwise-intersecting whole windows";
       for (size_t i = begin; i < after; ++i) {
+        CHECK(!storage[sorted[i]].conflict_only)
+            << "Accumulator trim needs an identical placed layout across overlapping Acc aliases";
         auto& entry = mapping[sorted[i]];
         entry.group = groups.size();
         const char* reason = nullptr;

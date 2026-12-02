@@ -190,6 +190,9 @@ nb::dict DescribeCompactSync(const ir::sync::CompactSyncView& result) {
           case Kind::ModularShift:
             kind = "modular_shift";
             break;
+          case Kind::Minimum:
+            kind = "minimum";
+            break;
           case Kind::FloorDivide:
             kind = "divide";
             break;
@@ -1818,10 +1821,12 @@ void BindTesting(nb::module_& m) {
                 result.coordinate ? nb::cast(result.coordinate->Expression()) : nb::none();
             out["coordinate_nodes"] = result.coordinate_nodes;
             out["coordinate_pieces"] = result.coordinate_pieces;
+            out["nonzero_parameter"] = result.nonzero_parameter;
             nb::list cases;
             for (const auto& item : result.cases) {
               nb::dict row;
               row["block_bounds"] = nb::make_tuple(item.block_first, item.block_last);
+              row["parameter_bounds"] = item.mathematics->State().input.parameter_bounds;
               row["analysis"] = DescribeCompactSync(*item.mathematics);
               cases.append(row);
             }
@@ -2207,6 +2212,7 @@ void BindTesting(nb::module_& m) {
         const auto evidence = ir::sync::CollectSyncInvocationEvidence(program, &work);
         nb::dict out;
         out["parameters"] = evidence.parameters;
+        out["gm_row_coverage"] = evidence.gm_row_coverage;
         out["block_indices"] = evidence.block_indices;
         out["block_counts"] = evidence.block_counts;
         out["call_graph_expression_visits"] = work.call_graph_expression_visits;

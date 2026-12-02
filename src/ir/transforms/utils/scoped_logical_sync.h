@@ -15,6 +15,10 @@
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 
 namespace pypto::ir::sync {
+inline constexpr auto kLogicalSyncNonzeroParameter = "pypto.logical_sync_nonzero_parameter";
+FunctionPtr MergeSyncNonzeroArms(const FunctionPtr& owner, size_t parameter, const FunctionPtr& positive,
+                                 const FunctionPtr& zero);
+
 // Existing scoped demand export -> original-frame RFC carries/captures. This
 // constructs logical facts only; it does not certify physical flag reuse.
 LogicalSyncRealization RealizeScopedLogicalSync(const CompactSyncResult& analysis);

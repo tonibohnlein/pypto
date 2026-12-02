@@ -524,8 +524,12 @@ class ScheduleMaterializer : public IRMutator {
   }
   StmtPtr VisitStmt_(const IfStmtPtr& statement) override {
     const auto found = inventory_.find(ArmCall(statement->then_body_));
-    if (found == inventory_.end()) return IRMutator::VisitStmt_(statement);
-    CHECK(statement->else_body_) << "Invocation cut requires the original initialization alternatives";
+    if (found == inventory_.end() || !statement->else_body_) {
+      // A resolved single-arm payload is still a validity-guarded occurrence.
+      // Apply its cut inside the arm; only paired matrix initialization macros
+      // use the shared command cut around a branch.
+      return IRMutator::VisitStmt_(statement);
+    }
     const auto other = inventory_.find(ArmCall(*statement->else_body_));
     CHECK(other != inventory_.end() && other->second == found->second)
         << "Invocation initialization alternatives have incompatible command cuts";

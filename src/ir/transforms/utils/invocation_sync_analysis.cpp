@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
@@ -48,6 +49,7 @@ class SourceIndex : public IRVisitor {
  public:
   std::map<const Expr*, ExprPtr> definitions;
   std::vector<ForStmtPtr> loops;
+  std::vector<ExprPtr> trim_rows;
   std::map<const Expr*, std::vector<int64_t>> literal_loop_branch_cuts;
   // The index owns statement definitions and loop identities, not scalar
   // evaluation. Expression DAGs are inspected by their memoized consumers.
@@ -60,6 +62,16 @@ class SourceIndex : public IRVisitor {
   void VisitStmt_(const ForStmtPtr& loop) override {
     loops.push_back(loop);
     VisitStmt(loop->body_);
+  }
+  void VisitStmt_(const EvalStmtPtr& statement) override {
+    const auto call = As<Call>(statement->expr_);
+    if (IsOp(call, "buffer.store") && call->args_.size() == 4 &&
+        backend::IsBufferAccRowTrimDescriptor(As<BufferType>(call->args_[0]->GetType()))) {
+      const auto shape = As<MakeTuple>(call->args_[2]);
+      if (shape && shape->elements_.size() == 2) {
+        trim_rows.push_back(shape->elements_[0]);
+      }
+    }
   }
   void VisitStmt_(const IfStmtPtr& branch) override {
     if (branch->return_vars_.empty()) {
@@ -460,6 +472,36 @@ SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, bool d
                                launch_count, external_policy);
 }
 namespace {
+std::optional<size_t> TrimZeroParameter(const FunctionPtr& function, const SyncParameterBounds& parameters) {
+  if (function->func_type_ != FunctionType::AIC) {
+    return std::nullopt;
+  }
+  SourceIndex source;
+  source.VisitFunction(function);
+  if (source.trim_rows.size() != 1) {
+    return std::nullopt;
+  }
+  auto active = source.trim_rows.front();
+  // Unwrap original SSA aliases and a positive constant cap. The partition
+  // is only a proposal; both entire ranges must still pass exact import.
+  for (size_t count = 0; count <= source.definitions.size(); ++count) {
+    if (const auto def = source.definitions.find(active.get()); def != source.definitions.end()) {
+      active = def->second;
+    } else if (const auto min = As<Min>(active);
+               min && As<ConstInt>(min->right_) && As<ConstInt>(min->right_)->value_ > 0) {
+      active = min->left_;
+    } else {
+      break;
+    }
+  }
+  for (const auto& [index, range] : parameters) {
+    if (range.first == 0 && range.second > 0 && function->params_.at(index) == active && active->GetType() &&
+        As<ScalarType>(active->GetType())->dtype_ == DataType::INDEX) {
+      return index;
+    }
+  }
+  return std::nullopt;
+}
 void RequireTerminalGmOrder(const CompactSyncResult& analysis) {
   std::optional<Occurrence> last_load, terminal_store;
   const auto& segments = analysis.State().input.segments;
@@ -495,7 +537,8 @@ SyncInvocationAnalysis AnalyzeInvocation(const FunctionPtr& function, const Sync
                                          const std::string& target, const SyncParameterBounds& parameters,
                                          std::pair<int64_t, int64_t> blocks,
                                          std::optional<int64_t> launch_count,
-                                         SyncExternalPolicy external_policy, bool terminal) {
+                                         SyncExternalPolicy external_policy, bool terminal,
+                                         const SyncGmRowCoverage* gm_row_coverage = nullptr) {
   CHECK(function && blocks.first >= 0 && blocks.second >= blocks.first &&
         blocks.second < std::numeric_limits<int64_t>::max())
       << "Invalid invocation launch contract";
@@ -506,8 +549,8 @@ SyncInvocationAnalysis AnalyzeInvocation(const FunctionPtr& function, const Sync
   result.coordinate_pieces = domains.coordinate_pieces;
   for (const auto& domain : domains.intervals) {
     // Publish the whole owner only when EVERY nonempty case is qualified.
-    auto input =
-        ImportPlacedSync(function, gm, target, parameters, domain, domains.coordinate, external_policy);
+    auto input = ImportPlacedSync(function, gm, target, parameters, domain, domains.coordinate,
+                                  external_policy, gm_row_coverage);
     if (terminal) {
       for (auto& storage : input.storage) {
         if (storage.space == MemorySpace::DDR) {
@@ -529,8 +572,31 @@ SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, const 
                                              const std::string& target, const SyncParameterBounds& parameters,
                                              std::pair<int64_t, int64_t> blocks,
                                              std::optional<int64_t> launch_count,
-                                             SyncExternalPolicy external_policy) {
-  return AnalyzeInvocation(function, gm, target, parameters, blocks, launch_count, external_policy, false);
+                                             SyncExternalPolicy external_policy,
+                                             const SyncGmRowCoverage* gm_row_coverage) {
+  try {
+    return AnalyzeInvocation(function, gm, target, parameters, blocks, launch_count, external_policy, false,
+                             gm_row_coverage);
+  } catch (const pypto::ValueError&) {
+    const auto parameter = TrimZeroParameter(function, parameters);
+    if (!parameter || target != "a2a3") {
+      throw;
+    }
+    auto zero = parameters, positive = parameters;
+    zero.at(*parameter).second = 0;
+    positive.at(*parameter).first = 1;
+    auto low = AnalyzeInvocation(function, gm, target, zero, blocks, launch_count, external_policy, false,
+                                 gm_row_coverage);
+    auto high = AnalyzeInvocation(function, gm, target, positive, blocks, launch_count, external_policy,
+                                  false, gm_row_coverage);
+    low.cases.insert(low.cases.end(), high.cases.begin(), high.cases.end());
+    low.coordinate.reset();
+    low.coordinate_nodes += high.coordinate_nodes;
+    low.coordinate_pieces += high.coordinate_pieces;
+    low.nonzero_parameter = parameter;
+    low.parameter_bounds = parameters;
+    return low;
+  }
 }
 
 SyncInvocationAnalysis AnalyzeTerminalGmSyncInvocation(const FunctionPtr& function, const std::string& target,

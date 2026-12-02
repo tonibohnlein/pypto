@@ -122,7 +122,8 @@ using Bounds = std::pair<int64_t, int64_t>;
 ExprPtr InvocationRequirements(const FunctionPtr& function, const std::map<VarPtr, int64_t>& multiples,
                                const sync::SyncParameterBounds& parameters,
                                const std::optional<Bounds>& blocks,
-                               std::optional<int64_t> launch_count = std::nullopt) {
+                               std::optional<int64_t> launch_count = std::nullopt,
+                               const sync::SyncGmRowCoverage* row_coverage = nullptr) {
   const auto& span = function->span_;
   std::vector<ExprPtr> rows;
   for (size_t i = 0; i < function->params_.size(); ++i) {
@@ -140,17 +141,26 @@ ExprPtr InvocationRequirements(const FunctionPtr& function, const std::map<VarPt
   for (const auto& [index, hull] : parameters) add_hull(index, hull);
   if (blocks) add_hull(-1, *blocks);
   if (launch_count) add_hull(-2, {*launch_count, *launch_count});
+  if (row_coverage) {
+    for (const auto& [key, upper] : *row_coverage) {
+      const auto [tensor, origin, active] = key;
+      rows.push_back(
+          std::make_shared<MakeTuple>(std::vector<ExprPtr>{MakeIndexConst(tensor), MakeIndexConst(origin),
+                                                           MakeIndexConst(active), MakeIndexConst(upper)},
+                                      span));
+    }
+  }
   return rows.empty() ? nullptr : std::make_shared<MakeTuple>(std::move(rows), span);
 }
 
 bool ProvesInvocationRequirements(const FunctionPtr& function, const sync::SyncParameterBounds& parameters,
                                   const std::optional<Bounds>& blocks, std::optional<int64_t> launch_count,
-                                  sync::InvocationGmEvidence& gm) {
+                                  sync::InvocationGmEvidence& gm, const sync::SyncGmRowCoverage* coverage) {
   const auto required = As<MakeTuple>(function->GetAttr<ExprPtr>(kRequiredDmaOffsets));
   if (!required || required->elements_.empty()) return false;
   for (const auto& entry : required->elements_) {
     const auto row = As<MakeTuple>(entry);
-    if (!row || (row->elements_.size() != 2 && row->elements_.size() != 3)) return false;
+    if (!row || row->elements_.size() < 2 || row->elements_.size() > 4) return false;
     const auto value = As<ConstInt>(row->elements_[1]);
     const auto index = As<ConstInt>(row->elements_[0]);
     if (!index || !value) return false;
@@ -160,6 +170,16 @@ bool ProvesInvocationRequirements(const FunctionPtr& function, const sync::SyncP
           static_cast<size_t>(index->value_) >= function->params_.size() ||
           !gm.ProveDmaOffsetAlignment(function->params_[index->value_], divisor).aligned)
         return false;
+    } else if (row->elements_.size() == 4) {
+      const auto active = As<ConstInt>(row->elements_[2]);
+      const auto upper = As<ConstInt>(row->elements_[3]);
+      if (!coverage || index->value_ < 0 || value->value_ < 0 || !active || active->value_ < 0 || !upper) {
+        return false;
+      }
+      const auto found = coverage->find({index->value_, value->value_, active->value_});
+      if (found == coverage->end() || found->second > upper->value_) {
+        return false;
+      }
     } else {
       const auto hi = As<ConstInt>(row->elements_[2]);
       if (!hi || index->value_ < -2 || value->value_ > hi->value_) return false;
@@ -341,7 +361,14 @@ struct OrdinarySyncEvidence {
   const std::optional<Bounds>& blocks;
   std::optional<int64_t> launch_count;
   sync::InvocationGmEvidence& gm;
+  const sync::SyncGmRowCoverage* row_coverage = nullptr;
 };
+
+const sync::SyncGmRowCoverage* GmRowCoverage(const sync::SyncInvocationEvidence& evidence,
+                                             const std::string& name) {
+  const auto row = evidence.gm_row_coverage.find(name);
+  return row == evidence.gm_row_coverage.end() ? nullptr : &row->second;
+}
 
 std::string DescribeRefusal(const OrdinarySyncAttempt& attempt) {
   return attempt.candidate + " " + OrdinarySyncStageName(attempt.stage) + ": " + attempt.reason;
@@ -541,11 +568,12 @@ class OrdinarySyncDriver {
         attempt.mathematics = sync::AnalyzeTerminalGmSyncInvocation(owner, target_, evidence_.parameters,
                                                                     *evidence_.blocks, evidence_.launch_count);
       } else if (evidence_.blocks) {
-        attempt.mathematics = sync::AnalyzeSyncInvocation(owner, gm, target_, evidence_.parameters,
-                                                          *evidence_.blocks, evidence_.launch_count, policy);
+        attempt.mathematics =
+            sync::AnalyzeSyncInvocation(owner, gm, target_, evidence_.parameters, *evidence_.blocks,
+                                        evidence_.launch_count, policy, evidence_.row_coverage);
       } else {
         auto input = sync::ImportPlacedSync(owner, gm, target_, evidence_.parameters, evidence_.blocks,
-                                            nullptr, policy);
+                                            nullptr, policy, evidence_.row_coverage);
         attempt.mathematics = sync::AnalyzeCompactSync(std::move(input));
       }
     } catch (const pypto::ValueError& error) {
@@ -567,7 +595,8 @@ class OrdinarySyncDriver {
                            .function;
                      }) &&
            UseExport(attempt, policy, gm.isolated,
-                     InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count),
+                     InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count,
+                                            terminal ? nullptr : evidence_.row_coverage),
                      /*bind_gm_requirements=*/!terminal);
   }
 
@@ -769,7 +798,8 @@ OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::strin
   const std::optional<Bounds> blocks =
       block == invocation.block_indices.end() ? std::nullopt : std::make_optional(block->second);
   const OrdinarySyncEvidence facts{invocation.parameters[function_name], blocks,
-                                   FixedLaunchCount(invocation, function_name), gm};
+                                   FixedLaunchCount(invocation, function_name), gm,
+                                   GmRowCoverage(invocation, function_name)};
   return OrdinarySyncDriver(*context, facts, bind_physical, false, eligible_ids).Run(function);
 }
 
@@ -907,7 +937,8 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
             sync::CheckGeneratedLogicalSync(function);
             continue;
           }
-          const OrdinarySyncEvidence facts{parameters, blocks, FixedLaunchCount(evidence, global->name_), gm};
+          const OrdinarySyncEvidence facts{parameters, blocks, FixedLaunchCount(evidence, global->name_), gm,
+                                           GmRowCoverage(evidence, global->name_)};
           auto plan = OrdinarySyncDriver(*context, facts, false, false, std::nullopt).Run(function);
           if (!plan.function) {
             const auto* refusal = plan.FirstRefusal();
@@ -970,8 +1001,10 @@ Pass LowerSync(bool require_whole_module) {
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second);
           const auto launch_count = FixedLaunchCount(evidence, global->name_);
           if (function->HasAttr(kRequiredDmaOffsets)) {
-            CHECK(ProvesInvocationRequirements(function, parameters, blocks, launch_count, gm))
-                << "LowerSync requires the established caller range, launch count and DMA alignment used by InsertSync";
+            CHECK(ProvesInvocationRequirements(function, parameters, blocks, launch_count, gm,
+                                               GmRowCoverage(evidence, global->name_)))
+                << "LowerSync requires the established caller range, launch count, DMA alignment and GM row "
+                   "coverage used by InsertSync";
           }
           const bool has_export_policy = function->HasAttr(kLogicalExternalProjection);
           const bool projected = function->GetAttr<bool>(kLogicalExternalProjection);
@@ -1076,10 +1109,11 @@ std::string PlacedBufferFallback(const FunctionPtr& function, const PassContext*
 }  // namespace
 
 Pass RealizeSync(bool require_whole_module) {
-  auto transform = [require_whole_module](
-                       const FunctionPtr& function, const sync::SyncParameterBounds& bounds,
-                       const std::optional<std::pair<int64_t, int64_t>>& block_bounds,
-                       std::optional<int64_t> block_count, sync::InvocationGmEvidence& gm) -> FunctionPtr {
+  auto transform = [require_whole_module](const FunctionPtr& function,
+                                          const sync::SyncParameterBounds& bounds,
+                                          const std::optional<std::pair<int64_t, int64_t>>& block_bounds,
+                                          std::optional<int64_t> block_count, sync::InvocationGmEvidence& gm,
+                                          const sync::SyncGmRowCoverage* row_coverage) -> FunctionPtr {
     if (!IsInCoreType(function->func_type_)) return function;
     // These functions do not enter PTO code generation; their external owner
     // remains responsible for synchronization. Do not claim PTOAS delegation.
@@ -1098,7 +1132,7 @@ Pass RealizeSync(bool require_whole_module) {
       return sync::SyncOutcome(function, false,
                                "PyPTO physical synchronization supports only manual a2a3 macros");
     }
-    const OrdinarySyncEvidence facts{bounds, block_bounds, block_count, gm};
+    const OrdinarySyncEvidence facts{bounds, block_bounds, block_count, gm, row_coverage};
     auto plan = OrdinarySyncDriver(*ctx, facts, true, require_whole_module, std::nullopt).Run(function);
     INTERNAL_CHECK(plan.function);
     return plan.function;
@@ -1141,7 +1175,7 @@ Pass RealizeSync(bool require_whole_module) {
           function = transform(
               function, evidence.parameters[global->name_],
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second),
-              FixedLaunchCount(evidence, global->name_), gm);
+              FixedLaunchCount(evidence, global->name_), gm, GmRowCoverage(evidence, global->name_));
         }
         auto result = std::make_shared<Program>(functions, program->name_, program->span_);
         return require_whole_module ? PublishWholeModuleOutcome(result) : result;

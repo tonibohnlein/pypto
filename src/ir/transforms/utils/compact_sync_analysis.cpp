@@ -110,9 +110,9 @@ StorageIndex IndexClasses(const CompactSyncInput& input, const std::vector<Atom>
   return index;
 }
 CompactSegmentResult Reduce(const SyncSegment& segment, size_t region,
-                            const AccumulatorProtection& protection, const std::vector<Atom>& atoms,
-                            const StorageIndex& index, size_t& inspected, size_t& class_tests,
-                            size_t& class_lookup_tests) {
+                            const AccumulatorProtection& protection, const CompactSyncInput& input,
+                            const std::vector<Atom>& atoms, const StorageIndex& index, size_t& inspected,
+                            size_t& class_tests, size_t& class_lookup_tests) {
   const auto scope_count = segment.reset_period ? segment.reset_period : segment.count;
   FiniteSyncInput model;
   model.exact_accesses = true;
@@ -197,6 +197,11 @@ CompactSegmentResult Reduce(const SyncSegment& segment, size_t region,
   }
   const size_t sites = segment.sites.size();
   model.protects_storage = [&](size_t a, size_t b, Cell cell) {
+    if (input.storage[atoms[cell].storage].disjoint_alias_writes) {
+      // This synthetic domain links writes and arbitrary-base read probes.
+      // The sole FIX write site has independently proved disjoint rectangles.
+      return true;
+    }
     return protection.Protects({region, static_cast<int64_t>(a / sites), a % sites},
                                {region, static_cast<int64_t>(b / sites), b % sites}, atoms[cell].storage);
   };
@@ -295,10 +300,10 @@ CompactSyncBuilder AnalyzeInvariantSyncLeaves(CompactSyncInput input) {
   result.Diagnostics().partition_seconds = std::chrono::duration<double>(partitioned - begin).count();
   AccumulatorProtection protection(result.State().input);
   for (size_t r = 0; r < result.State().input.segments.size(); ++r)
-    result.State().segments.push_back(Reduce(result.State().input.segments[r], r, protection, atoms, index,
-                                             result.Diagnostics().analyzed_occurrences,
-                                             result.Diagnostics().class_tests,
-                                             result.Diagnostics().class_lookup_tests));
+    result.State().segments.push_back(
+        Reduce(result.State().input.segments[r], r, protection, result.State().input, atoms, index,
+               result.Diagnostics().analyzed_occurrences, result.Diagnostics().class_tests,
+               result.Diagnostics().class_lookup_tests));
   if (result.State().input.region_tree)
     for (auto& segment : result.State().segments) segment.count = segment.internal_scope_count;
   auto reduced = Clock::now();

@@ -15,7 +15,9 @@
 #include "src/ir/transforms/utils/finite_vec_token_binding.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -33,10 +35,15 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
+#include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
+#include "src/ir/transforms/utils/finite_vec_active_rows.h"
+#include "src/ir/transforms/utils/finite_vec_repeated_region.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
+#include "src/ir/transforms/utils/sync_token_names.h"
+#include "src/ir/transforms/utils/sync_transform_common.h"
 
 namespace pypto::ir::sync {
 namespace {
@@ -56,6 +63,7 @@ struct Cut {
   ForStmtPtr loop;
   int64_t visit;
   bool block_ready;
+  std::optional<int64_t> outer_visit;
 };
 
 enum class CommandKind { Set, Wait, Barrier };
@@ -75,12 +83,33 @@ int64_t Index(__int128 value) {
 
 class Control final : public IRVisitor {
  public:
-  Control(const FunctionPtr& owner, const std::string& target) : owner_(owner), target_(target) {
+  Control(const FunctionPtr& owner, const std::string& target,
+          const std::optional<std::pair<int64_t, int64_t>>& blocks)
+      : owner_(owner), target_(target) {
+    if (owner->GetAttr<bool>(kFiniteVecNestedRows)) {
+      active_rows = RecognizeFiniteVecActiveRows(owner, blocks);
+      CHECK(active_rows && active_rows->count <= static_cast<int64_t>(kFiniteVecPredicateLimit))
+          << "Finite token binding needs a complete bounded active-row prefix";
+    }
+    if (owner->GetAttr<bool>(kFiniteVecRepeatedMasks)) {
+      repeated = RecognizeFiniteVecRepeatedRegion(owner, blocks);
+      CHECK(repeated) << "Finite token binding needs the original repeated mask region";
+      for (const auto& arm : repeated->masks) masks.insert(arm->condition_.get());
+      RequireSkippedCarryIdentity();
+    }
     VisitStmt(owner->body_);
+    if (active_rows) {
+      for (int64_t visit = 0; visit < active_rows->count; ++visit) {
+        predicates.push_back(active_rows->HasVisit(visit, owner->span_));
+      }
+    }
   }
 
   std::vector<ExprPtr> predicates;
   VarPtr block;
+  std::optional<FiniteVecActiveRows> active_rows;
+  std::optional<FiniteVecRepeatedRegion> repeated;
+  std::set<const Expr*> masks;
 
   void VisitStmt(const StmtPtr& stmt) override {
     CHECK(seen_.size() < kSourceLimit && seen_.insert(stmt.get()).second)
@@ -135,6 +164,25 @@ class Control final : public IRVisitor {
     if (const auto variable = values.find(value.get()); variable != values.end()) {
       return variable->second;
     }
+    if (active_rows || repeated) {
+      if (const auto definition = scalar_definitions_.find(value.get());
+          definition != scalar_definitions_.end()) {
+        return Coordinate(definition->second, values, work);
+      }
+      if (const auto product = As<Mul>(value)) {
+        const auto left = Coordinate(product->left_, values, work);
+        return Index(__int128(left) * Coordinate(product->right_, values, work));
+      }
+      if (const auto minimum = As<Min>(value)) {
+        return std::min(Coordinate(minimum->left_, values, work), Coordinate(minimum->right_, values, work));
+      }
+      if (const auto division = As<FloorDiv>(value)) {
+        const auto lhs = Coordinate(division->left_, values, work);
+        const auto rhs = Coordinate(division->right_, values, work);
+        CHECK(lhs >= 0 && rhs > 0) << "Finite active-row ordinal needs a nonnegative dividend";
+        return lhs / rhs;
+      }
+    }
     if (const auto sum = As<Add>(value)) {
       return Index(__int128(Coordinate(sum->left_, values, work)) + Coordinate(sum->right_, values, work));
     }
@@ -165,6 +213,10 @@ class Control final : public IRVisitor {
       }
     } else {
       RequirePure(statement->value_);
+      if ((active_rows || repeated) && IsActiveRowsIndex(statement->var_)) {
+        CHECK(scalar_definitions_.emplace(statement->var_.get(), statement->value_).second)
+            << "Finite active rows require original unique scalar definitions";
+      }
     }
   }
 
@@ -185,9 +237,36 @@ class Control final : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& branch) override {
     RequirePure(branch->condition_);
-    Register(branch->condition_);
+    if (!active_rows) {
+      if (!masks.count(branch->condition_.get())) Register(branch->condition_);
+      ++depth_;
+      IRVisitor::VisitStmt_(branch);
+      --depth_;
+      return;
+    }
+    if (branch == active_rows->arm) {
+      ++active_rows_depth_;
+      ++depth_;
+      VisitStmt(branch->then_body_);
+      --depth_;
+      --active_rows_depth_;
+      return;
+    }
+    if (active_rows_depth_ && branch->return_vars_.empty() && !branch->else_body_ &&
+        IsOnlyWait(branch->then_body_)) {
+      // Synthesized waits may distinguish original loop digits. The row
+      // extent is intentionally unavailable here: the work prefix already
+      // accounts for its only influence on payload activity.
+      CheckSyncScalarReadiness(branch->condition_, [&](const VarPtr& value) {
+        return value == active_rows->block || active_coordinates_.count(value.get()) != 0;
+      });
+      return;
+    }
+    CHECK(active_rows_depth_ &&
+          IsImpliedActiveRowGuard(*active_rows, branch->condition_, scalar_definitions_))
+        << "Finite token inner guard lacks an original active-row implication";
     ++depth_;
-    IRVisitor::VisitStmt_(branch);
+    VisitStmt(branch->then_body_);
     --depth_;
   }
 
@@ -196,7 +275,9 @@ class Control final : public IRVisitor {
     RequirePure(loop->stop_);
     RequirePure(loop->step_);
     ++depth_;
+    CHECK(active_coordinates_.insert(loop->loop_var_.get()).second) << "Duplicate finite token loop variable";
     IRVisitor::VisitStmt_(loop);
+    active_coordinates_.erase(loop->loop_var_.get());
     --depth_;
   }
 
@@ -205,8 +286,49 @@ class Control final : public IRVisitor {
   std::string target_;
   std::set<const Stmt*> seen_;
   std::set<const Expr*> scanned_;
+  std::map<const Expr*, ExprPtr> scalar_definitions_;
+  std::set<const Var*> active_coordinates_;
+  size_t active_rows_depth_ = 0;
   size_t depth_ = 0;
   size_t scalar_work_ = 0;
+
+  static YieldStmtPtr TerminalYield(const StmtPtr& statement) {
+    if (const auto sequence = As<SeqStmts>(statement)) {
+      return sequence->stmts_.empty() ? nullptr : As<YieldStmt>(sequence->stmts_.back());
+    }
+    return As<YieldStmt>(statement);
+  }
+
+  void RequireSkippedCarryIdentity() const {
+    const auto& region = *repeated;
+    const auto& incoming = region.loop->iter_args_;
+    const auto backedge = TerminalYield(region.loop->body_);
+    CHECK(incoming.empty() || (backedge && backedge->value_.size() == incoming.size()))
+        << "Repeated Vec skipped visits require explicit loop token yields";
+    for (size_t i = 0; i < incoming.size(); ++i) {
+      auto next = backedge->value_[i];
+      for (const auto& mask : region.masks) {
+        if (next == incoming[i]) break;
+        const auto& outputs = mask->return_vars_;
+        const auto result = std::find(outputs.begin(), outputs.end(), next);
+        const auto alternate = TerminalYield(mask->else_body_.value_or(nullptr));
+        const auto active = TerminalYield(mask->then_body_);
+        CHECK(result != outputs.end() && alternate && active && alternate->value_.size() == outputs.size() &&
+              active->value_.size() == outputs.size() &&
+              alternate->value_[result - outputs.begin()] == incoming[i])
+            << "Repeated Vec skipped visits must preserve each incoming loop token";
+        next = active->value_[result - outputs.begin()];
+      }
+    }
+  }
+
+  static bool IsOnlyWait(const StmtPtr& statement) {
+    if (const auto sequence = As<SeqStmts>(statement)) {
+      return std::all_of(sequence->stmts_.begin(), sequence->stmts_.end(), IsOnlyWait);
+    }
+    const auto eval = As<EvalStmt>(statement);
+    return eval && IsOp(As<Call>(eval->expr_), "sync.wait");
+  }
 
   void RequirePure(const ExprPtr& expression) {
     scalar_work_ += CheckSyncScalarReadiness(expression, [](const auto&) { return true; });
@@ -220,8 +342,9 @@ class Control final : public IRVisitor {
   }
 
   std::optional<size_t> Predicate(const ExprPtr& condition) const {
+    const auto canonical = repeated ? RepeatedRegionMode(owner_, condition, scalar_definitions_) : nullptr;
     for (size_t i = 0; i < predicates.size(); ++i) {
-      if (structural_equal(predicates[i], condition)) {
+      if (structural_equal(predicates[i], canonical ? canonical : condition)) {
         return i;
       }
     }
@@ -233,6 +356,18 @@ class Control final : public IRVisitor {
       return;
     }
     CHECK(scanned_.size() <= kSourceLimit) << "Finite token predicate DAG exceeds its source budget";
+    if (repeated) {
+      if (const auto mode = RepeatedRegionMode(owner_, condition, scalar_definitions_)) {
+        if (!Predicate(mode)) {
+          CHECK(predicates.size() < kFiniteVecPredicateLimit)
+              << "Finite token invariant predicate budget exceeded";
+          predicates.push_back(mode);
+        }
+        return;
+      }
+      CHECK(As<ConstBool>(condition) || As<Not>(condition) || As<And>(condition) || As<Or>(condition))
+          << "Repeated finite Vec token branch lacks a qualified immutable invocation mode";
+    }
     if (const auto greater = As<Gt>(condition);
         greater && As<ConstInt>(greater->right_) &&
         std::find(owner_->params_.begin(), owner_->params_.end(), greater->left_) != owner_->params_.end()) {
@@ -282,11 +417,86 @@ std::optional<Command> ReadCommand(const CallPtr& call) {
   return std::nullopt;
 }
 
+using Ranks = std::array<size_t, kPipeCount>;
+
+struct CompletionFrontiers {
+  std::array<Ranks, kPipeCount> gates{};
+  Ranks issued{};
+  std::vector<Ranks> starts;
+
+  Ranks Capture(PipeType pipe) const {
+    const auto p = static_cast<size_t>(pipe);
+    auto ranks = gates[p];
+    ranks[p] = issued[p];
+    return ranks;
+  }
+
+  void Wait(PipeType pipe, const Ranks& fact) {
+    auto& gate = gates[static_cast<size_t>(pipe)];
+    for (size_t i = 0; i < gate.size(); ++i) gate[i] = std::max(gate[i], fact[i]);
+  }
+
+  void Payload(PipeType pipe) {
+    const auto p = static_cast<size_t>(pipe);
+    starts.push_back(gates[p]);
+    ++issued[p];
+  }
+};
+
+std::vector<Ranks> PhysicalFrontiers(const std::vector<Event>& events,
+                                     const std::map<const Call*, PipeType>& pipes) {
+  CompletionFrontiers order;
+  std::map<std::tuple<PipeType, PipeType, int>, Ranks> pending;
+  for (const auto& [payload, command] : events) {
+    if (payload) {
+      order.Payload(pipes.at(payload));
+      continue;
+    }
+    const auto [kind, source, destination, id] = command;
+    const auto key = std::make_tuple(source, destination, id);
+    switch (kind) {
+      case CommandKind::Set:
+        CHECK(pending.emplace(key, order.Capture(source)).second)
+            << "Repeated Vec publication overwrites an existing event";
+        break;
+      case CommandKind::Wait: {
+        const auto found = pending.find(key);
+        CHECK(found != pending.end()) << "Repeated Vec wait has no publication";
+        order.Wait(destination, found->second);
+        pending.erase(found);
+        break;
+      }
+      case CommandKind::Barrier:
+        order.Wait(source, order.Capture(source));
+        break;
+    }
+  }
+  CHECK(pending.empty()) << "Repeated Vec physical replay leaves an event live";
+  return std::move(order.starts);
+}
+
 class Trace {
  public:
   Trace(const FunctionPtr& owner, const Control& control, const std::string& target, Activation activation,
-        size_t& work, bool replay)
-      : control_(control), target_(target), activation_(activation), work_(work), replay_(replay) {
+        size_t& work, bool replay, bool sparse = false)
+      : control_(control),
+        target_(target),
+        activation_(activation),
+        work_(work),
+        replay_(replay),
+        sparse_(sparse) {
+    if (control_.active_rows) {
+      size_t remaining = activation_.second;
+      int64_t active = 0;
+      while (remaining) {
+        ++active;
+        remaining >>= 1;
+      }
+      const auto& rows = *control_.active_rows;
+      // All scalar valuations with this prefix length traverse the same
+      // schedule. One coordinate witness suffices to replay that case.
+      values_[rows.extent.get()] = active ? rows.Origin(activation_.first, active - 1) + 1 : 0;
+    }
     input.owner = owner;
     input.hardware_target = target;
     input.segments.emplace_back();
@@ -305,7 +515,11 @@ class Trace {
   // One entry for each payload and each actual logical command cut.
   // For a replay, literal hardware commands replace the logical indices.
   std::vector<std::pair<const Call*, std::optional<size_t>>> positions;
+  std::vector<int64_t> position_visits;
   std::vector<Event> events;
+  CompletionFrontiers logical_order;
+  std::set<const Stmt*> stale_waits;
+  std::map<const Call*, PipeType> pipes;
 
  private:
   const Control& control_;
@@ -313,16 +527,21 @@ class Trace {
   Activation activation_;
   size_t& work_;
   bool replay_;
+  bool sparse_;
   bool returned_ = false;
   ForStmtPtr loop_;
   int64_t visit_ = 0;
+  std::optional<int64_t> outer_visit_;
   ValueMap values_;
   TokenMap tokens_;
+  std::map<const Expr*, std::pair<PipeType, Ranks>> facts_;
+  std::set<const Expr*> completed_;
   std::vector<StmtPtr> flat_;
 
   void AddCut(const StmtPtr& original, const StmtPtr& flattened) {
     positions.emplace_back(nullptr, cuts.size());
-    cuts.push_back({original, loop_, visit_, values_.count(control_.block.get()) != 0});
+    if (control_.repeated) position_visits.push_back(loop_ ? visit_ : -1);
+    cuts.push_back({original, loop_, visit_, values_.count(control_.block.get()) != 0, outer_visit_});
     flat_.push_back(flattened);
   }
 
@@ -352,9 +571,22 @@ class Trace {
       const auto name = "finite_sync_value_" + std::to_string(cuts.size());
       const auto var = std::make_shared<Var>(name, statement->var_->GetType(), statement->span_);
       tokens_[statement->var_.get()] = var;
+      if (control_.repeated) {
+        if (IsOp(call, "sync.record")) {
+          const auto pipe = RequireSyncPipeKwarg(call, "pipe");
+          facts_.emplace(var.get(), std::make_pair(pipe, logical_order.Capture(pipe)));
+        } else if (const auto fact = facts_.find(value.get()); fact != facts_.end()) {
+          facts_.emplace(var.get(), fact->second);
+        } else {
+          CHECK(IsOp(As<Call>(value), "sync.completed") || completed_.count(value.get()))
+              << "Repeated finite Vec requires single captured facts";
+          completed_.insert(var.get());
+        }
+      }
       AddCut(statement, std::make_shared<AssignStmt>(var, value, statement->span_));
     } else if (statement->var_ == control_.block) {
-      values_.emplace(statement->var_.get(), activation_.first);
+      const auto worker = control_.repeated ? control_.repeated->workers.first : activation_.first;
+      values_.emplace(statement->var_.get(), worker);
     }
   }
 
@@ -365,6 +597,20 @@ class Trace {
       CHECK(!replay_) << "A logical wait survived physical emission";
       auto wait = MutableCopy(call);
       wait->args_[0] = Value(call->args_[0]);
+      if (control_.repeated) {
+        if (const auto fact = facts_.find(wait->args_[0].get()); fact != facts_.end()) {
+          const auto& [source, ranks] = fact->second;
+          const auto destination = RequireSyncPipeKwarg(call, "dst_pipe");
+          if (source == destination &&
+              ranks[static_cast<size_t>(source)] < logical_order.issued[static_cast<size_t>(source)]) {
+            stale_waits.insert(statement.get());
+          }
+          logical_order.Wait(destination, ranks);
+        } else {
+          CHECK(IsOp(As<Call>(wait->args_[0]), "sync.completed") || completed_.count(wait->args_[0].get()))
+              << "Repeated finite Vec wait must use a captured or completed fact";
+        }
+      }
       AddCut(statement, std::make_shared<EvalStmt>(wait, statement->span_));
       return;
     }
@@ -380,9 +626,15 @@ class Trace {
     } else {
       auto native = MutableCopy(call);
       const auto operation = backend::QualifyBufferSyncOperation(call, FunctionType::AIV, target_);
-      input.segments.front().sites.push_back({native, nullptr, operation.Implementation().Pipe(), {}});
+      const auto pipe = operation.Implementation().Pipe();
+      input.segments.front().sites.push_back({native, nullptr, pipe, {}});
+      if (control_.repeated) {
+        logical_order.Payload(pipe);
+        pipes.emplace(call.get(), pipe);
+      }
       flat_.push_back(std::make_shared<EvalStmt>(native, statement->span_));
       positions.emplace_back(call.get(), std::nullopt);
+      if (control_.repeated) position_visits.push_back(loop_ ? visit_ : -1);
     }
   }
 
@@ -391,16 +643,40 @@ class Trace {
     std::vector<ExprPtr> result;
     if (yield) {
       for (const auto& value : yield->value_) {
-        CHECK(IsToken(value)) << "Finite token regions require token-only result transport";
-        result.push_back(Value(value));
+        result.push_back(CarryValue(value));
       }
     }
     return result;
   }
 
+  ExprPtr CarryValue(const ExprPtr& value) const {
+    if (IsToken(value)) return Value(value);
+    CHECK(control_.repeated && replay_) << "Finite token regions require token-only result transport";
+    return std::make_shared<ConstInt>(control_.Coordinate(value, values_, work_), DataType::INDEX,
+                                      value->span_);
+  }
+
+  void BindCarry(const VarPtr& result, const ExprPtr& value) {
+    if (IsToken(result)) {
+      tokens_[result.get()] = value;
+    } else {
+      values_[result.get()] = As<ConstInt>(value)->value_;
+    }
+  }
+
+  bool MaskTaken() const {
+    if (!sparse_) return visit_ < activation_.first;
+    const auto& region = *control_.repeated;
+    const auto count = region.Count(region.workers.first);
+    // Spread the same number of active visits through the original positions
+    // to exercise idle leading/intervening visits in emitted SSA.
+    return (visit_ + 1) * activation_.first / count > visit_ * activation_.first / count;
+  }
+
   void Loop(const ForStmtPtr& loop) {
-    CHECK(!loop_ && loop->kind_ == ForKind::Sequential &&
-          loop->hardware_loop_policy_ == HardwareLoopPolicy::Auto &&
+    CHECK((!loop_ || (control_.active_rows && !outer_visit_ && As<ConstInt>(loop->start_) &&
+                      As<ConstInt>(loop->stop_) && As<ConstInt>(loop->step_))) &&
+          loop->kind_ == ForKind::Sequential && loop->hardware_loop_policy_ == HardwareLoopPolicy::Auto &&
           loop->iter_args_.size() == loop->return_vars_.size())
         << "Finite token recurrence requires one ordinary source loop frame";
     const auto start = control_.Coordinate(loop->start_, values_, work_);
@@ -409,25 +685,31 @@ class Trace {
     CHECK(step > 0) << "Finite token recurrence needs positive loop stride";
     std::vector<ExprPtr> carries;
     for (const auto& argument : loop->iter_args_) {
-      CHECK(IsToken(argument)) << "Finite token recurrence requires token-only loop carries";
-      carries.push_back(Value(argument->initValue_));
+      carries.push_back(CarryValue(argument->initValue_));
     }
-    loop_ = loop;
+    const auto previous = std::exchange(loop_, loop);
+    const auto previous_visit = std::exchange(visit_, 0);
+    if (previous) {
+      outer_visit_ = previous_visit;
+    }
     for (auto coordinate = start; coordinate < stop; coordinate = Index(__int128(coordinate) + step)) {
       CHECK(visit_ < kVisitLimit) << "Finite token loop visit budget exceeded";
       values_[loop->loop_var_.get()] = coordinate;
       for (size_t i = 0; i < carries.size(); ++i) {
-        tokens_[loop->iter_args_[i].get()] = carries[i];
+        BindCarry(loop->iter_args_[i], carries[i]);
       }
       carries = YieldValues(Read(loop->body_), carries.size());
       ++visit_;
     }
     values_.erase(loop->loop_var_.get());
     for (size_t i = 0; i < carries.size(); ++i) {
-      tokens_[loop->return_vars_[i].get()] = carries[i];
+      BindCarry(loop->return_vars_[i], carries[i]);
     }
-    loop_.reset();
-    visit_ = 0;
+    loop_ = previous;
+    visit_ = previous_visit;
+    if (previous) {
+      outer_visit_.reset();
+    }
   }
 
   YieldStmtPtr Read(const StmtPtr& stmt) {
@@ -442,13 +724,15 @@ class Trace {
       return result;
     }
     if (const auto branch = As<IfStmt>(stmt)) {
-      const auto taken = control_.Taken(branch->condition_, values_, activation_.second, work_);
+      const bool masked = control_.repeated && control_.masks.count(branch->condition_.get());
+      const auto taken =
+          masked ? MaskTaken() : control_.Taken(branch->condition_, values_, activation_.second, work_);
       const auto yielded = taken                ? Read(branch->then_body_)
                            : branch->else_body_ ? Read(*branch->else_body_)
                                                 : nullptr;
       const auto values = YieldValues(yielded, branch->return_vars_.size());
       for (size_t i = 0; i < values.size(); ++i) {
-        tokens_[branch->return_vars_[i].get()] = values[i];
+        BindCarry(branch->return_vars_[i], values[i]);
       }
     } else if (const auto loop = As<ForStmt>(stmt)) {
       Loop(loop);
@@ -470,13 +754,15 @@ struct Placement {
   StmtPtr cut;
   ForStmtPtr loop;
   bool block_ready;
+  bool nested;
   std::map<Commands, FiniteVecActivationVisits> variants;
 };
 
 using PlacementMap = std::map<const Stmt*, Placement>;
 
 std::vector<Event> AddPlan(const Trace& trace, const FlatPhysicalSyncPlan& plan, Activation activation,
-                           PlacementMap& placements) {
+                           PlacementMap& placements, bool active_rows,
+                           std::vector<int64_t>* event_visits = nullptr) {
   std::vector<Commands> commands(trace.cuts.size());
   for (const auto& handoff : plan.handoffs) {
     commands.at(handoff.publication)
@@ -490,31 +776,81 @@ std::vector<Event> AddPlan(const Trace& trace, const FlatPhysicalSyncPlan& plan,
   for (size_t i = 0; i < trace.cuts.size(); ++i) {
     const auto& cut = trace.cuts[i];
     auto& placement =
-        placements.try_emplace(cut.original.get(), Placement{cut.original, cut.loop, cut.block_ready, {}})
+        placements
+            .try_emplace(cut.original.get(),
+                         Placement{cut.original, cut.loop, cut.block_ready, cut.outer_visit.has_value(), {}})
             .first->second;
-    CHECK(placement.loop == cut.loop && placement.block_ready == cut.block_ready)
+    CHECK(placement.loop == cut.loop && placement.block_ready == cut.block_ready &&
+          placement.nested == cut.outer_visit.has_value())
         << "Finite token cut has incompatible source scopes";
-    placement.variants[commands[i]][activation].insert(cut.visit);
+    auto key = activation;
+    if (active_rows) {
+      key.first = cut.outer_visit.value_or(0);
+    }
+    placement.variants[commands[i]][key].insert(cut.visit);
   }
   std::vector<Event> proof;
-  for (const auto& [payload, index] : trace.positions) {
+  for (size_t i = 0; i < trace.positions.size(); ++i) {
+    const auto& [payload, index] = trace.positions[i];
     if (index) {
       for (const auto& command : commands[*index]) {
         proof.emplace_back(nullptr, command);
+        if (event_visits) event_visits->push_back(trace.position_visits[i]);
       }
     } else {
       proof.emplace_back(payload, Command{});
+      if (event_visits) event_visits->push_back(trace.position_visits[i]);
     }
   }
   return proof;
+}
+
+using Proofs = std::map<Activation, std::vector<Event>>;
+
+// A shorter active subsequence has the same payload prefix, event
+// publications and consumptions as the maximal allocated tape. Finish only
+// its still-live events after all payload issues. These waits cannot change
+// any payload prerequisite or require another publication of an event ID.
+void CloseRepeatedPrefixes(const std::vector<Event>& longest, const std::vector<int64_t>& visits,
+                           int64_t count, size_t mode, Proofs& proof,
+                           std::map<Commands, FiniteVecActivationVisits>& drains) {
+  std::set<std::tuple<PipeType, PipeType, int>> pending;
+  std::vector<Event> prefix;
+  size_t cursor = 0;
+  for (int64_t n = 0; n <= count; ++n) {
+    while (cursor < longest.size() && visits[cursor] < n) {
+      const auto& [payload, command] = longest[cursor];
+      CHECK(visits[cursor] >= 0) << "Repeated Vec root has a command outside its active visits";
+      if (!payload) {
+        const auto& [kind, source, destination, id] = command;
+        if (kind == CommandKind::Set) {
+          CHECK(pending.emplace(source, destination, id).second)
+              << "Repeated Vec allocation publishes an already live event";
+        } else if (kind == CommandKind::Wait) {
+          CHECK(pending.erase({source, destination, id}) == 1)
+              << "Repeated Vec allocation consumes an unavailable event";
+        }
+      }
+      prefix.push_back(longest[cursor++]);
+    }
+    Commands closing;
+    for (const auto& [source, destination, id] : pending) {
+      closing.emplace_back(CommandKind::Wait, source, destination, id);
+    }
+    auto& expected = proof.emplace(Activation{n, mode}, prefix).first->second;
+    for (const auto& command : closing) expected.emplace_back(nullptr, command);
+    drains[closing][{n, mode}].insert(0);
+  }
+  CHECK(cursor == longest.size() && pending.empty()) << "Repeated Vec maximal allocation left a live event";
 }
 
 using Interval = std::pair<int64_t, int64_t>;
 
 class Emit final : public SyncStatementMutator {
  public:
-  Emit(const Control& control, Interval blocks, const PlacementMap& placements)
-      : control_(control), blocks_(blocks), placements_(placements) {}
+  Emit(const FunctionPtr& owner, const Control& control, Interval blocks, const PlacementMap& placements,
+       const std::map<Commands, FiniteVecActivationVisits>& drains)
+      : control_(control), blocks_(blocks), placements_(placements), drains_(drains), names_(owner) {}
 
   PhysicalSyncRealization result;
 
@@ -534,6 +870,9 @@ class Emit final : public SyncStatementMutator {
  protected:
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
     auto result_loop = MutableCopy(loop);
+    if (control_.repeated && loop == control_.repeated->loop) {
+      return RepeatedLoop(result_loop);
+    }
     result_loop->body_ = VisitStmt(loop->body_);
     Filter(result_loop->iter_args_);
     Filter(result_loop->return_vars_);
@@ -543,6 +882,21 @@ class Emit final : public SyncStatementMutator {
   StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
     auto updated = MutableCopy(As<IfStmt>(SyncStatementMutator::VisitStmt_(branch)));
     Filter(updated->return_vars_);
+    if (const auto mask = mask_outputs_.find(branch.get()); mask != mask_outputs_.end()) {
+      const auto& path = control_.repeated->masks;
+      const auto position = std::find(path.begin(), path.end(), branch);
+      INTERNAL_CHECK(position != path.end()) << "Missing original repeated Vec mask";
+      const auto next = std::next(position);
+      const auto& span = branch->span_;
+      ExprPtr active =
+          next == path.end()
+              ? ExprPtr(std::make_shared<Add>(ordinal_, IndexValue(1, span), DataType::INDEX, span))
+              : ExprPtr(mask_outputs_.at(next->get()));
+      updated->then_body_ = WithCountYield(updated->then_body_, active);
+      updated->else_body_ = WithCountYield(updated->else_body_.value_or(Empty(span)), ordinal_);
+      updated->return_vars_.push_back(mask->second);
+      return updated;
+    }
     if (NoCommands(updated->then_body_) && (!updated->else_body_ || NoCommands(*updated->else_body_))) {
       return Empty(branch->span_);
     }
@@ -559,6 +913,11 @@ class Emit final : public SyncStatementMutator {
   const Control& control_;
   Interval blocks_;
   const PlacementMap& placements_;
+  const std::map<Commands, FiniteVecActivationVisits>& drains_;
+  SyncTokenNames names_;
+  IterArgPtr ordinal_;
+  ForStmtPtr ordinal_domain_;
+  std::map<const IfStmt*, VarPtr> mask_outputs_;
   size_t guard_budget_ = kRecipeLimit;
 
   static StmtPtr Empty(const Span& span) { return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span); }
@@ -573,16 +932,82 @@ class Emit final : public SyncStatementMutator {
     values.erase(std::remove_if(values.begin(), values.end(), IsToken), values.end());
   }
 
+  static ExprPtr IndexValue(int64_t value, const Span& span) {
+    return std::make_shared<ConstInt>(value, DataType::INDEX, span);
+  }
+
+  static StmtPtr WithCountYield(const StmtPtr& body, const ExprPtr& count) {
+    const auto seq = As<SeqStmts>(body);
+    auto statements = seq ? seq->stmts_ : std::vector<StmtPtr>{body};
+    std::vector<ExprPtr> yields;
+    if (!statements.empty()) {
+      if (const auto previous = As<YieldStmt>(statements.back())) {
+        yields = previous->value_;
+        statements.pop_back();
+      }
+    }
+    yields.push_back(count);
+    statements.push_back(std::make_shared<YieldStmt>(yields, body->span_));
+    return SeqStmts::Flatten(std::move(statements), body->span_);
+  }
+
+  StmtPtr RepeatedLoop(const std::shared_ptr<ForStmt>& loop) {
+    const auto& region = *control_.repeated;
+    const auto maximum = region.Count(region.workers.first);
+    const auto& span = loop->span_;
+    const auto index_type = std::make_shared<ScalarType>(DataType::INDEX);
+    ordinal_ =
+        std::make_shared<IterArg>(names_.Next("finite_active_visit_"), index_type, IndexValue(0, span), span);
+    for (const auto& mask : region.masks) {
+      mask_outputs_.emplace(
+          mask.get(), std::make_shared<Var>(names_.Next("finite_active_visit_"), index_type, mask->span_));
+    }
+    // This synthetic frame only describes the guard coordinate to the shared
+    // selector emitter. The physical owner keeps its one original work loop.
+    ordinal_domain_ = std::make_shared<ForStmt>(ordinal_, IndexValue(0, span), IndexValue(maximum, span),
+                                                IndexValue(1, span), std::vector<IterArgPtr>{}, Empty(span),
+                                                std::vector<VarPtr>{}, span);
+    loop->body_ = WithCountYield(VisitStmt(loop->body_), mask_outputs_.at(region.masks.front().get()));
+    Filter(loop->iter_args_);
+    Filter(loop->return_vars_);
+    const auto active_count = std::make_shared<Var>(names_.Next("finite_active_count_"), index_type, span);
+    loop->iter_args_.push_back(ordinal_);
+    loop->return_vars_.push_back(active_count);
+    return SeqStmts::Flatten({loop, EmitVariants(drains_, active_count, {0, maximum}, nullptr, span)}, span);
+  }
+
   StmtPtr CommandsAt(const Placement& placement) {
     const auto& span = placement.cut->span_;
+    ExprPtr block = placement.block_ready ? control_.block : nullptr;
+    auto domain = blocks_;
+    auto loop = placement.loop;
+    if (control_.repeated) {
+      domain = {0, 0};
+      block = nullptr;
+      loop = placement.loop ? ordinal_domain_ : nullptr;
+    } else if (control_.active_rows) {
+      domain = {0, 0};
+      block = nullptr;
+      if (placement.nested) {
+        const auto& outer = control_.active_rows->outer;
+        const auto difference = std::make_shared<Sub>(outer->loop_var_, outer->start_, DataType::INDEX, span);
+        block = std::make_shared<FloorDiv>(difference, outer->step_, DataType::INDEX, span);
+        domain.second = control_.active_rows->count - 1;
+      }
+    }
+    return EmitVariants(placement.variants, block, domain, loop, span);
+  }
+
+  StmtPtr EmitVariants(const std::map<Commands, FiniteVecActivationVisits>& variants_by_script,
+                       const ExprPtr& block, Interval domain, const ForStmtPtr& loop, const Span& span) {
     FiniteVecActivationVisits active;
-    for (const auto& [commands, variants] : placement.variants) {
+    for (const auto& [commands, variants] : variants_by_script) {
       for (const auto& [activation, visits] : variants) {
         active[activation].insert(visits.begin(), visits.end());
       }
     }
     std::vector<StmtPtr> commands;
-    for (const auto& [steps, variants] : placement.variants) {
+    for (const auto& [steps, variants] : variants_by_script) {
       if (steps.empty()) {
         continue;
       }
@@ -602,9 +1027,8 @@ class Emit final : public SyncStatementMutator {
         body.push_back(std::make_shared<EvalStmt>(CommandCall(step, span), span));
       }
       auto sequence = SeqStmts::Flatten(body, span);
-      const auto block = placement.block_ready ? control_.block : nullptr;
-      if (const auto condition = FiniteVecActivationGuard(block, blocks_, control_.predicates, placement.loop,
-                                                          variants, active, span, guard_budget_)) {
+      if (const auto condition = FiniteVecActivationGuard(block, domain, control_.predicates, loop, variants,
+                                                          active, span, guard_budget_)) {
         sequence = std::make_shared<IfStmt>(condition, sequence, std::nullopt, std::vector<VarPtr>{}, span);
       }
       commands.push_back(sequence);
@@ -612,32 +1036,101 @@ class Emit final : public SyncStatementMutator {
     return SeqStmts::Flatten(commands, span);
   }
 };
-}  // namespace
+// A barrier would complete newer independent issues. Publish the captured
+// fact at its original source cut, acquire it on a separate async queue, and
+// return that prefix to the original destination. The full payload frontier
+// test below decides whether the relay queue brings any additional order.
+class RepeatedRelay final : public SyncStatementMutator {
+ public:
+  RepeatedRelay(const FunctionPtr& owner, const std::set<const Stmt*>& selected, PipeType relay)
+      : selected_(selected), relay_(relay), names_(owner) {}
 
-PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const std::string& target,
-                                              const std::optional<std::pair<int64_t, int64_t>>& blocks,
-                                              const BindFlatVecTokens& allocate) {
+  StmtPtr VisitStmt(const StmtPtr& statement) override {
+    if (!selected_.count(statement.get())) return SyncStatementMutator::VisitStmt(statement);
+    const auto call = As<Call>(As<EvalStmt>(statement)->expr_);
+    const auto dest = RequireSyncPipeKwarg(call, "dst_pipe");
+    if (relay_ == dest) return statement;
+    const auto& span = statement->span_;
+    auto& registry = OpRegistry::GetInstance();
+    auto wait = [&](const ExprPtr& fact, PipeType pipe) {
+      return std::make_shared<EvalStmt>(
+          registry.Create("sync.wait", {fact}, {{"dst_pipe", static_cast<int>(pipe)}}, span), span);
+    };
+    const auto capture = registry.Create("sync.record", {}, {{"pipe", static_cast<int>(relay_)}}, span);
+    const auto fact = std::make_shared<Var>(names_.Next(), capture->GetType(), span);
+    return SeqStmts::Flatten(
+        {wait(call->args_[0], relay_), std::make_shared<AssignStmt>(fact, capture, span), wait(fact, dest)},
+        span);
+  }
+
+ private:
+  const std::set<const Stmt*>& selected_;
+  PipeType relay_;
+  SyncTokenNames names_;
+};
+
+struct RepeatedReference {
+  std::vector<std::vector<Ranks>> modes;
+  std::set<const Stmt*> stale_waits;
+};
+
+PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string& target,
+                                     const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                     const BindFlatVecTokens& allocate, RepeatedReference* reference,
+                                     bool use_relay) {
   CHECK(owner && owner->func_type_ == FunctionType::AIV)
       << "Finite token binding requires a qualified Vec owner";
-  const Control control(owner, target);
+  const Control control(owner, target, blocks);
   CHECK(!control.block || (blocks && blocks->first >= 0 && blocks->first <= blocks->second &&
                            blocks->second < std::numeric_limits<int64_t>::max() &&
                            blocks->second - blocks->first < kBlockLimit))
       << "Finite tokens need a complete bounded original launch domain";
   const auto domain = control.block ? *blocks : Interval{0, 0};
   PlacementMap placements;
-  std::map<Activation, std::vector<Event>> proof;
+  Proofs proof;
+  std::map<Commands, FiniteVecActivationVisits> drains;
   const size_t predicate_count = size_t{1} << control.predicates.size();
   size_t work = 0;
-  for (auto worker = domain.first; worker <= domain.second; ++worker) {
-    for (size_t mask = 0; mask < predicate_count; ++mask) {
-      const Activation activation{worker, mask};
-      Trace trace(owner, control, target, activation, work, false);
+  auto bind = [&](Activation activation) {
+    Trace trace(owner, control, target, activation, work, false);
+    const auto plan = allocate(trace.flat_owner, std::move(trace.input));
+    proof.emplace(activation, AddPlan(trace, plan, activation, placements, control.active_rows.has_value()));
+  };
+  if (control.active_rows) {
+    const auto workers = control.active_rows->block ? domain : Interval{0, 0};
+    for (auto worker = workers.first; worker <= workers.second; ++worker) {
+      for (size_t count = 0; count <= static_cast<size_t>(control.active_rows->count); ++count) {
+        bind({worker, (size_t{1} << count) - 1});
+      }
+    }
+  } else if (control.repeated) {
+    const auto maximum = control.repeated->Count(domain.first);
+    for (size_t mode = 0; mode < predicate_count; ++mode) {
+      Trace trace(owner, control, target, {maximum, mode}, work, false);
+      if (!use_relay) {
+        reference->stale_waits.insert(trace.stale_waits.begin(), trace.stale_waits.end());
+        reference->modes.push_back(trace.logical_order.starts);
+      }
+    }
+    CHECK(reference->modes.size() == predicate_count)
+        << "Repeated Vec relay changed the invocation mode partition";
+    for (size_t mode = 0; mode < predicate_count; ++mode) {
+      Trace trace(owner, control, target, {maximum, mode}, work, false);
       const auto plan = allocate(trace.flat_owner, std::move(trace.input));
-      proof.emplace(activation, AddPlan(trace, plan, activation, placements));
+      std::vector<int64_t> visits;
+      const auto longest = AddPlan(trace, plan, {0, mode}, placements, false, &visits);
+      CHECK(PhysicalFrontiers(longest, trace.pipes) == reference->modes[mode])
+          << "Repeated Vec literal commands cannot realize the exact captured completion frontier";
+      CloseRepeatedPrefixes(longest, visits, maximum, mode, proof, drains);
+    }
+  } else {
+    for (auto worker = domain.first; worker <= domain.second; ++worker) {
+      for (size_t mask = 0; mask < predicate_count; ++mask) {
+        bind({worker, mask});
+      }
     }
   }
-  Emit emitter(control, domain, placements);
+  Emit emitter(owner, control, domain, placements, drains);
   auto physical = MutableCopy(owner);
   physical->body_ = emitter.VisitStmt(owner->body_);
   emitter.result.function = FoldEquivalentSyncBranches(physical, target, &emitter.result);
@@ -645,9 +1138,45 @@ PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const st
   // preserves both the actual token cuts and the allocator's reuse proof.
   for (const auto& [activation, expected] : proof) {
     const auto observed = Trace(emitter.result.function, control, target, activation, work, true);
-    INTERNAL_CHECK(observed.events == expected) << "Finite token command placement changed an allocated cut";
+    if (control.repeated) {
+      const auto sparse = Trace(emitter.result.function, control, target, activation, work, true, true);
+      CHECK(observed.events == expected && sparse.events == expected)
+          << "Repeated Vec command placement disagrees with the allocated active prefix";
+    } else if (control.active_rows) {
+      CHECK(observed.events == expected)
+          << "Finite active-row script is not uniform over the qualified worker class";
+    } else {
+      INTERNAL_CHECK(observed.events == expected)
+          << "Finite token command placement changed an allocated cut";
+    }
   }
   return std::move(emitter.result);
+}
+
+}  // namespace
+
+PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const std::string& target,
+                                              const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                              const BindFlatVecTokens& allocate) {
+  RepeatedReference reference;
+  try {
+    return BindCaptures(owner, target, blocks, allocate, &reference, false);
+  } catch (const pypto::ValueError&) {
+    if (reference.stale_waits.empty()) throw;
+    const auto baseline = std::current_exception();
+    // A2/A3 Vec DMA queues both support local directional flags. The normal
+    // finite allocator still qualifies both directions, reserves IDs, and
+    // checks consuming-event reuse before any tape can be selected.
+    for (const auto pipe : {PipeType::MTE2, PipeType::MTE3}) {
+      const auto candidate = RepeatedRelay(owner, reference.stale_waits, pipe).VisitFunction(owner);
+      try {
+        return BindCaptures(candidate, target, blocks, allocate, &reference, true);
+      } catch (const pypto::ValueError&) {
+        continue;
+      }
+    }
+    std::rethrow_exception(baseline);
+  }
 }
 
 }  // namespace pypto::ir::sync

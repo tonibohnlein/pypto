@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/buffer_acc_trim_analysis.h"
+#include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -65,10 +66,11 @@ int64_t Checked(__int128 value) {
 // No enclosure or partial boxed layout is flattened into an exact interval.
 std::optional<std::pair<int64_t, int64_t>> PhysicalInterval(const SyncStorage& storage,
                                                             const SyncAccess& access) {
-  if (storage.gm_coordinates == SyncStorage::GmCoordinates::WriterDomain || access.external ||
-      !access.exact_footprint || access.row_step || access.column_step || access.after_first ||
-      !storage.row_parameters.empty() || !storage.column_parameters.empty() || storage.row_block ||
-      storage.column_block || storage.row_extent_parameter || storage.invocation_translation)
+  if (storage.conflict_only || storage.gm_coordinates == SyncStorage::GmCoordinates::WriterDomain ||
+      access.external || !access.exact_footprint || access.row_step || access.column_step ||
+      access.after_first || !storage.row_parameters.empty() || !storage.column_parameters.empty() ||
+      storage.row_block || storage.column_block || storage.row_extent_parameter ||
+      storage.invocation_translation)
     return std::nullopt;
   const auto row_end = __int128(access.row) + access.rows;
   const auto column_end = __int128(access.column) + access.columns;
@@ -366,6 +368,15 @@ class CoordinateGraph {
       n.parameter = it->second;
       n.lower = input.parameter_bounds.at(it->second).first;
       n.upper = input.parameter_bounds.at(it->second).second;
+    } else if (const auto min = As<Min>(e)) {
+      CHECK(SameCoordinateType(e, min->left_) && SameCoordinateType(e, min->right_))
+          << "Coordinate minimum requires matching original types";
+      n.kind = Kind::Minimum;
+      n.left = BuildInContext(min->left_, segment, parameters, input);
+      n.right = BuildInContext(min->right_, segment, parameters, input);
+      n.lower = std::min(nodes_[n.left].lower, nodes_[n.right].lower);
+      n.upper = std::min(nodes_[n.left].upper, nodes_[n.right].upper);
+      n.constant = n.lower == n.upper;
     } else if (As<FloorMod>(e) || As<FloorDiv>(e)) {
       const auto mod = As<FloorMod>(e);
       const auto div = As<FloorDiv>(e);
@@ -992,6 +1003,10 @@ class Importer {
         << "A static synchronization branch has inconsistent original occurrences";
   }
 
+  const SyncGmRowCoverage* gm_row_coverage = nullptr;
+  std::unordered_set<size_t> guarded_outputs, guarded_accumulators;
+  std::unordered_set<const Expr*> trim_handles;
+  std::unordered_map<const Expr*, size_t> tensor_formals;
   std::set<const Expr*> external_formals, projected_formals;
   std::map<const Call*, const Stmt*> external_cuts;
   std::set<const Var*> ready_scalars;
@@ -1667,7 +1682,9 @@ class Importer {
     auto multi = As<MultiBufferType>(a->var_->GetType());
     auto t = multi ? multi->element_type_ : As<BufferType>(a->var_->GetType());
     const auto slot_count = multi ? multi->slot_count_ : 1;
-    CHECK(t && t->shape_.size() == 2 && t->shape_ == t->valid_shape_ && t->dtype_.GetBit() % 8 == 0)
+    const bool trim = !multi && backend::IsBufferAccRowTrimDescriptor(t) &&
+                      result.owner->func_type_ == FunctionType::AIC && result.hardware_target == "a2a3";
+    CHECK(t && t->shape_.size() == 2 && (t->shape_ == t->valid_shape_ || trim) && t->dtype_.GetBit() % 8 == 0)
         << "Synchronization import needs fully valid byte-addressable rank-two buffers";
     CHECK(t->compact_ == CompactMode::null &&
           (t->pad_ == PadValue::null ||
@@ -1675,7 +1692,13 @@ class Importer {
                        backend::SupportsMatrixBufferPadding(t->memory_space_, t->dtype_, t->pad_, true)))))
         << "Packed/padded buffer interpretation is not qualified";
     auto valid = As<MakeTuple>(c->args_[0]);
-    CHECK(valid && valid->elements_.empty()) << "Dynamic valid extents are not qualified";
+    CHECK(valid && (valid->elements_.empty() || trim)) << "Dynamic valid extents are not qualified";
+    if (trim && trim_handles.empty()) {
+      RequireBufferRuntimeValid(result.owner);
+    }
+    if (trim) {
+      trim_handles.insert(a->var_.get());
+    }
     const auto address = Constant(c->args_[1]);
     const auto physical_bytes = backend::PhysicalBufferBytes(t);
     CHECK(physical_bytes) << "Synchronization import requires representable physical buffer bytes";
@@ -1938,6 +1961,86 @@ class Importer {
     return access;
   }
 
+  bool QualifyTrimMetadata(const CallPtr& call, const SyncSegment& segment) {
+    if (!IsOp(call, "buffer.set_validshape") || call->args_.empty() ||
+        !trim_handles.count(call->args_[0].get())) {
+      return false;
+    }
+    const auto qualified = backend::QualifyBufferSyncNonPayload(call, result.hardware_target);
+    CHECK(qualified && qualified->SignalFree()) << "Accumulator trim metadata must be signal-free";
+    for (const auto& extent : As<MakeTuple>(call->args_[1])->elements_) {
+      const auto root = coordinates.Build(extent, segment, parameters, result);
+      coordinates.CheckScope(root, segment);
+    }
+    return true;
+  }
+
+  // Each trim overwrites a disjoint column band and reads a nonempty prefix
+  // of a whole accumulator. These conditions let the final inventory check
+  // project the variable rectangles to exact conflict classes.
+  void QualifyTrimStore(const CallPtr& call, const MakeTuplePtr& offsets, const MakeTuplePtr& shape,
+                        const SyncSegment& segment, SyncSite& site) {
+    CHECK(!ProjectsExternal(call->args_[3]) && !segment.nested_frames.empty())
+        << "Accumulator trim needs an original repeated output band";
+    const auto output = Storage(call->args_[3]);
+    const auto acc = Storage(call->args_[0]);
+    const auto& buffer = result.storage[acc];
+    const auto& tensor = result.storage[output];
+    const auto columns = Constant(shape->elements_[1]);
+    const auto row = coordinates.Build(offsets->elements_[0], segment, parameters, result);
+    const auto rows = coordinates.Build(shape->elements_[0], segment, parameters, result);
+    const auto column = coordinates.Build(offsets->elements_[1], segment, parameters, result);
+    for (auto root : {row, rows, column}) {
+      coordinates.CheckScope(root, segment);
+    }
+    CHECK(coordinates.NodeAt(rows).lower > 0 && coordinates.Upper(rows) <= buffer.rows &&
+          columns == buffer.columns && __int128(coordinates.Upper(column)) + columns <= tensor.columns)
+        << "Accumulator trim requires bounded positive rows and fixed full-column output";
+    const auto column_coord = Coordinate(offsets->elements_[1], segment, /*relative_gm=*/true);
+    const auto& frames = column_coord.frames;
+    const auto& varying = segment.nested_frames.back().loop;
+    CHECK(frames.size() == 1 && frames.begin()->first == varying.get() && !column_coord.second &&
+          frames.begin()->second >= columns &&
+          std::all_of(segment.nested_frames.begin(), segment.nested_frames.end(),
+                      [&](const auto& frame) { return frame.loop == varying || frame.count <= 1; }))
+        << "Accumulator trim column bands must be disjoint between original visits";
+    const auto origin = coordinates.NodeAt(row);
+    const auto active = coordinates.NodeAt(rows);
+    bool row_coverage = false;
+    if (tensor.row_extent_parameter && origin.constant && origin.upper == 0) {
+      // The full active shape can be a cap of the original formal. A
+      // pointwise proof is needed when its upper bound exceeds the minimum.
+      const auto is_extent = [&](const SyncCoordinateNode& node) {
+        return node.kind == SyncCoordinateNode::Kind::Parameter &&
+               node.parameter == *tensor.row_extent_parameter;
+      };
+      row_coverage =
+          is_extent(active) ||
+          (active.kind == SyncCoordinateNode::Kind::Minimum &&
+           (is_extent(coordinates.NodeAt(active.left)) || is_extent(coordinates.NodeAt(active.right))));
+    } else if (gm_row_coverage && origin.kind == SyncCoordinateNode::Kind::Parameter &&
+               active.kind == SyncCoordinateNode::Kind::Parameter) {
+      const auto formal = tensor_formals.find(call->args_[3].get());
+      row_coverage = formal != tensor_formals.end() &&
+                     gm_row_coverage->count({formal->second, origin.parameter, active.parameter}) != 0;
+    }
+    CHECK(row_coverage ||
+          ((!tensor.row_extent_parameter || result.parameter_bounds.count(*tensor.row_extent_parameter)) &&
+           __int128(coordinates.Upper(row)) + coordinates.Upper(rows) <=
+               (tensor.row_extent_parameter ? result.parameter_bounds.at(*tensor.row_extent_parameter).first
+                                            : tensor.rows) &&
+           !caller_row_extents.count(output)))
+        << "Accumulator trim rows exceed the original caller's proved output extent";
+    CHECK(guarded_outputs.insert(output).second) << "Accumulator trim requires one static store per output";
+    guarded_accumulators.insert(acc);
+    // Only the overlap relation is retained. Exactly one common byte is
+    // enough after verifying that every other access covers the full window.
+    site.accesses.push_back(Access(acc, false, {0, 0}, {0, 0}, 1, 1, segment));
+    site.accesses.push_back(Access(output, true, {0, 0}, {0, 0}, 1, 1, segment));
+  }
+
+  std::set<size_t> caller_row_extents;
+
   SyncSite Site(const CallPtr& call, const SyncSegment& segment, const Stmt* cut) {
     const auto operation =
         backend::QualifyBufferSyncOperation(call, result.owner->func_type_, result.hardware_target);
@@ -2010,7 +2113,19 @@ class Importer {
           << "Synchronization point DMA requires conservative GM and local carrier enclosures";
       CHECK(rank1_gm || (offsets && shape && offsets->elements_.size() == 2 && shape->elements_.size() == 2))
           << "Synchronization DMA requires a rank-two rectangle or conservative rank-one transfer";
-      if (scalar_point || rank1_gm) {
+      if (!load && trim_handles.count(call->args_[0].get())) {
+        CHECK(gm_write && !gm_read) << "Accumulator trim requires a default write-only store";
+        if (recover_accesses) {
+          QualifyTrimStore(call, offsets, shape, segment, site);
+        } else {
+          for (const auto& offset : offsets->elements_) {
+            const auto root = coordinates.Build(offset, segment, parameters, result);
+            coordinates.CheckScope(root, segment);
+          }
+        }
+        modes[0].first = true;
+        modes[gm_arg].second = true;
+      } else if (scalar_point || rank1_gm) {
         if (!scalar_point) {
           RequireIndex(offsets->elements_[0]);
         }
@@ -2056,6 +2171,8 @@ class Importer {
           if (recover_accesses) {
             const auto id = Storage(call->args_[load ? 0 : 3]);
             auto& storage = result.storage[id];
+            CHECK(!caller_row_extents.count(id))
+                << "Original caller proves the dynamic extent only for its qualified accumulator trim";
             if (disjoint_readonly && gm_write) {
               external_cuts.try_emplace(call.get(), cut);
             }
@@ -2432,6 +2549,9 @@ class Importer {
       } else if (auto eval = As<EvalStmt>(s)) {
         auto call = As<Call>(eval->expr_);
         CHECK(call) << "Submit or non-call payload is not qualified";
+        if (QualifyTrimMetadata(call, segment)) {
+          continue;
+        }
         segment.sites.push_back(Site(call, segment, s.get()));
         preceding_matrix |= segment.sites.back().pipe == PipeType::M;
       } else if (auto branch = As<IfStmt>(s)) {
@@ -2780,6 +2900,9 @@ StartupSummary QualifyStartupScopes(SyncRegion& region, const CompactSyncInput& 
 // mathematical definition are unknown. Exported coordinates remain nonnegative.
 class InvocationBounds : public IRVisitor {
   using Bound = std::pair<int64_t, int64_t>;
+  using CoverageTable = std::map<std::string, SyncGmRowCoverage>;
+  CoverageTable& row_coverage_;
+  std::set<std::string>& seen_coverage_;
   struct TiledLoop {
     ExprPtr extent;
     int64_t tile;
@@ -3102,10 +3225,85 @@ class InvocationBounds : public IRVisitor {
     // Branch-local SSA definitions never become evidence at sibling/later cuts.
     Invalidate();
   }
+  void RecordGmRowCoverage(const CallPtr& call, const FunctionPtr& callee) {
+    using Key = std::tuple<size_t, size_t, size_t>;
+    std::map<const Expr*, size_t> argument_positions, forwarded_positions;
+    std::map<const Expr*, std::optional<size_t>> tensor_rows;
+    std::vector<ExprPtr> actuals;
+    for (size_t i = 0; i < callee->params_.size(); ++i) {
+      auto actual = transform_utils::CallerSuppliedArg(call, callee, i);
+      actuals.push_back(actual);
+      if (!actual) {
+        continue;
+      }
+      forwarded_positions.try_emplace(actual.get(), i);
+      if (auto tensor = As<TensorType>(actual->GetType());
+          tensor && !tensor->tensor_view_ && tensor->shape_.size() == 2) {
+        if (callee->param_directions_[i] != ParamDirection::In) {
+          const auto key = Definition(tensor->shape_[0]).get();
+          const auto [entry, inserted] = tensor_rows.emplace(key, i);
+          if (!inserted) {
+            // A shared caller extent must identify one writable descriptor
+            // in this proof. Do not form the cross-product of tensor/row facts.
+            entry->second.reset();
+          }
+        }
+      } else if (As<ScalarType>(actual->GetType()) && Range(actual)) {
+        argument_positions.try_emplace(Definition(actual).get(), i);
+      }
+    }
+
+    SyncGmRowCoverage current;
+    for (const auto& [expression, rows_formal] : argument_positions) {
+      const auto min = As<Min>(Definition(actuals[rows_formal]));
+      const auto remaining = min ? As<Sub>(Definition(min->left_)) : nullptr;
+      const auto tile = min ? As<ConstInt>(Definition(min->right_)) : nullptr;
+      if (!remaining || !tile || tile->value_ <= 0 || !Range(min->left_)) {
+        continue;
+      }
+      const auto extent = Definition(remaining->left_);
+      const auto rows = tensor_rows.find(extent.get());
+      const auto offset = argument_positions.find(Definition(remaining->right_).get());
+      if (rows == tensor_rows.end() || !rows->second || offset == argument_positions.end()) {
+        continue;
+      }
+      if (const auto bound = Range(extent)) {
+        current.emplace(Key{*rows->second, offset->second, rows_formal}, bound->second);
+      }
+    }
+    if (const auto forwarded = row_coverage_.find(caller_->name_); forwarded != row_coverage_.end()) {
+      for (const auto& [key, rows] : forwarded->second) {
+        const auto [tensor, offset, active] = key;
+        const auto target = forwarded_positions.find(caller_->params_.at(tensor).get());
+        const auto start = forwarded_positions.find(caller_->params_.at(offset).get());
+        const auto count = forwarded_positions.find(caller_->params_.at(active).get());
+        if (target != forwarded_positions.end() && start != forwarded_positions.end() &&
+            count != forwarded_positions.end()) {
+          current.try_emplace(Key{target->second, start->second, count->second}, rows);
+        }
+      }
+    }
+    auto& shared = row_coverage_[callee->name_];
+    if (seen_coverage_.insert(callee->name_).second) {
+      shared = std::move(current);
+      return;
+    }
+    for (auto previous = shared.begin(); previous != shared.end();) {
+      const auto found = current.find(previous->first);
+      if (found == current.end()) {
+        previous = shared.erase(previous);
+      } else {
+        previous->second = std::max(previous->second, found->second);
+        ++previous;
+      }
+    }
+  }
+
   void RecordCall(const CallPtr& call) {
     if (auto global = As<GlobalVar>(call->op_)) {
       auto found = functions_.find(global->name_);
       if (found != functions_.end()) {
+        RecordGmRowCoverage(call, found->second);
         std::optional<Bound> launch, count_range;
         ExprPtr launch_count;
         if (found->second->func_type_ == FunctionType::Spmd) {
@@ -3180,9 +3378,11 @@ class InvocationBounds : public IRVisitor {
   InvocationBounds(const std::map<std::string, FunctionPtr>& functions,
                    std::map<std::string, std::map<size_t, std::optional<Bound>>>& evidence,
                    std::map<std::string, std::optional<Bound>>& launches,
-                   std::map<std::string, std::optional<Bound>>& counts, FunctionPtr caller,
-                   SyncParameterWork& work)
-      : functions_(functions),
+                   std::map<std::string, std::optional<Bound>>& counts, CoverageTable& coverage,
+                   std::set<std::string>& seen_coverage, FunctionPtr caller, SyncParameterWork& work)
+      : row_coverage_(coverage),
+        seen_coverage_(seen_coverage),
+        functions_(functions),
         evidence_(evidence),
         launches_(launches),
         counts_(counts),
@@ -3387,20 +3587,21 @@ SyncInvocationEvidence CollectSyncInvocationEvidence(const ProgramPtr& program, 
       }
   }
   if (work == &local_work && work->call_graph_edges == 0) return {};
-  std::set<std::string> ready, processed;
+  SyncInvocationEvidence result;
+  std::set<std::string> ready, processed, seen_coverage;
   for (const auto& [name, count] : incoming)
     if (!count) ready.insert(name);
   while (!ready.empty()) {
     const auto name = *ready.begin();
     ready.erase(ready.begin());
-    InvocationBounds collector(functions, evidence, launches, counts, functions.at(name), *work);
+    InvocationBounds collector(functions, evidence, launches, counts, result.gm_row_coverage, seen_coverage,
+                               functions.at(name), *work);
     collector.VisitFunction(functions.at(name));
     processed.insert(name);
     ++work->processed_functions;
     for (const auto& callee : edges[name])
       if (!--incoming.at(callee)) ready.insert(callee);
   }
-  SyncInvocationEvidence result;
   result.callees = std::move(edges);
   for (const auto& [name, params] : evidence)
     for (const auto& [index, bound] : params)
@@ -3409,6 +3610,13 @@ SyncInvocationEvidence CollectSyncInvocationEvidence(const ProgramPtr& program, 
     if (bound && processed.count(name)) result.block_indices.emplace(name, *bound);
   for (const auto& [name, bound] : counts)
     if (bound && processed.count(name)) result.block_counts.emplace(name, *bound);
+  for (auto entry = result.gm_row_coverage.begin(); entry != result.gm_row_coverage.end();) {
+    if (entry->second.empty() || !processed.count(entry->first)) {
+      entry = result.gm_row_coverage.erase(entry);
+    } else {
+      ++entry;
+    }
+  }
   return result;
 }
 // Qualify only already recovered exact geometry. This is one pass over static
@@ -3462,6 +3670,15 @@ static void AddGmAliasDemands(Importer& importer, const SyncGmSeparation& gm) {
     auto domain = input.storage[root];
     domain.name += " (possible GM alias)";
     domain.gm_coordinates = SyncStorage::GmCoordinates::WriterDomain;
+    // Writer domains always participate in dependence partitioning, even
+    // when the original descriptor rectangles have unavailable selectors.
+    // HasPhysicalBoundary() independently excludes synthetic writer domains.
+    domain.boundary_available = true;
+    if (importer.guarded_outputs.count(root)) {
+      domain.rows = domain.columns = domain.bytes = 1;
+      domain.row_extent_parameter.reset();
+      domain.disjoint_alias_writes = true;
+    }
     domains.emplace(root, input.storage.size());
     input.storage.push_back(std::move(domain));
   }
@@ -3480,13 +3697,76 @@ static void AddGmAliasDemands(Importer& importer, const SyncGmSeparation& gm) {
             }
           } else {
             const auto& storage = input.storage[writer];
-            SyncAccess probe{domain, false, 0, 0, 0, 0, storage.rows, storage.columns};
+            const bool trim = importer.guarded_outputs.count(writer) != 0;
+            SyncAccess probe{domain, false, 0, 0, 0, 0, trim ? 1 : storage.rows, trim ? 1 : storage.columns};
             probe.after_first = access.after_first;
             site.accesses.push_back(std::move(probe));
           }
         }
       }
     }
+}
+
+// Remove original output coordinates only after classifying every use. A
+// dynamic Acc trim sees a nonempty common prefix, so any other use of the
+// same local descriptor window must cover it in full. Distinct overlapping
+// placements are checked by matrix byte canonicalization below.
+static void QualifyGuardedStoreDomains(Importer& importer) {
+  auto& input = importer.result;
+  for (auto& segment : input.segments) {
+    for (auto& site : segment.sites) {
+      const bool trim = IsOp(site.original, "buffer.store") &&
+                        importer.trim_handles.count(site.original->args_[0].get()) != 0;
+      for (const auto& effect : site.accesses) {
+        const auto& storage = input.storage[effect.storage];
+        if (importer.guarded_outputs.count(effect.storage)) {
+          CHECK(trim) << "Accumulator trim output has another same-formal access";
+        }
+        if (importer.guarded_accumulators.count(effect.storage) && !trim) {
+          CHECK(!effect.row && !effect.column && !effect.row_step && !effect.column_step &&
+                effect.rows == storage.rows && effect.columns == storage.columns)
+              << "Accumulator trim may overlap another partial local access";
+        }
+      }
+    }
+  }
+  for (const auto id : importer.guarded_accumulators) {
+    input.storage[id].conflict_only = true;
+  }
+  for (const auto id : importer.guarded_outputs) {
+    input.storage[id].boundary_available = false;
+  }
+}
+
+static void RemoveGuardedStoreCoordinates(Importer& importer) {
+  auto& input = importer.result;
+  auto removed = importer.guarded_outputs;
+  std::unordered_set<size_t> written;
+  for (const auto& segment : input.segments) {
+    for (const auto& site : segment.sites) {
+      for (const auto& effect : site.accesses) {
+        if (effect.write) {
+          written.insert(effect.storage);
+        }
+      }
+    }
+  }
+  // The original read-only coordinate domain cannot generate any demands.
+  // Dependencies with other formals already live in the GM alias domains.
+  for (auto storage : importer.external_storage) {
+    if (!written.count(storage)) {
+      removed.insert(storage);
+      input.storage[storage].boundary_available = false;
+    }
+  }
+  for (auto& segment : input.segments) {
+    for (auto& site : segment.sites) {
+      site.accesses.erase(
+          std::remove_if(site.accesses.begin(), site.accesses.end(),
+                         [&](const auto& access) { return removed.count(access.storage) != 0; }),
+          site.accesses.end());
+    }
+  }
 }
 
 // An isolated output with one static transfer site contributes no
@@ -3573,7 +3853,7 @@ static CompactSyncInput ImportQualifiedSync(
     const std::optional<std::pair<int64_t, int64_t>>& block_bounds, bool recover_accesses,
     SyncExternalPolicy external_policy, std::shared_ptr<const SyncInvocationCoordinate> coordinate = nullptr,
     const SyncGmSeparation& gm = {}, const ForStmtPtr& chain_loop = nullptr,
-    const StmtPtr& chain_body = nullptr) {
+    const StmtPtr& chain_body = nullptr, const SyncGmRowCoverage* gm_row_coverage = nullptr) {
   CHECK(function && (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV))
       << "Synchronization prototype requires one AIC or AIV leaf";
   if (recover_accesses) {
@@ -3594,6 +3874,7 @@ static CompactSyncInput ImportQualifiedSync(
       CHECK(diagnostic.severity != DiagnosticSeverity::Error) << diagnostic.message;
   }
   Importer importer(recover_accesses, external_policy, static_cast<bool>(chain_loop));
+  importer.gm_row_coverage = gm_row_coverage;
   if (importer.readonly_external) importer.result.unavailable_storage_spaces.insert(MemorySpace::DDR);
   if (importer.disjoint_readonly) {
     importer.RegisterExternalFormals(function, gm);
@@ -3636,8 +3917,10 @@ static CompactSyncInput ImportQualifiedSync(
       importer.external_formals.insert(param.get());
     }
   }
-  for (const auto& param : function->params_) {
+  for (size_t formal = 0; formal < function->params_.size(); ++formal) {
+    const auto& param = function->params_[formal];
     if (As<ScalarType>(param->GetType())) continue;
+    importer.tensor_formals.emplace(param.get(), formal);
     if (importer.ProjectsExternal(param)) {
       const auto type = As<TensorType>(param->GetType());
       CHECK(type && (type->shape_.size() == 1 || type->shape_.size() == 2) &&
@@ -3666,27 +3949,41 @@ static CompactSyncInput ImportQualifiedSync(
     CHECK(t && t->shape_.size() == 2 && t->dtype_.GetBit() % 8 == 0 && !t->tensor_view_)
         << "Synchronization prototype requires unviewed ND tensor arguments";
     std::optional<size_t> row_parameter;
+    bool caller_rows = false;
     int64_t rows;
     if (As<ConstInt>(t->shape_[0])) {
       rows = Constant(t->shape_[0]);
     } else {
       RequireIndex(t->shape_[0]);
       auto bound = importer.parameters.find(t->shape_[0].get());
-      CHECK(bound != importer.parameters.end())
-          << "Dynamic allocation extent has no established caller range for " << param->name_hint_
-          << ": row dimension is not an original scalar formal";
-      const auto extent = parameter_bounds.find(bound->second);
-      CHECK(extent != parameter_bounds.end())
-          << "Dynamic allocation extent has no established caller range for " << param->name_hint_
-          << " at scalar formal " << bound->second;
-      row_parameter = bound->second;
-      rows = extent->second.second;
+      if (bound != importer.parameters.end()) {
+        const auto extent = parameter_bounds.find(bound->second);
+        CHECK(extent != parameter_bounds.end())
+            << "Dynamic allocation extent has no established caller range for " << param->name_hint_
+            << " at scalar formal " << bound->second;
+        row_parameter = bound->second;
+        rows = extent->second.second;
+      } else {
+        rows = 0;
+        if (gm_row_coverage) {
+          for (auto fact = gm_row_coverage->lower_bound({formal, 0, 0});
+               fact != gm_row_coverage->end() && std::get<0>(fact->first) == formal; ++fact) {
+            rows = std::max(rows, fact->second);
+          }
+        }
+        CHECK(rows > 0) << "Dynamic allocation extent has no established caller range for "
+                        << param->name_hint_ << ": row dimension is not an original scalar formal";
+        caller_rows = true;
+      }
     }
     auto cols = Constant(t->shape_[1]);
     importer.objects[param.get()] = importer.result.storage.size();
     importer.result.storage.push_back({param->name_hint_, MemorySpace::DDR, 0, rows, cols,
                                        Checked(__int128(rows) * cols * t->dtype_.GetByte()), nullptr});
     importer.result.storage.back().row_extent_parameter = row_parameter;
+    if (caller_rows) {
+      importer.caller_row_extents.insert(importer.result.storage.size() - 1);
+    }
   }
   // Only the serial-chain prover may consume this local-effects input. A
   // complete order on original payloads must be proved before dropping GM
@@ -3714,7 +4011,13 @@ static CompactSyncInput ImportQualifiedSync(
     std::vector<SyncLoopFrame> frames;
     importer.result.region_tree = ImportStructuredBody(importer, function->body_, frames, nested);
     if (recover_accesses) {
+      if (!importer.guarded_outputs.empty()) {
+        QualifyGuardedStoreDomains(importer);
+      }
       AddGmAliasDemands(importer, gm);
+      if (!importer.trim_handles.empty()) {
+        RemoveGuardedStoreCoordinates(importer);
+      }
       if (importer.disjoint_readonly && function->func_type_ == FunctionType::AIC) {
         ProjectDisjointOutputBands(importer, gm);
       }
@@ -3796,7 +4099,8 @@ CompactSyncInput ImportPlacedSync(const FunctionPtr& function, const SyncGmSepar
                                   const std::string& target, const SyncParameterBounds& parameters,
                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
                                   std::shared_ptr<const SyncInvocationCoordinate> coordinate,
-                                  SyncExternalPolicy external_policy) {
+                                  SyncExternalPolicy external_policy,
+                                  const SyncGmRowCoverage* gm_row_coverage) {
   INTERNAL_CHECK(external_policy == SyncExternalPolicy::Geometry ||
                  external_policy == SyncExternalPolicy::DisjointReadOnlyProjection);
   // A caller proof cannot override conflicting placement in the callee. In
@@ -3813,10 +4117,10 @@ CompactSyncInput ImportPlacedSync(const FunctionPtr& function, const SyncGmSepar
     const auto [entry, inserted] = separated_bases.emplace(base, separate);
     if (!inserted && (entry->second || separate))
       return ImportQualifiedSync(function, target, parameters, blocks, true, external_policy,
-                                 std::move(coordinate), {false, {}});
+                                 std::move(coordinate), {false, {}}, nullptr, nullptr, gm_row_coverage);
   }
   return ImportQualifiedSync(function, target, parameters, blocks, true, external_policy,
-                             std::move(coordinate), gm);
+                             std::move(coordinate), gm, nullptr, nullptr, gm_row_coverage);
 }
 CompactSyncInput ImportSyncPayloads(const FunctionPtr& function, const std::string& target,
                                     const SyncParameterBounds& parameters,

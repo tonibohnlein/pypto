@@ -38,10 +38,15 @@ struct SyncParameterWork {
   size_t call_graph_expression_visits = 0;
   size_t call_graph_nodes = 0, call_graph_edges = 0, processed_functions = 0;
 };
+// The original callers establish offset + active rows <= the actual tensor
+// extent, even when the three values have no useful independent lower bounds.
+// Keys are original formal indices in (tensor, row offset, row count) order.
+using SyncGmRowCoverage = std::map<std::tuple<size_t, size_t, size_t>, int64_t>;
 struct SyncInvocationEvidence {
   // Original Call and Submit edges, shared with mixed-unit ownership qualification.
   std::map<std::string, std::set<std::string>> callees;
   std::map<std::string, SyncParameterBounds> parameters;
+  std::map<std::string, SyncGmRowCoverage> gm_row_coverage;
   // Inclusive logical block-index hull, proved from every incoming SPMD launch.
   // Separate from formal ABI positions; absence is an unavailable launch proof.
   std::map<std::string, std::pair<int64_t, int64_t>> block_indices;
@@ -86,8 +91,12 @@ struct SyncStorage {
   enum class GmCoordinates { Independent, UnresolvedFormal, WriterDomain };
   GmCoordinates gm_coordinates = GmCoordinates::Independent;
   std::shared_ptr<const SyncGmInvocationTranslation> invocation_translation;
+  // A quotient of disjoint write rectangles and arbitrary-base read probes.
+  // The synthetic cell participates only in cross-formal read/write conflicts.
+  bool disjoint_alias_writes = false;
+  bool conflict_only = false;
   bool HasPhysicalBoundary() const {
-    return boundary_available && gm_coordinates == GmCoordinates::Independent;
+    return boundary_available && !conflict_only && gm_coordinates == GmCoordinates::Independent;
   }
 };
 // Checked source-coordinate DAG. Loop nodes denote the ORIGINAL induction
@@ -104,6 +113,7 @@ struct SyncCoordinateNode {
     Sub,
     Scale,
     ModularShift,
+    Minimum,
     FloorDivide,
     Remainder,
     Equal,
@@ -305,7 +315,8 @@ CompactSyncInput ImportPlacedSync(const FunctionPtr& function, const SyncGmSepar
                                   const std::string& target, const SyncParameterBounds& parameters,
                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
                                   std::shared_ptr<const SyncInvocationCoordinate> coordinate,
-                                  SyncExternalPolicy external_policy);
+                                  SyncExternalPolicy external_policy,
+                                  const SyncGmRowCoverage* gm_row_coverage = nullptr);
 CompactSyncInput ImportPlacedSync(
     const FunctionPtr& function, bool disjoint_gm, const std::string& target = "a2a3",
     const SyncParameterBounds& parameter_bounds = {},
@@ -488,12 +499,16 @@ struct SyncInvocationAnalysis {
   std::vector<SyncInvocationCase> cases;
   size_t coordinate_nodes = 0, coordinate_pieces = 0;
   std::shared_ptr<const SyncInvocationCoordinate> coordinate;
+  // One original immutable row formal may select between a completely
+  // skipped store and a positive trim. Each side covers every admitted block.
+  std::optional<size_t> nonzero_parameter;
 };
 SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, const SyncGmSeparation& gm,
                                              const std::string& target, const SyncParameterBounds& parameters,
                                              std::pair<int64_t, int64_t> blocks,
                                              std::optional<int64_t> launch_count,
-                                             SyncExternalPolicy external_policy);
+                                             SyncExternalPolicy external_policy,
+                                             const SyncGmRowCoverage* gm_row_coverage = nullptr);
 SyncInvocationAnalysis AnalyzeSyncInvocation(
     const FunctionPtr& function, bool disjoint_gm, const std::string& target,
     const SyncParameterBounds& parameters, std::pair<int64_t, int64_t> block_bounds,

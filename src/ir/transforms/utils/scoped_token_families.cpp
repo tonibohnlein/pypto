@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
@@ -405,6 +406,14 @@ class Parser {
       return;
     }
     if (auto eval = As<EvalStmt>(statement)) {
+      if (IsOp(call, "buffer.set_validshape")) {
+        // Validity restoration is a synchronous descriptor update. A wait
+        // around the original guarded store still belongs to that payload
+        // cut, even when the descriptor is restored between them.
+        const auto operation = backend::QualifyBufferSyncNonPayload(call, input_.hardware_target);
+        CHECK(operation && operation->SignalFree()) << "Scoped trim metadata must be signal-free";
+        return;
+      }
       Waits(eval, {}, cursor);
       return;
     }
@@ -445,7 +454,8 @@ class Parser {
       }
       const auto token = As<Call>(assign->value_);
       if (IsOp(token, "sync.record")) {
-        CHECK(cursor.last && cursor.pending.empty()) << "Scoped token record is not at a direct payload cut";
+        CHECK(cursor.last && cursor.pending.empty())
+            << "Scoped token record is not at a direct payload cut: " << assign->var_->name_hint_;
         const auto [r, s] = *cursor.last;
         CHECK(RequireSyncPipeKwarg(token, "pipe") == input_.segments[r].sites[s].pipe)
             << "Scoped record pipe mismatch";
@@ -459,6 +469,13 @@ class Parser {
       return;
     }
     CHECK(cursor.pending.empty()) << "Scoped wait crosses an unsupported control cut";
+    if (auto yield = As<YieldStmt>(statement)) {
+      CHECK(!scope_.empty()) << "Scoped token yield is outside a loop";
+      // A resolved result-free arm can terminate explicitly before the record
+      // at its dominating branch cut. Yield does not issue another payload.
+      cursor.yield = yield;
+      return;
+    }
     cursor.last.reset();
     if (auto loop = As<ForStmt>(statement)) {
       CHECK(loops_.count(loop.get())) << "Missing scoped token original frame";
@@ -488,11 +505,6 @@ class Parser {
         equations_.emplace(carry, Equation{EquationKind::Carry, value, frame, carry});
         equations_.emplace(loop->return_vars_[i].get(), Equation{EquationKind::Exit, value, frame, carry});
       }
-      return;
-    }
-    if (auto yield = As<YieldStmt>(statement)) {
-      CHECK(!scope_.empty()) << "Scoped token yield is outside a loop";
-      cursor.yield = yield;
       return;
     }
     if (As<ReturnStmt>(statement)) {

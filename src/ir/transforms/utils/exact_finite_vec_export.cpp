@@ -10,6 +10,7 @@
  */
 
 // Original-cut logical export for the bounded exact Vec activation proof.
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -24,6 +25,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
+#include "src/ir/transforms/utils/finite_vec_active_rows.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 
@@ -212,13 +214,14 @@ using Tokens = std::vector<ExprPtr>;
 
 struct Capture {
   PipeType pipe;
-  ForStmtPtr loop;
+  std::vector<ForStmtPtr> frames;
   bool escapes_visit = false;
 };
 
 struct CapturedWaits {
   PipeType pipe;
   ForStmtPtr loop;
+  bool nested;
   ActivationVisits active;
   std::map<size_t, ActivationVisits> waits;
 };
@@ -231,20 +234,48 @@ class CapturePlan {
 
   explicit CapturePlan(const ExactFiniteVecSync& analysis) {
     for (const auto& activation : analysis.cases) {
-      Append(activation);
+      Append(activation, analysis.nested_active_rows);
     }
+    if (analysis.masked_repeated_region) MakeVisitInvariant(analysis);
   }
 
  private:
-  void Append(const ExactFiniteVecCase& activation) {
+  void MakeVisitInvariant(const ExactFiniteVecSync& analysis) {
+    for (auto& [cut, target] : targets) {
+      for (auto& [id, selected] : target.waits) {
+        for (auto& [activation, visits] : selected) visits = target.active.at(activation);
+      }
+    }
+    for (const auto& activation : analysis.cases) {
+      std::vector<std::optional<size_t>> latest(sources.size());
+      const FiniteVecActivation key{0, activation.predicate_mask};
+      for (size_t i = 0; i < activation.occurrences.size(); ++i) {
+        const auto& payload = activation.occurrences[i];
+        for (const auto& [id, selected] : targets.at(payload.cut.get()).waits) {
+          CHECK_SPAN(
+              !selected.count(key) || !latest[id] || activation.order.Precedes(*latest[id], true, i, false),
+              payload.cut->span_)
+              << "Repeated finite Vec would wait for an independent captured producer";
+        }
+        if (const auto record = records.find(payload.cut.get()); record != records.end()) {
+          latest[record->second] = i;
+        }
+      }
+    }
+  }
+
+  void Append(const ExactFiniteVecCase& activation, bool nested_active_rows) {
     const auto& trace = activation.occurrences;
     std::map<const Stmt*, size_t> latest;
     auto edge = activation.order.demands.begin();
     for (size_t i = 0; i < trace.size(); ++i) {
       const auto& target = trace[i];
-      auto& recipe = targets.try_emplace(target.cut.get(), CapturedWaits{target.pipe, target.loop, {}, {}})
-                         .first->second;
-      const FiniteVecActivation key{activation.block.value_or(0), activation.predicate_mask};
+      const bool nested = nested_active_rows && target.frames.size() > 1;
+      auto& recipe =
+          targets.try_emplace(target.cut.get(), CapturedWaits{target.pipe, target.loop, nested, {}, {}})
+              .first->second;
+      const auto coordinate = nested ? target.frames.front().second : activation.block.value_or(0);
+      const FiniteVecActivation key{coordinate, activation.predicate_mask};
       recipe.active[key].insert(target.visit);
       while (edge != activation.order.demands.end() && edge->second == i) {
         const auto& source = trace[edge->first];
@@ -252,10 +283,14 @@ class CapturePlan {
             << "Exact finite demand needs an older occurrence of the same producer cut";
         const auto [id, inserted] = records.try_emplace(source.cut.get(), sources.size());
         if (inserted) {
-          sources.push_back({source.pipe, source.loop});
+          std::vector<ForStmtPtr> frames;
+          for (const auto& [frame, ordinal] : source.frames) {
+            frames.push_back(frame);
+          }
+          sources.push_back({source.pipe, std::move(frames)});
         }
         auto& capture = sources[id->second];
-        capture.escapes_visit |= source.loop != target.loop || source.visit != target.visit;
+        capture.escapes_visit |= source.frames != target.frames;
         recipe.waits[id->second][key].insert(target.visit);
         ++edge;
       }
@@ -268,7 +303,12 @@ class CapturePlan {
 class CaptureExport {
  public:
   CaptureExport(const ExactFiniteVecSync& analysis, const CapturePlan& plan)
-      : analysis_(analysis), plan_(plan), names_(analysis.owner) {}
+      : analysis_(analysis), plan_(plan), names_(analysis.owner) {
+    if (analysis.nested_active_rows) {
+      rows_ = RecognizeFiniteVecActiveRows(analysis.owner, analysis.block_bounds);
+      INTERNAL_CHECK(rows_) << "Missing original active-row frame";
+    }
+  }
 
   StmtPtr Run() {
     const auto& span = analysis_.owner->span_;
@@ -288,6 +328,7 @@ class CaptureExport {
   const ExactFiniteVecSync& analysis_;
   const CapturePlan& plan_;
   SyncTokenNames names_;
+  std::optional<FiniteVecActiveRows> rows_;
   size_t guard_budget_ = 1024;
 
   static CallPtr Token(const char* op, PipeType pipe, const Span& span) {
@@ -358,7 +399,8 @@ class CaptureExport {
     std::vector<size_t> carried;
     for (size_t i = 0; i < tokens.size(); ++i) {
       const auto& source = plan_.sources[i];
-      if (source.loop != loop || !source.escapes_visit) {
+      if (!source.escapes_visit ||
+          std::find(source.frames.begin(), source.frames.end(), loop) == source.frames.end()) {
         continue;
       }
       const auto iter = std::make_shared<IterArg>(names_.Next(), tokens[i]->GetType(), tokens[i], span);
@@ -394,9 +436,16 @@ class CaptureExport {
       const auto wait = OpRegistry::GetInstance().Create("sync.wait", {tokens[source]},
                                                          {{"dst_pipe", static_cast<int>(cut.pipe)}}, span);
       const auto eval = std::make_shared<EvalStmt>(wait, span);
-      const auto blocks = analysis_.block ? *analysis_.block_bounds : std::pair<int64_t, int64_t>{0, 0};
-      if (auto guard = FiniteVecActivationGuard(analysis_.block, blocks, analysis_.predicates, cut.loop,
-                                                selected, cut.active, span, guard_budget_)) {
+      auto blocks = analysis_.block ? *analysis_.block_bounds : std::pair<int64_t, int64_t>{0, 0};
+      ExprPtr selector = analysis_.block;
+      if (cut.nested) {
+        const auto& outer = rows_->outer;
+        const auto offset = std::make_shared<Sub>(outer->loop_var_, outer->start_, DataType::INDEX, span);
+        selector = std::make_shared<FloorDiv>(offset, outer->step_, DataType::INDEX, span);
+        blocks = {0, rows_->count - 1};
+      }
+      if (auto guard = FiniteVecActivationGuard(selector, blocks, analysis_.predicates, cut.loop, selected,
+                                                cut.active, span, guard_budget_)) {
         statements.push_back(
             std::make_shared<IfStmt>(guard, eval, std::nullopt, std::vector<VarPtr>{}, span));
       } else {
@@ -419,6 +468,18 @@ class CaptureExport {
 FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
   auto result = MutableCopy(analysis.owner);
   result->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string(kExactFiniteVecPolicy));
+  if (analysis.nested_active_rows) {
+    result->attrs_.emplace_back(kFiniteVecNestedRows, true);
+    const CapturePlan captures(analysis);
+    result->body_ = CaptureExport(analysis, captures).Run();
+    return result;
+  }
+  if (analysis.masked_repeated_region) {
+    result->attrs_.emplace_back(kFiniteVecRepeatedMasks, true);
+    const CapturePlan captures(analysis);
+    result->body_ = CaptureExport(analysis, captures).Run();
+    return result;
+  }
   if (analysis.active_visit_prefix) {
     INTERNAL_CHECK(analysis.cases.size() == 1) << "An active visit prefix requires one maximal trace";
     const auto plans = ActiveVisitCuts(analysis.cases.front());

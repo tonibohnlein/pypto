@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,12 +35,15 @@
 #include <vector>
 
 #include "pypto/backend/common/buffer_sync_contract.h"
+#include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/sync.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
@@ -48,8 +52,11 @@
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
+#include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
+#include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
+#include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
 
@@ -933,6 +940,319 @@ PhysicalSyncRealization EmitFiniteLogicalSyncPlan(const FunctionPtr& owner, cons
   return physical;
 }
 
+namespace {
+class OriginalScalarDefinitions : public IRVisitor {
+ public:
+  std::unordered_set<const Var*> variables;
+  void VisitExpr(const ExprPtr&) override {}
+
+ private:
+  void VisitStmt_(const AssignStmtPtr& statement) override { variables.insert(statement->var_.get()); }
+};
+
+// Only materializer-created scalar definitions may be expanded. They were
+// already qualified on this arm. Each use will stay within that arm's guard.
+class ExpandCommandSelectors : public IRMutator {
+ public:
+  explicit ExpandCommandSelectors(const FunctionPtr& source) { originals_.VisitFunction(source); }
+
+  bool Observe(const StmtPtr& statement) {
+    const auto assignment = As<AssignStmt>(statement);
+    if (!assignment || originals_.variables.count(assignment->var_.get())) {
+      return false;
+    }
+    CHECK(IsSyncPredicateScalar(assignment->value_)) << "Scalar case has a generated nonselector definition";
+    CheckSyncScalarReadiness(assignment->value_, [](const VarPtr&) { return true; });
+    CHECK(definitions_.emplace(assignment->var_.get(), VisitExpr(assignment->value_)).second)
+        << "Scalar case selector has multiple definitions";
+    return true;
+  }
+
+ private:
+  OriginalScalarDefinitions originals_;
+  std::unordered_map<const Var*, ExprPtr> definitions_;
+  ExprPtr VisitExpr_(const VarPtr& variable) override {
+    const auto found = definitions_.find(variable.get());
+    return found == definitions_.end() ? variable : found->second;
+  }
+};
+
+class ScalarSyncCaseFusion {
+ public:
+  ScalarSyncCaseFusion(ExprPtr active, const FunctionPtr& positive, const FunctionPtr& zero,
+                       const SyncSchedulePolicy& policy)
+      : active_(std::move(active)), positive_(positive), zero_(zero), policy_(policy) {}
+  StmtPtr Merge(const StmtPtr& active, const StmtPtr& skipped) {
+    const auto left = Statements(active), right = Statements(skipped);
+    size_t a = 0, b = 0;
+    std::vector<StmtPtr> output;
+    while (a < left.size() || b < right.size()) {
+      std::vector<StmtPtr> before, after;
+      auto collect = [&](const auto& statements, auto& position, auto& commands, auto& definitions) {
+        while (position < statements.size()) {
+          const auto& statement = statements[position];
+          if (definitions.Observe(statement)) {
+            ++position;
+            continue;
+          }
+          if (!CommandOnly(statement)) {
+            break;
+          }
+          commands.push_back(definitions.VisitStmt(statement));
+          ++position;
+        }
+      };
+      collect(left, a, before, positive_);
+      collect(right, b, after, zero_);
+      for (auto& command : after) {
+        command = rename_.VisitStmt(command);
+      }
+      AddCommands(before, after, output, active->span_);
+      if (a < left.size() && OptionalTrim(left[a])) {
+        output.push_back(Choose(positive_.VisitStmt(left[a++]), nullptr));
+        continue;
+      }
+      if (a == left.size() && b == right.size()) {
+        break;
+      }
+      CHECK(a < left.size() && b < right.size()) << "Scalar cases have different original payloads";
+      output.push_back(Match(left[a++], right[b++]));
+    }
+    return SeqStmts::Flatten(std::move(output), active->span_);
+  }
+
+ private:
+  class Rename : public IRMutator {
+   public:
+    std::unordered_map<const Var*, VarPtr> variables;
+
+   private:
+    ExprPtr VisitExpr_(const VarPtr& variable) override {
+      const auto found = variables.find(variable.get());
+      return found == variables.end() ? variable : found->second;
+    }
+  } rename_;
+
+  ExprPtr active_;
+  ExpandCommandSelectors positive_, zero_;
+  const SyncSchedulePolicy& policy_;
+  size_t loop_depth_ = 0;
+  size_t duplicated_payloads_ = 0, duplicated_control_ = 0;
+  std::unordered_map<const Stmt*, bool> command_only_;
+
+  static std::vector<StmtPtr> Statements(const StmtPtr& statement) {
+    const auto flattened = SeqStmts::Flatten({statement}, statement->span_);
+    const auto sequence = As<SeqStmts>(flattened);
+    return sequence ? sequence->stmts_ : std::vector<StmtPtr>{flattened};
+  }
+  bool CommandOnly(const StmtPtr& statement) {
+    if (const auto found = command_only_.find(statement.get()); found != command_only_.end()) {
+      return found->second;
+    }
+    const auto small = [&]() {
+      if (const auto eval = As<EvalStmt>(statement)) {
+        const auto call = As<Call>(eval->expr_);
+        if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
+          return true;
+        }
+        for (const auto pipe : {PipeType::MTE2, PipeType::MTE1, PipeType::M, PipeType::FIX}) {
+          if (IsOp(call, RequireLocalSyncBarrier(pipe, FunctionType::AIC))) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (const auto sequence = As<SeqStmts>(statement)) {
+        return std::all_of(sequence->stmts_.begin(), sequence->stmts_.end(),
+                           [&](const auto& item) { return CommandOnly(item); });
+      }
+      if (const auto branch = As<IfStmt>(statement)) {
+        return branch->return_vars_.empty() && CommandOnly(branch->then_body_) &&
+               (!branch->else_body_ || CommandOnly(*branch->else_body_));
+      }
+      return false;
+    }();
+    command_only_.emplace(statement.get(), small);
+    return small;
+  }
+  bool OptionalTrim(const StmtPtr& statement) {
+    const auto branch = As<IfStmt>(statement);
+    if (!branch || branch->else_body_ || !branch->return_vars_.empty()) {
+      return false;
+    }
+    size_t stores = 0;
+    for (const auto& child : Statements(branch->then_body_)) {
+      if (CommandOnly(child) || As<YieldStmt>(child)) {
+        continue;
+      }
+      const auto eval = As<EvalStmt>(child);
+      const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+      if (IsOp(call, "buffer.set_validshape")) {
+        continue;
+      }
+      if (!IsOp(call, "buffer.store") || call->args_.empty() ||
+          !backend::IsBufferAccRowTrimDescriptor(As<BufferType>(call->args_[0]->GetType()))) {
+        return false;
+      }
+      ++stores;
+    }
+    return stores == 1;
+  }
+  StmtPtr Choose(const StmtPtr& positive, const StmtPtr& zero) const {
+    const auto span = positive ? positive->span_ : zero->span_;
+    if (!positive) {
+      return std::make_shared<IfStmt>(std::make_shared<Not>(active_, DataType::BOOL, span), zero,
+                                      std::nullopt, std::vector<VarPtr>{}, span);
+    }
+    return std::make_shared<IfStmt>(active_, positive, zero ? std::optional<StmtPtr>(zero) : std::nullopt,
+                                    std::vector<VarPtr>{}, span);
+  }
+  StmtPtr ShareCommandPredicate(const StmtPtr& positive, const StmtPtr& zero) {
+    const auto first = As<IfStmt>(positive);
+    const auto second = As<IfStmt>(zero);
+    if (!first || !second || !structural_equal(first->condition_, second->condition_)) {
+      return Choose(positive, zero);
+    }
+    // The predicate is read at this cut in both cases. Test it once before
+    // selecting the script, and retain each arm's original command order.
+    auto result = MutableCopy(first);
+    std::vector<StmtPtr> then_commands, else_commands;
+    AddCommands(Statements(first->then_body_), Statements(second->then_body_), then_commands, first->span_);
+    AddCommands(first->else_body_ ? Statements(*first->else_body_) : std::vector<StmtPtr>{},
+                second->else_body_ ? Statements(*second->else_body_) : std::vector<StmtPtr>{}, else_commands,
+                first->span_);
+    result->then_body_ = SeqStmts::Flatten(std::move(then_commands), first->span_);
+    result->else_body_ =
+        else_commands.empty()
+            ? std::nullopt
+            : std::optional<StmtPtr>(SeqStmts::Flatten(std::move(else_commands), first->span_));
+    return result;
+  }
+  void AddCommands(const std::vector<StmtPtr>& left, const std::vector<StmtPtr>& right,
+                   std::vector<StmtPtr>& output, const Span& span) {
+    size_t first = 0, a = left.size(), b = right.size();
+    while (first < a && first < b && structural_equal(left[first], right[first])) {
+      output.push_back(left[first++]);
+    }
+    size_t suffix = 0;
+    while (a > first && b > first && structural_equal(left[a - 1], right[b - 1])) {
+      --a;
+      --b;
+      ++suffix;
+    }
+    auto range = [&](const auto& statements, size_t end) -> StmtPtr {
+      return end > first
+                 ? SeqStmts::Flatten(
+                       std::vector<StmtPtr>(statements.begin() + first, statements.begin() + end), span)
+                 : nullptr;
+    };
+    if (a > first || b > first) {
+      // Both plans execute their own script at this original cut. Equal
+      // commands outside the divergent middle run once, in original order.
+      output.push_back(ShareCommandPredicate(range(left, a), range(right, b)));
+    }
+    output.insert(output.end(), left.end() - suffix, left.end());
+  }
+  // A case switch outside a loop trades static code for fewer repeated
+  // choices. Keep the outer shared frame, and debit the added payload and
+  // control against the existing growth budget.
+  bool SelectRepeatedRegion(const ForStmtPtr& left, const ForStmtPtr& right) {
+    if (policy_.no_clone || !loop_depth_) {
+      return false;
+    }
+    const auto start = As<ConstInt>(left->start_), stop = As<ConstInt>(left->stop_),
+               step = As<ConstInt>(left->step_);
+    if (!start || !stop || !step || step->value_ <= 0 || start->value_ >= stop->value_) {
+      return false;
+    }
+    const __int128 count = 1 + (__int128(stop->value_) - start->value_ - 1) / step->value_;
+    if (count < 2) {
+      return false;
+    }
+    struct Sites : IRVisitor {
+      size_t payloads = 0, guards = 0;
+      void VisitExpr(const ExprPtr&) override {}
+      void VisitStmt_(const IfStmtPtr& branch) override {
+        ++guards;
+        IRVisitor::VisitStmt_(branch);
+      }
+      void VisitStmt_(const EvalStmtPtr& statement) override {
+        const auto call = As<Call>(statement->expr_);
+        const auto entry = call ? LookupOpEntry(call->op_) : nullptr;
+        if (entry && entry->GetIRStage() == OpIRStage::Buffer && !IsOp(call, "buffer.set_validshape")) {
+          ++payloads;
+        }
+      }
+    } positive, zero;
+    positive.VisitStmt(left->body_);
+    zero.VisitStmt(right->body_);
+    // Guard counts differ only when the two scripts have divergent work.
+    // This forecast is a source-size heuristic, not a claim about cycles.
+    const auto payloads = std::max(positive.payloads, zero.payloads);
+    const int64_t difference =
+        static_cast<int64_t>(std::max(positive.guards, zero.guards) - std::min(positive.guards, zero.guards));
+    if (!payloads || !difference || count * difference <= payloads ||
+        payloads > policy_.max_extra_payload_sites - duplicated_payloads_) {
+      return false;
+    }
+    const auto control = physical::ExpandedSyncScheduleNodes({right});
+    if (!control || *control >= policy_.max_extra_control_nodes - duplicated_control_) {
+      return false;
+    }
+    duplicated_payloads_ += payloads;
+    duplicated_control_ += *control + 1;
+    return true;
+  }
+  StmtPtr Match(const StmtPtr& positive, const StmtPtr& zero) {
+    auto left = [&](const ExprPtr& expression) { return positive_.VisitExpr(expression); };
+    auto right = [&](const ExprPtr& expression) { return rename_.VisitExpr(zero_.VisitExpr(expression)); };
+    if (const auto a = As<AssignStmt>(positive)) {
+      const auto b = As<AssignStmt>(zero);
+      CHECK(b && structural_equal(a->var_->GetType(), b->var_->GetType()) &&
+            structural_equal(left(a->value_), right(b->value_)) &&
+            rename_.variables.emplace(b->var_.get(), a->var_).second)
+          << "Scalar cases have different original definitions";
+    } else if (const auto a = As<ForStmt>(positive)) {
+      const auto b = As<ForStmt>(zero);
+      CHECK(b && a->kind_ == b->kind_ && a->hardware_loop_policy_ == b->hardware_loop_policy_ &&
+            a->iter_args_.empty() && b->iter_args_.empty() && a->return_vars_.empty() &&
+            b->return_vars_.empty() && a->attrs_.empty() && b->attrs_.empty() &&
+            structural_equal(left(a->start_), right(b->start_)) &&
+            structural_equal(left(a->stop_), right(b->stop_)) &&
+            structural_equal(left(a->step_), right(b->step_)) &&
+            structural_equal(a->loop_var_->GetType(), b->loop_var_->GetType()))
+          << "Scalar cases have different original loop frames";
+      if (SelectRepeatedRegion(a, b)) {
+        return Choose(positive_.VisitStmt(a), rename_.VisitStmt(zero_.VisitStmt(b)));
+      }
+      CHECK(rename_.variables.emplace(b->loop_var_.get(), a->loop_var_).second)
+          << "Scalar cases have repeated loop frame definitions";
+      auto loop = MutableCopy(a);
+      ++loop_depth_;
+      loop->body_ = Merge(a->body_, b->body_);
+      --loop_depth_;
+      return loop;
+    } else if (const auto a = As<IfStmt>(positive)) {
+      const auto b = As<IfStmt>(zero);
+      CHECK(b && a->return_vars_.empty() && b->return_vars_.empty() &&
+            a->else_body_.has_value() == b->else_body_.has_value() &&
+            structural_equal(left(a->condition_), right(b->condition_)))
+          << "Scalar cases have different original control";
+      auto branch = MutableCopy(a);
+      branch->then_body_ = Merge(a->then_body_, b->then_body_);
+      if (a->else_body_) {
+        branch->else_body_ = Merge(*a->else_body_, *b->else_body_);
+      }
+      return branch;
+    } else {
+      CHECK(structural_equal(positive_.VisitStmt(positive), rename_.VisitStmt(zero_.VisitStmt(zero))))
+          << "Scalar cases have different original cuts";
+    }
+    return positive_.VisitStmt(positive);
+  }
+};
+}  // namespace
+
 LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::string& target,
                                     const std::optional<std::vector<int>>& eligible_ids,
                                     const SyncParameterBounds& parameters,
@@ -944,6 +1264,97 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   CheckLogicalSync(function);
   RequireBufferSyncScalarLayout(function);
   RequireBufferRuntimeValid(function);
+  if (function->HasAttr(kLogicalSyncNonzeroParameter)) {
+    const auto position = function->GetAttr<int>(kLogicalSyncNonzeroParameter);
+    CHECK(function->func_type_ == FunctionType::AIC && position >= 0 &&
+          static_cast<size_t>(position) < function->params_.size())
+        << "Scalar synchronization case has no original formal";
+    const auto parameter = static_cast<size_t>(position);
+    const auto bounds = parameters.find(parameter);
+    const auto sequence = As<SeqStmts>(function->body_);
+    CHECK(bounds != parameters.end() && bounds->second.first >= 0 &&
+          bounds->second.first <= bounds->second.second && sequence && sequence->stmts_.size() == 2 &&
+          As<ReturnStmt>(sequence->stmts_.back()))
+        << "Scalar synchronization cases lack a complete nonnegative invocation domain";
+    const auto branch = As<IfStmt>(sequence->stmts_.front());
+    const auto condition = branch ? As<Gt>(branch->condition_) : nullptr;
+    const auto zero = condition ? As<ConstInt>(condition->right_) : nullptr;
+    CHECK(branch && branch->else_body_ && branch->return_vars_.empty() && condition &&
+          condition->left_ == function->params_[parameter] && zero && zero->value_ == 0)
+        << "Scalar synchronization cases require the original nonzero guard";
+    auto lower = [&](const StmtPtr& body, bool positive, const SyncSchedulePolicy& arm_policy,
+                     FunctionPtr* source = nullptr) {
+      const auto seq = As<SeqStmts>(body);
+      CHECK(seq && !seq->stmts_.empty()) << "Missing scalar invocation arm";
+      auto statements = seq->stmts_;
+      if (const auto yield = As<YieldStmt>(statements.back()); yield && yield->value_.empty()) {
+        statements.pop_back();
+      }
+      statements.push_back(sequence->stmts_.back());
+      auto arm = std::make_shared<Function>(*function);
+      arm->body_ = std::make_shared<SeqStmts>(std::move(statements), body->span_);
+      arm->attrs_.erase(
+          std::remove_if(arm->attrs_.begin(), arm->attrs_.end(),
+                         [](const auto& attr) { return attr.first == kLogicalSyncNonzeroParameter; }),
+          arm->attrs_.end());
+      auto refined = parameters;
+      if (positive) {
+        refined.at(parameter).first = 1;
+      } else {
+        refined.at(parameter).second = 0;
+      }
+      if (source) {
+        *source = arm;
+      }
+      return LowerLogicalSync(arm, target, eligible_ids, refined, blocks, arm_policy, external_policy,
+                              launch_count, extra_reservations, dry_run_only, complete_invocation);
+    };
+    if (bounds->second.first > 0) {
+      return lower(branch->then_body_, true, policy);
+    }
+    if (bounds->second.second == 0) {
+      return lower(*branch->else_body_, false, policy);
+    }
+    // Each case has its own physical proof. Share the surrounding payload
+    // skeleton while keeping hot, divergent command scripts in their loops.
+    auto bind = [&](const SyncSchedulePolicy& arm_policy) {
+      FunctionPtr positive_source, skipped_source;
+      auto positive = lower(branch->then_body_, true, arm_policy, &positive_source);
+      auto skipped = lower(*branch->else_body_, false, arm_policy, &skipped_source);
+      FunctionPtr physical = function;
+      auto sets = positive.set_sites + skipped.set_sites;
+      auto waits = positive.wait_sites + skipped.wait_sites;
+      if (!dry_run_only) {
+        auto shared = MutableCopy(positive.function);
+        shared->body_ = ScalarSyncCaseFusion(branch->condition_, positive_source, skipped_source, arm_policy)
+                            .Merge(positive.function->body_, skipped.function->body_);
+        auto& receipt = positive.physical_cases.front();
+        physical = FoldEquivalentSyncBranches(shared, target, &receipt);
+        CheckPhysicalSyncResult(physical);
+        FinishSyncScheduleReceipt(physical, receipt, arm_policy);
+        sets = receipt.schedule_emitted_set_sites;
+        waits = receipt.schedule_emitted_wait_sites;
+      }
+      positive.physical_cases.insert(positive.physical_cases.end(),
+                                     std::make_move_iterator(skipped.physical_cases.begin()),
+                                     std::make_move_iterator(skipped.physical_cases.end()));
+      return LoweredLogicalSync{physical, sets, waits, std::move(positive.physical_cases)};
+    };
+    try {
+      return bind(policy);
+    } catch (const pypto::ValueError&) {
+      if (policy.no_clone || dry_run_only) {
+        throw;
+      }
+      // Independent case specialization can produce different loop shapes.
+      // Retry with original loop frames so the same two exact scripts can
+      // share payload cuts without relying on that specialization.
+      auto guarded = policy;
+      guarded.mode = "guarded";
+      guarded.no_clone = true;
+      return bind(guarded);
+    }
+  }
   if (!HasLogicalSync(function)) {
     if (dry_run_only) return {function, 0, 0, {}};
     PhysicalSyncRealization result;
@@ -959,14 +1370,15 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   const auto bind_finite = [&]() -> LoweredLogicalSync {
     auto result = BindFiniteVecCaptures(function, target, blocks, [&](const auto& flat, auto input) {
       return FiniteLowering(flat, std::move(input), target, eligible_ids, extra_reservations,
-                            /*allow_vec_transfer_barriers=*/true).Freeze();
+                            /*allow_vec_transfer_barriers=*/true)
+          .Freeze();
     });
     if (!dry_run_only) {
       CheckPhysicalSyncResult(result.function);
       FinishSyncScheduleReceipt(result.function, result, policy);
     }
-    return {dry_run_only ? function : result.function,
-            result.set_sites, result.wait_sites, {std::move(result)}};
+    return {
+        dry_run_only ? function : result.function, result.set_sites, result.wait_sites, {std::move(result)}};
   };
   const auto bind_closed = [&]() -> std::optional<LoweredLogicalSync> {
     if (auto closed = TryLowerClosedPrefixSync(function, target, eligible_ids, extra_reservations, parameters,
@@ -986,6 +1398,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     }
     return std::nullopt;
   };
+  if (function->GetAttr<bool>(kFiniteVecRepeatedMasks)) return bind_finite();
   // A complete finite owner can allocate its actual record/wait occurrences
   // directly. The allocator proves consumption before every same-ID reuse.
   // Partial regions also owe their parent a composable resource summary.

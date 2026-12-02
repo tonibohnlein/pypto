@@ -907,6 +907,10 @@ CompactSyncBuilder AnalyzeNumericalSync(CompactSyncInput input, const std::strin
   // every effect and refuses an unbound ancestor slot frame. Moving DDR domains
   // use its visit-owned proof; route selection supplies neither certificate.
   const bool invariant_leaves = structured && !moving_write && !slot_access;
+  for (const auto& storage : input.storage) {
+    CHECK(invariant_leaves || !(storage.conflict_only || storage.disjoint_alias_writes))
+        << "Accumulator trim conflict classes require invariant nested leaf interfaces";
+  }
   CompactSyncBuilder result;
   if (invariant_leaves) {
     // The initial structured adapter accepts invariant conflict classes only.

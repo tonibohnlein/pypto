@@ -981,6 +981,24 @@ std::shared_ptr<const CompactSyncResult> SelectInvocationCase(const SyncInvocati
     if (value == parameters.end() || value->second < bound.first || value->second > bound.second)
       return nullptr;
   }
+  if (analysis.nonzero_parameter) {
+    const auto param = *analysis.nonzero_parameter;
+    const auto value = parameters.at(param);
+    for (const auto& item : analysis.cases) {
+      const auto& input = item.mathematics->State().input;
+      const auto range = input.parameter_bounds.at(param);
+      if (value < range.first || value > range.second) {
+        continue;
+      }
+      const auto block = input.invocation_coordinate
+                             ? input.invocation_coordinate->Map(block_index, parameters)
+                             : std::optional{block_index};
+      if (block && *block >= item.block_first && *block <= item.block_last) {
+        return item.mathematics;
+      }
+    }
+    return nullptr;
+  }
   if (analysis.coordinate) {
     const auto mapped = analysis.coordinate->Map(block_index, parameters);
     if (!mapped) return nullptr;
@@ -1064,6 +1082,9 @@ std::optional<int64_t> EvaluateSyncCoordinate(const SyncCoordinateProgram& progr
         break;
       case Kind::Sub:
         value = __int128(values.at(n.left)) - values.at(n.right);
+        break;
+      case Kind::Minimum:
+        value = std::min(values.at(n.left), values.at(n.right));
         break;
       case Kind::FloorDivide:
       case Kind::Remainder:

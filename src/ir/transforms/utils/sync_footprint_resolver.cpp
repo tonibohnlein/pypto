@@ -1441,8 +1441,8 @@ FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
     const auto body = rewrite.VisitStmt(function->body_);
     if (!rewrite.replaced) return nullptr;
     auto result = MutableCopy(function);
-    result->body_ = std::make_shared<SeqStmts>(
-        std::vector<StmtPtr>{std::make_shared<AssignStmt>(scratch, alloc, span), body}, function->span_);
+    result->body_ =
+        SeqStmts::Flatten({std::make_shared<AssignStmt>(scratch, alloc, span), body}, function->span_);
     return result;
   }
   return nullptr;

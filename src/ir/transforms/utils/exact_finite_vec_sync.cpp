@@ -32,6 +32,8 @@
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
+#include "src/ir/transforms/utils/finite_vec_active_rows.h"
+#include "src/ir/transforms/utils/finite_vec_repeated_region.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 
@@ -42,17 +44,24 @@ namespace {
 // control, dynamic trace size and the number of immutable predicate cases.
 constexpr int64_t kMaxVisits = 64;
 constexpr size_t kMaxPayloads = 256;
+constexpr size_t kMaxNestedPayloads = 512;
 constexpr size_t kMaxStatements = 512;
 constexpr size_t kMaxTraceWork = 65536;
 constexpr int64_t kMaxLaunchCases = 64;
 constexpr size_t kMaxScalarWork = 8192;
 using Window = backend::BufferSyncByteWindow;
 
+struct GmAxis {
+  std::optional<SymbolicIntRange> origin;
+  int64_t extent = 0;
+};
 struct GmWindow {
   const Expr* descriptor = nullptr;
   bool isolated = false;
-  std::optional<SymbolicIntRange> column;
-  int64_t width = 0;
+  GmAxis row, column;
+  ExprPtr row_coordinate;
+  int64_t row_limit = 0, row_count = 0, row_alignment = 1;
+  bool independent_visits = false;
 };
 
 struct Effect {
@@ -72,26 +81,35 @@ bool Intersects(const Window& a, const Window& b) { return a.begin < b.end && b.
 
 enum class Conflict { None, Possible, Mandatory };
 
-// Columns are in one original ND descriptor. A common symbolic base
+// Row and column intervals are in one original dense GM descriptor. A common symbolic base
 // cancels only after the shared control prover has established each affine
 // expression and its non-wrapping source semantics.
-bool DisjointColumns(const GmWindow& a, const ExactFiniteVecOccurrence& ao, const GmWindow& b,
-                     const ExactFiniteVecOccurrence& bo) {
-  if (!a.column || !b.column) {
+bool DisjointAxis(const GmAxis& a, const ExactFiniteVecOccurrence& ao, const GmAxis& b,
+                  const ExactFiniteVecOccurrence& bo) {
+  if (!a.origin || !b.origin) {
     return false;
   }
-  const auto& x = *a.column;
-  const auto& y = *b.column;
-  if (__int128(x.hi) + a.width <= y.lo || __int128(y.hi) + b.width <= x.lo) {
+  const auto& x = *a.origin;
+  const auto& y = *b.origin;
+  if (__int128(x.hi) + a.extent <= y.lo || __int128(y.hi) + b.extent <= x.lo) {
     return true;
   }
-  if (!x.affine_frame || x.affine_frame != ao.loop.get() || y.affine_frame != bo.loop.get() ||
-      ao.loop != bo.loop || x.modulus || y.modulus || !structural_equal(x.symbolic_base, y.symbolic_base)) {
+  auto relative = [](const auto& range, const auto& occurrence) -> std::optional<__int128> {
+    if (!range.affine_frame) {
+      return range.is_const() ? std::optional<__int128>(range.lo) : std::nullopt;
+    }
+    for (const auto& [frame, visit] : occurrence.frames) {
+      if (frame.get() == range.affine_frame) {
+        return __int128(range.affine_base) + __int128(range.affine_coeff) * visit;
+      }
+    }
+    return std::nullopt;
+  };
+  if (x.modulus || y.modulus || !structural_equal(x.symbolic_base, y.symbolic_base)) {
     return false;
   }
-  const __int128 lhs = x.affine_base + __int128(x.affine_coeff) * ao.visit;
-  const __int128 rhs = y.affine_base + __int128(y.affine_coeff) * bo.visit;
-  return lhs + a.width <= rhs || rhs + b.width <= lhs;
+  const auto lhs = relative(x, ao), rhs = relative(y, bo);
+  return lhs && rhs && (*lhs + a.extent <= *rhs || *rhs + b.extent <= *lhs);
 }
 
 bool PossibleGmConflict(const GmWindow& a, const ExactFiniteVecOccurrence& ao, const GmWindow& b,
@@ -102,7 +120,10 @@ bool PossibleGmConflict(const GmWindow& a, const ExactFiniteVecOccurrence& ao, c
   if (a.descriptor != b.descriptor) {
     return !a.isolated && !b.isolated;
   }
-  return !DisjointColumns(a, ao, b, bo);
+  if (a.independent_visits && b.independent_visits && ao.loop == bo.loop && ao.visit != bo.visit) {
+    return false;
+  }
+  return !DisjointAxis(a.row, ao, b.row, bo) && !DisjointAxis(a.column, ao, b.column, bo);
 }
 
 Conflict CompareEffects(const Payload& lhs, const ExactFiniteVecOccurrence& ao, const Payload& rhs,
@@ -196,7 +217,8 @@ class Footprints {
     }
     for (size_t i = 0; i < call->args_.size(); ++i) {
       const auto mode = operation.ArgumentEffects()[i].data;
-      if (mode != BufferAccess::None) {
+      if (mode != BufferAccess::None &&
+          !(first == backend::VecFirstElement::RowReductionWithoutScratch && i == 1)) {
         result.effects.push_back(Operand(cut, call, i, mode, dma));
       }
     }
@@ -240,8 +262,38 @@ class Footprints {
       if (range && range->lo >= 0 && range->congruence_base % block_elements == 0 &&
           range->congruence_step % block_elements == 0 &&
           __int128(range->hi) + columns->value_ <= capacity->value_) {
-        result.column = range;
-        result.width = columns->value_;
+        result.column = {range, columns->value_};
+      }
+    }
+    const auto row_capacity = As<ConstInt>(type->shape_[0]);
+    const auto row_offset = FootprintRangeOperands(call)[0];
+    const auto literal_rows = As<ConstInt>(shape->elements_[0]);
+    const auto row_bound = literal_rows
+                               ? std::optional<SymbolicIntRange>(
+                                     {literal_rows->value_, literal_rows->value_, shape->elements_[0]})
+                               : prover_.LookupAtCut(cut, shape->elements_[0]);
+    // Dense full-pitch output vectors have one contiguous DMA burst. Wider
+    // rows must keep the standard aligned ND column geometry above.
+    const auto local = As<BufferType>(call->args_[IsOp(call, "buffer.load") ? 3 : 0]->GetType());
+    const auto column_offset = As<ConstInt>(position);
+    const bool dense_column = columns && capacity && columns->value_ == 1 && capacity->value_ == 1 &&
+                              column_offset && column_offset->value_ == 0 &&
+                              backend::IsColumnVectorBufferGeometry(local) && literal_rows &&
+                              literal_rows->value_ > 0 && literal_rows->value_ % block_elements == 0;
+    if (row_capacity && row_offset && literal_rows && literal_rows->value_ > 0 &&
+        (result.column.origin || dense_column)) {
+      result.row_coordinate = row_offset;
+      result.row_count = literal_rows->value_;
+      result.row_limit = row_capacity->value_;
+      result.row_alignment = dense_column ? block_elements : 1;
+    }
+    if (row_capacity && row_bound && row_offset && (result.column.origin || dense_column)) {
+      const auto row = prover_.LookupAtCut(cut, row_offset);
+      if (row && row->lo >= 0 && row_bound->lo > 0 && row_bound->hi > 0 &&
+          (!dense_column ||
+           (row->congruence_base % block_elements == 0 && row->congruence_step % block_elements == 0)) &&
+          __int128(row->hi) + row_bound->hi <= row_capacity->value_) {
+        result.row = {row, row_bound->hi};
       }
     }
     return result;
@@ -339,14 +391,22 @@ class RegionInventory {
   RegionInventory(ExactFiniteVecSync& analysis, const Footprints& footprints, const std::string& target,
                   const std::optional<std::pair<int64_t, int64_t>>& blocks)
       : analysis_(analysis), footprints_(footprints), target_(target), blocks_(blocks) {
-    optional_arm_ = OptionalVisitArm(analysis_.owner);
+    nested_rows_ = RecognizeFiniteVecActiveRows(analysis_.owner, blocks);
+    repeated_ = RecognizeFiniteVecRepeatedRegion(analysis_.owner, blocks);
+    optional_arm_ = nested_rows_ ? nested_rows_->arm.get() : OptionalVisitArm(analysis_.owner);
+    analysis_.nested_active_rows = nested_rows_.has_value();
+    analysis_.masked_repeated_region = repeated_.has_value();
+    analysis_.active_visit_prefix = analysis_.nested_active_rows || analysis_.masked_repeated_region;
     for (const auto& parameter : analysis_.owner->params_) {
       Bind(parameter);
     }
     Visit(analysis_.owner->body_, false, false);
+    if (repeated_) ProveIndependentVisits();
   }
 
   const IfStmt* ActiveVisitArm() const { return analysis_.active_visit_prefix ? optional_arm_ : nullptr; }
+  size_t PayloadBudget() const { return nested_rows_ || repeated_ ? kMaxNestedPayloads : kMaxPayloads; }
+  std::set<const IfStmt*> implied;
   std::map<const Stmt*, Payload> payloads;
   std::map<const ForStmt*, LoopExtent> loops;
   std::map<const IfStmt*, size_t> guards;
@@ -363,6 +423,10 @@ class RegionInventory {
   std::set<const Var*> bound_, definitions_;
   std::vector<const Var*> scope_;
   const IfStmt* optional_arm_ = nullptr;
+  std::optional<FiniteVecActiveRows> nested_rows_;
+  std::optional<FiniteVecRepeatedRegion> repeated_;
+  std::map<const Expr*, ExprPtr> scalar_definitions_;
+  bool inside_active_rows_ = false;
   bool returned_ = false;
   size_t scalar_work_ = 0;
 
@@ -403,19 +467,24 @@ class RegionInventory {
       CHECK(branch->return_vars_.empty()) << "Exact finite Vec needs control-only branches";
       RequireReady(branch->condition_);
       BindGuard(branch);
+      const bool previous = inside_active_rows_;
+      inside_active_rows_ |= nested_rows_ && branch == nested_rows_->arm;
       VisitScope(branch->then_body_, inside_loop, true);
-      if (branch->else_body_) {
+      inside_active_rows_ = previous;
+      if (branch->else_body_ && !implied.count(branch.get())) {
         VisitScope(*branch->else_body_, inside_loop, true);
       }
     } else if (const auto loop = As<ForStmt>(stmt)) {
-      CHECK(!inside_loop) << "Exact finite Vec requires one original loop frame at a cut";
+      CHECK(!inside_loop || (inside_active_rows_ && nested_rows_ && active_loop_ == nested_rows_->outer &&
+                             As<ConstInt>(loop->start_)))
+          << "Exact finite Vec requires a bounded original frame at a nested row cut";
       RequireReady(loop->start_);
       RequireReady(loop->stop_);
       RequireReady(loop->step_);
       loops.emplace(loop.get(), Loop(loop));
-      active_loop_ = loop;
+      const auto previous = std::exchange(active_loop_, loop);
       VisitScope(loop->body_, true, inside_branch, loop->loop_var_);
-      active_loop_.reset();
+      active_loop_ = previous;
     } else if (const auto assign = As<AssignStmt>(stmt)) {
       if (const auto call = As<Call>(assign->value_)) {
         for (const auto& argument : call->args_) {
@@ -431,6 +500,7 @@ class RegionInventory {
         }
       } else {
         RequireReady(assign->value_);
+        scalar_definitions_.emplace(assign->var_.get(), assign->value_);
       }
       Bind(assign->var_);
     } else if (const auto eval = As<EvalStmt>(stmt)) {
@@ -441,11 +511,15 @@ class RegionInventory {
       }
       if (!backend::QualifyBufferSyncNonPayload(call, target_)) {
         auto payload = footprints_.Lookup(stmt.get(), call);
-        if (analysis_.active_visit_prefix) {
+        if (analysis_.active_visit_prefix && !analysis_.nested_active_rows) {
           // The trace counts active visits. Their source induction values can
           // have gaps, so ordinal-based affine disjointness cannot apply.
           for (auto& effect : payload.effects) {
-            if (effect.gm.column) effect.gm.column->affine_frame = nullptr;
+            for (auto axis : {&effect.gm.row, &effect.gm.column}) {
+              if (axis->origin) {
+                axis->origin->affine_frame = nullptr;
+              }
+            }
           }
         }
         payloads.emplace(stmt.get(), std::move(payload));
@@ -462,7 +536,82 @@ class RegionInventory {
     }
   }
 
+  void ProveIndependentVisits() {
+    struct Transfer {
+      Effect* effect;
+      std::vector<Window> rows;
+    };
+    std::vector<Transfer> transfers;
+    for (auto& [cut, payload] : payloads) {
+      for (auto& effect : payload.effects) {
+        if (effect.space == MemorySpace::DDR) transfers.push_back({&effect, {}});
+      }
+    }
+    size_t work = 0;
+    const auto& frame = *repeated_;
+    for (int64_t worker = frame.workers.first; worker <= frame.workers.second; ++worker) {
+      const auto count = frame.Count(worker);
+      for (auto& transfer : transfers) transfer.rows.clear();
+      for (int64_t visit = 0; visit < count; ++visit) {
+        FiniteVecCoordinateFold fold(scalar_definitions_, frame.block, frame.loop->loop_var_, worker,
+                                     frame.Coordinate(worker, visit));
+        for (auto& [effect, rows] : transfers) {
+          const auto& gm = effect->gm;
+          const auto origin = fold.At(gm.row_coordinate);
+          CHECK(origin && gm.descriptor && *origin >= 0 && *origin % gm.row_alignment == 0 &&
+                __int128(*origin) + gm.row_count <= gm.row_limit)
+              << "Repeated finite Vec needs checked original GM row bands";
+          rows.push_back({*origin, *origin + gm.row_count});
+        }
+      }
+      for (const auto& a : transfers) {
+        if (!a.effect->write) continue;
+        for (const auto& b : transfers) {
+          const auto& x = a.effect->gm;
+          const auto& y = b.effect->gm;
+          if (x.descriptor != y.descriptor) {
+            CHECK(x.isolated || y.isolated) << "Repeated finite Vec has unresolved cross-formal GM alias";
+            continue;
+          }
+          for (int64_t i = 0; i < count; ++i) {
+            for (int64_t j = 0; j < count; ++j) {
+              CHECK(++work <= 4 * 1024 * 1024) << "Repeated finite Vec GM geometry budget exceeded";
+              CHECK(i == j || !Intersects(a.rows[i], b.rows[j]))
+                  << "Repeated finite Vec has overlapping GM rows in distinct original visits";
+            }
+          }
+        }
+      }
+    }
+    for (auto& transfer : transfers) transfer.effect->gm.independent_visits = true;
+  }
+
+  void BindRepeatedGuard(const IfStmtPtr& branch) {
+    const auto& masks = repeated_->masks;
+    if (std::find(masks.begin(), masks.end(), branch) != masks.end()) {
+      implied.insert(branch.get());
+      return;
+    }
+    const auto canonical = RepeatedRegionMode(analysis_.owner, branch->condition_, scalar_definitions_);
+    CHECK(canonical) << "Repeated finite Vec payload arm changes across original visits";
+    guards.emplace(branch.get(), Guard(canonical));
+  }
+
   void BindGuard(const IfStmtPtr& branch) {
+    if (repeated_) {
+      BindRepeatedGuard(branch);
+      return;
+    }
+    if (nested_rows_) {
+      if (branch == nested_rows_->arm) {
+        return;
+      }
+      CHECK(inside_active_rows_ &&
+            IsImpliedActiveRowGuard(*nested_rows_, branch->condition_, scalar_definitions_))
+          << "Nested finite Vec guard has no active-row implication at its original cut";
+      implied.insert(branch.get());
+      return;
+    }
     if (analysis_.active_visit_prefix) return;
     if (const auto equal = As<Eq>(branch->condition_);
         equal && active_loop_ && equal->left_ == active_loop_->loop_var_ && As<ConstInt>(equal->right_)) {
@@ -543,26 +692,32 @@ bool IsTaken(const IfStmtPtr& branch, const RegionInventory& inventory, const Ex
 }
 
 void Trace(const StmtPtr& stmt, const RegionInventory& inventory, ExactFiniteVecCase& activation,
-           size_t& work, const ForStmtPtr& parent = nullptr, int64_t visit = 0) {
+           size_t& work, std::vector<std::pair<ForStmtPtr, int64_t>>& frames) {
+  const auto parent = frames.empty() ? nullptr : frames.back().first;
+  const auto visit = frames.empty() ? 0 : frames.back().second;
   CHECK(++work <= kMaxTraceWork) << "Exact finite Vec combined control expansion budget exceeded";
   if (const auto seq = As<SeqStmts>(stmt)) {
     for (const auto& child : seq->stmts_) {
-      Trace(child, inventory, activation, work, parent, visit);
+      Trace(child, inventory, activation, work, frames);
     }
   } else if (const auto branch = As<IfStmt>(stmt)) {
-    if (branch.get() == inventory.ActiveVisitArm() || IsTaken(branch, inventory, activation, parent, visit)) {
-      Trace(branch->then_body_, inventory, activation, work, parent, visit);
+    if (branch.get() == inventory.ActiveVisitArm() || inventory.implied.count(branch.get()) ||
+        IsTaken(branch, inventory, activation, parent, visit)) {
+      Trace(branch->then_body_, inventory, activation, work, frames);
     } else if (branch->else_body_) {
-      Trace(*branch->else_body_, inventory, activation, work, parent, visit);
+      Trace(*branch->else_body_, inventory, activation, work, frames);
     }
   } else if (const auto loop = As<ForStmt>(stmt)) {
     const auto count = inventory.loops.at(loop.get()).count;
     for (int64_t i = 0; i < count; ++i) {
-      Trace(loop->body_, inventory, activation, work, loop, i);
+      frames.emplace_back(loop, i);
+      Trace(loop->body_, inventory, activation, work, frames);
+      frames.pop_back();
     }
   } else if (const auto found = inventory.payloads.find(stmt.get()); found != inventory.payloads.end()) {
-    CHECK(activation.occurrences.size() < kMaxPayloads) << "Exact finite Vec occurrence budget exceeded";
-    activation.occurrences.push_back({stmt, parent, visit, found->second.pipe});
+    CHECK(activation.occurrences.size() < inventory.PayloadBudget())
+        << "Exact finite Vec occurrence budget exceeded";
+    activation.occurrences.push_back({stmt, parent, visit, found->second.pipe, frames});
   }
 }
 
@@ -627,7 +782,8 @@ ExactFiniteVecSync AnalyzeExactFiniteVecSync(const FunctionPtr& owner, const std
         activation.block = block;
       }
       activation.predicate_mask = mask;
-      Trace(owner->body_, inventory, activation, trace_work);
+      std::vector<std::pair<ForStmtPtr, int64_t>> frames;
+      Trace(owner->body_, inventory, activation, trace_work, frames);
       AnalyzeCase(activation, inventory);
     }
   }

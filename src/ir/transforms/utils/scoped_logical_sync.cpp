@@ -24,10 +24,12 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
+#include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -138,7 +140,33 @@ class ScopedRealizer : public IRMutator {
   }
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     if (const auto resolved = static_branches_.find(op.get()); resolved != static_branches_.end()) {
-      if (resolved->second) return VisitStmt(op->then_body_);
+      if (resolved->second) {
+        // The original validity guard is also a local backend proof. Leave it
+        // around the writeback even when the invocation side proves it true.
+        const auto sequence = As<SeqStmts>(op->then_body_);
+        const auto statements = sequence ? sequence->stmts_ : std::vector<StmtPtr>{op->then_body_};
+        if (!op->else_body_ && op->return_vars_.empty()) {
+          const Call* trim = nullptr;
+          size_t effects = 0;
+          for (const auto& statement : statements) {
+            const auto eval = As<EvalStmt>(statement);
+            const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+            if (IsOp(call, "buffer.store") && !call->args_.empty() &&
+                backend::IsBufferAccRowTrimDescriptor(As<BufferType>(call->args_[0]->GetType()))) {
+              trim = call.get();
+            }
+            if (!IsOp(call, "buffer.set_validshape") && !As<YieldStmt>(statement)) {
+              ++effects;
+            }
+          }
+          if (trim) {
+            CHECK(effects == 1) << "Retained accumulator trim guard requires a sole writeback payload";
+            const auto cut = cuts_.find(trim);
+            return cut == cuts_.end() ? op : Wrap(op, *cut->second);
+          }
+        }
+        return VisitStmt(op->then_body_);
+      }
       if (op->else_body_) return VisitStmt(*op->else_body_);
       return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, op->span_);
     }
@@ -394,8 +422,66 @@ LogicalSyncRealization RealizeScopedLogicalSync(const CompactSyncResult& analysi
   CheckLogicalSync(realizer.result.function);
   return realizer.result;
 }
+FunctionPtr MergeSyncNonzeroArms(const FunctionPtr& owner, size_t parameter, const FunctionPtr& positive,
+                                 const FunctionPtr& zero) {
+  const auto& span = owner->span_;
+  auto body = [](const FunctionPtr& function) {
+    const auto seq = As<SeqStmts>(function->body_);
+    CHECK(seq && !seq->stmts_.empty() && As<ReturnStmt>(seq->stmts_.back()))
+        << "Scalar invocation arms require a canonical return";
+    auto statements = seq->stmts_;
+    const auto ret = As<ReturnStmt>(statements.back());
+    statements.back() = std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, ret->span_);
+    return std::pair<StmtPtr, ReturnStmtPtr>{std::make_shared<SeqStmts>(std::move(statements), seq->span_),
+                                             ret};
+  };
+  auto [then_body, then_ret] = body(positive);
+  auto [else_body, else_ret] = body(zero);
+  CHECK(then_ret->value_ == else_ret->value_ &&
+        std::all_of(then_ret->value_.begin(), then_ret->value_.end(),
+                    [&](const auto& value) {
+                      return As<ConstInt>(value) || As<ConstBool>(value) || As<ConstFloat>(value) ||
+                             std::find(owner->params_.begin(), owner->params_.end(), value) !=
+                                 owner->params_.end();
+                    }))
+      << "Scalar invocation arms must return shared ABI values";
+  const auto zero_value = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+  const auto condition = std::make_shared<Gt>(owner->params_.at(parameter), zero_value, DataType::BOOL, span);
+  auto branch = std::make_shared<IfStmt>(condition, then_body, DeepClone(else_body).cloned_body,
+                                         std::vector<VarPtr>{}, span);
+  auto result = std::make_shared<Function>(*owner);
+  result->body_ = std::make_shared<SeqStmts>(std::vector<StmtPtr>{branch, then_ret}, span);
+  return result;
+}
+
 LogicalSyncRealization RealizeLogicalInvocation(const SyncInvocationAnalysis& analysis) {
   CHECK(analysis.owner && !analysis.cases.empty()) << "Missing logical invocation owner";
+  if (analysis.nonzero_parameter) {
+    const auto parameter = *analysis.nonzero_parameter;
+    SyncInvocationAnalysis positive{analysis.owner, analysis.parameter_bounds, analysis.block_bounds, {}};
+    auto zero = positive;
+    positive.parameter_bounds.at(parameter).first = 1;
+    zero.parameter_bounds.at(parameter).second = 0;
+    for (const auto& item : analysis.cases) {
+      const auto& input = item.mathematics->State().input;
+      auto& arm = input.parameter_bounds.at(parameter).first ? positive : zero;
+      arm.coordinate = input.invocation_coordinate;
+      arm.cases.push_back(item);
+    }
+    auto active = RealizeLogicalInvocation(positive), skip = RealizeLogicalInvocation(zero);
+    auto merged = std::make_shared<Function>(
+        *MergeSyncNonzeroArms(analysis.owner, parameter, active.function, skip.function));
+    CHECK(parameter <= std::numeric_limits<int>::max()) << "Scalar case formal cannot be encoded";
+    merged->attrs_.emplace_back(kLogicalSyncNonzeroParameter, static_cast<int>(parameter));
+    CheckLogicalSync(merged);
+    return {merged,
+            active.record_sites + skip.record_sites,
+            active.wait_sites + skip.wait_sites,
+            active.guarded_wait_sites + skip.guarded_wait_sites,
+            active.carried_tokens + skip.carried_tokens,
+            active.name_scan_visits + skip.name_scan_visits,
+            active.name_scan_nodes + skip.name_scan_nodes};
+  }
   ScopedRealizer realizer(analysis.owner);
   const auto block =
       analysis.coordinate ? analysis.coordinate->Expression() : DominatingSyncBlock(analysis.owner);

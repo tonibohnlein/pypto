@@ -52,7 +52,7 @@ const char* BufferNativeOperation(const ir::CallPtr& call);
 // The native variant touches the first element in each explicit Vec operand
 // under the specified nonempty transfer or runtime descriptor premise.
 // The certificate says nothing about dynamic extent bounds or GM addresses.
-enum class VecFirstElement { Unavailable, NonEmptyTransfer, NonEmptyOperands };
+enum class VecFirstElement { Unavailable, NonEmptyTransfer, NonEmptyOperands, RowReductionWithoutScratch };
 
 // Factory-owned variant evidence. Resource lookup cannot rebind a selection to
 // another core/target or fabricate an audited signal-free macro.

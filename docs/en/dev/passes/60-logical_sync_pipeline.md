@@ -34,6 +34,15 @@ to a read-only projection or to regional prefix candidates if exact geometry can
 If a regional refinement passes its logical checks, insertion can select it without
 consulting the directional event palette. Allocation happens only in physical lowering.
 
+A guarded A2/A3 accumulator writeback can compose with a counted matrix body.
+The proof checks a positive full-column Acc row prefix, the output row extent
+from the original invocation, and disjoint output column bands across the full
+visit domain. Acc accesses that share those bytes must cover the full placed
+window. When the store can be skipped for zero rows, the proof analyzes both
+invocation cases. It keeps possible output-to-input hazards under the may-alias
+contract and supplies order for all admitted GM base displacements. The
+projected Acc window and output bands do not supply physical point selectors.
+
 Small placed Vec regions can also prove exact demand with unresolved GM
 addresses. The finite provider checks all truth valuations of admitted
 invocation-invariant guards and proves the visit count over the established
@@ -55,6 +64,33 @@ indexes **active** visits and uses only footprint bounds valid at every
 original cut. It preserves the guard and checks that one wait recipe at each
 cut implements the required order at first entry and at every recurrence.
 The audit marks the reported maximal trace with `active_visit_prefix`.
+
+Bounded nested Vec regions can use the same prefix proof when an original
+row-origin comparison selects a prefix of a block-strided outer loop.
+Under that comparison, a positive-cap remainder establishes the inner
+active-row guard at its original cut. The analysis retains both original loop
+digits, checks conflicts between visits, and uses proven caller allocation
+origins and disjoint physical row or column bands for GM independence. The
+native footprint distinguishes one-repeat FP32 row reductions, which bypass
+explicit scratch, from wider qualified reductions that access it.
+The binder replays each admitted prefix, including the empty case, and uses
+the original loop digits to place captured completions and waits.
+
+A bounded work loop with nested idle arms can also select a subsequence of
+its original visits. A payload branch may use an immutable invocation
+parameter through an original scalar alias. Before compressing visits, the
+proof checks the original GM row coordinates at every qualified worker and
+work position and rules out overlapping bands between distinct visits.
+Cross-formal separation still requires caller evidence. Each invariant mode
+gets one maximal event tape. The literal commands follow the active ordinal
+through skipped visits, and terminal waits consume any flags left by the
+shorter tape after its last payload. The empty case publishes no flags.
+A saved plan must still forward every live loop token unchanged on skipped
+arms and use immutable mode selection.
+If a same-pipe barrier would complete a newer independent payload, two
+allocated directional flags can relay the captured fact through an async
+queue. Full completion-to-issue replay must match the original token order,
+including when the relay queue also issues payloads.
 
 When caller origin information separates the buffers, the finite proof may
 also rule out cross-formal conflicts. Same-descriptor stores in disjoint

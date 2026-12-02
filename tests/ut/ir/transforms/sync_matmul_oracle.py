@@ -56,6 +56,8 @@ def integer(expr, env):
         return integer(expr.left, env) % integer(expr.right, env)
     if isinstance(expr, ir.FloorDiv):
         return integer(expr.left, env) // integer(expr.right, env)
+    if isinstance(expr, ir.Not):
+        return not integer(expr.operand, env)
     if isinstance(expr, ir.And):
         return bool(integer(expr.left, env)) and bool(integer(expr.right, env))
     if isinstance(expr, ir.Or):
@@ -733,6 +735,8 @@ def external_coordinate(description, footprint, root, env, parameters):
             value = integer(node["frame"].loop_var, env)
         elif kind == "scale":
             value = evaluate(node["left"]) * node["factor"]
+        elif kind == "minimum":
+            value = min(evaluate(node["left"]), evaluate(node["right"]))
         elif kind == "modular_shift":
             value = evaluate(node["left"]) - node["factor"]
         elif kind == "add":

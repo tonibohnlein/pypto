@@ -25,12 +25,15 @@
 namespace pypto::ir::sync {
 
 inline constexpr char kExactFiniteVecPolicy[] = "exact_finite_vec";
+inline constexpr char kFiniteVecNestedRows[] = "pypto.finite_vec_nested_rows";
+inline constexpr char kFiniteVecRepeatedMasks[] = "pypto.finite_vec_repeated_masks";
 
 struct ExactFiniteVecOccurrence {
   StmtPtr cut;
   ForStmtPtr loop;
   int64_t visit;
   PipeType pipe;
+  std::vector<std::pair<ForStmtPtr, int64_t>> frames;
 };
 
 struct ExactFiniteVecCase {
@@ -48,6 +51,10 @@ struct ExactFiniteVecSync {
   // Every execution is a prefix of this maximal trace, indexed by the
   // number of active visits. Skipped visits issue no payload.
   bool active_visit_prefix = false;
+  // Every execution is a prefix of complete nested work visits. Unlike the
+  // older opaque straight-line arm, no original induction digits can skip.
+  bool nested_active_rows = false;
+  bool masked_repeated_region = false;
   ExprPtr block;
   // Launch interval required by loop or footprint proofs. Only `block` selects per-worker activations.
   std::optional<std::pair<int64_t, int64_t>> block_bounds;

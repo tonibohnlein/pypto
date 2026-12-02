@@ -300,7 +300,12 @@ std::shared_ptr<const NumericalNode> MergeNumericalNodes(std::shared_ptr<const N
                            std::none_of(right.first_readers.begin(), right.first_readers.end(),
                                         [](const auto& value) { return value.has_value(); });
         }
-        if (!protected_pair) add(*left.last_writer, true, *right.first_writer, false, false);
+        const bool disjoint_writes =
+            cell < result.State().storage_classes.size() &&
+            result.State().input.storage[result.State().storage_classes[cell].storage].disjoint_alias_writes;
+        if (!protected_pair && !disjoint_writes) {
+          add(*left.last_writer, true, *right.first_writer, false, false);
+        }
       }
       for (const auto& reader : right.first_readers)
         if (reader) add(*left.last_writer, true, *reader, false, false);
