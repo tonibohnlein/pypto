@@ -310,6 +310,9 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     // The three-argument overload points into TMP_UB_OFFSET. The four-argument
     // overload supplies the same broadcast/read workspace as an explicit tile.
     if (!axis->explicit_workspace) {
+      // Nonempty Mode1 broadcasts read the first matrix and column elements
+      // and write the first result. The private scratch below is an enclosure.
+      result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
       constexpr int64_t kScratchEnd = 192 * 1024;
       const auto bytes = A2A3RowBroadcastWorkspaceBytes(As<BufferType>(call->args_[1]->GetType()),
                                                         As<BufferType>(call->args_.back()->GetType()),

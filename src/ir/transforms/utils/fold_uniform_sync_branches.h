@@ -88,7 +88,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     // A comparison on a payload result may still impose readiness before
     // issuing an identical command sequence. Only track proven ready data.
     size_t remaining = kPredicateWork;
-    bool ready = TotalPredicate(statement->value_, remaining);
+    bool ready = TotalPredicate(statement->value_, remaining, /*defined_value=*/true);
     if (const auto call = As<Call>(statement->value_);
         call && call->args_.empty() && call->kwargs_.empty() && call->attrs_.empty()) {
       const auto query = backend::QualifyBufferSyncNonPayload(call, target_);
@@ -289,7 +289,8 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   static bool SameCommand(const StmtPtr& left, const StmtPtr& right) {
     const auto a = As<Call>(As<EvalStmt>(left)->expr_);
     const auto b = As<Call>(As<EvalStmt>(right)->expr_);
-    return a->op_ == b->op_ && a->GetKwarg<int>("event_id", -1) == b->GetKwarg<int>("event_id", -1) &&
+    return a->op_->name_ == b->op_->name_ &&
+           a->GetKwarg<int>("event_id", -1) == b->GetKwarg<int>("event_id", -1) &&
            a->GetKwarg<int>("src_pipe", -1) == b->GetKwarg<int>("src_pipe", -1) &&
            a->GetKwarg<int>("dst_pipe", -1) == b->GetKwarg<int>("dst_pipe", -1) &&
            a->GetKwarg<std::string>("core_type", "") == b->GetKwarg<std::string>("core_type", "");
@@ -301,7 +302,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
            (type->dtype_ == DataType::BOOL || type->dtype_ == DataType::INDEX || type->dtype_.IsInt());
   }
 
-  bool TotalPredicate(const ExprPtr& value, size_t& remaining) {
+  bool TotalPredicate(const ExprPtr& value, size_t& remaining, bool defined_value = false) {
     if (!value || !remaining) {
       return false;
     }
@@ -317,30 +318,38 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
       return true;
     }
     if (const auto negation = As<Not>(value)) {
-      return TotalPredicate(negation->operand_, remaining);
+      return TotalPredicate(negation->operand_, remaining, defined_value);
     }
     if (const auto cast = As<Cast>(value)) {
-      return TotalPredicate(cast->operand_, remaining);
-    }
-    // Comparisons and Boolean logic are total for ready INDEX/BOOL values,
-    // independent of signed bounds or step sizes. Evaluating an inline
-    // arithmetic expression, call, or potentially trapping condition matters.
-    if (!As<Eq>(value) && !As<Ne>(value) && !As<Lt>(value) && !As<Le>(value) && !As<Gt>(value) &&
-        !As<Ge>(value) && !As<And>(value) && !As<Or>(value)) {
-      return false;
+      return TotalPredicate(cast->operand_, remaining, defined_value);
     }
     const auto binary = As<BinaryExpr>(value);
-    return TotalPredicate(binary->left_, remaining) && TotalPredicate(binary->right_, remaining);
+    if (!binary) return false;
+    const auto divisor = As<ConstInt>(binary->right_);
+    const bool fixed_division =
+        (As<FloorDiv>(value) || As<FloorMod>(value)) && divisor && divisor->value_ > 0;
+    // Arithmetic in an earlier SSA definition has already executed. Retain
+    // inline arithmetic guards and definitions with an unproved divisor.
+    const bool ready_arithmetic =
+        defined_value && (As<Add>(value) || As<Sub>(value) || As<Mul>(value) || fixed_division);
+    if (!As<Eq>(value) && !As<Ne>(value) && !As<Lt>(value) && !As<Le>(value) && !As<Gt>(value) &&
+        !As<Ge>(value) && !As<And>(value) && !As<Or>(value) && !ready_arithmetic) {
+      return false;
+    }
+    return TotalPredicate(binary->left_, remaining, defined_value) &&
+           TotalPredicate(binary->right_, remaining, defined_value);
   }
 };
 
 inline FunctionPtr FoldEquivalentSyncBranches(const FunctionPtr& function, const std::string& target,
-                                              PhysicalSyncRealization& work) {
+                                              PhysicalSyncRealization* work = nullptr) {
   FoldUniformSyncBranches fold(function, target);
   auto body = fold.VisitStmt(function->body_);
-  work.control_statement_visits += fold.InspectedStatements();
-  work.control_expression_visits += fold.InspectedExpressions();
-  work.simplified_guard_sites += fold.FoldedBranches();
+  if (work) {
+    work->control_statement_visits += fold.InspectedStatements();
+    work->control_expression_visits += fold.InspectedExpressions();
+    work->simplified_guard_sites += fold.FoldedBranches();
+  }
   if (body == function->body_) {
     return function;
   }

@@ -2703,9 +2703,6 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
                                       std::make_move_iterator(attempts.end()));
     return result;
   }
-  if (complete_invocation) {
-    result.function = FoldEquivalentSyncBranches(result.function, target, result);
-  }
   result.function = physical::ApplyDeferredPayloadFlagFolds(result.function, target, schedule_policy, result);
   return result;
 }
@@ -2716,8 +2713,10 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
     const std::optional<std::vector<int>>& eligible_ids, const SyncNativeReservations& extra_reservations,
     const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
     const ImportedLocalSync* imported, const SyncSchedulePolicy& policy, bool complete_invocation) {
-  return TryLowerClosedPrefixSyncImpl(function, target, eligible_ids, extra_reservations, parameters, blocks,
-                                      imported, policy, complete_invocation, nullptr);
+  auto result = TryLowerClosedPrefixSyncImpl(function, target, eligible_ids, extra_reservations, parameters,
+                                             blocks, imported, policy, complete_invocation, nullptr);
+  if (result) result->function = FoldEquivalentSyncBranches(result->function, target, &*result);
+  return result;
 }
 
 std::vector<uint8_t> FreezeClosedPrefixSyncPlan(const FunctionPtr& original, const std::string& target,
@@ -2795,7 +2794,7 @@ PhysicalSyncRealization RebindClosedPrefixSyncPlan(const FunctionPtr& original, 
   result.region_resources = SummarizeClosedPrefixResources(plan, result);
   auto physical = MutableCopy(original);
   physical->body_ = EmitClosedPrefixPlan(plan).VisitStmt(original->body_);
-  result.function = std::move(physical);
+  result.function = FoldEquivalentSyncBranches(physical, target, &result);
   CheckPhysicalSyncResult(result.function);
   FinishSyncScheduleReceipt(result.function, result, {});
   return result;

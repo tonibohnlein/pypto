@@ -23,14 +23,15 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/serialization/deserializer.h"
 #include "pypto/ir/serialization/serializer.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
+#include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
@@ -840,7 +841,7 @@ FunctionPtr RebindGuardedSyncPlan(const ScopedSyncProtocol& protocol, const std:
   CHECK(reader.Read() &&
         VerifyGuardedSyncTape(protocol, resources.resources, restricted, reader.tape) == true)
       << "Guarded physical plan fails original-cut or event replay";
-  return InstallRecipes(recipes).VisitFunction(protocol.Input().owner);
+  return FoldEquivalentSyncBranches(InstallRecipes(recipes).VisitFunction(protocol.Input().owner), target);
 }
 
 }  // namespace pypto::ir::sync

@@ -87,7 +87,9 @@ def assert_physical_site_counts(result):
     assert result["schedule"]["emitted_if_sites"] == branches
 
 
-@pytest.mark.parametrize("mode", ["equivalent", "different-direction", "non-total", "empty", "one-trip"])
+@pytest.mark.parametrize(
+    "mode", ["equivalent", "computed", "different-direction", "non-total", "empty", "one-trip"]
+)
 def test_fold_uniform_physical_guard_arms(mode):
     span = ir.Span.unknown()
     boolean = ir.ScalarType(ir.DataType.BOOL)
@@ -105,6 +107,14 @@ def test_fold_uniform_physical_guard_arms(mode):
     )
     params = [select, nested_select]
     condition = select
+    definitions = []
+    if mode == "computed":
+        offset = ir.Var("offset", ir.ScalarType(ir.DataType.INDEX), span)
+        lane = ir.Var("lane", offset.type, span)
+        params.append(offset)
+        shifted = ir.Add(offset, ci(3), ir.DataType.INDEX, span)
+        definitions.append(ir.AssignStmt(lane, ir.FloorMod(shifted, ci(8), ir.DataType.INDEX, span), span))
+        condition = ir.Lt(lane, ci(4), ir.DataType.BOOL, span)
     if mode == "non-total":
         divisor = ir.Var("divisor", ir.ScalarType(ir.DataType.INDEX), span)
         params.append(divisor)
@@ -119,7 +129,7 @@ def test_fold_uniform_physical_guard_arms(mode):
         "uniform_flag_arms",
         params,
         [],
-        seq(decision, ir.ReturnStmt([], span)),
+        seq(*definitions, decision, ir.ReturnStmt([], span)),
         span,
         type=ir.FunctionType.AIV,
         attrs={"autosync_analysis_policy": "conservative_prefix"},
@@ -139,18 +149,17 @@ def test_fold_uniform_physical_guard_arms(mode):
         assert case["set_sites"] == result["set_sites"]
         assert case["wait_sites"] == result["wait_sites"]
         assert case["barrier_sites"] == result["barrier_sites"]
-    if mode in ("equivalent", "one-trip", "empty"):
-        assert encoded["set_sites"] < selected["set_sites"]
-        assert encoded["wait_sites"] < selected["wait_sites"]
-    elif mode == "different-direction":
-        assert encoded["set_sites"] == selected["set_sites"]
-        assert encoded["wait_sites"] == selected["wait_sites"]
+    # Both emitters know the literal IDs. Each can erase uniform decisions.
+    expected_branches = {"different-direction": 2, "non-total": 1}.get(mode, 0)
+    assert selected["if_sites"] == encoded["if_sites"] == expected_branches
     for first, second in ((True, False), (False, True), (False, False)):
         inputs = {0: first, 1: second}
         if mode == "non-total":
             # This invocation can evaluate the predicate, but the optimizer
             # must retain it because the divisor has no nonzero proof.
             inputs[2] = 2
+        if mode == "computed":
+            inputs[2] = 2 if first else -3
         before = LiteralCommandTrace(selected["function"], inputs)
         after = LiteralCommandTrace(encoded["function"], inputs)
         before.run()
@@ -163,10 +172,7 @@ def test_fold_uniform_physical_guard_arms(mode):
             replay.run()
             assert replay.literal_commands == after.literal_commands
             assert replay.visited_ifs == after.visited_ifs
-        if mode in ("equivalent", "one-trip"):
-            assert after.visited_ifs < before.visited_ifs
-        else:
-            assert after.visited_ifs == before.visited_ifs
+        assert after.visited_ifs == before.visited_ifs
 
 
 @pytest.mark.parametrize(

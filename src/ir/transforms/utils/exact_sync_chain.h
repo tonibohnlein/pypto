@@ -98,8 +98,9 @@ FunctionPtr RealizeExactStructuredSyncChain(const ExactStructuredSyncChain& anal
 // Optional guarded encoding after existing physical allocation. Every moved
 // pair is drawn from the actual, already-validated bound command recipe.
 FunctionPtr CompactBoundStructuredChain(const FunctionPtr& owner, const std::string& target,
-                                         const SyncParameterBounds& parameters,
-                                         const std::optional<std::pair<int64_t, int64_t>>& blocks);
+                                        const SyncParameterBounds& parameters,
+                                        const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                        const SyncSchedulePolicy& policy, PhysicalSyncRealization& work);
 
 // The binder supplies its actual matched pairs. This independent check uses
 // control and token directions only, including after a standalone round trip.

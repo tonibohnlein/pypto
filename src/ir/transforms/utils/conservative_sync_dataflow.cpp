@@ -607,6 +607,10 @@ PipeMask LaneToMask(PipeType pipe) {
   return PipeMask{1} << index;
 }
 
+PipeMask NativeSelfCompletion(PipeType pipe, bool scalar_serial) {
+  return scalar_serial && pipe == PipeType::S ? LaneToMask(pipe) : 0;
+}
+
 void AppendPipeMaskToSet(PipeMask mask, std::set<PipeType>& out) {
   for (size_t index = 0; index < kAllPipeLaneCount; ++index) {
     if ((mask & (PipeMask{1} << index)) != 0) out.insert(static_cast<PipeType>(index));
@@ -723,20 +727,20 @@ class LiveStorageState {
 
   std::set<PipeType> QueryConflicts(const ConservativeAccessFact& consumer,
                                     ConservativeSyncCost& cost) const {
-    const auto& [space, destination, write, domain] = consumer;
-    return QueryConflicts(SiteEffectFiber{space, destination, write, domain, FiberKey::Wildcard()}, cost);
+    const auto& [space, pipe, write, domain] = consumer;
+    return QueryConflicts(SiteEffectFiber{space, pipe, write, domain, FiberKey::Wildcard()}, cost);
   }
 
   std::set<PipeType> QueryConflicts(const SiteEffectFiber& consumer, ConservativeSyncCost& cost,
-                                    bool readers_only = false) const {
+                                    bool readers_only = false, PipeMask exclude = 0) const {
     ++cost.conflict_queries;
     std::set<PipeType> result;
     const auto collect = [&](const DomainLanes& lanes) {
       if (!readers_only) {
-        AppendPipeMaskToSet(lanes.writes, result);
+        AppendPipeMaskToSet(lanes.writes & ~exclude, result);
       }
       if (consumer.write) {
-        AppendPipeMaskToSet(lanes.reads, result);
+        AppendPipeMaskToSet(lanes.reads & ~exclude, result);
       }
     };
     if (consumer.domain == 0) {
@@ -961,16 +965,18 @@ class DebtState {
     }
   }
 
-  void AddEffects(const ConservativeAccessSet& added, const CompletionSummary* summary = nullptr) {
+  void AddEffects(const ConservativeAccessSet& added, bool scalar_serial,
+                  const CompletionSummary* summary = nullptr) {
     for (const auto& fact : added) {
       const auto& [space, pipe, write, domain] = fact;
-      AddOneEffect(space, pipe, write, domain, FiberKey::Wildcard(), summary);
+      AddOneEffect(space, pipe, write, domain, FiberKey::Wildcard(), scalar_serial, summary);
     }
   }
 
-  void AddEffects(const std::vector<SiteEffectFiber>& added, const CompletionSummary* summary = nullptr) {
+  void AddEffects(const std::vector<SiteEffectFiber>& added, bool scalar_serial,
+                  const CompletionSummary* summary = nullptr) {
     for (const auto& eff : added) {
-      AddOneEffect(eff.space, eff.pipe, eff.write, eff.domain, eff.fiber, summary);
+      AddOneEffect(eff.space, eff.pipe, eff.write, eff.domain, eff.fiber, scalar_serial, summary);
     }
   }
 
@@ -1048,10 +1054,10 @@ class DebtState {
 
  private:
   void AddOneEffect(MemorySpace space, PipeType pipe, bool write, size_t domain, const FiberKey& fiber,
-                    const CompletionSummary* summary) {
+                    bool scalar_serial, const CompletionSummary* summary) {
     if (pipe == PipeType::ALL) return;
     const PipeMask pipe_bit = PipeToMask(pipe);
-    PipeMask initial = kAllPhysicalPipesMask;
+    PipeMask initial = kAllPhysicalPipesMask & ~NativeSelfCompletion(pipe, scalar_serial);
     if (summary != nullptr) {
       const size_t idx = static_cast<size_t>(pipe);
       if (idx < kPhysicalPipeCount) {
@@ -1105,6 +1111,7 @@ class Builder {
           const GmAliasPartition& gm_partition = {}, const OffsetAlignmentQuery& aligned_offset = {})
       : function_(function),
         target_(std::move(target)),
+        scalar_serial_(backend::RequireLocalSyncExecutionContract(target_).scalar_prefix_serialized),
         trip_prover_(function, parameters, blocks),
         resolver_(function, &trip_prover_, /*run_scalar_layout_check=*/true, target_, false, aligned_offset),
         retain_incoming_diagnostics_(retain_incoming_diagnostics),
@@ -1681,7 +1688,7 @@ class Builder {
       if (site == site_index_.end() || (!move.reader_record && sites[site->second].pipe != move.source)) {
         return false;
       }
-      displaced.AddEffects(site_effect_fibers_[site->second]);
+      displaced.AddEffects(site_effect_fibers_[site->second], scalar_serial_);
       if (move.reader_record) {
         path.push_back(site->second);
       }
@@ -2285,6 +2292,18 @@ class Builder {
     return reaching_child_dirs;
   }
 
+  // Conflict queries used for motion and liveness still see every access.
+  // Only the conversion of a storage conflict into a service uses native order.
+  std::set<PipeType> RequiredSources(const LiveStorageState& incoming, const SiteEffectFiber& effect) {
+    const auto native = NativeSelfCompletion(effect.pipe, scalar_serial_);
+    return incoming.QueryConflicts(effect, cost, /*readers_only=*/false, native);
+  }
+
+  std::set<PipeType> RequiredSources(const LiveStorageState& incoming, const ConservativeAccessFact& effect) {
+    const auto& [space, pipe, write, domain] = effect;
+    return RequiredSources(incoming, SiteEffectFiber{space, pipe, write, domain, FiberKey::Wildcard()});
+  }
+
   static bool CfgNodeReachesSelf(const std::vector<CfgVertex>& cfg, size_t target) {
     std::vector<bool> visited(cfg.size(), false);
     std::queue<size_t> q;
@@ -2372,7 +2391,7 @@ class Builder {
         }
         std::set<std::pair<PipeType, PipeType>> services;
         for (const auto& effect : entry.effects) {
-          for (const auto source : in_u.QueryConflicts(effect, cost)) {
+          for (const auto source : RequiredSources(in_u, effect)) {
             services.emplace(source, std::get<1>(effect));
           }
         }
@@ -2400,7 +2419,7 @@ class Builder {
         }
         std::set<PipeType> sources;
         for (const auto& eff : site_effect_fibers_[v.index]) {
-          const auto conflicting = in_u.QueryConflicts(eff, cost);
+          const auto conflicting = RequiredSources(in_u, eff);
           sources.insert(conflicting.begin(), conflicting.end());
         }
         site.required_source_pipes.assign(sources.begin(), sources.end());
@@ -2483,7 +2502,7 @@ class Builder {
             cur_in.KillDomain(space, domain, kill_fiber);
           }
         }
-        cur_in.AddEffects(effs);
+        cur_in.AddEffects(effs, scalar_serial_);
         debt_out[u] = std::move(cur_in);
       } else {
         debt_out[u] = TransferDebt(v, std::move(cur_in), /*use_selected=*/true);
@@ -2572,7 +2591,7 @@ class Builder {
         }
         std::set<std::pair<PipeType, PipeType>> services;
         for (const auto& effect : entry.effects) {
-          for (const auto source : live_in[u].QueryConflicts(effect, cost)) {
+          for (const auto source : RequiredSources(live_in[u], effect)) {
             services.emplace(source, std::get<1>(effect));
           }
         }
@@ -2602,7 +2621,7 @@ class Builder {
         }
         std::set<PipeType> sources;
         for (const auto& eff : site_effect_fibers_[v.index]) {
-          const auto conflicting = live_in[u].QueryConflicts(eff, cost);
+          const auto conflicting = RequiredSources(live_in[u], eff);
           sources.insert(conflicting.begin(), conflicting.end());
         }
         site.required_source_pipes.assign(sources.begin(), sources.end());
@@ -2924,9 +2943,9 @@ class Builder {
         state.ApplySummary(entry.completion);
       }
       if (entry.boundary.qualified) {
-        state.AddEffects(child_exit_fibers_[vertex.index], &entry.completion);
+        state.AddEffects(child_exit_fibers_[vertex.index], scalar_serial_, &entry.completion);
       } else {
-        state.AddEffects(entry.effects, &entry.completion);
+        state.AddEffects(entry.effects, scalar_serial_, &entry.completion);
       }
     } else if (vertex.kind == CfgVertex::Kind::Site) {
       const auto& site = sites[vertex.index];
@@ -2942,7 +2961,7 @@ class Builder {
           state.KillDomain(space, domain, kill_fiber);
         }
       }
-      state.AddEffects(site_effect_fibers_[vertex.index]);
+      state.AddEffects(site_effect_fibers_[vertex.index], scalar_serial_);
       if (site.post_destination) {
         state.DeliverSources(PipeToMask(destination), *site.post_destination);
       }
@@ -3294,7 +3313,7 @@ class Builder {
       }
       DebtState excluded;
       for (size_t index = rank; index < sources.size(); ++index) {
-        excluded.AddEffects(site_effect_fibers_[sources[index]]);
+        excluded.AddEffects(site_effect_fibers_[sources[index]], scalar_serial_);
       }
       auto& record = sites[sources[rank]];
       // Earlier consumers in this destination run may issue after the
@@ -3715,7 +3734,7 @@ class Builder {
       const auto producer = *it;
       if (issue_order_.at(producer) <= guard_ready) break;
       DebtState added;
-      added.AddEffects(site_effect_fibers_[producer]);
+      added.AddEffects(site_effect_fibers_[producer], scalar_serial_);
       if (!added.CoversConflicts(src, dst, site_effect_fibers_[consumer->second])) break;
       record = it;
       // Effects from another origin can become ready on the source pipe
@@ -3730,7 +3749,7 @@ class Builder {
     if (record == source->second.rend()) return std::nullopt;
     DebtState displaced;
     for (auto it = source->second.rbegin(); it != std::next(record); ++it) {
-      displaced.AddEffects(site_effect_fibers_[*it]);
+      displaced.AddEffects(site_effect_fibers_[*it], scalar_serial_);
     }
     return FirstPrefixCapture{*record, consumer->second, guard, std::move(displaced)};
   }
@@ -5022,7 +5041,7 @@ class Builder {
       const auto record = cfg[records.back()].preds.front();
       DebtState excluded;
       for (const auto displaced : records) {
-        excluded.AddEffects(site_effect_fibers_[cfg[displaced].index]);
+        excluded.AddEffects(site_effect_fibers_[cfg[displaced].index], scalar_serial_);
       }
       earlier_deliveries_.emplace(first, EarlierPrefixDelivery{candidate.source, std::move(excluded), {}});
       reader_record_vertices_.emplace(first, record);
@@ -5559,6 +5578,7 @@ class Builder {
 
   FunctionPtr function_;
   std::string target_;
+  bool scalar_serial_;
   SyncControlRangeProver trip_prover_;
   SyncFootprintResolver resolver_;
   bool retain_incoming_diagnostics_;

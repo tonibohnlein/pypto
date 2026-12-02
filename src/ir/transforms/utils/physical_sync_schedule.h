@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -25,6 +26,9 @@
 #include "src/ir/transforms/utils/physical_sync_commands.h"
 
 namespace pypto::ir::sync::physical {
+// Expanded statement and expression occurrences, including repeated uses of shared DAGs.
+std::optional<size_t> ExpandedSyncScheduleNodes(const std::vector<StmtPtr>& statements);
+
 inline SyncSchedulePolicy LocalSyncSchedulePolicy() {
   // Boundary specialization only clones qualified innermost bodies. Charge
   // every additional payload site and the entire expanded replacement across

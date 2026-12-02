@@ -28,6 +28,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/local_completion_relay.h"
 #include "src/ir/transforms/utils/peer_local_effects.h"
 #include "src/ir/transforms/utils/peer_local_work_loop.h"
@@ -389,6 +390,7 @@ FunctionPtr RealizePeerLocalPlan(const PeerLocalEffects& effects) {
     }
   }
   plan = SpecializePeerWorkGuards(plan, work_ivs);
+  plan = FoldEquivalentSyncBranches(plan, input.hardware_target);
   CheckPhysicalSyncResult(plan);
   return plan;
 }

@@ -1862,6 +1862,7 @@ void BindTesting(nb::module_& m) {
                   nb::dict item;
                   item["cases"] = cases;
                   item["exact_order"] = true;
+                  item["active_visit_prefix"] = result.active_visit_prefix;
                   item["block_bounds"] = result.block_bounds;
                   return item;
                 } else {

@@ -472,6 +472,27 @@ def test_nonleading_conditional_initializer_stays_conservative():
     assert result["barrier_sites"] > 0
 
 
+def test_disjoint_publication_phases_cannot_share_live_event_id():
+    original = wrapped_collective(2)
+    logical = testing.analyze_placed_sync(original, True).realize()["function"]
+    order = testing.analyze_scoped_token_order(logical)
+    restricted = [2, 4]
+    result = order.realize_legacy(restricted)
+    first, second = sorted(
+        (family for family in result["families"] if family["count"] == 2),
+        key=lambda family: family["source"],
+    )
+    # Rows 1 and 4 publish at one loop site. The first store has not consumed
+    # its event when row 4 publishes, although the row phases are disjoint.
+    assert first["source"] == (0, 1, 0)
+    assert second["source"] == (0, 4, 0)
+    assert not order.prove_transition(first["target"], second["source"], [])
+    assert {first["ids"][0], second["ids"][0]} == set(restricted)
+    run_physical(original, result["function"], restricted)
+    with pytest.raises(ValueError, match="Allocation unproved"):
+        order.realize_legacy(restricted[:1])
+
+
 def test_assigned_family_storage_is_shared_read_only():
     result = testing.check_sync_assignment_contract(wrapped_collective(2))
     assert result["shared_family_storage"]

@@ -145,6 +145,7 @@ def test_retained_acquire_covers_later_scalar_consumer_without_republishing():
         site for site in analysis["sites"] if site["operation"].op.name == ir.get_op("buffer.write").name
     ]
     assert len(writes) == 2
+    assert all(ir.PipeType.S not in site["required_source_pipes"] for site in writes)
     assert ir.PipeType.MTE2 in writes[1]["required_source_pipes"]
     assert ir.PipeType.MTE2 not in writes[1]["source_pipes"]
     assert analysis["cost"]["suppressed_services"] > 0
@@ -154,6 +155,30 @@ def test_retained_acquire_covers_later_scalar_consumer_without_republishing():
     final_store = analysis["sites"][-1]
     assert final_store["required_source_pipes"] == [ir.PipeType.MTE2, ir.PipeType.S]
     assert final_store["source_pipes"] == [ir.PipeType.S]
+    check_execution(result, {2: 0, 3: 0}, memory={("gm", i): 7.0 for i in range(64)})
+
+
+def test_loop_carried_scalar_writes_keep_only_cross_pipe_requirements():
+    original = repeated_scalar_writes()
+    alloc, load, first, second, store, ret = original.body.stmts
+    span = original.span
+    index = ir.DataType.INDEX
+    loop = ir.ForStmt(
+        ir.Var("visit", ir.ScalarType(index), span),
+        ir.ConstInt(0, index, span),
+        ir.ConstInt(3, index, span),
+        ir.ConstInt(1, index, span),
+        [],
+        ir.SeqStmts([first, second, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    function = clone(original, body=ir.SeqStmts([alloc, load, loop, store, ret], span))
+    result = programs(function, True)
+    sites = result[0]["sites"]
+    assert all(ir.PipeType.S not in s["required_source_pipes"] for s in sites if s["pipe"] == ir.PipeType.S)
+    assert ir.PipeType.MTE2 in sites[1]["required_source_pipes"]
+    assert ir.PipeType.S in sites[-1]["required_source_pipes"]
     check_execution(result, {2: 0, 3: 0}, memory={("gm", i): 7.0 for i in range(64)})
 
 

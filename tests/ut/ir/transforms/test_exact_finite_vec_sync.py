@@ -14,12 +14,15 @@ from itertools import combinations
 import pytest
 from pypto import ir, passes, testing
 
+from .sync_control_metrics import expression_nodes, statements, trace_control
+from .sync_logical_oracle import value
 from .test_compact_sync_analysis import placed_tile
+from .test_runtime_valid_broadcast import ActiveRows
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def finite_vec(*, separate_output=False, unguarded_cast=False):
+def finite_vec(*, separate_output=False, unguarded_cast=False, independent_mask=False):
     span = ir.Span.unknown()
     index, bf16, fp32 = ir.DataType.INDEX, ir.DataType.BF16, ir.DataType.FP32
 
@@ -63,6 +66,26 @@ def finite_vec(*, separate_output=False, unguarded_cast=False):
     # negative variant moves the output and removes store-to-next-load order.
     c, allocate_c = allocate("c", bf16, 896 if separate_output else 0, dynamic=True)
     cast_up = payload("buffer.cast", a, b, mode=1, saturation_mode=0)
+    cast = cast_up if unguarded_cast else guarded(cast_up)
+    load_weight = payload("buffer.load", weights, coords(0, column), coords(1, 32), weight)
+    # An independent prefetch forces the capture route: a wait for the first
+    # load must not complete this later issue on the same pipe.
+    cast_and_load = [load_weight, cast] if independent_mask else [cast, load_weight]
+    extra_params = []
+    prefix = []
+    if independent_mask:
+        choice = ir.Var("selection", rows.type, span)
+        extra_params.append(choice)
+        dummy = ir.Var("unused_scalar", rows.type, span)
+        prefix.append(
+            ir.IfStmt(
+                ir.Gt(choice, number(0), ir.DataType.BOOL, span),
+                ir.AssignStmt(dummy, number(0), span),
+                None,
+                [],
+                span,
+            )
+        )
     loop = ir.ForStmt(
         visit,
         number(0),
@@ -75,8 +98,7 @@ def finite_vec(*, separate_output=False, unguarded_cast=False):
                 guarded(payload("buffer.load", source, coords(0, column), coords(rows, 32), a)),
                 set_rows(a),
                 set_rows(b),
-                cast_up if unguarded_cast else guarded(cast_up),
-                payload("buffer.load", weights, coords(0, column), coords(1, 32), weight),
+                *cast_and_load,
                 set_rows(b),
                 guarded(payload("buffer.col_expand_mul", b, weight, b)),
                 set_rows(b),
@@ -93,10 +115,11 @@ def finite_vec(*, separate_output=False, unguarded_cast=False):
     )
     worker = ir.Function(
         "worker",
-        [source, weights, (output, ir.ParamDirection.Out), rows],
+        [source, weights, (output, ir.ParamDirection.Out), rows, *extra_params],
         [],
         ir.SeqStmts(
-            [allocate_a, allocate_b, allocate_weight, allocate_c, loop, ir.ReturnStmt([], span)], span
+            [*prefix, allocate_a, allocate_b, allocate_weight, allocate_c, loop, ir.ReturnStmt([], span)],
+            span,
         ),
         span,
         ir.FunctionType.AIV,
@@ -169,6 +192,77 @@ def test_native_issue_order_discharges_possible_gm_alias(policy):
     logical = native | {(2 * a + 1, 2 * b) for a, b in positive["demands"]}
     assert closure(lower, 18) == closure(upper, 18) == closure(logical, 18)
     assert len(positive["demands"]) == 17
+
+
+@pytest.mark.parametrize("palette", [[2, 5], [2]])
+def test_finite_forward_ids_separate_loads_when_the_palette_permits(palette):
+    program = finite_vec()
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True, eligible_ids=palette)
+    assert audit["function"].attrs["pypto_autosync"]
+    for rows in (0, 1, 4):
+        original = ActiveRows(program.get_function("worker"), {3: rows}, palette)
+        physical = ActiveRows(audit["function"], {3: rows}, palette)
+        original.run()
+        ordered = physical.run()  # Checks every consumption-before-republication obligation.
+        assert physical.payloads == original.payloads
+        payloads = [(pipe, reads, writes) for _, pipe, reads, writes in original.payloads]
+        required = closure(explicit_graph(payloads), len(payloads))
+        for i in range(len(payloads)):
+            for j in range(i):
+                needed = 2 * i in required[2 * j + 1]
+                actual = (("payload", j, "C"), ("payload", i, "I")) in ordered
+                assert not needed or actual
+                if len(palette) == 2:
+                    assert actual == needed
+        if rows:
+            first_to_second = [(("payload", i, "C"), ("payload", i + 2, "I")) for i in range(0, 18, 6)]
+            if len(palette) == 2:
+                assert all(pair not in ordered for pair in first_to_second)
+                assert physical.ids[ir.PipeType.MTE2, ir.PipeType.V] == set(palette)
+            else:
+                assert physical.ids[ir.PipeType.MTE2, ir.PipeType.V] == {2}
+                assert physical.ids[ir.PipeType.V, ir.PipeType.MTE2] == {2}
+
+
+def test_captured_activation_reduces_only_redundant_mask_bits():
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(finite_vec(independent_mask=True), "worker", bind_physical=True)
+    selected = audit["attempts"][-1]
+    assert (selected["candidate"], selected["stage"]) == ("exact finite Vec", "ready")
+    assert len(selected["mathematics"]["cases"]) == 4
+
+    def phase_guards(function):
+        (loop,) = (s for s in statements(function.body) if isinstance(s, ir.ForStmt))
+        visit = loop.loop_var
+        choice = function.params[4]
+        guards = []
+        for stmt in statements(loop.body):
+            if not isinstance(stmt, ir.IfStmt):
+                continue
+            nodes = tuple(expression_nodes(stmt.condition))
+            if any(node.same_as(visit) for node in nodes):
+                assert not any(node.same_as(choice) for node in nodes)
+                guards.append(stmt.condition)
+        assert guards
+        return visit, guards
+
+    logical = selected["logical"]
+    visit, guards = phase_guards(logical)
+    phase_guards(audit["function"])
+    # The independent scalar branch adds two equal masks per row case. The
+    # recurrent zero-row wait still must distinguish zero and positive rows
+    # at the original cut even though the visit restriction is the same.
+    cases = [(rows, ordinal) for rows in (0, 4) for ordinal in range(3)]
+    assert any(
+        {case for case in cases if value(guard, {logical.params[3]: case[0], visit: case[1]})}
+        == {(0, 1), (0, 2)}
+        for guard in guards
+    )
+    for rows in (0, 4):
+        zero = trace_control(audit["function"], {3: rows, 4: 0})
+        positive = trace_control(audit["function"], {3: rows, 4: 1})
+        assert zero.trace == positive.trace
 
 
 def test_possible_store_to_next_load_requires_fallback():
@@ -422,3 +516,94 @@ def test_finite_vec_revalidates_launch_bounds_used_in_footprints(use_block_colum
                     passes.lower_sync()(changed)
             else:
                 assert passes.lower_sync()(changed).get_function("worker").attrs["pypto_autosync"]
+
+
+def optional_visits(*, else_load=False, independent_prefetch=False):
+    # Three workers get three, two and two opportunities. The runtime guard
+    # can skip the first visit, an interior visit, or every visit.
+    span = ir.Span.unknown()
+    index = ir.DataType.INDEX
+    scalar = ir.ScalarType(index)
+
+    def number(n):
+        return ir.ConstInt(n, index, span)
+
+    tensor = ir.Var("tensor", ir.TensorType([1, 8], ir.DataType.FP32), span)
+    extent = ir.Var("extent", scalar, span)
+    block = ir.Var("block", scalar, span)
+    visit = ir.Var("visit", scalar, span)
+    tile, alloc = placed_tile("tile", ir.BufferType([1, 8], ir.DataType.FP32, ir.MemorySpace.Vec), 0, span)
+    origin = ir.MakeTuple([number(0), number(0)], span)
+    shape = ir.MakeTuple([number(1), number(8)], span)
+
+    def payload(name, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), span), span)
+
+    def load():
+        return payload("buffer.load", tensor, origin, shape, tile)
+
+    items = [load()]
+    allocations = [alloc]
+    if independent_prefetch:
+        other, alloc_other = placed_tile("other", tile.type, 32, span)
+        allocations.append(alloc_other)
+        items.append(payload("buffer.load", tensor, origin, shape, other))
+    items.append(payload("buffer.add", tile, tile, tile))
+    if not independent_prefetch:
+        items.append(payload("buffer.store", tile, origin, shape, tensor))
+    active = ir.SeqStmts(items, span)
+    predicate = ir.Lt(ir.FloorMod(visit, number(2), index, span), extent, ir.DataType.BOOL, span)
+    branch = ir.IfStmt(predicate, active, load() if else_load else None, [], span)
+    loop = ir.ForStmt(
+        visit, block, number(7), number(3), [], ir.SeqStmts([branch, ir.YieldStmt([], span)], span), [], span
+    )
+    worker = ir.Function(
+        "worker",
+        [(tensor, ir.ParamDirection.InOut), extent],
+        [],
+        ir.SeqStmts(
+            [
+                *allocations,
+                ir.AssignStmt(block, ir.Call(ir.get_op("buffer.get_block_idx"), [], scalar, span), span),
+                loop,
+                ir.ReturnStmt([], span),
+            ],
+            span,
+        ),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    return launch_block_column_worker(worker, 3)
+
+
+def test_optional_visits_have_exact_active_prefixes():
+    program = optional_visits()
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+        attempt = audit["attempts"][-1]
+        assert attempt["candidate"] == "exact finite Vec" and attempt["stage"] == "ready", audit["attempts"]
+        math = attempt["mathematics"]
+        assert math["active_visit_prefix"] and math["block_bounds"] == (0, 2)
+        (maximal,) = math["cases"]
+        assert maximal["payloads"] == 9
+        assert maximal["demands"] == [(i, i + 1) for i in range(8)]
+        logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+        assert passes.lower_sync()(logical).get_function("worker").attrs["pypto_autosync"]
+
+
+def test_else_payload_cannot_be_erased_from_optional_visit_proof():
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        attempts = testing.audit_ordinary_sync(optional_visits(else_load=True), "worker")["attempts"]
+    refused = next(x for x in attempts if x["candidate"] == "exact finite Vec")
+    assert refused["stage"] == "analysis"
+
+
+def test_active_visit_wait_cannot_capture_an_independent_prefetch():
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        attempts = testing.audit_ordinary_sync(optional_visits(independent_prefetch=True), "worker")[
+            "attempts"
+        ]
+    refused = next(x for x in attempts if x["candidate"] == "exact finite Vec")
+    assert refused["mathematics"]["active_visit_prefix"]
+    assert "Uniform active-visit wait would complete an independent issue" in refused["reason"]

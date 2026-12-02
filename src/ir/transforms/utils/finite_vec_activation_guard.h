@@ -22,11 +22,13 @@
 #include "pypto/ir/stmt.h"
 
 namespace pypto::ir::sync {
+inline constexpr size_t kFiniteVecPredicateLimit = 4;
 using FiniteVecActivation = std::pair<int64_t, size_t>;  // Original block and invariant predicate mask.
 using FiniteVecActivationVisits = std::map<FiniteVecActivation, std::set<int64_t>>;
 
-// The static cut already proves its original activity. Express only the
-// remaining difference using run bounds on original workers and visits.
+// The static cut already proves its original activity. Factor equal residual
+// worker and visit selectors and reduce their invariant predicate masks on
+// that reachable domain. No expression or command is moved to another cut.
 ExprPtr FiniteVecActivationGuard(const ExprPtr& block, std::pair<int64_t, int64_t> blocks,
                                  const std::vector<ExprPtr>& predicates, const ForStmtPtr& loop,
                                  const FiniteVecActivationVisits& selected,

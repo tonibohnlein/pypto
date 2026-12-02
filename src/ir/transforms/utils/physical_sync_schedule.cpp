@@ -1758,6 +1758,8 @@ class CommandSeams {
 // is accompanied by an explicit unproved-size flag and cannot certify a fit.
 class ScheduleTreeSize : public IRVisitor {
  public:
+  explicit ScheduleTreeSize(bool count_buffer_data_issues = false)
+      : count_buffer_data_issues_(count_buffer_data_issues) {}
   size_t nodes = 0, payloads = 0, commands = 0, expressions = 0, statements = 0;
   size_t if_sites = 0, sets = 0, waits = 0, barriers = 0;
   size_t inspected_expressions = 0;
@@ -1785,6 +1787,12 @@ class ScheduleTreeSize : public IRVisitor {
     Add(statements, 1);
     IRVisitor::VisitStmt(statement);
   }
+  void VisitStmt_(const AssignStmtPtr& statement) override {
+    if (count_buffer_data_issues_) {
+      if (const auto call = As<Call>(statement->value_); call && IsPayloadSite(call, false)) Add(payloads, 1);
+    }
+    IRVisitor::VisitStmt_(statement);
+  }
   void VisitStmt_(const EvalStmtPtr& statement) override {
     const auto call = As<Call>(statement->expr_);
     if (call) {
@@ -1797,7 +1805,7 @@ class ScheduleTreeSize : public IRVisitor {
       } else if (core_affinity::IsPipeBarrier(call)) {
         Add(barriers, 1);
         Add(commands, 1);
-      } else {
+      } else if (IsPayloadSite(call, true)) {
         Add(payloads, 1);
       }
     }
@@ -1809,6 +1817,19 @@ class ScheduleTreeSize : public IRVisitor {
   }
 
  private:
+  // Candidate costs retain their existing count of standalone calls. For an
+  // emitted receipt, Buffer operand effects identify data issues in either
+  // statement form, excluding allocation, descriptor updates and queries.
+  bool IsPayloadSite(const CallPtr& call, bool standalone) const {
+    if (!count_buffer_data_issues_) return standalone;
+    const auto* entry = LookupOpEntry(call->op_);
+    if (!entry || entry->GetIRStage() != OpIRStage::Buffer) return standalone;
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      if (entry->GetBufferArgEffect(i, call->kwargs_).data != BufferAccess::None) return true;
+    }
+    return false;
+  }
+  bool count_buffer_data_issues_;
   struct Weight {
     size_t nodes, expressions;
     bool overflow;
@@ -2733,8 +2754,8 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
   auto function = portable ? *portable
                            : MaterializeSelectedSchedule(selected_plan, work, names,
                                                          original.input->hardware_target, policy);
-  function = FoldEquivalentSyncBranches(function, schedule.cases.front().input->hardware_target, work);
   function = ApplyDeferredPayloadFlagFolds(function, original.input->hardware_target, policy, work);
+  function = FoldEquivalentSyncBranches(function, original.input->hardware_target, &work);
   FinishSyncScheduleReceipt(function, work, policy);
   if (portable) {
     for (auto& receipt : work.schedule_choices) {
@@ -2767,6 +2788,13 @@ BoundarySchedules PlanCommandBoundaries(const FunctionPtr& owner, CutInventory& 
   return std::move(boundary.plans);
 }
 
+std::optional<size_t> ExpandedSyncScheduleNodes(const std::vector<StmtPtr>& statements) {
+  ScheduleTreeSize measured;
+  for (const auto& statement : statements) measured.VisitStmt(statement);
+  if (measured.overflow) return std::nullopt;
+  return measured.nodes;
+}
+
 }  // namespace physical
 
 using physical::IsAutomaticSchedule;
@@ -2789,7 +2817,7 @@ void FinishSyncScheduleReceipt(const FunctionPtr& function, PhysicalSyncRealizat
     identity.selected = true;
     work.schedule_choices.push_back(std::move(identity));
   }
-  ScheduleTreeSize measured;
+  ScheduleTreeSize measured(/*count_buffer_data_issues=*/true);
   measured.VisitFunction(function);
   work.schedule_inspected_descriptors += measured.statements;
   work.schedule_inspected_expressions += measured.inspected_expressions;

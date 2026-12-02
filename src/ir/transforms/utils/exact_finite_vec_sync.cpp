@@ -31,6 +31,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/finite_vec_activation_guard.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 
@@ -41,7 +42,6 @@ namespace {
 // control, dynamic trace size and the number of immutable predicate cases.
 constexpr int64_t kMaxVisits = 64;
 constexpr size_t kMaxPayloads = 256;
-constexpr size_t kMaxPredicates = 4;
 constexpr size_t kMaxStatements = 512;
 constexpr size_t kMaxTraceWork = 65536;
 constexpr int64_t kMaxLaunchCases = 64;
@@ -292,17 +292,61 @@ struct LoopExtent {
   bool block_start;
 };
 
+template <typename Predicate>
+bool AllDirectStatements(const StmtPtr& body, Predicate accepts) {
+  const auto seq = As<SeqStmts>(body);
+  return seq ? std::all_of(seq->stmts_.begin(), seq->stmts_.end(), accepts) : accepts(body);
+}
+
+// A terminal loop whose only payloads are in one optional straight-line arm.
+// Scalar and descriptor statements still pass the ordinary readiness and
+// validity checks. The condition can vary arbitrarily between visits.
+const IfStmt* OptionalVisitArm(const FunctionPtr& owner) {
+  const auto root = As<SeqStmts>(owner->body_);
+  if (!root) return nullptr;
+  ForStmtPtr loop;
+  for (const auto& stmt : root->stmts_) {
+    if (const auto candidate = As<ForStmt>(stmt); candidate && !loop) {
+      loop = candidate;
+    } else if (!As<AssignStmt>(stmt) && !As<ReturnStmt>(stmt)) {
+      return nullptr;
+    }
+  }
+  const auto body = loop ? As<SeqStmts>(loop->body_) : nullptr;
+  if (!body) return nullptr;
+  const IfStmt* arm = nullptr;
+  for (const auto& stmt : body->stmts_) {
+    if (const auto branch = As<IfStmt>(stmt); branch && !arm) {
+      if (branch->else_body_ &&
+          !AllDirectStatements(*branch->else_body_, [](const auto& s) { return bool(As<YieldStmt>(s)); })) {
+        return nullptr;
+      }
+      if (!AllDirectStatements(branch->then_body_, [](const auto& s) {
+            return As<AssignStmt>(s) || As<EvalStmt>(s) || As<YieldStmt>(s);
+          })) {
+        return nullptr;
+      }
+      arm = branch.get();
+    } else if (!As<AssignStmt>(stmt) && !As<YieldStmt>(stmt)) {
+      return nullptr;
+    }
+  }
+  return arm;
+}
+
 class RegionInventory {
  public:
   RegionInventory(ExactFiniteVecSync& analysis, const Footprints& footprints, const std::string& target,
                   const std::optional<std::pair<int64_t, int64_t>>& blocks)
       : analysis_(analysis), footprints_(footprints), target_(target), blocks_(blocks) {
+    optional_arm_ = OptionalVisitArm(analysis_.owner);
     for (const auto& parameter : analysis_.owner->params_) {
       Bind(parameter);
     }
     Visit(analysis_.owner->body_, false, false);
   }
 
+  const IfStmt* ActiveVisitArm() const { return analysis_.active_visit_prefix ? optional_arm_ : nullptr; }
   std::map<const Stmt*, Payload> payloads;
   std::map<const ForStmt*, LoopExtent> loops;
   std::map<const IfStmt*, size_t> guards;
@@ -318,6 +362,7 @@ class RegionInventory {
   ForStmtPtr active_loop_;
   std::set<const Var*> bound_, definitions_;
   std::vector<const Var*> scope_;
+  const IfStmt* optional_arm_ = nullptr;
   bool returned_ = false;
   size_t scalar_work_ = 0;
 
@@ -395,7 +440,15 @@ class RegionInventory {
         RequireReady(argument);
       }
       if (!backend::QualifyBufferSyncNonPayload(call, target_)) {
-        payloads.emplace(stmt.get(), footprints_.Lookup(stmt.get(), call));
+        auto payload = footprints_.Lookup(stmt.get(), call);
+        if (analysis_.active_visit_prefix) {
+          // The trace counts active visits. Their source induction values can
+          // have gaps, so ordinal-based affine disjointness cannot apply.
+          for (auto& effect : payload.effects) {
+            if (effect.gm.column) effect.gm.column->affine_frame = nullptr;
+          }
+        }
+        payloads.emplace(stmt.get(), std::move(payload));
       }
     } else if (const auto ret = As<ReturnStmt>(stmt)) {
       CHECK(!inside_loop && !inside_branch) << "Exact finite Vec needs a root return";
@@ -410,10 +463,10 @@ class RegionInventory {
   }
 
   void BindGuard(const IfStmtPtr& branch) {
+    if (analysis_.active_visit_prefix) return;
     if (const auto equal = As<Eq>(branch->condition_);
-        equal && active_loop_ && equal->left_ == active_loop_->loop_var_) {
+        equal && active_loop_ && equal->left_ == active_loop_->loop_var_ && As<ConstInt>(equal->right_)) {
       const auto value = As<ConstInt>(equal->right_);
-      CHECK(value) << "Exact finite Vec loop predicate requires a literal counter value";
       loop_guards.emplace(branch.get(), value->value_);
       if (loops.at(active_loop_.get()).block_start) {
         CHECK(blocks_ && blocks_->second < std::numeric_limits<int64_t>::max() &&
@@ -423,6 +476,15 @@ class RegionInventory {
       }
       return;
     }
+    const auto predicate = As<Gt>(branch->condition_);
+    const bool invariant = predicate && IsIndex(predicate->left_) && As<ConstInt>(predicate->right_) &&
+                           std::find(analysis_.owner->params_.begin(), analysis_.owner->params_.end(),
+                                     predicate->left_) != analysis_.owner->params_.end();
+    if (!invariant && branch.get() == optional_arm_) {
+      analysis_.active_visit_prefix = true;
+      return;
+    }
+    CHECK(invariant) << "Exact finite Vec needs an immutable original integer guard";
     guards.emplace(branch.get(), Guard(branch->condition_));
   }
 
@@ -430,18 +492,13 @@ class RegionInventory {
     // A single original comparison has one truth value across its visits.
     // Reusing structurally equal comparisons avoids introducing impossible
     // transitions between guards on the same SSA formal.
-    const auto predicate = As<Gt>(condition);
-    CHECK(predicate && IsIndex(predicate->left_) && As<ConstInt>(predicate->right_) &&
-          std::find(analysis_.owner->params_.begin(), analysis_.owner->params_.end(), predicate->left_) !=
-              analysis_.owner->params_.end())
-        << "Exact finite Vec needs an immutable original integer guard";
     auto& predicates = analysis_.predicates;
     for (size_t i = 0; i < predicates.size(); ++i) {
       if (structural_equal(predicates[i], condition)) {
         return i;
       }
     }
-    CHECK(predicates.size() < kMaxPredicates) << "Exact finite Vec predicate budget exceeded";
+    CHECK(predicates.size() < kFiniteVecPredicateLimit) << "Exact finite Vec predicate budget exceeded";
     predicates.push_back(condition);
     return predicates.size() - 1;
   }
@@ -466,7 +523,8 @@ class RegionInventory {
       return start >= stop->value_ ? 0 : (__int128(stop->value_) - start - 1) / step->value_ + 1;
     };
     const auto visits = count(lo);
-    CHECK(visits == count(hi) && visits <= kMaxVisits &&
+    if (visits != count(hi) && optional_arm_) analysis_.active_visit_prefix = true;
+    CHECK((analysis_.active_visit_prefix || visits == count(hi)) && visits <= kMaxVisits &&
           __int128(hi) + visits * step->value_ <= std::numeric_limits<int64_t>::max())
         << "Exact finite Vec loop count varies by invocation or exceeds its qualified bound";
     return {static_cast<int64_t>(visits), lo, step->value_, !start};
@@ -492,7 +550,7 @@ void Trace(const StmtPtr& stmt, const RegionInventory& inventory, ExactFiniteVec
       Trace(child, inventory, activation, work, parent, visit);
     }
   } else if (const auto branch = As<IfStmt>(stmt)) {
-    if (IsTaken(branch, inventory, activation, parent, visit)) {
+    if (branch.get() == inventory.ActiveVisitArm() || IsTaken(branch, inventory, activation, parent, visit)) {
       Trace(branch->then_body_, inventory, activation, work, parent, visit);
     } else if (branch->else_body_) {
       Trace(*branch->else_body_, inventory, activation, work, parent, visit);

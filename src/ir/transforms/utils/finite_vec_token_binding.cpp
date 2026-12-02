@@ -34,6 +34,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
+#include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 
@@ -43,7 +44,6 @@ namespace {
 constexpr size_t kSourceLimit = 2048;
 constexpr size_t kTraceLimit = 262144;
 constexpr size_t kRecipeLimit = 4096;
-constexpr size_t kGuardLimit = 4;
 constexpr int64_t kBlockLimit = 64;
 constexpr int64_t kVisitLimit = 64;
 
@@ -237,7 +237,8 @@ class Control final : public IRVisitor {
         greater && As<ConstInt>(greater->right_) &&
         std::find(owner_->params_.begin(), owner_->params_.end(), greater->left_) != owner_->params_.end()) {
       if (!Predicate(condition)) {
-        CHECK(predicates.size() < kGuardLimit) << "Finite token invariant predicate budget exceeded";
+        CHECK(predicates.size() < kFiniteVecPredicateLimit)
+            << "Finite token invariant predicate budget exceeded";
         predicates.push_back(condition);
       }
     } else if (const auto not_value = As<Not>(condition)) {
@@ -639,13 +640,13 @@ PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const st
   Emit emitter(control, domain, placements);
   auto physical = MutableCopy(owner);
   physical->body_ = emitter.VisitStmt(owner->body_);
+  emitter.result.function = FoldEquivalentSyncBranches(physical, target, &emitter.result);
   // Re-read the emitted guards; exact equality with the allocated tape
   // preserves both the actual token cuts and the allocator's reuse proof.
   for (const auto& [activation, expected] : proof) {
-    const auto observed = Trace(physical, control, target, activation, work, true);
+    const auto observed = Trace(emitter.result.function, control, target, activation, work, true);
     INTERNAL_CHECK(observed.events == expected) << "Finite token command placement changed an allocated cut";
   }
-  emitter.result.function = physical;
   return std::move(emitter.result);
 }
 

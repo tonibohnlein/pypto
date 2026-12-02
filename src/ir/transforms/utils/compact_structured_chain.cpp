@@ -31,8 +31,10 @@
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
+#include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
+#include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 
 namespace pypto::ir::sync {
@@ -40,6 +42,9 @@ namespace {
 
 constexpr int64_t kNoPredecessor = -1;
 constexpr size_t kRegionBudget = 256;
+constexpr size_t kTailCloneNodeLimit = 256;
+constexpr size_t kTailClonePayloadLimit = 8;
+constexpr int64_t kMinTailTrips = 8;
 using Statements = std::vector<StmtPtr>;
 using Range = std::pair<int64_t, int64_t>;
 
@@ -241,18 +246,43 @@ class NoHistoryUse final : public IRVisitor {
   std::set<const Expr*> visited_;
 };
 
+// Only resolve the guard created by this compactor. Original payload
+// predicates, including the branch choosing the outgoing direction, survive.
+class ContinuationBody final : public SyncStatementMutator {
+ public:
+  ContinuationBody(const ExprPtr& guard, bool taken) : guard_(guard), taken_(taken) {}
+
+ protected:
+  StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
+    if (branch->condition_ != guard_) {
+      return SyncStatementMutator::VisitStmt_(branch);
+    }
+    return taken_ ? branch->then_body_ : SeqStmts::Flatten({}, branch->span_);
+  }
+
+ private:
+  const ExprPtr& guard_;
+  bool taken_;
+};
+
 class Compactor {
  public:
   Compactor(const FunctionPtr& owner, std::string target, const SyncParameterBounds& parameters,
-            const std::optional<Range>& blocks)
-      : owner_(owner), target_(std::move(target)), prover_(owner, parameters, blocks), names_(owner) {}
+            const std::optional<Range>& blocks, const SyncSchedulePolicy& policy,
+            PhysicalSyncRealization& work)
+      : owner_(owner),
+        target_(std::move(target)),
+        prover_(owner, parameters, blocks),
+        names_(owner),
+        policy_(policy),
+        work_(work) {}
 
   FunctionPtr Run() {
     auto root = Items(owner_->body_);
     CHECK(root.size() >= 2 && As<ReturnStmt>(root.back())) << "Compact chain requires a terminal root loop";
     const auto loop = As<ForStmt>(root[root.size() - 2]);
-    CHECK(loop && loop->iter_args_.size() == 1 && loop->return_vars_.size() == 1 &&
-          prover_.HasSafeNonnegativeLoopBounds(loop.get()))
+    CHECK(loop && loop->kind_ == ForKind::Sequential && loop->iter_args_.size() == 1 &&
+          loop->return_vars_.size() == 1 && prover_.HasSafeNonnegativeLoopBounds(loop.get()))
         << "Compact chain needs one checked forward history loop";
     const auto initial = As<ConstInt>(loop->iter_args_[0]->initValue_);
     const auto upper = As<ConstInt>(loop->stop_), step = As<ConstInt>(loop->step_);
@@ -286,20 +316,42 @@ class Compactor {
       CHECK(native == initial->value_) << "Initial history differs from its actual entering payload";
     }
     const auto span = loop->span_;
-    Statements replacement;
     if (end == loop->stop_) {
-      replacement = Peel(loop, active, next_history, entry);
-    } else {
-      CHECK(entry.commands.empty() && initial->value_ == kNoPredecessor)
-          << "Guarded compact prefix has an unsupported entry pair";
-      const auto bound = std::make_shared<Var>(names_.Next("sync_active_end_"), end->GetType(), span);
-      replacement.push_back(std::make_shared<AssignStmt>(bound, end, span));
-      const auto threshold = std::make_shared<Sub>(bound, loop->step_, DataType::INDEX, span);
-      const auto continuation = std::make_shared<Lt>(loop->loop_var_, threshold, DataType::BOOL, span);
-      induction_prefix.push_back(AtExits(active, next_history, kNoPredecessor, continuation, span));
-      replacement.push_back(
-          WithoutHistory(loop, loop->start_, bound, SeqStmts::Flatten(induction_prefix, span)));
+      return Peel(root, loop, active, next_history, entry);
     }
+    CHECK(entry.commands.empty() && initial->value_ == kNoPredecessor)
+        << "Guarded compact prefix has an unsupported entry pair";
+    const auto bound = std::make_shared<Var>(names_.Next("sync_active_end_"), end->GetType(), span);
+    const auto bound_definition = std::make_shared<AssignStmt>(bound, end, span);
+    const auto threshold = std::make_shared<Sub>(bound, loop->step_, DataType::INDEX, span);
+    const auto continuation = std::make_shared<Lt>(loop->loop_var_, threshold, DataType::BOOL, span);
+    induction_prefix.push_back(AtExits(active, next_history, kNoPredecessor, continuation, span));
+    const auto body = SeqStmts::Flatten(induction_prefix, span);
+    try {
+      if (const auto peeled = PeelActiveTail(loop, bound, threshold, continuation, body, end)) {
+        if (const auto result = FinishClone(root, {bound_definition, peeled})) return result;
+      }
+    } catch (const pypto::ValueError&) {
+      LOG_DEBUG << "Compact chain retained its original body after optional tail validation refused";
+    }
+    return Finish(root, {bound_definition, WithoutHistory(loop, loop->start_, bound, body)});
+  }
+
+ private:
+  FunctionPtr owner_;
+  std::string target_;
+  SyncControlRangeProver prover_;
+  SyncTokenNames names_;
+  const SyncSchedulePolicy& policy_;
+  PhysicalSyncRealization& work_;
+  VarPtr history_;
+  std::set<const Var*> removed_;
+  StmtPtr dispatch_;
+  int64_t target_pipe_ = kNoPredecessor;
+  size_t budget_ = kRegionBudget;
+  size_t payloads_ = 0;
+
+  FunctionPtr Finish(Statements root, const Statements& replacement) const {
     root.insert(root.end() - 2, replacement.begin(), replacement.end());
     root.erase(root.end() - 2);
     auto result = MutableCopy(owner_);
@@ -308,17 +360,23 @@ class Compactor {
     return result;
   }
 
- private:
-  FunctionPtr owner_;
-  std::string target_;
-  SyncControlRangeProver prover_;
-  SyncTokenNames names_;
-  VarPtr history_;
-  std::set<const Var*> removed_;
-  StmtPtr dispatch_;
-  int64_t target_pipe_ = kNoPredecessor;
-  size_t budget_ = kRegionBudget;
-  size_t payloads_ = 0;
+  bool CanDuplicatePayloads() const {
+    return !policy_.no_clone && work_.schedule_payload_growth_debit <= policy_.max_extra_payload_sites &&
+           payloads_ <= policy_.max_extra_payload_sites - work_.schedule_payload_growth_debit &&
+           work_.schedule_control_growth_debit < policy_.max_extra_control_nodes;
+  }
+
+  FunctionPtr FinishClone(const Statements& root, const Statements& replacement) const {
+    const auto nodes =
+        physical::ExpandedSyncScheduleNodes(Items(SeqStmts::Flatten(replacement, owner_->span_)));
+    if (!nodes || *nodes > policy_.max_extra_control_nodes - work_.schedule_control_growth_debit) {
+      return nullptr;
+    }
+    auto result = Finish(root, replacement);
+    work_.schedule_payload_growth_debit += payloads_;
+    work_.schedule_control_growth_debit += *nodes;
+    return result;
+  }
 
   bool IsActivePrefix(const IfStmtPtr& branch, const ExprPtr& output) const {
     if (!branch || branch->return_vars_.size() != 1 || branch->return_vars_[0] != output ||
@@ -429,14 +487,77 @@ class Compactor {
     return SeqStmts::Flatten(statements, span);
   }
 
-  Statements Peel(const ForStmtPtr& loop, const Statements& active, const ExprPtr& history,
-                  const Pair& entry) {
+  StmtPtr PeelActiveTail(const ForStmtPtr& loop, const VarPtr& bound, const ExprPtr& threshold,
+                         const ExprPtr& continuation, const StmtPtr& body, const ExprPtr& active_end) {
+    if (!CanDuplicatePayloads() || loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto ||
+        payloads_ > kTailClonePayloadLimit || !IsIndex(loop->loop_var_) || !IsIndex(loop->start_) ||
+        !IsIndex(loop->step_) || !IsIndex(loop->stop_)) {
+      return nullptr;
+    }
+    const auto start = prover_.LookupAtCut(loop.get(), loop->start_);
+    if (!start || start->lo < 0) {
+      return nullptr;
+    }
+    const auto step = As<ConstInt>(loop->step_)->value_;
+    const auto original_end = As<ConstInt>(loop->stop_)->value_;
+    const auto extent = prover_.LookupAtCut(loop.get(), active_end);
+    const int64_t end = extent ? std::min(extent->hi, original_end) : original_end;
+    if (start->lo >= end) {
+      return nullptr;
+    }
+    // Require enough potential saved tests to justify one additional copy
+    // of the payload body. A short proven invocation domain stays compact.
+    // At run time the entry test covers empty and one-visit prefixes.
+    const auto visits = (__int128(end) - start->lo + step - 1) / step;
+    const int64_t min_visits = std::max(kMinTailTrips, 2 * static_cast<int64_t>(payloads_) + 2);
+    if (visits < min_visits) {
+      return nullptr;
+    }
+
+    const auto tail = ContinuationBody(continuation, false).VisitStmt(body);
+    const auto nodes = physical::ExpandedSyncScheduleNodes({tail});
+    if (!nodes || *nodes > kTailCloneNodeLimit) {
+      return nullptr;
+    }
+
+    const auto& span = loop->span_;
+    const auto type = loop->loop_var_->GetType();
+    // For a nonempty invocation, visits below end - step are precisely the
+    // nonfinal visits. They still execute the existing matched transfer at
+    // the exit of the selected arm. A carry of the last steady IV avoids
+    // computing a new division or induction addition on each visit.
+    auto steady = Items(ContinuationBody(continuation, true).VisitStmt(body));
+    INTERNAL_CHECK(!steady.empty() && As<YieldStmt>(steady.back())) << "Missing compact chain loop yield";
+    steady.back() = std::make_shared<YieldStmt>(std::vector<ExprPtr>{loop->loop_var_}, span);
+    auto prefix = MutableCopy(WithoutHistory(loop, loop->start_, threshold, SeqStmts::Flatten(steady, span)));
+    const auto seed = std::make_shared<Sub>(loop->start_, loop->step_, DataType::INDEX, span);
+    const auto previous = std::make_shared<Var>(names_.Next("sync_last_steady_iv_"), type, span);
+    prefix->iter_args_.push_back(
+        std::make_shared<IterArg>(names_.Next("sync_tail_carry_"), type, seed, span));
+    prefix->return_vars_.push_back(previous);
+
+    // start and end are nonnegative, so subtracting the positive stride is
+    // representable. The final addition is either the original loop's
+    // proved-safe increment or exactly the original start for one visit.
+    const auto iv = std::make_shared<Var>(names_.Next("sync_tail_iv_"), type, span);
+    const auto next = std::make_shared<Add>(previous, loop->step_, DataType::INDEX, span);
+    const auto tail_iv = std::make_shared<AssignStmt>(iv, next, span);
+    const auto clone = DeepClone(tail, {{loop->loop_var_.get(), iv}}, true,
+                                 [&](const auto&) { return names_.Next("sync_tail_"); });
+    const auto nonempty = std::make_shared<Lt>(loop->start_, bound, DataType::BOOL, span);
+    const auto region = SeqStmts::Flatten({prefix, tail_iv, clone.cloned_body}, span);
+    return std::make_shared<IfStmt>(nonempty, region, std::nullopt, std::vector<VarPtr>{}, span);
+  }
+
+  FunctionPtr Peel(const Statements& root, const ForStmtPtr& loop, const Statements& active,
+                   const ExprPtr& history, const Pair& entry) {
     const auto frame = LiteralIndexLoop::From(loop.get(), std::numeric_limits<int64_t>::max());
     const auto last = As<ConstInt>(history);
     CHECK(frame && frame->count > 0 && last) << "Compact unconditional chain needs a positive literal frame";
     payloads_ = 0;
     CHECK(Last(active, kNoPredecessor) == last->value_ && payloads_ <= 2 && active.size() <= 16)
         << "Peeling a compact startup would exceed its payload growth budget";
+    if (frame->count > 1 && !CanDuplicatePayloads()) return owner_;
     const auto following = Transfer(last->value_);
     const auto& span = loop->span_;
     // A single peeled body duplicates at most two static payload sites.
@@ -451,21 +572,24 @@ class Compactor {
       steady.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, span));
       prefix.push_back(
           WithoutHistory(loop, frame->At(1, span), loop->stop_, SeqStmts::Flatten(steady, span)));
+      if (const auto result = FinishClone(root, prefix)) return result;
+      return owner_;
     }
-    return prefix;
+    return Finish(root, prefix);
   }
 };
 }  // namespace
 
 FunctionPtr CompactBoundStructuredChain(const FunctionPtr& owner, const std::string& target,
                                         const SyncParameterBounds& parameters,
-                                        const std::optional<std::pair<int64_t, int64_t>>& blocks) {
+                                        const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                        const SyncSchedulePolicy& policy, PhysicalSyncRealization& work) {
   if (!owner || owner->func_type_ != FunctionType::AIV ||
       owner->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) != kExactStructuredChainPolicy) {
     return owner;
   }
   try {
-    return Compactor(owner, target, parameters, blocks).Run();
+    return Compactor(owner, target, parameters, blocks, policy, work).Run();
   } catch (const pypto::ValueError&) {
     return owner;
   }

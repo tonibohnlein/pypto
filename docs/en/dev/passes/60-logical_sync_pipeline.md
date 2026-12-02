@@ -48,6 +48,14 @@ the latest issued payload on its pipe at the consumer cut. Physical binding
 checks matching, barriers and ID reuse independently. Its acknowledgments may
 strengthen the exact logical order.
 
+A bounded terminal loop can have one straight-line payload sequence under a
+guard. Skipped visits issue no payloads, so every execution is a prefix of
+the sequence repeated for the maximum visit count across workers. The proof
+indexes **active** visits and uses only footprint bounds valid at every
+original cut. It preserves the guard and checks that one wait recipe at each
+cut implements the required order at first entry and at every recurrence.
+The audit marks the reported maximal trace with `active_visit_prefix`.
+
 When caller origin information separates the buffers, the finite proof may
 also rule out cross-formal conflicts. Same-descriptor stores in disjoint
 affine bands remain independent across visits. A saved plan revalidates the
@@ -58,9 +66,16 @@ current-prefix record too broad. The optional completion history captures the
 selected producer at its original cut and carries its token through branches and
 loop visits. The bounded binder interprets actual token uses in every admitted
 activation and uses the existing finite allocator. It groups equal command
-sequences at their original cuts and verifies the emitted guards by replay
-against the allocated traces. Binding can refuse for unsupported control or
-insufficient directional event capacity.
+sequences at their original cuts. When reachable predicate masks have the
+same worker and visit selector, the emitter shares that selector and reduces
+the remaining invariant test. The original cut supplies the scalar scope and
+the reachable domain for each reduction. The binder verifies the emitted
+guards by replaying literal commands and payloads against the allocated traces.
+For a complete finite Vec invocation this allocation runs before closed-prefix
+lowering. Distinct directional IDs can serve independent transfers. Reusing an
+ID requires the previous consumption to reach the next publication. If the
+finite proof or palette is insufficient, a supported closed-prefix transaction
+can supply that ordering with a reverse acknowledgment.
 
 For matrix roots the numerical composer uses the same original loop and
 accumulator rules. A singleton visit can partition on a direct counter
@@ -149,6 +164,15 @@ has a distinct publication/consumption identity, even when publications share a
 record cut. Physical IDs may be reused only with a causal consumption-before-
 republication proof. The implementation shares the existing directional catalog,
 native reservations and lane-coloring policy with the direct physical path.
+For a structured plan, the allocator prefers a common ID for disjoint phases
+of the same original SET or WAIT cut. It changes matched endpoints together,
+within the existing directional bank set, and checks consumption before each
+subsequent publication on the same bank. A conflicting preference can move a
+single blocking lane if the exchange satisfies the same proof. If no legal
+improvement is available, the original assignment remains valid. Once
+allocation makes the phase arms identical, physical emission folds a pure, ready
+conditional whose two arms contain the same literal commands at the same cut.
+The same check applies when emitting a previously verified plan.
 
 Unsupported control flow and unproved same-pipe placement report an unavailable
 export. A capacity refusal is separate. Lowering does not reanalyze storage to
@@ -542,7 +566,9 @@ logical sequence `record(p), wait(q), record(q), wait(p)`, with each wait naming
 its corresponding record. The acknowledgment is already part of the supplied
 logical order; allocation does not add it secretly. Contiguous same-pipe
 record/wait pairs use the existing pipe completion mechanism, or the qualified
-native scalar rule. This does not insert scalar-pipe barriers.
+native scalar rule. For automatic conservative insertion the A2/A3 scalar
+serialization contract excludes S→S when building requirements and outstanding
+obligations. Scalar reads and writes still participate in every cross-pipe check.
 
 The structural grammar requires common-control matching and no escaping tokens.
 Sequences, branches and sequential loops compose closed transactions, including
@@ -593,9 +619,23 @@ follows. When a scalar read and a store end different arms, each arm keeps
 its own pair. The transformation crosses only checked scalar index work and
 preserves the ordered native payloads and physical commands, including IDs.
 
+For a bounded sequential loop with enough possible active visits, lowering
+can peel the final visit. One entry test skips an empty prefix. The steady
+loop executes each nonfinal visit and its existing transfer together. It
+carries the last steady coordinate and computes the final coordinate once
+after the loop, including when only the final visit is active. The final
+body omits the outgoing transfer and preserves the original payload
+branches. This duplicates at most eight static payload sites and 256
+statement and expression occurrences. Short or oversized candidates keep
+the per-visit continuation guard.
+
 For a small unconditional chain with a distinct entering pipe, lowering can
 emit one initial body and a steady loop with a fixed pair. The initial body
-duplicates at most two static payload sites. Noncontiguous activity, unproved
+duplicates at most two static payload sites. Both peeling transformations require
+permission to clone when the steady loop and the peeled body duplicate payloads.
+They charge each additional native payload site and every expanded statement and
+expression occurrence in the replacement against the leaf’s remaining growth budgets.
+A one-visit unconditional loop needs only one copy. Noncontiguous activity, unproved
 arithmetic, or unsupported command cuts keep the original bound encoding.
 
 ### Explicit eventful regional children

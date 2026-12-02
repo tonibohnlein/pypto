@@ -71,6 +71,38 @@ bool AddCaseCuts(const ExactFiniteVecCase& activation, size_t mask, CutPlans& pl
   return true;
 }
 
+// Use one wait recipe at each original active cut. Adding a recurrent wait
+// on the first active visit is legal only when its pipe is empty or its
+// latest completion already reaches this issue. Future events cannot change
+// the reachability of an earlier prefix, including the empty execution.
+CutPlans ActiveVisitCuts(const ExactFiniteVecCase& activation) {
+  CutPlans plans;
+  const auto& trace = activation.occurrences;
+  for (const auto& [a, b] : activation.order.demands) {
+    const auto& destination = trace[b];
+    auto& plan = plans
+                     .try_emplace(destination.cut.get(),
+                                  CutPlan{destination.cut, destination.loop, destination.pipe, {}})
+                     .first->second;
+    plan.visits[0][0].insert(trace[a].pipe);
+  }
+  // Each current prefix includes the demanded producer by native FIFO
+  // completion order. Certify the converse for the entire union of waits.
+  std::array<std::optional<size_t>, kPipeCount> latest;
+  for (size_t i = 0; i < trace.size(); ++i) {
+    const auto found = plans.find(trace[i].cut.get());
+    if (found != plans.end()) {
+      for (auto pipe : found->second.visits[0].at(0)) {
+        const auto& source = latest[static_cast<size_t>(pipe)];
+        CHECK(!source || activation.order.Precedes(*source, true, i, false))
+            << "Uniform active-visit wait would complete an independent issue";
+      }
+    }
+    latest[static_cast<size_t>(trace[i].pipe)] = i;
+  }
+  return plans;
+}
+
 ExprPtr Combine(ExprPtr a, ExprPtr b, bool conjunction, const Span& span) {
   if (!a || !b) {
     return a ? a : b;
@@ -385,6 +417,14 @@ class CaptureExport {
 }  // namespace
 
 FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
+  auto result = MutableCopy(analysis.owner);
+  result->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string(kExactFiniteVecPolicy));
+  if (analysis.active_visit_prefix) {
+    INTERNAL_CHECK(analysis.cases.size() == 1) << "An active visit prefix requires one maximal trace";
+    const auto plans = ActiveVisitCuts(analysis.cases.front());
+    result->body_ = Export(analysis, plans).VisitStmt(result->body_);
+    return result;
+  }
   CutPlans plans;
   bool prefixes = true;
   for (size_t mask = 0; mask < analysis.cases.size(); ++mask) {
@@ -393,14 +433,12 @@ FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
       break;
     }
   }
-  auto result = MutableCopy(analysis.owner);
   if (prefixes) {
     result->body_ = Export(analysis, plans).VisitStmt(result->body_);
   } else {
     const CapturePlan captures(analysis);
     result->body_ = CaptureExport(analysis, captures).Run();
   }
-  result->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string(kExactFiniteVecPolicy));
   return result;
 }
 

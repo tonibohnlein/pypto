@@ -11,9 +11,11 @@
 
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
 
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -28,6 +30,10 @@ namespace pypto::ir::sync {
 namespace {
 using Interval = std::pair<int64_t, int64_t>;
 using Points = std::set<int64_t>;
+using Run = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
+using Selector = std::vector<Run>;
+using MaskSet = uint32_t;
+static_assert((size_t{1} << kFiniteVecPredicateLimit) <= std::numeric_limits<MaskSet>::digits);
 
 void Debit(size_t& budget) {
   CHECK(budget) << "Finite Vec activation guard exceeds its construction budget";
@@ -44,14 +50,19 @@ ExprPtr Boolean(ExprPtr left, ExprPtr right, bool all, const Span& span) {
   return std::make_shared<Or>(left, right, DataType::BOOL, span);
 }
 
-std::vector<Interval> Runs(const Points& values) {
-  std::vector<Interval> result;
+Selector Runs(const Points& values, Interval domain) {
+  std::vector<Interval> runs;
   for (const auto value : values) {
-    if (result.empty() || __int128(result.back().second) + 1 != value) {
-      result.emplace_back(value, value);
+    if (runs.empty() || __int128(runs.back().second) + 1 != value) {
+      runs.emplace_back(value, value);
     } else {
-      result.back().second = value;
+      runs.back().second = value;
     }
+  }
+  Selector result;
+  for (const auto& [first, last] : runs) {
+    result.emplace_back(first == domain.first ? std::nullopt : std::make_optional(first),
+                        last == domain.second ? std::nullopt : std::make_optional(last));
   }
   return result;
 }
@@ -82,53 +93,59 @@ ExprPtr VisitCoordinate(const ForStmtPtr& loop, int64_t ordinal, const Span& spa
                                DataType::INDEX, span);
 }
 
-ExprPtr Visits(const ForStmtPtr& loop, const Points& selected, const Points& active, const Span& span,
-               size_t& budget) {
-  if (selected == active) {
-    return nullptr;
-  }
-  CHECK(loop && !selected.empty() && !active.empty()) << "Unavailable finite Vec visit domain";
+template <typename Coordinate>
+ExprPtr Select(const ExprPtr& value, const Selector& runs, Coordinate coordinate, const Span& span) {
   ExprPtr choice;
-  for (const auto& [first, last] : Runs(selected)) {
-    Debit(budget);
-    const auto lo = first == *active.begin() ? nullptr : VisitCoordinate(loop, first, span);
-    const auto hi = last == *active.rbegin() ? nullptr : VisitCoordinate(loop, last, span);
-    choice = Boolean(choice, Bound(loop->loop_var_, lo, hi, span), false, span);
+  for (const auto& [first, last] : runs) {
+    const auto lo = first ? coordinate(*first) : nullptr;
+    const auto hi = last ? coordinate(*last) : nullptr;
+    choice = Boolean(choice, Bound(value, lo, hi, span), false, span);
   }
   return choice;
 }
 
-ExprPtr Workers(const ExprPtr& block, Interval blocks, const Points& selected, const Span& span,
-                size_t& budget) {
-  if (__int128(selected.size()) == __int128(blocks.second) - blocks.first + 1) {
+// Reduce one phase's truth table on the reachable masks at this cut. Neither
+// a missing branch nor its particular predicate value is needed to select a
+// command. A null expression denotes a tautology on the supplied domain.
+ExprPtr SelectMasks(const std::vector<ExprPtr>& predicates, size_t bits, MaskSet active, MaskSet selected,
+                    const Span& span) {
+  if (active == selected) {
     return nullptr;
   }
-  CHECK(block) << "Finite Vec placement lacks a dominating launch selector";
-  ExprPtr choice;
-  for (const auto& [first, last] : Runs(selected)) {
-    Debit(budget);
-    const auto lo = first == blocks.first ? nullptr : Literal(first, span);
-    const auto hi = last == blocks.second ? nullptr : Literal(last, span);
-    choice = Boolean(choice, Bound(block, lo, hi, span), false, span);
+  INTERNAL_CHECK(bits && selected && (active & selected) == selected)
+      << "Invalid finite Vec activation mask selection";
+  const size_t half = size_t{1} << (bits - 1);
+  const auto low = (MaskSet{1} << half) - 1;
+  const auto active_low = active & low, active_high = active >> half;
+  const auto selected_low = selected & low, selected_high = selected >> half;
+  if (!active_low) {
+    return SelectMasks(predicates, bits - 1, active_high, selected_high, span);
   }
-  return choice;
+  if (!active_high) {
+    return SelectMasks(predicates, bits - 1, active_low, selected_low, span);
+  }
+  const auto& yes = predicates[bits - 1];
+  if (!selected_low) {
+    return Boolean(yes, SelectMasks(predicates, bits - 1, active_high, selected_high, span), true, span);
+  }
+  const auto no = std::make_shared<Not>(yes, DataType::BOOL, span);
+  if (!selected_high) {
+    return Boolean(no, SelectMasks(predicates, bits - 1, active_low, selected_low, span), true, span);
+  }
+  const auto first = SelectMasks(predicates, bits - 1, active_low, selected_low, span);
+  const auto last = SelectMasks(predicates, bits - 1, active_high, selected_high, span);
+  if ((!first && !last) || (first && last && structural_equal(first, last))) {
+    return first;
+  }
+  if (!first) {
+    return Boolean(no, last, false, span);
+  }
+  if (!last) {
+    return Boolean(yes, first, false, span);
+  }
+  return Boolean(Boolean(no, first, true, span), Boolean(yes, last, true, span), false, span);
 }
 
-ExprPtr Invariants(const std::vector<ExprPtr>& predicates, size_t mask, size_t varying, const Span& span) {
-  ExprPtr guard;
-  for (size_t i = 0; i < predicates.size(); ++i) {
-    const auto bit = size_t{1} << i;
-    if (!(varying & bit)) {
-      continue;
-    }
-    auto term = predicates[i];
-    if (!(mask & bit)) {
-      term = std::make_shared<Not>(term, DataType::BOOL, span);
-    }
-    guard = Boolean(guard, term, true, span);
-  }
-  return guard;
-}
 }  // namespace
 
 ExprPtr FiniteVecActivationGuard(const ExprPtr& block, std::pair<int64_t, int64_t> blocks,
@@ -138,33 +155,56 @@ ExprPtr FiniteVecActivationGuard(const ExprPtr& block, std::pair<int64_t, int64_
   if (selected == active) {
     return nullptr;
   }
-  // Cases with the same visits can share one condition even when their
-  // allocations were verified separately on many workers.
+  CHECK(!selected.empty()) << "Finite Vec activation guard requires a nonempty selection";
+  CHECK(predicates.size() <= kFiniteVecPredicateLimit)
+      << "Finite Vec activation guard exceeds the invariant predicate limit";
+  const auto mask_count = size_t{1} << predicates.size();
+  // Preserve each mask's worker/visit relation while finding identical
+  // residual selectors across masks. Elide a bound only when the original
+  // cut (and the positive original loop stride) already proves it.
   std::map<std::tuple<size_t, Points, Points>, Points> workers;
   for (const auto& [activation, visits] : selected) {
     workers[{activation.second, visits, active.at(activation)}].insert(activation.first);
   }
   std::map<size_t, Points> active_workers;
-  size_t all_set = std::numeric_limits<size_t>::max(), some_set = 0;
+  MaskSet active_masks = 0;
   for (const auto& [activation, visits] : active) {
-    all_set &= activation.second;
-    some_set |= activation.second;
+    CHECK(activation.second < mask_count) << "Finite Vec activation mask is outside its predicate domain";
+    active_masks |= MaskSet{1} << activation.second;
     active_workers[activation.second].insert(activation.first);
   }
-  // Only test invariant bits and launch distinctions that can still vary
-  // once execution reaches the original cut.
-  const auto varying = all_set ^ some_set;
-  ExprPtr choice;
+  std::map<std::pair<Selector, Selector>, MaskSet> phases;
   for (const auto& [shape, selected_workers] : workers) {
     const auto& [mask, visits, all_visits] = shape;
     Debit(budget);
-    const auto launch = selected_workers == active_workers.at(mask)
-                            ? nullptr
-                            : Workers(block, blocks, selected_workers, span, budget);
-    auto guard = Boolean(Invariants(predicates, mask, varying, span), launch, true, span);
+    const auto launch =
+        selected_workers == active_workers.at(mask) ? Selector{} : Runs(selected_workers, blocks);
+    CHECK(visits == all_visits || (loop && !visits.empty() && !all_visits.empty()))
+        << "Unavailable finite Vec visit domain";
+    const auto visit =
+        visits == all_visits ? Selector{} : Runs(visits, {*all_visits.begin(), *all_visits.rbegin()});
+    phases[{launch, visit}] |= MaskSet{1} << mask;
+  }
 
-    guard = Boolean(guard, Visits(loop, visits, all_visits, span, budget), true, span);
-    CHECK(guard) << "Finite Vec activation domains cannot be separated";
+  ExprPtr choice;
+  for (const auto& [phase, masks] : phases) {
+    const auto& [launch, visit] = phase;
+    CHECK(launch.empty() || block) << "Finite Vec placement lacks a dominating launch selector";
+    for (size_t i = 0; i < launch.size() + visit.size(); ++i) {
+      Debit(budget);
+    }
+    const auto worker_guard =
+        Select(block, launch, [&](int64_t worker) { return Literal(worker, span); }, span);
+    const auto visit_guard =
+        visit.empty() ? nullptr
+                      : Select(
+                            loop->loop_var_, visit,
+                            [&](int64_t ordinal) { return VisitCoordinate(loop, ordinal, span); }, span);
+    const auto mask_guard = SelectMasks(predicates, predicates.size(), active_masks, masks, span);
+    const auto guard = Boolean(Boolean(mask_guard, worker_guard, true, span), visit_guard, true, span);
+    if (!guard) {
+      return nullptr;
+    }
     choice = Boolean(choice, guard, false, span);
   }
   return choice;

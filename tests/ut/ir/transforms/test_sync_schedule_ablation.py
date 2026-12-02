@@ -78,6 +78,20 @@ class ExpandedCensus:
         self.attributes(function.attrs)
         self.visit_stmt(function.body)
 
+    def count_issue(self, expr, standalone):
+        if not isinstance(expr, ir.Call):
+            return
+        name = expr.op.name
+        if name in COMMANDS:
+            self.commands += 1
+        elif not isinstance(expr.op, ir.GlobalVar) and ir.get_op_ir_stage(name) == ir.OpIRStage.Buffer:
+            self.payloads += any(
+                ir.get_op_buffer_arg_effect(name, arg, dict(expr.kwargs)).data != ir.BufferAccess.None_
+                for arg in range(len(expr.args))
+            )
+        else:
+            self.payloads += standalone
+
     def visit_expr(self, op):
         self.nodes += 1
         if isinstance(op, (ir.MemRef, ir.WindowBuffer)):
@@ -109,6 +123,7 @@ class ExpandedCensus:
             for child in op.stmts:
                 self.visit_stmt(child)
         elif isinstance(op, ir.AssignStmt):
+            self.count_issue(op.value, False)
             self.visit_expr(op.var)
             self.visit_expr(op.value)
         elif isinstance(op, ir.IfStmt):
@@ -125,11 +140,7 @@ class ExpandedCensus:
             for variable in op.return_vars:
                 self.visit_expr(variable)
         elif isinstance(op, ir.EvalStmt):
-            if isinstance(op.expr, ir.Call):
-                if op.expr.op.name in COMMANDS:
-                    self.commands += 1
-                else:
-                    self.payloads += 1
+            self.count_issue(op.expr, True)
             self.visit_expr(op.expr)
         else:
             assert isinstance(op, (ir.YieldStmt, ir.ReturnStmt)), type(op)
@@ -296,7 +307,7 @@ def test_automatic_choice_does_not_increase_executed_source_work(count):
     assert sum(selected_cost) <= sum(baseline_cost)
 
 
-def projection_schedule_inputs(name, disjoint):
+def projection_schedule_inputs(name, disjoint, *, retain_children=False):
     program = capture_qwen_projection(name, layers=2, hidden=5120, band=0)
     original = next(f for f in program.functions.values() if f.func_type == ir.FunctionType.AIC)
     with passes.PassContext(
@@ -306,7 +317,17 @@ def projection_schedule_inputs(name, disjoint):
         autosync_policy="exact" if disjoint else "conservative_prefix",
         memory_planner=passes.MemoryPlanner.PYPTO,
     ):
-        logical = worker(passes.optimize_sync()(passes.insert_sync()(program)), original.name)
+        insertion = passes.insert_sync()
+        if retain_children:
+            # Exact whole-owner analysis also accepts this projection. Request
+            # the two qualified regions explicitly to exercise their shared budget.
+            analysis = testing.analyze_conservative_sync(
+                original, automatic_children=True, retain_incoming_diagnostics=False
+            )
+            children = [row["child"] for row in analysis["child_attempts"] if row["child"] is not None]
+            assert len(children) > 1
+            insertion = passes.insert_sync(eventful_children=children)
+        logical = worker(passes.optimize_sync()(insertion(program)), original.name)
         optimized = worker(passes.realize_sync()(program), original.name)
     evidence = testing.sync_invocation_evidence(program)
     bounds = {
@@ -344,9 +365,12 @@ def test_projection_production_boundary_phases_preserve_order_with_less_control(
 )
 def test_projection_boundary_growth_limits_preserve_guarded_schedule(budget):
     logical, _, bounds = projection_schedule_inputs("output", True)
-    baseline = lower(logical, "guarded", **bounds)["function"]
-    result = lower(logical, "auto_boundary", **({"no_clone": False} | bounds | budget))
-    ir.assert_structural_equal(result["function"], baseline)
+    # Both encodings can fold payload/flag decisions after event binding.
+    # Apply the same growth policy so only boundary specialization varies.
+    baseline = lower(logical, "guarded", **bounds, **budget)
+    result = lower(logical, "auto_boundary", **bounds, **budget)
+    ir.assert_structural_equal(result["function"], baseline["function"])
+    assert result["schedule"]["payload_growth_debit"] == baseline["schedule"]["payload_growth_debit"] == 0
     assert all(row["mode"] == "guarded" for row in selected(result))
     assert any(
         row["mode"] == "boundary" and row["status"] == "over_budget" for row in result["schedule"]["choices"]
@@ -354,14 +378,14 @@ def test_projection_boundary_growth_limits_preserve_guarded_schedule(budget):
 
 
 def test_retained_projection_children_share_a_payload_growth_budget():
-    logical, _, bounds = projection_schedule_inputs("gate_up", False)
+    logical, _, bounds = projection_schedule_inputs("gate_up", False, retain_children=True)
     retained = [
         s
         for s in statements(logical.body)
         if isinstance(s, ir.ForStmt) and "pypto.closed_sync_child" in s.attrs
     ]
     assert len(retained) > 1
-    baseline = lower(logical, "guarded", **bounds)
+    baseline = lower(logical, "guarded", no_clone=True, **bounds)
     budget = 14
     limited = lower(logical, "auto_boundary", max_extra_payload_sites=budget, **bounds)
     before, after = baseline["function"], limited["function"]

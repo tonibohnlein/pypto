@@ -45,6 +45,9 @@ struct ExactFiniteVecCase {
 // Storage selectors are deliberately unavailable for enclosed windows.
 struct ExactFiniteVecSync {
   FunctionPtr owner;
+  // Every execution is a prefix of this maximal trace, indexed by the
+  // number of active visits. Skipped visits issue no payload.
+  bool active_visit_prefix = false;
   ExprPtr block;
   // Launch interval required by loop or footprint proofs. Only `block` selects per-worker activations.
   std::optional<std::pair<int64_t, int64_t>> block_bounds;

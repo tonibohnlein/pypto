@@ -45,6 +45,7 @@
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
 #include "src/ir/transforms/utils/finite_vec_token_binding.h"
+#include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
@@ -952,18 +953,10 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     return {function, 0, 0, {std::move(result)}};
   }
   FindLogical(true).VisitFunction(function);
-  if (HasOnlyClosedPrefixSyntax(function)) {
-    if (auto closed = TryLowerClosedPrefixSync(function, target, eligible_ids, extra_reservations, parameters,
-                                               blocks, nullptr, dry_run_only ? SyncSchedulePolicy{} : policy,
-                                               complete_invocation && !dry_run_only)) {
-      if (dry_run_only) return {closed->function, closed->set_sites, closed->wait_sites, {}};
-      closed->function = CompactBoundStructuredChain(closed->function, target, parameters, blocks);
-      CheckPhysicalSyncResult(closed->function);
-      FinishSyncScheduleReceipt(closed->function, *closed, policy);
-      return {closed->function, closed->set_sites, closed->wait_sites, {std::move(*closed)}};
-    }
-  }
-  if (function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == kExactFiniteVecPolicy) {
+  const bool closed_syntax = HasOnlyClosedPrefixSyntax(function);
+  const bool finite_vec =
+      function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == kExactFiniteVecPolicy;
+  const auto bind_finite = [&]() -> LoweredLogicalSync {
     auto result = BindFiniteVecCaptures(function, target, blocks, [&](const auto& flat, auto input) {
       return FiniteLowering(flat, std::move(input), target, eligible_ids, extra_reservations,
                             /*allow_vec_transfer_barriers=*/true).Freeze();
@@ -974,7 +967,40 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     }
     return {dry_run_only ? function : result.function,
             result.set_sites, result.wait_sites, {std::move(result)}};
+  };
+  const auto bind_closed = [&]() -> std::optional<LoweredLogicalSync> {
+    if (auto closed = TryLowerClosedPrefixSync(function, target, eligible_ids, extra_reservations, parameters,
+                                               blocks, nullptr, dry_run_only ? SyncSchedulePolicy{} : policy,
+                                               complete_invocation && !dry_run_only)) {
+      if (dry_run_only)
+        return LoweredLogicalSync{closed->function, closed->set_sites, closed->wait_sites, {}};
+      auto compact =
+          CompactBoundStructuredChain(closed->function, target, parameters, blocks, policy, *closed);
+      if (compact != closed->function) {
+        closed->function = FoldEquivalentSyncBranches(compact, target, &*closed);
+      }
+      CheckPhysicalSyncResult(closed->function);
+      FinishSyncScheduleReceipt(closed->function, *closed, policy);
+      return LoweredLogicalSync{
+          closed->function, closed->set_sites, closed->wait_sites, {std::move(*closed)}};
+    }
+    return std::nullopt;
+  };
+  // A complete finite owner can allocate its actual record/wait occurrences
+  // directly. The allocator proves consumption before every same-ID reuse.
+  // Partial regions also owe their parent a composable resource summary.
+  if (finite_vec && complete_invocation && closed_syntax) {
+    try {
+      return bind_finite();
+    } catch (const pypto::ValueError&) {
+      if (auto closed = bind_closed()) return std::move(*closed);
+      throw;
+    }
   }
+  if (closed_syntax) {
+    if (auto closed = bind_closed()) return std::move(*closed);
+  }
+  if (finite_vec) return bind_finite();
   class Structure : public IRVisitor {
    public:
     bool loop = false;

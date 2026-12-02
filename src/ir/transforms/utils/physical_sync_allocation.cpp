@@ -12,7 +12,9 @@
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -83,11 +85,128 @@ struct LaneColorAttempt {
   bool accepted;
   std::vector<int> colors;
   size_t at = 0, required = 0;
+  std::vector<size_t> release{};
 };
+using PhaseNeighbors = std::vector<std::vector<size_t>>;
+
 LaneColorAttempt TryColorOrderedSyncLanes(size_t count,
                                           const std::function<bool(size_t, size_t)>& wait_before,
                                           const std::function<bool(size_t, size_t)>& reusable,
                                           const std::vector<int>& eligible);
+
+// Optimize only within the incumbent directional palette. Each lane represents
+// a matched publication/consumption family residue, so changing its color never
+// changes one endpoint without the other. The release index is the first later
+// publication proved to follow consumption of the entire lane.
+class StableLaneColors {
+ public:
+  StableLaneColors(const PhaseNeighbors& neighbors, const std::vector<size_t>& release,
+                   std::vector<int> incumbent)
+      : neighbors_(neighbors), release_(release), colors_(std::move(incumbent)) {
+    for (size_t lane = 0; lane < colors_.size(); ++lane) {
+      banks_[colors_[lane]].insert(lane);
+    }
+  }
+
+  std::vector<int> Prefer(const std::vector<size_t>& preference_order, const std::vector<int>& incumbent,
+                          const std::function<bool(size_t, size_t)>& reusable) {
+    for (size_t lane : preference_order) {
+      for (size_t neighbor : neighbors_[lane]) {
+        const int desired = colors_[neighbor];
+        if (desired != colors_[lane] && TryPrefer(lane, desired)) {
+          break;
+        }
+      }
+    }
+    LOG_DEBUG << "Stable directional event colors: single moves=" << moves_ << ", swaps=" << swaps_
+              << ", lifetime conflicts=" << conflicts_;
+    // Replay each bank chain with the owner's actual order query after any
+    // change. Adjacent lanes suffice by transitivity, and each lane's internal
+    // reuse proof continues to apply because its occurrence map is fixed.
+    if (moves_ || swaps_) {
+      for (const auto& bank : banks_) {
+        const auto& lanes = bank.second;
+        for (auto prev = lanes.begin(), lane = std::next(prev); lane != lanes.end(); ++prev, ++lane) {
+          if (!reusable(*prev, *lane)) {
+            LOG_DEBUG << "Stable directional event colors declined during reuse replay";
+            return incumbent;
+          }
+        }
+      }
+    }
+    return std::move(colors_);
+  }
+
+ private:
+  const PhaseNeighbors& neighbors_;
+  const std::vector<size_t>& release_;
+  std::vector<int> colors_;
+  std::map<int, std::set<size_t>> banks_;
+  size_t moves_ = 0, swaps_ = 0, conflicts_ = 0;
+
+  // At most one predecessor can overlap. Check at most two successors to
+  // distinguish a single removable blocker from a wider interference set.
+  std::array<size_t, 2> Conflicts(const std::set<size_t>& bank, size_t lane) const {
+    const size_t none = colors_.size();
+    std::array<size_t, 2> result{none, none};
+    size_t count = 0;
+    auto next = bank.lower_bound(lane);
+    if (next != bank.begin() && release_[*std::prev(next)] > lane) {
+      result[count++] = *std::prev(next);
+    }
+    while (next != bank.end() && *next < release_[lane] && count < result.size()) {
+      result[count++] = *next++;
+    }
+    return result;
+  }
+
+  int Gain(size_t lane, int color, size_t other) const {
+    int gain = 0;
+    for (size_t neighbor : neighbors_[lane]) {
+      // Swapping the two ends of the same edge leaves that edge unequal.
+      if (neighbor != other) {
+        gain += (colors_[neighbor] == color) - (colors_[neighbor] == colors_[lane]);
+      }
+    }
+    return gain;
+  }
+
+  bool TryPrefer(size_t lane, int desired) {
+    const int old = colors_[lane];
+    const size_t none = colors_.size();
+    auto& from = banks_.at(old);
+    auto& to = banks_.at(desired);
+    const auto [blocker, second] = Conflicts(to, lane);
+    if (blocker == none) {
+      // Keep the same externally visible set of directional bank claims.
+      if (from.size() == 1 || Gain(lane, desired, none) <= 0) {
+        return false;
+      }
+      from.erase(lane);
+      to.insert(lane);
+      colors_[lane] = desired;
+      ++moves_;
+      return true;
+    }
+    ++conflicts_;
+    if (second != none || Gain(lane, desired, blocker) + Gain(blocker, old, lane) <= 0) {
+      return false;
+    }
+    from.erase(lane);
+    if (Conflicts(from, blocker)[0] != none) {
+      from.insert(lane);
+      return false;
+    }
+    to.erase(blocker);
+    to.insert(lane);
+    from.insert(blocker);
+    colors_[lane] = desired;
+    colors_[blocker] = old;
+    ++swaps_;
+    return true;
+  }
+};
+
 std::string ColorRefusal(SyncDirection direction, const LaneColorAttempt& attempt, size_t eligible,
                          bool finite_minimum) {
   std::ostringstream out;
@@ -224,6 +343,7 @@ class Allocator {
  private:
   struct Lane {
     size_t family, residue;
+    int64_t last_ordinal, records;
     Occurrence first, last;
   };
   enum class LegacyStatus { Accepted, Unproved, NoEligible, ExactScarcity };
@@ -283,6 +403,46 @@ class Allocator {
       }
     }
   }
+  // Static cut identity includes endpoint polarity. Only adjacent disjoint
+  // visit spans can offer a color preference. Whole-span overlap is
+  // conservative for strided and scoped families. Each endpoint has at most
+  // two neighbors, so the preference work stays O(L log L) in lane count.
+  PhaseNeighbors PhaseNeighborsFor(const std::vector<Lane>& lanes) const {
+    struct Phase {
+      int64_t first, last;
+      size_t lane;
+    };
+    std::map<std::tuple<bool, size_t, size_t>, std::vector<Phase>> cuts;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+      const auto& lane = lanes[i];
+      const auto& family = families_[lane.family];
+      for (bool publish : {true, false}) {
+        const auto& [region, visit, site] = publish ? lane.first : lane.last;
+        if (input_.segments[region].count <= 1) {
+          continue;
+        }
+        const auto first = publish ? lane.first : Target(family, lane.residue);
+        const auto last = publish ? Source(family, lane.last_ordinal) : lane.last;
+        cuts[{publish, region, site}].push_back({std::get<1>(first), std::get<1>(last), i});
+      }
+    }
+    PhaseNeighbors neighbors(lanes.size());
+    for (auto& cut : cuts) {
+      auto& phases = cut.second;
+      std::sort(phases.begin(), phases.end(), [](const Phase& a, const Phase& b) {
+        return std::tie(a.first, a.last, a.lane) < std::tie(b.first, b.last, b.lane);
+      });
+      for (size_t i = 1; i < phases.size(); ++i) {
+        const auto& a = phases[i - 1];
+        const auto& b = phases[i];
+        if (a.last < b.first) {
+          neighbors[a.lane].push_back(b.lane);
+          neighbors[b.lane].push_back(a.lane);
+        }
+      }
+    }
+    return neighbors;
+  }
   LegacyChoice TryDirection(Direction direction, const std::vector<size_t>& indices) {
     LegacyChoice choice;
     choice.minimum = result_.finite_minimum;
@@ -329,7 +489,8 @@ class Allocator {
       choice.widths.emplace_back(index, width);
       for (int64_t residue = 0; residue < width; ++residue) {
         const int64_t last = residue + ((f.count - 1 - residue) / width) * width;
-        choice.lanes.push_back({index, static_cast<size_t>(residue), Source(f, residue), Target(f, last)});
+        choice.lanes.push_back({index, static_cast<size_t>(residue), last, (last - residue) / width + 1,
+                                Source(f, residue), Target(f, last)});
       }
     }
     auto& lanes = choice.lanes;
@@ -337,20 +498,43 @@ class Allocator {
       if (x.first != y.first) return order_.reference_before(x.first, y.first);
       return std::tie(x.family, x.residue) < std::tie(y.family, y.residue);
     });
+    const auto reusable = [&](size_t x, size_t y) { return Reaches(lanes[x].last, lanes[y].first); };
     auto colored = TryColorOrderedSyncLanes(
         lanes.size(),
         [&](size_t x, size_t y) {
           if (lanes[x].last != lanes[y].last) return order_.reference_before(lanes[x].last, lanes[y].last);
           return std::tie(lanes[x].family, lanes[x].residue) < std::tie(lanes[y].family, lanes[y].residue);
         },
-        [&](size_t x, size_t y) { return Reaches(lanes[x].last, lanes[y].first); }, ids);
+        reusable, ids);
     if (!colored.accepted) {
       choice.status = choice.minimum ? LegacyStatus::ExactScarcity : LegacyStatus::Unproved;
       choice.reason = ColorRefusal(direction, colored, ids.size(), choice.minimum);
       return choice;
     }
     choice.colors = std::move(colored.colors);
+    if (std::adjacent_find(choice.colors.begin(), choice.colors.end(), std::not_equal_to<int>()) !=
+        choice.colors.end()) {
+      PreferStableColors(lanes, colored.release, reusable, choice.colors);
+    }
     return choice;
+  }
+  void PreferStableColors(const std::vector<Lane>& lanes, const std::vector<size_t>& release,
+                          const std::function<bool(size_t, size_t)>& reusable,
+                          std::vector<int>& colors) const {
+    const auto neighbors = PhaseNeighborsFor(lanes);
+    std::vector<size_t> preference_order;
+    for (size_t i = 0; i < neighbors.size(); ++i) {
+      if (!neighbors[i].empty()) {
+        preference_order.push_back(i);
+      }
+    }
+    if (!preference_order.empty()) {
+      // Let a shorter entry or exit phase first try the longer phase's color.
+      std::sort(preference_order.begin(), preference_order.end(), [&](size_t a, size_t b) {
+        return std::tie(lanes[a].records, a) < std::tie(lanes[b].records, b);
+      });
+      colors = StableLaneColors(neighbors, release, colors).Prefer(preference_order, colors, reusable);
+    }
   }
 };
 
@@ -454,7 +638,7 @@ LaneColorAttempt TryColorOrderedSyncLanes(size_t count,
     result[i] = eligible[idx];
     buckets[release[i]].push_back(idx);
   }
-  return {true, std::move(result), 0, 0};
+  return {true, std::move(result), 0, 0, std::move(release)};
 }
 }  // namespace
 std::vector<int> ColorOrderedSyncLanes(size_t count, SyncDirection direction,

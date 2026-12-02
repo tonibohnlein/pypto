@@ -15,12 +15,13 @@ import pytest
 from pypto import ir, passes, testing
 
 from .sync_closed_command_oracle import ClosedCommands
+from .sync_control_metrics import statements
 from .test_compact_sync_analysis import placed_tile
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def point_chain(shape, *, disjoint=False, extra_reader=False):
+def point_chain(shape, *, disjoint=False, extra_reader=False, start=0, stop=4, step=1, repetitions=1):
     span = ir.Span.unknown()
     index, integer = ir.DataType.INDEX, ir.DataType.INT32
 
@@ -44,9 +45,10 @@ def point_chain(shape, *, disjoint=False, extra_reader=False):
         operation = ir.Call(ir.get_op("buffer.read"), [point, coord(0, 0)], scalar.type, span)
         return scalar, ir.AssignStmt(scalar, operation, span)
 
-    ids = ir.Var("indices", ir.TensorType([8], integer), span)
-    rows = ir.Var("rows", ir.TensorType([8, 8], integer), span)
-    output = ir.Var("output", ir.TensorType([8, 8], integer), span)
+    extent = max(8, stop)
+    ids = ir.Var("indices", ir.TensorType([extent], integer), span)
+    rows = ir.Var("rows", ir.TensorType([extent, 8], integer), span)
+    output = ir.Var("output", ir.TensorType([extent, 8], integer), span)
     limit = ir.Var("limit", ir.ScalarType(index), span)
     visit = ir.Var("visit", ir.ScalarType(index), span)
     point_ty = ir.BufferType([1, 8], integer, ir.MemorySpace.Vec, valid_shape=[1, 1])
@@ -55,7 +57,7 @@ def point_chain(shape, *, disjoint=False, extra_reader=False):
     row, row_alloc = placed_tile("row", row_ty, 32 if disjoint else 0, span)
 
     def loop(*body):
-        return ir.ForStmt(visit, literal(0), literal(4), literal(1), [], sequence(*body), [], span)
+        return ir.ForStmt(visit, literal(start), literal(stop), literal(step), [], sequence(*body), [], span)
 
     def load_id(position):
         return payload("buffer.load", ids, coord(position), coord(1), point)
@@ -96,7 +98,11 @@ def point_chain(shape, *, disjoint=False, extra_reader=False):
             shadow = ir.Var("shadow", ir.ScalarType(index), span)
             body.extend([ir.AssignStmt(shadow, literal(0), span), guard(shared, limit, load_id(0))])
         elif shape == "guarded_lookup":
-            body.append(loop(guard(visit, limit, load_id(visit), get_row, *transfer)))
+            active = [load_id(visit), get_row, *transfer]
+            for i in range(1, repetitions):
+                repeated_row, repeated_get = read(f"row_index_{i}")
+                active.extend([load_id(visit), repeated_get, *copy_row(repeated_row, visit)])
+            body.append(loop(guard(visit, limit, *active)))
         elif shape == "holey_lookup":
             parity = ir.FloorMod(visit, literal(2), index, span)
             body.append(loop(guard(parity, limit, load_id(visit), get_row, *transfer)))
@@ -119,8 +125,8 @@ def point_chain(shape, *, disjoint=False, extra_reader=False):
     return ir.Program([function], "PointChain", span)
 
 
-def row_inputs():
-    memory = {("gm", byte): (byte // 4) % 2 for byte in range(32)}
+def row_inputs(extent=8):
+    memory = {("gm", byte): (byte // 4) % 2 for byte in range(extent * 4)}
     memory.update({("gm", 4096 + byte): (byte // 32) % 2 for byte in range(256)})
     return memory
 
@@ -225,6 +231,128 @@ def test_physical_chain_compaction_preserves_the_ordered_tape(shape, compact):
             after.run()
             assert before.tape == after.tape
             assert before.scalar_memory == after.scalar_memory
+
+
+@pytest.mark.parametrize(
+    ("shape", "start", "stop", "step", "repetitions", "peeled"),
+    [
+        ("guarded_lookup", 1, 33, 2, 1, True),
+        ("data_guarded_lookup", 0, 16, 1, 1, True),
+        ("guarded_lookup", 0, 4, 1, 1, False),
+        ("guarded_lookup", 0, 16, 1, 3, False),
+        ("holey_lookup", 0, 16, 1, 1, False),
+    ],
+)
+def test_structured_chain_peels_only_bounded_contiguous_tails(shape, start, stop, step, repetitions, peeled):
+    program = point_chain(shape, start=start, stop=stop, step=step, repetitions=repetitions)
+    with passes.PassContext([], enable_pypto_autosync=True):
+        logical = passes.insert_sync()(program).get_function("worker")
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True, eligible_ids=[2])
+    assert (audit["attempts"][-1]["candidate"], audit["attempts"][-1]["stage"]) == (
+        "exact structured chain",
+        "ready",
+    )
+    bound = audit["function"]
+    reference = testing.emit_closed_prefix_sync_plan(
+        logical,
+        testing.freeze_closed_prefix_sync_plan(logical, eligible_ids=[2], complete_invocation=True),
+        eligible_ids=[2],
+        complete_invocation=True,
+    )
+    text = ir.python_print(bound)
+    assert ("sync_tail_iv_" in text) == peeled
+    assert ("sync_history_" in text) == (shape == "holey_lookup")
+
+    payload_names = {ir.get_op(name).name for name in ("buffer.load", "buffer.read", "buffer.store")}
+
+    def payload_sites(function):
+        return sum(
+            isinstance(stmt, (ir.EvalStmt, ir.AssignStmt))
+            and isinstance(call := stmt.expr if isinstance(stmt, ir.EvalStmt) else stmt.value, ir.Call)
+            and call.op.name in payload_names
+            for stmt in statements(function.body)
+        )
+
+    assert payload_sites(bound) == payload_sites(reference) * (2 if peeled else 1)
+
+    # Check zero, one, two, and full prefixes on the original lattice. Flip
+    # the scalar values so both final payload arms supply the backedge.
+    for limit in (-(1 << 63), start, start + step, start + 2 * step, stop, (1 << 63) - 1):
+        for invert in (False, True) if shape == "data_guarded_lookup" else (False,):
+            memory = row_inputs(max(8, stop))
+            if invert:
+                for byte in range(4 * max(8, stop)):
+                    memory["gm", byte] ^= 1
+            old = OrderedPhysicalCommands(reference, {3: limit}, [2], scalar_memory=memory)
+            new = OrderedPhysicalCommands(bound, {3: limit}, [2], scalar_memory=memory)
+            old.run()
+            new.run()
+            assert old.tape == new.tape
+            assert old.scalar_memory == new.scalar_memory
+
+
+@pytest.mark.parametrize(("shape", "added_payloads"), [("guarded_lookup", 4), ("lookup_then_loop", 2)])
+def test_structured_chain_peeling_respects_the_shared_growth_budget(shape, added_payloads):
+    program = point_chain(shape, stop=16)
+    with passes.PassContext([], enable_pypto_autosync=True):
+        logical = passes.insert_sync()(program).get_function("worker")
+
+    def lower(**policy):
+        return testing.lower_sync_schedule(
+            logical, eligible_ids=[2], schedule_policy=testing.SyncSchedulePolicy(**policy)
+        )
+
+    accepted = lower(no_clone=False)
+    debit = accepted["schedule"]
+    assert debit["payload_growth_debit"] == added_payloads
+    # Both inputs issue four static payloads, including the assigned point read.
+    # Allocation, IV arithmetic and its cloned definitions issue no payload.
+    assert debit["emitted_payload_sites"] == 4 + added_payloads
+    nodes = debit["control_growth_debit"]
+    assert nodes > added_payloads
+    exact = lower(no_clone=False, max_extra_payload_sites=added_payloads, max_extra_control_nodes=nodes)
+    ir.assert_structural_equal(accepted["function"], exact["function"])
+    for refused in (
+        lower(no_clone=True),
+        lower(no_clone=False, max_extra_payload_sites=added_payloads - 1),
+        lower(no_clone=False, max_extra_control_nodes=nodes - 1),
+    ):
+        assert refused["schedule"]["payload_growth_debit"] == 0
+        assert refused["schedule"]["control_growth_debit"] == 0
+        assert refused["schedule"]["emitted_payload_sites"] == 4
+        text = ir.python_print(refused["function"])
+        if shape == "guarded_lookup":
+            assert "sync_active_end_" in text and "sync_tail_iv_" not in text
+        else:
+            assert "sync_history_" in text
+        for limit in (0, 1, 16):
+            memory = row_inputs(16)
+            before = OrderedPhysicalCommands(refused["function"], {3: limit}, [2], scalar_memory=memory)
+            after = OrderedPhysicalCommands(accepted["function"], {3: limit}, [2], scalar_memory=memory)
+            before.run()
+            after.run()
+            assert before.tape == after.tape
+            assert before.scalar_memory == after.scalar_memory
+
+
+def test_known_short_active_prefix_keeps_compact_original_body():
+    program = point_chain("guarded_lookup", stop=16)
+    with passes.PassContext([], enable_pypto_autosync=True):
+        logical = passes.insert_sync()(program).get_function("worker")
+    policy = testing.SyncSchedulePolicy(no_clone=False)
+    unbounded = testing.lower_sync_schedule(logical, eligible_ids=[2], schedule_policy=policy)["function"]
+    bounded = testing.lower_sync_schedule(
+        logical, parameter_bounds={3: (0, 2)}, eligible_ids=[2], schedule_policy=policy
+    )["function"]
+    assert "sync_tail_iv_" in ir.python_print(unbounded)
+    assert "sync_tail_iv_" not in ir.python_print(bounded)
+    assert "sync_history_" not in ir.python_print(bounded)
+    for limit in (0, 1, 2):
+        before = OrderedPhysicalCommands(unbounded, {3: limit}, [2], scalar_memory=row_inputs(16))
+        after = OrderedPhysicalCommands(bounded, {3: limit}, [2], scalar_memory=row_inputs(16))
+        before.run()
+        after.run()
+        assert before.tape == after.tape
 
 
 def test_shared_operand_cannot_outlive_lexical_binding():
