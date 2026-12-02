@@ -1368,11 +1368,17 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   const bool finite_vec =
       function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == kExactFiniteVecPolicy;
   const auto bind_finite = [&]() -> LoweredLogicalSync {
-    auto result = BindFiniteVecCaptures(function, target, blocks, [&](const auto& flat, auto input) {
-      return FiniteLowering(flat, std::move(input), target, eligible_ids, extra_reservations,
-                            /*allow_vec_transfer_barriers=*/true)
-          .Freeze();
-    });
+    const bool optimize_boundaries =
+        policy.boundary_motion &&
+        (policy.mode == "auto" || policy.mode == "auto_boundary" || policy.mode == "boundary");
+    auto result = BindFiniteVecCaptures(
+        function, target, blocks,
+        [&](const auto& flat, auto input) {
+          return FiniteLowering(flat, std::move(input), target, eligible_ids, extra_reservations,
+                                /*allow_vec_transfer_barriers=*/true)
+              .Freeze();
+        },
+        eligible_ids, optimize_boundaries);
     if (!dry_run_only) {
       CheckPhysicalSyncResult(result.function);
       FinishSyncScheduleReceipt(result.function, result, policy);

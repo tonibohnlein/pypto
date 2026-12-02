@@ -72,6 +72,12 @@ enum class CommandKind { Set, Wait, Barrier };
 using Command = std::tuple<CommandKind, PipeType, PipeType, int>;
 using Commands = std::vector<Command>;
 using Event = std::tuple<const Call*, Command>;
+using EventKey = std::tuple<PipeType, PipeType, int>;
+
+EventKey Key(const Command& command) {
+  const auto& [kind, source, destination, id] = command;
+  return {source, destination, id};
+}
 
 bool IsToken(const ExprPtr& expression) {
   return static_cast<bool>(As<SyncTokenType>(expression->GetType()));
@@ -604,6 +610,150 @@ class HoistScanEntryCommands final : public SyncStatementMutator {
   }
 };
 
+// Only a direct, single-command guard can be made unconditional. Its truth
+// table must cover the literal loop regardless of block, mode or scalar data.
+struct LoopEventBoundary {
+  ForStmtPtr loop;
+  StmtPtr wait_guard, set_guard;
+  EventKey event;
+  int64_t visits;
+};
+
+class LoopEventBoundaries final : public IRVisitor {
+ public:
+  std::map<EventKey, size_t> uses;
+  std::vector<LoopEventBoundary> candidates;
+  void VisitExpr(const ExprPtr&) override {}
+
+ protected:
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    if (inside_) {
+      nested_ = true;
+      VisitStmt(loop->body_);
+      return;
+    }
+    std::map<EventKey, size_t> inside;
+    inside_ = &inside;
+    nested_ = false;
+    VisitStmt(loop->body_);
+    inside_ = nullptr;
+    // Two added pairs cost four commands. Require at least twice that
+    // many removed checks even on the shortest admitted execution.
+    const auto frame = LiteralIndexLoop::From(loop.get(), kFiniteScalarScanVisits);
+    const auto body = As<SeqStmts>(loop->body_);
+    if (nested_ || !frame || frame->count < 4 || !body) {
+      return;
+    }
+    std::map<EventKey, std::pair<StmtPtr, StmtPtr>> guards;
+    for (const auto& stmt : body->stmts_) {
+      const auto branch = As<IfStmt>(stmt);
+      if (!branch || branch->else_body_ || !branch->return_vars_.empty()) {
+        continue;
+      }
+      auto single = branch->then_body_;
+      if (const auto seq = As<SeqStmts>(single); seq && seq->stmts_.size() == 1) {
+        single = seq->stmts_[0];
+      }
+      const auto eval = As<EvalStmt>(single);
+      const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+      const auto command = call ? ReadCommand(call) : std::nullopt;
+      if (!command || std::get<0>(*command) == CommandKind::Barrier || inside.at(Key(*command)) != 2) {
+        continue;
+      }
+      const bool is_set = std::get<0>(*command) == CommandKind::Set;
+      if (!IsBoundaryGuard(branch, loop, *frame, is_set)) {
+        continue;
+      }
+      auto& [wait, set] = guards[Key(*command)];
+      (is_set ? set : wait) = stmt;
+    }
+    for (const auto& [event, sites] : guards) {
+      const auto& [wait, set] = sites;
+      if (wait && set) {
+        candidates.push_back({loop, wait, set, event, frame->count});
+      }
+    }
+  }
+
+  void VisitStmt_(const EvalStmtPtr& stmt) override {
+    const auto call = As<Call>(stmt->expr_);
+    const auto command = call ? ReadCommand(call) : std::nullopt;
+    if (!command || std::get<0>(*command) == CommandKind::Barrier) {
+      return;
+    }
+    ++uses[Key(*command)];
+    if (inside_) {
+      ++(*inside_)[Key(*command)];
+    }
+  }
+
+ private:
+  std::map<EventKey, size_t>* inside_ = nullptr;
+  bool nested_ = false;
+  size_t work_ = 0;
+
+  bool IsBoundaryGuard(const IfStmtPtr& guard, const ForStmtPtr& loop, const LiteralIndexLoop& frame,
+                       bool is_set) {
+    FiniteScalarFacts values;
+    for (int64_t visit = 0; visit < frame.count; ++visit) {
+      values[loop->loop_var_.get()] = frame.At(visit, guard->span_);
+      size_t expression_work = 0;
+      const auto taken = As<ConstBool>(FoldFiniteScalarValue(guard->condition_, values, expression_work, 0));
+      work_ += expression_work;
+      CHECK(work_ <= kTraceLimit) << "Finite loop event guard nomination exceeds its proof budget";
+      if (!taken || taken->value_ != (is_set ? visit + 1 < frame.count : visit != 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+class PrimeAndDrainLoopEvent final : public SyncStatementMutator {
+ public:
+  PrimeAndDrainLoopEvent(const LoopEventBoundary& boundary, int external_id)
+      : boundary_(boundary), external_id_(external_id) {}
+
+ protected:
+  StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
+    if (loop != boundary_.loop) {
+      return SyncStatementMutator::VisitStmt_(loop);
+    }
+    // Both sites are direct body children and dominate every actual visit.
+    // Keep all payload cuts and the existing inter-visit transfers in place.
+    auto body = MutableCopy(As<SeqStmts>(loop->body_));
+    for (auto& stmt : body->stmts_) {
+      if (stmt == boundary_.wait_guard || stmt == boundary_.set_guard) {
+        stmt = As<IfStmt>(stmt)->then_body_;
+      }
+    }
+    auto steady = MutableCopy(loop);
+    steady->body_ = SeqStmts::Flatten(body->stmts_, body->span_);
+    const auto [source, destination, id] = boundary_.event;
+    const auto publish = CommandCall({CommandKind::Set, source, destination, id}, loop->span_);
+    const auto drain = CommandCall({CommandKind::Wait, source, destination, id}, loop->span_);
+    return SeqStmts::Flatten({std::make_shared<EvalStmt>(publish, loop->span_), steady,
+                              std::make_shared<EvalStmt>(drain, loop->span_)},
+                             loop->span_);
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& stmt) override {
+    const auto call = As<Call>(stmt->expr_);
+    auto command = call ? ReadCommand(call) : std::nullopt;
+    if (!command || std::get<0>(*command) == CommandKind::Barrier || Key(*command) != boundary_.event) {
+      return stmt;
+    }
+    // A lexical drain is not an ordering path back to the producer. Give
+    // both ends of every external use a different bank as a single group.
+    std::get<3>(*command) = external_id_;
+    return std::make_shared<EvalStmt>(CommandCall(*command, stmt->span_), stmt->span_);
+  }
+
+ private:
+  const LoopEventBoundary& boundary_;
+  int external_id_;
+};
+
 struct CompletionFrontiers {
   std::array<Ranks, kPipeCount> gates{};
   Ranks issued{};
@@ -630,25 +780,44 @@ struct CompletionFrontiers {
 };
 
 std::vector<Ranks> PhysicalFrontiers(const std::vector<Event>& events,
-                                     const std::map<const Call*, PipeType>& pipes) {
+                                     const std::map<const Call*, PipeType>& pipes,
+                                     bool verify_reuse = false) {
+  struct Publication {
+    Ranks payloads;
+    Ranks waits;
+  };
   CompletionFrontiers order;
-  std::map<std::tuple<PipeType, PipeType, int>, Ranks> pending;
+  std::map<EventKey, Publication> pending;
+  std::map<EventKey, size_t> consumed;
+  std::array<Ranks, kPipeCount> wait_ancestors{};
+  Ranks waits{};
   for (const auto& [payload, command] : events) {
     if (payload) {
       order.Payload(pipes.at(payload));
       continue;
     }
     const auto [kind, source, destination, id] = command;
-    const auto key = std::make_tuple(source, destination, id);
+    const auto key = Key(command);
+    const auto from = static_cast<size_t>(source), to = static_cast<size_t>(destination);
     switch (kind) {
       case CommandKind::Set:
-        CHECK(pending.emplace(key, order.Capture(source)).second)
+        // Apply the finite allocator's consumption-ancestry criterion to
+        // the actual tape. An earlier lexical wait is insufficient.
+        CHECK(!verify_reuse || wait_ancestors[from][to] >= consumed[key])
+            << "Repeated Vec publication is not causally after its previous consumption";
+        CHECK(pending.emplace(key, Publication{order.Capture(source), wait_ancestors[from]}).second)
             << "Repeated Vec publication overwrites an existing event";
         break;
       case CommandKind::Wait: {
         const auto found = pending.find(key);
         CHECK(found != pending.end()) << "Repeated Vec wait has no publication";
-        order.Wait(destination, found->second);
+        order.Wait(destination, found->second.payloads);
+        if (verify_reuse) {
+          for (size_t i = 0; i < kPipeCount; ++i) {
+            wait_ancestors[to][i] = std::max(wait_ancestors[to][i], found->second.waits[i]);
+          }
+          wait_ancestors[to][to] = consumed[key] = ++waits[to];
+        }
         pending.erase(found);
         break;
       }
@@ -824,9 +993,9 @@ class Trace {
       const auto operation = backend::QualifyBufferSyncOperation(call, FunctionType::AIV, target_);
       const auto pipe = operation.Implementation().Pipe();
       input.segments.front().sites.push_back({native, nullptr, pipe, {}});
+      pipes.emplace(call.get(), pipe);
       if (control_.repeated || control_.scalar_scans) {
         logical_order.Payload(pipe);
-        pipes.emplace(call.get(), pipe);
       }
       flat_.push_back(std::make_shared<EvalStmt>(native, span));
       positions.emplace_back(call.get(), std::nullopt);
@@ -1034,6 +1203,102 @@ std::vector<Event> AddPlan(const Trace& trace, const FlatPhysicalSyncPlan& plan,
 }
 
 using Proofs = std::map<Activation, std::vector<Event>>;
+
+// Remove the fresh first and last pairs, then restore the original ID for
+// external transfers. Exact tape equality proves that every retained command
+// matches the same original use at the same payload cut, including skipped
+// loop arms. The physical replay separately checks the fresh pairs.
+bool PreservesOriginalTape(const std::vector<Event>& observed, const std::vector<Event>& original,
+                           const LoopEventBoundary& boundary, int external_id, bool& exercised) {
+  const auto [source, destination, id] = boundary.event;
+  const EventKey external{source, destination, external_id};
+  const auto ring_commands = 2 * static_cast<size_t>(boundary.visits + 1);
+  auto expected = original.begin();
+  size_t visited = 0;
+  for (const auto& [payload, issued] : observed) {
+    auto command = issued;
+    if (!payload && std::get<0>(command) != CommandKind::Barrier) {
+      const auto key = Key(command);
+      if (key == boundary.event) {
+        const auto ordinal = visited++;
+        if (ordinal < 2 || ordinal >= ring_commands - 2) {
+          continue;
+        }
+      } else if (key == external) {
+        std::get<3>(command) = id;
+      }
+    }
+    if (expected == original.end() || *expected++ != Event{payload, command}) {
+      return false;
+    }
+  }
+  exercised |= visited != 0;
+  return expected == original.end() && (visited == 0 || visited == ring_commands);
+}
+
+// The incumbent tape is already bound by FiniteLowering. It is the
+// completion-order reference even when the optional trial is refused.
+void TryLoopEventBoundary(PhysicalSyncRealization& incumbent, const Control& control,
+                          const std::string& target, const std::optional<std::vector<int>>& eligible,
+                          const SyncNativeReservations& native, const std::map<const Call*, PipeType>& pipes,
+                          const Proofs& proof) {
+  LoopEventBoundaries inventory;
+  inventory.VisitStmt(incumbent.function->body_);
+  const LoopEventBoundary* best = nullptr;
+  int external_id = -1;
+  for (const auto& candidate : inventory.candidates) {
+    if (best && best->visits >= candidate.visits) {
+      continue;
+    }
+    const auto& [source, destination, id] = candidate.event;
+    int spare = id;
+    if (inventory.uses.at(candidate.event) > 2) {
+      const auto pool = SyncEligibleIds(incumbent.function, target, {source, destination}, eligible, native);
+      const auto free = std::find_if(pool.begin(), pool.end(), [&](int other) {
+        return !inventory.uses.count({source, destination, other});
+      });
+      if (free == pool.end()) {
+        continue;
+      }
+      spare = *free;
+    }
+    best = &candidate;
+    external_id = spare;
+  }
+  if (!best) {
+    return;
+  }
+  auto trial = MutableCopy(incumbent.function);
+  trial->body_ = PrimeAndDrainLoopEvent(*best, external_id).VisitStmt(trial->body_);
+  size_t work = 0;
+  bool exercised = false;
+  for (const auto& [activation, expected] : proof) {
+    const auto observed = Trace(trial, control, target, activation, work, true);
+    if (!PreservesOriginalTape(observed.events, expected, *best, external_id, exercised) ||
+        PhysicalFrontiers(observed.events, pipes, true) != PhysicalFrontiers(expected, pipes)) {
+      return;
+    }
+  }
+  if (!exercised) {
+    return;
+  }
+  if (incumbent.region_resources) {
+    auto resources = std::make_shared<SyncRegionResourceSummary>(*incumbent.region_resources);
+    const auto [source, destination, id] = best->event;
+    resources->consuming[{source, destination}].insert(external_id);
+    incumbent.region_resources = std::move(resources);
+  }
+  incumbent.function = trial;
+  ++incumbent.set_sites;
+  ++incumbent.wait_sites;
+  ++incumbent.scheduled_loops;
+  incumbent.schedule_boundary_commands += 2;
+  incumbent.finite_minimum = false;
+  SyncScheduleCandidateReceipt receipt{"<function>", "boundary", "selected",
+                                       "primed and drained a finite loop-carried event"};
+  receipt.selected = true;
+  incumbent.schedule_choices.push_back(std::move(receipt));
+}
 
 // A shorter active subsequence has the same payload prefix, event
 // publications and consumptions as the maximal allocated tape. Finish only
@@ -1306,8 +1571,9 @@ struct RepeatedReference {
 
 PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string& target,
                                      const std::optional<std::pair<int64_t, int64_t>>& blocks,
-                                     const BindFlatVecTokens& allocate, RepeatedReference* reference,
-                                     bool use_relay) {
+                                     const BindFlatVecTokens& allocate,
+                                     const std::optional<std::vector<int>>& eligible,
+                                     bool optimize_boundaries, RepeatedReference* reference, bool use_relay) {
   CHECK(owner && owner->func_type_ == FunctionType::AIV)
       << "Finite token binding requires a qualified Vec owner";
   const Control control(owner, target, blocks);
@@ -1319,6 +1585,8 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
   PlacementMap placements;
   Proofs proof;
   std::map<Commands, FiniteVecActivationVisits> drains;
+  SyncNativeReservations native;
+  std::map<const Call*, PipeType> pipes;
   const size_t predicate_count = size_t{1} << control.predicates.size();
   size_t work = 0;
   auto bind = [&](Activation activation) {
@@ -1328,6 +1596,12 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
     if (control.scalar_scans) {
       CHECK(PhysicalFrontiers(events, trace.pipes) == trace.logical_order.starts)
           << "Scalar scan literal commands cannot realize the exact captured completion frontier";
+    }
+    if (optimize_boundaries && !control.active_rows) {
+      for (const auto& [direction, ids] : plan.resources.reservations) {
+        native[direction].insert(ids.begin(), ids.end());
+      }
+      pipes.merge(trace.pipes);
     }
     proof.emplace(activation, std::move(events));
   };
@@ -1388,6 +1662,14 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
           << "Finite token command placement changed an allocated cut";
     }
   }
+  if (optimize_boundaries && !control.repeated && !control.active_rows) {
+    try {
+      TryLoopEventBoundary(emitter.result, control, target, eligible, native, pipes, proof);
+    } catch (const pypto::ValueError&) {
+      // Nomination, replay, and spare-bank qualification have finite proof
+      // budgets. Refusal of this optional trial keeps the verified incumbent.
+    }
+  }
   return std::move(emitter.result);
 }
 
@@ -1395,10 +1677,12 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
 
 PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const std::string& target,
                                               const std::optional<std::pair<int64_t, int64_t>>& blocks,
-                                              const BindFlatVecTokens& allocate) {
+                                              const BindFlatVecTokens& allocate,
+                                              const std::optional<std::vector<int>>& eligible,
+                                              bool optimize_boundaries) {
   RepeatedReference reference;
   try {
-    return BindCaptures(owner, target, blocks, allocate, &reference, false);
+    return BindCaptures(owner, target, blocks, allocate, eligible, optimize_boundaries, &reference, false);
   } catch (const pypto::ValueError&) {
     if (reference.stale_waits.empty()) throw;
     const auto baseline = std::current_exception();
@@ -1408,7 +1692,8 @@ PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const st
     for (const auto pipe : {PipeType::MTE2, PipeType::MTE3}) {
       const auto candidate = RepeatedRelay(owner, reference.stale_waits, pipe).VisitFunction(owner);
       try {
-        return BindCaptures(candidate, target, blocks, allocate, &reference, true);
+        return BindCaptures(candidate, target, blocks, allocate, eligible, optimize_boundaries, &reference,
+                            true);
       } catch (const pypto::ValueError&) {
         continue;
       }

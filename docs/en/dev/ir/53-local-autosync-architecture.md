@@ -216,6 +216,15 @@ binds the numbered logical cuts to the supplied owner. It then checks
 consuming uses, legal IDs, native reservations and wait-to-republication
 order against the actual tokens. Emission uses the verified IDs directly.
 
+Finite literal loops can prime and drain a loop-carried flag when its only
+in-loop guards suppress the first wait and the last publication. The trial
+uses two additional flag pairs to remove those guard evaluations. If other
+transfers use the same directional ID, they need a spare ID outside the
+loop. The trial respects native reservations and the caller's event palette.
+Replay compares the original payload sequence and every completion frontier
+in all admitted activations. It also verifies matching publications and
+causal consumption before reuse. A failed proof keeps the guarded binding.
+
 The structured materializer consumes assigned families and selected guard
 descriptors. Bounded literal-loop schedules with one original copy of each
 payload may also freeze detached command recipes by original payload cut.

@@ -13,6 +13,7 @@ from itertools import combinations
 
 import pytest
 from pypto import ir, passes, testing
+from pypto.ir.op import sync
 
 from .sync_control_metrics import expression_nodes, statements, trace_control
 from .sync_logical_oracle import value
@@ -607,3 +608,155 @@ def test_active_visit_wait_cannot_capture_an_independent_prefetch():
     refused = next(x for x in attempts if x["candidate"] == "exact finite Vec")
     assert refused["mathematics"]["active_visit_prefix"]
     assert "Uniform active-visit wait would complete an independent issue" in refused["reason"]
+
+
+def loop_event_fixture(*, trips=12, unrelated_prefix=False, independent_first_producer=False):
+    """Two queues alternate on a reused tile and then hand off to a terminal load."""
+    span = ir.Span.unknown()
+    index, fp = ir.DataType.INDEX, ir.DataType.FP32
+    ix = ir.ScalarType(index)
+    v, mte2 = ir.PipeType.V, ir.PipeType.MTE2
+
+    def number(n):
+        return ir.ConstInt(n, index, span)
+
+    def coords(*dims):
+        return ir.MakeTuple([number(n) for n in dims], span)
+
+    def seq(*stmts):
+        return ir.SeqStmts(stmts, span)
+
+    def payload(name, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), span), span)
+
+    def token(name, pipe):
+        return ir.Var(name, ir.SyncTokenType(pipe), span)
+
+    def record(var, pipe):
+        return ir.AssignStmt(var, sync.record(pipe), span)
+
+    def wait(var, pipe):
+        return ir.EvalStmt(sync.wait(var, pipe), span)
+
+    gm = ir.Var("source", ir.TensorType([1, 8], fp), span)
+    enabled = ir.Var("enabled", ix, span)
+    tile_type = ir.BufferType([1, 8], fp, ir.MemorySpace.Vec)
+    tile, alloc_tile = placed_tile("tile", tile_type, 0, span)
+    local, alloc_local = placed_tile("local", tile_type, 32, span)
+    other, alloc_other = placed_tile("other", tile_type, 64, span)
+
+    def load(target):
+        return payload("buffer.load", gm, coords(0, 0), coords(1, 8), target)
+
+    def compute(source, target):
+        return payload("buffer.abs", source, target)
+
+    init, done, loaded, terminal = (
+        token("init", v),
+        token("done", v),
+        token("loaded", mte2),
+        token("terminal", v),
+    )
+    carry = ir.IterArg("carry", init.type, init, span)
+    visit = ir.Var("visit", ix, span)
+    reverse_wait = wait(loaded, v)
+    compute_source = tile
+    if independent_first_producer:
+        # The later reverse handoffs protect the incumbent's event reuse.
+        # The first V publication has no path from a newly inserted MTE2 wait.
+        later = ir.Gt(visit, number(0), ir.DataType.BOOL, span)
+        reverse_wait = ir.IfStmt(later, reverse_wait, None, [], span)
+        compute_source = other
+    loop = ir.ForStmt(
+        visit,
+        number(0),
+        number(trips),
+        number(1),
+        [carry],
+        seq(
+            wait(carry, mte2),
+            load(tile),
+            record(loaded, mte2),
+            reverse_wait,
+            compute(compute_source, local),
+            record(done, v),
+            ir.YieldStmt([done], span),
+        ),
+        [token("unused", v)],
+        span,
+    )
+    # This physically disjoint V prefix would be imported at the first MTE2
+    # issue if a seed were inserted. That new completion is forbidden.
+    prefix = [compute(other, other)] if unrelated_prefix else []
+    active = ir.Gt(enabled, number(0), ir.DataType.BOOL, span)
+    return ir.Function(
+        "loop_event",
+        [gm, enabled],
+        [],
+        seq(
+            alloc_tile,
+            alloc_local,
+            alloc_other,
+            *prefix,
+            ir.AssignStmt(init, sync.completed(v), span),
+            ir.IfStmt(active, loop, None, [], span),
+            compute(local, other),
+            record(terminal, v),
+            wait(terminal, mte2),
+            load(other),
+            ir.ReturnStmt([], span),
+        ),
+        span,
+        ir.FunctionType.AIV,
+        attrs={"autosync_analysis_policy": "exact_finite_vec", "pypto.finite_vec_scalar_scans": True},
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+def test_finite_loop_event_boundary_keeps_exact_tape_under_palette_pressure():
+    logical = loop_event_fixture()
+    optimized = testing.lower_sync_schedule(logical, eligible_ids=[1, 2])["function"]
+    guarded = testing.lower_sync_schedule(logical, eligible_ids=[1])["function"]
+    without_motion = testing.lower_sync_schedule(
+        logical, eligible_ids=[1, 2], schedule_policy=testing.SyncSchedulePolicy(boundary_motion=False)
+    )["function"]
+    ir.assert_structural_equal(guarded, without_motion)
+    for enabled in (0, 1):
+        incumbent = trace_control(guarded, {1: enabled})
+        candidate = trace_control(optimized, {1: enabled})
+        before, original = incumbent.counts, incumbent.trace
+        after, actual = candidate.counts, candidate.trace
+        assert before["conditions"] - after["conditions"] == 24 * enabled
+        assert after["system.set_flag"] - before["system.set_flag"] == 2 * enabled
+        assert after["system.wait_flag"] - before["system.wait_flag"] == 2 * enabled
+        assert [step for step in actual if len(step) == 2] == [step for step in original if len(step) == 2]
+        # Only the rerouted terminal event uses the compatible spare.
+        pairs = [
+            dict(step[1])
+            for step in actual
+            if step[0] == "system.set_flag" and dict(step[1])["src_pipe"] == int(ir.PipeType.V)
+        ]
+        assert [flag["event_id"] for flag in pairs] == [1] * (13 * enabled) + [2]
+
+
+@pytest.mark.parametrize("trips,unrelated_prefix", [(0, False), (2, False), (12, True)])
+def test_finite_loop_event_boundary_refuses_short_or_order_changing_trials(trips, unrelated_prefix):
+    logical = loop_event_fixture(trips=trips, unrelated_prefix=unrelated_prefix)
+    optimized = testing.lower_sync_schedule(logical, eligible_ids=[1, 2])["function"]
+    guarded = testing.lower_sync_schedule(
+        logical, eligible_ids=[1, 2], schedule_policy=testing.SyncSchedulePolicy("guarded")
+    )["function"]
+    ir.assert_structural_equal(optimized, guarded)
+
+
+def test_finite_loop_event_boundary_requires_first_consumption_to_reach_the_next_publication():
+    logical = loop_event_fixture(independent_first_producer=True)
+    optimized = testing.lower_sync_schedule(logical, eligible_ids=[1, 2])["function"]
+    guarded = testing.lower_sync_schedule(
+        logical, eligible_ids=[1, 2], schedule_policy=testing.SyncSchedulePolicy("guarded")
+    )["function"]
+    ir.assert_structural_equal(optimized, guarded)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

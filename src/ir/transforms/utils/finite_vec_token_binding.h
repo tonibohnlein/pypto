@@ -26,7 +26,9 @@ namespace pypto::ir::sync {
 using BindFlatVecTokens = std::function<FlatPhysicalSyncPlan(const FunctionPtr&, CompactSyncInput)>;
 PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const std::string& target,
                                               const std::optional<std::pair<int64_t, int64_t>>& blocks,
-                                              const BindFlatVecTokens& allocate);
+                                              const BindFlatVecTokens& allocate,
+                                              const std::optional<std::vector<int>>& eligible,
+                                              bool optimize_boundaries);
 }  // namespace pypto::ir::sync
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_FINITE_VEC_TOKEN_BINDING_H_
