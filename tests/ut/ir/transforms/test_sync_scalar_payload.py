@@ -109,7 +109,7 @@ def scalar_pipeline(optimize):
     # required to implement the original scalar definition and branch.
     logical = ir.deserialize(ir.serialize(logical))
     assert isinstance(logical, ir.Program)
-    with passes.PassContext([]):
+    with passes.PassContext([], autosync_disjoint_gm=True):
         physical = passes.lower_sync()(logical)
     return logical, physical
 

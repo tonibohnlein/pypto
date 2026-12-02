@@ -54,6 +54,9 @@ struct DirectSyncOrder {
   const SyncNativeReservations* imported_native_claims = nullptr;
   // The peer importer also qualifies DMA and FIX barriers for its endpoint.
   bool allow_transfer_barriers = false;
+  // A structured retained child can prove a specific MTE2 prefix ends at
+  // the issue immediately before the wait, including across loop visits.
+  std::function<bool(const PhysicalSyncFamily&)> retained_mte2_barrier;
 };
 PhysicalSyncRealization RealizeDirectSync(const CompactSyncInput& input,
                                           std::vector<PhysicalSyncFamily> families,

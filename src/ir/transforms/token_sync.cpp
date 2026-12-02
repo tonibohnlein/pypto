@@ -39,6 +39,7 @@
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/logical_sync_invocation_attrs.h"
 #include "src/ir/transforms/utils/ordinary_sync.h"
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
@@ -108,8 +109,6 @@ std::optional<int64_t> FixedLaunchCount(const sync::SyncInvocationEvidence& evid
 }
 // Staged logical IR may be serialized or moved into another program. Record the
 // required caller facts and re-establish them before the independent LowerSync.
-constexpr const char* kRequiredGmIsolation = "autosync_required_isolated_gm_formals";
-
 constexpr const char* kRequiredDmaOffsets = "autosync_required_dma_offset_facts";
 constexpr const char* kLogicalExternalProjection = "autosync_logical_external_projection";
 constexpr const char* kAutosyncRecovery = "autosync_recovery";
@@ -206,7 +205,8 @@ void BindGmRequirements(const FunctionPtr& original, Function& staged, bool all_
     if (required.size() < 2) return;
   }
   if (!required.empty()) {
-    staged.attrs_.emplace_back(kRequiredGmIsolation, std::vector<int32_t>(required.begin(), required.end()));
+    staged.attrs_.emplace_back(kAttrAutosyncRequiredGmIsolation,
+                               std::vector<int32_t>(required.begin(), required.end()));
   }
 }
 
@@ -974,7 +974,7 @@ Pass LowerSync(bool require_whole_module) {
         bool needs_occurrences = false;
         for (const auto& [global, function] : program->functions_)
           needs_occurrences |=
-              function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kRequiredGmIsolation) ||
+              function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kAttrAutosyncRequiredGmIsolation) ||
               function->HasAttr(kLogicalExternalProjection) ||
               (IsOwnedLeaf(function) && sync::HasLogicalSync(function) &&
                (!function->HasAttr(kAttrAutosyncAnalysisPolicy) ||
@@ -985,8 +985,10 @@ Pass LowerSync(bool require_whole_module) {
         auto functions = program->functions_;
         for (auto& [global, function] : functions) {
           if (!IsOwnedLeaf(function)) continue;
-          if (function->HasAttr(kRequiredGmIsolation) && !context->GetAutoSyncDisjointGM()) {
-            const auto required = function->GetAttr<std::vector<int32_t>>(kRequiredGmIsolation);
+          const bool requires_gm_isolation = function->HasAttr(kAttrAutosyncRequiredGmIsolation);
+          const bool requires_dma_offsets = function->HasAttr(kRequiredDmaOffsets);
+          if (requires_gm_isolation && !context->GetAutoSyncDisjointGM()) {
+            const auto required = function->GetAttr<std::vector<int32_t>>(kAttrAutosyncRequiredGmIsolation);
             const auto partition = gm.OrdinaryGmPartition(function);
             const auto& proved = partition.IsolatedFormals();
             CHECK(!required.empty() &&
@@ -1000,7 +1002,7 @@ Pass LowerSync(bool require_whole_module) {
           const auto blocks =
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second);
           const auto launch_count = FixedLaunchCount(evidence, global->name_);
-          if (function->HasAttr(kRequiredDmaOffsets)) {
+          if (requires_dma_offsets) {
             CHECK(ProvesInvocationRequirements(function, parameters, blocks, launch_count, gm,
                                                GmRowCoverage(evidence, global->name_)))
                 << "LowerSync requires the established caller range, launch count, DMA alignment and GM row "
@@ -1008,14 +1010,13 @@ Pass LowerSync(bool require_whole_module) {
           }
           const bool has_export_policy = function->HasAttr(kLogicalExternalProjection);
           const bool projected = function->GetAttr<bool>(kLogicalExternalProjection);
-          if (function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kRequiredGmIsolation) ||
-              has_export_policy) {
+          if (requires_dma_offsets || requires_gm_isolation || has_export_policy) {
             auto checked = std::make_shared<Function>(*function);
             auto& attrs = checked->attrs_;
             attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
                                        [](const auto& a) {
                                          return a.first == kRequiredDmaOffsets ||
-                                                a.first == kRequiredGmIsolation ||
+                                                a.first == kAttrAutosyncRequiredGmIsolation ||
                                                 a.first == kLogicalExternalProjection;
                                        }),
                         attrs.end());

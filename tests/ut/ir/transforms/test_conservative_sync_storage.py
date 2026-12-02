@@ -767,7 +767,7 @@ class PitchedStores:
                 if valid:
                     assert passes.lower_sync()(rebound).get_function("kernel").attrs[PYPTO_AUTOSYNC_ATTR]
                 else:
-                    with pytest.raises(ValueError, match="established caller range, launch count and DMA alignment"):
+                    with pytest.raises(ValueError, match="LowerSync requires the established caller"):
                         passes.lower_sync()(rebound)
 
     for column in columns:

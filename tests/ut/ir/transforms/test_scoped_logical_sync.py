@@ -14,6 +14,7 @@ from pypto import ir, passes, testing
 
 from .sync_logical_oracle import CommandExecution, check_graph
 from .sync_matmul_oracle import hardware_reference, interpret, validate
+from .test_autosync_switch import clone
 from .test_collective_sync_interface import wrapped_collective
 from .test_collective_sync_realization import nested_collective, repeat_collective
 from .test_external_sync_geometry import unavailable_read_domains
@@ -49,7 +50,14 @@ def test_collective_tokens_match_actual_covers(rows, visits):
     logical, checked = check(original)
     assert checked["extra_event_pairs"] == 0
     inserted = _apply(passes.insert_sync, original)
-    ir.assert_structural_equal(inserted, logical["function"])
+    # The public insertion pass carries invocation requirements across the
+    # later lowering boundary. The retained analysis exports the tokens alone.
+    attrs = dict(inserted.attrs)
+    assert attrs.pop("autosync_logical_external_projection") is False
+    assert attrs.pop("autosync_required_isolated_gm_formals") == [
+        i for i, param in enumerate(original.params) if isinstance(param.type, ir.TensorType)
+    ]
+    ir.assert_structural_equal(clone(inserted, attrs=attrs), logical["function"])
     # Scoped lowering consumes these actual tokens; emitted matching and reuse
     # are checked independently in test_scoped_token_order.
     verify(_apply(passes.lower_sync, inserted))

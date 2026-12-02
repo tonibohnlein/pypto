@@ -116,7 +116,7 @@ def test_empty_candidate_delegates_original_body():
     ir.assert_structural_equal(original.body, function.body)
 
 
-def clone(function, name=None, body=None, kind=None):
+def clone(function, name=None, body=None, kind=None, *, attrs=None):
     return ir.Function(
         name or function.name,
         list(zip(function.params, function.param_directions)),
@@ -126,7 +126,7 @@ def clone(function, name=None, body=None, kind=None):
         type=kind or function.func_type,
         level=function.level,
         role=function.role,
-        attrs=dict(function.attrs),
+        attrs=dict(function.attrs) if attrs is None else attrs,
         ir_stage=function.ir_stage,
     )
 

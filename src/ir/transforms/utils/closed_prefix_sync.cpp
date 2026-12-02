@@ -2532,7 +2532,9 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     auto child_policy = remaining_schedule;
     child_policy.defer_payload_flag_folds = true;
     auto lowered = LowerLogicalSync(actual, target, eligible_ids, child_bounds, blocks, child_policy,
-                                    external_policy, std::nullopt, assignment.Reservations());
+                                    external_policy, std::nullopt, assignment.Reservations(),
+                                    /*dry_run_only=*/false, /*complete_invocation=*/false,
+                                    /*retained_vector_child=*/function->func_type_ == FunctionType::AIV);
     const auto original_body = As<SeqStmts>(actual->body_);
     const auto lowered_body = As<SeqStmts>(lowered.function->body_);
     INTERNAL_CHECK(original_body && lowered_body) << "Internal error: child binding body is not a sequence";

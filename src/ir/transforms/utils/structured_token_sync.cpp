@@ -537,6 +537,46 @@ class Order {
   std::vector<CompactSegmentResult> segments_;
   std::unique_ptr<SyncBoundaryGraph> graph_;
 };
+
+// A flat family advances both endpoints one visit at a time. Queue issue
+// ranks are affine in each visit number, so a unit rank gap at the first pair
+// stays exact only when the two regions issue equally many payloads on that pipe.
+class FlatPipeIssueRanks {
+ public:
+  FlatPipeIssueRanks(const CompactSyncInput& input, PipeType pipe) {
+    __int128 start = 0;
+    for (const auto& segment : input.segments) {
+      auto& region = regions_.emplace_back();
+      region.start = start;
+      for (const auto& site : segment.sites) {
+        region.before.push_back(region.per_visit);
+        region.per_visit += site.pipe == pipe;
+      }
+      start += __int128(segment.count) * region.per_visit;
+    }
+  }
+
+  bool Adjacent(const PhysicalSyncFamily& family) const {
+    const auto& source = regions_.at(family.source_region);
+    const auto& target = regions_.at(family.target_region);
+    return (family.count == 1 || source.per_visit == target.per_visit) &&
+           target.Rank(family.target_first, family.target_site) -
+                   source.Rank(family.source_first, family.source_site) ==
+               1;
+  }
+
+ private:
+  struct Region {
+    __int128 start = 0;
+    size_t per_visit = 0;
+    std::vector<size_t> before;
+
+    __int128 Rank(int64_t visit, size_t site) const {
+      return start + __int128(visit) * per_visit + before.at(site);
+    }
+  };
+  std::vector<Region> regions_;
+};
 }  // namespace
 StrippedLogicalSync StripStructuredLogicalSync(const FunctionPtr& function, bool allow_nested) {
   Erase erase(allow_nested);
@@ -558,7 +598,7 @@ LoweredLogicalSync LowerStructuredLogicalSync(
     const FunctionPtr& function, const std::string& target, const std::optional<std::vector<int>>& eligible,
     const SyncParameterBounds& parameters, std::optional<std::pair<int64_t, int64_t>> blocks,
     const SyncSchedulePolicy& policy, SyncExternalPolicy external_policy, std::optional<int64_t> launch_count,
-    const SyncNativeReservations& extra_reservations, bool dry_run_only) {
+    const SyncNativeReservations& extra_reservations, bool dry_run_only, bool retained_vector_child) {
   auto stripped = StripStructuredLogicalSync(function, true);
   if (blocks) {
     const auto partition = PartitionSyncInvocation(stripped.function, parameters, *blocks, launch_count);
@@ -606,10 +646,16 @@ LoweredLogicalSync LowerStructuredLogicalSync(
   }
   auto families = Parse(function, input, stripped.loops).Run();
   Order order(input, families);
-  auto result = dry_run_only ? AllocateDirectSync(input, std::move(families), order.View(), target, eligible,
-                                                  extra_reservations)
-                             : RealizeDirectSync(input, std::move(families), order.View(), target, eligible,
-                                                 policy, extra_reservations);
+  auto view = order.View();
+  std::optional<FlatPipeIssueRanks> mte2_ranks;
+  if (retained_vector_child) {
+    mte2_ranks.emplace(input, PipeType::MTE2);
+    view.retained_mte2_barrier = [&mte2_ranks](const auto& family) { return mte2_ranks->Adjacent(family); };
+  }
+  auto result =
+      dry_run_only
+          ? AllocateDirectSync(input, std::move(families), view, target, eligible, extra_reservations)
+          : RealizeDirectSync(input, std::move(families), view, target, eligible, policy, extra_reservations);
   return {result.function, result.set_sites, result.wait_sites, {std::move(result)}};
 }
 }  // namespace pypto::ir::sync

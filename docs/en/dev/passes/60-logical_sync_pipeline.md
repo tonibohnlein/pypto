@@ -733,6 +733,9 @@ It reserves the parent's directional IDs first and lowers each child with the
 remaining IDs. At each child's original entry it checks that the handoff covers
 the directions actually published by the child and its native reservations.
 A record used as evidence captures only the pipe prefix at that record.
+For a retained AIV child with a flat loop token family, an MTE2 barrier can realize a
+same-pipe wait when the recorded MTE2 issue immediately precedes the consumer's
+MTE2 issue throughout the token family's original loop coordinates.
 Missing ordering evidence or event capacity causes qualification to fail.
 
 The `testing.lower_sync_schedule` receipt includes each retained child's choices

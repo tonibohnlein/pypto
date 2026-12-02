@@ -15,6 +15,7 @@ from pypto import ir, passes, testing
 
 from .sync_closed_command_oracle import ClosedCommands, check_closed_commands, opname
 from .sync_matmul_oracle import sequence_stmts
+from .test_autosync_switch import clone
 from .test_closed_prefix_sync import Services, ci
 from .test_tilelang_gemm_sync import (
     MultiSlotClosedCommands,
@@ -555,10 +556,15 @@ def test_child_exit_keeps_last_readers_of_independent_slots(visits):
         with passes.PassContext([], **options):
             candidate = ir.Program([function], function.name, span)
             logical = passes.optimize_sync()(passes.insert_sync()(candidate))
+            report = testing.audit_ordinary_sync(candidate, function.name, bind_physical=True)
         with passes.PassContext([], **options):
             physical = passes.lower_sync()(ir.deserialize(ir.serialize(logical)))
+        assert report["attempts"][-1]["candidate"] == "regional prefixes"
+        assert report["attempts"][-1]["stage"] == "ready"
+        assert logical[function.name].attrs["autosync_retained_child_count"] == 2
+        assert physical[function.name].attrs["autosync_retained_child_count"] == 2
         for execute in (False, True):
-            check_closed_commands(
+            _, commands = check_closed_commands(
                 logical[function.name],
                 physical[function.name],
                 {3: execute},
@@ -566,12 +572,21 @@ def test_child_exit_keeps_last_readers_of_independent_slots(visits):
                 compare_commands=False,
                 hardware_source=function,
             )
+            assert len(commands.payloads) == 4 * visits + 2 * execute + 2
+            last_pair = 4 * visits - 2
+            overwrites = len(commands.payloads) - 2
+            for slot in range(2):
+                reader_to_overwrite = (
+                    ("payload", last_pair + slot, "C"),
+                    ("payload", overwrites + slot, "I"),
+                )
+                assert reader_to_overwrite in commands.order
 
 
 def test_same_retained_child_protects_either_predecessor_reader():
     original = vec_fixture(operation="buffer.abs")
     span = original.span
-    *allocations, load, _, compute, _, store, terminal = sequence_stmts(original.body)
+    *allocations, load, independent_load, compute, _, store, terminal = sequence_stmts(original.body)
     slot = load.expr.args[3]
     store = ir.EvalStmt(ir.Call(store.expr.op, [slot, *store.expr.args[1:]], store.expr.type, span), span)
     mode = ir.Var("use_vector_reader", ir.ScalarType(ir.DataType.BOOL), span)
@@ -609,6 +624,7 @@ def test_same_retained_child_protects_either_predecessor_reader():
         evidence = testing.analyze_conservative_sync(function, automatic_children=True)
         candidate = ir.Program([function], function.name, span)
         logical = passes.optimize_sync()(passes.insert_sync()(candidate))
+        report = testing.audit_ordinary_sync(candidate, function.name, bind_physical=True)
     entry = next(entry for entry in evidence["children"] if entry["scope"] == child)
     assert entry["entry_qualified"]
     (issue,) = entry["entry_uses"]
@@ -617,8 +633,12 @@ def test_same_retained_child_protects_either_predecessor_reader():
     assert issue["pending_mask"] & required == required
     with passes.PassContext([], **options):
         physical = passes.lower_sync()(ir.deserialize(ir.serialize(logical)))
+    assert report["attempts"][-1]["candidate"] == "regional prefixes"
+    assert report["attempts"][-1]["stage"] == "ready"
+    assert logical[function.name].attrs["autosync_retained_child_count"] == 1
+    assert physical[function.name].attrs["autosync_retained_child_count"] == 1
     for use_vector in (False, True):
-        check_closed_commands(
+        _, commands = check_closed_commands(
             logical[function.name],
             physical[function.name],
             {len(params) - 1: use_vector},
@@ -626,6 +646,36 @@ def test_same_retained_child_protects_either_predecessor_reader():
             compare_commands=False,
             hardware_source=function,
         )
+        assert commands.payloads[1][1] == (ir.PipeType.V if use_vector else ir.PipeType.MTE3)
+        assert (("payload", 1, "C"), ("payload", 2, "I")) in commands.order
+
+    owner = logical[function.name]
+    statements = sequence_stmts(owner.body)
+    (retained,) = (stmt for stmt in statements if isinstance(stmt, ir.ForStmt))
+    *body, exported = sequence_stmts(retained.body)
+    assert isinstance(exported, ir.YieldStmt) and len(exported.value) == 1
+    assert isinstance(body[-1], ir.AssignStmt) and body[-1].var is exported.value[0]
+    # The next visit's wait still refers to the first load's prefix. A barrier
+    # there would also complete this independent later load.
+    revised_loop = ir.ForStmt(
+        retained.loop_var,
+        retained.start,
+        retained.stop,
+        retained.step,
+        retained.iter_args,
+        ir.SeqStmts([*body, independent_load, exported], span),
+        retained.return_vars,
+        retained.span,
+        kind=retained.kind,
+        attrs=retained.attrs,
+        hardware_loop_policy=retained.hardware_loop_policy,
+    )
+    revised_body = ir.SeqStmts([revised_loop if stmt is retained else stmt for stmt in statements], span)
+    edited = ir.Program([clone(owner, body=revised_body)], logical.name, span)
+    edited = ir.deserialize(ir.serialize(edited))
+    with passes.PassContext([], **options):
+        with pytest.raises(ValueError, match="Retained MTE2 barrier would complete a later issue"):
+            passes.lower_sync()(edited)
 
 
 def test_ack_removal_precedes_payload_handoff_reduction():

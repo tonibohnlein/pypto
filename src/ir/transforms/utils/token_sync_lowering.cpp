@@ -1260,7 +1260,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                     const SyncSchedulePolicy& policy, SyncExternalPolicy external_policy,
                                     std::optional<int64_t> launch_count,
                                     const SyncNativeReservations& extra_reservations, bool dry_run_only,
-                                    bool complete_invocation) {
+                                    bool complete_invocation, bool retained_vector_child) {
   CheckLogicalSync(function);
   RequireBufferSyncScalarLayout(function);
   RequireBufferRuntimeValid(function);
@@ -1307,7 +1307,8 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
         *source = arm;
       }
       return LowerLogicalSync(arm, target, eligible_ids, refined, blocks, arm_policy, external_policy,
-                              launch_count, extra_reservations, dry_run_only, complete_invocation);
+                              launch_count, extra_reservations, dry_run_only, complete_invocation,
+                              retained_vector_child);
     };
     if (bounds->second.first > 0) {
       return lower(branch->then_body_, true, policy);
@@ -1432,7 +1433,8 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   structure.VisitFunction(function);
   if (structure.loop) {
     auto result = LowerStructuredLogicalSync(function, target, eligible_ids, parameters, blocks, policy,
-                                             external_policy, launch_count, extra_reservations, dry_run_only);
+                                             external_policy, launch_count, extra_reservations, dry_run_only,
+                                             retained_vector_child);
     if (!dry_run_only) {
       CheckPhysicalSyncResult(result.function);
       // All invocation cases share one emitted body. Its first receipt counts

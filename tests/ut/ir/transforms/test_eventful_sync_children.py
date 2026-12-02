@@ -1231,8 +1231,9 @@ def test_readonly_child_binds_if_return_var_scalars():
             passes.prepare_eventful_sync_children(bad_fn, [bad_child])
 
 
-def test_shenggan_swizzle_promotes_kb_in_realize_and_three_pass(tmp_path):
+def test_shenggan_small_swizzle_selects_exact_geometry_in_both_pipelines(tmp_path):
     program = capture_shenggan(tmp_path / "capture", m=256, n=512, k=512, workers=4, swizzle=True)
+    name = next(f.name for f in program.functions.values() if "hpgemm_hpgemm" in f.name)
     for disjoint_gm in (False, True):
         with passes.PassContext(
             [],
@@ -1243,18 +1244,16 @@ def test_shenggan_swizzle_promotes_kb_in_realize_and_three_pass(tmp_path):
             autosync_disjoint_gm=disjoint_gm,
         ):
             realized = passes.realize_sync()(program)
-            lowered = passes.lower_sync()(passes.optimize_sync()(passes.insert_sync()(program)))
-        for prog in (realized, lowered):
-            fn = next(f for f in prog.functions.values() if "hpgemm_hpgemm" in f.name)
-            assert fn.attrs.get("pypto_autosync") is True
-            refusals = str(fn.attrs.get("autosync_child_refusals", ""))
-            assert "kb__idx_v0" not in refusals
-            assert "n_col" not in refusals
-            if disjoint_gm:
-                assert fn.attrs.get("autosync_retained_child_count") is None
-                assert "autosync_analysis_policy" not in fn.attrs
-            else:
-                assert fn.attrs.get("autosync_retained_child_count") == 1
+            logical = passes.optimize_sync()(passes.insert_sync()(program))
+            lowered = passes.lower_sync()(ir.deserialize(ir.serialize(logical)))
+            report = testing.audit_ordinary_sync(program, name, bind_physical=True)
+        assert report["attempts"][-1]["candidate"] == "exact geometry"
+        assert report["attempts"][-1]["stage"] == "ready"
+        ir.assert_structural_equal(realized[name], lowered[name])
+        fn = realized[name]
+        assert fn.attrs.get("pypto_autosync") is True
+        assert "autosync_fallback_reason" not in fn.attrs
+        assert "autosync_retained_child_count" not in fn.attrs
 
 
 def test_shenggan_4k_swizzle_exact_and_double_buffer_child_ids(tmp_path):
@@ -1283,9 +1282,16 @@ def test_shenggan_4k_swizzle_exact_and_double_buffer_child_ids(tmp_path):
         autosync_disjoint_gm=False,
     ):
         realized_m1 = passes.realize_sync()(program)
+        logical_m1 = passes.optimize_sync()(passes.insert_sync()(program))
+        lowered_m1 = passes.lower_sync()(ir.deserialize(ir.serialize(logical_m1)))
     fn_m1 = next(f for f in realized_m1.functions.values() if "hpgemm_hpgemm" in f.name)
+    ir.assert_structural_equal(fn_m1, lowered_m1[fn_m1.name])
     text_m1 = str(fn_m1)
+    assert fn_m1.attrs["pypto_autosync"] is True
+    assert logical_m1[fn_m1.name].attrs["autosync_retained_child_count"] == 1
     assert fn_m1.attrs.get("autosync_retained_child_count") == 1
+    refusals = str(fn_m1.attrs.get("autosync_child_refusals", ""))
+    assert "kb__idx_v0" not in refusals and "n_col" not in refusals
     assert "kb__idx_v0 % 15" not in text_m1
     assert "MTE2, dst_pipe=pl.PipeType.MTE1, event_id=5" not in text_m1
     assert "MTE2, dst_pipe=pl.PipeType.MTE1, event_id=6" not in text_m1

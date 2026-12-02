@@ -66,7 +66,7 @@ LoweredLogicalSync LowerStructuredLogicalSync(
     std::optional<std::pair<int64_t, int64_t>> blocks = std::nullopt, const SyncSchedulePolicy& policy = {},
     SyncExternalPolicy external_policy = SyncExternalPolicy::Geometry,
     std::optional<int64_t> launch_count = std::nullopt, const SyncNativeReservations& extra_reservations = {},
-    bool dry_run_only = false);
+    bool dry_run_only = false, bool retained_vector_child = false);
 // Freeze or rebind the actual finite commands without reassigning IDs.
 // Rebind checks the original function and target and then independently
 // validates the selected uses, barriers, reservations and event lifetime.
@@ -79,6 +79,9 @@ PhysicalSyncRealization EmitFiniteLogicalSyncPlan(const FunctionPtr& owner, cons
 // The finite adapter keeps actual command cuts and has no payload families;
 // canonical structured transport certifies and retains direct-cut families.
 // complete_invocation is reserved for callers that add the terminal drain.
+// retained_vector_child is set by the closed parent after rebinding a child to
+// its original scope. It enables MTE2 barriers for flat token families with
+// an exact-prefix proof.
 LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::string& target,
                                     const std::optional<std::vector<int>>& eligible_ids,
                                     const SyncParameterBounds& parameters = {},
@@ -87,6 +90,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                     SyncExternalPolicy external_policy = SyncExternalPolicy::Geometry,
                                     std::optional<int64_t> launch_count = std::nullopt,
                                     const SyncNativeReservations& extra_reservations = {},
-                                    bool dry_run_only = false, bool complete_invocation = false);
+                                    bool dry_run_only = false, bool complete_invocation = false,
+                                    bool retained_vector_child = false);
 }  // namespace pypto::ir::sync
 #endif  // SRC_IR_TRANSFORMS_UTILS_TOKEN_SYNC_LOWERING_H_

@@ -387,9 +387,14 @@ class Allocator {
       const auto [src, dst] = SyncFamilyPipes(input_, f);
       if (src != dst) continue;
       CHECK(dst != PipeType::S) << "Scalar barriers are forbidden; require qualified native scalar order";
-      CHECK((dst == PipeType::M || dst == PipeType::V || order_.allow_transfer_barriers) &&
+      const bool retained_mte2 = dst == PipeType::MTE2 && order_.retained_mte2_barrier;
+      CHECK((dst == PipeType::M || dst == PipeType::V || order_.allow_transfer_barriers || retained_mte2) &&
             RequireLocalSyncBarrier(dst, input_.owner->func_type_))
           << "Unavailable same-pipe barrier mechanism";
+      if (retained_mte2) {
+        CHECK(order_.retained_mte2_barrier(f))
+            << "Retained MTE2 barrier would complete a later issue than the recorded prefix";
+      }
       // The barrier at the consumer completes the pipe through the producer.
       // A scoped protocol checked every translated pair in its original frames.
       if (input_.region_tree) {

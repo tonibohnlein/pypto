@@ -111,9 +111,14 @@ def test_public_retained_child_pipeline_and_cpp_preserve_actual_commands(tmp_pat
     with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
         logical_program = passes.insert_sync(accepted_children=children)(program)
         optimized = passes.optimize_sync()(logical_program)
-    # Actual-token lowering does not rely on the producer policy or its owner.
+    # The serialized tokens retain the requirement, and a fresh lowerer
+    # still needs the invocation's disjoint-GM contract.
+    restored = ir.deserialize(ir.serialize(optimized))
     with passes.PassContext([]):
-        physical_program = passes.lower_sync()(optimized)
+        with pytest.raises(ValueError, match="original caller-proved GM separation"):
+            passes.lower_sync()(restored)
+    with passes.PassContext([], autosync_disjoint_gm=True):
+        physical_program = passes.lower_sync()(restored)
     logical = next(iter(logical_program.functions.values()))
     physical = next(iter(physical_program.functions.values()))
     assert ir.serialize(program) == before
