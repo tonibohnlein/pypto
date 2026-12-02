@@ -2,13 +2,28 @@
  * Copyright (c) PyPTO Contributors.
  * Licensed under the CANN Open Software License Agreement Version 2.0.
  */
-#include <pto/pto-inst.hpp>
+#include <cstdint>
 
-#ifdef CAL_GENERATED_EXPLICIT
+#if defined(__DAV_VEC__) || defined(__DAV_CUBE__)
+#include <pto/pto-inst.hpp>
+#endif
+
+#if defined(CAL_GENERATED_EXPLICIT) && defined(__DAV_VEC__)
 #include "generated_names.inc"
 #include "generated_probe.inc"
 #endif
 
+namespace {
+#if CAL_BF16
+using Elem = bfloat16_t;
+#else
+using Elem = half;
+#endif
+
+enum Route { Direct, Plain, Padded };
+
+// BiSheng also compiles the launch stubs in a host pass without PTO tile instructions.
+#if defined(__DAV_VEC__) || defined(__DAV_CUBE__)
 using pto::BLayout;
 using pto::CompactMode;
 using pto::Direction;
@@ -17,7 +32,6 @@ using pto::Layout;
 using pto::PadValue;
 using pto::Shape;
 using pto::SLayout;
-using pto::Stride;
 using pto::TASSIGN;
 using pto::TFREE;
 using pto::Tile;
@@ -35,7 +49,6 @@ using pto::TPOP;
 using pto::TPUSH;
 using pto::TSTORE;
 
-namespace {
 constexpr int kRows = CAL_ROWS;
 constexpr int kCols = CAL_COLS;
 #ifdef CAL_MAT_BASE
@@ -56,18 +69,12 @@ constexpr int kRawRows = kMatrixElems / 16 + 2 * kGuardRows;
 constexpr int kRawElems = kRawRows * 16;
 constexpr int kSlotBytes = kRawElems * 2;
 
-#if CAL_BF16
-using Elem = bfloat16_t;
-#else
-using Elem = half;
-#endif
-
 template <int Rows, int Cols>
-using GlobalND = GlobalTensor<Elem, Shape<1, 1, 1, Rows, Cols>, Stride<1, 1, 1, Cols, 1>>;
+using GlobalND = GlobalTensor<Elem, Shape<1, 1, 1, Rows, Cols>, pto::Stride<1, 1, 1, Cols, 1>>;
 
 template <int Rows, int Cols>
 using GlobalNZ = GlobalTensor<Elem, Shape<1, Cols / 16, Rows / 16, 16, 16>,
-                              Stride<Rows * Cols, Rows * 16, 256, 16, 1>, Layout::NZ>;
+                              pto::Stride<Rows * Cols, Rows * 16, 256, 16, 1>, Layout::NZ>;
 
 template <int Rows, int Cols>
 using Mat = Tile<TileType::Mat, Elem, Rows, Cols, BLayout::ColMajor, Rows, Cols, SLayout::RowMajor, 512>;
@@ -75,12 +82,11 @@ using Mat = Tile<TileType::Mat, Elem, Rows, Cols, BLayout::ColMajor, Rows, Cols,
 template <int Rows, int Cols>
 using Vec = Tile<TileType::Vec, Elem, Rows, Cols, BLayout::RowMajor, Rows, Cols>;
 
-using Output = GlobalTensor<float, Shape<1, 1, 1, kRows, kCols>, Stride<1, 1, 1, kCols, 1>>;
+using Output = GlobalTensor<float, Shape<1, 1, 1, kRows, kCols>, pto::Stride<1, 1, 1, kCols, 1>>;
 // Keep distinct slots live throughout one fanout. Each slot reserves physical
 // guards on both sides of the Mat tile and uses the guarded pitch on both cores.
 using Fifo = TPipe<kReady, Direction::DIR_V2C, kSlotBytes, 4, 4, true>;
 constexpr auto kNoSplit = TileSplitAxis::TILE_NO_SPLIT;
-enum Route { Direct, Plain, Padded };
 enum Mode { Full, Transfer, Repack, Baseline, Wrap };
 
 template <Route route>
@@ -327,14 +333,20 @@ AICORE inline void cubeConsume(__gm__ Elem* identity, __gm__ Elem* initial, __gm
   }
 }
 #endif
+#endif  // defined(__DAV_VEC__) || defined(__DAV_CUBE__)
 }  // namespace
 
 #if defined(__DAV_CUBE__)
-#define ARM_BODY(route, fifo)                        \
-  set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT)); \
-  cubeConsume<fifo>(identity, initial, out, fanout, mode, verify)
+#define ARM_BODY(route, fifo)                                      \
+  set_atomic_none();                                               \
+  set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));               \
+  cubeConsume<fifo>(identity, initial, out, fanout, mode, verify); \
+  pipe_barrier(PIPE_ALL)
 #elif defined(__DAV_VEC__)
-#define ARM_BODY(route, fifo) vecToMat<route, fifo>(src, prepacked, raw, fanout, mode, verify)
+#define ARM_BODY(route, fifo)                                       \
+  set_atomic_none();                                                \
+  vecToMat<route, fifo>(src, prepacked, raw, fanout, mode, verify); \
+  pipe_barrier(PIPE_ALL)
 #else
 #define ARM_BODY(route, fifo)
 #endif
@@ -343,9 +355,7 @@ AICORE inline void cubeConsume(__gm__ Elem* identity, __gm__ Elem* initial, __gm
   extern "C" __global__ __aicore__ void name(__gm__ Elem* src, __gm__ Elem* prepacked,                       \
                                              __gm__ Elem* identity, __gm__ Elem* initial, __gm__ float* out, \
                                              __gm__ Elem* raw, int fanout, int mode, int verify) {           \
-    set_atomic_none();                                                                                       \
     ARM_BODY(route, fifo);                                                                                   \
-    pipe_barrier(PIPE_ALL);                                                                                  \
   }
 
 #if CAL_COLS == 16
