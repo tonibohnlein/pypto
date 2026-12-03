@@ -32,6 +32,9 @@ AUTOSYNC_WHOLE_MODULE_ATTR = "autosync_whole_module"
 # Whole-kernel delegation reason recorded by RealizeSync (str).
 AUTOSYNC_FALLBACK_REASON_ATTR = "autosync_fallback_reason"
 
+# Caller bounds, alignment, and row coverage retained by staged InsertSync.
+AUTOSYNC_REQUIRED_INVOCATION_FACTS_ATTR = "autosync_required_dma_offset_facts"
+
 
 # Selector refusal and producer diagnostics; never authorize synchronization.
 BUFFER_ADMISSION_VERSION_ATTR = "buffer_admission_version"
@@ -94,6 +97,7 @@ __all__ = [
     "AUTOSYNC_ACCESS_PRECISION_ATTR",
     "AUTOSYNC_ANALYSIS_POLICY_ATTR",
     "AUTOSYNC_REALIZATION_ORDER_ATTR",
+    "AUTOSYNC_REQUIRED_INVOCATION_FACTS_ATTR",
     "BUFFER_ADMISSION_LOCATION_ATTR",
     "BUFFER_ADMISSION_OPERATION_ATTR",
     "BUFFER_ADMISSION_PROPERTY_ATTR",

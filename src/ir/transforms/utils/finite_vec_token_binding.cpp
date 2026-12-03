@@ -11,7 +11,8 @@
 
 // Bounded interpretation of actual tokens over their original activation
 // domains. Allocation and resource checking are supplied by FiniteLowering;
-// command-site specialization is verified by replay before publication.
+// command-site specialization is checked for lexical scope and replayed
+// before publication.
 #include "src/ir/transforms/utils/finite_vec_token_binding.h"
 
 #include <algorithm>
@@ -149,16 +150,6 @@ class Control final : public IRVisitor {
     return value ? std::optional<bool>(value->value_) : std::nullopt;
   }
 
-  void RequireAvailableAtCut(const StmtPtr& statement, const ExprPtr& condition) const {
-    if (!scalar_scans) return;
-    const auto& ready = cut_ready_.at(statement.get());
-    CheckSyncScalarReadiness(condition, [&](const auto& var) {
-      CHECK_SPAN(ready.count(var.get()), statement->span_)
-          << "Finite scan event selector is unavailable at its source cut: " << var->name_hint_;
-      return true;
-    });
-  }
-
   bool Taken(const ExprPtr& condition, const ValueMap& values, size_t mask, size_t& work) const {
     Debit(work);
     if (const auto literal = As<ConstBool>(condition)) {
@@ -243,7 +234,6 @@ class Control final : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& statement) override {
     if (IsToken(statement->var_)) {
       if (scalar_scans) {
-        CaptureReadiness(statement);
         ready_.insert(statement->var_.get());
       }
       return;
@@ -280,10 +270,7 @@ class Control final : public IRVisitor {
   void VisitStmt_(const EvalStmtPtr& statement) override {
     const auto call = As<Call>(statement->expr_);
     CHECK(call) << "Finite tokens require original direct operations";
-    if (!IsOp(call, "sync.wait")) {
-      PureOperands(call);
-    } else if (scalar_scans) {
-      CaptureReadiness(statement);
+    if (!IsOp(call, "sync.wait") || scalar_scans) {
       PureOperands(call);
     }
   }
@@ -385,17 +372,9 @@ class Control final : public IRVisitor {
   std::map<const Expr*, ExprPtr> scalar_definitions_;
   std::set<const Var*> active_coordinates_;
   std::set<const Var*> ready_;
-  std::map<const Stmt*, std::set<const Var*>> cut_ready_;
-  size_t readiness_work_ = 0;
   size_t active_rows_depth_ = 0;
   size_t depth_ = 0;
   size_t scalar_work_ = 0;
-
-  void CaptureReadiness(const StmtPtr& statement) {
-    readiness_work_ += ready_.size();
-    CHECK(readiness_work_ <= kTraceLimit) << "Finite scalar scan cut readiness exceeds its proof budget";
-    cut_ready_.emplace(statement.get(), ready_);
-  }
 
   bool HasNativePayload(const StmtPtr& statement) const {
     if (!statement) return false;
@@ -1270,6 +1249,7 @@ void TryLoopEventBoundary(PhysicalSyncRealization& incumbent, const Control& con
   }
   auto trial = MutableCopy(incumbent.function);
   trial->body_ = PrimeAndDrainLoopEvent(*best, external_id).VisitStmt(trial->body_);
+  RequireFiniteVecGuardScope(trial);
   size_t work = 0;
   bool exercised = false;
   for (const auto& [activation, expected] : proof) {
@@ -1488,12 +1468,11 @@ class Emit final : public SyncStatementMutator {
         domain.second = control_.active_rows->count - 1;
       }
     }
-    return EmitVariants(placement.variants, block, domain, loop, span, placement.cut);
+    return EmitVariants(placement.variants, block, domain, loop, span);
   }
 
   StmtPtr EmitVariants(const std::map<Commands, FiniteVecActivationVisits>& variants_by_script,
-                       const ExprPtr& block, Interval domain, const ForStmtPtr& loop, const Span& span,
-                       const StmtPtr& cut = {}) {
+                       const ExprPtr& block, Interval domain, const ForStmtPtr& loop, const Span& span) {
     FiniteVecActivationVisits active;
     for (const auto& [commands, variants] : variants_by_script) {
       for (const auto& [activation, visits] : variants) {
@@ -1523,7 +1502,6 @@ class Emit final : public SyncStatementMutator {
       auto sequence = SeqStmts::Flatten(body, span);
       if (const auto condition = FiniteVecActivationGuard(block, domain, control_.predicates, loop, variants,
                                                           active, span, guard_budget_)) {
-        control_.RequireAvailableAtCut(cut, condition);
         sequence = std::make_shared<IfStmt>(condition, sequence, std::nullopt, std::vector<VarPtr>{}, span);
       }
       commands.push_back(sequence);
@@ -1646,6 +1624,7 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
     physical->body_ = HoistScanEntryCommands(target).VisitStmt(physical->body_);
   }
   emitter.result.function = FoldEquivalentSyncBranches(physical, target, &emitter.result);
+  RequireFiniteVecGuardScope(emitter.result.function);
   // Re-read the emitted guards; exact equality with the allocated tape
   // preserves both the actual token cuts and the allocator's reuse proof.
   for (const auto& [activation, expected] : proof) {

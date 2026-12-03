@@ -23,8 +23,10 @@
 
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/verifier/verifier.h"
 
 namespace pypto::ir::sync {
 namespace {
@@ -208,6 +210,18 @@ ExprPtr FiniteVecActivationGuard(const ExprPtr& block, std::pair<int64_t, int64_
     choice = Boolean(choice, guard, false, span);
   }
   return choice;
+}
+
+void RequireFiniteVecGuardScope(const FunctionPtr& function) {
+  const auto program =
+      std::make_shared<Program>(std::vector<FunctionPtr>{function}, function->name_, function->span_);
+  std::vector<Diagnostic> diagnostics;
+  CreateLexicalUseAfterDefPropertyVerifier()->Verify(program, diagnostics);
+  if (!diagnostics.empty()) {
+    const auto& diagnostic = diagnostics.front();
+    CHECK_SPAN(false, diagnostic.span)
+        << "Finite Vec guard operands must be available at the command cut: " << diagnostic.message;
+  }
 }
 
 }  // namespace pypto::ir::sync

@@ -13,9 +13,10 @@ from itertools import combinations
 
 import pytest
 from pypto import ir, passes, testing
+from pypto import language as pl
 from pypto.ir.op import sync
 
-from .sync_control_metrics import expression_nodes, statements, trace_control
+from .sync_control_metrics import expression_nodes, statements, static_control, trace_control
 from .sync_logical_oracle import value
 from .test_compact_sync_analysis import placed_tile
 from .test_runtime_valid_broadcast import ActiveRows
@@ -266,6 +267,76 @@ def test_captured_activation_reduces_only_redundant_mask_bits():
         assert zero.trace == positive.trace
 
 
+@pytest.mark.parametrize("loop_op", ["buffer.full", "buffer.load"])
+@pytest.mark.parametrize("read_before_loop", [False, True], ids=["late-read", "early-read"])
+def test_finite_vec_guard_operands_must_dominate_command_cut(loop_op, read_before_loop):
+    span = ir.Span.unknown()
+    index, fp32 = ir.DataType.INDEX, ir.DataType.FP32
+    zero, one, three = [ir.ConstInt(n, index, span) for n in (0, 1, 3)]
+    offset = ir.MakeTuple([zero, zero], span)
+    size = ir.MakeTuple([one, ir.ConstInt(8, index, span)], span)
+    source = ir.Var("source", ir.TensorType([1, 8], fp32), span)
+    tile_type = ir.BufferType([1, 8], fp32, ir.MemorySpace.Vec)
+    scalar_tile, alloc_scalar = placed_tile("scalar_tile", tile_type, 0, span)
+    work_tile, alloc_work = placed_tile("work_tile", tile_type, 32, span)
+    scalar = ir.Var("scalar", ir.ScalarType(fp32), span)
+    visit = ir.Var("visit", ir.ScalarType(index), span)
+
+    def payload(name, args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), args, ir.VoidType(), span), span)
+
+    def load(tile):
+        return payload("buffer.load", [source, offset, size, tile])
+
+    fill = payload("buffer.full", [ir.ConstFloat(1.0, fp32, span), work_tile])
+    action_args = fill.expr.args if loop_op == "buffer.full" else [source, offset, size, work_tile]
+    loop_body = ir.SeqStmts([payload(loop_op, action_args), ir.YieldStmt([], span)], span)
+    loop = ir.ForStmt(visit, zero, three, one, [], loop_body, [], span)
+    read = ir.AssignStmt(
+        scalar, ir.Call(ir.get_op("buffer.read"), [scalar_tile, offset], scalar.type, span), span
+    )
+    condition = ir.Gt(scalar, ir.ConstFloat(0.0, fp32, span), ir.DataType.BOOL, span)
+    branch = ir.IfStmt(condition, payload(loop_op, action_args), None, [], span)
+    middle = [read, loop] if read_before_loop else [loop, read]
+    body = ir.SeqStmts(
+        [alloc_scalar, alloc_work, load(scalar_tile), fill, *middle, branch, ir.ReturnStmt([], span)], span
+    )
+    worker = ir.Function(
+        "worker", [source], [], body, span, ir.FunctionType.AIV, ir_stage=ir.FunctionIRStage.Buffer
+    )
+    program = ir.Program([worker], "FiniteGuardScope", span)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.UseAfterDef)
+
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        inserted = passes.insert_sync()(program)
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+
+    assert not passes.PropertyVerifierRegistry.verify(properties, inserted)
+    physical = ir.Program([audit["function"]], "FiniteGuardScope", span)
+    assert not passes.PropertyVerifierRegistry.verify(properties, physical)
+    attempt = next(item for item in audit["attempts"] if item["candidate"] == "exact finite Vec")
+    if read_before_loop:
+        assert attempt["stage"] == "ready", audit["attempts"]
+        assert audit["attempts"][-1]["candidate"] == "exact finite Vec"
+        assert inserted.get_function("worker").attrs["autosync_analysis_policy"] == "exact_finite_vec"
+        logical = attempt["logical"]
+        (logical_loop,) = (stmt for stmt in statements(logical.body) if isinstance(stmt, ir.ForStmt))
+        assert any(
+            node.same_as(scalar)
+            for stmt in statements(logical_loop.body)
+            if isinstance(stmt, ir.IfStmt)
+            for node in expression_nodes(stmt.condition)
+        )
+        counts = static_control(audit["function"])
+        assert counts["system.set_flag"] > 0 and counts["system.wait_flag"] > 0
+    else:
+        assert attempt["stage"] == "logical export"
+        assert "guard operands must be available at the command cut" in attempt["reason"]
+        assert attempt["logical"] is None
+        assert audit["attempts"][-1]["candidate"] == "regional prefixes"
+
+
 def test_possible_store_to_next_load_requires_fallback():
     with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
         audit = testing.audit_ordinary_sync(finite_vec(separate_output=True), "worker", bind_physical=True)
@@ -294,7 +365,7 @@ def test_exact_analysis_survives_physical_palette_refusal():
     assert finite["logical"].attrs["autosync_analysis_policy"] == "exact_finite_vec"
 
 
-def dispatch_fixture(worker, *, alias_output=False):
+def dispatch_fixture(worker, *, alias_output=False, active_rows=4):
     span = worker.span
     source_ty, weights_ty, output_ty = (param.type for param in worker.params[:3])
     source = ir.Var("source", source_ty, span)
@@ -306,7 +377,7 @@ def dispatch_fixture(worker, *, alias_output=False):
         return ir.AssignStmt(tensor, ir.Call(ir.get_op("tensor.create"), [shape], tensor.type, span), span)
 
     def launch(target):
-        params = [source, weights, target, ir.ConstInt(4, ir.DataType.INDEX, span)]
+        params = [source, weights, target, ir.ConstInt(active_rows, ir.DataType.INDEX, span)]
         return ir.EvalStmt(ir.Call(ir.GlobalVar(worker.name), params, ir.VoidType(), span), span)
 
     calls = [launch(output), *([launch(source)] if alias_output else [])]
@@ -321,24 +392,105 @@ def dispatch_fixture(worker, *, alias_output=False):
     return ir.Program([worker, driver], "CallerVec", span)
 
 
-def test_captured_exact_demand_revalidates_all_dispatch_origins():
+@pytest.mark.parametrize("disjoint", [False, True])
+@pytest.mark.parametrize("policy", ["exact", "conservative_prefix"])
+def test_captured_exact_demand_revalidates_all_dispatch_origins(disjoint, policy):
     worker = finite_vec(separate_output=True).get_function("worker")
-    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_policy=policy, autosync_disjoint_gm=disjoint
+    ):
         original = dispatch_fixture(worker)
-        audit = testing.audit_ordinary_sync(original, "worker")
+        audit = testing.audit_ordinary_sync(original, "worker", bind_physical=True)
         exact = audit["attempts"][-1]
         assert exact["candidate"] == "exact caller Vec"
         assert exact["stage"] == "ready"
         assert exact["mathematics"]["exact_order"]
-        saved = ir.deserialize(ir.serialize(passes.insert_sync()(original))).get_function("worker")
+        staged = ir.deserialize(ir.serialize(passes.insert_sync()(original)))
+        saved = staged.get_function("worker")
+        lowered = passes.lower_sync()(staged).get_function("worker")
+        ir.assert_structural_equal(lowered, audit["function"], enable_auto_mapping=True)
         # A new dispatch shares an input and output. Replaying a previously
         # recorded exact plan must not use its stale allocation certificate.
         with pytest.raises(ValueError, match="caller-proved GM separation"):
             passes.lower_sync()(dispatch_fixture(saved, alias_output=True))
+        with pytest.raises(ValueError, match="established caller range"):
+            passes.lower_sync()(dispatch_fixture(saved, active_rows=0))
         rejected = testing.audit_ordinary_sync(dispatch_fixture(worker, alias_output=True), "worker")
-        assert rejected["attempts"][-1]["candidate"] == "regional prefixes"
+        if policy == "conservative_prefix":
+            assert rejected["attempts"][-1]["candidate"] == "regional prefixes"
+        else:
+            assert rejected["function"] is None
         attempt = next(row for row in rejected["attempts"] if row["candidate"] == "exact caller Vec")
         assert "outside the mandatory/native closure" in attempt["reason"]
+
+
+def test_caller_row_bounds_are_available_without_using_gm_separation():
+    worker = finite_vec().get_function("worker")
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        program = dispatch_fixture(worker)
+        audit = testing.audit_ordinary_sync(program, "worker")
+        assert audit["attempts"][-1]["candidate"] == "exact finite Vec"
+        staged = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+        saved = staged.get_function("worker")
+        assert "autosync_required_isolated_gm_formals" not in saved.attrs
+        with pytest.raises(ValueError, match="established caller range"):
+            passes.lower_sync()(dispatch_fixture(saved, active_rows=0))
+
+
+@pytest.mark.parametrize("encoding", ["python", "msgpack"])
+def test_staged_buffer_round_trip_rechecks_the_rebuilt_caller(encoding):
+    worker = finite_vec(separate_output=True).get_function("worker")
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        source = dispatch_fixture(worker)
+        logical = passes.optimize_sync()(passes.insert_sync()(source))
+        leaf = ir.Program([logical.get_function(worker.name)], "StagedVecLeaf", worker.span)
+        if encoding == "python":
+            restored = pl.parse_program(leaf.as_python(format=False))
+        else:
+            restored = ir.deserialize(ir.serialize(leaf))
+        ir.assert_structural_equal(restored, leaf, enable_auto_mapping=True)
+
+        restored_worker = restored.get_function(worker.name)
+        restored_program = dispatch_fixture(restored_worker)
+        properties = passes.IRPropertySet()
+        for property_kind in (
+            passes.IRProperty.SSAForm,
+            passes.IRProperty.BufferIR,
+            passes.IRProperty.LogicalSyncValid,
+        ):
+            properties.insert(property_kind)
+        assert not passes.PropertyVerifierRegistry.verify(properties, restored_program)
+        physical = passes.lower_sync()(restored_program)
+        baseline = passes.lower_sync()(logical)
+        assert physical.get_function(worker.name).attrs["pypto_autosync"]
+        ir.assert_structural_equal(physical, baseline, enable_auto_mapping=True)
+        assert not passes.PropertyVerifierRegistry.verify(properties, physical)
+
+        with pytest.raises(ValueError, match="caller-proved GM separation"):
+            passes.lower_sync()(dispatch_fixture(restored_worker, alias_output=True))
+        with pytest.raises(ValueError, match="established caller range"):
+            passes.lower_sync()(dispatch_fixture(restored_worker, active_rows=0))
+
+
+@pytest.mark.parametrize("rows", [[[3, 0, 4], [3, 4, 4]], [[3, 4, 0]], [[9, 0, 4]], [[-2, 1, 2]]])
+def test_staged_lower_rejects_malformed_or_conflicting_invocation_facts(rows):
+    worker = finite_vec(separate_output=True).get_function("worker")
+    key = "autosync_required_dma_offset_facts"
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        logical = passes.insert_sync()(dispatch_fixture(worker)).get_function(worker.name)
+        malformed = ir.Function(
+            logical.name,
+            list(zip(logical.params, logical.param_directions, strict=True)),
+            logical.return_types,
+            logical.body,
+            logical.span,
+            logical.func_type,
+            attrs={**logical.attrs, key: rows},
+            ir_stage=logical.ir_stage,
+        )
+        relocated = dispatch_fixture(malformed)
+        with pytest.raises(ValueError, match="established caller range"):
+            passes.lower_sync()(ir.deserialize(ir.serialize(relocated)))
 
 
 def test_captured_vec_binding_consumes_serialized_logical_uses():

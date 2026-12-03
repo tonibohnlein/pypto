@@ -1229,6 +1229,12 @@ class TypeResolver:
         """
         func = call_node.func
         type_name = self._get_type_name(func)
+        if (
+            isinstance(func, ast.Attribute)
+            and ast.unparse(func.value) == "pypto.ir"
+            and func.attr in ("BufferType", "MultiBufferType", "VoidType")
+        ):
+            return self._resolve_placed_dump_type(call_node, func.attr)
 
         resolvers = {
             "Tensor": self._resolve_tensor_type,
@@ -1245,6 +1251,45 @@ class TypeResolver:
             span=self._get_span(call_node),
             hint="Use pl.Tensor[[shape], dtype], pl.Tile[[shape], dtype], or pl.Scalar[dtype]",
         )
+
+    def _resolve_placed_dump_type(self, call_node: ast.Call, type_name: str) -> ir.Type:
+        """Restore a placed descriptor using only its printed literal operands."""
+        enum_types = {
+            "pypto.ir.DataType": DataType,
+            "pypto.ir.MemorySpace": ir.MemorySpace,
+            "pypto.ir.TileLayout": ir.TileLayout,
+            "pypto.ir.PadValue": ir.PadValue,
+            "pypto.ir.CompactMode": ir.CompactMode,
+        }
+
+        def literal(node: ast.expr) -> Any:
+            if isinstance(node, ast.Attribute) and (kind := enum_types.get(ast.unparse(node.value))):
+                value = getattr(kind, node.attr, None)
+                if isinstance(value, kind):
+                    return value
+            return ast.literal_eval(node)
+
+        span = self._get_span(call_node)
+        try:
+            if type_name == "VoidType" and not call_node.args and not call_node.keywords:
+                return ir.VoidType()
+            if type_name == "MultiBufferType" and len(call_node.args) == 2 and not call_node.keywords:
+                element = self.resolve_type(call_node.args[0])
+                slots = literal(call_node.args[1])
+                if isinstance(element, ir.BufferType) and type(slots) is int:
+                    return ir.MultiBufferType(element, slots)
+            if type_name == "BufferType" and len(call_node.args) == 3:
+                allowed = {"valid_shape", "blayout", "slayout", "fractal", "pad", "compact"}
+                kwargs: dict[str, Any] = {}
+                for keyword in call_node.keywords:
+                    if keyword.arg is None or keyword.arg not in allowed or keyword.arg in kwargs:
+                        raise ValueError("invalid BufferType keyword")
+                    kwargs[keyword.arg] = literal(keyword.value)
+                shape, dtype, space = [literal(arg) for arg in call_node.args]
+                return ir.BufferType(shape, dtype, space, **kwargs)
+        except (TypeError, ValueError) as exc:
+            raise ParserTypeError(f"Invalid printed {type_name}: {exc}", span=span) from exc
+        raise ParserTypeError(f"Invalid printed {type_name}", span=span)
 
     def _resolve_tensor_type(self, call_node: ast.Call) -> ir.TensorType:
         """Resolve pl.Tensor((shape), dtype) annotation (legacy)."""

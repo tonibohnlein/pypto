@@ -841,7 +841,8 @@ FunctionPtr RebindGuardedSyncPlan(const ScopedSyncProtocol& protocol, const std:
   CHECK(reader.Read() &&
         VerifyGuardedSyncTape(protocol, resources.resources, restricted, reader.tape) == true)
       << "Guarded physical plan fails original-cut or event replay";
-  return FoldEquivalentSyncBranches(InstallRecipes(recipes).VisitFunction(protocol.Input().owner), target);
+  return FoldEquivalentSyncBranches(InstallRecipes(recipes).VisitFunction(protocol.Input().owner), target,
+                                    nullptr, /*final_encoding=*/true);
 }
 
 }  // namespace pypto::ir::sync

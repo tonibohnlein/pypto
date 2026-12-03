@@ -58,7 +58,9 @@ def test_row_major_external_accesses_and_retained_order(count, visits):
 
 
 def test_injective_output_export_refuses_a_possible_alias_reader():
-    with pytest.raises(ValueError, match="External output ownership requires one complete write family and no other accesses"):
+    with pytest.raises(
+        ValueError, match="External output ownership requires one complete write family and no other accesses"
+    ):
         testing.analyze_placed_sync(nested_matrix_fixture(2, visits=3, tile_columns=2), False)
 
 
@@ -219,10 +221,12 @@ def with_unbounded_dma_coordinate(
     )
 
 
-def realize_exact_projection(function: ir.Function, *, disjoint: bool, split_passes: bool) -> ir.Function:
+def realize_exact_projection(
+    function: ir.Function, *, disjoint: bool, split_passes: bool, policy: str = "conservative_prefix"
+) -> ir.Function:
     program = ir.Program([function], "DisjointReadOnlyProjection", function.span)
     with passes.PassContext(
-        [], enable_pypto_autosync=True, autosync_policy="conservative_prefix", autosync_disjoint_gm=disjoint
+        [], enable_pypto_autosync=True, autosync_policy=policy, autosync_disjoint_gm=disjoint
     ):
         if split_passes:
             result = passes.lower_sync()(passes.optimize_sync()(passes.insert_sync()(program)))
@@ -232,12 +236,13 @@ def realize_exact_projection(function: ir.Function, *, disjoint: bool, split_pas
 
 
 @pytest.mark.parametrize("split_passes", [False, True])
-def test_disjoint_readonly_projection_keeps_original_unbounded_coordinates(split_passes):
+@pytest.mark.parametrize("policy", ["exact", "conservative_prefix"])
+def test_disjoint_readonly_projection_keeps_original_unbounded_coordinates(split_passes, policy):
     original = with_unbounded_dma_coordinate()
     before = ir.serialize(original)
     with pytest.raises(ValueError, match="caller range"):
         testing.analyze_placed_sync(original, True)
-    physical = realize_exact_projection(original, disjoint=True, split_passes=split_passes)
+    physical = realize_exact_projection(original, disjoint=True, split_passes=split_passes, policy=policy)
     assert physical.attrs["pypto_autosync"]
     assert "autosync_analysis_policy" not in physical.attrs
     assert ir.serialize(original) == before

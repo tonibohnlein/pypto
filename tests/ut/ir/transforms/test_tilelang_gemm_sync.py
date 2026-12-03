@@ -1647,8 +1647,26 @@ def test_tilelang_lookahead_acquires_only_previous_output_at_first_overwrite(com
     assert aic_function(realized).attrs[PYPTO_AUTOSYNC_ATTR]
     text = str(logical)
     assert text.count("pl.sync.record(pipe=pl.PipeType.FIX)") == 1
-    assert "if wave != 0:" in text
-    assert text.index("if wave != 0:") < text.index("pl.buffer.matmul(") < text.index("pl.buffer.matmul_acc(")
+    body = list(walk_stmts(logical.body))
+    guarded_release = next(
+        i
+        for i, stmt in enumerate(body)
+        if isinstance(stmt, ir.IfStmt)
+        and isinstance(stmt.condition, ir.Ne)
+        and isinstance(stmt.condition.left, ir.Var)
+        and stmt.condition.left.name_hint == "wave"
+        and isinstance(stmt.condition.right, ir.ConstInt)
+        and stmt.condition.right.value == 0
+    )
+    matmuls = [
+        (i, stmt.expr.op.name)
+        for i, stmt in enumerate(body)
+        if isinstance(stmt, ir.EvalStmt)
+        and isinstance(stmt.expr, ir.Call)
+        and stmt.expr.op.name in (opname("buffer.matmul"), opname("buffer.matmul_acc"))
+    ]
+    assert guarded_release < matmuls[0][0]
+    assert [op for _, op in matmuls[:2]] == [opname("buffer.matmul"), opname("buffer.matmul_acc")]
 
     # Import an independent IR instance before either standalone pass.
     with passes.PassContext([], **options):
@@ -1830,7 +1848,8 @@ def test_tilelang_jit_gemm_suite_across_four_modes(
         assert "% 15" not in str(fn)
 
         if mode_name == "M1_prefix_safe":
-            assert fn.attrs.get("autosync_retained_child_count") == spec.get("m1_retained", spec["m1_children"])
+            expected_children = spec.get("m1_retained", spec["m1_children"])
+            assert fn.attrs.get("autosync_retained_child_count") == expected_children
             assert (metrics["set_flag"], metrics["wait_flag"]) == spec["m1_sw"]
             assert metrics["event_id_count"] <= spec["m1_max_ids"]
         elif spec["m2_route"] == "whole-exact":

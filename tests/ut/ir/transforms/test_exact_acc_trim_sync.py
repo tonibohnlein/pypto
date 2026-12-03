@@ -12,6 +12,7 @@
 
 import pytest
 from pypto import ir, passes, testing
+from pypto import language as pl
 
 from .test_conservative_sync_children import resident_child_fixture
 
@@ -217,7 +218,8 @@ def test_acc_trim_declines_unproved_conflicts(arguments, reason):
     assert reason in attempt["reason"]
 
 
-def test_staged_lower_rechecks_original_output_coverage():
+@pytest.mark.parametrize("encoding", ["python", "msgpack"])
+def test_staged_lower_rechecks_original_output_coverage(encoding):
     program = trim_program(correlated=True)
     with passes.PassContext(
         [],
@@ -228,12 +230,24 @@ def test_staged_lower_rechecks_original_output_coverage():
     ):
         logical = passes.insert_sync()(program)
         bad = trim_program(correlated=True, bad_call=True)
-        changed = ir.Program(
-            [logical.get_function("worker"), logical.get_function("dispatch"), bad.get_function("host")],
+        placed = ir.Program([logical.get_function("worker")], "StagedAcc", program.span)
+        if encoding == "python":
+            restored = pl.parse_program(placed.as_python(format=False))
+        else:
+            restored = ir.deserialize(ir.serialize(placed))
+        ir.assert_structural_equal(restored, placed, enable_auto_mapping=True)
+        worker = restored.get_function("worker")
+        good = ir.Program(
+            [worker, logical.get_function("dispatch"), logical.get_function("host")],
             logical.name,
             logical.span,
         )
-        bound = passes.lower_sync()(logical)
+        changed = ir.Program(
+            [worker, logical.get_function("dispatch"), bad.get_function("host")],
+            logical.name,
+            logical.span,
+        )
+        bound = passes.lower_sync()(good)
         assert bound.get_function("worker").attrs["pypto_autosync"]
         with pytest.raises(Exception, match="GM row coverage used by InsertSync"):
             passes.lower_sync()(changed)

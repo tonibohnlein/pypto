@@ -480,7 +480,10 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   // recorded Call. Type expressions use a separate printer and keep their DSL
   // spelling, as do Inline/InCore functions whose parser does not fold reads.
   const bool dimension_call = orchestration_function_ && IsOp(op, "tensor.dim");
-  if (!storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call &&
+  // Internal Buffer operators carry placed types and result-less writes.
+  // Restore their registered operation and recorded type without DSL inference.
+  const bool buffer_call = op->op_->name_.rfind("buffer.", 0) == 0 && !As<GlobalVar>(op->op_);
+  if (!storage_call && !folded_flag && !dimension_call && !buffer_call &&
       (!distributed_type || (comm_domain_depth_ == 0 && !distributed_type->window_buffer_.has_value()))) {
     PrintCall(op);
     return;

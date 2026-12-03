@@ -620,23 +620,28 @@ class ControlFlowParser:
         return init_values
 
     @classmethod
-    def find_first_bare_yield(cls, stmts: list[ast.stmt]) -> ast.Expr | None:
-        """First bare `pl.yield_(...)` expression-statement in `stmts`, or None.
+    def find_first_bare_yield(cls, stmts: list[ast.stmt], *, in_branch: bool = False) -> ast.Expr | None:
+        """First bare yield that may attempt to supply the enclosing loop's results.
 
-        Recurses into `if/else` branches and `with` bodies at the same scope
-        (e.g. `with pl.at(...): pl.yield_(...)` inside a loop body). Does NOT
-        descend into nested For/While bodies — yields inside an inner loop
-        bind to that inner loop's return_vars, not the outer one.
+        An empty yield inside an if arm terminates that result-free arm. With
+        bodies preserve the current scope. Nested loops bind their own yields.
         """
         for s in stmts:
-            if isinstance(s, ast.Expr) and is_dsl_call(s, "yield_"):
+            if (
+                isinstance(s, ast.Expr)
+                and isinstance(s.value, ast.Call)
+                and is_dsl_call(s, "yield_")
+                and (not in_branch or s.value.args or s.value.keywords)
+            ):
                 return s
             if isinstance(s, ast.If):
-                found = cls.find_first_bare_yield(s.body) or cls.find_first_bare_yield(s.orelse)
+                found = cls.find_first_bare_yield(s.body, in_branch=True) or cls.find_first_bare_yield(
+                    s.orelse, in_branch=True
+                )
                 if found is not None:
                     return found
             elif isinstance(s, ast.With):
-                found = cls.find_first_bare_yield(s.body)
+                found = cls.find_first_bare_yield(s.body, in_branch=in_branch)
                 if found is not None:
                     return found
         return None

@@ -359,8 +359,8 @@ class RootInventory final : public IRVisitor {
     }
   }
 
-  void RetainIsolatedFresh(const FunctionPtr& launch, const std::set<size_t>& ordinary,
-                           std::set<size_t>& isolated, bool allow_alternatives = false) const {
+  void RetainIsolated(const FunctionPtr& launch, const std::set<size_t>& ordinary, std::set<size_t>& isolated,
+                      bool allow_alternatives = false, bool disjoint_formals = false) const {
     const auto found = calls_.find(launch->name_);
     if (found == calls_.end()) {
       isolated.clear();
@@ -371,22 +371,22 @@ class RootInventory final : public IRVisitor {
         isolated.clear();
         return;
       }
-      std::unordered_map<const Var*, size_t> first_fresh;
+      std::unordered_map<const Expr*, size_t> first_formal;
       for (const auto formal : ordinary) {
         const auto& actual = StorageAlternativesOf(site.arguments.at(formal).value);
         // An opaque actual could itself be a view of any fresh allocation at this site.
         const bool singleton = actual.roots.size() == 1;
-        if (actual.unknown || (!allow_alternatives && !singleton)) {
+        if (actual.unknown || actual.roots.empty() || (!allow_alternatives && !singleton)) {
           isolated.clear();
           return;
         }
         for (const auto& origin : actual.roots) {
-          if (origin.kind != OriginKind::Fresh) {
+          if (origin.kind != OriginKind::Fresh && !disjoint_formals) {
             isolated.erase(formal);
             continue;
           }
-          const auto [prior, unique] = first_fresh.emplace(origin.root, formal);
-          if (!unique) {
+          const auto [prior, unique] = first_formal.emplace(KnownAliasIdentity(origin), formal);
+          if (!unique && prior->second != formal) {
             isolated.erase(prior->second);
             isolated.erase(formal);
           }
@@ -971,16 +971,34 @@ InvocationGmEffects CachedReadObligations(const FunctionPtr& fn, const std::vect
 }  // namespace
 
 GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& leaf, bool disjoint_gm) {
+  GmAliasPartition unresolved;
+  unresolved.validated_disjoint_gm_ = false;
   std::set<size_t> tensors;
   for (size_t i = 0; i < leaf->params_.size(); ++i) {
     const auto& type = leaf->params_[i]->GetType();
     if (As<TensorType>(type))
       tensors.insert(i);
     else if (!As<ScalarType>(type))
-      return {};  // Unqualified ABI storage could alias a tensor.
+      return unresolved;  // Unqualified ABI storage could alias a tensor.
   }
   const auto& callers = CallersOf(leaf->name_);
-  if (tensors.empty() || callers.empty()) return {};
+  auto isolated = tensors.size() > 1 && (disjoint_gm || !callers.empty()) ? tensors : std::set<size_t>{};
+  std::unordered_map<const Expr*, size_t> placed;
+  for (auto formal : tensors) {
+    const auto* base = KnownAliasIdentity({leaf->params_[formal].get(), OriginKind::Formal});
+    const auto [earlier, distinct] = placed.emplace(base, formal);
+    if (!distinct) {
+      isolated.erase(earlier->second);
+      isolated.erase(formal);
+    }
+  }
+  const auto finish = [&] {
+    const bool contract = disjoint_gm && (tensors.size() < 2 || isolated.size() == tensors.size());
+    auto proof = GmAliasPartition::FromEvidence(leaf, tensors, std::move(isolated));
+    proof.validated_disjoint_gm_ = contract;
+    return proof;
+  };
+  if (tensors.empty() || callers.empty()) return finish();
   InvocationGmEffects effects;
   OrdinaryGmUses uses;
   uses.VisitFunction(leaf);
@@ -992,28 +1010,27 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
       // Unknown native effects leave the read uncertified.
     }
   }
-  auto isolated = disjoint_gm ? std::set<size_t>{} : tensors;
-  if ((isolated.empty() || tensors.size() < 2) && effects.scalar_reads.empty()) return {};
+  if (isolated.empty() && effects.scalar_reads.empty()) return unresolved;
   for (const auto& caller : callers) {
     const auto enclosing = state_->program->GetFunction(caller);
     const bool spmd = enclosing->func_type_ == FunctionType::Spmd;
     // A positional wrapper has a single global callee. Use the call index
     // before scanning its body, which could otherwise be repeated per leaf.
     if (spmd && (state_->invocation.callees.at(caller).size() != 1 || !DirectForwarding(enclosing, leaf))) {
-      return {};
+      return unresolved;
     }
     const auto& launch = spmd ? enclosing : leaf;
     const auto roots = spmd ? CallersOf(caller) : std::set<std::string>{caller};
-    if (roots.empty()) return {};
+    if (roots.empty()) return unresolved;
     for (const auto& name : roots) {
       const auto root = state_->program->GetFunction(name);
-      if (root->func_type_ != FunctionType::Orchestration || !CallersOf(name).empty()) return {};
+      if (root->func_type_ != FunctionType::Orchestration || !CallersOf(name).empty()) return unresolved;
       auto& inventory = state_->view_roots[name];
       if (!inventory) {
         inventory =
             std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns, true);
       }
-      if (!isolated.empty()) inventory->RetainIsolatedFresh(launch, tensors, isolated, true);
+      if (!isolated.empty()) inventory->RetainIsolated(launch, tensors, isolated, true, disjoint_gm);
       if (!effects.scalar_reads.empty()) {
         try {
           inventory->CheckScalarReads(launch, effects, disjoint_gm);
@@ -1021,10 +1038,10 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
           effects.scalar_reads.clear();
         }
       }
-      if (isolated.empty() && effects.scalar_reads.empty()) return {};
+      if (isolated.empty() && effects.scalar_reads.empty()) return unresolved;
     }
   }
-  auto proof = GmAliasPartition::FromEvidence(leaf, tensors, std::move(isolated));
+  auto proof = finish();
   for (auto formal : effects.scalar_reads) proof.cached_read_roots_.insert(leaf->params_[formal]);
   return proof;
 }
@@ -1159,7 +1176,7 @@ GmAliasPartition InvocationGmEvidence::CheckAuthoredGM(const FunctionPtr& group,
             std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns, true);
       }
       inventory->CheckAuthoredGM(launch, workspace_formal, phases, ordinary, disjoint_gm);
-      inventory->RetainIsolatedFresh(launch, ordinary, isolated);
+      inventory->RetainIsolated(launch, ordinary, isolated);
     }
   }
   return GmAliasPartition::FromEvidence(group, ordinary, std::move(isolated));
@@ -1169,7 +1186,7 @@ GmAliasPartition InvocationGmEvidence::FifoGmPartition(const FunctionPtr& group,
                                                        const std::set<size_t>& ordinary) const {
   auto isolated = ordinary;
   for (const auto& [inventory, launch] : state_->qualified.at(group->name_)) {
-    inventory->RetainIsolatedFresh(launch, ordinary, isolated);
+    inventory->RetainIsolated(launch, ordinary, isolated);
   }
   return GmAliasPartition::FromEvidence(group, ordinary, std::move(isolated));
 }

@@ -1129,7 +1129,7 @@ class Builder {
         imported_(imported),
         enable_precise_captures_(enable_precise_captures) {
     const auto* context = PassContext::Current();
-    disjoint_gm_ = context && context->GetAutoSyncDisjointGM();
+    disjoint_gm_ = gm_partition.ValidatedDisjointGM().value_or(context && context->GetAutoSyncDisjointGM());
     scopes_.emplace_back();
     for (size_t i = 0; i < function->params_.size(); ++i) {
       const auto& parameter = function->params_[i];
@@ -5888,7 +5888,8 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
   AutomaticSyncChildren selection;
   std::vector<std::shared_ptr<const EventfulSyncChild>> selected = eventful_children;
   if (automatic_children) {
-    selection = PrepareAutomaticSyncChildren(function, target, parameters, blocks);
+    selection = PrepareAutomaticSyncChildren(function, target, parameters, blocks,
+                                             gm_partition.ValidatedDisjointGM());
     for (const auto& attempt : selection.attempts)
       if (attempt.child) selected.push_back(attempt.child);
   }

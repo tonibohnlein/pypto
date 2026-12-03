@@ -48,6 +48,7 @@
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
+#include "src/ir/transforms/utils/finite_vec_activation_guard.h"
 #include "src/ir/transforms/utils/finite_vec_token_binding.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
@@ -1251,6 +1252,17 @@ class ScalarSyncCaseFusion {
     return positive_.VisitStmt(positive);
   }
 };
+
+LoweredLogicalSync FinishEmittedLowering(PhysicalSyncRealization result, const SyncSchedulePolicy& policy,
+                                        const std::string& target) {
+  result.function = FoldEquivalentSyncBranches(result.function, target, &result, /*final_encoding=*/true);
+  CheckPhysicalSyncResult(result.function);
+  FinishSyncScheduleReceipt(result.function, result, policy);
+  LoweredLogicalSync lowered{
+      result.function, result.schedule_emitted_set_sites, result.schedule_emitted_wait_sites, {}};
+  lowered.physical_cases.push_back(std::move(result));
+  return lowered;
+}
 }  // namespace
 
 LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::string& target,
@@ -1331,7 +1343,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
         shared->body_ = ScalarSyncCaseFusion(branch->condition_, positive_source, skipped_source, arm_policy)
                             .Merge(positive.function->body_, skipped.function->body_);
         auto& receipt = positive.physical_cases.front();
-        physical = FoldEquivalentSyncBranches(shared, target, &receipt);
+        physical = FoldEquivalentSyncBranches(shared, target, &receipt, /*final_encoding=*/true);
         CheckPhysicalSyncResult(physical);
         FinishSyncScheduleReceipt(physical, receipt, arm_policy);
         sets = receipt.schedule_emitted_set_sites;
@@ -1363,6 +1375,8 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     result.function = function;
     CheckPhysicalSyncResult(result.function);
     FinishSyncScheduleReceipt(function, result, policy);
+    // Existing physical commands are described by the receipt. They are not
+    // evidence that this pass realized a logical plan or acquired ownership.
     return {function, 0, 0, {std::move(result)}};
   }
   FindLogical(true).VisitFunction(function);
@@ -1381,28 +1395,29 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
               .Freeze();
         },
         eligible_ids, optimize_boundaries);
-    if (!dry_run_only) {
-      CheckPhysicalSyncResult(result.function);
-      FinishSyncScheduleReceipt(result.function, result, policy);
+    if (dry_run_only) {
+      return {function, result.set_sites, result.wait_sites, {std::move(result)}};
     }
-    return {
-        dry_run_only ? function : result.function, result.set_sites, result.wait_sites, {std::move(result)}};
+    return FinishEmittedLowering(std::move(result), policy, target);
   };
   const auto bind_closed = [&]() -> std::optional<LoweredLogicalSync> {
     if (auto closed = TryLowerClosedPrefixSync(function, target, eligible_ids, extra_reservations, parameters,
                                                blocks, nullptr, dry_run_only ? SyncSchedulePolicy{} : policy,
                                                complete_invocation && !dry_run_only, gm)) {
-      if (dry_run_only)
-        return LoweredLogicalSync{closed->function, closed->set_sites, closed->wait_sites, {}};
-      auto compact =
-          CompactBoundStructuredChain(closed->function, target, parameters, blocks, policy, *closed);
-      if (compact != closed->function) {
-        closed->function = FoldEquivalentSyncBranches(compact, target, &*closed);
+      if (!dry_run_only) {
+        auto compact =
+            CompactBoundStructuredChain(closed->function, target, parameters, blocks, policy, *closed);
+        if (compact != closed->function) {
+          closed->function = FoldEquivalentSyncBranches(compact, target, &*closed);
+        }
       }
-      CheckPhysicalSyncResult(closed->function);
-      FinishSyncScheduleReceipt(closed->function, *closed, policy);
-      return LoweredLogicalSync{
-          closed->function, closed->set_sites, closed->wait_sites, {std::move(*closed)}};
+      if (finite_vec) {
+        RequireFiniteVecGuardScope(closed->function);
+      }
+      if (dry_run_only) {
+        return LoweredLogicalSync{closed->function, closed->set_sites, closed->wait_sites, {}};
+      }
+      return FinishEmittedLowering(std::move(*closed), policy, target);
     }
     return std::nullopt;
   };
@@ -1454,10 +1469,9 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   auto input = ImportSyncPayloads(stripped, target, parameters, blocks, external_policy);
   auto result =
       FiniteLowering(function, std::move(input), target, eligible_ids, extra_reservations).Run(dry_run_only);
-  if (!dry_run_only) {
-    CheckPhysicalSyncResult(result.function);
-    FinishSyncScheduleReceipt(result.function, result, policy);
+  if (dry_run_only) {
+    return {result.function, result.set_sites, result.wait_sites, {std::move(result)}};
   }
-  return {result.function, result.set_sites, result.wait_sites, {std::move(result)}};
+  return FinishEmittedLowering(std::move(result), policy, target);
 }
 }  // namespace pypto::ir::sync

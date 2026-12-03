@@ -161,6 +161,7 @@ class EventfulSyncChild {
   // All directional event resources that the child's physical protocol may
   // claim, including native payload reservations and synthesized ACKs.
   const std::vector<SyncDirection>& ResourceDirections() const { return resource_dirs_; }
+  bool RequiresDisjointGM() const { return requires_disjoint_gm_; }
   std::map<std::string, size_t> Describe() const;
   void ValidateFor(const FunctionPtr& owner, const std::string& target) const;
 
@@ -195,9 +196,10 @@ class EventfulSyncChild {
   friend EventfulSyncChildAttempt TryPrepareEventfulSyncChild(
       const FunctionPtr&, const ForStmtPtr&, const std::string&, const SyncRegionBindings&,
       const SyncParameterBounds&, const std::optional<std::pair<int64_t, int64_t>>&);
-  friend AutomaticSyncChildren PrepareAutomaticSyncChildren(
-      const FunctionPtr&, const std::string&, const SyncParameterBounds&,
-      const std::optional<std::pair<int64_t, int64_t>>&);
+  friend AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr&, const std::string&,
+                                                            const SyncParameterBounds&,
+                                                            const std::optional<std::pair<int64_t, int64_t>>&,
+                                                            std::optional<bool>);
 };
 std::shared_ptr<const EventfulSyncChild> PrepareEventfulSyncChild(const FunctionPtr& owner,
                                                                   const ForStmtPtr& scope,
@@ -250,7 +252,8 @@ struct AutomaticSyncChildren {
 // include each provider attempt and the requested binding/interface output.
 AutomaticSyncChildren PrepareAutomaticSyncChildren(
     const FunctionPtr& owner, const std::string& target, const SyncParameterBounds& parameters = {},
-    const std::optional<std::pair<int64_t, int64_t>>& blocks = std::nullopt);
+    const std::optional<std::pair<int64_t, int64_t>>& blocks = std::nullopt,
+    std::optional<bool> validated_disjoint_gm = std::nullopt);
 
 enum class NativeSyncChildStatus {
   Ready,

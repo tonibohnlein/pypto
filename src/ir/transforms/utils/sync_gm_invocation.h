@@ -43,6 +43,9 @@ class GmAliasPartition {
   // The original packed tensor formal is proved read-only at every launch.
   bool CertifiesCachedRead(const CallPtr& call) const;
   const std::set<size_t>& IsolatedFormals() const { return isolated_; }
+  // An ordinary invocation validates the explicit ABI promise against known
+  // launches. Other clients may supply a partial partition without that promise.
+  std::optional<bool> ValidatedDisjointGM() const { return validated_disjoint_gm_; }
 
  private:
   friend class InvocationGmEvidence;
@@ -52,6 +55,7 @@ class GmAliasPartition {
   std::map<size_t, ExprPtr> representatives_;
   std::set<size_t> isolated_;
   std::set<ExprPtr> cached_read_roots_;
+  std::optional<bool> validated_disjoint_gm_;
 };
 
 struct DmaOffsetProof {

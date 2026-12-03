@@ -2755,7 +2755,8 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
                            : MaterializeSelectedSchedule(selected_plan, work, names,
                                                          original.input->hardware_target, policy);
   function = ApplyDeferredPayloadFlagFolds(function, original.input->hardware_target, policy, work);
-  function = FoldEquivalentSyncBranches(function, original.input->hardware_target, &work);
+  function = FoldEquivalentSyncBranches(function, original.input->hardware_target, &work,
+                                         /*final_encoding=*/true);
   FinishSyncScheduleReceipt(function, work, policy);
   if (portable) {
     for (auto& receipt : work.schedule_choices) {

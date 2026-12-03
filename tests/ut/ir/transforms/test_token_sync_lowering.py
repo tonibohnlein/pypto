@@ -517,7 +517,10 @@ def test_public_ownership_completes_final_store_before_return(producer, count):
 def test_optimize_sync_iter_arg_carried_alias_and_wait_bundle():
     span = ir.Span.unknown()
     idx = ir.DataType.INDEX
-    ci = lambda v: ir.ConstInt(v, idx, span)
+
+    def ci(v):
+        return ir.ConstInt(v, idx, span)
+
     k = ir.Var("k", ir.ScalarType(idx), span)
 
     t_init = ir.Var("t_init", ir.SyncTokenType(ir.PipeType.MTE2), span)
@@ -593,6 +596,40 @@ def test_finite_physical_plan_rebinds_original_cuts_and_emits_same_order():
     staged = testing.lower_sync_schedule(logical)["function"]
     ir.assert_structural_equal(staged, physical)
     _check_actual_tokens(original, logical, physical)
+
+
+@pytest.mark.parametrize("with_existing_flags", [False, True])
+def test_optimized_away_logical_wait_does_not_claim_ownership(with_existing_flags):
+    original, logical = _two_streams()
+    before = testing.lower_sync_schedule(logical)["function"] if with_existing_flags else original
+    span = before.span
+    token = ir.Var("completed", ir.SyncTokenType(ir.PipeType.V), span)
+    assert isinstance(before.body, ir.SeqStmts)
+    body = ir.SeqStmts(
+        [
+            ir.AssignStmt(token, sync.completed(ir.PipeType.V), span),
+            ir.EvalStmt(sync.wait(token, ir.PipeType.MTE3), span),
+            *before.body.stmts,
+        ],
+        span,
+    )
+    augmented = ir.Function(
+        before.name,
+        list(zip(before.params, before.param_directions, strict=True)),
+        before.return_types,
+        body,
+        span,
+        before.func_type,
+        attrs=before.attrs,
+        ir_stage=before.ir_stage,
+    )
+    optimized = _apply(passes.optimize_sync, augmented)
+    ir.assert_structural_equal(optimized, before)
+    lowered = _apply(passes.lower_sync, optimized)
+    ir.assert_structural_equal(lowered, before)
+    assert not lowered.attrs.get("pypto_autosync")
+    reported = testing.lower_sync_schedule(lowered)
+    assert bool(reported["set_sites"] and reported["wait_sites"]) == with_existing_flags
 
 
 @pytest.mark.parametrize("change", ["target", "payload", "use"])

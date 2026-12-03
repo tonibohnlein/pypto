@@ -653,6 +653,10 @@ def share_sync_command_guards(commands: Stmt) -> Stmt:
     """Test emitter-only pure coordinate-guarded physical commands, with no definitions or payloads."""
     ...
 
+def encode_bound_sync_guards(function: Function) -> Function:
+    """Test the final guard encoding for already bound, literal physical commands."""
+    ...
+
 def inspect_sync_scalar_plan(commands: Stmt) -> dict[str, int]:
     """Inspect immutable scalar-plan reuse and its static scalar costs."""
     ...

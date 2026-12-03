@@ -56,6 +56,7 @@ bool HasLogicalSync(const FunctionPtr& function);
 // into one misleading inventory; their immutable owners live through emission.
 struct LoweredLogicalSync {
   FunctionPtr function;
+  // Final emitted sites. Dry runs report construction counts.
   size_t set_sites = 0, wait_sites = 0;
   // Diagnostic allocation receipts stay separated by their original case.
   std::vector<PhysicalSyncRealization> physical_cases;

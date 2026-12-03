@@ -10,6 +10,7 @@
  */
 
 // Original-cut logical export for the bounded exact Vec activation proof.
+// Every generated guard must be in scope in the realized logical owner.
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -544,9 +545,7 @@ class CaptureExport {
   }
 };
 
-}  // namespace
-
-FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
+FunctionPtr ExportExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
   auto result = MutableCopy(analysis.owner);
   result->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string(kExactFiniteVecPolicy));
   if (analysis.scalar_scans) {
@@ -587,6 +586,14 @@ FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
     const CapturePlan captures(analysis);
     result->body_ = CaptureExport(analysis, captures).Run();
   }
+  return result;
+}
+
+}  // namespace
+
+FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis) {
+  auto result = ExportExactFiniteVecSync(analysis);
+  RequireFiniteVecGuardScope(result);
   return result;
 }
 

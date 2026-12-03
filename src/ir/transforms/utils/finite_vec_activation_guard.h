@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/ir/function.h"
 #include "pypto/ir/stmt.h"
 
 namespace pypto::ir::sync {
@@ -33,6 +34,10 @@ ExprPtr FiniteVecActivationGuard(const ExprPtr& block, std::pair<int64_t, int64_
                                  const std::vector<ExprPtr>& predicates, const ForStmtPtr& loop,
                                  const FiniteVecActivationVisits& selected,
                                  const FiniteVecActivationVisits& active, const Span& span, size_t& budget);
+
+// Replay can know a predicate's outcome before its operands are defined in the IR.
+// Check the realized owner, where each generated guard actually executes.
+void RequireFiniteVecGuardScope(const FunctionPtr& function);
 }  // namespace pypto::ir::sync
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_FINITE_VEC_ACTIVATION_GUARD_H_

@@ -72,6 +72,7 @@
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/compact_sync_builder.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/ordinary_sync.h"
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
@@ -1158,6 +1159,12 @@ void BindTesting(nb::module_& m) {
       nb::arg("commands"),
       "Test the emitter helper on pure coordinate-guarded physical commands; not arbitrary IR");
   testing.def(
+      "encode_bound_sync_guards",
+      [](const ir::FunctionPtr& function) {
+        return ir::sync::FoldEquivalentSyncBranches(function, "a2a3", nullptr, /*final_encoding=*/true);
+      },
+      nb::arg("function"), "Test the final guard encoding for already bound, literal physical commands");
+  testing.def(
       "inspect_sync_scalar_plan",
       [](const ir::StmtPtr& commands) {
         using ir::sync::physical::ControlForest;
@@ -1675,12 +1682,17 @@ void BindTesting(nb::module_& m) {
                                        /*dry_run_only=*/false, complete_invocation);
         nb::dict out;
         out["function"] = result.function;
-        DescribeEmittedPhysicalControl(out, result.function);
+        INTERNAL_CHECK(!result.physical_cases.empty());
+        const auto& receipt = result.physical_cases.front();
+        const bool has_tokens = ir::sync::HasLogicalSync(function);
+        out["set_sites"] = has_tokens ? result.set_sites : receipt.schedule_emitted_set_sites;
+        out["wait_sites"] = has_tokens ? result.wait_sites : receipt.schedule_emitted_wait_sites;
+        out["barrier_sites"] = receipt.schedule_emitted_barrier_sites;
+        out["if_sites"] = receipt.schedule_emitted_if_sites;
         nb::list cases;
         for (const auto& item : result.physical_cases) cases.append(DescribePhysicalSync(item));
         out["physical_cases"] = cases;
-        out["schedule"] = DescribeSchedule(result.physical_cases.empty() ? ir::sync::PhysicalSyncRealization{}
-                                                                         : result.physical_cases.front());
+        out["schedule"] = DescribeSchedule(receipt);
         out["schedule_policy"] = DescribeSchedulePolicy(policy);
         return out;
       },

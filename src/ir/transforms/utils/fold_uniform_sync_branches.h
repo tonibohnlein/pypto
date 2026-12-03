@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -43,12 +45,15 @@ using ClosedPrefixUniformArms = std::map<const IfStmt*, std::vector<ClosedPrefix
 // No payload, SSA definition, control transfer, ID change, or crossing of an
 // original payload cut is admitted. Each arm and predicate query has a small
 // fixed inspection bound independent of the invocation's trip or worker range.
+// At final emission the same rules can encode adjacent decisions and simplify
+// arithmetic at its original guard, after schedule and event binding.
 class FoldUniformSyncBranches : public SyncStatementMutator {
  public:
   FoldUniformSyncBranches(const FunctionPtr& function, const std::string& target,
                           const ClosedPrefixCommandOverlay* overlay = nullptr,
-                          const ClosedPrefixUniformArms* requested = nullptr)
-      : target_(target), overlay_(overlay), requested_(requested) {
+                          const ClosedPrefixUniformArms* requested = nullptr,
+                          bool final_encoding = false)
+      : target_(target), overlay_(overlay), requested_(requested), final_encoding_(final_encoding) {
     for (const auto& parameter : function->params_) {
       if (IsSyncPredicateScalar(parameter)) {
         ready_.insert(parameter.get());
@@ -108,12 +113,18 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     for (size_t i = 0; i < sequence->stmts_.size(); ++i) {
       const auto& before = sequence->stmts_[i];
       auto after = VisitStmt(before);
-      if (statements.empty() && after != before) {
+      auto combined = final_encoding_ && i
+                          ? CombineAdjacent(statements.empty() ? sequence->stmts_[i - 1] : statements.back(),
+                                            after)
+                          : nullptr;
+      if (statements.empty() && (combined || after != before)) {
         statements.reserve(sequence->stmts_.size());
         statements.insert(statements.end(), sequence->stmts_.begin(),
                           sequence->stmts_.begin() + static_cast<std::ptrdiff_t>(i));
       }
-      if (!statements.empty() || after != before) {
+      if (combined) {
+        statements.back() = std::move(combined);
+      } else if (!statements.empty() || after != before) {
         statements.push_back(std::move(after));
       }
     }
@@ -126,7 +137,22 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   }
 
   StmtPtr VisitStmt_(const IfStmtPtr& original) override {
-    const auto branch = As<IfStmt>(SyncStatementMutator::VisitStmt_(original));
+    auto branch = As<IfStmt>(SyncStatementMutator::VisitStmt_(original));
+    if (final_encoding_ && branch->leading_comments_.empty() && branch->return_vars_.empty()) {
+      size_t remaining = kPredicateWork;
+      auto condition = EncodeCondition(branch->condition_, remaining);
+      if (condition != branch->condition_) {
+        size_t arm_work = kArmWork;
+        std::vector<StmtPtr> commands;
+        if (ReadArm(branch->then_body_, commands, arm_work) &&
+            (!branch->else_body_ || ReadArm(*branch->else_body_, commands, arm_work)) && !commands.empty()) {
+          auto rewritten = MutableCopy(branch);
+          rewritten->condition_ = std::move(condition);
+          branch = std::move(rewritten);
+          ++folded_branches_;
+        }
+      }
+    }
     if (!branch->else_body_ || !branch->return_vars_.empty() || !branch->leading_comments_.empty()) {
       return branch;
     }
@@ -161,6 +187,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   const std::string& target_;
   const ClosedPrefixCommandOverlay* overlay_;
   const ClosedPrefixUniformArms* requested_;
+  const bool final_encoding_;
   ClosedPrefixUniformArms arm_selections_;
   // SSA definitions retain their identity and dominance after command folding.
   std::set<const Var*> ready_;
@@ -168,6 +195,216 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   size_t inspected_statements_ = 0;
   size_t inspected_expressions_ = 0;
   size_t folded_branches_ = 0;
+
+  static bool IsSignedScalar(DataType dtype) { return dtype == DataType::INDEX || dtype.IsSignedInt(); }
+
+  static bool FitsSigned(__int128 value, DataType dtype) {
+    if (!IsSignedScalar(dtype)) return false;
+    const auto limit = static_cast<__int128>(1) << (dtype.GetBit() - 1);
+    return -limit <= value && value < limit;
+  }
+
+  static ConstIntPtr LiteralThreshold(const ExprPtr& expr, DataType dtype) {
+    if (const auto constant = As<ConstInt>(expr)) {
+      return constant->dtype() == dtype && FitsSigned(constant->value_, dtype) ? constant : nullptr;
+    }
+    const auto addition = As<Add>(expr);
+    const auto left = addition ? As<ConstInt>(addition->left_) : nullptr;
+    const auto right = addition ? As<ConstInt>(addition->right_) : nullptr;
+    if (!left || !right || GetScalarDtype(addition) != dtype || left->dtype() != dtype ||
+        right->dtype() != dtype || !FitsSigned(left->value_, dtype) || !FitsSigned(right->value_, dtype)) {
+      return nullptr;
+    }
+    const auto sum = static_cast<__int128>(left->value_) + right->value_;
+    if (!FitsSigned(sum, dtype)) return nullptr;
+    return std::make_shared<ConstInt>(static_cast<int64_t>(sum), dtype, expr->span_);
+  }
+
+  // Both floor and truncating division by a positive divisor obey the same
+  // positive-threshold test. Keep the dividend at the original cut and avoid
+  // introducing runtime arithmetic or relying on a narrowed invocation range.
+  ExprPtr EncodeCondition(const ExprPtr& condition, size_t& remaining) {
+    if (!remaining) return condition;
+    --remaining;
+    ++inspected_expressions_;
+    if (const auto negation = As<Not>(condition)) {
+      auto operand = EncodeCondition(negation->operand_, remaining);
+      if (operand == negation->operand_) return condition;
+      return std::make_shared<Not>(std::move(operand), DataType::BOOL, condition->span_);
+    }
+    const auto binary = As<BinaryExpr>(condition);
+    if (!binary) return condition;
+    if (As<And>(binary) || As<Or>(binary)) {
+      auto left = EncodeCondition(binary->left_, remaining);
+      auto right = EncodeCondition(binary->right_, remaining);
+      if (left == binary->left_ && right == binary->right_) return condition;
+      if (As<And>(binary)) return std::make_shared<And>(left, right, DataType::BOOL, condition->span_);
+      return std::make_shared<Or>(left, right, DataType::BOOL, condition->span_);
+    }
+    const bool ge = static_cast<bool>(As<Ge>(binary));
+    const bool lt = static_cast<bool>(As<Lt>(binary));
+    if (!ge && !lt) return condition;
+    const auto division = As<FloorDiv>(binary->left_);
+    if (!division) return condition;
+    const auto dtype = GetScalarDtype(division);
+    const auto dividend_type = As<ScalarType>(division->left_->GetType());
+    const auto threshold = LiteralThreshold(binary->right_, dtype);
+    const auto divisor = As<ConstInt>(division->right_);
+    if (!threshold || threshold->value_ <= 0 || !divisor || divisor->value_ <= 0 ||
+        divisor->dtype() != dtype || !FitsSigned(divisor->value_, dtype) ||
+        !dividend_type || dividend_type->dtype_ != dtype) {
+      return condition;
+    }
+    const auto scaled = static_cast<__int128>(divisor->value_) * threshold->value_;
+    size_t available = kPredicateWork;
+    // Arithmetic here is already evaluated by the input comparison. Reuse
+    // its inline expression in place, after checking the operand readiness.
+    if (!FitsSigned(scaled, dtype) || !TotalPredicate(division->left_, available, /*defined_value=*/true)) {
+      return condition;
+    }
+    auto bound = std::make_shared<ConstInt>(static_cast<int64_t>(scaled), dtype, threshold->span_);
+    if (ge) return std::make_shared<Ge>(division->left_, bound, DataType::BOOL, condition->span_);
+    return std::make_shared<Lt>(division->left_, bound, DataType::BOOL, condition->span_);
+  }
+
+  bool ReadyCutPredicate(const ExprPtr& condition) {
+    size_t remaining = kPredicateWork;
+    if (TotalPredicate(condition, remaining)) return true;
+    // Some finite cut tests encode the literal threshold as an addition.
+    const auto comparison = As<BinaryExpr>(condition);
+    if (!comparison || (!As<Lt>(condition) && !As<Le>(condition) && !As<Gt>(condition) &&
+                        !As<Ge>(condition))) {
+      return false;
+    }
+    const auto type = As<ScalarType>(comparison->left_->GetType());
+    remaining = kPredicateWork;
+    return type && LiteralThreshold(comparison->right_, type->dtype_) &&
+           TotalPredicate(comparison->left_, remaining);
+  }
+
+  struct SignedCut {
+    ExprPtr value;
+    __int128 split;
+    bool upper;
+  };
+
+  static std::optional<SignedCut> ReadSignedCut(const ExprPtr& condition) {
+    const bool le = static_cast<bool>(As<Le>(condition));
+    const bool gt = static_cast<bool>(As<Gt>(condition));
+    const bool ge = static_cast<bool>(As<Ge>(condition));
+    if (!le && !gt && !ge && !As<Lt>(condition)) return std::nullopt;
+    const auto compare = As<BinaryExpr>(condition);
+    const auto type = As<ScalarType>(compare->left_->GetType());
+    const auto threshold = type ? LiteralThreshold(compare->right_, type->dtype_) : nullptr;
+    if (!threshold) return std::nullopt;
+    return SignedCut{compare->left_, static_cast<__int128>(threshold->value_) + (le || gt), gt || ge};
+  }
+
+  bool SameScalar(const ExprPtr& left, const ExprPtr& right, size_t& remaining) {
+    if (!remaining) return false;
+    --remaining;
+    ++inspected_expressions_;
+    if (left == right) return true;
+    if (left->GetKind() != right->GetKind() || GetScalarDtype(left) != GetScalarDtype(right)) return false;
+    // A reference to an induction or carried value compares at the SSA
+    // binder. Its definition (including the IterArg initializer) is opaque.
+    if (const auto literal = As<ConstInt>(left)) return literal->value_ == As<ConstInt>(right)->value_;
+    if (const auto boolean = As<ConstBool>(left)) return boolean->value_ == As<ConstBool>(right)->value_;
+    if (const auto unary = As<UnaryExpr>(left)) {
+      return SameScalar(unary->operand_, As<UnaryExpr>(right)->operand_, remaining);
+    }
+    if (const auto binary = As<BinaryExpr>(left)) {
+      const auto other = As<BinaryExpr>(right);
+      return SameScalar(binary->left_, other->left_, remaining) &&
+             SameScalar(binary->right_, other->right_, remaining);
+    }
+    return false;
+  }
+
+  bool SamePredicate(const ExprPtr& left, const ExprPtr& right) {
+    size_t remaining = kPredicateWork;
+    return SameScalar(left, right, remaining);
+  }
+
+  bool Complementary(const ExprPtr& left, const ExprPtr& right) {
+    const auto not_left = As<Not>(left);
+    const auto not_right = As<Not>(right);
+    if ((not_left && SamePredicate(not_left->operand_, right)) ||
+        (not_right && SamePredicate(left, not_right->operand_))) {
+      return true;
+    }
+    const auto a = ReadSignedCut(left);
+    const auto b = ReadSignedCut(right);
+    return a && b && a->upper != b->upper && a->split == b->split && SamePredicate(a->value, b->value);
+  }
+
+  bool InspectArmPredicate(const ExprPtr& value, size_t& remaining) {
+    if (!remaining) return false;
+    --remaining;
+    ++inspected_expressions_;
+    if (!IsSyncPredicateScalar(value)) return false;
+    if (AsVarLike(value) || As<ConstInt>(value) || As<ConstBool>(value)) return true;
+    if (const auto unary = As<UnaryExpr>(value)) return InspectArmPredicate(unary->operand_, remaining);
+    const auto binary = As<BinaryExpr>(value);
+    return binary && InspectArmPredicate(binary->left_, remaining) &&
+           InspectArmPredicate(binary->right_, remaining);
+  }
+
+  bool ReadArm(const StmtPtr& body, std::vector<StmtPtr>& commands, size_t& remaining) {
+    // Strip a result-free arm's empty terminator. Nested arms keep their
+    // original body and terminator when selected as a single tree.
+    bool terminated = false;
+    return ReadCommands(body, commands, remaining, terminated, /*allow_nested_guards=*/true);
+  }
+
+  bool SameArm(const StmtPtr& left, const StmtPtr& right) {
+    ++inspected_statements_;
+    if (left == right) return true;
+    if (left->GetKind() != right->GetKind()) return false;
+    // Called only on trees already admitted by ReadArm's joint work bound.
+    if (const auto seq = As<SeqStmts>(left)) {
+      const auto other = As<SeqStmts>(right);
+      return std::equal(seq->stmts_.begin(), seq->stmts_.end(), other->stmts_.begin(), other->stmts_.end(),
+                        [this](const StmtPtr& a, const StmtPtr& b) { return SameArm(a, b); });
+    }
+    if (const auto a = As<IfStmt>(left)) {
+      const auto b = As<IfStmt>(right);
+      return a->else_body_.has_value() == b->else_body_.has_value() &&
+             SamePredicate(a->condition_, b->condition_) && SameArm(a->then_body_, b->then_body_) &&
+             (!a->else_body_ || SameArm(*a->else_body_, *b->else_body_));
+    }
+    return As<YieldStmt>(left) || SameCommand(left, right);
+  }
+
+  StmtPtr CombineAdjacent(const StmtPtr& first, const StmtPtr& second) {
+    const auto a = As<IfStmt>(first);
+    const auto b = As<IfStmt>(second);
+    if (!a || !b || a->else_body_ || b->else_body_ || !a->return_vars_.empty() || !b->return_vars_.empty() ||
+        !a->leading_comments_.empty() || !b->leading_comments_.empty() ||
+        !ReadyCutPredicate(a->condition_) || !ReadyCutPredicate(b->condition_)) {
+      return nullptr;
+    }
+    const bool same = SamePredicate(a->condition_, b->condition_);
+    if (!same && !Complementary(a->condition_, b->condition_)) return nullptr;
+    size_t remaining = kArmWork;
+    std::vector<StmtPtr> left, right;
+    if (!ReadArm(a->then_body_, left, remaining) || left.empty() ||
+        !ReadArm(b->then_body_, right, remaining) || right.empty()) {
+      return nullptr;
+    }
+    if (!same && !std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                             [this](const StmtPtr& l, const StmtPtr& r) { return SameArm(l, r); })) {
+      return nullptr;
+    }
+    ++folded_branches_;
+    if (!same && left.size() == 1) return left.front();
+    if (same) left.insert(left.end(), right.begin(), right.end());
+    auto body = std::make_shared<SeqStmts>(std::move(left), first->span_);
+    if (!same) return body;
+    auto combined = MutableCopy(a);
+    combined->then_body_ = std::move(body);
+    return combined;
+  }
 
   void SelectOverlayArm(const IfStmtPtr& branch) {
     if (requested_ && !requested_->count(branch.get())) {
@@ -243,7 +480,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   }
 
   bool ReadCommands(const StmtPtr& statement, std::vector<StmtPtr>& commands, size_t& remaining,
-                    bool& terminated) {
+                    bool& terminated, bool allow_nested_guards = false) {
     if (!statement || !remaining || terminated || !statement->leading_comments_.empty()) {
       return false;
     }
@@ -251,13 +488,24 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     ++inspected_statements_;
     if (const auto seq = As<SeqStmts>(statement)) {
       return std::all_of(seq->stmts_.begin(), seq->stmts_.end(), [&](const StmtPtr& child) {
-        return ReadCommands(child, commands, remaining, terminated);
+        return ReadCommands(child, commands, remaining, terminated, allow_nested_guards);
       });
     }
     if (const auto yield = As<YieldStmt>(statement)) {
       // Empty arm terminator. Never retain a yield outside the arm.
       terminated = true;
       return yield->value_.empty();
+    }
+    if (const auto branch = As<IfStmt>(statement); allow_nested_guards && branch) {
+      size_t predicate_work = kPredicateWork;
+      std::vector<StmtPtr> nested;
+      if (!branch->return_vars_.empty() || !InspectArmPredicate(branch->condition_, predicate_work) ||
+          !ReadArm(branch->then_body_, nested, remaining) ||
+          (branch->else_body_ && !ReadArm(*branch->else_body_, nested, remaining)) || nested.empty()) {
+        return false;
+      }
+      commands.push_back(statement);
+      return true;
     }
     const auto eval = As<EvalStmt>(statement);
     const auto call = eval ? As<Call>(eval->expr_) : nullptr;
@@ -306,8 +554,9 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
 };
 
 inline FunctionPtr FoldEquivalentSyncBranches(const FunctionPtr& function, const std::string& target,
-                                              PhysicalSyncRealization* work = nullptr) {
-  FoldUniformSyncBranches fold(function, target);
+                                              PhysicalSyncRealization* work = nullptr,
+                                              bool final_encoding = false) {
+  FoldUniformSyncBranches fold(function, target, nullptr, nullptr, final_encoding);
   auto body = fold.VisitStmt(function->body_);
   if (work) {
     work->control_statement_visits += fold.InspectedStatements();

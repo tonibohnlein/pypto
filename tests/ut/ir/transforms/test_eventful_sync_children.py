@@ -11,6 +11,7 @@
 
 import pytest
 from pypto import ir, passes, testing
+from pypto import language as pl
 
 from .sync_closed_command_oracle import check_closed_commands
 from .sync_matmul_oracle import sequence_stmts, validate
@@ -133,6 +134,55 @@ def test_eventful_child_context_cannot_be_transplanted():
         with pytest.raises(ValueError, match="unique original owner"):
             passes.insert_sync(eventful_children=[child])(ir.Program([foreign], "Foreign", foreign.span))
     assert ir.serialize(foreign) == before
+
+
+@pytest.mark.parametrize("encoding", ["python", "msgpack"])
+def test_explicit_child_staged_binding_rechecks_dispatch_facts(encoding):
+    original, scope = eventful_fixture(2)
+    span = original.span
+
+    def dispatch(leaf, visits):
+        tensors = [ir.Var(param.name_hint, param.type, span) for param in leaf.params[:3]]
+        args = [*tensors, ir.ConstInt(visits, ir.DataType.INDEX, span), ir.ConstBool(True, span)]
+        call = ir.Call(ir.GlobalVar(leaf.name), args, leaf.return_types[0], span)
+        result = ir.Var("result", call.type, span)
+        signature = list(zip(tensors, leaf.param_directions[:3], strict=True))
+        caller = ir.Function(
+            "dispatch",
+            signature,
+            leaf.return_types,
+            ir.SeqStmts([ir.AssignStmt(result, call, span), ir.ReturnStmt([result], span)], span),
+            span,
+            ir.FunctionType.Orchestration,
+        )
+        return ir.Program([leaf, caller], "ExplicitChild", span)
+
+    with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
+        (child,) = passes.prepare_eventful_sync_children(original, [scope])
+        logical = passes.insert_sync(eventful_children=[child])(dispatch(original, 2))
+        reference = passes.lower_sync()(logical).get_function(original.name)
+        saved = logical.get_function(original.name)
+        placed = ir.Program([saved], "ExplicitChild", span)
+        if encoding == "python":
+            restored = pl.parse_program(placed.as_python(format=False))
+        else:
+            restored = ir.deserialize(ir.serialize(placed))
+        ir.assert_structural_equal(restored, placed, enable_auto_mapping=True)
+        leaf = restored.get_function(original.name)
+        physical = passes.lower_sync()(dispatch(leaf, 2)).get_function(original.name)
+        assert physical.attrs["pypto_autosync"]
+        ir.assert_structural_equal(physical, reference, enable_auto_mapping=True)
+        check_closed_commands(
+            leaf,
+            physical,
+            {3: 2, 4: True},
+            range(6),
+            tensor_bases=BASES,
+            compare_commands=False,
+            hardware_source=original,
+        )
+        with pytest.raises(ValueError, match="established caller range"):
+            passes.lower_sync()(dispatch(leaf, 3))
 
 
 @pytest.mark.parametrize("alias", [False, True])

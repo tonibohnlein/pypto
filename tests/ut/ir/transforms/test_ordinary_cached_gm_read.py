@@ -142,7 +142,7 @@ def test_staged_binding_revalidates_the_rebuilt_caller():
         _check_physical(lower(_program(logical_cube, "fresh")), cube.name)
     # The same logical leaf now receives an aliased output. The insertion
     # proof cannot authorize that launch even with a disjoint GM contract.
-    with _context(True), pytest.raises(ValueError, match="invocation-wide read-only alias evidence"):
+    with _context(True), pytest.raises(ValueError, match="caller-proved GM separation"):
         lower(_program(logical_cube, "same-root"))
 
 

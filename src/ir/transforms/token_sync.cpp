@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -109,7 +110,6 @@ std::optional<int64_t> FixedLaunchCount(const sync::SyncInvocationEvidence& evid
 }
 // Staged logical IR may be serialized or moved into another program. Record the
 // required caller facts and re-establish them before the independent LowerSync.
-constexpr const char* kRequiredDmaOffsets = "autosync_required_dma_offset_facts";
 constexpr const char* kLogicalExternalProjection = "autosync_logical_external_projection";
 constexpr const char* kAutosyncRecovery = "autosync_recovery";
 
@@ -155,58 +155,76 @@ ExprPtr InvocationRequirements(const FunctionPtr& function, const std::map<VarPt
 bool ProvesInvocationRequirements(const FunctionPtr& function, const sync::SyncParameterBounds& parameters,
                                   const std::optional<Bounds>& blocks, std::optional<int64_t> launch_count,
                                   sync::InvocationGmEvidence& gm, const sync::SyncGmRowCoverage* coverage) {
-  const auto required = As<MakeTuple>(function->GetAttr<ExprPtr>(kRequiredDmaOffsets));
+  const auto required = As<MakeTuple>(function->GetAttr<ExprPtr>(kAttrAutosyncRequiredInvocationFacts));
   if (!required || required->elements_.empty()) return false;
+  const auto formal = [&](int64_t index) -> VarPtr {
+    if (index < 0 || static_cast<size_t>(index) >= function->params_.size()) return nullptr;
+    return function->params_[index];
+  };
+  std::set<int64_t> alignments, ranges;
+  std::set<sync::SyncGmRowCoverage::key_type> row_keys;
   for (const auto& entry : required->elements_) {
     const auto row = As<MakeTuple>(entry);
     if (!row || row->elements_.size() < 2 || row->elements_.size() > 4) return false;
-    const auto value = As<ConstInt>(row->elements_[1]);
-    const auto index = As<ConstInt>(row->elements_[0]);
-    if (!index || !value) return false;
-    if (row->elements_.size() == 2) {
-      const int64_t divisor = value->value_;
-      if (divisor <= 0 || (divisor & (divisor - 1)) || index->value_ < 0 ||
-          static_cast<size_t>(index->value_) >= function->params_.size() ||
-          !gm.ProveDmaOffsetAlignment(function->params_[index->value_], divisor).aligned)
+    std::array<int64_t, 4> values{};
+    const auto count = row->elements_.size();
+    for (size_t i = 0; i < count; ++i) {
+      const auto literal = As<ConstInt>(row->elements_[i]);
+      if (!literal || GetScalarDtype(literal) != DataType::INDEX) return false;
+      values[i] = literal->value_;
+    }
+    const auto [index, value, high, extent] = values;
+    const auto param = formal(index);
+    if (count == 2) {
+      if (value <= 0 || (value & (value - 1)) || !param || !As<ScalarType>(param->GetType()) ||
+          !alignments.insert(index).second || !gm.ProveDmaOffsetAlignment(param, value).aligned)
         return false;
-    } else if (row->elements_.size() == 4) {
-      const auto active = As<ConstInt>(row->elements_[2]);
-      const auto upper = As<ConstInt>(row->elements_[3]);
-      if (!coverage || index->value_ < 0 || value->value_ < 0 || !active || active->value_ < 0 || !upper) {
+    } else if (count == 4) {
+      const auto origin = formal(value), active = formal(high);
+      if (!coverage || !param || !As<TensorType>(param->GetType()) || !origin ||
+          !As<ScalarType>(origin->GetType()) || !active || !As<ScalarType>(active->GetType()) || extent < 0) {
         return false;
       }
-      const auto found = coverage->find({index->value_, value->value_, active->value_});
-      if (found == coverage->end() || found->second > upper->value_) {
+      const sync::SyncGmRowCoverage::key_type key{index, value, high};
+      const auto found = coverage->find(key);
+      if (!row_keys.insert(key).second || found == coverage->end() || found->second > extent) {
         return false;
       }
     } else {
-      const auto hi = As<ConstInt>(row->elements_[2]);
-      if (!hi || index->value_ < -2 || value->value_ > hi->value_) return false;
-      if (index->value_ == -2) {
-        if (!launch_count || *launch_count != value->value_ || *launch_count != hi->value_) return false;
+      if (index < -2 || value < 0 || value > high || !ranges.insert(index).second) return false;
+      if (index == -2) {
+        if (!launch_count || value == 0 || *launch_count != value || *launch_count != high) return false;
         continue;
       }
-      const auto it = parameters.find(static_cast<size_t>(index->value_));
-      const auto hull = index->value_ == -1      ? blocks
-                        : it == parameters.end() ? std::nullopt
-                                                 : std::optional(it->second);
-      if (!hull || hull->first < value->value_ || hull->second > hi->value_) return false;
+      auto hull = blocks;
+      if (index >= 0) {
+        const auto it = parameters.find(static_cast<size_t>(index));
+        if (!param || !As<ScalarType>(param->GetType()) || it == parameters.end()) return false;
+        hull = it->second;
+      }
+      if (!hull || hull->first < value || hull->second > high) return false;
     }
   }
   return true;
 }
 
-void BindGmRequirements(const FunctionPtr& original, Function& staged, bool all_disjoint,
-                        std::set<size_t> required = {}) {
-  if (all_disjoint) {
-    for (size_t i = 0; i < original->params_.size(); ++i) {
-      if (As<TensorType>(original->params_[i]->GetType())) required.insert(i);
-    }
-    if (required.size() < 2) return;
-  }
+void BindGmRequirements(Function& staged, const std::set<size_t>& required) {
   if (!required.empty()) {
     staged.attrs_.emplace_back(kAttrAutosyncRequiredGmIsolation,
                                std::vector<int32_t>(required.begin(), required.end()));
+  }
+}
+
+bool IsStagedInvocationAttr(const std::string& key) {
+  return key == kAttrAutosyncRequiredInvocationFacts || key == kAttrAutosyncRequiredGmIsolation ||
+         key == kLogicalExternalProjection;
+}
+
+void CheckUniqueStagedInvocationAttrs(const FunctionPtr& function) {
+  std::set<std::string> seen;
+  for (const auto& [key, value] : function->attrs_) {
+    CHECK(!IsStagedInvocationAttr(key) || seen.insert(key).second)
+        << "Duplicate staged synchronization attribute: " << key;
   }
 }
 
@@ -485,9 +503,8 @@ class OrdinarySyncDriver {
                   /*terminal=*/true) || stop_owner_)) {
       return;
     }
-    if (prefix_ &&
-        (TryExact(exact_owner, sync::SyncExternalPolicy::DisjointReadOnlyProjection, exact_owner != owner) ||
-         stop_owner_)) {
+    if (TryExact(exact_owner, sync::SyncExternalPolicy::DisjointReadOnlyProjection, exact_owner != owner) ||
+        stop_owner_) {
       return;
     }
     // This proof uses the original owner and needs no caller alias or scalar
@@ -504,11 +521,12 @@ class OrdinarySyncDriver {
       }
     }
     if (owner->func_type_ == FunctionType::AIV) {
-      if (TryExactFiniteVec(owner, {}) || stop_owner_) {
+      const auto count = exact_owner != owner ? evidence_.launch_count : std::nullopt;
+      if (TryExactFiniteVec(exact_owner, {}, count) || stop_owner_) {
         return;
       }
       const auto& isolated = gm_partition_.IsolatedFormals();
-      if (!isolated.empty() && (TryExactFiniteVec(owner, isolated) || stop_owner_)) {
+      if (!isolated.empty() && (TryExactFiniteVec(exact_owner, isolated, count) || stop_owner_)) {
         return;
       }
     }
@@ -536,14 +554,15 @@ class OrdinarySyncDriver {
     auto& attempt = Begin(candidate);
     attempt.mathematics = std::move(*mathematics);
     return TryExport(attempt, [&] { return realize(std::get<Mathematics>(attempt.mathematics)); }) &&
-           UseExport(attempt, sync::SyncExternalPolicy::Geometry, {}, nullptr, /*bind_gm_requirements=*/false);
+           UseExport(attempt, sync::SyncExternalPolicy::Geometry, {});
   }
 
-  bool TryExactFiniteVec(const FunctionPtr& owner, const std::set<size_t>& isolated) {
+  bool TryExactFiniteVec(const FunctionPtr& owner, const std::set<size_t>& isolated,
+                         std::optional<int64_t> folded_launch_count) {
     auto& attempt = Begin(isolated.empty() ? "exact finite Vec" : "exact caller Vec");
-    const auto bounds = isolated.empty() ? sync::SyncParameterBounds{} : evidence_.parameters;
     try {
-      attempt.mathematics = sync::AnalyzeExactFiniteVecSync(owner, target_, evidence_.blocks, bounds, isolated);
+      attempt.mathematics =
+          sync::AnalyzeExactFiniteVecSync(owner, target_, evidence_.blocks, evidence_.parameters, isolated);
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
       return false;
@@ -551,8 +570,8 @@ class OrdinarySyncDriver {
     const auto& analysis = std::get<sync::ExactFiniteVecSync>(attempt.mathematics);
     return TryExport(attempt, [&] { return sync::RealizeExactFiniteVecSync(analysis); }) &&
            UseExport(attempt, sync::SyncExternalPolicy::Geometry, isolated,
-                     InvocationRequirements(owner, {}, bounds, analysis.block_bounds),
-                     /*bind_gm_requirements=*/!isolated.empty());
+                     InvocationRequirements(owner, {}, evidence_.parameters, analysis.block_bounds,
+                                            folded_launch_count));
   }
 
   bool TryExact(const FunctionPtr& owner, sync::SyncExternalPolicy policy, bool folded_launch,
@@ -560,7 +579,7 @@ class OrdinarySyncDriver {
     const bool geometry = policy == sync::SyncExternalPolicy::Geometry;
     auto& attempt = Begin(terminal ? "exact terminal GM projection"
                                    : geometry ? "exact geometry" : "exact read-only projection");
-    const sync::SyncGmSeparation gm{context_.GetAutoSyncDisjointGM(), gm_partition_.IsolatedFormals()};
+    const sync::SyncGmSeparation gm{false, gm_partition_.IsolatedFormals()};
     try {
       if (terminal) {
         attempt.mathematics = sync::AnalyzeTerminalGmSyncInvocation(owner, target_, evidence_.parameters,
@@ -592,10 +611,9 @@ class OrdinarySyncDriver {
                        return sync::RealizeCompactSync(std::get<sync::CompactSyncResult>(attempt.mathematics))
                            .function;
                      }) &&
-           UseExport(attempt, policy, gm.isolated,
+           UseExport(attempt, policy, terminal ? std::set<size_t>{} : gm.isolated,
                      InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count,
-                                            terminal ? nullptr : evidence_.row_coverage),
-                     /*bind_gm_requirements=*/!terminal);
+                                            terminal ? nullptr : evidence_.row_coverage));
   }
 
   bool TryRegional(const FunctionPtr& owner) {
@@ -703,18 +721,15 @@ class OrdinarySyncDriver {
   }
 
   bool UseExport(OrdinarySyncAttempt& attempt, sync::SyncExternalPolicy policy,
-                 const std::set<size_t>& isolated, const ExprPtr& required = nullptr,
-                 bool bind_gm_requirements = true) {
+                 const std::set<size_t>& isolated, const ExprPtr& required = nullptr) {
     const auto logical = attempt.logical;
     auto staged = MutableCopy(logical);
     staged->attrs_.emplace_back(kLogicalExternalProjection,
                                 policy == sync::SyncExternalPolicy::DisjointReadOnlyProjection);
     if (required) {
-      staged->attrs_.emplace_back(kRequiredDmaOffsets, required);
+      staged->attrs_.emplace_back(kAttrAutosyncRequiredInvocationFacts, required);
     }
-    if (bind_gm_requirements) {
-      BindGmRequirements(logical, *staged, context_.GetAutoSyncDisjointGM(), isolated);
-    }
+    BindGmRequirements(*staged, isolated);
     attempt.logical = std::move(staged);
     if (!bind_physical_) {
       attempt.stage = OrdinarySyncStage::Ready;
@@ -928,10 +943,22 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
           const auto blocks =
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second);
           if (!children.empty() || !eventful.empty()) {
+            const auto partition = gm.OrdinaryGmPartition(function, context->GetAutoSyncDisjointGM());
+            CHECK(std::none_of(eventful.begin(), eventful.end(),
+                               [](const auto& child) { return child->RequiresDisjointGM(); }) ||
+                  partition.ValidatedDisjointGM().value_or(false))
+                << "Eventful child requires its original disjoint GM contract at every launch";
             function = sync::InsertConservativePrefixes(
-                sync::AnalyzeConservativeSync(function, target, children, eventful, false, false));
+                sync::AnalyzeConservativeSync(function, target, children, eventful, false, false,
+                                              /*enable_refresh_kill=*/true, parameters, blocks,
+                                              /*enable_loop_prefixes=*/true, nullptr,
+                                              /*enable_precise_captures=*/false,
+                                              /*choose_consumer_prefixes=*/false, partition));
             auto staged = MutableCopy(function);
-            BindGmRequirements(function, *staged, context->GetAutoSyncDisjointGM());
+            BindGmRequirements(*staged, partition.IsolatedFormals());
+            if (const auto required = InvocationRequirements(function, {}, parameters, blocks)) {
+              staged->attrs_.emplace_back(kAttrAutosyncRequiredInvocationFacts, required);
+            }
             function = std::move(staged);
             sync::CheckGeneratedLogicalSync(function);
             continue;
@@ -970,10 +997,11 @@ Pass LowerSync(bool require_whole_module) {
         for (const auto& [global, function] : program->functions_) CheckLogicalSync(function);
         auto* context = PassContext::Current();
         CHECK(context) << "LowerSync requires a target PassContext";
-        bool needs_occurrences = require_whole_module;
+        bool needs_occurrences = require_whole_module || context->GetAutoSyncDisjointGM();
         for (const auto& [global, function] : program->functions_)
           needs_occurrences |=
-              function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kAttrAutosyncRequiredGmIsolation) ||
+              function->HasAttr(kAttrAutosyncRequiredInvocationFacts) ||
+              function->HasAttr(kAttrAutosyncRequiredGmIsolation) ||
               function->HasAttr(kLogicalExternalProjection) ||
               (IsOwnedLeaf(function) && sync::HasLogicalSync(function) &&
                (!function->HasAttr(kAttrAutosyncAnalysisPolicy) ||
@@ -984,13 +1012,16 @@ Pass LowerSync(bool require_whole_module) {
         auto functions = program->functions_;
         for (auto& [global, function] : functions) {
           if (!IsOwnedLeaf(function)) continue;
+          CheckUniqueStagedInvocationAttrs(function);
           const auto gm_partition = gm.OrdinaryGmPartition(function, context->GetAutoSyncDisjointGM());
           const bool requires_gm_isolation = function->HasAttr(kAttrAutosyncRequiredGmIsolation);
-          const bool requires_dma_offsets = function->HasAttr(kRequiredDmaOffsets);
-          if (requires_gm_isolation && !context->GetAutoSyncDisjointGM()) {
+          const bool requires_dma_offsets = function->HasAttr(kAttrAutosyncRequiredInvocationFacts);
+          if (requires_gm_isolation) {
             const auto required = function->GetAttr<std::vector<int32_t>>(kAttrAutosyncRequiredGmIsolation);
             const auto& proved = gm_partition.IsolatedFormals();
-            CHECK(!required.empty() &&
+            CHECK(!required.empty() && std::is_sorted(required.begin(), required.end()) &&
+                  std::adjacent_find(required.begin(), required.end()) == required.end() &&
+                  required.front() >= 0 &&
                   std::includes(proved.begin(), proved.end(), required.begin(), required.end()))
                 << "LowerSync requires original caller-proved GM separation";
           }
@@ -1013,11 +1044,7 @@ Pass LowerSync(bool require_whole_module) {
             auto checked = std::make_shared<Function>(*function);
             auto& attrs = checked->attrs_;
             attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
-                                       [](const auto& a) {
-                                         return a.first == kRequiredDmaOffsets ||
-                                                a.first == kAttrAutosyncRequiredGmIsolation ||
-                                                a.first == kLogicalExternalProjection;
-                                       }),
+                                       [](const auto& attr) { return IsStagedInvocationAttr(attr.first); }),
                         attrs.end());
             function = std::move(checked);
           }

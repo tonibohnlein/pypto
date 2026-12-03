@@ -29,8 +29,12 @@ A new insertion request must not contain existing synchronization.
 
 Exactness is relative to the admitted access model. Scratch enclosures, native
 hardware rules and the explicit GM alias contract retain their existing scope.
-Both GM alias policies try exact demand first. The `conservative_prefix` policy may continue
-to a read-only projection or to regional prefix candidates if exact geometry cannot export.
+Both synchronization policies try exact demand, including qualified read-only
+projection. The `conservative_prefix` policy can also try regional prefixes.
+Known calls establish which tensor formals are separated at every launch.
+The standalone `autosync_disjoint_gm` promise can establish separation at the ABI.
+For a known caller, passing the same allocation through multiple formals preserves
+their possible conflicts under either GM policy.
 If a regional refinement passes its logical checks, insertion can select it without
 consulting the directional event palette. Allocation happens only in physical lowering.
 
@@ -123,9 +127,10 @@ loop visits. The bounded binder interprets actual token uses in every admitted
 activation and uses the existing finite allocator. It groups equal command
 sequences at their original cuts. When reachable predicate masks have the
 same worker and visit selector, the emitter shares that selector and reduces
-the remaining invariant test. The original cut supplies the scalar scope and
-the reachable domain for each reduction. The binder verifies the emitted
-guards by replaying literal commands and payloads against the allocated traces.
+the remaining invariant test. The original cut supplies the reachable domain
+for each reduction. Every generated guard must have its operands in scope
+where it executes in the exported logical IR or the final physical schedule.
+The binder also replays the emitted commands and payloads against the allocated traces.
 For a complete finite Vec invocation this allocation runs before closed-prefix
 lowering. Distinct directional IDs can serve independent transfers. Reusing an
 ID requires the previous consumption to reach the next publication. If the
@@ -198,17 +203,21 @@ and physical feasibility require separate proofs.
 Lowering supports straight-line finite token programs and the canonical
 constant-lag loop form and qualified constant nested frames described below, over admitted placed Buffer payloads. Lowering uses a separate payload qualification entry point sharing
 descriptor, coordinate, control, pipe and native-resource checks with insertion.
-It does not construct dependence footprints, a GM alias partition, physical
-interval exports or storage startup summaries. Unused scalar formals need no
-range proof, and unused tensor formals need no access-model geometry. Native
+It does not reconstruct dependence footprints, physical interval exports or
+storage startup summaries. Unused scalar formals need no range proof, and
+unused tensor formals need no access-model geometry. Native
 layout, placement, extraction and arithmetic qualifications remain required;
 coordinates actually used by those checks still require current caller evidence.
 Insertion and lowering collect caller parameter and block-bound evidence from their current
 Program through the existing closed call/submit graph collector. For an ordinary inserted
 candidate, lowering uses its recorded payload qualification mode and rechecks any required
 caller proofs against the current Program. Parameter and block-index ranges may narrow.
-A launch count folded into the payload must match exactly. Plans exported under a
-disjoint-GM promise require that promise or equivalent caller-proved separation on replay.
+A launch count folded into the payload must match exactly. When a plan requires
+GM separation, lowering validates the required formals against the current call sites
+and uses the standalone ABI promise for functions without known callers.
+MsgPack and printed Python retain the caller requirements and the placed Buffer
+body of a staged leaf. Reattach the leaf to its caller program before lowering
+when those requirements depend on a launch.
 Lowering interprets actual `sync.record`, `sync.completed`,
 `sync.join` and `sync.wait` definitions and uses. A record captures the source
 pipe prefix, including prior imported waits. Same-pipe joins denote conjunction;

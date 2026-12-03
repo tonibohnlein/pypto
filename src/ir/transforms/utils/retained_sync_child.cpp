@@ -1145,9 +1145,10 @@ EventfulSyncChildAttempt TryPrepareSubblockWindow(const FunctionPtr& owner, cons
 
 AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, const std::string& target,
                                                    const SyncParameterBounds& parameters,
-                                                   const std::optional<std::pair<int64_t, int64_t>>& blocks) {
+                                                   const std::optional<std::pair<int64_t, int64_t>>& blocks,
+                                                   std::optional<bool> validated_disjoint_gm) {
   const auto* ctx = PassContext::Current();
-  const bool disjoint_gm = ctx && ctx->GetAutoSyncDisjointGM();
+  const bool disjoint_gm = validated_disjoint_gm.value_or(ctx && ctx->GetAutoSyncDisjointGM());
 
   // O(N) bottom-up syntactic pre-screen filters loops/statements containing
   // While/Parallel/Return/Submit/allocs or unqualified calls without building Bind/Analysis.

@@ -269,7 +269,11 @@ def test_realization_refusal_retains_mathematics():
         with pytest.raises(ValueError, match="exact geometry logical export: .*Shared payload call"):
             passes.insert_sync()(program)
         report = testing.audit_ordinary_sync(program, f.name, bind_physical=True)
-    assert len(report["attempts"]) == 1
+    assert [attempt["candidate"] for attempt in report["attempts"]] == [
+        "exact geometry",
+        "exact read-only projection",
+    ]
+    assert all(attempt["logical"] is None for attempt in report["attempts"])
     attempt = report["attempts"][0]
     assert attempt["stage"] == "logical export"
     assert attempt["logical"] is None

@@ -13,6 +13,7 @@ import pytest
 from pypto import ir, passes, testing
 
 from .test_conservative_sync_children import resident_child_fixture
+from .test_scalar_tile_buffer_bridge import calls
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
@@ -130,7 +131,8 @@ def test_terminal_gm_projection_covers_both_selected_children(after_store):
         assert exact["mathematics"] is not None
         # Each block reaches a different physical store. The merged logical
         # export must retain both source arms and no alias assumption.
-        assert ir.python_print(exact["logical"]).count("pl.buffer.store(") == 2
+        logical = exact["logical"]
+        assert len(calls(ir.Program([logical], "TerminalLeaf", logical.span), "buffer.store")) == 2
 
 
 def test_a_second_outer_visit_revokes_the_terminal_projection():

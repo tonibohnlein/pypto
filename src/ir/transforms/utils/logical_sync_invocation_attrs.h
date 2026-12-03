@@ -14,6 +14,10 @@
 
 namespace pypto::ir {
 
+// Rows of INDEX constants retain DMA alignment, scalar and launch bounds,
+// and caller-proved GM row coverage. Keep the ExprPtr format for saved plans.
+inline constexpr const char* kAttrAutosyncRequiredInvocationFacts = "autosync_required_dma_offset_facts";
+
 // Staged logical IR records the tensor formal indices (vector<int32_t>) whose
 // GM isolation LowerSync must re-establish from the invocation contract.
 inline constexpr const char* kAttrAutosyncRequiredGmIsolation = "autosync_required_isolated_gm_formals";

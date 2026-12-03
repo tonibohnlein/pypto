@@ -390,7 +390,7 @@ FunctionPtr RealizePeerLocalPlan(const PeerLocalEffects& effects) {
     }
   }
   plan = SpecializePeerWorkGuards(plan, work_ivs);
-  plan = FoldEquivalentSyncBranches(plan, input.hardware_target);
+  plan = FoldEquivalentSyncBranches(plan, input.hardware_target, nullptr, /*final_encoding=*/true);
   CheckPhysicalSyncResult(plan);
   return plan;
 }

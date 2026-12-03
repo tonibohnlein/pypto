@@ -24,7 +24,7 @@ pytestmark = pytest.mark.usefixtures("ascend_backend")
 SPAN = ir.Span.unknown()
 
 
-def command(identifier=0, source=ir.PipeType.MTE2, destination=ir.PipeType.M):
+def command(identifier=0, source=ir.PipeType.MTE2, destination=ir.PipeType.M, *, literal=False):
     return ir.EvalStmt(
         ir.Call(
             ir.get_op("system.set_flag"),
@@ -35,7 +35,7 @@ def command(identifier=0, source=ir.PipeType.MTE2, destination=ir.PipeType.M):
                 "event_id": identifier,
                 "core_type": "aic",
             },
-            ir.TupleType([]),
+            ir.UnknownType() if literal else ir.TupleType([]),
             SPAN,
         ),
         SPAN,
@@ -54,6 +54,142 @@ def evaluate(statement, environment):
     state = ControlTrace()
     state.execute(statement, dict(environment))
     return state
+
+
+def encode_bound(statement, *parameters):
+    return testing.encode_bound_sync_guards(
+        ir.Function("bound_guards", list(parameters), [], statement, SPAN, ir.FunctionType.AIC)
+    ).body
+
+
+@pytest.mark.parametrize("negated", [False, True])
+def test_bound_exhaustive_cut_guards_keep_one_identical_nested_wait(negated):
+    dtype = ir.DataType.INT64
+    x = ir.Var("x", ir.ScalarType(dtype), SPAN)
+    ready = ir.Var("ready", ir.ScalarType(ir.DataType.BOOL), SPAN)
+    bound = ir.Add(ir.ConstInt(-2, dtype, SPAN), ir.ConstInt(1, dtype, SPAN), dtype, SPAN)
+    left = ir.Le(x, ir.ConstInt(-2, dtype, SPAN), ir.DataType.BOOL, SPAN)
+    right = ir.Not(left, ir.DataType.BOOL, SPAN) if negated else ir.Ge(x, bound, ir.DataType.BOOL, SPAN)
+
+    def nested():
+        record = command(2, literal=True).expr
+        wait = ir.EvalStmt(
+            ir.Call(ir.get_op("system.wait_flag"), [], record.kwargs, ir.UnknownType(), SPAN), SPAN
+        )
+        return guarded(ready, wait, ir.YieldStmt(SPAN))
+
+    original = seq(guarded(left, nested()), guarded(right, nested()))
+    encoded = encode_bound(original, x, ready)
+    assert len(encoded.stmts) == 1
+    ir.assert_structural_equal(encoded.stmts[0], nested())
+    for value in (-(2**63), -3, -2, -1, 0, 2**63 - 1):
+        for enabled in (False, True):
+            before = evaluate(original, {x: value, ready: enabled})
+            after = evaluate(encoded, {x: value, ready: enabled})
+            assert before.trace == after.trace
+            assert after.counts["conditions"] == 1
+
+
+def test_bound_shared_guard_preserves_literal_order_and_duplicate_commands():
+    a = ir.Var("a", ir.ScalarType(ir.DataType.BOOL), SPAN)
+    b = ir.Var("b", a.type, SPAN)
+    first = guarded(b, command(0, literal=True))
+    original = seq(guarded(a, first), guarded(a, command(1, literal=True), first))
+    encoded = encode_bound(original, a, b)
+    assert len(encoded.stmts) == 1
+    for av in (False, True):
+        for bv in (False, True):
+            before = evaluate(original, {a: av, b: bv})
+            after = evaluate(encoded, {a: av, b: bv})
+            assert before.trace == after.trace
+            assert after.counts["conditions"] + 1 == before.counts["conditions"]
+
+
+@pytest.mark.parametrize(
+    "case", ["overlap", "gap", "different_event", "different_ssa", "payload", "result_yield"]
+)
+def test_bound_adjacent_fold_rejects_changed_trace_or_control_protocol(case):
+    dtype = ir.DataType.INDEX
+    x = ir.Var("x", ir.ScalarType(dtype), SPAN)
+    other = ir.Var("x", x.type, SPAN)
+    left = ir.Le(x, ir.ConstInt(0, dtype, SPAN), ir.DataType.BOOL, SPAN)
+    limit = {"overlap": 0, "gap": 2}.get(case, 1)
+    coordinate = other if case == "different_ssa" else x
+    right = ir.Ge(coordinate, ir.ConstInt(limit, dtype, SPAN), ir.DataType.BOOL, SPAN)
+    first = guarded(left, command(literal=True))
+    last = guarded(right, command(int(case == "different_event"), literal=True))
+    middle = ()
+    if case == "payload":
+        payload = ir.Call(ir.GlobalVar("payload"), [], ir.UnknownType(), SPAN)
+        middle = (ir.EvalStmt(payload, SPAN),)
+        last = guarded(left, command(literal=True))
+    if case == "result_yield":
+        first = ir.IfStmt(
+            left,
+            seq(command(literal=True), ir.YieldStmt([x], SPAN)),
+            seq(ir.YieldStmt([x], SPAN)),
+            [ir.Var("result", x.type, SPAN)],
+            SPAN,
+        )
+    original = seq(first, *middle, last)
+    ir.assert_structural_equal(original, encode_bound(original, x, other))
+
+
+@pytest.mark.parametrize("compare", [ir.Ge, ir.Lt])
+def test_bound_positive_quotient_cut_preserves_signed_extremes(compare):
+    dtype = ir.DataType.INT64
+    x = ir.Var("x", ir.ScalarType(dtype), SPAN)
+    quotient = ir.FloorDiv(x, ir.ConstInt(3, dtype, SPAN), dtype, SPAN)
+    condition = compare(quotient, ir.ConstInt(5, dtype, SPAN), ir.DataType.BOOL, SPAN)
+    active = ir.Ge(x, ir.ConstInt(-10, dtype, SPAN), ir.DataType.BOOL, SPAN)
+    original = seq(guarded(ir.And(active, condition, ir.DataType.BOOL, SPAN), command(literal=True)))
+    encoded = encode_bound(original, x)
+    assert encoded.stmts[0].condition.right.left == x
+    assert encoded.stmts[0].condition.right.right.value == 15
+    # Compare both inside a constrained domain and against the unrestricted
+    # signed inputs, including negative dividends and the exact transition.
+    unrestricted = seq(guarded(condition, command(literal=True)))
+    unrestricted_encoded = encode_bound(unrestricted, x)
+    for value in (-(2**63), -11, -10, -2, 0, 10, 14, 15, 16, 2**63 - 1):
+        for before, after in ((original, encoded), (unrestricted, unrestricted_encoded)):
+            assert evaluate(before, {x: value}).trace == evaluate(after, {x: value}).trace
+
+
+@pytest.mark.parametrize(
+    ("dtype", "divisor", "threshold"),
+    [
+        (ir.DataType.INT64, None, 2),
+        (ir.DataType.INT64, -3, 2),
+        (ir.DataType.INT64, 0, 2),
+        (ir.DataType.INT64, 3, 0),
+        (ir.DataType.INT64, 3, -2),
+        (ir.DataType.INT64, 2**62, 2),
+        (ir.DataType.INT32, 1 << 30, 2),
+    ],
+)
+def test_bound_quotient_cut_does_not_rewrite_unproved_arithmetic(dtype, divisor, threshold):
+    x = ir.Var("x", ir.ScalarType(dtype), SPAN)
+    stride = ir.Var("stride", x.type, SPAN)
+    divisor = stride if divisor is None else ir.ConstInt(divisor, dtype, SPAN)
+    quotient = ir.FloorDiv(x, divisor, dtype, SPAN)
+    condition = ir.Ge(quotient, ir.ConstInt(threshold, dtype, SPAN), ir.DataType.BOOL, SPAN)
+    original = seq(guarded(condition, command(literal=True)))
+    ir.assert_structural_equal(original, encode_bound(original, x, stride))
+
+
+def test_bound_quotient_cut_declines_overflowing_literal_arithmetic_and_payload():
+    dtype = ir.DataType.INT64
+    x = ir.Var("x", ir.ScalarType(dtype), SPAN)
+    quotient = ir.FloorDiv(x, ir.ConstInt(3, dtype, SPAN), dtype, SPAN)
+    one = ir.ConstInt(1, dtype, SPAN)
+    overflow = ir.Add(ir.ConstInt(2**63 - 1, dtype, SPAN), one, dtype, SPAN)
+    guarded_command = guarded(
+        ir.Ge(quotient, overflow, ir.DataType.BOOL, SPAN), command(literal=True)
+    )
+    payload = ir.EvalStmt(ir.Call(ir.GlobalVar("payload"), [], ir.UnknownType(), SPAN), SPAN)
+    guarded_payload = guarded(ir.Ge(quotient, one, ir.DataType.BOOL, SPAN), payload)
+    original = seq(guarded_command, guarded_payload)
+    ir.assert_structural_equal(original, encode_bound(original, x))
 
 
 def test_consecutive_prefixes_keep_duplicate_leaves_and_guard_order():
@@ -296,6 +432,10 @@ def test_qwen_selected_loop_entry_shares_decision_without_changing_actual_tokens
     )
     assert not unhoisted["schedule"]["parent_gaps"]
     assert not result["schedule"]["parent_gaps"]
+    for schedule in (result, unhoisted):
+        stats = static_control(schedule["function"])
+        assert schedule["set_sites"] == stats["system.set_flag"]
+        assert schedule["wait_sites"] == stats["system.wait_flag"]
     assert static_control(result["function"])["if_sites"] == 39
     assert static_control(result["function"])["if_sites"] <= static_control(unhoisted["function"])["if_sites"]
     for layer in (0, 1):

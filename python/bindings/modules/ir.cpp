@@ -125,18 +125,31 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       throw pypto::TypeError("external return parameters must be a list of parameter Vars");
     }
 
-    if (key == kAttrCcuBindings) {
-      if (!nb::isinstance<nb::list>(item.second) && !nb::isinstance<nb::tuple>(item.second)) {
-        throw pypto::TypeError("ccu_bindings must be a list of registration Vars");
+    if (key == kAttrAutosyncRequiredInvocationFacts && !nb::isinstance<Expr>(item.second)) {
+      const auto is_sequence = [](nb::handle value) {
+        return nb::isinstance<nb::list>(value) || nb::isinstance<nb::tuple>(value);
+      };
+      CHECK(is_sequence(item.second)) << key << " requires literal integer fact rows";
+      const auto span = Span::unknown();
+      std::vector<ExprPtr> rows;
+      for (auto row : nb::cast<nb::sequence>(item.second)) {
+        CHECK(is_sequence(row) && nb::len(row) >= 2 && nb::len(row) <= 4)
+            << key << " requires fact rows with two, three, or four integers";
+        std::vector<ExprPtr> values;
+        for (auto item : nb::cast<nb::sequence>(row)) {
+          int64_t value = 0;
+          CHECK(nb::isinstance<nb::int_>(item) && !nb::isinstance<nb::bool_>(item) &&
+                nb::try_cast(item, value))
+              << key << " requires signed 64-bit integer operands";
+          values.push_back(std::make_shared<ConstInt>(value, DataType::INDEX, span));
+        }
+        rows.push_back(std::make_shared<MakeTuple>(std::move(values), span));
       }
-      auto values = nb::cast<std::vector<VarPtr>>(item.second);
-      for (const auto& value : values) {
-        CHECK(value && IsA<CcuRegistrationType>(value->GetType()))
-            << "ccu_bindings expects CcuRegistration Vars";
-      }
-      kwargs.emplace_back(key, std::move(values));
+      CHECK(!rows.empty()) << key << " requires at least one fact";
+      kwargs.emplace_back(key, ExprPtr(std::make_shared<MakeTuple>(std::move(rows), span)));
       continue;
     }
+
     // Try to cast to common types
     // NOTE: Check DataType/MemorySpace/PipeType/CoreType/PadValue BEFORE int, and bool BEFORE int
     if (nb::isinstance<DataType>(item.second)) {

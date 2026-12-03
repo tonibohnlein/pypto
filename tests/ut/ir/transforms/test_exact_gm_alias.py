@@ -21,7 +21,7 @@ from .test_finite_sync_analysis import closure
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def transfer_sequence(trips):
+def transfer_sequence(trips, *, store_y=True):
     span = ir.Span.unknown()
     fp32 = ir.DataType.FP32
     gm = [ir.Var(name, ir.TensorType([4, 8], fp32), span) for name in ("x", "y", "z")]
@@ -44,6 +44,8 @@ def transfer_sequence(trips):
         (True, 0, 2, 2),
         (False, 1, 2, 1),
     ]:
+        if not load and root == 1 and not store_y:
+            continue
         src, dst = (gm[root], buffers[slot]) if load else (buffers[slot], gm[root])
         call = ir.Call(
             ir.get_op("buffer.load" if load else "buffer.store"),
@@ -123,9 +125,10 @@ def test_exact_demands_and_realization_under_the_gm_contract(disjoint, trips):
             # visits. The exact tokens need an unavailable MTE3 barrier.
             with pytest.raises(ValueError, match="Unavailable same-pipe barrier mechanism"):
                 passes.lower_sync()(passes.optimize_sync()(logical))
-            assert not strict.attrs["pypto_autosync"]
-            assert "exact geometry physical binding" in strict.attrs["autosync_fallback_reason"]
-            ir.assert_structural_equal(strict.body, leaf.body)
+            assert strict.attrs["pypto_autosync"]
+            assert strict.attrs["autosync_analysis_policy"] == "exact_finite_vec"
+            assert "exact geometry physical binding" in strict.attrs["autosync_recovery"]
+            assert required <= ClosedCommands(strict, {}, range(8)).run()
         else:
             assert strict.attrs["pypto_autosync"]
 
@@ -147,7 +150,8 @@ def test_exact_demands_and_realization_under_the_gm_contract(disjoint, trips):
             ir.assert_structural_equal(attempt["logical"].body, first.get_function("transfers").body)
             winner = report["attempts"][-1]
             assert winner["stage"] == "ready"
-            assert "prefixes" in winner["candidate"]
+            assert winner["candidate"] == "exact caller Vec"
+            ir.assert_structural_equal(fused, strict)
             recovery = fused.attrs["autosync_recovery"]
             assert "exact geometry physical binding" in recovery
             assert f"Recovered with {winner['candidate']}" in recovery
@@ -196,6 +200,47 @@ def test_serialized_exact_plan_rechecks_disjoint_gm():
             passes.lower_sync()(archived)
 
 
+def dispatch_transfers(leaf, arguments, caller_type=ir.FunctionType.Orchestration):
+    span = leaf.span
+    params = [ir.Var(param.name_hint, param.type, span) for param in leaf.params]
+    call = ir.Call(ir.GlobalVar(leaf.name), [params[i] for i in arguments], ir.VoidType(), span)
+    main = ir.Function(
+        "main",
+        params,
+        [],
+        ir.SeqStmts([ir.EvalStmt(call, span), ir.ReturnStmt([], span)], span),
+        span,
+        caller_type,
+    )
+    return ir.Program([leaf, main], "CallerAlias", span)
+
+
+@pytest.mark.parametrize("policy", ["exact", "conservative_prefix"])
+def test_disjoint_contract_does_not_override_an_aliased_dispatch(policy):
+    leaf = transfer_sequence(1, store_y=False)
+    hazard = (("payload", 1, "C"), ("payload", 2, "I"))
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_policy=policy, autosync_disjoint_gm=True
+    ):
+        distinct = dispatch_transfers(leaf, [0, 1, 2])
+        saved = ir.deserialize(ir.serialize(passes.insert_sync()(distinct))).get_function(leaf.name)
+        clean = passes.realize_sync()(distinct).get_function(leaf.name)
+        assert hazard not in ClosedCommands(clean, {}, range(8)).run()
+        # The load through y and store through z now use the same row of one allocation.
+        alias = dispatch_transfers(leaf, [0, 1, 1])
+        ordinary = passes.realize_sync()(alias).get_function(leaf.name)
+        staged = passes.lower_sync()(passes.optimize_sync()(passes.insert_sync()(alias))).get_function(
+            leaf.name
+        )
+        assert ordinary.attrs["pypto_autosync"]
+        ir.assert_structural_equal(staged, ordinary)
+        assert hazard in ClosedCommands(ordinary, {}, range(8), tensor_bases={1: 4096, 2: 4096}).run()
+        with pytest.raises(ValueError, match="caller-proved GM separation"):
+            passes.lower_sync()(dispatch_transfers(saved, [0, 1, 1]))
+        with pytest.raises(ValueError, match="caller-proved GM separation"):
+            passes.lower_sync()(dispatch_transfers(saved, [0, 1, 2], ir.FunctionType.Opaque))
+
+
 def test_explicit_child_rechecks_disjoint_gm_at_both_boundaries():
     leaf = transfer_sequence(2)
     program = ir.Program([leaf], "DifferentChildAliasContract", leaf.span)
@@ -203,6 +248,8 @@ def test_explicit_child_rechecks_disjoint_gm_at_both_boundaries():
     with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
         child = passes.prepare_eventful_sync_children(leaf, [scope])[0]
         logical = passes.insert_sync(eventful_children=[child])(program)
+        with pytest.raises(ValueError, match="original disjoint GM contract"):
+            passes.insert_sync(eventful_children=[child])(dispatch_transfers(leaf, [0, 1, 1]))
     with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=False):
         with pytest.raises(ValueError, match="original disjoint GM contract"):
             passes.insert_sync(eventful_children=[child])(program)
