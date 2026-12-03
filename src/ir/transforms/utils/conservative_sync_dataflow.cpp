@@ -1085,7 +1085,7 @@ class DebtState {
 };
 
 struct CfgVertex {
-  enum class Kind { Nop, Site, Child, BranchMerge, LoopBackedge, LoopExit };
+  enum class Kind { Nop, Site, Child, BranchMerge, LoopBackedge, LoopExit, NativeCompletion };
   Kind kind = Kind::Nop;
   size_t index = 0;
   std::vector<size_t> preds;
@@ -1097,6 +1097,7 @@ struct CfgVertex {
   ExprPtr branch_condition{};
   size_t branch_entry = 0;
   std::optional<std::pair<PipeType, PipeType>> withheld_child_service{};
+  const ImportedLocalCut* native_completion = nullptr;
 };
 
 struct End {
@@ -1113,12 +1114,15 @@ class Builder {
           bool retain_incoming_diagnostics, bool enable_refresh_kill, const SyncParameterBounds& parameters,
           const std::optional<std::pair<int64_t, int64_t>>& blocks, bool enable_loop_prefixes,
           const ImportedLocalSync* imported, bool enable_precise_captures,
-          const GmAliasPartition& gm_partition = {}, const OffsetAlignmentQuery& aligned_offset = {})
+          const GmAliasPartition& gm_partition = {}, const OffsetAlignmentQuery& aligned_offset = {},
+          const BufferRuntimeValidAnalysis* runtime_valid = nullptr)
       : function_(function),
         target_(std::move(target)),
+        gm_partition_(gm_partition),
         scalar_serial_(backend::RequireLocalSyncExecutionContract(target_).scalar_prefix_serialized),
         trip_prover_(function, parameters, blocks),
-        resolver_(function, &trip_prover_, /*run_scalar_layout_check=*/true, target_, false, aligned_offset),
+        resolver_(function, &trip_prover_, /*run_scalar_layout_check=*/true, target_, false, aligned_offset,
+                  runtime_valid),
         retain_incoming_diagnostics_(retain_incoming_diagnostics),
         enable_refresh_kill_(enable_refresh_kill),
         enable_loop_prefixes_(enable_loop_prefixes),
@@ -2112,6 +2116,13 @@ class Builder {
       }
       return node;
     }
+    if (const auto native = native_completions_.find(statement.get()); native != native_completions_.end()) {
+      const size_t node = cfg.size();
+      cfg.push_back({CfgVertex::Kind::NativeCompletion, 0, {}, {}});
+      cfg.back().native_completion = native->second;
+      AddCfgEdge(cfg, entry, node);
+      return node;
+    }
     if (const auto seq = As<SeqStmts>(statement)) {
       size_t cur = entry;
       const auto wit = window_slices_by_seq_.find(seq.get());
@@ -2266,6 +2277,10 @@ class Builder {
   }
 
   LiveStorageState TransferLiveStorage(const CfgVertex& vertex, LiveStorageState state) const {
+    if (vertex.native_completion &&
+        vertex.native_completion->local_completion == ImportedLocalCut::LocalCompletion::Drain) {
+      return {};
+    }
     if (vertex.kind == CfgVertex::Kind::Site) {
       if (enable_refresh_kill_) {
         for (const auto& [space, domain, kill_fiber] : site_refresh_fibers_[vertex.index]) {
@@ -2967,7 +2982,14 @@ class Builder {
 
   DebtState TransferDebt(const CfgVertex& vertex, DebtState state, bool use_selected,
                          const std::vector<DebtState>* debt_out = nullptr) const {
-    if (vertex.kind == CfgVertex::Kind::Child) {
+    if (vertex.native_completion) {
+      const auto& local = *vertex.native_completion;
+      if (local.local_completion == ImportedLocalCut::LocalCompletion::Drain) return {};
+      if (const auto& delivery = local.authored_prefix_delivery) {
+        state.DeliverSources(PipeToMask(delivery->first), delivery->second, nullptr, nullptr,
+                             /*own_effects_only=*/true);
+      }
+    } else if (vertex.kind == CfgVertex::Kind::Child) {
       const auto& entry = children[vertex.index];
       ApplyChildEntry(state, vertex);
       if (entry.boundary.qualified) {
@@ -5394,41 +5416,19 @@ class Builder {
       const auto& operation = *sites[site].buffer_operation;
       const auto& call = operation.Operation();
       const auto pipe = operation.Implementation().Pipe();
-      for (size_t index = 0; index < operation.ArgumentEffects().size(); ++index) {
-        const auto mode = operation.ArgumentEffects()[index].data;
-        if (mode == BufferAccess::None) continue;
-        const auto& operand = call->args_[index];
-        const auto space = Space(operand);
-        if (space != MemorySpace::DDR) ++cost.enclosure_lookups;
-        auto resolved =
-            resolver_.ResolveOperand(sites[site].cut.get(), call, index, mode, space, use_gm_roots);
-        if (space == MemorySpace::DDR && use_gm_roots && !resolved.gm_root) {
+      for (auto& access : resolver_.ResolvePayload(sites[site].cut.get(), operation, use_gm_roots)) {
+        auto& resolved = access.footprint;
+        if (access.argument && resolved.space != MemorySpace::DDR) ++cost.enclosure_lookups;
+        if (access.argument && resolved.space == MemorySpace::DDR && use_gm_roots && !resolved.gm_root) {
+          const auto& operand = call->args_[*access.argument];
           if (const auto found = gm_roots_.find(operand.get()); found != gm_roots_.end()) {
             resolved.gm_root = found->second;
           }
         }
-        if (space == MemorySpace::DDR && !caller_gm_domains_.empty()) {
+        if (resolved.space == MemorySpace::DDR && !caller_gm_domains_.empty()) {
           const auto group = caller_gm_domains_.find(resolved.gm_root.get());
           resolved.gm_root = group == caller_gm_domains_.end() ? nullptr : group->second;
         }
-        append(pipe, resolved);
-      }
-      for (const auto& effect : operation.Implementation().ImplicitEffects()) {
-        std::optional<backend::BufferSyncByteWindow> enclosure;
-        std::optional<StridedByteFootprint> vec_lattice;
-        if (effect.space != MemorySpace::DDR && effect.begin >= 0 && effect.end > effect.begin) {
-          enclosure = backend::BufferSyncByteWindow{effect.begin, effect.end};
-          if (effect.space == MemorySpace::Vec) {
-            vec_lattice = StridedByteFootprint{effect.begin, effect.end - effect.begin, 1,
-                                               effect.end - effect.begin, false};
-          }
-        }
-        ResolvedOperandFootprint resolved;
-        resolved.space = effect.space;
-        resolved.read = effect.data == BufferAccess::Read || effect.data == BufferAccess::ReadWrite;
-        resolved.write = effect.data == BufferAccess::Write || effect.data == BufferAccess::ReadWrite;
-        resolved.byte_hull = enclosure;
-        resolved.vec_lattice = vec_lattice;
         append(pipe, resolved);
       }
     }
@@ -5570,6 +5570,11 @@ class Builder {
       CHECK_SPAN(found != imported_->calls.end() && found->second.statement == cut.get(), call->span_)
           << "Conservative synchronization: missing original imported local cut";
       const auto& local = found->second;
+      if (local.local_completion == ImportedLocalCut::LocalCompletion::Drain ||
+          local.authored_prefix_delivery) {
+        INTERNAL_CHECK(!local.pipe) << "Native completion must have a separate original command cut";
+        native_completions_.emplace(cut.get(), &local);
+      }
       if (local.pipe) {
         const auto inserted = site_index_.emplace(cut.get(), sites.size()).second;
         CHECK_SPAN(inserted, cut->span_)
@@ -5607,9 +5612,8 @@ class Builder {
       }
       return;
     }
-    auto operation = backend::QualifyBufferSyncOperation(call, function_->func_type_, target_);
-    resolver_.RequireVecTransferPlacement(operation);
-    resolver_.RequireWorkspaceSeparation(operation);
+    auto operation =
+        resolver_.QualifyPayload(call, function_->func_type_, gm_partition_.CertifiesCachedRead(call));
     const bool ready_result = operation.Implementation().ProducesReadyScalar();
     CHECK_SPAN((!result && operation.Result().behavior == BufferResultBehavior::None) ||
                    (result && ready_result && operation.Result().behavior == BufferResultBehavior::Value),
@@ -5789,6 +5793,7 @@ class Builder {
 
   FunctionPtr function_;
   std::string target_;
+  const GmAliasPartition gm_partition_;
   bool scalar_serial_;
   SyncControlRangeProver trip_prover_;
   SyncFootprintResolver resolver_;
@@ -5796,6 +5801,7 @@ class Builder {
   bool enable_refresh_kill_;
   bool enable_loop_prefixes_;
   const ImportedLocalSync* imported_;
+  std::unordered_map<const Stmt*, const ImportedLocalCut*> native_completions_;
   bool enable_precise_captures_;
   std::vector<std::pair<size_t, PipeType>> capture_observers_;
   std::vector<size_t> issue_order_;
@@ -5868,7 +5874,9 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
   CHECK(function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV)
       << "Conservative synchronization requires an owned local AIC/AIV domain";
   backend::RequireLocalSyncExecutionContract(target);
-  RequireBufferRuntimeValid(function);
+  const BufferRuntimeValidAnalysis valid(function, false, false, {}, {},
+                                         /*collect_nonempty_operands=*/!imported);
+  if (const auto& issue = valid.issue()) CHECK_SPAN(false, issue->call->span_) << issue->message;
   CHECK(!automatic_children || (children.empty() && eventful_children.empty()))
       << "Automatic child selection cannot replace explicitly supplied child capabilities";
   CHECK(!imported || (imported->owner == function && !automatic_children && children.empty() &&
@@ -5886,7 +5894,7 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
   }
   Builder builder(function, target, children, selected, retain_incoming_diagnostics, enable_refresh_kill,
                   parameters, blocks, enable_loop_prefixes, imported, enable_precise_captures, gm_partition,
-                  aligned_offset);
+                  aligned_offset, &valid);
   if (automatic_children && !selection.inline_subblocks.empty()) {
     builder.RegisterInlineSubblocks(selection.inline_subblocks);
   }

@@ -425,9 +425,19 @@ std::string CheckPair(codegen::gm_pipe::LayoutEvidence& workspace, const Functio
          (stalled.empty() ? "FIFO ready/credit progress proved for the paired issue streams" : stalled);
 }
 
+struct AuthoredEvent {
+  CallPtr call;
+  int id;
+  bool publish;
+  PipeType pipe;
+};
+
 struct AuthoredGMEndpoint {
   StmtPtr acquire;
   VarPtr workspace;
+  // Present only for exactly two adjacent, unconditional, once-executed
+  // event statements in an otherwise event-only endpoint.
+  std::vector<std::array<AuthoredEvent, 2>> exchanges{};
 };
 
 class AuthoredGMMarkers : public IRVisitor {
@@ -437,9 +447,9 @@ class AuthoredGMMarkers : public IRVisitor {
   std::set<const Call*> commands;
   VarPtr workspace;
 
-  void Check(const FunctionPtr& fn) {
+  void Check(const StmtPtr& body) {
     checking_ = true;
-    VisitStmt(fn->body_);
+    VisitStmt(body);
   }
 
  protected:
@@ -494,12 +504,68 @@ class AuthoredGMMarkers : public IRVisitor {
   }
 };
 
+// AuthoredGMMarkers has checked the standalone native call, ID, pipe and mode.
+std::optional<AuthoredEvent> ReadAuthoredEvent(const StmtPtr& statement) {
+  const auto call = GetCallFromStmt(statement);
+  const bool publish = IsOp(call, "system.sync_set");
+  if (!publish && !IsOp(call, "system.sync_wait")) return std::nullopt;
+  if (!cross_core_pipe::IsAuthoredGMProtocolCall(call)) return std::nullopt;
+  const auto id = call->args_.empty() ? call->GetKwarg<int>("event_id", -1)
+                                      : static_cast<int>(As<ConstInt>(call->args_.front())->value_);
+  return AuthoredEvent{call, id, publish, static_cast<PipeType>(call->GetKwarg<int>("pipe"))};
+}
+
+std::optional<std::array<AuthoredEvent, 2>> QualifyAuthoredEventPath(const std::vector<StmtPtr>& path,
+                                                                     const FunctionPtr& fn) {
+  AuthoredGMMarkers markers(fn->func_type_);
+  std::optional<std::array<AuthoredEvent, 2>> exchange;
+  bool setup = false;
+  for (size_t i = 0; i < path.size(); ++i) {
+    const auto& statement = path[i];
+    markers.Check(statement);
+    if (IsOp(GetCallFromStmt(statement), "system.set_ffts")) {
+      CHECK_SPAN(!setup, statement->span_) << "Authored GM DMA lane requires exactly one FFTS setup";
+      setup = true;
+      continue;
+    }
+    CHECK_SPAN(setup || markers.commands.empty(), statement->span_)
+        << "Authored FFTS setup must precede every event";
+    if (i + 1 == path.size()) continue;
+    const auto first = ReadAuthoredEvent(statement);
+    const auto second = ReadAuthoredEvent(path[i + 1]);
+    if (first && second && first->id != second->id && first->publish != second->publish) {
+      exchange = std::array<AuthoredEvent, 2>{*first, *second};
+    }
+  }
+  const auto setups = std::count_if(markers.commands.begin(), markers.commands.end(),
+                                    [](const Call* call) { return IsOp(call->op_, "system.set_ffts"); });
+  CHECK_SPAN(setup && setups == 1 && markers.commands.size() > 1, fn->span_)
+      << "Authored GM DMA lane requires one FFTS setup and an original event";
+  return markers.commands.size() == 3 ? exchange : std::nullopt;
+}
+
 AuthoredGMEndpoint QualifyAuthoredGMEndpoint(const FunctionPtr& fn) {
   AuthoredGMMarkers markers(fn->func_type_);
-  markers.Check(fn);
+  markers.Check(fn->body_);
   const auto body = FlattenToStmts(fn->body_);
   StmtPtr acquire;
   bool setup = false;
+  // Event-only DMA has no cached scalar publication seam. Check the setup
+  // at each actual lane entry, including separate setup calls cloned by
+  // split-vector lowering on the two complementary terminal arms.
+  const auto event_only = std::all_of(markers.commands.begin(), markers.commands.end(), [](const Call* call) {
+    return IsOp(call->op_, "system.set_ffts") || IsOp(call->op_, "system.sync_set") ||
+           IsOp(call->op_, "system.sync_wait");
+  });
+  if (event_only) {
+    AuthoredGMEndpoint result{nullptr, markers.workspace};
+    const auto paths = PeerLaneStatements(fn);
+    for (const auto& path : paths) {
+      if (const auto exchange = QualifyAuthoredEventPath(path, fn)) result.exchanges.push_back(*exchange);
+    }
+    if (result.exchanges.size() != paths.size()) result.exchanges.clear();
+    return result;
+  }
   for (size_t i = 0; i + 3 < body.size(); ++i) {
     setup |= IsOp(GetCallFromStmt(body[i]), "system.set_ffts");
     if (!IsOp(GetCallFromStmt(body[i]), "system.cacheinvalid") ||
@@ -627,7 +693,7 @@ FormalPositions IndexFormals(const FunctionPtr& group) {
 
 void RemapGmPartition(const WrapperCallInfo& endpoint, const FormalPositions& positions,
                       const GmAliasPartition& partition, const std::set<size_t>& formals,
-                      ImportedLocalSync& imported) {
+                      std::map<size_t, ExprPtr>& domains) {
   if (partition.IsolatedFormals().empty()) {
     return;
   }
@@ -635,13 +701,13 @@ void RemapGmPartition(const WrapperCallInfo& endpoint, const FormalPositions& po
   // representative identity while indexing the accesses by endpoint formal.
   for (const auto formal : formals) {
     const auto actual = AsVarLike(endpoint.inner_call->args_.at(formal));
-    imported.gm_domains.emplace(formal, partition.Representative(positions.at(actual.get())));
+    domains.emplace(formal, partition.Representative(positions.at(actual.get())));
   }
 }
 
 FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& group,
                               const SyncInvocationEvidence& invocation, InvocationGmEvidence& gm,
-                              codegen::gm_pipe::LayoutEvidence& layout, PeerGmEffects& group_effects) {
+                              codegen::gm_pipe::LayoutEvidence& layout, InvocationGmEffects& group_effects) {
   const auto fn = DistinctIssueCuts().Run(call.inner_callee);
   CHECK(!fn->requires_runtime_binding_ && !fn->HasAttr(kAttrExternalSource) &&
         !fn->HasAttr(kAttrBuiltinTemplateDir))
@@ -705,9 +771,14 @@ FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& gr
     }
   }
   gm.Check(group, touched, workspace_formal);
-  if (local.structured) {
-    RemapGmPartition(call, positions, gm.FifoGmPartition(group, touched), local.gm.formals,
-                     *local.structured);
+  if (fn->ir_stage_ == FunctionIRStage::Buffer) {
+    std::map<size_t, ExprPtr> domains;
+    RemapGmPartition(call, positions, gm.FifoGmPartition(group, touched), local.gm.formals, domains);
+    if (local.structured) {
+      local.structured->gm_domains = std::move(domains);
+    } else {
+      for (auto& lane : local.lanes) lane.BindGmPartition(domains);
+    }
   }
   for (const auto index : local.gm.host_extent_requirements) {
     const auto argument = AsVarLike(call.inner_call->args_[index]);
@@ -729,7 +800,7 @@ size_t MapAuthoredFormal(const WrapperCallInfo& endpoint, const FormalPositions&
 }
 
 void MergeAuthoredGMEffects(const WrapperCallInfo& endpoint, const FormalPositions& positions,
-                            const PeerGmEffects& local, PeerGmEffects& mixed) {
+                            const InvocationGmEffects& local, InvocationGmEffects& mixed) {
   for (const auto formal : local.formals) {
     mixed.formals.insert(MapAuthoredFormal(endpoint, positions, formal));
   }
@@ -741,14 +812,49 @@ void MergeAuthoredGMEffects(const WrapperCallInfo& endpoint, const FormalPositio
   }
 }
 
+// An A2/A3 mode-2 SET observes its issuing pipe's prefix. Its matching
+// wait_flag_dev stalls the receiving sequencer. One AIC publication reaches
+// both AIV lanes, and an AIC receive requires a publication from each lane.
+// With exclusive, initially empty banks these four original cuts therefore
+// carry the initiator's prefix back to its own receiving queue. The adjacent
+// local cuts exclude newly issued source payloads. The proof concerns only
+// data order; a local consuming flag still needs independent allocation.
+void ProjectAuthoredRoundTrip(const std::vector<AuthoredGMEndpoint>& protocols,
+                              const std::set<int>& empty_exclusive_banks,
+                              std::vector<PeerLocalEffects>& endpoints) {
+  if (empty_exclusive_banks.empty() || protocols[0].exchanges.empty() || protocols[1].exchanges.empty() ||
+      !endpoints[1].structured->owner->GetAttr<bool>(kAttrDualAivDispatch, false)) {
+    return;
+  }
+  const size_t initiator = protocols[0].exchanges.front()[0].publish ? 0 : 1;
+  const auto& [request, response] = protocols[initiator].exchanges.front();
+  if (!empty_exclusive_banks.count(request.id) || !empty_exclusive_banks.count(response.id)) return;
+  // Both AIV lane paths must participate, with identical event IDs and
+  // roles, even when only one lane performs a payload.
+  for (size_t endpoint = 0; endpoint < protocols.size(); ++endpoint) {
+    for (const auto& [first, second] : protocols[endpoint].exchanges) {
+      if (first.id != request.id || second.id != response.id || first.publish != (endpoint == initiator) ||
+          second.publish == (endpoint == initiator))
+        return;
+    }
+  }
+  for (const auto& exchange : protocols[initiator].exchanges) {
+    auto& receipt = endpoints[initiator].structured->calls.at(exchange[1].call.get());
+    receipt.authored_prefix_delivery = SyncDirection{exchange[0].pipe, exchange[1].pipe};
+  }
+}
+
 std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
                                                   const SyncInvocationEvidence& invocation,
-                                                  InvocationGmEvidence& gm, bool disjoint_gm) {
+                                                  InvocationGmEvidence& gm, bool disjoint_gm,
+                                                  const std::set<int>& empty_exclusive_banks) {
   CHECK(!dispatch.has_fifo) << "Combined authored GM and managed FIFO synchronization is unqualified";
   const auto positions = IndexFormals(dispatch.group);
   std::vector<PeerLocalEffects> endpoints;
-  std::vector<PeerGmEffects> phases(2);
+  std::vector<AuthoredGMEndpoint> protocols;
+  std::vector<InvocationGmEffects> phases(2);
   std::optional<size_t> workspace;
+  bool both_have_publication = true;
   for (const auto& endpoint : dispatch.endpoints) {
     const auto fn = DistinctIssueCuts().Run(endpoint.inner_callee);
     CHECK(fn->ir_stage_ == FunctionIRStage::Buffer && !fn->requires_runtime_binding_ &&
@@ -760,30 +866,38 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
           (nested == invocation.callees.end() || nested->second.empty()))
         << "Authored GM synchronization requires direct local endpoints of one Group";
     const auto protocol = QualifyAuthoredGMEndpoint(fn);
+    both_have_publication &= static_cast<bool>(protocol.acquire);
     const auto formal = std::find(fn->params_.begin(), fn->params_.end(), protocol.workspace);
     CHECK(formal != fn->params_.end()) << "Authored FFTS setup requires a workspace formal";
     const auto pos = MapAuthoredFormal(endpoint, positions, formal - fn->params_.begin());
     CHECK(!workspace || *workspace == pos) << "Authored FFTS endpoints must use the same Group workspace";
     workspace = pos;
     const auto parameters = invocation.parameters.find(fn->name_);
+    const AuthoredGmCuts cuts{protocol.acquire.get()};
     auto local = ImportPeerLocalEffects(
         fn, {}, "a2a3",
         parameters == invocation.parameters.end() ? SyncParameterBounds{} : parameters->second, std::nullopt,
-        protocol.acquire.get());
+        &cuts);
     for (size_t i = 0; i < phases.size(); ++i) {
       CHECK(local.gm_phases[i].host_extent_requirements.empty())
           << "Authored GM scalar address requires a bounded launch byte extent";
       MergeAuthoredGMEffects(endpoint, positions, local.gm_phases[i], phases[i]);
     }
     endpoints.push_back(std::move(local));
+    protocols.push_back(protocol);
   }
   CHECK(workspace) << "Authored FFTS setup requires a Group workspace";
+  CHECK(both_have_publication || std::all_of(phases.begin(), phases.end(),
+                                             [](const auto& phase) { return phase.scalar_reads.empty(); }))
+      << "Authored GM cached reads require the original publication seam on both endpoints";
   const auto partition = gm.CheckAuthoredGM(dispatch.group, *workspace, phases, disjoint_gm);
+  ProjectAuthoredRoundTrip(protocols, empty_exclusive_banks, endpoints);
   std::vector<PeerLocalDecision> decisions;
   for (size_t index = 0; index < endpoints.size(); ++index) {
     auto& endpoint = endpoints[index];
     for (const auto& phase : endpoint.gm_phases) {
-      RemapGmPartition(dispatch.endpoints[index], positions, partition, phase.formals, *endpoint.structured);
+      RemapGmPartition(dispatch.endpoints[index], positions, partition, phase.formals,
+                       endpoint.structured->gm_domains);
     }
     decisions.push_back({RealizePeerLocalPlan(endpoint), {}});
   }
@@ -824,7 +938,9 @@ std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
         continue;
       }
       try {
-        auto plans = PlanAuthoredGMUnit(dispatch, invocation, gm, disjoint_gm);
+        // Setting the FFTS control address does not initialize its semaphore
+        // counters. The persistent runtime currently exports no bank epoch.
+        auto plans = PlanAuthoredGMUnit(dispatch, invocation, gm, disjoint_gm, {});
         decisions.insert(decisions.end(), plans.begin(), plans.end());
       } catch (const ValueError& error) {
         for (const auto& endpoint : dispatch.endpoints) {
@@ -836,7 +952,7 @@ std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
 
     std::vector<PeerLocalDecision> local;
     std::string failures;
-    PeerGmEffects effects;
+    InvocationGmEffects effects;
     for (const auto& endpoint : dispatch.endpoints) {
       try {
         local.push_back({PlanLocalEndpoint(endpoint, dispatch.group, invocation, gm, layout, effects), {}});
@@ -863,6 +979,19 @@ std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
     }
   }
   return decisions;
+}
+
+std::map<std::string, FunctionPtr> TestAuthoredRoundTripPlan(const ProgramPtr& program,
+                                                             const std::set<int>& empty_exclusive_banks) {
+  const auto dispatches = CollectPeerDispatches(program);
+  CHECK(dispatches.size() == 1 && dispatches[0].endpoints.size() == 2 && dispatches[0].authored_gm)
+      << "The epoch test requires one paired authored GM unit";
+  const auto invocation = CollectSyncInvocationEvidence(program);
+  InvocationGmEvidence gm(program, invocation);
+  const auto plans = PlanAuthoredGMUnit(dispatches[0], invocation, gm, false, empty_exclusive_banks);
+  std::map<std::string, FunctionPtr> result;
+  for (const auto& plan : plans) result.emplace(plan.function->name_, plan.function);
+  return result;
 }
 
 std::map<std::string, std::string> InspectPeerFifoProtocols(const ProgramPtr& program) {

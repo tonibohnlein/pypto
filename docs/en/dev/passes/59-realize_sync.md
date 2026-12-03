@@ -108,7 +108,7 @@ A refusal delegates both endpoints to the shared PTOAS invocation. The exact
 policy uses the per-function route. Standalone passes also expose
 `require_whole_module=True` to require ownership of all local Buffer domains.
 
-For structured FIFO endpoints, the planner checks the actual arguments at every
+For FIFO endpoints, the planner checks the actual arguments at every
 launch. It gives a GM operand its own alias class when each launch binds it to a
 fresh allocation distinct from the endpoint's other GM operands. Other operands
 share a may-alias class. A transfer can wait for the producer of its local
@@ -121,9 +121,9 @@ private vector/scalar events.
 
 When a FIFO endpoint contains conditional work and an authored hard MIX
 `syncall` between work loops, the structured planner checks that all FIFO
-borrows have closed at that cut. It keeps the rendezvous in place and carries
-outstanding local reader and writer obligations across it. The next receive
-continues from the current ring position.
+borrows have closed at that cut. The A2/A3 rendezvous drains the preceding
+local payloads. The next receive continues from the current ring position.
+The local planner tracks accesses issued after the rendezvous separately.
 
 For whole-unit ownership, the compiler checks that every emitted domain,
 including linked peers, has complete ownership and that there are no generated

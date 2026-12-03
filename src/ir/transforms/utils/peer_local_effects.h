@@ -43,29 +43,38 @@ struct PeerLocalRegion {
   std::optional<PeerLocalWorkLoop> work_loop;
 };
 
+// Sparse bindings into the immutable finite lane's segment/site/access lists.
+struct PeerGmAccess {
+  size_t segment, site, access, formal;
+};
+
 struct PeerLocalLane {
   CompactSyncInput input;
   SyncNativeReservations reservations;
   std::vector<PeerLocalRegion> regions;
+  std::vector<PeerGmAccess> ordinary_gm;
+  void BindGmPartition(const std::map<size_t, ExprPtr>& domains);
 };
 
-struct PeerGmEffects {
-  std::set<size_t> formals;
-  std::set<size_t> scalar_reads;
-  // Scalar address proofs that still require a bounded original host extent.
-  std::set<size_t> host_extent_requirements;
-  std::set<size_t> writes;
-};
 
 struct PeerLocalEffects {
   // One common path, or the then and else paths of the original AIV subblock branch.
   std::vector<PeerLocalLane> lanes;
   std::optional<ImportedLocalSync> structured;
   SyncParameterBounds parameters;
-  PeerGmEffects gm;
+  InvocationGmEffects gm;
   // An authored publication seam separates independently checked cached GM
   // reads. Local storage dependencies still span the original seam.
-  std::vector<PeerGmEffects> gm_phases;
+  std::vector<InvocationGmEffects> gm_phases;
+};
+
+// Split only a qualified terminal AIV lane predicate, preserving the common prefix.
+std::vector<std::vector<StmtPtr>> PeerLaneStatements(const FunctionPtr& function);
+
+// A paired FFTS endpoint may use direct DMA exclusively. Cached scalar reads
+// additionally require a qualified publication seam on both endpoints.
+struct AuthoredGmCuts {
+  const Stmt* cache_acquire = nullptr;
 };
 
 // Recover the native physical effects at their original statement cuts. Throws
@@ -74,7 +83,7 @@ PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function,
                                         const cross_core_pipe::PeerTransportEffects& transport,
                                         const std::string& target, const SyncParameterBounds& parameters,
                                         const std::optional<SyncDispatchCoordinates>& dispatch,
-                                        const Stmt* authored_acquire = nullptr);
+                                        const AuthoredGmCuts* authored_gm = nullptr);
 
 }  // namespace pypto::ir::sync
 

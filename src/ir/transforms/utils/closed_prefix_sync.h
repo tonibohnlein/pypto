@@ -43,7 +43,8 @@ std::optional<std::set<SyncDirection>> PlanClosedPrefixEventDirections(
 // Establish operation/native-resource eligibility even for an empty logical
 // program. This interprets no required-order edges and supplies no coverage
 // claim: explicit LowerSync still consumes the caller's actual token program.
-bool QualifyLocalSyncInvocation(const FunctionPtr& function, const std::string& target);
+bool QualifyLocalSyncInvocation(const FunctionPtr& function, const std::string& target,
+                                const GmAliasPartition* gm = nullptr);
 // Interpret actual four-command logical transactions at original structured
 // cuts. Absence means the token language is not this class; a qualified-looking
 // program with unavailable native/resource evidence refuses before any emission.
@@ -55,7 +56,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
     const SyncNativeReservations& extra_reservations = {}, const SyncParameterBounds& parameters = {},
     const std::optional<std::pair<int64_t, int64_t>>& blocks = std::nullopt,
     const ImportedLocalSync* imported = nullptr, const SyncSchedulePolicy& schedule_policy = {},
-    bool complete_invocation = false);
+    bool complete_invocation = false, const GmAliasPartition* gm = nullptr);
 
 // Qualified original-cut snapshot, before materialization. The portable
 // subset is childless and nonrotating. When complete_invocation is supplied

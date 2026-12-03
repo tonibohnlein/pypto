@@ -22,6 +22,7 @@
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
+#include <nanobind/stl/set.h>
 #include <nanobind/stl/shared_ptr.h>  // NOLINT(misc-include-cleaner) -- registers shared_ptr casters
 #include <nanobind/stl/string.h>      // NOLINT(misc-include-cleaner) -- registers std::string casters
 #include <nanobind/stl/tuple.h>
@@ -1092,6 +1093,9 @@ void BindTesting(nb::module_& m) {
       "Inspect the existing prefix normalization candidate and work; this is not whole Buffer admission");
   testing.def("inspect_peer_fifo_protocols", &ir::sync::InspectPeerFifoProtocols, nb::arg("program"),
               "Inspect authored FIFO protocols independently of single-core AutoSync");
+  testing.def("test_authored_round_trip_plan", &ir::sync::TestAuthoredRoundTripPlan, nb::arg("program"),
+              nb::arg("empty_exclusive_banks"),
+              "Replay the paired endpoint planner under hypothetical clean, exclusive FFTS banks");
   testing.def(
       "analyze_peer_transport_effects",
       [](const ir::FunctionPtr& function) {

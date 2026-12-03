@@ -2133,9 +2133,8 @@ class NarrowRowAssemble:
         return
     assert _kernel(lowered).ir_stage == ir.FunctionIRStage.Buffer
     assert "buffer.copy" in lowered.as_python()
-    with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
+    with passes.PassContext([], autosync_policy="conservative_prefix"):
         logical = passes.insert_sync()(lowered)
-    with passes.PassContext([]):
         physical = passes.lower_sync()(logical)
     text = codegen.PTOCodegen().generate(physical, emit_tile_addr=True, emit_source_loc=False)
     assert "pto.tmov ins(" in text

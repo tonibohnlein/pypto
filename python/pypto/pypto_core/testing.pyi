@@ -37,6 +37,9 @@ from .passes import EventfulSyncChild, NativeSyncChild
 def inspect_peer_fifo_protocols(program: Program) -> dict[str, str]:
     """Inspect authored FIFO protocols independently of single-core AutoSync."""
 
+def test_authored_round_trip_plan(program: Program, empty_exclusive_banks: set[int]) -> dict[str, Function]:
+    """Replay the paired endpoint planner under hypothetical clean, exclusive FFTS banks."""
+
 def analyze_peer_transport_effects(function: Function) -> dict[str, Any]:
     """Local native group flag offsets, tile storage and transfer pipes in statement order."""
 

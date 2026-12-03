@@ -117,6 +117,10 @@ struct ImportedLocalCut {
   // this cut. Borrow qualification forbids a live borrow at control joins.
   std::map<PipeType, const Stmt*> last_borrow_readers{};
   LocalCompletion local_completion = LocalCompletion::Opaque;
+  // Certified by the authored protocol supplier at this wait. All data
+  // issued on the source before the cut is complete for the destination.
+  // The guarantee covers neither relay acquisitions nor event-bank reuse.
+  std::optional<SyncDirection> authored_prefix_delivery{};
 
   bool HasOpaqueProtocol() const { return is_transport || has_native_claims; }
 };

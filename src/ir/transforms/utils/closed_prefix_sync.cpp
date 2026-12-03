@@ -582,12 +582,14 @@ class Discover : public IRVisitor {
 
 class NativeOperations : public IRVisitor {
  public:
-  NativeOperations(FunctionType core, std::string target, const ImportedLocalSync* imported = nullptr)
-      : target_(std::move(target)), imported_(imported) {
+  NativeOperations(FunctionType core, std::string target, const ImportedLocalSync* imported = nullptr,
+                   const GmAliasPartition* gm = nullptr)
+      : core_(core), target_(std::move(target)), imported_(imported), gm_(gm) {
     CHECK(core == FunctionType::AIC || core == FunctionType::AIV)
         << "Closed prefix protocols require one AIC/AIV invocation owner";
   }
   bool HasImportedNativeCuts() const { return imported_ != nullptr; }
+  bool HasCachedGmRead() const { return has_cached_gm_read_; }
   std::vector<CallPtr> payloads;
   std::vector<CallPtr> all_native_payloads;
 
@@ -624,6 +626,12 @@ class NativeOperations : public IRVisitor {
   }
   void VisitExpr_(const CallPtr& call) override {
     if (GetLogicalSyncKind(call->op_) == LogicalSyncKind::None) {
+      if (!imported_ && CheckCachedGmRead(call, gm_)) {
+        // Ownership qualification also runs for token-free invocations,
+        // which have no later native resource binding step.
+        (void)backend::QualifyBufferSyncOperation(call, core_, target_, true);
+        has_cached_gm_read_ = true;
+      }
       if (imported_) {
         const auto found = imported_->calls.find(call.get());
         CHECK_SPAN(found != imported_->calls.end(), call->span_)
@@ -645,8 +653,11 @@ class NativeOperations : public IRVisitor {
   }
 
  private:
+  FunctionType core_;
   std::string target_;
   const ImportedLocalSync* imported_;
+  const GmAliasPartition* gm_;
+  bool has_cached_gm_read_ = false;
   size_t in_child_scope_ = 0;
   std::set<const Expr*> visited_;
 };
@@ -826,13 +837,14 @@ class Assignment {
 
   Assignment(const FunctionPtr& owner, Discover& discovered, const NativeOperations& native_ops,
              const std::string& target, const std::optional<std::vector<int>>& eligible,
-             const SyncNativeReservations& extra_reservations, const SyncControlRangeProver& prover) {
+             const SyncNativeReservations& extra_reservations, const SyncControlRangeProver& prover,
+             const GmAliasPartition* gm) {
     const auto& native = backend::RequireLocalSyncExecutionContract(target);
     CHECK(native.set_completes_source_prefix && native.wait_consumes_before_advance)
         << "Closed prefix protocols require ordered consuming event commands";
     reservations_ = native_ops.HasImportedNativeCuts()
                         ? extra_reservations
-                        : SyncNativeClaims(owner, native_ops.all_native_payloads, target);
+                        : SyncNativeClaims(owner, native_ops.all_native_payloads, target, gm);
     for (const auto& [direction, ids] : reservations_)
       for (int id : ids) native_claimed_.emplace_back(direction.first, direction.second, id);
     if (!native_ops.HasImportedNativeCuts()) {
@@ -1414,7 +1426,8 @@ ClosedPrefixPlan SelectClosedPrefixPlan(const FunctionPtr& function, const std::
                                         const Assignment& assignment, const Discover& discovered,
                                         const SyncControlRangeProver& prover,
                                         const std::optional<std::vector<int>>& eligible_ids,
-                                        bool complete_invocation, PhysicalSyncRealization& receipt) {
+                                        bool complete_invocation, bool reconsider_acknowledgments,
+                                        PhysicalSyncRealization& receipt) {
   using replay::StepKind;
   ClosedPrefixPlan plan{
       {target, function->func_type_, assignment.NativeExclusions()},
@@ -1442,7 +1455,7 @@ ClosedPrefixPlan SelectClosedPrefixPlan(const FunctionPtr& function, const std::
         break;
     }
   }
-  if (complete_invocation && assignment.OneWayFallbackSites() != 0) {
+  if (reconsider_acknowledgments) {
     std::vector<ClosedPrefixSitePair> acks, forwards;
     for (const auto& transaction : discovered.one_way) {
       const auto* wait = transaction.wait_cut.get();
@@ -1986,7 +1999,8 @@ class Emit : public SyncStatementMutator {
 
 }  // namespace
 
-bool QualifyLocalSyncInvocation(const FunctionPtr& function, const std::string& target) {
+bool QualifyLocalSyncInvocation(const FunctionPtr& function, const std::string& target,
+                                const GmAliasPartition* gm) {
   if (!function || function->ir_stage_ != FunctionIRStage::Buffer ||
       (function->func_type_ != FunctionType::AIC && function->func_type_ != FunctionType::AIV))
     return false;
@@ -1994,7 +2008,7 @@ bool QualifyLocalSyncInvocation(const FunctionPtr& function, const std::string& 
       function->HasAttr(kAttrBuiltinTemplateDir))
     return false;
   backend::RequireLocalSyncExecutionContract(target);
-  NativeOperations native(function->func_type_, target);
+  NativeOperations native(function->func_type_, target, nullptr, gm);
   native.VisitFunction(function);
   const BufferRuntimeValidAnalysis metadata(function);
   if (const auto& issue = metadata.issue()) CHECK_SPAN(false, issue->call->span_) << issue->message;
@@ -2334,7 +2348,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     const std::optional<std::vector<int>>& eligible_ids, const SyncNativeReservations& extra_reservations,
     const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
     const ImportedLocalSync* imported, const SyncSchedulePolicy& schedule_policy, bool complete_invocation,
-    std::vector<uint8_t>* frozen) {
+    std::vector<uint8_t>* frozen, const GmAliasPartition* gm) {
   auto boundary = imported ? std::nullopt : ParseRegionalReaderProtocol(original);
   auto retained_readers = imported || boundary ? std::nullopt : ParseRetainedReaderProtocol(original);
   auto carried =
@@ -2358,12 +2372,12 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
         !function->HasAttr(kAttrBuiltinTemplateDir))
       << "Closed prefix protocols cannot replace an external invocation owner";
 
-  NativeOperations native(function->func_type_, target, imported);
+  NativeOperations native(function->func_type_, target, imported, gm);
   native.VisitFunction(function);
   auto reservations = extra_reservations;
   PhysicalSyncRealization boundary_resources;
   if (boundary || retained_readers) {
-    auto unavailable = SyncNativeClaims(function, native.all_native_payloads, target);
+    auto unavailable = SyncNativeClaims(function, native.all_native_payloads, target, gm);
     for (const auto& [direction, ids] : extra_reservations) {
       unavailable[direction].insert(ids.begin(), ids.end());
     }
@@ -2381,7 +2395,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     if (!discovered.children.empty()) {
       return std::nullopt;
     }
-    auto native_reservations = SyncNativeClaims(function, native.all_native_payloads, target);
+    auto native_reservations = SyncNativeClaims(function, native.all_native_payloads, target, gm);
     for (const auto& [direction, ids] : extra_reservations) {
       native_reservations[direction].insert(ids.begin(), ids.end());
     }
@@ -2449,9 +2463,12 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
       reserve(rearm, i == 0 ? 1 : rearm.ids.size());
     }
   }
-  const Assignment assignment(function, discovered, native, target, eligible_ids, reservations, prover);
+  const Assignment assignment(function, discovered, native, target, eligible_ids, reservations, prover, gm);
+  // The optional command replayers do not carry invocation-wide GM evidence.
+  // Preserve the verified baseline commands when they encounter a cached read.
+  const bool can_replay = !imported && !native.HasCachedGmRead();
   const bool reconsider_acknowledgments =
-      complete_invocation && !imported && assignment.OneWayFallbackSites() != 0;
+      complete_invocation && can_replay && assignment.OneWayFallbackSites() != 0;
   ClosedPrefixEventAlternatives alternatives;
   if (reconsider_acknowledgments) {
     alternatives.unavailable_ids = assignment.Reservations();
@@ -2603,7 +2620,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     ChildEntryVerifier(discovered, retained).VisitFunction(function);
   }
   const bool reduce_handoffs =
-      complete_invocation && !boundary && !imported && !discovered.children.empty() &&
+      complete_invocation && !boundary && can_replay && !discovered.children.empty() &&
       function->HasAttr(kAttrAutosyncAnalysisPolicy) &&
       function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == "conservative_prefix";
   result.set_sites = assignment.OneWaySites() + assignment.OneWayFallbackSites() + child_sets;
@@ -2618,7 +2635,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
   result.native_reserved_ids = assignment.NativeClaimed();
   if (!imported && !carried && !boundary && children.empty()) {
     auto selected = SelectClosedPrefixPlan(function, target, assignment, discovered, prover, eligible_ids,
-                                           complete_invocation, result);
+                                           complete_invocation, reconsider_acknowledgments, result);
     result.terminal_completion_op = selected.terminal_completion;
     result.region_resources = SummarizeClosedPrefixResources(selected, result);
     if (frozen) {
@@ -2714,9 +2731,10 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSync(
     const FunctionPtr& function, const std::string& target,
     const std::optional<std::vector<int>>& eligible_ids, const SyncNativeReservations& extra_reservations,
     const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
-    const ImportedLocalSync* imported, const SyncSchedulePolicy& policy, bool complete_invocation) {
+    const ImportedLocalSync* imported, const SyncSchedulePolicy& policy, bool complete_invocation,
+    const GmAliasPartition* gm) {
   auto result = TryLowerClosedPrefixSyncImpl(function, target, eligible_ids, extra_reservations, parameters,
-                                             blocks, imported, policy, complete_invocation, nullptr);
+                                             blocks, imported, policy, complete_invocation, nullptr, gm);
   if (result) result->function = FoldEquivalentSyncBranches(result->function, target, &*result);
   return result;
 }
@@ -2732,7 +2750,7 @@ std::vector<uint8_t> FreezeClosedPrefixSyncPlan(const FunctionPtr& original, con
   (void)QualifyLocalSyncInvocation(original, target);
   std::vector<uint8_t> data;
   const auto plan = TryLowerClosedPrefixSyncImpl(original, target, eligible, {}, parameters, blocks, nullptr,
-                                                 {}, complete_invocation, &data);
+                                                 {}, complete_invocation, &data, nullptr);
   CHECK(plan && !data.empty()) << "Closed-prefix plan is unavailable for this original owner";
   return data;
 }

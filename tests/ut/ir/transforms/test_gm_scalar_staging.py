@@ -153,12 +153,14 @@ def test_rank_one_point_abi_and_native_partition_are_preserved(planner, length, 
 
 @pytest.mark.parametrize("planner", PLANNERS)
 @pytest.mark.parametrize("enabled,buffer", [(False, True), (False, False), (True, False)])
-def test_staging_is_explicit_and_default_delegation_retains_original_reads(planner, enabled, buffer):
+def test_staging_is_explicit_and_default_delegation_retains_raw_reads(planner, enabled, buffer):
     original = scalar_gm_program()
     result = compile_program(original, planner, enabled=enabled, buffer=buffer)
     function = result.get_function("kernel")
-    assert function is not None and function.ir_stage == ir.FunctionIRStage.Functional
-    assert calls(result, "tensor.read") and not calls(result, "buffer.read")
+    assert function is not None
+    raw = "buffer.gm_read" if buffer else "tensor.read"
+    assert calls(result, raw) and not calls(result, "buffer.read")
+    assert not function.attrs.get("pypto_autosync", False)
 
 
 @pytest.mark.parametrize("discarded,dtype", [(True, "INT32"), (False, "INT64")])
@@ -245,7 +247,7 @@ def test_scalar_implementation_is_independent_of_sync_policy(staging, enabled, p
     function = result.get_function("kernel")
     assert function is not None
     assert bool(calls(result, "buffer.read")) == staging
-    assert bool(calls(result, "tensor.read")) != staging
+    assert bool(calls(result, "buffer.gm_read")) != staging
     if not enabled or not staging:
         assert not function.attrs.get("pypto_autosync", False)
 

@@ -181,10 +181,12 @@ void Flatten(const StmtPtr& statement, std::vector<StmtPtr>& into) {
   }
 }
 
+}  // namespace
+
 // A terminal complementary lane guard preserves original issue order in each
 // lane. Both lists include the common prefix so lowering can check commands
 // at shared cuts and both terminal drains before changing the original body.
-std::vector<std::vector<StmtPtr>> LaneStatements(const FunctionPtr& function) {
+std::vector<std::vector<StmtPtr>> PeerLaneStatements(const FunctionPtr& function) {
   std::vector<StmtPtr> statements;
   Flatten(function->body_, statements);
   if (statements.empty()) return {std::move(statements)};
@@ -219,6 +221,8 @@ std::vector<std::vector<StmtPtr>> LaneStatements(const FunctionPtr& function) {
   return {std::move(statements), std::move(other)};
 }
 
+namespace {
+
 bool HasConditional(const StmtPtr& statement) {
   if (As<IfStmt>(statement)) return true;
   if (const auto seq = As<SeqStmts>(statement)) {
@@ -231,16 +235,17 @@ bool HasConditional(const StmtPtr& statement) {
 class LaneImporter {
  public:
   LaneImporter(const FunctionPtr& function, const PeerTransportEffects& transport, const std::string& target,
-               const SyncParameterBounds& parameters, PeerGmEffects& gm, const SyncControlRangeProver& ranges,
-               const SyncFootprintResolver* footprint, ImportedLocalSync* structured,
-               const Stmt* authored_acquire, std::vector<PeerGmEffects>& gm_phases)
+               const SyncParameterBounds& parameters, InvocationGmEffects& gm,
+               const SyncControlRangeProver& ranges, const SyncFootprintResolver* footprint,
+               ImportedLocalSync* structured, const AuthoredGmCuts* authored_gm,
+               std::vector<InvocationGmEffects>& gm_phases)
       : transport_(transport),
         backend_(*backend::BackendConfig::GetBackend()),
         gm_(gm),
         ranges_(ranges),
         footprint_(footprint),
         structured_(structured),
-        authored_acquire_(authored_acquire),
+        authored_gm_(authored_gm),
         gm_phases_(gm_phases) {
     result_.input.owner = function;
     result_.input.hardware_target = target;
@@ -279,7 +284,7 @@ class LaneImporter {
         end = next_end;
       }
     }
-    if (authored_acquire_) {
+    if (authored_gm_) {
       std::vector<int> positive;
       for (const auto& [formal, range] : parameters) {
         if (formal < function->params_.size() && formal <= static_cast<size_t>(INT32_MAX) &&
@@ -340,12 +345,12 @@ class LaneImporter {
   const PeerTransportEffects& transport_;
   const backend::Backend& backend_;
   MemoryAllocatorPolicyPtr placement_;
-  PeerGmEffects& gm_;
+  InvocationGmEffects& gm_;
   const SyncControlRangeProver& ranges_;
   const SyncFootprintResolver* footprint_;
   ImportedLocalSync* structured_;
-  const Stmt* authored_acquire_;
-  std::vector<PeerGmEffects>& gm_phases_;
+  const AuthoredGmCuts* authored_gm_;
+  std::vector<InvocationGmEffects>& gm_phases_;
   size_t authored_phase_ = 0;
   PositiveLoopStepProof step_proof_;
   PeerLocalLane result_;
@@ -480,6 +485,10 @@ class LaneImporter {
     const auto call = GetCallFromStmt(statement);
     CHECK_SPAN(IsA<EvalStmt>(statement) && cross_core_pipe::IsHardMixedSyncAll(call), statement->span_)
         << "Peer local region requires an authored hard MIX SYNCALL";
+    CHECK_SPAN(backend::RequireLocalSyncExecutionContract(result_.input.hardware_target)
+                   .hard_mix_completes_local_pipes,
+               statement->span_)
+        << "A hard MIX SYNCALL needs a local completion contract";
     CHECK_SPAN(births_.size() == closed_.size(), statement->span_)
         << "A live FIFO handle crosses a hard MIX SYNCALL";
     // The pinned A2/A3 hard MIX implementation drains all local pipes before
@@ -598,9 +607,10 @@ class LaneImporter {
                  resolved);
   }
 
-  PeerGmEffects& Gm() { return authored_acquire_ ? gm_phases_.at(authored_phase_) : gm_; }
+  InvocationGmEffects& Gm() { return authored_gm_ ? gm_phases_.at(authored_phase_) : gm_; }
 
-  void GmAccess(SiteBuilder& site, const StmtPtr& statement, const ExprPtr& value, bool write) {
+  void GmAccess(SiteBuilder& site, const StmtPtr& statement, const ExprPtr& value, bool write,
+                const ResolvedOperandFootprint* resolved = nullptr) {
     const auto it = gm_roots_.find(AsVarLike(value).get());
     CHECK_SPAN(it != gm_roots_.end(), statement->span_) << "Peer GM transfer has no original formal root";
     Gm().formals.insert(it->second);
@@ -609,9 +619,16 @@ class LaneImporter {
     }
     if (structured_) {
       if (site.structured) {
-        site.structured->effects.push_back({MemorySpace::DDR, write, std::nullopt, it->second});
+        ImportedLocalEffect effect(MemorySpace::DDR, write, std::nullopt, it->second);
+        if (resolved) effect.footprint.gm_transfer = resolved->gm_transfer;
+        site.structured->effects.push_back(std::move(effect));
       }
     } else {
+      if (footprint_) {
+        const auto& segments = result_.input.segments;
+        result_.ordinary_gm.push_back(
+            {segments.size() - 1, segments.back().sites.size(), site.physical.accesses.size(), it->second});
+      }
       Access(site, {MemorySpace::DDR, 0, 1}, write);
     }
   }
@@ -710,11 +727,9 @@ class LaneImporter {
 
   void ImportScalarGmRead(const CallPtr& call, const VarPtr& result) {
     const auto& owner = result_.input.owner;
-    CHECK_SPAN((owner->func_type_ == FunctionType::AIC ||
-                (authored_acquire_ && owner->func_type_ == FunctionType::AIV)) &&
-                   result_.input.hardware_target == "a2a3" && result && call->args_.size() == 2 &&
-                   call->kwargs_.empty(),
-               call->span_)
+    CHECK_SPAN(
+        result_.input.hardware_target == "a2a3" && result && call->args_.size() == 2 && call->kwargs_.empty(),
+        call->span_)
         << "Peer scalar GM read requires a qualified direct A2/A3 scalar definition";
     const auto tensor = As<TensorType>(call->args_[0]->GetType());
     const auto root = gm_roots_.find(AsVarLike(call->args_[0]).get());
@@ -733,7 +748,9 @@ class LaneImporter {
         << "Peer scalar GM read must preserve its original packed pointer and scalar dtype";
     RequireReadyTuple(call->args_[1], call->span_);
     const auto indices = As<MakeTuple>(call->args_[1]);
-    if (authored_acquire_) {
+    if (authored_gm_) {
+      CHECK_SPAN(authored_gm_->cache_acquire, call->span_)
+          << "Authored GM cached reads require the original publication seam";
       CheckAuthoredScalarExtent(*tensor, *indices, call->span_);
     } else if (NeedsHostScalarExtent(*tensor, *indices, call->span_)) {
       Gm().host_extent_requirements.insert(root->second);
@@ -873,8 +890,8 @@ class LaneImporter {
   }
 
   void ImportBufferPayload(const StmtPtr& statement, const CallPtr& call, const VarPtr& result) {
-    const auto operation = backend::QualifyBufferSyncOperation(call, result_.input.owner->func_type_,
-                                                               result_.input.hardware_target, true);
+    const auto operation = footprint_->QualifyPayload(call, result_.input.owner->func_type_,
+                                                      /*verify_readonly_gm_in_unit=*/true);
     const auto& implementation = operation.Implementation();
     if (implementation.RequiresReadOnlyGM()) {
       // The unit resolves the original Group roots and proves that the
@@ -882,8 +899,6 @@ class LaneImporter {
       ImportScalarGmRead(call, result);
       return;
     }
-    footprint_->RequireVecTransferPlacement(operation);
-    footprint_->RequireWorkspaceSeparation(operation);
     const auto claims = implementation.Claims();
     if (structured_) {
       structured_->calls.at(call.get()).has_native_claims = !claims.empty();
@@ -895,49 +910,28 @@ class LaneImporter {
       }
     }
     auto site = StartSite(call, implementation.Pipe());
-    for (size_t i = 0; i < operation.ArgumentEffects().size(); ++i) {
-      const auto mode = operation.ArgumentEffects()[i].data;
-      if (mode == BufferAccess::None) {
-        continue;
-      }
-      const auto& operand = call->args_[i];
-      const auto type = As<BufferType>(operand->GetType());
-      const auto space = type ? type->memory_space_ : MemorySpace::DDR;
-      const auto resolved = footprint_->ResolveOperand(statement.get(), call, i, mode, space, false,
-                                                       /*peer_slot_relative=*/true);
-      if (space == MemorySpace::DDR) {
-        if (resolved.read) {
-          GmAccess(site, statement, operand, false);
+    for (const auto& access : footprint_->ResolvePayload(statement.get(), operation)) {
+      const auto& resolved = access.footprint;
+      TileWindow window{};
+      if (access.argument) {
+        const auto& operand = call->args_[*access.argument];
+        if (resolved.space == MemorySpace::DDR) {
+          if (resolved.read) GmAccess(site, statement, operand, false, &resolved);
+          if (resolved.write) GmAccess(site, statement, operand, true, &resolved);
+          continue;
         }
-        if (resolved.write) {
-          GmAccess(site, statement, operand, true);
-        }
+        window = ResolveBufferWindow(statement, operand, resolved);
       } else {
-        const auto window = ResolveBufferWindow(statement, operand, resolved);
-        if (resolved.read) {
-          Access(site, window, false, /*exact=*/false, &resolved);
-        }
-        if (resolved.write) {
-          // Receive rebasing translates both the enclosure and its write
-          // evidence equally. Check coverage in the resolver's coordinates.
-          Access(site, window, true, resolved.DefinitelyOverwritesWindow(resolved.byte_hull), &resolved);
-        }
+        // The native workspace can be outside ordinary allocation capacity.
+        // The complete reservation must stay clear of the receive ring.
+        const auto& reservation = *access.workspace;
+        CheckReceiveReserveSeparation({resolved.space, reservation.begin, reservation.end}, statement->span_);
+        window = {resolved.space, resolved.byte_hull->begin, resolved.byte_hull->end};
       }
-    }
-    for (const auto& implicit : implementation.ImplicitEffects()) {
-      const TileWindow window{implicit.space, implicit.begin, implicit.end};
-      // The selected native contract supplies physical bounds for its own
-      // scratch. It can use ISA-reserved bytes outside the allocation limit.
-      INTERNAL_CHECK_SPAN(window.space != MemorySpace::DDR && window.begin >= 0 && window.begin < window.end,
-                          statement->span_)
-          << "Invalid physical bounds for qualified native scratch";
-      const auto reservation = implicit.reserved_workspace;
-      CheckReceiveReserveSeparation({implicit.space, reservation.begin, reservation.end}, statement->span_);
-      if (implicit.data == BufferAccess::Read || implicit.data == BufferAccess::ReadWrite) {
-        Access(site, window, false, implicit.exact_footprint);
-      }
-      if (implicit.data == BufferAccess::Write || implicit.data == BufferAccess::ReadWrite) {
-        Access(site, window, true, implicit.exact_footprint);
+      if (resolved.read) Access(site, window, false, /*exact=*/false, &resolved);
+      if (resolved.write) {
+        // Receive rebasing applies equally to the enclosure and its write evidence.
+        Access(site, window, true, resolved.DefinitelyOverwritesWindow(resolved.byte_hull), &resolved);
       }
     }
     CHECK_SPAN(static_cast<bool>(result) == implementation.ProducesReadyScalar(), call->span_)
@@ -1260,7 +1254,7 @@ class LaneImporter {
   }
 
   void QualifyWorkLoop(const ForStmtPtr& loop) const {
-    if (authored_acquire_) {
+    if (authored_gm_) {
       // The placed closed-prefix planner visits the original CFG until its
       // finite reaching-effect state converges. Only the original loop step
       // must be positive. No trip count or FIFO cursor is computed here.
@@ -1394,7 +1388,7 @@ class LaneImporter {
     const auto assignment = As<AssignStmt>(statement);
     const auto result = assignment ? assignment->var_ : nullptr;
     const auto call = GetCallFromStmt(statement);
-    if (authored_acquire_ && result && As<ScalarType>(result->GetType())) {
+    if (authored_gm_ && result && As<ScalarType>(result->GetType())) {
       step_proof_.Define(result, assignment->value_);
     }
     if (!call) {
@@ -1421,34 +1415,36 @@ class LaneImporter {
       return;
     }
     CHECK_SPAN(!As<GlobalVar>(call->op_), statement->span_) << "Unqualified outlined peer payload";
-    if (structured_ && !authored_acquire_ && lane_root && IsOp(call, "system.syncall")) {
+    if (structured_ && !authored_gm_ && lane_root && IsOp(call, "system.syncall")) {
       CHECK_SPAN(IsA<EvalStmt>(statement) && cross_core_pipe::IsHardMixedSyncAll(call), statement->span_)
           << "Peer local region requires an authored hard MIX SYNCALL";
       RequireClosedBorrows(statement->span_);
-      // The structured dataflow carries outstanding local effects across the
-      // rendezvous. Preserve its native protocol and the receive cursor.
-      structured_->calls.at(call.get()).is_transport = true;
+      auto& local = structured_->calls.at(call.get());
+      local.is_transport = true;
+      if (backend::RequireLocalSyncExecutionContract(result_.input.hardware_target)
+              .hard_mix_completes_local_pipes) {
+        local.local_completion = ImportedLocalCut::LocalCompletion::Drain;
+      }
       return;
     }
-    if (authored_acquire_ &&
+    if (authored_gm_ &&
         (cross_core_pipe::IsAuthoredGMProtocolCall(call) || cross_core_pipe::IsHardMixedSyncAll(call))) {
       CHECK_SPAN(IsA<EvalStmt>(statement), statement->span_)
           << "Authored GM protocol requires standalone native commands";
-      if (statement.get() == authored_acquire_) {
+      if (statement.get() == authored_gm_->cache_acquire) {
         authored_phase_ = 1;
       }
       // Local completion is distinct from the peer's event and cache
       // protocol, which stays at its original cuts.
-      if (result_.input.owner->func_type_ == FunctionType::AIV) {
-        using Completion = ImportedLocalCut::LocalCompletion;
-        auto& cut = structured_->calls.at(call.get());
-        if (IsOp(call, "system.fence") &&
-            backend::RequireLocalSyncExecutionContract(result_.input.hardware_target)
-                .vector_gm_fence_completes_local_pipes) {
-          cut.local_completion = Completion::Drain;
-        } else if (IsOp(call, "system.cacheinvalid") || cross_core_pipe::IsHardMixedSyncAll(call)) {
-          cut.local_completion = Completion::Preserve;
-        }
+      using Completion = ImportedLocalCut::LocalCompletion;
+      auto& local = structured_->calls.at(call.get());
+      const auto& native = backend::RequireLocalSyncExecutionContract(result_.input.hardware_target);
+      if ((cross_core_pipe::IsHardMixedSyncAll(call) && native.hard_mix_completes_local_pipes) ||
+          (IsOp(call, "system.fence") && result_.input.owner->func_type_ == FunctionType::AIV &&
+           native.vector_gm_fence_completes_local_pipes)) {
+        local.local_completion = Completion::Drain;
+      } else if (IsOp(call, "system.cacheinvalid") && result_.input.owner->func_type_ == FunctionType::AIV) {
+        local.local_completion = Completion::Preserve;
       }
       return;
     }
@@ -1509,6 +1505,8 @@ class LaneImporter {
       RequireReadyTuple(call->args_[1], call->span_);
       BindAlias(result, call->args_[0], /*reshape=*/true);
     } else if (IsOp(call, "tensor.read")) {
+      CHECK_SPAN(result_.input.owner->func_type_ == FunctionType::AIC, call->span_)
+          << "Peer Functional scalar GM read requires the qualified A2/A3 AIC path";
       ImportScalarGmRead(call, result);
     } else if (IsOp(call, "tile.store")) {
       ImportTransfer(statement, call, result, false);
@@ -1519,22 +1517,59 @@ class LaneImporter {
 };
 }  // namespace
 
+void PeerLocalLane::BindGmPartition(const std::map<size_t, ExprPtr>& domains) {
+  if (ordinary_gm.empty() || domains.empty()) return;
+  // The compact model starts with one conflict cell for every possible GM
+  // address. Split it only when the caller classified every access in it.
+  // Unidentified or hidden DDR effects keep the original conservative model.
+  size_t gm_count = 0;
+  for (const auto& segment : input.segments) {
+    for (const auto& site : segment.sites) {
+      for (const auto& access : site.accesses) {
+        if (input.storage.at(access.storage).space == MemorySpace::DDR) ++gm_count;
+      }
+    }
+  }
+  if (gm_count != ordinary_gm.size()) return;
+  std::map<ExprPtr, size_t> classes;
+  for (const auto& binding : ordinary_gm) {
+    const auto member = domains.find(binding.formal);
+    if (member == domains.end() || !member->second) return;
+    classes.try_emplace(member->second, classes.size());
+  }
+  if (classes.size() == 1) return;
+  // One synthetic column per alias class retains overlap among all members of
+  // the class, irrespective of their relative addresses. Neither FIFO local
+  // slot storage nor cursor state participates in the partition.
+  INTERNAL_CHECK(classes.size() <= static_cast<size_t>(std::numeric_limits<int64_t>::max()));
+  const auto columns = static_cast<int64_t>(classes.size());
+  for (const auto& binding : ordinary_gm) {
+    auto& access = input.segments.at(binding.segment).sites.at(binding.site).accesses.at(binding.access);
+    auto& storage = input.storage.at(access.storage);
+    INTERNAL_CHECK(storage.space == MemorySpace::DDR && storage.rows == 1 && access.column == 0 &&
+                   access.columns == 1 && !access.column_step);
+    storage.columns = storage.bytes = columns;
+    access.column = static_cast<int64_t>(classes.at(domains.at(binding.formal)));
+  }
+}
+
 PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function, const PeerTransportEffects& transport,
                                         const std::string& target, const SyncParameterBounds& parameters,
                                         const std::optional<SyncDispatchCoordinates>& dispatch,
-                                        const Stmt* authored_acquire) {
+                                        const AuthoredGmCuts* authored_gm) {
   backend::RequireLocalSyncExecutionContract(target);
   CHECK(function &&
         (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV) &&
-        transport.unavailable.empty() && (authored_acquire || !transport.sites.empty()))
+        transport.unavailable.empty() && (authored_gm || !transport.sites.empty()))
       << "Peer local planning requires a device endpoint and its qualified transport effects";
-  auto paths = LaneStatements(function);
+  auto paths = PeerLaneStatements(function);
   const bool buffer_ir = function->ir_stage_ == FunctionIRStage::Buffer;
-  CHECK(!authored_acquire || buffer_ir) << "Authored GM protocol requires placed Buffer endpoints";
+  CHECK(!authored_gm || buffer_ir) << "Authored GM protocol requires placed Buffer endpoints";
+  std::optional<BufferRuntimeValidAnalysis> valid;
   if (buffer_ir) {
-    const BufferRuntimeValidAnalysis valid(function, /*collect_guards=*/false,
-                                           /*check_payload_capacity=*/true);
-    if (const auto& issue = valid.issue()) {
+    valid.emplace(function, /*collect_guards=*/false, /*check_payload_capacity=*/true, std::vector<int>{},
+                  SyncParameterBounds{}, /*collect_nonempty_operands=*/true);
+    if (const auto& issue = valid->issue()) {
       CHECK_SPAN(false, issue->call->span_) << issue->message;
     }
   }
@@ -1542,14 +1577,15 @@ PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function, const PeerT
       function, parameters, std::nullopt,
       !buffer_ir && function->func_type_ == FunctionType::AIV ? RuntimeValidOperands : nullptr, dispatch);
   const auto footprint = buffer_ir ? std::make_unique<SyncFootprintResolver>(function, &ranges, true, target,
-                                                                             /*resolve_peer_slots=*/true)
+                                                                             /*resolve_peer_slots=*/true,
+                                                                             OffsetAlignmentQuery{}, &*valid)
                                    : nullptr;
   PeerLocalEffects result;
   const bool structured =
-      authored_acquire || (buffer_ir && std::any_of(paths.begin(), paths.end(), [](const auto& path) {
-                             return std::any_of(path.begin(), path.end(), HasConditional);
-                           }));
-  if (authored_acquire) {
+      authored_gm || (buffer_ir && std::any_of(paths.begin(), paths.end(), [](const auto& path) {
+                        return std::any_of(path.begin(), path.end(), HasConditional);
+                      }));
+  if (authored_gm) {
     result.gm_phases.resize(2);
   }
   if (structured) {
@@ -1561,8 +1597,7 @@ PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function, const PeerT
   }
   for (const auto& path : paths) {
     LaneImporter importer(function, transport, target, parameters, result.gm, ranges, footprint.get(),
-                          result.structured ? &*result.structured : nullptr, authored_acquire,
-                          result.gm_phases);
+                          result.structured ? &*result.structured : nullptr, authored_gm, result.gm_phases);
     result.lanes.push_back(importer.Run(path));
   }
   return result;

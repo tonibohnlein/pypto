@@ -33,6 +33,10 @@
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 
+namespace pypto::ir {
+class BufferRuntimeValidAnalysis;
+}
+
 namespace pypto::ir::sync {
 
 // Native scalar flattening needs actual inherited layout provenance.
@@ -252,6 +256,14 @@ struct ResolvedOperandFootprint {
   bool DefinitelyOverwrites(const ResolvedOperandFootprint& other) const;
 };
 
+// Every selected data access keeps its original argument index or the physical
+// workspace reservation that supplied an implicit native effect.
+struct ResolvedBufferAccess {
+  std::optional<size_t> argument;
+  ResolvedOperandFootprint footprint;
+  std::optional<backend::BufferSyncByteWindow> workspace;
+};
+
 // Unified storage, view, slot, and subtile resolver shared by
 // Exact import (PlacedSyncImport), Conservative dataflow (ConservativeSyncDataflow),
 // and PhysicalSyncAllocation (SyncNativeClaims).
@@ -259,7 +271,8 @@ class SyncFootprintResolver {
  public:
   explicit SyncFootprintResolver(const FunctionPtr& owner, const SyncControlRangeProver* prover = nullptr,
                                  bool run_scalar_layout_check = true, std::string target = "",
-                                 bool resolve_peer_slots = false, OffsetAlignmentQuery aligned_offset = {});
+                                 bool resolve_peer_slots = false, OffsetAlignmentQuery aligned_offset = {},
+                                 const BufferRuntimeValidAnalysis* runtime_valid = nullptr);
 
   const std::vector<SyncCanonicalRoot>& Roots() const { return roots_; }
   const SyncCanonicalRoot* Root(size_t root_id) const;
@@ -274,6 +287,11 @@ class SyncFootprintResolver {
   ResolvedOperandFootprint ResolveOperand(const Stmt* cut, const CallPtr& call, size_t arg_idx,
                                           BufferAccess mode, MemorySpace space, bool disjoint_gm = false,
                                           bool peer_slot_relative = false) const;
+
+  backend::BufferSyncOperation QualifyPayload(const CallPtr& call, FunctionType core,
+                                              bool verify_readonly_gm_in_unit = false) const;
+  std::vector<ResolvedBufferAccess> ResolvePayload(const Stmt* cut, const backend::BufferSyncOperation& op,
+                                                   bool use_gm_roots = false) const;
 
   bool OverlapsDynamicValid(MemorySpace space, const backend::BufferSyncByteWindow& window) const;
   const SyncControlRangeProver& Prover() const { return *prover_; }
@@ -290,6 +308,7 @@ class SyncFootprintResolver {
   const SyncControlRangeProver* prover_ = nullptr;
   std::string target_;
   bool resolve_peer_slots_;
+  const BufferRuntimeValidAnalysis* runtime_valid_;
 
   std::vector<SyncCanonicalRoot> roots_;
   std::unordered_map<const Expr*, SyncResolvedView> views_;

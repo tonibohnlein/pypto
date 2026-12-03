@@ -103,6 +103,7 @@ def _mixed_program(
     rendezvous="pl.system.syncall(core_type=pl.KernelType.MIX)",
     prefetch=False,
     consume_latest=False,
+    cube_preload=False,
     dma_launches=None,
 ):
     vec_actual = {"fresh": "vec_scratch", "different_formal": "vec_out", "same_formal": "table"}[writer]
@@ -142,6 +143,10 @@ later = pl.load(table, [0, 0], [1, 8], target_memory=pl.Mem.Vec)
 total = pl.add(value, later)
 return pl.store(total, [0, 0], out)"""
         launches = dma_launches
+    cube_loads = (
+        "lhs = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)\n"
+        "        rhs = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)"
+    )
     return pl.parse_program(f"""
 @pl.program
 class AuthoredMixedGM:
@@ -149,12 +154,12 @@ class AuthoredMixedGM:
     def cube(self, workspace: pl.Tensor[[256], pl.INT64], x: pl.Tensor[[16, 16], pl.BF16],
              out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
         pl.system.set_ffts(workspace)
+        {cube_loads if cube_preload else "pass"}
         pl.system.cacheinvalid()
         pl.system.fence()
         pl.system.syncall(core_type=pl.KernelType.MIX)
         pl.system.cacheinvalid()
-        lhs = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
-        rhs = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        {"pass" if cube_preload else cube_loads}
         {lookahead}
         a = pl.move(lhs, target_memory=pl.Mem.Left)
         b = pl.move({first_rhs}, target_memory=pl.Mem.Right)
@@ -255,7 +260,9 @@ class _AuthoredCommands(ClosedCommands):
             opname("system.sync_wait"),
         }:
             self.authored.append((len(self.payloads), call.op.name, call.kwargs))
-            if self.model_fence and call.op.name == opname("system.fence"):
+            if call.op.name == opname("system.syncall") or (
+                self.model_fence and call.op.name == opname("system.fence")
+            ):
                 self.complete_all()
             return
         if call.op.name in (opname("system.set_flag"), opname("system.wait_flag")):
@@ -313,6 +320,92 @@ def test_authored_gm_store_completion_uses_all_callers(launches, may_alias):
     store = pipes.index(ir.PipeType.MTE3)
     load = pipes.index(ir.PipeType.MTE2, store + 1)
     assert ((("payload", store, "C"), ("payload", load, "I")) in order) == may_alias
+
+
+@pytest.mark.parametrize("endpoint", ["cube", "vec"])
+def test_ordinary_and_mixed_endpoints_cover_identical_placed_accesses(endpoint):
+    source = _mixed_program(
+        prefetch=True, dma_launches="self.unit(workspace, x, table, data, cube_scratch, vec_scratch)"
+    )
+    program = _lower(source)
+    mixed = program.get_function(endpoint)
+    # The protocol precedes the local payloads or follows their last issue.
+    # Keep their actual selected descriptors, operation order and placement.
+    protocol = {
+        opname("system." + n)
+        for n in ("set_ffts", "cacheinvalid", "fence", "syncall", "sync_set", "sync_wait")
+    }
+    statements = [
+        stmt
+        for stmt in mixed.body.stmts
+        if not (isinstance(stmt, ir.EvalStmt) and stmt.expr.op.name in protocol)
+    ]
+    plain = ir.Function(
+        mixed.name,
+        list(zip(mixed.params, mixed.param_directions, strict=True)),
+        mixed.return_types,
+        ir.SeqStmts(statements, mixed.span),
+        mixed.span,
+        mixed.func_type,
+        mixed.level,
+        mixed.role,
+        mixed.attrs,
+        mixed.requires_runtime_binding,
+        mixed.ir_stage,
+    )
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=True,
+    ):
+        pair = passes.realize_sync()(program).get_function(endpoint)
+        single = passes.realize_sync()(ir.Program([plain], "Standalone", program.span)).get_function(endpoint)
+    before = _AuthoredCommands(mixed)
+    before.run()
+    obligations = set()
+    for i, (_, pipe, reads, writes) in enumerate(before.payloads):
+        for j, (_, earlier, old_reads, old_writes) in enumerate(before.payloads[:i]):
+            if earlier == pipe == ir.PipeType.M:
+                continue  # Native matrix accumulator chaining in this fixture.
+            if old_writes & (reads | writes) or old_reads & writes:
+                obligations.add((("payload", j, "C"), ("payload", i, "I")))
+    assert obligations
+    for candidate in (single, pair):
+        assert candidate.attrs["pypto_autosync"], candidate.attrs
+        actual = _AuthoredCommands(candidate)
+        order = actual.run()  # Includes original-name event consumption, rearm and invocation closure.
+        assert actual.payloads == before.payloads
+        assert obligations <= order
+        assert actual.authored == (before.authored if candidate is pair else [])
+
+
+@pytest.mark.parametrize("preload", [True, False])
+def test_hard_mix_drains_only_preceding_aic_payloads(preload):
+    program = _mixed_program(cube_preload=preload)
+    original = _AuthoredCommands(_lower(program).get_function("cube"))
+    endpoint = _lower(program, autosync=True).get_function("cube")
+    assert endpoint.attrs["pypto_autosync"], endpoint.attrs
+    actual = _AuthoredCommands(endpoint)
+    original.run()
+    order = actual.run()
+    assert actual.payloads == original.payloads
+    assert actual.authored == original.authored
+    assert [cut for cut, name, _ in actual.authored if name == opname("system.syncall")] == [
+        2 if preload else 0
+    ]
+    moves = [i for i, (_, pipe, _, _) in enumerate(actual.payloads) if pipe == ir.PipeType.MTE1]
+    assert len(moves) == 2
+    for load, move in enumerate(moves):
+        assert (("payload", load, "C"), ("payload", move, "I")) in order
+    waits = [
+        cut
+        for cut, op, src, dst, _ in actual.local_flags
+        if op == opname("system.wait_flag") and (src, dst) == (ir.PipeType.MTE2, ir.PipeType.MTE1)
+    ]
+    assert bool(waits) == (not preload)
 
 
 @pytest.mark.parametrize("consume_latest", [False, True])

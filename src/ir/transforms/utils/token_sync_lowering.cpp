@@ -1260,7 +1260,8 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                     const SyncSchedulePolicy& policy, SyncExternalPolicy external_policy,
                                     std::optional<int64_t> launch_count,
                                     const SyncNativeReservations& extra_reservations, bool dry_run_only,
-                                    bool complete_invocation, bool retained_vector_child) {
+                                    bool complete_invocation, bool retained_vector_child,
+                                    const GmAliasPartition* gm) {
   CheckLogicalSync(function);
   RequireBufferSyncScalarLayout(function);
   RequireBufferRuntimeValid(function);
@@ -1308,7 +1309,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
       }
       return LowerLogicalSync(arm, target, eligible_ids, refined, blocks, arm_policy, external_policy,
                               launch_count, extra_reservations, dry_run_only, complete_invocation,
-                              retained_vector_child);
+                              retained_vector_child, gm);
     };
     if (bounds->second.first > 0) {
       return lower(branch->then_body_, true, policy);
@@ -1390,7 +1391,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   const auto bind_closed = [&]() -> std::optional<LoweredLogicalSync> {
     if (auto closed = TryLowerClosedPrefixSync(function, target, eligible_ids, extra_reservations, parameters,
                                                blocks, nullptr, dry_run_only ? SyncSchedulePolicy{} : policy,
-                                               complete_invocation && !dry_run_only)) {
+                                               complete_invocation && !dry_run_only, gm)) {
       if (dry_run_only)
         return LoweredLogicalSync{closed->function, closed->set_sites, closed->wait_sites, {}};
       auto compact =

@@ -38,6 +38,7 @@
 #include "src/ir/transforms/utils/scoped_sync_palette.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
+#include "src/ir/transforms/utils/sync_gm_invocation.h"
 #include "src/ir/transforms/utils/sync_placement.h"
 
 namespace pypto::ir::sync {
@@ -73,6 +74,8 @@ std::map<Direction, std::set<int>> NativeClaims(const CompactSyncInput& a, const
         if (!call || !checked.insert(call.get()).second) continue;
         const auto implementation =
             backend::SelectBufferSyncImplementation(call, a.owner->func_type_, target);
+        CHECK_SPAN(!implementation.RequiresReadOnlyGM(), call->span_)
+            << "Cached Buffer GM scalar read requires invocation-wide read-only alias evidence";
         INTERNAL_CHECK(implementation.Pipe() == site.pipe) << "Native binding differs from imported pipe";
         ReserveNativeClaims(implementation, claimed);
       }
@@ -556,17 +559,21 @@ SyncDirection SyncFamilyPipes(const CompactSyncInput& a, const Family& f) {
 SyncNativeReservations SyncNativeClaims(const CompactSyncInput& input, const std::string& target) {
   return NativeClaims(input, target);
 }
+bool CheckCachedGmRead(const CallPtr& call, const GmAliasPartition* gm) {
+  if (!IsOp(call, "buffer.gm_read")) return false;
+  CHECK_SPAN(gm && gm->CertifiesCachedRead(call), call->span_)
+      << "Cached Buffer GM scalar read requires invocation-wide read-only alias evidence";
+  return true;
+}
 SyncNativeReservations SyncNativeClaims(const FunctionPtr& owner, const std::vector<CallPtr>& calls,
-                                        const std::string& target) {
+                                        const std::string& target, const GmAliasPartition* gm) {
   backend::RequireLocalSyncExecutionContract(target);
   SyncNativeReservations claimed;
   SyncFootprintResolver resolver(owner, nullptr, /*run_scalar_layout_check=*/true, target);
   std::set<const Call*> checked;
   for (const auto& call : calls) {
     if (!checked.insert(call.get()).second) continue;
-    const auto operation = backend::QualifyBufferSyncOperation(call, owner->func_type_, target);
-    resolver.RequireVecTransferPlacement(operation);
-    resolver.RequireWorkspaceSeparation(operation);
+    const auto operation = resolver.QualifyPayload(call, owner->func_type_, CheckCachedGmRead(call, gm));
     ReserveNativeClaims(operation.Implementation(), claimed);
   }
   return claimed;

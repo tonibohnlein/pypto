@@ -347,39 +347,54 @@ def test_peer_group_requires_a_distinct_runtime_sized_workspace(aliases_output: 
 
 
 @pytest.mark.parametrize(
-    "root_calls,may_alias",
+    "root_calls,may_alias,output_read_row,finite",
     [
-        ("self.paired(x, tmp)", False),
-        ("self.paired(x, out)", True),
-        ("self.paired(tmp, tmp)", True),
+        ("self.paired(x, tmp)", False, None, False),
+        pytest.param("self.paired(x, tmp)", False, None, True, id="finite-isolated-output"),
+        pytest.param("self.paired(tmp, tmp)", True, None, True, id="finite-aliased-output"),
+        pytest.param("self.paired(x, out)", True, 0, False, id="same-output-same-rows"),
+        pytest.param("self.paired(x, out)", False, 16, False, id="same-output-disjoint-rows"),
+        ("self.paired(x, out)", True, None, False),
+        ("self.paired(tmp, tmp)", True, None, False),
         (
-            "self.paired(x, tmp)\nother = pl.create_tensor([16, 16], dtype=pl.FP16)\nself.paired(other, other)",
+            "self.paired(x, tmp)\n"
+            "other = pl.create_tensor([16, 16], dtype=pl.FP16)\n"
+            "self.paired(other, other)",
             True,
+            None,
+            False,
         ),
     ],
 )
 @pytest.mark.parametrize("push_latest", [False, True])
-def test_fifo_local_completions_use_transfer_operand_and_all_callers(root_calls, may_alias, push_latest):
-    # A push consumes one of two results on V. A subsequent GM load can
-    # overlap the previous store only when every call separates their roots.
+def test_fifo_local_completions_use_transfer_operand_and_all_callers(
+    root_calls, may_alias, output_read_row, finite, push_latest
+):
+    # Check relative DMA coordinates on one descriptor and the alias evidence
+    # across all launches when the following load uses a different descriptor.
     pushed = "late" if push_latest else "early"
+    direction = "Out" if output_read_row is None else "InOut"
+    rows = 16 if output_read_row is None else 32
+    output_type = f"pl.{direction}[pl.Tensor[[{rows}, 16], pl.FP16]]"
+    following = "x, [0, 0]" if output_read_row is None else f"out, [{output_read_row}, 0]"
+    vector_work = f"""data = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+early = pl.add(data, data)
+late = pl.add(early, early)
+pl.tpush_to_aic({pushed}, split=0)
+pl.store(late, [0, 0], out)
+following = pl.load({following}, [16, 16], target_memory=pl.Mem.Vec)
+combined = pl.add(following, early)
+pl.tpush_to_aic(pl.add(combined, late), split=0)"""
+    if not finite:
+        vector_work = "core = pl.tile.get_block_idx()\nif core < 1:\n" + indent(vector_work, "    ")
     program = pl.parse_program(f"""
 @pl.program
 class PeerCopies:
     @pl.function(type=pl.FunctionType.AIV)
-    def vector(self, x: pl.Tensor[[16, 16], pl.FP16], out: pl.Out[pl.Tensor[[16, 16], pl.FP16]]):
+    def vector(self, x: pl.Tensor[[16, 16], pl.FP16], out: {output_type}):
         peer = pl.import_peer_buffer(name="inbox", peer_func="cube")
         pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=1024, slot_num=2)
-        core = pl.tile.get_block_idx()
-        if core < 1:
-            data = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
-            early = pl.add(data, data)
-            late = pl.add(early, early)
-            pl.tpush_to_aic({pushed}, split=0)
-            out = pl.store(late, [0, 0], out)
-            following = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
-            combined = pl.add(following, early)
-            pl.tpush_to_aic(pl.add(combined, late), split=0)
+{indent(vector_work, "        ")}
 
     @pl.function(type=pl.FunctionType.AIC)
     def cube(self):
@@ -390,13 +405,13 @@ class PeerCopies:
             pl.tfree_to_aiv(pkt)
 
     @pl.function(type=pl.FunctionType.Group)
-    def paired(self, x: pl.Tensor[[16, 16], pl.FP16], out: pl.Out[pl.Tensor[[16, 16], pl.FP16]]):
+    def paired(self, x: pl.Tensor[[16, 16], pl.FP16], out: {output_type}):
         self.cube()
         self.vector(x, out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, x: pl.Tensor[[16, 16], pl.FP16], out: pl.Out[pl.Tensor[[16, 16], pl.FP16]]):
-        tmp = pl.create_tensor([16, 16], dtype=pl.FP16)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16], out: {output_type}):
+        tmp = pl.create_tensor([{rows}, 16], dtype=pl.FP16)
 {indent(root_calls, "        ")}
 """)
     with _autosync_context([]):
@@ -416,6 +431,9 @@ class PeerCopies:
         for name in ("load", "add", "add", "peer_push", "store", "load", "add", "add", "peer_push")
     ]
     assert (("done", 1), ("issue", 3)) in order
-    assert ((("done", 2), ("issue", 3)) in order) == push_latest
+    if finite:
+        assert "autosync_analysis_policy" not in leaf.attrs
+    else:
+        assert ((("done", 2), ("issue", 3)) in order) == push_latest
     assert (("done", 2), ("issue", 4)) in order
-    assert ((("done", 4), ("issue", 5)) in order) == may_alias
+    assert ((("done", 4), ("issue", 5)) in order) == may_alias, leaf.as_python()

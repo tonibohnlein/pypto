@@ -82,6 +82,8 @@ PhysicalSyncRealization EmitFiniteLogicalSyncPlan(const FunctionPtr& owner, cons
 // retained_vector_child is set by the closed parent after rebinding a child to
 // its original scope. It enables MTE2 barriers for flat token families with
 // an exact-prefix proof.
+// gm authorizes cached scalar reads on original GM formals during closed
+// prefix binding. Finite and serialized plans carry no invocation proof.
 LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::string& target,
                                     const std::optional<std::vector<int>>& eligible_ids,
                                     const SyncParameterBounds& parameters = {},
@@ -91,6 +93,6 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                     std::optional<int64_t> launch_count = std::nullopt,
                                     const SyncNativeReservations& extra_reservations = {},
                                     bool dry_run_only = false, bool complete_invocation = false,
-                                    bool retained_vector_child = false);
+                                    bool retained_vector_child = false, const GmAliasPartition* gm = nullptr);
 }  // namespace pypto::ir::sync
 #endif  // SRC_IR_TRANSFORMS_UTILS_TOKEN_SYNC_LOWERING_H_

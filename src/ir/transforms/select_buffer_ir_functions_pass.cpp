@@ -595,7 +595,6 @@ class BufferKernelSupport : public IRVisitor {
         // admission. Every other use still traverses the ordinary type checks.
         const auto workspace = As<Var>(call->args_.front());
         admission.Require(directions_.count(workspace.get()) != 0, BufferAdmissionProperty::ParameterABI);
-        has_authored_ffts_ |= !region_;
       }
       return;
     } else if (cross_core_pipe::IsPeerPipeSetup(call)) {
@@ -708,10 +707,9 @@ class BufferKernelSupport : public IRVisitor {
                         BufferAdmissionProperty::OperationRecipe);
     } else if (IsOp(call, "tensor.read")) {
       const auto scalar = As<ScalarType>(call->GetType());
-      // Ordinary AIV leaves retain the existing opt-in scalar DMA path.
-      // The authored FFTS family can instead keep its original raw read,
-      // subject to separate phase-local visibility qualification.
-      admission.Require((core_ == FunctionType::AIC || (core_ == FunctionType::AIV && has_authored_ffts_)) &&
+      // Eligible opt-in DMA staging has already replaced the Tile read.
+      // For a retained pointer read, autosync must separately prove visibility.
+      admission.Require((core_ == FunctionType::AIC || core_ == FunctionType::AIV) &&
                             scalar_definition_ == call.get() && backend::SupportsBufferGMRead(call->args_) &&
                             call->kwargs_.empty() && scalar &&
                             scalar->dtype_ == As<TensorType>(call->args_[0]->GetType())->dtype_,
@@ -1367,7 +1365,6 @@ class BufferKernelSupport : public IRVisitor {
   PositiveLoopStepProof step_proof_;
   const Call* scalar_definition_ = nullptr;
   const Call* evaluation_ = nullptr;
-  bool has_authored_ffts_ = false;
 };
 
 bool SupportsDelegatedPeerTransport(const FunctionPtr& function) {

@@ -127,8 +127,8 @@ class BufferSyncOperation {
   const ir::BufferResultSpec& Result() const { return result_; }
 
  private:
-  friend BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr&, ir::FunctionType,
-                                                        const std::string&, bool);
+  friend BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr&, ir::FunctionType,
+                                                         const std::string&);
   friend std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr&,
                                                                         const std::string&);
   BufferSyncOperation(ir::CallPtr operation, std::optional<BufferSyncImplementation> implementation,
@@ -152,6 +152,11 @@ BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::Func
                                                const std::string& target,
                                                bool verify_readonly_gm_in_unit = false);
 
+// Inspect the selected native effects before caller qualification. The caller
+// must discharge Implementation().RequiresReadOnlyGM() before binding a plan.
+BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
+                                                const std::string& target);
+
 // Placement evidence is separate from selected instruction semantics. A supplied
 // half-open hull must enclose every admitted address of this operand; absence
 // means unavailable, never empty. Only matching local spaces require a hull.
@@ -174,6 +179,7 @@ struct LocalSyncExecutionContract {
   bool set_completes_source_prefix;
   bool wait_consumes_before_advance;
   bool vector_gm_fence_completes_local_pipes;
+  bool hard_mix_completes_local_pipes;
 };
 // A missing target contract never certifies completion or physical ownership.
 const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::string& target);

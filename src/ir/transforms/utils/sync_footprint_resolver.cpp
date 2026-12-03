@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/placed_native_workspace.h"
@@ -73,7 +74,8 @@ bool PeriodicIntervalsMayOverlap(int64_t a, int64_t a_width, int64_t b, int64_t 
 std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, size_t arg_idx,
                                                           const SyncResolvedView* view, const Stmt* cut,
                                                           const SyncControlRangeProver& prover,
-                                                          const OffsetAlignmentQuery& aligned_offset) {
+                                                          const OffsetAlignmentQuery& aligned_offset,
+                                                          const BufferRuntimeValidAnalysis* runtime_valid) {
   if (!view || !view->gm_descriptor || !IsGmDma(call) || call->args_.size() != 4) return std::nullopt;
   const bool load = IsOp(call, "buffer.load");
   if (arg_idx != (load ? 0 : 3)) return std::nullopt;
@@ -82,7 +84,9 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
   const auto extents = As<MakeTuple>(call->args_[2]);
   if (!tensor || tensor->tensor_view_ || tensor->shape_.size() != 2 || !buffer ||
       buffer->dtype_ != tensor->dtype_ || !backend::IsDenseBufferTransferDtype(tensor->dtype_) ||
-      !backend::IsAlignedDenseVecBufferGeometry(buffer) || buffer->shape_ != buffer->valid_shape_ ||
+      !backend::IsAlignedDenseVecBufferGeometry(buffer) ||
+      (buffer->shape_ != buffer->valid_shape_ &&
+       !(runtime_valid && runtime_valid->ProvesExactVecTransferShape(call))) ||
       !extents || extents->elements_.size() != 2)
     return std::nullopt;
   const auto offsets = FootprintRangeOperands(call);
@@ -368,10 +372,12 @@ std::array<ExprPtr, 2> FootprintRangeOperands(const CallPtr& call) {
 
 SyncFootprintResolver::SyncFootprintResolver(const FunctionPtr& owner, const SyncControlRangeProver* prover,
                                              bool run_scalar_layout_check, std::string target,
-                                             bool resolve_peer_slots, OffsetAlignmentQuery aligned_offset)
+                                             bool resolve_peer_slots, OffsetAlignmentQuery aligned_offset,
+                                             const BufferRuntimeValidAnalysis* runtime_valid)
     : aligned_offset_(std::move(aligned_offset)),
       target_(std::move(target)),
-      resolve_peer_slots_(resolve_peer_slots) {
+      resolve_peer_slots_(resolve_peer_slots),
+      runtime_valid_(runtime_valid) {
   if (run_scalar_layout_check) RequireBufferSyncScalarLayout(owner);
   if (prover) {
     prover_ = prover;
@@ -1056,6 +1062,51 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
   }
 }
 
+backend::BufferSyncOperation SyncFootprintResolver::QualifyPayload(const CallPtr& call, FunctionType core,
+                                                                   bool verify_readonly_gm_in_unit) const {
+  auto operation = backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm_in_unit);
+  RequireVecTransferPlacement(operation);
+  RequireWorkspaceSeparation(operation);
+  return operation;
+}
+
+std::vector<ResolvedBufferAccess> SyncFootprintResolver::ResolvePayload(
+    const Stmt* cut, const backend::BufferSyncOperation& op, bool use_gm_roots) const {
+  std::vector<ResolvedBufferAccess> accesses;
+  accesses.reserve(op.ArgumentEffects().size() + op.Implementation().ImplicitEffects().size());
+  const auto& call = op.Operation();
+  for (size_t i = 0; i < op.ArgumentEffects().size(); ++i) {
+    const auto mode = op.ArgumentEffects()[i].data;
+    if (mode == BufferAccess::None) continue;
+    const auto& operand = call->args_[i];
+    const auto buffer = As<BufferType>(operand->GetType());
+    CHECK_SPAN(buffer || As<TensorType>(operand->GetType()), operand->span_)
+        << "Selected payload data operand has no qualified storage space";
+    const auto space = buffer ? buffer->memory_space_ : MemorySpace::DDR;
+    accesses.push_back(
+        {i, ResolveOperand(cut, call, i, mode, space, use_gm_roots, resolve_peer_slots_), std::nullopt});
+  }
+  for (const auto& effect : op.Implementation().ImplicitEffects()) {
+    INTERNAL_CHECK_SPAN(effect.space != MemorySpace::DDR && effect.begin >= 0 && effect.begin < effect.end,
+                        call->span_)
+        << "Invalid physical bounds for qualified native scratch";
+    ResolvedOperandFootprint footprint;
+    footprint.space = effect.space;
+    footprint.read = effect.data == BufferAccess::Read || effect.data == BufferAccess::ReadWrite;
+    footprint.write = effect.data == BufferAccess::Write || effect.data == BufferAccess::ReadWrite;
+    footprint.byte_hull = backend::BufferSyncByteWindow{effect.begin, effect.end};
+    if (effect.space == MemorySpace::Vec) {
+      const auto width = effect.end - effect.begin;
+      footprint.vec_lattice = StridedByteFootprint{effect.begin, width, 1, width, effect.exact_footprint};
+    }
+    if (footprint.write && !footprint.read && effect.exact_footprint) {
+      footprint.definite_overwrite = footprint.byte_hull;
+    }
+    accesses.push_back({std::nullopt, std::move(footprint), effect.reserved_workspace});
+  }
+  return accesses;
+}
+
 ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, const CallPtr& call,
                                                                size_t arg_idx, BufferAccess mode,
                                                                MemorySpace space, bool disjoint_gm,
@@ -1074,8 +1125,8 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
       }
     }
     if (target_ == "a2a3") {
-      out.gm_transfer =
-          ResolveDenseGmTransfer(call, arg_idx, ViewOf(operand), cut, *prover_, aligned_offset_);
+      out.gm_transfer = ResolveDenseGmTransfer(call, arg_idx, ViewOf(operand), cut, *prover_, aligned_offset_,
+                                               runtime_valid_);
     }
     return out;
   }

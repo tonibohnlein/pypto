@@ -389,9 +389,7 @@ class OrdinarySyncDriver {
   OrdinarySyncReport Run(const FunctionPtr& original) {
     const auto owner = ElideDominatedValidityGuards(original);
     try {
-      if (!context_.GetAutoSyncDisjointGM()) {
-        gm_partition_ = evidence_.gm.OrdinaryGmPartition(original);
-      }
+      gm_partition_ = evidence_.gm.OrdinaryGmPartition(original, context_.GetAutoSyncDisjointGM());
     } catch (const pypto::ValueError& error) {
       auto& attempt = Begin("caller GM separation");
       Refuse(attempt, error);
@@ -432,7 +430,7 @@ class OrdinarySyncDriver {
       } else {
         auto reason = DescribeRefusal(*refusal);
         const auto& last = report_.attempts.back();
-        if (&last != refusal && last.stage == OrdinarySyncStage::Ownership) {
+        if (&last != refusal && !last.reason.empty()) {
           reason += "\n" + DescribeRefusal(last);
         }
         report_.function = sync::SyncOutcome(original, false, reason);
@@ -691,15 +689,15 @@ class OrdinarySyncDriver {
     auto& attempt = Begin("plain conservative prefixes");
     std::optional<sync::ConservativeSyncAnalysis> analysis;
     try {
-      analysis = sync::AnalyzeConservativeSync(owner, target_, {}, {}, false, false, true,
-                                               evidence_.parameters, evidence_.blocks,
-                                               /*enable_loop_prefixes=*/false);
+      analysis = sync::AnalyzeConservativeSync(
+          owner, target_, {}, {}, false, false, true, evidence_.parameters, evidence_.blocks,
+          /*enable_loop_prefixes=*/false, nullptr, false, false, gm_partition_);
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
       return;
     }
     if (TryExport(attempt, [&] { return sync::InsertConservativePrefixes(*analysis); })) {
-      UseExport(attempt, sync::SyncExternalPolicy::Geometry, {},
+      UseExport(attempt, sync::SyncExternalPolicy::Geometry, gm_partition_.IsolatedFormals(),
                 InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks));
     }
   }
@@ -729,10 +727,10 @@ class OrdinarySyncDriver {
     sync::CheckGeneratedLogicalSync(optimized);
     std::optional<sync::LoweredLogicalSync> physical;
     try {
-      physical = sync::LowerLogicalSync(optimized, target_, eligible_ids_, evidence_.parameters,
-                                        evidence_.blocks, sync::physical::LocalSyncSchedulePolicy(), policy,
-                                        evidence_.launch_count, {},
-                                        /*dry_run_only=*/false, /*complete_invocation=*/true);
+      physical = sync::LowerLogicalSync(
+          optimized, target_, eligible_ids_, evidence_.parameters, evidence_.blocks,
+          sync::physical::LocalSyncSchedulePolicy(), policy, evidence_.launch_count, {},
+          /*dry_run_only=*/false, /*complete_invocation=*/true, false, &gm_partition_);
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
       return false;
@@ -751,7 +749,8 @@ class OrdinarySyncDriver {
       return false;
     }
     try {
-      report_.function = require_whole_module_ && !sync::QualifyLocalSyncInvocation(optimized, target_) &&
+      report_.function = require_whole_module_ &&
+                                 !sync::QualifyLocalSyncInvocation(optimized, target_, &gm_partition_) &&
                                  !HasPhysicalCommands(physical)
                              ? sync::SyncOutcome(physical.function, true, "")
                              : CompleteOwnedInvocation(physical, target_);
@@ -971,7 +970,7 @@ Pass LowerSync(bool require_whole_module) {
         for (const auto& [global, function] : program->functions_) CheckLogicalSync(function);
         auto* context = PassContext::Current();
         CHECK(context) << "LowerSync requires a target PassContext";
-        bool needs_occurrences = false;
+        bool needs_occurrences = require_whole_module;
         for (const auto& [global, function] : program->functions_)
           needs_occurrences |=
               function->HasAttr(kRequiredDmaOffsets) || function->HasAttr(kAttrAutosyncRequiredGmIsolation) ||
@@ -985,12 +984,12 @@ Pass LowerSync(bool require_whole_module) {
         auto functions = program->functions_;
         for (auto& [global, function] : functions) {
           if (!IsOwnedLeaf(function)) continue;
+          const auto gm_partition = gm.OrdinaryGmPartition(function, context->GetAutoSyncDisjointGM());
           const bool requires_gm_isolation = function->HasAttr(kAttrAutosyncRequiredGmIsolation);
           const bool requires_dma_offsets = function->HasAttr(kRequiredDmaOffsets);
           if (requires_gm_isolation && !context->GetAutoSyncDisjointGM()) {
             const auto required = function->GetAttr<std::vector<int32_t>>(kAttrAutosyncRequiredGmIsolation);
-            const auto partition = gm.OrdinaryGmPartition(function);
-            const auto& proved = partition.IsolatedFormals();
+            const auto& proved = gm_partition.IsolatedFormals();
             CHECK(!required.empty() &&
                   std::includes(proved.begin(), proved.end(), required.begin(), required.end()))
                 << "LowerSync requires original caller-proved GM separation";
@@ -1028,12 +1027,14 @@ Pass LowerSync(bool require_whole_module) {
           }
           const bool payloads =
               require_whole_module &&
-              sync::QualifyLocalSyncInvocation(function, context->GetBackendHandler()->GetPtoTargetArch());
+              sync::QualifyLocalSyncInvocation(function, context->GetBackendHandler()->GetPtoTargetArch(),
+                                               &gm_partition);
           const auto target = context->GetBackendHandler()->GetPtoTargetArch();
           const auto lower = [&](sync::SyncExternalPolicy policy) {
             return sync::LowerLogicalSync(function, target, std::nullopt, parameters, blocks,
                                           sync::physical::LocalSyncSchedulePolicy(), policy, launch_count, {},
-                                          /*dry_run_only=*/false, /*complete_invocation=*/true);
+                                          /*dry_run_only=*/false, /*complete_invocation=*/true, false,
+                                          &gm_partition);
           };
           const auto result = [&] {
             if (has_export_policy) {

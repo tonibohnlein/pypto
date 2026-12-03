@@ -25,6 +25,8 @@
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 
 namespace pypto::ir::sync {
+
+class GmAliasPartition;
 using SyncDirection = std::pair<PipeType, PipeType>;
 using SyncNativeReservations = SyncEventBankMap;
 
@@ -142,10 +144,12 @@ SyncDirection SyncFamilyPipes(const CompactSyncInput& input, const PhysicalSyncF
 // Shared native-owner and target eligibility policy. Neither helper computes
 // demands or assumes that a logical token owns a consuming hardware event.
 SyncNativeReservations SyncNativeClaims(const CompactSyncInput& input, const std::string& target);
+// Returns true for a cached read after checking the original invocation proof.
+bool CheckCachedGmRead(const CallPtr& call, const GmAliasPartition* gm);
 // Protocol clients have original operations but need no numerical occurrence
 // inventory. Keep native reservations and pool eligibility owned by allocation.
 SyncNativeReservations SyncNativeClaims(const FunctionPtr& owner, const std::vector<CallPtr>& calls,
-                                        const std::string& target);
+                                        const std::string& target, const GmAliasPartition* gm = nullptr);
 std::vector<int> SyncEligibleIds(const FunctionPtr& owner, const std::string& target, SyncDirection direction,
                                  const std::optional<std::vector<int>>& restricted,
                                  const SyncNativeReservations& claimed);

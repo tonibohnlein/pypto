@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -31,6 +32,7 @@
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/sync.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
@@ -39,7 +41,6 @@
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
-#include "src/ir/transforms/utils/peer_local_effects.h"
 
 namespace pypto::ir::sync {
 namespace {
@@ -309,8 +310,12 @@ class RootInventory final : public IRVisitor {
     }
   }
 
-  void CheckScalarReads(const FunctionPtr& launch, const PeerGmEffects& effects, bool disjoint_gm) const {
-    for (const auto& site : calls_.at(launch->name_)) {
+  void CheckScalarReads(const FunctionPtr& launch, const InvocationGmEffects& effects,
+                        bool disjoint_gm) const {
+    const auto sites = calls_.find(launch->name_);
+    CHECK(sites != calls_.end() && !sites->second.empty()) << "Cached scalar GM read has no known launch";
+    for (const auto& site : sites->second) {
+      CHECK_SPAN(site.qualified, site.span) << "Cached scalar GM read requires a qualified root launch";
       std::unordered_set<const Expr*> writes;
       bool writes_formal = false;
       for (const auto write : effects.writes) {
@@ -323,15 +328,15 @@ class RootInventory final : public IRVisitor {
         CHECK_SPAN(
             read_origin.Known() && !writes.count(nullptr) && !writes.count(KnownAliasIdentity(read_origin)),
             site.span)
-            << "Peer scalar GM read aliases a GM write in the mixed dispatch";
+            << "Cached scalar GM read aliases a GM write in the dispatch";
         CHECK_SPAN(disjoint_gm || read_origin.kind == OriginKind::Fresh || !writes_formal, site.span)
-            << "Peer scalar GM read may alias a GM write without a disjoint GM contract";
+            << "Cached scalar GM read may alias a GM write without a disjoint GM contract";
       }
     }
   }
 
   void CheckAuthoredGM(const FunctionPtr& launch, size_t workspace_formal,
-                       const std::vector<PeerGmEffects>& phases, const std::set<size_t>& ordinary,
+                       const std::vector<InvocationGmEffects>& phases, const std::set<size_t>& ordinary,
                        bool disjoint_gm) const {
     const auto found = calls_.find(launch->name_);
     CHECK(found != calls_.end() && !found->second.empty())
@@ -339,11 +344,13 @@ class RootInventory final : public IRVisitor {
     for (const auto& site : found->second) {
       CHECK_SPAN(site.qualified, site.span) << "Authored GM synchronization requires a direct root launch";
       const auto workspace = StorageOf(site.arguments.at(workspace_formal).value);
-      CHECK_SPAN(workspace.kind == OriginKind::Fresh, site.span)
-          << "Authored FFTS workspace requires a fresh root allocation";
+      CHECK_SPAN(workspace.Known(), site.span) << "Authored FFTS workspace requires a known root allocation";
       for (const auto formal : ordinary) {
         const auto actual = StorageOf(site.arguments.at(formal).value);
-        CHECK_SPAN(actual.Known() && actual.root != workspace.root, site.span)
+        CHECK_SPAN(
+            actual.Known() && KnownAliasIdentity(actual) != KnownAliasIdentity(workspace) &&
+                (workspace.kind == OriginKind::Fresh || actual.kind == OriginKind::Fresh || disjoint_gm),
+            site.span)
             << "Authored FFTS workspace lacks separation from an ordinary GM access";
       }
     }
@@ -896,7 +903,74 @@ const std::set<std::string>& InvocationGmEvidence::CallersOf(const std::string& 
   return found == state_->callers.end() ? empty : found->second;
 }
 
-GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& leaf) {
+bool GmAliasPartition::CertifiesCachedRead(const CallPtr& call) const {
+  return !cached_read_roots_.empty() && IsOp(call, "buffer.gm_read") && !call->args_.empty() &&
+         cached_read_roots_.count(call->args_.front());
+}
+
+namespace {
+// Discover obligations from selected native operations, irrespective of the direction
+// annotation on the tensor formal. Interpretation of a cached read follows proof.
+class OrdinaryGmUses : public IRVisitor {
+ public:
+  bool has_cached_read = false;
+  std::vector<CallPtr> calls;
+  void VisitExpr(const ExprPtr& value) override {
+    if (value && visited_.insert(value.get()).second) IRVisitor::VisitExpr(value);
+  }
+  void VisitExpr_(const CallPtr& call) override {
+    if (GetLogicalSyncKind(call->op_) == LogicalSyncKind::None) {
+      calls.push_back(call);
+      has_cached_read |= IsOp(call, "buffer.gm_read");
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  std::unordered_set<const Expr*> visited_;
+};
+
+InvocationGmEffects CachedReadObligations(const FunctionPtr& fn, const std::vector<CallPtr>& calls) {
+  InvocationGmEffects effects;
+  for (const auto& call : calls) {
+    if (backend::QualifyBufferSyncNonPayload(call, "a2a3")) continue;
+    const auto op = backend::DescribeBufferSyncOperation(call, fn->func_type_, "a2a3");
+    const auto& native = op.Implementation();
+    for (const auto& implicit : native.ImplicitEffects()) {
+      if (implicit.space == MemorySpace::DDR && implicit.data != BufferAccess::Read) return {};
+    }
+    for (size_t arg = 0; arg < call->args_.size(); ++arg) {
+      const auto tensor = As<TensorType>(call->args_[arg]->GetType());
+      const auto effect = op.ArgumentEffects()[arg].data;
+      if (!tensor || effect == BufferAccess::None) continue;
+      const auto index = std::find(fn->params_.begin(), fn->params_.end(), call->args_[arg]);
+      if (index == fn->params_.end()) return {};
+      const size_t formal = index - fn->params_.begin();
+      if (effect == BufferAccess::Write || effect == BufferAccess::ReadWrite) effects.writes.insert(formal);
+      if (!native.RequiresReadOnlyGM()) continue;
+      // For an in-bounds source coordinate, the entire native signed byte
+      // offset must be representable, independent of the value read there.
+      int64_t bytes = tensor->dtype_.GetByte();
+      for (const auto& extent : tensor->shape_) {
+        const auto n = As<ConstInt>(extent);
+        if (!n || n->value_ <= 0 || n->value_ > std::numeric_limits<int64_t>::max() / bytes) return {};
+        bytes *= n->value_;
+      }
+      effects.scalar_reads.insert(formal);
+    }
+  }
+  for (auto read : effects.scalar_reads) {
+    for (auto write : effects.writes) {
+      if (KnownAliasIdentity({fn->params_[read].get(), OriginKind::Formal}) ==
+          KnownAliasIdentity({fn->params_[write].get(), OriginKind::Formal}))
+        return {};
+    }
+  }
+  return effects;
+}
+}  // namespace
+
+GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& leaf, bool disjoint_gm) {
   std::set<size_t> tensors;
   for (size_t i = 0; i < leaf->params_.size(); ++i) {
     const auto& type = leaf->params_[i]->GetType();
@@ -906,8 +980,20 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
       return {};  // Unqualified ABI storage could alias a tensor.
   }
   const auto& callers = CallersOf(leaf->name_);
-  if (tensors.size() < 2 || callers.empty()) return {};
-  auto isolated = tensors;
+  if (tensors.empty() || callers.empty()) return {};
+  InvocationGmEffects effects;
+  OrdinaryGmUses uses;
+  uses.VisitFunction(leaf);
+  const auto children = state_->invocation.callees.find(leaf->name_);
+  if (uses.has_cached_read && (children == state_->invocation.callees.end() || children->second.empty())) {
+    try {
+      effects = CachedReadObligations(leaf, uses.calls);
+    } catch (const pypto::ValueError&) {
+      // Unknown native effects leave the read uncertified.
+    }
+  }
+  auto isolated = disjoint_gm ? std::set<size_t>{} : tensors;
+  if ((isolated.empty() || tensors.size() < 2) && effects.scalar_reads.empty()) return {};
   for (const auto& caller : callers) {
     const auto enclosing = state_->program->GetFunction(caller);
     const bool spmd = enclosing->func_type_ == FunctionType::Spmd;
@@ -927,11 +1013,20 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
         inventory =
             std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns, true);
       }
-      inventory->RetainIsolatedFresh(launch, tensors, isolated, /*allow_alternatives=*/true);
-      if (isolated.empty()) return {};
+      if (!isolated.empty()) inventory->RetainIsolatedFresh(launch, tensors, isolated, true);
+      if (!effects.scalar_reads.empty()) {
+        try {
+          inventory->CheckScalarReads(launch, effects, disjoint_gm);
+        } catch (const pypto::ValueError&) {
+          effects.scalar_reads.clear();
+        }
+      }
+      if (isolated.empty() && effects.scalar_reads.empty()) return {};
     }
   }
-  return GmAliasPartition::FromEvidence(leaf, tensors, std::move(isolated));
+  auto proof = GmAliasPartition::FromEvidence(leaf, tensors, std::move(isolated));
+  for (auto formal : effects.scalar_reads) proof.cached_read_roots_.insert(leaf->params_[formal]);
+  return proof;
 }
 
 void InvocationGmEvidence::Check(const FunctionPtr& group, const std::set<size_t>& ordinary_formals,
@@ -1036,7 +1131,7 @@ void InvocationGmEvidence::CheckHostRankOneExtent(const FunctionPtr& group, size
 }
 
 GmAliasPartition InvocationGmEvidence::CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
-                                                       const std::vector<PeerGmEffects>& phases,
+                                                       const std::vector<InvocationGmEffects>& phases,
                                                        bool disjoint_gm) {
   std::set<size_t> ordinary;
   for (const auto& phase : phases) ordinary.insert(phase.formals.begin(), phase.formals.end());
@@ -1079,7 +1174,7 @@ GmAliasPartition InvocationGmEvidence::FifoGmPartition(const FunctionPtr& group,
   return GmAliasPartition::FromEvidence(group, ordinary, std::move(isolated));
 }
 
-void InvocationGmEvidence::CheckScalarReads(const FunctionPtr& group, const PeerGmEffects& effects,
+void InvocationGmEvidence::CheckScalarReads(const FunctionPtr& group, const InvocationGmEffects& effects,
                                             bool disjoint_gm) const {
   if (effects.scalar_reads.empty() || effects.writes.empty()) {
     return;

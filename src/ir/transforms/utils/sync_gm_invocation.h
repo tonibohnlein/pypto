@@ -27,13 +27,21 @@
 namespace pypto::ir::sync {
 
 struct SyncInvocationEvidence;
-struct PeerGmEffects;
+struct InvocationGmEffects {
+  std::set<size_t> formals;
+  std::set<size_t> scalar_reads;
+  // Scalar address proofs that still require a bounded original host extent.
+  std::set<size_t> host_extent_requirements;
+  std::set<size_t> writes;
+};
 
 // Alias classes established for a particular function's tensor formals at every launch.
 // Unknown formals and partitions without caller proof use the GM wildcard.
 class GmAliasPartition {
  public:
   ExprPtr Representative(size_t formal) const;
+  // The original packed tensor formal is proved read-only at every launch.
+  bool CertifiesCachedRead(const CallPtr& call) const;
   const std::set<size_t>& IsolatedFormals() const { return isolated_; }
 
  private:
@@ -43,6 +51,7 @@ class GmAliasPartition {
                                        std::set<size_t> isolated);
   std::map<size_t, ExprPtr> representatives_;
   std::set<size_t> isolated_;
+  std::set<ExprPtr> cached_read_roots_;
 };
 
 struct DmaOffsetProof {
@@ -59,20 +68,20 @@ class InvocationGmEvidence {
   const std::set<std::string>& CallersOf(const std::string& callee) const;
   // Alignment is in elements of the GM tensor, proved across every known caller.
   const DmaOffsetProof& ProveDmaOffsetAlignment(const ExprPtr& offset, int64_t divisor);
-  GmAliasPartition OrdinaryGmPartition(const FunctionPtr& leaf);
+  GmAliasPartition OrdinaryGmPartition(const FunctionPtr& leaf, bool disjoint_gm = false);
   void Check(const FunctionPtr& group, const std::set<size_t>& ordinary_formals, size_t workspace_formal);
   // After Check has qualified every caller and every ordinary formal in this endpoint.
   GmAliasPartition FifoGmPartition(const FunctionPtr& group, const std::set<size_t>& ordinary) const;
   std::optional<SyncDispatchCoordinates> TryLaunchCoordinates(const FunctionPtr& group,
                                                               size_t workspace_formal);
   void CheckHostRankOneExtent(const FunctionPtr& group, size_t formal) const;
-  void CheckScalarReads(const FunctionPtr& group, const PeerGmEffects& effects, bool disjoint_gm) const;
+  void CheckScalarReads(const FunctionPtr& group, const InvocationGmEffects& effects, bool disjoint_gm) const;
   // The authored publication seam does not imply that arbitrary external
   // GM tensors are disjoint. Check the raw readers against concurrent writes
   // in each phase and prove the hidden FFTS scratch is isolated.
   // Return a GM partition valid at every launch, keyed by Group formal.
   GmAliasPartition CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
-                                   const std::vector<PeerGmEffects>& phases, bool disjoint_gm);
+                                   const std::vector<InvocationGmEffects>& phases, bool disjoint_gm);
 
  private:
   struct State;

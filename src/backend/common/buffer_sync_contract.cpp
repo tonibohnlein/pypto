@@ -69,8 +69,10 @@ const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::s
   // CANN SetFlag/WaitFlag contract (including consuming flag clear):
   // https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/ascendcopapi/atlasascendc_api_07_0181.html
   // On AIV, PTO's GM fence lowers to PIPE_ALL followed by DSB. The
-  // mixed-core rendezvous is a separate command.
-  static const LocalSyncExecutionContract contract{true, "system.bar_all", true, true, true};
+  // manual A2/A3 hard MIX SYNCALL also executes pipe_barrier(PIPE_ALL) on
+  // both endpoints before the cross-core rendezvous (a2a3/SyncAll.hpp).
+  // Neither barrier consumes an outstanding flag or advances FIFO cursors.
+  static const LocalSyncExecutionContract contract{true, "system.bar_all", true, true, true, true};
   return contract;
 }
 
@@ -440,13 +442,11 @@ void RequireBufferSyncWorkspaceSeparation(
   }
 }
 
-BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
-                                               const std::string& target, bool verify_readonly_gm_in_unit) {
+BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
+                                                const std::string& target) {
   auto& registry = ir::OpRegistry::GetInstance();
   registry.ValidateBufferCall(call);
   auto implementation = SelectBufferSyncImplementation(call, core, target);
-  CHECK_SPAN(!implementation.RequiresReadOnlyGM() || verify_readonly_gm_in_unit, call->span_)
-      << "Cached Buffer GM scalar read requires invocation-wide read-only alias evidence";
   const auto& entry = registry.GetEntry(call->op_->name_);
   std::vector<ir::BufferArgEffect> effects;
   effects.reserve(call->args_.size());
@@ -454,6 +454,14 @@ BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::Func
     effects.push_back(entry.GetBufferArgEffect(arg, call->kwargs_));
   return BufferSyncOperation(call, std::move(implementation), std::move(effects), entry.GetBufferResultSpec(),
                              BufferSyncOperationKind::Payload);
+}
+
+BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
+                                               const std::string& target, bool verify_readonly_gm_in_unit) {
+  auto operation = DescribeBufferSyncOperation(call, core, target);
+  CHECK_SPAN(!operation.Implementation().RequiresReadOnlyGM() || verify_readonly_gm_in_unit, call->span_)
+      << "Cached Buffer GM scalar read requires invocation-wide read-only alias evidence";
+  return operation;
 }
 
 std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr& call,

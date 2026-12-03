@@ -13,6 +13,7 @@
 #define SRC_IR_TRANSFORMS_UTILS_PEER_FIFO_PAIR_H_
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,12 @@ std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
 
 // Explicit diagnostic for the authored protocol. RealizeSync does not call it.
 std::map<std::string, std::string> InspectPeerFifoProtocols(const ProgramPtr& program);
+
+// Test an already placed pair under explicit hypothetical launch evidence.
+// The runtime must establish both empty initial counts and exclusive use
+// throughout this invocation before production can credit the same exchange.
+std::map<std::string, FunctionPtr> TestAuthoredRoundTripPlan(const ProgramPtr& program,
+                                                             const std::set<int>& empty_exclusive_banks);
 
 }  // namespace pypto::ir::sync
 
