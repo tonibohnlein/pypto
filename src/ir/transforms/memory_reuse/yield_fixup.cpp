@@ -187,7 +187,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   YieldFixupMutator() = default;
 
   StmtPtr Run(const StmtPtr& body, const std::vector<VarPtr>& parameters) {
-    if (canonical_branch_storage_) names_.Collect(body, parameters);
+    if (canonical_branch_storage_ || (gather_plan_ && !gather_plan_->protected_joins.empty())) {
+      names_.Collect(body, parameters);
+    }
     if (selections_) {
       for (const auto& [old_var, replacement] : selections_->tiles) {
         var_remap_[old_var] = replacement;
@@ -205,8 +207,11 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   /// to re-point — a copy-free path that an IR-level `tile.move` would displace
   /// with an extra buffer plus a `pto.tmov`. Loop carries have no such codegen
   /// path, so they still need the move.
-  explicit YieldFixupMutator(bool fixup_if_stmts, bool canonical_branch_storage = false)
-      : fixup_if_stmts_(fixup_if_stmts), canonical_branch_storage_(canonical_branch_storage) {}
+  explicit YieldFixupMutator(bool fixup_if_stmts, bool canonical_branch_storage,
+                             DsaBranchGatherPlan* gather_plan)
+      : fixup_if_stmts_(fixup_if_stmts),
+        canonical_branch_storage_(canonical_branch_storage),
+        gather_plan_(gather_plan) {}
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto result = IRMutator::VisitStmt_(op);
@@ -377,6 +382,12 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       return FinishSelection(op->return_vars_, selected, plan);
     }
     if (canonical_branch_storage_) return FixupCanonicalIf(if_stmt);
+    if (gather_plan_) {
+      const auto protected_join = gather_plan_->protected_joins.find(op.get());
+      if (protected_join != gather_plan_->protected_joins.end()) {
+        return FixupProtectedGatherIf(if_stmt, protected_join->second);
+      }
+    }
 
     // Find yield statements in each branch
     auto then_yield = FindYieldStmt(if_stmt->then_body_);
@@ -543,6 +554,17 @@ class YieldFixupMutator : public StorageBoundaryMutator {
                         else_copies.end());
       std::vector<StmtPtr> moves;
       const auto order = OrderBranchCopies(&else_copies, targets_index, &moves);
+      if (gather_plan_ && targets.size() == 1 && else_copies.size() == 1 && moves.empty() &&
+          transfers.empty()) {
+        // Only these terminal copies can be folded into a gather producer.
+        // Keep their identity so the later proof ignores author-written moves.
+        const auto sequence = As<SeqStmts>(*new_else_body);
+        if (sequence && sequence->stmts_.size() >= 2 &&
+            IsOp(transform_utils::GetCallFromStmt(sequence->stmts_[sequence->stmts_.size() - 2]),
+                 "tile.mgather")) {
+          gather_plan_->branch_moves.insert(else_copies.front().move_stmt);
+        }
+      }
       new_else_body =
           InsertYieldCopies(*new_else_body, else_yield, else_copies, order, std::move(moves), transfers);
     }
@@ -612,6 +634,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   bool fixup_if_stmts_ = true;
   bool canonical_branch_storage_ = false;
+  DsaBranchGatherPlan* gather_plan_ = nullptr;
   std::set<const Var*> repaired_tile_aliases_;
   struct BranchView {
     CallPtr call;
@@ -876,6 +899,32 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return result;
   }
 
+  StmtPtr FixupProtectedGatherIf(const IfStmtPtr& branch, bool reuse_gather) {
+    const auto& result_var = branch->return_vars_.front();
+    const auto result_tile = GetTileTypeWithMemRef(result_var->GetType());
+    const auto else_body = branch->else_body_.value_or(nullptr);
+    INTERNAL_CHECK_SPAN(else_body, branch->span_) << "A protected gather join requires an else arm";
+    const auto else_yield = transform_utils::GetLastYieldStmt(else_body);
+    const auto gather_tile = GetTileTypeWithMemRef(else_yield->value_.front()->GetType());
+    auto target = GetDefinedMemRef(gather_tile);
+    if (!reuse_gather) {
+      const auto then_yield = transform_utils::GetLastYieldStmt(branch->then_body_);
+      const auto then_tile = GetTileTypeWithMemRef(then_yield->value_.front()->GetType());
+      const auto size =
+          std::max({target->size_, GetDefinedMemRef(then_tile)->size_, GetDefinedMemRef(result_tile)->size_});
+      const auto base =
+          std::make_shared<Var>(names_.Fresh("mem_branch_result_"), GetPtrType(), branch->span_);
+      target = std::make_shared<MemRef>(base, int64_t{0}, size, branch->span_);
+      pending_allocs_.push_back(CreateAllocStatement(target, MemorySpace::Vec));
+    }
+    auto result = MutableCopy(branch);
+    const auto type = CloneTypeWithMemRef(result_tile, target, MemorySpace::Vec);
+    const auto replacement = std::make_shared<Var>(result_var->name_hint_, type, result_var->span_);
+    result->return_vars_.front() = replacement;
+    var_remap_[result_var.get()] = replacement;
+    return FixupCanonicalIf(result);
+  }
+
   template <typename LoopPtr>
   StmtPtr FixupCanonicalLoop(const LoopPtr& loop) {
     // Tensor descriptors are reanchored by their dedicated boundary logic.
@@ -927,7 +976,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       CHECK_SPAN(source_memory && target_memory && IsTileMoveEverSupported(*source_memory, *target_memory),
                  span)
           << "Buffer IR cannot reconcile region storage with an unsupported tile.move memory-space pair";
-      auto [moved, move] = CreateTileMove(source, target, target_tile->GetMemorySpace());
+      auto [moved, move] = CreateTileMove(source, target, target_tile->GetMemorySpace(), true);
       copies.push_back({i, source, moved, move, source_memref, target, target_tile->GetMemorySpace()});
     }
     if (copies.empty()) return body;
@@ -1565,10 +1614,12 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   // Create a tile.move operation that copies source into target_memref's buffer.
   // Returns (moved_var, move_assign_stmt).
   std::pair<VarPtr, StmtPtr> CreateTileMove(const VarPtr& source, const MemRefPtr& target_memref,
-                                            std::optional<MemorySpace> target_memory) {
+                                            std::optional<MemorySpace> target_memory,
+                                            bool unique_name = false) {
     return CreateStorageMove(
         source, target_memref, target_memory, [this](const ExprPtr& expr) { return VisitExpr(expr); },
-        canonical_branch_storage_ ? names_.Fresh("storage_transfer_") : source->name_hint_ + "_mv");
+        canonical_branch_storage_ || unique_name ? names_.Fresh("storage_transfer_")
+                                                 : source->name_hint_ + "_mv");
   }
 
   // Patch iter_args and return_vars to share initValue's MemRef.
@@ -1935,8 +1986,8 @@ StmtPtr NormalizeIdentityCopyBuffers(const StmtPtr& body) {
 }
 
 StmtPtr FixupYields(const StmtPtr& body, const std::vector<VarPtr>& parameters, bool fixup_if_stmts,
-                    bool canonical_branch_storage) {
-  YieldFixupMutator fixup(fixup_if_stmts, canonical_branch_storage);
+                    bool canonical_branch_storage, DsaBranchGatherPlan* gather_plan) {
+  YieldFixupMutator fixup(fixup_if_stmts, canonical_branch_storage, gather_plan);
   auto result = fixup.Run(body, parameters);
   return InsertAllocsIntoBody(result, fixup.TakePendingAllocs());
 }
