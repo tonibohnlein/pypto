@@ -753,6 +753,9 @@ class TestMxMatmulCodegen:
 
         optimized = _run_default_pipeline(Program)
         assert uses_native_fp4_mx(optimized)
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            selected = PassManager.get_strategy(OptimizationStrategy.AutoLayout).run_passes(Program)
+        assert uses_native_fp4_mx(selected)
 
         def unsupported():
             raise RuntimeError("missing native FP4 capability")
@@ -761,7 +764,7 @@ class TestMxMatmulCodegen:
 
         def generate_bundle(skip_ptoas: bool):
             return pto_backend._generate_pto_bundle(
-                optimized,
+                selected,
                 skip_ptoas=skip_ptoas,
                 memory_planner=passes.MemoryPlanner.PYPTO,
                 emit_source_loc=False,

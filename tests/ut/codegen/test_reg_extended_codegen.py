@@ -9,8 +9,10 @@
 
 """Extended register APIs through parsing, passes and VMI lowering."""
 
+import os
 import re
 import subprocess
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -818,7 +820,17 @@ def test_compact_scale_packing_and_float_payload_interleave(kind, tmp_path):
         assert lowered.count("pto.vcvt") == 4
 
 
-def _nz_register_producer_program(strategy, extra_use, mixed=False, cross_row=False):
+def _nz_register_producer_program(
+    strategy,
+    extra_use,
+    mixed=False,
+    cross_row=False,
+    late_destination=False,
+    probe=None,
+    *,
+    rows=32,
+    held_width=None,
+):
     # The VF computes an ordinary BF16 tile. Only its sole Mat reader can
     # consume the new physical order; a second reader keeps the original layout.
     func_type = "InCore" if mixed else "AIV"
@@ -828,63 +840,112 @@ def _nz_register_producer_program(strategy, extra_use, mixed=False, cross_row=Fa
         else "result = pl.tile.assemble(l1,y,[0,0])"
     )
     extra = "again = pl.tile.assemble(l1, y, [0,0])" if extra_use else ""
-    function = pl.parse(f"""@pl.function(type=pl.FunctionType.{func_type})
-def producer():
-    seed = pl.tile.full([64], pl.FP32, 1)
-    y: pl.Tile[[32,128], pl.BF16, pl.Mem.Vec, pl.TileView(stride=[128,1])] = pl.tile.create(
-        [32,128], dtype=pl.BF16, target_memory=pl.Mem.Vec
+    destination = f"l1 = pl.tile.create([{rows},128], dtype=pl.BF16, target_memory=pl.Mem.Mat)"
+    params = (
+        f"src: pl.Tensor[[128,{held_width}],pl.FP16], sink: pl.Out[pl.Tensor[[128,{held_width}],pl.FP16]]"
+        if held_width
+        else ""
     )
-    l1 = pl.tile.create([32,128], dtype=pl.BF16, target_memory=pl.Mem.Mat)
+    pressure_load = (
+        f"held = pl.load(src, [0,0], [128,{held_width}], target_memory=pl.Mem.Vec)" if held_width else ""
+    )
+    pressure_store = "pl.store(held, [0,0], sink)" if held_width else ""
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.{func_type})
+def producer({params}):
+    {pressure_load}
+    seed = pl.tile.full([64], pl.FP32, 1)
+    y: pl.Tile[[{rows},128], pl.BF16, pl.Mem.Vec, pl.TileView(stride=[128,1])] = pl.tile.create(
+        [{rows},128], dtype=pl.BF16, target_memory=pl.Mem.Vec
+    )
+    {"" if late_destination else destination}
     with pl.reg_scope():
         v = pl.reg.load(seed, lanes=64)
         w = pl.reg.convert(v, dtype=pl.BF16, rounding="R", saturate=False)
-        for row in pl.hardware_loop({31 if cross_row else 32}):
+        for row in pl.hardware_loop({rows - 1 if cross_row else rows}):
             lo = pl.reg.store(y,row*128,w)
             hi = pl.reg.store(lo,row*128+{96 if cross_row else 64},w)
+    {destination if late_destination else ""}
     {consumer}
     {extra}
+    {pressure_store}
 """)
     with passes.PassContext(
         [],
         memory_planner=passes.MemoryPlanner.PYPTO,
         _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
     ):
-        lowered = PassManager.get_strategy(strategy).run_passes(ir.Program([function], "ProducedNZ", SPAN))
+        program = ir.Program([function], "ProducedNZ", SPAN)
+        manager = PassManager.get_strategy(strategy)
+        if probe:
+            solver, directory = probe
+            before = directory / "before.msgpack"
+            after = directory / "after.msgpack"
+            prefix, suffix = passes.PassPipeline(), passes.PassPipeline()
+            pipeline = prefix
+            for step in manager.passes:
+                if step.get_name() == "AutoLayout":
+                    pipeline = suffix
+                else:
+                    pipeline.add_pass(step)
+            assert pipeline is suffix
+            ir.serialize_to_file(prefix.run(program), str(before))
+            protocol = "mixed-fifo" if mixed else "aiv-insert"
+            subprocess.run(
+                [str(solver), "force-vec-to-mat", str(before), str(after), protocol, "register-nz"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=True,
+            )
+            lowered = suffix.run(ir.deserialize_from_file(str(after)))
+        else:
+            lowered = manager.run_passes(program)
     functions = [
         f for f in lowered.functions.values() if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.VF)
     ]
     return ir.Program(functions, "ProducedNZVector", SPAN)
 
 
-def _nz_register_producer_bundle(strategy, extra_use, mixed=False, cross_row=False):
+def _nz_register_producer_bundle(
+    strategy, extra_use, mixed=False, cross_row=False, late_destination=False, probe=None
+):
     return codegen.PTOCodegen().generate_bundle(
-        _nz_register_producer_program(strategy, extra_use, mixed, cross_row),
+        _nz_register_producer_program(strategy, extra_use, mixed, cross_row, late_destination, probe),
         emit_tile_addr=True,
         emit_source_loc=False,
     )
 
 
 @pytest.mark.parametrize(
-    "strategy,extra_use,expected",
+    "strategy,extra_use",
     [
-        (OptimizationStrategy.AutoLayout, False, True),
-        (OptimizationStrategy.AutoLayout, True, False),
-        (OptimizationStrategy.Default, False, False),
+        (OptimizationStrategy.AutoLayout, False),
+        (OptimizationStrategy.AutoLayout, True),
+        (OptimizationStrategy.Default, False),
     ],
 )
-def test_automatic_nz_register_producer(strategy, extra_use, expected):
+def test_unpriced_nz_register_producer_uses_existing_route(strategy, extra_use):
     bundle = _nz_register_producer_bundle(strategy, extra_use)
     assert len(bundle.helpers) == 1
     vf = bundle.helpers[0].source
     assert vf.count("pto.vmi.vstore") == 2
     assert "pto.tinsert" in bundle.caller_source
-    assert ("pto.tmov" not in bundle.caller_source) == expected
-    assert ("arith.constant 32 : i16" in vf) == expected
+    assert "pto.tmov" in bundle.caller_source
+    assert "arith.constant 32 : i16" not in vf
+
+
+@pytest.fixture
+def direct_nz_probe(tmp_path):
+    root = Path(__file__).resolve().parents[3]
+    solver = Path(os.environ.get("PYPTO_AUTO_LAYOUT_SOLVER", root / "build/tests/ut/cpp/auto_layout_solver"))
+    if not solver.is_file():
+        pytest.skip("Build the auto_layout_solver compiler probe or set PYPTO_AUTO_LAYOUT_SOLVER")
+    return solver, tmp_path
 
 
 @pytest.mark.ptoas_compile
-def test_automatic_nz_register_producer_ptoas(tmp_path):
-    bundle = _nz_register_producer_bundle(OptimizationStrategy.AutoLayout, False)
+def test_automatic_nz_register_producer_ptoas(tmp_path, direct_nz_probe):
+    bundle = _nz_register_producer_bundle(OptimizationStrategy.AutoLayout, False, probe=direct_nz_probe)
     vf = _compile_native_register_source(bundle.helpers[0].source, tmp_path)
     assert "vsstb" in vf.lower()
     pto = tmp_path / "caller.pto"
@@ -901,25 +962,32 @@ def test_automatic_nz_register_producer_ptoas(tmp_path):
     assert "TINSERT" in cpp.read_text()
 
 
-def test_automatic_nz_register_producer_fifo():
-    bundle = _nz_register_producer_bundle(OptimizationStrategy.AutoLayout, False, mixed=True)
+def test_automatic_nz_register_producer_fifo(direct_nz_probe):
+    bundle = _nz_register_producer_bundle(
+        OptimizationStrategy.AutoLayout, False, mixed=True, probe=direct_nz_probe
+    )
     assert "arith.constant 32 : i16" in bundle.helpers[0].source
     assert "pto.tmov" not in bundle.caller_source
     assert "pto.tpush" in bundle.caller_source
 
 
-def test_automatic_nz_register_producer_addresses():
-    program = _nz_register_producer_program(OptimizationStrategy.AutoLayout, False)
+@pytest.mark.parametrize("direct", [False, True])
+def test_nz_register_producer_addresses(direct, request):
+    probe = request.getfixturevalue("direct_nz_probe") if direct else None
+    program = _nz_register_producer_program(OptimizationStrategy.AutoLayout, False, probe=probe)
     vf = next(f for f in program.functions.values() if f.func_type == pl.FunctionType.VF)
 
-    class Stores(ir.IRVisitor):
+    class MemoryOps(ir.IRVisitor):
         def __init__(self):
             super().__init__()
-            self.calls = []
+            self.stores = []
+            self.moves = []
 
         def visit_call(self, call):
             if call.op.name == "reg.store":
-                self.calls.append(call)
+                self.stores.append(call)
+            elif call.op.name == "tile.move":
+                self.moves.append(call)
             super().visit_call(call)
 
     def address(expr, row):
@@ -933,20 +1001,109 @@ def test_automatic_nz_register_producer_addresses():
         assert isinstance(expr, ir.Mul)
         return address(expr.left, row) * address(expr.right, row)
 
-    stores = Stores()
-    stores.visit_function(vf)
-    assert len(stores.calls) == 2
-    # The logical positions in one NZ allocation, traversed in physical order.
-    physical = [(r, c) for panel in range(0, 128, 16) for r in range(32) for c in range(panel, panel + 16)]
-    for half, store in enumerate(stores.calls):
+    ops = MemoryOps()
+    ops.visit_function(vf)
+    assert len(ops.stores) == 2
+    physical = [None] * (32 * 128)
+    for half, store in enumerate(ops.stores):
         for row in range(32):
             base = address(store.args[1], row)
             for lane in range(64):
-                slot = base + (lane // 16) * store.kwargs["block_stride"] * 16 + lane % 16
-                assert physical[slot] == (row, half * 64 + lane)
+                slot = base + (lane // 16) * store.kwargs.get("block_stride", 1) * 16 + lane % 16
+                assert physical[slot] is None
+                physical[slot] = row * 128 + half * 64 + lane
+
+    caller = next(f for f in program.functions.values() if f.func_type == pl.FunctionType.AIV)
+    ops.visit_function(caller)
+    expected = [
+        row * 128 + col
+        for panel in range(0, 128, 16)
+        for row in range(32)
+        for col in range(panel, panel + 16)
+    ]
+    if direct:
+        assert not ops.moves
+        assert physical == expected
+    else:
+        assert physical == list(range(32 * 128))
+        (repack,) = ops.moves
+        view = repack.type.tile_view
+        assert view.compact == ir.CompactMode.row_plus_one
+        # Replay the selected TMOV's ND input and padded NZ output using
+        # distinct coordinate labels. The panel padding has no logical element.
+        packed = [None] * (33 * 128)
+        for row in range(32):
+            for col in range(128):
+                packed[(col // 16 * 33 + row) * 16 + col % 16] = physical[row * 128 + col]
+        assert [label for label in packed if label is not None] == expected
+        assert packed.count(None) == 128
 
 
 def test_nz_register_producer_keeps_contiguous_cross_row_store():
     bundle = _nz_register_producer_bundle(OptimizationStrategy.AutoLayout, False, cross_row=True)
     assert "pto.tmov" in bundle.caller_source
     assert "arith.constant 32 : i16" not in bundle.helpers[0].source
+
+
+@pytest.mark.parametrize("extra_use", [False, True])
+def test_nz_register_producer_late_mat_allocation(extra_use, direct_nz_probe):
+    if extra_use:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            _nz_register_producer_bundle(
+                OptimizationStrategy.AutoLayout, True, late_destination=True, probe=direct_nz_probe
+            )
+        assert "Forced Vec-to-Mat layout is unavailable" in failure.value.stderr
+        return
+    bundle = _nz_register_producer_bundle(
+        OptimizationStrategy.AutoLayout, False, late_destination=True, probe=direct_nz_probe
+    )
+    assert "pto.tinsert" in bundle.caller_source
+    assert "pto.tmov" not in bundle.caller_source
+    assert "arith.constant 32 : i16" in bundle.helpers[0].source
+
+
+@pytest.mark.parametrize("rows,held_width", [(32, 912), (80, 848)])
+def test_unpriced_nz_register_producer_can_fit_without_repack(rows, held_width):
+    # A live FP16 tile leaves room for the register output but no repack.
+    # The larger output also lies outside the measured single-use fit.
+    program = _nz_register_producer_program(
+        OptimizationStrategy.AutoLayout, False, late_destination=True, rows=rows, held_width=held_width
+    )
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_tile_addr=True, emit_source_loc=False)
+    assert f"arith.constant {rows} : i16" in bundle.helpers[0].source
+    assert "pto.tinsert" in bundle.caller_source
+    assert "pto.tmov" not in bundle.caller_source
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("rows,columns", [(16, 16), (32, 128)])
+def test_authored_bf16_cast_reaches_cube(rows, columns, tmp_path):
+    program = pl.parse(f"""@pl.program
+class Bf16CastToCube:
+    @pl.function(type=pl.FunctionType.InCore)
+    def gemm(self, x: pl.Tensor[[{rows},{columns}],pl.FP32], w: pl.Tensor[[{columns},32],pl.BF16],
+             out: pl.Out[pl.Tensor[[{rows},32],pl.FP32]]):
+        a_vec = pl.load(x, [0,0], [{rows},{columns}], target_memory=pl.Mem.Vec)
+        a_bf16 = pl.cast(a_vec, pl.BF16, mode="floor")
+        a_mat = pl.move(a_bf16, pl.Mem.Mat)
+        a_left = pl.move(a_mat, pl.Mem.Left)
+        b_mat = pl.load(w, [0,0], [{columns},32], target_memory=pl.Mem.Mat)
+        b_right = pl.move(b_mat, pl.Mem.Right)
+        pl.store(pl.matmul(a_left, b_right), [0,0], out)
+""")
+    ir.compile(
+        program,
+        strategy=OptimizationStrategy.AutoLayout,
+        backend_type=backend.BackendType.Ascend950,
+        output_dir=str(tmp_path),
+    )
+    pto = "\n".join(path.read_text() for path in (tmp_path / "ptoas").glob("*.pto"))
+    casts = [line for line in pto.splitlines() if "pto.tcvt " in line]
+    assert len(casts) == 1 and "round_mode FLOOR" in casts[0] and "dtype=bf16" in casts[0]
+    push = next(line for line in pto.splitlines() if "pto.tpush_to_aic" in line)
+    assert "dtype=bf16" in push
+    if columns == 16:
+        assert "blayout=row_major, slayout=none_box" in push
+    else:
+        assert "blayout=col_major, slayout=row_major" in push and "compact=2" in push
+    assert "pto.tmatmul" in pto

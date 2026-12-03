@@ -87,7 +87,7 @@ class CheckForcedHandoffs : public ir::IRVisitor {
 int ForceVecToMat(int argc, char** argv) {
   if (argc != 6) {
     std::cerr << "Usage: auto_layout_solver force-vec-to-mat <input.msgpack> <output.msgpack> "
-                 "<aiv-insert|mixed-fifo> <direct|plain|row-plus-one>\n";
+                 "<aiv-insert|mixed-fifo> <direct|plain|row-plus-one|register-nz>\n";
     return 2;
   }
   try {
@@ -101,7 +101,7 @@ int ForceVecToMat(int argc, char** argv) {
     al::LayoutSpec layout;
     if (route == "direct") {
       layout = al::LayoutSpec::RowMajorFlat();
-    } else if (route == "plain") {
+    } else if (route == "plain" || route == "register-nz") {
       layout = al::LayoutSpec::FractalNZ();
     } else if (route == "row-plus-one") {
       layout = al::LayoutSpec::FractalNZRowPlusOne();
@@ -114,7 +114,7 @@ int ForceVecToMat(int argc, char** argv) {
     CheckForcedHandoffs(protocol, layout).Check(program, /*before_writeback=*/true);
     pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend950);
     al::LayoutCostModel model;
-    model.vec_to_mat_force = {protocol, layout};
+    model.vec_to_mat_force = {protocol, layout, route == "register-nz"};
     al::LayoutWritebackBindings bindings;
     const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
     const auto result = al::SolveAutoLayout(instance);
@@ -163,7 +163,8 @@ int main(int argc, char** argv) {
   pypto::backend::BackendConfig::SetBackendType(target);
   const auto problem = al::ExtractLayoutInstance(program);
   if (dump_costs) {
-    std::cout << "backend\top_id\top_name\tinputs\toutput\tinvocations\tcycles_per_invocation\tnotes\n";
+    std::cout << "backend\top_id\top_name\tinputs\toutput\tinvocations\tcycles_per_invocation\tnotes"
+                 "\tinput_values\toutput_value\n";
     for (const auto& op : problem.operations) {
       for (const auto& config : op.configs) {
         std::cout << pypto::backend::BackendTypeToString(target) << '\t' << op.op_id << '\t' << op.op_name
@@ -173,7 +174,12 @@ int main(int argc, char** argv) {
           std::cout << config.input_layouts[i].ShortName();
         }
         std::cout << '\t' << config.output_layout.ShortName() << '\t' << op.invocations << '\t'
-                  << std::setprecision(10) << config.op_cost_cycles << '\t' << config.notes << '\n';
+                  << std::setprecision(10) << config.op_cost_cycles << '\t' << config.notes << '\t';
+        for (size_t i = 0; i < op.inputs.size(); ++i) {
+          if (i > 0) std::cout << ',';
+          std::cout << op.inputs[i];
+        }
+        std::cout << '\t' << op.output << '\n';
       }
     }
     return 0;

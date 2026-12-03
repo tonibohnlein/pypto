@@ -87,6 +87,14 @@ struct VecToMatInsertCosts {
   std::optional<double> row_plus_one_insert;
 };
 
+/// BF16 register-store cycles per executed instruction at one lane count and
+/// 32-byte block stride. Stride one describes the ordinary contiguous store.
+struct VecToMatRegisterStoreCosts {
+  int64_t lanes;
+  int64_t block_stride;
+  double cycles;
+};
+
 /// Relative whole-route camodel cycles for one ND source and one full Mat destination.
 struct VecToMatSingleUseModel {
   double one_panel_setup;
@@ -106,6 +114,8 @@ struct VecToMatCostTable {
   size_t num_repacks = 0;
   const VecToMatInsertCosts* inserts = nullptr;
   size_t num_inserts = 0;
+  const VecToMatRegisterStoreCosts* register_stores = nullptr;
+  size_t num_register_stores = 0;
 };
 
 struct AscendLayoutSpec {

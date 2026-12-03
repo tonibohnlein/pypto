@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -121,6 +122,8 @@ struct OrchCallAnalysis {
   GmNames gm_names;
 };
 
+struct NzRegisterProducerPlan;
+
 /// IR identities used to write a solved instance back to the same normalized program.
 struct LayoutWritebackBindings {
   struct Site {
@@ -135,6 +138,7 @@ struct LayoutWritebackBindings {
   std::string host_input_entry;
   std::map<size_t, std::string> host_input_roots;
   std::unordered_map<std::string, Site> sites;  // Indexed by TileLayoutPrefix.
+  std::unordered_map<std::string, std::shared_ptr<const NzRegisterProducerPlan>> nz_register_producers;
 };
 
 /// Analyze Orchestration functions in `program` for static call multiplicities and GM aliases.

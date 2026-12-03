@@ -14,7 +14,6 @@
 #include <string>
 #include <utility>
 
-#include "pypto/backend/common/backend.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
@@ -26,7 +25,6 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
-#include "src/ir/transforms/auto_layout/nz_register_producer.h"
 
 namespace pypto {
 namespace ir {
@@ -113,12 +111,6 @@ Pass AutoLayout(AutoLayoutOptions options) {
         const auto entry = bindings.host_input_entry;
         const auto layouts = HostInputLayouts(bindings, instance, &assignment);
         auto rewritten = auto_layout::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
-        const auto* be = instance.cost_model.GetBackend();
-        const auto* target = be ? be->GetExtension<backend::AscendLayoutSpec>() : nullptr;
-        if (target && target->supports_vec_to_mat_handoff && !opts.cost_model.vec_to_mat_force &&
-            !opts.cost_model.vec_to_mat_override) {
-          rewritten = auto_layout::FuseNzRegisterProducers(rewritten, *target);
-        }
         return PublishHostInputLayouts(rewritten, entry, layouts);
       },
       pass_name, kAutoLayoutProperties);

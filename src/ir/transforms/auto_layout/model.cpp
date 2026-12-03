@@ -36,6 +36,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/storage_size.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 
@@ -273,7 +274,10 @@ bool OperatorConfig::operator==(const OperatorConfig& other) const {
          output_layout == other.output_layout && op_cost_cycles == other.op_cost_cycles &&
          notes == other.notes && local_vec_conversions == other.local_vec_conversions &&
          local_vec_load_layout == other.local_vec_load_layout &&
-         vec_to_mat_source == other.vec_to_mat_source && issue_cycles == other.issue_cycles;
+         vec_to_mat_source == other.vec_to_mat_source &&
+         vec_to_mat_register_producer == other.vec_to_mat_register_producer &&
+         vec_to_mat_unpriced_fallback == other.vec_to_mat_unpriced_fallback &&
+         issue_cycles == other.issue_cycles;
 }
 
 double OperatorConfig::RepeatedCost(int64_t invocations, double effective_invocations) const {
@@ -338,10 +342,34 @@ std::optional<double> LayoutCostModel::FindVecToMatRepackCost(const ValueNode& s
   return std::nullopt;
 }
 
+bool LayoutCostModel::PlansVecToMatRegisterProducer() const {
+  if (!layout_spec_->supports_vec_to_mat_handoff) return false;
+  if (vec_to_mat_force) return vec_to_mat_force->register_producer;
+  return HasVecToMatPrices() &&
+         (vec_to_mat_override ? !vec_to_mat_override->register_stores.empty()
+                              : layout_spec_->vec_to_mat_costs.num_register_stores != 0);
+}
+
+std::optional<double> LayoutCostModel::FindVecToMatRegisterStoreCost(int64_t lanes,
+                                                                     int64_t block_stride) const {
+  auto table = layout_spec_->vec_to_mat_costs;
+  if (vec_to_mat_override) {
+    table.register_stores = vec_to_mat_override->register_stores.data();
+    table.num_register_stores = vec_to_mat_override->register_stores.size();
+  }
+  for (size_t i = 0; i < table.num_register_stores; ++i) {
+    const auto& row = table.register_stores[i];
+    if (row.lanes == lanes && row.block_stride == block_stride) return row.cycles;
+  }
+  return std::nullopt;
+}
+
 void LayoutCostModel::ValidateUseHorizon() const {
   if (vec_to_mat_force) {
     CHECK(vec_to_mat_force->source == LayoutSpec::RowMajorFlat() || vec_to_mat_force->source.IsVecToMatNz())
         << "Forced Vec-to-Mat source must be ND, plain NZ, or RowPlusOne NZ";
+    CHECK(!vec_to_mat_force->register_producer || vec_to_mat_force->source == LayoutSpec::FractalNZ())
+        << "A forced NZ register producer requires a plain NZ Vec-to-Mat source";
   }
   if (vec_to_mat_override) {
     const auto validate = [](const std::optional<double>& cycles) {
@@ -356,6 +384,11 @@ void LayoutCostModel::ValidateUseHorizon() const {
       validate(row.direct_nd_insert);
       validate(row.plain_nz_insert);
       validate(row.row_plus_one_insert);
+    }
+    for (const auto& row : vec_to_mat_override->register_stores) {
+      CHECK(row.lanes > 0 && row.block_stride > 0)
+          << "Vec-to-Mat register-store calibration requires positive lanes and block stride";
+      validate(row.cycles);
     }
   }
   if (expected_uses < 1) throw pypto::ValueError("AutoLayout expected_uses must be positive");
@@ -407,6 +440,10 @@ double LayoutCostModel::EstimateVbrcbCost(int64_t rows) const {
 
 bool LayoutCostModel::IsValidLoadConfig(const ValueNode& src_node, const ValueNode& dst_node,
                                         const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const {
+  if (src_layout.IsTensor() && IsMxTensorLayout(src_layout.tensor_layout)) {
+    return src_layout == src_node.current_layout && dst_layout == dst_node.current_layout &&
+           dst_node.memory_space == MemorySpace::Mat;
+  }
   if (src_node.dtype.IsPackedFp4() || dst_node.dtype.IsPackedFp4()) {
     return src_layout == src_node.current_layout && dst_layout == dst_node.current_layout;
   }
@@ -441,6 +478,13 @@ bool LayoutCostModel::IsValidLoadConfig(const ValueNode& src_node, const ValueNo
 bool LayoutCostModel::IsValidVecStoreConfig(const ValueNode& src_node, const ValueNode& dst_node,
                                             const LayoutSpec& src_layout,
                                             const LayoutSpec& dst_layout) const {
+  if (dst_layout.IsTensor() && IsMxTensorLayout(dst_layout.tensor_layout)) {
+    const bool is_a = dst_layout.tensor_layout == TensorLayout::MX_A_ZZ;
+    const auto order = is_a ? TileLayout::row_major : TileLayout::col_major;
+    return dst_layout == dst_node.current_layout && dst_layout.tensor_layout != TensorLayout::MX_A_ND &&
+           src_node.dtype == DataType::FP8E8M0 && src_layout == src_node.current_layout &&
+           src_layout == LayoutSpec::Tile(order, order, tile_view_semantics::kMXScaleFractal);
+  }
   if (src_node.dtype.IsPackedFp4() || dst_node.dtype.IsPackedFp4()) {
     return src_layout == src_node.current_layout && dst_layout == dst_node.current_layout;
   }
@@ -515,6 +559,13 @@ std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
     const ValueNode& source, const ValueNode& tile, const LayoutSpec& source_layout,
     const LayoutSpec& tile_layout, std::optional<backend::NzMatLoadWindow> nz_window) const {
   if (!IsValidLoadConfig(source, tile, source_layout, tile_layout)) return std::nullopt;
+  if (source_layout.IsTensor() && IsMxTensorLayout(source_layout.tensor_layout) &&
+      source_layout.tensor_layout != TensorLayout::MX_A_ND) {
+    // A scale load moves the exponent bytes in the logical partition. Use
+    // the generic MTE2 bandwidth estimate until scale-specific data is available.
+    return LoadPlan{static_cast<double>(tile.ByteSize()) / GmToMatCosts().nd_contiguous_bytes_per_cycle,
+                    "packed MX scale"};
+  }
   double matrices = 1;
   for (size_t i = 0; i + 2 < tile.shape.size(); ++i) {
     matrices *= static_cast<double>(tile.shape[i]);
@@ -562,7 +613,9 @@ std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
                         matrices * (static_cast<double>(rows) * static_cast<double>(col_blocks) *
                                         GmToMatCosts().nd_row_penalty_cycles +
                                     sub512_penalty);
-  return LoadPlan{cycles, source_layout == LayoutSpec::DN() ? "DN2ZN" : "ND2NZ"};
+  return LoadPlan{cycles, source_layout == LayoutSpec::DN()                            ? "DN2ZN"
+                          : source_layout == LayoutSpec::Tensor(TensorLayout::MX_A_ND) ? "ND-to-MX A scale"
+                                                                                       : "ND2NZ"};
 }
 
 double LayoutCostModel::EstimateMoveCost(const ValueNode& src_node, const ValueNode& dst_node,
@@ -587,10 +640,15 @@ double LayoutCostModel::EstimateMoveCost(const ValueNode& src_node, const ValueN
 }
 
 double LayoutCostModel::EstimateMatmulCost(const ValueNode& lhs_node, const ValueNode& rhs_node,
-                                           const ValueNode& /*out_node*/) const {
-  const int64_t m_dim = lhs_node.shape[lhs_node.shape.size() - 2];
-  const int64_t k_dim = lhs_node.shape.back();
-  const int64_t n_dim = rhs_node.shape.back();
+                                           const ValueNode& out_node) const {
+  const bool packed = lhs_node.dtype.IsPackedFp4();
+  const int64_t m_dim =
+      packed ? out_node.shape[out_node.shape.size() - 2] : lhs_node.shape[lhs_node.shape.size() - 2];
+  const int64_t n_dim = packed ? out_node.shape.back() : rhs_node.shape.back();
+  // FP4 L0 tile dimensions are in carriers, and the packed axis depends
+  // on the descriptor. Divide payload bytes by the logical output rows
+  // to get the number of one-byte carriers per logical K row.
+  const int64_t k_dim = packed ? lhs_node.ByteSize() / std::max<int64_t>(m_dim, 1) : lhs_node.shape.back();
   const int bpe = DTypeByteWidth(lhs_node.dtype);
   const int fp32_passes = mad_fp32_passes.value_or(l0_costs_.mad_fp32_passes);
   const int cpr = (bpe == 4) ? std::max(1, fp32_passes) : std::max(1, bpe / 2);

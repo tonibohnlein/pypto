@@ -14,7 +14,9 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
+from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
+from pypto.ir import OptimizationStrategy
 from pypto.runtime.runner import RunConfig
 
 M, K, N = 64, 256, 64
@@ -105,40 +107,64 @@ def staged_quant_matmul_mx(
     return staged_cube_matmul(a_quant, a_scale, b, b_scale, out)
 
 
-class GmCase(PTOTestCase):
-    __test__ = False
+def _staged_quant_golden(tensors):
+    a = tensors["a"]
+    rows, cols = a.shape
+    blocks = a.reshape(rows, cols // 32, 32)
+    exponent = torch.log2(blocks.abs().amax(dim=2)).floor().int() - 8
+    quant = torch.ldexp(blocks, -exponent.unsqueeze(2)).to(torch.float8_e4m3fn)
+    tensors["a_quant"].copy_(quant.reshape_as(a))
+    codes = (exponent + 127).to(torch.uint8)
+    packed = codes.reshape(rows // 16, 16, cols // 64, 2).permute(0, 2, 1, 3)
+    tensors["a_scale"].view(torch.uint8).copy_(packed.reshape(1, -1))
+    tensors["out"][:] = torch.matmul(a, tensors["b"].to(torch.float32))
 
-    def __init__(self, *, platform=None):
-        super().__init__(RunConfig(rtol=1e-3, atol=1e-3), platform=platform)
 
-    def get_name(self) -> str:
-        return "quantized_matmul_mx_gm_64x256x64"
+def _compare_staged_quant(actual, expected):
+    for name in ("a_quant", "a_scale"):
+        assert torch.equal(actual[name].view(torch.uint8), expected[name].view(torch.uint8)), name
+    assert torch.equal(actual["out"], expected["out"])
 
-    def get_program(self) -> Any:
-        return staged_quant_matmul_mx.specialize()
 
-    def define_tensors(self) -> list[TensorSpec]:
-        a, b, b_scale = _mx_matmul_inputs()
-        return [
-            TensorSpec("a", [M, K], DataType.FP32, init_value=a),
-            TensorSpec("b", [K, N], DataType.FP8E4M3FN, init_value=b),
-            TensorSpec("b_scale", [1, GROUPS * N], DataType.FP8E8M0, init_value=b_scale),
-            TensorSpec(
-                "a_quant",
-                [M, K],
-                DataType.FP8E4M3FN,
-                init_value=torch.zeros((M, K), dtype=torch.float8_e4m3fn),
-            ),
-            TensorSpec(
-                "a_scale",
-                [1, M * GROUPS],
-                DataType.FP8E8M0,
-                init_value=torch.zeros((1, M * GROUPS), dtype=torch.uint8).view(torch.float8_e8m0fnu),
-            ),
-            TensorSpec("out", [M, N], DataType.FP32, is_output=True),
-        ]
-
-    compute_expected = staticmethod(_compute_expected)
+def _staged_quant_case(platform, strategy):
+    a, b, b_scale = _mx_matmul_inputs()
+    # Keep the block maxima exact while making payload permutations observable.
+    row = torch.arange(M).reshape(-1, 1)
+    col = torch.arange(K)
+    a *= torch.where((row + col) % 3 == 0, -1.0, 1.0)
+    a[:, 1::2] *= 0.5
+    tensors = [
+        TensorSpec("a", [M, K], DataType.FP32, init_value=a),
+        TensorSpec("b", [K, N], DataType.FP8E4M3FN, init_value=b),
+        TensorSpec("b_scale", [1, GROUPS * N], DataType.FP8E8M0, init_value=b_scale),
+        TensorSpec(
+            "a_quant",
+            [M, K],
+            DataType.FP8E4M3FN,
+            init_value=torch.zeros((M, K), dtype=torch.float8_e4m3fn),
+            is_output=True,
+        ),
+        TensorSpec(
+            "a_scale",
+            [1, M * GROUPS],
+            DataType.FP8E8M0,
+            init_value=torch.zeros((1, M * GROUPS), dtype=torch.uint8).view(torch.float8_e8m0fnu),
+            is_output=True,
+        ),
+        TensorSpec("out", [M, N], DataType.FP32, is_output=True),
+    ]
+    name = "quantized_matmul_mx_gm_64x256x64"
+    if strategy == OptimizationStrategy.AutoLayout:
+        name += "_autolayout"
+    return st.case(
+        staged_quant_matmul_mx.specialize(),
+        name=name,
+        tensors=tensors,
+        golden=_staged_quant_golden,
+        compare=_compare_staged_quant,
+        platform=platform,
+        strategy=strategy,
+    )
 
 
 @pl.jit.incore
@@ -257,8 +283,9 @@ class TestQuantizedMatmulMx:
         assert result.passed, f"Test failed: {result.error}"
 
     @pytest.mark.parametrize("platform", [pytest.param("a5", id="a5")])
-    def test_gm(self, test_runner, platform):
-        result = test_runner.run(GmCase(platform=platform))
+    @pytest.mark.parametrize("strategy", [OptimizationStrategy.Default, OptimizationStrategy.AutoLayout])
+    def test_gm(self, test_runner, platform, strategy):
+        result = test_runner.run(_staged_quant_case(platform, strategy))
         assert result.passed, f"Test failed: {result.error}"
 
 

@@ -1757,6 +1757,204 @@ void TestMixedVecToMatRoute(int64_t width, bool forced = true) {
   assert(planned.slot_sizes == baseline.slot_sizes);
 }
 
+void TestNzRegisterProducerScoring(double strided_cycles, bool tight_ub, bool expect_direct,
+                                   bool specialized = false) {
+  using Memory = ir::MemorySpace;
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto index = [&](int64_t value) { return ir::MakeIndexConst(value, span); };
+  const auto tuple = [&](int64_t x, int64_t y) {
+    return std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{index(x), index(y)}, span);
+  };
+  const auto vec_type =
+      std::make_shared<ir::TileType>(std::vector<int64_t>{32, 128}, DataType::BF16, std::nullopt,
+                                     ir::TileView({32, 128}, {128, 1}, nullptr), Memory::Vec);
+  const auto mat_type = std::make_shared<ir::TileType>(std::vector<int64_t>{32, 128}, DataType::BF16,
+                                                       std::nullopt, std::nullopt, Memory::Mat);
+  const auto seed_type = std::make_shared<ir::TileType>(std::vector<int64_t>{64}, DataType::FP32,
+                                                        std::nullopt, std::nullopt, Memory::Vec);
+  const auto src = std::make_shared<ir::Var>("src", vec_type, span);
+  const auto vf_seed = std::make_shared<ir::Var>("vf_seed", seed_type, span);
+  const auto seed = std::make_shared<ir::Var>("seed", seed_type, span);
+  const auto row = std::make_shared<ir::Var>("row", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+  const auto reg_load = registry.Create("reg.load", {vf_seed, index(0)}, {{"lanes", 64}}, span);
+  const auto loaded = std::make_shared<ir::Var>("loaded", reg_load->GetType(), span);
+  const auto cast =
+      registry.Create("reg.convert", {loaded},
+                      {{"dtype", DataType::BF16}, {"rounding", std::string("R")}, {"saturate", false}}, span);
+  const auto converted = std::make_shared<ir::Var>("converted", cast->GetType(), span);
+  const auto base = ir::MakeMul(row, index(128), span);
+  const auto write_first = registry.Create("reg.store", {src, base, converted}, span);
+  const auto first = std::make_shared<ir::Var>("first", vec_type, span);
+  const auto write_second =
+      registry.Create("reg.store", {first, ir::MakeAdd(base, index(64), span), converted}, span);
+  const auto second = std::make_shared<ir::Var>("second", vec_type, span);
+  const auto writes = std::make_shared<ir::SeqStmts>(
+      std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(first, write_first, span),
+                               std::make_shared<ir::AssignStmt>(second, write_second, span)},
+      span);
+  const auto loop = std::make_shared<ir::ForStmt>(
+      row, index(0), index(32), index(1), std::vector<ir::IterArgPtr>{}, writes, std::vector<ir::VarPtr>{},
+      span, ir::ForKind::Sequential, std::vector<std::pair<std::string, std::any>>{},
+      std::vector<std::string>{}, ir::HardwareLoopPolicy::Require);
+  const auto vf = std::make_shared<ir::Function>(
+      "vf", std::vector<ir::VarPtr>{src, vf_seed},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::InOut, ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{},
+      std::make_shared<ir::RegScopeStmt>(
+          "producer",
+          std::make_shared<ir::SeqStmts>(
+              std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(loaded, reg_load, span),
+                                       std::make_shared<ir::AssignStmt>(converted, cast, span), loop},
+              span),
+          span),
+      span, ir::FunctionType::VF);
+  const auto alloc = registry.Create("tile.create", {tuple(32, 128)},
+                                     {{"dtype", DataType::BF16}, {"target_memory", Memory::Vec}}, span);
+  const auto created =
+      std::make_shared<ir::Call>(alloc->op_, alloc->args_, alloc->kwargs_, alloc->attrs_, vec_type, span);
+  const auto actual = std::make_shared<ir::Var>("actual", vec_type, span);
+  const auto mat = std::make_shared<ir::Var>("mat", mat_type, span);
+  const auto helper_call = std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>("vf"),
+                                                      std::vector<ir::ExprPtr>{actual, seed}, span);
+  const auto insert = registry.Create("tile.assemble", {mat, actual, tuple(0, 0)}, span);
+  const auto kernel = std::make_shared<ir::Function>(
+      "kernel", std::vector<ir::VarPtr>{seed, mat},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::InOut},
+      std::vector<ir::TypePtr>{},
+      std::make_shared<ir::SeqStmts>(
+          std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(actual, created, span),
+                                   std::make_shared<ir::EvalStmt>(helper_call, span),
+                                   std::make_shared<ir::EvalStmt>(insert, span)},
+          span),
+      span, ir::FunctionType::AIV);
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel, vf}, "test", span);
+  ir::pass::AutoLayoutOptions options;
+  auto& model = options.cost_model;
+  model.SetBackend(*pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950));
+  // Synthetic prices isolate the accounting for 64 stores and one copy.
+  model.vec_to_mat_override =
+      al::LayoutCostModel::VecToMatCalibration{{{DataType::BF16, 32, 128, 8.0, 3.0}},
+                                               {{pypto::backend::VecToMatProtocol::AivInsert, DataType::BF16,
+                                                 32, 128, 32, 128, 0, 0, std::nullopt, 6.0, 2.0}},
+                                               {{64, 1, 1.0}, {64, 32, strided_cycles}}};
+  al::LayoutWritebackBindings bindings;
+  if (specialized) {
+    const auto bank =
+        std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 128}, DataType::BF16, std::nullopt);
+    const auto formal = std::make_shared<ir::Var>("bank", bank, span);
+    const auto typed_create = [&](const ir::TileTypePtr& type, Memory space) {
+      const auto shape = std::make_shared<ir::MakeTuple>(type->shape_, span);
+      const auto call =
+          registry.Create("tile.create", {shape}, {{"dtype", type->dtype_}, {"target_memory", space}}, span);
+      return std::make_shared<ir::Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, span);
+    };
+    auto body = ir::As<ir::SeqStmts>(kernel->body_)->stmts_;
+    body.insert(body.begin(),
+                {std::make_shared<ir::AssignStmt>(seed, typed_create(seed_type, Memory::Vec), span),
+                 std::make_shared<ir::AssignStmt>(mat, typed_create(mat_type, Memory::Mat), span)});
+    const auto callee = std::make_shared<ir::Function>(
+        "kernel", std::vector<ir::VarPtr>{formal}, std::vector<ir::ParamDirection>{ir::ParamDirection::In},
+        std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(body, span), span, ir::FunctionType::AIV);
+    const auto first_bank = std::make_shared<ir::Var>("first_bank", bank, span);
+    const auto second_bank = std::make_shared<ir::Var>("second_bank", bank, span);
+    std::vector<ir::StmtPtr> calls;
+    for (const auto& input : {first_bank, second_bank}) {
+      calls.push_back(
+          std::make_shared<ir::EvalStmt>(std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>("kernel"),
+                                                                    std::vector<ir::ExprPtr>{input}, span),
+                                         span));
+    }
+    const auto entry = std::make_shared<ir::Function>(
+        "entry", std::vector<ir::VarPtr>{first_bank, second_bank},
+        std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In},
+        std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(calls, span), span,
+        ir::FunctionType::Orchestration);
+    const auto multi =
+        std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{entry, callee, vf}, "multi", span);
+    const auto problem = al::ExtractLayoutInstance(multi, model, {}, {}, &bindings);
+    assert(bindings.orch.call_sites.at("kernel").size() == 2);
+    assert(bindings.nz_register_producers.empty());
+    for (const auto& operation : problem.operations) {
+      for (const auto& cfg : operation.configs) assert(!cfg.vec_to_mat_register_producer);
+    }
+    return;
+  }
+  auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  assert(instance.operations.size() == 1);
+  if (tight_ub) {
+    auto& region = instance.vec_memory_regions.at(0);
+    region.capacity = *std::max_element(region.original_bytes.begin(), region.original_bytes.end());
+  }
+  const auto solution = al::SolveAutoLayout(instance);
+  const auto& selected = solution.WritebackAssignment().op_configs.at(instance.operations.front().op_id);
+  assert(selected.vec_to_mat_register_producer == expect_direct);
+  assert(solution.conversions.empty());
+  assert(selected.local_vec_conversions.size() == (expect_direct ? 0 : 1));
+  assert(selected.op_cost_cycles == (expect_direct ? 6.0 + 64.0 * strided_cycles : 64.0 + 3.0 + 2.0));
+  const auto rewritten =
+      tight_ub ? al::detail::ApplySolvedLayout(instance, std::move(bindings), solution.WritebackAssignment())
+               : ir::pass::AutoLayout(options)(program);
+  const auto vf_param = ir::As<ir::TileType>(rewritten->GetFunction("vf")->params_.front()->GetType());
+  assert(al::EffectiveTileLayout(vf_param) ==
+         (expect_direct ? al::LayoutSpec::FractalNZ() : al::LayoutSpec::RowMajorFlat()));
+}
+
+void TestGmMxScaleViewRetainsFlatBacking() {
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto tuple = [&](int64_t x, int64_t y) {
+    return std::make_shared<ir::MakeTuple>(
+        std::vector<ir::ExprPtr>{ir::MakeIndexConst(x, span), ir::MakeIndexConst(y, span)}, span);
+  };
+  const auto backing_type =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{1, 64}, DataType::FP8E8M0, std::nullopt);
+  const auto backing = std::make_shared<ir::Var>("flat_scales", backing_type, span);
+  const auto source_type = std::make_shared<ir::TileType>(std::vector<int64_t>{1, 64}, DataType::FP8E8M0,
+                                                          std::nullopt, std::nullopt, ir::MemorySpace::Vec);
+  const auto source = std::make_shared<ir::Var>("scales", source_type, span);
+  const auto offsets = tuple(0, 0);
+  const auto flat_shape = tuple(1, 64);
+  const auto cube_shape = tuple(32, 2);
+  const auto store = registry.Create("tile.store", {source, offsets, backing}, span);
+  const auto view =
+      registry.Create("tensor.view", {backing, cube_shape}, {{"layout", ir::TensorLayout::MX_A_ZZ}}, span);
+  const auto mx = std::make_shared<ir::Var>("cube_scales", view->GetType(), span);
+  const auto flat_load = registry.Create("tile.load", {backing, offsets, flat_shape, flat_shape},
+                                         {{"target_memory", ir::MemorySpace::Vec}}, span);
+  const auto mx_load = registry.Create("tile.load", {mx, offsets, cube_shape, cube_shape},
+                                       {{"target_memory", ir::MemorySpace::Mat}}, span);
+  const auto flat_read = std::make_shared<ir::Var>("flat_read", flat_load->GetType(), span);
+  const auto mx_read = std::make_shared<ir::Var>("mx_read", mx_load->GetType(), span);
+  const auto kernel = std::make_shared<ir::Function>(
+      "scales", std::vector<ir::VarPtr>{source, backing},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::InOut},
+      std::vector<ir::TypePtr>{},
+      std::make_shared<ir::SeqStmts>(
+          std::vector<ir::StmtPtr>{std::make_shared<ir::EvalStmt>(store, span),
+                                   std::make_shared<ir::AssignStmt>(mx, view, span),
+                                   std::make_shared<ir::AssignStmt>(flat_read, flat_load, span),
+                                   std::make_shared<ir::AssignStmt>(mx_read, mx_load, span)},
+          span),
+      span, ir::FunctionType::InCore);
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "scales", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950));
+  model.allow_external_input_relayout = true;
+  model.allow_external_output_relayout = true;
+  model.reselect_internal_layouts = true;
+  const auto instance = al::ExtractLayoutInstance(program, model);
+  assert(instance.operations.size() == 4);
+  const auto& output = instance.values.at(instance.operations[0].output);
+  const auto& alias = instance.operations[1];
+  assert(alias.op_name == "tensor.view" && alias.configs.size() == 1 && alias.configs[0].op_cost_cycles == 0);
+  assert(alias.inputs[0] == output.name && instance.operations[2].inputs[0] == output.name);
+  assert(instance.operations[3].inputs[0] == alias.output);
+  assert(output.admissible_layouts == std::vector<al::LayoutSpec>{al::LayoutSpec::ND()});
+  const auto packed = al::LayoutSpec::Tensor(ir::TensorLayout::MX_A_ZZ);
+  assert(instance.values.at(alias.output).admissible_layouts == std::vector<al::LayoutSpec>{packed});
+}
+
 void TestFloorDivisionAlignment() {
   const auto span = ir::Span::unknown();
   const auto c0 = ir::MakeIndexConst(16, span);
@@ -1775,6 +1973,11 @@ void TestFloorDivisionAlignment() {
 
 int main() {
   TestContextBoundLayoutBackend();
+  TestNzRegisterProducerScoring(0.5, false, true);
+  TestNzRegisterProducerScoring(2.0, false, false);
+  TestNzRegisterProducerScoring(2.0, true, true);
+  TestNzRegisterProducerScoring(0.5, false, false, true);
+  TestGmMxScaleViewRetainsFlatBacking();
   TestVecToMatRoutes(16, 16, VecToMatFixture::Unpriced);
   TestVecToMatRoutes(16, 16, VecToMatFixture::Calibrated);
   TestVecToMatRoutes(16, 32, VecToMatFixture::Calibrated);

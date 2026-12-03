@@ -179,6 +179,12 @@ struct OperatorConfig {
 
   // Input slot whose selected representation must reach the native handoff.
   std::optional<size_t> vec_to_mat_source = std::nullopt;
+  // The private allocation and the sole producer become plain NZ together.
+  // The logical source slot still refers to the same allocation and bytes,
+  // so this alternative has no standalone Vec conversion or scratch.
+  bool vec_to_mat_register_producer = false;
+  // Available only during capacity recovery. Its cost is unknown.
+  bool vec_to_mat_unpriced_fallback = false;
 
   // Portion of op_cost_cycles paid on each invocation even on an L2 reread.
   double issue_cycles = 0.0;
@@ -226,6 +232,7 @@ struct LayoutCostModel {
   struct VecToMatCalibration {
     std::vector<backend::VecToMatRepackCosts> repacks;
     std::vector<backend::VecToMatInsertCosts> inserts;
+    std::vector<backend::VecToMatRegisterStoreCosts> register_stores = {};
   };
   std::optional<VecToMatCalibration> vec_to_mat_override;
 
@@ -233,6 +240,7 @@ struct LayoutCostModel {
   struct VecToMatForce {
     backend::VecToMatProtocol protocol;
     LayoutSpec source;
+    bool register_producer = false;
   };
   std::optional<VecToMatForce> vec_to_mat_force;
   [[nodiscard]] bool PlansVecToMat(backend::VecToMatProtocol protocol) const;
@@ -242,6 +250,9 @@ struct LayoutCostModel {
       int64_t row_offset, int64_t col_offset) const;
   [[nodiscard]] std::optional<double> FindVecToMatRepackCost(const ValueNode& source,
                                                              const LayoutSpec& target) const;
+  [[nodiscard]] bool PlansVecToMatRegisterProducer() const;
+  [[nodiscard]] std::optional<double> FindVecToMatRegisterStoreCost(int64_t lanes,
+                                                                    int64_t block_stride) const;
 
   // A calibration experiment can replace the target coefficients without changing legality.
   std::optional<backend::GmToMatCostModel> gm_to_mat_override;

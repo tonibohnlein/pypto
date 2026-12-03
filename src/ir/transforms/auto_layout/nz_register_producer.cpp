@@ -16,13 +16,13 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 
@@ -49,7 +49,8 @@ class References : public IRVisitor {
 // A BF16 NZ address in elements is panel * rows * 16 + row * 16 + lane.
 // A single block-stride store can implement a dense ND register write only
 // when it starts at a panel boundary and ends within the same logical row.
-ExprPtr NzOffset(ExprPtr nd, int64_t rows, int64_t cols, int64_t lanes) {
+ExprPtr NzOffset(ExprPtr nd, int64_t rows, int64_t cols, int64_t lanes,
+                 const std::unordered_map<const Var*, int64_t>& row_limits) {
   const auto span = nd->span_;
   int64_t column = 0;
   ExprPtr row;
@@ -66,9 +67,12 @@ ExprPtr NzOffset(ExprPtr nd, int64_t rows, int64_t cols, int64_t lanes) {
     }
     auto mul = As<Mul>(nd);
     if (!mul || !IsConstValue(mul->right_, cols)) return nullptr;
+    const auto index = AsVarLike(mul->left_);
+    const auto limit = row_limits.find(index.get());
+    if (limit == row_limits.end() || limit->second > rows) return nullptr;
     row = std::make_shared<Mul>(mul->left_, MakeIndexConst(16, span), DataType::INDEX, span);
   }
-  if (column < 0 || column % 16 || lanes > cols || column > cols - lanes) return nullptr;
+  if (column < 0 || column % 16 || lanes <= 0 || lanes > cols || column > cols - lanes) return nullptr;
   if (column == 0) return row;
   return std::make_shared<Add>(row, MakeIndexConst(column * rows, span), DataType::INDEX, span);
 }
@@ -79,8 +83,7 @@ class Retype : public IRMutator {
   void Bind(const VarPtr& var) {
     var_remap_[var.get()] = std::make_shared<Var>(var->name_hint_, type_, var->span_);
   }
-  // A null offset identifies the original allocation. Non-null offsets
-  // identify stores in the outlined producer, including store-result aliases.
+  // Physical NZ offsets of stores, including stores through earlier results.
   std::unordered_map<const Call*, ExprPtr> calls;
 
  protected:
@@ -90,13 +93,11 @@ class Retype : public IRMutator {
     if (it == calls.end()) return changed;
     auto args = changed->args_;
     auto kwargs = changed->kwargs_;
-    if (it->second) {
-      args[1] = VisitExpr(it->second);
-      kwargs.erase(std::remove_if(kwargs.begin(), kwargs.end(),
-                                  [](const auto& kv) { return kv.first == "block_stride"; }),
-                   kwargs.end());
-      kwargs.emplace_back("block_stride", static_cast<int>(pitch_));
-    }
+    args[1] = VisitExpr(it->second);
+    kwargs.erase(std::remove_if(kwargs.begin(), kwargs.end(),
+                                [](const auto& kv) { return kv.first == "block_stride"; }),
+                 kwargs.end());
+    kwargs.emplace_back("block_stride", static_cast<int>(pitch_));
     return std::make_shared<Call>(changed->op_, std::move(args), std::move(kwargs), changed->attrs_, type_,
                                   call->span_);
   }
@@ -114,18 +115,46 @@ class StorePlan : public IRVisitor {
     rewrite_.Bind(destination);
   }
   std::unordered_map<const Var*, size_t> aliases;
+  std::map<int64_t, double> stores;
+  bool all_lanes_active = true;
+  bool has_early_exit = false;
 
  private:
+  void VisitStmt_(const ForStmtPtr& stmt) override {
+    // A conditional or dynamic store count needs a different cost model.
+    const auto stop = As<ConstInt>(stmt->stop_);
+    if (stmt->GetHardwareLoopPolicy() != HardwareLoopPolicy::Require || !stop || stop->value_ <= 0 ||
+        stop->value_ > rows_ || !IsConstValue(stmt->start_, 0) || !IsConstValue(stmt->step_, 1)) {
+      return;
+    }
+    const auto prior = invocations_;
+    invocations_ *= static_cast<double>(stop->value_);
+    row_limits_.emplace(stmt->loop_var_.get(), stop->value_);
+    VisitStmt(stmt->body_);
+    row_limits_.erase(stmt->loop_var_.get());
+    invocations_ = prior;
+  }
+
+  void VisitStmt_(const IfStmtPtr&) override { has_early_exit = true; }
+  void VisitStmt_(const WhileStmtPtr&) override { has_early_exit = true; }
+  void VisitStmt_(const BreakStmtPtr&) override { has_early_exit = true; }
+  void VisitStmt_(const ContinueStmtPtr&) override { has_early_exit = true; }
+
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     auto store = As<Call>(stmt->value_);
+    if (IsOp(store, "reg.full_mask")) full_masks_.insert(stmt->var_.get());
     if (!IsOp(store, "reg.store")) return;
     const auto dest = AsVarLike(store->args_[0]);
     auto it = aliases.find(dest.get());
     if (it == aliases.end() || store->GetKwarg<int>("block_stride", 1) != 1) return;
     const auto vec = As<RegType>(store->args_[2]->GetType());
     if (!vec || vec->GetDType() != DataType::BF16) return;
-    auto offset = NzOffset(store->args_[1], rows_, cols_, vec->GetLanes());
+    auto offset = NzOffset(store->args_[1], rows_, cols_, vec->GetLanes(), row_limits_);
     if (!offset) return;
+    if (store->args_.size() == 4) {
+      all_lanes_active &= full_masks_.count(AsVarLike(store->args_[3]).get()) != 0;
+    }
+    stores[vec->GetLanes()] += invocations_;
     ++it->second;
     aliases.emplace(stmt->var_.get(), 0);
     rewrite_.Bind(stmt->var_);
@@ -133,6 +162,9 @@ class StorePlan : public IRVisitor {
   }
   int64_t rows_, cols_;
   Retype& rewrite_;
+  double invocations_ = 1.0;
+  std::unordered_map<const Var*, int64_t> row_limits_;
+  std::unordered_set<const Var*> full_masks_;
 };
 
 CallPtr StmtCall(const StmtPtr& stmt) {
@@ -177,14 +209,15 @@ TileTypePtr PlainNzDestination(const VarPtr& source, const VarPtr& param, const 
 
 }  // namespace
 
-ProgramPtr FuseNzRegisterProducers(const ProgramPtr& program, const backend::AscendLayoutSpec& target) {
+NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
+                                                const backend::AscendLayoutSpec& target) {
+  NzRegisterProducerPlans result;
   if (std::none_of(program->functions_.begin(), program->functions_.end(),
                    [](const auto& item) { return item.second->func_type_ == FunctionType::VF; }))
-    return program;
+    return result;
   References refs;
   for (const auto& [_, func] : program->functions_) refs.VisitStmt(func->body_);
-  auto result = program;
-  for (const auto& [gv, func] : program->functions_) {
+  for (const auto& [_, func] : program->functions_) {
     const bool explicit_insert = func->func_type_ == FunctionType::AIV;
     if (!explicit_insert && (func->func_type_ != FunctionType::InCore ||
                              func->GetSplitMode().value_or(SplitMode::None) != SplitMode::None))
@@ -194,43 +227,46 @@ ProgramPtr FuseNzRegisterProducers(const ProgramPtr& program, const backend::Asc
     References local;
     local.VisitStmt(seq);
     if (local.manual_sync || local.callees.empty()) continue;
-    std::unordered_map<const Var*, CallPtr> creates;
+    std::unordered_set<const Var*> creates;
     for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
       const auto& stmt = seq->stmts_[i];
       auto call = StmtCall(stmt);
       if (auto assign = As<AssignStmt>(stmt); assign && IsOp(call, "tile.create")) {
-        creates.emplace(assign->var_.get(), call);
+        creates.emplace(assign->var_.get());
       }
       auto vf = ResolveVFCall(call, program);
       if (!vf || !As<EvalStmt>(stmt) || !vf->return_types_.empty() || refs.callees[vf->name_] != 1) continue;
       auto handoff = StmtCall(seq->stmts_[i + 1]);
+      // The caller may create the receiving Mat tile just before the insert.
+      // Keep its allocation in place and match only its own following handoff.
+      if (explicit_insert && IsOp(handoff, "tile.create") && i + 2 < seq->stmts_.size()) {
+        auto allocation = As<AssignStmt>(seq->stmts_[i + 1]);
+        handoff = StmtCall(seq->stmts_[i + 2]);
+        if (!allocation || !IsOp(handoff, "tile.assemble") || handoff->args_[0] != allocation->var_) continue;
+      }
       if (!IsOp(handoff, explicit_insert ? "tile.assemble" : "tile.move")) continue;
       auto source = AsVarLike(handoff->args_[explicit_insert ? 1 : 0]);
       if (!creates.count(source.get()) || local.reads[source.get()] != 2) continue;
       const auto arg = std::find(call->args_.begin(), call->args_.end(), source);
       if (arg == call->args_.end()) continue;
       const auto slot = static_cast<size_t>(arg - call->args_.begin());
-      auto boxed = PlainNzDestination(source, vf->params_.at(slot), handoff, explicit_insert, target);
+      if (slot >= vf->params_.size()) continue;
+      auto boxed = PlainNzDestination(source, vf->params_[slot], handoff, explicit_insert, target);
       if (!boxed) continue;
       const auto rows = As<ConstInt>(boxed->shape_[0])->value_;
       const auto cols = As<ConstInt>(boxed->shape_[1])->value_;
       Retype producer(boxed, rows);
-      StorePlan plan(vf->params_.at(slot), rows, cols, producer);
+      StorePlan plan(vf->params_[slot], rows, cols, producer);
       plan.VisitStmt(vf->body_);
       // Any other read, escape, indexed write, or unsupported store of the
       // destination or its store results makes the change of byte order unsafe.
-      if (producer.calls.empty() ||
+      if (plan.has_early_exit || producer.calls.empty() ||
           !std::all_of(plan.aliases.begin(), plan.aliases.end(),
                        [&](const auto& item) { return refs.reads[item.first] == item.second; }))
         continue;
-      Retype caller(boxed, rows);
-      caller.Bind(source);
-      caller.calls.emplace(creates.at(source.get()).get(), nullptr);
-      auto updated = MutableCopy(result);
-      updated->functions_[gv] = caller.VisitFunction(result->functions_.at(gv));
-      auto key = program->GetGlobalVar(vf->name_);
-      updated->functions_[key] = producer.VisitFunction(vf);
-      result = std::move(updated);
+      result.emplace(handoff.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
+                                        source, boxed, producer.VisitFunction(vf), std::move(plan.stores),
+                                        plan.all_lanes_active}));
     }
   }
   return result;
