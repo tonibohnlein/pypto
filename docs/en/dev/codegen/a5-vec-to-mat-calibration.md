@@ -93,11 +93,29 @@ Shared handoffs use separate component prices when supplied, otherwise the backe
 
 ### Writing NZ in the vector producer
 
-After layout selection, AutoLayout can fold a pending repack into the final
-BF16 register stores of an outlined vector function. This requires a private,
-fully valid tile, a single call site and a single following Mat handoff. Each
-recognized store writes within one logical row and starts on a 16-column
-boundary. The producer writes plain NZ into the same UB allocation. The
-consumer uses an NZ insert or the mixed-core FIFO. The three-route calibration
-starts from an already materialized row-major tile and therefore does not
-measure the cost of these register stores.
+AutoLayout can consider an outlined BF16 producer that writes plain NZ
+directly. The compiler requires a private, fully valid tile, one call site
+and one following Mat handoff. Each recognized register store starts on a
+16-column boundary and stays within one logical row. The producer writes to
+the original UB allocation. A separate repack requires a second allocation
+and a conversion after the producer runs.
+
+The solver compares a direct producer's block-strided store and plain-NZ
+insert costs with the contiguous store, repack and insert costs of the
+ordinary alternatives. Store prices match the register lane count and the
+32-byte block stride. The existing relative calibration starts from
+materialized row-major bytes, so the backend needs additional component
+measurements before it can score the direct producer. The compiler probe
+accepts `register-nz` to inspect this route without using a timing estimate.
+If the ordinary plan exceeds Vec capacity at the repack, the solver can
+select the proven direct producer to fit the allocation. Its unknown cycle
+cost does not participate in route ranking.
+
+For a camodel comparison, start with the same BF16 register-cast program
+before AutoLayout. Run `auto_layout_solver force-vec-to-mat` with
+`register-nz`, `plain`, and `row-plus-one`, then run the production suffix
+and PTOAS for each arm. Compare completed task cycles in both protocols
+with the same input, cast, Mat destination and Cube reader. Verify the full
+Mat payload and Cube output before using cycles. This comparison ranks the
+complete routes. Separate matched controls are required to fit store,
+repack and insert costs.

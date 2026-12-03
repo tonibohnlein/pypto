@@ -3011,6 +3011,7 @@ std::optional<LayoutAssignment> DeclaredLayoutAssignment(const LayoutProblemInst
   LayoutAssignment assignment;
   for (const auto& op : instance.operations) {
     const auto config = std::find_if(op.configs.begin(), op.configs.end(), [&](const OperatorConfig& cfg) {
+      if (cfg.vec_to_mat_unpriced_fallback) return false;
       if (cfg.output_layout != instance.values.at(op.output).current_layout) return false;
       for (size_t i = 0; i < op.inputs.size(); ++i) {
         if (cfg.input_layouts[i] != instance.values.at(op.inputs[i]).current_layout) return false;
@@ -3027,7 +3028,22 @@ template <typename Solve>
 LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
                                         const LayoutSolverConfig& config,
                                         const std::optional<LayoutAssignment>& initial, Solve solve) {
-  auto result = solve(instance, config, false);
+  std::optional<LayoutProblemInstance> ranked_instance;
+  for (const auto& op : instance.operations) {
+    const auto unpriced = [](const OperatorConfig& cfg) { return cfg.vec_to_mat_unpriced_fallback; };
+    if (!std::any_of(op.configs.begin(), op.configs.end(), unpriced)) continue;
+    ranked_instance = instance;
+    for (auto& candidate : ranked_instance->operations) {
+      auto& configs = candidate.configs;
+      configs.erase(std::remove_if(configs.begin(), configs.end(), unpriced), configs.end());
+    }
+    break;
+  }
+  const auto& ranked = ranked_instance ? *ranked_instance : instance;
+  const bool unpriced_seed =
+      initial && std::any_of(initial->op_configs.begin(), initial->op_configs.end(),
+                             [](const auto& item) { return item.second.vec_to_mat_unpriced_fallback; });
+  auto result = solve(ranked, config, unpriced_seed);
   const auto original_conflicts = FindVecCapacityConflicts(instance, result.Assignment());
   const bool capacity_conflict = !original_conflicts.issues.empty();
   if (!capacity_conflict &&
@@ -3052,7 +3068,7 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
         best = std::move(candidate);
       }
     };
-    if (initial) consider(*initial, "feasible_initial_layouts");
+    if (initial && !unpriced_seed) consider(*initial, "feasible_initial_layouts");
     if (const auto declared = DeclaredLayoutAssignment(instance)) {
       consider(*declared, capacity_conflict ? "vec_capacity_declared_layouts" : "feasible_declared_layouts");
     }
@@ -3063,7 +3079,7 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
     return result;
   }
 
-  auto constrained = instance;
+  auto constrained = ranked;
   auto retry_config = config;
   auto conflicts = original_conflicts;
   constexpr int kMaxCapacityRetries = 3;
@@ -3096,7 +3112,7 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
     if (conflicts.issues.empty()) {
       auto repaired = restore_original_score(candidate.Assignment(), "vec_capacity_repaired");
       if (repaired.writeback_issues.empty()) {
-        if (initial) {
+        if (initial && !unpriced_seed) {
           auto incumbent = restore_original_score(*initial, "feasible_initial_layouts");
           if (incumbent.writeback_issues.empty() &&
               incumbent.TotalCostCycles() < repaired.TotalCostCycles() - config.tolerance &&
@@ -3111,6 +3127,26 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
   }
 
   if (auto incumbent = feasible_incumbent()) return std::move(*incumbent);
+  if (ranked_instance) {
+    // Keep the ranked solution and replace only handoffs whose own local
+    // repack fails capacity. These alternatives change no other factor's
+    // inputs or outputs and omit the unmeasured work from the cycle score.
+    auto fallback = result.Assignment();
+    bool changed = false;
+    for (const auto& [index, _] : original_conflicts.operation_configs) {
+      const auto& op = instance.operations[index];
+      const auto alternative =
+          std::find_if(op.configs.begin(), op.configs.end(),
+                       [](const OperatorConfig& cfg) { return cfg.vec_to_mat_unpriced_fallback; });
+      if (alternative == op.configs.end()) continue;
+      fallback.op_configs.at(op.op_id) = *alternative;
+      changed = true;
+    }
+    if (changed && CheckVecConversionCapacity(instance, fallback).empty()) {
+      auto repaired = restore_original_score(fallback, "vec_capacity_unpriced_register_producer");
+      if (repaired.writeback_issues.empty()) return repaired;
+    }
+  }
   totals.termination_reason = "vec_capacity_conflict";
   result.stats = std::move(totals);
   result.writeback_issues.insert(result.writeback_issues.end(), original_conflicts.issues.begin(),

@@ -42,6 +42,39 @@ def main(self, x: pl.Tensor[[64,64], pl.FP32], w: pl.Tensor[[64,64], pl.FP32],
 """
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("strategy", [ir.OptimizationStrategy.Default, ir.OptimizationStrategy.AutoLayout])
+def test_a5_dense_rhs_reorders_on_mat_to_l0b(tmp_path, strategy):
+    """A non-square dense RHS retains its axes across the NZ-to-ZN move."""
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is required for the A5 transfer check")
+
+    @pl.program
+    class DenseGemm:
+        @pl.function(type=pl.FunctionType.InCore)
+        def gemm(
+            self,
+            a: pl.Tensor[[32, 64], pl.BF16],
+            b: pl.Tensor[[64, 96], pl.BF16],
+            c: pl.Out[pl.Tensor[[32, 96], pl.FP32]],
+        ):
+            am = pl.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+            bm = pl.load(b, [0, 0], [64, 96], target_memory=pl.Mem.Mat)
+            lhs = pl.move(am, pl.Mem.Left)
+            rhs = pl.move(bm, pl.Mem.Right)
+            pl.store(pl.matmul(lhs, rhs), [0, 0], c)
+
+    ir.compile(
+        DenseGemm, strategy=strategy, backend_type=backend.BackendType.Ascend950, output_dir=str(tmp_path)
+    )
+    pto = (tmp_path / "ptoas" / "gemm.pto").read_text()
+    (rhs_move,) = (line for line in pto.splitlines() if "pto.tmov " in line and "loc=right," in line)
+    source, destination = rhs_move.split(" outs(")
+    assert "loc=mat," in source and "blayout=col_major, slayout=row_major" in source
+    assert "blayout=row_major, slayout=col_major" in destination
+    assert all("rows=64, cols=96" in operand for operand in (source, destination))
+
+
 def _compile(
     output: Path,
     functions: str,

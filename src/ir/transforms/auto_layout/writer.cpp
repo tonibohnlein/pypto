@@ -52,6 +52,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/nz_register_producer.h"
 
 namespace pypto {
 namespace ir {
@@ -475,6 +476,15 @@ class LayoutAssignmentWriter : public IRMutator {
   LayoutAssignmentWriter(const LayoutProblemInstance& instance, LayoutWritebackBindings& bindings,
                          const LayoutAssignment& assignment, LayoutAssignment* inferred = nullptr)
       : op_configs_(assignment.op_configs), instance_(instance), bindings_(bindings), inferred_(inferred) {
+    for (const auto& [id, config] : op_configs_) {
+      if (!config.vec_to_mat_register_producer) continue;
+      const auto it = bindings.nz_register_producers.find(id);
+      INTERNAL_CHECK(it != bindings.nz_register_producers.end())
+          << "Selected Vec-to-Mat register producer has no writeback plan for " << id;
+      const auto& plan = *it->second;
+      nz_register_allocations_.emplace(plan.allocation.get(), plan.nz_type);
+      nz_register_helpers_.emplace(plan.nz_producer->name_, plan.nz_producer);
+    }
     if (inferred_) {
       for (const auto& op : instance_.operations) {
         auto config = op_configs_.find(op.op_id);
@@ -568,6 +578,9 @@ class LayoutAssignmentWriter : public IRMutator {
   }
 
   FunctionPtr VisitFunction(const FunctionPtr& func) override {
+    if (const auto helper = nz_register_helpers_.find(func->name_); helper != nz_register_helpers_.end()) {
+      return helper->second;
+    }
     if (func->HasAttr(kAttrExternalSource) || func->requires_runtime_binding_) {
       func_return_types_[func->name_] = func->return_types_;
       return func;
@@ -1041,6 +1054,13 @@ class LayoutAssignmentWriter : public IRMutator {
     const auto target_tensor_layout = LookupTensorLayout(op->var_);
 
     CallPtr rhs = As<Call>(op->value_);
+    if (const auto allocation = nz_register_allocations_.find(op->var_.get());
+        allocation != nz_register_allocations_.end()) {
+      INTERNAL_CHECK_SPAN(IsOp(rhs, kOpTileCreate), op->span_)
+          << "Direct NZ register producer must write a private allocation";
+      return FinishVecAssign(op->var_, WithCallType(As<Call>(VisitExpr(rhs)), allocation->second),
+                             std::nullopt, op->span_, op);
+    }
     if (IsOp(rhs, kOpTensorCreate) && target_tensor_layout.has_value() &&
         !IsA<DistributedTensorType>(op->var_->GetType())) {
       if (auto lhs_tt = As<TensorType>(op->var_->GetType());
@@ -1759,6 +1779,7 @@ class LayoutAssignmentWriter : public IRMutator {
 
   void RecordPrescanCallDemands(const CallPtr& rhs, const VarPtr& lhs_var, const OperatorConfig& cfg) {
     if (cfg.vec_to_mat_source) {
+      if (cfg.vec_to_mat_register_producer) return;  // The VF writes the final representation.
       const auto slot = *cfg.vec_to_mat_source;
       const auto operands = detail::TileOperands(rhs);
       const auto& source = operands.at(slot).second;
@@ -1933,6 +1954,12 @@ class LayoutAssignmentWriter : public IRMutator {
           return;
         }
       }
+      if (op_name == kOpTensorView && lhs_var) {
+        // An authored MX view has a zero-work factor across two GM
+        // descriptors. Consume it in order; generic writeback keeps the view.
+        take_op(op_name, lhs_var, rhs);
+        return;
+      }
       if (op_name.rfind("tile.", 0) != 0) {
         return;
       }
@@ -2024,6 +2051,7 @@ class LayoutAssignmentWriter : public IRMutator {
           }
         } else if (auto tile = As<TileType>(asg->var_->GetType());
                    tile && IsVecTileType(tile) && As<TupleGetItemExpr>(asg->value_)) {
+          take_op("tuple.get_item", asg->var_);
           vec_prod_lay_.insert_or_assign(asg->var_.get(), EffectiveTileLayout(tile));
         }
         record_vec_binding(asg->var_);
@@ -2331,7 +2359,9 @@ class LayoutAssignmentWriter : public IRMutator {
     const auto& [argument, original] = operands.at(slot);
     auto source = GetVecOperand(original, config.input_layouts.at(slot), config, slot, call->span_, setup);
     const auto type = As<TileType>(source->GetType());
-    INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == config.ExecutionInputLayout(slot), call->span_)
+    const auto physical =
+        config.vec_to_mat_register_producer ? LayoutSpec::FractalNZ() : config.ExecutionInputLayout(slot);
+    INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == physical, call->span_)
         << "Vec-to-Mat handoff did not receive its selected source layout";
     auto args = call->args_;
     for (size_t index = 0; index < args.size(); ++index) {
@@ -2947,6 +2977,8 @@ class LayoutAssignmentWriter : public IRMutator {
   std::unordered_map<const Var*, VarPtr> local_var_remap_;
   std::unordered_map<std::string, std::vector<TypePtr>> func_return_types_;
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> wrapper_returns_;
+  std::unordered_map<const Var*, TileTypePtr> nz_register_allocations_;
+  std::unordered_map<std::string, FunctionPtr> nz_register_helpers_;
   std::string current_func_name_;
 
   // Per-function prescan state.
