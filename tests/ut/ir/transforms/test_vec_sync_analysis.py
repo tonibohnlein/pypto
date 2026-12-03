@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from pypto import codegen, ir, passes, testing
+from pypto import backend, codegen, ir, passes, testing
 from pypto._function_attrs import AUTOSYNC_FALLBACK_REASON_ATTR, PYPTO_AUTOSYNC_ATTR
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
@@ -241,6 +241,32 @@ def test_native_helper_fixed_claims_are_reserved():
         (ir.PipeType.S, ir.PipeType.V, 0),
     }
     run_physical(original, physical["function"], range(6))
+
+
+def test_explicit_a2a3_plan_preserves_native_claims_with_a5_process_default():
+    original = vec_fixture(operation="buffer.recip")
+    baseline = testing.analyze_placed_sync(original, True, "a2a3").realize_physical("a2a3")
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    selected = backend.get_backend_instance(BackendType.Ascend910).get_handler().get_pto_target_arch()
+    physical = testing.analyze_placed_sync(original, True, selected).realize_physical(selected)
+    assert set(physical["native_reserved_ids"]) == {
+        (ir.PipeType.V, ir.PipeType.S, 0),
+        (ir.PipeType.S, ir.PipeType.V, 0),
+    }
+    ir.assert_structural_equal(baseline["function"], physical["function"])
+    assert backend.get_backend_type() == BackendType.Ascend950
+
+
+def test_explicit_a5_native_plan_refuses_with_a2a3_process_default():
+    original = vec_fixture(operation="buffer.recip")
+    logical = testing.analyze_placed_sync(original, True).realize()["function"]
+    selected = backend.get_backend_instance(BackendType.Ascend950).get_handler().get_pto_target_arch()
+    with pytest.raises(
+        ValueError, match="Unsupported physical target 'a5'.*local native effects and completion"
+    ):
+        testing.lower_sync_schedule(logical, target=selected)
+    assert backend.get_backend_type() == BackendType.Ascend910
 
 
 @pytest.mark.parametrize("name", ["tile_add_64", "tile_mul_64"])

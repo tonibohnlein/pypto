@@ -169,7 +169,11 @@ def capture_qwen_projection(name: str, **configuration: Any) -> ir.Program:
 
 
 def control_calls(
-    function: ir.Function, block: int, parameters: dict[str, int] | None = None
+    function: ir.Function,
+    block: int,
+    parameters: dict[str, int] | None = None,
+    *,
+    guard_trace: list[tuple[int, bool]] | None = None,
 ) -> list[tuple[ir.Call, dict[str, int]]]:
     """Execute original scalar/control IR without allocating an address set.
 
@@ -190,7 +194,10 @@ def control_calls(
             for value in range(integer(stmt.start, env), integer(stmt.stop, env), integer(stmt.step, env)):
                 walk(stmt.body, {**env, stmt.loop_var.name_hint: value})
         elif isinstance(stmt, ir.IfStmt):
-            arm = stmt.then_body if integer(stmt.condition, env) else stmt.else_body
+            take_then = bool(integer(stmt.condition, env))
+            if guard_trace is not None:
+                guard_trace.append((len(events), take_then))
+            arm = stmt.then_body if take_then else stmt.else_body
             if arm is not None:
                 walk(arm, env)
         elif isinstance(stmt, ir.EvalStmt):

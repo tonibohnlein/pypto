@@ -839,6 +839,10 @@ DirectSyncOrder ScopedTokenOrder::View() const {
             result.work = work;
             result.attempted_budgets = attempts;
             return result;
+          },
+          nullptr, false, {},
+          [this](const std::vector<size_t>& raw_uses, size_t& work) {
+            return VerifyScopedBankReuse(*this, raw_uses, work);
           }};
 }
 std::unique_ptr<ScopedTokenOrder> PrepareScopedTokenOrder(std::shared_ptr<const ScopedSyncProtocol> protocol,

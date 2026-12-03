@@ -21,11 +21,10 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/transforms/pass_context.h"
+#include "src/backend/common/sync_resources.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 
 namespace pypto::ir::sync {
@@ -57,16 +56,15 @@ struct ByteLayout {
   bool columns_outer;
 };
 
-std::optional<ByteLayout> TryByteLayout(const SyncStorage& storage, const char** failure = nullptr) {
+std::optional<ByteLayout> TryByteLayout(const SyncStorage& storage, const backend::Backend& target,
+                                        const char** failure = nullptr) {
   const auto refuse = [&](const char* reason) -> std::optional<ByteLayout> {
     if (failure) {
       *failure = reason;
     }
     return std::nullopt;
   };
-  const auto* context = PassContext::Current();
-  const auto* target = context ? context->GetBackend() : backend::GetBackend();
-  const auto alignment = target ? target->GetMemAlignment(storage.space) : 0;
+  const auto alignment = target.GetMemAlignment(storage.space);
   const auto& type = storage.layout;
   if (!(storage.slot_count == 1 && alignment && storage.address >= 0 &&
         static_cast<uint64_t>(storage.address) % alignment == 0 && type && storage.rows > 0 &&
@@ -181,6 +179,7 @@ struct StorageMapping {
 };
 
 std::vector<OverlapGroup> FindOverlaps(const std::vector<SyncStorage>& storage,
+                                       const std::string& target,
                                        std::vector<StorageMapping>& mapping) {
   std::vector<size_t> sorted;
   for (size_t i = 0; i < storage.size(); ++i) {
@@ -210,6 +209,9 @@ std::vector<OverlapGroup> FindOverlaps(const std::vector<SyncStorage>& storage,
       common_end = std::min(common_end, next_end);
     }
     if (after - begin > 1) {
+      backend::RequireLocalSyncExecutionContract(target);
+      const auto* selected = backend::FindBackendForPtoTarget(target);
+      INTERNAL_CHECK(selected) << "Qualified matrix synchronization target lacks a backend";
       // Accumulator continuation has one interference counter per domain.
       // Every whole-window Acc effect must really overlap every native view
       // in that domain. A merely transitive component cannot prove this.
@@ -221,7 +223,7 @@ std::vector<OverlapGroup> FindOverlaps(const std::vector<SyncStorage>& storage,
         auto& entry = mapping[sorted[i]];
         entry.group = groups.size();
         const char* reason = nullptr;
-        entry.layout = TryByteLayout(storage[sorted[i]], &reason);
+        entry.layout = TryByteLayout(storage[sorted[i]], *selected, &reason);
         CHECK(entry.layout) << reason;
       }
       groups.push_back({first, head.address, end, std::nullopt});
@@ -280,7 +282,7 @@ void RewriteSiteStorage(SyncSite& site, const std::vector<SyncStorage>& original
 }  // namespace
 
 std::optional<std::vector<backend::BufferSyncByteWindow>> TryMatrixByteWindows(
-    const SyncCanonicalRoot& root, const MatrixBoxFootprint& box) {
+    const SyncCanonicalRoot& root, const MatrixBoxFootprint& box, const backend::Backend& target) {
   if (!root.placed || root.peer_borrow || root.touched_by_set_validshape || root.slot_count != 1 ||
       box.slot_lo != 0 || box.slot_hi != 0 || box.root_id != root.id || box.row_begin < 0 ||
       box.row_begin >= box.row_end || box.row_end > root.rows || box.col_begin < 0 ||
@@ -289,7 +291,7 @@ std::optional<std::vector<backend::BufferSyncByteWindow>> TryMatrixByteWindows(
   }
   const SyncStorage storage{"",           root.space, root.address,         root.rows,
                             root.columns, root.bytes, root.canonical_layout};
-  const auto layout = TryByteLayout(storage);
+  const auto layout = TryByteLayout(storage, target);
   if (!layout || box.row_begin % layout->box_rows || box.row_end % layout->box_rows ||
       box.col_begin % layout->box_columns || box.col_end % layout->box_columns) {
     return std::nullopt;
@@ -331,7 +333,8 @@ MatrixVisitFootprint::Mask MatrixVisitFootprint::VisitsOverlapping(
 
 std::optional<MatrixVisitFootprint> TryMatrixVisitFootprint(const SyncCanonicalRoot& root,
                                                             const MatrixBoxFootprint& box,
-                                                            const MatrixSubtileFootprint& subtile) {
+                                                            const MatrixSubtileFootprint& subtile,
+                                                            const backend::Backend& target) {
   if (subtile.rows <= 0 || subtile.columns <= 0) return std::nullopt;
   const auto* frame = subtile.row.affine_frame ? subtile.row.affine_frame : subtile.col.affine_frame;
   const auto loop = LiteralIndexLoop::From(frame, std::numeric_limits<MatrixVisitFootprint::Mask>::digits);
@@ -355,7 +358,7 @@ std::optional<MatrixVisitFootprint> TryMatrixVisitFootprint(const SyncCanonicalR
     occurrence.row_end = *row + subtile.rows;
     occurrence.col_begin = *col;
     occurrence.col_end = *col + subtile.columns;
-    auto runs = TryMatrixByteWindows(root, occurrence);
+    auto runs = TryMatrixByteWindows(root, occurrence, target);
     if (!runs) return std::nullopt;
     result.visits.push_back(std::move(*runs));
   }
@@ -364,11 +367,10 @@ std::optional<MatrixVisitFootprint> TryMatrixVisitFootprint(const SyncCanonicalR
 
 void CanonicalizeMatrixSyncStorage(CompactSyncInput& input) {
   std::vector<StorageMapping> mapping(input.storage.size());
-  auto groups = FindOverlaps(input.storage, mapping);
+  auto groups = FindOverlaps(input.storage, input.hardware_target, mapping);
   if (groups.empty()) {
     return;
   }
-  backend::RequireLocalSyncExecutionContract(input.hardware_target);
   auto storage = BuildCanonicalStorage(input.storage, mapping, groups);
   for (auto& segment : input.segments) {
     for (auto& site : segment.sites) {

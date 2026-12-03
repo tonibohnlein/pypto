@@ -265,7 +265,7 @@ def test_insert_sync_rejects_already_logical_input():
         _apply(passes.insert_sync, logical)
 
 
-def test_noncanonical_structured_guard_refuses_without_mutation():
+def test_inequivalent_structured_guard_refuses_without_mutation():
     original = staged_fixture(2)
     logical = _apply(passes.insert_sync, original)
 
@@ -275,7 +275,7 @@ def test_noncanonical_structured_guard_refuses_without_mutation():
 
     logical = ChangeGuard().visit_function(logical)
     before = str(logical)
-    with pytest.raises(ValueError, match="Unsupported token guard"):
+    with pytest.raises(ValueError, match="Unsupported token activation.*exact current/previous visit guard"):
         _apply(passes.lower_sync, logical)
     assert str(logical) == before
 

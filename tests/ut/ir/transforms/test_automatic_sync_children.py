@@ -9,6 +9,8 @@
 
 """Production prefix requests select whole closed invocations through existing providers."""
 
+import random
+
 import pytest
 from pypto import ir, passes, testing
 
@@ -161,6 +163,7 @@ def test_automatic_preparation_does_not_unfold_count():
         attempts = analysis["child_attempts"]
         ready = [attempt for attempt in attempts if attempt["stage"] == "logical_export_ready"]
         assert len(ready) == 1 and ready[0]["scope"] is scope
+        assert analysis["cost"]["child_recipe_binding_builds"] >= 1
         description = ready[0]["mathematics"].describe()
         signatures.append(
             (
@@ -172,6 +175,145 @@ def test_automatic_preparation_does_not_unfold_count():
             )
         )
     assert all(signature == signatures[0] for signature in signatures)
+
+
+def test_indexed_discovery_preserves_legacy_lexical_escape_cuts():
+    base = vec_fixture()
+    span = base.span
+    index = ir.DataType.INDEX
+    zero = ir.ConstInt(0, index, span)
+    scalar = ir.ScalarType(index)
+    a, b, same_name = (ir.Var(name, scalar, span) for name in ("a", "b", "a"))
+    payload = ir.EvalStmt(zero, span)
+    use_a = ir.EvalStmt(a, span)
+    nested = ir.IfStmt(ir.ConstBool(True, span), ir.SeqStmts([ir.EvalStmt(b, span)], span), None, [], span)
+    def_a = ir.AssignStmt(a, zero, span)
+    def_b = ir.AssignStmt(b, a, span)
+
+    # The rightmost escape makes b's definition a suffix use of a. The
+    # original first-escape recursion must discover the newly exposed cut.
+    inner = ir.SeqStmts([payload, def_a, payload, def_b, payload, nested], span)
+    owner = clone(base, body=ir.SeqStmts([inner, use_a], span))
+    cuts = testing.compare_retained_sync_child_slices(owner, inner, 0, 5, [1, 3])
+    assert cuts["indexed"] == cuts["legacy"] == [(0, 1), (2, 3), (4, 5)]
+
+    # Trailing pure definitions are peeled before testing escapes. An
+    # occurrence after an enclosing sequence has closed cannot affect it.
+    trimmed = ir.SeqStmts([payload, def_a, payload, def_b], span)
+    owner = clone(base, body=ir.SeqStmts([trimmed, use_a], span))
+    cuts = testing.compare_retained_sync_child_slices(owner, trimmed, 0, 4, [1, 3])
+    assert cuts["indexed"] == cuts["legacy"] == [(0, 1), (2, 3)]
+    scoped = ir.SeqStmts([payload, def_a, payload, ir.EvalStmt(same_name, span)], span)
+    owner = clone(base, body=ir.SeqStmts([scoped, use_a], span))
+    cuts = testing.compare_retained_sync_child_slices(owner, scoped, 0, 3, [1])
+    assert cuts["indexed"] == cuts["legacy"] == [(0, 3)]
+
+    # The very same statement object occurs within the window and beneath
+    # a later sibling. Reuse of its pointer cannot hide the later occurrence.
+    later = ir.IfStmt(ir.ConstBool(True, span), ir.SeqStmts([use_a], span), None, [], span)
+    repeated = ir.SeqStmts([payload, def_a, use_a, later], span)
+    owner = clone(base, body=repeated)
+    cuts = testing.compare_retained_sync_child_slices(owner, repeated, 0, 3, [1])
+    assert cuts["indexed"] == cuts["legacy"] == [(0, 1), (2, 3)]
+
+
+def test_indexed_discovery_matches_legacy_on_generated_slices():
+    rng = random.Random(406)
+    base = vec_fixture()
+    span = base.span
+    zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+    for _ in range(20):
+        statements = []
+        definitions = []
+        ready = [zero]
+        for pos in range(rng.randrange(8, 36)):
+            value = rng.choice(ready)
+            if rng.choice([False, True]):
+                var = ir.Var("local", zero.type, span)
+                statements.append(ir.AssignStmt(var, value, span))
+                definitions.append(pos)
+                ready.append(var)
+            else:
+                use = ir.EvalStmt(value, span)
+                if rng.choice([False, True]):
+                    use = ir.IfStmt(ir.ConstBool(True, span), ir.SeqStmts([use], span), None, [], span)
+                statements.append(use)
+        sequence = ir.SeqStmts(statements, span)
+        owner = clone(base, body=sequence)
+        for _ in range(12):
+            a, b = sorted(rng.sample(range(len(statements) + 1), 2))
+            cuts = testing.compare_retained_sync_child_slices(owner, sequence, a, b, definitions)
+            assert cuts["indexed"] == cuts["legacy"]
+
+
+def _discovery_window(count, escaping):
+    base = vec_fixture()
+    span = base.span
+    original = list(sequence_stmts(base.body))
+    payload = original[6].expr
+
+    def new_payload():
+        return ir.EvalStmt(ir.Call(payload.op, payload.args, payload.type, span), span)
+
+    statements = original[:7]
+    pure = []
+    zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+    value = zero
+    for i in range(count):
+        definition = ir.Var(f"escape_{i}", value.type, span)
+        pure.append(len(statements))
+        statements.extend((ir.AssignStmt(definition, value, span), new_payload(), new_payload()))
+        if escaping:
+            value = definition
+    end = len(statements)
+    condition = ir.Lt(value, ir.ConstInt(1, ir.DataType.INDEX, span), ir.DataType.BOOL, span)
+    def nested_suffix():
+        suffix = new_payload()
+        for _ in range(8):
+            suffix = ir.IfStmt(condition, ir.SeqStmts([suffix], span), None, [], span)
+        return suffix
+
+    # The unused-definitions control has a long suffix and no recursive cuts.
+    statements.extend(nested_suffix() for _ in range(1 if escaping else count))
+    statements.extend(original[7:])
+    sequence = ir.SeqStmts(statements, span)
+    return clone(base, body=sequence), sequence, end, pure
+
+
+@pytest.mark.parametrize("escaping", [True, False], ids=["recursive-escapes", "unused-definitions"])
+def test_indexed_discovery_work_includes_recursive_split_and_provider_attempts(escaping):
+    measurements = []
+    for count in (16, 32, 64):
+        owner, sequence, end, pure = _discovery_window(count, escaping)
+        cost = inspect(owner)["cost"]
+        assert cost["child_use_index_builds"] == cost["child_owner_binding_builds"] == 1
+        assert cost["child_use_index_statements"] == cost["child_prescreen_statements"]
+        assert cost["child_use_queries"] == count
+        assert cost["child_slice_splits"] == (count if escaping else 0)
+        assert cost["child_preparation_attempts"] == cost["child_imports"] == (count + 1 if escaping else 1)
+        assert cost["child_compact_analyses"] <= cost["child_imports"]
+        assert cost["child_recipe_binding_builds"] == 0
+        cuts = testing.compare_retained_sync_child_slices(owner, sequence, 3, end, pure)
+        assert cuts["indexed"] == cuts["legacy"]
+        work = sum(
+            cost[f"child_{key}"]
+            for key in (
+                "prescreen_statements",
+                "eligibility_checks",
+                "discovery_nodes",
+                "slice_statement_visits",
+                "use_index_statements",
+                "use_index_expressions",
+                "use_index_occurrences",
+                "use_index_boundaries",
+                "use_queries",
+                "use_search_steps",
+            )
+        )
+        measurements.append((work, cuts["legacy_suffix_statements"]))
+    for (old_work, old_legacy), (new_work, new_legacy) in zip(measurements, measurements[1:]):
+        assert old_work < new_work <= 2 * old_work
+        assert 3 * old_legacy < new_legacy
 
 
 def test_disjoint_children_share_one_signature_index():
@@ -488,11 +630,15 @@ def test_top_down_region_discovery_and_guarded_exact_if():
     assert dict(unified_physical.attrs)["pypto_autosync"] is True
 
 
-def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_child():
+def _ddr_store_child_program(caller_kind, *, alias=False):
     span = ir.Span.unknown()
     idx = ir.DataType.INDEX
-    ci = lambda v: ir.ConstInt(v, idx, span)
-    tup = lambda vals: ir.MakeTuple([ci(v) for v in vals], span)
+    def ci(v):
+        return ir.ConstInt(v, idx, span)
+
+    def tup(vals):
+        return ir.MakeTuple([ci(v) for v in vals], span)
+
     vec_t = ir.BufferType([2, 8], ir.DataType.FP32, ir.MemorySpace.Vec)
     gm_t = ir.TensorType([2, 8], ir.DataType.FP32)
 
@@ -506,7 +652,7 @@ def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_chi
     y = ir.Var("y", vec_t, span)
 
     # Sequential child loop using parent scalar param `n`, `Var`-to-`Var` alias `n_alias = n`,
-    # and performing a DDR store under autosync_disjoint_gm=True.
+    # and performing a DDR store.
     child = ir.ForStmt(
         k,
         n,
@@ -515,15 +661,24 @@ def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_chi
         [],
         ir.SeqStmts(
             [
-                ir.EvalStmt(ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span), span),
+                ir.EvalStmt(
+                    ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span),
+                    span,
+                ),
                 ir.IfStmt(
                     ir.Gt(n_alias, ci(0), ir.DataType.BOOL, span),
-                    ir.SeqStmts([ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span)], span),
+                    ir.SeqStmts(
+                        [ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span)],
+                        span,
+                    ),
                     None,
                     [],
                     span,
                 ),
-                ir.EvalStmt(ir.Call(ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span), span),
+                ir.EvalStmt(
+                    ir.Call(ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span),
+                    span,
+                ),
                 ir.YieldStmt([], span),
             ],
             span,
@@ -537,7 +692,10 @@ def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_chi
         [],
         ir.SeqStmts(
             [
-                ir.EvalStmt(ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span), span),
+                ir.EvalStmt(
+                    ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span),
+                    span,
+                ),
                 ir.YieldStmt([], span),
             ],
             span,
@@ -580,7 +738,7 @@ def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_chi
                     called_res,
                     ir.Call(
                         gv_worker,
-                        [entry_src, entry_out, ir.ConstBool(False, span), ci(2)],
+                        [entry_src, entry_src if alias else entry_out, ir.ConstBool(False, span), ci(2)],
                         out.type,
                         span,
                     ),
@@ -591,11 +749,15 @@ def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_chi
             span,
         ),
         span,
-        type=ir.FunctionType.Opaque,
+        type=caller_kind,
         ir_stage=ir.FunctionIRStage.Buffer,
     )
-    prog = ir.Program([worker, entry], "DisjointGmDdrStoreChild", span)
+    return worker, entry, ir.Program([worker, entry], "DdrStoreChild", span)
 
+
+def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_child():
+    worker, _, prog = _ddr_store_child_program(ir.FunctionType.Opaque)
+    name = worker.name
     with passes.PassContext([], autosync_disjoint_gm=True, autosync_policy="conservative_prefix"):
         logical = passes.insert_sync()(prog)
         optimized = passes.optimize_sync()(logical)
@@ -603,35 +765,93 @@ def test_parent_scalar_parameter_and_var_alias_promote_disjoint_gm_ddr_store_chi
         physical_3pass = passes.lower_sync()(optimized)
         archived = ir.deserialize(ir.serialize(optimized))
         physical_standalone = passes.lower_sync()(archived)
-    # The caller forwards two external tensors. Serialization preserves the
-    # required separation but supplies no evidence that the actuals are disjoint.
     with passes.PassContext([], autosync_disjoint_gm=False):
-        with pytest.raises(ValueError, match="caller-proved GM separation"):
-            passes.lower_sync()(archived)
+        physical_may_alias = passes.lower_sync()(archived)
     with passes.PassContext(
         [], enable_pypto_autosync=True, autosync_disjoint_gm=True, autosync_policy="conservative_prefix"
     ):
         physical_1pass = passes.realize_sync()(prog)
 
-    log_fn = next(f for g, f in optimized.functions.items() if g.name == "worker_ddr_store_child")
-    assert dict(log_fn.attrs)["autosync_retained_child_count"] == 1
-    p3 = next(f for g, f in physical_3pass.functions.items() if g.name == "worker_ddr_store_child")
-    ps = next(f for g, f in physical_standalone.functions.items() if g.name == "worker_ddr_store_child")
-    p1 = next(f for g, f in physical_1pass.functions.items() if g.name == "worker_ddr_store_child")
-    assert dict(p3.attrs)["pypto_autosync"] is True
-    assert dict(ps.attrs)["pypto_autosync"] is True
-    assert dict(p1.attrs)["pypto_autosync"] is True
-    ir.assert_structural_equal(p3.body, ps.body, enable_auto_mapping=True)
-    for phys in (p3, p1):
+    log_fn = optimized.get_function(name)
+    assert "autosync_required_isolated_gm_formals" not in log_fn.attrs
+    for result in (physical_standalone, physical_may_alias, physical_1pass):
+        ir.assert_structural_equal(physical_3pass[name].body, result[name].body, enable_auto_mapping=True)
+    for result in (physical_3pass, physical_may_alias, physical_1pass):
+        phys = result[name]
+        assert phys.attrs["pypto_autosync"]
+        for out_base in (0, 32, 64, 1 << 20):
+            check_closed_commands(
+                log_fn,
+                phys,
+                {2: False, 3: 2},
+                range(6),
+                tensor_bases={0: 0, 1: out_base},
+                compare_commands=False,
+                hardware_source=worker,
+            )
+
+
+def test_retained_ddr_child_revalidates_disjoint_geometry_after_serialization():
+    worker, _, program = _ddr_store_child_program(ir.FunctionType.Orchestration)
+    _, aliased, _ = _ddr_store_child_program(ir.FunctionType.Orchestration, alias=True)
+    name = worker.name
+    isolated_attr = "autosync_required_isolated_gm_formals"
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_disjoint_gm=True, autosync_policy="conservative_prefix"
+    ):
+        logical = passes.optimize_sync()(passes.insert_sync()(program))
+        archived = ir.deserialize(ir.serialize(logical))
+        staged = passes.lower_sync()(archived)
+        one_pass = passes.realize_sync()(program)
+
+    token_fn = archived[name]
+    assert token_fn.attrs["autosync_retained_child_count"] == 1
+    assert token_fn.attrs[isolated_attr] == [0, 1]
+    for result in (staged, one_pass):
+        assert result[name].attrs["pypto_autosync"]
         check_closed_commands(
-            log_fn,
-            phys,
+            token_fn,
+            result[name],
             {2: False, 3: 2},
             range(6),
             tensor_bases={0: 0, 1: 1 << 20},
             compare_commands=False,
             hardware_source=worker,
         )
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_disjoint_gm=True, autosync_policy="conservative_prefix"
+    ):
+        aliased_program = ir.Program([worker, aliased], "AliasedNewPlan", worker.span)
+        aliased_logical = passes.optimize_sync()(passes.insert_sync()(aliased_program))[name]
+        aliased_one_pass = passes.realize_sync()(aliased_program)[name]
+    assert aliased_one_pass.attrs["pypto_autosync"]
+    check_closed_commands(
+        aliased_logical,
+        aliased_one_pass,
+        {2: False, 3: 2},
+        range(6),
+        tensor_bases={0: 0, 1: 0},
+        compare_commands=False,
+        hardware_source=worker,
+    )
+    with passes.PassContext([], autosync_disjoint_gm=False), pytest.raises(ValueError, match="GM separation"):
+        passes.lower_sync()(archived)
+    rebound = ir.Program([token_fn, aliased], "AliasedCaller", worker.span)
+    with passes.PassContext([], autosync_disjoint_gm=True), pytest.raises(ValueError, match="GM separation"):
+        passes.lower_sync()(rebound)
+
+    # Older child recipes could say "geometry" without recording independent
+    # formal requirements. Current actuals must prove that legacy premise too.
+    legacy_attrs = dict(token_fn.attrs)
+    del legacy_attrs[isolated_attr]
+    legacy = clone(token_fn, attrs=legacy_attrs)
+    caller = archived.get_function("entry_caller")
+    legacy_good = ir.Program([legacy, caller], "LegacyGeometry", worker.span)
+    legacy_bad = ir.Program([legacy, aliased], "AliasedLegacyGeometry", worker.span)
+    with passes.PassContext([], autosync_disjoint_gm=True):
+        ir.assert_structural_equal(staged[name].body, passes.lower_sync()(legacy_good)[name].body)
+        with pytest.raises(ValueError, match="rebuild the logical sync plan"):
+            passes.lower_sync()(legacy_bad)
 
 
 def test_prescreen_skips_outer_loop_with_while_without_losing_inner_promotion():

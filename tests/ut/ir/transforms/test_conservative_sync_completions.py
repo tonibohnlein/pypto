@@ -744,14 +744,20 @@ def test_parent_capture_keeps_child_entry_consumption_and_original_debts(kind):
             winner = audit["attempts"][-1]
             assert winner["stage"] == "ready" and winner["logical"] is not None
             logical = passes.optimize_sync()(ir.Program([winner["logical"]], program.name, program.span))
-    logical_owner = logical.get_function("parent_capture")
     physical_owner = selected.get_function("parent_capture")
     assert physical_owner.attrs["pypto_autosync"]
-    restored = ir.deserialize(ir.serialize(logical_owner))
-    assert isinstance(restored, ir.Function)
+    restored = ir.deserialize(ir.serialize(logical))
+    assert isinstance(restored, ir.Program)
+    if kind in ("disjoint", "overlap"):
+        # This bare program can supply the declared ABI through the public
+        # pipeline. The detached diagnostic has no invocation proof.
+        with passes.PassContext([]), pytest.raises(ValueError, match="caller-proved GM separation"):
+            passes.lower_sync()(restored)
+        with pytest.raises(ValueError, match="caller-proved GM separation"):
+            testing.lower_sync_schedule(restored.get_function(function.name), complete_invocation=True)
     with passes.PassContext([], autosync_disjoint_gm=True):
         baseline = testing.insert_conservative_prefixes(function)
-        replay = testing.lower_sync_schedule(restored, complete_invocation=True)["function"]
+        replay = passes.lower_sync()(restored).get_function(function.name)
 
     class CommandsAtCuts(ClosedCommands):
         def __init__(self, owner, count):

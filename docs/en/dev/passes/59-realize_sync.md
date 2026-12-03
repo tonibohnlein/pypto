@@ -98,15 +98,19 @@ functions in the same module. A candidate with only barriers or no commands
 delegates the original body because PTOAS requires a flag event for this skip.
 Existing user synchronization on this route follows the same PTOAS rule.
 
-With `autosync_policy="conservative_prefix"` and PyPTO-placed storage on A2/A3,
-PyPTO can also plan a qualified AIC/AIV peer unit together. The managed GM FIFO
-route retains the native transport and verifies local readiness and release
-ordering in Buffer IR or through qualified Functional IR borrows. The authored
-GM route requires both endpoints in Buffer IR. It preserves the original
-communication and qualifies local synchronization and shared-GM visibility.
-A refusal delegates both endpoints to the shared PTOAS invocation. The exact
-policy uses the per-function route. Standalone passes also expose
-`require_whole_module=True` to require ownership of all local Buffer domains.
+On A2/A3, a qualified mixed AIC/AIV unit can use the ordinary exact analyzer
+at each endpoint when its authored GM events enclose the local workload.
+Both endpoints must have placed Buffer IR and qualify under the same caller
+evidence. Setup, entry waits and exit publications retain their original
+operands and cuts. Both the exact policy and `conservative_prefix` try this
+composition. Whole-unit ownership requires successful planning for both endpoints.
+
+With `conservative_prefix`, the planner can also handle authored GM protocols
+with internal cuts and managed GM FIFO endpoints. The FIFO route retains native
+transport and verifies local readiness and release ordering in Buffer IR or
+through qualified Functional IR borrows. A unit that exhausts its permitted
+routes delegates both endpoints to one PTOAS invocation. Standalone passes
+expose `require_whole_module=True` to require ownership of every local Buffer domain.
 
 For FIFO endpoints, the planner checks the actual arguments at every
 launch. It gives a GM operand its own alias class when each launch binds it to a
@@ -132,6 +136,47 @@ validates `ptoas/<unit>.sync.json` against the emitted PTO before compiling the
 unit with `--enable-insert-sync=false`. Keep the PTO and its manifest together
 for an ownership-aware rebuild. Editing the emitted PTO requires a fresh IR
 compile to establish ownership again.
+
+### Emitted ownership audit
+
+With PTOAS 0.79 on A3, the empty default and whole-unit fixtures emitted the same
+body. The automatic fill-to-abs fixture delegated, and PTOAS supplied one
+`PIPE_V` barrier and the invocation tail. Staged lowering preserved its one
+`PIPE_V` cut and produced the same native sequence. An authored barrier between
+two independent fills stayed at its original cut. PTOAS inserted a second
+`PIPE_V` before the dependent abs. These two barriers protect different cuts.
+An explicit whole-unit request on those manually supplied tokens emits only
+their ordering and the invocation drain. The author remains responsible for
+the missing fill-to-abs dependency in that control.
+
+For a verified whole-unit barrier plan, forcing PTOAS insertion on adds a
+second terminal drain after PyPTO’s `PIPE_ALL`. The ordinary flag-bearing AIC
+body is byte-identical with insertion on and off. Its local route is PyPTO and
+its manifest records that PTOAS insertion remains enabled for the unit. In a
+mixed-owner unit, the AIC body keeps its commands while the other body receives
+the missing barrier and tail. A partial whole-unit claim refuses before PTOAS.
+The emitted A5 SIMT control inventories the reachable device helper and its
+generated artifact, so it uses downstream insertion. Removing the first-line
+ownership comment at fixed compiler flags leaves native code byte-identical,
+while a paired debug rebuild rejects the changed source hash.
+
+The owned managed FIFO and authored GM units compiled with insertion disabled
+and retained their native transport, synchronization cuts and local prerequisites.
+The managed FIFO planner checks local storage and release obligations. The
+paired ready/credit progress check is a diagnostic. Both the depth-one ring
+and mismatched rendezvous controls compiled with local ownership although this
+diagnostic reported blocked progress. Global progress of authored communication
+remains the programmer’s responsibility.
+
+For a future automatic complete-unit route, carry the result of the final local
+coverage, event-resource and exit checks to unit construction, with the target,
+placement and proof source. Bind ownership to the complete emitted-domain and
+helper inventory and the emitted PTO digest. A complete automatic proof can
+then select the existing whole-unit PTOAS option without counting literal
+events. Keep the explicit manual-token contract distinct from automatic
+storage coverage. Partial units retain per-function routing unless the
+backend can select qualified owners for all emitted bodies independently.
+[Ownership tests](../../../../tests/ut/ir/transforms/test_whole_module_sync_ownership.py)
 
 For an opted-in compilation, `report/autosync.json` records each attempted
 kernel's selected planning route (`pypto` or `ptoas`) and reason. The unit

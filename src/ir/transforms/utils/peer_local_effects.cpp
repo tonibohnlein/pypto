@@ -28,7 +28,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
@@ -234,13 +233,14 @@ bool HasConditional(const StmtPtr& statement) {
 
 class LaneImporter {
  public:
-  LaneImporter(const FunctionPtr& function, const PeerTransportEffects& transport, const std::string& target,
+  LaneImporter(const FunctionPtr& function, const PeerTransportEffects& transport,
+               const backend::Backend& target,
                const SyncParameterBounds& parameters, InvocationGmEffects& gm,
                const SyncControlRangeProver& ranges, const SyncFootprintResolver* footprint,
                ImportedLocalSync* structured, const AuthoredGmCuts* authored_gm,
                std::vector<InvocationGmEffects>& gm_phases)
       : transport_(transport),
-        backend_(*backend::BackendConfig::GetBackend()),
+        backend_(target),
         gm_(gm),
         ranges_(ranges),
         footprint_(footprint),
@@ -248,7 +248,7 @@ class LaneImporter {
         authored_gm_(authored_gm),
         gm_phases_(gm_phases) {
     result_.input.owner = function;
-    result_.input.hardware_target = target;
+    result_.input.hardware_target = target.GetHandler()->GetPtoTargetArch();
     result_.input.segments.emplace_back();
     for (const auto& site : transport.sites) {
       CHECK(sites_.emplace(site.statement.get(), &site).second) << "Duplicate peer transport cut";
@@ -901,7 +901,9 @@ class LaneImporter {
     }
     const auto claims = implementation.Claims();
     if (structured_) {
-      structured_->calls.at(call.get()).has_native_claims = !claims.empty();
+      auto& cut = structured_->calls.at(call.get());
+      cut.has_native_claims = !claims.empty();
+      cut.has_implicit_effects = !implementation.ImplicitEffects().empty();
     }
     for (const auto& claim : claims) {
       auto& reserved = result_.reservations[{claim.pool.src, claim.pool.dst}];
@@ -1554,10 +1556,11 @@ void PeerLocalLane::BindGmPartition(const std::map<size_t, ExprPtr>& domains) {
 }
 
 PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function, const PeerTransportEffects& transport,
-                                        const std::string& target, const SyncParameterBounds& parameters,
+                                        const backend::Backend& target, const SyncParameterBounds& parameters,
                                         const std::optional<SyncDispatchCoordinates>& dispatch,
                                         const AuthoredGmCuts* authored_gm) {
-  backend::RequireLocalSyncExecutionContract(target);
+  const auto arch = target.GetHandler()->GetPtoTargetArch();
+  backend::RequireLocalSyncExecutionContract(arch);
   CHECK(function &&
         (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV) &&
         transport.unavailable.empty() && (authored_gm || !transport.sites.empty()))
@@ -1576,7 +1579,7 @@ PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function, const PeerT
   const SyncControlRangeProver ranges(
       function, parameters, std::nullopt,
       !buffer_ir && function->func_type_ == FunctionType::AIV ? RuntimeValidOperands : nullptr, dispatch);
-  const auto footprint = buffer_ir ? std::make_unique<SyncFootprintResolver>(function, &ranges, true, target,
+  const auto footprint = buffer_ir ? std::make_unique<SyncFootprintResolver>(function, &ranges, true, arch,
                                                                              /*resolve_peer_slots=*/true,
                                                                              OffsetAlignmentQuery{}, &*valid)
                                    : nullptr;

@@ -24,6 +24,10 @@
 #include "pypto/ir/program.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 
+namespace pypto::backend {
+class Backend;
+}
+
 namespace pypto::ir::sync {
 
 struct SyncInvocationEvidence;
@@ -43,9 +47,12 @@ class GmAliasPartition {
   // The original packed tensor formal is proved read-only at every launch.
   bool CertifiesCachedRead(const CallPtr& call) const;
   const std::set<size_t>& IsolatedFormals() const { return isolated_; }
+  const std::set<size_t>& CachedReadFormals() const { return cached_read_formals_; }
   // An ordinary invocation validates the explicit ABI promise against known
   // launches. Other clients may supply a partial partition without that promise.
   std::optional<bool> ValidatedDisjointGM() const { return validated_disjoint_gm_; }
+  GmAliasPartition ProjectToLocalFormals(const FunctionPtr& local,
+                                         const std::map<size_t, size_t>& local_to_group) const;
 
  private:
   friend class InvocationGmEvidence;
@@ -55,7 +62,17 @@ class GmAliasPartition {
   std::map<size_t, ExprPtr> representatives_;
   std::set<size_t> isolated_;
   std::set<ExprPtr> cached_read_roots_;
+  std::set<size_t> cached_read_formals_;
   std::optional<bool> validated_disjoint_gm_;
+};
+
+struct AuthoredGmPartitions {
+  GmAliasPartition conservative, exact;
+};
+
+struct AuthoredGroupLaunch {
+  std::optional<std::pair<int64_t, int64_t>> blocks;
+  std::optional<int64_t> count;
 };
 
 struct DmaOffsetProof {
@@ -66,9 +83,11 @@ struct DmaOffsetProof {
 // Allocation origins at dispatch, shared by ordinary Buffer leaves and peer protocol checks.
 class InvocationGmEvidence {
  public:
-  InvocationGmEvidence(const ProgramPtr& program, const SyncInvocationEvidence& invocation);
+  InvocationGmEvidence(const ProgramPtr& program, const SyncInvocationEvidence& invocation,
+                       const backend::Backend* selected_target);
   ~InvocationGmEvidence();
 
+  const backend::Backend* SelectedTarget() const;
   const std::set<std::string>& CallersOf(const std::string& callee) const;
   // Alignment is in elements of the GM tensor, proved across every known caller.
   const DmaOffsetProof& ProveDmaOffsetAlignment(const ExprPtr& offset, int64_t divisor);
@@ -76,6 +95,7 @@ class InvocationGmEvidence {
   void Check(const FunctionPtr& group, const std::set<size_t>& ordinary_formals, size_t workspace_formal);
   // After Check has qualified every caller and every ordinary formal in this endpoint.
   GmAliasPartition FifoGmPartition(const FunctionPtr& group, const std::set<size_t>& ordinary) const;
+  AuthoredGroupLaunch AuthoredLaunch(const FunctionPtr& group) const;
   std::optional<SyncDispatchCoordinates> TryLaunchCoordinates(const FunctionPtr& group,
                                                               size_t workspace_formal);
   void CheckHostRankOneExtent(const FunctionPtr& group, size_t formal) const;
@@ -84,7 +104,7 @@ class InvocationGmEvidence {
   // GM tensors are disjoint. Check the raw readers against concurrent writes
   // in each phase and prove the hidden FFTS scratch is isolated.
   // Return a GM partition valid at every launch, keyed by Group formal.
-  GmAliasPartition CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
+  AuthoredGmPartitions CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
                                    const std::vector<InvocationGmEffects>& phases, bool disjoint_gm);
 
  private:

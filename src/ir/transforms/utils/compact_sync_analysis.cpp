@@ -26,6 +26,7 @@
 #include "src/ir/transforms/utils/numerical_sync_hierarchy.h"
 #include "src/ir/transforms/utils/rotating_sync_analysis.h"
 #include "src/ir/transforms/utils/sync_boundary_graph.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
 namespace pypto::ir::sync {
 
 namespace {
@@ -355,19 +356,31 @@ CompactSyncResult AnalyzeCompactSync(CompactSyncInput input, const std::string& 
         const Occurrence b{r, 0, target};
         if (!protection.Protects(a, b, atoms[c].storage)) crossings.insert({a, b});
       };
+      const SelectedBoundaryCell query(*boundary);
       if (writers[c]) {
-        if (boundary->first_writer) crossing(*writers[c], *boundary->first_writer);
-        for (auto reader : boundary->first_readers)
-          if (reader) crossing(*writers[c], *reader);
+        FirstRegionConflicts(query, SelectedCellAccess{true}, [&](const auto& issue, RegionOverlap) {
+          crossing(*writers[c], issue.position);
+          return true;
+        });
       }
       if (boundary->first_writer) {
-        for (auto reader : readers[c])
-          if (reader) crossing(*reader, *boundary->first_writer);
-        writers[c] = Occurrence{r, s.count - 1, *boundary->last_writer};
+        FirstRegionConflicts(query, SelectedCellAccess{false}, [&](const auto& issue, RegionOverlap) {
+          for (const auto& reader : readers[c]) {
+            if (reader) crossing(*reader, issue.position);
+          }
+          return true;
+        });
         readers[c].fill(std::nullopt);
       }
-      for (size_t p = 0; p < kPipeCount; ++p)
-        if (boundary->last_readers[p]) readers[c][p] = Occurrence{r, s.count - 1, *boundary->last_readers[p]};
+      OutstandingAtRegionExit(query, SelectedCellAccess{}, [&](const auto& access, RegionOverlap) {
+        const Occurrence occurrence{r, s.count - 1, access.position};
+        if (access.write) {
+          writers[c] = occurrence;
+        } else {
+          readers[c][static_cast<size_t>(s.pipes[access.position])] = occurrence;
+        }
+        return true;
+      });
     }
   }
   result.State().crossing_generators.assign(crossings.begin(), crossings.end());
@@ -391,18 +404,37 @@ CompactSyncResult AnalyzeCompactSync(CompactSyncInput input, const std::string& 
   result.Diagnostics().composition_seconds = std::chrono::duration<double>(Clock::now() - reduced).count();
   return std::move(result).Publish();
 }
-bool CompactSyncView::Precedes(const Occurrence& a, bool sc, const Occurrence& b, bool tc) const {
-  if (State().hierarchy) return NumericalPrecedes(*this, a, sc, b, tc);
+namespace {
+bool PrecedesCompactEvents(const CompactSyncView& view, const Occurrence& a, bool sc, const Occurrence& b,
+                           bool tc) {
+  const auto& state = view.State();
+  if (state.hierarchy) return NumericalPrecedes(view, a, sc, b, tc);
   auto [ar, av, as] = a;
   auto [br, bv, bs] = b;
-  CHECK(ar < State().segments.size() && br < State().segments.size()) << "Invalid compact region";
+  CHECK(ar < state.segments.size() && br < state.segments.size()) << "Invalid compact region";
   // Validate coordinates even for a backwards query.
-  State().segments[ar].Precedes(av, as, sc, av, as, sc);
-  State().segments[br].Precedes(bv, bs, tc, bv, bs, tc);
-  if (ar == br) return State().segments[ar].Precedes(av, as, sc, bv, bs, tc);
+  state.segments[ar].Precedes(av, as, sc, av, as, sc);
+  state.segments[br].Precedes(bv, bs, tc, bv, bs, tc);
+  if (ar == br) return state.segments[ar].Precedes(av, as, sc, bv, bs, tc);
   if (ar > br) return false;
-  INTERNAL_CHECK(State().boundary_order) << "Missing original boundary order";
-  return State().boundary_order->Precedes(State().segments, a, sc, b, tc);
+  INTERNAL_CHECK(state.boundary_order) << "Missing original boundary order";
+  return state.boundary_order->Precedes(state.segments, a, sc, b, tc);
+}
+
+struct CompactCompletionBoundary {
+  const CompactSyncView& view;
+
+  bool ProvesCompletionBefore(const Occurrence& producer, const Occurrence& issue) const {
+    return PrecedesCompactEvents(view, producer, true, issue, false);
+  }
+};
+}  // namespace
+
+bool CompactSyncView::Precedes(const Occurrence& a, bool sc, const Occurrence& b, bool tc) const {
+  if (sc && !tc) {
+    return CompletionBeforeRegionIssue(CompactCompletionBoundary{*this}, a, b) == RegionCompletion::Proved;
+  }
+  return PrecedesCompactEvents(*this, a, sc, b, tc);
 }
 std::optional<std::vector<Crossing>> CompactSyncView::ExportCrossingDemands() const {
   return ExportNumericalCrossings(*this);

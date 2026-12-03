@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
+#include "src/backend/common/sync_resources.h"
 #include "src/ir/transforms/utils/peer_local_effects.h"
 #include "src/ir/transforms/utils/peer_local_plan.h"
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
@@ -717,7 +718,7 @@ FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& gr
       << "peer leaf is reachable outside this mixed dispatch";
   const auto nested = invocation.callees.find(fn->name_);
   CHECK(nested == invocation.callees.end() || nested->second.empty()) << "unqualified peer helper";
-  const auto transport = AnalyzePeerTransportEffects(fn);
+  const auto transport = AnalyzePeerTransportEffects(fn, gm.SelectedTarget());
   CHECK(transport.unavailable.empty()) << transport.unavailable;
   // The placed workspace and its separation from ordinary GM are required to
   // describe this endpoint's hidden FIFO accesses, independently of its peer.
@@ -725,7 +726,7 @@ FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& gr
   const auto storage = ValidateWorkspace(layout, group, transport.pipes);
   CHECK(storage.empty()) << storage;
   if (fn->ir_stage_ == FunctionIRStage::Functional) {
-    const auto borrow = AnalyzePeerBorrowUses(fn, transport);
+    const auto borrow = AnalyzePeerBorrowUses(fn, transport, gm.SelectedTarget());
     CHECK(borrow.unavailable.empty()) << borrow.unavailable;
   }
 
@@ -754,7 +755,7 @@ FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& gr
   }
   const auto parameters = invocation.parameters.find(fn->name_);
   auto local = ImportPeerLocalEffects(
-      fn, transport, "a2a3",
+      fn, transport, *gm.SelectedTarget(),
       parameters == invocation.parameters.end() ? SyncParameterBounds{} : parameters->second, coordinates);
   std::set<size_t> touched;
   for (const auto index : local.gm.formals) {
@@ -847,7 +848,9 @@ void ProjectAuthoredRoundTrip(const std::vector<AuthoredGMEndpoint>& protocols,
 std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
                                                   const SyncInvocationEvidence& invocation,
                                                   InvocationGmEvidence& gm, bool disjoint_gm,
-                                                  const std::set<int>& empty_exclusive_banks) {
+                                                  const std::set<int>& empty_exclusive_banks,
+                                                  const ExactPeerRegionPlanner& plan_exact,
+                                                  bool allow_conservative) {
   CHECK(!dispatch.has_fifo) << "Combined authored GM and managed FIFO synchronization is unqualified";
   const auto positions = IndexFormals(dispatch.group);
   std::vector<PeerLocalEffects> endpoints;
@@ -875,7 +878,7 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
     const auto parameters = invocation.parameters.find(fn->name_);
     const AuthoredGmCuts cuts{protocol.acquire.get()};
     auto local = ImportPeerLocalEffects(
-        fn, {}, "a2a3",
+        fn, {}, *gm.SelectedTarget(),
         parameters == invocation.parameters.end() ? SyncParameterBounds{} : parameters->second, std::nullopt,
         &cuts);
     for (size_t i = 0; i < phases.size(); ++i) {
@@ -896,9 +899,36 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
   for (size_t index = 0; index < endpoints.size(); ++index) {
     auto& endpoint = endpoints[index];
     for (const auto& phase : endpoint.gm_phases) {
-      RemapGmPartition(dispatch.endpoints[index], positions, partition, phase.formals,
+      RemapGmPartition(dispatch.endpoints[index], positions, partition.conservative, phase.formals,
                        endpoint.structured->gm_domains);
     }
+  }
+  std::string refusal = "original authored cuts do not enclose one verified exact local region per endpoint";
+  if (plan_exact) {
+    try {
+      const auto launch = gm.AuthoredLaunch(dispatch.group);
+      for (size_t index = 0; index < endpoints.size(); ++index) {
+        const auto& endpoint = endpoints[index];
+        std::map<size_t, size_t> formals;
+        for (const auto& phase : endpoint.gm_phases) {
+          for (const auto formal : phase.formals) {
+            formals.emplace(formal, MapAuthoredFormal(dispatch.endpoints[index], positions, formal));
+          }
+        }
+        const auto local_gm = partition.exact.ProjectToLocalFormals(endpoint.structured->owner, formals);
+        const auto physical =
+            TryRealizeExactPeerRegion(endpoint, protocols[index].workspace, launch, local_gm, plan_exact);
+        if (!physical) break;
+        decisions.push_back({physical, {}});
+      }
+      if (decisions.size() == endpoints.size()) return decisions;
+    } catch (const ValueError& error) {
+      refusal = error.what();
+    }
+    decisions.clear();
+  }
+  CHECK(allow_conservative) << "Authored GM exact local composition refused: " << refusal;
+  for (const auto& endpoint : endpoints) {
     decisions.push_back({RealizePeerLocalPlan(endpoint), {}});
   }
   return decisions;
@@ -908,7 +938,10 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
 
 std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
                                                   const SyncInvocationEvidence& invocation,
-                                                  InvocationGmEvidence& gm) {
+                                                  InvocationGmEvidence& gm,
+                                                  const ExactPeerRegionPlanner& plan_exact,
+                                                  bool allow_conservative) {
+  INTERNAL_CHECK(gm.SelectedTarget()) << "Peer synchronization requires a selected backend";
   const auto dispatches = CollectPeerDispatches(program);
   std::vector<PeerLocalDecision> decisions;
   if (dispatches.empty()) return decisions;
@@ -916,6 +949,7 @@ std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
   const auto* context = PassContext::Current();
   const bool disjoint_gm = context && context->GetAutoSyncDisjointGM();
   for (const auto& dispatch : dispatches) {
+    if (!dispatch.authored_gm && !allow_conservative) continue;
     if (dispatch.endpoints.empty()) {
       for (const auto& fn : dispatch.functions)
         decisions.push_back({fn, "mixed emission unit requires one unconditional call to each peer"});
@@ -940,7 +974,8 @@ std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
       try {
         // Setting the FFTS control address does not initialize its semaphore
         // counters. The persistent runtime currently exports no bank epoch.
-        auto plans = PlanAuthoredGMUnit(dispatch, invocation, gm, disjoint_gm, {});
+        auto plans = PlanAuthoredGMUnit(dispatch, invocation, gm, disjoint_gm, {}, plan_exact,
+                                        allow_conservative);
         decisions.insert(decisions.end(), plans.begin(), plans.end());
       } catch (const ValueError& error) {
         for (const auto& endpoint : dispatch.endpoints) {
@@ -987,8 +1022,10 @@ std::map<std::string, FunctionPtr> TestAuthoredRoundTripPlan(const ProgramPtr& p
   CHECK(dispatches.size() == 1 && dispatches[0].endpoints.size() == 2 && dispatches[0].authored_gm)
       << "The epoch test requires one paired authored GM unit";
   const auto invocation = CollectSyncInvocationEvidence(program);
-  InvocationGmEvidence gm(program, invocation);
-  const auto plans = PlanAuthoredGMUnit(dispatches[0], invocation, gm, false, empty_exclusive_banks);
+  const auto* target = backend::FindBackendForPtoTarget("a2a3");
+  INTERNAL_CHECK(target) << "The authored round-trip fixture requires an A2/A3 backend";
+  InvocationGmEvidence gm(program, invocation, target);
+  const auto plans = PlanAuthoredGMUnit(dispatches[0], invocation, gm, false, empty_exclusive_banks, {}, true);
   std::map<std::string, FunctionPtr> result;
   for (const auto& plan : plans) result.emplace(plan.function->name_, plan.function);
   return result;

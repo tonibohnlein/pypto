@@ -20,6 +20,7 @@ from .sync_matmul_cases import capture
 from .sync_matmul_oracle import hardware_reference, validate
 from .sync_physical_oracle import PhysicalExecution, checked_payload_calls
 from .sync_prefill_cases import capture_prefill
+from .test_autosync_switch import clone
 from .test_nested_sync_repetition import BOUNDS, caller_program, nested_fixture, resident_pipeline_tree
 from .test_scoped_logical_sync import dynamic_collective
 from .test_scoped_token_families import Uses
@@ -674,7 +675,8 @@ def test_visit_owned_launch_output_keeps_scope_and_separation_refusals(kind):
 
 
 @pytest.mark.parametrize("blocks", [8, 10])
-def test_launch_count_stride_uses_all_caller_evidence(blocks):
+@pytest.mark.parametrize("via_graph", [False, True], ids=["direct", "graph"])
+def test_launch_count_stride_uses_all_caller_evidence(blocks, via_graph):
     original, _ = block_resident(blocks=blocks, stop=blocks - 1, step=blocks)
 
     class RuntimeStep(ir.IRMutator):
@@ -694,6 +696,9 @@ def test_launch_count_stride_uses_all_caller_evidence(blocks):
 
     dynamic = RuntimeStep().visit_function(original)
     program = callers(dynamic, blocks=blocks)
+    if via_graph:
+        graph = clone(program["main"], name="graph", kind=ir.FunctionType.Graph)
+        program = ir.Program([dynamic, program["launch"], graph], "GraphLaunch", dynamic.span)
     snapshot = ir.serialize(program)
     logical = apply(passes.insert_sync, program)
     physical = apply(passes.lower_sync, logical)
@@ -713,6 +718,23 @@ def test_launch_count_stride_uses_all_caller_evidence(blocks):
     # into the loop step. This requires equality of the launch counts.
     with pytest.raises(ValueError, match="launch count"):
         apply(passes.lower_sync, callers(archived, blocks=blocks - 1))
+    if via_graph:
+        class ChangeWidth(ir.IRMutator):
+            def visit_call(self, op):
+                if op.op.name == "launch":
+                    width = ir.ConstInt(blocks + 1, ir.DataType.INDEX, op.span)
+                    return ir.set_call_attrs(op, {"core_num": width})
+                return super().visit_call(op)
+
+        other = clone(ChangeWidth().visit_function(graph), name="other_caller")
+        conflicting = ir.Program(
+            [dynamic, program["launch"], graph, other], "ConflictingWidths", dynamic.span
+        )
+        evidence = testing.sync_invocation_evidence(conflicting)
+        assert evidence["block_counts"][dynamic.name] == (blocks, blocks + 1)
+        rebound = ir.Program([archived, program["launch"], graph, other], "ReboundWidths", dynamic.span)
+        with pytest.raises(ValueError, match="launch count"):
+            apply(passes.lower_sync, rebound)
     unbound = ir.Program([dynamic], "NoCaller", dynamic.span)
     with pytest.raises(ValueError, match="caller range|constant|step|loop"):
         apply(passes.insert_sync, unbound)

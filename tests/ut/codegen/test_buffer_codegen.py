@@ -12,7 +12,7 @@ import re
 from typing import Any
 
 import pytest
-from pypto import DataType, ir, passes
+from pypto import DataType, backend, ir, passes
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _generate_arg_unpacking, _generate_kernel_wrapper, _run_ptoas
@@ -66,6 +66,48 @@ def _program(stmts, params=(), ir_stage=ir.FunctionIRStage.Functional, *, func_t
 
 def _emit(program, flag=True):
     return codegen.PTOCodegen().generate(program, emit_tile_addr=flag, emit_source_loc=False)
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "process_default", "target"),
+    [
+        (BackendType.Ascend910, BackendType.Ascend950, "a2a3"),
+        (BackendType.Ascend950, BackendType.Ascend910, "a5"),
+    ],
+    indirect=["ascend_backend"],
+)
+@pytest.mark.parametrize("stage", [ir.FunctionIRStage.Buffer, ir.FunctionIRStage.Functional])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_authored_pipeline_flags_use_codegen_targets_event_bank(
+    ascend_backend, process_default, target, stage, dynamic
+):
+    def program(event_id):
+        flags = []
+        for name in ("system.set_flag", "system.wait_flag"):
+            attrs = {"src_pipe": ir.PipeType.V, "dst_pipe": ir.PipeType.S}
+            args = [_int(event_id)] if dynamic else []
+            if not dynamic:
+                attrs["event_id"] = event_id
+            flag = ir.Call(ir.get_op(name), args, attrs, None, ir.UnknownType(), SPAN)
+            flags.append(ir.EvalStmt(flag, SPAN))
+        return _program(flags, ir_stage=stage, func_type=ir.FunctionType.AIV)
+
+    assert backend.get_backend_type() == ascend_backend
+    selected = codegen.PTOCodegen()
+    backend.reset_for_testing()
+    backend.set_backend_type(process_default)
+    # ID7 is reserved for automatic V -> S allocation and legal for authored flags.
+    valid = selected.generate(program(7))
+    suffix = "_dyn" if dynamic else '["PIPE_V", "PIPE_S", "EVENT_ID7"]'
+    assert f"pto.set_flag{suffix}" in valid
+    assert f"pto.wait_flag{suffix}" in valid
+    # The A5 buffer-credit bank's higher IDs cannot be used by a pipeline flag.
+    for invalid in (8, 31):
+        with pytest.raises(
+            ValueError, match=f"event_id {invalid} .*pipeline event bank for target '{target}'"
+        ):
+            selected.generate(program(invalid))
+    assert backend.get_backend_type() == process_default
 
 
 def _allocations(text):

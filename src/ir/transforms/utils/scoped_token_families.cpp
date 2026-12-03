@@ -39,6 +39,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "src/ir/transforms/utils/structured_token_cuts.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
 
@@ -89,6 +90,7 @@ struct Cursor {
   std::vector<Wait> pending;
   YieldStmtPtr yield;
   bool returned = false;
+  bool crossed_scalar = false;
 };
 ExprPtr PureYield(StmtPtr body) {
   while (auto sequence = As<SeqStmts>(body)) {
@@ -102,7 +104,7 @@ class Parser {
  public:
   Parser(const FunctionPtr& function, const CompactSyncInput& input,
          const std::map<const ForStmt*, ForStmtPtr>& stripped, ScopedTokenWork& work)
-      : function_(function), input_(input), work_(work) {
+      : function_(function), input_(input), work_(work), readiness_(input.owner) {
     CHECK(input.region_tree) << "Scoped token interpretation requires an original region tree";
     for (size_t r = 0; r < input.segments.size(); ++r) {
       const auto& segment = input.segments[r];
@@ -144,6 +146,7 @@ class Parser {
   ExprPtr block_;
   const CompactSyncInput& input_;
   ScopedTokenWork& work_;
+  StructuredTokenReadiness readiness_;
   std::map<const Call*, Site> sites_;
   std::map<const ForStmt*, SyncLoopFrame> frames_;
   std::map<const Var*, const ForStmt*> variables_;
@@ -217,17 +220,23 @@ class Parser {
   }
   // Guards denote exact rectangular domains, not an enclosure of arbitrary
   // Boolean control. Every variable must be an active original frame.
-  std::pair<const ForStmt*, int64_t> Coordinate(const ExprPtr& condition) const {
+  std::pair<const ForStmt*, TokenVisitInterval> Coordinate(const ExprPtr& condition) const {
     const auto binary = As<BinaryExpr>(condition);
-    const auto var = binary ? AsVarLike(binary->left_) : nullptr;
-    const auto found = var ? variables_.find(var.get()) : variables_.end();
-    CHECK(binary && found != variables_.end() && active_frames_.count(found->second))
+    CHECK(binary) << "Scoped token guard requires a comparison";
+    const auto left = AsVarLike(binary->left_);
+    const auto right = AsVarLike(binary->right_);
+    auto found = variables_.find(left.get());
+    if (found == variables_.end()) {
+      found = variables_.find(right.get());
+    }
+    CHECK(found != variables_.end() && active_frames_.count(found->second))
         << "Scoped token guard requires an active original coordinate";
     const auto& frame = frames_.at(found->second);
+    const auto comparison = MatchTokenCoordinateComparison(condition, frame.loop->loop_var_);
+    CHECK(comparison) << "Scoped token guard is not an exact supported interval";
+    const auto& threshold = comparison->threshold;
+    __int128 delta = 0;
     if (frame.start_expression && !As<ConstInt>(frame.start_expression)) {
-      const auto& threshold = binary->right_;
-      CHECK(structural_equal(threshold->GetType(), frame.loop->loop_var_->GetType(), false))
-          << "Scoped token symbolic threshold changes its original coordinate type";
       int64_t offset = 0;
       if (!structural_equal(threshold, frame.start_expression, false)) {
         const auto sum = As<Add>(threshold);
@@ -243,18 +252,18 @@ class Parser {
       }
       // Include the one-past threshold used by half-open guards. Fresh import
       // proves the post-loop increment, not merely the last payload coordinate,
-      // in the original type for every caller. Guard also forms digit+1 below.
-      CHECK(offset >= 0 && offset % frame.step == 0 && offset / frame.step <= frame.count &&
-            offset / frame.step < std::numeric_limits<int64_t>::max())
+      // in the original type for every caller.
+      CHECK(offset >= 0 && offset % frame.step == 0 && offset / frame.step <= frame.count)
           << "Scoped token symbolic guard is outside its original visit lattice";
-      return {found->second, offset / frame.step};
+      delta = offset;
+    } else {
+      const auto constant = As<ConstInt>(threshold);
+      CHECK(constant) << "Scoped token guard requires a constant original coordinate";
+      delta = __int128(constant->value_) - frame.start;
     }
-    const auto constant = As<ConstInt>(binary->right_);
-    CHECK(constant) << "Scoped token guard requires a constant original coordinate";
-    const __int128 delta = __int128(constant->value_) - frame.start;
-    CHECK(delta >= 0 && delta % frame.step == 0 && delta / frame.step < std::numeric_limits<int64_t>::max())
-        << "Scoped token guard has an unavailable normalized coordinate";
-    return {found->second, static_cast<int64_t>(delta / frame.step)};
+    const auto visits = TokenComparisonVisits(comparison->kind, delta, frame.step, frame.count);
+    CHECK(visits) << "Scoped token guard is not an exact supported interval";
+    return {found->second, *visits};
   }
   // Only the original dominating launch value may qualify invocation guards.
   // A guard varying inside the complete case interval remains unproved.
@@ -331,15 +340,8 @@ class Parser {
           continue;
         }
       }
-      const auto [frame, digit] = Coordinate(expression);
-      if (As<Eq>(expression))
-        Intersect(domain, frame, {digit, digit + 1});
-      else if (As<Gt>(expression))
-        Intersect(domain, frame, {digit + 1, frames_.at(frame).count});
-      else if (As<Lt>(expression))
-        Intersect(domain, frame, {0, digit});
-      else
-        CHECK(false) << "Scoped token guard is not an exact supported interval";
+      const auto [frame, visits] = Coordinate(expression);
+      Intersect(domain, frame, {visits.first, visits.second});
     }
     return enabled;
   }
@@ -360,6 +362,9 @@ class Parser {
     CHECK(IsOp(call, "sync.wait")) << "Conditional scoped token statement is not a wait";
     ++work_.waits_inspected;
     if (!enabled) ++work_.inactive_waits;
+    if (cursor.pending.empty()) {
+      cursor.crossed_scalar = false;
+    }
     if (enabled)
       cursor.pending.push_back({call->args_.at(0), RequireSyncPipeKwarg(call, "dst_pipe"), domain});
     cursor.last.reset();
@@ -396,6 +401,9 @@ class Parser {
     const auto payload = sites_.find(call.get());
     if (payload != sites_.end()) {
       CheckScope(payload->second);
+      if (!cursor.pending.empty() && cursor.crossed_scalar) {
+        readiness_.RequireReady();
+      }
       for (const auto& wait : cursor.pending) {
         const auto [r, s] = payload->second;
         CHECK(wait.pipe == input_.segments[r].sites[s].pipe) << "Scoped wait is not at its destination cut";
@@ -403,6 +411,7 @@ class Parser {
       }
       cursor.pending.clear();
       cursor.last = payload->second;
+      cursor.crossed_scalar = false;
       return;
     }
     if (auto eval = As<EvalStmt>(statement)) {
@@ -448,6 +457,18 @@ class Parser {
     }
     if (auto assign = As<AssignStmt>(statement)) {
       if (!As<SyncTokenType>(assign->var_->GetType())) {
+        const bool non_scalar_record =
+            cursor.last &&
+            input_.segments[cursor.last->first].sites[cursor.last->second].pipe != PipeType::S;
+        const bool non_scalar_waits =
+            !cursor.pending.empty() && std::all_of(cursor.pending.begin(), cursor.pending.end(),
+                                                   [](const Wait& wait) {
+                                                     return ScalarIndependentTokenWait(wait.token, wait.pipe);
+                                                   });
+        if ((non_scalar_record || non_scalar_waits) && StructuredTokenReadiness::IsTransparent(assign)) {
+          cursor.crossed_scalar = true;
+          return;
+        }
         CHECK(cursor.pending.empty()) << "Scalar operation separates scoped wait and consumer";
         cursor.last.reset();
         return;
@@ -459,6 +480,9 @@ class Parser {
         const auto [r, s] = *cursor.last;
         CHECK(RequireSyncPipeKwarg(token, "pipe") == input_.segments[r].sites[s].pipe)
             << "Scoped record pipe mismatch";
+        if (cursor.crossed_scalar) {
+          readiness_.RequireReady();
+        }
         resolved_.emplace(assign->var_.get(), Current(*cursor.last));
       } else if (IsOp(token, "sync.completed")) {
         resolved_.emplace(assign->var_.get(), Pattern{});

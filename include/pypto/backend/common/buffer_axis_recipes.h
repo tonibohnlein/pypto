@@ -42,8 +42,6 @@ const std::vector<BufferAxisRecipe>& GetBufferAxisRecipes();
 const BufferAxisRecipe* FindLogicalBufferAxisRecipe(const std::string& name);
 const BufferAxisRecipe* FindBufferAxisRecipe(const std::string& name);
 bool SupportsLogicalBufferAxis(const BufferAxisRecipe& recipe, const ir::CallPtr& call);
-// Ordinary A2/A3 vector storage ends before the native scratch reservation.
-inline constexpr int64_t kA2A3OrdinaryVecBytes = 184 * 1024;
 int64_t A2A3RowBroadcastWorkspaceBytes(const ir::BufferTypePtr& carrier, const ir::BufferTypePtr& dst,
                                        bool explicit_workspace);
 void ValidateBufferAxisOperands(const BufferAxisRecipe& recipe, const std::vector<ir::ExprPtr>& args);

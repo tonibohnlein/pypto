@@ -29,6 +29,18 @@ struct Frontier {
 };
 }  // namespace
 
+void StorageBoundary::Observe(size_t occurrence, PipeType pipe, bool write) {
+  if (write) {
+    if (!first_writer) first_writer = occurrence;
+    last_writer = occurrence;
+    last_readers.fill(std::nullopt);
+  } else {
+    const auto lane = static_cast<size_t>(pipe);
+    if (!first_writer && !first_readers[lane]) first_readers[lane] = occurrence;
+    last_readers[lane] = occurrence;
+  }
+}
+
 FiniteSyncResult AnalyzeFiniteSync(const FiniteSyncInput& input) {
   FiniteSyncResult result;
   result.exact_accesses = input.exact_accesses;
@@ -69,7 +81,7 @@ FiniteSyncResult AnalyzeFiniteSync(const FiniteSyncInput& input) {
     for (const auto& [cell, writes] : accesses) {
       ++result.work.cell_visits;
       auto& frontier = frontiers.at(cell);
-      auto& boundary = result.storage.at(cell);
+      result.storage.at(cell).Observe(b, occurrence.pipe, writes);
       if (frontier.writer) {
         const auto a = *frontier.writer;
         if (!writes || input.occurrences[a].pipe != occurrence.pipe || !input.protects_storage ||
@@ -83,13 +95,8 @@ FiniteSyncResult AnalyzeFiniteSync(const FiniteSyncInput& input) {
         }
         frontier.readers.clear();
         frontier.writer = b;
-        if (!boundary.first_writer) boundary.first_writer = b;
-        boundary.last_writer = b;
-        boundary.last_readers.fill(std::nullopt);
       } else {
         frontier.readers.push_back(b);
-        if (!boundary.first_writer && !boundary.first_readers[pipe]) boundary.first_readers[pipe] = b;
-        boundary.last_readers[pipe] = b;
       }
     }
   }

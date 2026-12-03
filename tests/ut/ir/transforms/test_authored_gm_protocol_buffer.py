@@ -48,12 +48,16 @@ class AuthoredGM:
 """)
 
 
-def _lower(program, *, autosync=False):
+def _lower(program, *, autosync=False, via_graph=False):
+    runtime = (
+        passes.RuntimeKind.HOST_BUILD_GRAPH if via_graph else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+    )
     with passes.PassContext(
         [],
         enable_buffer_ir=True,
         memory_planner=passes.MemoryPlanner.PYPTO,
         enable_pypto_autosync=autosync,
+        runtime=runtime,
         autosync_policy="conservative_prefix",
     ):
         return PassManager(ir.OptimizationStrategy.Default).run_passes(program)
@@ -105,6 +109,7 @@ def _mixed_program(
     consume_latest=False,
     cube_preload=False,
     dma_launches=None,
+    via_graph=False,
 ):
     vec_actual = {"fresh": "vec_scratch", "different_formal": "vec_out", "same_formal": "table"}[writer]
     publication = (
@@ -134,7 +139,8 @@ def _mixed_program(
 value = pl.load(data, [0, 0], [1, 8], target_memory=pl.Mem.Vec)
 pl.tile.write(value, [0, 0], item)
 return pl.store(value, [0, 0], out)"""
-        launches = f"self.unit(workspace, x, table, data, cube_scratch, {vec_actual})"
+        entry = "graph" if via_graph else "unit"
+        launches = f"self.{entry}(workspace, x, table, data, cube_scratch, {vec_actual})"
     else:
         # Keep value live across the second load so both use distinct UB bytes.
         vec_work = """value = pl.load(data, [0, 0], [1, 8], target_memory=pl.Mem.Vec)
@@ -146,6 +152,17 @@ return pl.store(total, [0, 0], out)"""
     cube_loads = (
         "lhs = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)\n"
         "        rhs = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)"
+    )
+    graph = (
+        """
+    @pl.function(type=pl.FunctionType.Graph)
+    def graph(self, workspace: pl.Tensor[[256], pl.INT64], x: pl.Tensor[[16, 16], pl.BF16],
+              table: pl.InOut[pl.Tensor[[1, 8], pl.INT32]], data: pl.Tensor[[1, 8], pl.INT32],
+              cube_out: pl.Out[pl.Tensor[[16, 16], pl.FP32]], vec_out: pl.Out[pl.Tensor[[1, 8], pl.INT32]]):
+        self.unit(workspace, x, table, data, cube_out, vec_out)
+"""
+        if via_graph
+        else ""
     )
     return pl.parse_program(f"""
 @pl.program
@@ -189,7 +206,7 @@ class AuthoredMixedGM:
         self.cube(workspace, x, cube_out)
         self.vec(workspace, table, data, vec_out)
 
-    @pl.function(type=pl.FunctionType.Orchestration)
+{graph}    @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, x: pl.Tensor[[16, 16], pl.BF16], table: pl.InOut[pl.Tensor[[1, 8], pl.INT32]],
              data: pl.Tensor[[1, 8], pl.INT32], vec_out: pl.Out[pl.Tensor[[1, 8], pl.INT32]]):
         workspace = pl.create_tensor([256], dtype=pl.INT64)
@@ -210,8 +227,11 @@ class AuthoredMixedGM:
         ({"rendezvous": "pass"}, "publication seam"),
     ],
 )
-def test_authored_gm_pair_requires_original_publication_and_readonly_storage(options, reason):
-    lowered = _lower(_mixed_program(**options), autosync=True)
+@pytest.mark.parametrize("via_graph", [False, True], ids=["direct", "graph"])
+def test_authored_gm_pair_requires_original_publication_and_readonly_storage(options, reason, via_graph):
+    lowered = _lower(_mixed_program(**options, via_graph=via_graph), autosync=True, via_graph=via_graph)
+    if via_graph:
+        assert lowered["graph"].func_type == ir.FunctionType.Graph
     leaves: list[ir.Function] = []
     for name in ("cube", "vec"):
         leaf = lowered.get_function(name)
@@ -234,8 +254,8 @@ def test_authored_gm_pair_requires_original_publication_and_readonly_storage(opt
 class _AuthoredCommands(ClosedCommands):
     """Replay local storage and event lifetimes while recording authored cuts."""
 
-    def __init__(self, function, *, scalar_memory=None, model_fence=False):
-        super().__init__(function, {}, range(6), scalar_memory=scalar_memory)
+    def __init__(self, function, *, scalar_memory=None, model_fence=False, tensor_bases=None):
+        super().__init__(function, {}, range(6), tensor_bases=tensor_bases, scalar_memory=scalar_memory)
         self.authored = []
         self.local_flags = []
         self.model_fence = model_fence
@@ -380,6 +400,181 @@ def test_ordinary_and_mixed_endpoints_cover_identical_placed_accesses(endpoint):
         assert actual.payloads == before.payloads
         assert obligations <= order
         assert actual.authored == (before.authored if candidate is pair else [])
+
+
+def _event_boundary_mixed_program(events, *, interleaved=False, launches=(), gm_alias_control=None):
+    # The authored workspace is a nontrailing formal in the mixed ABI.
+    publish = "\n".join(
+        f"pl.system.sync_set({n}, pipe=pl.PipeType.FIX, ffts_mode=2, core_type=pl.KernelType.AIC)"
+        for n in range(1, events + 1)
+    )
+    acquire = "\n".join(
+        f"pl.system.sync_wait({n}, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)"
+        for n in range(1, events + 1)
+    )
+    row = "pl.tile.get_block_idx() * 16" if launches else "0"
+    input_row = "pl.tile.get_block_num() * 16" if launches else "0"
+    load = "x = pl.load(product, [row, 0], [16, 16], target_memory=pl.Mem.Vec)"
+    dispatch = "self.unit(workspace, a, product, bias, out)"
+    wrapper = ""
+    if launches:
+        wrapper = """
+    @pl.function(type=pl.FunctionType.Spmd)
+    def grid(self, workspace: pl.Tensor[[256], pl.INT64], a: pl.Tensor[[64, 16], pl.BF16],
+             product: pl.InOut[pl.Tensor[[64, 16], pl.FP32]], bias: pl.Tensor[[64, 16], pl.FP32],
+             out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
+        return self.unit(workspace, a, product, bias, out)
+"""
+        dispatch = "\n".join(
+            f"""workspace = pl.create_tensor([256], dtype=pl.INT64)
+product = pl.create_tensor([64, 16], dtype=pl.FP32)
+out = pl.create_tensor([64, 16], dtype=pl.FP32)
+with pl.manual_scope():
+    out, _ = pl.spmd_submit(self.grid, workspace, a, product, bias, out, core_num={count})"""
+            for count in launches
+        )
+    else:
+        dispatch = (
+            """workspace = pl.create_tensor([256], dtype=pl.INT64)
+product = pl.create_tensor([64, 16], dtype=pl.FP32)
+out = pl.create_tensor([64, 16], dtype=pl.FP32)
+"""
+            + dispatch
+        )
+        if gm_alias_control:
+            dispatch += """
+workspace = pl.create_tensor([256], dtype=pl.INT64)
+product = pl.create_tensor([64, 16], dtype=pl.FP32)
+out = pl.create_tensor([64, 16], dtype=pl.FP32)
+self.unit(workspace, a, product, out, out)"""
+    early_store = "pl.store(x, [row, 0], out)" if gm_alias_control is not None else ""
+    vec = "\n".join((load, acquire) if interleaved else (acquire, load))
+    return pl.parse_program(f"""
+@pl.program
+class EventBoundaryMixed:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, workspace: pl.Tensor[[256], pl.INT64], a: pl.Tensor[[64, 16], pl.BF16],
+             product: pl.InOut[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
+        pl.system.set_ffts(workspace)
+        row = {row}
+        input_row = {input_row}
+        lhs = pl.load(a, [input_row, 0], [16, 16], target_memory=pl.Mem.Mat)
+        rhs = pl.load(a, [input_row, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(lhs, target_memory=pl.Mem.Left)
+        right = pl.move(rhs, target_memory=pl.Mem.Right)
+        acc = pl.matmul(left, right)
+        result = pl.store(acc, [row, 0], product)
+{indent(publish, "        ")}
+        return result
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vec(self, product: pl.Tensor[[64, 16], pl.FP32], workspace: pl.Tensor[[256], pl.INT64],
+            bias: pl.Tensor[[64, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
+        pl.system.set_ffts(workspace)
+        row = {row}
+{indent(vec, "        ")}
+        {early_store}
+        y = pl.load(bias, [row, 0], [16, 16], target_memory=pl.Mem.Vec)
+        return pl.store(pl.add(x, y), [row, 0], out)
+
+    @pl.function(type=pl.FunctionType.Group)
+    def unit(self, workspace: pl.Tensor[[256], pl.INT64], a: pl.Tensor[[64, 16], pl.BF16],
+             product: pl.InOut[pl.Tensor[[64, 16], pl.FP32]], bias: pl.Tensor[[64, 16], pl.FP32],
+             out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
+        self.cube(workspace, a, product)
+        return self.vec(product, workspace, bias, out)
+
+{wrapper}    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[64, 16], pl.BF16], bias: pl.Tensor[[64, 16], pl.FP32]):
+{indent(dispatch, "        ")}
+""")
+
+
+@pytest.mark.parametrize("events,interleaved", [(1, False), (2, False), (0, False), (1, True)])
+def test_exact_authored_boundary_composition_preserves_original_mixed_unit(events, interleaved):
+    placed = _lower(_event_boundary_mixed_program(events, interleaved=interleaved))
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="exact",
+    ):
+        candidate = passes.realize_sync()(placed)
+    for endpoint in ("cube", "vec"):
+        original = placed.get_function(endpoint)
+        realized = candidate.get_function(endpoint)
+        assert original.ir_stage == ir.FunctionIRStage.Buffer
+        assert realized.param_directions == original.param_directions
+        assert all(a.same_as(b) for a, b in zip(realized.params, original.params, strict=True))
+        if events and not interleaved:
+            assert realized.attrs["pypto_autosync"] and realized.attrs["autosync_whole_module"]
+            assert realized.attrs["autosync_access_precision"] == "exact_local_demands"
+            before = _AuthoredCommands(original)
+            before.run()
+            after = _AuthoredCommands(realized)
+            order = after.run()
+            assert after.payloads == before.payloads
+            assert len(after.authored) == events + 1
+            assert after.authored == before.authored
+            assert after.local_flags
+            for i, (_, _, reads, writes) in enumerate(before.payloads):
+                for j, (_, _, earlier_reads, earlier_writes) in enumerate(before.payloads[:i]):
+                    if earlier_writes & (reads | writes) or earlier_reads & writes:
+                        assert (("payload", j, "C"), ("payload", i, "I")) in order
+        else:
+            assert not realized.attrs["pypto_autosync"]
+            ir.assert_structural_equal(original.body, realized.body)
+
+
+@pytest.mark.parametrize("launches", [(2,), (1, 2)])
+def test_mixed_exact_launch_count_is_valid_for_every_group_caller(launches):
+    placed = _lower(_event_boundary_mixed_program(1, launches=launches))
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="exact",
+    ):
+        candidate = passes.realize_sync()(placed)
+    for endpoint in ("cube", "vec"):
+        assert candidate.get_function(endpoint).attrs["pypto_autosync"]
+    # The wider worker-index interval is still usable in both launches.
+    # Coordinate-valued load offsets must use the original width query.
+    cube = candidate.get_function("cube")
+    assert ('"buffer.get_block_num"' in ir.python_print(cube)) == (len(launches) > 1)
+
+
+@pytest.mark.parametrize("may_alias", [False, True])
+def test_second_mixed_caller_retains_gm_hazard_between_distinct_formals(may_alias):
+    placed = _lower(_event_boundary_mixed_program(1, gm_alias_control=may_alias))
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="exact",
+        autosync_disjoint_gm=True,
+    ):
+        candidate = passes.realize_sync()(placed)
+    vec = candidate.get_function("vec")
+    assert vec.attrs["pypto_autosync"], vec.attrs
+    original = placed.get_function("vec")
+    bases = {
+        i: 65536
+        for i, param in enumerate(original.params)
+        if may_alias and param.name_hint.startswith(("bias__", "out__"))
+    }
+    before = _AuthoredCommands(original, tensor_bases=bases)
+    after = _AuthoredCommands(vec, tensor_bases=bases)
+    before.run()
+    after.run()
+    assert before.payloads == after.payloads
+    first_store, later_load = before.payloads[1:3]
+    assert bool(first_store[3] & later_load[2]) == may_alias
+    assert ((("payload", 1, "C"), ("payload", 2, "I")) in after.order) == may_alias
 
 
 @pytest.mark.parametrize("preload", [True, False])

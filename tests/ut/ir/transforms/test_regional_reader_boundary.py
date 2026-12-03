@@ -17,14 +17,18 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 
 from .sync_closed_command_oracle import ClosedCommands, opname
+from .test_authored_gm_protocol_buffer import _event_boundary_mixed_program, _lower
 from .test_conservative_sync_storage import fixture
+from .test_finite_sync_analysis import closure
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 OPTIONS = dict(enable_pypto_autosync=True, autosync_policy="conservative_prefix", autosync_disjoint_gm=True)
 
 
-def family(*, incoming_arm=True, alias=False, unsupported=False, gm_conflict=False, sibling=False):
+def family(
+    *, incoming_arm=True, alias=False, unsupported=False, gm_conflict=False, sibling=False, two_readers=False
+):
     original = fixture((0, 128, 0 if alias else 64))
     span = original.span
     definitions = original.body.stmts[:3]
@@ -65,10 +69,21 @@ def family(*, incoming_arm=True, alias=False, unsupported=False, gm_conflict=Fal
         first = payload("buffer.store", [x, *store.expr.args[1:]])
         last = payload("buffer.store", [x, *store.expr.args[1:]])
         tail = payload("buffer.store", [y, *store.expr.args[1:3], original.params[0]])
-    child = loop(inner, outer, [when(ir.And(enabled, activation, boolean, span), last), tail])
+    condition = ir.And(enabled, activation, boolean, span)
+    if two_readers:
+        # Only the first two issues in the taken arm read x. Work on y
+        # follows them on either arm and continues across the child exit.
+        independent = payload("buffer.abs", [y, y])
+        alternative = payload("buffer.abs", [y, y])
+        guarded = ir.IfStmt(condition, ir.SeqStmts([first, last, independent], span), alternative, [], span)
+        first = payload("buffer.abs", [x, z])
+        tail = payload("buffer.abs", [y, y])
+    else:
+        guarded = when(condition, last)
+    child = loop(inner, outer, [guarded, tail])
     overwrite = payload("buffer.load", list(load_x.expr.args))
     body = [*definitions, load_x]
-    if gm_conflict:
+    if gm_conflict or two_readers:
         body.append(load_y)
     body.append(loop(outer, repeat, [*([when(incoming, first)] if incoming_arm else []), child, overwrite]))
     if sibling:
@@ -106,6 +121,18 @@ class FlagCuts(ClosedCommands):
     def __init__(self, function, parameters):
         super().__init__(function, parameters, range(8))
         self.flag_cuts = []
+        self.authored = []
+
+    def evaluate(self, statement, env):
+        call = statement.expr
+        if isinstance(call, ir.Call) and call.op.name in {
+            opname("system.set_ffts"),
+            opname("system.sync_wait"),
+            opname("system.sync_set"),
+        }:
+            self.authored.append((call, len(self.payloads)))
+            return
+        super().evaluate(statement, env)
 
     def physical(self, call):
         if call.op.name in (opname("system.set_flag"), opname("system.wait_flag")):
@@ -117,11 +144,15 @@ class FlagCuts(ClosedCommands):
 
 
 def replay(original, physical, parameters):
-    baseline = ClosedCommands(original, parameters, range(8))
+    baseline = FlagCuts(original, parameters)
     baseline.run()
     result = FlagCuts(physical, parameters)
     order = result.run()
     assert baseline.payloads == result.payloads
+    assert len(baseline.authored) == len(result.authored)
+    for (before, before_cut), (after, after_cut) in zip(baseline.authored, result.authored, strict=True):
+        assert before_cut == after_cut
+        assert before.same_as(after)
     assert baseline.descriptors == result.descriptors
     for a, b in combinations(range(len(result.payloads)), 2):
         _, _, ar, aw = result.payloads[a]
@@ -183,6 +214,187 @@ def test_regional_reader_selects_the_last_taken_visit_and_keeps_entry_identity(i
         assert cursor + (2 if sibling else 0) == len(result.payloads)
 
 
+def test_shared_reader_transfer_keeps_both_reads_when_the_last_visit_skips_the_slot():
+    original = family(incoming_arm=False, two_readers=True)
+    staged, lowered, fused, report = compile_family(original)
+    assert report["attempts"][-1]["candidate"] == "regional last reader", report["attempts"]
+    ir.assert_structural_equal(lowered, fused)
+    with passes.PassContext([], **OPTIONS):
+        physical = testing.lower_sync_schedule(staged, complete_invocation=True)
+    receipt = next(
+        row
+        for row in physical["physical_cases"][0]["allocation_attempts"]
+        if row["status"] == "regional_reader_boundary"
+        and row["direction"] == (ir.PipeType.V, ir.PipeType.MTE2)
+    )
+    allocated = int(receipt["reason"].split()[-1])
+    for repeats, enabled in [(0, True), (1, True), (2, True), (3, True), (6, True), (6, False)]:
+        actual = replay(original, fused, {3: repeats, 4: enabled, 5: False})
+        expected = []
+        cursor = 2
+        for outer in range(repeats):
+            reads = ()
+            for visit in range(outer):
+                if enabled and visit % 2 == 0:
+                    reads = (cursor, cursor + 1)
+                    cursor += 2
+                cursor += 2  # One issue on the selected arm and one outside it.
+            if reads:
+                for read in reads:
+                    assert (("payload", read, "C"), ("payload", cursor, "I")) in actual.order
+                disjoint_reader = actual.payloads[cursor - 1]
+                assert disjoint_reader[2]
+                assert not (disjoint_reader[2] & actual.payloads[cursor][3])
+                assert (("payload", cursor - 1, "C"), ("payload", cursor, "I")) not in actual.order
+                expected.extend(
+                    [(opname("system.set_flag"), reads[-1] + 1), (opname("system.wait_flag"), cursor)]
+                )
+            cursor += 1
+        assert [
+            (op, cut)
+            for op, src, dst, flag, cut in actual.flag_cuts
+            if (src, dst, flag) == (int(ir.PipeType.V), int(ir.PipeType.MTE2), allocated)
+        ] == expected
+        assert len(actual.payloads) == cursor
+
+    class DropSelectedWait(ir.IRMutator):
+        def visit_eval_stmt(self, op):
+            call = op.expr
+            if isinstance(call, ir.Call) and call.op.name == opname("system.wait_flag"):
+                kw = call.kwargs
+                if (kw["src_pipe"], kw["dst_pipe"], kw["event_id"]) == (
+                    int(ir.PipeType.V),
+                    int(ir.PipeType.MTE2),
+                    allocated,
+                ):
+                    return ir.SeqStmts([], op.span)
+            return super().visit_eval_stmt(op)
+
+    mutant = DropSelectedWait().visit_function(fused)
+    hazard = FlagCuts(mutant, {3: 2, 4: True, 5: False})
+    hazard.execute(mutant.body, dict(hazard.env))
+    # The second outer visit produced two reads of x. The overwrite can now
+    # issue before those reads finish, even before checking consuming reuse.
+    assert (("payload", 4, "C"), ("payload", 7, "I")) not in closure(hazard.vertices, hazard.edges)
+    with pytest.raises(AssertionError, match="outstanding flags"):
+        FlagCuts(mutant, {3: 2, 4: True, 5: False}).run()
+    with pytest.raises(AssertionError, match="publication overwrites an unconsumed flag"):
+        FlagCuts(mutant, {3: 6, 4: True, 5: False}).run()
+
+    class WaitOnBypass(ir.IRMutator):
+        def visit_if_stmt(self, op):
+            then_body = op.then_body.stmts if isinstance(op.then_body, ir.SeqStmts) else [op.then_body]
+            first = then_body[0].expr if then_body and isinstance(then_body[0], ir.EvalStmt) else None
+            if isinstance(first, ir.Call) and first.op.name == opname("system.wait_flag"):
+                kw = first.kwargs
+                if (kw["src_pipe"], kw["dst_pipe"], kw["event_id"]) == (
+                    int(ir.PipeType.V),
+                    int(ir.PipeType.MTE2),
+                    allocated,
+                ):
+                    return ir.IfStmt(
+                        ir.Not(op.condition, ir.DataType.BOOL, op.span),
+                        op.then_body,
+                        op.else_body,
+                        op.return_vars,
+                        op.span,
+                    )
+            return super().visit_if_stmt(op)
+
+    wrong_arm = WaitOnBypass().visit_function(fused)
+    with pytest.raises(AssertionError, match="wait without a matching publication"):
+        FlagCuts(wrong_arm, {3: 1, 4: True, 5: False}).run()
+
+
+def _mixed_reader_program(original):
+    """Use the same placed reader and writer cuts with an authored peer ABI."""
+    placed = _lower(_event_boundary_mixed_program(1))
+    vec = placed.get_function("vec")
+    span = vec.span
+    roots = {
+        old: new
+        for old, new in zip(original.params[:3], (vec.params[2], vec.params[3], vec.params[4]), strict=True)
+    }
+
+    class BindRoots(ir.IRMutator):
+        def visit_var(self, op):
+            return roots.get(op, op)
+
+    class ForwardScalars(ir.IRMutator):
+        def __init__(self, controls):
+            super().__init__()
+            self.controls = controls
+
+        def visit_call(self, op):
+            if isinstance(op.op, ir.GlobalVar) and op.op.name in ("unit", "vec", "cube"):
+                return ir.Call(op.op, [*op.args, *self.controls], op.type, op.span)
+            return super().visit_call(op)
+
+    owners = []
+    for owner in placed.functions.values():
+        controls = [
+            ir.Var(parameter.name_hint, parameter.type, owner.span) for parameter in original.params[3:]
+        ]
+        if owner.name == "vec":
+            controls = original.params[3:]
+            authored = [
+                site
+                for site in owner.body.stmts
+                if isinstance(site, ir.EvalStmt)
+                and site.expr.op.name in (opname("system.set_ffts"), opname("system.sync_wait"))
+            ]
+            body = ir.SeqStmts(
+                [
+                    *authored,
+                    *(BindRoots().visit_stmt(s) for s in original.body.stmts[:-1]),
+                    owner.body.stmts[-1],
+                ],
+                span,
+            )
+        else:
+            body = ForwardScalars(controls).visit_stmt(owner.body)
+        owners.append(
+            ir.Function(
+                owner.name,
+                [*zip(owner.params, owner.param_directions, strict=True), *controls],
+                owner.return_types,
+                body,
+                owner.span,
+                owner.func_type,
+                owner.level,
+                owner.role,
+                owner.attrs,
+                owner.requires_runtime_binding,
+                owner.ir_stage,
+            )
+        )
+    return ir.Program(owners, placed.name, placed.span)
+
+
+def test_peer_and_ordinary_select_the_same_nested_reader_prefix():
+    original = family(incoming_arm=False, two_readers=True)
+    _, _, ordinary, _ = compile_family(original)
+    peer = _mixed_reader_program(original)
+    vec = peer.get_function("vec")
+    with passes.PassContext([], enable_buffer_ir=True, memory_planner=passes.MemoryPlanner.PYPTO, **OPTIONS):
+        owned = passes.realize_sync()(peer)
+    result = owned.get_function("vec")
+    assert result.attrs["autosync_realization_order"] == "regional_last_reader", result.attrs
+    assert result.attrs["autosync_whole_module"]
+    assert owned.get_function("cube").attrs["autosync_whole_module"]
+
+    def payload_frontier(trace):
+        return {(a, b) for a, b in trace.order if a[0] == b[0] == "payload"}
+
+    for repeats, enabled in [(0, True), (1, True), (2, True), (3, True), (6, True), (6, False)]:
+        standalone = replay(original, ordinary, {3: repeats, 4: enabled, 5: False})
+        peer_trace = replay(vec, result, {5: repeats, 6: enabled, 7: False})
+        assert payload_frontier(standalone) == payload_frontier(peer_trace)
+        assert [cut for _, cut in peer_trace.authored] == [0, 0]
+        if repeats > 2 and enabled:
+            assert standalone.reuses and peer_trace.reuses
+
+
 @pytest.mark.parametrize("reason", ["alias", "unsupported", "gm_conflict"])
 def test_unproved_reader_boundary_keeps_conservative_prefix_and_byte_order(reason):
     original = family(**{reason: True})
@@ -211,6 +423,17 @@ def test_archived_reader_capture_binds_the_supplied_protocol_and_refuses_event_s
         ir.assert_structural_equal(owner, report["function"])
         with pytest.raises(ValueError, match="No eligible directional event ID for the regional reader"):
             testing.lower_sync_schedule(owner, eligible_ids=[])
+        reservation = [(ir.PipeType.V, ir.PipeType.MTE2, 0)]
+        with pytest.raises(ValueError, match="No eligible directional event ID for the regional reader"):
+            testing.lower_sync_schedule(owner, eligible_ids=[0], native_reserved_ids=reservation)
+        rerouted = testing.lower_sync_schedule(owner, native_reserved_ids=reservation)
+        reserved = [
+            row
+            for row in rerouted["physical_cases"][0]["allocation_attempts"]
+            if row["status"] == "regional_reader_boundary"
+            and row["direction"] == (ir.PipeType.V, ir.PipeType.MTE2)
+        ]
+        assert reserved and all(row["reason"] == "Directional ID 1" for row in reserved)
         failed = testing.audit_ordinary_sync(program, original.name, bind_physical=True, eligible_ids=[])
         boundary = next(row for row in failed["attempts"] if row["candidate"] == "regional last reader")
         assert boundary["stage"] == "physical binding"

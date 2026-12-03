@@ -18,6 +18,7 @@ from pypto import ir, passes, testing
 from pypto.ir.op import sync
 
 from .sync_matmul_oracle import hardware_reference, integer, interpret
+from .sync_physical_oracle import run_physical
 from .test_collective_sync_realization import nested_collective, repeat_collective
 from .test_logical_sync_realization import verify
 from .test_nested_phase_sync import nested_matrix_fixture
@@ -402,7 +403,7 @@ def test_unsupported_equations_refuse_without_mutation(mode):
 
 
 @pytest.mark.parametrize("mode", ["record_cut", "wait_cut", "intermediate_capture"])
-def test_unsupported_cuts(mode):
+def test_scoped_cut_qualification(mode):
     logical = _apply(passes.insert_sync, wrapped_collective(3))
     verify(logical)
 
@@ -481,9 +482,18 @@ def test_unsupported_cuts(mode):
         ir_stage=logical.ir_stage,
     )
     assert edit.done
-    # The parser refusal below must be a capability refusal on valid actual
-    # token IR, never an accidental SSA failure matched by a function dump.
     verify(invalid)
+    if mode == "record_cut":
+        # The transparent scalar definition stays in the physical program.
+        # It changes neither the original producer/consumer pairs nor order.
+        baseline, expected = compare(logical)
+        _, actual = compare(invalid)
+        assert actual.uses == expected.uses
+        physical = _apply(passes.lower_sync, invalid)
+        assert "intervening" in physical.as_python(format=False)
+        run_physical(baseline["function"], physical)
+        return
+    # Each capability refusal is on verified actual token IR.
     with pytest.raises(ValueError, match="cut|wait|Wait|capture|Scalar"):
         testing.inspect_scoped_token_families(invalid)
 

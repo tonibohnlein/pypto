@@ -26,12 +26,14 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/var_collectors.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/local_completion_relay.h"
 #include "src/ir/transforms/utils/peer_local_effects.h"
 #include "src/ir/transforms/utils/peer_local_work_loop.h"
+#include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
@@ -331,6 +333,27 @@ FunctionPtr PlanStructuredEndpoint(const PeerLocalEffects& effects) {
     plan = realize(false);
   }
   CHECK(plan) << "No closed-prefix schedule for the imported peer endpoint";
+  if (plan->second.ReaderBoundary().status == RegionalReaderBoundary::Status::LastReader) {
+    // The same slot/guard proof and debt replay used in ordinary selection
+    // has qualified this exit. Bind it with the original endpoint inventory
+    // and the native reservations that already constrain its other services.
+    try {
+      const auto logical = InsertConservativePrefixes(plan->second, {}, false, true);
+      if (logical) {
+        CheckGeneratedLogicalSync(logical);
+        if (const auto physical = TryLowerClosedPrefixSync(logical, target, std::nullopt, reserved,
+                                                            effects.parameters, std::nullopt, &imported)) {
+          auto result = MutableCopy(physical->function);
+          for (auto& [name, value] : result->attrs_) {
+            if (name == kAttrAutosyncRealizationOrder) value = std::string("regional_last_reader");
+          }
+          return result;
+        }
+      }
+    } catch (const ValueError&) {
+      // The existing peer allocation is still valid if this seam cannot bind.
+    }
+  }
   const auto refine = [&](const FunctionPtr& physical, const std::vector<EarlierPeerPrefix>& moves) {
     const auto moved =
         precise ? MoveEarlierPeerPrefixes(physical, plan->second, imported, target, effects.parameters, moves)
@@ -350,6 +373,48 @@ FunctionPtr PlanStructuredEndpoint(const PeerLocalEffects& effects) {
   }
   return omit_drained_entries(baseline);
 }
+
+// The peer importer qualified native commands and original GM effects.
+// This composition admits one path with event-only boundary cuts.
+struct AuthoredRegionEnvelope {
+  std::vector<StmtPtr> prefix;
+  std::vector<std::pair<size_t, StmtPtr>> before;
+  std::vector<StmtPtr> after;
+  StmtPtr terminal;
+
+  FunctionPtr Attach(const FunctionPtr& original, const FunctionPtr& physical,
+                     const char* completion_op) const {
+    const auto body = transform_utils::FlattenToStmts(physical->body_);
+    const size_t entry = before.back().first;
+    CHECK(physical->params_ == original->params_ && physical->param_directions_ == original->param_directions_ &&
+          body.size() >= entry + 2 && std::equal(prefix.begin(), prefix.begin() + entry, body.begin()))
+        << "Exact local realization did not retain the original entry cut and its definitions";
+    CHECK(structural_equal(body.back(), terminal) &&
+          IsOp(transform_utils::GetCallFromStmt(body[body.size() - 2]), completion_op))
+        << "Exact local realization did not preserve the authored publication cut before the final drain";
+    std::vector<StmtPtr> result;
+    size_t start = 0;
+    for (const auto& [at, statement] : before) {
+      result.insert(result.end(), body.begin() + start, body.begin() + at);
+      result.push_back(statement);
+      start = at;
+    }
+    result.insert(result.end(), body.begin() + start, body.end() - 2);
+    result.insert(result.end(), after.begin(), after.end());
+    result.insert(result.end(), body.end() - 2, body.end());
+    auto owner = MutableCopy(physical);
+    owner->body_ = SeqStmts::Flatten(std::move(result), original->body_->span_);
+    if (!owner->HasAttr(kAttrAutosyncAnalysisPolicy)) {
+      owner->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string("exact_compact"));
+    }
+    owner->attrs_.erase(std::remove_if(owner->attrs_.begin(), owner->attrs_.end(), [](const auto& attr) {
+                         return attr.first == kAttrAutosyncAccessPrecision;
+                       }), owner->attrs_.end());
+    owner->attrs_.emplace_back(kAttrAutosyncAccessPrecision, std::string("exact_local_demands"));
+    CheckPhysicalSyncResult(owner);
+    return owner;
+  }
+};
 
 }  // namespace
 
@@ -394,4 +459,90 @@ FunctionPtr RealizePeerLocalPlan(const PeerLocalEffects& effects) {
   CheckPhysicalSyncResult(plan);
   return plan;
 }
+
+FunctionPtr TryRealizeExactPeerRegion(const PeerLocalEffects& effects, const VarPtr& workspace,
+                                     const AuthoredGroupLaunch& launch, const GmAliasPartition& gm,
+                                     const ExactPeerRegionPlanner& plan_local) {
+  if (!plan_local || !effects.structured || effects.structured->terminal_branch || effects.lanes.size() != 1 ||
+      std::any_of(effects.gm_phases.begin(), effects.gm_phases.end(),
+                  [](const auto& phase) { return !phase.scalar_reads.empty(); })) {
+    return nullptr;
+  }
+  const auto& imported = *effects.structured;
+  const auto& owner = imported.owner;
+  const auto source = transform_utils::FlattenToStmts(owner->body_);
+  if (source.empty() || !As<ReturnStmt>(source.back())) return nullptr;
+
+  AuthoredRegionEnvelope envelope;
+  envelope.terminal = source.back();
+  std::vector<StmtPtr> local;
+  std::set<const Call*> markers;
+  std::set<const Var*> ready;
+  for (const auto& parameter : owner->params_) ready.insert(parameter.get());
+  bool seen_payload = false, setup = false, event = false;
+  for (const auto& stmt : source) {
+    const auto call = transform_utils::GetCallFromStmt(stmt);
+    const auto effect = call ? imported.calls.find(call.get()) : imported.calls.end();
+    if (call && cross_core_pipe::IsAuthoredGMProtocolCall(call)) {
+      const bool base = IsOp(call, "system.set_ffts");
+      const bool wait = IsOp(call, "system.sync_wait");
+      const bool signal = IsOp(call, "system.sync_set");
+      CHECK(As<EvalStmt>(stmt) && effect != imported.calls.end() && effect->second.statement == stmt.get() &&
+            !effect->second.pipe && effect->second.effects.empty() && !effect->second.HasOpaqueProtocol() &&
+            !effect->second.authored_prefix_delivery &&
+            effect->second.local_completion == ImportedLocalCut::LocalCompletion::Opaque &&
+            (base || wait || signal) && (base ? !setup : setup))
+          << "Authored peer command is not an independent FFTS setup or boundary event";
+      for (const auto& arg : call->args_) {
+        CheckSyncScalarReadiness(arg, [&](const VarPtr& var) { return ready.count(var.get()); });
+      }
+      markers.insert(call.get());
+      if (signal) {
+        CHECK(seen_payload) << "Authored publication precedes local payloads";
+        envelope.after.push_back(stmt);
+      } else {
+        CHECK(!seen_payload) << "Authored setup or acquire occurs after local payloads";
+        envelope.before.emplace_back(local.size(), stmt);
+      }
+      setup |= base;
+      event |= wait || signal;
+      continue;
+    }
+    CHECK(envelope.after.empty() || stmt == source.back())
+        << "Authored publication is followed by another original operation";
+    const auto assign = As<AssignStmt>(stmt);
+    if (!seen_payload && assign && (!call || (effect != imported.calls.end() && !effect->second.pipe &&
+                                              !effect->second.HasOpaqueProtocol()))) {
+      envelope.prefix.push_back(stmt);
+      ready.insert(assign->var_.get());
+    } else {
+      seen_payload = true;
+    }
+    local.push_back(stmt);
+  }
+  if (!setup || !event) return nullptr;
+  // A nested/authored cut or implicit transport effect cannot cross this
+  // isolated region. Effects of ordinary payloads stay with their analyzer.
+  for (const auto& [call, cut] : imported.calls) {
+    if (cut.is_transport || cut.authored_prefix_delivery ||
+        cut.local_completion != ImportedLocalCut::LocalCompletion::Opaque ||
+        ((IsOp(call->op_, "system.set_ffts") || IsOp(call->op_, "system.sync_wait") ||
+          IsOp(call->op_, "system.sync_set") || IsOp(call->op_, "system.cacheinvalid") ||
+          IsOp(call->op_, "system.fence") || IsOp(call->op_, "system.syncall")) &&
+         !markers.count(call))) {
+      return nullptr;
+    }
+  }
+  auto projected = MutableCopy(owner);
+  projected->body_ = SeqStmts::Flatten(std::move(local), owner->body_->span_);
+  var_collectors::VarDefUseCollector uses;
+  uses.VisitStmt(projected->body_);
+  if (uses.var_uses.count(workspace.get())) return nullptr;
+  const auto physical = plan_local(projected, launch, gm, effects.lanes.front().reservations);
+  CHECK(physical) << "Exact local endpoint planning refused";
+  const auto& target = effects.lanes.front().input.hardware_target;
+  const auto& execution = backend::RequireLocalSyncExecutionContract(target);
+  return envelope.Attach(owner, physical, execution.terminal_completion_op);
+}
+
 }  // namespace pypto::ir::sync

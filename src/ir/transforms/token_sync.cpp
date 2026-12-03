@@ -50,6 +50,7 @@
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
@@ -208,16 +209,23 @@ bool ProvesInvocationRequirements(const FunctionPtr& function, const sync::SyncP
   return true;
 }
 
-void BindGmRequirements(Function& staged, const std::set<size_t>& required) {
+void BindGmRequirement(Function& staged, const char* attr, const std::set<size_t>& required) {
   if (!required.empty()) {
-    staged.attrs_.emplace_back(kAttrAutosyncRequiredGmIsolation,
-                               std::vector<int32_t>(required.begin(), required.end()));
+    staged.attrs_.emplace_back(attr, std::vector<int32_t>(required.begin(), required.end()));
   }
+}
+
+bool ProvesGmRequirement(const FunctionPtr& function, const char* attr, const std::set<size_t>& proved) {
+  if (!function->HasAttr(attr)) return true;
+  const auto required = function->GetAttr<std::vector<int32_t>>(attr);
+  return !required.empty() && std::is_sorted(required.begin(), required.end()) &&
+         std::adjacent_find(required.begin(), required.end()) == required.end() && required.front() >= 0 &&
+         std::includes(proved.begin(), proved.end(), required.begin(), required.end());
 }
 
 bool IsStagedInvocationAttr(const std::string& key) {
   return key == kAttrAutosyncRequiredInvocationFacts || key == kAttrAutosyncRequiredGmIsolation ||
-         key == kLogicalExternalProjection;
+         key == kAttrAutosyncRequiredCachedReads || key == kLogicalExternalProjection;
 }
 
 void CheckUniqueStagedInvocationAttrs(const FunctionPtr& function) {
@@ -395,19 +403,24 @@ std::string DescribeRefusal(const OrdinarySyncAttempt& attempt) {
 class OrdinarySyncDriver {
  public:
   OrdinarySyncDriver(const PassContext& context, OrdinarySyncEvidence evidence, bool bind_physical,
-                     bool require_whole_module, std::optional<std::vector<int>> eligible_ids)
+                     bool require_whole_module, std::optional<std::vector<int>> eligible_ids,
+                     const sync::SyncNativeReservations& native_reservations = {},
+                     bool exact_region = false)
       : context_(context),
         evidence_(evidence),
         target_(context.GetBackendHandler()->GetPtoTargetArch()),
-        prefix_(context.GetAutoSyncPolicy() == "conservative_prefix"),
+        prefix_(!exact_region && context.GetAutoSyncPolicy() == "conservative_prefix"),
         bind_physical_(bind_physical),
         require_whole_module_(require_whole_module),
-        eligible_ids_(std::move(eligible_ids)) {}
+        eligible_ids_(std::move(eligible_ids)),
+        native_reservations_(native_reservations),
+        exact_region_(exact_region) {}
 
-  OrdinarySyncReport Run(const FunctionPtr& original) {
+  OrdinarySyncReport Run(const FunctionPtr& original, const sync::GmAliasPartition* local_gm = nullptr) {
     const auto owner = ElideDominatedValidityGuards(original);
     try {
-      gm_partition_ = evidence_.gm.OrdinaryGmPartition(original, context_.GetAutoSyncDisjointGM());
+      gm_partition_ = local_gm ? *local_gm
+                               : evidence_.gm.OrdinaryGmPartition(original, context_.GetAutoSyncDisjointGM());
     } catch (const pypto::ValueError& error) {
       auto& attempt = Begin("caller GM separation");
       Refuse(attempt, error);
@@ -419,7 +432,7 @@ class OrdinarySyncDriver {
 
     FunctionPtr workspace;
     try {
-      workspace = sync::SelectRowBroadcastWorkspace(owner, *context_.GetBackend());
+      if (!exact_region_) workspace = sync::SelectRowBroadcastWorkspace(owner, *context_.GetBackend());
     } catch (const pypto::ValueError& error) {
       Refuse(Begin("row broadcast workspace"), error);
     }
@@ -507,16 +520,17 @@ class OrdinarySyncDriver {
         stop_owner_) {
       return;
     }
-    // This proof uses the original owner and needs no caller alias or scalar
-    // facts. Keep its reduced families when a later binding stage refuses.
-    if (TryExactChain(owner, "exact local chain", sync::AnalyzeExactSyncChain, sync::RealizeExactSyncChain) ||
-        stop_owner_) {
-      return;
-    }
-    if (owner->func_type_ == FunctionType::AIV) {
-      if (TryExactChain(owner, "exact structured chain", sync::AnalyzeExactStructuredSyncChain,
-                        sync::RealizeExactStructuredSyncChain, /*report_refusal=*/true) ||
+    if (!exact_region_) {
+      // These standalone proofs can use effect enclosures when a mandatory
+      // chain orders them. The peer region needs a qualified local footprint.
+      if (TryExactChain(owner, "exact local chain", sync::AnalyzeExactSyncChain, sync::RealizeExactSyncChain) ||
           stop_owner_) {
+        return;
+      }
+      if (owner->func_type_ == FunctionType::AIV &&
+          (TryExactChain(owner, "exact structured chain", sync::AnalyzeExactStructuredSyncChain,
+                         sync::RealizeExactStructuredSyncChain, /*report_refusal=*/true) ||
+           stop_owner_)) {
         return;
       }
     }
@@ -592,6 +606,16 @@ class OrdinarySyncDriver {
         auto input = sync::ImportPlacedSync(owner, gm, target_, evidence_.parameters, evidence_.blocks,
                                             nullptr, policy, evidence_.row_coverage);
         attempt.mathematics = sync::AnalyzeCompactSync(std::move(input));
+      }
+      if (exact_region_) {
+        const auto has_exact_local = [](const sync::CompactSyncView& view) {
+          return sync::CompactLocalRegionPrecision(view) == sync::RegionBoundaryQuality::Exact;
+        };
+        const auto* cases = std::get_if<sync::SyncInvocationAnalysis>(&attempt.mathematics);
+        CHECK(cases ? std::all_of(cases->cases.begin(), cases->cases.end(),
+                                  [&](const auto& one) { return has_exact_local(*one.mathematics); })
+                    : has_exact_local(std::get<sync::CompactSyncResult>(attempt.mathematics)))
+            << "Compact region lacks exact local access geometry";
       }
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
@@ -729,7 +753,8 @@ class OrdinarySyncDriver {
     if (required) {
       staged->attrs_.emplace_back(kAttrAutosyncRequiredInvocationFacts, required);
     }
-    BindGmRequirements(*staged, isolated);
+    BindGmRequirement(*staged, kAttrAutosyncRequiredGmIsolation, isolated);
+    BindGmRequirement(*staged, kAttrAutosyncRequiredCachedReads, gm_partition_.CachedReadFormals());
     attempt.logical = std::move(staged);
     if (!bind_physical_) {
       attempt.stage = OrdinarySyncStage::Ready;
@@ -744,7 +769,7 @@ class OrdinarySyncDriver {
     try {
       physical = sync::LowerLogicalSync(
           optimized, target_, eligible_ids_, evidence_.parameters, evidence_.blocks,
-          sync::physical::LocalSyncSchedulePolicy(), policy, evidence_.launch_count, {},
+          sync::physical::LocalSyncSchedulePolicy(), policy, evidence_.launch_count, native_reservations_,
           /*dry_run_only=*/false, /*complete_invocation=*/true, false, &gm_partition_);
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
@@ -784,6 +809,8 @@ class OrdinarySyncDriver {
   bool bind_physical_;
   bool require_whole_module_;
   std::optional<std::vector<int>> eligible_ids_;
+  sync::SyncNativeReservations native_reservations_;
+  bool exact_region_;
   sync::GmAliasPartition gm_partition_;
   OrdinarySyncReport report_;
   bool workspace_ = false;
@@ -807,7 +834,7 @@ OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::strin
   CHECK_SPAN(!sync::HasLogicalSync(function) && !function->GetAttr<bool>(kAttrPyptoAutosync), function->span_)
       << "Ordinary synchronization audit requires an unsynchronized input";
   auto invocation = sync::CollectSyncInvocationEvidence(program);
-  sync::InvocationGmEvidence gm(program, invocation);
+  sync::InvocationGmEvidence gm(program, invocation, context->GetBackend());
   const auto block = invocation.block_indices.find(function_name);
   const std::optional<Bounds> blocks =
       block == invocation.block_indices.end() ? std::nullopt : std::make_optional(block->second);
@@ -923,7 +950,7 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
         const std::vector<std::shared_ptr<const sync::NativeSyncChild>> no_children;
         const std::vector<std::shared_ptr<const sync::EventfulSyncChild>> no_eventful;
         const auto evidence = sync::CollectSyncInvocationEvidence(program);
-        sync::InvocationGmEvidence gm(program, evidence);
+        sync::InvocationGmEvidence gm(program, evidence, context->GetBackend());
         auto functions = program->functions_;
         for (auto& [global, function] : functions) {
           CheckLogicalSync(function);
@@ -955,7 +982,8 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
                                               /*enable_precise_captures=*/false,
                                               /*choose_consumer_prefixes=*/false, partition));
             auto staged = MutableCopy(function);
-            BindGmRequirements(*staged, partition.IsolatedFormals());
+            BindGmRequirement(*staged, kAttrAutosyncRequiredGmIsolation, partition.IsolatedFormals());
+            BindGmRequirement(*staged, kAttrAutosyncRequiredCachedReads, partition.CachedReadFormals());
             if (const auto required = InvocationRequirements(function, {}, parameters, blocks)) {
               staged->attrs_.emplace_back(kAttrAutosyncRequiredInvocationFacts, required);
             }
@@ -1002,29 +1030,28 @@ Pass LowerSync(bool require_whole_module) {
           needs_occurrences |=
               function->HasAttr(kAttrAutosyncRequiredInvocationFacts) ||
               function->HasAttr(kAttrAutosyncRequiredGmIsolation) ||
+              function->HasAttr(kAttrAutosyncRequiredCachedReads) ||
               function->HasAttr(kLogicalExternalProjection) ||
               (IsOwnedLeaf(function) && sync::HasLogicalSync(function) &&
                (!function->HasAttr(kAttrAutosyncAnalysisPolicy) ||
                 !sync::HasOnlyClosedPrefixSyntax(function) || sync::HasClosedSyncChild(function)));
         const auto evidence =
             needs_occurrences ? sync::CollectSyncInvocationEvidence(program) : sync::SyncInvocationEvidence{};
-        sync::InvocationGmEvidence gm(program, evidence);
+        sync::InvocationGmEvidence gm(program, evidence, context->GetBackend());
         auto functions = program->functions_;
         for (auto& [global, function] : functions) {
           if (!IsOwnedLeaf(function)) continue;
           CheckUniqueStagedInvocationAttrs(function);
           const auto gm_partition = gm.OrdinaryGmPartition(function, context->GetAutoSyncDisjointGM());
           const bool requires_gm_isolation = function->HasAttr(kAttrAutosyncRequiredGmIsolation);
+          const bool requires_cached_reads = function->HasAttr(kAttrAutosyncRequiredCachedReads);
           const bool requires_dma_offsets = function->HasAttr(kAttrAutosyncRequiredInvocationFacts);
-          if (requires_gm_isolation) {
-            const auto required = function->GetAttr<std::vector<int32_t>>(kAttrAutosyncRequiredGmIsolation);
-            const auto& proved = gm_partition.IsolatedFormals();
-            CHECK(!required.empty() && std::is_sorted(required.begin(), required.end()) &&
-                  std::adjacent_find(required.begin(), required.end()) == required.end() &&
-                  required.front() >= 0 &&
-                  std::includes(proved.begin(), proved.end(), required.begin(), required.end()))
-                << "LowerSync requires original caller-proved GM separation";
-          }
+          CHECK(
+              ProvesGmRequirement(function, kAttrAutosyncRequiredGmIsolation, gm_partition.IsolatedFormals()))
+              << "LowerSync requires original caller-proved GM separation";
+          CHECK(ProvesGmRequirement(function, kAttrAutosyncRequiredCachedReads,
+                                    gm_partition.CachedReadFormals()))
+              << "LowerSync requires original invocation-wide read-only alias evidence";
           auto bound = evidence.parameters.find(global->name_);
           const auto parameters =
               bound == evidence.parameters.end() ? sync::SyncParameterBounds{} : bound->second;
@@ -1040,7 +1067,7 @@ Pass LowerSync(bool require_whole_module) {
           }
           const bool has_export_policy = function->HasAttr(kLogicalExternalProjection);
           const bool projected = function->GetAttr<bool>(kLogicalExternalProjection);
-          if (requires_dma_offsets || requires_gm_isolation || has_export_policy) {
+          if (requires_dma_offsets || requires_gm_isolation || requires_cached_reads || has_export_policy) {
             auto checked = std::make_shared<Function>(*function);
             auto& attrs = checked->attrs_;
             attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
@@ -1157,9 +1184,11 @@ Pass RealizeSync(bool require_whole_module) {
         GetFunctionMemoryPlanner(function) == MemoryPlanner::PtoAS) {
       return sync::SyncOutcome(function, false, PlacedBufferFallback(function, ctx));
     }
-    if (ctx->GetBackendHandler()->GetPtoTargetArch() != "a2a3") {
+    const auto target = ctx->GetBackendHandler()->GetPtoTargetArch();
+    if (target != "a2a3") {
       return sync::SyncOutcome(function, false,
-                               "PyPTO physical synchronization supports only manual a2a3 macros");
+                               "Unsupported physical target '" + target +
+                                   "': local native effects and completion are qualified only for a2a3");
     }
     const OrdinarySyncEvidence facts{bounds, block_bounds, block_count, gm, row_coverage};
     auto plan = OrdinarySyncDriver(*ctx, facts, true, require_whole_module, std::nullopt).Run(function);
@@ -1180,15 +1209,28 @@ Pass RealizeSync(bool require_whole_module) {
               << "RealizeSync cannot reprocess an owned physical plan";
         }
         auto evidence = sync::CollectSyncInvocationEvidence(program);
-        sync::InvocationGmEvidence gm(program, evidence);
+        const auto* context = PassContext::Current();
+        sync::InvocationGmEvidence gm(program, evidence, context ? context->GetBackend() : nullptr);
         auto functions = program->functions_;
         std::set<std::string> paired;
-        const auto* context = PassContext::Current();
         if (context && context->GetBackendHandler()->GetPtoTargetArch() == "a2a3" &&
             context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
-            context->GetMemoryPlanner() != MemoryPlanner::PtoAS &&
-            context->GetAutoSyncPolicy() == "conservative_prefix") {
-          for (const auto& decision : sync::PlanPeerLocalUnits(program, evidence, gm)) {
+            context->GetMemoryPlanner() != MemoryPlanner::PtoAS) {
+          const auto plan_exact = [&](const FunctionPtr& local, const sync::AuthoredGroupLaunch& launch,
+                                      const sync::GmAliasPartition& local_gm,
+                                      const sync::SyncNativeReservations& reserved) -> FunctionPtr {
+            const OrdinarySyncEvidence facts{evidence.parameters[local->name_], launch.blocks,
+                                             launch.count, gm, GmRowCoverage(evidence, local->name_)};
+            const auto plan = OrdinarySyncDriver(*context, facts, true, true, std::nullopt, reserved,
+                                                 /*exact_region=*/true).Run(local, &local_gm);
+            CHECK(plan.function && plan.function->GetAttr<bool>(kAttrPyptoAutosync))
+                << (plan.function ? plan.function->GetAttr<std::string>(kAttrAutosyncFallbackReason)
+                                  : "No exact local endpoint plan");
+            return plan.function;
+          };
+          const bool allow_conservative = context->GetAutoSyncPolicy() == "conservative_prefix";
+          for (const auto& decision : sync::PlanPeerLocalUnits(program, evidence, gm, plan_exact,
+                                                               allow_conservative)) {
             const auto& fn = decision.function;
             if (!IsOwnedLeaf(fn)) continue;
             paired.insert(fn->name_);

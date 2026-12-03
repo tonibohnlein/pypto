@@ -24,7 +24,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -40,13 +39,14 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/buffer_acc_trim_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "src/backend/common/sync_resources.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
@@ -1706,9 +1706,10 @@ class Importer {
     if (multi && slot_count > 1) {
       // Native multi-tile lowering rounds each slot to the target alignment.
       // Until padded slot geometry is represented, accept only equal strides.
-      const auto context = PassContext::Current();
-      const auto* backend = context ? context->GetBackend() : backend::GetBackend();
-      const auto alignment = backend->GetMemAlignment(t->memory_space_);
+      const auto* target = backend::FindBackendForPtoTarget(result.hardware_target);
+      CHECK(target) << "Multi-buffer placement requires a known target, got '" << result.hardware_target
+                    << "'";
+      const auto alignment = target->GetMemAlignment(t->memory_space_);
       CHECK(alignment && slot_bytes % alignment == 0 && address % alignment == 0)
           << "Multi-buffer placement requires aligned whole-slot geometry";
     }
@@ -3856,11 +3857,21 @@ static CompactSyncInput ImportQualifiedSync(
     const StmtPtr& chain_body = nullptr, const SyncGmRowCoverage* gm_row_coverage = nullptr) {
   CHECK(function && (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV))
       << "Synchronization prototype requires one AIC or AIV leaf";
+  std::set<const Var*> unused_workspaces;
   if (recover_accesses) {
-    for (const auto& parameter : function->params_)
-      if (const auto tensor = As<TensorType>(parameter->GetType()); tensor && tensor->shape_.size() == 1)
-        CHECK(false) << "Exact rank-one GM access and selector exports are unavailable; use an explicit "
-                        "conservative request";
+    std::optional<var_collectors::VarDefUseCollector> uses;
+    for (const auto& parameter : function->params_) {
+      const auto tensor = As<TensorType>(parameter->GetType());
+      if (!tensor || tensor->shape_.size() != 1) continue;
+      if (!uses && cross_core_pipe::IsFFTSWorkspace(tensor)) {
+        uses.emplace();
+        uses->VisitStmt(function->body_);
+      }
+      CHECK(cross_core_pipe::IsFFTSWorkspace(tensor) && !uses->var_uses.count(parameter.get()))
+          << "Exact rank-one GM access and selector exports are unavailable; use an explicit "
+             "conservative request";
+      unused_workspaces.insert(parameter.get());
+    }
   }
   if (function->func_type_ == FunctionType::AIV) {
     // Reuse the production view/recipe alias verifier. Synchronization cannot
@@ -3921,6 +3932,15 @@ static CompactSyncInput ImportQualifiedSync(
     const auto& param = function->params_[formal];
     if (As<ScalarType>(param->GetType())) continue;
     importer.tensor_formals.emplace(param.get(), formal);
+    if (unused_workspaces.count(param.get())) {
+      // The ABI is unchanged. An unused transport descriptor supplies no
+      // local issue or exact byte-mapping information.
+      importer.objects[param.get()] = importer.result.storage.size();
+      SyncStorage unused{param->name_hint_, MemorySpace::DDR, 0, 0, 0, 0, nullptr};
+      unused.boundary_available = false;
+      importer.result.storage.push_back(std::move(unused));
+      continue;
+    }
     if (importer.ProjectsExternal(param)) {
       const auto type = As<TensorType>(param->GetType());
       CHECK(type && (type->shape_.size() == 1 || type->shape_.size() == 2) &&

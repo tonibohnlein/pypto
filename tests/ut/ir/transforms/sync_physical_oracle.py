@@ -127,12 +127,16 @@ class PhysicalExecution(CommandExecution):
         return super().execute(stmt, env)
 
 
-def checked_payload_calls(original, emitted, parameters=None, *, block_index=None):
+def checked_payload_calls(original, emitted, parameters=None, *, block_index=None, enumerate_effects=True):
     """Validate each executed operand independently across schedule cloning."""
     parameters = parameters or {}
     original_signatures, emitted_signatures = [], []
     _, calls = interpret(
-        original, parameters, block_index=block_index, operand_signatures=original_signatures
+        original,
+        parameters,
+        block_index=block_index,
+        operand_signatures=original_signatures,
+        enumerate_effects=enumerate_effects,
     )
 
     class PayloadOnly(ir.IRMutator):

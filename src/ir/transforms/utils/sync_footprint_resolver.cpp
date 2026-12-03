@@ -42,6 +42,7 @@
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/backend/common/sync_resources.h"
 #include "src/ir/transforms/utils/placed_native_workspace.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
@@ -658,8 +659,11 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
     const int64_t slot_count = multi ? multi->slot_count_ : 1;
     const int64_t slot_bytes = *slot_bytes_opt;
     if (multi && slot_count > 1) {
-      const auto context = PassContext::Current();
-      const auto* selected = context ? context->GetBackend() : backend::GetBackend();
+      const auto* selected = backend::FindBackendForPtoTarget(target_);
+      if (target_.empty()) {
+        const auto* context = PassContext::Current();
+        selected = context ? context->GetBackend() : backend::GetBackend();
+      }
       if (!selected) return;
       const auto alignment = selected->GetMemAlignment(elem_type->memory_space_);
       if (!alignment || slot_bytes % alignment != 0) return;
@@ -1368,8 +1372,7 @@ FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
       reservations.spans.push_back({root.address, root.address + root.bytes});
     }
   }
-  const auto capacity =
-      std::min<uint64_t>(target.GetCapacityBytes(MemorySpace::Vec), backend::kA2A3OrdinaryVecBytes);
+  const auto capacity = target.GetCapacityBytes(MemorySpace::Vec);
   for (const auto& reservation : reservations.spans) {
     CHECK(reservation.begin >= 0 && reservation.end > reservation.begin)
         << "Invalid native workspace reservation";

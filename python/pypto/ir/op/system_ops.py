@@ -257,8 +257,8 @@ def _pipeline_flag(
     if isinstance(event_id, ConstInt):
         event_id = event_id.value
     if isinstance(event_id, int) and not isinstance(event_id, bool):
-        if not 0 <= event_id <= 7:
-            raise ValueError(f"{name} event_id must be in [0, 7], got {event_id}")
+        if event_id < 0:
+            raise ValueError(f"{name} event_id must be nonnegative, got {event_id}")
         kwargs["event_id"] = event_id
     elif isinstance(event_id, Expr):
         args.append(event_id)

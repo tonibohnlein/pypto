@@ -26,6 +26,10 @@
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 
+namespace pypto::backend {
+class Backend;
+}
+
 namespace pypto::ir::sync {
 
 struct PeerLocalWorkLoop {
@@ -81,7 +85,7 @@ struct AuthoredGmCuts {
 // ValueError if any effective path, operation or placement is unqualified.
 PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function,
                                         const cross_core_pipe::PeerTransportEffects& transport,
-                                        const std::string& target, const SyncParameterBounds& parameters,
+                                        const backend::Backend& target, const SyncParameterBounds& parameters,
                                         const std::optional<SyncDispatchCoordinates>& dispatch,
                                         const AuthoredGmCuts* authored_gm = nullptr);
 

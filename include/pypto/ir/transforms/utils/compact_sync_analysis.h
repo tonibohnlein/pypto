@@ -568,6 +568,9 @@ struct AssignedRawPalette {
   std::optional<size_t> palette;
   std::vector<size_t> pieces;
 };
+// Two incumbent IDs in one bank can share the smaller literal after a
+// successful proof across all their original publications and consumers.
+using SyncEventMerge = std::tuple<PipeType, PipeType, int, int>;
 class AssignedSyncPlan {
  public:
   const std::vector<PhysicalSyncFamily>& Families() const;
@@ -577,6 +580,8 @@ class AssignedSyncPlan {
   const std::vector<AssignedScopedPalette>& Palettes() const;
   const std::vector<AssignedRawPalette>& RawPalettes() const;
   void ValidateFor(const CompactSyncInput& input, const std::string& target) const;
+  bool CanMergeEvents(const SyncEventMerge& merge) const;
+  std::shared_ptr<const AssignedSyncPlan> MergeEvents(const std::vector<SyncEventMerge>& merges) const;
 
  private:
   struct State;
@@ -585,7 +590,9 @@ class AssignedSyncPlan {
                    std::map<std::pair<PipeType, PipeType>, std::vector<int>> eligible,
                    std::vector<std::tuple<PipeType, PipeType, int>> reservations,
                    std::shared_ptr<const ScopedSyncProtocol> protocol,
-                   std::vector<AssignedScopedPalette> palettes);
+                   std::vector<AssignedScopedPalette> palettes,
+                   std::set<SyncEventMerge> merges);
+  explicit AssignedSyncPlan(std::shared_ptr<const State> state) : state_(std::move(state)) {}
   friend PhysicalSyncRealization AllocateDirectSync(
       const CompactSyncInput&, std::vector<PhysicalSyncFamily>, const DirectSyncOrder&, const std::string&,
       const std::optional<std::vector<int>>&, const std::map<std::pair<PipeType, PipeType>, std::set<int>>&);
@@ -605,6 +612,8 @@ struct SyncSchedulePolicy {
   // Internal handoff from retained recipes. The complete owner applies these
   // encodings only after all retained regions pay their regular growth.
   bool defer_payload_flag_folds = false;
+  // Scalar cases must first share the original physical payload structure.
+  bool defer_fixed_recolor = false;
 };
 struct SyncScheduleCandidateReceipt {
   std::string loop, mode, status, reason;
@@ -696,6 +705,8 @@ struct PhysicalSyncRealization {
   size_t closed_prefix_suffix_visits = 0;
   size_t closed_prefix_removed_ack_pairs = 0;
   size_t reuse_queries = 0, reserved_lanes = 0;
+  size_t fixed_recolor_proposals = 0, fixed_recolor_proof_work = 0, fixed_recolor_guards_removed = 0;
+  std::vector<SyncEventMerge> fixed_recolor_merges;
   std::vector<std::tuple<PipeType, PipeType, int>> native_reserved_ids;  // Fixed macro owners.
   // A nonempty claim requires this target operation at the invocation
   // boundary before the compiler publishes whole-unit ownership.

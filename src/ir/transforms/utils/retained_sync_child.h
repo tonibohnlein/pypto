@@ -111,6 +111,17 @@ struct SyncRegionBindWork {
   size_t ancestor_links = 0;
   size_t logical_index_nodes = 0;
 };
+struct SyncChildAnalysisWork {
+  size_t imports = 0;
+  size_t compact_analyses = 0;
+  size_t recipe_binding_builds = 0;
+
+  void Add(const SyncChildAnalysisWork& other) {
+    imports += other.imports;
+    compact_analyses += other.compact_analyses;
+    recipe_binding_builds += other.recipe_binding_builds;
+  }
+};
 struct SyncRegionContext {
   FunctionPtr original_owner;
   ForStmtPtr original_scope;
@@ -158,6 +169,7 @@ class EventfulSyncChild {
   size_t WindowEnd() const { return window_end_; }
   bool IsSubblock() const { return static_cast<bool>(window_seq_); }
   const StmtPtr& LogicalRecipe() const { return logical_recipe_; }
+  const CompactSyncResult& ExactAnalysis() const { return mathematics_; }
   // All directional event resources that the child's physical protocol may
   // claim, including native payload reservations and synthesized ACKs.
   const std::vector<SyncDirection>& ResourceDirections() const { return resource_dirs_; }
@@ -194,7 +206,7 @@ class EventfulSyncChild {
                                                                            const std::string&,
                                                                            const SyncRegionBindings&);
   friend EventfulSyncChildAttempt TryPrepareEventfulSyncChild(
-      const FunctionPtr&, const ForStmtPtr&, const std::string&, const SyncRegionBindings&,
+      const FunctionPtr&, const ForStmtPtr&, const std::string&, const SyncRegionBindings&, bool,
       const SyncParameterBounds&, const std::optional<std::pair<int64_t, int64_t>>&);
   friend AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr&, const std::string&,
                                                             const SyncParameterBounds&,
@@ -216,6 +228,7 @@ struct EventfulSyncChildAttempt {
   std::string reason;
   SyncRegionBindWork binding_work;
   SyncChildEffectWork effect_work;
+  SyncChildAnalysisWork analysis_work;
   // Descriptive inclusive phase times also account for refused attempts.
   std::map<EventfulSyncChildStage, double> seconds;
   size_t logical_record_sites = 0, logical_wait_sites = 0;
@@ -224,7 +237,7 @@ struct EventfulSyncChildAttempt {
 };
 EventfulSyncChildAttempt TryPrepareEventfulSyncChild(
     const FunctionPtr& owner, const ForStmtPtr& scope, const std::string& target,
-    const SyncRegionBindings& bindings, const SyncParameterBounds& parameters = {},
+    const SyncRegionBindings& bindings, bool disjoint_gm, const SyncParameterBounds& parameters = {},
     const std::optional<std::pair<int64_t, int64_t>>& blocks = std::nullopt);
 
 // Class B straight-line exact sub-block promoted via direct 1-to-1 inline
@@ -246,14 +259,33 @@ struct AutomaticSyncChildren {
   size_t discovery_nodes = 0;
   size_t index_nodes = 0;
   size_t parameter_nodes = 0;
+  size_t prescreen_statements = 0;
+  size_t eligibility_checks = 0;
+  size_t slice_statement_visits = 0;
+  size_t slice_splits = 0;
+  size_t use_index_builds = 0;
+  size_t use_index_statements = 0;
+  size_t use_index_expressions = 0;
+  size_t use_index_occurrences = 0;
+  size_t use_index_boundaries = 0;
+  size_t use_queries = 0;
+  size_t use_search_steps = 0;
+  size_t preparation_attempts = 0;
+  size_t owner_binding_builds = 0;
+  size_t owner_footprint_builds = 0;
+  SyncChildAnalysisWork analysis_work;
 };
-// One discovery and one binding index per owner; candidates are disjoint whole
-// sequential For invocations without nested For/While scopes. Costs additionally
-// include each provider attempt and the requested binding/interface output.
+// One discovery and at most one use index and shared binding index per owner.
+// Count provider attempts and analyzer construction separately from discovery.
 AutomaticSyncChildren PrepareAutomaticSyncChildren(
     const FunctionPtr& owner, const std::string& target, const SyncParameterBounds& parameters = {},
     const std::optional<std::pair<int64_t, int64_t>>& blocks = std::nullopt,
     std::optional<bool> validated_disjoint_gm = std::nullopt);
+
+// Test the original owner's slice boundaries independently of payload admission.
+std::vector<std::pair<size_t, size_t>> TestIndexedSyncChildSlices(
+    const FunctionPtr& owner, const SeqStmtsPtr& sequence, size_t begin, size_t end,
+    const std::vector<size_t>& pure_definitions);
 
 enum class NativeSyncChildStatus {
   Ready,

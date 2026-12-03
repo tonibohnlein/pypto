@@ -29,12 +29,14 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_tape.h"
 #include "src/ir/transforms/utils/scoped_sync_palette.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
+#include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_placement.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
@@ -2691,6 +2693,142 @@ class SelectedCutPhases : public IRVisitor {
   std::set<const ControlForest*> seen_;
 };
 
+namespace {
+class RecolorLiteralSync final : public SyncStatementMutator {
+ public:
+  explicit RecolorLiteralSync(const std::vector<SyncEventMerge>& merges) {
+    for (const auto& [source, target, keep, replace] : merges) {
+      ids_.emplace(std::make_tuple(source, target, replace), keep);
+      directions_.emplace(source, target);
+    }
+  }
+
+  bool Qualified() const { return qualified_; }
+
+ protected:
+  StmtPtr VisitStmt_(const EvalStmtPtr& stmt) override {
+    const auto call = As<Call>(stmt->expr_);
+    if (!IsOp(call, "system.set_flag") && !IsOp(call, "system.wait_flag")) return stmt;
+    const auto source = TryGetSyncPipeKwarg(call, "src_pipe");
+    const auto target = TryGetSyncPipeKwarg(call, "dst_pipe");
+    if (!source || !target) {
+      qualified_ = false;
+      return stmt;
+    }
+    if (!directions_.count({*source, *target})) return stmt;
+    const auto event = call->GetKwarg<int>("event_id", -1);
+    if (!call->args_.empty() || event < 0) {
+      qualified_ = false;
+      return stmt;
+    }
+    const auto entry = ids_.find({*source, *target, event});
+    if (entry == ids_.end()) return stmt;
+    auto flag = MutableCopy(call);
+    for (auto& [key, value] : flag->kwargs_) {
+      if (key == "event_id") value = entry->second;
+    }
+    return std::make_shared<EvalStmt>(flag, stmt->span_, stmt->leading_comments_);
+  }
+
+ private:
+  std::map<std::tuple<PipeType, PipeType, int>, int> ids_;
+  std::set<SyncDirection> directions_;
+  bool qualified_ = true;
+};
+
+std::optional<size_t> CountFixedScheduleGuards(const FunctionPtr& function, bool require_unbound = false) {
+  class Census final : public IRVisitor {
+   public:
+    explicit Census(bool require_unbound) : require_unbound_(require_unbound) {}
+    size_t remaining = 8192, guards = 0;
+    bool has_authored_flags = false;
+    void VisitExpr(const ExprPtr&) override {}
+    void VisitStmt(const StmtPtr& stmt) override {
+      if (!stmt || remaining == 0) return;
+      --remaining;
+      guards += static_cast<bool>(As<IfStmt>(stmt));
+      if (require_unbound_) {
+        const auto call = transform_utils::GetCallFromStmt(stmt);
+        has_authored_flags |= IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag");
+      }
+      IRVisitor::VisitStmt(stmt);
+    }
+
+   private:
+    bool require_unbound_;
+  } census(require_unbound);
+  census.VisitStmt(function->body_);
+  return census.remaining && !census.has_authored_flags ? std::make_optional(census.guards) : std::nullopt;
+}
+
+}  // namespace
+
+FunctionPtr FoldFixedScheduleBranches(const FunctionPtr& function, const std::string& target,
+                                     std::optional<std::pair<int64_t, int64_t>> blocks,
+                                     std::vector<SyncEventMerge>* choices) {
+  std::optional<SyncControlRangeProver> ranges;
+  size_t remaining = 64;
+  return FoldEquivalentSyncBranches(function, target, nullptr, /*final_encoding=*/true,
+                                    /*coalesce_disjoint_flags=*/true, choices,
+                                    [&](const Stmt* cut, const ExprPtr& expr) {
+    if (!remaining) return false;
+    --remaining;
+    if (!ranges) ranges.emplace(function, SyncParameterBounds{}, blocks);
+    return ranges->LookupAtCut(cut, expr).has_value();
+  });
+}
+
+FunctionPtr PreferFixedScheduleEncoding(const FunctionPtr& logical, const FunctionPtr& physical,
+                                        const std::string& target, std::pair<int64_t, int64_t> blocks,
+                                        const std::vector<PhysicalSyncRealization*>& cases) {
+  if (std::none_of(cases.begin(), cases.end(),
+                   [](const auto* one) { return one->fixed_recolor_proposals != 0; }) ||
+      std::any_of(cases.begin(), cases.end(), [](const auto* one) {
+        return !one->assignment || !one->deferred_payload_flag_folds.empty();
+      }) ||
+      !CountFixedScheduleGuards(physical) ||
+      !CountFixedScheduleGuards(logical, /*require_unbound=*/true)) {
+    return physical;
+  }
+  std::vector<SyncEventMerge> preferences;
+  auto incumbent = FoldFixedScheduleBranches(physical, target, blocks, &preferences);
+  const auto before = CountFixedScheduleGuards(incumbent);
+  if (!before || preferences.empty()) return physical;
+  std::map<SyncEventMerge, size_t> strengths;
+  for (const auto& choice : preferences) ++strengths[choice];
+  std::sort(preferences.begin(), preferences.end(), [&](const auto& a, const auto& b) {
+    return strengths.at(a) != strengths.at(b) ? strengths.at(a) > strengths.at(b) : a < b;
+  });
+  preferences.erase(std::unique(preferences.begin(), preferences.end()), preferences.end());
+  std::set<std::tuple<PipeType, PipeType, int>> used;
+  std::vector<SyncEventMerge> chosen;
+  for (const auto& preference : preferences) {
+    const auto [source, destination, keep, replace] = preference;
+    if (used.count({source, destination, keep}) || used.count({source, destination, replace}) ||
+        !std::all_of(cases.begin(), cases.end(), [&](const auto* one) {
+          return one->assignment->CanMergeEvents(preference);
+        })) {
+      continue;
+    }
+    used.emplace(source, destination, keep);
+    used.emplace(source, destination, replace);
+    chosen.push_back(preference);
+  }
+  if (chosen.empty()) return physical;
+  // All flags are emitted by this assignment. The original owner has none,
+  // and materialization only re-encodes its allocated command forests.
+  RecolorLiteralSync recolor(chosen);
+  auto recolored = recolor.VisitFunction(physical);
+  if (!recolor.Qualified() || recolored == physical) return physical;
+  auto folded = FoldFixedScheduleBranches(recolored, target, blocks);
+  const auto after = CountFixedScheduleGuards(folded);
+  if (!after || *after >= *before) return physical;
+  cases.front()->fixed_recolor_guards_removed = *before - *after;
+  cases.front()->fixed_recolor_merges = chosen;
+  for (auto* one : cases) one->assignment = one->assignment->MergeEvents(chosen);
+  return folded;
+}
+
 FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vector<AssignedSyncCase>& cases,
                                         std::pair<int64_t, int64_t> blocks, const SyncSchedulePolicy& policy,
                                         std::vector<uint8_t>* guarded_archive) {
@@ -2755,8 +2893,12 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
                            : MaterializeSelectedSchedule(selected_plan, work, names,
                                                          original.input->hardware_target, policy);
   function = ApplyDeferredPayloadFlagFolds(function, original.input->hardware_target, policy, work);
-  function = FoldEquivalentSyncBranches(function, original.input->hardware_target, &work,
-                                         /*final_encoding=*/true);
+  function = FoldEquivalentSyncBranches(function, original.input->hardware_target, &work, /*final_encoding=*/true);
+  if (!guarded_archive && !policy.defer_fixed_recolor) {
+    std::vector<PhysicalSyncRealization*> realized;
+    for (const auto& one : schedule.cases) realized.push_back(one.work);
+    function = PreferFixedScheduleEncoding(owner, function, original.input->hardware_target, blocks, realized);
+  }
   FinishSyncScheduleReceipt(function, work, policy);
   if (portable) {
     for (auto& receipt : work.schedule_choices) {

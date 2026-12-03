@@ -34,9 +34,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -66,6 +69,7 @@
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/finite_sync_analysis.h"
 #include "pypto/ir/transforms/utils/parent_stmt_analysis.h"
+#include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/sync.h"
 #include "python/bindings/modules/testing_sync_support.h"
@@ -467,6 +471,44 @@ nb::object CompactSlotBoundary(const ir::sync::CompactSyncResult& result, size_t
   out["first_readers"] = boundary->first_readers;
   out["last_readers"] = boundary->last_readers;
   return out;
+}
+
+nb::dict DescribeRegionByteBoundary(const ir::sync::RegionByteBoundary& boundary) {
+  using namespace ir::sync;
+  const auto ports = [](const auto& input) {
+    nb::list rows;
+    for (const auto& fact : input) {
+      nb::dict row;
+      row["possible_overlap"] = fact.overlap != RegionOverlap::Intersects;
+      row["write"] = fact.access.write;
+      row["pipe"] = fact.pipe;
+      row["operation"] = fact.operation;
+      row["cut"] = fact.cut;
+      row["original_occurrence"] = fact.original;
+      row["in_repeated_frame"] = fact.in_repeated_frame;
+      row["completed"] = fact.completion == RegionCompletion::Proved;
+      row["byte_range"] =
+          fact.access.bytes ? nb::cast(std::make_pair(fact.access.bytes->begin, fact.access.bytes->end))
+                            : nb::none();
+      nb::list guards;
+      for (const auto* guard = fact.guard.get(); guard; guard = guard->enclosing.get()) {
+        guards.append(nb::make_tuple(guard->condition, guard->taken));
+      }
+      row["guards_inner_first"] = guards;
+      rows.append(row);
+    }
+    return rows;
+  };
+  nb::dict result;
+  const auto quality = boundary.quality;
+  result["quality"] = quality == RegionBoundaryQuality::Exact       ? "exact"
+                      : quality == RegionBoundaryQuality::Enclosure ? "enclosure"
+                                                                    : "unknown";
+  result["first_conflicts"] =
+      quality == RegionBoundaryQuality::Unknown ? nb::none() : nb::object(ports(boundary.first_conflicts));
+  result["outstanding"] =
+      quality == RegionBoundaryQuality::Unknown ? nb::none() : nb::object(ports(boundary.outstanding));
+  return result;
 }
 
 /// Numerical provider seam: tests supply qualified occurrences and compare
@@ -967,6 +1009,10 @@ nb::dict DescribePhysicalSync(const ir::sync::PhysicalSyncRealization& result) {
   out["reuse_queries"] = result.reuse_queries;
   out["reserved_lanes"] = result.reserved_lanes;
   out["native_reserved_ids"] = result.native_reserved_ids;
+  out["fixed_recolor_proposals"] = result.fixed_recolor_proposals;
+  out["fixed_recolor_proof_work"] = result.fixed_recolor_proof_work;
+  out["fixed_recolor_merges"] = result.fixed_recolor_merges;
+  out["fixed_recolor_guards_removed"] = result.fixed_recolor_guards_removed;
   out["terminal_completion_op"] = result.terminal_completion_op;
   if (result.region_resources) {
     out["region_resources"] = DescribeRegionResources(*result.region_resources);
@@ -986,6 +1032,7 @@ nb::dict DescribePhysicalSync(const ir::sync::PhysicalSyncRealization& result) {
     row["target"] = nb::make_tuple(f.target_region, f.target_first, f.target_site);
     row["count"] = f.count;
     row["ids"] = nb::cast(f.ids);
+    row["protocol_uses"] = nb::cast(f.protocol_uses);
     row["mapping_kind"] = "family-record";
     if (result.assignment && !result.assignment->RawPalettes().empty() && !f.protocol_uses.empty()) {
       const auto& raw = result.assignment->RawPalettes().at(f.protocol_uses.front());
@@ -1160,10 +1207,12 @@ void BindTesting(nb::module_& m) {
       "Test the emitter helper on pure coordinate-guarded physical commands; not arbitrary IR");
   testing.def(
       "encode_bound_sync_guards",
-      [](const ir::FunctionPtr& function) {
+      [](const ir::FunctionPtr& function, bool coalesce_disjoint_flags) {
+        if (coalesce_disjoint_flags) return ir::sync::physical::FoldFixedScheduleBranches(function, "a2a3", {});
         return ir::sync::FoldEquivalentSyncBranches(function, "a2a3", nullptr, /*final_encoding=*/true);
       },
-      nb::arg("function"), "Test the final guard encoding for already bound, literal physical commands");
+      nb::arg("function"), nb::kw_only(), nb::arg("coalesce_disjoint_flags") = false,
+      "Test the final guard encoding for already bound, literal physical commands");
   testing.def(
       "inspect_sync_scalar_plan",
       [](const ir::StmtPtr& commands) {
@@ -1429,6 +1478,13 @@ void BindTesting(nb::module_& m) {
   nb::class_<ir::sync::ScopedTokenOrder>(testing, "ScopedTokenOrder")
       .def("precedes", &ir::sync::ScopedTokenOrder::Precedes)
       .def("uniform", &ir::sync::ScopedTokenOrder::Uniform)
+      .def("verify_fixed_bank",
+           [](const ir::sync::ScopedTokenOrder& order, const std::vector<size_t>& raw_uses, size_t maximum) {
+             size_t remaining = maximum;
+             const bool proved = ir::sync::VerifyScopedBankReuse(order, raw_uses, remaining);
+             return nb::make_tuple(proved, maximum - remaining);
+           },
+           nb::arg("raw_uses"), nb::arg("work") = 32768)
       .def("publication_schedule",
            [](const ir::sync::ScopedTokenOrder& order, ir::PipeType source, ir::PipeType target) {
              const auto result = ir::sync::BuildScopedPublicationSchedule(order, source, target);
@@ -1484,15 +1540,20 @@ void BindTesting(nb::module_& m) {
       .def("barrier", &ir::sync::ScopedTokenOrder::HasAdjacentBarrierSource)
       .def(
           "realize_legacy",
-          [](const ir::sync::ScopedTokenOrder& order, const std::optional<std::vector<int>>& eligible_ids) {
+          [](const ir::sync::ScopedTokenOrder& order, const std::optional<std::vector<int>>& eligible_ids,
+             bool recolor, const std::vector<std::tuple<ir::PipeType, ir::PipeType, int>>& native_reserved_ids) {
             const auto prepared = ir::sync::PrepareScopedTokenOrder(order.Protocol());
             auto view = prepared->View();
             view.scoped_palette = {};
+            if (!recolor) view.scoped_bank_reuse = {};
+            ir::sync::SyncNativeReservations reservations;
+            for (const auto& [src, dst, id] : native_reserved_ids) reservations[{src, dst}].insert(id);
             return DescribePhysicalSync(ir::sync::RealizeDirectSync(prepared->Input(), prepared->Families(),
                                                                     view, prepared->Input().hardware_target,
-                                                                    eligible_ids));
+                                                                    eligible_ids, {}, reservations));
           },
-          nb::arg("eligible_ids") = nb::none())
+          nb::arg("eligible_ids") = nb::none(), nb::arg("recolor") = true,
+          nb::arg("native_reserved_ids") = std::vector<std::tuple<ir::PipeType, ir::PipeType, int>>{})
       .def(
           "realize",
           [](const ir::sync::ScopedTokenOrder& order, const std::string& target,
@@ -1675,10 +1736,13 @@ void BindTesting(nb::module_& m) {
       [](const ir::FunctionPtr& function, const std::string& target,
          const ir::sync::SyncParameterBounds& parameters, std::optional<std::pair<int64_t, int64_t>> blocks,
          const ir::sync::SyncSchedulePolicy& policy, const std::optional<std::vector<int>>& eligible_ids,
-         std::optional<int64_t> launch_count, bool complete_invocation) {
+         std::optional<int64_t> launch_count, bool complete_invocation,
+         const std::vector<std::tuple<ir::PipeType, ir::PipeType, int>>& native_reserved_ids) {
+        ir::sync::SyncNativeReservations reservations;
+        for (const auto& [source, destination, id] : native_reserved_ids) reservations[{source, destination}].insert(id);
         const auto result =
             ir::sync::LowerLogicalSync(function, target, eligible_ids, parameters, blocks, policy,
-                                       ir::sync::SyncExternalPolicy::Geometry, launch_count, {},
+                                       ir::sync::SyncExternalPolicy::Geometry, launch_count, reservations,
                                        /*dry_run_only=*/false, complete_invocation);
         nb::dict out;
         out["function"] = result.function;
@@ -1701,7 +1765,8 @@ void BindTesting(nb::module_& m) {
       nb::kw_only(), nb::arg("schedule_policy") = ir::sync::SyncSchedulePolicy{},
       nb::arg("eligible_ids") = nb::none(), nb::arg("launch_count") = nb::none(),
       nb::arg("complete_invocation") = false,
-      "Run the production actual-token lowering with explicit current invocation evidence");
+      nb::arg("native_reserved_ids") = std::vector<std::tuple<ir::PipeType, ir::PipeType, int>>{},
+      "Run production token lowering with supplied invocation evidence and imported native reservations");
   testing.def(
       "analyze_scoped_token_order",
       [](const ir::FunctionPtr& function, const std::string& target,
@@ -1964,6 +2029,33 @@ void BindTesting(nb::module_& m) {
       nb::arg("call"), nb::arg("core"), nb::arg("target") = "a2a3",
       "Inspect static payload effects without loop, coordinate, geometry or readiness analysis");
   testing.def(
+      "query_child_region_byte",
+      [](const ir::FunctionPtr& function, size_t child_index, ir::MemorySpace space, int64_t address,
+         bool write, ir::PipeType source, ir::sync::PipeMask pending, const ir::FunctionPtr& storage_owner,
+         int64_t length) {
+        CHECK(address >= 0 && length >= 0 && length <= std::numeric_limits<int64_t>::max() - address)
+            << "The region byte query needs an absolute placed byte";
+        const auto analysis = ir::sync::AnalyzeConservativeSync(function, "a2a3", {}, {}, false, true);
+        CHECK(child_index < analysis.ChildEntries().size()) << "No retained child at this index";
+        const auto& child = analysis.ChildEntries()[child_index];
+        const ir::sync::RegionByteAccess access{storage_owner ? storage_owner.get() : function.get(), space,
+                                                backend::BufferSyncByteWindow{address, address + length}, write};
+        const ir::sync::RegionEntryPrefix prefix{source, pending};
+        nb::dict result;
+        result["exact"] = DescribeRegionByteBoundary(
+            child.eventful ? ir::sync::QueryExactRegionBytes(*child.eventful, access, prefix)
+                           : ir::sync::RegionByteBoundary{});
+        result["conservative"] = DescribeRegionByteBoundary(
+            ir::sync::QueryConservativeRegionBytes(analysis, child_index, access, prefix));
+        result["may_skip"] = child.boundary.may_skip;
+        return result;
+      },
+      nb::arg("function"), nb::arg("child_index"), nb::arg("space"), nb::arg("address"), nb::arg("write"),
+      nb::arg("source"), nb::arg("pending"), nb::arg("storage_owner") = nb::none(),
+      nb::arg("length") = 1,
+      "Compare exact and enclosing boundary queries on the same retained child and absolute placed byte");
+
+  testing.def(
       "analyze_conservative_sync",
       [](const ir::FunctionPtr& function, const std::string& target,
          const std::vector<std::shared_ptr<const ir::sync::NativeSyncChild>>& children,
@@ -2119,6 +2211,23 @@ void BindTesting(nb::module_& m) {
         counters["child_discovery_nodes"] = selection.discovery_nodes;
         counters["child_index_nodes"] = selection.index_nodes;
         counters["child_parameter_nodes"] = selection.parameter_nodes;
+        counters["child_prescreen_statements"] = selection.prescreen_statements;
+        counters["child_eligibility_checks"] = selection.eligibility_checks;
+        counters["child_slice_statement_visits"] = selection.slice_statement_visits;
+        counters["child_slice_splits"] = selection.slice_splits;
+        counters["child_use_index_builds"] = selection.use_index_builds;
+        counters["child_use_index_statements"] = selection.use_index_statements;
+        counters["child_use_index_expressions"] = selection.use_index_expressions;
+        counters["child_use_index_occurrences"] = selection.use_index_occurrences;
+        counters["child_use_index_boundaries"] = selection.use_index_boundaries;
+        counters["child_use_queries"] = selection.use_queries;
+        counters["child_use_search_steps"] = selection.use_search_steps;
+        counters["child_preparation_attempts"] = selection.preparation_attempts;
+        counters["child_owner_binding_builds"] = selection.owner_binding_builds;
+        counters["child_owner_footprint_builds"] = selection.owner_footprint_builds;
+        counters["child_imports"] = selection.analysis_work.imports;
+        counters["child_compact_analyses"] = selection.analysis_work.compact_analyses;
+        counters["child_recipe_binding_builds"] = selection.analysis_work.recipe_binding_builds;
         result["exit_effects"] =
             analysis.HasIncomingDiagnostics() ? facts(analysis.ExitEffects()) : nb::none();
         result["cost"] = counters;
@@ -2149,6 +2258,51 @@ void BindTesting(nb::module_& m) {
       nb::arg("retain_incoming_diagnostics") = true, nb::arg("automatic_children") = false,
       nb::arg("enable_refresh_kill") = true,
       "Qualify conservative effects/readiness; incoming history is an optional diagnostic export");
+  testing.def(
+      "compare_retained_sync_child_slices",
+      [](const ir::FunctionPtr& owner, const ir::SeqStmtsPtr& sequence, size_t begin, size_t end,
+         const std::vector<size_t>& pure_definitions) {
+        const auto indexed = ir::sync::TestIndexedSyncChildSlices(owner, sequence, begin, end, pure_definitions);
+        const std::set<size_t> pure(pure_definitions.begin(), pure_definitions.end());
+        std::vector<std::pair<size_t, size_t>> legacy;
+        size_t suffix_statements = 0;
+        std::function<void(size_t, size_t)> scan = [&](size_t a, size_t b) {
+          while (a < b && pure.count(a)) {
+            ++a;
+          }
+          while (b > a && pure.count(b - 1)) {
+            --b;
+          }
+          if (a == b) {
+            return;
+          }
+          for (size_t pos = a; pos < b; ++pos) {
+            const auto assign = ir::As<ir::AssignStmt>(sequence->stmts_[pos]);
+            if (!assign) {
+              continue;
+            }
+            ir::var_collectors::VarDefUseCollector uses;
+            for (size_t sibling = b; sibling < sequence->stmts_.size(); ++sibling) {
+              ++suffix_statements;
+              uses.VisitStmt(sequence->stmts_[sibling]);
+            }
+            if (uses.var_uses.count(assign->var_.get())) {
+              scan(a, pos);
+              scan(pos + 1, b);
+              return;
+            }
+          }
+          legacy.emplace_back(a, b);
+        };
+        scan(begin, end);
+        nb::dict result;
+        result["indexed"] = indexed;
+        result["legacy"] = legacy;
+        result["legacy_suffix_statements"] = suffix_statements;
+        return result;
+      },
+      nb::arg("owner"), nb::arg("sequence"), nb::arg("begin"), nb::arg("end"), nb::arg("pure_definitions"),
+      "Compare indexed child slices with the previous recursive suffix scan");
   testing.def(
       "insert_conservative_prefixes",
       [](const ir::FunctionPtr& function, const std::string& target,

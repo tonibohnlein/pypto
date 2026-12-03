@@ -21,6 +21,7 @@ inline constexpr const char* kAttrAutosyncRequiredInvocationFacts = "autosync_re
 // Staged logical IR records the tensor formal indices (vector<int32_t>) whose
 // GM isolation LowerSync must re-establish from the invocation contract.
 inline constexpr const char* kAttrAutosyncRequiredGmIsolation = "autosync_required_isolated_gm_formals";
+inline constexpr const char* kAttrAutosyncRequiredCachedReads = "autosync_required_readonly_gm_formals";
 
 }  // namespace pypto::ir
 

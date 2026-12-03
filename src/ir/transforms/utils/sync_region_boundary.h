@@ -1,0 +1,193 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#ifndef SRC_IR_TRANSFORMS_UTILS_SYNC_REGION_BOUNDARY_H_
+#define SRC_IR_TRANSFORMS_UTILS_SYNC_REGION_BOUNDARY_H_
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "pypto/backend/common/buffer_sync_contract.h"
+#include "pypto/ir/function.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/utils/compact_sync_analysis.h"
+#include "src/ir/transforms/utils/conservative_sync_completion.h"
+
+namespace pypto::ir::sync {
+
+enum class RegionBoundaryQuality { Exact, Enclosure, Unknown };
+enum class RegionOverlap { Disjoint, Intersects, Possible, Unknown };
+enum class RegionCompletion { Proved, Unknown };
+
+// Absolute local bytes share an address space only within one placed owner.
+// Matrix axes, slot residues, GM offsets, or provider-local cell numbers
+// must first be translated by their original storage provider.
+struct RegionByteAccess {
+  const Function* owner;
+  MemorySpace space;
+  std::optional<backend::BufferSyncByteWindow> bytes;
+  bool write;
+  RegionBoundaryQuality quality = RegionBoundaryQuality::Exact;
+};
+
+inline RegionOverlap CompareRegionBytes(const RegionByteAccess& a, const RegionByteAccess& b) {
+  const auto malformed = [](const auto& range) {
+    return range && (range->begin < 0 || range->end < range->begin);
+  };
+  if (malformed(a.bytes) || malformed(b.bytes)) return RegionOverlap::Unknown;
+  if (a.space != b.space || (a.bytes && a.bytes->begin == a.bytes->end) ||
+      (b.bytes && b.bytes->begin == b.bytes->end)) {
+    return RegionOverlap::Disjoint;
+  }
+  if (!a.owner || a.owner != b.owner || !a.bytes || !b.bytes || a.space == MemorySpace::DDR) {
+    return RegionOverlap::Unknown;
+  }
+  if (a.bytes->begin >= b.bytes->end || b.bytes->begin >= a.bytes->end) return RegionOverlap::Disjoint;
+  return a.quality == RegionBoundaryQuality::Exact && b.quality == RegionBoundaryQuality::Exact
+             ? RegionOverlap::Intersects
+             : RegionOverlap::Possible;
+}
+
+// Saved lexical predicates qualify a candidate at its original issue cut.
+// The chain carries no claim that its branch or enclosing loop executes.
+struct RegionGuard {
+  std::shared_ptr<const RegionGuard> enclosing;
+  ExprPtr condition;
+  bool taken;
+};
+
+struct RegionEntryPrefix {
+  PipeType source;
+  // Outstanding destinations for a prefix proved to precede region entry.
+  PipeMask pending;
+};
+
+inline bool ProvesEntryPrefixBefore(const RegionEntryPrefix& prefix, PipeType issue, PipeMask acquired) {
+  return !(prefix.pending & PipeToMask(issue)) ||
+         (acquired & (~prefix.pending | PipeToMask(prefix.source))) != 0;
+}
+
+struct AllRegionStorage {};
+
+// A provider emits its first possible conflicting issues in its original
+// clock. Exact providers may suppress readers behind the first covering
+// write. Enclosing providers can emit more cuts. An unknown overlap never
+// removes a conflict or supplies a completion certificate.
+template <class Provider, class Access, class Visitor>
+bool FirstRegionConflicts(const Provider& provider, const Access& access, Visitor&& visit) {
+  return provider.VisitEntry([&](const auto& port) {
+    if (!access.write && !port.write) return true;
+    const auto overlap = provider.Overlap(access, port);
+    return overlap == RegionOverlap::Disjoint || visit(port, overlap);
+  });
+}
+
+template <class Provider, class Access, class Visitor>
+bool OutstandingAtRegionExit(const Provider& provider, const Access& access, Visitor&& visit) {
+  return provider.VisitExit([&](const auto& port) {
+    const auto overlap = provider.Overlap(access, port);
+    return overlap == RegionOverlap::Disjoint || visit(port, overlap);
+  });
+}
+
+// Produce only a positive guarantee. Unsupported identities, paths and
+// relations are indistinguishable from an unproven order for the caller.
+template <class Provider, class Producer, class Issue>
+RegionCompletion CompletionBeforeRegionIssue(const Provider& provider, const Producer& producer,
+                                             const Issue& issue) {
+  return provider.ProvesCompletionBefore(producer, issue) ? RegionCompletion::Proved
+                                                          : RegionCompletion::Unknown;
+}
+
+template <class Position>
+struct RegionBoundaryPort {
+  Position position;
+  bool write;
+};
+
+// Readers and writers of one already selected exact-model cell. Position
+// retains the provider's original occurrence or its checked local ordinal;
+// composition must use the same clock when interpreting the answer.
+struct SelectedCellAccess {
+  bool write = false;
+};
+
+template <class Boundary>
+class SelectedBoundaryCell {
+ public:
+  explicit SelectedBoundaryCell(const Boundary& boundary) : boundary_(boundary) {}
+
+  template <class Visit>
+  bool VisitEntry(Visit&& visit) const {
+    return VisitPorts(boundary_.first_writer, boundary_.first_readers, visit);
+  }
+
+  template <class Visit>
+  bool VisitExit(Visit&& visit) const {
+    return VisitPorts(boundary_.last_writer, boundary_.last_readers, visit);
+  }
+
+  template <class Position>
+  RegionOverlap Overlap(SelectedCellAccess, const RegionBoundaryPort<Position>&) const {
+    // The caller selected the same certified cell for both sides.
+    return RegionOverlap::Intersects;
+  }
+
+ private:
+  const Boundary& boundary_;
+
+  template <class Position, class Readers, class Visit>
+  static bool VisitPorts(const std::optional<Position>& writer, const Readers& readers, Visit& visit) {
+    if (writer && !visit(RegionBoundaryPort<Position>{*writer, true})) return false;
+    for (const auto& reader : readers)
+      if (reader && !visit(RegionBoundaryPort<Position>{*reader, false})) return false;
+    return true;
+  }
+};
+
+struct RegionByteFact {
+  RegionByteAccess access;
+  PipeType pipe;
+  CallPtr operation;
+  StmtPtr cut;
+  std::optional<Occurrence> original;
+  std::shared_ptr<const RegionGuard> guard;
+  bool in_repeated_frame;
+  RegionOverlap overlap;
+  RegionCompletion completion;
+};
+
+struct RegionByteBoundary {
+  RegionBoundaryQuality quality = RegionBoundaryQuality::Unknown;
+  std::vector<RegionByteFact> first_conflicts, outstanding;
+};
+
+// The compact provider can plan on enclosures. An exact parent requires
+// every local effect to retain its original physical footprint.
+RegionBoundaryQuality CompactLocalRegionPrecision(const CompactSyncView& view);
+
+class EventfulSyncChild;
+class ConservativeSyncAnalysis;
+
+// The same absolute local byte request can be sent to either proof. A
+// compact cell query requires one original layout/slot mapping. An
+// enclosing provider can also answer interval queries with possible hits.
+RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const RegionByteAccess& incoming,
+                                         const RegionEntryPrefix& prefix);
+RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& analysis, size_t child_index,
+                                                const RegionByteAccess& incoming,
+                                                const RegionEntryPrefix& prefix);
+
+}  // namespace pypto::ir::sync
+#endif  // SRC_IR_TRANSFORMS_UTILS_SYNC_REGION_BOUNDARY_H_

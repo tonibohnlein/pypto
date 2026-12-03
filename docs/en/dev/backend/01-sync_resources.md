@@ -65,6 +65,12 @@ allocatable signal base. A zero capacity records an unavailable resource family.
 For `V -> S` and `S -> V`, ID 7 is compiler-reserved but remains hardware-legal
 for an explicitly authored flag.
 
+PTO emission checks literal `set_flag` and `wait_flag` IDs in the selected
+backend's pipeline event bank, including literals folded into dynamic operands.
+Automatic binding also excludes compiler-reserved IDs and the selected native
+macro's claims. Local AutoSync ownership requires a separate qualification of
+native effects and completion, currently available for A2/A3.
+
 ```python
 from pypto.pypto_core import ir, sync
 

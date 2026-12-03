@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
+
 namespace pypto::ir::sync {
 NumericalOrdinal NumericalAdd(NumericalOrdinal a, NumericalOrdinal b) {
   NumericalOrdinal value;
@@ -307,12 +309,20 @@ std::shared_ptr<const NumericalNode> MergeNumericalNodes(std::shared_ptr<const N
           add(*left.last_writer, true, *right.first_writer, false, false);
         }
       }
-      for (const auto& reader : right.first_readers)
-        if (reader) add(*left.last_writer, true, *reader, false, false);
+      const SelectedBoundaryCell entry(right);
+      FirstRegionConflicts(entry, SelectedCellAccess{true}, [&](const auto& issue, RegionOverlap) {
+        // The write-to-write pair has the native accumulator/storage exception above.
+        if (!issue.write) add(*left.last_writer, true, issue.position, false, false);
+        return true;
+      });
     }
-    if (right.first_writer)
-      for (const auto& reader : left.last_readers)
-        if (reader) add(*reader, true, *right.first_writer, false, false);
+    if (right.first_writer) {
+      const SelectedBoundaryCell exit(left);
+      OutstandingAtRegionExit(exit, SelectedCellAccess{}, [&](const auto& access, RegionOverlap) {
+        if (!access.write) add(access.position, true, *right.first_writer, false, false);
+        return true;
+      });
+    }
   }
   for (size_t p = 0; p < kPipeCount; ++p) {
     node->first[p] =

@@ -12,11 +12,25 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_PEER_LOCAL_PLAN_H_
 #define SRC_IR_TRANSFORMS_UTILS_PEER_LOCAL_PLAN_H_
 
+#include <functional>
+
 #include "pypto/ir/function.h"
+#include "src/ir/transforms/utils/physical_sync_allocation.h"
+#include "src/ir/transforms/utils/sync_gm_invocation.h"
 
 namespace pypto::ir::sync {
 
 struct PeerLocalEffects;
+
+using ExactPeerRegionPlanner = std::function<FunctionPtr(
+    const FunctionPtr& local_region, const AuthoredGroupLaunch&, const GmAliasPartition&,
+    const SyncNativeReservations&)>;
+
+// Compose the original external cuts with a fully verified ordinary local
+// plan. An unqualified envelope or a changed boundary cut returns no plan.
+FunctionPtr TryRealizeExactPeerRegion(const PeerLocalEffects& effects, const VarPtr& workspace,
+                                     const AuthoredGroupLaunch& launch, const GmAliasPartition& gm,
+                                     const ExactPeerRegionPlanner& plan_local);
 
 // Build and verify a complete endpoint candidate without publishing ownership.
 // The driver publishes local candidates at the granularity of its PTOAS invocation.

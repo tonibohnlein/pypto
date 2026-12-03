@@ -27,6 +27,7 @@
 #include "pypto/sync/isa_macro_resources.h"
 
 namespace pypto::backend {
+class Backend;
 struct BufferSyncByteWindow {
   int64_t begin, end;
 };
@@ -71,12 +72,14 @@ class BufferSyncImplementation {
  private:
   friend BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr&, ir::FunctionType,
                                                                  const std::string&);
-  BufferSyncImplementation(ir::PipeType pipe, std::string macro, ir::FunctionType core, std::string target)
-      : pipe_(pipe), macro_(std::move(macro)), core_(core), target_(std::move(target)) {}
+  BufferSyncImplementation(ir::PipeType pipe, std::string macro, ir::FunctionType core,
+                           std::string target, const Backend* selected)
+      : pipe_(pipe), macro_(std::move(macro)), core_(core), target_(std::move(target)), backend_(selected) {}
   ir::PipeType pipe_;
   std::string macro_;
   ir::FunctionType core_;
   std::string target_;
+  const Backend* backend_;
   bool accumulator_size_eligible_ = false;
   bool produces_ready_scalar_ = false;
   bool requires_read_only_gm_ = false;

@@ -59,6 +59,7 @@ struct DirectSyncOrder {
   // A structured retained child can prove a specific MTE2 prefix ends at
   // the issue immediately before the wait, including across loop visits.
   std::function<bool(const PhysicalSyncFamily&)> retained_mte2_barrier;
+  std::function<bool(const std::vector<size_t>&, size_t&)> scoped_bank_reuse{};
 };
 PhysicalSyncRealization RealizeDirectSync(const CompactSyncInput& input,
                                           std::vector<PhysicalSyncFamily> families,

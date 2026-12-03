@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -51,7 +52,8 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/backend/ascend/pto_ops_internal.h"
+#include "pypto/sync/resource_catalog.h"
+#include "src/backend/common/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -816,6 +818,34 @@ void pto_ops_detail::EmitBufferPeerTransport(const CallPtr& op, codegen::PTOCode
   }
 }
 
+static void CheckPipelineEvent(const CallPtr& op, const codegen::PTOCodegen& codegen, ir::PipeType src,
+                               ir::PipeType dst, std::optional<int64_t> id) {
+  using sync::CoreScope;
+  const auto& catalog = codegen.GetBackendHandler()->GetSyncResourceCatalog();
+  const auto check_bank = [&](CoreScope core) {
+    const sync::PoolKey key{sync::ResourceKind::PipelineEvent, core, src, dst};
+    const auto pool = catalog.FindPool(key);
+    CHECK_SPAN(pool, op->span_)
+        << op->op_->name_ << " has no pipeline event bank for the given directions on target '"
+        << catalog.GetTarget() << "'";
+    if (id) {
+      CHECK_SPAN(*id >= 0 && *id < pool->capacity &&
+                     (pool->legal_ids.empty() ||
+                      std::find(pool->legal_ids.begin(), pool->legal_ids.end(), *id) != pool->legal_ids.end()),
+                 op->span_)
+          << op->op_->name_ << " event_id " << *id << " is outside the legal pipeline event bank for target '"
+          << catalog.GetTarget() << "' (" << sync::DescribePoolKey(key) << ")";
+    }
+  };
+  // An untyped device helper can be emitted for either executor.
+  if (!codegen.IsAIVFunction()) {
+    check_bank(CoreScope::AIC);
+  }
+  if (!codegen.IsAICFunction()) {
+    check_bank(CoreScope::AIV);
+  }
+}
+
 void RegisterCrossCoreOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
   auto reg = [&](const char* op_name, BackendCodegenFunc fn) {
@@ -826,20 +856,22 @@ void RegisterCrossCoreOps(Backend& backend, const std::unordered_set<std::string
   auto emit_flag = [](const ir::CallPtr& op, codegen::CodegenBase& base, const char* instruction) {
     auto& codegen = AsPto(base);
     codegen.RecordExplicitPipeFlag();
-    const int src = op->GetKwarg<int>("src_pipe");
-    const int dst = op->GetKwarg<int>("dst_pipe");
-    const std::string src_name = "PIPE_" + ir::PipeTypeToString(static_cast<ir::PipeType>(src));
-    const std::string dst_name = "PIPE_" + ir::PipeTypeToString(static_cast<ir::PipeType>(dst));
+    const auto src = static_cast<ir::PipeType>(op->GetKwarg<int>("src_pipe", -1));
+    const auto dst = static_cast<ir::PipeType>(op->GetKwarg<int>("dst_pipe", -1));
     if (op->args_.empty()) {
-      codegen.Emit(std::string("pto.") + instruction + "[\"" + src_name + "\", \"" + dst_name +
-                   "\", \"EVENT_ID" + std::to_string(op->GetKwarg<int>("event_id")) + "\"]");
-    } else {
-      INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
-          << "Internal error: flag has multiple event operands";
-      const auto event = EmitIndexOperand(codegen, op->args_[0], "pipeline flag event id");
-      codegen.Emit(std::string("pto.") + instruction + "_dyn [#pto.pipe<" + src_name + ">, #pto.pipe<" +
-                   dst_name + ">, " + event + "]");
+      const auto id = op->GetKwarg<int>("event_id", -1);
+      CheckPipelineEvent(op, codegen, src, dst, id);
+      codegen.Emit(std::string("pto.") + instruction + "[\"PIPE_" + ir::PipeTypeToString(src) +
+                   "\", \"PIPE_" + ir::PipeTypeToString(dst) + "\", \"EVENT_ID" + std::to_string(id) +
+                   "\"]");
+      return std::string("");
     }
+    INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_) << "Internal error: flag has multiple event operands";
+    const auto id = As<ir::ConstInt>(op->args_[0]);
+    CheckPipelineEvent(op, codegen, src, dst, id ? std::make_optional(id->value_) : std::nullopt);
+    const auto event = EmitIndexOperand(codegen, op->args_[0], "pipeline flag event id");
+    codegen.Emit(std::string("pto.") + instruction + "_dyn [#pto.pipe<PIPE_" + ir::PipeTypeToString(src) +
+                 ">, #pto.pipe<PIPE_" + ir::PipeTypeToString(dst) + ">, " + event + "]");
     return std::string("");
   };
   reg("system.set_flag", [emit_flag](const ir::CallPtr& op, codegen::CodegenBase& base) {

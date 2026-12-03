@@ -35,6 +35,9 @@
 #include "pypto/ir/type.h"
 
 namespace pypto {
+namespace backend {
+class Backend;
+}
 namespace ir {
 namespace cross_core_pipe {
 
@@ -227,7 +230,8 @@ struct PeerTransportEffects {
 /// Per-occurrence native tile FIFO effects on A2/A3. Logical FIFO nesting
 /// and local capacity alone do not prove matching peer control, local
 /// consumer completion before reuse, or ownership of ordinary payloads.
-PeerTransportEffects AnalyzePeerTransportEffects(const FunctionPtr& function);
+PeerTransportEffects AnalyzePeerTransportEffects(const FunctionPtr& function,
+                                                 const backend::Backend* selected = nullptr);
 std::string VerifyBufferPeerTransport(const FunctionPtr& function);
 
 struct PeerReaderCuts {
@@ -252,7 +256,8 @@ struct PeerBorrowUsePlan {
   std::vector<PeerBorrowUse> borrows;
 };
 
-PeerBorrowUsePlan AnalyzePeerBorrowUses(const FunctionPtr& function, const PeerTransportEffects& effects);
+PeerBorrowUsePlan AnalyzePeerBorrowUses(const FunctionPtr& function, const PeerTransportEffects& effects,
+                                       const backend::Backend* selected = nullptr);
 
 /// Find A2/A3 C2V tile receive sites that may overwrite the same local
 /// bytes as a different native TPOP. Run on the final native emission order.

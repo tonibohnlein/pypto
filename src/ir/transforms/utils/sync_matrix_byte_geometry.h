@@ -30,7 +30,8 @@ bool IsSyncMatrixSpace(MemorySpace space);
 // Absolute possible byte runs of a ranged rectangle in a single native slot.
 // An unsupported layout, extent, or run count has no qualified projection.
 std::optional<std::vector<backend::BufferSyncByteWindow>> TryMatrixByteWindows(const SyncCanonicalRoot& root,
-                                                                               const MatrixBoxFootprint& box);
+                                                                               const MatrixBoxFootprint& box,
+                                                                               const backend::Backend& target);
 
 // Physical may-touch windows indexed by normalized loop visit. Each bit in a
 // byte atom's mask denotes a visit on which the operation may touch that atom.
@@ -42,7 +43,8 @@ struct MatrixVisitFootprint {
 };
 std::optional<MatrixVisitFootprint> TryMatrixVisitFootprint(const SyncCanonicalRoot& root,
                                                             const MatrixBoxFootprint& box,
-                                                            const MatrixSubtileFootprint& subtile);
+                                                            const MatrixSubtileFootprint& subtile,
+                                                            const backend::Backend& target);
 
 // Change only overlapping placed matrix domains. Original rectangles must have
 // been qualified against their own layouts; an unsupported component refuses

@@ -1118,9 +1118,12 @@ ConsumerFifoEvidence AnalyzeConsumerFifo(const FunctionPtr& function) {
   return InspectConsumerFifo(function, nullptr);
 }
 
-PeerTransportEffects AnalyzePeerTransportEffects(const FunctionPtr& function) {
-  if (!backend::BackendConfig::IsConfigured() ||
-      backend::BackendConfig::GetBackend()->GetHandler()->GetPtoTargetArch() != "a2a3") {
+PeerTransportEffects AnalyzePeerTransportEffects(const FunctionPtr& function,
+                                                 const backend::Backend* selected) {
+  if (!selected && backend::BackendConfig::IsConfigured()) {
+    selected = backend::BackendConfig::GetBackend();
+  }
+  if (!selected || selected->GetHandler()->GetPtoTargetArch() != "a2a3") {
     return {"Native tile FIFO effects require the A2/A3 transport", {}, {}};
   }
   PeerTransportEffects effects;
@@ -1142,7 +1145,8 @@ namespace {
 // inside a borrow then remain exact, irrespective of its entry slot phase.
 class BorrowReaders : public IRVisitor {
  public:
-  explicit BorrowReaders(const PeerTransportEffects& effects) : pipes_(effects.pipes) {
+  BorrowReaders(const PeerTransportEffects& effects, const backend::Backend& selected)
+      : pipes_(effects.pipes), target_(selected) {
     for (const auto& site : effects.sites) {
       const bool unique = sites_.emplace(site.statement.get(), &site).second;
       CHECK(unique) << "Shared peer statement has no unique borrow cut";
@@ -1268,7 +1272,7 @@ class BorrowReaders : public IRVisitor {
     // Only single-pipe implementations whose selected operand is ordinary
     // read-only data can close a borrow. A workspace or a multi-pipe macro
     // needs its own completion contract.
-    const auto pipe = backend::BackendConfig::GetBackend()->TryInferPipe(call);
+    const auto pipe = target_.TryInferPipe(call);
     if (IsOp(call, "tile.move") && pipe == PipeType::MTE1 && index == 0) return *pipe;
     const auto* recipe = backend::FindLogicalBufferElementwiseRecipe(call);
     if (recipe && pipe == PipeType::V && backend::SupportsLogicalBufferElementwise(*recipe, call)) {
@@ -1291,6 +1295,7 @@ class BorrowReaders : public IRVisitor {
   }
 
   const std::map<int, PeerPipeBinding>& pipes_;
+  const backend::Backend& target_;
   std::unordered_map<const Stmt*, const PeerTransportSite*> sites_;
   std::unordered_map<const Var*, size_t> aliases_;
   std::map<MemorySpace, std::map<int64_t, int64_t>> reserves_;
@@ -1304,10 +1309,12 @@ class BorrowReaders : public IRVisitor {
 
 }  // namespace
 
-PeerBorrowUsePlan AnalyzePeerBorrowUses(const FunctionPtr& function, const PeerTransportEffects& effects) {
+PeerBorrowUsePlan AnalyzePeerBorrowUses(const FunctionPtr& function, const PeerTransportEffects& effects,
+                                       const backend::Backend* selected) {
   if (!effects.unavailable.empty()) return {effects.unavailable, {}};
   try {
-    BorrowReaders readers(effects);
+    const auto* target = selected ? selected : backend::BackendConfig::GetBackend();
+    BorrowReaders readers(effects, *target);
     readers.VisitFunction(function);
     return {{}, std::move(readers.borrows)};
   } catch (const pypto::ValueError& error) {

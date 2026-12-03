@@ -2349,7 +2349,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
     const ImportedLocalSync* imported, const SyncSchedulePolicy& schedule_policy, bool complete_invocation,
     std::vector<uint8_t>* frozen, const GmAliasPartition* gm) {
-  auto boundary = imported ? std::nullopt : ParseRegionalReaderProtocol(original);
+  auto boundary = ParseRegionalReaderProtocol(original);
   auto retained_readers = imported || boundary ? std::nullopt : ParseRetainedReaderProtocol(original);
   auto carried =
       imported || boundary || retained_readers ? std::nullopt : ParseClosedRotatingPrefixes(original);
@@ -2493,14 +2493,16 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
   for (size_t ordinal = 0; ordinal < discovered.children.size(); ++ordinal) {
     const auto& child = discovered.children[ordinal];
     SyncExternalPolicy external_policy = SyncExternalPolicy::Geometry;
+    bool check_gm_separation = false;
     if (child->HasAttr(kClosedSyncChildExternalPolicyAttr)) {
       const auto policy_attr = child->GetAttr<std::string>(kClosedSyncChildExternalPolicyAttr);
       if (policy_attr == "readonly_projection") {
         CHECK(HasReadonlyExternalSyncEffects(child, function->func_type_, target))
             << "Closed child readonly projection policy is no longer valid";
         external_policy = SyncExternalPolicy::ReadOnlyProjection;
-      } else if (policy_attr == "geometry") {
+      } else if (policy_attr == "geometry" || policy_attr == "geometry_may_alias") {
         (void)HasReadonlyExternalSyncEffects(child, function->func_type_, target);
+        check_gm_separation = policy_attr == "geometry";
         external_policy = SyncExternalPolicy::Geometry;
       } else {
         CHECK(false) << "Unsupported closed child external policy: " << policy_attr;
@@ -2511,6 +2513,24 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
                             : SyncExternalPolicy::Geometry;
     }
     auto context = bindings->Bind(child, external_policy);
+    if (check_gm_separation) {
+      size_t tensors = 0;
+      size_t isolated = 0;
+      for (const auto& parameter : context.binding_owner->params_) {
+        if (!As<TensorType>(parameter->GetType())) continue;
+        ++tensors;
+        const auto original = std::find(function->params_.begin(), function->params_.end(), parameter);
+        if (gm && original != function->params_.end() &&
+            gm->IsolatedFormals().count(original - function->params_.begin())) {
+          ++isolated;
+        }
+      }
+      // Older generated Geometry recipes did not distinguish conservative
+      // imports from a declared disjoint ABI. Without present evidence there
+      // is no way to recover their omitted cross-formal dependencies.
+      CHECK(tensors < 2 || tensors == isolated)
+          << "Closed child requires current caller-proved GM separation; rebuild the logical sync plan";
+    }
     CheckLogicalSync(context.binding_owner);
     const bool is_subblock = child->HasAttr(kClosedSyncChildSubblockAttr);
     auto unmarked = std::make_shared<ForStmt>(*child);

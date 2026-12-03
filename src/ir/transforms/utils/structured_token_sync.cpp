@@ -12,6 +12,7 @@
 // Canonical direct-cut token transport. This parser proves the relation
 // between actual SSA token uses and original payload occurrences; it does not
 // regenerate storage demands. Numerical frontiers and allocation are shared.
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <memory>
@@ -29,6 +30,7 @@
 #include "src/ir/transforms/utils/rotating_sync_analysis.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
 #include "src/ir/transforms/utils/scoped_token_order.h"
+#include "src/ir/transforms/utils/structured_token_cuts.h"
 #include "src/ir/transforms/utils/sync_boundary_graph.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -149,13 +151,10 @@ struct Binding {
   int64_t lag = 0;
   int64_t visit = 0;
 };
-enum class Guard { Always, Point, Later };
 struct Wait {
   ExprPtr token;
   PipeType destination;
-  Guard guard;
-  int64_t lag = 0;
-  int64_t visit = 0;
+  std::optional<TokenVisitInterval> visits;
 };
 struct CaptureEquation {
   Binding record;
@@ -172,12 +171,13 @@ struct Cursor {
   std::vector<Wait> pending;
   YieldStmtPtr yield;
   bool returned = false;
+  bool crossed_scalar = false;
 };
 class Parse {
  public:
   Parse(const FunctionPtr& original, const CompactSyncInput& input,
         const std::map<const ForStmt*, ForStmtPtr>& erased)
-      : original_(original), input_(input) {
+      : original_(original), input_(input), readiness_(input.owner) {
     CHECK(!input.region_tree) << "LowerSync nested regional token transport is unavailable";
     std::map<const ForStmt*, size_t> regions;
     for (size_t r = 0; r < input.segments.size(); ++r) {
@@ -207,27 +207,31 @@ class Parse {
       const auto& source = input_.segments[sr];
       const auto& target = input_.segments[tr];
       if (!source.count || !target.count) continue;
+      const auto visits = use.wait.visits.value_or(TokenVisitInterval{0, target.count});
       int64_t first = 0, target_first = 0, count = 0;
       if (sr == tr) {
         CHECK(binding.kind == BindingKind::Current || binding.kind == BindingKind::Previous)
             << "Token result re-enters its own invocation";
         const bool previous = binding.kind == BindingKind::Previous;
-        CHECK(use.wait.guard == (previous ? Guard::Later : Guard::Always) &&
-              (!previous || use.wait.lag == binding.lag))
+        target_first = previous ? std::min(binding.lag, target.count) : 0;
+        const auto expected = TokenVisitInterval{target_first, target.count};
+        CHECK(visits == expected ||
+              (visits.first == visits.second && expected.first == expected.second))
             << "Unsupported token activation: expected exact current/previous visit guard";
         CHECK(previous || ss < ts) << "Logical token does not precede its direct consumer";
-        target_first = previous ? binding.lag : 0;
         count = source.count - target_first;
       } else {
         CHECK(sr < tr && ((binding.kind == BindingKind::Final && binding.lag == 1) ||
                           binding.kind == BindingKind::Captured ||
                           (binding.kind == BindingKind::Current && !source.original_loop)))
             << "Unavailable cross-invocation token frame";
-        CHECK(use.wait.guard == (target.original_loop ? Guard::Point : Guard::Always))
+        CHECK(visits.second - visits.first <= 1)
             << "Crossing token requires an exact target visit";
+        if (visits.first == visits.second) {
+          continue;
+        }
         first = binding.kind == BindingKind::Captured ? binding.visit : source.count - 1;
-        target_first = use.wait.visit;
-        if (target_first >= target.count) continue;
+        target_first = visits.first;
         count = 1;
       }
       if (count <= 0) continue;
@@ -239,6 +243,7 @@ class Parse {
  private:
   FunctionPtr original_;
   const CompactSyncInput& input_;
+  StructuredTokenReadiness readiness_;
   std::map<const Call*, Site> sites_;
   std::map<const ForStmt*, size_t> loops_;
   std::map<const Var*, Binding> bindings_;
@@ -286,15 +291,18 @@ class Parse {
     }
     return binding;
   }
-  void Waits(const StmtPtr& stmt, Guard guard, Cursor& cursor, int64_t lag = 0, int64_t visit = 0) {
+  void Waits(const StmtPtr& stmt, Cursor& cursor, std::optional<TokenVisitInterval> visits = std::nullopt) {
     if (auto seq = As<SeqStmts>(stmt)) {
-      for (const auto& child : seq->stmts_) Waits(child, guard, cursor, lag, visit);
+      for (const auto& child : seq->stmts_) Waits(child, cursor, visits);
       return;
     }
     auto eval = As<EvalStmt>(stmt);
     auto call = eval ? As<Call>(eval->expr_) : nullptr;
     CHECK(IsOp(call, "sync.wait")) << "Unsupported conditional token operation";
-    cursor.pending.push_back({call->args_.at(0), RequireSyncPipeKwarg(call, "dst_pipe"), guard, lag, visit});
+    if (cursor.pending.empty()) {
+      cursor.crossed_scalar = false;
+    }
+    cursor.pending.push_back({call->args_.at(0), RequireSyncPipeKwarg(call, "dst_pipe"), visits});
     cursor.last.reset();
   }
   bool HasSiteOrWait(const StmtPtr& stmt) const {
@@ -342,6 +350,9 @@ class Parse {
     if (payload != sites_.end()) {
       const auto site = payload->second;
       CHECK(!cursor.loop || *cursor.loop == site.first) << "Incompatible original token occurrence frame";
+      if (!cursor.pending.empty() && cursor.crossed_scalar) {
+        readiness_.RequireReady();
+      }
       for (const auto& wait : cursor.pending) {
         CHECK(wait.destination == input_.segments[site.first].sites[site.second].pipe)
             << "Logical wait is not at its destination payload cut";
@@ -349,10 +360,11 @@ class Parse {
       }
       cursor.pending.clear();
       cursor.last = site;
+      cursor.crossed_scalar = false;
       return;
     }
     if (auto eval = As<EvalStmt>(stmt)) {
-      Waits(eval, Guard::Always, cursor);
+      Waits(eval, cursor);
       return;
     }
     if (auto branch = As<IfStmt>(stmt)) {
@@ -376,19 +388,18 @@ class Parse {
       }
       CHECK(cursor.loop) << "Conditional token transport requires its original loop";
       const auto& segment = input_.segments[*cursor.loop];
-      auto binary = As<BinaryExpr>(branch->condition_);
-      const auto start = binary ? As<ConstInt>(binary->right_) : nullptr;
-      CHECK(binary && start && binary->left_ == segment.original_loop->loop_var_ &&
-            (As<Eq>(branch->condition_) || As<Gt>(branch->condition_)))
+      const auto comparison =
+          MatchTokenCoordinateComparison(branch->condition_, segment.original_loop->loop_var_);
+      const auto threshold = comparison ? As<ConstInt>(comparison->threshold) : nullptr;
+      CHECK(comparison && threshold)
           << "Unsupported token guard: original first/later coordinate proof is unavailable";
-      const __int128 offset = __int128(start->value_) - segment.start;
-      CHECK(segment.step > 0 && offset >= 0 && offset % segment.step == 0 &&
-            offset / segment.step < std::numeric_limits<int64_t>::max())
-          << "Unsupported token guard: normalized coordinate is unproved";
-      const int64_t visit = static_cast<int64_t>(offset / segment.step);
+      const auto visits =
+          TokenComparisonVisits(comparison->kind, __int128(threshold->value_) - segment.start, segment.step,
+                                segment.count);
+      CHECK(visits) << "Unsupported token guard: exact visit interval is unavailable";
       if (!branch->return_vars_.empty()) {
         CHECK(cursor.pending.empty() && branch->return_vars_.size() == 1 && branch->else_body_ &&
-              As<Eq>(branch->condition_))
+              visits->second - visits->first <= 1)
             << "Unavailable token capture control";
         const auto current = TokenYield(branch->then_body_);
         const auto previous = TokenYield(*branch->else_body_);
@@ -397,17 +408,14 @@ class Parse {
         auto record = Resolve(current);
         CHECK(record.kind == BindingKind::Current && record.site.first == *cursor.loop)
             << "Capture needs this invocation's unconditional current record";
+        const auto visit = visits->first == visits->second ? segment.count : visits->first;
         captures_.emplace(branch->return_vars_.front().get(),
                           CaptureEquation{record, AsVarLike(previous).get(), visit});
         cursor.last.reset();
         return;
       }
       CHECK(!branch->else_body_) << "Unsupported conditional token transport";
-      if (As<Eq>(branch->condition_)) {
-        Waits(branch->then_body_, Guard::Point, cursor, 0, visit);
-      } else {
-        Waits(branch->then_body_, Guard::Later, cursor, visit + 1);
-      }
+      Waits(branch->then_body_, cursor, visits);
       return;
     }
     if (auto assign = As<AssignStmt>(stmt)) {
@@ -418,6 +426,9 @@ class Parse {
           const auto [r, s] = *cursor.last;
           CHECK(RequireSyncPipeKwarg(token, "pipe") == input_.segments[r].sites[s].pipe)
               << "Record pipe differs from its direct payload";
+          if (cursor.crossed_scalar) {
+            readiness_.RequireReady();
+          }
           bindings_.emplace(assign->var_.get(), Binding{BindingKind::Current, {r, s}});
         } else if (IsOp(token, "sync.completed")) {
           bindings_.emplace(assign->var_.get(), Binding{});
@@ -426,6 +437,19 @@ class Parse {
           aliases_.emplace(assign->var_.get(), assign->value_);
         }
       } else {
+        const bool non_scalar_record =
+            cursor.last &&
+            input_.segments[cursor.last->first].sites[cursor.last->second].pipe != PipeType::S;
+        const bool non_scalar_waits =
+            !cursor.pending.empty() && std::all_of(cursor.pending.begin(), cursor.pending.end(),
+                                                   [](const Wait& wait) {
+                                                     return ScalarIndependentTokenWait(wait.token,
+                                                                                       wait.destination);
+                                                   });
+        if ((non_scalar_record || non_scalar_waits) && StructuredTokenReadiness::IsTransparent(assign)) {
+          cursor.crossed_scalar = true;
+          return;
+        }
         CHECK(cursor.pending.empty()) << "Scalar operation separates a token wait from its consumer";
         cursor.last.reset();
       }

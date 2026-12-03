@@ -487,10 +487,56 @@ def test_disjoint_publication_phases_cannot_share_live_event_id():
     assert first["source"] == (0, 1, 0)
     assert second["source"] == (0, 4, 0)
     assert not order.prove_transition(first["target"], second["source"], [])
+    raw = first["protocol_uses"] + second["protocol_uses"]
+    proved, work = order.verify_fixed_bank(raw)
+    assert not proved and 0 < work <= 32768
     assert {first["ids"][0], second["ids"][0]} == set(restricted)
+    assert not result["fixed_recolor_merges"]
     run_physical(original, result["function"], restricted)
     with pytest.raises(ValueError, match="Allocation unproved"):
         order.realize_legacy(restricted[:1])
+    reservation = [(ir.PipeType.MTE2, ir.PipeType.MTE3, 2)]
+    reserved = order.realize_legacy([2, 4, 6], native_reserved_ids=reservation)
+    assert reserved["native_reserved_ids"] == reservation
+    assert not reserved["fixed_recolor_merges"]
+    state, _, _ = run_physical(original, reserved["function"], [2, 4, 6])
+    assert state.ids[ir.PipeType.MTE2, ir.PipeType.MTE3] == {4, 6}
+
+
+def test_scoped_assignment_rejects_untracked_authored_flags():
+    logical = testing.analyze_placed_sync(wrapped_collective(2), True).realize()["function"]
+    seq = logical.body
+    span = seq.span
+    authored = [
+        ir.EvalStmt(
+            ir.Call(
+                ir.get_op(f"system.{name}"),
+                [],
+                {
+                    "src_pipe": int(ir.PipeType.MTE2),
+                    "dst_pipe": int(ir.PipeType.MTE3),
+                    "event_id": 0,
+                    "core_type": "aiv",
+                },
+                ir.UnknownType(),
+                span,
+            ),
+            span,
+        )
+        for name in ("set_flag", "wait_flag")
+    ]
+    mixed = ir.Function(
+        logical.name,
+        list(zip(logical.params, logical.param_directions, strict=True)),
+        logical.return_types,
+        ir.SeqStmts([*seq.stmts[:-1], *authored, seq.stmts[-1]], span),
+        logical.span,
+        logical.func_type,
+        attrs=logical.attrs,
+        ir_stage=logical.ir_stage,
+    )
+    with pytest.raises(ValueError, match=r"system\.set_flag|manual|authored"):
+        testing.lower_sync_schedule(mixed)
 
 
 def test_assigned_family_storage_is_shared_read_only():

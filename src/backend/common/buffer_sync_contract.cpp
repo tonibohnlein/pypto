@@ -33,8 +33,15 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "src/backend/common/sync_resources.h"
 
 namespace pypto::backend {
+namespace {
+// PTO-ISA's A2/A3 row broadcast macro uses a fixed private UB window.
+constexpr int64_t kA2A3RowBroadcastScratchBegin = 184 * 1024;
+constexpr int64_t kA2A3RowBroadcastScratchEnd = 192 * 1024;
+}  // namespace
+
 static_assert(!std::is_default_constructible_v<BufferSyncImplementation>);
 static_assert(!std::is_default_constructible_v<BufferSyncOperation>);
 const char* BufferNativeOperation(const ir::CallPtr& call) {
@@ -59,7 +66,8 @@ const char* BufferNativeOperation(const ir::CallPtr& call) {
 }
 
 const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::string& target) {
-  CHECK(target == "a2a3") << "Unsupported physical target: native variants are qualified only for a2a3";
+  CHECK(target == "a2a3") << "Unsupported physical target '" << target
+                         << "': local native effects and completion are qualified only for a2a3";
   // Existing local-pipeline contract: scalar prefixes execute serially. ALL
   // completes asynchronous payloads at invocation exit; it does not consume flags.
   // A2/A3 local event semantics: publication observes completion of the issued
@@ -91,9 +99,11 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
   std::string macro(name + 4);
   std::transform(macro.begin(), macro.end(), macro.begin(),
                  [](unsigned char c) { return c == '.' ? '_' : std::toupper(c); });
-  BufferSyncImplementation result{PipeType::ALL, "pto::" + macro, core, target};
+  BufferSyncImplementation result{PipeType::ALL, "pto::" + macro, core, target,
+                                  FindBackendForPtoTarget(target)};
   if (IsOp(call, "buffer.gm_read")) {
-    CHECK(target == "a2a3") << "Blocking GM scalar access is qualified only for A2/A3";
+    CHECK(target == "a2a3") << "Blocking GM scalar access is qualified only for A2/A3, got '" << target
+                           << "'";
     // PTOAS lowers pto.load on the raw pointer to a cacheable blocking
     // dereference. The invocation must exclude writes to that storage.
     result.pipe_ = PipeType::S;
@@ -333,7 +343,11 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
       result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
     }
   }
-  if (const auto axis = FindBufferAxisRecipe(call->op_->name_); axis && !axis->reduction && axis->axis == 1) {
+  const auto* axis = FindBufferAxisRecipe(call->op_->name_);
+  if (axis && target == "a2a3") {
+    ValidateA2A3BufferAxisEncoding(*axis, call);
+  }
+  if (axis && !axis->reduction && axis->axis == 1) {
     CHECK(target == "a2a3" && core == FunctionType::AIV &&
           (axis->explicit_workspace || axis->explicit_workspace_op))
         << (axis->explicit_workspace ? "Row broadcast explicit workspace requires"
@@ -347,15 +361,14 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     // workspace when supplied. The private scratch below remains an enclosure.
     result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
     if (!axis->explicit_workspace) {
-      constexpr int64_t kScratchEnd = 192 * 1024;
       const auto bytes = A2A3RowBroadcastWorkspaceBytes(As<BufferType>(call->args_[1]->GetType()),
                                                         As<BufferType>(call->args_.back()->GetType()),
                                                         /*explicit_workspace=*/false);
-      const int64_t effect_end = bytes ? kA2A3OrdinaryVecBytes + bytes : kScratchEnd;
-      result.implicit_effects_.push_back({MemorySpace::Vec, kA2A3OrdinaryVecBytes, effect_end,
+      const int64_t effect_end = bytes ? kA2A3RowBroadcastScratchBegin + bytes : kA2A3RowBroadcastScratchEnd;
+      result.implicit_effects_.push_back({MemorySpace::Vec, kA2A3RowBroadcastScratchBegin, effect_end,
                                           ir::BufferAccess::ReadWrite,
                                           "a2a3-row-broadcast-mode1-implicit-scratch", false,
-                                          BufferSyncByteWindow{kA2A3OrdinaryVecBytes, kScratchEnd}});
+                                          {kA2A3RowBroadcastScratchBegin, kA2A3RowBroadcastScratchEnd}});
     }
     // These six selected wrappers and their shared Mode1 helper contain
     // PIPE_V barriers, but no SET/WAIT or compiler-allocated event operations.
@@ -416,7 +429,7 @@ void RequireBufferSyncWorkspaceSeparation(
                                                       ir::As<ir::BufferType>(call->args_.back()->GetType()),
                                                       /*explicit_workspace=*/true);
     CHECK_SPAN(bytes > 0 && scratch && scratch->begin >= 0 && scratch->begin % 32 == 0 &&
-                   scratch->end <= kA2A3OrdinaryVecBytes && scratch->end - scratch->begin == bytes,
+                   scratch->end <= kA2A3RowBroadcastScratchBegin && scratch->end - scratch->begin == bytes,
                call->span_)
         << "Explicit row broadcast workspace requires a placed ordinary Vec window";
     for (size_t arg : {size_t{0}, size_t{1}, size_t{3}}) {
@@ -501,7 +514,8 @@ std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr
 
 std::vector<sync::IsaResourceClaim> BufferSyncImplementation::Claims() const {
   RequireLocalSyncExecutionContract(target_);
-  const auto declaration = GetBackendInstance(BackendType::Ascend910)->FindIsaMacroResources(macro_);
+  INTERNAL_CHECK(backend_) << "Qualified synchronization target lacks a backend: " << target_;
+  const auto declaration = backend_->FindIsaMacroResources(macro_);
   if (audited_signal_free_variant_) {
     CHECK(!declaration || declaration->claims.empty())
         << "Audited signal-free native variant conflicts with its resource declaration";

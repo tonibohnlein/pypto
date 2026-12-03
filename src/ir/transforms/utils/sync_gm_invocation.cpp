@@ -19,11 +19,14 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/error.h"
@@ -220,6 +223,87 @@ std::vector<std::optional<size_t>> QualifiedReturnParams(const FunctionPtr& call
   return parameters;
 }
 
+bool IsChipOrchestrator(const FunctionPtr& function) {
+  return function->func_type_ == FunctionType::Orchestration && function->level_ == Level::CHIP &&
+         function->role_ == Role::Orchestrator;
+}
+
+bool IsHostOrchestrator(const FunctionPtr& function) {
+  // The public distributed entry has an explicit HOST role. The generic
+  // Orchestration function type denotes a CHIP body.
+  return function->func_type_ == FunctionType::Opaque && function->level_ == Level::HOST &&
+         function->role_ == Role::Orchestrator;
+}
+
+// Graph and HOST/CHIP forwarding prove explicit dispatches, allocation/view
+// operations and ordinary SSA control. A direct return of a formal cannot
+// qualify a body containing a nested or unknown call.
+class GmForwardingBody final : public IRVisitor {
+ public:
+  GmForwardingBody(const ProgramPtr& program, bool host) : program_(program), host_(host) {}
+
+  bool valid = true;
+  std::set<std::string> forwarders;
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (!stmt || !valid) return;
+    valid = As<SeqStmts>(stmt) || As<AssignStmt>(stmt) || As<EvalStmt>(stmt) || As<IfStmt>(stmt) ||
+            As<ForStmt>(stmt) || As<ReturnStmt>(stmt) || As<YieldStmt>(stmt) || As<RuntimeScopeStmt>(stmt);
+    if (valid) IRVisitor::VisitStmt(stmt);
+  }
+
+  void VisitExpr(const ExprPtr& expr) override {
+    if (!expr || !valid) return;
+    if (As<Call>(expr) || As<Submit>(expr)) {
+      // Check calls at each position, even when the expression is shared.
+      // Only a complete assignment RHS or evaluation can submit work.
+      valid = expr.get() == direct_ && IsDispatchOrHostValue(transform_utils::AsCallOrSubmitView(expr));
+      if (valid) IRVisitor::VisitExpr(expr);
+      return;
+    }
+    if (!visited_.insert(expr.get()).second) return;
+    valid = AsVarLike(expr) || As<ConstInt>(expr) || As<ConstFloat>(expr) || As<ConstBool>(expr) ||
+            As<BinaryExpr>(expr) || As<UnaryExpr>(expr) || As<MakeTuple>(expr) || As<TupleGetItemExpr>(expr);
+    if (valid) IRVisitor::VisitExpr(expr);
+  }
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& stmt) override { VisitDirect(stmt->value_); }
+  void VisitStmt_(const EvalStmtPtr& stmt) override { VisitDirect(stmt->expr_); }
+
+ private:
+  const ProgramPtr& program_;
+  bool host_;
+  const Expr* direct_ = nullptr;
+  std::unordered_set<const Expr*> visited_;
+
+  void VisitDirect(const ExprPtr& expr) {
+    direct_ = expr.get();
+    VisitExpr(expr);
+    direct_ = nullptr;
+  }
+
+  bool IsDispatchOrHostValue(const CallPtr& call) {
+    if (const auto global = As<GlobalVar>(call->op_)) {
+      const auto callee = program_->GetFunction(global->name_);
+      if (!callee || !callee->body_ || callee->requires_runtime_binding_ ||
+          callee->HasAttr(kAttrExternalSource) || callee->HasAttr(kAttrBuiltinTemplateDir)) {
+        return false;
+      }
+      const bool forwarder = host_ ? IsChipOrchestrator(callee) : callee->func_type_ == FunctionType::Graph;
+      if (forwarder) {
+        forwarders.insert(global->name_);
+        return true;
+      }
+      return !host_ && (callee->func_type_ == FunctionType::Spmd ||
+                        callee->func_type_ == FunctionType::Group || IsInCoreType(callee->func_type_));
+    }
+    return IsOp(call, "tensor.create") || IsOp(call, "tensor.reshape") || IsOp(call, "tensor.slice") ||
+           IsOp(call, "tensor.dim") || IsOp(call, "system.available_cluster_count") ||
+           IsOp(call, "system.available_aiv_count");
+  }
+};
+
 // A root inventory records exact storage-origin equations at lexical cuts.
 // Tensor creates name fresh allocations. Formal names and memrefs cannot prove
 // separation of externally supplied buffers. The bounded union grows
@@ -227,13 +311,19 @@ std::vector<std::optional<size_t>> QualifiedReturnParams(const FunctionPtr& call
 // projection and ordinary GM separation can use every enumerated origin.
 class RootInventory final : public IRVisitor {
  public:
-  RootInventory(const FunctionPtr& root, const std::set<std::string>& launches, const ProgramPtr& program,
-                ReturnParamCache& returns, bool allow_slice_origins = false)
-      : launches_(launches), program_(program), returns_(returns), allow_slice_origins_(allow_slice_origins) {
-    for (const auto& formal : root->params_) {
+  RootInventory(const FunctionPtr& root, const std::set<std::string>& dispatches, const ProgramPtr& program,
+                ReturnParamCache& returns, int64_t max_clusters, bool allow_slice_origins = false)
+      : dispatches_(dispatches),
+        program_(program),
+        returns_(returns),
+        max_clusters_(max_clusters),
+        allow_slice_origins_(allow_slice_origins) {
+    for (size_t i = 0; i < root->params_.size(); ++i) {
+      const auto& formal = root->params_[i];
       formal_names_.insert(formal->name_hint_);
       live_.insert(formal.get());
       if (IsPlainTensor(formal)) {
+        formal_positions_.emplace(formal.get(), i);
         flows_.try_emplace(formal.get());
         Update(formal.get(), {false, {{formal.get(), OriginKind::Formal}}});
       }
@@ -335,29 +425,16 @@ class RootInventory final : public IRVisitor {
     }
   }
 
-  void CheckAuthoredGM(const FunctionPtr& launch, size_t workspace_formal,
-                       const std::vector<InvocationGmEffects>& phases, const std::set<size_t>& ordinary,
-                       bool disjoint_gm) const {
-    const auto found = calls_.find(launch->name_);
-    CHECK(found != calls_.end() && !found->second.empty())
-        << "Authored GM synchronization requires an original root launch";
-    for (const auto& site : found->second) {
-      CHECK_SPAN(site.qualified, site.span) << "Authored GM synchronization requires a direct root launch";
-      const auto workspace = StorageOf(site.arguments.at(workspace_formal).value);
-      CHECK_SPAN(workspace.Known(), site.span) << "Authored FFTS workspace requires a known root allocation";
-      for (const auto formal : ordinary) {
-        const auto actual = StorageOf(site.arguments.at(formal).value);
-        CHECK_SPAN(
-            actual.Known() && KnownAliasIdentity(actual) != KnownAliasIdentity(workspace) &&
-                (workspace.kind == OriginKind::Fresh || actual.kind == OriginKind::Fresh || disjoint_gm),
-            site.span)
-            << "Authored FFTS workspace lacks separation from an ordinary GM access";
-      }
-    }
-    for (const auto& phase : phases) {
-      CheckScalarReads(launch, phase, disjoint_gm);
-    }
+  const std::vector<Site>* Sites(const std::string& callee) const {
+    const auto found = calls_.find(callee);
+    return found == calls_.end() ? nullptr : &found->second;
   }
+
+  const OriginAlternatives& ActualOrigins(const Site& site, size_t formal) const {
+    return StorageAlternativesOf(site.arguments.at(formal).value);
+  }
+
+  size_t FormalPosition(const Origin& origin) const { return formal_positions_.at(origin.root); }
 
   void RetainIsolated(const FunctionPtr& launch, const std::set<size_t>& ordinary, std::set<size_t>& isolated,
                       bool allow_alternatives = false, bool disjoint_formals = false) const {
@@ -516,15 +593,17 @@ class RootInventory final : public IRVisitor {
     std::vector<const Var*> users;
   };
 
-  const std::set<std::string>& launches_;
+  const std::set<std::string>& dispatches_;
   ProgramPtr program_;
   ReturnParamCache& returns_;
+  int64_t max_clusters_;
   bool allow_slice_origins_;
   bool qualified_ = true;
   const Expr* direct_ = nullptr;
   const SeqStmts* sequence_ = nullptr;
   StmtPtr statement_;
   std::set<std::string> formal_names_;
+  std::unordered_map<const Var*, size_t> formal_positions_;
   std::unordered_set<const Expr*> visited_;
   std::unordered_set<const Var*> live_;
   std::vector<const Var*> live_order_, pending_;
@@ -660,7 +739,7 @@ class RootInventory final : public IRVisitor {
 
   void Record(const Expr* original, const CallPtr& call) {
     const auto global = As<GlobalVar>(call->op_);
-    if (!global || !launches_.count(global->name_)) return;
+    if (!global || !dispatches_.count(global->name_)) return;
     const auto callee = program_->GetFunction(global->name_);
     Site site{original->span_, qualified_ && original == direct_, statement_, {}, false, nullptr, nullptr};
     if (site.qualified) {
@@ -675,7 +754,8 @@ class RootInventory final : public IRVisitor {
         }
         site.arguments.push_back({value, std::move(managed_create)});
       }
-      auto count = alloc_batching::EffectiveCoreNum(call, callee);
+      auto count = IsOrchestrationLike(callee->func_type_) ? nullptr
+                                                         : alloc_batching::EffectiveCoreNum(call, callee);
       site.effective_count = count;
       if (auto variable = LiveVar(count)) {
         const auto definition = assignments_.find(variable);
@@ -698,10 +778,7 @@ class RootInventory final : public IRVisitor {
     auto maximum = bound->second.second;
     if (site.runtime_cluster_count &&
         (!site.cluster_count_binding || definitions_.at(site.cluster_count_binding) == 1)) {
-      // This proof is used only by the A2/A3 local plan. Its runtime provides
-      // the scheduler's physical cluster count (PLATFORM_MAX_BLOCKDIM = 24).
-      constexpr int64_t kMaxA2A3Clusters = 24;
-      maximum = std::min(maximum, kMaxA2A3Clusters);
+      maximum = std::min(maximum, max_clusters_);
     }
     return maximum;
   }
@@ -842,28 +919,62 @@ GmAliasPartition GmAliasPartition::FromEvidence(const FunctionPtr& function,
   return partition;
 }
 
+GmAliasPartition GmAliasPartition::ProjectToLocalFormals(
+    const FunctionPtr& local, const std::map<size_t, size_t>& local_to_group) const {
+  std::map<size_t, size_t> group_arity;
+  std::unordered_map<const Expr*, size_t> placed_arity;
+  for (const auto& [formal, actual] : local_to_group) {
+    ++group_arity[actual];
+    ++placed_arity[KnownAliasIdentity({local->params_.at(formal).get(), OriginKind::Formal})];
+  }
+  std::set<size_t> participating, isolated;
+  for (const auto& [formal, actual] : local_to_group) {
+    participating.insert(formal);
+    const auto* placed = KnownAliasIdentity({local->params_.at(formal).get(), OriginKind::Formal});
+    if (isolated_.count(actual) && group_arity.at(actual) == 1 && placed_arity.at(placed) == 1) {
+      isolated.insert(formal);
+    }
+  }
+  return FromEvidence(local, participating, std::move(isolated));
+}
+
 struct InvocationGmEvidence::State {
   ProgramPtr program;
+  const backend::Backend* selected_target;
+  const int64_t max_clusters;
   std::optional<scalar_offset_facts::ScalarOffsetFactStore> offset_facts;
   std::map<std::pair<ExprPtr, int64_t>, DmaOffsetProof> offset_alignments;
   const SyncInvocationEvidence& invocation;
   std::optional<codegen::gm_pipe::LayoutEvidence> layout;
-  std::set<std::string> launches;
+  std::set<std::string> dispatches;
   std::map<std::string, std::set<std::string>> callers;
   // Both inventory modes analyze the same original callees; share the
   // structural return proof across callers and policies.
   ReturnParamCache returns;
   std::map<std::string, std::unique_ptr<RootInventory>> roots;
   std::map<std::string, std::unique_ptr<RootInventory>> view_roots;
+  std::map<std::string, bool> qualified_forwarders;
+
+  bool QualifiesForwarder(const FunctionPtr& function, size_t depth = 0);
+  bool IsHostRoot(const FunctionPtr& function);
+  RootInventory& Inventory(const FunctionPtr& function, bool allow_views);
+  class CallerProof;
   std::map<std::string, std::vector<std::pair<RootInventory*, FunctionPtr>>> qualified;
   std::map<std::string, bool> sharding;
   std::map<std::string, std::optional<SyncDispatchCoordinates>> coordinates;
 
-  State(const ProgramPtr& owner, const SyncInvocationEvidence& proof) : program(owner), invocation(proof) {
+  State(const ProgramPtr& owner, const SyncInvocationEvidence& proof, const backend::Backend* target)
+      : program(owner),
+        selected_target(target),
+        // The runtime has one AIC per schedulable block, with associated
+        // AIVs. SoC clusters also model standalone AIVs on A2/A3.
+        max_clusters(target ? target->GetCoreCount(CoreType::CUBE) : 0),
+        invocation(proof) {
     for (const auto& [global, function] : program->functions_) {
       if (function->func_type_ == FunctionType::Group || function->func_type_ == FunctionType::Spmd ||
-          function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV) {
-        launches.insert(global->name_);
+          function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV ||
+          function->func_type_ == FunctionType::Graph || IsChipOrchestrator(function)) {
+        dispatches.insert(global->name_);
       }
     }
     for (const auto& [caller, children] : invocation.callees) {
@@ -871,6 +982,231 @@ struct InvocationGmEvidence::State {
         callers[callee].insert(caller);
       }
     }
+  }
+};
+
+namespace {
+constexpr size_t kMaxGmCallerDepth = 64;
+constexpr size_t kMaxGmCallerProofWork = 65536;
+}  // namespace
+
+bool InvocationGmEvidence::State::QualifiesForwarder(const FunctionPtr& function, size_t depth) {
+  if (depth == kMaxGmCallerDepth) return false;
+  const auto [entry, first] = qualified_forwarders.try_emplace(function->name_, false);
+  if (!first) return entry->second;  // An unfinished entry also refuses recursive Graphs.
+  if (!function->body_ || function->requires_runtime_binding_ || function->HasAttr(kAttrExternalSource) ||
+      function->HasAttr(kAttrBuiltinTemplateDir)) {
+    return false;
+  }
+  // A communication window or runtime-managed tensor has no allocation
+  // origin in this proof. The cross-level forwarding path covers plain
+  // CHIP arguments supplied by the public HOST invocation.
+  if (!std::all_of(function->params_.begin(), function->params_.end(), [](const auto& param) {
+        return As<TensorType>(param->GetType()) || As<ScalarType>(param->GetType());
+      })) {
+    return false;
+  }
+  GmForwardingBody body(program, IsHostOrchestrator(function));
+  body.VisitFunction(function);
+  entry->second =
+      body.valid && std::all_of(body.forwarders.begin(), body.forwarders.end(), [&](const auto& name) {
+        return QualifiesForwarder(program->GetFunction(name), depth + 1);
+      });
+  return entry->second;
+}
+
+bool InvocationGmEvidence::State::IsHostRoot(const FunctionPtr& function) {
+  if (!function || !function->body_ || function->requires_runtime_binding_ ||
+      function->HasAttr(kAttrExternalSource) || function->HasAttr(kAttrBuiltinTemplateDir) ||
+      callers.count(function->name_)) {
+    return false;
+  }
+  return function->func_type_ == FunctionType::Orchestration ||
+         ((function->func_type_ == FunctionType::Graph || IsHostOrchestrator(function)) &&
+          QualifiesForwarder(function));
+}
+
+RootInventory& InvocationGmEvidence::State::Inventory(const FunctionPtr& function, bool allow_views) {
+  auto& inventories = allow_views ? view_roots : roots;
+  auto& inventory = inventories[function->name_];
+  if (!inventory) {
+    inventory =
+        std::make_unique<RootInventory>(function, dispatches, program, returns, max_clusters, allow_views);
+  }
+  return *inventory;
+}
+
+// Evaluate each obligation independently at every caller site. A local fresh
+// allocation settles a distinctness comparison there. Only unresolved formal
+// positions propagate outward, so the meet never mixes actuals from two calls.
+class InvocationGmEvidence::State::CallerProof {
+ public:
+  CallerProof(State& state, bool disjoint_root_formals)
+      : state_(state), disjoint_root_formals_(disjoint_root_formals) {}
+
+  bool HasLaunch(const FunctionPtr& function) {
+    return state_.callers.count(function->name_) &&
+           Prove(function, {Requirement::Dispatch}) == Result::Proved;
+  }
+
+  void RetainIsolated(const FunctionPtr& function, const std::set<size_t>& formals,
+                      std::set<size_t>& isolated, bool allow_alternatives, bool root_contract) {
+    for (auto it = isolated.begin(); it != isolated.end();) {
+      const auto formal = *it;
+      const bool fresh = root_contract || Prove(function, {Requirement::Fresh, formal, 0,
+                                                           allow_alternatives}) == Result::Proved;
+      const bool separate =
+          fresh && std::all_of(formals.begin(), formals.end(), [&](size_t other) {
+            return formal == other || Separate(function, formal, other, allow_alternatives, root_contract);
+          });
+      if (separate) {
+        ++it;
+      } else {
+        it = isolated.erase(it);
+      }
+    }
+  }
+
+  bool Known(const FunctionPtr& function, size_t formal, bool allow_alternatives = false) {
+    return Prove(function, {Requirement::Known, formal, 0, allow_alternatives}) == Result::Proved;
+  }
+
+  const char* CachedReadRefusal(const FunctionPtr& function, const InvocationGmEffects& effects,
+                                bool allow_alternatives = false) {
+    for (const auto read : effects.scalar_reads) {
+      if (!Known(function, read, allow_alternatives)) return "Cached scalar GM read has an unknown actual";
+      for (const auto write : effects.writes) {
+        const auto outcome =
+            Prove(function, {Requirement::Separate, read, write, allow_alternatives, disjoint_root_formals_});
+        if (outcome == Result::Alias) return "Cached scalar GM read aliases a GM write in the dispatch";
+        if (outcome == Result::Unknown) return "Cached scalar GM read may alias a GM write in the dispatch";
+      }
+    }
+    return nullptr;
+  }
+
+  bool Separate(const FunctionPtr& function, size_t first, size_t second, bool allow_alternatives,
+                bool root_contract) {
+    return Prove(function, {Requirement::Separate, first, second, allow_alternatives, root_contract}) ==
+           Result::Proved;
+  }
+
+ private:
+  enum class Requirement { Dispatch, Known, Fresh, Separate };
+  enum class Result { Unknown, Proved, Alias };
+  struct Query {
+    Requirement requirement;
+    size_t first = 0;
+    size_t second = 0;
+    bool allow_alternatives = false;
+    bool root_contract = false;
+  };
+  using Key = std::tuple<std::string, Requirement, size_t, size_t, bool, bool>;
+
+  State& state_;
+  bool disjoint_root_formals_;
+  size_t remaining_ = kMaxGmCallerProofWork;
+  std::map<Key, Result> results_;
+
+  bool Spend() {
+    if (!remaining_) return false;
+    --remaining_;
+    return true;
+  }
+
+  Result Prove(const FunctionPtr& function, Query query, size_t depth = 0) {
+    if (depth == kMaxGmCallerDepth || !Spend()) return Result::Unknown;
+    if (query.requirement == Requirement::Separate) {
+      if (query.first > query.second) std::swap(query.first, query.second);
+      const auto& left = function->params_.at(query.first);
+      const auto& right = function->params_.at(query.second);
+      if (!As<TensorType>(left->GetType()) || !As<TensorType>(right->GetType())) return Result::Unknown;
+      const Origin lhs{left.get(), OriginKind::Formal};
+      const Origin rhs{right.get(), OriginKind::Formal};
+      if (KnownAliasIdentity(lhs) == KnownAliasIdentity(rhs)) return Result::Alias;
+    }
+    const auto [entry, fresh] =
+        results_.try_emplace({function->name_, query.requirement, query.first, query.second,
+                              query.allow_alternatives, query.root_contract},
+                             Result::Unknown);
+    if (fresh) entry->second = CheckCallers(function, query, depth);
+    return entry->second;
+  }
+
+  Result CheckCallers(const FunctionPtr& function, const Query& query, size_t depth) {
+    const auto callers = state_.callers.find(function->name_);
+    if (callers == state_.callers.end()) {
+      const bool valid =
+          state_.IsHostRoot(function) &&
+          (query.requirement == Requirement::Dispatch || query.requirement == Requirement::Known ||
+           (query.requirement == Requirement::Separate && query.root_contract));
+      return valid ? Result::Proved : Result::Unknown;
+    }
+    for (const auto& name : callers->second) {
+      const auto caller = state_.program->GetFunction(name);
+      if (caller->func_type_ == FunctionType::Spmd) {
+        if (caller->requires_runtime_binding_ || caller->HasAttr(kAttrExternalSource) ||
+            caller->HasAttr(kAttrBuiltinTemplateDir) || state_.invocation.callees.at(name).size() != 1 ||
+            !DirectForwarding(caller, function)) {
+          return Result::Unknown;
+        }
+        const auto forwarded = Prove(caller, query, depth + 1);
+        if (forwarded != Result::Proved) return forwarded;
+        continue;
+      }
+      if (IsChipOrchestrator(function)) {
+        if (!IsHostOrchestrator(caller) || !state_.IsHostRoot(caller)) return Result::Unknown;
+      } else if (caller->func_type_ == FunctionType::Graph ||
+                 (IsChipOrchestrator(caller) && state_.callers.count(name))) {
+        if (!state_.QualifiesForwarder(caller)) return Result::Unknown;
+      } else if (!state_.IsHostRoot(caller)) {
+        return Result::Unknown;
+      }
+      const auto& inventory = state_.Inventory(caller, true);
+      const auto* sites = inventory.Sites(function->name_);
+      if (!sites || sites->empty()) return Result::Unknown;
+      for (const auto& site : *sites) {
+        if (!Spend() || !site.qualified) return Result::Unknown;
+        const auto actuals = CheckSite(caller, inventory, site, query, depth + 1);
+        if (actuals != Result::Proved) return actuals;
+      }
+    }
+    return Result::Proved;
+  }
+
+  Result CheckSite(const FunctionPtr& caller, const RootInventory& inventory, const Site& site, Query query,
+                   size_t depth) {
+    if (query.requirement == Requirement::Dispatch) return Prove(caller, query, depth);
+    const auto valid = [&](const OriginAlternatives& origins) {
+      return !origins.unknown && !origins.roots.empty() &&
+             (query.allow_alternatives || origins.roots.size() == 1);
+    };
+    const auto& lhs = inventory.ActualOrigins(site, query.first);
+    if (!valid(lhs)) return Result::Unknown;
+    if (query.requirement != Requirement::Separate) {
+      for (const auto& origin : lhs.roots) {
+        if (origin.kind == OriginKind::Fresh) continue;
+        query.first = inventory.FormalPosition(origin);
+        const auto forwarded = Prove(caller, query, depth);
+        if (forwarded != Result::Proved) return forwarded;
+      }
+      return Result::Proved;
+    }
+    const auto& rhs = inventory.ActualOrigins(site, query.second);
+    if (!valid(rhs)) return Result::Unknown;
+    for (const auto& a : lhs.roots) {
+      for (const auto& b : rhs.roots) {
+        if (!Spend()) return Result::Unknown;
+        if (KnownAliasIdentity(a) == KnownAliasIdentity(b)) return Result::Alias;
+        if (a.kind == OriginKind::Formal && b.kind == OriginKind::Formal) {
+          query.first = inventory.FormalPosition(a);
+          query.second = inventory.FormalPosition(b);
+          const auto forwarded = Prove(caller, query, depth);
+          if (forwarded != Result::Proved) return forwarded;
+        }
+      }
+    }
+    return Result::Proved;
   }
 };
 
@@ -892,10 +1228,13 @@ const DmaOffsetProof& InvocationGmEvidence::ProveDmaOffsetAlignment(const ExprPt
 }
 
 InvocationGmEvidence::InvocationGmEvidence(const ProgramPtr& program,
-                                           const SyncInvocationEvidence& invocation)
-    : state_(std::make_unique<State>(program, invocation)) {}
+                                           const SyncInvocationEvidence& invocation,
+                                           const backend::Backend* selected_target)
+    : state_(std::make_unique<State>(program, invocation, selected_target)) {}
 
 InvocationGmEvidence::~InvocationGmEvidence() = default;
+
+const backend::Backend* InvocationGmEvidence::SelectedTarget() const { return state_->selected_target; }
 
 const std::set<std::string>& InvocationGmEvidence::CallersOf(const std::string& callee) const {
   static const std::set<std::string> empty;
@@ -930,11 +1269,12 @@ class OrdinaryGmUses : public IRVisitor {
   std::unordered_set<const Expr*> visited_;
 };
 
-InvocationGmEffects CachedReadObligations(const FunctionPtr& fn, const std::vector<CallPtr>& calls) {
+InvocationGmEffects CachedReadObligations(const FunctionPtr& fn, const std::vector<CallPtr>& calls,
+                                          const std::string& target) {
   InvocationGmEffects effects;
   for (const auto& call : calls) {
-    if (backend::QualifyBufferSyncNonPayload(call, "a2a3")) continue;
-    const auto op = backend::DescribeBufferSyncOperation(call, fn->func_type_, "a2a3");
+    if (backend::QualifyBufferSyncNonPayload(call, target)) continue;
+    const auto op = backend::DescribeBufferSyncOperation(call, fn->func_type_, target);
     const auto& native = op.Implementation();
     for (const auto& implicit : native.ImplicitEffects()) {
       if (implicit.space == MemorySpace::DDR && implicit.data != BufferAccess::Read) return {};
@@ -1003,46 +1343,23 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
   OrdinaryGmUses uses;
   uses.VisitFunction(leaf);
   const auto children = state_->invocation.callees.find(leaf->name_);
-  if (uses.has_cached_read && (children == state_->invocation.callees.end() || children->second.empty())) {
+  if (const auto* target = SelectedTarget();
+      target && uses.has_cached_read &&
+      (children == state_->invocation.callees.end() || children->second.empty())) {
     try {
-      effects = CachedReadObligations(leaf, uses.calls);
+      effects = CachedReadObligations(leaf, uses.calls, target->GetHandler()->GetPtoTargetArch());
     } catch (const pypto::ValueError&) {
       // Unknown native effects leave the read uncertified.
     }
   }
   if (isolated.empty() && effects.scalar_reads.empty()) return unresolved;
-  for (const auto& caller : callers) {
-    const auto enclosing = state_->program->GetFunction(caller);
-    const bool spmd = enclosing->func_type_ == FunctionType::Spmd;
-    // A positional wrapper has a single global callee. Use the call index
-    // before scanning its body, which could otherwise be repeated per leaf.
-    if (spmd && (state_->invocation.callees.at(caller).size() != 1 || !DirectForwarding(enclosing, leaf))) {
-      return unresolved;
-    }
-    const auto& launch = spmd ? enclosing : leaf;
-    const auto roots = spmd ? CallersOf(caller) : std::set<std::string>{caller};
-    if (roots.empty()) return unresolved;
-    for (const auto& name : roots) {
-      const auto root = state_->program->GetFunction(name);
-      if (root->func_type_ != FunctionType::Orchestration || !CallersOf(name).empty()) return unresolved;
-      auto& inventory = state_->view_roots[name];
-      if (!inventory) {
-        inventory =
-            std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns, true);
-      }
-      if (!isolated.empty()) inventory->RetainIsolated(launch, tensors, isolated, true, disjoint_gm);
-      if (!effects.scalar_reads.empty()) {
-        try {
-          inventory->CheckScalarReads(launch, effects, disjoint_gm);
-        } catch (const pypto::ValueError&) {
-          effects.scalar_reads.clear();
-        }
-      }
-      if (isolated.empty() && effects.scalar_reads.empty()) return unresolved;
-    }
-  }
+  State::CallerProof proof_at_launch(*state_, disjoint_gm);
+  if (!proof_at_launch.HasLaunch(leaf)) return unresolved;
+  proof_at_launch.RetainIsolated(leaf, tensors, isolated, true, disjoint_gm);
+  if (proof_at_launch.CachedReadRefusal(leaf, effects, true)) effects.scalar_reads.clear();
   auto proof = finish();
   for (auto formal : effects.scalar_reads) proof.cached_read_roots_.insert(leaf->params_[formal]);
+  proof.cached_read_formals_ = std::move(effects.scalar_reads);
   return proof;
 }
 
@@ -1092,12 +1409,8 @@ void InvocationGmEvidence::Check(const FunctionPtr& group, const std::set<size_t
     }
     for (const auto& name : roots) {
       const auto root = state_->program->GetFunction(name);
-      CHECK(root && root->func_type_ == FunctionType::Orchestration && CallersOf(name).empty())
-          << "Peer Group GM forwarding requires a direct root orchestration";
-      auto& inventory = state_->roots[name];
-      if (!inventory) {
-        inventory = std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns);
-      }
+      CHECK(state_->IsHostRoot(root)) << "Peer Group GM forwarding requires a qualified direct root";
+      auto* inventory = &state_->Inventory(root, false);
       inventory->Check(launch, ordinary_formals, workspace_formal, launch_layout->Layout().Elements(),
                        state_->invocation, sharded);
       if (complete_coordinates) {
@@ -1108,7 +1421,7 @@ void InvocationGmEvidence::Check(const FunctionPtr& group, const std::set<size_t
           complete_coordinates = false;
         }
       }
-      qualified.emplace_back(inventory.get(), launch);
+      qualified.emplace_back(inventory, launch);
     }
   }
   state_->qualified.emplace(group->name_, std::move(qualified));
@@ -1147,39 +1460,63 @@ void InvocationGmEvidence::CheckHostRankOneExtent(const FunctionPtr& group, size
   }
 }
 
-GmAliasPartition InvocationGmEvidence::CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
+AuthoredGmPartitions InvocationGmEvidence::CheckAuthoredGM(const FunctionPtr& group, size_t workspace_formal,
                                                        const std::vector<InvocationGmEffects>& phases,
                                                        bool disjoint_gm) {
   std::set<size_t> ordinary;
   for (const auto& phase : phases) ordinary.insert(phase.formals.begin(), phase.formals.end());
-  // A fresh allocation at one call cannot establish separation at a different
-  // call. A slice retains its origin, even when the two formals have disjoint names.
+  State::CallerProof proof(*state_, disjoint_gm);
+  CHECK(proof.HasLaunch(group)) << "Authored GM group requires a qualified original root launch";
+  CHECK(proof.Known(group, workspace_formal)) << "Authored FFTS workspace requires a known root allocation";
+  for (const auto formal : ordinary) {
+    CHECK(proof.Separate(group, workspace_formal, formal, false, disjoint_gm))
+        << "Authored FFTS workspace lacks separation from an ordinary GM access";
+  }
+  for (const auto& phase : phases) {
+    if (const auto* refusal = proof.CachedReadRefusal(group, phase)) CHECK(false) << refusal;
+  }
   auto isolated = ordinary;
+  proof.RetainIsolated(group, ordinary, isolated, false, false);
+  auto conservative = GmAliasPartition::FromEvidence(group, ordinary, isolated);
+  if (disjoint_gm) {
+    isolated = ordinary;
+    proof.RetainIsolated(group, ordinary, isolated, false, true);
+  }
+  return {std::move(conservative), GmAliasPartition::FromEvidence(group, ordinary, std::move(isolated))};
+}
+
+AuthoredGroupLaunch InvocationGmEvidence::AuthoredLaunch(const FunctionPtr& group) const {
+  AuthoredGroupLaunch result;
   const auto& callers = CallersOf(group->name_);
-  CHECK(!callers.empty()) << "Authored GM group has no original root launch";
-  for (const auto& caller : callers) {
-    const auto enclosing = state_->program->GetFunction(caller);
-    CHECK(enclosing) << "Authored GM group has no enclosing function";
-    const bool spmd = enclosing->func_type_ == FunctionType::Spmd;
-    const auto launch = spmd ? enclosing : group;
-    CHECK(!spmd || DirectForwarding(launch, group))
-        << "Authored GM SPMD wrapper must directly forward the Group ABI";
-    const auto roots = spmd ? CallersOf(caller) : std::set<std::string>{caller};
-    CHECK(!roots.empty()) << "Authored GM group has no original root launch";
-    for (const auto& name : roots) {
-      const auto root = state_->program->GetFunction(name);
-      CHECK(root && root->func_type_ == FunctionType::Orchestration && CallersOf(name).empty())
-          << "Authored GM synchronization requires direct root orchestration";
-      auto& inventory = state_->view_roots[name];
-      if (!inventory) {
-        inventory =
-            std::make_unique<RootInventory>(root, state_->launches, state_->program, state_->returns, true);
-      }
-      inventory->CheckAuthoredGM(launch, workspace_formal, phases, ordinary, disjoint_gm);
-      inventory->RetainIsolated(launch, ordinary, isolated);
+  if (callers.empty()) return result;
+  bool complete_count = true;
+  for (const auto& name : callers) {
+    const auto caller = state_->program->GetFunction(name);
+    if (!caller || caller->func_type_ != FunctionType::Spmd || caller->requires_runtime_binding_ ||
+        caller->HasAttr(kAttrExternalSource) || caller->HasAttr(kAttrBuiltinTemplateDir) ||
+        state_->invocation.callees.at(name).size() != 1 || !DirectForwarding(caller, group)) {
+      return {};
+    }
+    const auto blocks = state_->invocation.block_indices.find(name);
+    // The SPMD wrapper forwards logical worker indices, which can span
+    // more workers than the concurrently resident hardware clusters.
+    if (blocks == state_->invocation.block_indices.end()) return {};
+    if (!result.blocks) {
+      result.blocks = blocks->second;
+    } else {
+      result.blocks->first = std::min(result.blocks->first, blocks->second.first);
+      result.blocks->second = std::max(result.blocks->second, blocks->second.second);
+    }
+    const auto count = state_->invocation.block_counts.find(name);
+    if (count == state_->invocation.block_counts.end() || count->second.first != count->second.second ||
+        (result.count && *result.count != count->second.first)) {
+      complete_count = false;
+    } else {
+      result.count = count->second.first;
     }
   }
-  return GmAliasPartition::FromEvidence(group, ordinary, std::move(isolated));
+  if (!complete_count) result.count.reset();
+  return result;
 }
 
 GmAliasPartition InvocationGmEvidence::FifoGmPartition(const FunctionPtr& group,

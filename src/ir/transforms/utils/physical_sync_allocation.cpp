@@ -309,6 +309,7 @@ class Allocator {
         for (const auto& [index, width] : legacy.widths) families_[index].ids.resize(width, -1);
         for (size_t i = 0; i < legacy.lanes.size(); ++i)
           families_[legacy.lanes[i].family].ids[legacy.lanes[i].residue] = legacy.colors[i];
+        ProveScopedBankMerges(direction, legacy);
         result_.reserved_lanes += legacy.lanes.size();
         result_.finite_minimum &= legacy.minimum;
         continue;
@@ -368,9 +369,12 @@ class Allocator {
 
   std::vector<Family> families_;
   std::vector<AssignedScopedPalette> palettes_;
+  std::set<SyncEventMerge> bank_merges_;
+  size_t recolor_work_ = 32768;
 
  public:
   std::vector<AssignedScopedPalette> TakePalettes() { return std::move(palettes_); }
+  std::set<SyncEventMerge> TakeMerges() { return std::move(bank_merges_); }
   std::vector<Family> TakeFamilies() { return std::move(families_); }
   std::map<Direction, std::vector<int>> TakeEligible() { return std::move(eligible_); }
 
@@ -526,6 +530,48 @@ class Allocator {
     }
     return choice;
   }
+  void ProveScopedBankMerges(SyncDirection direction, const LegacyChoice& incumbent) {
+    if (!order_.scoped_bank_reuse || !recolor_work_ || incumbent.lanes.size() > 128 ||
+        incumbent.lanes.size() <= 1) return;
+    std::map<int, std::vector<size_t>> raw_by_id;
+    std::map<std::tuple<bool, size_t, size_t>, std::set<int>> cut_colors;
+    for (size_t i = 0; i < incumbent.lanes.size(); ++i) {
+      const auto& lane = incumbent.lanes[i];
+      const auto& family = families_[lane.family];
+      if (lane.residue != 0 || lane.records != family.count || family.protocol_uses.empty()) return;
+      const auto id = incumbent.colors[i];
+      auto& raw = raw_by_id[id];
+      raw.insert(raw.end(), family.protocol_uses.begin(), family.protocol_uses.end());
+      cut_colors[{true, family.source_region, family.source_site}].insert(id);
+      cut_colors[{false, family.target_region, family.target_site}].insert(id);
+    }
+    std::map<std::pair<int, int>, size_t> strengths;
+    for (const auto& [cut, colors] : cut_colors) {
+      for (auto a = colors.begin(); a != colors.end(); ++a)
+        for (auto b = std::next(a); b != colors.end(); ++b) ++strengths[{*a, *b}];
+    }
+    std::vector<std::pair<std::pair<int, int>, size_t>> preferences(strengths.begin(), strengths.end());
+    std::sort(preferences.begin(), preferences.end(), [](const auto& a, const auto& b) {
+      return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
+    for (const auto& [pair, strength] : preferences) {
+      if (!recolor_work_ || result_.fixed_recolor_proposals >= 24) break;
+      auto raw = raw_by_id.at(pair.first);
+      const auto& other = raw_by_id.at(pair.second);
+      raw.insert(raw.end(), other.begin(), other.end());
+      const size_t before = recolor_work_;
+      ++result_.fixed_recolor_proposals;
+      try {
+        if (order_.scoped_bank_reuse(raw, recolor_work_)) {
+          bank_merges_.emplace(direction.first, direction.second, pair.first, pair.second);
+        }
+      } catch (const ValueError&) {
+        // The original allocation already proved reuse without this merge.
+      }
+      result_.fixed_recolor_proof_work += before - recolor_work_;
+    }
+  }
+
   void PreferStableColors(const std::vector<Lane>& lanes, const std::vector<size_t>& release,
                           const std::function<bool(size_t, size_t)>& reusable,
                           std::vector<int>& colors) const {
@@ -713,12 +759,14 @@ struct AssignedSyncPlan::State {
   std::vector<size_t> protocol_assignments;
   std::vector<AssignedScopedPalette> palettes;
   std::vector<AssignedRawPalette> raw_palettes;
+  std::set<SyncEventMerge> merges;
 };
 AssignedSyncPlan::AssignedSyncPlan(const CompactSyncInput& input, std::vector<PhysicalSyncFamily> families,
                                    std::map<SyncDirection, std::vector<int>> eligible,
                                    std::vector<std::tuple<PipeType, PipeType, int>> reservations,
                                    std::shared_ptr<const ScopedSyncProtocol> protocol,
-                                   std::vector<AssignedScopedPalette> palettes) {
+                                   std::vector<AssignedScopedPalette> palettes,
+                                   std::set<SyncEventMerge> merges) {
   PhysicalSyncResources resources{input.hardware_target, input.owner->func_type_, {}};
   for (const auto& [source, destination, id] : reservations) {
     resources.reservations[{source, destination}].insert(id);
@@ -735,7 +783,8 @@ AssignedSyncPlan::AssignedSyncPlan(const CompactSyncInput& input, std::vector<Ph
                                              std::move(protocol),
                                              {},
                                              std::move(palettes),
-                                             {}});
+                                             {},
+                                             std::move(merges)});
   if (state->protocol) {
     state->protocol->ValidateFor(input);
     state->protocol_assignments.assign(state->protocol->Families().size(), state->families.size());
@@ -838,6 +887,60 @@ void AssignedSyncPlan::ValidateFor(const CompactSyncInput& input, const std::str
       << "Assigned synchronization occurrence frame changed";
 }
 
+bool AssignedSyncPlan::CanMergeEvents(const SyncEventMerge& merge) const {
+  const auto [source, target, keep, replace] = merge;
+  const SyncDirection direction{source, target};
+  if (!state_->protocol || keep >= replace || source == target) return false;
+  const auto& input = state_->protocol->Input();
+  const auto eligible = state_->eligible.find(direction);
+  if (eligible == state_->eligible.end()) {
+    // A different invocation case may omit the direction entirely.
+    const auto reserved = state_->resources.reservations.find(direction);
+    return (reserved == state_->resources.reservations.end() ||
+            (!reserved->second.count(keep) && !reserved->second.count(replace))) &&
+           std::none_of(state_->families.begin(), state_->families.end(), [&](const auto& family) {
+             return SyncFamilyPipes(input, family) == direction;
+           });
+  }
+  if (!state_->resources.Allows(direction, keep, eligible->second) ||
+      !state_->resources.Allows(direction, replace, eligible->second)) return false;
+  if (std::any_of(state_->palettes.begin(), state_->palettes.end(), [&](const auto& palette) {
+        const auto& schedule = *palette.certificate->Schedule();
+        return schedule.SourcePipe() == source && schedule.TargetPipe() == target;
+      })) return false;
+  if (state_->merges.count(merge)) return true;
+  bool uses_keep = false, uses_replace = false;
+  for (const auto& family : state_->families) {
+    if (SyncFamilyPipes(input, family) != direction) continue;
+    uses_keep |= std::find(family.ids.begin(), family.ids.end(), keep) != family.ids.end();
+    uses_replace |= std::find(family.ids.begin(), family.ids.end(), replace) != family.ids.end();
+  }
+  return !uses_keep || !uses_replace;
+}
+
+std::shared_ptr<const AssignedSyncPlan> AssignedSyncPlan::MergeEvents(
+    const std::vector<SyncEventMerge>& merges) const {
+  auto next = std::make_shared<State>(*state_);
+  std::map<SyncDirection, std::map<int, int>> mapped;
+  for (const auto& merge : merges) {
+    const auto [source, target, keep, replace] = merge;
+    auto& direction = mapped[{source, target}];
+    INTERNAL_CHECK(CanMergeEvents(merge) && direction.emplace(keep, keep).second &&
+                   direction.emplace(replace, keep).second)
+        << "Event recoloring needs disjoint, certified lane pairs";
+  }
+  for (auto& family : next->families) {
+    const auto found = mapped.find(SyncFamilyPipes(state_->protocol->Input(), family));
+    if (found == mapped.end()) continue;
+    for (auto& id : family.ids) {
+      const auto color = found->second.find(id);
+      if (color != found->second.end()) id = color->second;
+    }
+  }
+  next->merges.clear();
+  return std::shared_ptr<const AssignedSyncPlan>(new AssignedSyncPlan(std::move(next)));
+}
+
 PhysicalSyncRealization AllocateDirectSync(const CompactSyncInput& input, std::vector<Family> families,
                                            const DirectSyncOrder& order, const std::string& target,
                                            const std::optional<std::vector<int>>& restricted,
@@ -851,7 +954,8 @@ PhysicalSyncRealization AllocateDirectSync(const CompactSyncInput& input, std::v
   auto result = allocator.Run();
   result.assignment = std::shared_ptr<const AssignedSyncPlan>(
       new AssignedSyncPlan(input, allocator.TakeFamilies(), allocator.TakeEligible(),
-                           result.native_reserved_ids, order.protocol, allocator.TakePalettes()));
+                           result.native_reserved_ids, order.protocol, allocator.TakePalettes(),
+                           allocator.TakeMerges()));
   return result;
 }
 

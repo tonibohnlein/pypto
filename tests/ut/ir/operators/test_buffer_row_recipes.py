@@ -12,7 +12,7 @@
 from typing import Any
 
 import pytest
-from pypto import DataType, ir, passes
+from pypto import DataType, backend, ir, passes, testing
 from pypto.pypto_core import ir as _ir
 
 _SPAN = ir.Span.unknown()
@@ -249,7 +249,9 @@ _COLUMN_BROADCASTS = tuple(f"col_expand_{op}" for op in ("add", "sub", "mul", "d
 _COLUMN_RECIPES = (*_COLUMN_REDUCTIONS, *_COLUMN_BROADCASTS)
 
 
-@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "ascend_backend", [backend.BackendType.Ascend910, backend.BackendType.Ascend950], indirect=True
+)
 @pytest.mark.parametrize(
     "rows,cols,field",
     [
@@ -258,15 +260,18 @@ _COLUMN_RECIPES = (*_COLUMN_REDUCTIONS, *_COLUMN_BROADCASTS)
         pytest.param(2, 2048, "repeat stride", id="stride-256-blocks"),
     ],
 )
-def test_explicit_column_broadcast_rejects_native_overflow(rows: int, cols: int, field: str) -> None:
-    """Explicit static Buffer descriptors would select the A2/A3 uint8 normal-mode fields."""
+def test_explicit_column_broadcast_rejects_native_overflow(ascend_backend, rows: int, cols: int, field: str):
+    """Only the selected A2/A3 native encoding checks its uint8 normal-mode fields."""
     arguments = [
         _buffer("src", shape=[rows, cols]),
         _buffer("row", shape=[1, cols]),
         _buffer("dst", shape=[rows, cols]),
     ]
+    call = _call("col_expand_mul", arguments)
+    selected = backend.get_backend_instance(backend.BackendType.Ascend910).get_handler().get_pto_target_arch()
     with pytest.raises(ValueError, match=rf"A2/A3.*native {field}"):
-        _call("col_expand_mul", arguments)
+        testing.describe_buffer_sync_operation(call, ir.FunctionType.AIV, target=selected)
+    assert backend.get_backend_type() == ascend_backend
 
 
 @pytest.mark.parametrize("suffix", _COLUMN_RECIPES)

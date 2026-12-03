@@ -439,10 +439,6 @@ void ValidateBufferAxisOperands(const BufferAxisRecipe& recipe, const std::vecto
   }
   const auto* error = OperandError(recipe, types);
   CHECK(!error) << recipe.buffer_op << " " << error;
-  if (recipe.axis == 0 && !recipe.reduction && IsConfiguredForA2A3()) {
-    const auto* encoding_error = BufferColumnBroadcastEncodingError(recipe, types.back());
-    CHECK(!encoding_error) << recipe.buffer_op << " " << encoding_error;
-  }
 }
 
 void ValidateA2A3BufferAxisEncoding(const BufferAxisRecipe& recipe, const ir::CallPtr& call) {

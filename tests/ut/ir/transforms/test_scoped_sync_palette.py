@@ -10,7 +10,7 @@
 """Publication ranks and resource certificates versus executed SSA token uses."""
 
 from collections import Counter
-from itertools import product
+from itertools import combinations, product
 
 import pytest
 from pypto import ir, testing
@@ -66,8 +66,20 @@ def check_palette(logical, *, require_reuse=False, parameter_bounds=None, parame
                 by_direction.setdefault(direction, []).append((a, cut_order[raw], raw, b))
     assert all_uses == executed.uses
     certified_nontrivial = 0
+    checked_bank_pair = False
     for direction, publications in by_direction.items():
         expected = sorted(publications)
+        raw = sorted({item[2] for item in expected})
+        for bank in combinations(raw, 2):
+            proved, work = order.verify_fixed_bank(list(bank))
+            assert 0 < work <= 32768
+            if proved:
+                checked_bank_pair = True
+                selected = [item for item in expected if item[2] in bank]
+                assert all(
+                    ((previous[3], True), (following[0], False)) in closure
+                    for previous, following in zip(selected, selected[1:])
+                )
         for budget in (1, 2, 4, 6):
             result = order.palette(*direction, budget)
             assert result["status"] in ("certified", "unproved-reuse"), result
@@ -100,6 +112,7 @@ def check_palette(logical, *, require_reuse=False, parameter_bounds=None, parame
 
     if require_reuse:
         assert certified_nontrivial > 0
+        assert checked_bank_pair
 
 
 def test_palette_rejects_invalid_resource_questions():
@@ -107,6 +120,10 @@ def test_palette_rejects_invalid_resource_questions():
     order = testing.analyze_scoped_token_order(logical)
     assert order.palette(ir.PipeType.MTE2, ir.PipeType.MTE1, 0)["status"] == "unsupported-grammar"
     assert order.palette(ir.PipeType.MTE2, ir.PipeType.MTE2, 2)["status"] == "unsupported-grammar"
+    assert order.verify_fixed_bank([]) == (False, 0)
+    assert not order.verify_fixed_bank([0, 0])[0]
+    assert not order.verify_fixed_bank([0, 1 << 20])[0]
+    assert order.verify_fixed_bank([0], work=0) == (False, 0)
 
 
 def test_palette_grammar_does_not_unfold_trips():

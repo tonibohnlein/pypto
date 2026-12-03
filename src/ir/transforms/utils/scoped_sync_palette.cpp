@@ -102,31 +102,45 @@ struct ScopedPaletteBuilder {
   ScopedPaletteResult result;
   std::shared_ptr<ScopedPublicationSchedule::State> state;
   int64_t budget;
+  size_t* remaining_work;
   std::vector<size_t> selected;
   std::vector<std::vector<size_t>> cuts;
   std::map<const SyncRegion*, std::map<size_t, size_t>> routes;
+  void Charge(size_t work = 1) {
+    if (!remaining_work) return;
+    if (work > *remaining_work) {
+      *remaining_work = 0;
+      throw Refusal{ScopedPaletteStatus::UnprovedReuse, "Fixed-bank reuse proof exhausted its work budget"};
+    }
+    *remaining_work -= work;
+  }
   std::vector<size_t> Index(const SyncRegion& region) {
+    Charge();
     if (region.leaf) return {*region.leaf};
     std::vector<size_t> descendants;
     for (size_t i = 0; i < region.children.size(); ++i)
       for (auto leaf : Index(region.children[i])) {
+        Charge();
         routes[&region].emplace(leaf, i);
         ++result.work.routing_entries;
         descendants.push_back(leaf);
       }
     return descendants;
   }
-  ScopedPaletteBuilder(const ScopedTokenOrder& o, PipeType source, PipeType target, int64_t b)
+  ScopedPaletteBuilder(const ScopedTokenOrder& o, PipeType source, PipeType target, int64_t b,
+                       size_t* remaining = nullptr)
       : order(o),
         input(o.Input()),
         uses(o.Protocol()->Families()),
         state(std::make_shared<ScopedPublicationSchedule::State>()),
-        budget(b) {
+        budget(b),
+        remaining_work(remaining) {
     state->protocol = o.Protocol();
     state->source = source;
     state->target = target;
   }
   NodePtr Sequence(std::vector<NodePtr> children) {
+    Charge(children.size() + 1);
     auto node = std::make_shared<Node>();
     for (auto& child : children)
       if (child->count) {
@@ -138,6 +152,7 @@ struct ScopedPaletteBuilder {
     return node;
   }
   NodePtr Repeat(NodePtr child, const ForStmt* frame, int64_t count) {
+    Charge();
     auto node = std::make_shared<Node>();
     node->kind = Node::Repeat;
     node->frame = frame;
@@ -148,6 +163,7 @@ struct ScopedPaletteBuilder {
     return node;
   }
   Digit Domain(size_t id, size_t axis) {
+    Charge();
     ++result.work.domain_visits;
     const auto& domain = uses[id].source_domain;
     Require(domain && axis < domain->ranges.size(), "Missing exact source progression");
@@ -196,6 +212,7 @@ struct ScopedPaletteBuilder {
       auto phases = [&](int64_t begin, int64_t phases_count, int64_t trips) {
         std::vector<NodePtr> children;
         for (int64_t phase = 0; phase < phases_count; ++phase) {
+          Charge();
           ++result.work.phase_visits;
           auto next = context;
           next.push_back({begin + phase, period, trips});
@@ -211,6 +228,7 @@ struct ScopedPaletteBuilder {
   }
   NodePtr Region(const SyncRegion& region, const std::vector<size_t>& ids, const std::vector<Digit>& context,
                  bool body = false) {
+    Charge(ids.size() + 1);
     if (region.repetition && !body)
       return Loop(*region.repetition, ids, context,
                   [&](const auto& subset, const auto& next) { return Region(region, subset, next, true); });
@@ -222,7 +240,8 @@ struct ScopedPaletteBuilder {
                     [&](const auto& subset, const auto& next) { return Region(region, subset, next, true); });
       std::vector<NodePtr> leaves;
       const std::set<size_t> active(ids.begin(), ids.end());
-      for (auto id : cuts[index])
+      for (auto id : cuts[index]) {
+        Charge();
         if (active.count(id)) {
           auto leaf = std::make_shared<Node>();
           leaf->kind = Node::Leaf;
@@ -232,6 +251,7 @@ struct ScopedPaletteBuilder {
           leaves.push_back(std::move(leaf));
           ++result.work.grammar_nodes;
         }
+      }
       return Sequence(std::move(leaves));
     }
     std::vector<NodePtr> children;
@@ -248,6 +268,7 @@ struct ScopedPaletteBuilder {
     throw Refusal{ScopedPaletteStatus::UnsupportedGrammar, "Publication lost enclosing repetition frame"};
   }
   Publication At(const NodePtr& node, int64_t index) {
+    Charge();
     ++result.work.boundary_node_visits;
     Require(index >= 0 && index < node->count, "Publication boundary rank out of range");
     if (node->kind == Node::Leaf) return {node->use, node->digits};
@@ -299,6 +320,7 @@ struct ScopedPaletteBuilder {
     return value;
   }
   bool Transition(const Publication& before, const Publication& after) {
+    Charge(order.Families().size() + before.digits.size() + after.digits.size() + 1);
     const auto& a = uses[before.use];
     const auto& b = uses[after.use];
     auto old = Target(before);
@@ -329,6 +351,7 @@ struct ScopedPaletteBuilder {
     return order.ProveTransition(query);
   }
   bool Verify(const NodePtr& node) {
+    Charge();
     for (const auto& child : node->children)
       if (!Verify(child)) return false;
     if (node->kind == Node::Sequence) {
@@ -484,11 +507,41 @@ struct ScopedPaletteBuilder {
     result.work.rank_pieces += state->pieces.size();
     return true;
   }
+  void IndexCuts() {
+    Charge(input.segments.size() + 1);
+    cuts.resize(input.segments.size());
+    for (const auto& cut : order.Protocol()->Cuts()) {
+      Charge(cut.after.size() + 1);
+      cuts[cut.region].insert(cuts[cut.region].end(), cut.after.begin(), cut.after.end());
+    }
+  }
+  bool VerifyBank(const std::vector<size_t>& raw_uses) {
+    try {
+      Require(input.region_tree && budget == 1 && !raw_uses.empty(), "Unavailable scoped bank");
+      IndexCuts();
+      auto ids = raw_uses;
+      Charge(ids.size() + 1);
+      std::sort(ids.begin(), ids.end());
+      Require(std::adjacent_find(ids.begin(), ids.end()) == ids.end(), "Duplicate scoped bank member");
+      int64_t publications = 0;
+      for (auto id : ids) {
+        Require(id < uses.size(), "Unknown scoped bank member");
+        const auto& use = uses[id];
+        Require(SyncFamilyPipes(input, use) == SyncDirection{state->source, state->target} &&
+                    use.source_domain && use.target_domain,
+                "Scoped bank changes directional or coordinate evidence");
+        publications = Checked(static_cast<__int128>(publications) + use.count);
+      }
+      Index(*input.region_tree);
+      const auto root = Region(*input.region_tree, ids, {});
+      return root->count == publications && Verify(root);
+    } catch (const Refusal&) {
+      return false;
+    }
+  }
   ScopedPaletteResult Build() {
     try {
-      cuts.resize(input.segments.size());
-      for (const auto& cut : order.Protocol()->Cuts())
-        cuts[cut.region].insert(cuts[cut.region].end(), cut.after.begin(), cut.after.end());
+      IndexCuts();
 
       Require(state->source != state->target, "Palette requires a directional cross-pipe protocol");
       Require(input.region_tree.has_value(), "Publication ranking requires original structured schedule");
@@ -572,6 +625,14 @@ ScopedPaletteResult BuildScopedPublicationSchedule(const ScopedTokenOrder& order
                                                    PipeType target) {
   return ScopedPaletteBuilder(order, source, target, 0).Build();
 }
+bool VerifyScopedBankReuse(const ScopedTokenOrder& order, const std::vector<size_t>& raw_uses,
+                           size_t& remaining_work) {
+  if (raw_uses.empty() || raw_uses.front() >= order.Protocol()->Families().size()) return false;
+  const auto& raw = order.Protocol()->Families()[raw_uses.front()];
+  const auto [source, target] = SyncFamilyPipes(order.Input(), raw);
+  return source != target && ScopedPaletteBuilder(order, source, target, 1, &remaining_work).VerifyBank(raw_uses);
+}
+
 ScopedPaletteResult CertifyScopedPalette(const ScopedTokenOrder& order,
                                          std::shared_ptr<const ScopedPublicationSchedule> schedule,
                                          int64_t budget) {

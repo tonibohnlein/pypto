@@ -19,6 +19,7 @@
 
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
+#include "src/ir/transforms/utils/peer_local_plan.h"
 
 namespace pypto::ir::sync {
 
@@ -32,7 +33,9 @@ struct PeerLocalDecision {
 
 std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
                                                   const SyncInvocationEvidence& invocation,
-                                                  InvocationGmEvidence& gm);
+                                                  InvocationGmEvidence& gm,
+                                                  const ExactPeerRegionPlanner& plan_exact,
+                                                  bool allow_conservative);
 
 // Explicit diagnostic for the authored protocol. RealizeSync does not call it.
 std::map<std::string, std::string> InspectPeerFifoProtocols(const ProgramPtr& program);

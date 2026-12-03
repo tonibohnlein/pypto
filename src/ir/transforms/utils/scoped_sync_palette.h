@@ -86,6 +86,10 @@ struct ScopedPaletteResult {
 // this does not claim a trip-independent bound when the supplied phase grows.
 ScopedPaletteResult BuildScopedPublicationSchedule(const ScopedTokenOrder& order, PipeType source,
                                                    PipeType target);
+// Prove reuse for exactly these existing logical uses on one ID. The
+// projection preserves their original order, activity and matching WAITs.
+bool VerifyScopedBankReuse(const ScopedTokenOrder& order, const std::vector<size_t>& raw_uses,
+                           size_t& remaining_work);
 ScopedPaletteResult CertifyScopedPalette(const ScopedTokenOrder& order,
                                          std::shared_ptr<const ScopedPublicationSchedule> schedule,
                                          int64_t budget);

@@ -439,3 +439,84 @@ def test_shared_invocation_counts_one_emitted_body():
     assert all(case["site_counts_scope"] == "allocation_case" for case in cases)
     assert any(case["set_sites"] for case in cases)
     assert all(case["schedule"]["emitted_set_sites"] == 0 for case in cases[1:])
+
+
+def test_fused_scalar_cases_report_only_the_final_physical_body():
+    _, logical = _guarded_plan_fixture(store=False)
+    span = logical.span
+    rows = ir.Var("rows", ir.ScalarType(ir.DataType.INDEX), span)
+    position = len(logical.params)
+    body = logical.body.stmts
+    arm = seq(*body[:-1], ir.YieldStmt([], span))
+    zero, _ = ir.deep_clone(arm)
+    branch = ir.IfStmt(ir.Gt(rows, ci(0), ir.DataType.BOOL, span), arm, zero, [], span)
+    partitioned = ir.Function(
+        logical.name,
+        [*zip(logical.params, logical.param_directions, strict=True), rows],
+        logical.return_types,
+        seq(branch, body[-1]),
+        span,
+        logical.func_type,
+        attrs={**logical.attrs, "pypto.logical_sync_nonzero_parameter": position},
+        ir_stage=logical.ir_stage,
+    )
+    shared = testing.lower_sync_schedule(partitioned, parameter_bounds={position: (0, 1)})
+    assert_physical_site_counts(shared)
+    assert shared["set_sites"] > 0
+    first, second = shared["physical_cases"]
+    assert all(
+        case["function"] is None and case["site_counts_scope"] == "allocation_case"
+        for case in (first, second)
+    )
+    assert first["schedule"]["emitted_set_sites"] == shared["set_sites"]
+    assert all(value == 0 for name, value in second["schedule"].items() if name.startswith("emitted_"))
+    for active in (0, 1):
+        standalone = testing.lower_sync_schedule(partitioned, parameter_bounds={position: (active, active)})
+        left, right = (
+            LiteralCommandTrace(result["function"], {position: active}) for result in (standalone, shared)
+        )
+        left.run()
+        right.run()
+        assert left.payloads == right.payloads
+        assert left.literal_commands == right.literal_commands
+
+
+@pytest.mark.parametrize("mode", ["bounded", "overflow", "unavailable", "scalar-event"])
+def test_adjacent_flag_guards_require_ready_nonoverflowing_coordinates(mode):
+    span = ir.Span.unknown()
+    dtype = ir.DataType.INDEX
+    visit = ir.Var("visit", ir.ScalarType(dtype), span)
+    unknown = ir.Var("unknown", visit.type, span)
+    operand = unknown if mode == "unavailable" else ci(-(1 << 63) if mode == "overflow" else 2)
+    delta = ir.Sub(visit, operand, dtype, span)
+    reaches_second = ir.Ge(delta, ci(-2), ir.DataType.BOOL, span)
+    first = ir.Lt(visit, ci(0), ir.DataType.BOOL, span)
+    second = ir.Eq(visit, ci(0), ir.DataType.BOOL, span)
+    source = ir.PipeType.S if mode == "scalar-event" else ir.PipeType.MTE2
+    target = ir.PipeType.V
+
+    def guarded(command):
+        flag = _event_statement(command, source, target, 0, span)
+        outer = ir.IfStmt(first, seq(flag, ir.YieldStmt([], span)), None, [], span)
+        inner = ir.IfStmt(second, flag, None, [], span)
+        return outer, ir.IfStmt(reaches_second, inner, None, [], span)
+
+    body = seq(*guarded("set_flag"), *guarded("wait_flag"), ir.YieldStmt([], span))
+    loop = ir.ForStmt(visit, ci(-2), ci(3), ci(2), [], body, [], span)
+    function = ir.Function(
+        "disjoint_flag_chain", [], [], seq(loop, ir.ReturnStmt([], span)), span,
+        ir.FunctionType.AIV, ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    folded = testing.encode_bound_sync_guards(function, coalesce_disjoint_flags=True)
+    if mode != "bounded":
+        ir.assert_structural_equal(function, folded)
+        return
+    before, after = (LiteralCommandTrace(fn, {}) for fn in (function, folded))
+    for item in (before, after):
+        # This fixture tests encoding of commands at one cut. Its original
+        # loop does not supply a causal cross-pipe reuse edge.
+        item.execute(item.function.body, {})
+        assert not item.live
+    assert before.literal_commands == after.literal_commands
+    assert len(after.literal_commands) == 4
+    assert before.visited_ifs > after.visited_ifs

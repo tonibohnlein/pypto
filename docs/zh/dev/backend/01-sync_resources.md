@@ -57,6 +57,10 @@ replica 是调用方提供的独立实例标识；查询同一个 replica 为零
 A5 的物理 `base + 16` 配对信号不会增加可独立分配的信号基 ID。容量为零表示该资源种类不可用。
 `V -> S` 和 `S -> V` 的 ID 7 是编译器预留值，但对显式编写的 flag 仍然属于合法硬件 ID。
 
+PTO 代码生成在所选后端的流水线事件池中校验 `set_flag` 和 `wait_flag` 的常量 ID，
+包括动态操作数经折叠得到的常量。自动绑定还会排除编译器预留的 ID 和所选原生宏占用的 ID。
+本地 AutoSync 接管同步还需要单独验证原生操作的效果及完成语义，目前仅 A2/A3 具备此验证。
+
 ```python
 from pypto.pypto_core import ir, sync
 

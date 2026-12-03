@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -38,6 +39,7 @@
 namespace pypto::ir::sync {
 
 using ClosedPrefixUniformArms = std::map<const IfStmt*, std::vector<ClosedPrefixCommandSite>>;
+using SyncGuardRangeProof = std::function<bool(const Stmt*, const ExprPtr&)>;
 
 // Encoding only. A branch can go away when its evaluation is total and both
 // arms execute exactly the same sequence of literal local instructions, even
@@ -52,8 +54,12 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   FoldUniformSyncBranches(const FunctionPtr& function, const std::string& target,
                           const ClosedPrefixCommandOverlay* overlay = nullptr,
                           const ClosedPrefixUniformArms* requested = nullptr,
-                          bool final_encoding = false)
-      : target_(target), overlay_(overlay), requested_(requested), final_encoding_(final_encoding) {
+                          bool final_encoding = false, bool coalesce_disjoint_flags = false,
+                          std::vector<SyncEventMerge>* event_preferences = nullptr,
+                          SyncGuardRangeProof prove_range = {})
+      : target_(target), overlay_(overlay), requested_(requested), final_encoding_(final_encoding),
+        coalesce_disjoint_flags_(coalesce_disjoint_flags), event_preferences_(event_preferences),
+        prove_range_(std::move(prove_range)) {
     for (const auto& parameter : function->params_) {
       if (IsSyncPredicateScalar(parameter)) {
         ready_.insert(parameter.get());
@@ -115,7 +121,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
       auto after = VisitStmt(before);
       auto combined = final_encoding_ && i
                           ? CombineAdjacent(statements.empty() ? sequence->stmts_[i - 1] : statements.back(),
-                                            after)
+                                            after, sequence->stmts_[i - 1].get())
                           : nullptr;
       if (statements.empty() && (combined || after != before)) {
         statements.reserve(sequence->stmts_.size());
@@ -187,7 +193,9 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   const std::string& target_;
   const ClosedPrefixCommandOverlay* overlay_;
   const ClosedPrefixUniformArms* requested_;
-  const bool final_encoding_;
+  const bool final_encoding_, coalesce_disjoint_flags_;
+  std::vector<SyncEventMerge>* event_preferences_;
+  SyncGuardRangeProof prove_range_;
   ClosedPrefixUniformArms arm_selections_;
   // SSA definitions retain their identity and dominance after command folding.
   std::set<const Var*> ready_;
@@ -376,16 +384,136 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     return As<YieldStmt>(left) || SameCommand(left, right);
   }
 
-  StmtPtr CombineAdjacent(const StmtPtr& first, const StmtPtr& second) {
+  struct GuardedFlag {
+    std::vector<ExprPtr> guards;
+    StmtPtr effect;
+    bool inline_arithmetic = false;
+  };
+
+  bool FlagGuardReady(const ExprPtr& guard, const Stmt* cut, bool& inline_arithmetic) {
+    if (ReadyCutPredicate(guard)) return true;
+    const auto compare = As<BinaryExpr>(guard);
+    const auto difference = compare ? As<Sub>(compare->left_) : nullptr;
+    if (!prove_range_ || !compare || (!ReadSignedCut(guard) && !As<Eq>(guard) && !As<Ne>(guard)) ||
+        !difference || !LiteralThreshold(compare->right_, GetScalarDtype(difference))) {
+      return false;
+    }
+    size_t remaining = kPredicateWork;
+    if (!TotalPredicate(difference->left_, remaining) || !TotalPredicate(difference->right_, remaining) ||
+        !prove_range_(cut, difference)) {
+      return false;
+    }
+    inline_arithmetic = true;
+    return true;
+  }
+
+  std::optional<GuardedFlag> ReadGuardedFlag(StmtPtr stmt, const Stmt* cut, size_t& remaining) {
+    GuardedFlag result;
+    while (remaining && stmt && stmt->leading_comments_.empty()) {
+      --remaining;
+      ++inspected_statements_;
+      if (const auto branch = As<IfStmt>(stmt)) {
+        if (branch->else_body_ || !branch->return_vars_.empty() ||
+            !FlagGuardReady(branch->condition_, cut, result.inline_arithmetic)) {
+          return std::nullopt;
+        }
+        result.guards.push_back(branch->condition_);
+        stmt = branch->then_body_;
+      } else if (const auto seq = As<SeqStmts>(stmt)) {
+        if (seq->stmts_.size() != 1) {
+          if (seq->stmts_.size() != 2) return std::nullopt;
+          const auto end = As<YieldStmt>(seq->stmts_.back());
+          if (!end || !end->value_.empty() || !end->leading_comments_.empty()) return std::nullopt;
+        }
+        stmt = seq->stmts_.front();
+      } else {
+        std::vector<StmtPtr> commands;
+        bool yield = false;
+        const auto eval = As<EvalStmt>(stmt);
+        const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+        if (result.guards.empty() || (!IsOp(call, "system.set_flag") && !IsOp(call, "system.wait_flag")) ||
+            !ReadCommands(stmt, commands, remaining, yield)) {
+          return std::nullopt;
+        }
+        result.effect = stmt;
+        return result;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // A failed disjointness query leaves the two literal commands intact.
+  // A known split or singleton is sufficient without assuming reachability
+  // or a particular value for the other ready conjuncts.
+  bool Disjoint(const ExprPtr& left, const ExprPtr& right) {
+    if (Complementary(left, right)) return true;
+    const auto a = ReadSignedCut(left), b = ReadSignedCut(right);
+    if (a && b && a->upper != b->upper && SamePredicate(a->value, b->value)) {
+      return a->upper ? a->split >= b->split : b->split >= a->split;
+    }
+    const auto excludes = [&](const ExprPtr& equality, const std::optional<SignedCut>& interval) {
+      const auto eq = As<Eq>(equality);
+      if (!eq || !interval) return false;
+      const auto literal = LiteralThreshold(eq->right_, GetScalarDtype(interval->value));
+      return literal && SamePredicate(eq->left_, interval->value) &&
+             (interval->upper ? literal->value_ < interval->split : literal->value_ >= interval->split);
+    };
+    return excludes(left, b) || excludes(right, a);
+  }
+
+  StmtPtr CombineDisjointFlags(const StmtPtr& first, const StmtPtr& second, const Stmt* cut) {
+    size_t remaining = kArmWork;
+    const auto a = ReadGuardedFlag(first, cut, remaining);
+    const auto b = ReadGuardedFlag(second, cut, remaining);
+    if (!a || !b) return nullptr;
+    const auto left = As<Call>(As<EvalStmt>(a->effect)->expr_);
+    const auto right = As<Call>(As<EvalStmt>(b->effect)->expr_);
+    const int src = left->GetKwarg<int>("src_pipe"), dst = left->GetKwarg<int>("dst_pipe");
+    const int scalar = static_cast<int>(PipeType::S);
+    if (left->op_ != right->op_ || src != right->GetKwarg<int>("src_pipe") ||
+        dst != right->GetKwarg<int>("dst_pipe") ||
+        ((a->inline_arithmetic || b->inline_arithmetic) && (src == scalar || dst == scalar)) ||
+        left->GetKwarg<std::string>("core_type") != right->GetKwarg<std::string>("core_type") ||
+        !std::any_of(a->guards.begin(), a->guards.end(), [&](const auto& x) {
+          return std::any_of(b->guards.begin(), b->guards.end(), [&](const auto& y) { return Disjoint(x, y); });
+        })) {
+      return nullptr;
+    }
+    const int left_id = left->GetKwarg<int>("event_id"), right_id = right->GetKwarg<int>("event_id");
+    const auto [lo, hi] = std::minmax(left_id, right_id);
+    if (lo != hi) {
+      if (event_preferences_) event_preferences_->emplace_back(static_cast<PipeType>(src),
+                                                                 static_cast<PipeType>(dst), lo, hi);
+      return nullptr;
+    }
+    const auto& span = first->span_;
+    const auto conjunction = [&](const auto& guards) {
+      auto condition = guards.front();
+      for (size_t i = 1; i < guards.size(); ++i) {
+        condition = std::make_shared<And>(condition, guards[i], DataType::BOOL, span);
+      }
+      return condition;
+    };
+    auto either = std::make_shared<Or>(conjunction(a->guards), conjunction(b->guards), DataType::BOOL, span);
+    ++folded_branches_;
+    return std::make_shared<IfStmt>(either, a->effect, std::nullopt, std::vector<VarPtr>{}, span);
+  }
+
+  StmtPtr CombineAdjacent(const StmtPtr& first, const StmtPtr& second, const Stmt* cut) {
     const auto a = As<IfStmt>(first);
     const auto b = As<IfStmt>(second);
     if (!a || !b || a->else_body_ || b->else_body_ || !a->return_vars_.empty() || !b->return_vars_.empty() ||
-        !a->leading_comments_.empty() || !b->leading_comments_.empty() ||
-        !ReadyCutPredicate(a->condition_) || !ReadyCutPredicate(b->condition_)) {
+        !a->leading_comments_.empty() || !b->leading_comments_.empty()) {
       return nullptr;
     }
+    const auto disjoint = [&]() -> StmtPtr {
+      return coalesce_disjoint_flags_ ? CombineDisjointFlags(first, second, cut) : nullptr;
+    };
+    if (!ReadyCutPredicate(a->condition_) || !ReadyCutPredicate(b->condition_)) return disjoint();
     const bool same = SamePredicate(a->condition_, b->condition_);
-    if (!same && !Complementary(a->condition_, b->condition_)) return nullptr;
+    if (!same && !Complementary(a->condition_, b->condition_)) {
+      return disjoint();
+    }
     size_t remaining = kArmWork;
     std::vector<StmtPtr> left, right;
     if (!ReadArm(a->then_body_, left, remaining) || left.empty() ||
@@ -394,7 +522,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     }
     if (!same && !std::equal(left.begin(), left.end(), right.begin(), right.end(),
                              [this](const StmtPtr& l, const StmtPtr& r) { return SameArm(l, r); })) {
-      return nullptr;
+      return disjoint();
     }
     ++folded_branches_;
     if (!same && left.size() == 1) return left.front();
@@ -555,8 +683,11 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
 
 inline FunctionPtr FoldEquivalentSyncBranches(const FunctionPtr& function, const std::string& target,
                                               PhysicalSyncRealization* work = nullptr,
-                                              bool final_encoding = false) {
-  FoldUniformSyncBranches fold(function, target, nullptr, nullptr, final_encoding);
+                                              bool final_encoding = false, bool coalesce_disjoint_flags = false,
+                                              std::vector<SyncEventMerge>* event_preferences = nullptr,
+                                              SyncGuardRangeProof prove_range = {}) {
+  FoldUniformSyncBranches fold(function, target, nullptr, nullptr, final_encoding, coalesce_disjoint_flags,
+                               event_preferences, std::move(prove_range));
   auto body = fold.VisitStmt(function->body_);
   if (work) {
     work->control_statement_visits += fold.InspectedStatements();

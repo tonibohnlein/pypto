@@ -529,21 +529,32 @@ void TestSplitLongConsumerRun() {
                                    &imported, true);
   };
   const auto analysis = analyze();
-  const auto& sites = analysis.Sites();
-  assert(sites.size() == 6 && sites[1].precise_capture && sites[1].precise_capture->consumer == body[2]);
   const auto waits_for_load = [](const auto& site) {
     return std::find(site.source_pipes.begin(), site.source_pipes.end(), PipeType::MTE2) !=
            site.source_pipes.end();
   };
-  assert(!waits_for_load(sites[2]) && waits_for_load(sites[5]));
-  // A data pipe describes only the transfer performed by native FIFO calls.
-  // Neither its hidden protocol nor native event claims may be crossed.
+  const auto check_split = [&](const auto& sites) {
+    assert(sites.size() == 6 && sites[1].cut == load_b);
+    assert(sites[1].precise_capture && sites[1].precise_capture->consumer == body[2]);
+    assert(sites[1].precise_capture->destination == PipeType::V && sites[2].cut == body[2]);
+    // The narrow first read receives the early load prefix at its own cut.
+    // The disjoint second load still needs a service at its original reader.
+    assert(!waits_for_load(sites[2]) && waits_for_load(sites[5]) && sites[5].cut == body[5]);
+  };
+  check_split(analysis.Sites());
+  // A qualified transport can consume the earlier load at its original cut.
+  // An opaque source or a native event claim cannot be crossed.
   for (const size_t index : {1U, 2U}) {
     auto& cut = imported.calls.at(As<Call>(As<EvalStmt>(body[index])->expr_).get());
     for (bool transport : {false, true}) {
       cut.is_transport = transport;
       cut.has_native_claims = !transport;
-      assert(!analyze().Sites()[1].precise_capture);
+      const auto qualified = analyze();
+      if (index == 2 && transport) {
+        check_split(qualified.Sites());
+      } else {
+        assert(!qualified.Sites()[1].precise_capture);
+      }
     }
     cut.is_transport = cut.has_native_claims = false;
   }
@@ -1368,7 +1379,8 @@ void TestB4InitGuardAndSubblockPromotion() {
 
   // Also test Geometry enclosing capture + ProjectEnclosingLoopBounds on inner_ko when kb is outer ForStmt!
   SyncRegionBindings bindings(fn_init, "a2a3");
-  const auto attempt = TryPrepareEventfulSyncChild(fn_init, inner_ko, "a2a3", bindings);
+  // The child uses only local buffers. The single GM output is written outside the child.
+  const auto attempt = TryPrepareEventfulSyncChild(fn_init, inner_ko, "a2a3", bindings, /*disjoint_gm=*/false);
   assert(attempt.child != nullptr);
 
   // End-to-end InsertSync + LowerSync on both StructuredTokenSync (single loop under projected k0)

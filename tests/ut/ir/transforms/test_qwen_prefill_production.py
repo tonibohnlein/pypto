@@ -12,6 +12,7 @@
 
 import ast
 import inspect
+from itertools import combinations
 
 import pytest
 from pypto import codegen, ir, passes, testing
@@ -20,23 +21,29 @@ from pypto._function_attrs import AUTOSYNC_FALLBACK_REASON_ATTR, PYPTO_AUTOSYNC_
 from pypto.backend import BackendType
 from pypto.runtime import RunConfig
 
+from .sync_closed_command_oracle import ClosedCommands
 from .sync_matmul_cases import staged_fixture
-from .sync_matmul_oracle import sequence_stmts
-from .sync_physical_oracle import run_physical
+from .sync_matmul_oracle import protected_accumulator_pairs, sequence_stmts
+from .sync_physical_oracle import PhysicalExecution, checked_payload_calls, run_physical
 from .sync_qwen_prefill_cases import FIXTURES, capture_qwen_projection, control_calls, source_body_ast
+from .test_token_sync_lowering import _project
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def realize(program, disjoint=True, policy="exact"):
-    with passes.PassContext(
+def sync_context(disjoint, policy="exact"):
+    return passes.PassContext(
         [],
         enable_buffer_ir=True,
         memory_planner=passes.MemoryPlanner.PYPTO,
         enable_pypto_autosync=True,
         autosync_disjoint_gm=disjoint,
         autosync_policy=policy,
-    ):
+    )
+
+
+def realize(program, disjoint=True, policy="exact"):
+    with sync_context(disjoint, policy):
         return passes.realize_sync()(program)
 
 
@@ -104,11 +111,12 @@ def test_silu_prefill_uses_original_loop_boundaries(stop):
 
     if stop != 68:
         original = LimitVisits().visit_program(original)
+    original_worker = next(f for f in original.functions.values() if f.func_type == ir.FunctionType.AIV)
     physical = realize(original, policy="conservative_prefix")
     worker = next(f for f in physical.functions.values() if f.func_type == ir.FunctionType.AIV)
     assert dict(worker.attrs)[PYPTO_AUTOSYNC_ATTR], dict(worker.attrs)
     pto = codegen.PTOCodegen().generate(ir.Program([worker], "SiLU", worker.span), emit_tile_addr=True)
-    assert pto.count("scf.if") == 4
+    assert pto.count("scf.if") == 3
     assert "arith.cmpi ne," in pto and "arith.cmpi slt," in pto
     assert "arith.floordivsi" not in pto
 
@@ -122,8 +130,9 @@ def test_silu_prefill_uses_original_loop_boundaries(stop):
     )
     v, mte2, mte3 = ir.PipeType.V, ir.PipeType.MTE2, ir.PipeType.MTE3
     for block in range(SILU_SPMD_BLOCKS):
-        expected = []
+        expected, expected_guards = [], []
         for i in range(block, stop, SILU_SPMD_BLOCKS):
+            expected_guards.append((len(expected), i != block))
             if i != block:
                 expected.append(flag("wait", v, mte2))
             expected += [load, flag("set", mte2, v)]
@@ -149,19 +158,33 @@ def test_silu_prefill_uses_original_loop_boundaries(stop):
                 cast,
             ]
             has_next = i + SILU_SPMD_BLOCKS < stop
+            expected_guards.append((len(expected), has_next))
             if has_next:
                 expected.append(flag("set", v, mte2))
             expected += [flag("set", v, mte3), flag("wait", v, mte3), store]
+            expected_guards.append((len(expected), has_next))
             if has_next:
                 expected.append(flag("set", mte3, mte2))
         expected.append(ir.get_op("system.bar_all").name)
+        guards = []
         actual = [
             (call.op.name, *(call.kwargs[key] for key in ("src_pipe", "dst_pipe", "event_id")))
             if "event_id" in call.kwargs
             else call.op.name
-            for call, _ in control_calls(worker, block)
+            for call, _ in control_calls(worker, block, guard_trace=guards)
         ]
         assert actual == expected
+        assert guards == expected_guards
+        calls, emitted_calls = checked_payload_calls(
+            original_worker, worker, block_index=block, enumerate_effects=False
+        )
+        vertices = [(i, completion) for i in range(len(calls)) for completion in (False, True)]
+        state = PhysicalExecution(emitted_calls, vertices, range(8))
+        state.execute(worker.body, {"__block_index__": block})
+        order, _ = _project(state.vertices, state.edges, vertices)
+        assert state.payload_count == len(calls)
+        assert not state.live and not any(state.pending.values())
+        assert all(pair in order for pair in state.reuses)
 
 
 @pytest.mark.parametrize("name,band", [("output", 3), *(("gate_up", band) for band in range(4))])
@@ -186,15 +209,119 @@ def test_bounded_original_production_commands_preserve_order(name, blocks):
 
 
 @pytest.mark.parametrize("name", ["output", "gate_up"])
-def test_missing_alias_or_caller_contract_delegates_unchanged(name):
+def test_projection_uses_caller_bounds_without_requiring_disjoint_gm(name):
     configured = capture_qwen_projection(name, layers=2, band=3)
     worker = next(f for f in configured.functions.values() if f.func_type == ir.FunctionType.AIC)
-    for program, disjoint in [(configured, False), (ir.Program([worker], "NoCaller", worker.span), True)]:
-        result = realize(program, disjoint)
-        emitted = next(f for f in result.functions.values() if f.func_type == ir.FunctionType.AIC)
-        assert not dict(emitted.attrs)[PYPTO_AUTOSYNC_ATTR]
-        assert dict(emitted.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
-        ir.assert_structural_equal(worker.body, emitted.body)
+    evidence = testing.sync_invocation_evidence(configured)
+    assert evidence["parameters"][worker.name][3] == (0, 1)
+    assert evidence["block_indices"][worker.name] == (0, 19 if name == "output" else 23)
+    emitted = realize(configured, disjoint=False).get_function(worker.name)
+    assert emitted.attrs[PYPTO_AUTOSYNC_ATTR]
+    assert AUTOSYNC_FALLBACK_REASON_ATTR not in emitted.attrs
+    detached = ir.Program([worker], "NoCaller", worker.span)
+    assert worker.name not in testing.sync_invocation_evidence(detached)["block_indices"]
+    for disjoint in (False, True):
+        fallback = realize(detached, disjoint=disjoint).get_function(worker.name)
+        assert not fallback.attrs[PYPTO_AUTOSYNC_ATTR]
+        assert (
+            "Launch coordinate has no established caller range"
+            in fallback.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        )
+        ir.assert_structural_equal(worker.body, fallback.body)
+
+    withheld = withhold_layer_bound(configured, worker)
+    partial = testing.sync_invocation_evidence(withheld)
+    assert partial["block_indices"][worker.name] == evidence["block_indices"][worker.name]
+    assert 3 not in partial["parameters"].get(worker.name, {})
+    if name == "output":
+        with sync_context(disjoint=False):
+            report = testing.audit_ordinary_sync(withheld, worker.name, bind_physical=True)
+        assert report["function"].attrs[PYPTO_AUTOSYNC_ATTR]
+        geometry, projection = report["attempts"]
+        assert geometry["candidate"] == "exact geometry" and geometry["stage"] == "analysis"
+        assert "Invocation coordinate has no established caller range" in geometry["reason"]
+        assert projection["candidate"] == "exact terminal GM projection" and projection["stage"] == "ready"
+    else:
+        fallback = realize(withheld, disjoint=False).get_function(worker.name)
+        assert not fallback.attrs[PYPTO_AUTOSYNC_ATTR]
+        assert (
+            "Invocation coordinate has no established caller range"
+            in fallback.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        )
+        ir.assert_structural_equal(worker.body, fallback.body)
+
+
+def withhold_layer_bound(configured, worker):
+    root = next(f for f in configured.functions.values() if f.func_type == ir.FunctionType.Orchestration)
+    launch = next(f for f in configured.functions.values() if f.func_type == ir.FunctionType.Spmd)
+    external_layer = ir.Var("external_layer", worker.params[3].type, root.span)
+
+    class WithholdLayerBound(ir.IRMutator):
+        def visit_call(self, op):
+            if not isinstance(op.op, ir.GlobalVar) or op.op.name != launch.name:
+                return super().visit_call(op)
+            args = list(op.args)
+            args[3] = external_layer
+            return ir.Call(op.op, args, op.kwargs, op.attrs, op.type, op.span)
+
+    rewritten = WithholdLayerBound().visit_function(root)
+    entry = ir.Function(
+        root.name,
+        [*zip(rewritten.params, rewritten.param_directions, strict=True), external_layer],
+        rewritten.return_types,
+        rewritten.body,
+        root.span,
+        root.func_type,
+        attrs=root.attrs,
+        ir_stage=root.ir_stage,
+    )
+    return ir.Program(
+        [entry if f.name == root.name else f for f in configured.functions.values()],
+        configured.name,
+        configured.span,
+    )
+
+
+@pytest.mark.parametrize("name", ["output", "gate_up"])
+def test_qwen_configured_may_alias_plan_orders_overlapping_gm_bytes(name):
+    configured = capture_qwen_projection(name, layers=2, band=3, hidden=512)
+    worker = next(f for f in configured.functions.values() if f.func_type == ir.FunctionType.AIC)
+    physical = realize(configured, disjoint=False).get_function(worker.name)
+    assert physical.attrs[PYPTO_AUTOSYNC_ATTR]
+    stride = 1 << 30
+    bases = {i: (i + 1) * stride for i, p in enumerate(worker.params) if isinstance(p.type, ir.TensorType)}
+    inputs = {3: 0}
+    separate = ClosedCommands(worker, inputs, range(8), tensor_bases=bases, block_index=0)
+    separate.run()
+    first_gm_read = next(
+        min(byte for space, byte in reads if space == "gm")
+        for _, _, reads, _ in separate.payloads
+        if any(space == "gm" for space, _ in reads)
+    )
+    first_gm_write = next(
+        min(byte for space, byte in writes if space == "gm")
+        for _, _, _, writes in separate.payloads
+        if any(space == "gm" for space, _ in writes)
+    )
+    reader_formal, read_offset = divmod(first_gm_read, stride)
+    assert first_gm_write // stride == 1 and reader_formal > 1
+    overlapping = {**bases, reader_formal - 1: first_gm_write - read_offset}
+    original = ClosedCommands(worker, inputs, range(8), tensor_bases=overlapping, block_index=0)
+    lowered = ClosedCommands(physical, inputs, range(8), tensor_bases=overlapping, block_index=0)
+    original.run()
+    graph = lowered.run()
+    assert original.payloads == lowered.payloads
+    assert original.descriptors == lowered.descriptors
+    exemptions = protected_accumulator_pairs(worker, original.calls)
+    overlapping_gm = False
+    for i, j in combinations(range(len(original.payloads)), 2):
+        _, _, ar, aw = original.payloads[i]
+        _, _, br, bw = original.payloads[j]
+        conflicts = (aw & (br | bw)) | (ar & bw)
+        if conflicts and (i, j) not in exemptions:
+            overlapping_gm |= any(space == "gm" for space, _ in conflicts)
+            assert (("payload", i, "C"), ("payload", j, "I")) in graph, (i, j)
+    assert overlapping_gm
 
 
 @pytest.mark.parametrize("symbolic_start", [False, True])

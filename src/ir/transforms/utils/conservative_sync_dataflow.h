@@ -33,6 +33,7 @@
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
 
 namespace pypto::ir::sync {
 
@@ -121,6 +122,7 @@ struct ImportedLocalCut {
   // issued on the source before the cut is complete for the destination.
   // The guarantee covers neither relay acquisitions nor event-bank reuse.
   std::optional<SyncDirection> authored_prefix_delivery{};
+  bool has_implicit_effects = false;
 
   bool HasOpaqueProtocol() const { return is_transport || has_native_claims; }
 };
@@ -233,6 +235,8 @@ struct ConservativeChildUse {
   ConservativeAccessSet effects;
   PipeMask acquired;
   PipeMask incoming_pending = 0;  // Populated for diagnostic requests.
+  std::shared_ptr<const RegionGuard> guard;
+  const ForStmt* frame = nullptr;  // Nearest original loop; no particular visit is asserted.
 };
 
 struct ConservativeChildBoundary {

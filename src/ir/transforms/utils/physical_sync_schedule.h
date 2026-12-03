@@ -98,6 +98,14 @@ FunctionPtr MaterializeSelectedSchedule(const SelectedSyncSchedule& selected, Ph
                                         const SyncSchedulePolicy& policy);
 FunctionPtr ApplyDeferredPayloadFlagFolds(const FunctionPtr& function, const std::string& target,
                                           const SyncSchedulePolicy& policy, PhysicalSyncRealization& work);
+// Re-encode a finished physical body. Every mutually exclusive allocation
+// contributing flags must agree on the directional merge before any ID changes.
+FunctionPtr PreferFixedScheduleEncoding(const FunctionPtr& logical, const FunctionPtr& physical,
+                                        const std::string& target, std::pair<int64_t, int64_t> blocks,
+                                        const std::vector<PhysicalSyncRealization*>& cases);
+FunctionPtr FoldFixedScheduleBranches(const FunctionPtr& function, const std::string& target,
+                                     std::optional<std::pair<int64_t, int64_t>> blocks,
+                                     std::vector<SyncEventMerge>* choices = nullptr);
 ExprPtr InvocationGroupGuard(const ExprPtr& block, std::pair<int64_t, int64_t> domain,
                              const Intervals& intervals, const Span& span);
 std::vector<InvocationScheduleGroup> GroupInvocationSchedules(

@@ -34,8 +34,6 @@ namespace ir {
 
 namespace {
 
-constexpr int kPipelineEventSlots = 8;
-
 // Helper to deduce UnknownType (for ops with no return value)
 TypePtr DeduceUnknownType(const std::vector<ExprPtr>& args,
                           const std::vector<std::pair<std::string, std::any>>& kwargs) {
@@ -68,7 +66,7 @@ TypePtr DeducePipelineFlagType(const std::vector<ExprPtr>& args,
     } else if (key == "event_id") {
       CHECK(!has_static_id) << name << " has duplicate event_id";
       int id = AnyCast<int>(value, key);
-      CHECK(id >= 0 && id < kPipelineEventSlots) << name << " event_id must be in [0, 7], got " << id;
+      CHECK(id >= 0) << name << " event_id must be nonnegative, got " << id;
       has_static_id = true;
     } else if (key == "core_type") {
       const auto core = AnyCast<std::string>(value, key);

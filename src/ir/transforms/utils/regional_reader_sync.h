@@ -25,6 +25,7 @@ namespace pypto::ir::sync {
 
 struct ConservativeSyncSite;
 struct ConservativeStorageDomain;
+struct ImportedLocalSync;
 
 // This transfer is independent of the token and directional palette. The
 // inactive child is identity: the parent keeps its incoming reader or proves
@@ -36,6 +37,7 @@ struct RegionalReaderBoundary {
   IfStmtPtr child;
   IfStmtPtr incoming;
   StmtPtr overwrite;
+  StmtPtr last_read, incoming_read;
   MemorySpace space = MemorySpace::Vec;
   size_t domain = 0;
   PipeType source = PipeType::V;
@@ -46,7 +48,8 @@ struct RegionalReaderBoundary {
 
 RegionalReaderBoundary QueryRegionalReaderBoundary(const FunctionPtr& owner,
                                                    const std::vector<ConservativeSyncSite>& sites,
-                                                   const std::vector<ConservativeStorageDomain>& domains);
+                                                   const std::vector<ConservativeStorageDomain>& domains,
+                                                   const ImportedLocalSync* imported = nullptr);
 FunctionPtr ExportRegionalReaderBoundary(const FunctionPtr& logical, const RegionalReaderBoundary& boundary);
 
 // Physical lowering parses the actual token SSA and rederives activation.

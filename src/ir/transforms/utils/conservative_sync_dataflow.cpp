@@ -42,6 +42,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "src/backend/common/sync_resources.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
@@ -81,6 +82,7 @@ struct RawEffect {
 
 class StorageClasses {
   using Member = std::pair<size_t, size_t>;
+  const backend::Backend* target_;
 
   struct DomainAccess {
     size_t domain = 0;
@@ -105,13 +107,14 @@ class StorageClasses {
                           const std::vector<MatrixBoxFootprint>& boxes,
                           const std::vector<std::vector<RawEffect>>& sites,
                           const std::vector<SyncCanonicalRoot>& roots) {
+    INTERNAL_CHECK(target_) << "Qualified matrix synchronization target lacks a backend";
     std::vector<std::vector<Window>> windows;
     std::vector<int64_t> boundaries;
     for (const auto& box : boxes) {
       if (box.root_id == 0 || box.root_id > roots.size()) {
         return false;
       }
-      auto runs = TryMatrixByteWindows(roots[box.root_id - 1], box);
+      auto runs = TryMatrixByteWindows(roots[box.root_id - 1], box, *target_);
       if (!runs || runs->size() > kMaxMatrixClusterRuns - boundaries.size() / 2) {
         return false;
       }
@@ -124,7 +127,7 @@ class StorageClasses {
     // Keep the static catalog as a fallback if extra visit boundaries exceed
     // either budget. AssignMatrixAtoms publishes only after every check passes.
     std::vector<int64_t> visit_boundaries;
-    auto visits = CollectVisitFootprints(members, sites, roots, visit_boundaries);
+    auto visits = CollectVisitFootprints(members, sites, roots, *target_, visit_boundaries);
     if (!visits.empty()) {
       visit_boundaries.insert(visit_boundaries.end(), boundaries.begin(), boundaries.end());
       if (AssignMatrixAtoms(members, member_gid, sites, windows, visit_boundaries, visits)) return true;
@@ -138,6 +141,7 @@ class StorageClasses {
   static VisitFootprints CollectVisitFootprints(const std::vector<Member>& members,
                                                 const std::vector<std::vector<RawEffect>>& sites,
                                                 const std::vector<SyncCanonicalRoot>& roots,
+                                                const backend::Backend& target,
                                                 std::vector<int64_t>& boundaries) {
     VisitFootprints visits;
     if (members.size() > kMaxMatrixClusterMemberships) return visits;
@@ -146,7 +150,7 @@ class StorageClasses {
       const auto& effect = sites[site][operand];
       if (!effect.matrix_subtile) continue;
       const auto& box = *effect.matrix_box;
-      auto projection = TryMatrixVisitFootprint(roots[box.root_id - 1], box, *effect.matrix_subtile);
+      auto projection = TryMatrixVisitFootprint(roots[box.root_id - 1], box, *effect.matrix_subtile, target);
       if (!projection) continue;
       for (const auto& runs : projection->visits) {
         if (runs.size() > kMaxMatrixClusterRuns - boundaries.size() / 2) return {};
@@ -231,6 +235,8 @@ class StorageClasses {
   }
 
  public:
+  explicit StorageClasses(const std::string& target) : target_(backend::FindBackendForPtoTarget(target)) {}
+
   static constexpr size_t kMaxFineClusterDescriptors = 32;
 
   void Build(const std::vector<std::vector<RawEffect>>& sites, const std::vector<SyncCanonicalRoot>& roots) {
@@ -504,6 +510,12 @@ struct SiteEffectFiber {
   FiberKey fiber;
 };
 
+struct OriginalChildSite {
+  size_t index;
+  std::shared_ptr<const RegionGuard> guard;
+  const ForStmt* frame;
+};
+
 using AffineDomainFrameKey = std::tuple<MemorySpace, size_t, const ForStmt*>;
 using AffineDomainBoundsMap = std::map<AffineDomainFrameKey, std::pair<int64_t, int64_t>>;
 
@@ -689,16 +701,18 @@ class LiveStorageState {
     }
   }
 
-  void AddEffects(const std::vector<SiteEffectFiber>& added) {
-    for (const auto& eff : added) {
-      auto& dst = entries_[{eff.space, eff.domain, eff.fiber}];
-      const PipeMask bit = LaneToMask(eff.pipe);
-      if (eff.write) {
-        dst.writes |= bit;
-      } else {
-        dst.reads |= bit;
-      }
+  void AddEffect(const SiteEffectFiber& eff) {
+    auto& dst = entries_[{eff.space, eff.domain, eff.fiber}];
+    const PipeMask bit = LaneToMask(eff.pipe);
+    if (eff.write) {
+      dst.writes |= bit;
+    } else {
+      dst.reads |= bit;
     }
+  }
+
+  void AddEffects(const std::vector<SiteEffectFiber>& added) {
+    for (const auto& eff : added) AddEffect(eff);
   }
 
   void ApplyLoopBackedge(const ForStmt* loop, const AffineDomainBoundsMap& bounds) {
@@ -831,6 +845,43 @@ struct DebtKey {
   bool operator==(const DebtKey& other) const {
     return space == other.space && domain == other.domain && write == other.write && src == other.src &&
            fiber == other.fiber;
+  }
+};
+
+// Adapter for the same sparse domain/fiber representation used by parent
+// debt replay. No numeric domain or loop residue leaves this provider.
+class ConservativeEffectBoundary {
+ public:
+  explicit ConservativeEffectBoundary(const std::vector<SiteEffectFiber>& effects) : effects_(effects) {}
+
+  template <class Visit>
+  bool VisitEntry(Visit&& visit) const {
+    return std::all_of(effects_.begin(), effects_.end(), visit);
+  }
+
+  template <class Visit>
+  bool VisitExit(Visit&& visit) const {
+    return std::all_of(effects_.begin(), effects_.end(), visit);
+  }
+
+  RegionOverlap Overlap(const DebtKey& incoming, const SiteEffectFiber& effect) const {
+    if (incoming.space != effect.space ||
+        !StorageMayOverlap(incoming.domain, incoming.fiber, effect.domain, effect.fiber)) {
+      return RegionOverlap::Disjoint;
+    }
+    // Wildcards and incomparable clocks remain possible conflicts.
+    return RegionOverlap::Unknown;
+  }
+
+  RegionOverlap Overlap(AllRegionStorage, const SiteEffectFiber&) const { return RegionOverlap::Intersects; }
+
+ private:
+  const std::vector<SiteEffectFiber>& effects_;
+};
+
+struct IncomingCompletionBoundary {
+  bool ProvesCompletionBefore(const RegionEntryPrefix& prefix, const ConservativeChildUse& issue) const {
+    return ProvesEntryPrefixBefore(prefix, issue.destination, issue.acquired);
   }
 };
 
@@ -973,11 +1024,13 @@ class DebtState {
     }
   }
 
+  void AddEffect(const SiteEffectFiber& eff, bool scalar_serial, const CompletionSummary* summary = nullptr) {
+    AddOneEffect(eff.space, eff.pipe, eff.write, eff.domain, eff.fiber, scalar_serial, summary);
+  }
+
   void AddEffects(const std::vector<SiteEffectFiber>& added, bool scalar_serial,
                   const CompletionSummary* summary = nullptr) {
-    for (const auto& eff : added) {
-      AddOneEffect(eff.space, eff.pipe, eff.write, eff.domain, eff.fiber, scalar_serial, summary);
-    }
+    for (const auto& eff : added) AddEffect(eff, scalar_serial, summary);
   }
 
   void ApplyLoopBackedge(const ForStmt* loop, const AffineDomainBoundsMap& bounds) {
@@ -1017,11 +1070,11 @@ class DebtState {
   // Only debts that predate the inline recipe enter this query. A record
   // inside the recipe captures all such work issued on its source, plus
   // whichever other entry prefixes that source had acquired at record time.
-  bool CoversInlineUse(PipeType destination, PipeMask acquired,
-                       const std::vector<SiteEffectFiber>& effects) const {
+  bool CoversInlineUse(const ConservativeChildUse& issue, const std::vector<SiteEffectFiber>& effects) const {
+    const IncomingCompletionBoundary boundary;
     for (const auto& [key, pending] : pending_) {
-      if (!(pending & PipeToMask(destination))) continue;
-      if (acquired & (~pending | PipeToMask(key.src))) continue;
+      const RegionEntryPrefix prefix{key.src, pending};
+      if (CompletionBeforeRegionIssue(boundary, prefix, issue) == RegionCompletion::Proved) continue;
       if (ConflictsAny(key, effects)) return false;
     }
     return true;
@@ -1071,14 +1124,8 @@ class DebtState {
   }
 
   static bool ConflictsAny(const DebtKey& key, const std::vector<SiteEffectFiber>& site_effects) {
-    for (const auto& eff : site_effects) {
-      if (eff.space != key.space) continue;
-      if (!key.write && !eff.write) continue;
-      if (StorageMayOverlap(key.domain, key.fiber, eff.domain, eff.fiber)) {
-        return true;
-      }
-    }
-    return false;
+    return !FirstRegionConflicts(ConservativeEffectBoundary(site_effects), key,
+                                 [](const auto&, RegionOverlap) { return false; });
   }
 
   std::map<DebtKey, PipeMask> pending_;
@@ -1164,6 +1211,8 @@ class Builder {
     for (const auto& child : eventful) {
       CHECK(child) << "Conservative synchronization: missing eventful child certificate";
       child->ValidateFor(function, target_);
+      CHECK(!child->RequiresDisjointGM() || disjoint_gm_)
+          << "Eventful child requires its original disjoint GM contract";
       const size_t child_idx = children.size();
       if (child->IsSubblock()) {
         window_slices_by_seq_[child->WindowSeq().get()].push_back(
@@ -1450,7 +1499,7 @@ class Builder {
     cost.range_fallback_definitions = range_work.fallback_definitions;
     for (size_t idx = 0; idx < children.size(); ++idx) {
       auto& child = children[idx];
-      std::vector<size_t> child_sites;
+      std::vector<OriginalChildSite> child_sites;
       if (child.IsSubblockSlice()) {
         CHECK(seen_slice_children_.count(idx) != 0)
             << "Retained sub-block child is outside the original semantic input";
@@ -1540,8 +1589,8 @@ class Builder {
     CheckCaptureObservers();
     TryBorrowReleases(cfg, rpo, rpo_pos);
     CertifyChildEntryOmissions(cfg, rpo, rpo_pos);
+    if (choose_consumer_prefixes || imported_) TryRegionalReaderBoundary(cfg, rpo, rpo_pos);
     if (choose_consumer_prefixes) {
-      TryRegionalReaderBoundary(cfg, rpo, rpo_pos);
       TryConsumerPrefixes(cfg, rpo, rpo_pos);
       TryEarlierEntryCaptures();
       TryFanoutReaderReleases();
@@ -1781,10 +1830,8 @@ class Builder {
 
   void TryRegionalReaderBoundary(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
                                  const std::vector<size_t>& rpo_pos) {
-    if (imported_ || !enable_loop_prefixes_ || RequiresPhasedDebtReplay()) {
-      return;
-    }
-    reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains);
+    if ((!imported_ && !enable_loop_prefixes_) || RequiresPhasedDebtReplay()) return;
+    reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains, imported_);
     if (reader_boundary.status != RegionalReaderBoundary::Status::LastReader) {
       return;
     }
@@ -1797,15 +1844,16 @@ class Builder {
     bool covered = CoversFixedDebts(cfg, rpo, rpo_pos, &budget, &missing_local);
     if (!covered && budget.remaining && !missing_local.empty()) {
       ConservativeAccessSet seam_effects;
-      std::vector<size_t> seam_sites;
+      std::vector<OriginalChildSite> seam_sites;
       CollectChildEffects(reader_boundary.parent, seam_effects, seam_sites);
-      std::sort(seam_sites.begin(), seam_sites.end());
+      std::unordered_set<size_t> seam_indices;
+      for (const auto& site : seam_sites) seam_indices.insert(site.index);
       const auto source = reader_boundary.source;
       // Restore only named, unresolved original requirements inside the seam.
       // An uncovered relay, child entry or sibling requirement refuses.
       const bool eligible = std::all_of(missing_local.begin(), missing_local.end(), [&](size_t i) {
         return !inside_child_[i] && !sites[i].post_destination &&
-               std::binary_search(seam_sites.begin(), seam_sites.end(), i);
+               seam_indices.count(i);
       });
       if (eligible) {
         for (const auto i : missing_local) {
@@ -2291,7 +2339,11 @@ class Builder {
     } else if (vertex.kind == CfgVertex::Kind::Child) {
       const auto& child = children[vertex.index];
       if (child.boundary.qualified) {
-        state.AddEffects(child_exit_fibers_[vertex.index]);
+        OutstandingAtRegionExit(ConservativeEffectBoundary(child_exit_fibers_[vertex.index]), AllRegionStorage{},
+                                [&](const auto& effect, RegionOverlap) {
+                                  state.AddEffect(effect);
+                                  return true;
+                                });
       } else {
         state.AddEffects(child.effects);
       }
@@ -2725,16 +2777,16 @@ class Builder {
   // child cannot revoke such completion. Therefore the first visit gives a
   // lower bound on all visits, and zero-trip exits intersect with entry.
   // A record snapshots the prefix at its own cut, before any later relays.
-  void IndexChildBoundary(ConservativeSyncChildEntry& child, const std::vector<size_t>& original_sites,
+  void IndexChildBoundary(ConservativeSyncChildEntry& child, const std::vector<OriginalChildSite>& original_sites,
                           std::vector<SiteEffectFiber>& exit_fibers) const {
     const auto recipe = child.inline_subblock ? child.inline_subblock->spliced_seq
                                              : child.eventful ? child.eventful->LogicalRecipe() : nullptr;
     if (!recipe) {
       return;
     }
-    std::unordered_map<const Call*, size_t> payloads;
-    for (const auto site : original_sites) {
-      if (!payloads.emplace(sites[site].operation.get(), site).second) {
+    std::unordered_map<const Call*, const OriginalChildSite*> payloads;
+    for (const auto& site : original_sites) {
+      if (!payloads.emplace(sites[site.index].operation.get(), &site).second) {
         return;
       }
     }
@@ -2758,12 +2810,8 @@ class Builder {
       }
       if (const auto branch = As<IfStmt>(stmt)) {
         auto alternative = state;
-        if (!visit(visit, branch->then_body_, state)) {
-          return false;
-        }
-        if (branch->else_body_ && !visit(visit, *branch->else_body_, alternative)) {
-          return false;
-        }
+        if (!visit(visit, branch->then_body_, state)) return false;
+        if (branch->else_body_ && !visit(visit, *branch->else_body_, alternative)) return false;
         state.Intersect(alternative);
         return true;
       }
@@ -2794,18 +2842,22 @@ class Builder {
       }
       const auto call = transform_utils::GetCallFromStmt(stmt);
       if (const auto found = call ? payloads.find(call.get()) : payloads.end(); found != payloads.end()) {
-        const auto& site = sites[found->second];
+        const auto& original = *found->second;
+        const auto& site = sites[original.index];
         const auto destination = static_cast<size_t>(site.pipe);
         if (destination >= kPhysicalPipeCount) {
           return false;
         }
-        result.uses.push_back({found->second, site.cut, site.pipe, site.effects, state.acquired[destination]});
-        for (const auto& [space, domain, fiber] : site_refresh_fibers_[found->second]) {
+        // A compact recipe can fold original predicates. Keep the lexical
+        // proof context of the payload itself even when its recipe omits it.
+        result.uses.push_back({original.index, site.cut, site.pipe, site.effects, state.acquired[destination],
+                               0, original.guard, original.frame});
+        for (const auto& [space, domain, fiber] : site_refresh_fibers_[original.index]) {
           if (!fiber.frame) {
             state.live.KillDomain(space, domain, fiber);
           }
         }
-        state.live.AddEffects(site_effect_fibers_[found->second]);
+        state.live.AddEffects(site_effect_fibers_[original.index]);
         payloads.erase(found);
         return true;
       }
@@ -2866,7 +2918,7 @@ class Builder {
     const auto& child = children[index];
     if (child.boundary.qualified) {
       for (const auto& use : child.boundary.uses) {
-        if (!after.CoversInlineUse(use.destination, use.acquired, site_effect_fibers_[use.site])) {
+        if (!after.CoversInlineUse(use, site_effect_fibers_[use.site])) {
           return false;
         }
       }
@@ -2875,7 +2927,7 @@ class Builder {
     // An unknown child remains a consumer of its full conservative effects.
     for (const auto& [space, destination, write, domain] : child.effects) {
       const std::vector<SiteEffectFiber> effects{{space, destination, write, domain, FiberKey::Wildcard()}};
-      if (!after.CoversInlineUse(destination, 0, effects)) {
+      if (!after.CoversInlineUse({0, nullptr, destination, {}, 0, 0, nullptr, nullptr}, effects)) {
         return false;
       }
     }
@@ -2998,7 +3050,11 @@ class Builder {
         state.ApplySummary(entry.completion);
       }
       if (entry.boundary.qualified) {
-        state.AddEffects(child_exit_fibers_[vertex.index], scalar_serial_, &entry.completion);
+        OutstandingAtRegionExit(ConservativeEffectBoundary(child_exit_fibers_[vertex.index]), AllRegionStorage{},
+                                [&](const auto& effect, RegionOverlap) {
+                                  state.AddEffect(effect, scalar_serial_, &entry.completion);
+                                  return true;
+                                });
       } else {
         state.AddEffects(entry.effects, scalar_serial_, &entry.completion);
       }
@@ -5432,7 +5488,7 @@ class Builder {
         append(pipe, resolved);
       }
     }
-    StorageClasses classes;
+    StorageClasses classes(target_);
     classes.Build(raw, imported_ ? imported_->local_roots : resolver_.Roots());
 
     // A history group can expire old affine offsets only if all of its moving
@@ -5528,20 +5584,26 @@ class Builder {
   }
 
   void CollectChildEffects(const StmtPtr& statement, ConservativeAccessSet& out,
-                           std::vector<size_t>& child_sites) const {
+                           std::vector<OriginalChildSite>& child_sites,
+                           const std::shared_ptr<const RegionGuard>& guard = {},
+                           const ForStmt* frame = nullptr) const {
     if (!statement) return;
     if (const auto site = site_index_.find(statement.get()); site != site_index_.end()) {
       Union(out, sites[site->second].effects);
-      child_sites.push_back(site->second);
+      child_sites.push_back({site->second, guard, frame});
     } else if (const auto sequence = As<SeqStmts>(statement)) {
-      for (const auto& child : sequence->stmts_) CollectChildEffects(child, out, child_sites);
+      for (const auto& child : sequence->stmts_) CollectChildEffects(child, out, child_sites, guard, frame);
     } else if (const auto branch = As<IfStmt>(statement)) {
-      CollectChildEffects(branch->then_body_, out, child_sites);
-      if (branch->else_body_) CollectChildEffects(*branch->else_body_, out, child_sites);
+      const auto taken = std::make_shared<const RegionGuard>(RegionGuard{guard, branch->condition_, true});
+      CollectChildEffects(branch->then_body_, out, child_sites, taken, frame);
+      if (branch->else_body_) {
+        const auto skipped = std::make_shared<const RegionGuard>(RegionGuard{guard, branch->condition_, false});
+        CollectChildEffects(*branch->else_body_, out, child_sites, skipped, frame);
+      }
     } else if (const auto loop = As<ForStmt>(statement)) {
-      CollectChildEffects(loop->body_, out, child_sites);
+      CollectChildEffects(loop->body_, out, child_sites, guard, loop.get());
     } else if (const auto loop = As<WhileStmt>(statement)) {
-      CollectChildEffects(loop->body_, out, child_sites);
+      CollectChildEffects(loop->body_, out, child_sites, guard, frame);
     }
   }
 

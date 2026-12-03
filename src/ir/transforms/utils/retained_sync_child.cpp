@@ -698,10 +698,12 @@ void FinalizeEventfulSyncChild(const FunctionPtr& owner, const ForStmtPtr& scope
     auto child_bounds = ProjectSyncParameterBounds(owner, context.binding_owner, parameters);
     child_bounds = ProjectEnclosingLoopBounds(context, bindings.Prover(), bound_cut, child_bounds);
     const auto import_owner = StripSubblockAttrForImport(context.binding_owner);
-    attempt.mathematics = std::make_shared<const CompactSyncResult>(
-        AnalyzeCompactSync(policy == SyncExternalPolicy::ReadOnlyProjection
-                               ? ImportReadonlyExternalSync(import_owner, target, child_bounds, blocks)
-                               : ImportPlacedSync(import_owner, disjoint_gm, target, child_bounds, blocks)));
+    ++attempt.analysis_work.imports;
+    auto input = policy == SyncExternalPolicy::ReadOnlyProjection
+                     ? ImportReadonlyExternalSync(import_owner, target, child_bounds, blocks)
+                     : ImportPlacedSync(import_owner, disjoint_gm, target, child_bounds, blocks);
+    ++attempt.analysis_work.compact_analyses;
+    attempt.mathematics = std::make_shared<const CompactSyncResult>(AnalyzeCompactSync(std::move(input)));
     const auto& mathematics = *attempt.mathematics;
     enter_phase(EventfulSyncChildStage::Qualification);
     NativeSyncChildExport qualification;
@@ -735,6 +737,7 @@ void FinalizeEventfulSyncChild(const FunctionPtr& owner, const ForStmtPtr& scope
     selected.VisitFunction(logical);
     CHECK(selected.found) << "Eventful child logical recipe lost its original invocation frame";
     CheckLogicalSync(logical);
+    ++attempt.analysis_work.recipe_binding_builds;
     const SyncRegionBindings logical_bindings(logical, target);
     attempt.binding_work.logical_index_nodes = logical_bindings.SourceNodes();
     const auto logical_context = logical_bindings.Bind(selected.found, policy, &attempt.binding_work);
@@ -745,13 +748,17 @@ void FinalizeEventfulSyncChild(const FunctionPtr& owner, const ForStmtPtr& scope
       const auto assignment = As<AssignStmt>(statement);
       if (assignment && As<SyncTokenType>(assignment->var_->GetType())) recipe.push_back(statement);
     }
+    const bool requires_disjoint_gm =
+        disjoint_gm && policy == SyncExternalPolicy::Geometry &&
+        std::count_if(import_owner->params_.begin(), import_owner->params_.end(),
+                      [](const auto& var) { return As<TensorType>(var->GetType()) != nullptr; }) > 1;
     auto marked = std::make_shared<ForStmt>(*selected.found);
     CHECK(!marked->HasAttr(kClosedSyncChildAttr))
         << "Original child already contains synchronization routing metadata";
     marked->attrs_.emplace_back(kClosedSyncChildAttr, 1);
-    marked->attrs_.emplace_back(
-        kClosedSyncChildExternalPolicyAttr,
-        std::string(policy == SyncExternalPolicy::ReadOnlyProjection ? "readonly_projection" : "geometry"));
+    const char* gm_policy = requires_disjoint_gm ? "geometry" : "geometry_may_alias";
+    if (policy == SyncExternalPolicy::ReadOnlyProjection) gm_policy = "readonly_projection";
+    marked->attrs_.emplace_back(kClosedSyncChildExternalPolicyAttr, std::string(gm_policy));
     if (window_seq) {
       marked->attrs_.emplace_back(kClosedSyncChildSubblockAttr, 1);
     }
@@ -775,10 +782,7 @@ void FinalizeEventfulSyncChild(const FunctionPtr& owner, const ForStmtPtr& scope
     attempt.child = RetainedSyncChildDetail::Make(
         std::move(context), mathematics, logical_recipe, target,
         std::vector<SyncDirection>(resource_dirs.begin(), resource_dirs.end()),
-        disjoint_gm && policy == SyncExternalPolicy::Geometry &&
-            std::count_if(import_owner->params_.begin(), import_owner->params_.end(),
-                          [](const auto& var) { return As<TensorType>(var->GetType()) != nullptr; }) > 1,
-        std::move(window_seq), window_begin, window_end);
+        requires_disjoint_gm, std::move(window_seq), window_begin, window_end);
     enter_phase(EventfulSyncChildStage::Ready);
   } catch (const pypto::ValueError& error) {
     finish_phase();
@@ -789,7 +793,7 @@ void FinalizeEventfulSyncChild(const FunctionPtr& owner, const ForStmtPtr& scope
 
 EventfulSyncChildAttempt TryPrepareEventfulSyncChild(
     const FunctionPtr& owner, const ForStmtPtr& scope, const std::string& target,
-    const SyncRegionBindings& bindings, const SyncParameterBounds& parameters,
+    const SyncRegionBindings& bindings, bool disjoint_gm, const SyncParameterBounds& parameters,
     const std::optional<std::pair<int64_t, int64_t>>& blocks) {
   EventfulSyncChildAttempt attempt;
   attempt.scope = scope;
@@ -804,8 +808,6 @@ EventfulSyncChildAttempt TryPrepareEventfulSyncChild(
     attempt.stage = next;
   };
   try {
-    const auto* ctx = PassContext::Current();
-    const bool disjoint_gm = ctx && ctx->GetAutoSyncDisjointGM();
     const auto policy = HasReadonlyExternalSyncEffects(scope, owner->func_type_, target, &attempt.effect_work)
                             ? SyncExternalPolicy::ReadOnlyProjection
                             : SyncExternalPolicy::Geometry;
@@ -826,7 +828,11 @@ std::shared_ptr<const EventfulSyncChild> PrepareEventfulSyncChild(const Function
                                                                   const ForStmtPtr& scope,
                                                                   const std::string& target,
                                                                   const SyncRegionBindings& bindings) {
-  auto attempt = TryPrepareEventfulSyncChild(owner, scope, target, bindings);
+  // Standalone preparation may carry a declared ABI premise. Insertion
+  // into a program re-establishes it at every visible launch.
+  const auto* context = PassContext::Current();
+  auto attempt = TryPrepareEventfulSyncChild(owner, scope, target, bindings,
+                                             context && context->GetAutoSyncDisjointGM());
   CHECK(attempt.child) << attempt.reason;
   return std::move(attempt.child);
 }
@@ -862,12 +868,126 @@ struct SlicePrescreenSummary {
   }
 };
 
+// Record occurrence order once, including uses nested in later siblings. A
+// sequence's sibling boundaries constrain a query to that lexical scope.
+// Reusing a statement pointer does not merge its distinct use occurrences.
+class SyncChildUseIndex final : private var_collectors::VarDefUseCollector {
+ public:
+  SyncChildUseIndex(const FunctionPtr& owner, AutomaticSyncChildren& work) : work_(work) {
+    ++work_.use_index_builds;
+    VisitStmt(owner->body_);
+  }
+
+  bool HasUseAfter(const SeqStmtsPtr& sequence, size_t cut, const Var* variable) const {
+    ++work_.use_queries;
+    const auto indexed = boundaries_.find(sequence.get());
+    CHECK(indexed != boundaries_.end() && cut < indexed->second.size())
+        << "Synchronization slice has no original sequence boundary";
+    const auto uses = uses_.find(variable);
+    if (uses == uses_.end()) {
+      return false;
+    }
+    const auto& boundaries = indexed->second;
+    if (boundaries[cut] == boundaries.back()) {
+      return false;
+    }
+    const auto first = std::upper_bound(uses->second.begin(), uses->second.end(), boundaries[cut],
+                                        [&](size_t boundary, size_t use) {
+                                          ++work_.use_search_steps;
+                                          return boundary < use;
+                                        });
+    return first != uses->second.end() && *first <= boundaries.back();
+  }
+
+ private:
+  AutomaticSyncChildren& work_;
+  std::unordered_map<const SeqStmts*, std::vector<size_t>> boundaries_;
+  std::unordered_map<const Var*, std::vector<size_t>> uses_;
+
+  void VisitStmt(const StmtPtr& statement) override {
+    ++work_.use_index_statements;
+    VarDefUseCollector::VisitStmt(statement);
+  }
+
+  void VisitExpr(const ExprPtr& expression) override {
+    ++work_.use_index_expressions;
+    VarDefUseCollector::VisitExpr(expression);
+  }
+
+  void VisitStmt_(const SeqStmtsPtr& sequence) override {
+    auto [entry, first_visit] = boundaries_.try_emplace(sequence.get());
+    // The first occurrence suffices for queries inside a reused sequence.
+    // Visit every later occurrence for the enclosing sequence's use queries.
+    auto& offsets = entry->second;
+    for (const auto& child : sequence->stmts_) {
+      if (first_visit) {
+        offsets.push_back(work_.use_index_occurrences);
+      }
+      VisitStmt(child);
+    }
+    if (first_visit) {
+      offsets.push_back(work_.use_index_occurrences);
+      work_.use_index_boundaries += offsets.size();
+    }
+  }
+
+  void VisitExpr_(const VarPtr& value) override { Record(value.get()); }
+  void VisitExpr_(const IterArgPtr& value) override { Record(value.get()); }
+
+  void Record(const Var* variable) { uses_[variable].push_back(++work_.use_index_occurrences); }
+};
+
+using Slice = std::pair<size_t, size_t>;
+
+template <typename IsPure, typename UsedAfter>
+std::vector<Slice> ConfinedSyncSlices(const SeqStmtsPtr& sequence, size_t begin, size_t end,
+                                      IsPure is_pure, UsedAfter used_after, AutomaticSyncChildren& work) {
+  const auto trim_front = [&](size_t a, size_t b) {
+    while (a < b && is_pure(a)) {
+      ++a;
+    }
+    return a;
+  };
+  const auto trim_back = [&](size_t a, size_t b) {
+    while (b > a && is_pure(b - 1)) {
+      --b;
+    }
+    return b;
+  };
+  std::vector<Slice> slices;
+  begin = trim_front(begin, end);
+  end = trim_back(begin, end);
+  // A definition used beyond the current end must separate any candidate
+  // that includes it. Visit the rightmost separator first so shrinking the
+  // end only rechecks the prefix that has not yet been visited. Trimming
+  // after each cut can expose another escape to a discarded pure definition.
+  for (size_t cursor = end; cursor > begin;) {
+    const auto pos = --cursor;
+    ++work.slice_statement_visits;
+    const auto assign = As<AssignStmt>(sequence->stmts_[pos]);
+    if (assign && used_after(end, assign->var_.get())) {
+      ++work.slice_splits;
+      const auto right = trim_front(pos + 1, end);
+      if (right < end) {
+        slices.emplace_back(right, end);
+      }
+      end = trim_back(begin, pos);
+      cursor = end;
+    }
+  }
+  if (begin < end) {
+    slices.emplace_back(begin, end);
+  }
+  std::reverse(slices.begin(), slices.end());
+  return slices;
+}
+
 std::optional<InlineExactSubBlock> TryPrepareInlineExactSubBlock(
     const FunctionPtr& owner, const SeqStmtsPtr& seq, size_t win_a, size_t win_b, const std::string& target,
     const SyncRegionBindings& bindings, const SyncParameterBounds& parameters,
     const std::optional<std::pair<int64_t, int64_t>>& blocks, bool disjoint_gm,
     const std::function<const SyncFootprintResolver&()>& ensure_resolver,
-    std::map<SyncDirection, size_t>* scope_dir_peak) {
+    std::map<SyncDirection, size_t>* scope_dir_peak, SyncChildAnalysisWork& work) {
   try {
     const auto policy =
         HasReadonlyExternalSyncEffectsInSlice(seq, win_a, win_b, owner->func_type_, target, nullptr)
@@ -887,10 +1007,13 @@ std::optional<InlineExactSubBlock> TryPrepareInlineExactSubBlock(
     auto context = bindings.BindSlice(seq, win_a, win_b, unit_loop, policy);
     auto child_bounds = ProjectSyncParameterBounds(owner, context.binding_owner, parameters);
     child_bounds = ProjectEnclosingLoopBounds(context, bindings.Prover(), seq->stmts_[win_a], child_bounds);
-    auto mathematics = std::make_shared<const CompactSyncResult>(AnalyzeCompactSync(
-        policy == SyncExternalPolicy::ReadOnlyProjection
-            ? ImportReadonlyExternalSync(context.binding_owner, target, child_bounds, blocks)
-            : ImportPlacedSync(context.binding_owner, disjoint_gm, target, child_bounds, blocks)));
+    ++work.imports;
+    auto input_geometry = policy == SyncExternalPolicy::ReadOnlyProjection
+                              ? ImportReadonlyExternalSync(context.binding_owner, target, child_bounds, blocks)
+                              : ImportPlacedSync(context.binding_owner, disjoint_gm, target, child_bounds, blocks);
+    ++work.compact_analyses;
+    auto mathematics =
+        std::make_shared<const CompactSyncResult>(AnalyzeCompactSync(std::move(input_geometry)));
     const auto& input = mathematics->State().input;
     const auto& result_segments = mathematics->State().segments;
     if (input.segments.size() != 1 || result_segments.size() != 1) return std::nullopt;
@@ -1143,12 +1266,26 @@ EventfulSyncChildAttempt TryPrepareSubblockWindow(const FunctionPtr& owner, cons
 }
 }  // namespace
 
+std::vector<std::pair<size_t, size_t>> TestIndexedSyncChildSlices(
+    const FunctionPtr& owner, const SeqStmtsPtr& sequence, size_t begin, size_t end,
+    const std::vector<size_t>& pure_definitions) {
+  CHECK(owner && sequence && begin <= end && end <= sequence->stmts_.size())
+      << "Invalid synchronization slice";
+  const std::unordered_set<size_t> pure(pure_definitions.begin(), pure_definitions.end());
+  AutomaticSyncChildren work;
+  const SyncChildUseIndex index(owner, work);
+  return ConfinedSyncSlices(sequence, begin, end, [&](size_t pos) { return pure.count(pos); },
+                            [&](size_t cut, const Var* var) { return index.HasUseAfter(sequence, cut, var); },
+                            work);
+}
+
 AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, const std::string& target,
                                                    const SyncParameterBounds& parameters,
                                                    const std::optional<std::pair<int64_t, int64_t>>& blocks,
                                                    std::optional<bool> validated_disjoint_gm) {
   const auto* ctx = PassContext::Current();
   const bool disjoint_gm = validated_disjoint_gm.value_or(ctx && ctx->GetAutoSyncDisjointGM());
+  AutomaticSyncChildren result;
 
   // O(N) bottom-up syntactic pre-screen filters loops/statements containing
   // While/Parallel/Return/Submit/allocs or unqualified calls without building Bind/Analysis.
@@ -1157,6 +1294,7 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
       [&](const StmtPtr& stmt) -> SlicePrescreenSummary {
     SlicePrescreenSummary sum;
     if (!stmt) return sum;
+    ++result.prescreen_statements;
     if (const auto seq = As<SeqStmts>(stmt)) {
       for (const auto& child : seq->stmts_) sum.MergeFrom(prescreen(child));
       return sum;
@@ -1219,10 +1357,10 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
   };
   prescreen(owner->body_);
 
-  AutomaticSyncChildren result;
   std::optional<SyncRegionBindings> bindings;
   auto ensure_bindings = [&]() -> const SyncRegionBindings& {
     if (!bindings) {
+      ++result.owner_binding_builds;
       bindings.emplace(owner, target, parameters, blocks);
       result.index_nodes = bindings->SourceNodes();
       result.parameter_nodes = bindings->ParameterNodes();
@@ -1233,23 +1371,23 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
   std::optional<SyncFootprintResolver> resolver;
   auto ensure_resolver = [&]() -> const SyncFootprintResolver& {
     if (!resolver) {
+      ++result.owner_footprint_builds;
       resolver.emplace(owner, &ensure_bindings().Prover(), /*run_scalar_layout_check=*/false, target);
     }
     return *resolver;
   };
   std::unordered_map<const Stmt*, std::map<SyncDirection, size_t>> scope_dir_peaks;
 
-  auto has_var_use_after = [](const SeqStmtsPtr& seq, size_t win_b, const VarPtr& var) {
-    var_collectors::VarDefUseCollector collector;
-    for (size_t i = win_b; i < seq->stmts_.size(); ++i) collector.VisitStmt(seq->stmts_[i]);
-    return collector.var_uses.count(var.get()) != 0;
-  };
+  std::optional<SyncChildUseIndex> use_index;
 
   auto promote_loop = [&](const ForStmtPtr& loop) {
     const auto& summary = stmt_summaries.at(loop.get());
     if (summary.has_disqualifying_control || !summary.has_payload) return false;
-    auto attempt = TryPrepareEventfulSyncChild(owner, loop, target, ensure_bindings(), parameters, blocks);
+    ++result.preparation_attempts;
+    auto attempt =
+        TryPrepareEventfulSyncChild(owner, loop, target, ensure_bindings(), disjoint_gm, parameters, blocks);
     const bool promoted = static_cast<bool>(attempt.child);
+    result.analysis_work.Add(attempt.analysis_work);
     result.attempts.push_back(std::move(attempt));
     return promoted;
   };
@@ -1260,6 +1398,7 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
         ++result.discovery_nodes;
         if (const auto seq = As<SeqStmts>(statement)) {
           auto is_win_eligible = [&](size_t idx) -> bool {
+            ++result.eligibility_checks;
             const auto& s = seq->stmts_[idx];
             const auto it = stmt_summaries.find(s.get());
             if (it == stmt_summaries.end()) return false;
@@ -1277,38 +1416,10 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
             discover(loop->body_, true, loop.get());
           };
 
-          auto process_clean_slice = [&](auto& self, size_t a, size_t b) -> void {
-            while (a < b) {
-              const auto a_sum = stmt_summaries.find(seq->stmts_[a].get());
-              if (a_sum != stmt_summaries.end() && a_sum->second.is_pure_def) {
-                ++a;
-                continue;
-              }
-              break;
-            }
-            while (b > a) {
-              const auto b_sum = stmt_summaries.find(seq->stmts_[b - 1].get());
-              if (b_sum != stmt_summaries.end() && b_sum->second.is_pure_def) {
-                --b;
-                continue;
-              }
-              break;
-            }
-            if (a >= b) return;
-
-            // Split on any interior pure def whose SSA var is used after `b`.
-            for (size_t k = a; k < b; ++k) {
-              if (const auto assign = As<AssignStmt>(seq->stmts_[k])) {
-                if (has_var_use_after(seq, b, assign->var_)) {
-                  self(self, a, k);
-                  self(self, k + 1, b);
-                  return;
-                }
-              }
-            }
-
+          auto prepare_slice = [&](auto& process_slices, size_t a, size_t b) {
             size_t num_fors = 0, num_payloads = 0;
             for (size_t k = a; k < b; ++k) {
+              ++result.slice_statement_visits;
               if (As<ForStmt>(seq->stmts_[k]))
                 ++num_fors;
               else if (As<EvalStmt>(seq->stmts_[k]))
@@ -1322,8 +1433,10 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
 
             if (num_fors >= 1) {
               if (inside_unpromoted && b - a >= 2) {
+                ++result.preparation_attempts;
                 auto attempt = TryPrepareSubblockWindow(owner, seq, a, b, target, ensure_bindings(),
                                                         parameters, blocks, disjoint_gm);
+                result.analysis_work.Add(attempt.analysis_work);
                 if (attempt.child) {
                   result.attempts.push_back(std::move(attempt));
                   return;
@@ -1333,23 +1446,42 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
               // straight-line gaps between them via Class B.
               size_t seg_start = a;
               for (size_t k = a; k < b; ++k) {
+                ++result.slice_statement_visits;
                 if (const auto loop = As<ForStmt>(seq->stmts_[k])) {
-                  if (seg_start < k) self(self, seg_start, k);
+                  if (seg_start < k) process_slices(process_slices, seg_start, k);
                   try_tier1_for(loop);
                   seg_start = k + 1;
                 }
               }
-              if (seg_start < b) self(self, seg_start, b);
+              if (seg_start < b) process_slices(process_slices, seg_start, b);
               return;
             }
 
             // Pure straight-line slice: Class B (`InlineExactSubBlock`).
             if (num_payloads >= 2) {
+              ++result.preparation_attempts;
               if (auto inline_block = TryPrepareInlineExactSubBlock(
                       owner, seq, a, b, target, ensure_bindings(), parameters, blocks, disjoint_gm,
-                      ensure_resolver, &scope_dir_peaks[scope_key])) {
+                      ensure_resolver, &scope_dir_peaks[scope_key], result.analysis_work)) {
                 result.inline_subblocks.push_back(std::move(*inline_block));
               }
+            }
+          };
+
+          auto process_clean_slice = [&](auto& self, size_t begin, size_t end) -> void {
+            const auto is_pure = [&](size_t pos) {
+              ++result.slice_statement_visits;
+              const auto summary = stmt_summaries.find(seq->stmts_[pos].get());
+              return summary != stmt_summaries.end() && summary->second.is_pure_def;
+            };
+            const auto used_after = [&](size_t cut, const Var* variable) {
+              if (!use_index) {
+                use_index.emplace(owner, result);
+              }
+              return use_index->HasUseAfter(seq, cut, variable);
+            };
+            for (const auto& [a, b] : ConfinedSyncSlices(seq, begin, end, is_pure, used_after, result)) {
+              prepare_slice(self, a, b);
             }
           };
 
@@ -1396,9 +1528,6 @@ std::map<std::string, size_t> EventfulSyncChild::Describe() const {
 void EventfulSyncChild::ValidateFor(const FunctionPtr& owner, const std::string& target) const {
   CHECK(owner == Owner() && target == target_)
       << "Eventful child belongs to a different original owner or native context";
-  const auto* context = PassContext::Current();
-  CHECK(!requires_disjoint_gm_ || (context && context->GetAutoSyncDisjointGM()))
-      << "Eventful child requires its original disjoint GM contract";
   // The original owner is immutable. Identity and target bind the retained
   // original scope/ancestor proof without rescanning the entire owner per use.
 }

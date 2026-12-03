@@ -1333,8 +1333,10 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     // skeleton while keeping hot, divergent command scripts in their loops.
     auto bind = [&](const SyncSchedulePolicy& arm_policy) {
       FunctionPtr positive_source, skipped_source;
-      auto positive = lower(branch->then_body_, true, arm_policy, &positive_source);
-      auto skipped = lower(*branch->else_body_, false, arm_policy, &skipped_source);
+      auto unfused = arm_policy;
+      unfused.defer_fixed_recolor = true;
+      auto positive = lower(branch->then_body_, true, unfused, &positive_source);
+      auto skipped = lower(*branch->else_body_, false, unfused, &skipped_source);
       FunctionPtr physical = function;
       auto sets = positive.set_sites + skipped.set_sites;
       auto waits = positive.wait_sites + skipped.wait_sites;
@@ -1344,6 +1346,12 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                             .Merge(positive.function->body_, skipped.function->body_);
         auto& receipt = positive.physical_cases.front();
         physical = FoldEquivalentSyncBranches(shared, target, &receipt, /*final_encoding=*/true);
+        if (!arm_policy.defer_fixed_recolor && blocks) {
+          std::vector<PhysicalSyncRealization*> cases;
+          for (auto& item : positive.physical_cases) cases.push_back(&item);
+          for (auto& item : skipped.physical_cases) cases.push_back(&item);
+          physical = sync::physical::PreferFixedScheduleEncoding(function, physical, target, *blocks, cases);
+        }
         CheckPhysicalSyncResult(physical);
         FinishSyncScheduleReceipt(physical, receipt, arm_policy);
         sets = receipt.schedule_emitted_set_sites;
@@ -1352,6 +1360,22 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
       positive.physical_cases.insert(positive.physical_cases.end(),
                                      std::make_move_iterator(skipped.physical_cases.begin()),
                                      std::make_move_iterator(skipped.physical_cases.end()));
+      if (!dry_run_only) {
+        // Case receipts own allocation evidence, while the shared function is
+        // returned once above them. No independently materialized arm remains
+        // the script for its case after payload fusion and joint recoloring.
+        for (size_t i = 0; i < positive.physical_cases.size(); ++i) {
+          auto& item = positive.physical_cases[i];
+          item.function.reset();
+          if (i == 0) continue;
+          item.schedule_emitted_payload_sites = 0;
+          item.schedule_emitted_control_nodes = 0;
+          item.schedule_emitted_if_sites = 0;
+          item.schedule_emitted_set_sites = 0;
+          item.schedule_emitted_wait_sites = 0;
+          item.schedule_emitted_barrier_sites = 0;
+        }
+      }
       return LoweredLogicalSync{physical, sets, waits, std::move(positive.physical_cases)};
     };
     try {

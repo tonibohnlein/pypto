@@ -26,9 +26,11 @@ from .ir import (
     Function,
     FunctionType,
     IfStmt,
+    MemorySpace,
     OpIRStage,
     PipeType,
     Program,
+    SeqStmts,
     Stmt,
     Type,
 )
@@ -246,6 +248,10 @@ class PhysicalSyncRealization(TypedDict):
     reuse_queries: int
     reserved_lanes: int
     native_reserved_ids: list[tuple[PipeType, PipeType, int]]
+    fixed_recolor_proposals: int
+    fixed_recolor_proof_work: int
+    fixed_recolor_merges: list[tuple[PipeType, PipeType, int, int]]
+    fixed_recolor_guards_removed: int
     terminal_completion_op: str
     finite_minimum: bool
     guarantee: str
@@ -365,6 +371,26 @@ def export_native_sync_child(
     mathematics: CompactSyncAnalysis, scope: ForStmt, target: str = "a2a3"
 ) -> dict[str, Any]:
     """Export or explicitly refuse an existing numerical child; never reanalyze a detached body."""
+    ...
+
+def compare_retained_sync_child_slices(
+    owner: Function, sequence: SeqStmts, begin: int, end: int, pure_definitions: list[int]
+) -> dict[str, Any]:
+    """Compare indexed retained-child slices with the recursive suffix-scan reference."""
+    ...
+
+def query_child_region_byte(
+    function: Function,
+    child_index: int,
+    space: MemorySpace,
+    address: int,
+    write: bool,
+    source: PipeType,
+    pending: int,
+    storage_owner: Function | None = None,
+    length: int = 1,
+) -> dict[str, Any]:
+    """Query a retained child's exact and enclosing proofs with one physical byte."""
     ...
 
 def analyze_conservative_sync(
@@ -511,7 +537,13 @@ class ScopedPublicationSchedule:
     def certify(self, order: ScopedTokenOrder, budget: int) -> dict[str, Any]: ...
 
 class ScopedTokenOrder:
-    def realize_legacy(self, eligible_ids: list[int] | None = None) -> dict[str, Any]: ...
+    def realize_legacy(
+        self,
+        eligible_ids: list[int] | None = None,
+        recolor: bool = True,
+        native_reserved_ids: list[tuple[PipeType, PipeType, int]] = [],
+    ) -> dict[str, Any]: ...
+    def verify_fixed_bank(self, raw_uses: list[int], work: int = 32768) -> tuple[bool, int]: ...
     def publication_schedule(self, source: PipeType, target: PipeType) -> ScopedPublicationSchedule: ...
     def palette(self, source: PipeType, target: PipeType, budget: int) -> dict[str, Any]: ...
     @property
@@ -645,15 +677,16 @@ def lower_sync_schedule(
     eligible_ids: list[int] | None = None,
     launch_count: int | None = None,
     complete_invocation: bool = False,
+    native_reserved_ids: list[tuple[PipeType, PipeType, int]] = [],
 ) -> SyncScheduleLoweringResult:
-    """Run production token lowering with explicit current invocation evidence."""
+    """Run production token lowering with supplied invocation evidence and imported native reservations."""
     ...
 
 def share_sync_command_guards(commands: Stmt) -> Stmt:
     """Test emitter-only pure coordinate-guarded physical commands, with no definitions or payloads."""
     ...
 
-def encode_bound_sync_guards(function: Function) -> Function:
+def encode_bound_sync_guards(function: Function, *, coalesce_disjoint_flags: bool = False) -> Function:
     """Test the final guard encoding for already bound, literal physical commands."""
     ...
 

@@ -142,6 +142,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/token_sync.cpp
     src/ir/transforms/utils/structured_token_sync.cpp
     src/ir/transforms/utils/sync_boundary_graph.cpp
+    src/ir/transforms/utils/sync_region_boundary.cpp
     src/ir/transforms/utils/token_sync_lowering.cpp
     src/ir/transforms/utils/closed_prefix_sync.cpp
     src/ir/transforms/utils/rotating_prefix_sync.cpp

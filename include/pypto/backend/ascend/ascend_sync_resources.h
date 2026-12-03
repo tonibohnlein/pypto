@@ -9,8 +9,17 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef PYPTO_BACKEND_ASCEND_ASCEND_SYNC_RESOURCES_H_
-#define PYPTO_BACKEND_ASCEND_ASCEND_SYNC_RESOURCES_H_
+/**
+ * @file sync_resources.h
+ * @brief Shared Ascend synchronization model construction for backend handlers.
+ *
+ * Each concrete Ascend handler supplies its target and buffer-credit capacity
+ * and owns the resulting catalog. The lookup also binds explicit PTO target
+ * names to backends for synchronization contracts.
+ */
+
+#ifndef SRC_BACKEND_COMMON_SYNC_RESOURCES_H_
+#define SRC_BACKEND_COMMON_SYNC_RESOURCES_H_
 
 #include <cstdint>
 #include <string>
@@ -19,10 +28,13 @@
 
 namespace pypto::backend {
 
-[[nodiscard]] sync::ResourceCatalog MakeAscendSyncResourceCatalog(std::string target,
-                                                                  uint32_t buffer_credit_count);
-[[nodiscard]] const sync::ResourceCatalog& GetAscend910SyncResourceCatalog();
-[[nodiscard]] const sync::ResourceCatalog& GetAscend950SyncResourceCatalog();
+class Backend;
+
+/// Find the backend for an explicit PTO target without reading BackendConfig.
+[[nodiscard]] const Backend* FindBackendForPtoTarget(const std::string& target);
+
+/// Construct validated Ascend resource facts; this helper retains no allocation state.
+sync::ResourceCatalog MakeAscendSyncResourceCatalog(std::string target, uint32_t buffer_credit_count);
 
 }  // namespace pypto::backend
 

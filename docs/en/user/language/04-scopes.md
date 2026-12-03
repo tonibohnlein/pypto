@@ -362,9 +362,11 @@ while the unrelated load of `b` continues. Source order alone does not imply
 completion order between these pipelines.
 
 Both calls are side-effect statements. The three identifiers must match in a
-pair. Source and destination must be different concrete `pl.PipeType` values;
-`ALL` is not an event endpoint. A literal event ID is 0 through 7. An INDEX
-scalar can select an event ID at runtime, but must evaluate to 0 through 7.
+pair. Source and destination must be different concrete `pl.PipeType` values.
+`ALL` is not an event endpoint. Code generation checks literal IDs against
+the selected target's event bank for that core and pipe direction. A2/A3 and A5
+admit IDs 0 through 7. A runtime INDEX scalar must evaluate to a legal ID in
+the same bank.
 Each flag is consumed by one wait, so loops that reuse a slot must finish its
 previous handshake first. In a mixed InCore function, pass
 `core_type=pl.KernelType.AIC` or `AIV` to keep the call on that kernel;

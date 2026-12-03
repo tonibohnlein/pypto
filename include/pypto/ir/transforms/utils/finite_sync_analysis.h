@@ -64,6 +64,10 @@ struct StorageBoundary {
   std::optional<size_t> last_writer;
   std::array<std::optional<size_t>, kPipeCount> first_readers{};
   std::array<std::optional<size_t>, kPipeCount> last_readers{};
+
+  // Observe one executed access. A write overwrites this complete cell;
+  // callers must combine a read-modify-write into one writing access.
+  void Observe(size_t occurrence, PipeType pipe, bool write);
 };
 struct FiniteSyncWork {
   size_t access_entries = 0;

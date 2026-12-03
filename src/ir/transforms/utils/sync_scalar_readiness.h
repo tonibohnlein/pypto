@@ -29,8 +29,9 @@ inline bool IsSyncPredicateScalar(const ExprPtr& value) {
   return type && (type->dtype_ == DataType::BOOL || type->dtype_ == DataType::INDEX || type->dtype_.IsInt());
 }
 
-inline bool IsReadySyncPredicate(const ExprPtr& value, const std::set<const Var*>& ready, size_t& remaining,
-                                 bool defined_value = false) {
+template <typename IsReady>
+bool MatchReadySyncPredicate(const ExprPtr& value, const IsReady& ready, size_t& remaining,
+                             bool defined_value) {
   if (!value || !remaining) {
     return false;
   }
@@ -39,16 +40,16 @@ inline bool IsReadySyncPredicate(const ExprPtr& value, const std::set<const Var*
     return false;
   }
   if (const auto variable = AsVarLike(value)) {
-    return ready.count(variable.get()) != 0;
+    return ready(variable);
   }
   if (As<ConstInt>(value) || As<ConstBool>(value)) {
     return true;
   }
   if (const auto negation = As<Not>(value)) {
-    return IsReadySyncPredicate(negation->operand_, ready, remaining, defined_value);
+    return MatchReadySyncPredicate(negation->operand_, ready, remaining, defined_value);
   }
   if (const auto cast = As<Cast>(value)) {
-    return IsReadySyncPredicate(cast->operand_, ready, remaining, defined_value);
+    return MatchReadySyncPredicate(cast->operand_, ready, remaining, defined_value);
   }
   const auto binary = As<BinaryExpr>(value);
   if (!binary) return false;
@@ -62,8 +63,14 @@ inline bool IsReadySyncPredicate(const ExprPtr& value, const std::set<const Var*
       !As<Ge>(value) && !As<And>(value) && !As<Or>(value) && !ready_arithmetic) {
     return false;
   }
-  return IsReadySyncPredicate(binary->left_, ready, remaining, defined_value) &&
-         IsReadySyncPredicate(binary->right_, ready, remaining, defined_value);
+  return MatchReadySyncPredicate(binary->left_, ready, remaining, defined_value) &&
+         MatchReadySyncPredicate(binary->right_, ready, remaining, defined_value);
+}
+
+inline bool IsReadySyncPredicate(const ExprPtr& value, const std::set<const Var*>& ready, size_t& remaining,
+                                 bool defined_value = false) {
+  return MatchReadySyncPredicate(value, [&](const VarPtr& var) { return ready.count(var.get()) != 0; },
+                                 remaining, defined_value);
 }
 
 // Enumerate operands whose readiness suffices for this non-variable expression.

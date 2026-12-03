@@ -40,6 +40,268 @@ def test_original_nonunit_loop_coordinates(start, step):
     _check_actual_tokens(original, logical, physical)
 
 
+@pytest.mark.parametrize(
+    "count,start,step",
+    [(0, 5, 3), (1, 5, 3), (3, 0, 1), (3, 5, 3)],
+)
+def test_structured_lower_sync_after_simplify(count, start, step):
+    original = staged_fixture(count, visits=2, start=start, step=step)
+    logical = _apply(passes.optimize_sync, _apply(passes.insert_sync, original))
+    simplified = _apply(passes.simplify, logical)
+    reference = _apply(passes.lower_sync, logical)
+    emitted = _apply(passes.lower_sync, simplified)
+    expected_order, expected_required, _ = _check_actual_tokens(original, logical, reference)
+    actual_order, actual_required, _ = _check_actual_tokens(original, logical, emitted)
+    assert actual_order == expected_order and actual_required == expected_required
+
+
+def _wait_statement(stmt):
+    if isinstance(stmt, ir.SeqStmts):
+        return bool(stmt.stmts) and all(_wait_statement(child) for child in stmt.stmts)
+    return (
+        isinstance(stmt, ir.EvalStmt)
+        and isinstance(stmt.expr, ir.Call)
+        and stmt.expr.op.name == "sync.wait"
+    )
+
+
+@pytest.mark.parametrize("comparison", ["inclusive", "not_first", "too_late", "hole"])
+def test_structured_guards_use_exact_reachable_coordinates(comparison):
+    original = staged_fixture(3, visits=2, start=5, step=3)
+    logical = _apply(passes.insert_sync, original)
+    index, bool_type = ir.DataType.INDEX, ir.DataType.BOOL
+
+    class RewriteGuard(ir.IRMutator):
+        changed = False
+
+        def visit_if_stmt(self, op):
+            if not _wait_statement(op.then_body):
+                return super().visit_if_stmt(op)
+            cond = op.condition
+            if isinstance(cond, ir.Gt):
+                iv, threshold = cond.left, cond.right
+                if comparison == "inclusive":
+                    cond = ir.Le(ir.ConstInt(threshold.value + 1, index, op.span), iv, bool_type, op.span)
+                elif comparison == "not_first":
+                    cond = ir.Ne(threshold, iv, bool_type, op.span)
+                elif comparison == "too_late":
+                    cond = ir.Ge(iv, ir.ConstInt(threshold.value + 4, index, op.span), bool_type, op.span)
+                else:
+                    cond = ir.Ne(iv, ir.ConstInt(threshold.value + 3, index, op.span), bool_type, op.span)
+                self.changed = True
+            elif isinstance(cond, ir.Eq):
+                cond = ir.Eq(cond.right, cond.left, bool_type, op.span)
+            return ir.IfStmt(cond, op.then_body, op.else_body, op.return_vars, op.span)
+
+    rewrite = RewriteGuard()
+    edited = rewrite.visit_function(logical)
+    assert rewrite.changed
+    if comparison in ("too_late", "hole"):
+        with pytest.raises(ValueError, match="Unsupported token (activation|guard)"):
+            _apply(passes.lower_sync, edited)
+    else:
+        emitted = _apply(passes.lower_sync, edited)
+        _check_actual_tokens(original, logical, emitted)
+
+
+@pytest.mark.parametrize(("start", "comparison", "threshold"), [(5, ir.Gt, -(2**63)), (0, ir.Le, 2**63 - 1)])
+def test_structured_guard_handles_signed_extremes(start, comparison, threshold):
+    original = staged_fixture(3, visits=2, start=start)
+    logical = _apply(passes.insert_sync, original)
+
+    class MakeFullDomainExplicit(ir.IRMutator):
+        changed = False
+
+        def visit_for_stmt(self, op):
+            body = list(op.body.stmts)
+            if not self.changed:
+                for pos, stmt in enumerate(body):
+                    if _wait_statement(stmt):
+                        literal = ir.ConstInt(threshold, ir.DataType.INDEX, stmt.span)
+                        cond = comparison(op.loop_var, literal, ir.DataType.BOOL, stmt.span)
+                        body[pos] = ir.IfStmt(cond, stmt, None, [], stmt.span)
+                        self.changed = True
+                        break
+            return ir.ForStmt(
+                op.loop_var,
+                op.start,
+                op.stop,
+                op.step,
+                op.iter_args,
+                ir.SeqStmts(body, op.span),
+                op.return_vars,
+                op.span,
+                op.kind,
+                op.attrs,
+                op.hardware_loop_policy,
+            )
+
+    rewrite = MakeFullDomainExplicit()
+    edited = rewrite.visit_function(logical)
+    assert rewrite.changed
+    emitted = _apply(passes.lower_sync, edited)
+    _check_actual_tokens(original, logical, emitted)
+
+
+@pytest.mark.parametrize("placement", ["before_record", "after_wait"])
+@pytest.mark.parametrize("definition", ["pure", "gm_read"])
+def test_structured_token_cuts_only_cross_pure_scalar_definitions(placement, definition):
+    original = staged_fixture(3, visits=2)
+    logical = _apply(passes.insert_sync, original)
+    span = logical.span
+    index = ir.DataType.INDEX
+
+    class AddDefinition(ir.IRMutator):
+        changed = False
+
+        def visit_for_stmt(self, op):
+            if self.changed:
+                return op
+            body = list(op.body.stmts)
+            for pos, stmt in enumerate(body):
+                is_record = (
+                    isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+                    and stmt.value.op.name == "sync.record"
+                )
+                before_record = placement == "before_record" and is_record
+                after_wait = placement == "after_wait" and _wait_statement(stmt)
+                if before_record or after_wait:
+                    if definition == "pure":
+                        expr = ir.Add(op.loop_var, ir.ConstInt(1, index, span), index, span)
+                    else:
+                        src = original.params[0]
+                        coordinate = ir.MakeTuple([ir.ConstInt(0, index, span)] * 2, span)
+                        expr = ir.Call(ir.get_op("buffer.gm_read"), [src, coordinate],
+                                       ir.ScalarType(ir.DataType.FP32), span)
+                    scalar = ir.Var("scalar_at_token_cut", expr.type, span)
+                    at = pos + (placement == "after_wait")
+                    body.insert(at, ir.AssignStmt(scalar, expr, span))
+                    self.changed = True
+                    break
+            return ir.ForStmt(
+                op.loop_var,
+                op.start,
+                op.stop,
+                op.step,
+                op.iter_args,
+                ir.SeqStmts(body, span),
+                op.return_vars,
+                op.span,
+                op.kind,
+                op.attrs,
+                op.hardware_loop_policy,
+            )
+
+    rewrite = AddDefinition()
+    edited = rewrite.visit_function(logical)
+    assert rewrite.changed
+    if definition == "gm_read":
+        with pytest.raises(ValueError, match="scalar|Scalar|direct payload"):
+            _apply(passes.lower_sync, edited)
+    else:
+        emitted = _apply(passes.lower_sync, edited)
+        assert "scalar_at_token_cut" in ir.python_print(emitted, format=False)
+        _check_actual_tokens(original, logical, emitted)
+
+
+def test_structured_capture_keeps_the_same_record_across_a_scalar_definition():
+    original = staged_fixture(3, start=5, step=3)
+    logical = _apply(passes.insert_sync, original)
+    statements = list(logical.body.stmts)
+    pos = next(i for i, stmt in enumerate(statements) if isinstance(stmt, ir.ForStmt))
+    loop, wait = statements[pos : pos + 2]
+    previous_result = wait.expr.args[0]
+    slot = next(i for i, value in enumerate(loop.return_vars) if value.same_as(previous_result))
+    body = list(loop.body.stmts)
+    yielded = body.pop()
+    captured = yielded.value[slot]
+    span = loop.span
+    initial = ir.Var("capture_initial", captured.type, span)
+    previous = ir.IterArg("capture_previous", captured.type, initial, span)
+    selected = ir.Var("capture_selected", captured.type, span)
+    result = ir.Var("capture_result", captured.type, span)
+    value = ir.Add(loop.loop_var, ir.ConstInt(1, ir.DataType.INDEX, span), ir.DataType.INDEX, span)
+    addition = ir.AssignStmt(ir.Var("scalar_before_capture_record", value.type, span), value, span)
+    producer = next(
+        i for i, stmt in enumerate(body) if isinstance(stmt, ir.AssignStmt) and stmt.var.same_as(captured)
+    )
+    body.insert(producer, addition)
+    # Coordinate 11 is the original final visit. The reversed inclusive
+    # comparison selects that visit on the original {5, 8, 11} lattice.
+    phase = ir.Le(ir.ConstInt(10, ir.DataType.INDEX, span), loop.loop_var, ir.DataType.BOOL, span)
+    capture = ir.IfStmt(
+        phase, ir.YieldStmt([captured], span), ir.YieldStmt([previous], span), [selected], span
+    )
+    body.extend([capture, ir.YieldStmt([*yielded.value, selected], span)])
+    statements[pos : pos + 2] = [
+        ir.AssignStmt(initial, sync.completed(captured.type.pipe), span),
+        ir.ForStmt(
+            loop.loop_var, loop.start, loop.stop, loop.step, [*loop.iter_args, previous],
+            ir.SeqStmts(body, span), [*loop.return_vars, result], span,
+        ),
+        ir.EvalStmt(sync.wait(result, ir.PipeType.FIX), span),
+    ]
+    edited = clone(logical, body=ir.SeqStmts(statements, span))
+    physical = _apply(passes.lower_sync, edited)
+    assert "scalar_before_capture_record" in ir.python_print(physical, format=False)
+    _check_actual_tokens(original, logical, physical)
+
+
+@pytest.mark.parametrize("gap", ["source_wait", "destination_wait", "different_producer"])
+def test_structured_scalar_pipe_cuts_reject_intervening_evaluation(gap):
+    base = vec_fixture()
+    span = base.span
+    index = ir.DataType.INDEX
+    zero, one, three = (ir.ConstInt(number, index, span) for number in (0, 1, 3))
+    iv = ir.Var("scalar_pipe_visit", one.type, span)
+    original = list(base.body.stmts)
+    src, dst = (original[pos].var for pos in (0, 2))
+    scalar, vector, dma = ir.PipeType.S, ir.PipeType.V, ir.PipeType.MTE2
+
+    def payload(name, args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), args, ir.VoidType(), span), span)
+
+    compute = payload("buffer.abs", [src, dst])
+    load = original[3]
+    token = ir.Var("dma_pipe_token", ir.SyncTokenType(dma), span)
+    record = ir.AssignStmt(token, sync.record(dma), span)
+    wait = ir.EvalStmt(sync.wait(token, vector), span)
+    value = ir.Add(iv, one, index, span)
+    addition = ir.AssignStmt(ir.Var("scalar_pipe_addition", one.type, span), value, span)
+
+    def program(window):
+        loop = ir.ForStmt(
+            iv, zero, three, one, [], ir.SeqStmts([*window, ir.YieldStmt([], span)], span), [], span
+        )
+        return clone(base, body=ir.SeqStmts([*original[:3], loop, *original[7:]], span))
+
+    original_window = [load, record, wait, compute]
+    assert _apply(passes.lower_sync, program(original_window)).attrs["pypto_autosync"]
+    if gap == "different_producer":
+        # An intervening V payload cannot become the source of an MTE2 record.
+        window = [load, compute, record, wait, payload("buffer.abs", [src, dst])]
+        message = "Record pipe differs from its direct payload"
+    elif gap == "source_wait":
+        # Completed S tokens exercise the source-side gate without adding an
+        # S payload to the supported structured import subset.
+        already_complete = ir.Var("scalar_pipe_token", ir.SyncTokenType(scalar), span)
+        completed = ir.AssignStmt(already_complete, sync.completed(scalar), span)
+        wait_scalar_source = ir.EvalStmt(sync.wait(already_complete, vector), span)
+        next_compute = payload("buffer.abs", [src, dst])
+        adjacent = [*original_window, completed, wait_scalar_source, next_compute]
+        assert _apply(passes.lower_sync, program(adjacent)).attrs["pypto_autosync"]
+        window = [*original_window, completed, wait_scalar_source, addition, next_compute]
+        message = "Scalar operation separates"
+    else:
+        # The scalar definition cannot hide a pending wait on S, even though
+        # the later V payload would independently fail the destination check.
+        wait_scalar_destination = ir.EvalStmt(sync.wait(token, scalar), span)
+        window = [load, record, wait_scalar_destination, addition, compute]
+        message = "Scalar operation separates"
+    with pytest.raises(ValueError, match=message):
+        _apply(passes.lower_sync, program(window))
+
+
 def test_split_k_uses_standalone_token_program():
     original = capture("ddr_split_k")
     logical = _apply(passes.insert_sync, original)
@@ -96,6 +358,31 @@ def _guarded_plan_fixture(count=3, *, store=True):
     original = clone(flat, body=ir.SeqStmts(statements, span))
     logical = _apply(passes.insert_sync, original)
     return original, logical
+
+
+def test_nested_structured_guards_accept_swapped_original_iv():
+    original, logical = _guarded_plan_fixture()
+
+    class SwapComparisons(ir.IRMutator):
+        changed = False
+
+        def visit_if_stmt(self, op):
+            result = super().visit_if_stmt(op)
+            guard = result.condition
+            if isinstance(guard, ir.Gt):
+                guard = ir.Lt(guard.right, guard.left, ir.DataType.BOOL, guard.span)
+            elif isinstance(guard, ir.Eq):
+                guard = ir.Eq(guard.right, guard.left, ir.DataType.BOOL, guard.span)
+            else:
+                return result
+            self.changed = True
+            return ir.IfStmt(guard, result.then_body, result.else_body, result.return_vars, result.span)
+
+    rewrite = SwapComparisons()
+    swapped = rewrite.visit_function(logical)
+    assert rewrite.changed
+    emitted = _apply(passes.lower_sync, swapped)
+    _check_actual_tokens(original, logical, emitted)
 
 
 @pytest.mark.parametrize("count", [0, 3])

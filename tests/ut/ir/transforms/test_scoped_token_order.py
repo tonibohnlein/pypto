@@ -115,9 +115,8 @@ def check_order(logical, *, physical=True):
 
         boundary = TerminalDrain()
         internal = boundary.visit_function(lowered)
-        # Production can specialize loop boundaries while the diagnostic keeps
-        # the original loops. Compare every executed command at its payload cut,
-        # including its directional event ID, across both encodings.
+        # Compare each executed command at its payload cut and the actual SET
+        # consumed by each WAIT. Physical IDs may differ after the final fold.
         class CommandTrace(PhysicalExecution):
             def __init__(self, emitted):
                 _, payloads = checked_payload_calls(original, emitted)
@@ -125,13 +124,21 @@ def check_order(logical, *, physical=True):
                 self.trace = []
 
             def command(self, call):
-                self.trace.append((self.payload_count, call.op.name, dict(call.kwargs)))
                 super().command(call)
+                operands = dict(call.kwargs)
+                if call.op.name == ir.get_op("system.set_flag").name:
+                    operands["event_id"] = self.records[-1]
+                elif call.op.name == ir.get_op("system.wait_flag").name:
+                    operands["event_id"] = self.waits[-1]
+                self.trace.append((self.payload_count, call.op.name, operands))
 
         traces = []
         for emitted in (diagnostic, internal):
             execution = CommandTrace(emitted)
             execution.execute(emitted.body, {})
+            joined, _ = _project(execution.vertices, execution.edges, reference[0])
+            assert not execution.live and not any(execution.pending.values())
+            assert all(pair in joined for pair in execution.reuses)
             traces.append(execution.trace)
         assert traces[0] == traces[1]
         _, emitted_calls = checked_payload_calls(original, lowered)
