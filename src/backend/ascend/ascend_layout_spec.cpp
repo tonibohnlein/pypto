@@ -202,6 +202,20 @@ std::optional<int64_t> NzMatLoadInstructions(NzMatLoadEncoding encoding, const N
   return std::nullopt;
 }
 
+std::optional<VecToMatSingleUseModel::RouteCosts> VecToMatSingleUseModel::Estimate(int64_t rows,
+                                                                                   int64_t columns) const {
+  if (rows < 16 || rows > 128 || rows % 16 != 0) return std::nullopt;
+  // One panel has no inter-panel pitch. Pool the two packed routes at this width.
+  if (columns == 16 && rows <= 64) {
+    const double packed = one_panel_setup + one_panel_cycles_per_row * rows;
+    return RouteCosts{0.0, packed, packed};
+  }
+  // Multi-panel training and validation used full 32/64/128-column tiles
+  // within one vector width. A shared offset in all route scores cancels.
+  if ((columns != 32 && columns != 64 && columns != 128) || rows * columns > 8192) return std::nullopt;
+  return RouteCosts{std::nullopt, wide_cycles_per_extra_panel_row * rows * (columns / 16 - 1), 0.0};
+}
+
 const AscendLayoutSpec& GetAscend910LayoutSpec() {
   static constexpr AscendLayoutSpec spec{NzMatLoadEncoding::Gap16WithSplit};
   return spec;
@@ -215,6 +229,10 @@ const AscendLayoutSpec& GetAscend950LayoutSpec() {
       /*vec_broadcast_costs=*/std::nullopt,
       /*models_acc_to_nd_drain_overhead=*/true,
       /*supports_vec_to_mat_handoff=*/true,
+      /*vec_to_mat_costs=*/{},
+      // FP16/BF16, explicit and FIFO, 950PR_9599 camodel. See the training
+      // contrasts and experiment scope in a5-vec-to-mat-calibration.md.
+      /*single_use_vec_to_mat=*/VecToMatSingleUseModel{18.17, 1.072, 0.501},
   };
   return spec;
 }

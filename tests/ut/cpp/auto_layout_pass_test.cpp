@@ -1513,11 +1513,14 @@ enum class VecToMatFixture {
   UnmeasuredOffset,
   DynamicWindow,
   ManualSync,
-  ForcePlain
+  ForcePlain,
+  SingleConsumer
 };
 
 void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fixture) {
-  const bool calibrated = fixture != VecToMatFixture::Unpriced;
+  const bool single = fixture == VecToMatFixture::SingleConsumer;
+  const size_t destinations = single ? 1 : 2;
+  const bool calibrated = fixture != VecToMatFixture::Unpriced && !single;
   const bool mutable_source = fixture == VecToMatFixture::Mutable;
   const bool branch_local = fixture == VecToMatFixture::BranchLocal;
   const bool unmeasured_offset = fixture == VecToMatFixture::UnmeasuredOffset;
@@ -1556,8 +1559,10 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
     body.push_back(std::make_shared<ir::EvalStmt>(write, span));
   }
   // Separate Call identities mirror the two ordinary uses of the same source.
-  body.push_back(std::make_shared<ir::EvalStmt>(
-      registry.Create("tile.assemble", {result, source, offsets}, span), span));
+  if (!single) {
+    body.push_back(std::make_shared<ir::EvalStmt>(
+        registry.Create("tile.assemble", {result, source, offsets}, span), span));
+  }
   ir::StmtPtr statements = std::make_shared<ir::SeqStmts>(std::move(body), span);
   if (branch_local) {
     auto condition = std::make_shared<ir::ConstBool>(true, span);
@@ -1589,16 +1594,18 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
   }
   al::LayoutWritebackBindings bindings;
   const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
-  if (!calibrated || unmeasured_offset || dynamic_window || manual_sync) {
+  if ((!calibrated && !single) || unmeasured_offset || dynamic_window || manual_sync) {
     for (const auto& op : instance.operations) {
       for (const auto& config : op.configs) assert(!config.vec_to_mat_source);
     }
     return;
   }
   const bool can_direct = width == 16 && parent_width == 16;
-  const auto chosen = force_plain ? al::LayoutSpec::FractalNZ() : al::LayoutSpec::FractalNZRowPlusOne();
+  const auto chosen = single && can_direct ? al::LayoutSpec::RowMajorFlat()
+                      : force_plain        ? al::LayoutSpec::FractalNZ()
+                                           : al::LayoutSpec::FractalNZRowPlusOne();
   const auto solution = al::SolveTreewidthDP(instance);
-  const auto private_copy = mutable_source || branch_local;
+  const auto private_copy = (single && !can_direct) || mutable_source || branch_local;
   size_t handoffs = 0;
   for (const auto& op : instance.operations) {
     if (op.op_name != "tile.assemble") continue;
@@ -1609,7 +1616,7 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
     assert(selected.ExecutionInputLayout(1) == chosen);
     assert(selected.local_vec_conversions.size() == (private_copy ? 1 : 0));
   }
-  assert(handoffs == 2);
+  assert(handoffs == destinations);
   const size_t shared_copies = chosen.IsVecToMatNz() && !private_copy ? 1 : 0;
   assert(solution.conversions.size() == shared_copies);
   const auto rewritten =
@@ -1618,8 +1625,8 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
   // the effect statement. Check the typed operands and number of repack moves.
   auto rewritten_body = rewritten->GetFunction("handoff")->body_;
   if (const auto branch = ir::As<ir::IfStmt>(rewritten_body)) rewritten_body = branch->then_body_;
-  const auto sequence = ir::As<ir::SeqStmts>(rewritten_body);
-  assert(sequence);
+  // A single direct insert canonicalizes to one statement.
+  assert(single || ir::As<ir::SeqStmts>(rewritten_body));
   size_t repacks = 0;
   size_t rewritten_handoffs = 0;
   const auto scan = [&](auto& self, const ir::StmtPtr& stmt) -> void {
@@ -1636,8 +1643,8 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
     assert(al::EffectiveTileLayout(ir::As<ir::TileType>(call->args_[1]->GetType())) == chosen);
   };
   scan(scan, rewritten_body);
-  assert(rewritten_handoffs == 2);
-  assert(repacks == (private_copy ? 2 : shared_copies));
+  assert(rewritten_handoffs == destinations);
+  assert(repacks == (private_copy ? destinations : shared_copies));
 }
 
 void TestAuthoredFp8RowPlusOnePressure() {
@@ -1666,7 +1673,7 @@ void TestAuthoredFp8RowPlusOnePressure() {
   assert(!instance.vec_memory_regions.empty());
 }
 
-void TestMixedVecToMatRoute(int64_t width) {
+void TestMixedVecToMatRoute(int64_t width, bool forced = true) {
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto* backend = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
@@ -1744,7 +1751,7 @@ void TestMixedVecToMatRoute(int64_t width) {
   // Exercise the compiler probe without timing data. Unsplit one-panel ND
   // and RowPlusOne NZ must both survive mixed expansion.
   const auto expected = width == 16 ? al::LayoutSpec::RowMajorFlat() : al::LayoutSpec::FractalNZRowPlusOne();
-  model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, expected};
+  if (forced) model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, expected};
   al::LayoutWritebackBindings bindings;
   const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
   const auto selected = al::SolveTreewidthDP(instance);
@@ -1789,6 +1796,17 @@ int main() {
   TestVecToMatRoutes(16, 32, VecToMatFixture::DynamicWindow);
   TestVecToMatRoutes(32, 32, VecToMatFixture::ManualSync);
   TestAuthoredFp8RowPlusOnePressure();
+  TestVecToMatRoutes(16, 16, VecToMatFixture::SingleConsumer);
+  TestVecToMatRoutes(32, 32, VecToMatFixture::SingleConsumer);
+  const auto& costs = *pypto::backend::GetAscend950LayoutSpec().single_use_vec_to_mat;
+  assert(!pypto::backend::GetAscend910LayoutSpec().single_use_vec_to_mat);
+  assert(!costs.Estimate(128, 128));
+  assert(!costs.Estimate(32, 144));
+  assert(!costs.Estimate(17, 16));
+  const auto wide = costs.Estimate(64, 128).value();
+  assert(!wide.direct && wide.padded == 0 && std::abs(wide.plain - 224.448) < 1e-6);
+  TestMixedVecToMatRoute(16, false);
+  TestMixedVecToMatRoute(32, false);
   TestMixedVecToMatRoute(16);
   TestMixedVecToMatRoute(32);
   pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend910);

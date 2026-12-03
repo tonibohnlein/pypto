@@ -2156,10 +2156,16 @@ void RecordVecMemoryRegion(LayoutProblemInstance& instance, VecMemoryRegion regi
 
 class VecToMatPlacementConstraints : public IRVisitor {
  public:
+  std::unordered_map<const Var*, size_t> tile_reads;
   bool uses_manual_flags = false;
   bool uses_explicit_split_or_pipe = false;
 
  private:
+  void VisitVarLike_(const VarPtr& var) override {
+    if (As<TileType>(var->GetType())) ++tile_reads[var.get()];
+  }
+  void VisitStmt_(const AssignStmtPtr& stmt) override { VisitExpr(stmt->value_); }
+
   void VisitExpr_(const CallPtr& call) override {
     uses_manual_flags |= IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag");
     uses_explicit_split_or_pipe |=
@@ -2217,6 +2223,7 @@ class PostInferInstanceExtractor {
     if (spec && (model_.PlansVecToMat(Protocol::AivInsert) || model_.PlansVecToMat(Protocol::MixedFifo))) {
       VecToMatPlacementConstraints constraints;
       constraints.VisitStmt(func->body_);
+      tile_reads_ = std::move(constraints.tile_reads);
       can_plan_aiv_insert_ = model_.PlansVecToMat(Protocol::AivInsert) &&
                              func->func_type_ == FunctionType::AIV && !constraints.uses_manual_flags;
       const auto split = func->GetSplitMode();
@@ -3289,9 +3296,24 @@ class PostInferInstanceExtractor {
     const auto window = offsets ? StaticShape(offsets->elements_).value() : std::vector<int64_t>{0, 0};
     const auto* costs = model_.FindVecToMatInsertCosts(protocol, value, output, window[0], window[1]);
     const auto& force = model_.vec_to_mat_force;
-    if (!costs && !force) return false;
+    // Whole-route measurements include one repack immediately before one insert.
+    // Reusing a produced copy in another consumer or loop iteration requires
+    // component prices. Already-packed sources also have a different baseline.
+    std::optional<backend::VecToMatSingleUseModel::RouteCosts> single;
+    if (!costs && !force && !model_.vec_to_mat_override && spec->single_use_vec_to_mat &&
+        value.current_layout == LayoutSpec::RowMajorFlat() && value.shape.size() == 2 &&
+        value.shape == output.shape && window[0] == 0 && window[1] == 0 &&
+        tile_reads_[source_var.get()] == 1 &&
+        vec_definition_domains_.at(value.name) == vec_execution_domain_) {
+      single = spec->single_use_vec_to_mat->Estimate(value.shape[0], value.shape[1]);
+    }
+    if (!costs && !force && !single) return false;
     const auto insert_cost = [&](const LayoutSpec& layout) -> std::optional<double> {
       if (force) return force->source == layout ? std::optional<double>(0.0) : std::nullopt;
+      if (single) {
+        if (layout == LayoutSpec::RowMajorFlat()) return single->direct;
+        return layout.compact == CompactMode::row_plus_one ? single->padded : single->plain;
+      }
       if (layout == LayoutSpec::RowMajorFlat()) return costs->direct_nd_insert;
       return layout.compact == CompactMode::row_plus_one ? costs->row_plus_one_insert
                                                          : costs->plain_nz_insert;
@@ -3300,7 +3322,7 @@ class PostInferInstanceExtractor {
     // including the one-panel geometry for which direct ND is also legal.
     const bool uses_plain_repack = incumbent == Route::RepackNZ || (!offsets && incumbent == Route::DirectND);
     const auto plain = LayoutSpec::FractalNZ();
-    if (!force &&
+    if (!force && !single &&
         ((uses_plain_repack && (!model_.FindVecToMatRepackCost(value, plain) || !insert_cost(plain))) ||
          (!uses_plain_repack && !insert_cost(value.current_layout)))) {
       return false;
@@ -3316,10 +3338,11 @@ class PostInferInstanceExtractor {
       // The shared-copy writer inserts at the definition. A branch- or
       // loop-local read cannot speculate a repack into its enclosing scope.
       if (execution != value.current_layout &&
-          vec_definition_domains_.at(value.name) != vec_execution_domain_) {
+          (single || vec_definition_domains_.at(value.name) != vec_execution_domain_)) {
         config.input_layouts[source_slot] = value.current_layout;
         config.local_vec_conversions.emplace_back(source_slot, execution);
-        config.op_cost_cycles += model_.EstimateConversionCost(value, value.current_layout, execution);
+        if (!single)
+          config.op_cost_cycles += model_.EstimateConversionCost(value, value.current_layout, execution);
       }
       op.configs.push_back(std::move(config));
     };
@@ -3341,7 +3364,7 @@ class PostInferInstanceExtractor {
         value.allows_vec_to_mat_repack = true;
         if (!model_.SupportsVecTileConversion(value, value.current_layout, layout)) continue;
         const auto cost = insert_cost(layout);
-        if (cost && (force || model_.FindVecToMatRepackCost(value, layout))) append(layout, *cost);
+        if (cost && (single || force || model_.FindVecToMatRepackCost(value, layout))) append(layout, *cost);
       }
     }
     if (force) {
@@ -4275,6 +4298,7 @@ class PostInferInstanceExtractor {
   std::unordered_set<const Var*> inline_vec_sources_;
   std::unordered_map<std::string, std::unordered_set<size_t>> vec_storage_inputs_;
   VecMemoryRegion vec_memory_{};
+  std::unordered_map<const Var*, size_t> tile_reads_;
   bool can_plan_aiv_insert_ = false;
   bool can_plan_mixed_fifo_ = false;
   std::unordered_set<const Var*> packed_fifo_sources_;

@@ -164,11 +164,10 @@ whole accessed footprint must fit the Tile capacity, including for masked
 stores (`[offset, offset + lanes)` for contiguous stores). Static loads must lie inside initialized `valid_shape`; a later
 mask cannot protect an uninitialized load. One-dimensional Tiles are directly
 supported. Multidimensional Tiles require an explicit contiguous row-major View;
-padded, boxed or compact layouts are rejected except the BF16 NZ RowPlusOne
-store described below. Encoded FP4/FP8 loads also accept an implicit contiguous
+boxed BF16 NZ tiles support the block stores described below. Encoded FP4/FP8 loads also accept an implicit contiguous
 2D view. View start offsets are included in address and allocation-bound checks.
 
-### Native encoded loads and padded NZ stores
+### Native encoded loads and NZ stores
 
 For packed FP4, both `offset` and `lanes` count **byte carriers**, not individual
 nibbles. PTOAS selects the physical load distribution from the logical dtype,
@@ -177,6 +176,11 @@ lower to a physical `UNPK4` load and `P0` conversion.
 FP8 loads use ordinary element counts; FP8-to-FP32 also selects the native widening
 conversion. For raw UINT8 FP4 payload, first create a same-shape packed FP4 Tile
 alias with `tile.reinterpret_view`.
+
+For a fully valid, unpadded BF16 Vec NZ tile with zero origin and dimensions
+that are multiples of 16, use `block_stride=rows`. To write lanes beginning at
+logical column `16 * panel`, set `offset=row * 16 + panel * rows * 16`.
+This places consecutive 32-byte register blocks in successive column panels.
 
 A fully valid static BF16 Vec NZ Tile with `compact=pl.CompactMode.row_plus_one`
 has logical dimensions `[rows, cols]`, where both dimensions are multiples of

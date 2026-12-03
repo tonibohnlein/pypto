@@ -87,6 +87,20 @@ struct VecToMatInsertCosts {
   std::optional<double> row_plus_one_insert;
 };
 
+/// Relative whole-route camodel cycles for one ND source and one full Mat destination.
+struct VecToMatSingleUseModel {
+  double one_panel_setup;
+  double one_panel_cycles_per_row;
+  double wide_cycles_per_extra_panel_row;
+
+  struct RouteCosts {
+    std::optional<double> direct;
+    double plain;
+    double padded;
+  };
+  [[nodiscard]] std::optional<RouteCosts> Estimate(int64_t rows, int64_t columns) const;
+};
+
 struct VecToMatCostTable {
   const VecToMatRepackCosts* repacks = nullptr;
   size_t num_repacks = 0;
@@ -108,6 +122,7 @@ struct AscendLayoutSpec {
   /// Exact, measured per-instruction prices. Missing geometry retains the
   /// target's existing handoff lowering.
   VecToMatCostTable vec_to_mat_costs = {};
+  std::optional<VecToMatSingleUseModel> single_use_vec_to_mat = std::nullopt;
 };
 
 /// The AIV-only FP16/BF16 insertion family handled by native MTE3. Callers

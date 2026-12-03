@@ -152,6 +152,16 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   CHECK(offset_type && offset_type->dtype_ == DataType::INDEX) << "offset must be an INDEX scalar";
   int64_t capacity = Product(t->shape_);
   const bool row_plus_one = t->tile_view_ && t->tile_view_->compact == CompactMode::row_plus_one;
+  const auto& view = t->tile_view_;
+  const bool plain_nz_store =
+      view && !read && block_stride > 0 && t->dtype_ == DataType::BF16 && t->shape_.size() == 2 &&
+      view->blayout == TileLayout::col_major && view->slayout == TileLayout::row_major &&
+      view->fractal == 512 && view->compact == CompactMode::null && view->pad == PadValue::null &&
+      view->stride.empty() && (!view->start_offset || IsConstValue(view->start_offset, 0)) &&
+      (view->valid_shape.empty() ||
+       tile_view_semantics::ShapeExprListsEquivalent(view->valid_shape, t->shape_)) &&
+      Constant(t->shape_[0], "NZ rows") == block_stride && block_stride % 16 == 0 &&
+      Constant(t->shape_[1], "NZ columns") % 16 == 0;
   if (row_plus_one) {
     // A padded NZ tile uses physical element offsets for block stores, not
     // logical ND indices. Only this explicit pitch is supported; ordinary
@@ -167,6 +177,8 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   int64_t offset = offset_const ? offset_const->value_ : 0;
   CHECK(lanes <= capacity && (!offset_const || (offset >= 0 && offset <= capacity - lanes)))
       << "Register access exceeds capacity bounds";
+  if (plain_nz_store && offset_const)
+    CHECK(offset % 16 == 0) << "BF16 NZ store requires a panel-aligned offset";
   if (row_plus_one && offset_const) {
     const auto rows = Constant(t->shape_[0], "RowPlusOne rows");
     constexpr int64_t kBf16BlockElements = 16;
@@ -182,14 +194,14 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
     // Offsets and block strides address flat storage. A boxed/padded View
     // needs a separate physical-layout contract; block_stride alone does not
     // make its logical indexing contiguous.
-    if (!linear_destination && !row_plus_one) {
+    if (!linear_destination && !row_plus_one && !plain_nz_store) {
       CHECK(v.blayout == TileLayout::row_major && v.slayout == TileLayout::none_box &&
             v.compact == CompactMode::null)
           << "Register memory requires a contiguous row-major View";
     }
     // Verify the full physical stride, not just the last dimension: flattening
     // a padded row would otherwise read padding as the next logical row.
-    if (!linear_destination && !row_plus_one && !v.stride.empty()) {
+    if (!linear_destination && !row_plus_one && !plain_nz_store && !v.stride.empty()) {
       CHECK(v.stride.size() == t->shape_.size()) << "View stride rank mismatch";
       int64_t stride = 1;
       for (size_t i = t->shape_.size(); i > 0; --i) {

@@ -1,0 +1,238 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "src/ir/transforms/auto_layout/nz_register_producer.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/vf_helpers.h"
+
+namespace pypto::ir::auto_layout {
+namespace {
+
+class References : public IRVisitor {
+ public:
+  std::unordered_map<const Var*, size_t> reads;
+  std::unordered_map<std::string, size_t> callees;
+  bool manual_sync = false;
+
+ protected:
+  void VisitVarLike_(const VarPtr& var) override { ++reads[var.get()]; }
+  void VisitStmt_(const AssignStmtPtr& stmt) override { VisitExpr(stmt->value_); }
+  void VisitExpr_(const CallPtr& call) override {
+    if (As<GlobalVar>(call->op_)) ++callees[call->op_->name_];
+    manual_sync |= IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
+                   IsOp(call, "system.aiv_initialize_pipe") || IsOp(call, "system.aic_initialize_pipe");
+    IRVisitor::VisitExpr_(call);
+  }
+};
+
+// A BF16 NZ address in elements is panel * rows * 16 + row * 16 + lane.
+// A single block-stride store can implement a dense ND register write only
+// when it starts at a panel boundary and ends within the same logical row.
+ExprPtr NzOffset(ExprPtr nd, int64_t rows, int64_t cols, int64_t lanes) {
+  const auto span = nd->span_;
+  int64_t column = 0;
+  ExprPtr row;
+  if (auto offset = As<ConstInt>(nd)) {
+    if (offset->value_ < 0 || offset->value_ >= rows * cols) return nullptr;
+    column = offset->value_ % cols;
+    row = MakeIndexConst(offset->value_ / cols * 16, span);
+  } else {
+    if (auto add = As<Add>(nd)) {
+      auto c = As<ConstInt>(add->right_);
+      if (!c) return nullptr;
+      column = c->value_;
+      nd = add->left_;
+    }
+    auto mul = As<Mul>(nd);
+    if (!mul || !IsConstValue(mul->right_, cols)) return nullptr;
+    row = std::make_shared<Mul>(mul->left_, MakeIndexConst(16, span), DataType::INDEX, span);
+  }
+  if (column < 0 || column % 16 || lanes > cols || column > cols - lanes) return nullptr;
+  if (column == 0) return row;
+  return std::make_shared<Add>(row, MakeIndexConst(column * rows, span), DataType::INDEX, span);
+}
+
+class Retype : public IRMutator {
+ public:
+  Retype(const TileTypePtr& type, int64_t pitch) : type_(type), pitch_(pitch) {}
+  void Bind(const VarPtr& var) {
+    var_remap_[var.get()] = std::make_shared<Var>(var->name_hint_, type_, var->span_);
+  }
+  // A null offset identifies the original allocation. Non-null offsets
+  // identify stores in the outlined producer, including store-result aliases.
+  std::unordered_map<const Call*, ExprPtr> calls;
+
+ protected:
+  ExprPtr VisitExpr_(const CallPtr& call) override {
+    auto changed = As<Call>(IRMutator::VisitExpr_(call));
+    const auto it = calls.find(call.get());
+    if (it == calls.end()) return changed;
+    auto args = changed->args_;
+    auto kwargs = changed->kwargs_;
+    if (it->second) {
+      args[1] = VisitExpr(it->second);
+      kwargs.erase(std::remove_if(kwargs.begin(), kwargs.end(),
+                                  [](const auto& kv) { return kv.first == "block_stride"; }),
+                   kwargs.end());
+      kwargs.emplace_back("block_stride", static_cast<int>(pitch_));
+    }
+    return std::make_shared<Call>(changed->op_, std::move(args), std::move(kwargs), changed->attrs_, type_,
+                                  call->span_);
+  }
+
+ private:
+  TileTypePtr type_;
+  int64_t pitch_;
+};
+
+class StorePlan : public IRVisitor {
+ public:
+  StorePlan(VarPtr destination, int64_t rows, int64_t cols, Retype& rewrite)
+      : rows_(rows), cols_(cols), rewrite_(rewrite) {
+    aliases.emplace(destination.get(), 0);
+    rewrite_.Bind(destination);
+  }
+  std::unordered_map<const Var*, size_t> aliases;
+
+ private:
+  void VisitStmt_(const AssignStmtPtr& stmt) override {
+    auto store = As<Call>(stmt->value_);
+    if (!IsOp(store, "reg.store")) return;
+    const auto dest = AsVarLike(store->args_[0]);
+    auto it = aliases.find(dest.get());
+    if (it == aliases.end() || store->GetKwarg<int>("block_stride", 1) != 1) return;
+    const auto vec = As<RegType>(store->args_[2]->GetType());
+    if (!vec || vec->GetDType() != DataType::BF16) return;
+    auto offset = NzOffset(store->args_[1], rows_, cols_, vec->GetLanes());
+    if (!offset) return;
+    ++it->second;
+    aliases.emplace(stmt->var_.get(), 0);
+    rewrite_.Bind(stmt->var_);
+    rewrite_.calls.emplace(store.get(), std::move(offset));
+  }
+  int64_t rows_, cols_;
+  Retype& rewrite_;
+};
+
+CallPtr StmtCall(const StmtPtr& stmt) {
+  if (auto assign = As<AssignStmt>(stmt)) return As<Call>(assign->value_);
+  if (auto eval = As<EvalStmt>(stmt)) return As<Call>(eval->expr_);
+  return nullptr;
+}
+
+// The same backend contract must accept the logical producer and caller views,
+// and must accept their replacement as a direct, full-tile NZ transfer.
+TileTypePtr PlainNzDestination(const VarPtr& source, const VarPtr& param, const CallPtr& handoff,
+                               bool explicit_insert, const backend::AscendLayoutSpec& target) {
+  auto src = As<TileType>(source->GetType());
+  auto dst = As<TileType>(handoff->GetType());
+  if (!src || !dst || src->dtype_ != DataType::BF16 || src->memref_ || src->shape_.size() != 2)
+    return nullptr;
+  const auto formal = As<TileType>(param->GetType());
+  if (!formal || formal->dtype_ != src->dtype_ ||
+      !tile_view_semantics::ShapeExprListsEquivalent(formal->shape_, src->shape_))
+    return nullptr;
+  auto offsets = explicit_insert ? As<MakeTuple>(handoff->args_[2]) : nullptr;
+  if (explicit_insert && !offsets) return nullptr;
+  auto route = [&](const TileType& tile) {
+    return offsets ? backend::ClassifyVecToMatHandoff(target, tile, *dst, *offsets)
+                   : backend::ClassifyVecToMatFifoHandoff(target, tile, *dst);
+  };
+  if (route(*src) != backend::VecToMatHandoff::RepackNZ ||
+      route(*formal) != backend::VecToMatHandoff::RepackNZ || formal->memref_)
+    return nullptr;
+  auto view = tile_view_semantics::GetEffectiveTileView(*src);
+  if (!tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, src->shape_)) return nullptr;
+  view.stride.clear();
+  view.blayout = TileLayout::col_major;
+  view.slayout = TileLayout::row_major;
+  view.fractal = 512;
+  const auto boxed =
+      std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
+  const auto rows = As<ConstInt>(src->shape_[0])->value_;
+  if (rows > INT16_MAX || route(*boxed) != backend::VecToMatHandoff::DirectNZ) return nullptr;
+  return boxed;
+}
+
+}  // namespace
+
+ProgramPtr FuseNzRegisterProducers(const ProgramPtr& program, const backend::AscendLayoutSpec& target) {
+  if (std::none_of(program->functions_.begin(), program->functions_.end(),
+                   [](const auto& item) { return item.second->func_type_ == FunctionType::VF; }))
+    return program;
+  References refs;
+  for (const auto& [_, func] : program->functions_) refs.VisitStmt(func->body_);
+  auto result = program;
+  for (const auto& [gv, func] : program->functions_) {
+    const bool explicit_insert = func->func_type_ == FunctionType::AIV;
+    if (!explicit_insert && (func->func_type_ != FunctionType::InCore ||
+                             func->GetSplitMode().value_or(SplitMode::None) != SplitMode::None))
+      continue;
+    auto seq = As<SeqStmts>(func->body_);
+    if (!seq) continue;
+    References local;
+    local.VisitStmt(seq);
+    if (local.manual_sync || local.callees.empty()) continue;
+    std::unordered_map<const Var*, CallPtr> creates;
+    for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
+      const auto& stmt = seq->stmts_[i];
+      auto call = StmtCall(stmt);
+      if (auto assign = As<AssignStmt>(stmt); assign && IsOp(call, "tile.create")) {
+        creates.emplace(assign->var_.get(), call);
+      }
+      auto vf = ResolveVFCall(call, program);
+      if (!vf || !As<EvalStmt>(stmt) || !vf->return_types_.empty() || refs.callees[vf->name_] != 1) continue;
+      auto handoff = StmtCall(seq->stmts_[i + 1]);
+      if (!IsOp(handoff, explicit_insert ? "tile.assemble" : "tile.move")) continue;
+      auto source = AsVarLike(handoff->args_[explicit_insert ? 1 : 0]);
+      if (!creates.count(source.get()) || local.reads[source.get()] != 2) continue;
+      const auto arg = std::find(call->args_.begin(), call->args_.end(), source);
+      if (arg == call->args_.end()) continue;
+      const auto slot = static_cast<size_t>(arg - call->args_.begin());
+      auto boxed = PlainNzDestination(source, vf->params_.at(slot), handoff, explicit_insert, target);
+      if (!boxed) continue;
+      const auto rows = As<ConstInt>(boxed->shape_[0])->value_;
+      const auto cols = As<ConstInt>(boxed->shape_[1])->value_;
+      Retype producer(boxed, rows);
+      StorePlan plan(vf->params_.at(slot), rows, cols, producer);
+      plan.VisitStmt(vf->body_);
+      // Any other read, escape, indexed write, or unsupported store of the
+      // destination or its store results makes the change of byte order unsafe.
+      if (producer.calls.empty() ||
+          !std::all_of(plan.aliases.begin(), plan.aliases.end(),
+                       [&](const auto& item) { return refs.reads[item.first] == item.second; }))
+        continue;
+      Retype caller(boxed, rows);
+      caller.Bind(source);
+      caller.calls.emplace(creates.at(source.get()).get(), nullptr);
+      auto updated = MutableCopy(result);
+      updated->functions_[gv] = caller.VisitFunction(result->functions_.at(gv));
+      auto key = program->GetGlobalVar(vf->name_);
+      updated->functions_[key] = producer.VisitFunction(vf);
+      result = std::move(updated);
+    }
+  }
+  return result;
+}
+}  // namespace pypto::ir::auto_layout

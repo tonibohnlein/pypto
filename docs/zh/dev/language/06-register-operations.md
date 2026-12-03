@@ -146,11 +146,10 @@ offset 以**元素**计，不是字节。静态 offset 必须非负，完整的
 访问范围必须位于 Tile 容量内（连续写入为 `[offset, offset + lanes)`），
 masked store 也不放宽该限制。
 静态 load 必须位于已初始化的 `valid_shape` 内，后续 mask 不能保护未初始化读取。
-一维 Tile 可直接使用；多维 Tile 需要显式连续行优先 View。除下文 BF16 NZ
-RowPlusOne 写入外，拒绝带 padding、boxed 或 compact 的布局。FP4/FP8
+一维 Tile 可直接使用；多维 Tile 需要显式连续行优先 View。对于 BF16 NZ 布局，支持下文的分块写入。FP4/FP8
 加载也接受隐式连续二维 View。View 起始 offset 计入地址计算和底层分配边界检查。
 
-### 原生编码加载与带 padding 的 NZ 写入
+### 原生编码加载与 NZ 写入
 
 对于 packed FP4，`offset` 和 `lanes` 均以**字节载体**为单位，每个载体包含两个
 FP4 值。PTOAS 根据逻辑 dtype、布局和使用方式选择物理加载分布模式。
@@ -158,6 +157,10 @@ FP4 值。PTOAS 根据逻辑 dtype、布局和使用方式选择物理加载分�
 和 `P0` conversion。FP8 加载以普通元素计数，
 FP8 到 FP32 同样选择原生扩宽指令。若 FP4 数据存储于 UINT8 Tile，先通过
 `tile.reinterpret_view` 创建同形状的 packed FP4 Tile 别名。
+
+对于无 padding 的静态 BF16 Vec NZ Tile，若全部元素有效，起始偏移为零，且两维均为
+16 的倍数，可使用 `block_stride=rows`。从逻辑列 `16 * panel` 开始写入时，
+设置 `offset=row * 16 + panel * rows * 16`，使相邻的 32 字节寄存器块写入相邻列面板。
 
 BF16 Vec NZ Tile 选择 `compact=pl.CompactMode.row_plus_one` 时，要求逻辑
 形状 `[rows, cols]` 静态、全量有效，且两维均为 16 的倍数。View 的
