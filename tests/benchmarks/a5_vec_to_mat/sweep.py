@@ -149,10 +149,15 @@ def symbol_body(assembly: str, name: str) -> str:
         current.group(1): assembly[current.end() : other.start() if other else len(assembly)]
         for current, other in zip(symbols, [*symbols[1:], None])
     }
-    if name not in bodies:
+    # BiSheng can give a device entry local binding in split audit objects.
+    # Select its complete symbol so a similarly named route cannot pass the gate.
+    entries = [key for key in (name, name + "$local") if key in bodies]
+    if len(entries) > 1:
+        raise ValueError(f"disassembly has ambiguous device entry {name}")
+    if not entries:
         raise ValueError(f"disassembly is missing device entry {name}")
     fragments = []
-    todo = [name]
+    todo = entries
     visited = set()
     while todo:
         symbol = todo.pop()
@@ -160,6 +165,10 @@ def symbol_body(assembly: str, name: str) -> str:
             continue
         visited.add(symbol)
         body = bodies[symbol]
+        if "<not available>" in body:
+            raise ValueError(
+                f"objdump did not decode instructions in {symbol}; a mnemonic audit is unavailable"
+            )
         fragments.append(body)
         # BiSheng may outline Vector Functions. Look through both disassembled
         # branch targets and relocations in split, unlinked device objects.

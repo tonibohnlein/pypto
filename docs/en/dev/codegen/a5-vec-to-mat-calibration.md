@@ -75,3 +75,29 @@ The default measurement window assigns cumulative deadlines at 55% for training,
 Return the checksummed archive and its elapsed time. Summarize passed and missing gates, measured groups and measured rank disagreements, same-binary control variation, decisive holdout agreement, and confirmation. Preserve the external blocker if the compiler, runtime, or simulator logs cannot verify an arm.
 
 The archive starts with `status.json`, `ledger.jsonl`, and `plan.json`. Its `archive_manifest.json` lists per-file SHA-256 values, omissions, and dependencies needed for replay. The collector reopens and verifies the archive before publishing it. Verify a transferred copy with `python -B tests/benchmarks/a5_vec_to_mat/sweep.py --verify-archive /path/to/campaign.tar.gz`.
+
+## AutoLayout route scores
+
+On Ascend950, a single full-tile handoff of an FP16 or BF16 row-major Vec source can use whole-route scores from the 950PR software camodel. The source must have a single read in its definition's execution domain, with equal source and Mat shapes and zero destination offset. Both explicit AIV insert and mixed FIFO use the same fit. The scores are relative cycles for the complete route. Charging the repack again would count it twice.
+
+| Full tile | Direct ND insert | Plain NZ repack and insert | RowPlusOne NZ repack and insert |
+| --- | ---: | ---: | ---: |
+| One panel, 16–64 rows | 0 | 18.17 + 1.072 × rows | 18.17 + 1.072 × rows |
+| 32, 64 or 128 columns | Ineligible | 0.501 × rows × (columns/16 − 1) | 0 |
+
+Rows are multiples of 16, up to 128, and tiles contain at most 8,192 elements. Normal target legality and Vec allocation checks still apply. The measured width effect is a route-level contrast. It does not identify which instruction or bank contributed the cycles.
+
+The resumed 950PR campaign at `d1928ba5` (archive SHA-256 `5a77e2c4ce8e348b8d5621c9aefa9cf09e42539c9cddf2fefeba62f319a9dedf`) supplies the fit. In `scores/training-rankings.json`, select fanout one and pool both protocols and dtypes. Fit plain minus direct against an intercept and row count on six one-panel groups. At greater widths, fit plain minus padded through the origin against rows × (panels − 1) on four groups. The one-panel table treats both packed routes alike. Sixteen single-consumer groups from the archived holdout agree on the fastest route. The form of this fit was chosen after the rankings were known.
+
+Shared handoffs use separate component prices when supplied, otherwise the backend retains its established lowering. The component calibration fits repacks against an intercept, vector iterations (rows × ceil(columns/128)) and active 32-byte blocks (rows × columns/16). Its padded insert contrast uses the number of source gaps (columns/16 − 1). Single-consumer timings do not establish those component coefficients.
+
+### Writing NZ in the vector producer
+
+After layout selection, AutoLayout can fold a pending repack into the final
+BF16 register stores of an outlined vector function. This requires a private,
+fully valid tile, a single call site and a single following Mat handoff. Each
+recognized store writes within one logical row and starts on a 16-column
+boundary. The producer writes plain NZ into the same UB allocation. The
+consumer uses an NZ insert or the mixed-core FIFO. The three-route calibration
+starts from an already materialized row-major tile and therefore does not
+measure the cost of these register stores.

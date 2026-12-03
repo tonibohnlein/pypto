@@ -310,6 +310,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/auto_layout/extractor.cpp
     src/ir/transforms/auto_layout/model.cpp
     src/ir/transforms/auto_layout/solver.cpp
+    src/ir/transforms/auto_layout/nz_register_producer.cpp
     src/ir/transforms/auto_layout/writer.cpp
     src/ir/transforms/legalize_tile_cast_pass.cpp
     src/ir/transforms/pass_context.cpp

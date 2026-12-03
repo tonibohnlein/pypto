@@ -14,7 +14,7 @@ from compiler_witness import inspect_pto, outputs
 from evidence_archive import verify as verify_archive
 from evidence_archive import write as write_archive
 from oracle import make_buffers
-from ranking import assess, freeze, nonnegative_fit, score
+from ranking import assess, freeze, nonnegative_fit, repack_features, score
 from sweep import DTYPES, HOLDOUT, TRAIN, cases, check_launch, legal, parse_cycles, symbol_body
 
 
@@ -62,8 +62,8 @@ def repack_cycles(route: str, blocks: float) -> float:
     return {"direct": 0, "plain": 8 + blocks, "padded": 15 + 2 * blocks}[route]
 
 
-def insert_delta(route: str, blocks: float) -> float:
-    return {"direct": -4, "plain": 0, "padded": 2 + blocks}[route]
+def insert_delta(route: str, cols: int) -> float:
+    return {"direct": -4, "plain": 0, "padded": 4 * (cols // 16 - 1)}[route]
 
 
 def example_measurements(table: list[tuple], mode: str, reverse: bool = False) -> list[dict]:
@@ -73,7 +73,7 @@ def example_measurements(table: list[tuple], mode: str, reverse: bool = False) -
         for batch in range(2):
             for label in (*legal(cols), "plain_control"):
                 route = label.removesuffix("_control")
-                delta = fanout * insert_delta(route, blocks)
+                delta = fanout * insert_delta(route, cols)
                 if mode == "full":
                     delta += repack_cycles(route, blocks)
                 else:
@@ -102,6 +102,9 @@ def example_measurements(table: list[tuple], mode: str, reverse: bool = False) -
 
 
 def check_ranking() -> None:
+    # Crossing 128 columns doubles the vector iterations per row.
+    assert repack_features(32, 128) == (1, 32, 256)
+    assert repack_features(32, 144) == (1, 64, 288)
     train = cases(TRAIN, (1, 4))
     held = cases(HOLDOUT, (1, 2, 4))
     assert len(train) == len(held) == 48
@@ -123,10 +126,11 @@ def check_ranking() -> None:
     assert frozen["absolute_insert_cycles"] is None
     assert len(frozen["predictions"]) == len(held)
     for row in frozen["predictions"]:
-        blocks = row["rows"] * row["cols"] / 512
+        cols = row["cols"]
+        blocks = row["rows"] * cols / 512
         for route, delta in row["model_delta"].items():
             expected = repack_cycles(route, blocks) - repack_cycles("plain", blocks)
-            expected += row["fanout"] * insert_delta(route, blocks)
+            expected += row["fanout"] * insert_delta(route, cols)
             assert math.isclose(delta, expected, abs_tol=1e-8)
     correct = assess(example_measurements(held, "full"), "full", 2)
     reverse = assess(example_measurements(held, "full", reverse=True), "full", 2)
@@ -164,6 +168,18 @@ def check_cycles_and_disassembly() -> None:
         raise AssertionError("accepted an incomplete or duplicate cycle dump")
     assembly = "0000 <entry>:\ncall <vf>\n0004 <vf>:\nvsstb\n0008 <other_arm>:\nmad\n"
     assert symbol_body(assembly, "entry").strip().endswith("vsstb")
+    local = assembly.replace("<entry>", "<entry$local>")
+    assert symbol_body(local, "entry") == symbol_body(assembly, "entry")
+    for invalid in (
+        local + assembly,
+        assembly.replace("<entry>", "<entry_extra>"),
+        local.replace("vsstb", "<not available>"),
+    ):
+        try:
+            symbol_body(invalid, "entry")
+        except ValueError:
+            continue
+        raise AssertionError("accepted an ambiguous, missing, or undecoded device entry")
 
     exact = (
         "EXACT launch=0\nEXACT launch=0 Mat destinations=4 physical=0\n"

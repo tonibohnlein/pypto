@@ -11,8 +11,16 @@ def case_key(job: dict) -> tuple:
     return job["rows"], job["cols"], job["dtype"], job["fanout"], job["protocol"]
 
 
-def features(rows: int, cols: int) -> tuple[float, float]:
-    return 1.0, rows * cols / 512.0
+def repack_features(rows: int, cols: int) -> tuple[float, ...]:
+    # TMovNd2NzLoop processes one row and up to 256 bytes per VLDS/VSSTB pair.
+    return 1.0, rows * ((cols + 127) // 128), rows * ((cols + 15) // 16)
+
+
+def insert_features(route: str, rows: int, cols: int) -> tuple[float, ...]:
+    # A full padded NZ copy traverses one source gap between adjacent bursts.
+    # Direct is legal only for one panel. Its effective contrast can also
+    # include protocol/setup effects, even when the payload is identical.
+    return (float(cols // 16 - 1),) if route == "padded" else (1.0, float(rows))
 
 
 def least_squares(samples: list[tuple[tuple[float, ...], float]]) -> list[float]:
@@ -75,16 +83,21 @@ def predict(parameters: list[float], x: tuple[float, ...]) -> float:
 
 
 def nonnegative_fit(samples: list[tuple[tuple[float, ...], float]]) -> list[float]:
-    """Exact two-column NNLS by checking the interior and both boundaries."""
+    """Solve the small NNLS problem on each face of the nonnegative orthant."""
     ordinary = least_squares(samples)
     if min(ordinary) >= 0:
         return ordinary
-    axes = [[0.0, 0.0]]
-    for i in range(2):
-        solution = [0.0, 0.0]
-        solution[i] = max(0.0, sum(x[i] * y for x, y in samples) / sum(x[i] ** 2 for x, _ in samples))
-        axes.append(solution)
-    return min(axes, key=lambda beta: sum((predict(beta, x) - y) ** 2 for x, y in samples))
+    width = len(ordinary)
+    candidates = [[0.0] * width]
+    for size in range(1, width):
+        for indices in itertools.combinations(range(width), size):
+            beta = least_squares([(tuple(x[i] for i in indices), y) for x, y in samples])
+            if min(beta) >= 0:
+                solution = [0.0] * width
+                for index, value in zip(indices, beta):
+                    solution[index] = value
+                candidates.append(solution)
+    return min(candidates, key=lambda beta: sum((predict(beta, x) - y) ** 2 for x, y in samples))
 
 
 def transfer_contrasts(transfer: list[dict]) -> list[dict]:
@@ -124,11 +137,11 @@ def freeze(repack: list[dict], transfer: list[dict], training: list[dict], holdo
     insert_samples: dict[tuple, list[tuple[tuple[float, ...], float]]] = defaultdict(list)
     contrasts = transfer_contrasts(transfer)
     for row in repack:
-        x = features(row["rows"], row["cols"])
+        x = repack_features(row["rows"], row["cols"])
         repack_samples[row["dtype"], row["route"]].append((x, median(row["paired_deltas"])))
     for row in contrasts:
         if row["route"] != "plain":
-            x = features(row["rows"], row["cols"])
+            x = insert_features(row["route"], row["rows"], row["cols"])
             insert_samples[row["dtype"], row["protocol"], row["route"]].append(
                 (x, row["insert_delta_vs_plain_per_destination"])
             )
@@ -136,8 +149,11 @@ def freeze(repack: list[dict], transfer: list[dict], training: list[dict], holdo
     def fit(series: dict, solve) -> dict:
         result = {}
         for key, samples in series.items():
-            if len({sample[0] for sample in samples}) >= 2:
+            # A partial campaign may have too few independent geometries.
+            try:
                 result[key] = solve(samples)
+            except ValueError:
+                continue
         return result
 
     repack_models = fit(repack_samples, nonnegative_fit)
@@ -146,14 +162,16 @@ def freeze(repack: list[dict], transfer: list[dict], training: list[dict], holdo
     values_by_case = []
     for rows, cols, dtype, fanout, protocol in holdout:
         routes = ("direct", "plain", "padded") if cols == 16 else ("plain", "padded")
-        x = features(rows, cols)
+        x = repack_features(rows, cols)
         repack_cycles = {
             route: 0.0 if route == "direct" else predict(repack_models[dtype, route], x)
             for route in routes
             if route == "direct" or (dtype, route) in repack_models
         }
         insert_deltas = {
-            route: 0.0 if route == "plain" else predict(insert_models[dtype, protocol, route], x)
+            route: 0.0
+            if route == "plain"
+            else predict(insert_models[dtype, protocol, route], insert_features(route, rows, cols))
             for route in routes
             if route == "plain" or (dtype, protocol, route) in insert_models
         }
@@ -179,7 +197,11 @@ def freeze(repack: list[dict], transfer: list[dict], training: list[dict], holdo
         )
 
     return {
-        "features": ["intercept", "rows*cols/512"],
+        "features": {
+            "repack": ["intercept", "rows*ceil(cols/128)", "rows*ceil(cols/16)"],
+            "padded_insert_delta": ["cols/16-1"],
+            "direct_insert_delta": ["intercept", "rows"],
+        },
         "training_noise": noise,
         "repack_nnls_coefficients": {"/".join(key): value for key, value in repack_models.items()},
         "insert_relative_coefficients": {"/".join(key): value for key, value in insert_models.items()},
@@ -192,7 +214,7 @@ def freeze(repack: list[dict], transfer: list[dict], training: list[dict], holdo
                 "route": row["route"],
                 "paired_deltas": row["paired_deltas"],
                 "candidate_repack_cycles": predict(
-                    repack_models[row["dtype"], row["route"]], features(row["rows"], row["cols"])
+                    repack_models[row["dtype"], row["route"]], repack_features(row["rows"], row["cols"])
                 ),
             }
             for row in repack

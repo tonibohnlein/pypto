@@ -290,7 +290,8 @@ LayoutSpec OperatorConfig::ExecutionInputLayout(size_t index) const {
 bool LayoutCostModel::PlansVecToMat(backend::VecToMatProtocol protocol) const {
   return vec_to_mat_force
              ? layout_spec_->supports_vec_to_mat_handoff && vec_to_mat_force->protocol == protocol
-             : HasVecToMatPrices();
+             : HasVecToMatPrices() ||
+                   (!vec_to_mat_override && layout_spec_->single_use_vec_to_mat.has_value());
 }
 
 bool LayoutCostModel::HasVecToMatPrices() const {
