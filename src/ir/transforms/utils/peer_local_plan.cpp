@@ -33,6 +33,7 @@
 #include "src/ir/transforms/utils/local_completion_relay.h"
 #include "src/ir/transforms/utils/peer_local_effects.h"
 #include "src/ir/transforms/utils/peer_local_work_loop.h"
+#include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
@@ -243,7 +244,12 @@ FunctionPtr PlanLane(const PeerLocalLane& lane, const backend::LocalSyncExecutio
     }
   }
   EmitAssignedSync(input, realized, policy);
-  return placements.empty() ? realized.function : AddPeerWorkSeams(realized.function, placements, ids);
+  const auto result =
+      placements.empty() ? realized.function : AddPeerWorkSeams(realized.function, placements, ids);
+  CHECK(VerifySyncPlacementResources(input.owner, result,
+                                     {input.hardware_target, input.owner->func_type_, lane.reservations}))
+      << "Peer lane uses a local event reserved by its native implementation";
+  return result;
 }
 
 // The importer has ruled out earlier exits. Visit each path separately so
@@ -583,6 +589,9 @@ ExactPeerRegionPlan TryRealizeExactPeerRegion(const PeerLocalEffects& effects, c
   const auto& execution = backend::RequireLocalSyncExecutionContract(target);
   try {
     plan.function = envelope.Attach(owner, plan.function, execution.terminal_completion_op);
+    CHECK(VerifySyncPlacementResources(owner, plan.function,
+                                       {target, owner->func_type_, effects.lanes.front().reservations}))
+        << "Authored endpoint attachment violates the selected local event resources";
   } catch (const ValueError& error) {
     plan.function.reset();
     plan.refusal = error.what();

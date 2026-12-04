@@ -143,6 +143,9 @@ def test_standalone_and_mixed_sequence_preserve_all_original_relations(repeated,
         ordinary = _check_plan(standalone.get_function("worker"), plain, enabled, exact=True)
         peer = _check_plan(mixed.get_function("vec"), endpoint, enabled, exact=True)
         assert peer.payloads == ordinary.payloads and peer.descriptors == ordinary.descriptors
+        # Attaching the authored FFTS operations preserves the local captures,
+        # consuming waits and their literal bank assignments on each visit.
+        assert peer.flag_cuts == ordinary.flag_cuts
         assert len(peer.payloads) == 65 + enabled * (2 if repeated else 1)
         assert [cut for _, cut in peer.authored] == [0, 0]
 

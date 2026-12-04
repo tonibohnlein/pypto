@@ -13,12 +13,19 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <memory>
+#include <set>
 
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/serialization/deserializer.h"
 #include "pypto/ir/serialization/serializer.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
+#include "src/ir/transforms/utils/closed_prefix_sync.h"
 
 namespace pypto::ir::sync {
 namespace {
@@ -71,6 +78,139 @@ bool PhysicalSyncResources::Allows(SyncDirection direction, int id, const std::v
   const auto native = reservations.find(direction);
   return (native == reservations.end() || !native->second.count(id)) &&
          std::find(eligible.begin(), eligible.end(), id) != eligible.end();
+}
+
+bool SyncPlacementPalette::Allows(SyncDirection direction, int id) {
+  auto [pool, inserted] = pools_.try_emplace(direction);
+  if (inserted) {
+    pool->second = SyncEligibleIds(owner_, resources_.target, direction, eligible_, resources_.reservations);
+  }
+  return resources_.Allows(direction, id, pool->second);
+}
+
+CallPtr PhysicalSyncCommandCall(const replay::Step& command, FunctionType core, const Span& span) {
+  const auto name = std::string(core == FunctionType::AIC ? "aic" : "aiv");
+  auto& registry = OpRegistry::GetInstance();
+  if (command.kind == replay::StepKind::Barrier) {
+    const auto operation = RequireLocalSyncBarrier(command.direction.first, core);
+    INTERNAL_CHECK(operation) << "Physical synchronization barrier requires a non-native completion pipe";
+    return registry.Create(operation, {}, {{"core_type", name}}, span);
+  }
+  INTERNAL_CHECK(command.kind == replay::StepKind::Set || command.kind == replay::StepKind::Wait)
+      << "Physical synchronization script requires literal commands";
+  return registry.Create(command.kind == replay::StepKind::Set ? "system.set_flag" : "system.wait_flag", {},
+                         {{"src_pipe", static_cast<int>(command.direction.first)},
+                          {"dst_pipe", static_cast<int>(command.direction.second)},
+                          {"event_id", command.id},
+                          {"core_type", name}},
+                         span);
+}
+
+StmtPtr MaterializeSyncPlacementScript(const std::vector<replay::Step>& commands, FunctionType core,
+                                       const Span& span) {
+  std::vector<StmtPtr> script;
+  script.reserve(commands.size());
+  for (const auto& command : commands) {
+    script.push_back(std::make_shared<EvalStmt>(PhysicalSyncCommandCall(command, core, span), span));
+  }
+  return SeqStmts::Flatten(std::move(script), span);
+}
+
+StmtPtr PhysicalSyncCutMaterializer::VisitStmt(const StmtPtr& original) {
+  if (original) {
+    if (auto placement = PlacementAt(original)) return placement;
+  }
+  return SyncStatementMutator::VisitStmt(original);
+}
+
+StmtPtr FixedSyncCutMaterializer::PlacementAt(const StmtPtr& original) {
+  const auto cut = scripts_.find(original.get());
+  return cut == scripts_.end() ? nullptr
+                               : MaterializeSyncPlacementScript(cut->second, core_, original->span_);
+}
+
+bool VerifySyncPlacementResources(const FunctionPtr& original, const FunctionPtr& candidate,
+                                  const PhysicalSyncResources& resources,
+                                  const std::optional<std::vector<int>>& eligible) {
+  if (!original || !candidate || original->name_ != candidate->name_ ||
+      original->params_ != candidate->params_ ||
+      original->param_directions_ != candidate->param_directions_ ||
+      original->return_types_ != candidate->return_types_ || original->func_type_ != resources.core ||
+      candidate->func_type_ != resources.core || original->ir_stage_ != candidate->ir_stage_) {
+    return false;
+  }
+  if (resources.core != FunctionType::AIV && resources.core != FunctionType::AIC) return false;
+  const auto& execution = backend::RequireLocalSyncExecutionContract(resources.target);
+  if (!execution.set_completes_source_prefix || !execution.wait_consumes_before_advance) return false;
+  class LiteralSites final : public IRVisitor {
+   public:
+    std::set<CallPtr> calls;
+
+    void VisitStmt(const StmtPtr& statement) override {
+      if (const auto eval = As<EvalStmt>(statement)) {
+        const auto call = As<Call>(eval->expr_);
+        if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
+            core_affinity::IsPipeBarrier(call)) {
+          calls.insert(call);
+        }
+      }
+      IRVisitor::VisitStmt(statement);
+    }
+    void VisitExpr(const ExprPtr&) override {}
+  } placed;
+  placed.VisitStmt(candidate->body_);
+  SyncPlacementPalette palette(original, resources, eligible);
+  const auto core = resources.core == FunctionType::AIC ? "aic" : "aiv";
+  for (const auto& call : placed.calls) {
+    if (!call->args_.empty() || !call->attrs_.empty() ||
+        call->GetKwarg<std::string>("core_type", "") != core) {
+      return false;
+    }
+    if (core_affinity::IsPipeBarrier(call)) {
+      if (call->kwargs_.size() != 1) return false;
+      const auto available_barrier = [&](PipeType pipe) {
+        if (!execution.is_local_pipe(resources.core, pipe)) return false;
+        const auto operation = RequireLocalSyncBarrier(pipe, resources.core);
+        return operation && IsOp(call, operation);
+      };
+      bool available = execution.terminal_completion_op && IsOp(call, execution.terminal_completion_op);
+      for (size_t p = 0; p < kPipeCount && !available; ++p) {
+        available = available_barrier(static_cast<PipeType>(p));
+      }
+      if (!available) {
+        return false;
+      }
+      continue;
+    }
+    if (call->kwargs_.size() != 4) return false;
+    const auto source = call->GetKwarg<int>("src_pipe", -1);
+    const auto destination = call->GetKwarg<int>("dst_pipe", -1);
+    if (source == destination || source < 0 || destination < 0 || source >= static_cast<int>(PipeType::ALL) ||
+        destination >= static_cast<int>(PipeType::ALL)) {
+      return false;
+    }
+    const auto direction = SyncDirection{static_cast<PipeType>(source), static_cast<PipeType>(destination)};
+    if (!execution.is_local_pipe(resources.core, direction.first) ||
+        !execution.is_local_pipe(resources.core, direction.second)) {
+      return false;
+    }
+    if (!palette.Allows(direction, call->GetKwarg<int>("event_id", -1))) return false;
+  }
+  return true;
+}
+
+std::vector<std::vector<replay::Step>> FlatSyncPlacementScripts(const FlatPhysicalSyncPlan& plan,
+                                                                size_t cut_count) {
+  std::vector<std::vector<replay::Step>> scripts(cut_count);
+  for (const auto& handoff : plan.handoffs) {
+    const SyncDirection direction{handoff.source, handoff.destination};
+    scripts.at(handoff.publication).push_back({replay::StepKind::Set, direction, handoff.id});
+    scripts.at(handoff.consumption).push_back({replay::StepKind::Wait, direction, handoff.id});
+  }
+  for (const auto& [cut, pipe] : plan.barriers) {
+    scripts.at(cut).push_back({replay::StepKind::Barrier, {pipe, pipe}, 0});
+  }
+  return scripts;
 }
 
 FunctionPtr FlatPhysicalSyncPlanEnvelope(const FunctionPtr& original, const FlatPhysicalSyncPlan& plan) {

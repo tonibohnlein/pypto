@@ -44,6 +44,7 @@
 #include "src/ir/transforms/utils/finite_vec_repeated_region.h"
 #include "src/ir/transforms/utils/finite_vec_scalar_flow.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
+#include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
@@ -72,17 +73,31 @@ struct Cut {
   std::optional<int64_t> outer_visit;
 };
 
-enum class CommandKind { Set, Wait, Barrier };
-using Command = std::tuple<CommandKind, PipeType, PipeType, int>;
+using CommandKind = replay::StepKind;
+using Command = replay::Step;
 using Commands = std::vector<Command>;
 using Event = std::tuple<const Call*, Command>;
 using EventKey = std::tuple<PipeType, PipeType, int>;
 using PayloadOrigins = std::map<const Call*, const Call*>;
 
 EventKey Key(const Command& command) {
-  const auto& [kind, source, destination, id] = command;
-  return {source, destination, id};
+  const auto [source, destination] = command.direction;
+  return {source, destination, command.id};
 }
+
+struct FiniteScriptOrder {
+  bool operator()(const Commands& lhs, const Commands& rhs) const {
+    // Preserve the established ordering of mutually exclusive scripts when
+    // grouping them into emitted guards.
+    const auto key = [](const Command& command) {
+      const auto kind = command.kind == CommandKind::Set ? 0 : command.kind == CommandKind::Wait ? 1 : 2;
+      return std::tuple{kind, command.direction, command.id};
+    };
+    return std::lexicographical_compare(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+                                        [&](const auto& a, const auto& b) { return key(a) < key(b); });
+  }
+};
+using FiniteVariants = std::map<Commands, FiniteVecActivationVisits, FiniteScriptOrder>;
 
 bool IsToken(const ExprPtr& expression) {
   return static_cast<bool>(As<SyncTokenType>(expression->GetType()));
@@ -493,32 +508,23 @@ class Control final : public IRVisitor {
   }
 };
 
-CallPtr CommandCall(const Command& command, const Span& span) {
-  const auto [kind, source, dest, id] = command;
-  auto& ops = OpRegistry::GetInstance();
-  if (kind == CommandKind::Barrier) {
-    const auto name = RequireLocalSyncBarrier(source, FunctionType::AIV);
-    CHECK(name) << "Finite Vec barrier pipe is unavailable";
-    return ops.Create(name, {}, {{"core_type", std::string("aiv")}}, span);
-  }
-  return ops.Create(kind == CommandKind::Set ? "system.set_flag" : "system.wait_flag", {},
-                    {{"src_pipe", static_cast<int>(source)},
-                     {"dst_pipe", static_cast<int>(dest)},
-                     {"event_id", id},
-                     {"core_type", std::string("aiv")}},
-                    span);
-}
-
 std::optional<Command> ReadCommand(const CallPtr& call) {
   const bool set = IsOp(call, "system.set_flag");
   if (set || IsOp(call, "system.wait_flag")) {
+    CHECK(call->args_.empty() && call->attrs_.empty() && call->kwargs_.size() == 4 &&
+          call->GetKwarg<std::string>("core_type", "") == "aiv")
+        << "Finite placement changed a literal Vec flag";
     return Command{set ? CommandKind::Set : CommandKind::Wait,
-                   static_cast<PipeType>(call->GetKwarg<int>("src_pipe")),
-                   static_cast<PipeType>(call->GetKwarg<int>("dst_pipe")), call->GetKwarg<int>("event_id")};
+                   {static_cast<PipeType>(call->GetKwarg<int>("src_pipe")),
+                    static_cast<PipeType>(call->GetKwarg<int>("dst_pipe"))},
+                   call->GetKwarg<int>("event_id")};
   }
   for (const auto pipe : {PipeType::V, PipeType::MTE2, PipeType::MTE3}) {
     if (IsOp(call, RequireLocalSyncBarrier(pipe, FunctionType::AIV))) {
-      return Command{CommandKind::Barrier, pipe, pipe, 0};
+      CHECK(call->args_.empty() && call->attrs_.empty() && call->kwargs_.size() == 1 &&
+            call->GetKwarg<std::string>("core_type", "") == "aiv")
+          << "Finite placement changed a literal Vec barrier";
+      return Command{CommandKind::Barrier, {pipe, pipe}, 0};
     }
   }
   return std::nullopt;
@@ -640,10 +646,10 @@ class LoopEventBoundaries final : public IRVisitor {
       const auto eval = As<EvalStmt>(single);
       const auto call = eval ? As<Call>(eval->expr_) : nullptr;
       const auto command = call ? ReadCommand(call) : std::nullopt;
-      if (!command || std::get<0>(*command) == CommandKind::Barrier || inside.at(Key(*command)) != 2) {
+      if (!command || command->kind == CommandKind::Barrier || inside.at(Key(*command)) != 2) {
         continue;
       }
-      const bool is_set = std::get<0>(*command) == CommandKind::Set;
+      const bool is_set = command->kind == CommandKind::Set;
       if (!IsBoundaryGuard(branch, loop, *frame, is_set)) {
         continue;
       }
@@ -661,7 +667,7 @@ class LoopEventBoundaries final : public IRVisitor {
   void VisitStmt_(const EvalStmtPtr& stmt) override {
     const auto call = As<Call>(stmt->expr_);
     const auto command = call ? ReadCommand(call) : std::nullopt;
-    if (!command || std::get<0>(*command) == CommandKind::Barrier) {
+    if (!command || command->kind == CommandKind::Barrier) {
       return;
     }
     ++uses[Key(*command)];
@@ -713,8 +719,10 @@ class PrimeAndDrainLoopEvent final : public SyncStatementMutator {
     auto steady = MutableCopy(loop);
     steady->body_ = SeqStmts::Flatten(body->stmts_, body->span_);
     const auto [source, destination, id] = boundary_.event;
-    const auto publish = CommandCall({CommandKind::Set, source, destination, id}, loop->span_);
-    const auto drain = CommandCall({CommandKind::Wait, source, destination, id}, loop->span_);
+    const auto publish = PhysicalSyncCommandCall({replay::StepKind::Set, {source, destination}, id},
+                                                 FunctionType::AIV, loop->span_);
+    const auto drain = PhysicalSyncCommandCall({replay::StepKind::Wait, {source, destination}, id},
+                                               FunctionType::AIV, loop->span_);
     return SeqStmts::Flatten({std::make_shared<EvalStmt>(publish, loop->span_), steady,
                               std::make_shared<EvalStmt>(drain, loop->span_)},
                              loop->span_);
@@ -723,13 +731,14 @@ class PrimeAndDrainLoopEvent final : public SyncStatementMutator {
   StmtPtr VisitStmt_(const EvalStmtPtr& stmt) override {
     const auto call = As<Call>(stmt->expr_);
     auto command = call ? ReadCommand(call) : std::nullopt;
-    if (!command || std::get<0>(*command) == CommandKind::Barrier || Key(*command) != boundary_.event) {
+    if (!command || command->kind == CommandKind::Barrier || Key(*command) != boundary_.event) {
       return stmt;
     }
     // A lexical drain is not an ordering path back to the producer. Give
     // both ends of every external use a different bank as a single group.
-    std::get<3>(*command) = external_id_;
-    return std::make_shared<EvalStmt>(CommandCall(*command, stmt->span_), stmt->span_);
+    command->id = external_id_;
+    return std::make_shared<EvalStmt>(PhysicalSyncCommandCall(*command, FunctionType::AIV, stmt->span_),
+                                      stmt->span_);
   }
 
  private:
@@ -779,10 +788,10 @@ std::vector<Ranks> PhysicalFrontiers(const std::vector<Event>& events,
       order.Payload(pipes.at(payload));
       continue;
     }
-    const auto [kind, source, destination, id] = command;
+    const auto [source, destination] = command.direction;
     const auto key = Key(command);
     const auto from = static_cast<size_t>(source), to = static_cast<size_t>(destination);
-    switch (kind) {
+    switch (command.kind) {
       case CommandKind::Set:
         // Apply the finite allocator's consumption-ancestry criterion to
         // the actual tape. An earlier lexical wait is insufficient.
@@ -806,6 +815,9 @@ std::vector<Ranks> PhysicalFrontiers(const std::vector<Event>& events,
       }
       case CommandKind::Barrier:
         order.Wait(source, order.Capture(source));
+        break;
+      case CommandKind::Payload:
+        INTERNAL_CHECK(false) << "Finite command tape has an unbound payload";
         break;
     }
   }
@@ -1138,7 +1150,7 @@ struct Placement {
   ForStmtPtr loop;
   bool block_ready;
   bool nested;
-  std::map<Commands, FiniteVecActivationVisits> variants;
+  FiniteVariants variants;
 };
 
 using PlacementMap = std::map<const Stmt*, Placement>;
@@ -1146,16 +1158,7 @@ using PlacementMap = std::map<const Stmt*, Placement>;
 std::vector<Event> AddPlan(const Trace& trace, const FlatPhysicalSyncPlan& plan, Activation activation,
                            PlacementMap& placements, bool active_rows,
                            std::vector<int64_t>* event_visits = nullptr) {
-  std::vector<Commands> commands(trace.cuts.size());
-  for (const auto& handoff : plan.handoffs) {
-    commands.at(handoff.publication)
-        .emplace_back(CommandKind::Set, handoff.source, handoff.destination, handoff.id);
-    commands.at(handoff.consumption)
-        .emplace_back(CommandKind::Wait, handoff.source, handoff.destination, handoff.id);
-  }
-  for (const auto& [cut, pipe] : plan.barriers) {
-    commands.at(cut).emplace_back(CommandKind::Barrier, pipe, pipe, 0);
-  }
+  const auto commands = FlatSyncPlacementScripts(plan, trace.cuts.size());
   for (size_t i = 0; i < trace.cuts.size(); ++i) {
     const auto& cut = trace.cuts[i];
     auto& placement =
@@ -1203,7 +1206,7 @@ bool PreservesOriginalTape(const std::vector<Event>& observed, const std::vector
   size_t visited = 0;
   for (const auto& [payload, issued] : observed) {
     auto command = issued;
-    if (!payload && std::get<0>(command) != CommandKind::Barrier) {
+    if (!payload && command.kind != CommandKind::Barrier) {
       const auto key = Key(command);
       if (key == boundary.event) {
         const auto ordinal = visited++;
@@ -1211,7 +1214,7 @@ bool PreservesOriginalTape(const std::vector<Event>& observed, const std::vector
           continue;
         }
       } else if (key == external) {
-        std::get<3>(command) = id;
+        command.id = id;
       }
     }
     if (expected == original.end() || *expected++ != Event{payload, command}) {
@@ -1292,8 +1295,7 @@ void TryLoopEventBoundary(PhysicalSyncRealization& incumbent, const Control& con
 // its still-live events after all payload issues. These waits cannot change
 // any payload prerequisite or require another publication of an event ID.
 void CloseRepeatedPrefixes(const std::vector<Event>& longest, const std::vector<int64_t>& visits,
-                           int64_t count, size_t mode, Proofs& proof,
-                           std::map<Commands, FiniteVecActivationVisits>& drains) {
+                           int64_t count, size_t mode, Proofs& proof, FiniteVariants& drains) {
   std::set<std::tuple<PipeType, PipeType, int>> pending;
   std::vector<Event> prefix;
   size_t cursor = 0;
@@ -1302,20 +1304,18 @@ void CloseRepeatedPrefixes(const std::vector<Event>& longest, const std::vector<
       const auto& [payload, command] = longest[cursor];
       CHECK(visits[cursor] >= 0) << "Repeated Vec root has a command outside its active visits";
       if (!payload) {
-        const auto& [kind, source, destination, id] = command;
-        if (kind == CommandKind::Set) {
-          CHECK(pending.emplace(source, destination, id).second)
+        if (command.kind == CommandKind::Set) {
+          CHECK(pending.insert(Key(command)).second)
               << "Repeated Vec allocation publishes an already live event";
-        } else if (kind == CommandKind::Wait) {
-          CHECK(pending.erase({source, destination, id}) == 1)
-              << "Repeated Vec allocation consumes an unavailable event";
+        } else if (command.kind == CommandKind::Wait) {
+          CHECK(pending.erase(Key(command)) == 1) << "Repeated Vec allocation consumes an unavailable event";
         }
       }
       prefix.push_back(longest[cursor++]);
     }
     Commands closing;
     for (const auto& [source, destination, id] : pending) {
-      closing.emplace_back(CommandKind::Wait, source, destination, id);
+      closing.push_back({CommandKind::Wait, {source, destination}, id});
     }
     auto& expected = proof.emplace(Activation{n, mode}, prefix).first->second;
     for (const auto& command : closing) expected.emplace_back(nullptr, command);
@@ -1339,9 +1339,7 @@ class FiniteBodyCalls final : public IRVisitor {
   void VisitExpr(const ExprPtr&) override {}
 };
 
-using FiniteVariants = std::map<Commands, FiniteVecActivationVisits>;
-
-class Emit final : public SyncStatementMutator {
+class Emit final : public PhysicalSyncCutMaterializer {
  public:
   Emit(const FunctionPtr& owner, const Control& control, Interval blocks, const PlacementMap& placements,
        const FiniteVariants& drains, const std::string& target, const SyncSchedulePolicy& policy)
@@ -1404,7 +1402,8 @@ class Emit final : public SyncStatementMutator {
     }
   }
 
-  StmtPtr VisitStmt(const StmtPtr& statement) override {
+ protected:
+  StmtPtr PlacementAt(const StmtPtr& statement) override {
     if (const auto found = placements_.find(statement.get()); found != placements_.end()) {
       if (phase_) return EmitForest(phase_->at(statement.get()), statement->span_);
       if (shared_) {
@@ -1420,10 +1419,9 @@ class Emit final : public SyncStatementMutator {
     if (const auto assign = As<AssignStmt>(statement); assign && IsToken(assign->var_)) {
       return Empty(statement->span_);
     }
-    return SyncStatementMutator::VisitStmt(statement);
+    return nullptr;
   }
 
- protected:
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
     auto result_loop = MutableCopy(loop);
     if (control_.repeated && loop == control_.repeated->loop) {
@@ -1472,7 +1470,7 @@ class Emit final : public SyncStatementMutator {
   const Control& control_;
   Interval blocks_;
   const PlacementMap& placements_;
-  const std::map<Commands, FiniteVecActivationVisits>& drains_;
+  const FiniteVariants& drains_;
   const std::string& target_;
   SyncTokenNames names_;
   const SyncSchedulePolicy& policy_;
@@ -1589,7 +1587,9 @@ class Emit final : public SyncStatementMutator {
     for (const auto& [steps, activations] : variants) {
       auto& script = scripts.emplace_back();
       script.visits = activations;
-      for (const auto& step : steps) script.commands.push_back(CommandCall(step, span));
+      for (const auto& step : steps) {
+        script.commands.push_back(PhysicalSyncCommandCall(step, FunctionType::AIV, span));
+      }
     }
     return scripts;
   }
@@ -1757,8 +1757,8 @@ class Emit final : public SyncStatementMutator {
                                      std::vector<VarPtr>{}, span);
   }
 
-  StmtPtr EmitVariants(const std::map<Commands, FiniteVecActivationVisits>& variants_by_script,
-                       const ExprPtr& block, Interval domain, const ForStmtPtr& loop, const Span& span) {
+  StmtPtr EmitVariants(const FiniteVariants& variants_by_script, const ExprPtr& block, Interval domain,
+                       const ForStmtPtr& loop, const Span& span) {
     FiniteVecActivationVisits active;
     for (const auto& [commands, variants] : variants_by_script) {
       for (const auto& [activation, visits] : variants) {
@@ -1770,9 +1770,8 @@ class Emit final : public SyncStatementMutator {
       if (steps.empty()) {
         continue;
       }
-      std::vector<StmtPtr> body;
       for (const auto& step : steps) {
-        switch (std::get<0>(step)) {
+        switch (step.kind) {
           case CommandKind::Set:
             ++result.set_sites;
             break;
@@ -1782,10 +1781,12 @@ class Emit final : public SyncStatementMutator {
           case CommandKind::Barrier:
             ++result.barrier_sites;
             break;
+          case CommandKind::Payload:
+            INTERNAL_CHECK(false) << "Finite command placement has an unbound payload";
+            break;
         }
-        body.push_back(std::make_shared<EvalStmt>(CommandCall(step, span), span));
       }
-      auto sequence = SeqStmts::Flatten(body, span);
+      auto sequence = MaterializeSyncPlacementScript(steps, FunctionType::AIV, span);
       if (const auto condition = FiniteVecActivationGuard(block, domain, control_.predicates, loop, variants,
                                                           active, span, guard_budget_)) {
         sequence = std::make_shared<IfStmt>(condition, sequence, std::nullopt, std::vector<VarPtr>{}, span);
@@ -1849,7 +1850,7 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
   const auto domain = control.block ? *blocks : Interval{0, 0};
   PlacementMap placements;
   Proofs proof;
-  std::map<Commands, FiniteVecActivationVisits> drains;
+  FiniteVariants drains;
   SyncNativeReservations native;
   std::map<const Call*, PipeType> pipes;
   const size_t predicate_count = size_t{1} << control.predicates.size();
@@ -1914,8 +1915,9 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
     RequireFiniteVecGuardScope(emitter.result.function);
     return physical;
   };
-  // Re-read the emitted guards; exact equality with the allocated tape
-  // preserves both the actual token cuts and the allocator's reuse proof.
+  // Re-read the emitted guards and literal commands for every activation.
+  // The expected tape came from the flat allocator's original-use, palette
+  // and reuse checks in that activation, including its native reservations.
   auto verify = [&](const Emit& emitter, size_t& replay_work) {
     for (const auto& [activation, expected] : proof) {
       const Trace observed(emitter.result.function, control, target, activation, replay_work, true, false,

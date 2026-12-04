@@ -20,7 +20,7 @@ from .test_compact_sync_analysis import placed_tile
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def fixture(*, suffix=None, separate=False, same_pipe=False):
+def fixture(*, suffix=None, separate=False, same_pipe=False, pairs=1):
     span = ir.Span.unknown()
     index = ir.DataType.INDEX
     fp32 = ir.DataType.FP32
@@ -56,7 +56,10 @@ def fixture(*, suffix=None, separate=False, same_pipe=False):
         if same_pipe
         else call("buffer.store", [sink, ir.MakeTuple([out_row, constant(0)], span), shape, output])
     )
-    active = [producer, consumer, ir.YieldStmt([], span)]
+    active = [producer, consumer]
+    for _ in range(1, pairs):
+        active.extend(call(stmt.expr.op.name, stmt.expr.args) for stmt in (producer, consumer))
+    active.append(ir.YieldStmt([], span))
     if suffix is not None:
         # A punctured activation cannot use the previous physical visit as the
         # previous payload. It must never receive this exact certificate.
@@ -143,6 +146,29 @@ def test_exact_local_chain_is_independent_of_gm_alias_and_event_binding():
     for bases in (None, {0: 0, 2: 0}, {0: 0, 2: 32}):
         for row in range(4):
             assert_order(original, report["function"], {1: row, 3: 3 - row}, bases, count_pairs=True)
+
+
+@pytest.mark.parametrize("pairs", [1, 2])
+def test_reloaded_chain_respects_directional_native_claims_at_the_original_cuts(pairs):
+    original = fixture(suffix=ir.Le, pairs=pairs)
+    program = ir.Program([original], "ChainWithReservation", original.span)
+    with passes.PassContext([], enable_pypto_autosync=True):
+        owner = ir.deserialize(ir.serialize(passes.insert_sync()(program))).get_function(original.name)
+    forward = (ir.PipeType.V, ir.PipeType.MTE3)
+    reverse = forward[::-1]
+    claims = [(*forward, 2), (*reverse, 5)]
+    palette = [2, 5, 6]
+    placed = testing.lower_sync_schedule(owner, eligible_ids=palette, native_reserved_ids=claims)["function"]
+    for threshold in (2, 6, 12):
+        params = {1: 0, 2: threshold}
+        assert_order(original, placed, params, count_pairs=True)
+        trace = ClosedCommands(placed, params, palette)
+        trace.run()
+        if trace.payloads:
+            assert trace.ids[forward] == set([5, 6][:pairs])
+            assert trace.ids[reverse] == set([2, 6][:pairs])
+    with pytest.raises(ValueError, match="directional event"):
+        testing.lower_sync_schedule(owner, eligible_ids=[2], native_reserved_ids=claims)
 
 
 @pytest.mark.parametrize(

@@ -227,6 +227,39 @@ def test_finite_forward_ids_separate_loads_when_the_palette_permits(palette):
                 assert physical.ids[ir.PipeType.V, ir.PipeType.MTE2] == {2}
 
 
+@pytest.mark.parametrize("complete_invocation", [False, True])
+def test_staged_finite_vec_preserves_order_with_one_directional_lane_reserved(complete_invocation):
+    program = finite_vec()
+    with passes.PassContext([], enable_pypto_autosync=True):
+        owner = ir.deserialize(ir.serialize(passes.insert_sync()(program))).get_function("worker")
+    forward = (ir.PipeType.MTE2, ir.PipeType.V)
+    claims = [(*forward, 2)]
+    placed = testing.lower_sync_schedule(
+        owner, eligible_ids=[2, 5, 6], native_reserved_ids=claims, complete_invocation=complete_invocation
+    )["function"]
+    original = program.get_function("worker")
+    for rows in (0, 1, 4):
+        before = ActiveRows(original, {3: rows}, [2, 5, 6])
+        after = ActiveRows(placed, {3: rows}, [2, 5, 6])
+        before.run()
+        order = after.run()
+        assert before.payloads == after.payloads and before.descriptors == after.descriptors
+        required = closure(
+            explicit_graph([(pipe, r, w) for _, pipe, r, w in before.payloads]), len(before.payloads)
+        )
+        for i in range(len(before.payloads)):
+            for j in range(i):
+                ordered = (("payload", j, "C"), ("payload", i, "I")) in order
+                needed = 2 * i in required[2 * j + 1]
+                assert ordered or not needed
+                if complete_invocation:
+                    assert ordered == needed
+        if rows:
+            assert after.ids[forward] and 2 not in after.ids[forward]
+            if complete_invocation:
+                assert after.ids[forward] == {5, 6}
+
+
 def test_captured_activation_reduces_only_redundant_mask_bits():
     with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
         audit = testing.audit_ordinary_sync(finite_vec(independent_mask=True), "worker", bind_physical=True)

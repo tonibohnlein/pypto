@@ -252,6 +252,14 @@ binds the numbered logical cuts to the supplied owner. It then checks
 consuming uses, legal IDs, native reservations and wait-to-republication
 order against the actual tokens. Emission uses the verified IDs directly.
 
+Exact local chains and finite plans share a physical command representation.
+For a chain, one original capture or wait selects a fixed script. A finite-Vec
+cut can select a different script per activation. Both use the same literal
+flag and barrier emitter. The finite-Vec binder checks the emitted scripts
+against its verified per-visit tables. Mixed endpoints also check that
+reattaching authored synchronization preserves entry and exit positions and
+respects the native event reservations. [Placement contract and supported binders](56-local-autosync-region-composition-plan.md#gate-5-implementation-and-host-acceptance)
+
 Finite literal loops can prime and drain a loop-carried flag when its only
 in-loop guards suppress the first wait and the last publication. The trial
 uses two additional flag pairs to remove those guard evaluations. If other

@@ -681,12 +681,14 @@ bool NeedsLocalBarrier(FunctionType core, PipeType pipe, bool scalar_serial) {
 enum class ChainBanks { Unproven, PerTransaction, SharedByDirection };
 
 ChainBanks ProveChainBanks(const FunctionPtr& owner, const Discover& discovered) {
-  if (!owner->HasAttr(kAttrAutosyncAnalysisPolicy) ||
-      !discovered.children.empty() || !discovered.local.empty()) {
+  if (!owner->HasAttr(kAttrAutosyncAnalysisPolicy) || !discovered.children.empty() ||
+      !discovered.local.empty()) {
     return ChainBanks::Unproven;
   }
   const auto policy = owner->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy);
-  if (policy != kExactLocalChainPolicy && policy != kExactStructuredChainPolicy) return ChainBanks::Unproven;
+  if (policy != kExactStructuredChainPolicy && policy != kExactLocalChainPolicy) {
+    return ChainBanks::Unproven;
+  }
   std::vector<ExactSyncChainTokenPair> pairs;
   pairs.reserve(discovered.one_way.size());
   for (const auto& transaction : discovered.one_way) {
@@ -839,7 +841,7 @@ class Assignment {
   Assignment(const FunctionPtr& owner, Discover& discovered, const NativeOperations& native_ops,
              const std::string& target, const std::optional<std::vector<int>>& eligible,
              const SyncNativeReservations& extra_reservations, const SyncControlRangeProver& prover,
-             const GmAliasPartition* gm) {
+             const GmAliasPartition* gm, ChainBanks chain_banks) {
     const auto& native = backend::RequireLocalSyncExecutionContract(target);
     CHECK(native.set_completes_source_prefix && native.wait_consumes_before_advance)
         << "Closed prefix protocols require ordered consuming event commands";
@@ -854,7 +856,6 @@ class Assignment {
     }
     native_exclusions_ = reservations_;
 
-    const auto chain_banks = ProveChainBanks(owner, discovered);
     suffix_visits_ = PlanOneWayClosure(owner, discovered, prover, chain_banks);
 
     // Allocate directional IDs for all 1-way transactions (both 2-cmd and 4-cmd fallback),
@@ -1418,7 +1419,7 @@ CallPtr ClosedPrefixFlag(const char* name, SyncDirection direction, int id, cons
 
 struct ClosedPrefixPlan {
   PhysicalSyncResources resources;
-  ClosedPrefixCommandOverlay commands;
+  PhysicalSyncCutScripts commands;
   ClosedPrefixUniformArms equivalent_arms;
   std::string terminal_completion;
 };
@@ -1483,18 +1484,11 @@ ClosedPrefixPlan SelectClosedPrefixPlan(const FunctionPtr& function, const std::
     receipt.allocation_attempts.insert(receipt.allocation_attempts.end(), selected.receipts.begin(),
                                        selected.receipts.end());
   }
-  std::map<SyncDirection, std::vector<int>> qualified;
+  SyncPlacementPalette palette(function, plan.resources, eligible_ids);
   for (const auto& [cut, commands] : plan.commands) {
     for (const auto& command : commands) {
-      if (command.kind == StepKind::Barrier) {
-        continue;
-      }
-      auto [it, inserted] = qualified.try_emplace(command.direction);
-      if (inserted) {
-        it->second =
-            SyncEligibleIds(function, target, command.direction, eligible_ids, plan.resources.reservations);
-      }
-      INTERNAL_CHECK_SPAN(plan.resources.Allows(command.direction, command.id, it->second), cut->span_)
+      if (command.kind == StepKind::Barrier) continue;
+      INTERNAL_CHECK_SPAN(palette.Allows(command.direction, command.id), cut->span_)
           << "Closed-prefix candidate uses an unqualified directional ID";
     }
   }
@@ -1738,7 +1732,7 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
   }
   CHECK(checked.size() == plan.commands.size()) << "Closed-prefix plan replaces a non-token cut";
 
-  std::map<SyncDirection, std::vector<int>> qualified;
+  SyncPlacementPalette palette(original, plan.resources, eligible);
   SyncNativeReservations used;
   for (const auto& [cut, commands] : plan.commands) {
     for (const auto& command : commands) {
@@ -1746,12 +1740,7 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
         ++result.barrier_sites;
         continue;
       }
-      auto [it, inserted] = qualified.try_emplace(command.direction);
-      if (inserted) {
-        it->second = SyncEligibleIds(original, plan.resources.target, command.direction, eligible,
-                                     plan.resources.reservations);
-      }
-      CHECK_SPAN(plan.resources.Allows(command.direction, command.id, it->second), cut->span_)
+      CHECK_SPAN(palette.Allows(command.direction, command.id), cut->span_)
           << "Closed-prefix plan uses an ineligible or natively reserved directional ID";
       if (used[command.direction].insert(command.id).second) {
         ++result.reserved_lanes;
@@ -1796,23 +1785,10 @@ std::shared_ptr<const SyncRegionResourceSummary> SummarizeClosedPrefixResources(
 
 // Consume a verified original-cut overlay directly. The emitter performs
 // no matching, ID selection, or conditional equivalence queries.
-class EmitClosedPrefixPlan : public SyncStatementMutator {
+class EmitClosedPrefixPlan : public FixedSyncCutMaterializer {
  public:
   explicit EmitClosedPrefixPlan(const ClosedPrefixPlan& plan)
-      : plan_(plan), core_(plan.resources.core == FunctionType::AIV ? "aiv" : "aic") {}
-
-  StmtPtr VisitStmt(const StmtPtr& original) override {
-    const auto cut = plan_.commands.find(original.get());
-    if (cut == plan_.commands.end()) {
-      return SyncStatementMutator::VisitStmt(original);
-    }
-    std::vector<StmtPtr> commands;
-    commands.reserve(cut->second.size());
-    for (const auto& step : cut->second) {
-      commands.push_back(Emit(step, original->span_));
-    }
-    return std::make_shared<SeqStmts>(std::move(commands), original->span_);
-  }
+      : FixedSyncCutMaterializer(plan.commands, plan.resources.core), plan_(plan) {}
 
  protected:
   StmtPtr VisitStmt_(const IfStmtPtr& original) override {
@@ -1823,27 +1799,15 @@ class EmitClosedPrefixPlan : public SyncStatementMutator {
     std::vector<StmtPtr> commands;
     commands.reserve(arm->second.size());
     for (const auto& site : arm->second) {
-      commands.push_back(Emit(plan_.commands.at(site.cut).at(site.slot), site.cut->span_));
+      auto call = PhysicalSyncCommandCall(plan_.commands.at(site.cut).at(site.slot), plan_.resources.core,
+                                          site.cut->span_);
+      commands.push_back(std::make_shared<EvalStmt>(std::move(call), site.cut->span_));
     }
     return std::make_shared<SeqStmts>(std::move(commands), original->span_);
   }
 
  private:
   const ClosedPrefixPlan& plan_;
-  std::string core_;
-
-  StmtPtr Emit(const replay::Step& step, const Span& span) const {
-    CallPtr command;
-    if (step.kind == replay::StepKind::Barrier) {
-      command = OpRegistry::GetInstance().Create(
-          RequireLocalSyncBarrier(step.direction.first, plan_.resources.core), {}, {{"core_type", core_}},
-          span);
-    } else {
-      command = ClosedPrefixFlag(step.kind == replay::StepKind::Set ? "system.set_flag" : "system.wait_flag",
-                                 step.direction, step.id, core_, span);
-    }
-    return std::make_shared<EvalStmt>(std::move(command), span);
-  }
 };
 
 class Emit : public SyncStatementMutator {
@@ -2344,6 +2308,104 @@ bool HasClosedSyncChild(const FunctionPtr& function) {
 }
 
 namespace {
+PhysicalSyncRealization FinishClosedPrefixPlacement(
+    const FunctionPtr& owner, const ClosedPrefixPlan& plan, Discover& discovered,
+    const SyncControlRangeProver& prover, const std::optional<std::vector<int>>& eligible,
+    const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
+    bool complete_invocation, bool verify_live, std::vector<uint8_t>* frozen,
+    PhysicalSyncRealization result) {
+  result.terminal_completion_op = plan.terminal_completion;
+  if (verify_live) {
+    VerifyClosedPrefixPlan(owner, plan, discovered, prover, eligible, complete_invocation, result);
+  } else if (frozen) {
+    PhysicalSyncRealization verified;
+    VerifyClosedPrefixPlan(owner, plan, discovered, prover, eligible, complete_invocation, verified);
+  }
+  result.region_resources = SummarizeClosedPrefixResources(plan, result);
+  if (frozen) {
+    CHECK(std::none_of(owner->attrs_.begin(), owner->attrs_.end(), [](const auto& attr) {
+      return IsClosedPlanAttribute(attr.first);
+    })) << "Original closed-prefix owner has plan-envelope attributes";
+    ClosedPrefixCutInventory cuts;
+    cuts.VisitStmt(owner->body_);
+    const auto wire = EncodeClosedPrefix(plan, cuts);
+    auto envelope = MutableCopy(owner);
+    envelope->attrs_.emplace_back(kClosedPlanTag, 1);
+    envelope->attrs_.emplace_back(kClosedPlanTarget, plan.resources.target);
+    envelope->attrs_.emplace_back(kClosedPlanEvidence,
+                                  ClosedPlanEvidence(plan, eligible, parameters, blocks));
+    envelope->attrs_.emplace_back(kClosedPlanCommands, wire.commands);
+    envelope->attrs_.emplace_back(kClosedPlanArms, wire.arms);
+    auto bytes = serialization::Serialize(envelope);
+    CHECK(bytes.size() <= kClosedPlanBytes) << "Closed-prefix plan exceeds its serialization budget";
+    *frozen = std::move(bytes);
+    return result;
+  }
+  auto materialized = MutableCopy(owner);
+  materialized->body_ = EmitClosedPrefixPlan(plan).VisitStmt(owner->body_);
+  result.function = std::move(materialized);
+  return result;
+}
+
+std::optional<PhysicalSyncRealization> TryBindExactChainPlacement(
+    const FunctionPtr& owner, Discover& discovered, const NativeOperations& native,
+    const SyncControlRangeProver& prover, const std::string& target,
+    const std::optional<std::vector<int>>& eligible, const SyncNativeReservations& reservations,
+    const SyncParameterBounds& parameters, const std::optional<std::pair<int64_t, int64_t>>& blocks,
+    bool complete_invocation, std::vector<uint8_t>* frozen, const GmAliasPartition* gm) {
+  const auto& execution = backend::RequireLocalSyncExecutionContract(target);
+  CHECK(execution.set_completes_source_prefix && execution.wait_consumes_before_advance)
+      << "Exact local chain requires ordered consuming event commands";
+  PhysicalSyncRealization result;
+  ClosedPrefixPlan plan{
+      {target, owner->func_type_, SyncNativeClaims(owner, native.all_native_payloads, target, gm)},
+      {},
+      {},
+      complete_invocation ? execution.terminal_completion_op : ""};
+  for (const auto& [direction, ids] : plan.resources.reservations) {
+    for (const auto id : ids) result.native_reserved_ids.emplace_back(direction.first, direction.second, id);
+  }
+  for (const auto& [direction, ids] : reservations) {
+    plan.resources.reservations[direction].insert(ids.begin(), ids.end());
+  }
+
+  // Each syntactic transaction is one periodic stream. Its matching wait
+  // precedes the recurrence publication by the proved pipe cycle. Preserve
+  // the incumbent distinct lanes for transactions in the same direction.
+  std::map<SyncDirection, std::pair<std::vector<int>, size_t>> pools;
+  for (const auto& transaction : discovered.one_way) {
+    const SyncDirection direction{transaction.source, transaction.destination};
+    auto [pool, inserted] = pools.try_emplace(direction);
+    auto& [ids, next] = pool->second;
+    if (inserted) ids = SyncEligibleIds(owner, target, direction, eligible, plan.resources.reservations);
+    CHECK(!ids.empty()) << "No eligible directional event for the fixed exact local chain";
+    // A shortened, staged loop can admit lifetime sharing on a smaller bank.
+    // Let the general allocator prove it when distinct lanes do not fit.
+    if (next == ids.size()) return std::nullopt;
+    const auto id = ids[next++];
+    CHECK(plan.commands
+              .emplace(transaction.record_cut.get(),
+                       std::vector<replay::Step>{{replay::StepKind::Set, direction, id}})
+              .second &&
+          plan.commands
+              .emplace(transaction.wait_cut.get(),
+                       std::vector<replay::Step>{{replay::StepKind::Wait, direction, id}})
+              .second)
+        << "Exact local chain requires distinct original command cuts";
+  }
+  for (const auto& cut : discovered.erased_defs) plan.commands.try_emplace(cut.get());
+  for (const auto& cut : discovered.erased_waits) plan.commands.try_emplace(cut.get());
+  if (complete_invocation) {
+    FoldUniformSyncBranches fold(owner, target, &plan.commands);
+    fold.VisitStmt(owner->body_);
+    plan.equivalent_arms = fold.TakeArmSelections();
+    result.control_statement_visits = fold.InspectedStatements();
+    result.control_expression_visits = fold.InspectedExpressions();
+  }
+  return FinishClosedPrefixPlacement(owner, plan, discovered, prover, eligible, parameters, blocks,
+                                     complete_invocation, true, frozen, std::move(result));
+}
+
 std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     const FunctionPtr& original, const std::string& target,
     const std::optional<std::vector<int>>& eligible_ids, const SyncNativeReservations& extra_reservations,
@@ -2464,7 +2526,16 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
       reserve(rearm, i == 0 ? 1 : rearm.ids.size());
     }
   }
-  const Assignment assignment(function, discovered, native, target, eligible_ids, reservations, prover, gm);
+  const auto chain_banks = ProveChainBanks(function, discovered);
+  if (!imported && !carried && !boundary && !retained_readers && chain_banks == ChainBanks::PerTransaction) {
+    if (auto chain =
+            TryBindExactChainPlacement(function, discovered, native, prover, target, eligible_ids,
+                                       reservations, parameters, blocks, complete_invocation, frozen, gm)) {
+      return chain;
+    }
+  }
+  const Assignment assignment(function, discovered, native, target, eligible_ids, reservations, prover, gm,
+                              chain_banks);
   // The optional command replayers do not carry invocation-wide GM evidence.
   // Preserve the verified baseline commands when they encounter a cached read.
   const bool can_replay = !imported && !native.HasCachedGmRead();
@@ -2667,34 +2738,8 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
   if (!imported && !carried && !boundary && children.empty()) {
     auto selected = SelectClosedPrefixPlan(function, target, assignment, discovered, prover, eligible_ids,
                                            complete_invocation, reconsider_acknowledgments, result);
-    result.terminal_completion_op = selected.terminal_completion;
-    result.region_resources = SummarizeClosedPrefixResources(selected, result);
-    if (frozen) {
-      CHECK(std::none_of(function->attrs_.begin(), function->attrs_.end(), [](const auto& attr) {
-        return IsClosedPlanAttribute(attr.first);
-      })) << "Original closed-prefix owner has plan-envelope attributes";
-      PhysicalSyncRealization verified;
-      VerifyClosedPrefixPlan(function, selected, discovered, prover, eligible_ids,
-                             complete_invocation, verified);
-      ClosedPrefixCutInventory cuts;
-      cuts.VisitStmt(function->body_);
-      const auto wire = EncodeClosedPrefix(selected, cuts);
-      auto envelope = MutableCopy(function);
-      envelope->attrs_.emplace_back(kClosedPlanTag, 1);
-      envelope->attrs_.emplace_back(kClosedPlanTarget, target);
-      envelope->attrs_.emplace_back(kClosedPlanEvidence,
-                                    ClosedPlanEvidence(selected, eligible_ids, parameters, blocks));
-      envelope->attrs_.emplace_back(kClosedPlanCommands, wire.commands);
-      envelope->attrs_.emplace_back(kClosedPlanArms, wire.arms);
-      auto bytes = serialization::Serialize(envelope);
-      CHECK(bytes.size() <= kClosedPlanBytes) << "Closed-prefix plan exceeds its serialization budget";
-      *frozen = std::move(bytes);
-      return result;
-    }
-    auto physical = MutableCopy(function);
-    physical->body_ = EmitClosedPrefixPlan(selected).VisitStmt(function->body_);
-    result.function = std::move(physical);
-    return result;
+    return FinishClosedPrefixPlacement(function, selected, discovered, prover, eligible_ids, parameters,
+                                       blocks, complete_invocation, false, frozen, std::move(result));
   }
 
   // Retained recipes and rotating streams still use their own qualified

@@ -249,7 +249,7 @@ class FiniteLowering {
           std::equal(plan.barriers.begin(), plan.barriers.end(), barriers_.begin(),
                      [](const auto& a, const auto& b) { return a.first == b.first && a.second == b.second; }))
         << "Physical synchronization plan omits or adds an original wait or barrier";
-    std::map<SyncDirection, std::vector<int>> pools;
+    SyncPlacementPalette palette(function_, plan.resources, eligible_);
     std::vector<std::vector<size_t>> publishing(records_.size());
     for (size_t index = 0; index < handoffs_.size(); ++index) {
       const auto& logical = handoffs_[index];
@@ -260,11 +260,7 @@ class FiniteLowering {
             command.destination == logical.destination)
           << "Physical synchronization plan changes an original token use";
       const SyncDirection direction{command.source, command.destination};
-      const auto [pool, created] = pools.try_emplace(direction);
-      if (created) {
-        pool->second = SyncEligibleIds(input_, target_, direction, eligible_, reservations);
-      }
-      CHECK(plan.resources.Allows(direction, command.id, pool->second))
+      CHECK(palette.Allows(direction, command.id))
           << "Physical synchronization plan uses an unavailable or native-reserved ID";
       publishing[logical.record].push_back(index);
     }
@@ -293,44 +289,14 @@ class FiniteLowering {
       resources.consuming[{handoff.source, handoff.destination}].insert(handoff.id);
     }
     result_.region_resources = std::make_shared<const SyncRegionResourceSummary>(std::move(resources));
-    std::map<const Stmt*, std::vector<StmtPtr>> emitted;
-    for (const auto& handoff : plan.handoffs) {
-      const auto& record = original_cuts_.at(handoff.publication);
-      const auto& wait = original_cuts_.at(handoff.consumption);
-      emitted[record.get()].push_back(Flag("system.set_flag", handoff, record->span_));
-      emitted[wait.get()].push_back(Flag("system.wait_flag", handoff, wait->span_));
-    }
-    for (const auto& [cut, pipe] : plan.barriers) {
-      const auto& wait = original_cuts_.at(cut);
-      const auto barrier = OpRegistry::GetInstance().Create(
-          RequireLocalSyncBarrier(pipe, function_->func_type_), {},
-          {{"core_type", std::string(function_->func_type_ == FunctionType::AIV ? "aiv" : "aic")}},
-          wait->span_);
-      emitted[wait.get()].push_back(std::make_shared<EvalStmt>(barrier, wait->span_));
+    PhysicalSyncCutScripts scripts;
+    auto by_cut = FlatSyncPlacementScripts(plan, original_cuts_.size());
+    for (size_t i = 0; i < original_cuts_.size(); ++i) {
+      scripts.emplace(original_cuts_[i].get(), std::move(by_cut[i]));
     }
     result_.set_sites = result_.wait_sites = result_.reserved_lanes = plan.handoffs.size();
     result_.barrier_sites = plan.barriers.size();
-    class Emit : public FiniteStatements {
-     public:
-      explicit Emit(const std::map<const Stmt*, std::vector<StmtPtr>>& replacements)
-          : replacements_(replacements) {}
-      StmtPtr VisitStmt(const StmtPtr& op) override {
-        const auto found = replacements_.find(op.get());
-        if (found != replacements_.end()) return SeqStmts::Flatten(found->second, op->span_);
-        if (auto assign = As<AssignStmt>(op))
-          if (As<SyncTokenType>(assign->var_->GetType())) return Empty(op->span_);
-        if (auto eval = As<EvalStmt>(op))
-          if (IsOp(As<Call>(eval->expr_), "sync.wait")) return Empty(op->span_);
-        // Scalar/descriptor/payload expressions are unchanged. Only statement
-        // sequences contain replacement cuts; do not rewalk shared expression
-        // DAGs during emission.
-        return FiniteStatements::VisitStmt(op);
-      }
-
-     private:
-      const std::map<const Stmt*, std::vector<StmtPtr>>& replacements_;
-    };
-    result_.function = Emit(emitted).VisitFunction(function_);
+    result_.function = FixedSyncCutMaterializer(scripts, plan.resources.core).VisitFunction(function_);
     return std::move(result_);
   }
 
@@ -457,16 +423,6 @@ class FiniteLowering {
         ++payloads_[pipe];
       }
     }
-  }
-  StmtPtr Flag(const char* name, const FlatPhysicalHandoff& handoff, const Span& span) const {
-    const auto call = OpRegistry::GetInstance().Create(
-        name, {},
-        {{"src_pipe", static_cast<int>(handoff.source)},
-         {"dst_pipe", static_cast<int>(handoff.destination)},
-         {"event_id", handoff.id},
-         {"core_type", std::string(function_->func_type_ == FunctionType::AIV ? "aiv" : "aic")}},
-        span);
-    return std::make_shared<EvalStmt>(call, span);
   }
 };
 }  // namespace

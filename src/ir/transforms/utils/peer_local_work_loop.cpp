@@ -25,9 +25,9 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
-#include "pypto/ir/op_registry.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
+#include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 
 namespace pypto::ir::sync {
@@ -86,29 +86,19 @@ void Remember(PrefixEnds& ends, const Effect& effect) {
   end = std::max(end, effect.end);
 }
 
-StmtPtr MakeFlag(const char* op, SyncDirection pipes, int id, const std::string& core, const Span& span) {
-  const auto call = OpRegistry::GetInstance().Create(op, {},
-                                                     {{"src_pipe", static_cast<int>(pipes.first)},
-                                                      {"dst_pipe", static_cast<int>(pipes.second)},
-                                                      {"event_id", id},
-                                                      {"core_type", core}},
-                                                     span);
-  return std::make_shared<EvalStmt>(call, span);
-}
-
 void AppendSeam(std::vector<StmtPtr>& stmts, const std::vector<SyncDirection>& commands,
-                const PeerWorkSeamIds& ids, FunctionType type, const Span& span) {
-  const std::string core = type == FunctionType::AIV ? "aiv" : "aic";
+                const PeerWorkSeamIds& ids, FunctionType core, const Span& span) {
+  const auto append = [&](replay::StepKind kind, SyncDirection direction, int id) {
+    const auto command = PhysicalSyncCommandCall({kind, direction, id}, core, span);
+    stmts.push_back(std::make_shared<EvalStmt>(command, span));
+  };
   for (const auto& direction : commands) {
-    const auto [source, target] = direction;
-    if (source != target) {
-      stmts.push_back(MakeFlag("system.set_flag", direction, ids.at(direction), core, span));
-      stmts.push_back(MakeFlag("system.wait_flag", direction, ids.at(direction), core, span));
+    if (direction.first == direction.second) {
+      append(replay::StepKind::Barrier, direction, 0);
     } else {
-      const auto op = RequireLocalSyncBarrier(source, type);
-      INTERNAL_CHECK(op) << "Peer work-item seam must not request an explicit scalar barrier";
-      const auto call = OpRegistry::GetInstance().Create(op, {}, {{"core_type", core}}, span);
-      stmts.push_back(std::make_shared<EvalStmt>(call, span));
+      const int id = ids.at(direction);
+      append(replay::StepKind::Set, direction, id);
+      append(replay::StepKind::Wait, direction, id);
     }
   }
 }

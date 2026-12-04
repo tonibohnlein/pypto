@@ -31,6 +31,11 @@ struct Step {
   StepKind kind;
   SyncDirection direction;
   int id = 0;
+
+  bool operator==(const Step& other) const {
+    return kind == other.kind && direction == other.direction && id == other.id;
+  }
+  bool operator!=(const Step& other) const { return !(*this == other); }
 };
 
 inline void IncludeRanks(Ranks& dst, const Ranks& src) {

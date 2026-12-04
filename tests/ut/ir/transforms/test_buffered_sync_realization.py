@@ -86,11 +86,12 @@ def test_shared_reset_retains_mathematics_when_barrier_export_is_unavailable():
     assert retained.export_scoped_demands() is not None
     # Original-frame mathematics is now available. This target still lacks a
     # qualified same-pipe DMA barrier; an analysis refusal would hide that fact.
-    with pytest.raises(ValueError, match="Scoped same-pipe barrier mechanism is unavailable"):
+    reason = "Unavailable same-pipe barrier mechanism"
+    with pytest.raises(ValueError, match=reason):
         retained.realize_physical("a2a3", list(range(6)))
     delegated = apply_hybrid([function])[function.name]
     assert not dict(delegated.attrs)[PYPTO_AUTOSYNC_ATTR]
-    assert dict(delegated.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
+    assert reason in dict(delegated.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
     ir.assert_structural_equal(function.body, delegated.body)
 
 
