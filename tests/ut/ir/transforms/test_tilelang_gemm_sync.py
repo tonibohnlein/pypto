@@ -1697,26 +1697,29 @@ def test_tilelang_lookahead_acquires_only_previous_output_at_first_overwrite(com
         )
 
 
-# M1 counts are static. A remaining entry pair still counts when scheduled
-# only on recurring visits.
+# Child discovery runs on the standalone leaf. The four modes run on the
+# original JIT module, where AutoSync can use its launch and GM evidence.
+# M1 flag counts are static, including pairs used only on recurring visits.
 JIT_SUITE_SPECS: tuple[tuple[str, Any, list[tuple[tuple[int, ...], torch.dtype]], dict[str, Any]], ...] = (
     (
         "tilelang_gemm_2tile",
         jit_tilelang_gemm_2tile,
         [((256, 4096), torch.float16), ((4096, 256), torch.float16), ((256, 256), torch.float16)],
-        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (16, 16)},
+        # The one-worker launch and disjoint input roots admit the exact
+        # read-only projection in M2/M3.
+        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (16, 16)},
     ),
     (
         "tilelang_gemm_grid",
         jit_tilelang_gemm_grid,
         [((1024, 1024), torch.float16)] * 3,
-        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (17, 17)},
+        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (16, 16)},
     ),
     (
         "tilelang_persistent_gemm",
         jit_tilelang_persistent_gemm,
         [((8192, 8192), torch.float16), ((8192, 1024), torch.float16), ((8192, 1024), torch.float16)],
-        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (17, 17)},
+        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (16, 16)},
     ),
     (
         "tilelang_wave_guarded_gemm",
@@ -1780,21 +1783,39 @@ JIT_SUITE_SPECS: tuple[tuple[str, Any, list[tuple[tuple[int, ...], torch.dtype]]
             ((256, 512), torch.float16),
             ((256, 512), torch.float16),
         ],
-        {"m1_children": 2, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 5, "m1_sw": (34, 34)},
+        # One child exports on its own. The eight-worker call supplies the
+        # iteration bounds for whole-leaf geometry in every AutoSync mode.
+        {
+            "m1_children": 1,
+            "m1_retained": None,
+            "m2_route": "whole-exact",
+            "m3_owned": True,
+            "m1_max_ids": 8,
+            "m1_sw": (31, 31),
+        },
     ),
     (
         "tilelang_tail_k_gemm",
         jit_tilelang_tail_k_gemm,
         [((256, 1088), torch.float16), ((1088, 512), torch.float16), ((256, 512), torch.float16)],
-        # The retained child allocates (MTE2, MTE1) IDs {5, 6} for tail L1
-        # loads. The parent's handoff query removes five redundant entry pairs.
-        {"m1_children": 1, "m2_route": "whole-exact", "m3_owned": True, "m1_max_ids": 7, "m1_sw": (19, 19)},
+        # The caller bounds each worker to one output tile. The exact
+        # whole-leaf route covers both the main reduction and the tail.
+        {
+            "m1_children": 1,
+            "m1_retained": None,
+            "m2_route": "whole-exact",
+            "m3_owned": True,
+            "m1_max_ids": 6,
+            "m1_sw": (18, 18),
+        },
     ),
     (
         "tilelang_splitk_gemm",
         jit_tilelang_splitk_gemm,
         [((512, 4096), torch.float16), ((4096, 512), torch.float16), ((512, 512), torch.float32)],
-        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (17, 17)},
+        # Atomic accumulation still needs the regional route because the
+        # launch does not give each output tile one complete write family.
+        {"m1_children": 1, "m2_route": "prefix", "m3_owned": False, "m1_max_ids": 5, "m1_sw": (16, 16)},
     ),
 )
 
@@ -1839,6 +1860,8 @@ def test_tilelang_jit_gemm_suite_across_four_modes(
         if mode_name == "M3_exact_disjoint" and not spec["m3_owned"]:
             assert owned is False
             assert "autosync_fallback_reason" in fn.attrs
+            if name == "tilelang_splitk_gemm":
+                assert "requires one complete write family" in fn.attrs["autosync_fallback_reason"]
             continue
 
         assert owned is True
@@ -1852,6 +1875,8 @@ def test_tilelang_jit_gemm_suite_across_four_modes(
             assert fn.attrs.get("autosync_retained_child_count") == expected_children
             assert (metrics["set_flag"], metrics["wait_flag"]) == spec["m1_sw"]
             assert metrics["event_id_count"] <= spec["m1_max_ids"]
+            if expected_children is None:
+                assert metrics["bar_local"] == 0
         elif spec["m2_route"] == "whole-exact":
             assert fn.attrs.get("autosync_retained_child_count") is None
             assert metrics["bar_local"] == 0
@@ -1872,6 +1897,36 @@ def test_tilelang_jit_gemm_suite_across_four_modes(
                 payload_divisions, guard_sites = phase_limits[name]
                 assert pto_text.count("arith.floordivsi") == payload_divisions
                 assert pto_text.count("scf.if") <= guard_sites
+
+
+@pytest.mark.parametrize("caller", ["standalone", "aliased"])
+def test_tilelang_grid_exact_plan_requires_launch_and_isolation_evidence(caller):
+    program = lower_jit(jit_tilelang_gemm_grid, [((1024, 1024), torch.float16)] * 3)
+    worker = aic_function(program)
+    if caller == "standalone":
+        program = ir.Program([worker], "GridWithoutCaller", worker.span)
+        refusal = "Launch coordinate has no established caller range"
+    else:
+
+        class AliasInputAndOutput(ir.IRMutator):
+            def visit_call(self, op: ir.Call) -> ir.Expr:
+                if not isinstance(op.op, ir.GlobalVar) or op.op.name != worker.name:
+                    return super().visit_call(op)
+                # At this boundary the worker takes (c, a, b). Forward c
+                # as both output and input while preserving launch metadata.
+                assert worker.param_directions[:2] == [ir.ParamDirection.Out, ir.ParamDirection.In]
+                output, _, rhs = op.args
+                return ir.Call(op.op, [output, output, rhs], op.kwargs, op.attrs, op.type, op.span)
+
+        program = AliasInputAndOutput().visit_program(program)
+        refusal = "External output ownership requires one complete write family"
+
+    realized, staged = run_mode(program, enable_sync=True, policy="exact", disjoint_gm=True)
+    result = aic_function(realized)
+    assert staged is None
+    assert result.attrs[PYPTO_AUTOSYNC_ATTR] is False
+    assert refusal in result.attrs["autosync_fallback_reason"]
+    ir.assert_structural_equal(result.body, worker.body, enable_auto_mapping=True)
 
 
 def test_tilelang_compact_closed_commands_and_physical_oracles():

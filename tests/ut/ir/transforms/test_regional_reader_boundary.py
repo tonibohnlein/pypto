@@ -27,7 +27,16 @@ OPTIONS = dict(enable_pypto_autosync=True, autosync_policy="conservative_prefix"
 
 
 def family(
-    *, incoming_arm=True, alias=False, unsupported=False, gm_conflict=False, sibling=False, two_readers=False
+    *,
+    incoming_arm=True,
+    alias=False,
+    unsupported=False,
+    gm_conflict=False,
+    sibling=False,
+    two_readers=False,
+    conditional_reader=None,
+    extra_outer_at=None,
+    extra_reads_slot=False,
 ):
     original = fixture((0, 128, 0 if alias else 64))
     span = original.span
@@ -75,7 +84,12 @@ def family(
         # follows them on either arm and continues across the child exit.
         independent = payload("buffer.abs", [y, y])
         alternative = payload("buffer.abs", [y, y])
-        guarded = ir.IfStmt(condition, ir.SeqStmts([first, last, independent], span), alternative, [], span)
+        readers = [first, last]
+        if conditional_reader == "overlap":
+            readers[1] = when(incoming, last)
+        elif conditional_reader == "disjoint":
+            readers.append(when(incoming, payload("buffer.abs", [y, y])))
+        guarded = ir.IfStmt(condition, ir.SeqStmts([*readers, independent], span), alternative, [], span)
         first = payload("buffer.abs", [x, z])
         tail = payload("buffer.abs", [y, y])
     else:
@@ -85,7 +99,15 @@ def family(
     body = [*definitions, load_x]
     if gm_conflict or two_readers:
         body.append(load_y)
-    body.append(loop(outer, repeat, [*([when(incoming, first)] if incoming_arm else []), child, overwrite]))
+    parent = [*([when(incoming, first)] if incoming_arm else []), child, overwrite]
+    if extra_outer_at is not None:
+        extra = (
+            payload("buffer.abs", [x, z])
+            if extra_reads_slot
+            else payload("buffer.full", [ir.ConstFloat(3.0, ir.DataType.FP32, span), y])
+        )
+        parent.insert(extra_outer_at, extra)
+    body.append(loop(outer, repeat, parent))
     if sibling:
         sibling_iv = ir.Var("sibling", ir.ScalarType(index), span)
         sibling_work = payload("buffer.full", [ir.ConstFloat(2.0, ir.DataType.FP32, span), y])
@@ -393,6 +415,90 @@ def test_peer_and_ordinary_select_the_same_nested_reader_prefix():
         assert [cut for _, cut in peer_trace.authored] == [0, 0]
         if repeats > 2 and enabled:
             assert standalone.reuses and peer_trace.reuses
+
+
+@pytest.mark.parametrize("outer_cut", range(4))
+def test_disjoint_fourth_payload_leaves_the_same_reader_capture_in_both_entrypoints(outer_cut):
+    original = family(extra_outer_at=outer_cut)
+    staged, lowered, ordinary, report = compile_family(original)
+    assert report["attempts"][-1]["candidate"] == "regional last reader", report["attempts"]
+    assert staged.attrs["autosync_regional_reader_boundary"]
+    ir.assert_structural_equal(lowered, ordinary)
+    peer = _mixed_reader_program(original)
+    with passes.PassContext([], enable_buffer_ir=True, memory_planner=passes.MemoryPlanner.PYPTO, **OPTIONS):
+        owned = passes.realize_sync()(peer)
+    mixed = owned.get_function("vec")
+    assert mixed.attrs["autosync_realization_order"] == "regional_last_reader", mixed.attrs
+
+    for repeats, enabled, incoming in [
+        (0, True, True),
+        (1, True, True),
+        (2, True, False),
+        (5, False, True),
+        (6, True, True),
+    ]:
+        left = replay(original, ordinary, {3: repeats, 4: enabled, 5: incoming})
+        right = replay(peer.get_function("vec"), mixed, {5: repeats, 6: enabled, 7: incoming})
+        assert {(a, b) for a, b in left.order if a[0] == b[0] == "payload"} == {
+            (a, b) for a, b in right.order if a[0] == b[0] == "payload"
+        }
+        assert [cut for _, cut in right.authored] == [0, 0]
+
+
+def test_fourth_payload_reading_the_slot_keeps_its_required_completion():
+    original = family(extra_outer_at=2, extra_reads_slot=True)
+    staged, _, ordinary, report = compile_family(original)
+    assert "autosync_regional_reader_boundary" not in staged.attrs
+    assert all(row["candidate"] != "regional last reader" for row in report["attempts"])
+    peer = _mixed_reader_program(original)
+    with passes.PassContext([], enable_buffer_ir=True, memory_planner=passes.MemoryPlanner.PYPTO, **OPTIONS):
+        owned = passes.realize_sync()(peer)
+    mixed = owned.get_function("vec")
+    assert mixed.attrs["autosync_realization_order"] != "regional_last_reader"
+    traces = (
+        replay(original, ordinary, {3: 2, 4: True, 5: False}),
+        replay(peer.get_function("vec"), mixed, {5: 2, 6: True, 7: False}),
+    )
+    for trace in traces:
+        overwrite = len(trace.payloads) - 1
+        assert trace.payloads[overwrite - 1][2] & trace.payloads[overwrite][3]
+        assert (("payload", overwrite - 1, "C"), ("payload", overwrite, "I")) in trace.order
+
+
+@pytest.mark.parametrize("conditional_reader", ["overlap", "disjoint"])
+def test_taken_reader_joins_with_an_optional_second_read(conditional_reader):
+    original = family(incoming_arm=False, two_readers=True, conditional_reader=conditional_reader)
+    staged, lowered, ordinary, report = compile_family(original)
+    assert report["attempts"][-1]["candidate"] == "regional last reader", report["attempts"]
+    assert staged.attrs["autosync_regional_reader_boundary"]
+    ir.assert_structural_equal(lowered, ordinary)
+    peer = _mixed_reader_program(original)
+    with passes.PassContext([], enable_buffer_ir=True, memory_planner=passes.MemoryPlanner.PYPTO, **OPTIONS):
+        owned = passes.realize_sync()(peer)
+    mixed = owned.get_function("vec")
+    assert mixed.attrs["autosync_realization_order"] == "regional_last_reader", mixed.attrs
+    for repeats, enabled, incoming in [
+        (0, True, True),
+        (1, True, True),
+        (2, True, False),
+        (3, True, True),
+        (6, True, True),
+        (6, False, False),
+    ]:
+        trace = replay(original, ordinary, {3: repeats, 4: enabled, 5: incoming})
+        other = replay(peer.get_function("vec"), mixed, {5: repeats, 6: enabled, 7: incoming})
+        assert {(a, b) for a, b in trace.order if a[0] == b[0] == "payload"} == {
+            (a, b) for a, b in other.order if a[0] == b[0] == "payload"
+        }
+        for a, b in combinations(range(len(trace.payloads)), 2):
+            _, apipe, reads, writes = trace.payloads[a]
+            _, bpipe, _, overwritten = trace.payloads[b]
+            if (apipe, bpipe) == (ir.PipeType.V, ir.PipeType.MTE2) and reads and overwritten:
+                if reads.isdisjoint(overwritten) and writes.isdisjoint(overwritten):
+                    # The last independent issue before the overwrite stays
+                    # outside the prefix, even on a path taking the extra arm.
+                    if a + 1 == b:
+                        assert (("payload", a, "C"), ("payload", b, "I")) not in trace.order
 
 
 @pytest.mark.parametrize("reason", ["alias", "unsupported", "gm_conflict"])

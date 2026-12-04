@@ -66,7 +66,6 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/ir/transforms/utils/logical_sync_invocation_attrs.h"
 
 namespace nb = nanobind;
 
@@ -213,7 +212,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       //   - kAttrArgDirections             -> vector<ArgDirection>
       //   - kAttrArgDirectionOverrides     -> vector<int32_t>
       //   - kSimtBlockDimsAttr            -> vector<int32_t> (derived helper metadata)
-      //   - staged synchronization GM attributes -> vector<int32_t> (formal positions)
+      //   - staged synchronization GM and Buffer step attributes -> vector<int32_t> (formal positions)
       //   - kAttrManualDepEdges /
       //     kAttrCompilerManualDepEdges /
       //     kAttrArgDirOverrideVars /
@@ -223,7 +222,8 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       // instead of raising at parse time.
       auto seq = nb::cast<nb::sequence>(item.second);
       if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr ||
-          key == kAttrAutosyncRequiredGmIsolation || key == kAttrAutosyncRequiredCachedReads) {
+          key == kAttrAutosyncRequiredGmIsolation || key == kAttrAutosyncRequiredCachedReads ||
+          key == kAttrBufferPositiveStepParameters) {
         std::vector<int32_t> idxs;
         for (auto elem : seq) {
           if (nb::isinstance<nb::bool_>(elem) || !nb::isinstance<nb::int_>(elem)) {
@@ -329,8 +329,9 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
                 "Unsupported list element type for key: " + key +
                 ". A list-valued attr under an arbitrary key may hold Var (a reference) or "
                 "ArgDirection. Integer lists are accepted only for the reserved keys '" +
-                std::string(kAttrArgDirectionOverrides) + "', '" + kSimtBlockDimsAttr + "', and '" +
-                kAttrAutosyncRequiredGmIsolation + "', '" + kAttrAutosyncRequiredCachedReads + "'.");
+                std::string(kAttrArgDirectionOverrides) + "', '" + kSimtBlockDimsAttr + "', '" +
+                kAttrAutosyncRequiredGmIsolation + "', '" + kAttrAutosyncRequiredCachedReads + "', and '" +
+                kAttrBufferPositiveStepParameters + "'.");
           }
           dirs.push_back(nb::cast<ArgDirection>(elem));
         }

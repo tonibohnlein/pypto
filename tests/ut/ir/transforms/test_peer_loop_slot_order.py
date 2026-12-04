@@ -39,8 +39,8 @@ from .test_finite_sync_analysis import closure
 class MatSlotCommands(ClosedCommands):
     """The native receive cursor advances once per executed pop, including loop visits."""
 
-    def __init__(self, fn, depth, *, drop_releases=False, core=0, workers=1):
-        super().__init__(fn, {}, range(8))
+    def __init__(self, fn, depth, *, drop_releases=False, core=0, workers=1, tensor_bases=None):
+        super().__init__(fn, {}, range(8), tensor_bases=tensor_bases)
         self.env.update({param: 0 for param in fn.params})
         self.coordinates = {
             opname(f"{stage}.{op}"): result
@@ -1037,3 +1037,128 @@ def test_peer_finite_and_structured_routes_order_the_same_moving_matrix_bytes():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _peer_fix_row_stripes(mode, structured):
+    cols = 256 if mode == "oversize" else 16
+    width = 32 if mode == "partial-columns" else cols
+    # The two quotient terms are the same SSA definition. They cancel in the
+    # ordinary base and survive in the recurring-write control.
+    base = "group * 64" if mode == "repeat" else "group * 128 + (work - group * 2) * 64"
+    tail = {"same-tail": 32, "revisit": 0, "cross-item": 64}.get(mode, 48)
+    final_store = f"pl.store(total, [base + {tail}, 0], out)"
+    if structured:
+        final_store = f"if work % 2 == 0:\n                {final_store}"
+    return pl.parse_program(f"""
+@pl.program
+class StoreRows:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, x: pl.Tensor[[16, {cols}], pl.FP16], out: pl.Out[pl.Tensor[[320, {width}], pl.FP32]]):
+        fifo = pl.reserve_buffer(name="inbox", size=2048, base=0)
+        pl.aic_initialize_pipe(pl.const(0, pl.INT32), fifo, dir_mask=2, slot_size=1024, slot_num=2)
+        matrix = pl.load(x, [0, 0], [16, {cols}], target_memory=pl.Mem.Mat)
+        right = pl.move(matrix, target_memory=pl.Mem.Right)
+        packet: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
+        left = pl.move(packet, target_memory=pl.Mem.Left)
+        pl.tfree_to_aiv(packet)
+        total = pl.matmul(left, right)
+        workers = pl.tile.get_block_num()
+        for work in pl.range(pl.tile.get_block_idx(), 4, workers):
+            group = work // 2
+            base = {base}
+            for lane in pl.range(2):
+                pl.store(total, [base + lane * 16, 0], out)
+            pl.store(total, [base + 32, 0], out)
+            {final_store}
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, x: pl.Tensor[[16, {cols}], pl.FP16]):
+        peer = pl.import_peer_buffer(name="inbox", peer_func="cube")
+        pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=1024, slot_num=2)
+        tile = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        pl.tpush_to_aic(tile, split=0)
+
+    @pl.function(type=pl.FunctionType.Group)
+    def unit(self, x: pl.Tensor[[16, {cols}], pl.FP16], out: pl.Out[pl.Tensor[[320, {width}], pl.FP32]]):
+        self.vector(x)
+        self.cube(x, out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[16, {cols}], pl.FP16]) -> pl.Tensor[[320, {width}], pl.FP32]:
+        out = pl.create_tensor([320, {width}], dtype=pl.FP32)
+        self.unit(x, out)
+        return out
+""")
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    ("mode", "structured"),
+    [
+        ("disjoint", False),
+        ("same-tail", False),
+        ("revisit", False),
+        ("repeat", False),
+        ("partial-columns", False),
+        ("oversize", False),
+        ("cross-item", False),
+        ("disjoint", True),
+        ("revisit", True),
+    ],
+)
+def test_peer_fix_store_orders_original_rows_at_child_and_item_boundaries(mode, structured):
+    snapshots = []
+
+    def capture(transform, program):
+        if transform.get_name() == "RealizeSync":
+            snapshots.append(program)
+
+    with passes.PassContext(
+        [passes.CallbackInstrument(before_pass=capture)],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=True,
+    ):
+        output = PassManager(ir.OptimizationStrategy.Default).run_passes(
+            _peer_fix_row_stripes(mode, structured)
+        )
+    (original,) = snapshots
+    assert output["cube"].attrs.get(PYPTO_AUTOSYNC_ATTR), output["cube"].attrs
+    assert output["vector"].attrs[AUTOSYNC_WHOLE_MODULE_ATTR]
+    assert (AUTOSYNC_ANALYSIS_POLICY_ATTR in output["cube"].attrs) == structured
+
+    for core, workers, visits in [(0, 1, 4), (1, 2, 2), (4, 5, 0)]:
+        parameters = dict(core=core, workers=workers, tensor_bases={0: 0, 1: 1 << 20})
+        before = MatSlotCommands(original["cube"], 2, **parameters)
+        after = MatSlotCommands(output["cube"], 2, **parameters)
+        before.run()
+        order = after.run()
+        assert [call.op.name for call in before.calls] == [call.op.name for call in after.calls]
+        assert before.buffer_accesses == after.buffer_accesses
+        assert all(edge in order for edge in after.order_checks + after.local_checks + after.gm_checks)
+        stores = [i for i, call in enumerate(after.calls) if call.op.name == opname("buffer.store")]
+        final_visits = sum((not structured or work % 2 == 0) for work in range(core, 4, workers))
+        assert len(stores) == 3 * visits + final_visits
+        if not visits:
+            continue
+        if mode == "disjoint":
+            assert not after.gm_checks
+            assert all(
+                (("done", first), ("issue", second)) not in order for first, second in zip(stores, stores[1:])
+            )
+        elif mode in ("partial-columns", "oversize"):
+            assert not after.gm_checks
+            assert (("done", stores[0]), ("issue", stores[1])) in order
+        elif mode == "repeat":
+            if workers == 1:
+                assert (("done", stores[0]), ("issue", stores[4])) in after.gm_checks
+        elif mode == "cross-item":
+            if workers == 1:
+                assert (("done", stores[3]), ("issue", stores[4])) in after.gm_checks
+        elif final_visits:
+            prior = stores[2] if mode == "same-tail" else stores[0]
+            assert (("done", prior), ("issue", stores[3])) in after.gm_checks
+        else:
+            assert not after.gm_checks

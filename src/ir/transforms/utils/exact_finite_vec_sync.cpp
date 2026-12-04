@@ -1143,6 +1143,8 @@ void AnalyzeCase(ExactFiniteVecCase& activation, const RegionInventory& inventor
     index.Record(access(b), b);
     for (size_t p = 0; p < kPipeCount; ++p) {
       const auto mandatory = predecessors[0][p], possible = predecessors[1][p];
+      CHECK_SPAN(mandatory <= possible, trace[b].cut->span_)
+          << "Mandatory physical predecessor falls outside the possible conflict frontier";
       if (mandatory) lower.prerequisites.emplace_back(mandatory - 1, b);
       if (possible > mandatory) uncertain.emplace_back(possible - 1, b);
     }

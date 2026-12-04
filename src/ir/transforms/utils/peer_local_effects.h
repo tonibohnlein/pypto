@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -32,12 +33,16 @@ class Backend;
 
 namespace pypto::ir::sync {
 
+struct GmTransferFootprint;
+
 struct PeerLocalWorkLoop {
   ForStmtPtr original;
   // Half-open segment range comprising one execution of the original body.
   size_t first, end;
   // Each receive domain advances by this many pops per work item, modulo its depth.
   std::map<size_t, int64_t> ring_advance;
+  // Every effect in these domains stays within this original item's stripe.
+  std::set<size_t> disjoint_gm_stripes;
 };
 
 // One lexical region delimited by an authored hard MIX SYNCALL, which
@@ -50,6 +55,7 @@ struct PeerLocalRegion {
 // Sparse bindings into the immutable finite lane's segment/site/access lists.
 struct PeerGmAccess {
   size_t segment, site, access, formal;
+  std::shared_ptr<const GmTransferFootprint> footprint;
 };
 
 struct PeerLocalLane {

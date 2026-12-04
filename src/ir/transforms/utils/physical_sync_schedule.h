@@ -102,10 +102,20 @@ FunctionPtr ApplyDeferredPayloadFlagFolds(const FunctionPtr& function, const std
 // contributing flags must agree on the directional merge before any ID changes.
 FunctionPtr PreferFixedScheduleEncoding(const FunctionPtr& logical, const FunctionPtr& physical,
                                         const std::string& target, std::pair<int64_t, int64_t> blocks,
-                                        const std::vector<PhysicalSyncRealization*>& cases);
+                                        const std::vector<PhysicalSyncRealization*>& cases,
+                                        const SyncParameterBounds& parameters);
 FunctionPtr FoldFixedScheduleBranches(const FunctionPtr& function, const std::string& target,
                                      std::optional<std::pair<int64_t, int64_t>> blocks,
-                                     std::vector<SyncEventMerge>* choices = nullptr);
+                                     std::vector<SyncEventMerge>* choices = nullptr,
+                                     const SyncParameterBounds& parameters = {});
+// The incumbent already owns the dependence and event-consumption proof.
+// Verify that the new body implements the same command lists at its cuts.
+// Only allocation-certified merges may be passed here.
+bool VerifyFixedScheduleEncoding(const FunctionPtr& incumbent, const FunctionPtr& candidate,
+                                 const std::string& target, const SyncParameterBounds& parameters,
+                                 const std::vector<SyncEventMerge>& merges = {},
+                                 const SyncNativeReservations& reservations = {},
+                                 std::optional<std::pair<int64_t, int64_t>> blocks = std::nullopt);
 ExprPtr InvocationGroupGuard(const ExprPtr& block, std::pair<int64_t, int64_t> domain,
                              const Intervals& intervals, const Span& span);
 std::vector<InvocationScheduleGroup> GroupInvocationSchedules(

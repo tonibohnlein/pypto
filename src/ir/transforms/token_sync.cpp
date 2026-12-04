@@ -25,6 +25,7 @@
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/mutator.h"
@@ -40,7 +41,6 @@
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
-#include "src/ir/transforms/utils/logical_sync_invocation_attrs.h"
 #include "src/ir/transforms/utils/ordinary_sync.h"
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
@@ -252,7 +252,7 @@ void CheckWholeModuleScope(const ProgramPtr& program) {
   for (const auto& [global, function] : program->functions_) {
     const auto type = function->func_type_;
     if (type == FunctionType::Orchestration || type == FunctionType::Graph || type == FunctionType::Group ||
-        type == FunctionType::Spmd)
+        type == FunctionType::Spmd || sync::IsHostOrchestrator(function))
       continue;
     CHECK_SPAN(IsOwnedLeaf(function) && function->ir_stage_ == FunctionIRStage::Buffer, function->span_)
         << "Whole-module synchronization ownership requires qualified local Buffer AIC/AIV leaves; "
@@ -405,7 +405,8 @@ class OrdinarySyncDriver {
   OrdinarySyncDriver(const PassContext& context, OrdinarySyncEvidence evidence, bool bind_physical,
                      bool require_whole_module, std::optional<std::vector<int>> eligible_ids,
                      const sync::SyncNativeReservations& native_reservations = {},
-                     bool exact_region = false)
+                     bool exact_region = false,
+                     std::optional<bool> audit_regional_workspace = std::nullopt)
       : context_(context),
         evidence_(evidence),
         target_(context.GetBackendHandler()->GetPtoTargetArch()),
@@ -414,7 +415,8 @@ class OrdinarySyncDriver {
         require_whole_module_(require_whole_module),
         eligible_ids_(std::move(eligible_ids)),
         native_reservations_(native_reservations),
-        exact_region_(exact_region) {}
+        exact_region_(exact_region),
+        audit_regional_workspace_(audit_regional_workspace) {}
 
   OrdinarySyncReport Run(const FunctionPtr& original, const sync::GmAliasPartition* local_gm = nullptr) {
     const auto owner = ElideDominatedValidityGuards(original);
@@ -432,7 +434,9 @@ class OrdinarySyncDriver {
 
     FunctionPtr workspace;
     try {
-      if (!exact_region_) workspace = sync::SelectRowBroadcastWorkspace(owner, *context_.GetBackend());
+      if (!exact_region_ && audit_regional_workspace_.value_or(true)) {
+        workspace = sync::SelectRowBroadcastWorkspace(owner, *context_.GetBackend());
+      }
     } catch (const pypto::ValueError& error) {
       Refuse(Begin("row broadcast workspace"), error);
     }
@@ -440,9 +444,12 @@ class OrdinarySyncDriver {
       workspace_ = true;
       TryOwner(workspace);
     }
-    if (!report_.function) {
+    if (!report_.function && !audit_regional_workspace_.value_or(false)) {
       workspace_ = false;
       TryOwner(owner);
+    }
+    if (audit_regional_workspace_.value_or(false) && !workspace && report_.attempts.empty()) {
+      Begin("row broadcast workspace").reason = "No qualified row broadcast workspace for this owner";
     }
 
     const auto* refusal = report_.FirstRefusal();
@@ -507,6 +514,10 @@ class OrdinarySyncDriver {
 
   void TryOwner(const FunctionPtr& owner) {
     stop_owner_ = false;
+    if (audit_regional_workspace_) {
+      TryRegional(owner);
+      return;
+    }
     const auto exact_owner = BindLaunchCount(owner, evidence_.launch_count);
     if (TryExact(exact_owner, sync::SyncExternalPolicy::Geometry, exact_owner != owner) || stop_owner_) {
       return;
@@ -665,11 +676,12 @@ class OrdinarySyncDriver {
     if (!TryExport(baseline, [&] { return sync::InsertConservativePrefixes(*analysis); })) {
       return false;
     }
-    const auto logical = baseline.logical;
-    report_.attempts.pop_back();
     const auto required = InvocationRequirements(owner, multiples, evidence_.parameters, evidence_.blocks);
     const auto& isolated = gm_partition_.IsolatedFormals();
     const auto geometry = sync::SyncExternalPolicy::Geometry;
+    if (audit_regional_workspace_) return UseExport(baseline, geometry, isolated, required);
+    const auto logical = baseline.logical;
+    report_.attempts.pop_back();
     if (analysis->ReaderBoundary().status == sync::RegionalReaderBoundary::Status::LastReader) {
       auto& attempt = Begin("regional last reader");
       if (TryExport(attempt, [&] { return sync::InsertConservativePrefixes(*analysis, {}, false, true); }) &&
@@ -811,6 +823,7 @@ class OrdinarySyncDriver {
   std::optional<std::vector<int>> eligible_ids_;
   sync::SyncNativeReservations native_reservations_;
   bool exact_region_;
+  const std::optional<bool> audit_regional_workspace_;
   sync::GmAliasPartition gm_partition_;
   OrdinarySyncReport report_;
   bool workspace_ = false;
@@ -820,10 +833,13 @@ class OrdinarySyncDriver {
 
 OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::string& function_name,
                                      bool bind_physical,
-                                     const std::optional<std::vector<int>>& eligible_ids) {
+                                     const std::optional<std::vector<int>>& eligible_ids,
+                                     std::optional<bool> regional_prefixes_with_workspace) {
   const auto* context = PassContext::Current();
   CHECK(context) << "Ordinary synchronization audit requires an active pass context";
   CHECK(program) << "Ordinary synchronization audit requires a program";
+  CHECK(!regional_prefixes_with_workspace || bind_physical)
+      << "Regional-prefix comparison requires full physical binding";
   const auto function = program->GetFunction(function_name);
   CHECK(function) << "No function named " << function_name;
   CHECK_SPAN(IsOwnedLeaf(function) && function->ir_stage_ == FunctionIRStage::Buffer &&
@@ -841,7 +857,8 @@ OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::strin
   const OrdinarySyncEvidence facts{invocation.parameters[function_name], blocks,
                                    FixedLaunchCount(invocation, function_name), gm,
                                    GmRowCoverage(invocation, function_name)};
-  return OrdinarySyncDriver(*context, facts, bind_physical, false, eligible_ids).Run(function);
+  return OrdinarySyncDriver(*context, facts, bind_physical, false, eligible_ids, {}, false,
+                            regional_prefixes_with_workspace).Run(function);
 }
 
 std::vector<std::shared_ptr<const sync::NativeSyncChild>> PrepareNativeSyncChildren(

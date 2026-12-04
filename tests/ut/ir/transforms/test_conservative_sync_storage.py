@@ -800,6 +800,42 @@ def test_pitched_transfer_congruence_controls_emitted_store_order(column_delta, 
         assert ((("payload", first, "C"), ("payload", first + 1, "I")) in order) == conflict
 
 
+@pytest.mark.parametrize("revisit", [False, True])
+def test_ordinary_fix_rows_preserve_only_conflicting_store_completion(revisit):
+    last = 0 if revisit else 32
+    program = pl.parse_program(f"""
+@pl.program
+class OrdinaryRows:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, src: pl.Tensor[[16, 16], pl.FP16], out: pl.Out[pl.Tensor[[144, 16], pl.FP32]]):
+        matrix = pl.load(src, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(matrix, target_memory=pl.Mem.Left)
+        right = pl.move(matrix, target_memory=pl.Mem.Right)
+        total = pl.matmul(left, right)
+        for work in pl.range(3):
+            half = work // 2
+            base = half * 96 + (work - half * 2) * 48
+            pl.store(total, [base, 0], out)
+            pl.store(total, [base + 16, 0], out)
+            pl.store(total, [base + {last}, 0], out)
+""")
+
+    # Explicitly exercise the ordinary conservative consumer on the same
+    # placed source, even when the ordinary driver can select an exact plan.
+    original, _ = _compile_matrix_fixture(program)
+    with passes.PassContext([], autosync_disjoint_gm=False):
+        physical = lower(testing.insert_conservative_prefixes(original))
+    calls, order = _replay_matrix_commands(original, physical)
+    stores = [i for i, (call, *_) in enumerate(calls) if call.op.name == opname("buffer.store")]
+    assert len(stores) == 9
+    for at in range(0, len(stores), 3):
+        first, middle, last = stores[at : at + 3]
+        assert (("payload", first, "C"), ("payload", middle, "I")) not in order
+        assert ((("payload", first, "C"), ("payload", last, "I")) in order) == revisit
+        if at + 3 < len(stores):
+            assert (("payload", last, "C"), ("payload", stores[at + 3], "I")) not in order
+
+
 def test_unrepresentable_nested_gm_congruence_preserves_overlapping_store_order():
     original = paired_gm_stores(0, nested_moduli=(4_000_000_001, 4_000_000_003))
     with passes.PassContext([], autosync_disjoint_gm=False):

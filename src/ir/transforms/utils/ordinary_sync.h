@@ -46,7 +46,8 @@ struct OrdinarySyncReport {
 // Runs the ordinary-leaf driver with the current context and Program evidence.
 // The optional palette permits resource refusals to be audited in isolation.
 OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::string& function_name,
-                                     bool bind_physical, const std::optional<std::vector<int>>& eligible_ids);
+                                     bool bind_physical, const std::optional<std::vector<int>>& eligible_ids,
+                                     std::optional<bool> regional_prefixes_with_workspace = std::nullopt);
 
 }  // namespace pypto::ir::pass
 

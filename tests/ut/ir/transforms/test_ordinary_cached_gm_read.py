@@ -271,6 +271,123 @@ def test_guarded_graph_origin_alternatives_and_rebinding(vector):
         assert not passes.realize_sync()(aliased)[owner.name].attrs[PYPTO_AUTOSYNC_ATTR]
 
 
+def _tuple_caller(owner, case):
+    template = _caller(owner, "fresh")
+    span = template.span
+    lhs, rhs, table = template.params
+    create, invoke, ret = template.body.stmts
+    condition = ir.Var("choose_output", ir.ScalarType(ir.DataType.BOOL), span)
+    aliased = ir.MakeTuple([table, table], span)
+    fresh = ir.MakeTuple([create.var, table], span)
+    pair = ir.Var("pair", fresh.type, span)
+    if case == "reassigned":
+        definitions = [
+            ir.AssignStmt(pair, aliased, span),
+            ir.IfStmt(condition, ir.AssignStmt(pair, fresh, span), None, [], span),
+        ]
+    else:
+        alternate = ir.YieldStmt([aliased], span)
+        if case == "fresh-join":
+            other = ir.Var("other_allocation", table.type, span)
+            alternate = ir.SeqStmts(
+                [
+                    ir.AssignStmt(other, create.value, span),
+                    ir.YieldStmt([ir.MakeTuple([other, table], span)], span),
+                ],
+                span,
+            )
+        definitions = [ir.IfStmt(condition, ir.YieldStmt([fresh], span), alternate, [pair], span)]
+    output, read = (ir.Var(name, table.type, span) for name in ("output", "read"))
+    call = ir.Call(ir.GlobalVar(owner.name), [lhs, rhs, output, read], invoke.value.type, span)
+    body = ir.SeqStmts(
+        [
+            create,
+            *definitions,
+            ir.AssignStmt(output, ir.TupleGetItemExpr(pair, 0, span), span),
+            ir.AssignStmt(read, ir.TupleGetItemExpr(pair, 1, span), span),
+            ir.AssignStmt(invoke.var, call, span),
+            ret,
+        ],
+        span,
+    )
+    caller = ir.Function(
+        "main",
+        [*template.params, condition],
+        template.return_types,
+        body,
+        span,
+        ir.FunctionType.Orchestration,
+    )
+    return ir.Program([owner, caller], "TupleCaller", span)
+
+
+@pytest.mark.parametrize("case", ["fresh-join", "aliased-join", "reassigned"])
+def test_tuple_origins_follow_reaching_definitions(case):
+    owner = _owner()
+    program = _tuple_caller(owner, case)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.SSAForm)
+    assert bool(passes.PropertyVerifierRegistry.verify(properties, program)) is (case == "reassigned")
+    with _context(False):
+        realized = passes.realize_sync()(program)
+        if case == "fresh-join":
+            _check_physical(realized, owner.name, whole_module=False)
+            logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+            _check_physical(passes.lower_sync(require_whole_module=True)(logical), owner.name)
+            with pytest.raises(ValueError, match="caller-proved GM separation|read-only alias evidence"):
+                passes.lower_sync()(_tuple_caller(logical[owner.name], "aliased-join"))
+        else:
+            out = realized[owner.name]
+            assert not out.attrs[PYPTO_AUTOSYNC_ATTR]
+            assert "invocation-wide read-only alias evidence" in out.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+def _opaque_actual_caller(owner, helper, order):
+    template = _caller(owner, "fresh")
+    span = template.span
+    lhs, rhs, table = template.params
+    create, invoke, ret = template.body.stmts
+    opaque = ir.Var("opaque", table.type, span)
+    argument = table if order == "before-allocation" else create.var
+    call_opaque = ir.Call(ir.GlobalVar(helper.name), [argument], opaque.type, span)
+    bind_opaque = ir.AssignStmt(opaque, call_opaque, span)
+    prefix = [bind_opaque, create] if order == "before-allocation" else [create, bind_opaque]
+    output = create.var
+    if order == "alias-of-earlier-allocation":
+        output = ir.Var("output_alias", output.type, span)
+        prefix.append(ir.AssignStmt(output, create.var, span))
+    launch = ir.Call(ir.GlobalVar(owner.name), [lhs, rhs, output, table, opaque], invoke.value.type, span)
+    body = ir.SeqStmts([*prefix, ir.AssignStmt(invoke.var, launch, span), ret], span)
+    return ir.Program([owner, helper, clone(template, body=body)], "PartialOrigins", span)
+
+
+def test_opaque_actual_preserves_only_the_later_fresh_allocation_fact():
+    base = _owner(vector=True)
+    span = base.span
+    tensor = base.params[-1].type
+    unused = ir.Var("unused_input", tensor, span)
+    owner = ir.Function(
+        base.name,
+        [*zip(base.params, base.param_directions, strict=True), unused],
+        base.return_types,
+        base.body,
+        span,
+        base.func_type,
+        ir_stage=base.ir_stage,
+    )
+    argument = ir.Var("arg", tensor, span)
+    helper = ir.Function("opaque_forward", [argument], [tensor], ir.ReturnStmt([argument], span), span)
+    with _context(True):
+        early = passes.insert_sync()(_opaque_actual_caller(owner, helper, "before-allocation"))
+        assert early[owner.name].attrs["autosync_required_isolated_gm_formals"] == [2]
+        _check_physical(passes.lower_sync()(early), owner.name, whole_module=False)
+        for order in ("after-allocation", "alias-of-earlier-allocation"):
+            late = passes.insert_sync()(_opaque_actual_caller(owner, helper, order))
+            assert "autosync_required_isolated_gm_formals" not in late[owner.name].attrs
+            with pytest.raises(ValueError, match="caller-proved GM separation"):
+                passes.lower_sync()(_opaque_actual_caller(early[owner.name], helper, order))
+
+
 @pytest.mark.parametrize("uncertainty", ["opaque", "cycle", "guarded_spmd"])
 def test_graph_does_not_supply_opaque_or_unqualified_dispatch_evidence(uncertainty):
     owner = _owner(vector=True)
@@ -422,6 +539,184 @@ def test_public_distributed_entry_transfers_plain_tensor_gm_evidence(tmp_path, a
     kernel = compiled.program.get_function("kernel")
     assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
     assert kernel.attrs[PYPTO_AUTOSYNC_ATTR] is not alias
+
+
+@pytest.mark.parametrize("method", ["realize", "staged"])
+@pytest.mark.parametrize("alias", [False, True])
+def test_strict_passes_recognize_public_host_dispatch(method, alias):
+    runtime = passes.RuntimeKind.HOST_BUILD_GRAPH
+    source = _dsl_program(True, "same-root" if alias else "distinct", distributed=True)
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=False, runtime=runtime):
+        placed = PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(source)
+
+    with _context(True, runtime=runtime):
+        if method == "realize":
+            if alias:
+                with pytest.raises(ValueError, match="invocation-wide read-only alias evidence"):
+                    passes.realize_sync(require_whole_module=True)(placed)
+                return
+            result = passes.realize_sync(require_whole_module=True)(placed)
+        else:
+            if alias:
+                # Binding a previously qualified token program must recheck
+                # the HOST actuals as well as the direct CHIP forwarding sites.
+                positive = _dsl_program(True, "distinct", distributed=True)
+                with passes.PassContext(
+                    [], enable_buffer_ir=True, enable_pypto_autosync=False, runtime=runtime
+                ):
+                    good = PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(positive)
+                logical = passes.insert_sync()(good)
+                rebound = ir.Program(
+                    [logical["kernel"], *[fn for fn in placed.functions.values() if fn.name != "kernel"]],
+                    placed.name,
+                    placed.span,
+                )
+                with pytest.raises(ValueError, match="caller-proved GM separation|read-only alias evidence"):
+                    passes.lower_sync(require_whole_module=True)(rebound)
+                return
+            logical = passes.insert_sync()(placed)
+            result = passes.lower_sync(require_whole_module=True)(ir.deserialize(ir.serialize(logical)))
+    _check_physical(result, "kernel")
+    for name in ("main", "chip", "graph"):
+        assert AUTOSYNC_WHOLE_MODULE_ATTR not in result[name].attrs
+        ir.assert_structural_equal(placed[name].body, result[name].body, enable_auto_mapping=True)
+
+
+def _placed_manual_submits(case, *, manual=True, wrong_direction=False):
+    tensor = "pl.Tensor[[16, 16], pl.FP32]"
+    setup = "spare = pl.create_tensor([16, 16], pl.FP32)" if case == "fresh" else ""
+    target = {"fresh": "spare", "unknown": "other", "write-opt-out": "pl.no_dep(table)"}.get(case, "table")
+    table = "pl.no_dep(table)" if case == "read-opt-out" else "table"
+    scope = "manual_scope" if manual else "scope"
+    writer_type = tensor if wrong_direction else f"pl.InOut[{tensor}]"
+    writer_after = case == "write-after-read"
+    read_deps = "[write_id]" if case == "write-before-read" else "[]"
+    write_deps = "[read_id]" if writer_after else "[]"
+    writer = f"written, write_id = pl.submit(self.writer, a, {target}, deps={write_deps})"
+    reader = f"result, read_id = pl.submit(self.reader, a, b, {table}, out, deps={read_deps})"
+    submits = indent("\n".join([reader, writer] if writer_after else [writer, reader]), " " * 12)
+    source = pl.parse_program(f"""
+@pl.program
+class ManualCachedRead:
+    @pl.function(type=pl.FunctionType.AIV)
+    def writer(self, a: {tensor}, target: {writer_type}) -> {tensor}:
+        return pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], target)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def reader(self, a: {tensor}, b: {tensor}, table: {tensor}, out: pl.Out[{tensor}]) -> {tensor}:
+        sample = pl.tensor.read(table, [0, 0])
+        x = pl.load(a, [0, 0], [16, 16])
+        y = pl.load(b, [0, 0], [16, 16])
+        value = pl.add(x, y)
+        if sample > 0.0:
+            pl.store(value, [0, 0], out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope={manual})
+    def main(
+        self, a: {tensor}, b: {tensor}, table: pl.InOut[{tensor}], other: pl.InOut[{tensor}]
+    ) -> {tensor}:
+        out = pl.create_tensor([16, 16], pl.FP32)
+        {setup}
+        with pl.{scope}():
+{submits}
+        return result
+""")
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=False):
+        return PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(source)
+
+
+@pytest.mark.parametrize(
+    ("case", "owned"),
+    [
+        ("write-before-read", True),
+        ("write-after-read", True),
+        ("unordered-alias", False),
+        ("fresh", True),
+        ("unknown", False),
+    ],
+)
+def test_manual_submit_cached_read_uses_dispatch_lifetime(case, owned):
+    placed = _placed_manual_submits(case)
+    # The reader's own output is fresh for every case. Any refusal is about
+    # the sibling writer, whose target may be the same or an unknown external.
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    assert result["reader"].attrs[PYPTO_AUTOSYNC_ATTR] is owned
+    if owned:
+        _check_physical(result, "reader", whole_module=False)
+    else:
+        reason = result["reader"].attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        assert "invocation-wide read-only alias evidence" in reason
+    ir.assert_structural_equal(placed["main"].body, result["main"].body, enable_auto_mapping=True)
+
+
+def test_staged_manual_submit_read_revalidates_the_dependency():
+    ordered = _placed_manual_submits("write-before-read")
+    unordered = _placed_manual_submits("unordered-alias")
+    with _context(False):
+        logical = ir.deserialize(ir.serialize(passes.insert_sync()(ordered)))
+        assert "autosync_required_readonly_gm_formals" in logical["reader"].attrs
+        lowered = passes.lower_sync()(logical)
+        _check_physical(lowered, "reader", whole_module=False)
+        ir.assert_structural_equal(ordered["main"].body, lowered["main"].body, enable_auto_mapping=True)
+        no_edge = ir.Program(
+            [logical["reader"], logical["writer"], unordered["main"]], ordered.name, ordered.span
+        )
+        with pytest.raises(ValueError, match="read-only alias evidence"):
+            passes.lower_sync()(no_edge)
+
+
+@pytest.mark.parametrize(
+    ("manual", "wrong_direction", "case", "owned"),
+    [
+        (False, False, "unordered-alias", True),
+        (False, False, "read-opt-out", False),
+        (False, False, "write-opt-out", False),
+        (False, True, "unordered-alias", False),
+        (True, True, "unordered-alias", False),
+    ],
+)
+def test_cached_read_lifetime_uses_actual_writes_and_tracking(manual, wrong_direction, case, owned):
+    placed = _placed_manual_submits(case, manual=manual, wrong_direction=wrong_direction)
+    if wrong_direction:
+        # The default pipeline repairs the source declaration. Bypass that
+        # normalization to exercise the standalone placed-IR entry point
+        # with an actual Buffer store and missing runtime write tracking.
+        writer = placed["writer"]
+        assert writer.param_directions[-1] is ir.ParamDirection.Out
+        writer = ir.Function(
+            writer.name,
+            writer.params,
+            writer.return_types,
+            writer.body,
+            writer.span,
+            writer.func_type,
+            attrs=writer.attrs,
+            ir_stage=writer.ir_stage,
+        )
+
+        class DropWriteDirection(ir.IRMutator):
+            def visit_submit(self, submit: ir.Submit) -> ir.Expr:
+                if submit.op.name != writer.name:
+                    return super().visit_submit(submit)
+                assert submit.arg_directions[-1] is ir.ArgDirection.InOut
+                attrs = dict(submit.attrs)
+                attrs["arg_directions"] = [ir.ArgDirection.Input] * len(submit.args)
+                return ir.Submit(
+                    submit.op, submit.args, submit.deps, submit.kwargs, attrs, submit.type, submit.span
+                )
+
+        root = placed["main"]
+        placed = ir.Program(
+            [writer, placed["reader"], clone(root, body=DropWriteDirection().visit_stmt(root.body))],
+            placed.name,
+            placed.span,
+        )
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    assert result["reader"].attrs[PYPTO_AUTOSYNC_ATTR] is owned
+    ir.assert_structural_equal(placed["main"].body, result["main"].body, enable_auto_mapping=True)
 
 
 if __name__ == "__main__":

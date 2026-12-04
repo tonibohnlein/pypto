@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -19,7 +20,9 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/program.h"
@@ -28,6 +31,7 @@
 #include "pypto/ir/serialization/serializer.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
@@ -150,7 +154,9 @@ std::optional<replay::Step> ReadStep(const ExprPtr& expression, FunctionType cor
   if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
     const auto from = call->GetKwarg<int>("src_pipe", -1), to = call->GetKwarg<int>("dst_pipe", -1);
     if (call->kwargs_.size() != 4 || from < 0 || to < 0 || static_cast<size_t>(from) >= kPipeCount ||
-        static_cast<size_t>(to) >= kPipeCount)
+        static_cast<size_t>(to) >= kPipeCount || from == to ||
+        !backend::IsA2A3LocalSyncPipe(core, static_cast<PipeType>(from)) ||
+        !backend::IsA2A3LocalSyncPipe(core, static_cast<PipeType>(to)))
       return std::nullopt;
     const auto kind = IsOp(call, "system.set_flag") ? replay::StepKind::Set : replay::StepKind::Wait;
     return replay::Step{
@@ -584,6 +590,430 @@ std::vector<uint8_t> ArchiveGuardedPlan(const ScopedSyncProtocol& protocol,
 
 }  // namespace
 
+namespace physical {
+namespace {
+
+// Each checked gap lies between the same payload/control cuts. Opaque but
+// pure comparison terms can vary independently. Sharing a term preserves
+// correlations between its thresholds without assuming an execution trace.
+class CommandGapProof {
+ public:
+  using DefinedRange = std::function<std::optional<SymbolicIntRange>(const ExprPtr&)>;
+  CommandGapProof(const FunctionPtr& owner, const SyncParameterBounds& parameters, size_t& remaining,
+                  DefinedRange defined_range, bool normalize_floor, ExprPtr evaluated = nullptr)
+      : owner_(owner), parameters_(parameters), remaining_(remaining), defined_range_(std::move(defined_range)),
+        normalize_floor_(normalize_floor), evaluated_(std::move(evaluated)) {}
+
+  bool Add(const ExprPtr& expression, bool incumbent) {
+    return Predicate(expression, incumbent, true).has_value();
+  }
+
+  std::optional<bool> Value(const ExprPtr& expression) { return Predicate(expression, false, false); }
+
+  template <typename Check>
+  bool CheckCases(const Check& check, size_t axis = 0) {
+    if (!Spend()) return false;
+    if (axis == terms_.size()) return check();
+    auto& term = terms_[axis];
+    for (const auto value : term.samples) {
+      term.value = value;
+      if (!CheckCases(check, axis + 1)) return false;
+    }
+    return true;
+  }
+
+ private:
+  struct Term {
+    ExprPtr key;
+    int64_t lower, upper, value = 0;
+    std::set<int64_t> samples;
+  };
+  const FunctionPtr& owner_;
+  const SyncParameterBounds& parameters_;
+  size_t& remaining_;
+  DefinedRange defined_range_;
+  bool normalize_floor_;
+  ExprPtr evaluated_;
+  std::vector<Term> terms_;
+
+  bool Spend() {
+    if (!remaining_) return false;
+    --remaining_;
+    return true;
+  }
+
+  std::pair<int64_t, int64_t> Domain(const ExprPtr& key, bool boolean) const {
+    if (boolean) return {0, 1};
+    if (const auto value = As<ConstInt>(key)) return {value->value_, value->value_};
+    for (const auto& [position, range] : parameters_) {
+      if (position < owner_->params_.size() && owner_->params_[position] == key) return range;
+    }
+    return {std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
+  }
+
+  Term* Lookup(const ExprPtr& key, bool incumbent, bool boolean) {
+    const auto found = std::find_if(terms_.begin(), terms_.end(),
+                                    [&](const Term& term) { return structural_equal(term.key, key); });
+    if (found != terms_.end()) return &*found;
+    if (!incumbent || terms_.size() == 8) return nullptr;
+    size_t syntax = 32;
+    const auto ready = [](const VarPtr&) { return true; };
+    auto domain = Domain(key, boolean);
+    if (!MatchReadySyncPredicate(key, ready, syntax, false)) {
+      // A fold can bring a condition out of an arm. Prove each inline
+      // arithmetic term is defined at gap entry, even on skipped paths.
+      syntax = 32;
+      if (boolean || !MatchReadySyncPredicate(key, ready, syntax, true)) return nullptr;
+      if (key != evaluated_) {
+        const auto range = defined_range_(key);
+        if (!range) return nullptr;
+        domain = {range->lo, range->hi};
+      }
+    }
+    const auto [lower, upper] = domain;
+    if (lower > upper) return nullptr;
+    return &terms_.emplace_back(Term{key, lower, upper, 0, {lower, upper}});
+  }
+
+  static std::optional<int64_t> SignedLiteral(const ExprPtr& expr, DataType dtype) {
+    if ((dtype != DataType::INDEX && !dtype.IsSignedInt()) || GetScalarDtype(expr) != dtype) {
+      return std::nullopt;
+    }
+    const auto limit = __int128{1} << (dtype.GetBit() - 1);
+    if (const auto value = As<ConstInt>(expr)) {
+      if (-limit <= value->value_ && value->value_ < limit) return value->value_;
+      return std::nullopt;
+    }
+    const auto add = As<pypto::ir::Add>(expr);
+    const auto left = add ? As<ConstInt>(add->left_) : nullptr;
+    const auto right = add ? As<ConstInt>(add->right_) : nullptr;
+    if (!left || !right || !SignedLiteral(left, dtype) || !SignedLiteral(right, dtype)) {
+      return std::nullopt;
+    }
+    const auto value = __int128{left->value_} + right->value_;
+    if (-limit <= value && value < limit) return static_cast<int64_t>(value);
+    return std::nullopt;
+  }
+
+  static void SampleAround(Term& term, __int128 cut) {
+    for (int offset = -1; offset <= 1; ++offset) {
+      const auto sample = cut + offset;
+      if (sample >= term.lower && sample <= term.upper) term.samples.insert(static_cast<int64_t>(sample));
+    }
+  }
+
+  std::optional<bool> Compare(const BinaryExprPtr& binary, bool incumbent, bool collect) {
+    const auto dtype = GetScalarDtype(binary->left_);
+    if (dtype != GetScalarDtype(binary->right_) || (dtype != DataType::INDEX && !dtype.IsSignedInt())) {
+      return std::nullopt;
+    }
+    auto coordinate = binary->left_;
+    const auto literal = As<ConstInt>(binary->right_);
+    auto bound = normalize_floor_ ? SignedLiteral(binary->right_, dtype)
+                                  : literal ? std::make_optional(literal->value_) : std::nullopt;
+    const bool reversed = !bound;
+    if (reversed && normalize_floor_) {
+      coordinate = binary->right_;
+      bound = SignedLiteral(binary->left_, dtype);
+    }
+    if (!bound) return std::nullopt;
+    int64_t divisor = 1;
+    const auto division = normalize_floor_ ? As<FloorDiv>(coordinate) : nullptr;
+    if (division) {
+      const auto value = SignedLiteral(division->right_, dtype);
+      if (!value || *value <= 0 || GetScalarDtype(division->left_) != dtype) return std::nullopt;
+      divisor = *value;
+      coordinate = division->left_;
+    }
+    auto* term = Lookup(coordinate, incumbent, false);
+    if (!term) return std::nullopt;
+    if (collect) {
+      // A floor quotient can change the predicate at either edge of the
+      // entire bucket. Check each open interval and both of its boundaries.
+      SampleAround(*term, __int128{divisor} * *bound);
+      if (division) SampleAround(*term, __int128{divisor} * (__int128{*bound} + 1));
+    }
+    const auto quotient = term->value / divisor - (term->value % divisor < 0 ? 1 : 0);
+    const auto left = reversed ? *bound : quotient;
+    const auto right = reversed ? quotient : *bound;
+    if (As<Eq>(binary)) return left == right;
+    if (As<Ne>(binary)) return left != right;
+    if (As<Lt>(binary)) return left < right;
+    if (As<Le>(binary)) return left <= right;
+    if (As<Gt>(binary)) return left > right;
+    if (As<Ge>(binary)) return left >= right;
+    return std::nullopt;
+  }
+
+  std::optional<bool> Predicate(const ExprPtr& expression, bool incumbent, bool collect, size_t depth = 0) {
+    if (!Spend() || depth == 32 || GetScalarDtype(expression) != DataType::BOOL) return std::nullopt;
+    if (const auto value = As<ConstBool>(expression)) return value->value_;
+    if (const auto negate = As<Not>(expression)) {
+      const auto value = Predicate(negate->operand_, incumbent, collect, depth + 1);
+      return value ? std::make_optional(!*value) : std::nullopt;
+    }
+    if (const auto binary = As<BinaryExpr>(expression)) {
+      if (As<And>(binary) || As<Or>(binary)) {
+        const auto left = Predicate(binary->left_, incumbent, collect, depth + 1);
+        const auto right = Predicate(binary->right_, incumbent, collect, depth + 1);
+        if (!left || !right) return std::nullopt;
+        return As<And>(binary) ? *left && *right : *left || *right;
+      }
+      if (const auto comparison = Compare(binary, incumbent, collect)) return comparison;
+    }
+    auto* term = Lookup(expression, incumbent, true);
+    return term ? std::make_optional(term->value != 0) : std::nullopt;
+  }
+};
+
+class FinalEncodingProof {
+ public:
+  FinalEncodingProof(const FunctionPtr& owner, const std::string& target, const SyncParameterBounds& parameters,
+                     const std::vector<SyncEventMerge>& merges, const SyncNativeReservations& reservations,
+                     std::optional<std::pair<int64_t, int64_t>> blocks)
+      : owner_(owner), target_(target), parameters_(parameters), reservations_(reservations), blocks_(blocks) {
+    for (const auto& [from, to, keep, replace] : merges) ids_.emplace(std::make_tuple(from, to, replace), keep);
+  }
+
+  bool Body(const StmtPtr& incumbent, const StmtPtr& candidate, size_t depth = 0) {
+    if (!remaining_ || depth == 64) return false;
+    if (ids_.empty() && incumbent == candidate) return true;
+    const auto old = transform_utils::FlattenToStmts(incumbent);
+    const auto now = transform_utils::FlattenToStmts(candidate);
+    size_t i = 0, j = 0;
+    while (i < old.size() || j < now.size()) {
+      std::vector<StmtPtr> before, after;
+      while (i < old.size() && IsCommandTree(old[i], 0)) before.push_back(old[i++]);
+      while (j < now.size() && IsCommandTree(now[j], 0)) after.push_back(now[j++]);
+      if (!VerifyGap(before, after)) return false;
+      if (i == old.size() || j == now.size()) return i == old.size() && j == now.size();
+      if (!Landmark(old[i++], now[j++], depth + 1)) return false;
+    }
+    return true;
+  }
+
+ private:
+  const FunctionPtr& owner_;
+  const std::string& target_;
+  const SyncParameterBounds& parameters_;
+  const SyncNativeReservations& reservations_;
+  const std::optional<std::pair<int64_t, int64_t>> blocks_;
+  std::optional<SyncControlRangeProver> ranges_;
+  size_t range_queries_ = 64;
+  size_t remaining_ = 65536;
+  std::map<std::tuple<PipeType, PipeType, int>, int> ids_;
+  std::map<SyncDirection, std::vector<int>> eligible_;
+  std::map<const Stmt*, bool> command_trees_;
+
+  bool Spend() {
+    if (!remaining_) return false;
+    --remaining_;
+    return true;
+  }
+
+  bool Classify(const StmtPtr& stmt, size_t depth) {
+    if (const auto seq = As<SeqStmts>(stmt)) {
+      return std::all_of(seq->stmts_.begin(), seq->stmts_.end(),
+                         [&](const auto& child) { return IsCommandTree(child, depth + 1); });
+    }
+    if (const auto branch = As<IfStmt>(stmt)) {
+      return branch->return_vars_.empty() && IsCommandTree(branch->then_body_, depth + 1) &&
+             (!branch->else_body_ || IsCommandTree(*branch->else_body_, depth + 1));
+    }
+    if (const auto yield = As<YieldStmt>(stmt)) return yield->value_.empty();
+    const auto eval = As<EvalStmt>(stmt);
+    return eval && ReadStep(eval->expr_, owner_->func_type_).has_value();
+  }
+
+  bool IsCommandTree(const StmtPtr& stmt, size_t depth) {
+    if (!stmt || depth == 64 || !Spend()) return false;
+    const auto [entry, first] = command_trees_.try_emplace(stmt.get(), false);
+    if (first) entry->second = Classify(stmt, depth);
+    return entry->second;
+  }
+
+  bool Landmark(const StmtPtr& before, const StmtPtr& after, size_t depth) {
+    if (!Spend()) return false;
+    if (const auto loop = As<ForStmt>(before)) {
+      const auto now = As<ForStmt>(after);
+      if (!now || loop->loop_var_ != now->loop_var_ || loop->iter_args_ != now->iter_args_ ||
+          loop->return_vars_ != now->return_vars_) return false;
+      auto envelope = MutableCopy(now);
+      envelope->body_ = loop->body_;
+      return structural_equal(loop, envelope) && Body(loop->body_, now->body_, depth);
+    }
+    if (const auto branch = As<IfStmt>(before)) {
+      const auto now = As<IfStmt>(after);
+      return now && branch->return_vars_ == now->return_vars_ &&
+             branch->else_body_.has_value() == now->else_body_.has_value() &&
+             structural_equal(branch->condition_, now->condition_) &&
+             Body(branch->then_body_, now->then_body_, depth) &&
+             (!branch->else_body_ || Body(*branch->else_body_, *now->else_body_, depth));
+    }
+    if (const auto assignment = As<AssignStmt>(before)) {
+      const auto now = As<AssignStmt>(after);
+      if (!now || assignment->var_ != now->var_) return false;
+    }
+    // Other control nodes are outside this certificate. Identity preserves
+    // them only when no recolor has been requested under that opaque cut.
+    return (As<AssignStmt>(before) || As<EvalStmt>(before) || As<ReturnStmt>(before) ||
+            (ids_.empty() && before == after)) && structural_equal(before, after);
+  }
+
+  bool ReadGap(const StmtPtr& stmt, CommandGapProof& proof, bool incumbent, bool collect,
+               std::vector<replay::Step>& commands) {
+    if (!Spend()) return false;
+    if (const auto seq = As<SeqStmts>(stmt)) return ReadGap(seq->stmts_, proof, incumbent, collect, commands);
+    if (const auto branch = As<IfStmt>(stmt)) {
+      if (collect) {
+        return proof.Add(branch->condition_, incumbent) &&
+               ReadGap(branch->then_body_, proof, incumbent, true, commands) &&
+               (!branch->else_body_ || ReadGap(*branch->else_body_, proof, incumbent, true, commands));
+      }
+      const auto taken = proof.Value(branch->condition_);
+      return taken && (*taken ? ReadGap(branch->then_body_, proof, incumbent, false, commands)
+                               : !branch->else_body_ ||
+                                     ReadGap(*branch->else_body_, proof, incumbent, false, commands));
+    }
+    if (As<YieldStmt>(stmt)) return true;
+    const auto eval = As<EvalStmt>(stmt);
+    auto command = eval ? ReadStep(eval->expr_, owner_->func_type_) : std::nullopt;
+    if (!command) return false;
+    if (command->kind != replay::StepKind::Barrier) {
+      const auto [from, to] = command->direction;
+      if (incumbent) {
+        const auto mapped = ids_.find({from, to, command->id});
+        if (mapped != ids_.end()) command->id = mapped->second;
+      }
+      const auto [pool, first] = eligible_.try_emplace(command->direction);
+      if (first) pool->second = SyncEligibleIds(owner_, target_, command->direction, std::nullopt, reservations_);
+      if (std::find(pool->second.begin(), pool->second.end(), command->id) == pool->second.end()) return false;
+    }
+    if (!collect) commands.push_back(*command);
+    return true;
+  }
+
+  bool ReadGap(const std::vector<StmtPtr>& statements, CommandGapProof& proof, bool incumbent, bool collect,
+               std::vector<replay::Step>& commands) {
+    return std::all_of(statements.begin(), statements.end(),
+                       [&](const auto& stmt) { return ReadGap(stmt, proof, incumbent, collect, commands); });
+  }
+
+  bool SameGuardAtCut(const ExprPtr& before, const ExprPtr& after, size_t depth = 0) {
+    if (!Spend() || depth == 32) return false;
+    if (before == after) return true;
+    if (const auto old = As<Not>(before)) {
+      const auto now = As<Not>(after);
+      return now && SameGuardAtCut(old->operand_, now->operand_, depth + 1);
+    }
+    if (As<And>(before) || As<Or>(before)) {
+      if (before->GetKind() != after->GetKind()) return false;
+      const auto old = As<BinaryExpr>(before), now = As<BinaryExpr>(after);
+      return SameGuardAtCut(old->left_, now->left_, depth + 1) &&
+             SameGuardAtCut(old->right_, now->right_, depth + 1);
+    }
+    const auto old = As<BinaryExpr>(before), now = As<BinaryExpr>(after);
+    if (!old || !now || (!As<Lt>(after) && !As<Ge>(after)) || !As<ConstInt>(now->right_)) return false;
+    auto division = As<FloorDiv>(old->left_);
+    if (!division) division = As<FloorDiv>(old->right_);
+    if (!division || division->left_ != now->left_) return false;
+    // The same dividend is still evaluated at precisely the original cut,
+    // under the same short-circuit prefix. No speculation of its arithmetic.
+    CommandGapProof proof(owner_, parameters_, remaining_, [](const ExprPtr&) { return std::nullopt; },
+                          /*normalize_floor=*/true, division->left_);
+    return proof.Add(before, true) && proof.Add(after, false) && proof.CheckCases([&] {
+      const auto left = proof.Value(before), right = proof.Value(after);
+      return left && right && *left == *right;
+    });
+  }
+
+  bool SameCommandsAtCut(const StmtPtr& before, const StmtPtr& after, size_t depth = 0) {
+    if (!Spend() || depth == 32) return false;
+    if (before == after) return true;
+    if (const auto old = As<SeqStmts>(before)) {
+      const auto now = As<SeqStmts>(after);
+      return now && std::equal(old->stmts_.begin(), old->stmts_.end(), now->stmts_.begin(), now->stmts_.end(),
+                               [&](const auto& a, const auto& b) { return SameCommandsAtCut(a, b, depth + 1); });
+    }
+    const auto old = As<IfStmt>(before), now = As<IfStmt>(after);
+    return old && now && old->else_body_.has_value() == now->else_body_.has_value() &&
+           SameGuardAtCut(old->condition_, now->condition_) &&
+           SameCommandsAtCut(old->then_body_, now->then_body_, depth + 1) &&
+           (!old->else_body_ || SameCommandsAtCut(*old->else_body_, *now->else_body_, depth + 1));
+  }
+
+  bool VerifyGap(const std::vector<StmtPtr>& before, const std::vector<StmtPtr>& after) {
+    if (ids_.empty() &&
+        std::equal(before.begin(), before.end(), after.begin(), after.end(),
+                   [&](const auto& a, const auto& b) { return SameCommandsAtCut(a, b); })) return true;
+    CommandGapProof proof(owner_, parameters_, remaining_, [&](const ExprPtr& expression) {
+      if (before.empty() || !range_queries_) return std::optional<SymbolicIntRange>{};
+      --range_queries_;
+      if (!ranges_) ranges_.emplace(owner_, parameters_, blocks_);
+      return ranges_->LookupAtCut(before.front().get(), expression);
+    }, /*normalize_floor=*/ids_.empty());
+    std::vector<replay::Step> old, now;
+    if (!ReadGap(before, proof, true, true, old) || !ReadGap(after, proof, false, true, now)) return false;
+    return proof.CheckCases([&] {
+      old.clear();
+      now.clear();
+      return ReadGap(before, proof, true, false, old) && ReadGap(after, proof, false, false, now) &&
+             std::equal(old.begin(), old.end(), now.begin(), now.end(), [](const auto& a, const auto& b) {
+               return a.kind == b.kind && a.direction == b.direction && a.id == b.id;
+             });
+    });
+  }
+};
+
+}  // namespace
+
+bool VerifyFixedScheduleEncoding(const FunctionPtr& incumbent, const FunctionPtr& candidate,
+                                 const std::string& target, const SyncParameterBounds& parameters,
+                                 const std::vector<SyncEventMerge>& merges,
+                                 const SyncNativeReservations& reservations,
+                                 std::optional<std::pair<int64_t, int64_t>> blocks) {
+  if (!incumbent || !candidate || incumbent->params_ != candidate->params_ ||
+      incumbent->param_directions_ != candidate->param_directions_ ||
+      incumbent->func_type_ != candidate->func_type_) {
+    return false;
+  }
+  try {
+    return FinalEncodingProof(incumbent, target, parameters, merges, reservations, blocks)
+        .Body(incumbent->body_, candidate->body_);
+  } catch (const pypto::ValueError&) {
+    return false;
+  } catch (const pypto::TypeError&) {
+    return false;
+  }
+}
+
+}  // namespace physical
+
+FunctionPtr FoldVerifiedSyncBranches(const FunctionPtr& function, const std::string& target,
+                                     PhysicalSyncRealization* work, const SyncParameterBounds& parameters,
+                                     std::optional<std::pair<int64_t, int64_t>> blocks,
+                                     const SyncNativeReservations& reservations, bool incumbent_already_encoded) {
+  const auto incumbent = incumbent_already_encoded
+                             ? function : FoldEquivalentSyncBranches(function, target, work, /*final_encoding=*/true);
+  PhysicalSyncRealization encoding;
+  auto candidate = FoldEquivalentSyncBranches(incumbent, target, &encoding, /*final_encoding=*/true,
+                                               false, nullptr, {}, /*signed_floor_only=*/true);
+  if (work) {
+    work->control_statement_visits += encoding.control_statement_visits;
+    work->control_expression_visits += encoding.control_expression_visits;
+  }
+  if (candidate == incumbent) return incumbent;
+  auto unavailable = reservations;
+  if (work) {
+    for (const auto& [from, to, id] : work->native_reserved_ids) unavailable[{from, to}].insert(id);
+  }
+  if (!physical::VerifyFixedScheduleEncoding(incumbent, candidate, target, parameters, {}, unavailable, blocks)) {
+    return incumbent;
+  }
+  if (work) work->simplified_guard_sites += encoding.simplified_guard_sites;
+  return candidate;
+}
+
 std::optional<bool> VerifyGuardedSyncTape(const ScopedSyncProtocol& protocol,
                                           const PhysicalSyncResources& resources,
                                           const std::optional<std::vector<int>>& restricted,
@@ -841,8 +1271,9 @@ FunctionPtr RebindGuardedSyncPlan(const ScopedSyncProtocol& protocol, const std:
   CHECK(reader.Read() &&
         VerifyGuardedSyncTape(protocol, resources.resources, restricted, reader.tape) == true)
       << "Guarded physical plan fails original-cut or event replay";
-  return FoldEquivalentSyncBranches(InstallRecipes(recipes).VisitFunction(protocol.Input().owner), target,
-                                    nullptr, /*final_encoding=*/true);
+  return FoldVerifiedSyncBranches(InstallRecipes(recipes).VisitFunction(protocol.Input().owner), target,
+                                  nullptr, protocol.Input().parameter_bounds, protocol.Input().block_bounds,
+                                  resources.resources.reservations);
 }
 
 }  // namespace pypto::ir::sync

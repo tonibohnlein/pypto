@@ -464,10 +464,21 @@ inline constexpr const char* kAttrAutosyncWholeModule = "autosync_whole_module";
 // payload body. Backend publishes them in report/autosync.json; preserved in IR.
 inline constexpr const char* kAttrAutosyncFallbackReason = "autosync_fallback_reason";
 
+// Staged InsertSync records premises that LowerSync must re-establish from
+// the current callers. INDEX constant rows (ExprPtr) encode DMA alignment,
+// scalar/launch bounds and GM row coverage. Keep the existing saved-plan key.
+inline constexpr const char* kAttrAutosyncRequiredInvocationFacts = "autosync_required_dma_offset_facts";
+// The other two premises record GM formal positions as vector<int32_t>.
+inline constexpr const char* kAttrAutosyncRequiredGmIsolation = "autosync_required_isolated_gm_formals";
+inline constexpr const char* kAttrAutosyncRequiredCachedReads = "autosync_required_readonly_gm_formals";
+
 // Immutable whole-kernel selection written by SelectBufferIRFunctions before
 // storage legalization. Read by storage passes, verifiers and final lowering;
 // retained through serialization. Absence denotes a low-level pass pipeline.
 inline constexpr const char* kAttrBufferIrSelected = "buffer_ir_selected";
+// Formal positions (vector<int>) proved positive at selection. Buffer
+// verifiers and codegen use them to qualify dynamic device loop steps.
+inline constexpr const char* kAttrBufferPositiveStepParameters = "buffer_positive_step_parameters";
 // Versioned first unmet admission obligation. Present only for selector refusals;
 // absent on accepted or low-level pipelines. Source location is explanatory,
 // never a capability identity. Plain attributes survive normal cloning/msgpack.

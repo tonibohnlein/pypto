@@ -42,11 +42,12 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
-#include "src/backend/common/sync_resources.h"
 #include "pypto/ir/type.h"
+#include "src/backend/common/sync_resources.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_matrix_byte_geometry.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
 
@@ -475,8 +476,11 @@ struct FiberKey {
   // physical atom may be pending at the current CFG cut. An engaged zero
   // mask can still reach a consumer outside this loop after exit widening.
   std::optional<MatrixVisitFootprint::Mask> visits = std::nullopt;
-  // This is an invocation-wide enclosure, so loop backedges keep it intact.
+  // The enclosure survives all boundaries. A row stripe additionally
+  // distinguishes a current affine visit from earlier visits of that frame.
   std::shared_ptr<const GmTransferFootprint> gm_transfer = nullptr;
+  bool earlier_gm_stripe = false;
+  bool earlier_gm_row = false;
 
   static FiberKey Wildcard() { return {}; }
   static FiberKey OnVisits(const ForStmt* loop, MatrixVisitFootprint::Mask mask) {
@@ -493,12 +497,14 @@ struct FiberKey {
   bool operator==(const FiberKey& o) const {
     return kind == o.kind && frame == o.frame && modulus == o.modulus && offset == o.offset &&
            extent == o.extent && coeff == o.coeff && slice_axis == o.slice_axis && basis == o.basis &&
-           visits == o.visits && gm_transfer == o.gm_transfer;
+           visits == o.visits && gm_transfer == o.gm_transfer &&
+           earlier_gm_stripe == o.earlier_gm_stripe && earlier_gm_row == o.earlier_gm_row;
   }
   bool operator<(const FiberKey& o) const {
-    return std::tie(kind, frame, modulus, offset, extent, coeff, slice_axis, basis, visits, gm_transfer) <
+    return std::tie(kind, frame, modulus, offset, extent, coeff, slice_axis, basis, visits, gm_transfer,
+                    earlier_gm_stripe, earlier_gm_row) <
            std::tie(o.kind, o.frame, o.modulus, o.offset, o.extent, o.coeff, o.slice_axis, o.basis, o.visits,
-                    o.gm_transfer);
+                    o.gm_transfer, o.earlier_gm_stripe, o.earlier_gm_row);
   }
 };
 
@@ -542,14 +548,34 @@ bool FibersConflict(const FiberKey& a, const FiberKey& b) {
   return true;
 }
 
+bool GmHistoriesMayOverlap(const FiberKey& a, const FiberKey& b) {
+  if (!a.gm_transfer || !b.gm_transfer) return true;
+  const auto& lhs = *a.gm_transfer;
+  const auto& rhs = *b.gm_transfer;
+  if (!lhs.MayOverlap(rhs)) return false;
+  if (lhs.descriptor != rhs.descriptor || !lhs.row_stripe || !rhs.row_stripe) return true;
+  const auto& left = *lhs.row_stripe;
+  const auto& right = *rhs.row_stripe;
+  if (left.outer != right.outer || left.pitch != right.pitch) return true;
+  if (a.earlier_gm_stripe != b.earlier_gm_stripe) return false;
+  if (a.earlier_gm_stripe || !left.inner || left.inner != right.inner || left.step != right.step) return true;
+  if (a.earlier_gm_row == b.earlier_gm_row) return true;
+  if (a.earlier_gm_row) {
+    return __int128(left.first) - left.step + lhs.rows.width > right.first;
+  }
+  return __int128(right.first) - right.step + rhs.rows.width > left.first;
+}
+
 bool StorageMayOverlap(size_t a_domain, const FiberKey& a, size_t b_domain, const FiberKey& b) {
   if (a_domain && b_domain && a_domain != b_domain) return false;
-  if (a.gm_transfer && b.gm_transfer && !a.gm_transfer->MayOverlap(*b.gm_transfer)) return false;
+  if (!GmHistoriesMayOverlap(a, b)) return false;
   return !a_domain || !b_domain || FibersConflict(a, b);
 }
 
 bool MustCoverFiber(const FiberKey& kill_fiber, const FiberKey& target_fiber) {
-  if (kill_fiber.visits) return false;  // May-touch evidence cannot kill an outstanding obligation.
+  // A possible GM transfer and a bounded may-touch visit mask supply no
+  // overwrite certificate, including when their generic fiber is wildcard.
+  if (kill_fiber.visits || kill_fiber.gm_transfer) return false;
   if (kill_fiber.kind == IterationFiber::Kind::Wildcard) return true;
   if (target_fiber.kind == IterationFiber::Kind::Wildcard) return false;
   if (kill_fiber.frame != target_fiber.frame || !(kill_fiber.basis == target_fiber.basis)) return false;
@@ -569,6 +595,13 @@ bool MustCoverFiber(const FiberKey& kill_fiber, const FiberKey& target_fiber) {
 
 FiberKey TransformFiberOnBackedge(MemorySpace space, size_t domain, const FiberKey& f, const ForStmt* loop,
                                   const AffineDomainBoundsMap& bounds) {
+  if (f.gm_transfer && f.gm_transfer->row_stripe) {
+    auto next = f;
+    const auto& stripe = *f.gm_transfer->row_stripe;
+    next.earlier_gm_stripe |= stripe.outer == loop;
+    next.earlier_gm_row |= stripe.inner == loop;
+    return next;
+  }
   if (f.frame != loop) return f;
   if (f.visits) {
     auto next = f;
@@ -607,6 +640,13 @@ FiberKey TransformFiberOnBackedge(MemorySpace space, size_t domain, const FiberK
 }
 
 FiberKey TransformFiberOnExit(const FiberKey& f, const ForStmt* loop) {
+  if (f.gm_transfer && f.gm_transfer->row_stripe) {
+    auto next = f;
+    const auto& stripe = *f.gm_transfer->row_stripe;
+    if (stripe.outer == loop) next.earlier_gm_stripe = false;
+    if (stripe.inner == loop) next.earlier_gm_row = false;
+    return next;
+  }
   if (f.frame == loop && (f.visits || f.kind != IterationFiber::Kind::Wildcard)) {
     return FiberKey::Wildcard();
   }
@@ -1575,6 +1615,11 @@ class Builder {
     ExtractSourcePipeServices(cfg, rpo, live_in, live_out);
     const auto before_selection = cost;
     SelectAndCertifyDebts(cfg, rpo, rpo_pos, cfg_entry);
+    if (imported_ && enable_precise_captures_) {
+      // Nominate the regional crossing before a speculative prefix can claim
+      // the same source-to-overwrite service. All debt is replayed below.
+      reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains, imported_);
+    }
     TryPreciseCaptures(cfg, rpo, rpo_pos, cfg_entry);
     if (enable_loop_prefixes_) {
       TryProducerPrefix(cfg, rpo, rpo_pos, cfg_entry, before_selection);
@@ -1830,11 +1875,15 @@ class Builder {
 
   void TryRegionalReaderBoundary(const std::vector<CfgVertex>& cfg, const std::vector<size_t>& rpo,
                                  const std::vector<size_t>& rpo_pos) {
-    if ((!imported_ && !enable_loop_prefixes_) || RequiresPhasedDebtReplay()) return;
-    reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains, imported_);
-    if (reader_boundary.status != RegionalReaderBoundary::Status::LastReader) {
+    if ((!imported_ && !enable_loop_prefixes_) || RequiresPhasedDebtReplay() ||
+        std::any_of(sites.begin(), sites.end(), [](const auto& site) { return site.post_destination; })) {
+      reader_boundary.status = RegionalReaderBoundary::Status::Unknown;
       return;
     }
+    if (!imported_ || !enable_precise_captures_) {
+      reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains, imported_);
+    }
+    if (reader_boundary.status != RegionalReaderBoundary::Status::LastReader) return;
     // On every path reaching the overwrite the selected record covers all
     // current reads of its slot. Earlier visits have already closed their own
     // obligation. Replay still checks every other byte and relay.
@@ -1876,7 +1925,7 @@ class Builder {
   }
 
   std::optional<ConservativeRetainedReaderExit> FindRetainedReaderExit(
-      const ConservativeSyncChildEntry& child, size_t consumer) const {
+      const ConservativeSyncChildEntry& child, size_t consumer, const RegionStorageDomains& storage) const {
     if (!child.eventful || child.IsSubblockSlice() || !child.boundary.qualified || child.boundary.may_skip) {
       return std::nullopt;
     }
@@ -1894,20 +1943,43 @@ class Builder {
     }
     const auto& site = sites[consumer];
     const auto& overwrite = site_effect_fibers_[consumer];
-    const auto conflicts = [&](const SiteEffectFiber& access, const SiteEffectFiber& target) {
-      // Compare the placed storage domains across the exit. An
-      // occurrence-relative selector cannot exclude a parent hazard.
-      return access.space == target.space && (access.write || target.write) &&
-             (access.domain == target.domain || access.domain == 0 || target.domain == 0);
-    };
+    std::unordered_map<const Stmt*, bool> hits;
+    std::vector<RegionByteFact> exact_exit;
+    bool exact = true;
+    for (const auto& target : overwrite) {
+      if (target.space == MemorySpace::DDR) {
+        // GM uses caller-proved alias classes and has no endpoint byte basis.
+        for (const auto& use : child.boundary.uses) {
+          for (const auto& access : site_effect_fibers_[use.site]) {
+            if (access.space == target.space && (access.write || target.write) &&
+                (access.domain == target.domain || access.domain == 0 || target.domain == 0)) {
+              hits[use.cut.get()] |= !access.write && access.domain && target.domain;
+              exact = false;
+            }
+          }
+        }
+        continue;
+      }
+      const auto found = storage.find({target.space, target.domain});
+      const auto extent = found == storage.end() ? std::nullopt : found->second->enclosure;
+      const RegionByteAccess request{function_.get(), target.space, extent, target.write,
+                                     RegionBoundaryQuality::Enclosure};
+      const auto enclosing =
+          QueryConservativeChildBytes(function_.get(), child, storage, request, {PipeType::ALL, 0});
+      if (enclosing.quality == RegionBoundaryQuality::Unknown) return std::nullopt;
+      for (const auto& fact : enclosing.first_conflicts) {
+        hits[fact.cut.get()] |= !fact.access.write && fact.overlap != RegionOverlap::Unknown;
+      }
+      if (exact) {
+        const auto boundary = QueryExactRegionBytes(*child.eventful, request, {PipeType::ALL, 0});
+        exact = boundary.quality == RegionBoundaryQuality::Exact;
+        std::copy_if(boundary.outstanding.begin(), boundary.outstanding.end(), std::back_inserter(exact_exit),
+                     [&](const auto& fact) { return target.write || fact.access.write; });
+      }
+    }
     CallPtr last_destination_conflict;
     for (const auto& use : child.boundary.uses) {
-      if (use.destination == site.pipe &&
-          std::any_of(site_effect_fibers_[use.site].begin(), site_effect_fibers_[use.site].end(),
-                      [&](const auto& access) {
-                        return std::any_of(overwrite.begin(), overwrite.end(),
-                                           [&](const auto& target) { return conflicts(access, target); });
-                      })) {
+      if (use.destination == site.pipe && hits.count(use.cut.get())) {
         last_destination_conflict = sites[use.site].operation;
       }
     }
@@ -1921,18 +1993,10 @@ class Builder {
         if (use.destination != source) {
           continue;
         }
-        bool conflict = false, known_read = false;
-        for (const auto& effect : site_effect_fibers_[use.site]) {
-          for (const auto& destination : overwrite) {
-            if (conflicts(effect, destination)) {
-              conflict = true;
-              known_read |= !effect.write && effect.domain != 0 && destination.domain != 0;
-            }
-          }
-        }
-        if (conflict) {
+        const auto hit = hits.find(use.cut.get());
+        if (hit != hits.end()) {
           last_conflict = &sites[use.site];
-          read = known_read;
+          read = hit->second;
           disjoint_tail = false;
         } else {
           disjoint_tail = true;
@@ -1941,6 +2005,11 @@ class Builder {
       if (!last_conflict || !read || !disjoint_tail) {
         continue;
       }
+      if (exact && std::any_of(exact_exit.begin(), exact_exit.end(), [&](const auto& fact) {
+            return fact.pipe == source &&
+                   (fact.access.write || !fact.operation || fact.operation != last_conflict->operation);
+          }))
+        continue;
       for (size_t result = 0; result < captures.size(); ++result) {
         const auto& capture = captures[result];
         if (capture && capture->source == source &&
@@ -1967,6 +2036,7 @@ class Builder {
     for (const auto& statement : root->stmts_) {
       root_cuts.insert(statement.get());
     }
+    const auto storage = IndexRegionStorageDomains(domains);
     std::vector<size_t> candidates;
     for (const size_t vertex : rpo) {
       const auto& node = cfg[vertex];
@@ -1982,7 +2052,7 @@ class Builder {
       if (!root_cuts.count(child.scope.get())) {
         continue;
       }
-      if (auto candidate = FindRetainedReaderExit(child, node.index)) {
+      if (auto candidate = FindRetainedReaderExit(child, node.index, storage)) {
         site.retained_reader_exit = std::move(candidate);
         candidates.push_back(node.index);
       }
@@ -3746,6 +3816,10 @@ class Builder {
     const auto dst = sites[consumer].pipe;
     if (src == dst || src == PipeType::S || dst == PipeType::S ||
         !std::binary_search(sites[consumer].source_pipes.begin(), sites[consumer].source_pipes.end(), src)) {
+      return false;
+    }
+    if (reader_boundary.status == RegionalReaderBoundary::Status::LastReader &&
+        reader_boundary.overwrite == sites[consumer].cut && reader_boundary.source == src) {
       return false;
     }
     // Find the earliest record before a producer that can remain in flight.
@@ -5557,7 +5631,14 @@ class Builder {
         const auto& effect = raw[site][ei];
         const size_t single = classes.SingleDomain(site, ei);
         FiberKey fkey = FiberKey::Wildcard();
-        if (refine_gm) fkey.gm_transfer = effect.gm_transfer;
+        if (refine_gm) {
+          fkey.gm_transfer = effect.gm_transfer;
+          if (fkey.gm_transfer && fkey.gm_transfer->row_stripe) {
+            const auto& stripe = *fkey.gm_transfer->row_stripe;
+            loops_with_fibers_.insert(stripe.outer);
+            if (stripe.inner) loops_with_fibers_.insert(stripe.inner);
+          }
+        }
         if (single > 0 && effect.fiber.kind != IterationFiber::Kind::Wildcard && effect.fiber.frame) {
           const auto git = groups.find({effect.space, single, effect.fiber.frame});
           if (git != groups.end() && git->second.valid) {

@@ -2834,7 +2834,7 @@ PhysicalSyncRealization RebindClosedPrefixSyncPlan(const FunctionPtr& original, 
   result.region_resources = SummarizeClosedPrefixResources(plan, result);
   auto physical = MutableCopy(original);
   physical->body_ = EmitClosedPrefixPlan(plan).VisitStmt(original->body_);
-  result.function = FoldEquivalentSyncBranches(physical, target, &result, /*final_encoding=*/true);
+  result.function = FoldVerifiedSyncBranches(physical, target, &result, parameters, blocks);
   CheckPhysicalSyncResult(result.function);
   FinishSyncScheduleReceipt(result.function, result, {});
   return result;

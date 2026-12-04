@@ -31,6 +31,10 @@ class Backend;
 namespace pypto::ir::sync {
 
 struct SyncInvocationEvidence;
+
+// The public HOST wrapper emits task orchestration, not local PTO work.
+bool IsHostOrchestrator(const FunctionPtr& function);
+
 struct InvocationGmEffects {
   std::set<size_t> formals;
   std::set<size_t> scalar_reads;
@@ -44,7 +48,8 @@ struct InvocationGmEffects {
 class GmAliasPartition {
  public:
   ExprPtr Representative(size_t formal) const;
-  // The original packed tensor formal is proved read-only at every launch.
+  // The original packed tensor formal is read-only for each qualified
+  // invocation, including the manual-dispatch stability obligations.
   bool CertifiesCachedRead(const CallPtr& call) const;
   const std::set<size_t>& IsolatedFormals() const { return isolated_; }
   const std::set<size_t>& CachedReadFormals() const { return cached_read_formals_; }

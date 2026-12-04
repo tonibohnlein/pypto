@@ -87,6 +87,8 @@ class SyncSchedulePolicy:
         max_extra_control_nodes: int = 65536,
         no_clone: bool = True,
         boundary_motion: bool = True,
+        *,
+        keep_allocated_events: bool = False,
     ) -> None: ...
 
 class DsaReusePenaltyEdge(TypedDict):
@@ -495,7 +497,13 @@ class OrdinarySyncAttempt(TypedDict):
     stage: str
     reason: str
     logical: Function | None
-    mathematics: CompactSyncAnalysis | SyncInvocationAnalysis | ExactSyncChainAnalysis | ExactStructuredSyncChainAnalysis | None
+    mathematics: (
+        CompactSyncAnalysis
+        | SyncInvocationAnalysis
+        | ExactSyncChainAnalysis
+        | ExactStructuredSyncChainAnalysis
+        | None
+    )
 
 class OrdinarySyncReport(TypedDict):
     function: Function | None
@@ -507,7 +515,15 @@ def audit_ordinary_sync(
     *,
     bind_physical: bool = False,
     eligible_ids: list[int] | None = None,
-) -> OrdinarySyncReport: ...
+    regional_prefixes_with_workspace: bool | None = None,
+) -> OrdinarySyncReport:
+    """Audit the normal driver or bind only the regional prefixes candidate.
+
+    Pass a boolean to require or omit the row-broadcast workspace for that
+    comparison. The forced candidate requires `bind_physical=True`.
+    """
+    ...
+
 def analyze_sync_invocation(
     function: Function,
     disjoint_gm: bool,
@@ -686,8 +702,27 @@ def share_sync_command_guards(commands: Stmt) -> Stmt:
     """Test emitter-only pure coordinate-guarded physical commands, with no definitions or payloads."""
     ...
 
-def encode_bound_sync_guards(function: Function, *, coalesce_disjoint_flags: bool = False) -> Function:
+def encode_bound_sync_guards(
+    function: Function,
+    *,
+    coalesce_disjoint_flags: bool = False,
+    parameter_bounds: dict[int, tuple[int, int]] = {},
+) -> Function:
     """Test the final guard encoding for already bound, literal physical commands."""
+    ...
+
+def verify_fixed_sync_encoding(
+    incumbent: Function, candidate: Function, *, parameter_bounds: dict[int, tuple[int, int]] = {}
+) -> bool:
+    """Check the candidate's literal command stream against the certified original cuts."""
+    ...
+
+def retains_authored_peer_prefix(prefix: list[Stmt], body: list[Stmt], entry: int) -> bool:
+    """Check SSA definitions at an original authored entry cut."""
+    ...
+
+def proves_region_prefix_completion(source: PipeType, pending: int, issue: PipeType, acquired: int) -> bool:
+    """Test the physical pipe mask boundary of a region entry prefix."""
     ...
 
 def inspect_sync_scalar_plan(commands: Stmt) -> dict[str, int]:

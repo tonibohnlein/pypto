@@ -522,13 +522,42 @@ def test_nested_nonunit_boundary_schedule_preserves_order_after_roundtrip(retain
         assert state.reuses
         order = closure(state.vertices, state.edges)
         assert all(pair in order for pair in state.reuses)
-        return state.handoffs, state.reuses
+        payload_frontier = {
+            (source, consumer)
+            for source, consumer in order
+            if isinstance(source[0], int)
+            and isinstance(consumer[0], int)
+            and source[1] is True
+            and consumer[1] is False
+        }
+        return state.handoffs, state.reuses, payload_frontier
 
-    baseline = lower(logical, "guarded", complete_invocation=True)["function"]
-    expected = trace_control(baseline)
-    lifetimes = replay(baseline)
+    # Compare encodings of the same allocated banks. Optional recoloring can
+    # be certified for one encoding and decline on the other.
+    fixed = dict(complete_invocation=True, keep_allocated_events=True)
+    baseline = lower(logical, "guarded", **fixed)["function"]
+    handoffs, reuses, frontier = replay(baseline)
+
+    def original_cuts(function):
+        cuts = []
+        for row in trace_control(function).trace:
+            if row[0] in ("system.set_flag", "system.wait_flag"):
+                name, operands, cut = row
+                row = (name, tuple(item for item in operands if item[0] != "event_id"), cut)
+            cuts.append(row)
+        return cuts
+
+    fixed_cuts = original_cuts(baseline)
     for owner in (logical, replay_owner):
-        result = lower(owner, "auto_boundary", complete_invocation=True)
+        for mode in ("guarded", "auto_boundary"):
+            production = lower(owner, mode, complete_invocation=True)["function"]
+            actual_handoffs, _, actual_frontier = replay(production)
+            assert original_cuts(production) == fixed_cuts
+            assert actual_handoffs == handoffs
+            assert actual_frontier == frontier
+    expected = trace_control(baseline)
+    for owner in (logical, replay_owner):
+        result = lower(owner, "auto_boundary", **fixed)
         assert selected(result)
         assert all(
             row["mode"] == "boundary" and row["loop"].startswith("retained[0]:") == retain
@@ -538,7 +567,7 @@ def test_nested_nonunit_boundary_schedule_preserves_order_after_roundtrip(retain
         observed = trace_control(physical)
         assert observed.trace == expected.trace
         assert observed.counts["conditions"] < expected.counts["conditions"]
-        assert replay(physical) == lifetimes
+        assert replay(physical) == (handoffs, reuses, frontier)
 
 
 @pytest.mark.parametrize("count", [2, 7])

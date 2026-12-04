@@ -38,6 +38,20 @@
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
 namespace pypto::ir::sync {
+
+bool RetainsAuthoredPeerPrefix(const std::vector<StmtPtr>& prefix, const std::vector<StmtPtr>& body,
+                               size_t entry) {
+  if (entry > prefix.size() || entry > body.size()) return false;
+  return std::equal(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(entry), body.begin(),
+                    [](const StmtPtr& original, const StmtPtr& current) {
+    if (original == current) return true;
+    const auto old = As<AssignStmt>(original), now = As<AssignStmt>(current);
+    // The attached commands still reference this exact binder. A rebuilt
+    // definition must preserve both that binder and all free operands.
+    return old && now && old->var_ == now->var_ && structural_equal(old, now);
+  });
+}
+
 namespace {
 
 struct PeerPhase {
@@ -131,7 +145,7 @@ void AnalyzePeerWorkSeams(const CompactSyncInput& input, const PeerLocalRegion& 
   // A zero-trip path goes directly from prefix to suffix. Even on a nonempty
   // path a disjoint item may leave a prefix hazard live until that suffix.
   AddPeerWorkConflicts(input, work, prefix, suffix, before.seam);
-  AddPeerWorkConflicts(input, work, item, item, body.seam);
+  AddPeerWorkConflicts(input, work, item, item, body.seam, /*consecutive_items=*/true);
   AddPeerWorkConflicts(input, work, item, suffix, body.seam);
   for (const auto& direction : before.events) {
     if (body.events.count(direction) || after.events.count(direction)) {
@@ -387,7 +401,7 @@ struct AuthoredRegionEnvelope {
     const auto body = transform_utils::FlattenToStmts(physical->body_);
     const size_t entry = before.back().first;
     CHECK(physical->params_ == original->params_ && physical->param_directions_ == original->param_directions_ &&
-          body.size() >= entry + 2 && std::equal(prefix.begin(), prefix.begin() + entry, body.begin()))
+          body.size() >= entry + 2 && RetainsAuthoredPeerPrefix(prefix, body, entry))
         << "Exact local realization did not retain the original entry cut and its definitions";
     CHECK(structural_equal(body.back(), terminal) &&
           IsOp(transform_utils::GetCallFromStmt(body[body.size() - 2]), completion_op))
@@ -455,7 +469,14 @@ FunctionPtr RealizePeerLocalPlan(const PeerLocalEffects& effects) {
     }
   }
   plan = SpecializePeerWorkGuards(plan, work_ivs);
-  plan = FoldEquivalentSyncBranches(plan, input.hardware_target, nullptr, /*final_encoding=*/true);
+  SyncNativeReservations reservations;
+  for (const auto& lane : effects.lanes) {
+    for (const auto& [direction, ids] : lane.reservations) {
+      reservations[direction].insert(ids.begin(), ids.end());
+    }
+  }
+  plan = FoldVerifiedSyncBranches(plan, input.hardware_target, nullptr, effects.parameters,
+                                  input.block_bounds, reservations);
   CheckPhysicalSyncResult(plan);
   return plan;
 }

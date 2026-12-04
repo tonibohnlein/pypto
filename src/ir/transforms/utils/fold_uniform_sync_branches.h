@@ -56,10 +56,10 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
                           const ClosedPrefixUniformArms* requested = nullptr,
                           bool final_encoding = false, bool coalesce_disjoint_flags = false,
                           std::vector<SyncEventMerge>* event_preferences = nullptr,
-                          SyncGuardRangeProof prove_range = {})
+                          SyncGuardRangeProof prove_range = {}, bool signed_floor_only = false)
       : target_(target), overlay_(overlay), requested_(requested), final_encoding_(final_encoding),
         coalesce_disjoint_flags_(coalesce_disjoint_flags), event_preferences_(event_preferences),
-        prove_range_(std::move(prove_range)) {
+        prove_range_(std::move(prove_range)), signed_floor_only_(signed_floor_only) {
     for (const auto& parameter : function->params_) {
       if (IsSyncPredicateScalar(parameter)) {
         ready_.insert(parameter.get());
@@ -119,7 +119,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     for (size_t i = 0; i < sequence->stmts_.size(); ++i) {
       const auto& before = sequence->stmts_[i];
       auto after = VisitStmt(before);
-      auto combined = final_encoding_ && i
+      auto combined = final_encoding_ && !signed_floor_only_ && i
                           ? CombineAdjacent(statements.empty() ? sequence->stmts_[i - 1] : statements.back(),
                                             after, sequence->stmts_[i - 1].get())
                           : nullptr;
@@ -159,7 +159,8 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
         }
       }
     }
-    if (!branch->else_body_ || !branch->return_vars_.empty() || !branch->leading_comments_.empty()) {
+    if (signed_floor_only_ || !branch->else_body_ || !branch->return_vars_.empty() ||
+        !branch->leading_comments_.empty()) {
       return branch;
     }
     if (overlay_) {
@@ -196,6 +197,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   const bool final_encoding_, coalesce_disjoint_flags_;
   std::vector<SyncEventMerge>* event_preferences_;
   SyncGuardRangeProof prove_range_;
+  const bool signed_floor_only_;
   ClosedPrefixUniformArms arm_selections_;
   // SSA definitions retain their identity and dominance after command folding.
   std::set<const Var*> ready_;
@@ -228,9 +230,9 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     return std::make_shared<ConstInt>(static_cast<int64_t>(sum), dtype, expr->span_);
   }
 
-  // Both floor and truncating division by a positive divisor obey the same
-  // positive-threshold test. Keep the dividend at the original cut and avoid
-  // introducing runtime arithmetic or relying on a narrowed invocation range.
+  // floor(x / d) >= k iff x >= d*k for a positive d. Normalize each
+  // ordered comparison to a cut before scaling the threshold. The dividend
+  // stays at the original cut and replacement adds no runtime arithmetic.
   ExprPtr EncodeCondition(const ExprPtr& condition, size_t& remaining) {
     if (!remaining) return condition;
     --remaining;
@@ -249,29 +251,28 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
       if (As<And>(binary)) return std::make_shared<And>(left, right, DataType::BOOL, condition->span_);
       return std::make_shared<Or>(left, right, DataType::BOOL, condition->span_);
     }
-    const bool ge = static_cast<bool>(As<Ge>(binary));
-    const bool lt = static_cast<bool>(As<Lt>(binary));
-    if (!ge && !lt) return condition;
-    const auto division = As<FloorDiv>(binary->left_);
+    if (!signed_floor_only_ && !As<Ge>(condition) && !As<Lt>(condition)) return condition;
+    const auto cut = ReadSignedCut(condition, signed_floor_only_);
+    if (cut && !signed_floor_only_ && cut->split <= 0) return condition;
+    const auto division = cut ? As<FloorDiv>(cut->value) : nullptr;
     if (!division) return condition;
     const auto dtype = GetScalarDtype(division);
     const auto dividend_type = As<ScalarType>(division->left_->GetType());
-    const auto threshold = LiteralThreshold(binary->right_, dtype);
     const auto divisor = As<ConstInt>(division->right_);
-    if (!threshold || threshold->value_ <= 0 || !divisor || divisor->value_ <= 0 ||
-        divisor->dtype() != dtype || !FitsSigned(divisor->value_, dtype) ||
-        !dividend_type || dividend_type->dtype_ != dtype) {
+    if (!divisor || divisor->value_ <= 0 || divisor->dtype() != dtype ||
+        !FitsSigned(divisor->value_, dtype) || !dividend_type || dividend_type->dtype_ != dtype) {
       return condition;
     }
-    const auto scaled = static_cast<__int128>(divisor->value_) * threshold->value_;
+    const auto scaled = static_cast<__int128>(divisor->value_) * cut->split;
     size_t available = kPredicateWork;
-    // Arithmetic here is already evaluated by the input comparison. Reuse
-    // its inline expression in place, after checking the operand readiness.
+    // Reuse the original dividend expression in place. The fixed-schedule
+    // certificate independently checks any earlier evaluation introduced
+    // by subsequent arm folding.
     if (!FitsSigned(scaled, dtype) || !TotalPredicate(division->left_, available, /*defined_value=*/true)) {
       return condition;
     }
-    auto bound = std::make_shared<ConstInt>(static_cast<int64_t>(scaled), dtype, threshold->span_);
-    if (ge) return std::make_shared<Ge>(division->left_, bound, DataType::BOOL, condition->span_);
+    auto bound = std::make_shared<ConstInt>(static_cast<int64_t>(scaled), dtype, condition->span_);
+    if (cut->upper) return std::make_shared<Ge>(division->left_, bound, DataType::BOOL, condition->span_);
     return std::make_shared<Lt>(division->left_, bound, DataType::BOOL, condition->span_);
   }
 
@@ -296,16 +297,23 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     bool upper;
   };
 
-  static std::optional<SignedCut> ReadSignedCut(const ExprPtr& condition) {
+  static std::optional<SignedCut> ReadSignedCut(const ExprPtr& condition, bool allow_reversed = false) {
+    const bool lt = static_cast<bool>(As<Lt>(condition));
     const bool le = static_cast<bool>(As<Le>(condition));
     const bool gt = static_cast<bool>(As<Gt>(condition));
     const bool ge = static_cast<bool>(As<Ge>(condition));
-    if (!le && !gt && !ge && !As<Lt>(condition)) return std::nullopt;
+    if (!lt && !le && !gt && !ge) return std::nullopt;
     const auto compare = As<BinaryExpr>(condition);
-    const auto type = As<ScalarType>(compare->left_->GetType());
-    const auto threshold = type ? LiteralThreshold(compare->right_, type->dtype_) : nullptr;
-    if (!threshold) return std::nullopt;
-    return SignedCut{compare->left_, static_cast<__int128>(threshold->value_) + (le || gt), gt || ge};
+    const auto left_type = As<ScalarType>(compare->left_->GetType());
+    const auto right_type = As<ScalarType>(compare->right_->GetType());
+    if (!left_type || !right_type || left_type->dtype_ != right_type->dtype_) return std::nullopt;
+    const auto dtype = left_type->dtype_;
+    if (const auto threshold = LiteralThreshold(compare->right_, dtype)) {
+      return SignedCut{compare->left_, static_cast<__int128>(threshold->value_) + (le || gt), gt || ge};
+    }
+    const auto reversed = allow_reversed ? LiteralThreshold(compare->left_, dtype) : nullptr;
+    if (reversed) return SignedCut{compare->right_, static_cast<__int128>(reversed->value_) + (lt || ge), lt || le};
+    return std::nullopt;
   }
 
   bool SameScalar(const ExprPtr& left, const ExprPtr& right, size_t& remaining) {
@@ -685,9 +693,9 @@ inline FunctionPtr FoldEquivalentSyncBranches(const FunctionPtr& function, const
                                               PhysicalSyncRealization* work = nullptr,
                                               bool final_encoding = false, bool coalesce_disjoint_flags = false,
                                               std::vector<SyncEventMerge>* event_preferences = nullptr,
-                                              SyncGuardRangeProof prove_range = {}) {
+                                              SyncGuardRangeProof prove_range = {}, bool signed_floor_only = false) {
   FoldUniformSyncBranches fold(function, target, nullptr, nullptr, final_encoding, coalesce_disjoint_flags,
-                               event_preferences, std::move(prove_range));
+                               event_preferences, std::move(prove_range), signed_floor_only);
   auto body = fold.VisitStmt(function->body_);
   if (work) {
     work->control_statement_visits += fold.InspectedStatements();
@@ -701,6 +709,14 @@ inline FunctionPtr FoldEquivalentSyncBranches(const FunctionPtr& function, const
   rewritten->body_ = std::move(body);
   return rewritten;
 }
+
+// Keep the already allocated body if its final guard encoding cannot be
+// certified without changing any literal command or original cut.
+FunctionPtr FoldVerifiedSyncBranches(const FunctionPtr& function, const std::string& target,
+                                     PhysicalSyncRealization* work, const SyncParameterBounds& parameters,
+                                     std::optional<std::pair<int64_t, int64_t>> blocks = std::nullopt,
+                                     const SyncNativeReservations& reservations = {},
+                                     bool incumbent_already_encoded = false);
 
 }  // namespace pypto::ir::sync
 

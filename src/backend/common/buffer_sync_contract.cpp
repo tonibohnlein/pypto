@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -82,6 +83,38 @@ const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::s
   // Neither barrier consumes an outstanding flag or advances FIFO cursors.
   static const LocalSyncExecutionContract contract{true, "system.bar_all", true, true, true, true};
   return contract;
+}
+
+bool IsA2A3LocalSyncPipe(ir::FunctionType core, ir::PipeType pipe) {
+  using ir::FunctionType;
+  using ir::PipeType;
+  if (core == FunctionType::AIC) {
+    return pipe == PipeType::S || pipe == PipeType::MTE2 || pipe == PipeType::MTE1 ||
+           pipe == PipeType::M || pipe == PipeType::FIX;
+  }
+  return core == FunctionType::AIV &&
+         (pipe == PipeType::S || pipe == PipeType::MTE2 || pipe == PipeType::MTE3 || pipe == PipeType::V);
+}
+
+bool IsA2A3FullRowAccStore(const ir::CallPtr& call) {
+  using namespace ir;
+  if (!IsOp(call, "buffer.store") || call->args_.size() != 4 || !call->kwargs_.empty() ||
+      !call->attrs_.empty()) return false;
+  const auto source = As<BufferType>(call->args_[0]->GetType());
+  const auto output = As<TensorType>(call->args_[3]->GetType());
+  if (!source || !output || output->tensor_view_ || output->shape_.size() != 2 ||
+      output->dtype_ != DataType::FP32 || source->memory_space_ != MemorySpace::Acc ||
+      source->dtype_ != DataType::FP32 || source->shape_.size() != 2 ||
+      source->valid_shape_ != source->shape_ || source->blayout_ != TileLayout::col_major ||
+      source->slayout_ != TileLayout::row_major || source->fractal_ != 1024 ||
+      source->compact_ != CompactMode::null || source->pad_ != PadValue::null) return false;
+  const auto width = As<ConstInt>(output->shape_[1]);
+  const auto rows = source->shape_[0], columns = source->shape_[1];
+  // A2/A3 TStoreAccNz2nd emits one ND block. Its matrix m/n fields and
+  // packed destination pitch describe only the active rectangle.
+  return width && width->value_ == columns && rows > 0 && rows <= 8192 && rows % 16 == 0 &&
+         columns > 0 && columns < 4096 && columns % 16 == 0 &&
+         __int128(rows) * columns * 16 <= std::numeric_limits<uint16_t>::max();
 }
 
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
@@ -377,13 +410,9 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.audited_signal_free_variant_ = true;
   }
   const bool vector = core == FunctionType::AIV;
-  CHECK(vector ? (result.pipe_ == PipeType::MTE2 || result.pipe_ == PipeType::MTE3 ||
-                  result.pipe_ == PipeType::V ||
-                  (result.pipe_ == PipeType::S &&
-                   (result.RequiresReadOnlyGM() || IsOp(call, "buffer.read") || IsOp(call, "buffer.write"))))
-               : (result.pipe_ == PipeType::MTE2 || result.pipe_ == PipeType::MTE1 ||
-                  result.pipe_ == PipeType::M || result.pipe_ == PipeType::FIX ||
-                  (result.pipe_ == PipeType::S && result.RequiresReadOnlyGM())))
+  const bool qualified_scalar =
+      result.RequiresReadOnlyGM() || (vector && (IsOp(call, "buffer.read") || IsOp(call, "buffer.write")));
+  CHECK(IsA2A3LocalSyncPipe(core, result.pipe_) && (result.pipe_ != PipeType::S || qualified_scalar))
       << "Payload pipe is unavailable on the owning synchronization core";
   return result;
 }
@@ -551,8 +580,17 @@ std::vector<sync::IsaResourceClaim> BufferSyncImplementation::Claims() const {
     }
     CHECK(claim.pool.kind == ResourceKind::PipelineEvent &&
           claim.pool.core == (core_ == ir::FunctionType::AIV ? CoreScope::AIV : CoreScope::AIC) &&
+          claim.pool.replica == 0 && claim.pool.src != claim.pool.dst &&
+          IsA2A3LocalSyncPipe(core_, claim.pool.src) && IsA2A3LocalSyncPipe(core_, claim.pool.dst) &&
           claim.source == IsaIdSource::Fixed && claim.lifetime == IsaResourceLifetime::Invocation)
         << "Unavailable native flag owner/variant binding: " << macro_;
+    const auto spec = backend_->GetHandler()->GetSyncResourceCatalog().FindPool(claim.pool);
+    CHECK(spec && std::all_of(claim.ids.begin(), claim.ids.end(), [&](uint32_t id) {
+            return id < spec->capacity &&
+                   (spec->legal_ids.empty() ||
+                    std::find(spec->legal_ids.begin(), spec->legal_ids.end(), id) != spec->legal_ids.end());
+          }))
+        << "Native flag reservation is outside the selected target pool: " << macro_;
     result.push_back(claim);
   }
   return result;

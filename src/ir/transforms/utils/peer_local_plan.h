@@ -12,7 +12,9 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_PEER_LOCAL_PLAN_H_
 #define SRC_IR_TRANSFORMS_UTILS_PEER_LOCAL_PLAN_H_
 
+#include <cstddef>
 #include <functional>
+#include <vector>
 
 #include "pypto/ir/function.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
@@ -25,6 +27,10 @@ struct PeerLocalEffects;
 using ExactPeerRegionPlanner = std::function<FunctionPtr(
     const FunctionPtr& local_region, const AuthoredGroupLaunch&, const GmAliasPartition&,
     const SyncNativeReservations&)>;
+
+// An authored cut still sees the same ordered definitions and SSA operands.
+bool RetainsAuthoredPeerPrefix(const std::vector<StmtPtr>& prefix, const std::vector<StmtPtr>& body,
+                               size_t entry);
 
 // Compose the original external cuts with a fully verified ordinary local
 // plan. An unqualified envelope or a changed boundary cut returns no plan.

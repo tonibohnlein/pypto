@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <set>
 #include <utility>
 #include <vector>
@@ -33,6 +34,18 @@ struct LiteralIndexLoop {
   int64_t start, step, count;
   static std::optional<LiteralIndexLoop> From(const ForStmt* loop, int64_t max_visits);
   ExprPtr At(int64_t ordinal, const Span& span) const;
+};
+
+// An exact row origin in one outer stripe. Inner offsets, when
+// present, range from first to last in increments of step.
+struct MonotoneRowStripe {
+  const ForStmt* outer;
+  const ForStmt* inner;
+  int64_t pitch, first, last, step;
+  int64_t min_row, max_row;
+  auto Fields() const { return std::tie(outer, inner, pitch, first, last, step, min_row, max_row); }
+  bool operator<(const MonotoneRowStripe& other) const { return Fields() < other.Fields(); }
+  bool operator==(const MonotoneRowStripe& other) const { return Fields() == other.Fields(); }
 };
 
 // Symbolic integer range + optional affine/modular decomposition wrt one enclosing
@@ -54,6 +67,7 @@ struct SymbolicIntRange {
   // A step of one carries no alignment evidence.
   int64_t congruence_step = 1;
   int64_t congruence_base = 0;
+  std::optional<MonotoneRowStripe> row_stripe;
 
   bool is_const() const { return lo == hi; }
 };

@@ -106,12 +106,27 @@ def test_foreign_basis_and_empty_intervals():
     empty = _query(function, scope, 48, write=True, length=0)
     for method in ("exact", "conservative"):
         assert not empty[method]["first_conflicts"] and not empty[method]["outstanding"]
-    window = _query(function, scope, 47, write=True, length=2)
+    window = _query(function, scope, 31, write=True, length=2)
     assert window["exact"]["quality"] == "unknown"
     assert window["conservative"]["first_conflicts"]
     assert all(port["possible_overlap"] for port in window["conservative"]["first_conflicts"])
     with pytest.raises(ValueError, match="absolute placed byte"):
         _query(function, scope, 48, write=True, length=-1)
+
+
+def test_static_exact_interval_proves_the_full_window():
+    function = vec_fixture(count=3, view="dense")
+    scope = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.ForStmt))
+    result = _query(function, scope, 0, write=True, length=64)
+    assert result["exact"]["quality"] == "exact"
+    for address in (0, 31, 63):
+        first, last = _oracle(function, scope, address, True)
+        assert _keys(result["exact"]["first_conflicts"]) == set(first)
+        assert _keys(result["exact"]["outstanding"]) == set(last)
+    assert result["conservative"]["first_conflicts"]
+    # The first byte's answer cannot describe a window containing bytes from
+    # another allocation, nor an interval crossing the end of this allocation.
+    assert _query(function, scope, 63, write=True, length=2)["exact"]["quality"] == "unknown"
 
 
 def test_disjoint_fixed_slot_and_reserved_native_events():

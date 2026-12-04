@@ -30,6 +30,9 @@ class GmAliasPartition;
 using SyncDirection = std::pair<PipeType, PipeType>;
 using SyncNativeReservations = SyncEventBankMap;
 
+void CheckSyncNativeReservations(const FunctionPtr& owner, const std::string& target,
+                                 const SyncNativeReservations& reservations);
+
 // Record emitted occurrence counts and explicit guarded fallback when no loop
 // candidate exists. This census neither changes IR nor reconstructs demands.
 void FinishSyncScheduleReceipt(const FunctionPtr& function, PhysicalSyncRealization& result,

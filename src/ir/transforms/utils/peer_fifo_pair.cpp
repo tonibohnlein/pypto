@@ -445,7 +445,9 @@ class AuthoredGMMarkers : public IRVisitor {
  public:
   explicit AuthoredGMMarkers(FunctionType core) : core_(core) {}
   bool present = false;
+  bool uses_ffts = false;
   std::set<const Call*> commands;
+  size_t setup_count = 0;
   VarPtr workspace;
 
   void Check(const StmtPtr& body) {
@@ -486,12 +488,14 @@ class AuthoredGMMarkers : public IRVisitor {
 
   void CheckCommand(const CallPtr& call) {
     if (IsOp(call, "system.set_ffts")) {
+      ++setup_count;
       const auto root = As<Var>(call->args_.front());
       CHECK_SPAN(!workspace || root == workspace, call->span_)
           << "Authored GM protocol must retain one FFTS workspace";
       workspace = root;
     }
     const bool set = IsOp(call, "system.sync_set");
+    uses_ffts |= cross_core_pipe::IsHardMixedSyncAll(call) || set || IsOp(call, "system.sync_wait");
     if (set || IsOp(call, "system.sync_wait")) {
       const bool cube = core_ == FunctionType::AIC;
       const std::string core = cube ? "aic" : "aiv";
@@ -538,9 +542,7 @@ std::optional<std::array<AuthoredEvent, 2>> QualifyAuthoredEventPath(const std::
       exchange = std::array<AuthoredEvent, 2>{*first, *second};
     }
   }
-  const auto setups = std::count_if(markers.commands.begin(), markers.commands.end(),
-                                    [](const Call* call) { return IsOp(call->op_, "system.set_ffts"); });
-  CHECK_SPAN(setup && setups == 1 && markers.commands.size() > 1, fn->span_)
+  CHECK_SPAN(setup && markers.setup_count == 1 && markers.commands.size() > 1, fn->span_)
       << "Authored GM DMA lane requires one FFTS setup and an original event";
   return markers.commands.size() == 3 ? exchange : std::nullopt;
 }
@@ -567,8 +569,20 @@ AuthoredGMEndpoint QualifyAuthoredGMEndpoint(const FunctionPtr& fn) {
     if (result.exchanges.size() != paths.size()) result.exchanges.clear();
     return result;
   }
-  for (size_t i = 0; i + 3 < body.size(); ++i) {
-    setup |= IsOp(GetCallFromStmt(body[i]), "system.set_ffts");
+  AuthoredGMMarkers entry(fn->func_type_);
+  for (size_t i = 0; i < body.size(); ++i) {
+    const auto& statement = body[i];
+    const auto call = GetCallFromStmt(statement);
+    if (As<EvalStmt>(statement) && IsOp(call, "system.set_ffts")) {
+      setup = true;
+    } else if (!setup) {
+      // A setup in a branch or loop may be skipped. The cached route
+      // requires a dominating top-level setup before any FFTS use.
+      entry.Check(statement);
+      CHECK_SPAN(!entry.uses_ffts, statement->span_)
+          << "Authored FFTS setup must dominate every event and MIX rendezvous";
+    }
+    if (i + 3 >= body.size()) break;
     if (!IsOp(GetCallFromStmt(body[i]), "system.cacheinvalid") ||
         !IsOp(GetCallFromStmt(body[i + 1]), "system.fence") ||
         !cross_core_pipe::IsHardMixedSyncAll(GetCallFromStmt(body[i + 2])) ||
@@ -581,6 +595,8 @@ AuthoredGMEndpoint QualifyAuthoredGMEndpoint(const FunctionPtr& fn) {
   }
   const auto rendezvous = std::count_if(markers.commands.begin(), markers.commands.end(),
                                         [](const Call* c) { return IsOp(c->op_, "system.syncall"); });
+  // A later setup of the same original workspace is an authored operation
+  // to preserve, not a substitute for the dominating entry setup.
   CHECK_SPAN(acquire && markers.workspace && rendezvous == 1, fn->span_)
       << "Authored GM cached reads require the original whole-GM cache/fence/MIX/cache publication seam";
   return {acquire, markers.workspace};

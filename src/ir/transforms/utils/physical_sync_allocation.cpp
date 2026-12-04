@@ -283,6 +283,7 @@ class Allocator {
     }
   }
   PhysicalSyncRealization Run() {
+    CheckSyncNativeReservations(input_.owner, input_.hardware_target, claimed_);
     for (const auto& [direction, ids] : claimed_)
       for (int id : ids) result_.native_reserved_ids.emplace_back(direction.first, direction.second, id);
     QualifyBarriers();
@@ -639,6 +640,11 @@ std::vector<int> SyncEligibleIds(const FunctionPtr& owner, const std::string& ta
   CHECK(catalog) << "Unavailable synchronization resource catalog: " << target;
   CHECK(owner && (owner->func_type_ == FunctionType::AIV || owner->func_type_ == FunctionType::AIC))
       << "Directional resources require a qualified AIC/AIV owner";
+  backend::RequireLocalSyncExecutionContract(target);
+  CHECK(direction.first != direction.second &&
+        backend::IsA2A3LocalSyncPipe(owner->func_type_, direction.first) &&
+        backend::IsA2A3LocalSyncPipe(owner->func_type_, direction.second))
+      << "Directional event pipe is unavailable on the owning synchronization core";
   const auto core = owner->func_type_ == FunctionType::AIV ? CoreScope::AIV : CoreScope::AIC;
   auto spec = catalog->FindPool({ResourceKind::PipelineEvent, core, direction.first, direction.second});
   CHECK(spec) << "Unavailable directional event pool";
@@ -666,6 +672,15 @@ std::vector<int> SyncEligibleIds(const FunctionPtr& owner, const std::string& ta
     result.assign(available.begin(), available.end());
   }
   return result;
+}
+
+void CheckSyncNativeReservations(const FunctionPtr& owner, const std::string& target,
+                                 const SyncNativeReservations& reservations) {
+  for (const auto& [direction, ids] : reservations) {
+    // Native use may own a permanently reserved catalog ID, but still
+    // has to name a real pipe pair and an ID of that target's bank.
+    (void)SyncEligibleIds(owner, target, direction, std::vector<int>(ids.begin(), ids.end()), {});
+  }
 }
 namespace {
 LaneColorAttempt TryColorOrderedSyncLanes(size_t count,

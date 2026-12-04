@@ -50,6 +50,10 @@ struct BufferSyncImplicitEffect {
 // target execution, aliases, readiness or synchronization ownership.
 const char* BufferNativeOperation(const ir::CallPtr& call);
 
+// Static native NZ-to-ND FP32 FIX writeback shape. The caller must
+// independently prove actual descriptor state, coordinates and GM identity.
+bool IsA2A3FullRowAccStore(const ir::CallPtr& call);
+
 // The native variant touches the first element in each explicit Vec operand
 // under the specified nonempty transfer or runtime descriptor premise.
 // The certificate says nothing about dynamic extent bounds or GM addresses.
@@ -186,5 +190,8 @@ struct LocalSyncExecutionContract {
 };
 // A missing target contract never certifies completion or physical ownership.
 const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::string& target);
+
+// Backend instruction legality is narrower than the catalog's bank prototypes.
+bool IsA2A3LocalSyncPipe(ir::FunctionType core, ir::PipeType pipe);
 }  // namespace pypto::backend
 #endif  // PYPTO_BACKEND_COMMON_BUFFER_SYNC_CONTRACT_H_

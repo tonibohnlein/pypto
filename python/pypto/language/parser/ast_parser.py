@@ -475,15 +475,20 @@ class ASTParser:
         return f.get_result()
 
     def _consume_dump_stage(self, body: list[ast.stmt]) -> tuple[ir.FunctionIRStage, list[ast.stmt]]:
-        """Restore the recorded stage before the builder creates the function."""
-        if not body or not isinstance(body[0], ast.Expr) or not _is_dump_call(body[0].value, "buffer_ir"):
+        """Restore the recorded stage after an optional leading docstring."""
+        index = 1 if body and is_docstring_stmt(body[0]) else 0
+        if index >= len(body):
             return ir.FunctionIRStage.Functional, body
-        marker = body[0].value
+        stmt = body[index]
+        if not isinstance(stmt, ast.Expr) or not _is_dump_call(stmt.value, "buffer_ir"):
+            return ir.FunctionIRStage.Functional, body
+        marker = stmt.value
         if marker.args or marker.keywords:
             raise ParserSyntaxError(
                 "_dump.buffer_ir takes no arguments", span=self.span_tracker.get_span(marker)
             )
-        return ir.FunctionIRStage.Buffer, body[1:]
+        # Keep the docstring for the parser's normal source-comment tracking.
+        return ir.FunctionIRStage.Buffer, body[:index] + body[index + 1 :]
 
     def _consume_func_attr_prologue(self, body: list[ast.stmt], func_name: str) -> list[ast.stmt]:
         """Merge leading ``pl.func_attr({...})`` directives, return the rest of the body.

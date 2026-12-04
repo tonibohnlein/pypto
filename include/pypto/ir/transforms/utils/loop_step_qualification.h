@@ -25,8 +25,6 @@
 
 namespace pypto::ir {
 
-inline constexpr auto kAttrBufferPositiveStepParameters = "buffer_positive_step_parameters";
-
 // Shared selection/emission proof for the positive-step requirement of scf.for.
 // Mathematical interval bounds alone are insufficient: a positive Add/Mul
 // bound can wrap in the original scalar width before conversion to INDEX.

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -52,7 +53,7 @@ struct PhaseTape {
                   int64_t visit) {
     steps.push_back({StepKind::Payload, {site.pipe, site.pipe}});
     for (const auto& access : site.accesses) {
-      const auto [modulus, begin, end] = ProjectPeerWorkAccess(input, loop, access);
+      const auto [modulus, begin, end] = ProjectPeerWorkAccess(input, loop, access, visit);
       const auto residue = static_cast<int64_t>(
           (static_cast<__int128>(visit) * access.slot_step + access.slot_first) % modulus);
       effects[{access.storage, residue}].push_back({begin, end, steps.size(), site.pipe, access.write});
@@ -208,9 +209,11 @@ void SortEffects(PhaseTape& tape) {
   }
 }
 
-Demands CrossingDemands(const PhaseTape& earlier, const PhaseTape& later) {
+Demands CrossingDemands(const PhaseTape& earlier, const PhaseTape& later,
+                        const std::set<size_t>& distinct_stripes = {}) {
   Demands demands(later.steps.size());
   for (const auto& [slot, targets] : later.effects) {
+    if (distinct_stripes.count(slot.first)) continue;
     const auto sources = earlier.effects.find(slot);
     if (sources == earlier.effects.end()) {
       continue;
@@ -253,13 +256,13 @@ bool RunBoundary(QueryQueues& queues, const DirectionList& boundary, const PeerW
 class WorkCompletion {
  public:
   WorkCompletion(PhaseTape prefix, PhaseTape item, PhaseTape suffix, const PeerWorkSeamIds& ids,
-                 bool scalar_serial)
+                 bool scalar_serial, const std::set<size_t>& distinct_stripes)
       : prefix_(std::move(prefix)),
         item_(std::move(item)),
         suffix_(std::move(suffix)),
         enter_(CrossingDemands(prefix_, item_)),
         bypass_(CrossingDemands(prefix_, suffix_)),
-        repeat_(CrossingDemands(item_, item_)),
+        repeat_(CrossingDemands(item_, item_, distinct_stripes)),
         leave_(CrossingDemands(item_, suffix_)),
         ids_(ids),
         scalar_serial_(scalar_serial) {}
@@ -355,7 +358,8 @@ void SelectPeerWorkSeams(const CompactSyncInput& input, const PeerLocalRegion& r
   SortEffects(prefix);
   SortEffects(item);
   SortEffects(suffix);
-  const WorkCompletion proof(std::move(prefix), std::move(item), std::move(suffix), ids, scalar_serial);
+  const WorkCompletion proof(std::move(prefix), std::move(item), std::move(suffix), ids, scalar_serial,
+                             work.disjoint_gm_stripes);
   // The proof models the guarded finite assignment only. Leave the original
   // closure in place when its command semantics cannot be replayed here.
   if (!proof.Covers(placement.entry, placement.exit)) {

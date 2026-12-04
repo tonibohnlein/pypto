@@ -2765,7 +2765,8 @@ std::optional<size_t> CountFixedScheduleGuards(const FunctionPtr& function, bool
 
 FunctionPtr FoldFixedScheduleBranches(const FunctionPtr& function, const std::string& target,
                                      std::optional<std::pair<int64_t, int64_t>> blocks,
-                                     std::vector<SyncEventMerge>* choices) {
+                                     std::vector<SyncEventMerge>* choices,
+                                     const SyncParameterBounds& parameters) {
   std::optional<SyncControlRangeProver> ranges;
   size_t remaining = 64;
   return FoldEquivalentSyncBranches(function, target, nullptr, /*final_encoding=*/true,
@@ -2773,14 +2774,15 @@ FunctionPtr FoldFixedScheduleBranches(const FunctionPtr& function, const std::st
                                     [&](const Stmt* cut, const ExprPtr& expr) {
     if (!remaining) return false;
     --remaining;
-    if (!ranges) ranges.emplace(function, SyncParameterBounds{}, blocks);
+    if (!ranges) ranges.emplace(function, parameters, blocks);
     return ranges->LookupAtCut(cut, expr).has_value();
   });
 }
 
 FunctionPtr PreferFixedScheduleEncoding(const FunctionPtr& logical, const FunctionPtr& physical,
                                         const std::string& target, std::pair<int64_t, int64_t> blocks,
-                                        const std::vector<PhysicalSyncRealization*>& cases) {
+                                        const std::vector<PhysicalSyncRealization*>& cases,
+                                        const SyncParameterBounds& parameters) {
   if (std::none_of(cases.begin(), cases.end(),
                    [](const auto* one) { return one->fixed_recolor_proposals != 0; }) ||
       std::any_of(cases.begin(), cases.end(), [](const auto* one) {
@@ -2791,8 +2793,8 @@ FunctionPtr PreferFixedScheduleEncoding(const FunctionPtr& logical, const Functi
     return physical;
   }
   std::vector<SyncEventMerge> preferences;
-  auto incumbent = FoldFixedScheduleBranches(physical, target, blocks, &preferences);
-  const auto before = CountFixedScheduleGuards(incumbent);
+  auto measured = FoldFixedScheduleBranches(physical, target, blocks, &preferences, parameters);
+  const auto before = CountFixedScheduleGuards(measured);
   if (!before || preferences.empty()) return physical;
   std::map<SyncEventMerge, size_t> strengths;
   for (const auto& choice : preferences) ++strengths[choice];
@@ -2820,13 +2822,40 @@ FunctionPtr PreferFixedScheduleEncoding(const FunctionPtr& logical, const Functi
   RecolorLiteralSync recolor(chosen);
   auto recolored = recolor.VisitFunction(physical);
   if (!recolor.Qualified() || recolored == physical) return physical;
-  auto folded = FoldFixedScheduleBranches(recolored, target, blocks);
+  auto folded = FoldFixedScheduleBranches(recolored, target, blocks, nullptr, parameters);
   const auto after = CountFixedScheduleGuards(folded);
   if (!after || *after >= *before) return physical;
+  SyncNativeReservations reservations;
+  for (const auto* one : cases) {
+    for (const auto& [source, destination, id] : one->native_reserved_ids) {
+      reservations[{source, destination}].insert(id);
+    }
+  }
+  if (!VerifyFixedScheduleEncoding(physical, folded, target, parameters, chosen, reservations, blocks)) {
+    return physical;
+  }
   cases.front()->fixed_recolor_guards_removed = *before - *after;
   cases.front()->fixed_recolor_merges = chosen;
   for (auto* one : cases) one->assignment = one->assignment->MergeEvents(chosen);
   return folded;
+}
+
+SyncParameterBounds SharedScheduleParameterBounds(const std::vector<AssignedSyncCase>& cases) {
+  auto shared = cases.front().input->parameter_bounds;
+  for (size_t c = 1; c < cases.size(); ++c) {
+    const auto& other = cases[c].input->parameter_bounds;
+    for (auto it = shared.begin(); it != shared.end();) {
+      const auto bound = other.find(it->first);
+      if (bound == other.end()) {
+        it = shared.erase(it);
+      } else {
+        it->second.first = std::min(it->second.first, bound->second.first);
+        it->second.second = std::max(it->second.second, bound->second.second);
+        ++it;
+      }
+    }
+  }
+  return shared;
 }
 
 FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vector<AssignedSyncCase>& cases,
@@ -2893,11 +2922,17 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
                            : MaterializeSelectedSchedule(selected_plan, work, names,
                                                          original.input->hardware_target, policy);
   function = ApplyDeferredPayloadFlagFolds(function, original.input->hardware_target, policy, work);
+  const auto parameters = SharedScheduleParameterBounds(schedule.cases);
   function = FoldEquivalentSyncBranches(function, original.input->hardware_target, &work, /*final_encoding=*/true);
   if (!guarded_archive && !policy.defer_fixed_recolor) {
     std::vector<PhysicalSyncRealization*> realized;
     for (const auto& one : schedule.cases) realized.push_back(one.work);
-    function = PreferFixedScheduleEncoding(owner, function, original.input->hardware_target, blocks, realized);
+    function = PreferFixedScheduleEncoding(owner, function, original.input->hardware_target, blocks, realized,
+                                           parameters);
+  }
+  if (!policy.defer_fixed_recolor) {
+    function = FoldVerifiedSyncBranches(function, original.input->hardware_target, &work, parameters, blocks, {},
+                                        /*incumbent_already_encoded=*/true);
   }
   FinishSyncScheduleReceipt(function, work, policy);
   if (portable) {

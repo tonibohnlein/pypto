@@ -626,8 +626,12 @@ class LaneImporter {
     } else {
       if (footprint_) {
         const auto& segments = result_.input.segments;
+        const auto stripe = resolved && resolved->gm_transfer && resolved->gm_transfer->row_stripe
+                                ? std::make_shared<const GmTransferFootprint>(*resolved->gm_transfer)
+                                : nullptr;
         result_.ordinary_gm.push_back(
-            {segments.size() - 1, segments.back().sites.size(), site.physical.accesses.size(), it->second});
+            {segments.size() - 1, segments.back().sites.size(), site.physical.accesses.size(), it->second,
+             stripe});
       }
       Access(site, {MemorySpace::DDR, 0, 1}, write);
     }
@@ -1324,7 +1328,7 @@ class LaneImporter {
     // only closed borrows reach the cut. Each region's physical aliases are
     // invariant under a common rotation.
     ordinals_ = entry;
-    work_loop_ = PeerLocalWorkLoop{loop, first, segments.size(), std::move(advance)};
+    work_loop_ = PeerLocalWorkLoop{loop, first, segments.size(), std::move(advance), {}};
     segments.emplace_back();
   }
 
@@ -1533,26 +1537,87 @@ void PeerLocalLane::BindGmPartition(const std::map<size_t, ExprPtr>& domains) {
     }
   }
   if (gm_count != ordinary_gm.size()) return;
-  std::map<ExprPtr, size_t> classes;
+  std::map<ExprPtr, std::vector<const PeerGmAccess*>> classes;
   for (const auto& binding : ordinary_gm) {
     const auto member = domains.find(binding.formal);
     if (member == domains.end() || !member->second) return;
-    classes.try_emplace(member->second, classes.size());
+    classes[member->second].push_back(&binding);
   }
-  if (classes.size() == 1) return;
-  // One synthetic column per alias class retains overlap among all members of
-  // the class, irrespective of their relative addresses. Neither FIFO local
-  // slot storage nor cursor state participates in the partition.
   INTERNAL_CHECK(classes.size() <= static_cast<size_t>(std::numeric_limits<int64_t>::max()));
   const auto columns = static_cast<int64_t>(classes.size());
-  for (const auto& binding : ordinary_gm) {
-    auto& access = input.segments.at(binding.segment).sites.at(binding.site).accesses.at(binding.access);
-    auto& storage = input.storage.at(access.storage);
-    INTERNAL_CHECK(storage.space == MemorySpace::DDR && storage.rows == 1 && access.column == 0 &&
-                   access.columns == 1 && !access.column_step);
-    storage.columns = storage.bytes = columns;
-    access.column = static_cast<int64_t>(classes.at(domains.at(binding.formal)));
+  size_t alias_column = 0;
+  for (const auto& [root, bindings] : classes) {
+    auto& original = input.segments.at(bindings.front()->segment).sites.at(bindings.front()->site)
+                         .accesses.at(bindings.front()->access);
+    const auto& basis = bindings.front()->footprint;
+    PeerLocalWorkLoop* work = nullptr;
+    if (basis) {
+      for (auto& region : regions) {
+        if (region.work_loop && region.work_loop->original.get() == basis->row_stripe->outer) {
+          work = &*region.work_loop;
+          break;
+        }
+      }
+    }
+    // Exact within-item row coordinates are valid only when every possible
+    // access in the alias class uses the same packed descriptor and work
+    // stripe. An opaque or outside use keeps the original alias cell.
+    struct SegmentExtent {
+      int64_t step, begin, end;
+    };
+    std::map<size_t, SegmentExtent> extents;
+    const bool stripe = work && std::all_of(bindings.begin(), bindings.end(), [&](const auto* binding) {
+      const auto& footprint = binding->footprint;
+      if (!footprint || binding->segment < work->first || binding->segment >= work->end ||
+          footprint->descriptor != basis->descriptor) return false;
+      const auto& row = *footprint->row_stripe;
+      const auto& segment = input.segments[binding->segment];
+      if (row.outer != basis->row_stripe->outer || row.pitch != basis->row_stripe->pitch ||
+          row.inner != segment.original_loop.get() ||
+          __int128(row.first) + __int128(segment.count - 1) * row.step != row.last) return false;
+      const auto end = row.first + footprint->rows.width;
+      const auto [entry, fresh] = extents.try_emplace(binding->segment, SegmentExtent{row.step, row.first, end});
+      auto& extent = entry->second;
+      extent.begin = std::min(extent.begin, row.first);
+      extent.end = std::max(extent.end, end);
+      // The compact provider admits moving GM accesses through its existing
+      // visit-owned domain. A shared translation must separate complete
+      // neighboring visits, including every read/write represented here.
+      return extent.step == row.step && (!row.step || extent.end - extent.begin <= row.step);
+    });
+    auto& fallback = input.storage.at(original.storage);
+    INTERNAL_CHECK(fallback.space == MemorySpace::DDR && fallback.rows == 1);
+    fallback.columns = fallback.bytes = columns;
+    const auto stripe_storage = input.storage.size();
+    if (stripe) {
+      const auto pitch = basis->row_stripe->pitch;
+      SyncStorage rows{"GM row stripe", MemorySpace::DDR, 0, 1, pitch, pitch, nullptr, false};
+      rows.boundary_available = false;
+      input.storage.push_back(std::move(rows));
+      work->disjoint_gm_stripes.insert(stripe_storage);
+    }
+    for (const auto* binding : bindings) {
+      const auto& segment = input.segments[binding->segment];
+      auto& access = input.segments[binding->segment].sites[binding->site].accesses[binding->access];
+      if (!stripe) {
+        access.column = static_cast<int64_t>(alias_column);
+        continue;
+      }
+      const auto& footprint = *binding->footprint;
+      const auto& row = *footprint.row_stripe;
+      access.storage = stripe_storage;
+      access.column = row.first;
+      access.column_step = row.step;
+      access.columns = footprint.rows.width;
+      // Every projected cell denotes one entire, unconditionally written
+      // packed row of this native full-row transfer. Absolute coordinates
+      // remain unavailable because the selected clock describes one item.
+      access.exact_footprint = true;
+      if (row.inner) access.coordinate_frame = segment.original_loop;
+    }
+    ++alias_column;
   }
+
 }
 
 PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function, const PeerTransportEffects& transport,

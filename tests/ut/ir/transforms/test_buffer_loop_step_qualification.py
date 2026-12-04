@@ -11,6 +11,7 @@
 
 import pytest
 from pypto import DataType, ir, passes
+from pypto import language as pl
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import codegen
 
@@ -174,6 +175,32 @@ def test_effective_spmd_launch_proves_only_its_stride(caller, accepted):
     actual = _kernel(selected)
     assert actual.attrs["buffer_ir_selected"] is accepted
     assert actual.attrs.get("buffer_positive_step_parameters", []) == ([stride_index] if accepted else [])
+
+
+def test_positive_buffer_step_parameter_survives_text_round_trip():
+    source = """
+@pl.program
+class Step:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, step: pl.Scalar[pl.INT64]):
+        pl._dump.buffer_ir()
+        pl.func_attr({"buffer_positive_step_parameters": [0]})
+        for i in pl.range(0, 16, step):
+            pass
+        return
+"""
+    original = pl.parse_program(source)
+    restored = pl.parse_program(original.as_python(format=False))
+    ir.assert_structural_equal(restored, original, enable_auto_mapping=True)
+    assert restored.get_function("kernel").attrs["buffer_positive_step_parameters"] == [0]
+
+    pto = codegen.PTOCodegen().generate(restored, emit_tile_addr=True, emit_source_loc=False)
+    assert "scf.for" in pto
+
+    # The emitter still needs a recorded positive formal for this dynamic step.
+    unproved = pl.parse_program(source.replace('pl.func_attr({"buffer_positive_step_parameters": [0]})', ""))
+    with pytest.raises(ValueError, match="requires a provably positive for-loop step"):
+        codegen.PTOCodegen().generate(unproved, emit_tile_addr=True)
 
 
 if __name__ == "__main__":

@@ -172,8 +172,8 @@ def sync_pipeline(program, *, disjoint=False):
     with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=disjoint):
         logical = passes.insert_sync()(program)
         optimized = passes.optimize_sync()(logical)
-    # Exercise the production palette used for qualified accumulator trims.
-    physical = kernel(passes.lower_sync()(optimized))
+        # Bind with the same ABI assumptions used to select the token plan.
+        physical = kernel(passes.lower_sync()(optimized))
     return kernel(logical), physical
 
 
@@ -215,6 +215,60 @@ def test_addressed_trim_aliases_restore_rows_and_old_full_source(planner, m, n, 
     assert any(tuple(kind.valid_shape) == (m, n) for kind in allocations)
     assert any(tuple(kind.valid_shape) == (-1, -1) for kind in allocations)
     assert all(tuple(kind.valid_shape) != (-1, n) for kind in allocations)
+
+
+def test_staged_trim_requires_proved_gm_disjointness_for_the_next_input_load():
+    original = lower(trim_program(16, 32, visits=2), passes.MemoryPlanner.PYPTO)
+    with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
+        staged = passes.optimize_sync()(passes.insert_sync()(original))
+        separated = kernel(passes.lower_sync()(staged))
+
+    worker = kernel(ir.deserialize(ir.serialize(staged)))
+    span = worker.span
+    definitions, args, formals = [], [], []
+    for i, formal in enumerate(worker.params):
+        if isinstance(formal.type, ir.TensorType):
+            tensor = ir.Var(f"fresh_{i}", ir.TensorType(list(formal.type.shape), formal.type.dtype), span)
+            shape = ir.MakeTuple(list(tensor.type.shape), span)
+            create = ir.Call(ir.get_op("tensor.create"), [shape], tensor.type, span)
+            definitions.append(ir.AssignStmt(tensor, create, span))
+            args.append(tensor)
+        else:
+            scalar = ir.Var(f"rows_{i}", formal.type, span)
+            formals.append(scalar)
+            args.append(scalar)
+    result = ir.Var("result", worker.return_types[0], span)
+    launch = ir.AssignStmt(result, ir.Call(ir.GlobalVar(worker.name), args, result.type, span), span)
+    caller = ir.Function(
+        "main",
+        formals,
+        [result.type],
+        ir.SeqStmts([*definitions, launch, ir.ReturnStmt([result], span)], span),
+        span,
+        ir.FunctionType.Orchestration,
+    )
+
+    with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=False):
+        with pytest.raises(ValueError, match="caller-proved GM separation"):
+            passes.lower_sync()(ir.Program([worker], "WithoutCaller", span))
+        rebound = kernel(passes.lower_sync()(ir.Program([worker, caller], "FreshCaller", span)))
+    ir.assert_structural_equal(separated, rebound, enable_auto_mapping=True)
+
+    # The caller-specialized schedule could race the next input load if the
+    # full output shared its address with the input. Execute the command
+    # graphs against exactly that placement to isolate the omitted relation.
+    _, may_alias = sync_pipeline(original)
+    for function, ordered in ((separated, False), (may_alias, True)):
+        state = AccRows(function, {2: 1, 3: 1}, range(8), {**BASES, 6: BASES[0]})
+        order = state.run()
+        address = ("gm", BASES[0])
+        _, reload = [
+            i
+            for i, (_, pipe, reads, _) in enumerate(state.payloads)
+            if pipe == ir.PipeType.MTE2 and address in reads
+        ]
+        store = max(i for i, (_, _, _, writes) in enumerate(state.payloads[:reload]) if address in writes)
+        assert ((("payload", store, "C"), ("payload", reload, "I")) in order) == ordered
 
 
 def selection_input(program):

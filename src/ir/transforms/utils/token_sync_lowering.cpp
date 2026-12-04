@@ -1254,8 +1254,13 @@ class ScalarSyncCaseFusion {
 };
 
 LoweredLogicalSync FinishEmittedLowering(PhysicalSyncRealization result, const SyncSchedulePolicy& policy,
-                                        const std::string& target) {
-  result.function = FoldEquivalentSyncBranches(result.function, target, &result, /*final_encoding=*/true);
+                                        const std::string& target, const SyncParameterBounds& parameters,
+                                        std::optional<std::pair<int64_t, int64_t>> blocks,
+                                        const SyncNativeReservations& reservations) {
+  result.function = policy.defer_fixed_recolor
+                        ? FoldEquivalentSyncBranches(result.function, target, &result, /*final_encoding=*/true)
+                        : FoldVerifiedSyncBranches(result.function, target, &result, parameters, blocks,
+                                                   reservations);
   CheckPhysicalSyncResult(result.function);
   FinishSyncScheduleReceipt(result.function, result, policy);
   LoweredLogicalSync lowered{
@@ -1275,6 +1280,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                     bool complete_invocation, bool retained_vector_child,
                                     const GmAliasPartition* gm) {
   CheckLogicalSync(function);
+  CheckSyncNativeReservations(function, target, extra_reservations);
   RequireBufferSyncScalarLayout(function);
   RequireBufferRuntimeValid(function);
   if (function->HasAttr(kLogicalSyncNonzeroParameter)) {
@@ -1350,7 +1356,12 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
           std::vector<PhysicalSyncRealization*> cases;
           for (auto& item : positive.physical_cases) cases.push_back(&item);
           for (auto& item : skipped.physical_cases) cases.push_back(&item);
-          physical = sync::physical::PreferFixedScheduleEncoding(function, physical, target, *blocks, cases);
+          physical = sync::physical::PreferFixedScheduleEncoding(function, physical, target, *blocks, cases,
+                                                                  parameters);
+        }
+        if (!arm_policy.defer_fixed_recolor) {
+          physical = FoldVerifiedSyncBranches(physical, target, &receipt, parameters, blocks, extra_reservations,
+                                              /*incumbent_already_encoded=*/true);
         }
         CheckPhysicalSyncResult(physical);
         FinishSyncScheduleReceipt(physical, receipt, arm_policy);
@@ -1422,7 +1433,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     if (dry_run_only) {
       return {function, result.set_sites, result.wait_sites, {std::move(result)}};
     }
-    return FinishEmittedLowering(std::move(result), policy, target);
+    return FinishEmittedLowering(std::move(result), policy, target, parameters, blocks, extra_reservations);
   };
   const auto bind_closed = [&]() -> std::optional<LoweredLogicalSync> {
     if (auto closed = TryLowerClosedPrefixSync(function, target, eligible_ids, extra_reservations, parameters,
@@ -1441,7 +1452,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
       if (dry_run_only) {
         return LoweredLogicalSync{closed->function, closed->set_sites, closed->wait_sites, {}};
       }
-      return FinishEmittedLowering(std::move(*closed), policy, target);
+      return FinishEmittedLowering(std::move(*closed), policy, target, parameters, blocks, extra_reservations);
     }
     return std::nullopt;
   };
@@ -1496,6 +1507,6 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   if (dry_run_only) {
     return {result.function, result.set_sites, result.wait_sites, {std::move(result)}};
   }
-  return FinishEmittedLowering(std::move(result), policy, target);
+  return FinishEmittedLowering(std::move(result), policy, target, parameters, blocks, extra_reservations);
 }
 }  // namespace pypto::ir::sync

@@ -424,6 +424,28 @@ def test_captured_exact_demand_revalidates_all_dispatch_origins(disjoint, policy
         assert "outside the mandatory/native closure" in attempt["reason"]
 
 
+def test_audit_binds_the_same_placed_owner_through_the_regional_prefixes_candidate():
+    worker = finite_vec().get_function("worker")
+    program = dispatch_fixture(worker)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        exact = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+        regional = testing.audit_ordinary_sync(
+            program, "worker", bind_physical=True, regional_prefixes_with_workspace=False
+        )
+        unavailable = testing.audit_ordinary_sync(
+            program, "worker", bind_physical=True, regional_prefixes_with_workspace=True
+        )
+        selected = passes.realize_sync()(program).get_function("worker")
+    assert exact["attempts"][-1]["candidate"] == "exact finite Vec"
+    assert regional["attempts"][-1]["candidate"] == "regional prefixes"
+    assert regional["attempts"][-1]["stage"] == "ready", regional["attempts"]
+    assert regional["function"].attrs["pypto_autosync"]
+    assert regional["attempts"][-1]["logical"].params == exact["attempts"][-1]["logical"].params
+    assert unavailable["attempts"][-1]["reason"] == "No qualified row broadcast workspace for this owner"
+    assert not unavailable["function"].attrs.get("pypto_autosync", False)
+    ir.assert_structural_equal(selected, exact["function"], enable_auto_mapping=True)
+
+
 def test_caller_row_bounds_are_available_without_using_gm_separation():
     worker = finite_vec().get_function("worker")
     with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
@@ -437,20 +459,26 @@ def test_caller_row_bounds_are_available_without_using_gm_separation():
             passes.lower_sync()(dispatch_fixture(saved, active_rows=0))
 
 
-@pytest.mark.parametrize("encoding", ["python", "msgpack"])
+@pytest.mark.parametrize("encoding", ["python", "python-with-docstring", "msgpack"])
 def test_staged_buffer_round_trip_rechecks_the_rebuilt_caller(encoding):
     worker = finite_vec(separate_output=True).get_function("worker")
     with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
         source = dispatch_fixture(worker)
         logical = passes.optimize_sync()(passes.insert_sync()(source))
         leaf = ir.Program([logical.get_function(worker.name)], "StagedVecLeaf", worker.span)
-        if encoding == "python":
-            restored = pl.parse_program(leaf.as_python(format=False))
-        else:
+        if encoding == "msgpack":
             restored = ir.deserialize(ir.serialize(leaf))
+        else:
+            text = leaf.as_python(format=False)
+            if encoding == "python-with-docstring":
+                text = text.replace(
+                    "pl._dump.buffer_ir()", '"""Staged worker."""\n        pl._dump.buffer_ir()', 1
+                )
+            restored = pl.parse_program(text)
         ir.assert_structural_equal(restored, leaf, enable_auto_mapping=True)
 
         restored_worker = restored.get_function(worker.name)
+        assert restored_worker.ir_stage == ir.FunctionIRStage.Buffer
         restored_program = dispatch_fixture(restored_worker)
         properties = passes.IRPropertySet()
         for property_kind in (

@@ -76,33 +76,41 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
                                                           const SyncResolvedView* view, const Stmt* cut,
                                                           const SyncControlRangeProver& prover,
                                                           const OffsetAlignmentQuery& aligned_offset,
-                                                          const BufferRuntimeValidAnalysis* runtime_valid) {
+                                                          const BufferRuntimeValidAnalysis* runtime_valid,
+                                                          bool full_static_local) {
   if (!view || !view->gm_descriptor || !IsGmDma(call) || call->args_.size() != 4) return std::nullopt;
   const bool load = IsOp(call, "buffer.load");
   if (arg_idx != (load ? 0 : 3)) return std::nullopt;
   const auto tensor = As<TensorType>(view->gm_descriptor->GetType());
   const auto buffer = As<BufferType>(call->args_[load ? 3 : 0]->GetType());
   const auto extents = As<MakeTuple>(call->args_[2]);
+  const bool acc_store = full_static_local && backend::IsA2A3FullRowAccStore(call);
+  const bool dense_vec = backend::IsAlignedDenseVecBufferGeometry(buffer) &&
+                         (buffer->shape_ == buffer->valid_shape_ ||
+                          (runtime_valid && runtime_valid->ProvesExactVecTransferShape(call)));
   if (!tensor || tensor->tensor_view_ || tensor->shape_.size() != 2 || !buffer ||
       buffer->dtype_ != tensor->dtype_ || !backend::IsDenseBufferTransferDtype(tensor->dtype_) ||
-      !backend::IsAlignedDenseVecBufferGeometry(buffer) ||
-      (buffer->shape_ != buffer->valid_shape_ &&
-       !(runtime_valid && runtime_valid->ProvesExactVecTransferShape(call))) ||
-      !extents || extents->elements_.size() != 2)
-    return std::nullopt;
+      (!dense_vec && !acc_store) || !extents || extents->elements_.size() != 2) return std::nullopt;
   const auto offsets = FootprintRangeOperands(call);
   std::array<GmTransferFootprint::Axis, 2> axes{};
+  std::optional<MonotoneRowStripe> stripe;
   for (size_t axis = 0; axis < axes.size(); ++axis) {
     const auto capacity = As<ConstInt>(tensor->shape_[axis]);
     const auto extent = As<ConstInt>(extents->elements_[axis]);
     const auto range = prover.LookupAtCut(cut, offsets[axis]);
-    if (!capacity || !extent || !range || extent->value_ != buffer->shape_[axis] || range->lo < 0)
-      return std::nullopt;
-    const __int128 end = __int128(range->hi) + extent->value_;
-    if (end > capacity->value_) return std::nullopt;
-    axes[axis] = {range->lo, static_cast<int64_t>(end), extent->value_,
-                  range->is_const() ? 0 : range->congruence_step,
-                  range->is_const() ? range->lo : range->congruence_base};
+    if (!capacity || !extent || !range || extent->value_ != buffer->shape_[axis]) return std::nullopt;
+    auto lo = range->lo, hi = range->hi;
+    if (axis == 0 && acc_store && range->row_stripe &&
+        extent->value_ <= range->row_stripe->pitch - range->row_stripe->last) {
+      stripe = range->row_stripe;
+      lo = std::max(lo, stripe->min_row);
+      hi = std::min(hi, stripe->max_row);
+    }
+    const __int128 end = __int128(hi) + extent->value_;
+    if (lo < 0 || lo > hi || end > capacity->value_) return std::nullopt;
+    axes[axis] = {lo, static_cast<int64_t>(end), extent->value_,
+                  lo == hi ? 0 : range->congruence_step,
+                  lo == hi ? lo : range->congruence_base};
   }
   const auto width = As<ConstInt>(tensor->shape_[1])->value_;
   const auto element_bytes = tensor->dtype_.GetByte();
@@ -118,7 +126,7 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
     columns.step = block_elements;
     columns.residue = 0;
   }
-  return GmTransferFootprint{view->gm_descriptor, axes[0], columns};
+  return GmTransferFootprint{view->gm_descriptor, axes[0], columns, stripe};
 }
 
 bool FitsAffineByteInterval(__int128 origin, __int128 extent) {
@@ -263,7 +271,14 @@ bool GmTransferFootprint::MayOverlap(const GmTransferFootprint& other) const {
     if (a.end <= b.begin || b.end <= a.begin) return false;
     return PeriodicIntervalsMayOverlap(a.residue, a.width, b.residue, b.width, std::gcd(a.step, b.step));
   };
-  return intersects(rows, other.rows) && intersects(columns, other.columns);
+  if (!intersects(rows, other.rows) || !intersects(columns, other.columns)) return false;
+  if (row_stripe && other.row_stripe && row_stripe->pitch == other.row_stripe->pitch) {
+    const auto& a = *row_stripe;
+    const auto& b = *other.row_stripe;
+    if (a.last + rows.width <= b.first || b.last + other.rows.width <= a.first) return false;
+    return PeriodicIntervalsMayOverlap(a.first, rows.width, b.first, other.rows.width, std::gcd(a.step, b.step));
+  }
+  return true;
 }
 
 bool MatrixBoxFootprint::MayOverlap(const MatrixBoxFootprint& a, const MatrixBoxFootprint& b,
@@ -1128,9 +1143,10 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
         out.gm_root = found->second;
       }
     }
-    if (target_ == "a2a3") {
+    if (target_ == "a2a3" && call->args_.size() == 4) {
+      const auto* local = ViewOf(call->args_[IsOp(call, "buffer.load") ? 3 : 0]);
       out.gm_transfer = ResolveDenseGmTransfer(call, arg_idx, ViewOf(operand), cut, *prover_, aligned_offset_,
-                                               runtime_valid_);
+                                              runtime_valid_, local && local->static_full_valid);
     }
     return out;
   }

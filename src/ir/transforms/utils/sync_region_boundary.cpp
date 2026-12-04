@@ -116,6 +116,46 @@ std::optional<BytePosition> DecodePlacedByte(const SyncStorage& location, size_t
   return point;
 }
 
+// A dense invariant interval may reuse a cell's boundary only after
+// proving that every site treats the whole interval uniformly. The enclosing
+// rectangle can overapproximate a nonrectangular interval; a partially
+// intersecting footprint then yields unknown.
+bool HasUniformInterval(const CompactSyncState& state, const SyncStorage& storage, const BytePosition& first,
+                        const BytePosition& last) {
+  if (first.slot != last.slot) return false;
+  if (first.row == last.row && first.column == last.column) return true;
+  if (first.slot || storage.slot_count != 1 || state.input.region_tree) return false;
+  auto row_begin = first.row, row_end = last.row + 1;
+  auto column_begin = first.column, column_end = last.column + 1;
+  if (!storage.byte_coordinates && storage.layout->blayout_ == TileLayout::col_major) {
+    if (first.column != last.column) {
+      row_begin = 0;
+      row_end = storage.rows;
+    }
+  } else if (first.row != last.row) {
+    column_begin = 0;
+    column_end = storage.columns;
+  }
+  for (const auto& segment : state.input.segments) {
+    for (const auto& site : segment.sites) {
+      for (const auto& access : site.accesses) {
+        if (access.storage != first.storage) continue;
+        if (access.external || access.row_step || access.column_step || access.after_first ||
+            !access.exact_footprint)
+          return false;
+        const auto end_row = __int128(access.row) + access.rows;
+        const auto end_column = __int128(access.column) + access.columns;
+        const bool disjoint = row_end <= access.row || end_row <= row_begin || column_end <= access.column ||
+                              end_column <= column_begin;
+        const bool covers = access.row <= row_begin && row_end <= end_row && access.column <= column_begin &&
+                            column_end <= end_column;
+        if (!disjoint && !covers) return false;
+      }
+    }
+  }
+  return true;
+}
+
 std::optional<StorageBoundary> InvariantPoint(const SyncSegment& segment, const BytePosition& point) {
   StorageBoundary boundary;
   for (size_t i = 0; i < segment.sites.size(); ++i) {
@@ -212,8 +252,8 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
   if (address == incoming.bytes->end) return {RegionBoundaryQuality::Exact, {}, {}};
   const auto& state = child.ExactAnalysis().State();
   const auto* placed_owner = child.Owner().get();
-  if (placed_owner != incoming.owner || incoming.bytes->end - address != 1 ||
-      incoming.space == MemorySpace::DDR || state.input.unavailable_storage_spaces.count(incoming.space)) {
+  if (placed_owner != incoming.owner || incoming.space == MemorySpace::DDR ||
+      state.input.unavailable_storage_spaces.count(incoming.space)) {
     return {};
   }
   std::optional<BytePosition> point;
@@ -222,12 +262,13 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
     if (storage.space != incoming.space) continue;
     // An unavailable extent cannot establish that this root misses the byte.
     if (!HasStaticByteBasis(storage)) return {};
-    if (address < storage.address || address - storage.address >= storage.bytes) continue;
-    // Multiple matching storage descriptions have no common clock/coordinate
-    // selection here. An importer-normalized overlap has one byte domain.
-    if (point) return {};
+    const auto end = __int128(storage.address) + storage.bytes;
+    if (incoming.bytes->end <= storage.address || end <= address) continue;
+    // Different overlapping descriptions have no shared cell clock.
+    if (point || address < storage.address || incoming.bytes->end > end) return {};
     point = DecodePlacedByte(storage, i, address);
-    if (!point) return {};
+    const auto last = DecodePlacedByte(storage, i, incoming.bytes->end - 1);
+    if (!point || !last || !HasUniformInterval(state, storage, *point, *last)) return {};
   }
   if (!point) return {RegionBoundaryQuality::Exact, {}, {}};
   bool enclosing = false;
@@ -270,26 +311,50 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
   return Query(provider, incoming, prefix);
 }
 
-RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& analysis, size_t child_index,
-                                                const RegionByteAccess& incoming,
-                                                const RegionEntryPrefix& prefix) {
-  if (child_index >= analysis.ChildEntries().size()) return {};
-  const auto& child = analysis.ChildEntries()[child_index];
+RegionStorageDomains IndexRegionStorageDomains(const std::vector<ConservativeStorageDomain>& catalog) {
+  RegionStorageDomains domains;
+  for (const auto& domain : catalog) {
+    domains.emplace(std::make_pair(domain.space, domain.id), &domain);
+  }
+  return domains;
+}
+
+namespace {
+RegionByteAccess ConservativeByteAccess(const Function* owner, const ConservativeAccessFact& fact,
+                                        const RegionStorageDomains& domains) {
+  const auto [space, pipe, write, id] = fact;
+  const auto found = domains.find({space, id});
+  const auto extent = found == domains.end() ? std::nullopt : found->second->enclosure;
+  return {owner, space, extent, write, RegionBoundaryQuality::Enclosure};
+}
+}  // namespace
+
+RegionByteBoundary QueryConservativeSiteBytes(const ConservativeSyncSite& site,
+                                              const RegionStorageDomains& domains,
+                                              const RegionByteAccess& incoming) {
+  ByteBoundaryProvider provider{{}, {}, RegionBoundaryQuality::Enclosure};
+  for (const auto& effect : site.effects) {
+    const auto access = ConservativeByteAccess(incoming.owner, effect, domains);
+    const BytePort port{{access, std::get<1>(effect), site.operation, site.cut, std::nullopt, nullptr, false,
+                         RegionOverlap::Unknown, RegionCompletion::Unknown},
+                        access.write};
+    provider.entry.push_back(port);
+    provider.exit.push_back(port);
+  }
+  return Query(provider, incoming, {PipeType::ALL, 0});
+}
+
+RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const ConservativeSyncChildEntry& child,
+                                               const RegionStorageDomains& domains,
+                                               const RegionByteAccess& incoming,
+                                               const RegionEntryPrefix& prefix) {
   if (!child.boundary.qualified ||
       (incoming.bytes && (incoming.bytes->begin < 0 || incoming.bytes->end < incoming.bytes->begin))) {
     return {};
   }
   ByteBoundaryProvider provider{{}, {}, RegionBoundaryQuality::Enclosure};
-  std::map<std::pair<MemorySpace, size_t>, backend::BufferSyncByteWindow> windows;
-  for (const auto& domain : analysis.StorageDomains()) {
-    if (domain.enclosure) windows.emplace(std::make_pair(domain.space, domain.id), *domain.enclosure);
-  }
   const auto bytes = [&](const ConservativeAccessFact& fact) {
-    const auto [space, pipe, write, id] = fact;
-    const auto domain = windows.find({space, id});
-    return RegionByteAccess{analysis.Function().get(), space,
-                            domain == windows.end() ? std::nullopt : std::make_optional(domain->second),
-                            write, RegionBoundaryQuality::Enclosure};
+    return ConservativeByteAccess(owner, fact, domains);
   };
   for (const auto& use : child.boundary.uses) {
     for (const auto& effect : use.effects) {
@@ -308,5 +373,12 @@ RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& 
                              storage.write});
   }
   return Query(provider, incoming, prefix);
+}
+RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& analysis, size_t child_index,
+                                                const RegionByteAccess& incoming,
+                                                const RegionEntryPrefix& prefix) {
+  if (child_index >= analysis.ChildEntries().size()) return {};
+  return QueryConservativeChildBytes(analysis.Function().get(), analysis.ChildEntries()[child_index],
+                                     IndexRegionStorageDomains(analysis.StorageDomains()), incoming, prefix);
 }
 }  // namespace pypto::ir::sync

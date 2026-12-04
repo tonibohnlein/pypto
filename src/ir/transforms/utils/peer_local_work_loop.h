@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -36,7 +37,7 @@ struct PeerWorkAccess {
 // Work-loop effects are byte intervals within a storage slot. Comparing
 // residues modulo this orbit also covers earlier items more than one trip away.
 PeerWorkAccess ProjectPeerWorkAccess(const CompactSyncInput& input, const PeerLocalWorkLoop& loop,
-                                     const SyncAccess& access);
+                                     const SyncAccess& access, std::optional<int64_t> visit = std::nullopt);
 
 struct PeerWorkPlacement {
   const PeerLocalWorkLoop* loop;
@@ -44,7 +45,7 @@ struct PeerWorkPlacement {
 };
 
 void AddPeerWorkConflicts(const CompactSyncInput& input, const PeerLocalWorkLoop& loop, PeerWorkRange earlier,
-                          PeerWorkRange later, PeerWorkPairs& pairs);
+                          PeerWorkRange later, PeerWorkPairs& pairs, bool consecutive_items = false);
 std::vector<SyncDirection> ClosePeerWorkPairs(const PeerWorkPairs& pairs);
 void SelectPeerWorkSeams(const CompactSyncInput& input, const PeerLocalRegion& region,
                          const std::vector<const PhysicalSyncFamily*>& families, const PeerWorkSeamIds& ids,

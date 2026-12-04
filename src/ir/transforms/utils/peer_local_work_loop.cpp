@@ -47,7 +47,7 @@ struct Effect {
 // including the phase-neutral case. A varying residue in a finite child loop
 // uses the whole orbit so crossing analysis never enumerates loop trips.
 void CollectEffects(const CompactSyncInput& input, const PeerLocalWorkLoop& loop, PeerWorkRange range,
-                    bool following, std::vector<Effect>& effects) {
+                    bool following, bool consecutive_items, std::vector<Effect>& effects) {
   for (size_t r = range.first; r < range.second; ++r) {
     const auto& segment = input.segments[r];
     if (!segment.count) {
@@ -55,6 +55,7 @@ void CollectEffects(const CompactSyncInput& input, const PeerLocalWorkLoop& loop
     }
     for (const auto& site : segment.sites) {
       for (const auto& access : site.accesses) {
+        if (consecutive_items && loop.disjoint_gm_stripes.count(access.storage)) continue;
         const auto [modulus, begin, end] = ProjectPeerWorkAccess(input, loop, access);
         const auto slot =
             segment.count > 1 && access.slot_step % modulus ? kMovingSlot : access.slot_first % modulus;
@@ -178,22 +179,27 @@ class WorkLoopSeams : public SyncStatementMutator {
 }  // namespace
 
 PeerWorkAccess ProjectPeerWorkAccess(const CompactSyncInput& input, const PeerLocalWorkLoop& loop,
-                                     const SyncAccess& access) {
-  INTERNAL_CHECK(access.row == 0 && access.rows == 1 && !access.row_step && !access.column_step &&
+                                     const SyncAccess& access, std::optional<int64_t> visit) {
+  INTERNAL_CHECK(access.row == 0 && access.rows == 1 && !access.row_step &&
                  access.column >= 0 && access.columns > 0 && access.storage < input.storage.size());
   const auto& storage = input.storage[access.storage];
-  INTERNAL_CHECK(access.column <= storage.columns && access.columns <= storage.columns - access.column);
+  const bool stripe = loop.disjoint_gm_stripes.count(access.storage) != 0;
+  INTERNAL_CHECK(stripe || !access.column_step) << "Unqualified varying work-item byte coordinates";
+  const __int128 begin = access.column + __int128(access.column_step) * visit.value_or(0);
+  const auto end = begin + access.columns;
+  INTERNAL_CHECK(begin >= 0 && end <= storage.columns);
+  if (stripe && !visit) return {1, 0, storage.columns};
   const auto pop = loop.ring_advance.find(access.storage);
   const auto modulus = std::gcd(storage.slot_count, pop == loop.ring_advance.end() ? 0 : pop->second);
   INTERNAL_CHECK(modulus > 0 && access.slot_first >= 0 && access.slot_step >= 0);
-  return {modulus, access.column, access.column + access.columns};
+  return {modulus, static_cast<int64_t>(begin), static_cast<int64_t>(end)};
 }
 
 void AddPeerWorkConflicts(const CompactSyncInput& input, const PeerLocalWorkLoop& loop, PeerWorkRange earlier,
-                          PeerWorkRange later, PeerWorkPairs& pairs) {
+                          PeerWorkRange later, PeerWorkPairs& pairs, bool consecutive_items) {
   std::vector<Effect> effects;
-  CollectEffects(input, loop, earlier, false, effects);
-  CollectEffects(input, loop, later, true, effects);
+  CollectEffects(input, loop, earlier, false, consecutive_items, effects);
+  CollectEffects(input, loop, later, true, consecutive_items, effects);
   std::sort(effects.begin(), effects.end(), [](const auto& a, const auto& b) {
     return std::tie(a.storage, a.begin) < std::tie(b.storage, b.begin);
   });

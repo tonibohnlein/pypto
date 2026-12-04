@@ -1113,6 +1113,91 @@ class SyncControlRangeProver::Impl {
     return range;
   }
 
+  // Normalize a bounded sum over the original SSA arithmetic. Equal
+  // quotient terms may cancel, but no reasoning about their possible values
+  // is used. Non-affine terms that survive cancellation refuse the stripe.
+  bool AccumulateRowTerms(const ExprPtr& expr, __int128 scale, __int128& constant,
+                          std::map<const Expr*, __int128>& terms, size_t& budget) const {
+    if (!budget || !IsSignedIntOrIndex(expr)) return false;
+    --budget;
+    if (const auto value = As<ConstInt>(expr)) {
+      __int128 scaled;
+      return !MulOverflow128(scale, value->value_, scaled) && !AddOverflow128(constant, scaled, constant);
+    }
+    if (const auto var = AsVarLike(expr)) {
+      const bool induction = std::any_of(active_loops_.begin(), active_loops_.end(),
+                                        [&](const auto* loop) { return loop->loop_var_ == var; });
+      if (induction) return !AddOverflow128(terms[var.get()], scale, terms[var.get()]);
+      const auto def = ssa_defs_.find(var.get());
+      return def != ssa_defs_.end() && non_overflow_ssa_.count(var.get()) &&
+             AccumulateRowTerms(def->second, scale, constant, terms, budget);
+    }
+    if (const auto division = As<FloorDiv>(expr)) {
+      return !AddOverflow128(terms[division.get()], scale, terms[division.get()]);
+    }
+    if (const auto add = As<Add>(expr)) {
+      return AccumulateRowTerms(add->left_, scale, constant, terms, budget) &&
+             AccumulateRowTerms(add->right_, scale, constant, terms, budget);
+    }
+    if (const auto sub = As<Sub>(expr)) {
+      __int128 negated;
+      return !NegOverflow128(scale, negated) && AccumulateRowTerms(sub->left_, scale, constant, terms, budget) &&
+             AccumulateRowTerms(sub->right_, negated, constant, terms, budget);
+    }
+    if (const auto mul = As<Mul>(expr)) {
+      auto term = mul->left_;
+      auto factor = As<ConstInt>(mul->right_);
+      if (!factor) {
+        term = mul->right_;
+        factor = As<ConstInt>(mul->left_);
+      }
+      __int128 scaled;
+      return factor && !MulOverflow128(scale, factor->value_, scaled) &&
+             AccumulateRowTerms(term, scaled, constant, terms, budget);
+    }
+    return false;
+  }
+
+  void RecordRowStripe(const Stmt* cut, SymbolicIntRange& range) {
+    if (active_loops_.empty() || active_loops_.size() > 2) return;
+    for (size_t scope = cuts_.at(cut).scope; scope; scope = scopes_[scope].parent) {
+      if (scopes_[scope].kind == ScopeNode::Kind::WhileLoop) return;
+    }
+    const auto* outer = active_loops_.front();
+    const auto* inner = active_loops_.size() == 2 ? active_loops_.back() : nullptr;
+    if (!HasSafeNonnegativeLoopBounds(outer)) return;
+    std::map<const Expr*, __int128> terms;
+    __int128 offset = 0;
+    size_t budget = 128;
+    if (!AccumulateRowTerms(range.expr, 1, offset, terms, budget)) return;
+    const auto pitch = terms[outer->loop_var_.get()];
+    terms.erase(outer->loop_var_.get());
+    __int128 step = 0, first = offset, last = offset;
+    if (inner) {
+      const auto literal = LiteralIndexLoop::From(inner, std::numeric_limits<int64_t>::max());
+      if (!literal || literal->count <= 0) return;
+      const auto coefficient = terms[inner->loop_var_.get()];
+      terms.erase(inner->loop_var_.get());
+      __int128 start, finish, advance;
+      if (coefficient <= 0 || MulOverflow128(coefficient, literal->step, step) ||
+          MulOverflow128(coefficient, literal->start, start) ||
+          MulOverflow128(step, literal->count - 1, advance) || AddOverflow128(offset, start, first) ||
+          AddOverflow128(first, advance, finish)) return;
+      last = finish;
+    }
+    if (std::any_of(terms.begin(), terms.end(), [](const auto& item) { return item.second != 0; }) ||
+        pitch <= 0 || pitch > std::numeric_limits<int64_t>::max() || first < 0 || last >= pitch ||
+        step > std::numeric_limits<int64_t>::max()) return;
+    const auto indices = analyzer_->const_int_bound(outer->loop_var_);
+    if (indices.min_value < 0 || indices.max_value >= kBoundPosInf) return;
+    const __int128 lower = pitch * indices.min_value + first;
+    const __int128 upper = pitch * indices.max_value + last;
+    if (upper > std::numeric_limits<int64_t>::max() || lower > upper) return;
+    range.row_stripe = MonotoneRowStripe{outer, inner, static_cast<int64_t>(pitch), static_cast<int64_t>(first),
+                                        static_cast<int64_t>(last), static_cast<int64_t>(step),
+                                        static_cast<int64_t>(lower), static_cast<int64_t>(upper)};
+  }
+
   // Footprint clients can ask from multiple passes and in arbitrary order. Prove
   // their static operands once at the original use cut, while lexical bindings
   // and guards are already active. Store unknown results as well as proved ones.
@@ -1129,6 +1214,7 @@ class SyncControlRangeProver::Impl {
       result = {operands[i].get(), EvaluateWithAnalyzer(operands[i], *analyzer_, ready_, active_loops_)};
       if (result.range && (IsOp(call, "buffer.load") || IsOp(call, "buffer.store"))) {
         auto& range = *result.range;
+        if (i == 0 && IsOp(call, "buffer.store")) RecordRowStripe(cut, range);
         const auto ordinary = analyzer_->modular_set(operands[i]);
         range.congruence_step = ordinary.coeff;
         range.congruence_base = ordinary.base;

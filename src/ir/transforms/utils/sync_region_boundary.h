@@ -13,6 +13,7 @@
 #define SRC_IR_TRANSFORMS_UTILS_SYNC_REGION_BOUNDARY_H_
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -74,8 +75,13 @@ struct RegionEntryPrefix {
 };
 
 inline bool ProvesEntryPrefixBefore(const RegionEntryPrefix& prefix, PipeType issue, PipeMask acquired) {
+  if (static_cast<size_t>(prefix.source) >= kPhysicalPipeCount ||
+      static_cast<size_t>(issue) >= kPhysicalPipeCount ||
+      ((prefix.pending | acquired) & ~kAllPhysicalPipesMask)) {
+    return false;
+  }
   return !(prefix.pending & PipeToMask(issue)) ||
-         (acquired & (~prefix.pending | PipeToMask(prefix.source))) != 0;
+         (acquired & ((kAllPhysicalPipesMask & ~prefix.pending) | PipeToMask(prefix.source))) != 0;
 }
 
 struct AllRegionStorage {};
@@ -179,9 +185,27 @@ RegionBoundaryQuality CompactLocalRegionPrecision(const CompactSyncView& view);
 
 class EventfulSyncChild;
 class ConservativeSyncAnalysis;
+struct ConservativeSyncSite;
+struct ConservativeSyncChildEntry;
+struct ConservativeStorageDomain;
 
-// The same absolute local byte request can be sent to either proof. A
-// compact cell query requires one original layout/slot mapping. An
+using RegionStorageDomains = std::map<std::pair<MemorySpace, size_t>, const ConservativeStorageDomain*>;
+RegionStorageDomains IndexRegionStorageDomains(const std::vector<ConservativeStorageDomain>& catalog);
+
+// An atomic site has the same entry and exit access set. The conservative
+// provider answers the entire requested byte interval even when an operand
+// is represented by an enclosure.
+RegionByteBoundary QueryConservativeSiteBytes(const ConservativeSyncSite& site,
+                                              const RegionStorageDomains& domains,
+                                              const RegionByteAccess& incoming);
+
+RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const ConservativeSyncChildEntry& child,
+                                               const RegionStorageDomains& domains,
+                                               const RegionByteAccess& incoming,
+                                               const RegionEntryPrefix& prefix);
+
+// The same absolute local byte request can be sent to either proof. The
+// compact provider needs one layout/slot mapping and uniform interval coverage. An
 // enclosing provider can also answer interval queries with possible hits.
 RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const RegionByteAccess& incoming,
                                          const RegionEntryPrefix& prefix);

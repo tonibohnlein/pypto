@@ -18,6 +18,7 @@ from pypto.ir.pass_manager import PassManager
 from pypto.pypto_core import testing
 
 from .sync_closed_command_oracle import ClosedCommands, opname
+from .test_autosync_switch import clone
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
@@ -526,6 +527,114 @@ def test_exact_authored_boundary_composition_preserves_original_mixed_unit(event
         else:
             assert not realized.attrs["pypto_autosync"]
             ir.assert_structural_equal(original.body, realized.body)
+
+
+def test_authored_entry_prefix_accepts_rebuilt_definitions_with_the_same_bindings():
+    span = ir.Span.unknown()
+    index = ir.DataType.INDEX
+    source = ir.Var("source", ir.ScalarType(index), span)
+    same_name = ir.Var("source", source.type, span)
+    offset = ir.Var("offset", source.type, span)
+    length = ir.Var("length", source.type, span)
+
+    def definition(operand):
+        return ir.AssignStmt(offset, ir.Add(operand, ir.ConstInt(1, index, span), index, span), span)
+
+    original = definition(source)
+    second = ir.AssignStmt(length, ir.ConstInt(16, index, span), span)
+    rebuilt = definition(source)
+    assert not original.same_as(rebuilt)
+    prefix = [original, second]
+    assert testing.retains_authored_peer_prefix(prefix, [rebuilt, second], 2)
+    assert not testing.retains_authored_peer_prefix(prefix, [second, rebuilt], 2)
+    assert not testing.retains_authored_peer_prefix(prefix, [definition(same_name), second], 2)
+    assert not testing.retains_authored_peer_prefix(prefix, [rebuilt], 2)
+
+
+@pytest.mark.parametrize(
+    ("edit", "refusal"),
+    [("drop-setup", "setup must precede"), ("wrong-pipe", "qualified native pipe")],
+)
+def test_authored_boundary_requires_setup_and_endpoint_pipe(edit, refusal):
+    placed = _lower(_event_boundary_mixed_program(1))
+    cube = placed.get_function("cube")
+
+    class ChangeBoundary(ir.IRMutator):
+        def visit_eval_stmt(self, stmt: ir.EvalStmt) -> ir.Stmt:
+            call = stmt.expr
+            if edit == "drop-setup" and call.op.name == opname("system.set_ffts"):
+                return ir.SeqStmts([], stmt.span)
+            if edit == "wrong-pipe" and call.op.name == opname("system.sync_set"):
+                kwargs = {**call.kwargs, "pipe": int(ir.PipeType.MTE3)}
+                changed = ir.Call(call.op, call.args, kwargs, call.attrs, call.type, call.span)
+                return ir.EvalStmt(changed, stmt.span)
+            return super().visit_eval_stmt(stmt)
+
+    changed_cube = clone(cube, body=ChangeBoundary().visit_stmt(cube.body))
+    program = ir.Program(
+        [changed_cube if fn.name == "cube" else fn for fn in placed.functions.values()],
+        placed.name,
+        placed.span,
+    )
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="exact",
+    ):
+        realized = passes.realize_sync()(program)
+    for endpoint in ("cube", "vec"):
+        function = realized.get_function(endpoint)
+        assert not function.attrs["pypto_autosync"]
+        assert refusal in function.attrs["autosync_fallback_reason"]
+        ir.assert_structural_equal(program.get_function(endpoint).body, function.body)
+
+
+@pytest.mark.parametrize("setup", ["conditional", "zero-trip", "repeated"])
+def test_authored_cache_publication_requires_dominating_ffts_setup(setup):
+    placed = _lower(_mixed_program())
+    vector = placed.get_function("vec")
+    assert isinstance(vector.body, ir.SeqStmts)
+    statements = list(vector.body.stmts)
+    at = next(
+        i
+        for i, statement in enumerate(statements)
+        if isinstance(statement, ir.EvalStmt) and statement.expr.op.name == opname("system.set_ffts")
+    )
+    original = statements[at]
+    span = original.span
+    if setup == "conditional":
+        statements[at] = ir.IfStmt(ir.ConstBool(False, span), original, None, [], span)
+    elif setup == "zero-trip":
+        index = ir.DataType.INDEX
+        iv = ir.Var("empty", ir.ScalarType(index), span)
+        zero, one = (ir.ConstInt(value, index, span) for value in (0, 1))
+        body = ir.SeqStmts([original, ir.YieldStmt([], span)], span)
+        statements[at] = ir.ForStmt(iv, zero, zero, one, [], body, [], span)
+    else:
+        statements.insert(at, original)
+    changed = clone(vector, body=ir.SeqStmts(statements, vector.body.span))
+    program = ir.Program(
+        [changed if fn.name == vector.name else fn for fn in placed.functions.values()],
+        placed.name,
+        placed.span,
+    )
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+    ):
+        candidate = passes.realize_sync()(program)
+    result = candidate.get_function("vec")
+    if setup == "repeated":
+        assert result.attrs["pypto_autosync"]
+        assert ir.python_print(result, format=False).count('"system.set_ffts"') == 2
+    else:
+        assert not result.attrs["pypto_autosync"]
+        assert "after FFTS setup" in result.attrs["autosync_fallback_reason"]
 
 
 @pytest.mark.parametrize("launches", [(2,), (1, 2)])

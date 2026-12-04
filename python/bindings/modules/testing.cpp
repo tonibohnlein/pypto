@@ -79,6 +79,7 @@
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/ordinary_sync.h"
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
+#include "src/ir/transforms/utils/peer_local_plan.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_commands.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
@@ -1185,13 +1186,13 @@ void BindTesting(nb::module_& m) {
       .def(
           "__init__",
           [](ir::sync::SyncSchedulePolicy* self, std::string mode, size_t payloads, size_t controls,
-             bool no_clone, bool boundary_motion) {
-            new (self)
-                ir::sync::SyncSchedulePolicy{std::move(mode), payloads, controls, no_clone, boundary_motion};
+             bool no_clone, bool boundary_motion, bool keep_allocated_events) {
+            new (self) ir::sync::SyncSchedulePolicy{std::move(mode), payloads, controls, no_clone, boundary_motion,
+                                                   /*defer_payload_flag_folds=*/false, keep_allocated_events};
           },
           nb::arg("mode") = "auto", nb::arg("max_extra_payload_sites") = 4096,
           nb::arg("max_extra_control_nodes") = 65536, nb::arg("no_clone") = true,
-          nb::arg("boundary_motion") = true);
+          nb::arg("boundary_motion") = true, nb::kw_only(), nb::arg("keep_allocated_events") = false);
 
   testing.def(
       "share_sync_command_guards",
@@ -1207,12 +1208,34 @@ void BindTesting(nb::module_& m) {
       "Test the emitter helper on pure coordinate-guarded physical commands; not arbitrary IR");
   testing.def(
       "encode_bound_sync_guards",
-      [](const ir::FunctionPtr& function, bool coalesce_disjoint_flags) {
-        if (coalesce_disjoint_flags) return ir::sync::physical::FoldFixedScheduleBranches(function, "a2a3", {});
-        return ir::sync::FoldEquivalentSyncBranches(function, "a2a3", nullptr, /*final_encoding=*/true);
+      [](const ir::FunctionPtr& function, bool coalesce_disjoint_flags,
+         const ir::sync::SyncParameterBounds& parameters) {
+        if (coalesce_disjoint_flags) {
+          return ir::sync::physical::FoldFixedScheduleBranches(function, "a2a3", {}, nullptr, parameters);
+        }
+        return ir::sync::FoldVerifiedSyncBranches(function, "a2a3", nullptr, parameters);
       },
       nb::arg("function"), nb::kw_only(), nb::arg("coalesce_disjoint_flags") = false,
+      nb::arg("parameter_bounds") = ir::sync::SyncParameterBounds{},
       "Test the final guard encoding for already bound, literal physical commands");
+  testing.def(
+      "verify_fixed_sync_encoding",
+      [](const ir::FunctionPtr& incumbent, const ir::FunctionPtr& candidate,
+         const ir::sync::SyncParameterBounds& parameters) {
+        return ir::sync::physical::VerifyFixedScheduleEncoding(incumbent, candidate, "a2a3", parameters);
+      },
+      nb::arg("incumbent"), nb::arg("candidate"), nb::kw_only(),
+      nb::arg("parameter_bounds") = ir::sync::SyncParameterBounds{},
+      "Check the candidate's literal command stream against the certified original cuts");
+  testing.def("retains_authored_peer_prefix", &ir::sync::RetainsAuthoredPeerPrefix, nb::arg("prefix"),
+              nb::arg("body"), nb::arg("entry"), "Check SSA definitions at an original authored entry cut");
+  testing.def(
+      "proves_region_prefix_completion",
+      [](ir::PipeType source, ir::sync::PipeMask pending, ir::PipeType issue, ir::sync::PipeMask acquired) {
+        return ir::sync::ProvesEntryPrefixBefore({source, pending}, issue, acquired);
+      },
+      nb::arg("source"), nb::arg("pending"), nb::arg("issue"), nb::arg("acquired"),
+      "Test the physical pipe mask boundary of a region entry prefix");
   testing.def(
       "inspect_sync_scalar_plan",
       [](const ir::StmtPtr& commands) {
@@ -1918,8 +1941,10 @@ void BindTesting(nb::module_& m) {
   testing.def(
       "audit_ordinary_sync",
       [](const ir::ProgramPtr& program, const std::string& function_name, bool bind_physical,
-         const std::optional<std::vector<int>>& eligible_ids) {
-        const auto report = ir::pass::AuditOrdinarySync(program, function_name, bind_physical, eligible_ids);
+         const std::optional<std::vector<int>>& eligible_ids,
+         std::optional<bool> regional_prefixes_with_workspace) {
+        const auto report = ir::pass::AuditOrdinarySync(program, function_name, bind_physical, eligible_ids,
+                                                       regional_prefixes_with_workspace);
         nb::list attempts;
         for (const auto& attempt : report.attempts) {
           nb::dict row;
@@ -1964,7 +1989,7 @@ void BindTesting(nb::module_& m) {
         return result;
       },
       nb::arg("program"), nb::arg("function_name"), nb::kw_only(), nb::arg("bind_physical") = false,
-      nb::arg("eligible_ids") = nb::none(),
+      nb::arg("eligible_ids") = nb::none(), nb::arg("regional_prefixes_with_workspace") = nb::none(),
       "Run the ordinary Buffer leaf driver with the current caller facts and an optional event palette");
   testing.def(
       "analyze_sync_invocation",

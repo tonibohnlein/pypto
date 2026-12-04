@@ -117,7 +117,8 @@ struct GmTransferFootprint {
   ExprPtr descriptor;
   Axis rows;
   Axis columns;
-  auto Fields() const { return std::tuple{descriptor, rows.Fields(), columns.Fields()}; }
+  std::optional<MonotoneRowStripe> row_stripe;
+  auto Fields() const { return std::tuple{descriptor, rows.Fields(), columns.Fields(), row_stripe}; }
   bool operator==(const GmTransferFootprint& other) const { return Fields() == other.Fields(); }
   bool operator<(const GmTransferFootprint& other) const { return Fields() < other.Fields(); }
   bool MayOverlap(const GmTransferFootprint& other) const;

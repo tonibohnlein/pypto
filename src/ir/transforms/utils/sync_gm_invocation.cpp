@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -46,6 +47,15 @@
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 
 namespace pypto::ir::sync {
+
+bool IsHostOrchestrator(const FunctionPtr& function) {
+  // The public distributed entry has an explicit HOST role. The generic
+  // Orchestration function type denotes a CHIP body.
+  return function->func_type_ == FunctionType::Opaque && function->level_ == Level::HOST &&
+         function->role_ == Role::Orchestrator && function->body_ && !function->requires_runtime_binding_ &&
+         !function->HasAttr(kAttrExternalSource) && !function->HasAttr(kAttrBuiltinTemplateDir);
+}
+
 namespace {
 
 bool IsPlainTensor(const VarPtr& value) {
@@ -117,16 +127,37 @@ struct OriginAlternatives {
 
   Origin Singleton() const { return roots.size() == 1 ? roots.front() : Origin{}; }
 };
+
+// A tensor-valued path within an SSA binding. Tensor variables use the empty
+// path. Tuple projections and yields use the same equations as scalar bindings.
+struct StorageSlot {
+  const Var* value = nullptr;
+  std::vector<size_t> path;
+
+  bool operator<(const StorageSlot& other) const {
+    if (value != other.value) return std::less<const Var*>{}(value, other.value);
+    return path < other.path;
+  }
+};
+
 struct Site {
   struct Actual {
     const Var* value;
     AssignStmtPtr managed_create;
+    StorageSlot storage;
+    bool tensor;
+    ArgDirection direction;
   };
 
   Span span;
   bool qualified;
   StmtPtr statement;
+  const SeqStmts* sequence;
   std::vector<Actual> arguments;
+  // TaskId and the tuple binding of its directly named producer.
+  std::vector<std::pair<const Var*, const Var*>> direct_dependencies;
+  bool manual;
+  bool repeated;
   bool runtime_cluster_count;
   const Var* cluster_count_binding;
   ExprPtr effective_count;
@@ -228,13 +259,6 @@ bool IsChipOrchestrator(const FunctionPtr& function) {
          function->role_ == Role::Orchestrator;
 }
 
-bool IsHostOrchestrator(const FunctionPtr& function) {
-  // The public distributed entry has an explicit HOST role. The generic
-  // Orchestration function type denotes a CHIP body.
-  return function->func_type_ == FunctionType::Opaque && function->level_ == Level::HOST &&
-         function->role_ == Role::Orchestrator;
-}
-
 // Graph and HOST/CHIP forwarding prove explicit dispatches, allocation/view
 // operations and ordinary SSA control. A direct return of a formal cannot
 // qualify a body containing a nested or unknown call.
@@ -321,11 +345,10 @@ class RootInventory final : public IRVisitor {
     for (size_t i = 0; i < root->params_.size(); ++i) {
       const auto& formal = root->params_[i];
       formal_names_.insert(formal->name_hint_);
-      live_.insert(formal.get());
+      Define(formal);
       if (IsPlainTensor(formal)) {
         formal_positions_.emplace(formal.get(), i);
-        flows_.try_emplace(formal.get());
-        Update(formal.get(), {false, {{formal.get(), OriginKind::Formal}}});
+        Update({formal.get(), {}}, {false, {{formal.get(), OriginKind::Formal}}});
       }
     }
     VisitStmt(root->body_);
@@ -430,11 +453,45 @@ class RootInventory final : public IRVisitor {
     return found == calls_.end() ? nullptr : &found->second;
   }
 
+  const auto& AllSites() const { return calls_; }
+  bool HasOpaqueManualEffect() const { return has_opaque_manual_effect_; }
+
+  bool OptsOutOfTaskTracking(const Site& site, size_t formal) const {
+    const auto& actual = site.arguments.at(formal);
+    if (site.manual || actual.direction == ArgDirection::NoDep) return true;
+    const auto& origins = ActualOrigins(site, formal);
+    return std::any_of(origins.roots.begin(), origins.roots.end(), [&](const auto& origin) {
+      return manual_tensor_roots_.count(origin.root) != 0;
+    });
+  }
+
+  bool ExplicitlyOrdered(const Site& a, const Site& b) const {
+    if (!a.qualified || !b.qualified || !a.sequence || a.sequence != b.sequence || a.repeated || b.repeated) {
+      return false;
+    }
+    return DependsOn(a, b) || DependsOn(b, a);
+  }
+
   const OriginAlternatives& ActualOrigins(const Site& site, size_t formal) const {
-    return StorageAlternativesOf(site.arguments.at(formal).value);
+    return StorageAlternativesOf(site.arguments.at(formal).storage);
   }
 
   size_t FormalPosition(const Origin& origin) const { return formal_positions_.at(origin.root); }
+
+  bool FreshAfterOpaqueActual(const Site& site, size_t fresh, size_t opaque) const {
+    const auto* fresh_var = site.arguments.at(fresh).value;
+    const auto* opaque_var = site.arguments.at(opaque).value;
+    const auto fresh_def = linear_definitions_.find(fresh_var);
+    const auto opaque_def = linear_definitions_.find(opaque_var);
+    // Both handles must be defined directly in the launch's statement list.
+    // An opaque result already bound before an allocation cannot reference
+    // that new storage. A later result, join, or loop-carried alias can.
+    return site.sequence && fresh_def != linear_definitions_.end() && opaque_def != linear_definitions_.end() &&
+           fresh_def->second.first == site.sequence && opaque_def->second.first == site.sequence &&
+           StorageOf(fresh_var) == Origin{fresh_var, OriginKind::Fresh} &&
+           definitions_.at(fresh_var) == 1 && definitions_.at(opaque_var) == 1 &&
+           opaque_def->second.second < fresh_def->second.second;
+  }
 
   void RetainIsolated(const FunctionPtr& launch, const std::set<size_t>& ordinary, std::set<size_t>& isolated,
                       bool allow_alternatives = false, bool disjoint_formals = false) const {
@@ -450,7 +507,7 @@ class RootInventory final : public IRVisitor {
       }
       std::unordered_map<const Expr*, size_t> first_formal;
       for (const auto formal : ordinary) {
-        const auto& actual = StorageAlternativesOf(site.arguments.at(formal).value);
+        const auto& actual = ActualOrigins(site, formal);
         // An opaque actual could itself be a view of any fresh allocation at this site.
         const bool singleton = actual.roots.size() == 1;
         if (actual.unknown || actual.roots.empty() || (!allow_alternatives && !singleton)) {
@@ -508,22 +565,17 @@ class RootInventory final : public IRVisitor {
     VisitDirect(assignment->value_);
     const auto& variable = assignment->var_;
     const auto value = assignment->value_;
-    const auto* source = SourceOf(value);
     const auto call = transform_utils::AsCallOrSubmitView(value);
-    Define(variable);
+    const bool fresh = IsOp(call, "tensor.create") && IsPlainTensor(variable);
+    if (!fresh && !live_.count(variable.get())) Connect(variable, value);
+    const bool first = Define(variable);
     assignments_.emplace(variable.get(), assignment);
-    if (As<TensorType>(variable->GetType())) {
-      if (IsOp(call, "tensor.create") && IsPlainTensor(variable)) {
-        Update(variable.get(), {false, {{variable.get(), OriginKind::Fresh}}});
-      } else {
-        DependOn(variable, source);
-      }
-    } else if (As<TupleType>(variable->GetType())) {
-      if (call || As<MakeTuple>(value)) {
-        tuples_[variable.get()] = value;
-      } else if (const auto tuple = tuples_.find(source); tuple != tuples_.end()) {
-        tuples_[variable.get()] = tuple->second;
-      }
+    if (first && qualified_ && sequence_) {
+      linear_definitions_.emplace(variable.get(), std::make_pair(sequence_, linear_definitions_.size()));
+    }
+    if (first && fresh) {
+      Update({variable.get(), {}}, {false, {{variable.get(), OriginKind::Fresh}}});
+      if (call->GetKwarg<bool>("manual_dep", false)) manual_tensor_roots_.insert(variable.get());
     }
     if (qualified_ && sequence_ && !formal_names_.count(variable->name_hint_) &&
         IsManagedCreate(assignment)) {
@@ -542,11 +594,14 @@ class RootInventory final : public IRVisitor {
 
   void VisitStmt_(const RuntimeScopeStmtPtr& scope) override {
     const auto* parent = sequence_;
+    const bool previous_manual = manual_scope_;
+    manual_scope_ |= scope->manual_;
     sequence_ = nullptr;
     // Runtime scopes are transparent to SSA; sizing consumers still have to
     // share the exact statement list used by the allocation emitter.
     IRVisitor::VisitStmt_(scope);
     sequence_ = parent;
+    manual_scope_ = previous_manual;
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {
@@ -556,7 +611,7 @@ class RootInventory final : public IRVisitor {
       if (body) VisitStmt(body);
       const auto yield = transform_utils::GetLastYieldStmt(body);
       for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
-        DependOn(branch->return_vars_[i], YieldSource(yield, i));
+        Connect(branch->return_vars_[i], YieldValue(yield, i));
       }
       Restore(depth);
     };
@@ -583,14 +638,14 @@ class RootInventory final : public IRVisitor {
   }
 
   void VisitExpr_(const SubmitPtr& submit) override {
-    Record(submit.get(), transform_utils::AsCallOrSubmitView(submit));
+    Record(submit.get(), transform_utils::AsCallOrSubmitView(submit), submit);
     IRVisitor::VisitExpr_(submit);
   }
 
  private:
   struct Flow {
     OriginAlternatives origins;
-    std::vector<const Var*> users;
+    std::vector<StorageSlot> users;
   };
 
   const std::set<std::string>& dispatches_;
@@ -599,17 +654,22 @@ class RootInventory final : public IRVisitor {
   int64_t max_clusters_;
   bool allow_slice_origins_;
   bool qualified_ = true;
+  bool manual_scope_ = false;
+  bool inside_loop_ = false;
+  bool has_opaque_manual_effect_ = false;
   const Expr* direct_ = nullptr;
   const SeqStmts* sequence_ = nullptr;
   StmtPtr statement_;
   std::set<std::string> formal_names_;
   std::unordered_map<const Var*, size_t> formal_positions_;
   std::unordered_set<const Expr*> visited_;
+  std::unordered_set<const Var*> manual_tensor_roots_;
   std::unordered_set<const Var*> live_;
-  std::vector<const Var*> live_order_, pending_;
-  std::unordered_map<const Var*, Flow> flows_;
+  std::vector<const Var*> live_order_;
+  std::vector<StorageSlot> pending_;
+  std::map<StorageSlot, Flow> flows_;
   std::unordered_map<const Var*, AssignStmtPtr> assignments_;
-  std::unordered_map<const Var*, ExprPtr> tuples_;
+  std::unordered_map<const Var*, std::pair<const SeqStmts*, size_t>> linear_definitions_;
   std::unordered_map<const Var*, std::pair<const SeqStmts*, AssignStmtPtr>> active_creates_;
   std::unordered_map<const Var*, size_t> uses_, definitions_;
   std::map<std::string, std::vector<Site>> calls_;
@@ -619,25 +679,44 @@ class RootInventory final : public IRVisitor {
   void Propagate(size_t from) {
     for (size_t i = from; i < pending_.size(); ++i) {
       const auto& flow = flows_.at(pending_[i]);
-      for (const auto* user : flow.users) {
+      for (const auto& user : flow.users) {
         Update(user, flow.origins);
       }
     }
   }
 
-  void Update(const Var* value, const OriginAlternatives& incoming) {
+  void Update(const StorageSlot& value, const OriginAlternatives& incoming) {
     if (flows_.at(value).origins.Join(incoming)) {
       pending_.push_back(value);
     }
   }
 
-  void Define(const VarPtr& variable) {
+  template <typename Visitor>
+  static void VisitTensorPaths(const TypePtr& type, std::vector<size_t>& path, const Visitor& visit) {
+    if (As<TensorType>(type)) {
+      visit(path);
+    } else if (const auto tuple = As<TupleType>(type)) {
+      for (size_t i = 0; i < tuple->types_.size(); ++i) {
+        path.push_back(i);
+        VisitTensorPaths(tuple->types_[i], path, visit);
+        path.pop_back();
+      }
+    }
+  }
+
+  bool Define(const VarPtr& variable) {
     if (live_.insert(variable.get()).second) live_order_.push_back(variable.get());
     auto [entry, first] = definitions_.try_emplace(variable.get(), 1);
     if (!first) ++entry->second;
-    if (!As<TensorType>(variable->GetType())) return;
-    flows_.try_emplace(variable.get());
-    if (!first || StorageOf(variable.get()).kind == OriginKind::Formal) Update(variable.get(), kUnknown);
+    std::vector<size_t> path;
+    VisitTensorPaths(variable->GetType(), path, [&](const auto& tensor_path) {
+      const StorageSlot slot{variable.get(), tensor_path};
+      flows_.try_emplace(slot);
+      // Public entry points also accept non-SSA callers. A repeated binding
+      // invalidates every slot and its existing downstream equations.
+      if (!first) Update(slot, kUnknown);
+    });
+    return first;
   }
 
   void Restore(size_t depth) {
@@ -647,30 +726,34 @@ class RootInventory final : public IRVisitor {
     }
   }
 
-  const OriginAlternatives& StorageAlternativesOf(const Var* value) const {
+  const OriginAlternatives& StorageAlternativesOf(const StorageSlot& value) const {
     const auto found = flows_.find(value);
     return found == flows_.end() ? kUnknown : found->second.origins;
   }
 
-  Origin StorageOf(const Var* value) const { return StorageAlternativesOf(value).Singleton(); }
+  Origin StorageOf(const Var* value) const { return StorageAlternativesOf({value, {}}).Singleton(); }
 
   const Var* LiveVar(const ExprPtr& expression) const {
     const auto value = AsVarLike(expression);
     return live_.count(value.get()) ? value.get() : nullptr;
   }
 
-  void DependOn(const VarPtr& value, const Var* source) {
-    if (!As<TensorType>(value->GetType())) return;
-    flows_.try_emplace(value.get());
-    if (source) {
-      flows_[source].users.push_back(value.get());
-    } else {
-      Update(value.get(), kUnknown);
-    }
+  void Connect(const VarPtr& value, const ExprPtr& expression) {
+    std::vector<size_t> path;
+    VisitTensorPaths(value->GetType(), path, [&](const auto& tensor_path) {
+      const StorageSlot slot{value.get(), tensor_path};
+      const auto source = SourceOf(expression, tensor_path);
+      flows_.try_emplace(slot);
+      if (source.value) {
+        flows_[source].users.push_back(slot);
+      } else {
+        Update(slot, kUnknown);
+      }
+    });
   }
 
-  const Var* YieldSource(const YieldStmtPtr& yield, size_t i) {
-    return yield && i < yield->value_.size() ? SourceOf(yield->value_[i]) : nullptr;
+  static ExprPtr YieldValue(const YieldStmtPtr& yield, size_t i) {
+    return yield && i < yield->value_.size() ? yield->value_[i] : nullptr;
   }
 
   void VisitLoop(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
@@ -678,19 +761,22 @@ class RootInventory final : public IRVisitor {
     const auto depth = live_order_.size();
     for (const auto& arg : iter_args) {
       VisitExpr(arg->initValue_);
-      DependOn(arg, SourceOf(arg->initValue_));
+      Connect(arg, arg->initValue_);
     }
     for (const auto& arg : iter_args) Define(arg);
+    const bool previous_loop = inside_loop_;
+    inside_loop_ = true;
     VisitStmt(body);
+    inside_loop_ = previous_loop;
     const auto yield = transform_utils::GetLastYieldStmt(body);
-    for (size_t i = 0; i < iter_args.size(); ++i) DependOn(iter_args[i], YieldSource(yield, i));
-    Restore(depth);
+    for (size_t i = 0; i < iter_args.size(); ++i) Connect(iter_args[i], YieldValue(yield, i));
     for (size_t i = 0; i < results.size(); ++i) {
       // The carry equation contains both the zero-trip initial value and all
       // loop backedges. Taking its origin is safe even when a loop never runs.
-      DependOn(results[i], i < iter_args.size() ? iter_args[i].get() : nullptr);
-      Define(results[i]);
+      Connect(results[i], i < iter_args.size() ? iter_args[i] : nullptr);
     }
+    Restore(depth);
+    for (const auto& result : results) Define(result);
   }
 
   const Var* ReturnOrigin(const CallPtr& call, size_t index) {
@@ -705,30 +791,32 @@ class RootInventory final : public IRVisitor {
     return LiveVar(transform_utils::CallerSuppliedArg(call, callee, *entry->second[index]));
   }
 
-  const Var* SourceOf(const ExprPtr& expression) {
+  StorageSlot SourceOf(const ExprPtr& expression, std::vector<size_t> path = {}) {
     if (const auto call = transform_utils::AsCallOrSubmitView(expression)) {
       // The allocation proof uses only storage identity from a host view,
       // never its projected box. Keep the existing managed-workspace proof's
       // stricter original-argument scope for the separate FIFO route.
       const bool host_slice = allow_slice_origins_ && IsOp(call, "tensor.slice");
-      if ((IsOp(call, "tensor.reshape") || IsOp(call, "tensor.assemble") || host_slice) &&
+      if (path.empty() && (IsOp(call, "tensor.reshape") || IsOp(call, "tensor.assemble") || host_slice) &&
           !call->args_.empty()) {
-        return LiveVar(call->args_.front());
+        return {LiveVar(call->args_.front()), {}};
       }
-      return ReturnOrigin(call, 0);
+      return path.size() <= 1 ? StorageSlot{ReturnOrigin(call, path.empty() ? 0 : path.front()), {}}
+                              : StorageSlot{};
     }
     if (const auto project = As<TupleGetItemExpr>(expression)) {
-      auto tuple = project->tuple_;
-      if (const auto found = tuples_.find(LiveVar(tuple)); found != tuples_.end()) {
-        tuple = found->second;
-      }
-      const auto index = static_cast<size_t>(project->index_);
-      if (const auto values = As<MakeTuple>(tuple)) {
-        return index < values->elements_.size() ? LiveVar(values->elements_[index]) : nullptr;
-      }
-      return ReturnOrigin(transform_utils::AsCallOrSubmitView(tuple), index);
+      path.insert(path.begin(), static_cast<size_t>(project->index_));
+      return SourceOf(project->tuple_, std::move(path));
     }
-    return LiveVar(expression);
+    if (const auto values = As<MakeTuple>(expression)) {
+      if (path.empty() || path.front() >= values->elements_.size()) {
+        return {};
+      }
+      const auto& item = values->elements_[path.front()];
+      path.erase(path.begin());
+      return SourceOf(item, std::move(path));
+    }
+    return {LiveVar(expression), std::move(path)};
   }
 
   void VisitDirect(const ExprPtr& expression) {
@@ -737,14 +825,63 @@ class RootInventory final : public IRVisitor {
     direct_ = nullptr;
   }
 
-  void Record(const Expr* original, const CallPtr& call) {
+  bool DependsOn(const Site& consumer, const Site& producer) const {
+    const auto assign = As<AssignStmt>(producer.statement);
+    if (!assign || !As<Submit>(assign->value_) || definitions_.at(assign->var_.get()) != 1) return false;
+    return std::any_of(consumer.direct_dependencies.begin(), consumer.direct_dependencies.end(),
+                       [&](const auto& dep) {
+                         return dep.second == assign->var_.get() && definitions_.at(dep.first) == 1;
+                       });
+  }
+
+  const Var* DirectTaskProducer(const Var* task_id) const {
+    const auto type = task_id ? As<ScalarType>(task_id->GetType()) : nullptr;
+    if (!type || type->dtype_ != DataType::TASK_ID) return nullptr;
+    const auto definition = assignments_.find(task_id);
+    if (definition == assignments_.end()) return nullptr;
+    const auto project = As<TupleGetItemExpr>(definition->second->value_);
+    const auto tuple = project ? AsVarLike(project->tuple_) : nullptr;
+    const auto result = tuple ? As<TupleType>(tuple->GetType()) : nullptr;
+    if (!result || result->types_.empty() ||
+        static_cast<size_t>(project->index_) != result->types_.size() - 1) {
+      return nullptr;
+    }
+    // Both definitions must be in the consumer's statement list. The
+    // lexical walk has already seen them, so this also establishes order.
+    const auto projection = linear_definitions_.find(task_id);
+    const auto producer = linear_definitions_.find(tuple.get());
+    if (projection == linear_definitions_.end() || producer == linear_definitions_.end() ||
+        projection->second.first != sequence_ || producer->second.first != sequence_ ||
+        producer->second.second >= projection->second.second) {
+      return nullptr;
+    }
+    return tuple.get();
+  }
+
+  void Record(const Expr* original, const CallPtr& call, const SubmitPtr& submit = nullptr) {
     const auto global = As<GlobalVar>(call->op_);
-    if (!global || !dispatches_.count(global->name_)) return;
+    if (!global || !dispatches_.count(global->name_)) {
+      has_opaque_manual_effect_ |= manual_scope_ && (global || HasOpaqueTensorEffect(call));
+      return;
+    }
     const auto callee = program_->GetFunction(global->name_);
-    Site site{original->span_, qualified_ && original == direct_, statement_, {}, false, nullptr, nullptr};
+    Site site{original->span_, qualified_ && original == direct_, statement_, sequence_, {}, {},
+              manual_scope_, inside_loop_, false, nullptr, nullptr};
     if (site.qualified) {
+      if (submit && !inside_loop_) {
+        for (const auto& dep : submit->deps_) {
+          const auto* task_id = LiveVar(dep);
+          if (const auto* producer = DirectTaskProducer(task_id)) {
+            site.direct_dependencies.emplace_back(task_id, producer);
+          }
+        }
+      }
+      const auto directions = call->GetArgDirections();
+      const auto overrides = call->GetAttr<std::vector<int32_t>>(kAttrArgDirectionOverrides);
+      const std::set<int32_t> opt_out(overrides.begin(), overrides.end());
       for (size_t i = 0; i < callee->params_.size(); ++i) {
-        const auto* value = LiveVar(transform_utils::CallerSuppliedArg(call, callee, i));
+        const auto actual = transform_utils::CallerSuppliedArg(call, callee, i);
+        const auto* value = LiveVar(actual);
         AssignStmtPtr managed_create;
         // The injected allocator searches only later statements in this same
         // sequence. Retain the matching create for every operand independently.
@@ -752,7 +889,13 @@ class RootInventory final : public IRVisitor {
             create != active_creates_.end() && create->second.first == sequence_) {
           managed_create = create->second.second;
         }
-        site.arguments.push_back({value, std::move(managed_create)});
+        const bool tensor = AsTensorTypeLike(callee->params_[i]->GetType()) != nullptr;
+        auto direction = actual && i < directions.size() ? directions[i] : AbiDirection(callee, i);
+        if (actual && i <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+            opt_out.count(static_cast<int32_t>(i))) {
+          direction = ArgDirection::NoDep;
+        }
+        site.arguments.push_back({value, std::move(managed_create), SourceOf(actual), tensor, direction});
       }
       auto count = IsOrchestrationLike(callee->func_type_) ? nullptr
                                                          : alloc_batching::EffectiveCoreNum(call, callee);
@@ -768,6 +911,26 @@ class RootInventory final : public IRVisitor {
       site.runtime_cluster_count = IsOp(query, "system.available_cluster_count") && query->args_.empty();
     }
     calls_[global->name_].push_back(std::move(site));
+  }
+
+  static ArgDirection AbiDirection(const FunctionPtr& callee, size_t formal) {
+    switch (callee->param_directions_[formal]) {
+      case ParamDirection::In:
+        return ArgDirection::Input;
+      case ParamDirection::InOut:
+        return ArgDirection::InOut;
+      case ParamDirection::Out:
+        return ArgDirection::OutputExisting;
+    }
+    return ArgDirection::NoDep;
+  }
+
+  static bool HasOpaqueTensorEffect(const CallPtr& call) {
+    if (IsOp(call, "tensor.reshape") || IsOp(call, "tensor.slice") || IsOp(call, "tensor.dim")) {
+      return false;
+    }
+    return std::any_of(call->args_.begin(), call->args_.end(),
+                       [](const auto& arg) { return AsTensorTypeLike(arg->GetType()) != nullptr; });
   }
 
   int64_t MaxLaunchCount(const FunctionPtr& launch, const ExprPtr& count, const Site& site,
@@ -954,10 +1117,12 @@ struct InvocationGmEvidence::State {
   std::map<std::string, std::unique_ptr<RootInventory>> roots;
   std::map<std::string, std::unique_ptr<RootInventory>> view_roots;
   std::map<std::string, bool> qualified_forwarders;
+  std::map<std::string, std::optional<std::set<size_t>>> native_writes;
 
   bool QualifiesForwarder(const FunctionPtr& function, size_t depth = 0);
   bool IsHostRoot(const FunctionPtr& function);
   RootInventory& Inventory(const FunctionPtr& function, bool allow_views);
+  const std::optional<std::set<size_t>>& NativeDispatchWrites(const std::string& callee, size_t depth = 0);
   class CallerProof;
   std::map<std::string, std::vector<std::pair<RootInventory*, FunctionPtr>>> qualified;
   std::map<std::string, bool> sharding;
@@ -1071,6 +1236,14 @@ class InvocationGmEvidence::State::CallerProof {
     return Prove(function, {Requirement::Known, formal, 0, allow_alternatives}) == Result::Proved;
   }
 
+  bool HasStableRead(const FunctionPtr& function, size_t formal, bool allow_alternatives = false) {
+    stability_refusal_.clear();
+    return Prove(function, {Requirement::StableRead, formal, 0, allow_alternatives, disjoint_root_formals_}) ==
+           Result::Proved;
+  }
+
+  const std::string& StabilityRefusal() const { return stability_refusal_; }
+
   const char* CachedReadRefusal(const FunctionPtr& function, const InvocationGmEffects& effects,
                                 bool allow_alternatives = false) {
     for (const auto read : effects.scalar_reads) {
@@ -1080,6 +1253,9 @@ class InvocationGmEvidence::State::CallerProof {
             Prove(function, {Requirement::Separate, read, write, allow_alternatives, disjoint_root_formals_});
         if (outcome == Result::Alias) return "Cached scalar GM read aliases a GM write in the dispatch";
         if (outcome == Result::Unknown) return "Cached scalar GM read may alias a GM write in the dispatch";
+      }
+      if (!HasStableRead(function, read, allow_alternatives)) {
+        return "Cached scalar GM read has no stability proof across sibling dispatches";
       }
     }
     return nullptr;
@@ -1092,7 +1268,7 @@ class InvocationGmEvidence::State::CallerProof {
   }
 
  private:
-  enum class Requirement { Dispatch, Known, Fresh, Separate };
+  enum class Requirement { Dispatch, Known, Fresh, Separate, StableRead };
   enum class Result { Unknown, Proved, Alias };
   struct Query {
     Requirement requirement;
@@ -1107,6 +1283,7 @@ class InvocationGmEvidence::State::CallerProof {
   bool disjoint_root_formals_;
   size_t remaining_ = kMaxGmCallerProofWork;
   std::map<Key, Result> results_;
+  std::string stability_refusal_;
 
   bool Spend() {
     if (!remaining_) return false;
@@ -1139,6 +1316,7 @@ class InvocationGmEvidence::State::CallerProof {
       const bool valid =
           state_.IsHostRoot(function) &&
           (query.requirement == Requirement::Dispatch || query.requirement == Requirement::Known ||
+           query.requirement == Requirement::StableRead ||
            (query.requirement == Requirement::Separate && query.root_contract));
       return valid ? Result::Proved : Result::Unknown;
     }
@@ -1177,13 +1355,13 @@ class InvocationGmEvidence::State::CallerProof {
   Result CheckSite(const FunctionPtr& caller, const RootInventory& inventory, const Site& site, Query query,
                    size_t depth) {
     if (query.requirement == Requirement::Dispatch) return Prove(caller, query, depth);
-    const auto valid = [&](const OriginAlternatives& origins) {
-      return !origins.unknown && !origins.roots.empty() &&
-             (query.allow_alternatives || origins.roots.size() == 1);
-    };
     const auto& lhs = inventory.ActualOrigins(site, query.first);
-    if (!valid(lhs)) return Result::Unknown;
     if (query.requirement != Requirement::Separate) {
+      if (!ValidOrigins(lhs, query)) return Result::Unknown;
+      if (query.requirement == Requirement::StableRead &&
+          !StableAcrossDispatches(caller, inventory, site, query, depth)) {
+        return Result::Unknown;
+      }
       for (const auto& origin : lhs.roots) {
         if (origin.kind == OriginKind::Fresh) continue;
         query.first = inventory.FormalPosition(origin);
@@ -1193,7 +1371,71 @@ class InvocationGmEvidence::State::CallerProof {
       return Result::Proved;
     }
     const auto& rhs = inventory.ActualOrigins(site, query.second);
-    if (!valid(rhs)) return Result::Unknown;
+    if (!ValidOrigins(lhs, query) || !ValidOrigins(rhs, query)) {
+      const bool separate =
+          (ValidOrigins(lhs, query) && inventory.FreshAfterOpaqueActual(site, query.first, query.second)) ||
+          (ValidOrigins(rhs, query) && inventory.FreshAfterOpaqueActual(site, query.second, query.first));
+      return separate ? Result::Proved : Result::Unknown;
+    }
+    return SeparateOrigins(caller, inventory, lhs, rhs, query, depth);
+  }
+
+  static bool ValidOrigins(const OriginAlternatives& origins, const Query& query) {
+    return !origins.unknown && !origins.roots.empty() &&
+           (query.allow_alternatives || origins.roots.size() == 1);
+  }
+
+  bool StableAcrossDispatches(const FunctionPtr& caller, const RootInventory& inventory,
+                              const Site& site, Query query, size_t depth) {
+    if (inventory.HasOpaqueManualEffect()) return RefuseStability("unknown effect in a manual scope");
+    const auto& read = inventory.ActualOrigins(site, query.first);
+    const auto direction = site.arguments.at(query.first).direction;
+    const bool tracked_read = !inventory.OptsOutOfTaskTracking(site, query.first) &&
+                              (direction == ArgDirection::Input || direction == ArgDirection::InOut);
+    query.requirement = Requirement::Separate;
+    // A successor cannot write during this invocation. A predecessor's
+    // outputs are visible under the A2/A3 task-input contract: explicit
+    // and inferred edges feed the same gate and input invalidation follows it.
+    for (const auto& [callee, peers] : inventory.AllSites()) {
+      for (const auto& peer : peers) {
+        if (!Spend()) return RefuseStability("caller proof work limit");
+        if (&peer == &site && !site.repeated) continue;
+        if (!peer.qualified) return RefuseStability("unqualified sibling site " + callee);
+        if (inventory.ExplicitlyOrdered(site, peer)) continue;
+        const auto& writes = state_.NativeDispatchWrites(callee);
+        if (!writes && (!tracked_read || peer.manual)) {
+          return RefuseStability("unknown native writes from " + callee);
+        }
+        for (size_t i = 0; i < peer.arguments.size(); ++i) {
+          if (!peer.arguments[i].tensor || (writes && !writes->count(i))) continue;
+          const auto arg_direction = peer.arguments[i].direction;
+          const bool opts_out = inventory.OptsOutOfTaskTracking(peer, i);
+          const bool tracked_write = !opts_out && (arg_direction == ArgDirection::OutputExisting ||
+                                                   arg_direction == ArgDirection::InOut ||
+                                                   arg_direction == ArgDirection::Output);
+          // Without a direct native summary, the automatic runtime uses
+          // the wrapper's ABI contract. Direct Buffer writes must agree
+          // with the tracking direction or prove separation independently.
+          if (tracked_read && (tracked_write || (!writes && !opts_out))) continue;
+          const auto& write = inventory.ActualOrigins(peer, i);
+          if (!ValidOrigins(write, query) ||
+              SeparateOrigins(caller, inventory, read, write, query, depth) != Result::Proved) {
+            return RefuseStability("potential unordered write from " + callee + " formal " + std::to_string(i));
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  bool RefuseStability(std::string reason) {
+    stability_refusal_ = std::move(reason);
+    return false;
+  }
+
+  Result SeparateOrigins(const FunctionPtr& caller, const RootInventory& inventory,
+                         const OriginAlternatives& lhs, const OriginAlternatives& rhs, Query query,
+                         size_t depth) {
     for (const auto& a : lhs.roots) {
       for (const auto& b : rhs.roots) {
         if (!Spend()) return Result::Unknown;
@@ -1253,6 +1495,7 @@ namespace {
 class OrdinaryGmUses : public IRVisitor {
  public:
   bool has_cached_read = false;
+  bool opaque = false;
   std::vector<CallPtr> calls;
   void VisitExpr(const ExprPtr& value) override {
     if (value && visited_.insert(value.get()).second) IRVisitor::VisitExpr(value);
@@ -1264,36 +1507,44 @@ class OrdinaryGmUses : public IRVisitor {
     }
     IRVisitor::VisitExpr_(call);
   }
+  void VisitExpr_(const SubmitPtr&) override { opaque = true; }
+  void VisitStmt_(const InlineStmtPtr&) override { opaque = true; }
 
  private:
   std::unordered_set<const Expr*> visited_;
 };
 
-InvocationGmEffects CachedReadObligations(const FunctionPtr& fn, const std::vector<CallPtr>& calls,
-                                          const std::string& target) {
+std::optional<InvocationGmEffects> NativeGmEffects(const FunctionPtr& fn, const OrdinaryGmUses& uses,
+                                                  const std::string& target, bool include_reads) {
+  if (uses.opaque) return std::nullopt;
   InvocationGmEffects effects;
-  for (const auto& call : calls) {
+  for (const auto& call : uses.calls) {
     if (backend::QualifyBufferSyncNonPayload(call, target)) continue;
     const auto op = backend::DescribeBufferSyncOperation(call, fn->func_type_, target);
     const auto& native = op.Implementation();
     for (const auto& implicit : native.ImplicitEffects()) {
-      if (implicit.space == MemorySpace::DDR && implicit.data != BufferAccess::Read) return {};
+      if (implicit.space == MemorySpace::DDR && implicit.data != BufferAccess::Read) return std::nullopt;
     }
     for (size_t arg = 0; arg < call->args_.size(); ++arg) {
       const auto tensor = As<TensorType>(call->args_[arg]->GetType());
       const auto effect = op.ArgumentEffects()[arg].data;
       if (!tensor || effect == BufferAccess::None) continue;
+      const bool writes = effect == BufferAccess::Write || effect == BufferAccess::ReadWrite;
+      const bool requires_read_only = include_reads && native.RequiresReadOnlyGM();
+      if (!include_reads && !writes) continue;
       const auto index = std::find(fn->params_.begin(), fn->params_.end(), call->args_[arg]);
-      if (index == fn->params_.end()) return {};
+      if (index == fn->params_.end()) return std::nullopt;
       const size_t formal = index - fn->params_.begin();
-      if (effect == BufferAccess::Write || effect == BufferAccess::ReadWrite) effects.writes.insert(formal);
-      if (!native.RequiresReadOnlyGM()) continue;
+      if (writes) effects.writes.insert(formal);
+      if (!requires_read_only) continue;
       // For an in-bounds source coordinate, the entire native signed byte
       // offset must be representable, independent of the value read there.
       int64_t bytes = tensor->dtype_.GetByte();
       for (const auto& extent : tensor->shape_) {
         const auto n = As<ConstInt>(extent);
-        if (!n || n->value_ <= 0 || n->value_ > std::numeric_limits<int64_t>::max() / bytes) return {};
+        if (!n || n->value_ <= 0 || n->value_ > std::numeric_limits<int64_t>::max() / bytes) {
+          return std::nullopt;
+        }
         bytes *= n->value_;
       }
       effects.scalar_reads.insert(formal);
@@ -1303,12 +1554,46 @@ InvocationGmEffects CachedReadObligations(const FunctionPtr& fn, const std::vect
     for (auto write : effects.writes) {
       if (KnownAliasIdentity({fn->params_[read].get(), OriginKind::Formal}) ==
           KnownAliasIdentity({fn->params_[write].get(), OriginKind::Formal}))
-        return {};
+        return std::nullopt;
     }
   }
   return effects;
 }
 }  // namespace
+
+const std::optional<std::set<size_t>>& InvocationGmEvidence::State::NativeDispatchWrites(
+    const std::string& callee, size_t depth) {
+  const auto [entry, first] = native_writes.try_emplace(callee);
+  if (!first || !selected_target || depth == kMaxGmCallerDepth) return entry->second;
+  const auto function = program->GetFunction(callee);
+  if (!function || !function->body_ ||
+      function->requires_runtime_binding_ || function->HasAttr(kAttrExternalSource) ||
+      function->HasAttr(kAttrBuiltinTemplateDir)) {
+    return entry->second;
+  }
+  if (function->func_type_ == FunctionType::Spmd) {
+    const auto inner = FindFirstInnerCall(function, program);
+    if (inner.inner_callee && DirectForwarding(function, inner.inner_callee)) {
+      entry->second = NativeDispatchWrites(inner.inner_callee->name_, depth + 1);
+    }
+    return entry->second;
+  }
+  if (function->ir_stage_ != FunctionIRStage::Buffer ||
+      (function->func_type_ != FunctionType::AIC && function->func_type_ != FunctionType::AIV)) {
+    return entry->second;
+  }
+  OrdinaryGmUses uses;
+  uses.VisitFunction(function);
+  try {
+    if (auto effects = NativeGmEffects(function, uses, selected_target->GetHandler()->GetPtoTargetArch(),
+                                       /*include_reads=*/false)) {
+      entry->second = std::move(effects->writes);
+    }
+  } catch (const pypto::ValueError&) {
+    // A sibling with an unknown native effect might write the cached source.
+  }
+  return entry->second;
+}
 
 GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& leaf, bool disjoint_gm) {
   GmAliasPartition unresolved;
@@ -1347,7 +1632,10 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
       target && uses.has_cached_read &&
       (children == state_->invocation.callees.end() || children->second.empty())) {
     try {
-      effects = CachedReadObligations(leaf, uses.calls, target->GetHandler()->GetPtoTargetArch());
+      if (auto native = NativeGmEffects(leaf, uses, target->GetHandler()->GetPtoTargetArch(),
+                                      /*include_reads=*/true)) {
+        effects = std::move(*native);
+      }
     } catch (const pypto::ValueError&) {
       // Unknown native effects leave the read uncertified.
     }
@@ -1530,11 +1818,17 @@ GmAliasPartition InvocationGmEvidence::FifoGmPartition(const FunctionPtr& group,
 
 void InvocationGmEvidence::CheckScalarReads(const FunctionPtr& group, const InvocationGmEffects& effects,
                                             bool disjoint_gm) const {
-  if (effects.scalar_reads.empty() || effects.writes.empty()) {
+  if (effects.scalar_reads.empty()) {
     return;
   }
   for (const auto& [inventory, launch] : state_->qualified.at(group->name_)) {
     inventory->CheckScalarReads(launch, effects, disjoint_gm);
+  }
+  State::CallerProof proof(*state_, disjoint_gm);
+  for (const auto formal : effects.scalar_reads) {
+    CHECK(proof.HasStableRead(group, formal))
+        << "Cached scalar GM read has no stability proof across sibling dispatches for "
+        << group->params_.at(formal)->name_hint_ << ": " << proof.StabilityRefusal();
   }
 }
 

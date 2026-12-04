@@ -481,13 +481,14 @@ def test_fused_scalar_cases_report_only_the_final_physical_body():
         assert left.literal_commands == right.literal_commands
 
 
-@pytest.mark.parametrize("mode", ["bounded", "overflow", "unavailable", "scalar-event"])
+@pytest.mark.parametrize("mode", ["bounded", "caller-bounded", "overflow", "unavailable", "scalar-event"])
 def test_adjacent_flag_guards_require_ready_nonoverflowing_coordinates(mode):
     span = ir.Span.unknown()
     dtype = ir.DataType.INDEX
     visit = ir.Var("visit", ir.ScalarType(dtype), span)
     unknown = ir.Var("unknown", visit.type, span)
-    operand = unknown if mode == "unavailable" else ci(-(1 << 63) if mode == "overflow" else 2)
+    symbolic = mode in ("unavailable", "caller-bounded")
+    operand = unknown if symbolic else ci(-(1 << 63) if mode == "overflow" else 2)
     delta = ir.Sub(visit, operand, dtype, span)
     reaches_second = ir.Ge(delta, ci(-2), ir.DataType.BOOL, span)
     first = ir.Lt(visit, ci(0), ir.DataType.BOOL, span)
@@ -504,19 +505,220 @@ def test_adjacent_flag_guards_require_ready_nonoverflowing_coordinates(mode):
     body = seq(*guarded("set_flag"), *guarded("wait_flag"), ir.YieldStmt([], span))
     loop = ir.ForStmt(visit, ci(-2), ci(3), ci(2), [], body, [], span)
     function = ir.Function(
-        "disjoint_flag_chain", [], [], seq(loop, ir.ReturnStmt([], span)), span,
-        ir.FunctionType.AIV, ir_stage=ir.FunctionIRStage.Buffer,
+        "disjoint_flag_chain",
+        [unknown] if symbolic else [],
+        [],
+        seq(loop, ir.ReturnStmt([], span)),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
     )
-    folded = testing.encode_bound_sync_guards(function, coalesce_disjoint_flags=True)
-    if mode != "bounded":
+    bounds = {0: (2, 2)} if mode == "caller-bounded" else {}
+    folded = testing.encode_bound_sync_guards(function, coalesce_disjoint_flags=True, parameter_bounds=bounds)
+    if mode not in ("bounded", "caller-bounded"):
         ir.assert_structural_equal(function, folded)
         return
-    before, after = (LiteralCommandTrace(fn, {}) for fn in (function, folded))
+    assert testing.verify_fixed_sync_encoding(function, folded, parameter_bounds=bounds)
+    if symbolic:
+        assert not testing.verify_fixed_sync_encoding(function, folded)
+    before, after = (LiteralCommandTrace(fn, {0: 2} if symbolic else {}) for fn in (function, folded))
     for item in (before, after):
         # This fixture tests encoding of commands at one cut. Its original
         # loop does not supply a causal cross-pipe reuse edge.
-        item.execute(item.function.body, {})
+        item.execute(item.function.body, dict(item.env))
         assert not item.live
     assert before.literal_commands == after.literal_commands
     assert len(after.literal_commands) == 4
     assert before.visited_ifs > after.visited_ifs
+
+
+@pytest.mark.parametrize(
+    ("compare", "reversed_operands", "threshold", "bound", "relation"),
+    [
+        (ir.Lt, False, -2, -6, ir.Lt),
+        (ir.Le, False, -2, -3, ir.Lt),
+        (ir.Gt, False, -2, -3, ir.Ge),
+        (ir.Ge, False, -2, -6, ir.Ge),
+        (ir.Lt, True, -2, -3, ir.Ge),
+        (ir.Le, True, -2, -6, ir.Ge),
+        (ir.Gt, True, -2, -6, ir.Lt),
+        (ir.Ge, True, -2, -3, ir.Lt),
+        (ir.Le, False, 0, 3, ir.Lt),
+        (ir.Ge, True, 7, 24, ir.Lt),
+    ],
+)
+def test_signed_floor_guard_preserves_every_side_of_the_cut(
+    compare, reversed_operands, threshold, bound, relation
+):
+    span = ir.Span.unknown()
+    dtype = ir.DataType.INDEX
+    coordinate = ir.Var("coordinate", ir.ScalarType(dtype), span)
+    floor = ir.FloorDiv(coordinate, ci(3), dtype, span)
+    left, right = (ci(threshold), floor) if reversed_operands else (floor, ci(threshold))
+    commands = seq(
+        _event_statement("set_flag", ir.PipeType.MTE2, ir.PipeType.V, 0, span),
+        _event_statement("wait_flag", ir.PipeType.MTE2, ir.PipeType.V, 0, span),
+    )
+
+    def function(guard):
+        return ir.Function(
+            "floor_guard",
+            [coordinate],
+            [],
+            seq(ir.IfStmt(guard, commands, None, [], span), ir.ReturnStmt([], span)),
+            span,
+            ir.FunctionType.AIV,
+            ir_stage=ir.FunctionIRStage.Buffer,
+        )
+
+    original = function(compare(left, right, ir.DataType.BOOL, span))
+    folded = testing.encode_bound_sync_guards(original)
+    assert isinstance(folded.body.stmts[0].condition, relation)
+    assert folded.body.stmts[0].condition.left.same_as(coordinate)
+    assert folded.body.stmts[0].condition.right.value == bound
+    assert testing.verify_fixed_sync_encoding(original, folded)
+    mutant = function(relation(coordinate, ci(bound + 1), ir.DataType.BOOL, span))
+    assert not testing.verify_fixed_sync_encoding(original, mutant)
+    for sample in (-(1 << 63), -7, -1, 0, bound - 1, bound, bound + 1, (1 << 63) - 1):
+        before, after = (LiteralCommandTrace(owner, {0: sample}) for owner in (original, folded))
+        before.run()
+        after.run()
+        assert before.literal_commands == after.literal_commands
+
+
+def test_signed_floor_reuses_a_guarded_dividend_only_at_its_original_evaluation_cut():
+    span = ir.Span.unknown()
+    dtype = ir.DataType.INDEX
+    left, right = (ir.Var(name, ir.ScalarType(dtype), span) for name in ("left", "right"))
+    ready = ir.Var("ready", ir.ScalarType(ir.DataType.BOOL), span)
+    delta = ir.Sub(left, right, dtype, span)
+    quotient = ir.FloorDiv(delta, ci(8), dtype, span)
+    old = ir.Le(quotient, ci(0), ir.DataType.BOOL, span)
+    encoded = ir.Lt(delta, ci(8), ir.DataType.BOOL, span)
+    commands = seq(
+        _event_statement("set_flag", ir.PipeType.MTE2, ir.PipeType.V, 0, span),
+        _event_statement("wait_flag", ir.PipeType.MTE2, ir.PipeType.V, 0, span),
+    )
+
+    def function(guard):
+        return ir.Function(
+            "guarded_dividend",
+            [left, right, ready],
+            [],
+            seq(ir.IfStmt(guard, commands, None, [], span), ir.ReturnStmt([], span)),
+            span,
+            ir.FunctionType.AIV,
+            ir_stage=ir.FunctionIRStage.Buffer,
+        )
+
+    original = function(ir.And(ready, old, ir.DataType.BOOL, span))
+    expected = function(ir.And(ready, encoded, ir.DataType.BOOL, span))
+    folded = testing.encode_bound_sync_guards(original)
+    ir.assert_structural_equal(folded, expected)
+    assert testing.verify_fixed_sync_encoding(original, folded)
+
+    # On a skipped arm the subtraction may be undefined. Moving it ahead
+    # of the original guard therefore requires a separate range proof.
+    speculative = function(ir.And(encoded, ready, ir.DataType.BOOL, span))
+    assert not testing.verify_fixed_sync_encoding(original, speculative)
+    assert testing.verify_fixed_sync_encoding(
+        original, speculative, parameter_bounds={0: (-16, 16), 1: (-16, 16)}
+    )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "divisor", "threshold", "compare"),
+    [
+        (ir.DataType.INDEX, 1, (1 << 63) - 1, ir.Le),  # k + 1 would not fit.
+        (ir.DataType.INDEX, 2, -(1 << 63), ir.Ge),  # d*k would not fit.
+        (ir.DataType.INT32, 2, (1 << 30), ir.Lt),  # Check the operand width.
+        (ir.DataType.INDEX, 0, 1, ir.Ge),
+        (ir.DataType.INDEX, -1, 1, ir.Ge),
+    ],
+)
+def test_floor_guard_keeps_an_unrepresentable_or_nonpositive_division(dtype, divisor, threshold, compare):
+    span = ir.Span.unknown()
+    coordinate = ir.Var("coordinate", ir.ScalarType(dtype), span)
+    divide = ir.FloorDiv(coordinate, ir.ConstInt(divisor, dtype, span), dtype, span)
+    test = compare(divide, ir.ConstInt(threshold, dtype, span), ir.DataType.BOOL, span)
+    flag = _event_statement("wait_flag", ir.PipeType.MTE2, ir.PipeType.V, 0, span)
+    function = ir.Function(
+        "unfolded_floor_guard",
+        [coordinate],
+        [],
+        seq(ir.IfStmt(test, flag, None, [], span), ir.ReturnStmt([], span)),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    ir.assert_structural_equal(function, testing.encode_bound_sync_guards(function))
+
+
+def test_final_encoding_checks_command_order_and_payload_cuts():
+    span = ir.Span.unknown()
+    src, dst = ir.PipeType.MTE2, ir.PipeType.V
+    first_set = _event_statement("set_flag", src, dst, 0, span)
+    first_wait = _event_statement("wait_flag", src, dst, 0, span)
+    second_set = _event_statement("set_flag", src, dst, 1, span)
+    second_wait = _event_statement("wait_flag", src, dst, 1, span)
+    row = ir.Var("row", ir.ScalarType(ir.DataType.INDEX), span)
+    cut = ir.AssignStmt(row, ci(0), span)
+    condition = ir.Var("take", ir.ScalarType(ir.DataType.BOOL), span)
+
+    def body(*statements):
+        return ir.Function(
+            "worker",
+            [condition],
+            [],
+            seq(*statements, ir.ReturnStmt([], span)),
+            span,
+            ir.FunctionType.AIV,
+            ir_stage=ir.FunctionIRStage.Buffer,
+        )
+
+    guarded_set = ir.IfStmt(condition, first_set, first_set, [], span)
+    original = body(guarded_set, second_set, cut, first_wait, second_wait)
+    assert testing.verify_fixed_sync_encoding(
+        original, body(first_set, second_set, cut, first_wait, second_wait)
+    )
+    assert not testing.verify_fixed_sync_encoding(
+        original, body(first_set, second_set, first_wait, cut, second_wait)
+    )
+    assert not testing.verify_fixed_sync_encoding(
+        original, body(first_set, first_set, cut, first_wait, first_wait)
+    )
+    assert not testing.verify_fixed_sync_encoding(
+        original,
+        body(ir.IfStmt(condition, first_set, None, [], span), second_set, cut, first_wait, second_wait),
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "pending", "issue", "acquired", "expected"),
+    [
+        (ir.PipeType.MTE2, 1 << int(ir.PipeType.V), ir.PipeType.V, 1 << int(ir.PipeType.MTE2), True),
+        (ir.PipeType.MTE2, 1 << int(ir.PipeType.V), ir.PipeType.V, 1 << 31, False),
+        (ir.PipeType.MTE2, 1 << 31, ir.PipeType.V, 0, False),
+        (ir.PipeType.ALL, 0, ir.PipeType.V, 0, False),
+        (ir.PipeType.MTE2, 0, ir.PipeType.ALL, 0, False),
+    ],
+)
+def test_region_completion_rejects_nonphysical_masks(source, pending, issue, acquired, expected):
+    assert testing.proves_region_prefix_completion(source, pending, issue, acquired) is expected
+
+
+@pytest.mark.parametrize(
+    "invalid_direction, event_id, message",
+    [
+        (True, 1, "event pipe is unavailable"),
+        (False, 8, "outside the legal target pool"),
+        (False, -1, "Invalid/duplicate eligible ID"),
+    ],
+)
+def test_native_reservations_validate_directions_and_target_id_bank(invalid_direction, event_id, message):
+    _, logical = _guarded_plan_fixture(store=False)
+    cube = logical.func_type is ir.FunctionType.AIC
+    destination = ir.PipeType.MTE1 if cube != invalid_direction else ir.PipeType.V
+    reservation = (ir.PipeType.MTE2, destination, event_id)
+    with pytest.raises(ValueError, match=message):
+        testing.lower_sync_schedule(logical, native_reserved_ids=[reservation])
