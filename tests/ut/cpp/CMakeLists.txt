@@ -85,6 +85,7 @@ add_test(NAME pypto_sync_isa_macro_resources_test COMMAND pypto_sync_isa_macro_r
 # Supplied-edge numerical composition is independent of storage-demand analysis.
 add_executable(pypto_numerical_sync_order_test
     numerical_sync_order_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/transforms/utils/finite_sync_analysis.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/transforms/utils/numerical_sync_merge.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/transforms/utils/numerical_sync_order.cpp
     ${CMAKE_SOURCE_DIR}/src/core/backtrace.cpp

@@ -87,6 +87,8 @@
 #include "src/ir/transforms/utils/physical_sync_replay.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/physical_sync_tape.h"
+#include "src/ir/transforms/utils/region_crossing_query.h"
+#include "src/ir/transforms/utils/region_sequence.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
 #include "src/ir/transforms/utils/scoped_sync_palette.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
@@ -124,6 +126,130 @@ static nb::dict DescribeExactSyncChain(const ir::sync::ExactSyncChain& analysis)
   }
   result["demands"] = demands;
   return result;
+}
+
+using RegionEventInput = std::tuple<ir::StmtPtr, ir::sync::RegionVisitPath, bool>;
+static const char* RegionOrderName(ir::sync::RegionReachability relation) {
+  using R = ir::sync::RegionReachability;
+  switch (relation) {
+    case R::Ordered:
+      return "ordered";
+    case R::Absent:
+      return "absent";
+    case R::Unordered:
+      return "unordered";
+    case R::Unavailable:
+      return "unavailable";
+  }
+  INTERNAL_UNREACHABLE << "Unknown regional order proof";
+}
+static nb::dict DescribeRegionSequence(const std::shared_ptr<const ir::sync::RegionSequenceProof>& result,
+                                       const std::vector<RegionEventInput>& events) {
+  nb::dict item;
+  item["providers"] = nb::make_tuple("compact", "finite_vec");
+  item["partition_cells"] = result->cells.size();
+  nb::list activations;
+  for (size_t c = 0; c < result->cases.size(); ++c) {
+    nb::dict activation;
+    activation["finite_occurrences"] = result->epilogue->cases[c].occurrences.size();
+    activation["predicate_mask"] = result->epilogue->cases[c].predicate_mask;
+    nb::list windows;
+    for (size_t i = 0; i < result->cells.size(); ++i) {
+      const auto& window = *result->cells[i].bytes;
+      const auto* bounds = result->Boundary(c, i);
+      nb::dict cell;
+      cell["interval"] = nb::make_tuple(result->cells[i].space, window.begin, window.end);
+      // Python integers retain the full compact ordinal.
+      const auto ordinal = [](const std::optional<ir::sync::NumericalOrdinal>& o) -> nb::object {
+        if (!o) return nb::none();
+        if (*o <= INT64_MAX) return nb::cast(static_cast<int64_t>(*o));
+        // A positive compact ordinal may need two uint64 words.
+        auto high = nb::int_(static_cast<uint64_t>(*o >> 64));
+        auto low = nb::int_(static_cast<uint64_t>(*o));
+        return high.attr("__lshift__")(64).attr("__or__")(low);
+      };
+      cell["first_writer"] = ordinal(bounds->first_writer);
+      cell["last_writer"] = ordinal(bounds->last_writer);
+      windows.append(cell);
+    }
+    nb::list order;
+    for (const auto& [a, av, ac] : events)
+      for (const auto& [b, bv, bc] : events)
+        order.append(RegionOrderName(result->OrderedOriginal(c, {a, av, ac}, {b, bv, bc})));
+    activation["order"] = order;
+    activation["cells"] = windows;
+    activations.append(activation);
+  }
+  item["cases"] = activations;
+  return item;
+}
+
+// Re-associate a real two-provider production proof with a sampled third
+// provider. The caller supplies first/last selectors in the exported physical
+// partition and only positive internal order facts for the third child.
+static nb::tuple CheckRegionalGroupings(
+    const ir::ProgramPtr& program, const std::string& name, size_t activation,
+    const std::vector<ir::PipeType>& pipes,
+    const std::vector<std::vector<std::tuple<size_t, bool, bool>>>& selectors,
+    const std::set<std::tuple<size_t, bool, size_t, bool>>& positives) {
+  using namespace ir::sync;
+  const auto report = ir::pass::AuditOrdinarySync(program, name, false, {}, {}, nullptr);
+  std::shared_ptr<const RegionSequenceProof> proof;
+  for (const auto& attempt : report.attempts) {
+    if (const auto* selected = std::get_if<std::shared_ptr<const RegionSequenceProof>>(&attempt.mathematics))
+      proof = *selected;
+  }
+  CHECK(proof && activation < proof->cases.size()) << "No such regional sequence activation";
+  const auto ab = proof->cases[activation];
+  CHECK(ab->left && ab->right && selectors.size() == proof->cells.size() && ab->length + pipes.size() <= 64)
+      << "Grouping audit needs two nonempty children and a small domain";
+  auto c = std::make_shared<NumericalNode>();
+  c->leaf = 2;
+  c->length = pipes.size();
+  for (size_t i = 0; i < pipes.size(); ++i) {
+    const auto pipe = static_cast<size_t>(pipes[i]);
+    CHECK(pipe < kPipeCount) << "Invalid third-child pipe";
+    if (!c->first[pipe]) c->first[pipe] = i;
+    c->last[pipe] = i;
+    c->retained_ports.emplace(i, false);
+    c->retained_ports.emplace(i, true);
+  }
+  for (const auto& ports : selectors) {
+    auto& cell = c->storage.emplace_back();
+    for (const auto& [i, write, first] : ports) {
+      CHECK(i < pipes.size()) << "Invalid third-child selector";
+      const auto p = static_cast<size_t>(pipes[i]);
+      auto& ref = write ? (first ? cell.first_writer : cell.last_writer)
+                        : (first ? cell.first_readers : cell.last_readers)[p];
+      CHECK(!ref || *ref == i) << "Third-child selector needs a finer partition";
+      ref = i;
+    }
+  }
+  size_t ports = 0, queries = 0;
+  BuildNumericalLeafOrder(
+      *c, [&](NumericalOrdinal i) { return pipes[i]; },
+      [&](NumericalOrdinal a, bool ac, NumericalOrdinal b, bool bc) {
+        return positives.count({a, ac, b, bc}) != 0;
+      },
+      ports, queries, false);
+  const auto scalar = backend::RequireLocalSyncExecutionContract("a2a3").scalar_prefix_serialized;
+  const auto left = MergeNumericalNodes(ab, c, {}, scalar);
+  const auto right = MergeNumericalNodes(ab->left, MergeNumericalNodes(ab->right, c, {}, scalar), {}, scalar);
+  NumericalOrderQuery source{[&](size_t leaf, NumericalOrdinal a, bool ac, NumericalOrdinal b, bool bc) {
+                               if (leaf == 2) return NumericalPortPrecedes(*c, a, ac, b, bc);
+                               const NumericalOrdinal offset = leaf ? ab->left->length : 0;
+                               return proof->Ordered(activation, {offset + a, ac}, {offset + b, bc}) ==
+                                      RegionReachability::Ordered;
+                             },
+                             queries};
+  const auto matrix = [&](const std::shared_ptr<const NumericalNode>& root) {
+    std::vector<bool> result;
+    for (int i = 0; i < 2 * root->length; ++i)
+      for (int j = 0; j < 2 * root->length; ++j)
+        result.push_back(QueryNumericalOrder(source, root, i / 2, i % 2, j / 2, j % 2));
+    return result;
+  };
+  return nb::make_tuple(matrix(left), matrix(right));
 }
 
 static nb::dict DescribeExactStructuredSyncChain(const ir::sync::ExactStructuredSyncChain& analysis) {
@@ -1968,7 +2094,8 @@ void BindTesting(nb::module_& m) {
       "audit_ordinary_sync",
       [](const ir::ProgramPtr& program, const std::string& function_name, bool bind_physical,
          const std::optional<std::vector<int>>& eligible_ids,
-         std::optional<bool> regional_prefixes_with_workspace, const ir::sync::SyncSchedulePolicy* policy) {
+         std::optional<bool> regional_prefixes_with_workspace, const ir::sync::SyncSchedulePolicy* policy,
+         const std::vector<RegionEventInput>& events) {
         const auto report = ir::pass::AuditOrdinarySync(program, function_name, bind_physical, eligible_ids,
                                                         regional_prefixes_with_workspace, policy);
         nb::list attempts;
@@ -1979,7 +2106,7 @@ void BindTesting(nb::module_& m) {
           row["reason"] = attempt.reason;
           row["logical"] = attempt.logical;
           row["mathematics"] = std::visit(
-              [](const auto& result) -> nb::object {
+              [&](const auto& result) -> nb::object {
                 using Result = std::decay_t<decltype(result)>;
                 if constexpr (std::is_same_v<Result, std::monostate>) {
                   return nb::none();
@@ -1987,6 +2114,9 @@ void BindTesting(nb::module_& m) {
                   return DescribeExactSyncChain(result);
                 } else if constexpr (std::is_same_v<Result, ir::sync::ExactStructuredSyncChain>) {
                   return DescribeExactStructuredSyncChain(result);
+                } else if constexpr (std::is_same_v<Result,
+                                                    std::shared_ptr<const ir::sync::RegionSequenceProof>>) {
+                  return DescribeRegionSequence(result, events);
                 } else if constexpr (std::is_same_v<Result, ir::sync::ExactFiniteVecSync>) {
                   nb::list cases;
                   for (const auto& activation : result.cases) {
@@ -2017,7 +2147,7 @@ void BindTesting(nb::module_& m) {
       },
       nb::arg("program"), nb::arg("function_name"), nb::kw_only(), nb::arg("bind_physical") = false,
       nb::arg("eligible_ids") = nb::none(), nb::arg("regional_prefixes_with_workspace") = nb::none(),
-      nb::arg("schedule_policy") = nb::none(),
+      nb::arg("schedule_policy") = nb::none(), nb::arg("region_events") = std::vector<RegionEventInput>{},
       "Run the ordinary Buffer leaf driver with the current caller facts and optional physical policy");
   testing.def(
       "analyze_sync_invocation",
@@ -2111,13 +2241,17 @@ void BindTesting(nb::module_& m) {
   testing.def(
       "query_placed_region_bytes",
       [](const ir::FunctionPtr& function, const ir::ForStmtPtr& scope, ir::MemorySpace space, int64_t address,
-         int64_t length, bool write, const std::set<size_t>& isolated) {
+         int64_t length, bool write, const std::set<size_t>& isolated,
+         const std::vector<std::pair<ir::sync::RegionVisitPath, std::optional<size_t>>>& contexts,
+         const std::vector<std::tuple<ir::StmtPtr, ir::sync::RegionVisitPath, bool>>& events,
+         std::optional<size_t> child_index) {
         using namespace ir::sync;
         CHECK(address >= 0 && length >= 0 && length <= std::numeric_limits<int64_t>::max() - address)
             << "The region byte query needs an absolute placed byte";
         const RegionByteAccess access{function.get(), space,
                                       backend::BufferSyncByteWindow{address, address + length}, write};
-        const auto analysis = AnalyzeConservativeSync(function, "a2a3", {}, {}, false, false);
+        const auto analysis =
+            AnalyzeConservativeSync(function, "a2a3", {}, {}, false, child_index.has_value());
         RegionSiteIndex sites;
         for (const auto& site : analysis.Sites()) {
           sites.emplace(site.cut.get(), &site);
@@ -2126,18 +2260,50 @@ void BindTesting(nb::module_& m) {
         nb::dict result;
         result["structured"] = DescribeRegionByteBoundary(QueryStructuredRegionBytes(
             function, scope ? ir::StmtPtr(scope) : function->body_, sites, domains, access, "a2a3"));
-        RegionByteBoundary finite;
-        try {
-          const auto proof = AnalyzeExactFiniteVecSync(function, "a2a3", std::nullopt, {}, isolated, true);
-          finite = QueryExactRegionBytes(proof, access, {ir::PipeType::ALL, 0}, scope.get());
-        } catch (const pypto::ValueError&) {
-          // A standalone finite-order analysis may decline this body.
+        RegionCrossingQueries queries(function, "a2a3", {}, {}, isolated, sites.size());
+        std::shared_ptr<const EventfulSyncChild> child;
+        if (child_index) {
+          CHECK(*child_index < analysis.ChildEntries().size()) << "No retained child at this index";
+          child = analysis.ChildEntries()[*child_index].eventful;
+          CHECK(child) << "Expected an eventful child";
         }
-        result["finite_vec"] = DescribeRegionByteBoundary(finite);
+        nb::list rows;
+        for (const auto& [enclosing, activation] : contexts) {
+          const auto selected =
+              queries.Select({scope, enclosing, activation}, access, {ir::PipeType::ALL, 0}, child);
+          auto row = DescribeRegionByteBoundary(selected->Boundary());
+          row["limitation"] = selected->Limitation();
+          row["provider"] = selected->Provider() == RegionSelectorProvider::Compact     ? "compact"
+                            : selected->Provider() == RegionSelectorProvider::FiniteVec ? "finite_vec"
+                                                                                        : "unavailable";
+          nb::list order;
+          for (const auto& [a, av, ac] : events) {
+            for (const auto& [b, bv, bc] : events) {
+              const auto relation = selected->Ordered({a, av, ac}, {b, bv, bc});
+              order.append(RegionOrderName(relation));
+            }
+          }
+          row["order"] = order;
+          rows.append(row);
+        }
+        if (contexts.empty()) {
+          result["finite_vec"] = DescribeRegionByteBoundary(
+              queries.Select({scope, {}}, access, {ir::PipeType::ALL, 0})->Boundary());
+        } else {
+          result["selections"] = rows;
+        }
+        const auto cost = queries.Cost();
+        result["queries"] = cost.queries;
+        result["cache_hits"] = cost.cache_hits;
+        result["finite_builds"] = cost.finite_builds;
+        result["trace_visits"] = cost.trace_visits;
         return result;
       },
       nb::arg("function"), nb::arg("scope").none(), nb::arg("space"), nb::arg("address"), nb::arg("length"),
       nb::arg("write"), nb::arg("isolated") = std::set<size_t>{},
+      nb::arg("contexts") = std::vector<std::pair<ir::sync::RegionVisitPath, std::optional<size_t>>>{},
+      nb::arg("events") = std::vector<std::tuple<ir::StmtPtr, ir::sync::RegionVisitPath, bool>>{},
+      nb::arg("child_index") = nb::none(),
       "Inspect original-cut crossing facts independently of standalone schedule acceptance");
 
   testing.def(
@@ -2216,6 +2382,11 @@ void BindTesting(nb::module_& m) {
         counters["baseline_services"] = cost.baseline_services;
         counters["additional_phase_services"] = cost.additional_phase_services;
         counters["suppressed_services"] = cost.suppressed_services;
+        counters["region_queries"] = cost.region_queries;
+        counters["region_cache_hits"] = cost.region_cache_hits;
+        counters["region_finite_builds"] = cost.region_finite_builds;
+        counters["region_trace_visits"] = cost.region_trace_visits;
+        counters["region_budget_refusals"] = cost.region_budget_refusals;
         counters["certificate_visits"] = cost.certificate_visits;
         counters["certificate_omissions"] = cost.certificate_omissions;
         counters["killed_facts"] = cost.killed_facts;
@@ -2491,6 +2662,9 @@ void BindTesting(nb::module_& m) {
         return out;
       },
       nb::arg("program"), "Inspect caller proof traversal work in each bound environment");
+  testing.def("check_regional_groupings", &CheckRegionalGroupings, nb::arg("program"), nb::arg("name"),
+              nb::arg("activation"), nb::arg("pipes"), nb::arg("selectors"), nb::arg("positive_order"),
+              "Compare both groupings with a third provider on the production sequence partition.");
   testing.def("analyze_finite_sync", &AnalyzeFiniteSyncForTesting, nb::arg("occurrences"),
               nb::arg("covered_cells"), nb::arg("exact_accesses"), nb::arg("prerequisites"),
               nb::arg("native_order"), nb::arg("queries"), nb::arg("boundary_cells"),

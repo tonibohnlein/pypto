@@ -22,6 +22,10 @@
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
 
+namespace pypto::ir::sync {
+struct RegionSequenceProof;
+}
+
 namespace pypto::ir::pass {
 
 // A refused later stage retains the evidence produced by completed stages.
@@ -33,7 +37,8 @@ struct OrdinarySyncAttempt {
   OrdinarySyncStage stage = OrdinarySyncStage::Analysis;
   std::string reason;
   std::variant<std::monostate, sync::CompactSyncResult, sync::SyncInvocationAnalysis, sync::ExactSyncChain,
-               sync::ExactStructuredSyncChain, sync::ExactFiniteVecSync>
+               sync::ExactStructuredSyncChain, sync::ExactFiniteVecSync,
+               std::shared_ptr<const sync::RegionSequenceProof>>
       mathematics;
   FunctionPtr logical;
 };

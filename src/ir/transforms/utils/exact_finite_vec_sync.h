@@ -43,6 +43,7 @@ struct ExactFiniteVecOccurrence {
   PipeType pipe;
   std::vector<std::pair<ForStmtPtr, int64_t>> frames;
   std::vector<ExactFiniteVecByteEffect> local_effects{};
+  bool reads_gm = false, writes_gm = false;
 };
 
 struct ExactFiniteVecCase {

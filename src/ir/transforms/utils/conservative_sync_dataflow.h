@@ -295,6 +295,8 @@ struct ConservativeSyncCost {
   size_t suppressed_services = 0;
   size_t certificate_visits = 0;
   size_t certificate_omissions = 0;
+  size_t region_queries = 0, region_cache_hits = 0, region_finite_builds = 0, region_trace_visits = 0,
+         region_budget_refusals = 0;
   size_t killed_facts = 0;
   size_t parent_links = 0;
   size_t enclosure_lookups = 0;

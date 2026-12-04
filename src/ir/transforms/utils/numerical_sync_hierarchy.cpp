@@ -381,27 +381,14 @@ NodePtr BuildLeaf(CompactSyncBuilder& result, const std::vector<NumericalCell>& 
     if (!first.initializes_accumulator) node->first_m_continuation = first.protected_accumulator;
     node->last_m_qualified = input.sites[last_site].protected_accumulator;
   }
-  for (const auto& event : NumericalPorts(*node, result.Diagnostics().port_normalization_visits)) {
-    const auto site = static_cast<size_t>(event.first % input.sites.size());
-    const size_t chain = 2 * static_cast<size_t>(input.sites[site].pipe) + event.second;
-    node->chains[chain].push_back(event.first);
-  }
-  IndexNumericalPositions(*node);
-  for (size_t c = 0; c < kNumericalChains; ++c) {
-    node->forward[c].resize(node->chains[c].size());
-    for (size_t d = 0; d < kNumericalChains; ++d) {
-      size_t target = 0;
-      for (size_t source = 0; source < node->chains[c].size(); ++source) {
-        while (target < node->chains[d].size()) {
-          ++result.Diagnostics().interface_queries;
-          if (LeafQuery(result, leaf, node->chains[c][source], c % 2, node->chains[d][target], d % 2)) break;
-          ++target;
-        }
-        node->forward[c][source][d] = target;
-      }
-    }
-  }
-  InvertNumericalRows(*node);
+  const auto pipe = [&](Ordinal ordinal) {
+    return input.sites[static_cast<size_t>(ordinal % input.sites.size())].pipe;
+  };
+  const auto precedes = [&](Ordinal a, bool sc, Ordinal b, bool tc) {
+    return LeafQuery(result, leaf, a, sc, b, tc);
+  };
+  BuildNumericalLeafOrder(*node, pipe, precedes, result.Diagnostics().port_normalization_visits,
+                          result.Diagnostics().interface_queries);
   CountNumericalInterface(*node, result);
   return node;
 }

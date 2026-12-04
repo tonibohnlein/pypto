@@ -55,6 +55,9 @@ struct NumericalNode {
   // The target must be a continuation; an initialization cannot inherit it.
   std::optional<SyncAccumulatorBinding> first_m_continuation, last_m_qualified;
   std::array<std::optional<NumericalOrdinal>, kPipeCount> first{}, last{};
+  // Extra caller-selected events in local ordinals. Storage and native
+  // boundaries separately select both events of each boundary occurrence.
+  std::set<NumericalEvent> retained_ports;
   std::array<std::vector<NumericalOrdinal>, kNumericalChains> chains;
   std::array<std::vector<NumericalRow>, kNumericalChains> forward, reverse;
   std::map<NumericalEvent, NumericalPosition> positions;
@@ -124,6 +127,18 @@ std::set<NumericalEvent> NumericalPorts(const NumericalNode& node, size_t& visit
 void IndexNumericalPositions(NumericalNode& node);
 void InvertNumericalRows(NumericalNode& node);
 void CountNumericalInterface(const NumericalNode& node, CompactSyncBuilder& result);
+using NumericalPositiveOrder = std::function<bool(NumericalOrdinal, bool, NumericalOrdinal, bool)>;
+// Initialize a fresh leaf's index and rows after setting length, storage and
+// native boundaries. Exact answers describe reflexive, chain-monotone order
+// and support linear interface scans. Sparse answers supply positive proofs
+// only. Their closure also uses native chain links and issue before completion.
+// Sparse construction bounds the interface size before inspecting port pairs.
+void BuildNumericalLeafOrder(NumericalNode& node, const std::function<PipeType(NumericalOrdinal)>& pipe,
+                             const NumericalPositiveOrder& precedes, size_t& port_visits, size_t& queries,
+                             bool exact = true);
+// Both original events must have been indexed as ports.
+bool NumericalPortPrecedes(const NumericalNode& node, NumericalOrdinal source, bool source_completion,
+                           NumericalOrdinal target, bool target_completion);
 // Order-only service: supplied child order, complete parent ports and explicit
 // crossing edges. It performs no access recovery, storage bridging or reduction.
 // Children have sorted original-event chains and exact monotone forward/reverse
@@ -148,5 +163,13 @@ bool QueryNumericalOrder(const NumericalOrderQuery& query, const std::shared_ptr
 std::shared_ptr<const NumericalNode> MergeNumericalNodes(std::shared_ptr<const NumericalNode> a,
                                                          std::shared_ptr<const NumericalNode> b,
                                                          CompactSyncBuilder& result);
+using NumericalPrerequisite = std::pair<NumericalEvent, NumericalEvent>;
+// Local byte-partitioned AIV children share the same cell directory. Frontier
+// accesses must cover the omitted accesses through the supplied child order.
+// Prerequisite endpoints use child-local ordinals and must be indexed ports.
+// Scalar completion before the next scalar issue requires caller qualification.
+std::shared_ptr<const NumericalNode> MergeNumericalNodes(
+    std::shared_ptr<const NumericalNode> a, std::shared_ptr<const NumericalNode> b,
+    const std::vector<NumericalPrerequisite>& prerequisites, bool scalar_serial);
 }  // namespace pypto::ir::sync
 #endif  // SRC_IR_TRANSFORMS_UTILS_NUMERICAL_SYNC_MERGE_H_

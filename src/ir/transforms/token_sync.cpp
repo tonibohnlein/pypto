@@ -46,6 +46,7 @@
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/placed_native_workspace.h"
+#include "src/ir/transforms/utils/region_sequence.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
@@ -549,6 +550,7 @@ class OrdinarySyncDriver {
     }
     if (owner->func_type_ == FunctionType::AIV) {
       const auto count = exact_owner != owner ? evidence_.launch_count : std::nullopt;
+      if (!exact_region_ && (TrySequence(exact_owner, count) || stop_owner_)) return;
       if (TryExactFiniteVec(exact_owner, {}, count) || stop_owner_) {
         return;
       }
@@ -582,6 +584,23 @@ class OrdinarySyncDriver {
     attempt.mathematics = std::move(*mathematics);
     return TryExport(attempt, [&] { return realize(std::get<Mathematics>(attempt.mathematics)); }) &&
            UseExport(attempt, sync::SyncExternalPolicy::Geometry, {});
+  }
+
+  bool TrySequence(const FunctionPtr& owner, std::optional<int64_t> count) {
+    const auto& isolated = gm_partition_.IsolatedFormals();
+    std::shared_ptr<const sync::RegionSequenceProof> proof;
+    try {
+      proof = sync::AnalyzeRegionSequence(owner, target_, evidence_.parameters, evidence_.blocks, isolated);
+    } catch (const pypto::ValueError& error) {
+      Refuse(Begin("regional sequence"), error);
+      return false;
+    }
+    if (!proof) return false;
+    auto& attempt = Begin("regional sequence");
+    attempt.mathematics = proof;
+    return TryExport(attempt, [&] { return sync::RealizeRegionSequence(*proof); }) &&
+           UseExport(attempt, sync::SyncExternalPolicy::Geometry, isolated,
+                     InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count));
   }
 
   bool TryExactFiniteVec(const FunctionPtr& owner, const std::set<size_t>& isolated,

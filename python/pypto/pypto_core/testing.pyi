@@ -187,6 +187,17 @@ class FiniteSyncResult(TypedDict):
     boundaries: list[FiniteSyncBoundary | None]
     work: dict[str, int]
 
+def check_regional_groupings(
+    program: Program,
+    name: str,
+    activation: int,
+    pipes: list[PipeType],
+    selectors: list[list[tuple[int, bool, bool]]],
+    positive_order: set[tuple[int, bool, int, bool]],
+) -> tuple[list[bool], list[bool]]:
+    """Query both sequence groupings with a bounded third provider in the shared byte partition."""
+    ...
+
 def analyze_finite_sync(
     occurrences: list[tuple[PipeType, bool, list[int], list[int]]],
     covered_cells: list[int],
@@ -405,6 +416,9 @@ def query_placed_region_bytes(
     length: int,
     write: bool,
     isolated: set[int] = set(),
+    contexts: list[tuple[list[tuple[ForStmt, int | None]], int | None]] = [],
+    events: list[tuple[Stmt, list[tuple[ForStmt, int | None]], bool]] = [],
+    child_index: int | None = None,
 ) -> dict[str, Any]:
     """Query structured and finite Vec providers on original placed cuts."""
     ...
@@ -506,6 +520,22 @@ class ExactStructuredSyncChainAnalysis(TypedDict):
     adjacencies: list[ExactStructuredChainAdjacency]
     demands: list[ExactStructuredChainAdjacency]
 
+class RegionalSequenceCell(TypedDict):
+    interval: tuple[MemorySpace, int, int]
+    first_writer: int | None
+    last_writer: int | None
+
+class RegionalSequenceCase(TypedDict):
+    predicate_mask: int
+    finite_occurrences: int
+    cells: list[RegionalSequenceCell]
+    order: list[str]
+
+class RegionalSequenceAnalysis(TypedDict):
+    providers: tuple[str, str]
+    partition_cells: int
+    cases: list[RegionalSequenceCase]
+
 class OrdinarySyncAttempt(TypedDict):
     candidate: str
     stage: str
@@ -516,6 +546,7 @@ class OrdinarySyncAttempt(TypedDict):
         | SyncInvocationAnalysis
         | ExactSyncChainAnalysis
         | ExactStructuredSyncChainAnalysis
+        | RegionalSequenceAnalysis
         | None
     )
 
@@ -534,6 +565,7 @@ def audit_ordinary_sync(
     eligible_ids: list[int] | None = None,
     regional_prefixes_with_workspace: bool | None = None,
     schedule_policy: SyncSchedulePolicy | None = None,
+    region_events: list[tuple[Stmt, list[tuple[ForStmt, int | None]], bool]] = [],
 ) -> OrdinarySyncReport:
     """Audit the normal driver or bind only the regional prefixes candidate.
 

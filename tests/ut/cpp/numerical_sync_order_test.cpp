@@ -9,6 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -226,15 +228,25 @@ void CheckFamilyEndpointCoordinates() {
   family.axes = {{nullptr, family.count, 1, 1}, {nullptr, family.count, 1, 1}, {nullptr, family.count, 1, 1}};
   assert(!DecodeSyncFamilyEndpoint(family, 0, source, scoped));
 }
+using pypto::ir::PipeType;
+using pypto::ir::sync::AnalyzeFiniteSync;
+using pypto::ir::sync::BuildNumericalLeafOrder;
 using pypto::ir::sync::BuildNumericalMergeOrder;
+using pypto::ir::sync::FiniteOccurrence;
+using pypto::ir::sync::FiniteSyncInput;
+using pypto::ir::sync::FiniteSyncResult;
 using pypto::ir::sync::IndexNumericalPositions;
 using pypto::ir::sync::InvertNumericalRows;
 using pypto::ir::sync::kNumericalChains;
+using pypto::ir::sync::kPipeCount;
+using pypto::ir::sync::MergeNumericalNodes;
 using pypto::ir::sync::NumericalCrossing;
 using pypto::ir::sync::NumericalEvent;
 using pypto::ir::sync::NumericalNode;
 using pypto::ir::sync::NumericalOrderQuery;
 using pypto::ir::sync::NumericalOrdinal;
+using pypto::ir::sync::NumericalPortPrecedes;
+using pypto::ir::sync::NumericalPositiveOrder;
 using pypto::ir::sync::NumericalRow;
 using pypto::ir::sync::QueryNumericalOrder;
 using Graph = std::vector<std::vector<bool>>;
@@ -247,6 +259,174 @@ Graph Closure(Graph graph) {
       for (size_t j = 0; j < graph.size(); ++j) graph[i][j] = graph[i][j] || (graph[i][k] && graph[k][j]);
   return graph;
 }
+
+FiniteSyncResult ScanPartition(std::vector<FiniteOccurrence> occurrences,
+                               const std::vector<pypto::ir::sync::Demand>& prerequisites = {}) {
+  FiniteSyncInput input;
+  input.occurrences = std::move(occurrences);
+  input.covered_cells = {0, 1, 2};
+  input.exact_accesses = true;
+  input.prerequisites = prerequisites;
+  return AnalyzeFiniteSync(input);
+}
+
+Node PartitionedLeaf(size_t id, const FiniteSyncResult& finite, const NumericalPositiveOrder& positive = {}) {
+  auto node = std::make_shared<NumericalNode>();
+  node->leaf = id;
+  node->length = finite.pipes.size();
+  for (size_t c = 0; c < 3; ++c) {
+    const auto boundary = finite.Boundary(c);
+    assert(boundary);
+    auto& out = node->storage.emplace_back();
+    out.first_writer = boundary->first_writer;
+    out.last_writer = boundary->last_writer;
+    for (size_t p = 0; p < kPipeCount; ++p) {
+      out.first_readers[p] = boundary->first_readers[p];
+      out.last_readers[p] = boundary->last_readers[p];
+    }
+  }
+  for (size_t i = 0; i < finite.pipes.size(); ++i) {
+    const auto p = finite.pipes[i];
+    if (!node->first[p]) {
+      node->first[p] = i;
+    }
+    node->last[p] = i;
+  }
+  const auto pipe = [&](NumericalOrdinal i) { return finite.pipes.at(static_cast<size_t>(i)); };
+  const NumericalPositiveOrder exact = [&](NumericalOrdinal a, bool ac, NumericalOrdinal b, bool bc) {
+    return (a == b && ac == bc) || finite.Precedes(static_cast<size_t>(a), ac, static_cast<size_t>(b), bc);
+  };
+  size_t ports = 0, queries = 0;
+  BuildNumericalLeafOrder(*node, pipe, positive ? positive : exact, ports, queries, !positive);
+  return node;
+}
+
+std::vector<NumericalCrossing> WithoutCrossing(const NumericalNode& node, NumericalEvent source,
+                                              NumericalEvent target) {
+  const auto a = node.left->positions.at(source);
+  const auto b = node.right->positions.at(target);
+  auto edges = node.crossings;
+  edges.erase(std::remove_if(edges.begin(), edges.end(),
+                            [&](const auto& edge) { return edge.source == a && edge.target == b; }),
+              edges.end());
+  return edges;
+}
+
+void CheckPartitionedComposition(bool mixed) {
+  // A writes two adjacent byte cells. B reads the second cell and writes a
+  // third. C reads the third cell and independently reads the first cell.
+  // Only A's direct crossing protects that independent read. Assuming order
+  // between C's two reads would allow the route through B to replace it.
+  const FiniteOccurrence a0{PipeType::V, true, {}, {0, 1}}, b0{PipeType::MTE2, true, {1}, {2}},
+      c0{PipeType::MTE3, true, {2}, {}}, c1{PipeType::V, true, {0}, {}},
+      c2{PipeType::MTE3, true, {}, {}}, c3{PipeType::S, true, {}, {}};
+  const auto oracle = ScanPartition({a0, b0, c0, c1, c2, c3}, {{1, 4}});
+  const NumericalPositiveOrder extra = [](NumericalOrdinal a, bool ac, NumericalOrdinal b, bool bc) {
+    return a == 2 && ac && b == 3 && !bc;
+  };
+  const auto a = PartitionedLeaf(0, ScanPartition({a0}));
+  const auto b = PartitionedLeaf(1, ScanPartition({b0}));
+  const auto c = PartitionedLeaf(2, ScanPartition({c0, c1, c2, c3}),
+                                 mixed ? extra : NumericalPositiveOrder{});
+  assert(!NumericalPortPrecedes(*c, 0, false, 1, false));
+  // Closing one sparse positive proof over the native completion chain
+  // orders the earlier MTE3 completion as well.
+  assert(NumericalPortPrecedes(*c, 0, true, 3, false) == mixed);
+  const auto ab = MergeNumericalNodes(a, b, {}, true);
+  const auto bc = MergeNumericalNodes(b, c, {{{0, true}, {2, false}}}, true);
+  const auto abc_left = MergeNumericalNodes(ab, c, {{{1, true}, {2, false}}}, true);
+  const auto abc_right = MergeNumericalNodes(a, bc, {}, true);
+  // The explicit B-to-C2 prerequisite is already supplied by the storage
+  // crossing to C0 followed by the native issue chain to C2.
+  assert(WithoutCrossing(*bc, {0, true}, {2, false}).size() == bc->crossings.size());
+  assert(WithoutCrossing(*abc_left, {1, true}, {2, false}).size() == abc_left->crossings.size());
+  assert(MergeNumericalNodes(abc_left, std::make_shared<NumericalNode>(), {}, true) == abc_left);
+  const std::array<Node, 3> leaves{a, b, c};
+  size_t steps = 0;
+  const NumericalOrderQuery query{
+      [&](size_t id, NumericalOrdinal from, bool sc, NumericalOrdinal to, bool tc) {
+        return NumericalPortPrecedes(*leaves.at(id), from, sc, to, tc);
+      },
+      steps};
+  for (const auto& root : {abc_left, abc_right}) {
+    size_t excess = 0;
+    for (size_t i = 0; i < 2 * oracle.ranks.size(); ++i) {
+      for (size_t j = 0; j < 2 * oracle.ranks.size(); ++j) {
+        const bool required = i == j || oracle.Precedes(i / 2, i % 2, j / 2, j % 2);
+        const bool present = QueryNumericalOrder(query, root, i / 2, i % 2, j / 2, j % 2);
+        assert(!required || present);
+        excess += present && !required;
+      }
+    }
+    assert(mixed ? excess > 0 : excess == 0);
+    if (mixed) {
+      std::cout << "mixed partition " << (root == abc_left ? "(A;B);C" : "A;(B;C)") << " has " << excess
+                << " excess event relations\n";
+    }
+    auto broken = std::make_shared<NumericalNode>();
+    broken->left = root->left;
+    broken->right = root->right;
+    broken->length = root->length;
+    std::set<NumericalEvent> ports;
+    for (const auto& port : root->positions) {
+      ports.insert(port.first);
+    }
+    auto edges = WithoutCrossing(*root, {0, true}, {3 - root->left->length, false});
+    assert(edges.size() + 1 == root->crossings.size());
+    BuildNumericalMergeOrder(broken, ports, std::move(edges));
+    assert(oracle.Precedes(0, true, 3, false));
+    assert(!QueryNumericalOrder(query, broken, 0, true, 3, false));
+  }
+}
+
+void CheckQualifiedScalarCrossing() {
+  const auto finite = ScanPartition({{PipeType::S, true, {}, {}}});
+  const auto a = PartitionedLeaf(0, finite);
+  const auto b = PartitionedLeaf(1, finite);
+  const auto qualified = MergeNumericalNodes(a, b, {}, true);
+  const auto unqualified = MergeNumericalNodes(a, b, {}, false);
+  assert(NumericalPortPrecedes(*qualified, 0, true, 1, false));
+  assert(!NumericalPortPrecedes(*unqualified, 0, true, 1, false));
+}
+
+void CheckSparseLeafInterface() {
+  const auto pipe = [](NumericalOrdinal) { return PipeType::V; };
+  const auto unknown = [](NumericalOrdinal, bool, NumericalOrdinal, bool) { return false; };
+  const auto b = PartitionedLeaf(1, ScanPartition({{PipeType::V, true, {}, {}}}));
+  auto a = std::make_shared<NumericalNode>();
+  a->length = 3;
+  a->storage.resize(b->storage.size());
+  a->first[PipeType::V] = 0;
+  a->last[PipeType::V] = 2;
+  a->retained_ports.emplace(1, false);
+  size_t ports = 0, queries = 0;
+  BuildNumericalLeafOrder(*a, pipe, unknown, ports, queries, false);
+  assert(a->positions.count({1, false}) && !a->positions.count({1, true}));
+  assert(NumericalPortPrecedes(*a, 1, false, 2, true));
+  assert(!NumericalPortPrecedes(*a, 1, false, 0, true));
+
+  // Projection keeps the specifically requested issue without inventing a
+  // completion port, even after the child's last native port is discarded.
+  const auto parent = MergeNumericalNodes(a, b, {}, false);
+  assert(parent->positions.count({1, false}) && !parent->positions.count({1, true}));
+  assert(NumericalPortPrecedes(*parent, 1, false, 3, true));
+
+  NumericalNode oversized;
+  constexpr size_t oversized_ports = 2048;
+  oversized.length = oversized_ports;
+  for (size_t i = 0; i < oversized_ports; ++i) {
+    oversized.retained_ports.emplace(i, false);
+  }
+  const auto queries_before = queries;
+  bool refused = false;
+  try {
+    BuildNumericalLeafOrder(oversized, pipe, unknown, ports, queries, false);
+  } catch (const pypto::ValueError&) {
+    refused = true;
+  }
+  assert(refused && queries == queries_before && oversized.positions.empty());
+}
+
 struct Fixture {
   std::mt19937 random;
   std::vector<Graph> leaf_graphs;
@@ -364,6 +544,10 @@ int main() {
   CheckPublishedLifetime();
   CheckCanonicalizedConsumingQueues();
   CheckFamilyEndpointCoordinates();
+  CheckPartitionedComposition(false);
+  CheckPartitionedComposition(true);
+  CheckQualifiedScalarCrossing();
+  CheckSparseLeafInterface();
   size_t comparisons = 0;
   for (uint32_t seed = 0; seed < 2000; ++seed) {
     Fixture fixture(seed);

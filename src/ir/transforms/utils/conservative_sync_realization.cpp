@@ -44,6 +44,7 @@ class FreshChildTokens : public IRMutator {
   StmtPtr VisitStmt_(const AssignStmtPtr& assignment) override {
     const auto value = VisitExpr(assignment->value_);
     const auto variable = Fresh(assignment->var_);
+    if (variable == assignment->var_ && value == assignment->value_) return assignment;
     return std::make_shared<AssignStmt>(variable, value, assignment->span_, assignment->leading_comments_);
   }
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
@@ -109,11 +110,11 @@ class Insert : public IRMutator {
     // recipe that will be spliced into the parent. Reuse one fresh recipe per
     // child even when more than one directional use is exported.
     std::map<const ForStmt*, StmtPtr> recipes;
-    std::map<const ForStmt*, const EventfulSyncChild*> eventful;
+    std::map<const ForStmt*, const ConservativeSyncChildEntry*> eventful;
     if (use_retained_reader_exits) {
       for (const auto& entry : analysis.ChildEntries()) {
         if (entry.eventful && !entry.IsSubblockSlice()) {
-          eventful.emplace(entry.scope.get(), entry.eventful.get());
+          eventful.emplace(entry.scope.get(), &entry);
         }
       }
     }
@@ -158,7 +159,8 @@ class Insert : public IRMutator {
         const auto child = exit->child.get();
         auto [recipe, inserted] = recipes.try_emplace(child);
         if (inserted) {
-          recipe->second = FreshChildTokens(names_).VisitStmt(eventful.at(child)->LogicalRecipe());
+          const auto& entry = *eventful.at(child);
+          recipe->second = entry.eventful->FreshLogicalRecipe(names_, entry.first_visit);
         }
         auto loop = As<ForStmt>(recipe->second);
         if (const auto seq = As<SeqStmts>(recipe->second); seq && !seq->stmts_.empty()) {
@@ -254,24 +256,8 @@ class Insert : public IRMutator {
 
       const auto reused = recipes.find(entry.scope.get());
       auto recipe = reused != recipes.end() ? reused->second
-                    : entry.eventful ? FreshChildTokens(names_).VisitStmt(entry.eventful->LogicalRecipe())
-                                     : StmtPtr(entry.scope);
-      if (entry.first_visit && entry.eventful) {
-        if (const auto marked = As<ForStmt>(recipe); marked && marked->HasAttr(kClosedSyncChildAttr)) {
-          auto updated = std::make_shared<ForStmt>(*marked);
-          updated->attrs_.emplace_back(kClosedSyncChildFirstVisitAttr, true);
-          recipe = std::move(updated);
-        } else if (const auto seq = As<SeqStmts>(recipe); seq && !seq->stmts_.empty()) {
-          if (const auto marked_back = As<ForStmt>(seq->stmts_.back());
-              marked_back && marked_back->HasAttr(kClosedSyncChildAttr)) {
-            auto updated = std::make_shared<ForStmt>(*marked_back);
-            updated->attrs_.emplace_back(kClosedSyncChildFirstVisitAttr, true);
-            auto stmts = seq->stmts_;
-            stmts.back() = std::move(updated);
-            recipe = std::make_shared<SeqStmts>(std::move(stmts), seq->span_);
-          }
-        }
-      }
+                    : entry.eventful        ? entry.eventful->FreshLogicalRecipe(names_, entry.first_visit)
+                                            : StmtPtr(entry.scope);
       if (entry.IsSubblockSlice()) {
         const auto first_stmt = entry.window_seq->stmts_[entry.window_begin];
         Wrap(first_stmt, entry.services, recipe);
@@ -426,6 +412,23 @@ class Insert : public IRMutator {
   }
 };
 }  // namespace
+
+StmtPtr EventfulSyncChild::FreshLogicalRecipe(SyncTokenNames& names, bool first_visit) const {
+  auto recipe = FreshChildTokens(names).VisitStmt(LogicalRecipe());
+  if (!first_visit) return recipe;
+  // Freshening can unwrap a singleton sequence. Completed-token definitions,
+  // when present, stay before the loop that owns the entry protocol.
+  const auto sequence = As<SeqStmts>(recipe);
+  INTERNAL_CHECK(!sequence || !sequence->stmts_.empty()) << "Missing retained child invocation";
+  const auto loop = As<ForStmt>(sequence ? sequence->stmts_.back() : recipe);
+  INTERNAL_CHECK(loop && loop->HasAttr(kClosedSyncChildAttr)) << "Missing retained child loop marker";
+  auto marked = MutableCopy(loop);
+  marked->attrs_.emplace_back(kClosedSyncChildFirstVisitAttr, true);
+  if (!sequence) return marked;
+  auto result = MutableCopy(sequence);
+  result->stmts_.back() = std::move(marked);
+  return result;
+}
 
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
                                        const std::vector<EarlierReaderRelease>& releases,

@@ -16,6 +16,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -29,6 +30,7 @@
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/finite_vec_scalar_flow.h"
+#include "src/ir/transforms/utils/region_crossing_query.h"
 #include "src/ir/transforms/utils/rotating_sync_analysis.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
@@ -272,10 +274,12 @@ struct CrossingState {
   }
 };
 
-class OriginalCuts final : public IRVisitor {
+}  // namespace
+
+class RegionOriginalCuts final : public IRVisitor {
  public:
-  explicit OriginalCuts(const StmtPtr& body) { VisitStmt(body); }
-  explicit OriginalCuts(const EventfulSyncChild& child) {
+  explicit RegionOriginalCuts(const StmtPtr& body) { VisitStmt(body); }
+  explicit RegionOriginalCuts(const EventfulSyncChild& child) {
     if (child.Scope()) {
       VisitStmt(child.Scope());
       return;
@@ -297,7 +301,7 @@ class OriginalCuts final : public IRVisitor {
 
   std::unordered_map<const Call*, Position> calls;
   std::unordered_map<const Stmt*, std::shared_ptr<const RegionGuard>> guards;
-  std::unordered_map<const ForStmt*, size_t> loops;
+  std::unordered_map<const ForStmt*, const ForStmt*> parents;
   bool qualified = true;
 
   void VisitStmt(const StmtPtr& statement) override {
@@ -312,9 +316,11 @@ class OriginalCuts final : public IRVisitor {
 
  protected:
   void VisitStmt_(const ForStmtPtr& loop) override {
-    loops.emplace(loop.get(), depth_++);
+    qualified &= parents.emplace(loop.get(), parent_).second;
+    const auto saved = parent_;
+    parent_ = loop.get();
     VisitStmt(loop->body_);
-    --depth_;
+    parent_ = saved;
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {
@@ -330,8 +336,46 @@ class OriginalCuts final : public IRVisitor {
 
  private:
   std::shared_ptr<const RegionGuard> guard_;
-  size_t depth_ = 0;
+  const ForStmt* parent_ = nullptr;
 };
+
+std::vector<StmtPtr> CompactOriginalCuts(const EventfulSyncChild& child, const SyncSegment& segment) {
+  const RegionOriginalCuts index(child);
+  CHECK(index.qualified) << "Compact region has ambiguous original cuts";
+  std::vector<StmtPtr> cuts;
+  for (const auto& site : segment.sites) {
+    const auto it = index.calls.find(site.original.get());
+    CHECK(it != index.calls.end() && !site.continuation) << "Compact region cannot export this original site";
+    cuts.push_back(it->second.cut);
+  }
+  return cuts;
+}
+
+namespace {
+bool ConcreteContext(const RegionOriginalCuts& cuts, const RegionVisitContext& context) {
+  const auto* frame = context.scope.get();
+  for (auto it = context.enclosing.rbegin(); it != context.enclosing.rend(); ++it) {
+    const auto found = cuts.parents.find(frame);
+    if (!it->first || !it->second || *it->second < 0 || found == cuts.parents.end() ||
+        found->second != it->first.get())
+      return false;
+    frame = found->second;
+  }
+  const auto root = cuts.parents.find(frame);
+  return cuts.qualified && (!frame || (root != cuts.parents.end() && !root->second));
+}
+
+template <class Frames>
+bool InRegion(const Frames& frames, const RegionVisitContext& context) {
+  if (!context.scope) return context.enclosing.empty();
+  const size_t n = context.enclosing.size();
+  if (frames.size() <= n || frames[n].first != context.scope) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (frames[i].first != context.enclosing[i].first || frames[i].second != context.enclosing[i].second)
+      return false;
+  }
+  return true;
+}
 
 struct BytePosition {
   size_t storage;
@@ -544,7 +588,7 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
   if (!selected) return {};
   const auto quality = enclosing ? RegionBoundaryQuality::Enclosure : RegionBoundaryQuality::Exact;
   ByteBoundaryProvider provider{{}, {}, quality};
-  const OriginalCuts originals(child);
+  const RegionOriginalCuts originals(child);
   if (!originals.qualified) {
     return {};
   }
@@ -583,21 +627,19 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
   return answer;
 }
 
-RegionByteBoundary QueryExactRegionBytes(const ExactFiniteVecSync& analysis, const RegionByteAccess& incoming,
-                                         const RegionEntryPrefix& prefix, const ForStmt* scope) {
+static RegionByteBoundary FiniteCrossing(const ExactFiniteVecSync& analysis, const RegionByteAccess& incoming,
+                                         const RegionEntryPrefix& prefix, const RegionVisitContext& context,
+                                         const RegionOriginalCuts& originals, size_t& visits_scanned,
+                                         std::string& limitation) {
   if (!analysis.owner || incoming.owner != analysis.owner.get() || incoming.space == MemorySpace::DDR ||
       !incoming.bytes || incoming.bytes->begin < 0 || incoming.bytes->end < incoming.bytes->begin ||
       !analysis.has_crossing_effects || analysis.cases.empty() || analysis.active_visit_prefix ||
       analysis.nested_active_rows || analysis.masked_repeated_region) {
+    limitation = "Finite trace lacks original-visit byte selectors for this scope";
     return {};
   }
-  const OriginalCuts originals(analysis.owner->body_);
-  // A scoped transfer describes one invocation, while the numerical trace
-  // contains all dynamic invocations of a nested scope. Until the caller
-  // supplies its enclosing visit, keep nested crossings available through
-  // the whole-region query and decline the ambiguous inner scope.
-  const auto frame = originals.loops.find(scope);
-  if (!originals.qualified || (scope && (frame == originals.loops.end() || frame->second != 0))) {
+  if (context.activation && *context.activation >= analysis.cases.size()) {
+    limitation = "Activation is outside the finite proof";
     return {};
   }
   if (incoming.bytes->begin == incoming.bytes->end) {
@@ -611,11 +653,12 @@ RegionByteBoundary QueryExactRegionBytes(const ExactFiniteVecSync& analysis, con
   requested_window.quality = RegionBoundaryQuality::Exact;
   try {
     for (size_t c = 0; c < analysis.cases.size(); ++c) {
+      if (context.activation && c != *context.activation) continue;
       const auto& activation = analysis.cases[c];
       CrossingState path;
       for (const auto& occurrence : activation.occurrences) {
-        if (scope && std::none_of(occurrence.frames.begin(), occurrence.frames.end(),
-                                  [&](const auto& frame) { return frame.first.get() == scope; })) {
+        ++visits_scanned;
+        if (!InRegion(occurrence.frames, context)) {
           continue;
         }
         const auto original = originals.guards.find(occurrence.cut.get());
@@ -651,12 +694,14 @@ RegionByteBoundary QueryExactRegionBytes(const ExactFiniteVecSync& analysis, con
         }
         path.Observe(std::move(effects), requested_window, prefix, true);
       }
-      if (path.answer.quality != RegionBoundaryQuality::Exact || analysis.cases.size() > 1) {
+      if (path.answer.quality != RegionBoundaryQuality::Exact ||
+          (!context.activation && analysis.cases.size() > 1)) {
         result.quality = RegionBoundaryQuality::Enclosure;
       }
       result.must_issue_possible_reader =
-          c == 0 ? path.answer.must_issue_possible_reader
-                 : result.must_issue_possible_reader & path.answer.must_issue_possible_reader;
+          (context.activation || c == 0)
+              ? path.answer.must_issue_possible_reader
+              : result.must_issue_possible_reader & path.answer.must_issue_possible_reader;
       const auto append = [](auto& into, auto& from) {
         into.insert(into.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end()));
       };
@@ -665,10 +710,234 @@ RegionByteBoundary QueryExactRegionBytes(const ExactFiniteVecSync& analysis, con
       append(result.uses, path.answer.uses);
       CheckCrossingBudget(result);
     }
-  } catch (const pypto::ValueError&) {
+  } catch (const pypto::ValueError& error) {
+    limitation = error.what();
     return {};
   }
   return result;
+}
+
+// Build the occurrence index only if a parent asks about order. Byte-only
+// consumers do not pay this cost. All selections on a trace share the index.
+class FiniteRegionOrder {
+ public:
+  explicit FiniteRegionOrder(std::shared_ptr<const ExactFiniteVecSync> proof) : proof_(std::move(proof)) {}
+
+  RegionReachability Query(std::optional<size_t> activation, const RegionPayloadEvent& from,
+                           const RegionPayloadEvent& to) const {
+    if (!activation && proof_->cases.size() != 1) return RegionReachability::Unavailable;
+    const size_t c = activation.value_or(0);
+    if (c >= proof_->cases.size()) return RegionReachability::Unavailable;
+    std::call_once(once_, [&] {
+      cases_.resize(proof_->cases.size());
+      for (size_t n = 0; n < cases_.size(); ++n) {
+        const auto& trace = proof_->cases[n].occurrences;
+        for (size_t i = 0; i < trace.size(); ++i) {
+          const auto& occurrence = trace[i];
+          RegionVisitPath visits(occurrence.frames.begin(), occurrence.frames.end());
+          const bool inserted = cases_[n].emplace(Key{occurrence.cut, std::move(visits)}, i).second;
+          INTERNAL_CHECK(inserted) << "Finite region repeats an original cut at the same visit";
+          if (!frames_.count(occurrence.cut.get())) {
+            auto& path = frames_[occurrence.cut.get()];
+            for (const auto& frame : occurrence.frames) path.push_back(frame.first.get());
+          }
+        }
+      }
+    });
+    const auto known = [&](const RegionPayloadEvent& event) {
+      const auto path = frames_.find(event.cut.get());
+      return path != frames_.end() && path->second.size() == event.visits.size() &&
+             std::equal(path->second.begin(), path->second.end(), event.visits.begin(),
+                        [](const ForStmt* frame, const auto& visit) { return frame == visit.first.get(); });
+    };
+    if (!known(from) || !known(to)) return RegionReachability::Unavailable;
+    const auto& index = cases_[c];
+    const auto a = index.find({from.cut, from.visits}), b = index.find({to.cut, to.visits});
+    if (a == index.end() || b == index.end()) return RegionReachability::Absent;
+    const bool ordered =
+        (a == b && from.completion == to.completion) ||
+        proof_->cases[c].order.Precedes(a->second, from.completion, b->second, to.completion);
+    return ordered ? RegionReachability::Ordered : RegionReachability::Unordered;
+  }
+
+ private:
+  using Key = std::pair<StmtPtr, RegionVisitPath>;
+  const std::shared_ptr<const ExactFiniteVecSync> proof_;
+  mutable std::once_flag once_;
+  mutable std::vector<std::map<Key, size_t>> cases_;
+  mutable std::map<const Stmt*, std::vector<const ForStmt*>> frames_;
+};
+
+struct RegionCrossingQueries::State {
+  FunctionPtr owner;
+  std::string target;
+  std::optional<std::pair<int64_t, int64_t>> blocks;
+  SyncParameterBounds parameters;
+  std::set<size_t> isolated;
+  size_t sites;
+  RegionCrossingCost cost{};
+  std::shared_ptr<const RegionOriginalCuts> originals{};
+  bool finite_attempted = false;
+  std::shared_ptr<const ExactFiniteVecSync> finite{};
+  std::shared_ptr<const FiniteRegionOrder> order{};
+  std::string finite_refusal{};
+  using Key =
+      std::tuple<std::shared_ptr<const EventfulSyncChild>, ForStmtPtr, RegionVisitPath, std::optional<size_t>,
+                 MemorySpace, int64_t, int64_t, bool, RegionBoundaryQuality, PipeType, PipeMask>;
+  std::map<Key, std::shared_ptr<const RegionSelection>> cache{};
+};
+
+RegionCrossingQueries::RegionCrossingQueries(FunctionPtr owner, std::string target,
+                                             std::optional<std::pair<int64_t, int64_t>> blocks,
+                                             SyncParameterBounds parameters, std::set<size_t> isolated,
+                                             size_t site_count)
+    : state_(new State{std::move(owner), std::move(target), blocks, std::move(parameters),
+                       std::move(isolated), site_count}) {}
+RegionCrossingQueries::RegionCrossingQueries(std::shared_ptr<const ExactFiniteVecSync> certified)
+    : RegionCrossingQueries(certified->owner, {}, {}, {}, {}, 0) {
+  state_->finite_attempted = true;
+  state_->finite = std::move(certified);
+  state_->order = std::make_shared<FiniteRegionOrder>(state_->finite);
+}
+RegionCrossingQueries::~RegionCrossingQueries() = default;
+RegionCrossingCost RegionCrossingQueries::Cost() const { return state_->cost; }
+
+std::shared_ptr<const RegionSelection> RegionCrossingQueries::Select(
+    const RegionVisitContext& context, const RegionByteAccess& access, const RegionEntryPrefix& prefix,
+    const std::shared_ptr<const EventfulSyncChild>& compact) {
+  auto& s = *state_;
+  ++s.cost.queries;
+  if (!access.bytes || access.owner != s.owner.get() || access.space == MemorySpace::DDR ||
+      access.bytes->begin < 0 || access.bytes->end < access.bytes->begin ||
+      (compact &&
+       (compact->Owner() != s.owner || compact->Scope() != context.scope || compact->IsSubblock()))) {
+    auto refused = std::make_shared<RegionSelection>();
+    refused->limitation_ = "Missing common placed local byte coordinates or mismatched child";
+    return refused;
+  }
+  const State::Key key{compact,        context.scope,       context.enclosing, context.activation,
+                       access.space,   access.bytes->begin, access.bytes->end, access.write,
+                       access.quality, prefix.source,       prefix.pending};
+  const auto hit = s.cache.find(key);
+  if (hit != s.cache.end()) {
+    ++s.cost.cache_hits;
+    return hit->second;
+  }
+  auto answer = std::make_shared<RegionSelection>();
+  answer->context_ = context;
+  if (!s.originals) s.originals = std::make_shared<RegionOriginalCuts>(s.owner->body_);
+  if (!ConcreteContext(*s.originals, context)) {
+    answer->limitation_ = "Expected the complete concrete enclosing visit path of the original scope";
+    return answer;
+  }
+  if (compact && context.enclosing.empty() && !context.activation) {
+    answer->boundary_ = QueryExactRegionBytes(*compact, access, prefix);
+    if (answer->boundary_.quality != RegionBoundaryQuality::Unknown) {
+      answer->coordinates_ = s.originals;
+      answer->compact_ = compact;
+      answer->provider_ = RegionSelectorProvider::Compact;
+    }
+  }
+  if (answer->boundary_.quality != RegionBoundaryQuality::Exact && s.owner->func_type_ == FunctionType::AIV) {
+    if (s.sites > 256) {
+      answer->limitation_ = "Finite region query exceeds the retained-reader 256-site budget";
+      ++s.cost.site_budget_refusals;
+      return answer;
+    }
+    if (!s.finite_attempted) {
+      s.finite_attempted = true;
+      ++s.cost.finite_builds;
+      try {
+        s.finite = std::make_shared<ExactFiniteVecSync>(
+            AnalyzeExactFiniteVecSync(s.owner, s.target, s.blocks, s.parameters, s.isolated, true));
+        s.order = std::make_shared<FiniteRegionOrder>(s.finite);
+      } catch (const ValueError& error) {
+        s.finite_refusal = error.what();
+      }
+    }
+    if (s.finite) {
+      auto finite = FiniteCrossing(*s.finite, access, prefix, context, *s.originals, s.cost.trace_visits,
+                                   answer->limitation_);
+      if (finite.quality != RegionBoundaryQuality::Unknown) {
+        answer->boundary_ = std::move(finite);
+        answer->provider_ = RegionSelectorProvider::FiniteVec;
+        answer->finite_order_ = s.order;
+        answer->compact_.reset();
+      }
+    }
+  }
+  if (answer->boundary_.quality != RegionBoundaryQuality::Exact && answer->limitation_.empty()) {
+    answer->limitation_ = s.finite_refusal.empty()
+                              ? "Requested exact storage selectors unavailable in this context"
+                              : s.finite_refusal;
+  }
+  // Bound retained fact storage independently of query eligibility.
+  if (s.cache.size() < 32 && answer->provider_ != RegionSelectorProvider::Unavailable)
+    s.cache.emplace(key, answer);
+  return answer;
+}
+
+RetainedRegionSelection RegionCrossingQueries::Retained(const ConservativeSyncChildEntry& child,
+                                                        const RegionStorageDomains& domains,
+                                                        const RegionByteAccess& access,
+                                                        const RegionEntryPrefix& prefix,
+                                                        bool request_exact_exit) {
+  RetainedRegionSelection result{
+      QueryConservativeChildBytes(state_->owner.get(), child, domains, access, prefix), {}};
+  if (request_exact_exit && result.closed.quality != RegionBoundaryQuality::Unknown && child.scope) {
+    result.exit = Select({child.scope, {}}, access, prefix, child.eventful);
+  }
+  return result;
+}
+
+namespace {
+bool ConcreteEvent(const RegionPayloadEvent& e, const RegionVisitContext& context) {
+  return e.cut && InRegion(e.visits, context) &&
+         std::all_of(e.visits.begin(), e.visits.end(),
+                     [](const auto& f) { return f.first && f.second && *f.second >= 0; });
+}
+
+std::optional<Occurrence> FindCompactEvent(const CompactSyncView& view, const RegionPayloadEvent& event,
+                                           bool& known) {
+  const auto& input = view.State().input;
+  if (input.region_tree) return {};
+  const auto call = transform_utils::GetCallFromStmt(event.cut);
+  for (size_t r = 0; r < input.segments.size(); ++r) {
+    const auto& seg = input.segments[r];
+    if (!seg.nested_frames.empty() || event.visits.size() != size_t(bool(seg.original_loop)) ||
+        (seg.original_loop && event.visits.front().first != seg.original_loop))
+      continue;
+    const auto visit = seg.original_loop ? *event.visits.front().second : 0;
+    for (size_t i = 0; i < seg.sites.size(); ++i) {
+      const auto& site = seg.sites[i];
+      if (!call || site.initialization_scope || (call != site.original && call != site.continuation))
+        continue;
+      known = true;
+      if (visit < seg.count && call == (visit && site.continuation ? site.continuation : site.original))
+        return Occurrence{r, visit, i};
+    }
+  }
+  return {};
+}
+}  // namespace
+
+RegionReachability RegionSelection::Ordered(const RegionPayloadEvent& from,
+                                            const RegionPayloadEvent& to) const {
+  if (!ConcreteEvent(from, context_) || !ConcreteEvent(to, context_)) return RegionReachability::Unavailable;
+  if (finite_order_) return finite_order_->Query(context_.activation, from, to);
+  if (compact_) {
+    if (!coordinates_->guards.count(from.cut.get()) || !coordinates_->guards.count(to.cut.get()))
+      return RegionReachability::Unavailable;
+    const auto& view = compact_->ExactAnalysis();
+    bool known_a = false, known_b = false;
+    const auto a = FindCompactEvent(view, from, known_a), b = FindCompactEvent(view, to, known_b);
+    if (!known_a || !known_b) return RegionReachability::Unavailable;
+    if (!a || !b) return RegionReachability::Absent;
+    const bool ordered =
+        (a == b && from.completion == to.completion) || view.Precedes(*a, from.completion, *b, to.completion);
+    return ordered ? RegionReachability::Ordered : RegionReachability::Unordered;
+  }
+  return RegionReachability::Unavailable;
 }
 
 RegionStorageDomains IndexRegionStorageDomains(const std::vector<ConservativeStorageDomain>& catalog) {

@@ -50,6 +50,7 @@ from pypto._function_attrs import (
     AUTOSYNC_ANALYSIS_POLICY_ATTR,
     AUTOSYNC_FALLBACK_REASON_ATTR,
     AUTOSYNC_REALIZATION_ORDER_ATTR,
+    AUTOSYNC_REGION_PROVIDERS_ATTR,
     AUTOSYNC_WHOLE_MODULE_ATTR,
     BUILTIN_TEMPLATE_DIR_ATTR,
     EXTERNAL_BINARY_POLICY_ATTR,
@@ -3054,6 +3055,7 @@ def _autosync_report(transformed_program: _ir_core.Program) -> dict[str, str]:
             AUTOSYNC_ANALYSIS_POLICY_ATTR,
             AUTOSYNC_ACCESS_PRECISION_ATTR,
             AUTOSYNC_REALIZATION_ORDER_ATTR,
+            AUTOSYNC_REGION_PROVIDERS_ATTR,
             AUTOSYNC_WHOLE_MODULE_ATTR,
         ):
             if key in attrs:

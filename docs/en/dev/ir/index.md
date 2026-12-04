@@ -23,6 +23,7 @@ the page covering what you are changing.
 | [Scalar SIMT IR](11-simt.md) | Void helpers, explicit launch results, scalar GM/UB access, and derived resources |
 | [Single-core AutoSync architecture](53-local-autosync-architecture.md) | Operation effects, physical storage, completion demands, event planning and ownership |
 | [Revision plan](54-local-autosync-revision-plan.md) | Region composition, event reuse and guard-cost acceptance gates |
+| [Regional composition implementation plan](56-local-autosync-region-composition-plan.md) | Requested child capabilities, cross-provider composition and migration of physical binding |
 | [Intra-Block Synchronization](12-intra-block-sync.md) | AIC/AIV event synchronization within one execution block, ordering, placement, and event resources |
 | [Finite Sync Demand Analysis](12-sync-demand-analysis.md) | Numerical storage generators, minimum demands, reachability and boundary contracts |
 | [Logical Demand Realization](14-logical-demand-realization.md) | Retained demand to completion-token construction and independent command checks |

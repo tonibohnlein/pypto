@@ -44,7 +44,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/backend/common/sync_resources.h"
-#include "src/ir/transforms/utils/exact_finite_vec_sync.h"
+#include "src/ir/transforms/utils/region_crossing_query.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_matrix_byte_geometry.h"
@@ -1927,32 +1927,9 @@ class Builder {
     }
   }
 
-  RegionByteBoundary QueryRetainedExactCrossing(const ConservativeSyncChildEntry& child,
-                                                const RegionByteAccess& request) {
-    const RegionEntryPrefix no_prefix{PipeType::ALL, 0};
-    auto boundary = QueryExactRegionBytes(*child.eventful, request, no_prefix);
-    if (boundary.quality == RegionBoundaryQuality::Exact || !request.bytes || !child.scope ||
-        function_->func_type_ != FunctionType::AIV || sites.size() > 256) {
-      return boundary;
-    }
-    // Build at most one bounded trace for this owner, and only when a
-    // real retained reader candidate needs a crossing the compact model
-    // cannot supply. The enclosing child proof and debt replay remain in use.
-    if (!tried_finite_crossing_) {
-      tried_finite_crossing_ = true;
-      try {
-        finite_crossing_ = AnalyzeExactFiniteVecSync(function_, target_, blocks_, parameters_,
-                                                     gm_partition_.IsolatedFormals(), true);
-      } catch (const ValueError&) {
-        // Lack of a finite crossing is handled by the enclosing path.
-      }
-    }
-    return finite_crossing_ ? QueryExactRegionBytes(*finite_crossing_, request, no_prefix, child.scope.get())
-                            : boundary;
-  }
-
   std::optional<ConservativeRetainedReaderExit> FindRetainedReaderExit(
-      const ConservativeSyncChildEntry& child, size_t consumer, const RegionStorageDomains& storage) {
+      const ConservativeSyncChildEntry& child, size_t consumer, const RegionStorageDomains& storage,
+      RegionCrossingQueries& crossings) {
     if (!child.eventful || child.IsSubblockSlice() || !child.boundary.qualified || child.boundary.may_skip) {
       return std::nullopt;
     }
@@ -1991,16 +1968,15 @@ class Builder {
       const auto extent = found == storage.end() ? std::nullopt : found->second->enclosure;
       const RegionByteAccess request{function_.get(), target.space, extent, target.write,
                                      RegionBoundaryQuality::Enclosure};
-      const auto enclosing =
-          QueryConservativeChildBytes(function_.get(), child, storage, request, {PipeType::ALL, 0});
-      if (enclosing.quality == RegionBoundaryQuality::Unknown) return std::nullopt;
-      for (const auto& fact : enclosing.first_conflicts) {
+      const auto boundary = crossings.Retained(child, storage, request, {PipeType::ALL, 0}, exact);
+      if (boundary.closed.quality == RegionBoundaryQuality::Unknown) return std::nullopt;
+      for (const auto& fact : boundary.closed.first_conflicts) {
         hits[fact.cut.get()] |= !fact.access.write && fact.overlap != RegionOverlap::Unknown;
       }
+      exact = boundary.exit && boundary.exit->Boundary().quality == RegionBoundaryQuality::Exact;
       if (exact) {
-        const auto boundary = QueryRetainedExactCrossing(child, request);
-        exact = boundary.quality == RegionBoundaryQuality::Exact;
-        std::copy_if(boundary.outstanding.begin(), boundary.outstanding.end(), std::back_inserter(exact_exit),
+        const auto& outstanding = boundary.exit->Boundary().outstanding;
+        std::copy_if(outstanding.begin(), outstanding.end(), std::back_inserter(exact_exit),
                      [&](const auto& fact) { return target.write || fact.access.write; });
       }
     }
@@ -2064,6 +2040,8 @@ class Builder {
       root_cuts.insert(statement.get());
     }
     const auto storage = IndexRegionStorageDomains(domains);
+    RegionCrossingQueries crossings(function_, target_, blocks_, parameters_, gm_partition_.IsolatedFormals(),
+                                    sites.size());
     std::vector<size_t> candidates;
     for (const size_t vertex : rpo) {
       const auto& node = cfg[vertex];
@@ -2079,11 +2057,17 @@ class Builder {
       if (!root_cuts.count(child.scope.get())) {
         continue;
       }
-      if (auto candidate = FindRetainedReaderExit(child, node.index, storage)) {
+      if (auto candidate = FindRetainedReaderExit(child, node.index, storage, crossings)) {
         site.retained_reader_exit = std::move(candidate);
         candidates.push_back(node.index);
       }
     }
+    const auto query_cost = crossings.Cost();
+    cost.region_queries += query_cost.queries;
+    cost.region_cache_hits += query_cost.cache_hits;
+    cost.region_finite_builds += query_cost.finite_builds;
+    cost.region_trace_visits += query_cost.trace_visits;
+    cost.region_budget_refusals += query_cost.site_budget_refusals;
     if (candidates.empty()) {
       return;
     }
@@ -5975,8 +5959,6 @@ class Builder {
   const GmAliasPartition gm_partition_;
   const SyncParameterBounds& parameters_;
   const std::optional<std::pair<int64_t, int64_t>>& blocks_;
-  bool tried_finite_crossing_ = false;
-  std::optional<ExactFiniteVecSync> finite_crossing_;
   bool scalar_serial_;
   SyncControlRangeProver trip_prover_;
   SyncFootprintResolver resolver_;

@@ -490,6 +490,7 @@ inline constexpr const char* kAttrBufferAdmissionLocation = "buffer_admission_lo
 // Reports describe the selected construction; these attributes never authorize
 // lowering or substitute for rechecking the actual token program.
 inline constexpr const char* kAttrAutosyncAnalysisPolicy = "autosync_analysis_policy";
+inline constexpr const char* kAttrAutosyncRegionProviders = "autosync_region_providers";
 inline constexpr const char* kAttrAutosyncAccessPrecision = "autosync_access_precision";
 inline constexpr const char* kAttrAutosyncRealizationOrder = "autosync_realization_order";
 

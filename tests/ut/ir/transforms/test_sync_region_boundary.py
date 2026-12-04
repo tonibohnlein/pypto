@@ -16,6 +16,7 @@ from .sync_closed_command_oracle import ClosedCommands
 from .test_autosync_switch import clone
 from .test_compact_sync_analysis import matrix_overlap_fixture
 from .test_exact_finite_scalar_scans import scan_program
+from .test_finite_sync_analysis import closure
 from .test_rotating_sync_analysis import rotating_fixture
 from .test_row_sync_analysis import row_fixture
 from .test_vec_sync_analysis import vec_fixture
@@ -380,3 +381,198 @@ def test_structured_partial_write_retires_only_its_covered_bytes(operation):
     assert boundary["quality"] == "enclosure"
     fragments = [port["byte_range"] for port in boundary["outstanding"] if port["cut"].same_as(reader)]
     assert {byte for first, last in fragments for byte in range(first, last)} == remaining
+
+
+def test_finite_crossing_slices_outer_visits_before_selecting_readers():
+    source = scan_program().get_function("scan")
+    span = source.span
+    index = ir.DataType.INDEX
+
+    def ci(value):
+        return ir.ConstInt(value, index, span)
+
+    def loop(iv, statements, start, stop, step=1):
+        return ir.ForStmt(
+            iv,
+            ci(start),
+            ci(stop),
+            ci(step),
+            [],
+            ir.SeqStmts([*statements, ir.YieldStmt([], span)], span),
+            [],
+            span,
+        )
+
+    prefix = source.body.stmts[:3]
+    tile = prefix[1].var
+    outer_iv = ir.Var("outer", ir.ScalarType(index), span)
+    inner_iv = ir.Var("inner", ir.ScalarType(index), span)
+    # For byte zero alternate *which lexical read* is the last reader.
+    # Original induction values 2 and 4 correspond to ordinal digits 0 and 1.
+    digit = ir.FloorDiv(ir.Sub(outer_iv, ci(2), index, span), ci(2), index, span)
+    reads = []
+    for name, column in (("a", digit), ("b", ir.Sub(ci(1), digit, index, span))):
+        value = ir.Var(name, ir.ScalarType(ir.DataType.FP32), span)
+        point = ir.MakeTuple([ci(0), column], span)
+        reads.append(
+            ir.AssignStmt(value, ir.Call(ir.get_op("buffer.read"), [tile, point], value.type, span), span)
+        )
+    inner = loop(inner_iv, reads, 0, 2)
+    outer = loop(outer_iv, [inner], 2, 6, 2)
+    owner = clone(source, body=ir.SeqStmts([*prefix, outer, source.body.stmts[-1]], span))
+    oracle = ClosedCommands(
+        owner, {}, range(8), scalar_memory={(ir.MemorySpace.Vec, byte): 0 for byte in range(8)}
+    )
+    order = oracle.run()
+    events, nodes = [], []
+    for i, (call, env, _, _, _) in enumerate(oracle.calls):
+        cut = next(s for s in reads if s.value.same_as(call))
+        visits = [(outer, (env[outer_iv] - 2) // 2), (inner, env[inner_iv])]
+        for completion in (False, True):
+            events.append((cut, visits, completion))
+            nodes.append(("payload", i, "C" if completion else "I"))
+    contexts = [([(outer, ordinal)], None) for ordinal in (0, 1, 1, 0, None)]
+    contexts.extend([([], None), ([(inner, 0)], None), ([(outer, 0)], 25)])
+    events.append((reads[0], [(outer, 0), (inner, 2)], False))
+    report = testing.query_placed_region_bytes(
+        owner, inner, ir.MemorySpace.Vec, 0, 1, True, contexts=contexts, events=events
+    )
+    assert report["cache_hits"] == 2 and report["finite_builds"] == 1
+    assert report["trace_visits"] == 2 * len(oracle.calls)
+    for result, ordinal in zip(report["selections"][:4], (0, 1, 1, 0), strict=True):
+        assert result["quality"] == "exact" and result["provider"] == "finite_vec"
+        hits = [
+            (call, env)
+            for call, env, _, accessed, _ in oracle.calls
+            if env[outer_iv] == 2 + 2 * ordinal and (ir.MemorySpace.Vec, 0) in accessed
+        ]
+        for label, (call, env) in (("first_conflicts", hits[0]), ("outstanding", hits[-1])):
+            (fact,) = result[label]
+            assert fact["operation"].same_as(call)
+            assert [n for _, n in fact["visits_outer_first"]] == [ordinal, env[inner_iv]]
+        for a, src in enumerate(nodes):
+            for b, dst in enumerate(nodes):
+                answer = result["order"][a * len(events) + b]
+                if events[a][1][0][1] != ordinal or events[b][1][0][1] != ordinal:
+                    assert answer == "unavailable"
+                else:
+                    assert answer == ("ordered" if src == dst or (src, dst) in order else "unordered")
+        if ordinal == 0:
+            assert result["order"][-1] == "absent"
+    for result in report["selections"][4:]:
+        assert result["quality"] == "unknown" and result["outstanding"] is None
+    assert set(report["selections"][-1]["order"]) == {"unavailable"}
+
+    enabled = ir.Var("enabled", ir.ScalarType(index), span)
+    guard = ir.Gt(enabled, ci(0), ir.DataType.BOOL, span)
+    guarded = ir.Function(
+        owner.name,
+        [*zip(owner.params, owner.param_directions, strict=True), enabled],
+        owner.return_types,
+        ir.SeqStmts([*prefix, ir.IfStmt(guard, outer, None, [], span), owner.body.stmts[-1]], span),
+        span,
+        owner.func_type,
+        ir_stage=owner.ir_stage,
+    )
+    selections = testing.query_placed_region_bytes(
+        guarded,
+        inner,
+        ir.MemorySpace.Vec,
+        0,
+        1,
+        True,
+        contexts=[([(outer, 0)], case) for case in (0, 1, 1, 0, None)],
+        events=[events[0]],
+    )
+    assert selections["cache_hits"] == 2
+    skipped, active, active_again, skipped_again, combined = selections["selections"]
+    for result in (skipped, skipped_again):
+        assert result["outstanding"] == [] and result["order"] == ["absent"]
+    for result in (active, active_again):
+        assert result["outstanding"] and result["order"] == ["ordered"]
+    assert combined["order"] == ["unavailable"]
+
+
+def test_compact_and_finite_answer_the_same_placed_selectors_and_event_queries():
+    owner = scan_program().get_function("scan")
+    span = owner.span
+    src, dst = [owner.body.stmts[i].var for i in (1, 2)]
+    zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+    read = ir.Var("after", ir.ScalarType(ir.DataType.FP32), span)
+    scalar = ir.AssignStmt(
+        read,
+        ir.Call(ir.get_op("buffer.read"), [src, ir.MakeTuple([zero, zero], span)], read.type, span),
+        span,
+    )
+    iv = ir.Var("visit", ir.ScalarType(ir.DataType.INDEX), span)
+    first = ir.EvalStmt(
+        ir.Call(
+            ir.get_op("buffer.full"), [ir.ConstInt(0, ir.DataType.INT32, span), dst], ir.VoidType(), span
+        ),
+        span,
+    )
+    store = owner.body.stmts[-2]
+    scope = ir.ForStmt(
+        iv,
+        zero,
+        ir.ConstInt(2, ir.DataType.INDEX, span),
+        ir.ConstInt(1, ir.DataType.INDEX, span),
+        [],
+        ir.SeqStmts([first, store, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    owner = clone(owner, body=ir.SeqStmts([*owner.body.stmts[:3], scope, scalar, owner.body.stmts[-1]], span))
+    oracle = ClosedCommands(owner, {}, range(8), scalar_memory={(ir.MemorySpace.Vec, i): 0 for i in range(4)})
+    oracle.run()
+    for b, (_, _, reads, writes) in enumerate(oracle.payloads):
+        for a, (_, _, earlier_reads, earlier_writes) in enumerate(oracle.payloads[:b]):
+            if earlier_reads & writes or earlier_writes & (reads | writes):
+                oracle.edge(("payload", a, "C"), ("payload", b, "I"))
+    order = closure(oracle.vertices, oracle.edges)
+    events, nodes = [], []
+    cuts = scope.body.stmts[:-1]
+    for i, (call, env, _, _, _) in enumerate(oracle.calls):
+        if scope.loop_var not in env:
+            continue
+        cut = next(c for c in cuts if c.expr.same_as(call))
+        for completion in (False, True):
+            events.append((cut, [(scope, env[scope.loop_var])], completion))
+            nodes.append(("payload", i, "C" if completion else "I"))
+    # A different statement wrapping the very same Call has no original occurrence here.
+    events.append((ir.EvalStmt(first.expr, span), [(scope, 0)], False))
+    nodes.append(None)
+    expected_order = [
+        "unavailable" if a is None or b is None else "ordered" if a == b or (a, b) in order else "unordered"
+        for a in nodes
+        for b in nodes
+    ]
+    assert events and "unordered" in expected_order
+    entry = {(ir.PipeType.V, True): first.expr}
+    exit_ports = {**entry, (ir.PipeType.MTE3, False): store.expr}
+    with passes.PassContext([], autosync_disjoint_gm=True, autosync_policy="conservative_prefix"):
+        children = testing.analyze_conservative_sync(owner, automatic_children=True)["children"]
+        child = next(
+            i for i, c in enumerate(children) if c["scope"] is not None and c["scope"].same_as(scope)
+        )
+        for expected_provider, source in (("compact", child), ("finite_vec", None)):
+            report = testing.query_placed_region_bytes(
+                owner,
+                scope,
+                ir.MemorySpace.Vec,
+                0,
+                1,
+                True,
+                isolated={0, 1},
+                contexts=[([], None)] * 2,
+                events=events,
+                child_index=source,
+            )
+            assert report["cache_hits"] == 1
+            for result in report["selections"]:
+                assert result["provider"] == expected_provider and result["quality"] == "exact"
+                assert result["order"] == expected_order
+                for field, expected in (("first_conflicts", entry), ("outstanding", exit_ports)):
+                    assert _keys(result[field]) == set(expected)
+                    for port in result[field]:
+                        assert port["operation"].same_as(expected[port["pipe"], port["write"]])

@@ -47,7 +47,8 @@ NumericalBoundary MergeNumericalBoundary(const NumericalBoundary& a, const Numer
   return out;
 }
 std::set<NumericalEvent> NumericalPorts(const NumericalNode& node, size_t& visits) {
-  std::set<NumericalEvent> ports;
+  auto ports = node.retained_ports;
+  visits += ports.size();
   auto add = [&](const std::optional<NumericalOrdinal>& position) {
     ++visits;
     if (position) {
@@ -91,17 +92,81 @@ void InvertNumericalRows(NumericalNode& node) {
     }
   }
 }
-void CountNumericalInterface(const NumericalNode& node, CompactSyncBuilder& result) {
+namespace {
+// An arbitrary sparse callback can force inspection of every forward pair.
+// Bound that work independently of the number of original payload visits.
+constexpr size_t kSparseLeafPortLimit = 1024;
+
+void CountInterface(const NumericalNode& node, CompactSyncDiagnostics& work) {
   for (const auto& chain : node.chains) {
-    result.Diagnostics().interface_ports += chain.size();
-    result.Diagnostics().interface_entries += 2 * kNumericalChains * chain.size();
+    work.interface_ports += chain.size();
+    work.interface_entries += 2 * kNumericalChains * chain.size();
   }
 }
-namespace {
 NumericalRow EmptyRow(const NumericalNode& node) {
   NumericalRow result;
   for (size_t c = 0; c < kNumericalChains; ++c) result[c] = static_cast<int64_t>(node.chains[c].size());
   return result;
+}
+void BuildExactLeafRows(NumericalNode& node, const NumericalPositiveOrder& precedes, size_t& queries) {
+  for (size_t c = 0; c < kNumericalChains; ++c) {
+    node.forward[c].resize(node.chains[c].size());
+    for (size_t d = 0; d < kNumericalChains; ++d) {
+      size_t target = 0;
+      for (size_t source = 0; source < node.chains[c].size(); ++source) {
+        while (target < node.chains[d].size()) {
+          ++queries;
+          if (precedes(node.chains[c][source], c % 2, node.chains[d][target], d % 2)) {
+            break;
+          }
+          ++target;
+        }
+        node.forward[c][source][d] = static_cast<int64_t>(target);
+      }
+    }
+  }
+}
+void BuildSparseLeafRows(NumericalNode& node, const NumericalPositiveOrder& precedes, size_t& queries) {
+  const auto empty = EmptyRow(node);
+  for (size_t c = 0; c < kNumericalChains; ++c) {
+    node.forward[c].resize(node.chains[c].size(), empty);
+  }
+  // Original event order is topological, with issue immediately before its
+  // completion. Each successor's finished row proves a chain suffix.
+  for (auto it = node.positions.rbegin(); it != node.positions.rend(); ++it) {
+    const auto& [event, position] = *it;
+    const auto [chain, rank] = position;
+    auto& row = node.forward[chain][rank];
+    row[chain] = static_cast<int64_t>(rank);
+    const auto join = [&](const NumericalPosition& successor) {
+      const auto& reachable = node.forward[successor.first][successor.second];
+      for (size_t d = 0; d < kNumericalChains; ++d) {
+        row[d] = std::min(row[d], reachable[d]);
+      }
+    };
+    if (rank + 1 < node.chains[chain].size()) {
+      join({chain, rank + 1});
+    }
+    if (!event.second) {
+      // An extra issue port may have no matching completion port. Its own
+      // unindexed completion still precedes the next indexed completion.
+      const auto& completions = node.chains[chain + 1];
+      const auto first = std::lower_bound(completions.begin(), completions.end(), event.first);
+      if (first != completions.end()) {
+        join({chain + 1, static_cast<size_t>(first - completions.begin())});
+      }
+    }
+    for (auto target = it.base(); target != node.positions.end(); ++target) {
+      const auto& [next_event, next_position] = *target;
+      if (row[next_position.first] <= static_cast<int64_t>(next_position.second)) {
+        continue;
+      }
+      ++queries;
+      if (precedes(event.first, event.second, next_event.first, next_event.second)) {
+        join(next_position);
+      }
+    }
+  }
 }
 struct Projection {
   std::array<std::vector<int64_t>, kNumericalChains> next, previous;
@@ -141,7 +206,7 @@ struct TwoMinimum {
 };
 std::vector<NumericalCrossing> ReduceCrossings(const NumericalNode& a, const NumericalNode& b,
                                                const std::vector<NumericalCrossing>& all,
-                                               CompactSyncBuilder& work) {
+                                               CompactSyncDiagnostics& work) {
   std::vector<bool> redundant(all.size());
   for (size_t c = 0; c < kNumericalChains; ++c) {
     if (a.chains[c].empty()) continue;
@@ -160,7 +225,7 @@ std::vector<NumericalCrossing> ReduceCrossings(const NumericalNode& a, const Num
         // Inclusive activation: ties enter before queries at this rank.
         for (size_t i : points[rank]) best.Insert(all[i].target.second, i);
         for (size_t i : queries[rank]) {
-          ++work.Diagnostics().crossing_tests;
+          ++work.crossing_tests;
           const auto& target = all[i].target;
           if (best.OtherAtMost(i, b.reverse[target.first][target.second][d])) redundant[i] = true;
         }
@@ -199,6 +264,42 @@ void BuildCrossIndex(NumericalNode& node) {
   }
 }
 }  // namespace
+void CountNumericalInterface(const NumericalNode& node, CompactSyncBuilder& result) {
+  CountInterface(node, result.Diagnostics());
+}
+void BuildNumericalLeafOrder(NumericalNode& node, const std::function<PipeType(NumericalOrdinal)>& pipe,
+                             const NumericalPositiveOrder& precedes, size_t& port_visits, size_t& queries,
+                             bool exact) {
+  INTERNAL_CHECK(!node.left && !node.right && node.positions.empty() && pipe && precedes)
+      << "Numerical leaf order requires a fresh leaf, pipe mapping and order evidence";
+  const auto ports = NumericalPorts(node, port_visits);
+  if (!exact) {
+    CHECK(ports.size() <= kSparseLeafPortLimit) << "Sparse numerical leaf exceeds interface port budget";
+  }
+  for (const auto& [ordinal, completion] : ports) {
+    INTERNAL_CHECK(ordinal >= 0 && ordinal < node.length) << "Numerical leaf port is outside its domain";
+    const size_t p = static_cast<size_t>(pipe(ordinal));
+    INTERNAL_CHECK(p < kPipeCount) << "Numerical leaf port has an invalid pipe";
+    node.chains[2 * p + completion].push_back(ordinal);
+  }
+  IndexNumericalPositions(node);
+  if (exact) {
+    BuildExactLeafRows(node, precedes, queries);
+  } else {
+    BuildSparseLeafRows(node, precedes, queries);
+  }
+  InvertNumericalRows(node);
+}
+bool NumericalPortPrecedes(const NumericalNode& node, NumericalOrdinal source, bool source_completion,
+                           NumericalOrdinal target, bool target_completion) {
+  const auto a = node.positions.find({source, source_completion});
+  const auto b = node.positions.find({target, target_completion});
+  INTERNAL_CHECK(a != node.positions.end() && b != node.positions.end())
+      << "Numerical port order requires indexed endpoints";
+  const auto [c, i] = a->second;
+  const auto [d, j] = b->second;
+  return node.forward[c][i][d] <= static_cast<int64_t>(j);
+}
 void BuildNumericalMergeOrder(const std::shared_ptr<NumericalNode>& node,
                               const std::set<NumericalEvent>& ports,
                               std::vector<NumericalCrossing> crossings) {
@@ -264,92 +365,146 @@ void BuildNumericalMergeOrder(const std::shared_ptr<NumericalNode>& node,
   InvertNumericalRows(*node);
   BuildCrossIndex(*node);
 }
-std::shared_ptr<const NumericalNode> MergeNumericalNodes(std::shared_ptr<const NumericalNode> a,
-                                                         std::shared_ptr<const NumericalNode> b,
-                                                         CompactSyncBuilder& result) {
-  if (!a->length) return b;
-  if (!b->length) return a;
-  auto node = std::make_shared<NumericalNode>();
-  node->left = a;
-  node->right = b;
-  node->length = NumericalAdd(a->length, b->length);
-  CHECK(a->storage.size() == b->storage.size()) << "Numerical children have incompatible storage frames";
-  std::map<std::pair<NumericalEvent, NumericalEvent>, bool> edges;
-  auto add = [&](NumericalOrdinal source, bool sc, NumericalOrdinal target, bool tc, bool native) {
-    ++result.Diagnostics().bridge_candidates;
+namespace {
+struct CrossingCandidates {
+  CompactSyncDiagnostics& work;
+  std::map<NumericalPrerequisite, bool> edges;
+
+  void Add(NumericalOrdinal source, bool sc, NumericalOrdinal target, bool tc, bool native = false) {
+    ++work.bridge_candidates;
     edges[{{source, sc}, {target, tc}}] |= native;
-  };
-  for (size_t cell = 0; cell < a->storage.size(); ++cell) {
-    const auto& left = a->storage[cell];
-    const auto& right = b->storage[cell];
-    node->storage.push_back(MergeNumericalBoundary(left, right, a->length));
+  }
+
+  std::vector<NumericalCrossing> Resolve(const NumericalNode& a, const NumericalNode& b) const {
+    std::vector<NumericalCrossing> crossings;
+    crossings.reserve(edges.size());
+    for (const auto& [edge, native] : edges) {
+      const auto source = a.positions.find(edge.first);
+      const auto target = b.positions.find(edge.second);
+      INTERNAL_CHECK(source != a.positions.end() && target != b.positions.end())
+          << "Numerical crossing requires indexed child endpoints";
+      crossings.push_back({source->second, target->second, native});
+    }
+    return crossings;
+  }
+};
+void MergeStorage(NumericalNode& node, CrossingCandidates& candidates,
+                  const std::function<bool(size_t)>& skip_write_bridge) {
+  const auto& a = *node.left;
+  const auto& b = *node.right;
+  CHECK(a.storage.size() == b.storage.size()) << "Numerical children have incompatible storage frames";
+  for (size_t cell = 0; cell < a.storage.size(); ++cell) {
+    const auto& left = a.storage[cell];
+    const auto& right = b.storage[cell];
+    node.storage.push_back(MergeNumericalBoundary(left, right, a.length));
     if (left.last_writer) {
-      if (right.first_writer) {
-        const auto matrix = static_cast<size_t>(PipeType::M);
-        // This is footprint protection, never a manufactured C->I edge. The
-        // selected writers must be adjacent on the combined native M chain,
-        // share the qualified physical accumulator, and have no intervening
-        // read of it. Storage summaries retain such reads (including FIX).
-        // Empty children preserve these facts; initialization clears the
-        // target qualification even if its source site is otherwise protected.
-        bool protected_pair = false;
-        if (result.State().input.region_tree && a->last_m_qualified &&
-            a->last_m_qualified == b->first_m_continuation &&
-            a->last_m_qualified->storage == result.State().storage_classes.at(cell).storage &&
-            left.last_writer == a->last[matrix] && right.first_writer == b->first[matrix]) {
-          protected_pair = std::none_of(left.last_readers.begin(), left.last_readers.end(),
-                                        [](const auto& value) { return value.has_value(); }) &&
-                           std::none_of(right.first_readers.begin(), right.first_readers.end(),
-                                        [](const auto& value) { return value.has_value(); });
-        }
-        const bool disjoint_writes =
-            cell < result.State().storage_classes.size() &&
-            result.State().input.storage[result.State().storage_classes[cell].storage].disjoint_alias_writes;
-        if (!protected_pair && !disjoint_writes) {
-          add(*left.last_writer, true, *right.first_writer, false, false);
-        }
+      if (right.first_writer && !(skip_write_bridge && skip_write_bridge(cell))) {
+        candidates.Add(*left.last_writer, true, *right.first_writer, false);
       }
       const SelectedBoundaryCell entry(right);
       FirstRegionConflicts(entry, SelectedCellAccess{true}, [&](const auto& issue, RegionOverlap) {
-        // The write-to-write pair has the native accumulator/storage exception above.
-        if (!issue.write) add(*left.last_writer, true, issue.position, false, false);
+        if (!issue.write) {
+          candidates.Add(*left.last_writer, true, issue.position, false);
+        }
         return true;
       });
     }
     if (right.first_writer) {
       const SelectedBoundaryCell exit(left);
       OutstandingAtRegionExit(exit, SelectedCellAccess{}, [&](const auto& access, RegionOverlap) {
-        if (!access.write) add(access.position, true, *right.first_writer, false, false);
+        if (!access.write) {
+          candidates.Add(access.position, true, *right.first_writer, false);
+        }
         return true;
       });
     }
   }
+}
+void MergeNative(NumericalNode& node, CrossingCandidates& candidates, bool scalar_serial) {
+  const auto& a = *node.left;
+  const auto& b = *node.right;
   for (size_t p = 0; p < kPipeCount; ++p) {
-    node->first[p] =
-        a->first[p] ? a->first[p]
-                    : (b->first[p] ? std::optional<NumericalOrdinal>(NumericalAdd(a->length, *b->first[p]))
-                                   : std::nullopt);
-    node->last[p] =
-        b->last[p] ? std::optional<NumericalOrdinal>(NumericalAdd(a->length, *b->last[p])) : a->last[p];
-    if (a->last[p] && b->first[p]) {
-      add(*a->last[p], false, *b->first[p], false, true);
-      add(*a->last[p], true, *b->first[p], true, true);
+    node.first[p] = a.first[p];
+    if (!node.first[p] && b.first[p]) {
+      node.first[p] = NumericalAdd(a.length, *b.first[p]);
+    }
+    node.last[p] = a.last[p];
+    if (b.last[p]) {
+      node.last[p] = NumericalAdd(a.length, *b.last[p]);
+    }
+    if (a.last[p] && b.first[p]) {
+      candidates.Add(*a.last[p], false, *b.first[p], false, true);
+      candidates.Add(*a.last[p], true, *b.first[p], true, true);
+      if (scalar_serial && p == static_cast<size_t>(PipeType::S)) {
+        candidates.Add(*a.last[p], true, *b.first[p], false, true);
+      }
     }
   }
   const auto matrix = static_cast<size_t>(PipeType::M);
-  node->first_m_continuation = a->first[matrix] ? a->first_m_continuation : b->first_m_continuation;
-  node->last_m_qualified = b->last[matrix] ? b->last_m_qualified : a->last_m_qualified;
-  std::vector<NumericalCrossing> all;
-  for (const auto& [edge, native] : edges)
-    all.push_back({a->positions.at(edge.first), b->positions.at(edge.second), native});
-  // Parent ports are selected child ports, never synthetic completion events.
-  const auto ports = NumericalPorts(*node, result.Diagnostics().port_normalization_visits);
-  // Demand proposal/reduction remains owned by this storage-analysis caller.
-  // The supplied reduced crossings preserve the full order and the existing
-  // compact query index; token clients instead supply their actual-use edges.
-  BuildNumericalMergeOrder(node, ports, ReduceCrossings(*a, *b, all, result));
-  CountNumericalInterface(*node, result);
-  ++result.Diagnostics().merge_nodes;
+  node.first_m_continuation = a.first[matrix] ? a.first_m_continuation : b.first_m_continuation;
+  node.last_m_qualified = b.last[matrix] ? b.last_m_qualified : a.last_m_qualified;
+}
+std::shared_ptr<const NumericalNode> MergeOrderAndStorage(
+    const std::shared_ptr<const NumericalNode>& a, const std::shared_ptr<const NumericalNode>& b,
+    const std::vector<NumericalPrerequisite>& prerequisites, bool scalar_serial,
+    const std::function<bool(size_t)>& skip_write_bridge, CompactSyncDiagnostics& work) {
+  INTERNAL_CHECK(a && b) << "Numerical composition requires two supplied children";
+  if (!a->length || !b->length) {
+    INTERNAL_CHECK(prerequisites.empty()) << "Empty numerical child cannot have prerequisites";
+    return a->length ? a : b;
+  }
+  auto node = std::make_shared<NumericalNode>();
+  node->left = a;
+  node->right = b;
+  node->length = NumericalAdd(a->length, b->length);
+  CrossingCandidates candidates{work, {}};
+  MergeStorage(*node, candidates, skip_write_bridge);
+  MergeNative(*node, candidates, scalar_serial);
+  for (const auto& [source, target] : prerequisites) {
+    candidates.Add(source.first, source.second, target.first, target.second);
+  }
+  node->retained_ports = a->retained_ports;
+  for (const auto& [ordinal, completion] : b->retained_ports) {
+    node->retained_ports.emplace(NumericalAdd(a->length, ordinal), completion);
+  }
+  const auto ports = NumericalPorts(*node, work.port_normalization_visits);
+  // Reduce against the same positive child order across cells and prerequisites.
+  const auto all = candidates.Resolve(*a, *b);
+  BuildNumericalMergeOrder(node, ports, ReduceCrossings(*a, *b, all, work));
+  CountInterface(*node, work);
+  ++work.merge_nodes;
   return node;
+}
+bool CompactWriteBridgeExempt(const NumericalNode& a, const NumericalNode& b, size_t cell,
+                              const CompactSyncBuilder& result) {
+  const auto& state = result.State();
+  if (cell < state.storage_classes.size() &&
+      state.input.storage[state.storage_classes[cell].storage].disjoint_alias_writes) {
+    return true;
+  }
+  // Matrix footprint protection requires adjacent qualified native M sites
+  // with no intervening read. It creates no completion-to-issue order.
+  const auto matrix = static_cast<size_t>(PipeType::M);
+  const auto& left = a.storage[cell];
+  const auto& right = b.storage[cell];
+  const auto has_reader = [](const auto& value) { return value.has_value(); };
+  return state.input.region_tree && a.last_m_qualified && a.last_m_qualified == b.first_m_continuation &&
+         a.last_m_qualified->storage == state.storage_classes.at(cell).storage &&
+         left.last_writer == a.last[matrix] && right.first_writer == b.first[matrix] &&
+         std::none_of(left.last_readers.begin(), left.last_readers.end(), has_reader) &&
+         std::none_of(right.first_readers.begin(), right.first_readers.end(), has_reader);
+}
+}  // namespace
+std::shared_ptr<const NumericalNode> MergeNumericalNodes(std::shared_ptr<const NumericalNode> a,
+                                                         std::shared_ptr<const NumericalNode> b,
+                                                         CompactSyncBuilder& result) {
+  const auto exempt = [&](size_t cell) { return CompactWriteBridgeExempt(*a, *b, cell, result); };
+  return MergeOrderAndStorage(a, b, {}, false, exempt, result.Diagnostics());
+}
+std::shared_ptr<const NumericalNode> MergeNumericalNodes(
+    std::shared_ptr<const NumericalNode> a, std::shared_ptr<const NumericalNode> b,
+    const std::vector<NumericalPrerequisite>& prerequisites, bool scalar_serial) {
+  CompactSyncDiagnostics work;
+  return MergeOrderAndStorage(a, b, prerequisites, scalar_serial, {}, work);
 }
 }  // namespace pypto::ir::sync

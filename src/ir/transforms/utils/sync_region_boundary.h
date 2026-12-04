@@ -275,8 +275,6 @@ RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const Cons
 // enclosing provider can also answer interval queries with possible hits.
 RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const RegionByteAccess& incoming,
                                          const RegionEntryPrefix& prefix);
-RegionByteBoundary QueryExactRegionBytes(const ExactFiniteVecSync& analysis, const RegionByteAccess& incoming,
-                                         const RegionEntryPrefix& prefix, const ForStmt* scope = nullptr);
 RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& analysis, size_t child_index,
                                                 const RegionByteAccess& incoming,
                                                 const RegionEntryPrefix& prefix);

@@ -179,7 +179,7 @@ class Footprints {
     return prover_.AppliedBlockBounds();
   }
 
-  Payload Lookup(const Stmt* cut, const CallPtr& call, bool scalar_scans = false) const {
+  Payload Lookup(const Stmt* cut, const CallPtr& call, bool scalar_scans, bool crossing_bytes = false) const {
     const auto operation = backend::QualifyBufferSyncOperation(call, FunctionType::AIV, target_);
     const auto& implementation = operation.Implementation();
     const auto first = implementation.FirstElement();
@@ -212,7 +212,9 @@ class Footprints {
       if (mode != BufferAccess::None &&
           !(first == backend::VecFirstElement::RowReductionWithoutScratch && i == 1)) {
         auto effect = Operand(cut, call, i, mode, dma);
-        if (scalar_scans && effect.space == MemorySpace::Vec) {
+        // Parent crossings need the native byte window even when this child
+        // proves its internal order without a scalar scan.
+        if ((scalar_scans || crossing_bytes) && effect.space == MemorySpace::Vec) {
           if (point) {
             AddPoint(call, effect);
           } else {
@@ -554,8 +556,14 @@ class RegionInventory {
       }
       for (const auto& result : branch->return_vars_) BindScalarResult(result);
     } else if (const auto loop = As<ForStmt>(stmt)) {
-      CHECK(!inside_loop || (inside_active_rows_ && nested_rows_ && active_loop_ == nested_rows_->outer &&
-                             As<ConstInt>(loop->start_)))
+      // A crossing query consumes original visit tuples directly. The
+      // standalone emitter still requires its own qualified loop encoding.
+      const bool concrete_crossing = analysis_.has_crossing_effects && !analysis_.active_visit_prefix &&
+                                     As<ConstInt>(loop->start_) && As<ConstInt>(loop->stop_) &&
+                                     As<ConstInt>(loop->step_);
+      CHECK(!inside_loop || concrete_crossing ||
+            (inside_active_rows_ && nested_rows_ && active_loop_ == nested_rows_->outer &&
+             As<ConstInt>(loop->start_)))
           << "Exact finite Vec requires a bounded original frame at a nested row cut";
       RequireReady(loop->start_);
       RequireReady(loop->stop_);
@@ -596,7 +604,8 @@ class RegionInventory {
         RequireReady(argument);
       }
       if (!backend::QualifyBufferSyncNonPayload(call, target_)) {
-        auto payload = footprints_.Lookup(stmt.get(), call, analysis_.scalar_scans);
+        auto payload =
+            footprints_.Lookup(stmt.get(), call, analysis_.scalar_scans, analysis_.has_crossing_effects);
         if (analysis_.active_visit_prefix && !analysis_.nested_active_rows) {
           // The trace counts active visits. Their source induction values can
           // have gaps, so ordinal-based affine disjointness cannot apply.
@@ -1130,7 +1139,10 @@ void AnalyzeCase(ExactFiniteVecCase& activation, const RegionInventory& inventor
     index.Record(access(b), b);
     if (retain_crossing_effects) {
       for (const auto& effect : access(b).effects) {
-        if (effect.space != MemorySpace::DDR) {
+        if (effect.space == MemorySpace::DDR) {
+          activation.occurrences[b].writes_gm |= effect.write;
+          activation.occurrences[b].reads_gm |= !effect.write;
+        } else {
           activation.occurrences[b].local_effects.push_back(
               {effect.space, effect.write, effect.must, effect.may});
         }

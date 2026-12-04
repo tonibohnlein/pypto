@@ -30,6 +30,7 @@
 
 namespace pypto::ir::sync {
 class NativeSyncChild;
+class SyncTokenNames;
 struct NativeSyncChildExport;
 NativeSyncChildExport ExportNativeSyncChild(const CompactSyncResult& mathematics, const ForStmtPtr& scope,
                                             const std::string& target);
@@ -169,6 +170,9 @@ class EventfulSyncChild {
   size_t WindowEnd() const { return window_end_; }
   bool IsSubblock() const { return static_cast<bool>(window_seq_); }
   const StmtPtr& LogicalRecipe() const { return logical_recipe_; }
+  // Allocate token names in the enclosing owner and keep the original loop frame.
+  // The binder independently checks a first-visit claim against enclosing control.
+  StmtPtr FreshLogicalRecipe(SyncTokenNames& names, bool first_visit) const;
   const CompactSyncResult& ExactAnalysis() const { return mathematics_; }
   // All directional event resources that the child's physical protocol may
   // claim, including native payload reservations and synthesized ACKs.

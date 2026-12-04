@@ -1,0 +1,367 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Replay a compact loop followed by a finite, independently guarded Vec epilogue."""
+
+from itertools import combinations, product
+
+import pytest
+from pypto import codegen, ir, passes, testing
+from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend.pto_backend import _run_ptoas
+
+from .qualify_captured_child_commands import EventOrder
+from .sync_closed_command_oracle import ClosedCommands, opname
+from .sync_control_metrics import statements
+from .test_autosync_switch import clone
+from .test_compact_sync_analysis import placed_tile
+
+pytestmark = pytest.mark.usefixtures("ascend_backend")
+
+
+def sequence_fixture(trips=65, *, write_source=False, consume_scalar=False):
+    span = ir.Span.unknown()
+    index, fp32 = ir.DataType.INDEX, ir.DataType.FP32
+
+    def number(n):
+        return ir.ConstInt(n, index, span)
+
+    def coords(*values):
+        return ir.MakeTuple([number(v) for v in values], span)
+
+    def payload(name, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), span), span)
+
+    def read(name, buffer):
+        result = ir.Var(name, ir.ScalarType(fp32), span)
+        call = ir.Call(ir.get_op("buffer.read"), [buffer, coords(0, 0)], result.type, span)
+        return ir.AssignStmt(result, call, span)
+
+    wide_type = ir.BufferType([1, 16], fp32, ir.MemorySpace.Vec)
+    narrow_type = ir.BufferType([1, 8], fp32, ir.MemorySpace.Vec)
+    wide, alloc_wide = placed_tile("wide", wide_type, 0, span)
+    high, alloc_high = placed_tile("high", narrow_type, 32, span)
+    side, alloc_side = placed_tile("side", narrow_type, 64, span)
+    source = ir.Var("source", ir.TensorType([1, 16], fp32), span)
+    enabled = ir.Var("enabled", ir.ScalarType(index), span)
+    visit = ir.Var("visit", ir.ScalarType(index), span)
+    fill = ir.ConstFloat(1.0, fp32, span)
+    loop = ir.ForStmt(
+        visit,
+        number(0),
+        number(trips),
+        number(1),
+        [],
+        ir.SeqStmts(
+            [
+                payload("buffer.load", source, coords(0, 0), coords(1, 16), wide),
+                payload("buffer.full", fill, side),
+                ir.YieldStmt([], span),
+            ],
+            span,
+        ),
+        [],
+        span,
+    )
+    first, second = read("first", wide), read("second", high)
+    if write_source:
+        last = payload("buffer.store", side, coords(0, 0), coords(1, 8), source)
+    elif consume_scalar:
+        # The read and fill touch disjoint bytes. The scalar SSA operand is
+        # the only dependency from the first read to this fill.
+        last = payload("buffer.full", first.var, side)
+    else:
+        last = payload("buffer.full", fill, high)
+    epilogue = ir.IfStmt(
+        ir.Gt(enabled, number(0), ir.DataType.BOOL, span),
+        ir.SeqStmts([first, second, last], span),
+        None,
+        [],
+        span,
+    )
+    worker = ir.Function(
+        "worker",
+        [(source, ir.ParamDirection.InOut if write_source else ir.ParamDirection.In), enabled],
+        [],
+        ir.SeqStmts([alloc_wide, alloc_high, alloc_side, loop, epilogue, ir.ReturnStmt([], span)], span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    return ir.Program([worker], "RegionSequence", span)
+
+
+def sequence_store_fixture():
+    # Both payloads survive native lowering: the guarded GM result reads
+    # the high half of the last compact-loop fill through a distinct view.
+    original = sequence_fixture(write_source=True).get_function("worker")
+    span = original.span
+    allocations = list(original.body.stmts[:3])
+    wide, high = (a.var for a in allocations[:2])
+    loop, guard, terminal = original.body.stmts[3:]
+    fill = loop.body.stmts[1].expr
+    write = ir.EvalStmt(ir.Call(fill.op, [fill.args[0], wide], fill.type, span), span)
+    repeated = ir.ForStmt(
+        loop.loop_var,
+        loop.start,
+        loop.stop,
+        loop.step,
+        [],
+        ir.SeqStmts([write, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    store = guard.then_body.stmts[-1].expr
+    publish = ir.EvalStmt(ir.Call(store.op, [high, *store.args[1:]], store.type, span), span)
+    tail = ir.IfStmt(guard.condition, ir.SeqStmts([publish], span), None, [], span)
+    owner = clone(original, body=ir.SeqStmts([*allocations, repeated, tail, terminal], span))
+    return ir.Program([owner], "RegionStoreSequence", span)
+
+
+def _execute(function, enabled):
+    memory = {("gm", byte): float(byte // 4) for byte in range(64)}
+    # buffer.full writes 1.0 throughout the disjoint side tile on every visit.
+    memory.update({(ir.MemorySpace.Vec, byte): 1.0 for byte in range(64, 96)})
+    trace = ClosedCommands(function, {1: enabled}, range(8), scalar_memory=memory)
+    trace.max_loop_visits = 65
+    trace.execute(function.body, dict(trace.env))
+    assert not trace.live, "unconsumed flag at sequence exit"
+    order = EventOrder(trace.vertices, trace.edges)
+    assert all(pair in order for pair in trace.reuses), "consumption does not precede republication"
+    return trace, order
+
+
+def _required_order(trace):
+    # The original execution records pipe issue/completion, scalar native
+    # order and actual scalar uses. Enumerate every physical-byte conflict
+    # independently of the two providers' cells, demands and selected cuts.
+    edges = set(trace.edges)
+    for a, b in combinations(range(len(trace.payloads)), 2):
+        _, _, reads_a, writes_a = trace.payloads[a]
+        _, _, reads_b, writes_b = trace.payloads[b]
+        if writes_a & (reads_b | writes_b) or reads_a & writes_b:
+            edges.add((("payload", a, "C"), ("payload", b, "I")))
+    return EventOrder(trace.vertices, edges)
+
+
+def _without_load_to_scalar(function):
+    flags = {opname("system.set_flag"), opname("system.wait_flag")}
+    crossing = int(ir.PipeType.MTE2), int(ir.PipeType.S)
+
+    class RemoveHandoff(ir.IRMutator):
+        def visit_eval_stmt(self, op):
+            call = op.expr
+            if isinstance(call, ir.Call) and call.op.name in flags:
+                if (call.kwargs["src_pipe"], call.kwargs["dst_pipe"]) == crossing:
+                    return ir.SeqStmts([], op.span)
+            return super().visit_eval_stmt(op)
+
+    return RemoveHandoff().visit_function(function)
+
+
+def _check_sequence_receipt(mathematics, trips):
+    assert mathematics["providers"] == ("compact", "finite_vec")
+    cases = sorted(mathematics["cases"], key=lambda case: case["predicate_mask"])
+    assert [case["finite_occurrences"] for case in cases] == [0, 3]
+    last_load, last_fill = 2 * trips - 2, 2 * trips - 1
+    vec = ir.MemorySpace.Vec
+    for case, high_writer in zip(cases, [last_load, 2 * trips + 2], strict=True):
+        expected = {
+            (vec, 0, 4): (0, last_load),
+            (vec, 4, 32): (0, last_load),
+            (vec, 32, 36): (0, high_writer),
+            (vec, 36, 64): (0, high_writer),
+            (vec, 64, 96): (1, last_fill),
+        }
+        assert mathematics["partition_cells"] == len(case["cells"]) == len(expected)
+        assert {
+            cell["interval"]: (cell["first_writer"], cell["last_writer"]) for cell in case["cells"]
+        } == expected
+
+
+def test_sequence_preserves_payloads_and_complete_event_order_on_both_activations():
+    program = sequence_fixture()
+    original = program.get_function("worker")
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        loop, epilogue = original.body.stmts[3:5]
+        load, side_fill = loop.body.stmts[:2]
+        events = [
+            (load, [(loop, 64)], True),
+            (side_fill, [(loop, 64)], True),
+            (epilogue.then_body.stmts[0], [], False),
+            (load, [(loop, 65)], False),
+            (load, [(loop, None)], True),
+        ]
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True, region_events=events)
+        selected = audit["attempts"][-1]
+        assert (selected["candidate"], selected["stage"]) == ("regional sequence", "ready"), audit["attempts"]
+        _check_sequence_receipt(selected["mathematics"], 65)
+        cases = sorted(selected["mathematics"]["cases"], key=lambda case: case["predicate_mask"])
+        skipped, taken = (case["order"] for case in cases)
+        assert skipped[2] == "absent" and taken[2] == "ordered"
+        assert taken[len(events) + 2] == "unordered"
+        assert taken[:5] == ["ordered", "unordered", "ordered", "absent", "unavailable"]
+        logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+        owner = logical.get_function("worker")
+        assert owner.attrs["autosync_region_providers"] == "compact,finite_vec"
+        staged = passes.lower_sync()(passes.optimize_sync()(logical)).get_function("worker")
+        fused = passes.realize_sync()(program).get_function("worker")
+        assert staged.attrs["pypto_autosync"] and fused.attrs["pypto_autosync"]
+
+    for enabled in (0, 1):
+        baseline, _ = _execute(original, enabled)
+        assert len(baseline.payloads) == 130 + 3 * enabled
+        required = _required_order(baseline)
+        vertices = [v for v in baseline.vertices if v[0] == "payload"]
+        for candidate in (owner, audit["function"], staged, fused):
+            trace, actual = _execute(candidate, enabled)
+            assert trace.descriptors == baseline.descriptors
+            assert trace.payloads == baseline.payloads
+            if candidate is owner:
+                assert trace.trace.count(("acquire", ir.PipeType.MTE2, ir.PipeType.S)) == enabled
+            for pair in product(vertices, repeat=2):
+                assert (pair in actual) == (pair in required), pair
+
+        if enabled:
+            load, first, second, overwrite = 128, 130, 131, 132
+            assert baseline.payloads[first][2].isdisjoint(baseline.payloads[second][2])
+            assert baseline.payloads[second][2] < baseline.payloads[overwrite][3] < baseline.payloads[load][3]
+            # Delivery to the first scalar read also orders the load with
+            # the second read on different bytes through native S order.
+            assert (("payload", first, "C"), ("payload", second, "I")) in required
+            mutant, broken = _execute(_without_load_to_scalar(staged), enabled)
+            assert mutant.payloads == baseline.payloads
+            witness = (("payload", load, "C"), ("payload", first, "I"))
+            assert witness in required and witness not in broken
+
+
+def test_sequence_orders_a_live_guarded_output_store(tmp_path):
+    program = sequence_store_fixture()
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        report = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+    assert report["attempts"][-1]["candidate"] == "regional sequence", report["attempts"]
+    for enabled in (0, 1):
+        original, _ = _execute(program.get_function("worker"), enabled)
+        actual, order = _execute(report["function"], enabled)
+        assert original.payloads == actual.payloads
+        assert len(original.payloads) == 65 + enabled
+        required = _required_order(original)
+        vertices = [v for v in original.vertices if v[0] == "payload"]
+        assert all(((a, b) in order) == ((a, b) in required) for a, b in product(vertices, repeat=2))
+        if enabled:
+            assert (("payload", 64, "C"), ("payload", 65, "I")) in order
+
+    if find_ptoas_binary() is not None:
+        source, cpp = tmp_path / "sequence.pto", tmp_path / "sequence.cpp"
+        owner = ir.Program([report["function"]], program.name, program.span)
+        source.write_text(codegen.PTOCodegen().generate(owner, emit_tile_addr=True, emit_source_loc=False))
+        _run_ptoas(
+            str(source), str(cpp), ["--enable-insert-sync=false", "--pto-level=level3", "--pto-arch=a2"]
+        )
+        native = cpp.read_text()
+        assert (
+            native.index("TEXPANDS(") < native.index("wait_flag(PIPE_V, PIPE_MTE3,") < native.index("TSTORE(")
+        )
+
+
+def test_sequence_keeps_a_compact_loop_beyond_whole_finite_scalar_scan_limit():
+    program = sequence_fixture(1025)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker")
+    selected = audit["attempts"][-1]
+    assert (selected["candidate"], selected["stage"]) == ("regional sequence", "ready"), audit["attempts"]
+    _check_sequence_receipt(selected["mathematics"], 1025)
+    logical = audit["function"]
+    assert logical.attrs["autosync_region_providers"] == "compact,finite_vec"
+    body = list(statements(logical.body))
+    loops = [stmt for stmt in body if isinstance(stmt, ir.ForStmt)]
+    assert any(isinstance(loop.stop, ir.ConstInt) and loop.stop.value == 1025 for loop in loops)
+    payloads = [
+        stmt.expr for stmt in body if isinstance(stmt, ir.EvalStmt) and isinstance(stmt.expr, ir.Call)
+    ]
+    assert sum(call.op.name == opname("buffer.load") for call in payloads) == 1
+
+
+def test_sequence_refuses_a_gm_write_after_projecting_compact_gm_reads():
+    program = sequence_fixture(write_source=True)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+    attempt = next(row for row in audit["attempts"] if row["candidate"] == "regional sequence")
+    assert "common GM partition" in attempt["reason"], attempt
+    assert attempt["stage"] != "ready"
+    if audit["function"] is not None and audit["function"].attrs.get("pypto_autosync"):
+        original, _ = _execute(program.get_function("worker"), 1)
+        actual, order = _execute(audit["function"], 1)
+        assert actual.payloads == original.payloads
+        assert (("payload", 128, "C"), ("payload", 132, "I")) in order
+
+
+def test_sequence_refuses_an_unrepresented_scalar_use_across_disjoint_bytes():
+    program = sequence_fixture(consume_scalar=True)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker")
+    attempt = next(row for row in audit["attempts"] if row["candidate"] == "regional sequence")
+    assert attempt["stage"] != "ready"
+    assert "scalar-use prerequisite" in attempt["reason"], attempt
+
+
+def test_both_groupings_with_real_compact_finite_and_conservative_providers():
+    program = sequence_fixture(3)
+    owner = program.get_function("worker")
+    span = owner.span
+    allocations = list(owner.body.stmts[:3])
+    wide, _, side = (stmt.var for stmt in allocations)
+    loop, epilogue, terminal = owner.body.stmts[3:]
+    read = epilogue.then_body.stmts[0].value
+    fill = loop.body.stmts[1].expr
+    c_read = ir.AssignStmt(
+        ir.Var("side_value", read.type, span),
+        ir.Call(read.op, [side, read.args[1]], read.type, span),
+        span,
+    )
+    c_write = ir.EvalStmt(ir.Call(fill.op, [fill.args[0], wide], fill.type, span), span)
+    third = [c_read, c_write]
+    c_owner = clone(owner, body=ir.SeqStmts([*allocations, *third, terminal], span))
+    whole = clone(owner, body=ir.SeqStmts([*allocations, loop, epilogue, *third, terminal], span))
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker")
+        attempt = next(row for row in audit["attempts"] if row["candidate"] == "regional sequence")
+        assert attempt["stage"] == "ready"
+        cases = attempt["mathematics"]["cases"]
+        activation, taken = next((i, case) for i, case in enumerate(cases) if case["predicate_mask"])
+        selectors = []
+        for cell in taken["cells"]:
+            space, begin, end = cell["interval"]
+            boundary = testing.query_placed_region_bytes(c_owner, None, space, begin, end - begin, True)[
+                "structured"
+            ]
+            assert boundary["quality"] in ("exact", "enclosure")
+            ports = []
+            for field, first in (("first_conflicts", True), ("outstanding", False)):
+                for port in boundary[field]:
+                    cut = next(i for i, op in enumerate(third) if op.same_as(port["cut"]))
+                    ports.append((cut, port["write"], first))
+            selectors.append(ports)
+        # No order between these two different pipes is supplied by the closed
+        # child. Only the explicit per-pipe native issue/completion order is known.
+        left, right = testing.check_regional_groupings(
+            program, "worker", activation, [ir.PipeType.S, ir.PipeType.V], selectors, set()
+        )
+    baseline, _ = _execute(whole, 1)
+    order = _required_order(baseline)
+    events = [("payload", i, e) for i in range(len(baseline.payloads)) for e in ("I", "C")]
+    expected = [a == b or (a, b) in order for a, b in product(events, repeat=2)]
+    assert left == right == expected
+    # A's last fill must complete before C reads side, even though B only
+    # touches wide and high. Unknown cross-pipe order in C cannot remove it.
+    assert (("payload", 5, "C"), ("payload", 9, "I")) in order
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
