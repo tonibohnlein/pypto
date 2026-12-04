@@ -3565,6 +3565,11 @@ class PostInferInstanceExtractor {
     const auto id = MakeOpId(op->var_->name_hint_, "matmul_mx");
     const auto* output = RegisterTileVar(op->var_, id, inputs);
     if (!output) return false;
+    // The MX instruction reads the inferred FP8 Left descriptor. Mixed
+    // lowering stages this operand through Mat and has no ZN-to-NZ copy in Left.
+    if (lhs->dtype == DataType::FP8E4M3FN && lhs->current_layout == LayoutSpec::FractalNZ()) {
+      instance_.values.at(lhs->name).admissible_layouts = {lhs->current_layout};
+    }
     // All roles, including the two scale operands, are part of the Cube
     // consumer. Their boxing and the quantizer are fixed by authored IR.
     const auto cost = model_.EstimateMatmulCost(*lhs, *rhs, *output);
