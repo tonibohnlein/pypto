@@ -81,7 +81,7 @@ The archive starts with `status.json`, `ledger.jsonl`, and `plan.json`. Its `arc
 On Ascend950, a single full-tile handoff of an FP16 or BF16 row-major Vec source can use whole-route scores from the 950PR software camodel. The source must have a single read in its definition's execution domain, with equal source and Mat shapes and zero destination offset. Both explicit AIV insert and mixed FIFO use the same fit. The scores are relative cycles for the complete route. Charging the repack again would count it twice.
 
 | Full tile | Direct ND insert | Plain NZ repack and insert | RowPlusOne NZ repack and insert |
-| --- | ---: | ---: | ---: |
+| --------- | ---------------: | -------------------------: | ------------------------------: |
 | One panel, 16–64 rows | 0 | 18.17 + 1.072 × rows | 18.17 + 1.072 × rows |
 | 32, 64 or 128 columns | Ineligible | 0.501 × rows × (columns/16 − 1) | 0 |
 
@@ -119,3 +119,5 @@ with the same input, cast, Mat destination and Cube reader. Verify the full
 Mat payload and Cube output before using cycles. This comparison ranks the
 complete routes. Separate matched controls are required to fit store,
 repack and insert costs.
+
+[FP8 vector-to-Cube handoffs](a5-fp8-vec-to-cube-layout-design.md)

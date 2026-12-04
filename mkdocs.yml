@@ -396,6 +396,7 @@ nav:
           - en/dev/codegen/06-simt-interface-coverage.md
           - en/dev/codegen/07-boxed-tile-extents.md
           - en/dev/codegen/a5-vec-to-mat-calibration.md
+          - en/dev/codegen/a5-fp8-vec-to-cube-layout-design.md
       - Backend:
           - en/dev/backend/index.md
           - en/dev/backend/00-backend_handler.md

@@ -1900,6 +1900,43 @@ void TestNzRegisterProducerScoring(double strided_cycles, bool tight_ub, bool ex
          (expect_direct ? al::LayoutSpec::FractalNZ() : al::LayoutSpec::RowMajorFlat()));
 }
 
+void TestFp8MxLeftMoveLayouts() {
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto tile = [&](const char* name, int64_t rows, int64_t cols, DataType dtype, ir::MemorySpace space) {
+    const auto type = std::make_shared<ir::TileType>(std::vector<int64_t>{rows, cols}, dtype, std::nullopt,
+                                                     std::nullopt, space);
+    return std::make_shared<ir::Var>(name, type, span);
+  };
+  const auto payload = tile("payload", 64, 256, DataType::FP8E4M3FN, ir::MemorySpace::Vec);
+  const auto scales = tile("scales", 64, 8, DataType::FP8E8M0, ir::MemorySpace::LeftScale);
+  const auto rhs = tile("rhs", 256, 64, DataType::FP8E4M3FN, ir::MemorySpace::Right);
+  const auto rhs_scales = tile("rhs_scales", 8, 64, DataType::FP8E8M0, ir::MemorySpace::RightScale);
+  const auto move = registry.Create("tile.move", {payload}, {{"target_memory", ir::MemorySpace::Left}}, span);
+  const auto lhs = std::make_shared<ir::Var>("lhs", move->GetType(), span);
+  const auto mad = registry.Create("tile.matmul_mx", {lhs, scales, rhs, rhs_scales}, span);
+  const auto acc = std::make_shared<ir::Var>("acc", mad->GetType(), span);
+  const auto body = std::make_shared<ir::SeqStmts>(
+      std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(lhs, move, span),
+                               std::make_shared<ir::AssignStmt>(acc, mad, span)},
+      span);
+  const auto kernel =
+      std::make_shared<ir::Function>("kernel", std::vector<ir::VarPtr>{payload, scales, rhs, rhs_scales},
+                                     std::vector<ir::ParamDirection>(4, ir::ParamDirection::In),
+                                     std::vector<ir::TypePtr>{}, body, span, ir::FunctionType::InCore);
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "mx", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950));
+  const auto instance = al::ExtractLayoutInstance(program, model);
+  assert(instance.operations.size() == 2);
+  const auto& handoff = instance.operations.front();
+  const auto& cube = instance.operations.back();
+  const auto nz = al::LayoutSpec::FractalNZ();
+  assert(cube.inputs.front() == handoff.output && cube.configs.front().input_layouts.front() == nz);
+  assert(instance.values.at(handoff.output).admissible_layouts == std::vector<al::LayoutSpec>{nz});
+  assert(handoff.configs.size() == 1 && handoff.configs.front().output_layout == nz);
+}
+
 void TestGmMxScaleViewRetainsFlatBacking() {
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
@@ -1977,6 +2014,7 @@ int main() {
   TestNzRegisterProducerScoring(2.0, false, false);
   TestNzRegisterProducerScoring(2.0, true, true);
   TestNzRegisterProducerScoring(0.5, false, false, true);
+  TestFp8MxLeftMoveLayouts();
   TestGmMxScaleViewRetainsFlatBacking();
   TestVecToMatRoutes(16, 16, VecToMatFixture::Unpriced);
   TestVecToMatRoutes(16, 16, VecToMatFixture::Calibrated);
