@@ -496,6 +496,48 @@ std::optional<backend::BufferSyncByteWindow> SyncFootprintResolver::ExactFullWin
   return v->byte_hull;
 }
 
+std::optional<backend::BufferSyncByteWindow> SyncFootprintResolver::ExactVecInsertRowWindow(
+    const backend::BufferSyncOperation& operation, size_t argument) const {
+  if ((argument != 0 && argument != 3) ||
+      operation.VecBytePattern(argument) != backend::VecNativeBytePattern::InsertRow) {
+    return std::nullopt;
+  }
+  const auto& call = operation.Operation();
+  const auto source = As<BufferType>(call->args_[0]->GetType());
+  const auto* src_view = ViewOf(call->args_[0]);
+  const auto* view = ViewOf(call->args_[argument]);
+  const auto type = As<BufferType>(call->args_[argument]->GetType());
+  // The qualified source has static validity on its own native descriptor.
+  // A subview with explicit static extents keeps those extents even when a
+  // different descriptor over the same bytes has mutable validity.
+  if (!source || source->valid_shape_.size() != 2 || source->valid_shape_[0] != 1 || !src_view ||
+      IsDynamicValidTouched(call->args_[0].get()) || !type || !view || !view->fixed_vec_origin ||
+      !view->byte_hull || !backend::IsAlignedDenseVecBufferGeometry(type, type->pad_)) {
+    return std::nullopt;
+  }
+  // A2/A3 TInsertVecToVecNDDispatch selects TInsertVecToVecNDAligned
+  // for block-aligned columns. The native copy touches the valid row at
+  // the selected destination offset and has no implicit workspace.
+  const auto row = As<ConstInt>(call->args_[1]);
+  const auto column = As<ConstInt>(call->args_[2]);
+  const auto columns = source->valid_shape_[1];
+  const auto bytes = type->dtype_.GetByte();
+  const auto width = __int128(columns) * bytes;
+  if (!row || !column || columns <= 0 || width % 32 != 0) {
+    return std::nullopt;
+  }
+  const auto r = argument == 3 ? row->value_ : 0;
+  const auto c = argument == 3 ? column->value_ : 0;
+  const auto begin =
+      __int128(view->base_byte_offset) + __int128(r) * view->row_pitch_bytes + __int128(c) * bytes;
+  const auto end = begin + width;
+  if (r < 0 || r >= type->shape_[0] || c < 0 || __int128(c) + columns > type->shape_[1] ||
+      begin < view->byte_hull->begin || end > view->byte_hull->end) {
+    return std::nullopt;
+  }
+  return backend::BufferSyncByteWindow{static_cast<int64_t>(begin), static_cast<int64_t>(end)};
+}
+
 void SyncFootprintResolver::RequireWorkspaceSeparation(const backend::BufferSyncOperation& operation) const {
   backend::RequireBufferSyncWorkspaceSeparation(operation,
                                                 [this](const ExprPtr& value) { return ByteHull(value); });
@@ -1102,8 +1144,18 @@ std::vector<ResolvedBufferAccess> SyncFootprintResolver::ResolvePayload(
     CHECK_SPAN(buffer || As<TensorType>(operand->GetType()), operand->span_)
         << "Selected payload data operand has no qualified storage space";
     const auto space = buffer ? buffer->memory_space_ : MemorySpace::DDR;
-    accesses.push_back(
-        {i, ResolveOperand(cut, call, i, mode, space, use_gm_roots, resolve_peer_slots_), std::nullopt});
+    auto footprint = ResolveOperand(cut, call, i, mode, space, use_gm_roots, resolve_peer_slots_);
+    if (const auto row = ExactVecInsertRowWindow(op, i)) {
+      const auto width = row->end - row->begin;
+      footprint.byte_hull = row;
+      footprint.vec_lattice = StridedByteFootprint{row->begin, width, 1, width, true};
+      if (footprint.write && !footprint.read) {
+        // Retire only readers covered by this native write. The rest of
+        // the destination view remains live across the cut.
+        footprint.definite_overwrite = row;
+      }
+    }
+    accesses.push_back({i, std::move(footprint), std::nullopt});
   }
   for (const auto& effect : op.Implementation().ImplicitEffects()) {
     INTERNAL_CHECK_SPAN(effect.space != MemorySpace::DDR && effect.begin >= 0 && effect.begin < effect.end,

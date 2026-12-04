@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/backend/common/sync_resources.h"
+#include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_matrix_byte_geometry.h"
@@ -1206,6 +1207,8 @@ class Builder {
       : function_(function),
         target_(std::move(target)),
         gm_partition_(gm_partition),
+        parameters_(parameters),
+        blocks_(blocks),
         scalar_serial_(backend::RequireLocalSyncExecutionContract(target_).scalar_prefix_serialized),
         trip_prover_(function, parameters, blocks),
         resolver_(function, &trip_prover_, /*run_scalar_layout_check=*/true, target_, false, aligned_offset,
@@ -1618,7 +1621,7 @@ class Builder {
     if (imported_ && enable_precise_captures_) {
       // Nominate the regional crossing before a speculative prefix can claim
       // the same source-to-overwrite service. All debt is replayed below.
-      reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains, imported_);
+      reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains, target_, imported_);
     }
     TryPreciseCaptures(cfg, rpo, rpo_pos, cfg_entry);
     if (enable_loop_prefixes_) {
@@ -1881,7 +1884,7 @@ class Builder {
       return;
     }
     if (!imported_ || !enable_precise_captures_) {
-      reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains, imported_);
+      reader_boundary = QueryRegionalReaderBoundary(function_, sites, domains, target_, imported_);
     }
     if (reader_boundary.status != RegionalReaderBoundary::Status::LastReader) return;
     // On every path reaching the overwrite the selected record covers all
@@ -1924,8 +1927,32 @@ class Builder {
     }
   }
 
+  RegionByteBoundary QueryRetainedExactCrossing(const ConservativeSyncChildEntry& child,
+                                                const RegionByteAccess& request) {
+    const RegionEntryPrefix no_prefix{PipeType::ALL, 0};
+    auto boundary = QueryExactRegionBytes(*child.eventful, request, no_prefix);
+    if (boundary.quality == RegionBoundaryQuality::Exact || !request.bytes || !child.scope ||
+        function_->func_type_ != FunctionType::AIV || sites.size() > 256) {
+      return boundary;
+    }
+    // Build at most one bounded trace for this owner, and only when a
+    // real retained reader candidate needs a crossing the compact model
+    // cannot supply. The enclosing child proof and debt replay remain in use.
+    if (!tried_finite_crossing_) {
+      tried_finite_crossing_ = true;
+      try {
+        finite_crossing_ = AnalyzeExactFiniteVecSync(function_, target_, blocks_, parameters_,
+                                                     gm_partition_.IsolatedFormals(), true);
+      } catch (const ValueError&) {
+        // Lack of a finite crossing is handled by the enclosing path.
+      }
+    }
+    return finite_crossing_ ? QueryExactRegionBytes(*finite_crossing_, request, no_prefix, child.scope.get())
+                            : boundary;
+  }
+
   std::optional<ConservativeRetainedReaderExit> FindRetainedReaderExit(
-      const ConservativeSyncChildEntry& child, size_t consumer, const RegionStorageDomains& storage) const {
+      const ConservativeSyncChildEntry& child, size_t consumer, const RegionStorageDomains& storage) {
     if (!child.eventful || child.IsSubblockSlice() || !child.boundary.qualified || child.boundary.may_skip) {
       return std::nullopt;
     }
@@ -1971,7 +1998,7 @@ class Builder {
         hits[fact.cut.get()] |= !fact.access.write && fact.overlap != RegionOverlap::Unknown;
       }
       if (exact) {
-        const auto boundary = QueryExactRegionBytes(*child.eventful, request, {PipeType::ALL, 0});
+        const auto boundary = QueryRetainedExactCrossing(child, request);
         exact = boundary.quality == RegionBoundaryQuality::Exact;
         std::copy_if(boundary.outstanding.begin(), boundary.outstanding.end(), std::back_inserter(exact_exit),
                      [&](const auto& fact) { return target.write || fact.access.write; });
@@ -5506,7 +5533,16 @@ class Builder {
     bool refine_gm = true;
     const bool use_gm_roots = disjoint_gm_ || !caller_gm_domains_.empty();
     for (size_t site = 0; site < sites.size(); ++site) {
+      auto& crossing = sites[site].local_crossing_effects;
+      crossing.clear();
       const auto append = [&](PipeType pipe, const ResolvedOperandFootprint& resolved) {
+        if (resolved.space != MemorySpace::DDR) {
+          const auto& slot = resolved.slot_fiber;
+          crossing.push_back(
+              {resolved.space, pipe, resolved.read, resolved.write, resolved.byte_hull,
+               resolved.definite_overwrite,
+               slot.kind == IterationFiber::Kind::ModularSlot ? std::make_optional(slot) : std::nullopt});
+        }
         const auto subtile = resolved.matrix_subtile
                                  ? std::make_shared<const MatrixSubtileFootprint>(*resolved.matrix_subtile)
                                  : nullptr;
@@ -5937,6 +5973,10 @@ class Builder {
   FunctionPtr function_;
   std::string target_;
   const GmAliasPartition gm_partition_;
+  const SyncParameterBounds& parameters_;
+  const std::optional<std::pair<int64_t, int64_t>>& blocks_;
+  bool tried_finite_crossing_ = false;
+  std::optional<ExactFiniteVecSync> finite_crossing_;
   bool scalar_serial_;
   SyncControlRangeProver trip_prover_;
   SyncFootprintResolver resolver_;

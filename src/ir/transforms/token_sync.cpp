@@ -423,6 +423,7 @@ class OrdinarySyncDriver {
     try {
       gm_partition_ = local_gm ? *local_gm
                                : evidence_.gm.OrdinaryGmPartition(original, context_.GetAutoSyncDisjointGM());
+      CHECK(gm_partition_.CachedReadRefusal().empty()) << gm_partition_.CachedReadRefusal();
     } catch (const pypto::ValueError& error) {
       auto& attempt = Begin("caller GM separation");
       Refuse(attempt, error);
@@ -1068,7 +1069,8 @@ Pass LowerSync(bool require_whole_module) {
               << "LowerSync requires original caller-proved GM separation";
           CHECK(ProvesGmRequirement(function, kAttrAutosyncRequiredCachedReads,
                                     gm_partition.CachedReadFormals()))
-              << "LowerSync requires original invocation-wide read-only alias evidence";
+              << "LowerSync requires original invocation-wide read-only alias evidence: "
+              << gm_partition.CachedReadRefusal();
           auto bound = evidence.parameters.find(global->name_);
           const auto parameters =
               bound == evidence.parameters.end() ? sync::SyncParameterBounds{} : bound->second;

@@ -948,6 +948,10 @@ def _drained_work_loop_program(boundary):
     define_visits = ir.AssignStmt(visits, ir.Cast(read.var, index, span), span)
     if boundary == "before-fence":
         cuts = [load, store, work, *seam]
+    elif boundary == "cache-only":
+        assert seam[0].expr.op.name == opname("system.cacheinvalid")
+        opaque = ir.EvalStmt(ir.Call(ir.get_op("system.cacheinvalid"), [], ir.VoidType(), span), span)
+        cuts = [load, store, opaque, work, *seam]
     elif boundary == "intervening":
         cuts = [load, store, *seam, store, work]
     else:
@@ -970,7 +974,7 @@ def _drained_work_loop_program(boundary):
     )
 
 
-@pytest.mark.parametrize("boundary", ["drained", "before-fence", "intervening"])
+@pytest.mark.parametrize("boundary", ["drained", "before-fence", "cache-only", "intervening"])
 def test_authored_fence_completes_only_the_first_work_entry(boundary):
     program = _drained_work_loop_program(boundary)
     unqualified = _drained_work_loop_program("before-fence") if boundary == "drained" else None

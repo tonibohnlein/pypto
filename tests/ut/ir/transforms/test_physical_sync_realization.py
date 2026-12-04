@@ -17,6 +17,7 @@ from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 
+from .sync_closed_command_oracle import without_local_barriers
 from .sync_logical_oracle import CommandExecution
 from .sync_matmul_cases import CASES, capture, capture_mat_split_k, staged_fixture
 from .sync_matmul_oracle import hardware_reference, interpret, validate
@@ -317,6 +318,18 @@ def test_matrix_protection_is_not_completion_before_start():
     assert not analysis.precedes((0, 0, 4), True, (0, 0, 9), False)
     assert analysis.precedes((0, 0, 4), True, (0, 0, 9), True)
     assert analysis.precedes((0, 2, 9), True, (1, 0, 0), False)
+
+
+def test_missing_matrix_barrier_exposes_small_accumulator_reuse():
+    # 48x48 covers nine 16x16 blocks. Its first continuation needs explicit
+    # completion of the initializer even though the issue order is FIFO.
+    original = staged_fixture(1, m=48, n=48)
+    result, state, _, _ = check(original, list(range(6)))
+    assert len(state.barriers) == 1
+
+    mutant = without_local_barriers(result["function"], ir.PipeType.M)
+    with pytest.raises(AssertionError, match="missing physical coverage"):
+        run_physical(original, mutant, list(range(6)))
 
 
 def test_matrix_protection_retains_compact_trip_counts():

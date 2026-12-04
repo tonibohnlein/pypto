@@ -13,9 +13,12 @@
 #define SRC_IR_TRANSFORMS_UTILS_SYNC_REGION_BOUNDARY_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -40,6 +43,9 @@ struct RegionByteAccess {
   std::optional<backend::BufferSyncByteWindow> bytes;
   bool write;
   RegionBoundaryQuality quality = RegionBoundaryQuality::Exact;
+  // A caller-qualified GM alias class. Zero means any external storage.
+  size_t gm_domain = 0;
+  const void* gm_partition = nullptr;
 };
 
 inline RegionOverlap CompareRegionBytes(const RegionByteAccess& a, const RegionByteAccess& b) {
@@ -51,7 +57,16 @@ inline RegionOverlap CompareRegionBytes(const RegionByteAccess& a, const RegionB
       (b.bytes && b.bytes->begin == b.bytes->end)) {
     return RegionOverlap::Disjoint;
   }
-  if (!a.owner || a.owner != b.owner || !a.bytes || !b.bytes || a.space == MemorySpace::DDR) {
+  if (!a.owner || a.owner != b.owner) {
+    return RegionOverlap::Unknown;
+  }
+  if (a.space == MemorySpace::DDR) {
+    if (a.gm_domain && b.gm_domain && a.gm_partition && a.gm_partition == b.gm_partition) {
+      return a.gm_domain == b.gm_domain ? RegionOverlap::Possible : RegionOverlap::Disjoint;
+    }
+    return RegionOverlap::Unknown;
+  }
+  if (!a.bytes || !b.bytes) {
     return RegionOverlap::Unknown;
   }
   if (a.bytes->begin >= b.bytes->end || b.bytes->begin >= a.bytes->end) return RegionOverlap::Disjoint;
@@ -172,11 +187,38 @@ struct RegionByteFact {
   bool in_repeated_frame;
   RegionOverlap overlap;
   RegionCompletion completion;
+  // Original lexical frames, outermost first. An absent ordinal denotes
+  // the union of visits of that frame (including a symbolic recurrence).
+  struct Visit {
+    const ForStmt* frame;
+    std::optional<int64_t> ordinal;
+  };
+  std::vector<Visit> visits{};
+  std::optional<size_t> alternative = std::nullopt;
+};
+
+struct RegionNativeCompletion {
+  StmtPtr cut;
+  PipeMask pipes;
+  std::shared_ptr<const RegionGuard> guard;
+  std::vector<RegionByteFact::Visit> visits;
 };
 
 struct RegionByteBoundary {
   RegionBoundaryQuality quality = RegionBoundaryQuality::Unknown;
   std::vector<RegionByteFact> first_conflicts, outstanding;
+  // Some consumers must identify all original cuts even if a later
+  // payload supersedes a boundary access.
+  std::vector<RegionByteFact> uses{};
+  // A matching cut issues on every path. Its byte relation may still
+  // be an enclosure. A prefix at that cut covers earlier reads on its pipe.
+  PipeMask must_issue_possible_reader = 0;
+  PipeMask completed_pipes = 0;
+  std::vector<RegionNativeCompletion> native_completions{};
+  bool may_execute_opaque = false;
+  // Reserved/used directions and consuming lifetimes have separate proofs;
+  // a memory answer alone cannot authorize event reuse.
+  std::vector<std::pair<PipeType, PipeType>> event_directions{};
 };
 
 // The compact provider can plan on enclosures. An exact parent requires
@@ -188,9 +230,21 @@ class ConservativeSyncAnalysis;
 struct ConservativeSyncSite;
 struct ConservativeSyncChildEntry;
 struct ConservativeStorageDomain;
+struct ImportedLocalSync;
+struct ExactFiniteVecSync;
 
 using RegionStorageDomains = std::map<std::pair<MemorySpace, size_t>, const ConservativeStorageDomain*>;
+using RegionSiteIndex = std::map<const Stmt*, const ConservativeSyncSite*>;
 RegionStorageDomains IndexRegionStorageDomains(const std::vector<ConservativeStorageDomain>& catalog);
+
+// The selected implementation may complete earlier issues at this original
+// cut. This guarantee neither consumes an event nor releases a native claim.
+PipeMask AuthorizesLocalRegionCompletion(const StmtPtr& cut, const CallPtr& operation, FunctionType core,
+                                         const std::string& target);
+
+RegionByteAccess ConservativeRegionAccess(const Function* owner,
+                                          const std::tuple<MemorySpace, PipeType, bool, size_t>& fact,
+                                          const RegionStorageDomains& domains);
 
 // An atomic site has the same entry and exit access set. The conservative
 // provider answers the entire requested byte interval even when an operand
@@ -198,6 +252,18 @@ RegionStorageDomains IndexRegionStorageDomains(const std::vector<ConservativeSto
 RegionByteBoundary QueryConservativeSiteBytes(const ConservativeSyncSite& site,
                                               const RegionStorageDomains& domains,
                                               const RegionByteAccess& incoming);
+
+// Compose original placed cuts. Unsupported cuts make the requested
+// crossing unknown. Literal nests replay finite visits; remaining
+// sequential loops conservatively retain their skipped and repeated paths.
+// Retiring a previous access after a proved covering write describes the
+// obligations of a valid internal schedule. Physical callers must still
+// prove that schedule and its consuming lifetimes.
+RegionByteBoundary QueryStructuredRegionBytes(const FunctionPtr& owner, const StmtPtr& scope,
+                                              const RegionSiteIndex& sites,
+                                              const RegionStorageDomains& domains,
+                                              const RegionByteAccess& incoming, const std::string& target,
+                                              const ImportedLocalSync* imported = nullptr);
 
 RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const ConservativeSyncChildEntry& child,
                                                const RegionStorageDomains& domains,
@@ -209,6 +275,8 @@ RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const Cons
 // enclosing provider can also answer interval queries with possible hits.
 RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const RegionByteAccess& incoming,
                                          const RegionEntryPrefix& prefix);
+RegionByteBoundary QueryExactRegionBytes(const ExactFiniteVecSync& analysis, const RegionByteAccess& incoming,
+                                         const RegionEntryPrefix& prefix, const ForStmt* scope = nullptr);
 RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& analysis, size_t child_index,
                                                 const RegionByteAccess& incoming,
                                                 const RegionEntryPrefix& prefix);

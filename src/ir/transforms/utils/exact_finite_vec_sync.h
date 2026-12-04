@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 
 namespace pypto::ir::sync {
@@ -29,12 +30,19 @@ inline constexpr char kFiniteVecScalarScans[] = "pypto.finite_vec_scalar_scans";
 inline constexpr char kFiniteVecNestedRows[] = "pypto.finite_vec_nested_rows";
 inline constexpr char kFiniteVecRepeatedMasks[] = "pypto.finite_vec_repeated_masks";
 
+struct ExactFiniteVecByteEffect {
+  MemorySpace space;
+  bool write;
+  std::optional<backend::BufferSyncByteWindow> definite, possible;
+};
+
 struct ExactFiniteVecOccurrence {
   StmtPtr cut;
   ForStmtPtr loop;
   int64_t visit;
   PipeType pipe;
   std::vector<std::pair<ForStmtPtr, int64_t>> frames;
+  std::vector<ExactFiniteVecByteEffect> local_effects{};
 };
 
 struct ExactFiniteVecCase {
@@ -62,12 +70,14 @@ struct ExactFiniteVecSync {
   std::optional<std::pair<int64_t, int64_t>> block_bounds;
   std::vector<ExprPtr> predicates;
   std::vector<ExactFiniteVecCase> cases;
+  bool has_crossing_effects = false;
 };
 
 ExactFiniteVecSync AnalyzeExactFiniteVecSync(const FunctionPtr& owner, const std::string& target,
                                              std::optional<std::pair<int64_t, int64_t>> blocks,
                                              const SyncParameterBounds& parameters = {},
-                                             const std::set<size_t>& isolated = {});
+                                             const std::set<size_t>& isolated = {},
+                                             bool retain_crossing_effects = false);
 FunctionPtr RealizeExactFiniteVecSync(const ExactFiniteVecSync& analysis);
 
 }  // namespace pypto::ir::sync

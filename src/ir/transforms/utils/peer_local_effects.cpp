@@ -50,6 +50,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 
 namespace pypto::ir::sync {
@@ -1427,8 +1428,8 @@ class LaneImporter {
       RequireClosedBorrows(statement->span_);
       auto& local = structured_->calls.at(call.get());
       local.is_transport = true;
-      if (backend::RequireLocalSyncExecutionContract(result_.input.hardware_target)
-              .hard_mix_completes_local_pipes) {
+      if (AuthorizesLocalRegionCompletion(statement, call, result_.input.owner->func_type_,
+                                          result_.input.hardware_target)) {
         local.local_completion = ImportedLocalCut::LocalCompletion::Drain;
       }
       return;
@@ -1444,10 +1445,8 @@ class LaneImporter {
       // protocol, which stays at its original cuts.
       using Completion = ImportedLocalCut::LocalCompletion;
       auto& local = structured_->calls.at(call.get());
-      const auto& native = backend::RequireLocalSyncExecutionContract(result_.input.hardware_target);
-      if ((cross_core_pipe::IsHardMixedSyncAll(call) && native.hard_mix_completes_local_pipes) ||
-          (IsOp(call, "system.fence") && result_.input.owner->func_type_ == FunctionType::AIV &&
-           native.vector_gm_fence_completes_local_pipes)) {
+      if (AuthorizesLocalRegionCompletion(statement, call, result_.input.owner->func_type_,
+                                          result_.input.hardware_target)) {
         local.local_completion = Completion::Drain;
       } else if (IsOp(call, "system.cacheinvalid") && result_.input.owner->func_type_ == FunctionType::AIV) {
         local.local_completion = Completion::Preserve;

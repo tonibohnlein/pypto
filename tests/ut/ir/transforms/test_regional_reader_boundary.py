@@ -17,6 +17,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 
 from .sync_closed_command_oracle import ClosedCommands, opname
+from .sync_logical_oracle import value
 from .test_authored_gm_protocol_buffer import _event_boundary_mixed_program, _lower
 from .test_conservative_sync_storage import fixture
 from .test_finite_sync_analysis import closure
@@ -37,6 +38,7 @@ def family(
     conditional_reader=None,
     extra_outer_at=None,
     extra_reads_slot=False,
+    scoped_tail=None,
 ):
     original = fixture((0, 128, 0 if alias else 64))
     span = original.span
@@ -94,7 +96,59 @@ def family(
         tail = payload("buffer.abs", [y, y])
     else:
         guarded = when(condition, last)
-    child = loop(inner, outer, [guarded, tail])
+    child_suffix = [tail]
+    if scoped_tail is not None:
+        # The finite scope rotates two slots and reads them on MTE3. Its
+        # conditional partial overwrite is disjoint from the primary V
+        # reader, except in the control that aliases the primary slot.
+        partial_type = ir.BufferType([1, 8], ir.DataType.FP32, ir.MemorySpace.Vec)
+        partial_slot = ir.Var("partial_slot", partial_type, span)
+        address = ir.ConstInt(32 if scoped_tail == "alias" else 288, index, span)
+        definitions.append(
+            ir.AssignStmt(
+                partial_slot,
+                ir.Call(ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), address], partial_type, span),
+                span,
+            )
+        )
+        slot_type = ir.BufferType([1, 32], ir.DataType.FP32, ir.MemorySpace.Vec)
+        ring_type = ir.MultiBufferType(slot_type, 2)
+        ring = ir.Var("tail_ring", ring_type, span)
+        definitions.append(
+            ir.AssignStmt(
+                ring,
+                ir.Call(
+                    ir.get_op("buffer.alloc_multi"),
+                    [ir.MakeTuple([], span), ir.ConstInt(256, index, span)],
+                    ring_type,
+                    span,
+                ),
+                span,
+            )
+        )
+        tail_iv = ir.Var("finite_tail", ir.ScalarType(index), span)
+        slot = ir.Var("tail_slot", slot_type, span)
+        select_slot = ir.AssignStmt(
+            slot,
+            ir.Call(
+                ir.get_op("buffer.slot"), [ring, ir.FloorMod(tail_iv, two, index, span)], slot_type, span
+            ),
+            span,
+        )
+        row = ir.Var("tail_row", partial_type, span)
+        origin = ir.MakeTuple([zero, zero], span)
+        extent = ir.MakeTuple([one, ir.ConstInt(8, index, span)], span)
+        view = ir.AssignStmt(
+            row, ir.Call(ir.get_op("buffer.subview"), [slot, origin, extent], partial_type, span), span
+        )
+        fill_slot = payload("buffer.full", [ir.ConstFloat(1.0, ir.DataType.FP32, span), slot])
+        other_read = payload("buffer.store", [row, origin, extent, store.expr.args[-1]])
+        partial = payload("buffer.full", [ir.ConstFloat(2.0, ir.DataType.FP32, span), partial_slot])
+        one_visit = ir.Eq(tail_iv, one, boolean, span)
+        child_suffix.insert(
+            0, loop(tail_iv, two, [select_slot, view, fill_slot, other_read, when(one_visit, partial)])
+        )
+    child = loop(inner, outer, [guarded, *child_suffix])
     overwrite = payload("buffer.load", list(load_x.expr.args))
     body = [*definitions, load_x]
     if gm_conflict or two_readers:
@@ -155,6 +209,27 @@ class FlagCuts(ClosedCommands):
             self.authored.append((call, len(self.payloads)))
             return
         super().evaluate(statement, env)
+
+    def assign(self, statement, env):
+        call = statement.value
+        if isinstance(call, ir.Call) and call.op.name == opname("buffer.subview"):
+            source, offsets, extent = call.args
+            space, address, rows, columns, item_bytes = self.storage[source]
+            row, column = (value(expr, env) for expr in offsets.elements)
+            view_rows, view_columns = (value(expr, env) for expr in extent.elements)
+            assert view_rows == 1 and row + view_rows <= rows and column + view_columns <= columns
+            result = statement.var
+            self.storage[result] = (
+                space,
+                address + (row * columns + column) * item_bytes,
+                view_rows,
+                view_columns,
+                item_bytes,
+            )
+            self.layouts[result] = result.type
+            self.descriptors.append(self.signature(result))
+            return
+        super().assign(statement, env)
 
     def physical(self, call):
         if call.op.name in (opname("system.set_flag"), opname("system.wait_flag")):
@@ -443,6 +518,77 @@ def test_disjoint_fourth_payload_leaves_the_same_reader_capture_in_both_entrypoi
             (a, b) for a, b in right.order if a[0] == b[0] == "payload"
         }
         assert [cut for _, cut in right.authored] == [0, 0]
+
+
+@pytest.mark.parametrize("scoped_tail", ["disjoint", "alias"])
+def test_finite_two_pipe_tail_composes_at_the_real_parent_cut(scoped_tail):
+    original = family(incoming_arm=False, scoped_tail=scoped_tail)
+    staged, _, ordinary, _ = compile_family(original)
+    peer = _mixed_reader_program(original)
+    with passes.PassContext([], enable_buffer_ir=True, memory_planner=passes.MemoryPlanner.PYPTO, **OPTIONS):
+        owned = passes.realize_sync()(peer)
+    mixed = owned.get_function("vec")
+    assert ordinary.attrs["pypto_autosync"]
+    assert mixed.attrs["autosync_whole_module"]
+    selected = scoped_tail == "disjoint"
+    assert bool(staged.attrs.get("autosync_regional_reader_boundary")) == selected
+    assert (mixed.attrs["autosync_realization_order"] == "regional_last_reader") == selected
+
+    def local_payloads(trace):
+        return [
+            (name[0], pipe, {b for b in reads if b[0] != "gm"}, {b for b in writes if b[0] != "gm"})
+            for name, pipe, reads, writes in trace.payloads
+        ]
+
+    for repeats, enabled in [(0, True), (1, True), (2, True), (5, False), (6, True)]:
+        left = replay(original, ordinary, {3: repeats, 4: enabled, 5: False})
+        right = replay(peer.get_function("vec"), mixed, {5: repeats, 6: enabled, 7: False})
+        assert local_payloads(left) == local_payloads(right)
+        assert [cut for _, cut in right.authored] == [0, 0]
+        if repeats >= 2:
+            assert {pipe for _, pipe, _, _ in left.payloads} >= {ir.PipeType.V, ir.PipeType.MTE3}
+        if repeats > 2 and enabled and selected:
+            assert left.reuses and right.reuses
+
+    if selected:
+        with passes.PassContext([], **OPTIONS):
+            physical = testing.lower_sync_schedule(staged, complete_invocation=True)
+        receipt = next(
+            row
+            for row in physical["physical_cases"][0]["allocation_attempts"]
+            if row["status"] == "regional_reader_boundary"
+            and row["direction"] == (ir.PipeType.V, ir.PipeType.MTE2)
+        )
+        allocated = int(receipt["reason"].split()[-1])
+        direction = int(ir.PipeType.V), int(ir.PipeType.MTE2), allocated
+
+        class DropParentWait(ir.IRMutator):
+            def visit_eval_stmt(self, op):
+                call = op.expr
+                if isinstance(call, ir.Call) and call.op.name == opname("system.wait_flag"):
+                    if tuple(call.kwargs[key] for key in ("src_pipe", "dst_pipe", "event_id")) == direction:
+                        return ir.SeqStmts([], op.span)
+                return super().visit_eval_stmt(op)
+
+        mutant = DropParentWait().visit_function(ordinary)
+        parameters = {3: 2, 4: True, 5: False}
+        positive = replay(original, ordinary, parameters)
+        overwrite = len(positive.payloads) - 1
+        readers = [
+            index
+            for index, (_, pipe, reads, _) in enumerate(positive.payloads[:overwrite])
+            if pipe == ir.PipeType.V and reads & positive.payloads[overwrite][3]
+        ]
+        assert readers
+        hazard = FlagCuts(mutant, parameters)
+        hazard.execute(mutant.body, dict(hazard.env))
+        assert (("payload", readers[-1], "C"), ("payload", overwrite, "I")) not in closure(
+            hazard.vertices, hazard.edges
+        )
+        with pytest.raises(AssertionError, match="outstanding flags"):
+            FlagCuts(mutant, parameters).run()
+        with pytest.raises(AssertionError, match="publication overwrites an unconsumed flag"):
+            FlagCuts(mutant, {3: 6, 4: True, 5: False}).run()
 
 
 def test_fourth_payload_reading_the_slot_keeps_its_required_completion():

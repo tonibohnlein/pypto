@@ -76,6 +76,7 @@
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/compact_sync_builder.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/ordinary_sync.h"
 #include "src/ir/transforms/utils/peer_fifo_pair.h"
@@ -90,6 +91,7 @@
 #include "src/ir/transforms/utils/scoped_sync_palette.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
 #include "src/ir/transforms/utils/scoped_token_order.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
 namespace nb = nanobind;
@@ -496,6 +498,12 @@ nb::dict DescribeRegionByteBoundary(const ir::sync::RegionByteBoundary& boundary
         guards.append(nb::make_tuple(guard->condition, guard->taken));
       }
       row["guards_inner_first"] = guards;
+      nb::list visits;
+      for (const auto& visit : fact.visits) {
+        visits.append(nb::make_tuple(visit.frame->loop_var_, visit.ordinal));
+      }
+      row["visits_outer_first"] = visits;
+      row["alternative"] = fact.alternative;
       rows.append(row);
     }
     return rows;
@@ -509,6 +517,9 @@ nb::dict DescribeRegionByteBoundary(const ir::sync::RegionByteBoundary& boundary
       quality == RegionBoundaryQuality::Unknown ? nb::none() : nb::object(ports(boundary.first_conflicts));
   result["outstanding"] =
       quality == RegionBoundaryQuality::Unknown ? nb::none() : nb::object(ports(boundary.outstanding));
+  result["uses"] = quality == RegionBoundaryQuality::Unknown ? nb::none() : nb::object(ports(boundary.uses));
+  result["completed_pipes"] = boundary.completed_pipes;
+  result["event_directions"] = boundary.event_directions;
   return result;
 }
 
@@ -2079,6 +2090,38 @@ void BindTesting(nb::module_& m) {
       nb::arg("source"), nb::arg("pending"), nb::arg("storage_owner") = nb::none(),
       nb::arg("length") = 1,
       "Compare exact and enclosing boundary queries on the same retained child and absolute placed byte");
+
+  testing.def(
+      "query_placed_region_bytes",
+      [](const ir::FunctionPtr& function, const ir::ForStmtPtr& scope, ir::MemorySpace space, int64_t address,
+         int64_t length, bool write, const std::set<size_t>& isolated) {
+        using namespace ir::sync;
+        CHECK(address >= 0 && length >= 0 && length <= std::numeric_limits<int64_t>::max() - address)
+            << "The region byte query needs an absolute placed byte";
+        const RegionByteAccess access{function.get(), space,
+                                      backend::BufferSyncByteWindow{address, address + length}, write};
+        const auto analysis = AnalyzeConservativeSync(function, "a2a3", {}, {}, false, false);
+        RegionSiteIndex sites;
+        for (const auto& site : analysis.Sites()) {
+          sites.emplace(site.cut.get(), &site);
+        }
+        const auto domains = IndexRegionStorageDomains(analysis.StorageDomains());
+        nb::dict result;
+        result["structured"] = DescribeRegionByteBoundary(QueryStructuredRegionBytes(
+            function, scope ? ir::StmtPtr(scope) : function->body_, sites, domains, access, "a2a3"));
+        RegionByteBoundary finite;
+        try {
+          const auto proof = AnalyzeExactFiniteVecSync(function, "a2a3", std::nullopt, {}, isolated, true);
+          finite = QueryExactRegionBytes(proof, access, {ir::PipeType::ALL, 0}, scope.get());
+        } catch (const pypto::ValueError&) {
+          // A standalone finite-order analysis may decline this body.
+        }
+        result["finite_vec"] = DescribeRegionByteBoundary(finite);
+        return result;
+      },
+      nb::arg("function"), nb::arg("scope").none(), nb::arg("space"), nb::arg("address"), nb::arg("length"),
+      nb::arg("write"), nb::arg("isolated") = std::set<size_t>{},
+      "Inspect original-cut crossing facts independently of standalone schedule acceptance");
 
   testing.def(
       "analyze_conservative_sync",

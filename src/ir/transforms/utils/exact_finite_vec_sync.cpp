@@ -216,7 +216,8 @@ class Footprints {
           if (point) {
             AddPoint(call, effect);
           } else {
-            const auto exact = DenseNativeWindow(call, i, operation.VecBytePattern(i));
+            const auto exact = insert ? resolver_.ExactVecInsertRowWindow(operation, i)
+                                      : DenseNativeWindow(call, i, operation.VecBytePattern(i));
             CHECK(!insert || exact) << "Finite Vec insertion needs an exact qualified native row interval";
             if (exact) effect.must = effect.may = exact;
           }
@@ -339,7 +340,7 @@ class Footprints {
     const auto* view = resolver_.ViewOf(operand);
     if (!type || !view || !view->byte_hull || !backend::IsAlignedDenseVecBufferGeometry(type, type->pad_))
       return std::nullopt;
-    int64_t row = 0, column = 0, columns = 0;
+    int64_t columns = 0;
     using Pattern = backend::VecNativeBytePattern;
     if (pattern == Pattern::Transfer) {
       const auto shape = As<MakeTuple>(call->args_[2]);
@@ -350,18 +351,6 @@ class Footprints {
           __int128(cols->value_) * type->dtype_.GetByte() % 32 != 0)
         return std::nullopt;
       columns = cols->value_;
-    } else if (pattern == Pattern::InsertRow) {
-      const auto src = As<BufferType>(call->args_[0]->GetType());
-      CHECK(src && src->valid_shape_.size() == 2 && src->valid_shape_[0] == 1)
-          << "Finite Vec insertion requires a static single source row";
-      columns = src->valid_shape_[1];
-      if (__int128(columns) * src->dtype_.GetByte() % 32 != 0) return std::nullopt;
-      if (i == 3) {
-        const auto rr = As<ConstInt>(call->args_[1]), cc = As<ConstInt>(call->args_[2]);
-        CHECK(rr && cc) << "Finite Vec insertion requires original constant offsets";
-        row = rr->value_;
-        column = cc->value_;
-      }
     } else if (pattern == Pattern::StaticDense ||
                (pattern == Pattern::PaddedSingleRow && type->shape_[0] == 1 &&
                 type->shape_ == type->valid_shape_)) {
@@ -370,11 +359,9 @@ class Footprints {
       return std::nullopt;
     }
     const auto bytes = type->dtype_.GetByte();
-    const auto lo =
-        __int128(view->base_byte_offset) + __int128(row) * view->row_pitch_bytes + __int128(column) * bytes;
+    const auto lo = __int128(view->base_byte_offset);
     const auto hi = lo + __int128(columns) * bytes;
-    CHECK(row >= 0 && row < type->shape_[0] && column >= 0 && columns > 0 &&
-          __int128(column) + columns <= type->shape_[1] && lo >= view->byte_hull->begin &&
+    CHECK(columns > 0 && columns <= type->shape_[1] && lo >= view->byte_hull->begin &&
           hi <= view->byte_hull->end)
         << "Finite Vec native row access exceeds its placed storage";
     return Window{static_cast<int64_t>(lo), static_cast<int64_t>(hi)};
@@ -1121,7 +1108,7 @@ class FiniteConflictIndex {
 };
 
 void AnalyzeCase(ExactFiniteVecCase& activation, const RegionInventory& inventory,
-                 const std::vector<Payload>* scalar_payloads = nullptr) {
+                 bool retain_crossing_effects, const std::vector<Payload>* scalar_payloads = nullptr) {
   FiniteSyncInput lower;
   std::vector<Demand> uncertain;
   const auto& trace = activation.occurrences;
@@ -1141,6 +1128,14 @@ void AnalyzeCase(ExactFiniteVecCase& activation, const RegionInventory& inventor
     lower.occurrences.push_back({pipe, true, {}, {}});
     const auto predecessors = index.Predecessors(access(b), b);
     index.Record(access(b), b);
+    if (retain_crossing_effects) {
+      for (const auto& effect : access(b).effects) {
+        if (effect.space != MemorySpace::DDR) {
+          activation.occurrences[b].local_effects.push_back(
+              {effect.space, effect.write, effect.must, effect.may});
+        }
+      }
+    }
     for (size_t p = 0; p < kPipeCount; ++p) {
       const auto mandatory = predecessors[0][p], possible = predecessors[1][p];
       CHECK_SPAN(mandatory <= possible, trace[b].cut->span_)
@@ -1166,12 +1161,13 @@ void AnalyzeCase(ExactFiniteVecCase& activation, const RegionInventory& inventor
 ExactFiniteVecSync AnalyzeExactFiniteVecSync(const FunctionPtr& owner, const std::string& target,
                                              std::optional<std::pair<int64_t, int64_t>> blocks,
                                              const SyncParameterBounds& parameters,
-                                             const std::set<size_t>& isolated) {
+                                             const std::set<size_t>& isolated, bool retain_crossing_effects) {
   CHECK(owner && owner->func_type_ == FunctionType::AIV && owner->ir_stage_ == FunctionIRStage::Buffer)
       << "Exact finite Vec requires a placed AIV owner";
   backend::RequireLocalSyncExecutionContract(target);
   ExactFiniteVecSync result;
   result.owner = owner;
+  result.has_crossing_effects = retain_crossing_effects;
   const Footprints footprints(owner, target, blocks, parameters, isolated);
   const RegionInventory inventory(result, footprints, target, blocks);
   CHECK(!inventory.payloads.empty()) << "Exact finite Vec requires payload effects";
@@ -1193,11 +1189,11 @@ ExactFiniteVecSync AnalyzeExactFiniteVecSync(const FunctionPtr& owner, const std
       if (result.scalar_scans) {
         ScalarScanTrace trace(inventory, activation, trace_work);
         trace.Run(owner->body_);
-        AnalyzeCase(activation, inventory, &trace.payloads);
+        AnalyzeCase(activation, inventory, retain_crossing_effects, &trace.payloads);
       } else {
         std::vector<std::pair<ForStmtPtr, int64_t>> frames;
         Trace(owner->body_, inventory, activation, trace_work, frames);
-        AnalyzeCase(activation, inventory);
+        AnalyzeCase(activation, inventory, retain_crossing_effects);
       }
     }
   }

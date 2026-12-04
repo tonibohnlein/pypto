@@ -53,6 +53,7 @@ class GmAliasPartition {
   bool CertifiesCachedRead(const CallPtr& call) const;
   const std::set<size_t>& IsolatedFormals() const { return isolated_; }
   const std::set<size_t>& CachedReadFormals() const { return cached_read_formals_; }
+  const std::string& CachedReadRefusal() const { return cached_read_refusal_; }
   // An ordinary invocation validates the explicit ABI promise against known
   // launches. Other clients may supply a partial partition without that promise.
   std::optional<bool> ValidatedDisjointGM() const { return validated_disjoint_gm_; }
@@ -68,6 +69,7 @@ class GmAliasPartition {
   std::set<size_t> isolated_;
   std::set<ExprPtr> cached_read_roots_;
   std::set<size_t> cached_read_formals_;
+  std::string cached_read_refusal_;
   std::optional<bool> validated_disjoint_gm_;
 };
 

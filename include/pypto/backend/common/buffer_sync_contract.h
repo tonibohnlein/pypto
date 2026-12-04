@@ -187,6 +187,7 @@ struct LocalSyncExecutionContract {
   bool wait_consumes_before_advance;
   bool vector_gm_fence_completes_local_pipes;
   bool hard_mix_completes_local_pipes;
+  bool (*is_local_pipe)(ir::FunctionType, ir::PipeType);
 };
 // A missing target contract never certifies completion or physical ownership.
 const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::string& target);

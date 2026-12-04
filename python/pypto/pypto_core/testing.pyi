@@ -395,6 +395,18 @@ def query_child_region_byte(
     """Query a retained child's exact and enclosing proofs with one physical byte."""
     ...
 
+def query_placed_region_bytes(
+    function: Function,
+    scope: ForStmt | None,
+    space: MemorySpace,
+    address: int,
+    length: int,
+    write: bool,
+    isolated: set[int] = set(),
+) -> dict[str, Any]:
+    """Query structured and finite Vec providers on original placed cuts."""
+    ...
+
 def analyze_conservative_sync(
     function: Function,
     target: str = "a2a3",

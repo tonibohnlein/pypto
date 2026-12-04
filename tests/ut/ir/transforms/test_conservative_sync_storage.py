@@ -18,7 +18,13 @@ from pypto import ir, passes, testing
 from pypto._function_attrs import PYPTO_AUTOSYNC_ATTR
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
-from .sync_closed_command_oracle import ClosedCommands, check_closed_commands, opname
+from .sync_closed_command_oracle import (
+    ClosedCommands,
+    assert_payload_hazards,
+    check_closed_commands,
+    opname,
+    without_local_barriers,
+)
 from .sync_logical_oracle import value
 from .sync_matmul_oracle import hardware_reference, validate
 from .sync_physical_oracle import checked_payload_calls
@@ -30,6 +36,226 @@ from .test_vec_sync_analysis import vec_fixture
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 SPAN = ir.Span.unknown()
+
+
+def vec_insert_row_fixture(read_row, visits, *, partial=False, scalar_scan=False, source_kind="static"):
+    fp32 = ir.DataType.FP32
+    index = ir.DataType.INDEX
+
+    def ci(number):
+        return ir.ConstInt(number, index, SPAN)
+
+    def tup(*values):
+        return ir.MakeTuple([ci(v) for v in values], SPAN)
+
+    def payload(name, *args):
+        return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), SPAN), SPAN)
+
+    def alloc(name, rows, address, *, cols=8, valid_columns=None):
+        valid = cols if valid_columns is None else valid_columns
+        ty = ir.BufferType([rows, cols], fp32, ir.MemorySpace.Vec, valid_shape=[rows, valid])
+        var = ir.Var(name, ty, SPAN)
+        allocation = ir.Call(ir.get_op("buffer.alloc"), [tup(), ci(address)], ty, SPAN)
+        return var, ir.AssignStmt(var, allocation, SPAN)
+
+    source_columns = 8 if source_kind == "static" else 16
+    input_type = ir.TensorType([1, source_columns], fp32)
+    input_row = ir.Var("input_row", input_type, SPAN)
+    source, source_alloc = alloc("source", 1, 0, cols=source_columns, valid_columns=7 if partial else 8)
+    # A wider table makes a missing origin, row-pitch term or column term
+    # observable. Insertion (1, 8) touches bytes [192, 224); the next 32
+    # bytes are in the table's enclosure but are independent.
+    table, table_alloc = alloc("table", 3, 64, cols=24)
+    row, row_alloc = alloc("row", 1, 192 + read_row * 32)
+    result, result_alloc = alloc("result", 1, 384)
+    definitions = [source_alloc, table_alloc, row_alloc, result_alloc]
+    full_source = source
+    view_setup = []
+    if partial:
+        full_source, definition = alloc("source_full_view", 1, 0)
+        definitions.append(definition)
+    if source_kind != "static":
+        # A load initializes the physical row. A metadata command shrinks
+        # the parent before the original TINSERT cut. The explicitly typed
+        # view still denotes its own immutable eight valid columns.
+        parent_type = ir.BufferType([1, source_columns], fp32, ir.MemorySpace.Vec, valid_shape=[-1, -1])
+        parent = ir.Var("parent", parent_type, SPAN)
+        allocation = ir.Call(ir.get_op("buffer.alloc"), [tup(1, source_columns), ci(0)], parent_type, SPAN)
+        definitions[0] = ir.AssignStmt(parent, allocation, SPAN)
+        full_source = parent
+        view_setup.append(payload("buffer.set_validshape", parent, tup(1, 7)))
+        if source_kind in ("static_view", "mutated_view"):
+            subview = ir.Call(ir.get_op("buffer.subview"), [parent, tup(0, 0), tup(1, 8)], source.type, SPAN)
+            view_setup.append(ir.AssignStmt(source, subview, SPAN))
+            if source_kind == "mutated_view":
+                view_setup.append(payload("buffer.set_validshape", source, tup(1, 7)))
+        elif source_kind == "implicit_alias":
+            view_setup.append(ir.AssignStmt(source, parent, SPAN))
+        else:
+            source = parent
+    load = payload("buffer.load", input_row, tup(0, 0), tup(1, 8), row)
+    load_source = payload("buffer.load", input_row, tup(0, 0), tup(1, source_columns), full_source)
+    statements = [
+        load,
+        load_source,
+        *view_setup,
+        payload("buffer.insert", source, ci(1), ci(8), table),
+        payload("buffer.adds", row, ir.ConstFloat(1.0, fp32, SPAN), result)
+        if scalar_scan
+        else payload("buffer.abs", row, result),
+    ]
+    if scalar_scan:
+        ty = ir.ScalarType(fp32)
+        scalar = ir.Var("scalar", ty, SPAN)
+        read = ir.Call(ir.get_op("buffer.read"), [row, tup(0, 0)], ty, SPAN)
+        statements.append(ir.AssignStmt(scalar, read, SPAN))
+    if visits is not None:
+        loop = ir.ForStmt(
+            ir.Var("visit", ir.ScalarType(index), SPAN),
+            ci(0),
+            ci(visits),
+            ci(1),
+            [],
+            ir.SeqStmts([*statements, ir.YieldStmt([], SPAN)], SPAN),
+            [],
+            SPAN,
+        )
+        statements = [loop]
+    return ir.Function(
+        "insert_row",
+        [input_row],
+        [],
+        ir.SeqStmts(
+            [*definitions, *statements, ir.ReturnStmt([], SPAN)],
+            SPAN,
+        ),
+        SPAN,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+
+
+def insert_vector_barrier_after_row_write(function):
+    class InsertBarrier(ir.IRMutator):
+        def visit_eval_stmt(self, op):
+            call = op.expr
+            if isinstance(call, ir.Call) and call.op.name == opname("buffer.insert"):
+                barrier = ir.Call(ir.get_op("system.bar_v"), [], {"core_type": "aiv"}, ir.VoidType(), op.span)
+                return ir.SeqStmts([op, ir.EvalStmt(barrier, op.span)], op.span)
+            return op
+
+    return InsertBarrier().visit_function(function)
+
+
+@pytest.mark.parametrize("read_row", [0, 1])
+@pytest.mark.parametrize("visits", [None, 0, 1, 3])
+def test_vec_insert_row_demands_follow_placed_bytes(read_row, visits):
+    original = vec_insert_row_fixture(read_row, visits)
+    with passes.PassContext(
+        [], autosync_disjoint_gm=False, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+    ):
+        logical = testing.insert_conservative_prefixes(original)
+        physical = lower(logical)
+        program = ir.Program([original], "VecInsertRow", SPAN)
+        production = passes.realize_sync()(program).get_function(original.name)
+    assert production.attrs[PYPTO_AUTOSYNC_ATTR]
+    original_commands = ClosedCommands(original, {}, range(8))
+    original_commands.run()
+    for emitted in (physical, production):
+        before, after = check_closed_commands(logical, emitted, {}, compare_commands=False)
+        assert before.payloads == original_commands.payloads
+        if visits == 3:
+            assert after.reuses  # The oracle checked consumption before republication.
+        order = after.order
+        for i in range(2, len(before.payloads), 4):
+            _, _, _, written = before.payloads[i]
+            _, _, read, _ = before.payloads[i + 1]
+            assert bool(written & read) == (read_row == 0)
+            assert ((("payload", i, "C"), ("payload", i + 1, "I")) in order) == (read_row == 0)
+    if visits is None and read_row == 0:
+        mutant = ClosedCommands(without_local_barriers(physical, ir.PipeType.V), {}, range(8))
+        broken_order = mutant.run()
+        assert mutant.payloads == original_commands.payloads
+        with pytest.raises(AssertionError, match="unordered physical-byte conflict"):
+            assert_payload_hazards(original_commands.payloads, broken_order)
+    if visits is None and read_row == 1:
+        # Restore the incumbent barrier at the same cut and compare both
+        # directions of the completion delta on identical payloads and views.
+        mutant = ClosedCommands(insert_vector_barrier_after_row_write(physical), {}, range(8))
+        baseline = mutant.run()
+        assert mutant.payloads == after.payloads == original_commands.payloads
+        assert mutant.descriptors == after.descriptors == original_commands.descriptors
+
+        def completion_pairs(relations):
+            return {
+                (a, b)
+                for a, b in relations
+                if a[0] == "payload" and a[2] == "C" and b[0] == "payload" and b[2] == "I"
+            }
+
+        assert completion_pairs(baseline) - completion_pairs(order) == {
+            (("payload", 2, "C"), ("payload", 3, "I"))
+        }
+        assert not completion_pairs(order) - completion_pairs(baseline)
+
+
+def test_unaligned_vec_insert_keeps_conservative_destination():
+    original = vec_insert_row_fixture(1, None, partial=True)
+    with passes.PassContext([], autosync_disjoint_gm=False):
+        physical = lower(testing.insert_conservative_prefixes(original))
+    # A seven-element source uses the masked native variant. The aligned
+    # one-row contract cannot certify this cut.
+    commands = ClosedCommands(physical, {}, range(8))
+    assert (("payload", 2, "C"), ("payload", 3, "I")) in commands.run()
+    assert commands.barriers == 1
+
+
+@pytest.mark.parametrize("read_row", [0, 1])
+def test_exact_finite_vec_insert_shares_the_placed_row_contract(read_row):
+    original = vec_insert_row_fixture(read_row, None, scalar_scan=True)
+    program = ir.Program([original], "FiniteVecInsertRow", SPAN)
+    with passes.PassContext(
+        [], autosync_disjoint_gm=False, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+    ):
+        report = testing.audit_ordinary_sync(program, original.name, bind_physical=True)
+        finite = next(attempt for attempt in report["attempts"] if attempt["candidate"] == "exact finite Vec")
+        assert finite["stage"] == "ready", finite
+        physical = lower(finite["logical"])
+    memory = {("gm", byte): 0.0 for byte in range(32)}
+    source = ClosedCommands(original, {}, range(8), scalar_memory=memory)
+    source.run()
+    commands = ClosedCommands(physical, {}, range(8), scalar_memory=memory)
+    order = commands.run()
+    assert commands.payloads == source.payloads
+    assert_payload_hazards(source.payloads, order)
+    assert ((("payload", 2, "C"), ("payload", 3, "I")) in order) == (read_row == 0)
+
+
+@pytest.mark.parametrize(
+    "source_kind,refusal",
+    [
+        ("static_view", None),
+        ("dynamic", "static-valid"),
+        ("mutated_view", "cannot change static valid dimension"),
+        ("implicit_alias", "implicit alias"),
+    ],
+)
+def test_vec_insert_validity_follows_its_descriptor_at_the_cut(source_kind, refusal):
+    original = vec_insert_row_fixture(1, None, scalar_scan=True, source_kind=source_kind)
+    program = ir.Program([original], "VecInsertValidity", SPAN)
+    with passes.PassContext(
+        [], autosync_disjoint_gm=False, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+    ):
+        report = testing.audit_ordinary_sync(program, original.name, bind_physical=True)
+    finite = next(attempt for attempt in report["attempts"] if attempt["candidate"] == "exact finite Vec")
+    if refusal is None:
+        assert finite["stage"] == "ready", finite
+        # The source view's eight valid columns, rather than the 16-column
+        # physical capacity, end immediately before the following TADDS input.
+        assert all((2, 3) not in case["demands"] for case in finite["mathematics"]["cases"])
+    else:
+        assert finite["stage"] == "analysis"
+        assert refusal in finite["reason"]
 
 
 def fixture(addresses=(0, 128, 64), *, unknown=False, same_gm_root=False, shared_gm_formals=()):

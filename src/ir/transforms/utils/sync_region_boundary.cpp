@@ -12,15 +12,26 @@
 #include "src/ir/transforms/utils/sync_region_boundary.h"
 
 #include <algorithm>
+#include <functional>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/exact_finite_vec_sync.h"
+#include "src/ir/transforms/utils/finite_vec_scalar_flow.h"
 #include "src/ir/transforms/utils/rotating_sync_analysis.h"
+#include "src/ir/transforms/utils/sync_loop_trip_proof.h"
+#include "src/ir/transforms/utils/sync_transform_common.h"
 
 namespace pypto::ir::sync {
 namespace {
@@ -75,6 +86,252 @@ RegionByteBoundary Query(const ByteBoundaryProvider& provider, const RegionByteA
   });
   return answer;
 }
+
+using ByteWindow = backend::BufferSyncByteWindow;
+constexpr size_t kMaxCrossingFacts = 1024;
+
+void CheckCrossingBudget(const RegionByteBoundary& answer) {
+  CHECK(answer.uses.size() + answer.first_conflicts.size() + answer.outstanding.size() +
+            answer.native_completions.size() <=
+        kMaxCrossingFacts)
+      << "Byte boundary exceeded its crossing fact budget";
+}
+
+// A possible touch never supplies a kill. A proved write removes only
+// covered bytes, retaining the original cut on each surviving fragment.
+void SubtractWindow(std::vector<RegionByteFact>& facts, const ByteWindow& window,
+                    std::optional<PipeType> pipe = std::nullopt, bool readers_only = false) {
+  std::vector<RegionByteFact> survivors;
+  for (auto& fact : facts) {
+    const auto range = fact.access.bytes;
+    if (!range || fact.overlap == RegionOverlap::Unknown || (pipe && fact.pipe != *pipe) ||
+        (readers_only && fact.access.write) || range->end <= window.begin || window.end <= range->begin) {
+      survivors.push_back(std::move(fact));
+      continue;
+    }
+    if (range->begin < window.begin) {
+      auto left = fact;
+      left.access.bytes->end = window.begin;
+      survivors.push_back(std::move(left));
+    }
+    if (window.end < range->end) {
+      fact.access.bytes->begin = window.end;
+      survivors.push_back(std::move(fact));
+    }
+  }
+  CHECK(survivors.size() <= kMaxCrossingFacts) << "Byte boundary exceeded its fragment budget";
+  facts = std::move(survivors);
+}
+
+struct CrossingState {
+  RegionByteBoundary answer{RegionBoundaryQuality::Exact, {}, {}};
+  std::vector<ByteWindow> preceding_writes;
+  std::map<PipeType, std::vector<ByteWindow>> preceding_reads;
+
+  using Effect = std::pair<RegionByteFact, std::optional<ByteWindow>>;
+
+  void Observe(std::vector<Effect> effects, const RegionByteAccess& incoming, const RegionEntryPrefix& prefix,
+               bool select_same_issue = false) {
+    const auto begin = answer.uses.size();
+    for (auto& [fact, written] : effects) {
+      fact.overlap = CompareRegionBytes(fact.access, incoming);
+      if (fact.overlap == RegionOverlap::Disjoint || fact.overlap == RegionOverlap::Unknown) {
+        written.reset();
+      }
+      if (fact.overlap == RegionOverlap::Disjoint) {
+        continue;
+      }
+      if (written && incoming.bytes && fact.access.bytes) {
+        written->begin = std::max({written->begin, incoming.bytes->begin, fact.access.bytes->begin});
+        written->end = std::min({written->end, incoming.bytes->end, fact.access.bytes->end});
+        if (written->begin >= written->end) {
+          written.reset();
+        }
+      }
+      if (fact.access.bytes && incoming.bytes && fact.overlap != RegionOverlap::Unknown) {
+        fact.access.bytes->begin = std::max(fact.access.bytes->begin, incoming.bytes->begin);
+        fact.access.bytes->end = std::min(fact.access.bytes->end, incoming.bytes->end);
+      }
+      if (fact.overlap == RegionOverlap::Unknown || fact.access.quality != RegionBoundaryQuality::Exact) {
+        answer.quality = RegionBoundaryQuality::Enclosure;
+      }
+      if (fact.overlap != RegionOverlap::Unknown && static_cast<size_t>(prefix.source) < kPhysicalPipeCount &&
+          !(prefix.pending & ~kAllPhysicalPipesMask) &&
+          ((answer.completed_pipes & PipeToMask(prefix.source)) ||
+           ProvesEntryPrefixBefore(prefix, fact.pipe, 0))) {
+        fact.completion = RegionCompletion::Proved;
+      }
+      answer.uses.push_back(fact);
+      if (!fact.access.write && fact.overlap != RegionOverlap::Unknown) {
+        answer.must_issue_possible_reader |= PipeToMask(fact.pipe);
+      }
+    }
+    std::vector<RegionByteFact> visible(answer.uses.begin() + begin, answer.uses.end());
+    if (select_same_issue) {
+      // A definite write at the same native issue represents the conflicts
+      // of a read on those bytes, without obscuring its original use.
+      for (const auto& [fact, written] : effects) {
+        if (written) {
+          SubtractWindow(visible, *written, fact.pipe, true);
+        }
+      }
+    }
+    for (const auto& fact : visible) {
+      if (incoming.write || fact.access.write) {
+        std::vector<RegionByteFact> entry{fact};
+        for (const auto& window : preceding_writes) {
+          SubtractWindow(entry, window);
+        }
+        if (!fact.access.write) {
+          if (const auto reads = preceding_reads.find(fact.pipe); reads != preceding_reads.end()) {
+            for (const auto& window : reads->second) {
+              SubtractWindow(entry, window);
+            }
+          }
+        }
+        answer.first_conflicts.insert(answer.first_conflicts.end(), entry.begin(), entry.end());
+      }
+    }
+    // All effects of one native issue see the same incoming state. A write
+    // may mask earlier cuts, never a read of the same instruction.
+    for (const auto& [fact, written] : effects) {
+      if (written) {
+        preceding_writes.push_back(*written);
+        SubtractWindow(answer.outstanding, *written);
+      } else if (!fact.access.write && fact.access.quality == RegionBoundaryQuality::Exact &&
+                 fact.access.bytes && fact.overlap == RegionOverlap::Intersects) {
+        preceding_reads[fact.pipe].push_back(*fact.access.bytes);
+        SubtractWindow(answer.outstanding, *fact.access.bytes, fact.pipe, true);
+      }
+    }
+    answer.outstanding.insert(answer.outstanding.end(), std::make_move_iterator(visible.begin()),
+                              std::make_move_iterator(visible.end()));
+    CheckCrossingBudget(answer);
+  }
+
+  void Drain(RegionNativeCompletion completion) {
+    answer.completed_pipes |= completion.pipes;
+    answer.outstanding.erase(
+        std::remove_if(answer.outstanding.begin(), answer.outstanding.end(),
+                       [&](const auto& fact) { return completion.pipes & PipeToMask(fact.pipe); }),
+        answer.outstanding.end());
+    answer.native_completions.push_back(std::move(completion));
+    CheckCrossingBudget(answer);
+  }
+
+  // Every alternative starts at the same state. Preserve the common prefix
+  // once, and keep both alternatives' outstanding effects at the join.
+  bool AddsCrossingFacts(const CrossingState& entry) const {
+    return answer.uses.size() != entry.answer.uses.size() ||
+           answer.native_completions.size() != entry.answer.native_completions.size();
+  }
+
+  void Join(CrossingState other, const CrossingState& entry) {
+    if (AddsCrossingFacts(entry) || other.AddsCrossingFacts(entry)) {
+      answer.quality = RegionBoundaryQuality::Enclosure;
+    }
+    answer.must_issue_possible_reader &= other.answer.must_issue_possible_reader;
+    answer.completed_pipes &= other.answer.completed_pipes;
+    answer.may_execute_opaque |= other.answer.may_execute_opaque;
+    preceding_writes = entry.preceding_writes;
+    preceding_reads = entry.preceding_reads;
+    const auto merge = [](auto& into, auto& from, size_t begin) {
+      into.insert(into.end(), std::make_move_iterator(from.begin() + begin),
+                  std::make_move_iterator(from.end()));
+    };
+    merge(answer.first_conflicts, other.answer.first_conflicts, entry.answer.first_conflicts.size());
+    merge(answer.uses, other.answer.uses, entry.answer.uses.size());
+    merge(answer.native_completions, other.answer.native_completions, entry.answer.native_completions.size());
+    // The unchanged prefix can appear on both arms. Pointer identities
+    // distinguish cuts/guards and ordinal digits distinguish original visits.
+    using Visit = std::pair<const ForStmt*, std::optional<int64_t>>;
+    using Identity = std::tuple<const Stmt*, const RegionGuard*, PipeType, bool, int64_t, int64_t,
+                                const Function*, MemorySpace, size_t, const void*, RegionBoundaryQuality,
+                                RegionOverlap, RegionCompletion, std::vector<Visit>>;
+    const auto identity = [](const RegionByteFact& fact) -> Identity {
+      std::vector<Visit> visits;
+      for (const auto& visit : fact.visits) {
+        visits.emplace_back(visit.frame, visit.ordinal);
+      }
+      const auto& access = fact.access;
+      const auto range = access.bytes.value_or(ByteWindow{-1, -1});
+      return {fact.cut.get(), fact.guard.get(), fact.pipe,       access.write,     range.begin,
+              range.end,      access.owner,     access.space,    access.gm_domain, access.gm_partition,
+              access.quality, fact.overlap,     fact.completion, std::move(visits)};
+    };
+    std::set<Identity> seen;
+    for (const auto& fact : answer.outstanding) {
+      seen.insert(identity(fact));
+    }
+    for (auto& fact : other.answer.outstanding) {
+      if (seen.insert(identity(fact)).second) {
+        answer.outstanding.push_back(std::move(fact));
+      }
+    }
+    CheckCrossingBudget(answer);
+  }
+};
+
+class OriginalCuts final : public IRVisitor {
+ public:
+  explicit OriginalCuts(const StmtPtr& body) { VisitStmt(body); }
+  explicit OriginalCuts(const EventfulSyncChild& child) {
+    if (child.Scope()) {
+      VisitStmt(child.Scope());
+      return;
+    }
+    const auto& window = child.WindowSeq();
+    if (!window || child.WindowBegin() > child.WindowEnd() || child.WindowEnd() > window->stmts_.size()) {
+      qualified = false;
+      return;
+    }
+    for (size_t i = child.WindowBegin(); i < child.WindowEnd(); ++i) {
+      VisitStmt(window->stmts_[i]);
+    }
+  }
+
+  struct Position {
+    StmtPtr cut;
+    std::shared_ptr<const RegionGuard> guard;
+  };
+
+  std::unordered_map<const Call*, Position> calls;
+  std::unordered_map<const Stmt*, std::shared_ptr<const RegionGuard>> guards;
+  std::unordered_map<const ForStmt*, size_t> loops;
+  bool qualified = true;
+
+  void VisitStmt(const StmtPtr& statement) override {
+    if (const auto call = transform_utils::GetCallFromStmt(statement)) {
+      qualified &= calls.emplace(call.get(), Position{statement, guard_}).second;
+      guards.emplace(statement.get(), guard_);
+      return;
+    }
+    IRVisitor::VisitStmt(statement);
+  }
+  void VisitExpr(const ExprPtr&) override {}
+
+ protected:
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    loops.emplace(loop.get(), depth_++);
+    VisitStmt(loop->body_);
+    --depth_;
+  }
+
+  void VisitStmt_(const IfStmtPtr& branch) override {
+    const auto parent = guard_;
+    guard_ = std::make_shared<RegionGuard>(RegionGuard{parent, branch->condition_, true});
+    VisitStmt(branch->then_body_);
+    if (branch->else_body_) {
+      guard_ = std::make_shared<RegionGuard>(RegionGuard{parent, branch->condition_, false});
+      VisitStmt(*branch->else_body_);
+    }
+    guard_ = parent;
+  }
+
+ private:
+  std::shared_ptr<const RegionGuard> guard_;
+  size_t depth_ = 0;
+};
 
 struct BytePosition {
   size_t storage;
@@ -287,6 +544,10 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
   if (!selected) return {};
   const auto quality = enclosing ? RegionBoundaryQuality::Enclosure : RegionBoundaryQuality::Exact;
   ByteBoundaryProvider provider{{}, {}, quality};
+  const OriginalCuts originals(child);
+  if (!originals.qualified) {
+    return {};
+  }
   const auto add = [&](auto& ports, const RegionBoundaryPort<Occurrence>& port) {
     const auto [r, visit, index] = port.position;
     const auto& region = state.input.segments[r];
@@ -298,17 +559,116 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
                       : site.initialization_scope ? nullptr
                       : visit == 0                ? site.original
                                                   : site.continuation;
+    const auto original = call ? originals.calls.find(call.get()) : originals.calls.end();
+    if (original == originals.calls.end()) {
+      return false;
+    }
     RegionByteAccess access{placed_owner, incoming.space, incoming.bytes, port.write, quality};
-    ports.push_back(
-        {{access, site.pipe, call, nullptr, port.position, nullptr, static_cast<bool>(region.original_loop),
-          RegionOverlap::Unknown, RegionCompletion::Unknown},
-         port.write});
+    std::vector<RegionByteFact::Visit> visits;
+    if (region.original_loop) {
+      visits.push_back({region.original_loop.get(), visit});
+    }
+    ports.push_back({{access, site.pipe, call, original->second.cut, port.position, original->second.guard,
+                      !visits.empty(), RegionOverlap::Unknown, RegionCompletion::Unknown, std::move(visits)},
+                     port.write});
     return true;
   };
   const SelectedBoundaryCell q(*selected);
-  q.VisitEntry([&](const auto& port) { return add(provider.entry, port); });
-  q.VisitExit([&](const auto& port) { return add(provider.exit, port); });
-  return Query(provider, incoming, prefix);
+  if (!q.VisitEntry([&](const auto& port) { return add(provider.entry, port); }) ||
+      !q.VisitExit([&](const auto& port) { return add(provider.exit, port); })) {
+    return {};
+  }
+  auto answer = Query(provider, incoming, prefix);
+  answer.event_directions = child.ResourceDirections();
+  return answer;
+}
+
+RegionByteBoundary QueryExactRegionBytes(const ExactFiniteVecSync& analysis, const RegionByteAccess& incoming,
+                                         const RegionEntryPrefix& prefix, const ForStmt* scope) {
+  if (!analysis.owner || incoming.owner != analysis.owner.get() || incoming.space == MemorySpace::DDR ||
+      !incoming.bytes || incoming.bytes->begin < 0 || incoming.bytes->end < incoming.bytes->begin ||
+      !analysis.has_crossing_effects || analysis.cases.empty() || analysis.active_visit_prefix ||
+      analysis.nested_active_rows || analysis.masked_repeated_region) {
+    return {};
+  }
+  const OriginalCuts originals(analysis.owner->body_);
+  // A scoped transfer describes one invocation, while the numerical trace
+  // contains all dynamic invocations of a nested scope. Until the caller
+  // supplies its enclosing visit, keep nested crossings available through
+  // the whole-region query and decline the ambiguous inner scope.
+  const auto frame = originals.loops.find(scope);
+  if (!originals.qualified || (scope && (frame == originals.loops.end() || frame->second != 0))) {
+    return {};
+  }
+  if (incoming.bytes->begin == incoming.bytes->end) {
+    return {RegionBoundaryQuality::Exact, {}, {}};
+  }
+
+  RegionByteBoundary result{RegionBoundaryQuality::Exact, {}, {}};
+  // Exactness here describes the requested interval's own boundary,
+  // including when the parent selected a window enclosing its access.
+  auto requested_window = incoming;
+  requested_window.quality = RegionBoundaryQuality::Exact;
+  try {
+    for (size_t c = 0; c < analysis.cases.size(); ++c) {
+      const auto& activation = analysis.cases[c];
+      CrossingState path;
+      for (const auto& occurrence : activation.occurrences) {
+        if (scope && std::none_of(occurrence.frames.begin(), occurrence.frames.end(),
+                                  [&](const auto& frame) { return frame.first.get() == scope; })) {
+          continue;
+        }
+        const auto original = originals.guards.find(occurrence.cut.get());
+        if (original == originals.guards.end()) {
+          return {};
+        }
+        std::vector<RegionByteFact::Visit> visits;
+        for (const auto& frame : occurrence.frames) {
+          visits.push_back({frame.first.get(), frame.second});
+        }
+        std::vector<CrossingState::Effect> effects;
+        for (const auto& effect : occurrence.local_effects) {
+          if (effect.space != incoming.space) {
+            continue;
+          }
+          const bool exact = effect.definite && effect.possible &&
+                             effect.definite->begin == effect.possible->begin &&
+                             effect.definite->end == effect.possible->end;
+          RegionByteAccess access{incoming.owner, effect.space, effect.possible, effect.write,
+                                  exact ? RegionBoundaryQuality::Exact : RegionBoundaryQuality::Enclosure};
+          RegionByteFact fact{access,
+                              occurrence.pipe,
+                              transform_utils::GetCallFromStmt(occurrence.cut),
+                              occurrence.cut,
+                              std::nullopt,
+                              original->second,
+                              !visits.empty(),
+                              RegionOverlap::Unknown,
+                              RegionCompletion::Unknown,
+                              visits,
+                              c};
+          effects.emplace_back(std::move(fact), effect.write ? effect.definite : std::nullopt);
+        }
+        path.Observe(std::move(effects), requested_window, prefix, true);
+      }
+      if (path.answer.quality != RegionBoundaryQuality::Exact || analysis.cases.size() > 1) {
+        result.quality = RegionBoundaryQuality::Enclosure;
+      }
+      result.must_issue_possible_reader =
+          c == 0 ? path.answer.must_issue_possible_reader
+                 : result.must_issue_possible_reader & path.answer.must_issue_possible_reader;
+      const auto append = [](auto& into, auto& from) {
+        into.insert(into.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end()));
+      };
+      append(result.first_conflicts, path.answer.first_conflicts);
+      append(result.outstanding, path.answer.outstanding);
+      append(result.uses, path.answer.uses);
+      CheckCrossingBudget(result);
+    }
+  } catch (const pypto::ValueError&) {
+    return {};
+  }
+  return result;
 }
 
 RegionStorageDomains IndexRegionStorageDomains(const std::vector<ConservativeStorageDomain>& catalog) {
@@ -319,29 +679,358 @@ RegionStorageDomains IndexRegionStorageDomains(const std::vector<ConservativeSto
   return domains;
 }
 
-namespace {
-RegionByteAccess ConservativeByteAccess(const Function* owner, const ConservativeAccessFact& fact,
-                                        const RegionStorageDomains& domains) {
+RegionByteAccess ConservativeRegionAccess(const Function* owner, const ConservativeAccessFact& fact,
+                                          const RegionStorageDomains& domains) {
   const auto [space, pipe, write, id] = fact;
   const auto found = domains.find({space, id});
   const auto extent = found == domains.end() ? std::nullopt : found->second->enclosure;
-  return {owner, space, extent, write, RegionBoundaryQuality::Enclosure};
+  const auto partition = domains.lower_bound({MemorySpace::DDR, 0});
+  const auto* basis =
+      space == MemorySpace::DDR && partition != domains.end() && partition->first.first == MemorySpace::DDR
+          ? partition->second
+          : nullptr;
+  const auto alias_class = basis && found != domains.end() ? id : 0;
+  return {owner, space, extent, write, RegionBoundaryQuality::Enclosure, alias_class, basis};
 }
-}  // namespace
+
+PipeMask AuthorizesLocalRegionCompletion(const StmtPtr& cut, const CallPtr& operation, FunctionType core,
+                                         const std::string& target) {
+  if (!As<EvalStmt>(cut) || transform_utils::GetCallFromStmt(cut) != operation || !operation) {
+    return 0;
+  }
+  const auto& execution = backend::RequireLocalSyncExecutionContract(target);
+  if (!(cross_core_pipe::IsHardMixedSyncAll(operation) && execution.hard_mix_completes_local_pipes) &&
+      !(IsOp(operation, "system.fence") && operation->args_.empty() && operation->kwargs_.empty() &&
+        operation->attrs_.empty() && core == FunctionType::AIV &&
+        execution.vector_gm_fence_completes_local_pipes)) {
+    return 0;
+  }
+  PipeMask local = 0;
+  for (size_t i = 0; i < kPhysicalPipeCount; ++i) {
+    const auto pipe = static_cast<PipeType>(i);
+    if (execution.is_local_pipe(core, pipe)) {
+      local |= PipeToMask(pipe);
+    }
+  }
+  return local;
+}
 
 RegionByteBoundary QueryConservativeSiteBytes(const ConservativeSyncSite& site,
                                               const RegionStorageDomains& domains,
                                               const RegionByteAccess& incoming) {
   ByteBoundaryProvider provider{{}, {}, RegionBoundaryQuality::Enclosure};
-  for (const auto& effect : site.effects) {
-    const auto access = ConservativeByteAccess(incoming.owner, effect, domains);
-    const BytePort port{{access, std::get<1>(effect), site.operation, site.cut, std::nullopt, nullptr, false,
+  const auto add = [&](const RegionByteAccess& access, PipeType pipe) {
+    const BytePort port{{access, pipe, site.operation, site.cut, std::nullopt, nullptr, false,
                          RegionOverlap::Unknown, RegionCompletion::Unknown},
                         access.write};
     provider.entry.push_back(port);
     provider.exit.push_back(port);
+  };
+  if (incoming.space != MemorySpace::DDR && !site.local_crossing_effects.empty()) {
+    for (const auto& effect : site.local_crossing_effects) {
+      if (effect.space != incoming.space) {
+        continue;
+      }
+      if (effect.read) {
+        add({incoming.owner, effect.space, effect.possible, false, RegionBoundaryQuality::Enclosure},
+            effect.pipe);
+      }
+      if (effect.write) {
+        add({incoming.owner, effect.space, effect.possible, true, RegionBoundaryQuality::Enclosure},
+            effect.pipe);
+      }
+    }
+  } else {
+    for (const auto& effect : site.effects) {
+      add(ConservativeRegionAccess(incoming.owner, effect, domains), std::get<1>(effect));
+    }
   }
   return Query(provider, incoming, {PipeType::ALL, 0});
+}
+
+namespace {
+
+bool IsEmptyLiteralLoop(const ForStmtPtr& loop) {
+  const auto start = As<ConstInt>(loop->start_), stop = As<ConstInt>(loop->stop_),
+             step = As<ConstInt>(loop->step_);
+  const auto iv_type = As<ScalarType>(loop->loop_var_->GetType());
+  if (!iv_type || iv_type->dtype_ != DataType::INDEX) {
+    return false;
+  }
+  return start && stop && step && start->dtype() == DataType::INDEX && stop->dtype() == DataType::INDEX &&
+         step->dtype() == DataType::INDEX && step->value_ > 0 && start->value_ >= stop->value_;
+}
+
+// A cut's byte hull encloses every visit. Narrowing a modular slot is legal
+// only using the resolver's absolute partition and the matching frame digit.
+std::optional<ByteWindow> PlacedSlotWindow(const ConservativeLocalByteEffect& footprint,
+                                           const std::vector<RegionByteFact::Visit>& visits) {
+  if (!footprint.slot) {
+    return std::nullopt;
+  }
+  const auto& fiber = *footprint.slot;
+  const auto& basis = fiber.basis;
+  if (fiber.kind != IterationFiber::Kind::ModularSlot || fiber.symbolic_base || fiber.modulus <= 0 ||
+      basis.space != footprint.space || basis.kind != IterationFiberBasis::Kind::SlotPartition ||
+      basis.slot_stride <= 0 || !footprint.possible) {
+    return std::nullopt;
+  }
+  const auto digit = std::find_if(visits.begin(), visits.end(), [&](const auto& visit) {
+    return visit.frame == fiber.frame && visit.ordinal;
+  });
+  if (digit == visits.end()) {
+    return std::nullopt;
+  }
+  const auto residue = (__int128(fiber.coeff) * *digit->ordinal + fiber.offset) % fiber.modulus;
+  const auto start =
+      __int128(basis.byte_origin) + (residue < 0 ? residue + fiber.modulus : residue) * basis.slot_stride;
+  const auto end = start + basis.slot_stride;
+  if (start < 0 || end > std::numeric_limits<int64_t>::max()) {
+    return std::nullopt;
+  }
+  const auto lower = std::max(static_cast<int64_t>(start), footprint.possible->begin);
+  const auto upper = std::min(static_cast<int64_t>(end), footprint.possible->end);
+  return lower < upper ? std::make_optional(ByteWindow{lower, upper}) : std::nullopt;
+}
+
+class StructuredCrossing {
+ public:
+  StructuredCrossing(const FunctionPtr& owner, const RegionSiteIndex& sites,
+                     const RegionStorageDomains& domains, const RegionByteAccess& incoming,
+                     const std::string& target, const ImportedLocalSync* imported)
+      : owner_(owner),
+        sites_(sites),
+        domains_(domains),
+        incoming_(incoming),
+        target_(target),
+        imported_(imported) {}
+
+  RegionByteBoundary Run(const StmtPtr& scope) {
+    CrossingState state;
+    if (incoming_.owner != owner_.get() || !Visit(scope, state, nullptr, 0)) {
+      return {};
+    }
+    return std::move(state.answer);
+  }
+
+ private:
+  static constexpr int64_t kMaxFiniteVisits = 32;
+
+  bool Visit(const StmtPtr& cut, CrossingState& state, std::shared_ptr<const RegionGuard> guard,
+             size_t depth) {
+    if (!cut) {
+      return true;
+    }
+    if (depth >= 32 || work_ == 0) {
+      return false;
+    }
+    --work_;
+    if (const auto sequence = As<SeqStmts>(cut)) {
+      for (const auto& statement : sequence->stmts_) {
+        if (!Visit(statement, state, guard, depth + 1)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (const auto branch = As<IfStmt>(cut)) {
+      return Branch(branch, state, std::move(guard), depth + 1);
+    }
+    if (const auto loop = As<ForStmt>(cut)) {
+      return Loop(loop, state, std::move(guard), depth + 1);
+    }
+    if (const auto found = sites_.find(cut.get()); found != sites_.end()) {
+      Site(*found->second, state, std::move(guard));
+      return true;
+    }
+    const auto call = transform_utils::GetCallFromStmt(cut);
+    if (call) {
+      return NonPayload(cut, call, state, std::move(guard));
+    }
+    using transform_utils::ExprContainsCallLike;
+    const auto pure = [](const auto& values) {
+      return std::none_of(values.begin(), values.end(), ExprContainsCallLike);
+    };
+    if (const auto assignment = As<AssignStmt>(cut)) {
+      return !ExprContainsCallLike(assignment->value_);
+    }
+    if (const auto yield = As<YieldStmt>(cut)) {
+      return pure(yield->value_);
+    }
+    if (const auto terminal = As<ReturnStmt>(cut)) {
+      return pure(terminal->value_);
+    }
+    return false;
+  }
+
+  bool Branch(const IfStmtPtr& branch, CrossingState& state, std::shared_ptr<const RegionGuard> guard,
+              size_t depth) {
+    if (transform_utils::ExprContainsCallLike(branch->condition_)) {
+      return false;
+    }
+    const auto taken = std::make_shared<RegionGuard>(RegionGuard{guard, branch->condition_, true});
+    const auto bypass = std::make_shared<RegionGuard>(RegionGuard{guard, branch->condition_, false});
+    if (const auto condition = As<ConstBool>(FiniteScalarValue(branch->condition_, scalars_))) {
+      return condition->value_ ? Visit(branch->then_body_, state, taken, depth)
+                               : Visit(branch->else_body_.value_or(nullptr), state, bypass, depth);
+    }
+    auto alternative = state;
+    const auto entry = state;
+    if (!Visit(branch->then_body_, state, taken, depth) ||
+        !Visit(branch->else_body_.value_or(nullptr), alternative, bypass, depth)) {
+      return false;
+    }
+    state.Join(std::move(alternative), entry);
+    return true;
+  }
+
+  bool Loop(const ForStmtPtr& loop, CrossingState& state, std::shared_ptr<const RegionGuard> guard,
+            size_t depth) {
+    if (loop->kind_ != ForKind::Sequential || transform_utils::ExprContainsCallLike(loop->start_) ||
+        transform_utils::ExprContainsCallLike(loop->stop_) ||
+        transform_utils::ExprContainsCallLike(loop->step_) ||
+        std::any_of(loop->iter_args_.begin(), loop->iter_args_.end(), [](const IterArgPtr& iter) {
+          return transform_utils::ExprContainsCallLike(iter->initValue_);
+        })) {
+      return false;
+    }
+    if (IsEmptyLiteralLoop(loop)) {
+      return true;
+    }
+    if (const auto frame = LiteralIndexLoop::From(loop.get(), kMaxFiniteVisits)) {
+      for (int64_t i = 0; i < frame->count; ++i) {
+        visits_.push_back({loop.get(), i});
+        scalars_.emplace(loop->loop_var_.get(), frame->At(i, loop->span_));
+        const bool covered = Visit(loop->body_, state, guard, depth);
+        scalars_.erase(loop->loop_var_.get());
+        visits_.pop_back();
+        if (!covered) {
+          return false;
+        }
+      }
+      return true;
+    }
+    // No following visit may retire debt from this union: the exact phase
+    // and the trip count are not known at this boundary.
+    const auto entry = state;
+    auto visit = state;
+    visits_.push_back({loop.get(), std::nullopt});
+    const bool covered = Visit(loop->body_, visit, std::move(guard), depth);
+    visits_.pop_back();
+    if (!covered) {
+      return false;
+    }
+    for (size_t i = entry.answer.uses.size(); i < visit.answer.uses.size(); ++i) {
+      const auto& use = visit.answer.uses[i];
+      if (incoming_.write || use.access.write) {
+        state.answer.first_conflicts.push_back(use);
+      }
+      state.answer.outstanding.push_back(use);
+    }
+    if (visit.AddsCrossingFacts(entry)) {
+      state.answer.quality = RegionBoundaryQuality::Enclosure;
+    }
+    state.answer.uses = std::move(visit.answer.uses);
+    state.answer.native_completions = std::move(visit.answer.native_completions);
+    state.answer.may_execute_opaque |= visit.answer.may_execute_opaque;
+    CheckCrossingBudget(state.answer);
+    return true;
+  }
+
+  void Site(const ConservativeSyncSite& site, CrossingState& state,
+            std::shared_ptr<const RegionGuard> guard) {
+    if (imported_) {
+      const auto found = imported_->calls.find(site.operation.get());
+      if (found != imported_->calls.end() && found->second.statement == site.cut.get()) {
+        state.answer.may_execute_opaque |= found->second.HasOpaqueProtocol() ||
+                                           found->second.has_implicit_effects ||
+                                           found->second.authored_prefix_delivery.has_value();
+      }
+    }
+    if (site.buffer_operation) {
+      const auto& implementation = site.buffer_operation->Implementation();
+      state.answer.may_execute_opaque |=
+          !implementation.Claims().empty() || !implementation.ImplicitEffects().empty();
+    }
+    std::vector<CrossingState::Effect> effects;
+    const auto add = [&](const RegionByteAccess& access, PipeType pipe, std::optional<ByteWindow> written) {
+      effects.push_back({{access, pipe, site.operation, site.cut, std::nullopt, guard, !visits_.empty(),
+                          RegionOverlap::Unknown, RegionCompletion::Unknown, visits_},
+                         written});
+    };
+    for (const auto& effect : site.local_crossing_effects) {
+      if (effect.space != incoming_.space) {
+        continue;
+      }
+      const auto slot = PlacedSlotWindow(effect, visits_);
+      const auto window = slot ? slot : effect.possible;
+      // A slot hull can include padding and a narrow or boxed view. Use
+      // it for separation, but credit only the resolver's definite bytes.
+      if (effect.read) {
+        add({owner_.get(), effect.space, window, false, RegionBoundaryQuality::Enclosure}, effect.pipe,
+            std::nullopt);
+      }
+      if (effect.write) {
+        add({owner_.get(), effect.space, window, true, RegionBoundaryQuality::Enclosure}, effect.pipe,
+            effect.definite_write);
+      }
+    }
+    for (const auto& effect : site.effects) {
+      const auto [space, pipe, write, domain] = effect;
+      if (space != incoming_.space || (space != MemorySpace::DDR && !site.local_crossing_effects.empty())) {
+        continue;
+      }
+      add(ConservativeRegionAccess(owner_.get(), effect, domains_), pipe, std::nullopt);
+    }
+    state.Observe(std::move(effects), incoming_, {PipeType::ALL, 0});
+  }
+
+  bool NonPayload(const StmtPtr& cut, const CallPtr& call, CrossingState& state,
+                  std::shared_ptr<const RegionGuard> guard) const {
+    const auto found = imported_ ? imported_->calls.find(call.get()) : ImportedLocalCuts::const_iterator{};
+    if (imported_ && found != imported_->calls.end() && found->second.statement == cut.get() &&
+        !found->second.pipe && found->second.effects.empty() && !found->second.has_implicit_effects) {
+      state.answer.may_execute_opaque |=
+          found->second.HasOpaqueProtocol() || found->second.authored_prefix_delivery.has_value();
+      if (found->second.local_completion == ImportedLocalCut::LocalCompletion::Drain) {
+        const auto pipes = AuthorizesLocalRegionCompletion(cut, call, owner_->func_type_, target_);
+        if (!pipes) {
+          return false;
+        }
+        state.Drain({cut, pipes, std::move(guard), visits_});
+      }
+      return true;
+    }
+    return backend::QualifyBufferSyncNonPayload(call, target_).has_value();
+  }
+
+  const FunctionPtr& owner_;
+  const RegionSiteIndex& sites_;
+  const RegionStorageDomains& domains_;
+  const RegionByteAccess& incoming_;
+  const std::string& target_;
+  const ImportedLocalSync* imported_;
+  size_t work_ = 4096;
+  FiniteScalarFacts scalars_;
+  std::vector<RegionByteFact::Visit> visits_;
+};
+
+}  // namespace
+
+RegionByteBoundary QueryStructuredRegionBytes(const FunctionPtr& owner, const StmtPtr& scope,
+                                              const RegionSiteIndex& sites,
+                                              const RegionStorageDomains& domains,
+                                              const RegionByteAccess& incoming, const std::string& target,
+                                              const ImportedLocalSync* imported) {
+  if (!owner || incoming.owner != owner.get() || (imported && imported->owner != owner) ||
+      (incoming.bytes && (incoming.bytes->begin < 0 || incoming.bytes->end < incoming.bytes->begin))) {
+    return {};
+  }
+  try {
+    return StructuredCrossing(owner, sites, domains, incoming, target, imported).Run(scope);
+  } catch (const pypto::ValueError&) {
+    return {};
+  }
 }
 
 RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const ConservativeSyncChildEntry& child,
@@ -354,25 +1043,39 @@ RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const Cons
   }
   ByteBoundaryProvider provider{{}, {}, RegionBoundaryQuality::Enclosure};
   const auto bytes = [&](const ConservativeAccessFact& fact) {
-    return ConservativeByteAccess(owner, fact, domains);
+    return ConservativeRegionAccess(owner, fact, domains);
   };
   for (const auto& use : child.boundary.uses) {
     for (const auto& effect : use.effects) {
       const auto operation = transform_utils::GetCallFromStmt(use.cut);
       const auto storage = bytes(effect);
-      provider.entry.push_back({{storage, use.destination, operation, use.cut, std::nullopt, use.guard,
-                                 use.frame != nullptr, RegionOverlap::Unknown, RegionCompletion::Unknown},
-                                storage.write,
-                                use.acquired});
+      std::vector<RegionByteFact::Visit> visits;
+      if (use.frame) {
+        visits.push_back({use.frame, std::nullopt});
+      }
+      const RegionByteFact fact{storage,
+                                use.destination,
+                                operation,
+                                use.cut,
+                                std::nullopt,
+                                use.guard,
+                                use.frame != nullptr,
+                                RegionOverlap::Unknown,
+                                RegionCompletion::Unknown,
+                                std::move(visits)};
+      provider.entry.push_back({fact, storage.write, use.acquired});
+      if (child.boundary.exit_effects.count(effect)) {
+        // A retained effect can be issued at any of these original cuts
+        // or visits. The enclosing projection cannot select just one.
+        provider.exit.push_back({fact, storage.write});
+      }
     }
   }
-  for (const auto& effect : child.boundary.exit_effects) {
-    const auto storage = bytes(effect);
-    provider.exit.push_back({{storage, std::get<1>(effect), nullptr, nullptr, std::nullopt, nullptr, false,
-                              RegionOverlap::Unknown, RegionCompletion::Unknown},
-                             storage.write});
+  auto answer = Query(provider, incoming, prefix);
+  if (child.eventful) {
+    answer.event_directions = child.eventful->ResourceDirections();
   }
-  return Query(provider, incoming, prefix);
+  return answer;
 }
 RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& analysis, size_t child_index,
                                                 const RegionByteAccess& incoming,

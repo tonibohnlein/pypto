@@ -9,10 +9,10 @@
 
 """Ordinary ownership depends on the launch's aliases for cached scalar reads."""
 
-from textwrap import indent
+from textwrap import dedent, indent
 
 import pytest
-from pypto import ir, passes
+from pypto import codegen, ir, passes
 from pypto import language as pl
 from pypto._function_attrs import (
     AUTOSYNC_FALLBACK_REASON_ATTR,
@@ -582,19 +582,82 @@ def test_strict_passes_recognize_public_host_dispatch(method, alias):
         ir.assert_structural_equal(placed[name].body, result[name].body, enable_auto_mapping=True)
 
 
-def _placed_manual_submits(case, *, manual=True, wrong_direction=False):
+def _placed_manual_submits(
+    case,
+    *,
+    manual=True,
+    wrong_direction=False,
+    writer_manual=None,
+    manual_op="",
+    mixed=False,
+    repeated=False,
+    body=None,
+):
     tensor = "pl.Tensor[[16, 16], pl.FP32]"
-    setup = "spare = pl.create_tensor([16, 16], pl.FP32)" if case == "fresh" else ""
-    target = {"fresh": "spare", "unknown": "other", "write-opt-out": "pl.no_dep(table)"}.get(case, "table")
+    setup = ""
+    if case == "fresh" or manual_op == "bounded":
+        setup = "spare = pl.create_tensor([16, 16], pl.FP32)"
+    if case == "tensor-opt-out":
+        setup = "table = pl.create_tensor([16, 16], pl.FP32, manual_dep=True)"
+    if case == "reshape":
+        setup = (
+            "spare = pl.create_tensor([8, 32], pl.FP32)\n        view = pl.tensor.reshape(spare, [16, 16])"
+        )
+    targets = {"fresh": "spare", "reshape": "view", "unknown": "other", "write-opt-out": "pl.no_dep(table)"}
+    target = targets.get(case, "table")
     table = "pl.no_dep(table)" if case == "read-opt-out" else "table"
     scope = "manual_scope" if manual else "scope"
     writer_type = tensor if wrong_direction else f"pl.InOut[{tensor}]"
-    writer_after = case == "write-after-read"
+    writer_after = case in {"write-after-read", "unordered-after-read"}
     read_deps = "[write_id]" if case == "write-before-read" else "[]"
-    write_deps = "[read_id]" if writer_after else "[]"
-    writer = f"written, write_id = pl.submit(self.writer, a, {target}, deps={write_deps})"
+    write_deps = "[read_id]" if case == "write-after-read" else "[]"
+    # The permuted wrapper sends its first actual to a different Group
+    # position, which is again permuted when invoking the writing endpoint.
+    wrappers = ""
+    writer_call = f"self.writer, a, {target}"
+    if mixed:
+        cube_actual = target if case == "duplicate" else "b"
+        writer_call = f"self.grid, {target}, a, {cube_actual}"
+        wrappers = f"""
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, src: {tensor}):
+        pl.system.barrier(pipe=pl.PipeType.M)
+
+    @pl.function(type=pl.FunctionType.Group)
+    def pair(self, src: {tensor}, spare: {tensor}, target: pl.InOut[{tensor}]) -> {tensor}:
+        self.cube(spare)
+        return self.writer(src, target)
+
+    @pl.function(type=pl.FunctionType.Spmd)
+    def grid(self, target: pl.InOut[{tensor}], mat_input: {tensor}, cube_input: {tensor}) -> {tensor}:
+        return self.pair(mat_input, cube_input, target)
+"""
+    writer = f"written, write_id = pl.submit({writer_call}, deps={write_deps})"
     reader = f"result, read_id = pl.submit(self.reader, a, b, {table}, out, deps={read_deps})"
-    submits = indent("\n".join([reader, writer] if writer_after else [writer, reader]), " " * 12)
+    ordered = [reader, writer] if writer_after else [writer, reader]
+    scalar_op = {
+        "read-only": "sample = pl.tensor.read(table, [0, 0])",
+        "bounded": "pl.tensor.write(spare, [0, 0], 1.0)",
+        "aliased": "pl.tensor.write(table, [0, 0], 1.0)",
+        "relay": "relay = pl.system.task_dummy(deps=[])",
+    }.get(manual_op)
+    if scalar_op:
+        ordered.insert(1, scalar_op)
+    if repeated:
+        ordered = ["for visit in pl.range(2):", *["    " + stmt for stmt in ordered]]
+    if body is not None:
+        submits = indent(dedent(body).strip(), " " * 8)
+    elif writer_manual is None:
+        submits = f"        with pl.{scope}():\n" + indent("\n".join(ordered), " " * 12)
+    else:
+        # Independent scopes exercise both asymmetric pairs without authored
+        # dependencies or runtime-created producer outputs.
+        writer_scope = "manual_scope" if writer_manual else "scope"
+        submits = (
+            f"        with pl.{writer_scope}():\n            {writer}\n"
+            f"        with pl.{scope}():\n            {reader}"
+        )
+    controls = ", trips: pl.Scalar[pl.INDEX], use_writer: pl.Scalar[pl.BOOL]" if body is not None else ""
     source = pl.parse_program(f"""
 @pl.program
 class ManualCachedRead:
@@ -612,15 +675,15 @@ class ManualCachedRead:
             pl.store(value, [0, 0], out)
         return out
 
-    @pl.function(type=pl.FunctionType.Orchestration, auto_scope={manual})
+{wrappers}
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope={manual and writer_manual is None})
     def main(
-        self, a: {tensor}, b: {tensor}, table: pl.InOut[{tensor}], other: pl.InOut[{tensor}]
+        self, a: {tensor}, b: {tensor}, table: pl.InOut[{tensor}], other: pl.InOut[{tensor}]{controls}
     ) -> {tensor}:
         out = pl.create_tensor([16, 16], pl.FP32)
         {setup}
-        with pl.{scope}():
 {submits}
-        return result
+        return {"out" if repeated or body is not None else "result"}
 """)
     with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=False):
         return PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(source)
@@ -671,6 +734,7 @@ def test_staged_manual_submit_read_revalidates_the_dependency():
     ("manual", "wrong_direction", "case", "owned"),
     [
         (False, False, "unordered-alias", True),
+        (False, False, "unordered-after-read", False),
         (False, False, "read-opt-out", False),
         (False, False, "write-opt-out", False),
         (False, True, "unordered-alias", False),
@@ -717,6 +781,460 @@ def test_cached_read_lifetime_uses_actual_writes_and_tracking(manual, wrong_dire
         result = passes.realize_sync()(placed)
     assert result["reader"].attrs[PYPTO_AUTOSYNC_ATTR] is owned
     ir.assert_structural_equal(placed["main"].body, result["main"].body, enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize("reader_manual", [False, True], ids=["reader-auto", "reader-manual"])
+@pytest.mark.parametrize("writer_manual", [False, True], ids=["writer-auto", "writer-manual"])
+@pytest.mark.parametrize("case", ["unordered-alias", "tensor-opt-out", "fresh"])
+def test_cached_read_requires_tracking_at_both_occurrences(case, reader_manual, writer_manual):
+    placed = _placed_manual_submits(case, manual=reader_manual, writer_manual=writer_manual)
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    owned = case == "fresh" or (case == "unordered-alias" and not reader_manual and not writer_manual)
+    assert result["reader"].attrs[PYPTO_AUTOSYNC_ATTR] is owned
+    if not owned:
+        reason = result["reader"].attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        assert "enclosing call in main" in reason and "writer formal" in reason
+    ir.assert_structural_equal(placed["main"].body, result["main"].body, enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize("manual_op", ["read-only", "bounded", "aliased", "unbounded", "relay"])
+def test_cached_read_uses_each_manual_operations_write_reach(manual_op):
+    placed = _placed_manual_submits("fresh", manual_op=manual_op)
+    if manual_op == "unbounded":
+        # Preserve the manual scope while adding an effect with no declared
+        # storage operands. A tensor-argument filter would miss this effect.
+        def add_opaque_effect(stmt):
+            if isinstance(stmt, ir.RuntimeScopeStmt):
+                body = add_opaque_effect(stmt.body)
+                if stmt.manual:
+                    body = ir.SeqStmts(
+                        [*body.stmts, ir.InlineStmt("hidden_write()", ir.InlineLanguage.Python, stmt.span)],
+                        stmt.span,
+                    )
+                return ir.RuntimeScopeStmt(manual=stmt.manual, body=body, span=stmt.span)
+            if isinstance(stmt, ir.SeqStmts):
+                return ir.SeqStmts([add_opaque_effect(child) for child in stmt.stmts], stmt.span)
+            return stmt
+
+        main = placed["main"]
+        placed = ir.Program(
+            [placed["writer"], placed["reader"], clone(main, body=add_opaque_effect(main.body))],
+            placed.name,
+            placed.span,
+        )
+        assert "hidden_write()" in ir.python_print(placed["main"])
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    assert result["reader"].attrs[PYPTO_AUTOSYNC_ATTR] is (manual_op not in {"aliased", "unbounded"})
+    if manual_op == "unbounded":
+        reason = result["reader"].attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        assert "unknown write reach from manual operation inline statement" in reason
+    if manual_op == "aliased":
+        reason = result["reader"].attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        assert "manual operation tensor.write may write the cached storage" in reason
+
+
+@pytest.mark.parametrize("case", ["reshape", "unordered-alias"])
+@pytest.mark.parametrize("mixed", [False, True], ids=["direct", "permuted-mixed"])
+def test_cached_read_checks_the_substituted_native_write(case, mixed):
+    placed = _placed_manual_submits(case, mixed=mixed)
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    assert result["reader"].attrs[PYPTO_AUTOSYNC_ATTR] is (case == "reshape"), result["reader"].attrs
+    if case == "unordered-alias":
+        reason = result["reader"].attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        assert f"potential unordered write from {'grid' if mixed else 'writer'} formal" in reason
+        assert "writer operation buffer.store" in reason
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("manual", [False, True])
+def test_hidden_native_write_cannot_be_bounded_by_the_dispatch_abi(mixed, manual):
+    placed = _placed_manual_submits("fresh", mixed=mixed, manual=manual)
+    writer = placed["writer"]
+    assert isinstance(writer.body, ir.SeqStmts)
+    inline = ir.InlineStmt("hidden_write()", ir.InlineLanguage.Python, writer.span)
+    hidden = clone(writer, body=ir.SeqStmts([inline, *writer.body.stmts], writer.span))
+    changed = ir.Program(
+        [hidden if fn.name == writer.name else fn for fn in placed.functions.values()],
+        placed.name,
+        placed.span,
+    )
+    with _context(False):
+        result = passes.realize_sync()(changed)
+    reason = result["reader"].attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+    assert not result["reader"].attrs[PYPTO_AUTOSYNC_ATTR]
+    assert f"unknown write reach from {'grid' if mixed else 'writer'}" in reason
+    assert "writer operation inline statement" in reason
+
+
+@pytest.mark.parametrize("case", ["fresh", "unordered-alias"])
+def test_repeated_dispatches_require_separation_across_visits(case):
+    # The two first-iteration sites are lexically ordered. In later visits a
+    # writer can overtake an earlier INPUT reader unless their roots separate.
+    placed = _placed_manual_submits(case, manual=False, repeated=True)
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    assert result["reader"].attrs[PYPTO_AUTOSYNC_ATTR] is (case == "fresh"), result["reader"].attrs
+
+
+def test_duplicate_wrapper_actuals_keep_the_written_root():
+    placed = _placed_manual_submits("duplicate", mixed=True)
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    reason = result["reader"].attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+    assert not result["reader"].attrs[PYPTO_AUTOSYNC_ATTR]
+    assert "potential unordered write from grid formal" in reason
+    assert "writer operation buffer.store" in reason
+
+
+@pytest.mark.parametrize("case", ["fresh", "unordered-alias"])
+def test_buffer_store_through_a_leaf_reshape_keeps_its_declaration_root(case):
+    placed = _placed_manual_submits(case, mixed=True)
+    writer = placed["writer"]
+    span = writer.span
+    dest = writer.params[-1]
+    shape = ir.MakeTuple([ir.ConstInt(n, ir.DataType.INDEX, span) for n in (8, 32)], span)
+    packed_type = ir.TensorType(shape.elements, dest.type.dtype)
+    packed = ir.Var("packed_view", packed_type, span)
+    restored = ir.Var("restored_view", dest.type, span)
+    reshape = ir.get_op("tensor.reshape")
+    build_views = [
+        ir.AssignStmt(packed, ir.Call(reshape, [dest, shape], packed_type, span), span),
+        ir.AssignStmt(
+            restored, ir.Call(reshape, [packed, ir.MakeTuple(dest.type.shape, span)], dest.type, span), span
+        ),
+    ]
+
+    class StoreThroughView(ir.IRMutator):
+        def visit_call(self, call):
+            if call.op.name == "buffer.store":
+                assert call.args[-1].name_hint == dest.name_hint
+                return ir.Call(
+                    call.op, [*call.args[:-1], restored], call.kwargs, call.attrs, call.type, call.span
+                )
+            return super().visit_call(call)
+
+    # Test launch evidence at the public placed-Buffer pass boundary, where
+    # the two shape descriptors have not been folded into the writer ABI.
+    assert isinstance(writer.body, ir.SeqStmts)
+    rewritten = StoreThroughView().visit_stmt(writer.body)
+    through_view = clone(writer, body=ir.SeqStmts([*build_views, *rewritten.stmts], span))
+    program = ir.Program(
+        [
+            through_view if function.name == writer.name else function
+            for function in placed.functions.values()
+        ],
+        placed.name,
+        placed.span,
+    )
+    with _context(False):
+        result = passes.realize_sync()(program)
+    assert result["reader"].attrs[PYPTO_AUTOSYNC_ATTR] is (case == "fresh"), result["reader"].attrs
+    if case == "unordered-alias":
+        reason = result["reader"].attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        assert "potential unordered write from grid formal" in reason
+        assert "writer operation buffer.store" in reason
+
+
+def _occurrence_result(body, *, runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, check_codegen=False):
+    placed = _placed_manual_submits("unordered-alias", body=body)
+    with _context(False, runtime=runtime):
+        result = passes.realize_sync()(placed)
+    ir.assert_structural_equal(placed["main"].body, result["main"].body, enable_auto_mapping=True)
+    if check_codegen:
+        assert ".set_dependencies(" in codegen.generate_orchestration(result, result["main"]).code
+    return result["reader"].attrs
+
+
+@pytest.mark.parametrize("relay", [False, True], ids=["direct", "relay"])
+@pytest.mark.parametrize("early", [False, True], ids=["ready", "early"])
+def test_cached_task_predecessor_requires_pickup_after_writeback(relay, early):
+    attr = ", allow_early_resolve=True" if early else ""
+    dep = "barrier" if relay else "writer_id"
+    relay_stmt = "barrier = pl.system.task_dummy(deps=[writer_id])" if relay else "pass"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            written, writer_id = pl.submit(self.writer, a, table{attr})
+            {relay_stmt}
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[{dep}])
+    """)
+    # The runtime dummy has no early dispatch to a core and cannot complete
+    # before its own fanin. The final read is therefore safe after that relay.
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (relay or not early), attrs
+    if early and not relay:
+        assert "PIPE_S cache visibility" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize("early_writer", [False, True])
+@pytest.mark.parametrize("early_relay", [False, True])
+def test_transitive_execution_order_alone_does_not_prove_cache_visibility(early_writer, early_relay):
+    source_hint = ", allow_early_resolve=True" if early_writer else ""
+    early = ", allow_early_resolve=True" if early_relay else ""
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            spare = pl.create_tensor([16, 16], pl.FP32)
+            written, writer_id = pl.submit(self.writer, a, table{source_hint})
+            relayed, relay_id = pl.submit(self.writer, a, spare, deps=[writer_id]{early})
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[relay_id])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (not (early_writer and early_relay)), attrs
+    if early_writer and early_relay:
+        assert "PIPE_S cache visibility" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize("relay_edge", [False, True])
+@pytest.mark.parametrize("writes_first", [False, True])
+def test_cached_task_transitive_order_in_both_directions(relay_edge, writes_first):
+    write = "written, writer_id = pl.submit(self.writer, a, table"
+    read = "result, reader_id = pl.submit(self.reader, a, b, table, out"
+    source, sink = (write, read) if writes_first else (read, write)
+    source_id = "writer_id" if writes_first else "reader_id"
+    deps = f"[{source_id}]" if relay_edge else "[]"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            {source})
+            barrier = pl.system.task_dummy(deps={deps})
+            {sink}, deps=[barrier])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is relay_edge, attrs
+
+
+@pytest.mark.parametrize(
+    ("mutation", "owned"),
+    [
+        ("", True),
+        ("slots[0] = pl.system.task_invalid()", False),
+        ("slots[0] = unrelated_id", False),
+        ("slots[1] = pl.system.task_invalid()", True),
+        ("slots[trips] = pl.system.task_invalid()", False),
+    ],
+)
+def test_scoped_task_array_overwrite_kills_old_wait_evidence(mutation, owned):
+    body = f"""
+        slots = pl.array.create(2, pl.TASK_ID)
+        with pl.manual_scope():
+            written, writer_id = pl.submit(self.writer, a, table)
+            slots[0] = writer_id
+        with pl.manual_scope():
+            unrelated_id = pl.system.task_dummy(deps=[])
+            {mutation or "pass"}
+            depends = slots[0]
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[depends])
+    """
+    attrs = _occurrence_result(body, check_codegen=owned)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is owned, attrs
+
+
+@pytest.mark.parametrize("drop_wait", [False, True])
+def test_cached_read_meets_task_id_bindings_at_branch_join(drop_wait):
+    other = "pl.system.task_invalid()" if drop_wait else "writer_id"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            slots = pl.array.create(1, pl.TASK_ID)
+            written, writer_id = pl.submit(self.writer, a, table)
+            if use_writer:
+                slots[0] = writer_id
+            else:
+                slots[0] = {other}
+            depends = slots[0]
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[depends])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (not drop_wait), attrs
+
+
+@pytest.mark.parametrize("trips", ["1", "2", "trips"], ids=["one", "finite", "symbolic"])
+@pytest.mark.parametrize("backedge", [False, True], ids=["broken", "ordered"])
+def test_cached_read_checks_first_recurring_and_skipped_loop_visits(trips, backedge):
+    writer_deps = "[prior]" if backedge else "[]"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            seed = pl.system.task_invalid()
+            for i, (prior,) in pl.range({trips}, init_values=(seed,)):
+                written, writer_id = pl.submit(self.writer, a, table, deps={writer_deps})
+                result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[writer_id])
+                last = pl.yield_(reader_id)
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (backedge or trips == "1"), attrs
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_cached_read_checks_producer_bypassed_before_loop_exit(skip):
+    store = "if use_writer:\n                    slots[0] = writer_id" if skip else "slots[0] = writer_id"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            slots = pl.array.create(1, pl.TASK_ID)
+            for i in pl.range(1):
+                written, writer_id = pl.submit(self.writer, a, table)
+                {store}
+            depends = slots[0]
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[depends])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (not skip), attrs
+
+
+def test_exit_reader_accepts_a_skipped_writer_when_no_write_occurred():
+    attrs = _occurrence_result("""
+        with pl.manual_scope():
+            slots = pl.array.create(1, pl.TASK_ID)
+            for i in pl.range(1):
+                if use_writer:
+                    written, writer_id = pl.submit(self.writer, a, table)
+                    slots[0] = writer_id
+            depends = slots[0]
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[depends])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR], attrs
+
+
+@pytest.mark.parametrize("in_loop", [False, True])
+def test_fresh_allocation_each_visit_removes_only_cross_visit_conflicts(in_loop):
+    setup = "table_local = pl.create_tensor([16, 16], pl.FP32)"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            {setup if not in_loop else "pass"}
+            for i in pl.range(2):
+                {setup if in_loop else "pass"}
+                written, writer_id = pl.submit(self.writer, a, table_local)
+                result, reader_id = pl.submit(self.reader, a, b, table_local, out, deps=[writer_id])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is in_loop, attrs
+
+
+@pytest.mark.parametrize(
+    ("bounds", "owned"),
+    [("0", True), ("1", False), ("-9223372036854775807, 9223372036854775805, 7", False)],
+    ids=["zero", "one", "full-width-ceil"],
+)
+def test_writer_in_empty_loop_never_conflicts_with_exit_reader(bounds, owned):
+    # The full-width ceil overflows in (span + step - 1) / step. It must
+    # retain the writer, just as the regular one-visit loop does.
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            for i in pl.range({bounds}):
+                written, writer_id = pl.submit(self.writer, a, table)
+            result, reader_id = pl.submit(self.reader, a, b, table, out)
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is owned, attrs
+
+
+@pytest.mark.parametrize("backedge", [False, True])
+def test_exit_reader_uses_final_loop_carried_task_id(backedge):
+    deps = "[prior]" if backedge else "[]"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            seed = pl.system.task_invalid()
+            for i, (prior,) in pl.range(trips, init_values=(seed,)):
+                written, writer_id = pl.submit(self.writer, a, table, deps={deps})
+                last = pl.yield_(writer_id)
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[last])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is backedge, attrs
+
+
+@pytest.mark.parametrize("other_arm", [False, True])
+def test_synchronous_gm_writer_can_only_conflict_on_coexecuting_arm(other_arm):
+    scalar_write = "pl.tensor.write(table, [0, 0], 1.0)"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            if use_writer:
+                {scalar_write if not other_arm else "pass"}
+                result, reader_id = pl.submit(self.reader, a, b, table, out)
+            else:
+                {scalar_write if other_arm else "pass"}
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is other_arm, attrs
+
+
+def test_cached_read_meets_task_order_across_conflicting_callers():
+    ordered = _placed_manual_submits("write-before-read")
+    unordered = _placed_manual_submits("unordered-alias")
+    other = unordered["main"]
+    second = clone(other, name="other_main")
+    placed = ir.Program(
+        [ordered["writer"], ordered["reader"], ordered["main"], second], ordered.name, ordered.span
+    )
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    attrs = result["reader"].attrs
+    assert not attrs[PYPTO_AUTOSYNC_ATTR]
+    assert "other_main" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+def test_authored_predecessor_needs_selected_runtime_cache_contract():
+    attrs = _occurrence_result(
+        """
+        with pl.manual_scope():
+            written, writer_id = pl.submit(self.writer, a, table)
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[writer_id])
+        """,
+        runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
+    )
+    assert not attrs[PYPTO_AUTOSYNC_ATTR]
+    assert "earlier writer" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+def test_task_id_read_snapshots_the_slot_before_a_later_store():
+    attrs = _occurrence_result("""
+        with pl.manual_scope():
+            slots = pl.array.create(1, pl.TASK_ID)
+            written, writer_id = pl.submit(self.writer, a, table)
+            slots[0] = writer_id
+            saved = slots[0]
+            slots[0] = pl.system.task_invalid()
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[saved])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR], attrs
+
+
+@pytest.mark.parametrize("loop", ["range", "parallel"])
+@pytest.mark.parametrize("carry", [False, True], ids=["outer-array", "array-iter-arg"])
+def test_task_array_carries_prove_indexed_cross_visit_edges(loop, carry):
+    iteration = f"i, (slot_ids,) in pl.{loop}(2, init_values=(slots,))" if carry else f"i in pl.{loop}(2)"
+    array = "slot_ids" if carry else "slots"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            for {iteration}:
+                previous = {array}[1 - i]
+                written, writer_id = pl.submit(self.writer, a, table, deps=[previous])
+                result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[writer_id])
+                {"slot_ids[i] = reader_id" if carry else "pl.array.update_element(slots, i, reader_id)"}
+                {"last = pl.yield_(slot_ids)" if carry else "pass"}
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (loop == "range"), attrs
+    if loop == "parallel":
+        reason = "collection" if carry else "array update"
+        assert f"unsupported parallel task-ID {reason}" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize("builtin", ["read", "tensor-write", "implicit-write"])
+def test_automatic_scope_inventory_requires_a_known_builtin_effect(builtin):
+    placed = _placed_manual_submits("fresh", manual=False, manual_op="read-only")
+    if builtin != "read":
+        main = placed["main"]
+        operand = [main.params[2]] if builtin == "tensor-write" else []
+        call = ir.Call(
+            ir.Op("system.unqualified_effect"), operand, ir.ScalarType(ir.DataType.INT32), main.span
+        )
+        body = ir.RuntimeScopeStmt(
+            manual=False,
+            body=ir.SeqStmts([ir.EvalStmt(call, main.span), main.body], main.span),
+            span=main.span,
+        )
+        placed = ir.Program(
+            [placed["writer"], placed["reader"], clone(main, body=body)], placed.name, placed.span
+        )
+    with _context(False):
+        result = passes.realize_sync()(placed)
+    attrs = result["reader"].attrs
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (builtin == "read"), attrs
+    if builtin != "read":
+        assert (
+            "unknown write reach from caller operation system.unqualified_effect"
+            in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        )
 
 
 if __name__ == "__main__":

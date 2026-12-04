@@ -282,6 +282,10 @@ class SyncFootprintResolver {
 
   std::optional<backend::BufferSyncByteWindow> ByteHull(const ExprPtr& expr) const;
   std::optional<backend::BufferSyncByteWindow> ExactFullWindow(const ExprPtr& expr) const;
+  // The qualified single-row ND TINSERT block-copy footprint. Callers must
+  // first qualify native transfer placement for both operands.
+  std::optional<backend::BufferSyncByteWindow> ExactVecInsertRowWindow(
+      const backend::BufferSyncOperation& operation, size_t argument) const;
   void RequireVecTransferPlacement(const backend::BufferSyncOperation& operation) const;
   void RequireWorkspaceSeparation(const backend::BufferSyncOperation& operation) const;
 

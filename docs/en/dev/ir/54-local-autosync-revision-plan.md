@@ -1,8 +1,24 @@
 # Local AutoSync revision plan
 
-**Proposed against `4af86c21b`.** Make the precision of a local demand proof depend on the effects and control of its region. The same computation should be able to use that proof inside an ordinary leaf, a loop or an endpoint of an authored mixed unit. Keep the draft’s completion-to-issue relation as the reference when measuring both extra ordering and guard cost. This implements the proposed parent–child interface incrementally. A serialized, target-qualified resource plan for mechanical lowering is a later RFC milestone. [Architecture and draft correspondence](53-local-autosync-architecture.md)
+**Current baseline:** `394204741`. The [implementation plan and acceptance tests](55-local-autosync-implementation-plan.md) govern the next five changes. Earlier sequences below record the reasoning and delivered increments. The [architecture](53-local-autosync-architecture.md) defines the endpoint-local synchronization contract.
 
-## Next implementation sequence at `57c973de6`
+| Order | General compiler change | Gate for advancing |
+| --- | --- | --- |
+| 1 | Summarize known, root-bounded and unknown-reach GM writes through views, mixed Groups and SPMD calls. Inventory manual operations and preserve tracking opt-outs on both sides. | Exercise reordered and aliased arguments, hidden effects, manual scopes and repeated visits. Replay frozen Qwen under both alias contracts and record the first unresolved effect. |
+| 2 | Establish stability between submission occurrences from existing dependencies, allocation origins and the selected target's scalar-cache visibility guarantees. | Trace prefill's block table versus K-cache. Mutating a required edge, reaching task ID or visibility guarantee must invalidate the corresponding proof. Audit both models at their original ABI. |
+| 3 | Share physical byte, visit and completion facts across parent and child regions. Require evidence for the local guarantee of every authored operation. | Replace the single-slot reader discovery template and migrate a mixed endpoint. Independently verify crossing demands and event consumption on loops with multiple slots, readers and skipped visits. |
+| 4 | Attribute outstanding same-pipe barriers to physical accesses, native protection or event reuse before changing demand. | Compare required and emitted relations at fixed payloads. Include overlapping Vec accesses, accumulator reinitialization, small accumulators and an intervening FIX read. |
+| 5 | Prepare loop phases from already-bound commands in regular and finite-Vec paths. Charge loop expansion against per-loop and remaining leaf budgets. | Verify executed command tapes on original visits, then compare dynamic guard work, compile time, native text and paired device latency. Evaluate a serializing boundary drain separately. |
+
+The frozen may-alias baseline owns 26/32 prefill leaves (25 exact routes) and 32/34 decode leaves (32 exact routes). Count ownership by both leaf and compilation unit, and qualify exactness at crossings. Programmer-authored cross-core communication and distributed task dependencies retain their original semantics. A common serialized physical resource plan remains a later milestone.
+
+**Gates 1 and 2 accepted.** The compiler now composes declaration-relative writes through views, Group endpoints and SPMD wrappers. The original may-alias Qwen builds retain 26/32 prefill and 32/34 decode ownership with identical native C++ across all units. The controlled disjoint build reaches 34/34 decode and 30/32 prefill. The remaining partial-plan pair needs an occurrence-specific proof for a shared work-order tensor. Gate 2 now checks those occurrences against the authored task graph and the target's cache-visibility contract. Its acceptance run retained these ownership counts and matched every Gate 1 native C++ unit. [Occurrence proof and model evidence](55-local-autosync-implementation-plan.md#gate-2-acceptance-result) [Acceptance results](55-local-autosync-implementation-plan.md#gate-1-acceptance-result)
+
+**Gate 3 accepted.** The ordinary repeated-reader path and mixed-endpoint release path now share a region byte query. On the held-out two-slot nest, aliasing a partial overwrite changes which handoff the compiler can use. The Gate 2 Qwen units retain their compiled code and ownership. [Region composition and acceptance evidence](55-local-autosync-implementation-plan.md#gate-3-implementation-and-verification)
+
+**Gate 4 accepted.** Individual barrier removals exposed physical conflicts at all 41 audited prefill M/V barrier sites. The shared Vec row-insert footprint removes a separate false dependency on untouched bytes. Qwen ownership, selected routes and native C++ match Gate 3 under both GM policies. [Barrier attribution and acceptance results](55-local-autosync-implementation-plan.md#gate-4-implementation-and-verification)
+
+## Earlier implementation sequence at `57c973de6`
 
 **Scope.** AutoSync owns instruction ordering among the pipes of one AIC or one AIV endpoint. For example, an authored FIFO pop can overwrite a local receive slot. AutoSync must finish the previous local reader before that overwrite. The programmer owns the matching remote push, the communication protocol and progress. An authored operation can supply a local completion fact only when its selected implementation guarantees it. A mixed PTOAS compilation unit needs one downstream insertion setting, so both endpoint plans must qualify before disabling insertion. This decision certifies local plans. A HOST or CHIP wrapper can supply facts about local kernel arguments. Task dependencies, collective ordering and distributed synchronization belong to their respective programming and runtime contracts.
 
@@ -25,11 +41,11 @@ The ordinary and mixed planners share byte-boundary queries for the migrated nes
 
 Final encoding checks the emitted command schedule after binding IDs. Ordered comparisons of signed floor division by a positive literal can become comparisons against a scaled constant when the threshold fits the original type. The rewrite preserves the original evaluation cut. Recoloring continues to require a separate consumption proof.
 
-The GM footprint extends to qualified A2/A3 FP32 accumulator stores that write full packed rows. The finite peer planner uses relative row coordinates only when all accesses in the alias class have the same original descriptor and a proved disjoint stripe per work iteration. Unsupported layouts, recurrent offsets and unknown alias classes keep the conservative access model. Cached scalar reads still require invocation-wide stability. The compiler withholds that proof when potentially aliasing writes are ordered only by task IDs carried through arrays in repeated scopes.
+The GM footprint extends to qualified A2/A3 FP32 accumulator stores that write full packed rows. The finite peer planner uses relative row coordinates only when all accesses in the alias class have the same original descriptor and a proved disjoint stripe per work iteration. Unsupported layouts, recurrent offsets and unknown alias classes keep the conservative access model. Cached scalar reads still require invocation-wide stability. For task IDs carried through arrays in repeated scopes, the compiler checks which submission each array entry can reach, including overwrites and skipped visits. A potentially aliasing predecessor write also requires a target-qualified visibility guarantee before the reader picks up its task.
 
 In the caller-separated Qwen prefill witness, the row proof removed four FIX barrier sites and 640 surplus completion-to-issue pairs across 24 workers. The overlapping-store control retained the barrier and all 128 required write orders. Both schedules preserved native payloads and consuming-event matches.
 
-## Implementation order after the stack review
+## Historical implementation order after the stack review
 
 The numbered stages below describe the region migration. Schedule the following work across those stages, with an independent review and regression gate per change. Review numbers refer to the December 3 stack audit.
 

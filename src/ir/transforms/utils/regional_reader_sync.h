@@ -49,6 +49,7 @@ struct RegionalReaderBoundary {
 RegionalReaderBoundary QueryRegionalReaderBoundary(const FunctionPtr& owner,
                                                    const std::vector<ConservativeSyncSite>& sites,
                                                    const std::vector<ConservativeStorageDomain>& domains,
+                                                   const std::string& target,
                                                    const ImportedLocalSync* imported = nullptr);
 FunctionPtr ExportRegionalReaderBoundary(const FunctionPtr& logical, const RegionalReaderBoundary& boundary);
 

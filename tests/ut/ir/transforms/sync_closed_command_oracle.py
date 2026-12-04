@@ -40,6 +40,16 @@ LOCAL_BARRIER_PIPES = {
 }
 
 
+def without_local_barriers(function, pipe):
+    class RemoveBarrier(ir.IRMutator):
+        def visit_eval_stmt(self, op):
+            if isinstance(op.expr, ir.Call) and LOCAL_BARRIER_PIPES.get(op.expr.op.name) == pipe:
+                return ir.SeqStmts([], op.span)
+            return op
+
+    return RemoveBarrier().visit_function(function)
+
+
 class ClosedCommands:
     max_loop_visits = 32
 
@@ -292,6 +302,17 @@ class ClosedCommands:
             signature = name, self.signature(args[0]), coordinates
             if name == opname("buffer.write"):
                 signature += (value(args[2], env),)
+        elif name == opname("buffer.insert") and args[0].type.memory_space == ir.MemorySpace.Vec:
+            # Qualified ND TINSERT copies the static valid source rectangle.
+            # Whole blocks use a DMA burst and the tail masks inactive lanes.
+            rows, cols = args[0].type.valid_shape
+            assert rows > 0 and cols > 0
+            row, col = (value(arg, env) for arg in args[1:3])
+            rect = row, col, rows, cols
+            pipe = ir.PipeType.V
+            reads = self.bytes(args[0], (0, 0, rows, cols))
+            writes = self.bytes(args[3], rect)
+            signature = name, self.signature(args[0]), rect, self.signature(args[3])
         elif name in (opname("buffer.copy"), opname("buffer.extract")):
             target = 3 if name == opname("buffer.extract") else 1
             rect = None
@@ -620,6 +641,19 @@ class ClosedCommands:
         return order
 
 
+def assert_payload_hazards(payloads, order, protected=()):
+    """Check demanded storage relations from the original byte effects."""
+    for i, (_, _, reads, writes) in enumerate(payloads):
+        for j in range(i):
+            _, _, earlier_reads, earlier_writes = payloads[j]
+            if (earlier_writes & (reads | writes) or earlier_reads & writes) and (j, i) not in protected:
+                assert (("payload", j, "C"), ("payload", i, "I")) in order, (
+                    "unordered physical-byte conflict",
+                    j,
+                    i,
+                )
+
+
 def check_closed_commands(
     logical,
     physical,
@@ -652,13 +686,5 @@ def check_closed_commands(
         assert original.payloads == before.payloads, "changed original Cube payload geometry"
         protected = protected_accumulator_pairs(hardware_source, original.calls)
     if check_hazards:
-        for i, (_, _, reads, writes) in enumerate(before.payloads):
-            for j in range(i):
-                _, _, earlier_reads, earlier_writes = before.payloads[j]
-                if (earlier_writes & (reads | writes) or earlier_reads & writes) and (j, i) not in protected:
-                    assert (("payload", j, "C"), ("payload", i, "I")) in actual, (
-                        "unordered physical-byte conflict",
-                        j,
-                        i,
-                    )
+        assert_payload_hazards(before.payloads, actual, protected)
     return before, after

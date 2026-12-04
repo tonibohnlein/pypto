@@ -198,6 +198,17 @@ struct ConservativeRetainedReaderExit {
   bool acquires_destination;
 };
 
+// Original placed byte projection retained separately from dataflow's
+// merged storage domain. A hull bounds every visit; only a definite write
+// or a complete resolved slot can retire a previous boundary fact.
+struct ConservativeLocalByteEffect {
+  MemorySpace space;
+  PipeType pipe;
+  bool read, write;
+  std::optional<backend::BufferSyncByteWindow> possible, definite_write;
+  std::optional<IterationFiber> slot;
+};
+
 struct ConservativeSyncSite {
   StmtPtr cut;  // Original statement, immediately before its payload call.
   CallPtr operation;
@@ -224,6 +235,7 @@ struct ConservativeSyncSite {
   // Pairs guarded at the original payload cut, with each token scoped to its guard.
   std::vector<ConservativeGuardedService> guarded_services{};
   std::optional<ConservativeRetainedReaderExit> retained_reader_exit = std::nullopt;
+  std::vector<ConservativeLocalByteEffect> local_crossing_effects{};
 };
 
 // A static issue can be the first conflict on a reaching slot history.

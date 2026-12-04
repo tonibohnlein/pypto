@@ -15,6 +15,7 @@ from pypto import ir, passes, testing
 from .sync_closed_command_oracle import ClosedCommands
 from .test_autosync_switch import clone
 from .test_compact_sync_analysis import matrix_overlap_fixture
+from .test_exact_finite_scalar_scans import scan_program
 from .test_rotating_sync_analysis import rotating_fixture
 from .test_row_sync_analysis import row_fixture
 from .test_vec_sync_analysis import vec_fixture
@@ -242,3 +243,140 @@ def test_entry_candidate_keeps_its_lexical_guard():
     for cut in report["first_conflicts"]:
         assert cut["in_repeated_frame"]
         assert any(condition.same_as(guard) and taken for condition, taken in cut["guards_inner_first"])
+
+
+@pytest.mark.parametrize("address", [0, 3, 4, 95, 384])
+def test_finite_vec_exports_real_endpoints_for_each_byte(address):
+    function = scan_program().get_function("scan")
+    span = function.span
+    prefix = function.body.stmts[:4]
+    original = function.body.stmts[4]
+    zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+    src = prefix[1].var
+    coordinate = ir.MakeTuple([zero, zero], span)
+    reads = []
+    for name in ("first", "last"):
+        result = ir.Var(name, ir.ScalarType(ir.DataType.FP32), span)
+        operation = ir.Call(ir.get_op("buffer.read"), [src, coordinate], result.type, span)
+        reads.append(ir.AssignStmt(result, operation, span))
+    scope = ir.ForStmt(
+        original.loop_var,
+        zero,
+        ir.ConstInt(3, ir.DataType.INDEX, span),
+        original.step,
+        [],
+        ir.SeqStmts([*reads, ir.YieldStmt([], span)], span),
+        [],
+        span,
+    )
+    owner = clone(function, body=ir.SeqStmts([*prefix, scope, function.body.stmts[-1]], span))
+    # Each scalar read touches bytes [0,4), on three original visits. The
+    # first and last read have different lexical cuts and visit ordinals.
+    expected = {(ir.PipeType.S, False)} if address < 4 else set()
+    answer = testing.query_placed_region_bytes(owner, scope, ir.MemorySpace.Vec, address, 1, True)
+    finite = answer["finite_vec"]
+    assert finite["quality"] == "exact"
+    for label, cut, visit in (("first_conflicts", reads[0], 0), ("outstanding", reads[-1], 2)):
+        assert _keys(finite[label]) == expected
+        for port in finite[label]:
+            assert port["cut"].same_as(cut)
+            assert len(port["visits_outer_first"]) == 1
+            assert port["visits_outer_first"][0][0].same_as(scope.loop_var)
+            assert port["visits_outer_first"][0][1] == visit
+
+
+def test_structured_rotating_visits_identify_the_slot_that_was_read():
+    function = rotating_fixture(4, [(2, 1)], [("load", 0, 0), ("rmw", 0, 0), ("store", 0, 0)])
+    scope = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.ForStmt))
+    with passes.PassContext([], autosync_disjoint_gm=True):
+        for address, visits in [(0, {0, 2}), (128, {1, 3})]:
+            answer = testing.query_placed_region_bytes(function, scope, ir.MemorySpace.Vec, address, 1, True)[
+                "structured"
+            ]
+            assert answer["quality"] == "enclosure"
+            assert {use["visits_outer_first"][0][1] for use in answer["uses"]} == visits
+            assert _keys(answer["outstanding"]) >= {(ir.PipeType.MTE3, False)}
+            for visit in visits:
+                rmw = [
+                    use
+                    for use in answer["uses"]
+                    if use["pipe"] == ir.PipeType.V and use["visits_outer_first"][0][1] == visit
+                ]
+                assert {use["write"] for use in rmw} == {True, False}
+                assert rmw[0]["cut"].same_as(rmw[1]["cut"])
+
+
+def test_branch_join_keeps_shared_prefix_once_under_nested_unknown_guards():
+    function = vec_fixture(view="dense")
+    *body, store, terminal = function.body.stmts
+    span = function.span
+    flag = ir.Var("flag", ir.ScalarType(ir.DataType.BOOL), span)
+    nested = ir.SeqStmts([], span)
+    for _ in range(16):
+        nested = ir.IfStmt(flag, nested, None, [], span)
+    owner = ir.Function(
+        function.name,
+        [*zip(function.params, function.param_directions, strict=True), flag],
+        function.return_types,
+        ir.SeqStmts([*body, store, nested, terminal], span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    with passes.PassContext([], autosync_disjoint_gm=True):
+        answer = testing.query_placed_region_bytes(owner, None, ir.MemorySpace.Vec, 2048, 1, True)[
+            "structured"
+        ]
+    assert answer["quality"] == "enclosure"
+    readers = [port for port in answer["outstanding"] if port["pipe"] == ir.PipeType.MTE3]
+    assert len(readers) == 1
+    assert readers[0]["cut"].same_as(store)
+    with passes.PassContext([], autosync_disjoint_gm=True):
+        disjoint = testing.query_placed_region_bytes(owner, None, ir.MemorySpace.Vec, 4096, 1, True)[
+            "structured"
+        ]
+    assert disjoint["quality"] == "exact"
+    assert not disjoint["uses"]
+
+
+@pytest.mark.parametrize("operation", ["fill", "insert"])
+def test_structured_partial_write_retires_only_its_covered_bytes(operation):
+    original = vec_fixture()
+    span = original.span
+    definitions = original.body.stmts[:3]
+    root = definitions[0].var
+    load = original.body.stmts[3]
+    old_store = original.body.stmts[-2].expr
+    reader = ir.EvalStmt(ir.Call(old_store.op, [root, *old_store.args[1:]], old_store.type, span), span)
+    tile_type = ir.BufferType([1, 8], ir.DataType.FP32, ir.MemorySpace.Vec)
+    partial = ir.Var("upper_view" if operation == "fill" else "insert_source", tile_type, span)
+    address = ir.ConstInt(32 if operation == "fill" else 4096, ir.DataType.INDEX, span)
+    allocation = ir.AssignStmt(
+        partial,
+        ir.Call(ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), address], tile_type, span),
+        span,
+    )
+    if operation == "fill":
+        call = ir.Call(
+            ir.get_op("buffer.full"),
+            [ir.ConstFloat(1.0, ir.DataType.FP32, span), partial],
+            ir.VoidType(),
+            span,
+        )
+    else:
+        offsets = [ir.ConstInt(i, ir.DataType.INDEX, span) for i in (1, 0)]
+        call = ir.Call(ir.get_op("buffer.insert"), [partial, *offsets, root], ir.VoidType(), span)
+    overwrite = ir.EvalStmt(call, span)
+    body = ir.SeqStmts([*definitions, allocation, load, reader, overwrite, original.body.stmts[-1]], span)
+    fixture = clone(original, body=body)
+    oracle = ClosedCommands(fixture, {}, range(6))
+    oracle.run()
+    remaining = {address for _, address in oracle.payloads[-2][2] - oracle.payloads[-1][3]}
+    assert remaining == set(range(32))
+    with passes.PassContext([], autosync_disjoint_gm=True):
+        boundary = testing.query_placed_region_bytes(fixture, None, ir.MemorySpace.Vec, 0, 64, True)[
+            "structured"
+        ]
+    assert boundary["quality"] == "enclosure"
+    fragments = [port["byte_range"] for port in boundary["outstanding"] if port["cut"].same_as(reader)]
+    assert {byte for first, last in fragments for byte in range(first, last)} == remaining

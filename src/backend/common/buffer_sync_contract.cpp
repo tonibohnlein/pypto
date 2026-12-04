@@ -81,7 +81,8 @@ const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::s
   // manual A2/A3 hard MIX SYNCALL also executes pipe_barrier(PIPE_ALL) on
   // both endpoints before the cross-core rendezvous (a2a3/SyncAll.hpp).
   // Neither barrier consumes an outstanding flag or advances FIFO cursors.
-  static const LocalSyncExecutionContract contract{true, "system.bar_all", true, true, true, true};
+  static const LocalSyncExecutionContract contract{true, "system.bar_all",   true, true, true,
+                                                   true, IsA2A3LocalSyncPipe};
   return contract;
 }
 

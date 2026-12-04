@@ -28,6 +28,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
@@ -463,33 +464,14 @@ bool HasService(const ConservativeSyncSite& site, PipeType source) {
 }
 
 struct ReleaseContribution {
-  bool conflicting = false;
   bool releases_reader = false;
 };
-
-ReleaseContribution ContributesToRelease(const ConservativeSyncSite& producer,
-                                         const ConservativeAccessSet& consumers) {
-  ReleaseContribution result;
-  for (const auto& [space, pipe, write, domain] : producer.effects) {
-    (void)pipe;
-    for (const auto& [target_space, target_pipe, target_write, target_domain] : consumers) {
-      (void)target_pipe;
-      if (space != target_space || (!write && !target_write) ||
-          (domain != 0 && target_domain != 0 && domain != target_domain)) {
-        continue;
-      }
-      result.conflicting = true;
-      result.releases_reader |= !write && target_write && space != MemorySpace::DDR;
-    }
-  }
-  return result;
-}
 
 class ReaderReleases final : public IRVisitor {
  public:
   ReaderReleases(const ConservativeSyncAnalysis& analysis, const ImportedLocalSync& imported,
                  const std::string& target)
-      : imported_(imported), target_(target) {
+      : imported_(imported), target_(target), domains_(IndexRegionStorageDomains(analysis.StorageDomains())) {
     for (const auto& site : analysis.Sites()) {
       sites_.emplace(site.cut.get(), &site);
     }
@@ -553,17 +535,52 @@ class ReaderReleases final : public IRVisitor {
     return effects;
   }
 
-  static std::optional<EarlierReaderRelease> Find(const Sites& window, size_t consumer, PipeType source) {
+  std::optional<std::map<const Stmt*, ReleaseContribution>> QueryUses(
+      const Sites& window, size_t begin, size_t end, const ConservativeAccessSet& targets) const {
+    std::vector<StmtPtr> cuts;
+    for (size_t i = begin; i < end; ++i) {
+      cuts.push_back(window[i]->cut);
+    }
+    const auto& owner = imported_.owner;
+    const auto region = SeqStmts::Flatten(std::move(cuts), window[end]->cut->span_);
+    std::map<const Stmt*, ReleaseContribution> uses;
+    for (const auto& key : targets) {
+      const auto access = ConservativeRegionAccess(owner.get(), key, domains_);
+      const auto boundary =
+          QueryStructuredRegionBytes(owner, region, sites_, domains_, access, target_, &imported_);
+      if (boundary.quality == RegionBoundaryQuality::Unknown) {
+        return std::nullopt;
+      }
+      for (const auto& fact : boundary.uses) {
+        if (!(access.write || fact.access.write)) {
+          continue;
+        }
+        auto& contribution = uses[fact.cut.get()];
+        contribution.releases_reader |= fact.overlap != RegionOverlap::Unknown && !fact.access.write &&
+                                        access.write && access.space != MemorySpace::DDR;
+      }
+    }
+    return uses;
+  }
+
+  std::optional<EarlierReaderRelease> Find(const Sites& window, size_t consumer, PipeType source) const {
+    if (!consumer) {
+      return std::nullopt;
+    }
     const auto targets = Consumers(window, consumer, source);
     const auto begin = consumer - std::min(consumer, kMaxPayloads);
+    const auto uses = QueryUses(window, begin, consumer, targets);
+    if (!uses) {
+      return std::nullopt;
+    }
     EarlierPeerPrefix proof{window[consumer]->cut.get(), source, {}};
     bool displaced_source = false;
     for (size_t at = consumer; at > begin;) {
       const auto& site = *window[--at];
       if (site.pipe == source) {
-        const auto contribution = ContributesToRelease(site, targets);
-        if (contribution.conflicting) {
-          if (contribution.releases_reader && displaced_source) {
+        const auto contribution = uses->find(site.cut.get());
+        if (contribution != uses->end()) {
+          if (contribution->second.releases_reader && displaced_source) {
             proof.reader_record = site.cut.get();
             return EarlierReaderRelease{site.cut.get(), std::move(proof)};
           }
@@ -596,7 +613,8 @@ class ReaderReleases final : public IRVisitor {
 
   const ImportedLocalSync& imported_;
   const std::string& target_;
-  std::unordered_map<const Stmt*, const ConservativeSyncSite*> sites_;
+  RegionStorageDomains domains_;
+  RegionSiteIndex sites_;
   std::vector<EarlierReaderRelease> releases_;
 };
 
