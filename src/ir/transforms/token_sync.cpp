@@ -404,9 +404,9 @@ class OrdinarySyncDriver {
  public:
   OrdinarySyncDriver(const PassContext& context, OrdinarySyncEvidence evidence, bool bind_physical,
                      bool require_whole_module, std::optional<std::vector<int>> eligible_ids,
-                     const sync::SyncNativeReservations& native_reservations = {},
-                     bool exact_region = false,
-                     std::optional<bool> audit_regional_workspace = std::nullopt)
+                     const sync::SyncNativeReservations& native_reservations = {}, bool exact_region = false,
+                     std::optional<bool> audit_regional_workspace = std::nullopt,
+                     const sync::SyncSchedulePolicy* audit_schedule = nullptr)
       : context_(context),
         evidence_(evidence),
         target_(context.GetBackendHandler()->GetPtoTargetArch()),
@@ -416,7 +416,8 @@ class OrdinarySyncDriver {
         eligible_ids_(std::move(eligible_ids)),
         native_reservations_(native_reservations),
         exact_region_(exact_region),
-        audit_regional_workspace_(audit_regional_workspace) {}
+        audit_regional_workspace_(audit_regional_workspace),
+        audit_schedule_(audit_schedule) {}
 
   OrdinarySyncReport Run(const FunctionPtr& original, const sync::GmAliasPartition* local_gm = nullptr) {
     const auto owner = ElideDominatedValidityGuards(original);
@@ -782,13 +783,19 @@ class OrdinarySyncDriver {
     try {
       physical = sync::LowerLogicalSync(
           optimized, target_, eligible_ids_, evidence_.parameters, evidence_.blocks,
-          sync::physical::LocalSyncSchedulePolicy(), policy, evidence_.launch_count, native_reservations_,
+          audit_schedule_ ? *audit_schedule_ : sync::physical::LocalSyncSchedulePolicy(), policy,
+          evidence_.launch_count, native_reservations_,
           /*dry_run_only=*/false, /*complete_invocation=*/true, false, &gm_partition_);
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
       return false;
     }
-    return ClaimOwnership(attempt, optimized, *physical);
+    const bool owned = ClaimOwnership(attempt, optimized, *physical);
+    if (owned && audit_schedule_ && !physical->physical_cases.empty()) {
+      report_.schedule_receipt =
+          std::make_unique<sync::PhysicalSyncRealization>(std::move(physical->physical_cases.front()));
+    }
+    return owned;
   }
 
   bool ClaimOwnership(OrdinarySyncAttempt& attempt, const FunctionPtr& optimized,
@@ -825,6 +832,7 @@ class OrdinarySyncDriver {
   sync::SyncNativeReservations native_reservations_;
   bool exact_region_;
   const std::optional<bool> audit_regional_workspace_;
+  const sync::SyncSchedulePolicy* audit_schedule_;
   sync::GmAliasPartition gm_partition_;
   OrdinarySyncReport report_;
   bool workspace_ = false;
@@ -833,12 +841,13 @@ class OrdinarySyncDriver {
 }  // namespace
 
 OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::string& function_name,
-                                     bool bind_physical,
-                                     const std::optional<std::vector<int>>& eligible_ids,
-                                     std::optional<bool> regional_prefixes_with_workspace) {
+                                     bool bind_physical, const std::optional<std::vector<int>>& eligible_ids,
+                                     std::optional<bool> regional_prefixes_with_workspace,
+                                     const sync::SyncSchedulePolicy* schedule_policy) {
   const auto* context = PassContext::Current();
   CHECK(context) << "Ordinary synchronization audit requires an active pass context";
   CHECK(program) << "Ordinary synchronization audit requires a program";
+  CHECK(!schedule_policy || bind_physical) << "Schedule comparison requires full physical binding";
   CHECK(!regional_prefixes_with_workspace || bind_physical)
       << "Regional-prefix comparison requires full physical binding";
   const auto function = program->GetFunction(function_name);
@@ -859,7 +868,8 @@ OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::strin
                                    FixedLaunchCount(invocation, function_name), gm,
                                    GmRowCoverage(invocation, function_name)};
   return OrdinarySyncDriver(*context, facts, bind_physical, false, eligible_ids, {}, false,
-                            regional_prefixes_with_workspace).Run(function);
+                            regional_prefixes_with_workspace, schedule_policy)
+      .Run(function);
 }
 
 std::vector<std::shared_ptr<const sync::NativeSyncChild>> PrepareNativeSyncChildren(

@@ -614,6 +614,10 @@ struct SyncSchedulePolicy {
   bool defer_payload_flag_folds = false;
   // Scalar cases must first share the original physical payload structure.
   bool defer_fixed_recolor = false;
+  // Experimental loop-phase limits. The experiment always also observes the
+  // production leaf ceilings, including when diagnostic limits are larger.
+  size_t max_loop_extra_payload_sites = 28;
+  size_t max_loop_extra_control_nodes = 2048;
 };
 struct SyncScheduleCandidateReceipt {
   std::string loop, mode, status, reason;
@@ -624,6 +628,8 @@ struct SyncScheduleCandidateReceipt {
   // this standalone candidate, before any certified parent-gap composition.
   std::vector<std::array<int64_t, 6>> model_cost;
   bool model_comparable = false, model_exact = false, selected = false;
+  // Payload sites, expanded control occurrences. Present for phase trials.
+  std::optional<std::array<size_t, 2>> loop_allowance, leaf_before, leaf_after;
 };
 // A parent-gap composition preserves ordered commands and can only shrink the
 // combined forest. Counts are guards, expression occurrences and statements.

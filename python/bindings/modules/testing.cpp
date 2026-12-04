@@ -885,6 +885,8 @@ nb::dict DescribeSchedulePolicy(const ir::sync::SyncSchedulePolicy& policy) {
   out["max_extra_control_nodes"] = policy.max_extra_control_nodes;
   out["no_clone"] = policy.no_clone;
   out["boundary_motion"] = policy.boundary_motion;
+  out["max_loop_extra_payload_sites"] = policy.max_loop_extra_payload_sites;
+  out["max_loop_extra_control_nodes"] = policy.max_loop_extra_control_nodes;
   return out;
 }
 nb::dict DescribeSchedule(const ir::sync::PhysicalSyncRealization& result) {
@@ -907,6 +909,9 @@ nb::dict DescribeSchedule(const ir::sync::PhysicalSyncRealization& result) {
     row["model_comparable"] = choice.model_comparable;
     row["model_exact"] = choice.model_exact;
     row["selected"] = choice.selected;
+    if (choice.loop_allowance) row["loop_allowance"] = nb::cast(*choice.loop_allowance);
+    if (choice.leaf_before) row["leaf_before"] = nb::cast(*choice.leaf_before);
+    if (choice.leaf_after) row["leaf_after"] = nb::cast(*choice.leaf_after);
     choices.append(row);
   }
   out["choices"] = choices;
@@ -1197,13 +1202,22 @@ void BindTesting(nb::module_& m) {
       .def(
           "__init__",
           [](ir::sync::SyncSchedulePolicy* self, std::string mode, size_t payloads, size_t controls,
-             bool no_clone, bool boundary_motion, bool keep_allocated_events) {
-            new (self) ir::sync::SyncSchedulePolicy{std::move(mode), payloads, controls, no_clone, boundary_motion,
-                                                   /*defer_payload_flag_folds=*/false, keep_allocated_events};
+             bool no_clone, bool boundary_motion, bool keep_allocated_events, size_t loop_payloads,
+             size_t loop_controls) {
+            new (self) ir::sync::SyncSchedulePolicy{std::move(mode),
+                                                    payloads,
+                                                    controls,
+                                                    no_clone,
+                                                    boundary_motion,
+                                                    /*defer_payload_flag_folds=*/false,
+                                                    keep_allocated_events,
+                                                    loop_payloads,
+                                                    loop_controls};
           },
           nb::arg("mode") = "auto", nb::arg("max_extra_payload_sites") = 4096,
           nb::arg("max_extra_control_nodes") = 65536, nb::arg("no_clone") = true,
-          nb::arg("boundary_motion") = true, nb::kw_only(), nb::arg("keep_allocated_events") = false);
+          nb::arg("boundary_motion") = true, nb::kw_only(), nb::arg("keep_allocated_events") = false,
+          nb::arg("max_loop_extra_payload_sites") = 28, nb::arg("max_loop_extra_control_nodes") = 2048);
 
   testing.def(
       "share_sync_command_guards",
@@ -1232,11 +1246,12 @@ void BindTesting(nb::module_& m) {
   testing.def(
       "verify_fixed_sync_encoding",
       [](const ir::FunctionPtr& incumbent, const ir::FunctionPtr& candidate,
-         const ir::sync::SyncParameterBounds& parameters) {
-        return ir::sync::physical::VerifyFixedScheduleEncoding(incumbent, candidate, "a2a3", parameters);
+         const ir::sync::SyncParameterBounds& parameters, bool allow_loop_phases) {
+        return ir::sync::physical::VerifyFixedScheduleEncoding(incumbent, candidate, "a2a3", parameters, {},
+                                                               {}, std::nullopt, allow_loop_phases);
       },
       nb::arg("incumbent"), nb::arg("candidate"), nb::kw_only(),
-      nb::arg("parameter_bounds") = ir::sync::SyncParameterBounds{},
+      nb::arg("parameter_bounds") = ir::sync::SyncParameterBounds{}, nb::arg("allow_loop_phases") = false,
       "Check the candidate's literal command stream against the certified original cuts");
   testing.def("retains_authored_peer_prefix", &ir::sync::RetainsAuthoredPeerPrefix, nb::arg("prefix"),
               nb::arg("body"), nb::arg("entry"), "Check SSA definitions at an original authored entry cut");
@@ -1953,9 +1968,9 @@ void BindTesting(nb::module_& m) {
       "audit_ordinary_sync",
       [](const ir::ProgramPtr& program, const std::string& function_name, bool bind_physical,
          const std::optional<std::vector<int>>& eligible_ids,
-         std::optional<bool> regional_prefixes_with_workspace) {
+         std::optional<bool> regional_prefixes_with_workspace, const ir::sync::SyncSchedulePolicy* policy) {
         const auto report = ir::pass::AuditOrdinarySync(program, function_name, bind_physical, eligible_ids,
-                                                       regional_prefixes_with_workspace);
+                                                        regional_prefixes_with_workspace, policy);
         nb::list attempts;
         for (const auto& attempt : report.attempts) {
           nb::dict row;
@@ -1997,11 +2012,13 @@ void BindTesting(nb::module_& m) {
         nb::dict result;
         result["function"] = report.function;
         result["attempts"] = attempts;
+        if (report.schedule_receipt) result["schedule"] = DescribeSchedule(*report.schedule_receipt);
         return result;
       },
       nb::arg("program"), nb::arg("function_name"), nb::kw_only(), nb::arg("bind_physical") = false,
       nb::arg("eligible_ids") = nb::none(), nb::arg("regional_prefixes_with_workspace") = nb::none(),
-      "Run the ordinary Buffer leaf driver with the current caller facts and an optional event palette");
+      nb::arg("schedule_policy") = nb::none(),
+      "Run the ordinary Buffer leaf driver with the current caller facts and optional physical policy");
   testing.def(
       "analyze_sync_invocation",
       [](const ir::FunctionPtr& function, bool disjoint_gm, const std::string& target,

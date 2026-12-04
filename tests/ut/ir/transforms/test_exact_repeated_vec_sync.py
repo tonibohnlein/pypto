@@ -180,6 +180,35 @@ def test_commands_and_exact_order_follow_active_visits_through_skipped_positions
         assert trace_control(emitted, empty, block=0).trace == [("system.bar_all", 0)]
 
 
+def test_shared_finite_scripts_replay_sparse_visits_and_exit_drains():
+    program = repeated_worker()
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        incumbent = testing.audit_ordinary_sync(
+            program,
+            "worker",
+            bind_physical=True,
+            schedule_policy=testing.SyncSchedulePolicy("guarded"),
+        )["function"]
+        trial = testing.audit_ordinary_sync(
+            program,
+            "worker",
+            bind_physical=True,
+            schedule_policy=testing.SyncSchedulePolicy("experimental_loop_phase", no_clone=False),
+        )
+    assert any(
+        row["selected"] and row["reason"] == "shared finite visit and exit scripts"
+        for row in trial["schedule"]["choices"]
+    ), trial["schedule"]
+    for worker in (0, 1):
+        for extent, first, second in ((0, 2, 10), (14, 2 + worker, 10 + worker), (14, 0, 1)):
+            for mode in (0, 1):
+                params = {1: extent, 2: first, 3: second, 4: mode}
+                assert (
+                    trace_control(incumbent, params, worker).trace
+                    == trace_control(trial["function"], params, worker).trace
+                )
+
+
 @pytest.mark.parametrize(
     ("variant", "diagnostic"),
     [

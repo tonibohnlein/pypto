@@ -105,7 +105,17 @@ std::vector<const Var*> PredicateInputs(const ExprPtr& predicate, PhysicalSyncRe
       variables.insert(variable.get());
       return;
     }
+    if (const auto carry = As<IterArg>(value)) {
+      // Finite visit selectors may use their live original active ordinal.
+      // The command scope still establishes where a carry is available.
+      variables.insert(carry.get());
+      return;
+    }
     if (As<ConstInt>(value) || As<ConstBool>(value)) return;
+    if (const auto inverted = As<Not>(value)) {
+      self(self, inverted->operand_);
+      return;
+    }
     const auto binary = As<BinaryExpr>(value);
     CHECK(binary && IsCommandCoordinateBinary(value))
         << "Command predicate is not a pure supported coordinate expression";
@@ -2187,7 +2197,10 @@ std::shared_ptr<const FrozenCommandForest> FreezeCommandForest(const ControlFore
 }
 
 std::vector<StmtPtr> MaterializeFrozenCommands(const ControlForest& forest, SyncTokenNames& names,
-                                               PhysicalSyncRealization& work, const RadixBoxGuard& scope) {
+                                               PhysicalSyncRealization& work, const RadixBoxGuard& scope,
+                                               bool share_scalar_bindings) {
+  if (!share_scalar_bindings)
+    return EmitFrozen(*ScalarBindingPlanner(work, false).Build(forest, scope), names, work);
   return EmitFrozen(*FreezeCommandForest(forest, work, scope), names, work);
 }
 

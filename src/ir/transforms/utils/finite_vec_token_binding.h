@@ -28,7 +28,7 @@ PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const st
                                               const std::optional<std::pair<int64_t, int64_t>>& blocks,
                                               const BindFlatVecTokens& allocate,
                                               const std::optional<std::vector<int>>& eligible,
-                                              bool optimize_boundaries);
+                                              bool optimize_boundaries, const SyncSchedulePolicy& policy);
 }  // namespace pypto::ir::sync
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_FINITE_VEC_TOKEN_BINDING_H_

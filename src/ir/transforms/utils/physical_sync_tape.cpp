@@ -24,6 +24,7 @@
 
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
@@ -766,12 +767,126 @@ class CommandGapProof {
   }
 };
 
+// Specialize a bounded visit to its original coordinate. Pair local
+// definitions by lexical definition, keeping unrelated captures distinct.
+class FixedVisit : public IRMutator {
+ public:
+  FixedVisit(const VarPtr& iv, int64_t coordinate, std::vector<VarPtr>& definitions, size_t& next,
+             size_t& remaining)
+      : definitions_(definitions), next_(next), remaining_(remaining) {
+    var_remap_[iv.get()] = std::make_shared<ConstInt>(coordinate, DataType::INDEX, iv->span_);
+  }
+
+  StmtPtr VisitStmt(const StmtPtr& stmt) override {
+    Spend();
+    CHECK(As<SeqStmts>(stmt) || As<IfStmt>(stmt) || As<AssignStmt>(stmt) || As<EvalStmt>(stmt) ||
+          As<YieldStmt>(stmt))
+        << "Loop phase replay needs innermost visit statements";
+    return IRMutator::VisitStmt(stmt);
+  }
+
+ protected:
+  StmtPtr VisitStmt_(const SeqStmtsPtr& seq) override {
+    std::vector<StmtPtr> output;
+    for (const auto& child : seq->stmts_) output.push_back(VisitStmt(child));
+    return SeqStmts::Flatten(std::move(output), seq->span_);
+  }
+
+  ExprPtr VisitBinaryExpr_(const BinaryExprPtr& expr) override {
+    Spend();
+    const auto value = IRMutator::VisitBinaryExpr_(expr);
+    const auto binary = As<BinaryExpr>(value);
+    const auto literal = [](const ExprPtr& operand) {
+      return As<ConstBool>(operand) ||
+             (As<ConstInt>(operand) && arith::TryEvaluateIntConstant(operand).has_value());
+    };
+    if (!binary || !IsCommandCoordinateBinary(binary) || !literal(binary->left_) || !literal(binary->right_))
+      return value;
+    if (const auto type = As<ScalarType>(value->GetType());
+        type && (type->dtype_ == DataType::INDEX || type->dtype_.IsInt())) {
+      const auto checked = arith::TryEvaluateIntConstant(value);
+      return checked ? std::make_shared<ConstInt>(*checked, type->dtype_, value->span_) : value;
+    }
+    const auto checked = arith::TryConstFold(value);
+    return checked ? checked : value;
+  }
+
+  ExprPtr VisitUnaryExpr_(const UnaryExprPtr& expr) override {
+    Spend();
+    const auto value = IRMutator::VisitUnaryExpr_(expr);
+    const auto negate = As<Not>(value);
+    if (!negate || !As<ConstBool>(negate->operand_)) return value;
+    const auto checked = arith::TryConstFold(negate);
+    return checked ? checked : value;
+  }
+
+  StmtPtr VisitStmt_(const AssignStmtPtr& assignment) override {
+    const auto value = VisitExpr(assignment->value_);
+    if (As<ConstInt>(value) || As<ConstBool>(value)) {
+      var_remap_[assignment->var_.get()] = value;
+      return Empty(assignment->span_);
+    }
+    const auto type = RemapTypeViaVisitor(assignment->var_->GetType());
+    if (next_ == definitions_.size())
+      definitions_.push_back(std::make_shared<Var>("sync_tape_definition", type, assignment->span_));
+    const auto& canonical = definitions_.at(next_++);
+    CHECK(structural_equal(type, canonical->GetType())) << "Loop phase changed a local definition type";
+    var_remap_[assignment->var_.get()] = canonical;
+    return std::make_shared<AssignStmt>(canonical, value, assignment->span_);
+  }
+
+  StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
+    CHECK(branch->return_vars_.empty()) << "Loop phase replay needs an uncarried branch";
+    const auto condition = VisitExpr(branch->condition_);
+    if (const auto known = As<ConstBool>(condition)) {
+      return known->value_        ? VisitStmt(branch->then_body_)
+             : branch->else_body_ ? VisitStmt(*branch->else_body_)
+                                  : Empty(branch->span_);
+    }
+    const auto incoming = var_remap_;
+    const auto yes = VisitStmt(branch->then_body_);
+    var_remap_ = incoming;
+    const auto no = branch->else_body_ ? std::make_optional(VisitStmt(*branch->else_body_)) : std::nullopt;
+    var_remap_ = incoming;
+    return std::make_shared<IfStmt>(condition, yes, no, std::vector<VarPtr>{}, branch->span_);
+  }
+
+  StmtPtr VisitStmt_(const YieldStmtPtr& yield) override {
+    CHECK(yield->value_.empty()) << "Loop phase replay needs an uncarried visit";
+    return Empty(yield->span_);
+  }
+
+ private:
+  std::vector<VarPtr>& definitions_;
+  size_t& next_;
+  size_t& remaining_;
+  void Spend() {
+    CHECK(remaining_) << "Loop phase tape exceeded its expanded proof budget";
+    --remaining_;
+  }
+
+  static StmtPtr Empty(const Span& span) { return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span); }
+};
+
+std::optional<LiteralIndexLoop> FixedLoop(const ForStmtPtr& loop) {
+  if (!loop || !loop->iter_args_.empty() || !loop->return_vars_.empty() || !loop->attrs_.empty() ||
+      loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto)
+    return std::nullopt;
+  return LiteralIndexLoop::From(loop.get(), kTapeBudget);
+}
+
 class FinalEncodingProof {
  public:
-  FinalEncodingProof(const FunctionPtr& owner, const std::string& target, const SyncParameterBounds& parameters,
-                     const std::vector<SyncEventMerge>& merges, const SyncNativeReservations& reservations,
-                     std::optional<std::pair<int64_t, int64_t>> blocks)
-      : owner_(owner), target_(target), parameters_(parameters), reservations_(reservations), blocks_(blocks) {
+  FinalEncodingProof(const FunctionPtr& owner, const std::string& target,
+                     const SyncParameterBounds& parameters, const std::vector<SyncEventMerge>& merges,
+                     const SyncNativeReservations& reservations,
+                     std::optional<std::pair<int64_t, int64_t>> blocks, bool allow_loop_phases)
+      : owner_(owner),
+        target_(target),
+        parameters_(parameters),
+        reservations_(reservations),
+        blocks_(blocks),
+        allow_loop_phases_(allow_loop_phases) {
     for (const auto& [from, to, keep, replace] : merges) ids_.emplace(std::make_tuple(from, to, replace), keep);
   }
 
@@ -787,6 +902,12 @@ class FinalEncodingProof {
       while (j < now.size() && IsCommandTree(now[j], 0)) after.push_back(now[j++]);
       if (!VerifyGap(before, after)) return false;
       if (i == old.size() || j == now.size()) return i == old.size() && j == now.size();
+      const auto old_loop = As<ForStmt>(old[i]), new_loop = As<ForStmt>(now[j]);
+      if (allow_loop_phases_ && old_loop && new_loop && old_loop->loop_var_ != new_loop->loop_var_) {
+        if (!LoopPhases(old_loop, now, j)) return false;
+        ++i;
+        continue;
+      }
       if (!Landmark(old[i++], now[j++], depth + 1)) return false;
     }
     return true;
@@ -798,16 +919,54 @@ class FinalEncodingProof {
   const SyncParameterBounds& parameters_;
   const SyncNativeReservations& reservations_;
   const std::optional<std::pair<int64_t, int64_t>> blocks_;
+  bool allow_loop_phases_;
   std::optional<SyncControlRangeProver> ranges_;
   size_t range_queries_ = 64;
   size_t remaining_ = 65536;
   std::map<std::tuple<PipeType, PipeType, int>, int> ids_;
   std::map<SyncDirection, std::vector<int>> eligible_;
-  std::map<const Stmt*, bool> command_trees_;
+  // Visit expansion creates temporary statements. Keep classified keys alive
+  // until replay finishes so an address cannot acquire an old classification.
+  std::map<StmtPtr, bool> command_trees_;
 
   bool Spend() {
     if (!remaining_) return false;
     --remaining_;
+    return true;
+  }
+
+  bool LoopPhases(const ForStmtPtr& incumbent, const std::vector<StmtPtr>& candidate, size_t& position) {
+    const auto source = FixedLoop(incumbent);
+    if (!source || !ids_.empty()) return false;
+    int64_t visit = 0;
+    while (visit < source->count) {
+      if (position == candidate.size()) return false;
+      const auto phase = As<ForStmt>(candidate[position++]);
+      const auto range = FixedLoop(phase);
+      const auto start = __int128(source->start) + __int128(visit) * source->step;
+      if (!range || range->start != start || range->step % source->step != 0) return false;
+      const auto period = range->step / source->step;
+      if (period > 4 || __int128(period) * range->count > source->count - visit) return false;
+      for (int64_t group = 0; group < range->count; ++group) {
+        std::vector<VarPtr> definitions;
+        std::vector<StmtPtr> expected;
+        size_t next = 0;
+        for (int64_t residue = 0; residue < period; ++residue, ++visit) {
+          const auto coordinate =
+              static_cast<int64_t>(__int128(source->start) + __int128(visit) * source->step);
+          expected.push_back(FixedVisit(incumbent->loop_var_, coordinate, definitions, next, remaining_)
+                                 .VisitStmt(incumbent->body_));
+        }
+        const auto group_start = static_cast<int64_t>(start + __int128(group) * range->step);
+        const auto expected_definitions = definitions.size();
+        next = 0;
+        const auto observed =
+            FixedVisit(phase->loop_var_, group_start, definitions, next, remaining_).VisitStmt(phase->body_);
+        if (next != expected_definitions ||
+            !Body(SeqStmts::Flatten(std::move(expected), incumbent->span_), observed))
+          return false;
+      }
+    }
     return true;
   }
 
@@ -827,7 +986,7 @@ class FinalEncodingProof {
 
   bool IsCommandTree(const StmtPtr& stmt, size_t depth) {
     if (!stmt || depth == 64 || !Spend()) return false;
-    const auto [entry, first] = command_trees_.try_emplace(stmt.get(), false);
+    const auto [entry, first] = command_trees_.try_emplace(stmt, false);
     if (first) entry->second = Classify(stmt, depth);
     return entry->second;
   }
@@ -971,14 +1130,14 @@ bool VerifyFixedScheduleEncoding(const FunctionPtr& incumbent, const FunctionPtr
                                  const std::string& target, const SyncParameterBounds& parameters,
                                  const std::vector<SyncEventMerge>& merges,
                                  const SyncNativeReservations& reservations,
-                                 std::optional<std::pair<int64_t, int64_t>> blocks) {
+                                 std::optional<std::pair<int64_t, int64_t>> blocks, bool allow_loop_phases) {
   if (!incumbent || !candidate || incumbent->params_ != candidate->params_ ||
       incumbent->param_directions_ != candidate->param_directions_ ||
       incumbent->func_type_ != candidate->func_type_) {
     return false;
   }
   try {
-    return FinalEncodingProof(incumbent, target, parameters, merges, reservations, blocks)
+    return FinalEncodingProof(incumbent, target, parameters, merges, reservations, blocks, allow_loop_phases)
         .Body(incumbent->body_, candidate->body_);
   } catch (const pypto::ValueError&) {
     return false;

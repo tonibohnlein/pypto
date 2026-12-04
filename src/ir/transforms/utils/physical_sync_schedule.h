@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -22,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/ir/transforms/utils/finite_vec_activation_guard.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_commands.h"
 
@@ -35,6 +37,20 @@ inline SyncSchedulePolicy LocalSyncSchedulePolicy() {
   // the leaf. Diagnostic callers retain the strict no-clone policy by default.
   return {"auto_boundary", 56, 4096, false, true};
 }
+
+inline constexpr auto kExperimentalLoopPhaseMode = "experimental_loop_phase";
+
+class LoopPhaseBudget {
+ public:
+  explicit LoopPhaseBudget(const SyncSchedulePolicy& policy);
+  // Record every constraint before deciding. Commit only the chosen candidate.
+  bool Fits(size_t payloads, size_t controls, SyncScheduleCandidateReceipt& receipt) const;
+  void Commit(size_t payloads, size_t controls, SyncScheduleCandidateReceipt& receipt);
+  std::array<size_t, 2> Used() const;
+
+ private:
+  std::array<size_t, 2> leaf_, remaining_, loop_;
+};
 
 // Read-only handoff from complete candidate selection to the single materializer.
 struct RegularLoopSchedule {
@@ -59,7 +75,26 @@ struct PreparedSchedulePhase {
   bool steady;
   std::vector<CutInventory> visits;
   ControlForest entry, exit;
+  // Finite logical record/wait gaps are keyed by original statement, since
+  // they can include an empty token forwarding script without a Call.
+  std::vector<std::map<const Stmt*, ControlForest>> statement_visits;
 };
+// Produce one descriptor for every emitted visit, independent of the source
+// of the allocated cuts. A short tail stays in its own phase.
+PreparedSchedulePhase PrepareSchedulePhase(
+    int64_t first, int64_t end, int64_t period,
+    const std::function<void(PreparedSchedulePhase&, int64_t)>& prepare_visit);
+
+struct AllocatedVisitScript {
+  std::vector<CallPtr> commands;
+  FiniteVecActivationVisits visits;
+};
+ControlForest PrepareAllocatedVisitScripts(const std::vector<AllocatedVisitScript>& scripts,
+                                           const ExprPtr& block, std::pair<int64_t, int64_t> domain,
+                                           const std::vector<ExprPtr>& predicates, const ForStmtPtr& frame,
+                                           const Span& span, size_t& guard_budget,
+                                           PhysicalSyncRealization& work,
+                                           std::optional<int64_t> visit = std::nullopt);
 struct InvocationScheduleGroup {
   size_t representative;
   Intervals intervals;
@@ -115,7 +150,8 @@ bool VerifyFixedScheduleEncoding(const FunctionPtr& incumbent, const FunctionPtr
                                  const std::string& target, const SyncParameterBounds& parameters,
                                  const std::vector<SyncEventMerge>& merges = {},
                                  const SyncNativeReservations& reservations = {},
-                                 std::optional<std::pair<int64_t, int64_t>> blocks = std::nullopt);
+                                 std::optional<std::pair<int64_t, int64_t>> blocks = std::nullopt,
+                                 bool allow_loop_phases = false);
 ExprPtr InvocationGroupGuard(const ExprPtr& block, std::pair<int64_t, int64_t> domain,
                              const Intervals& intervals, const Span& span);
 std::vector<InvocationScheduleGroup> GroupInvocationSchedules(

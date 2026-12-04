@@ -89,6 +89,8 @@ class SyncSchedulePolicy:
         boundary_motion: bool = True,
         *,
         keep_allocated_events: bool = False,
+        max_loop_extra_payload_sites: int = 28,
+        max_loop_extra_control_nodes: int = 2048,
     ) -> None: ...
 
 class DsaReusePenaltyEdge(TypedDict):
@@ -517,7 +519,10 @@ class OrdinarySyncAttempt(TypedDict):
         | None
     )
 
-class OrdinarySyncReport(TypedDict):
+class _OptionalOrdinarySyncReport(TypedDict, total=False):
+    schedule: dict[str, Any]
+
+class OrdinarySyncReport(_OptionalOrdinarySyncReport):
     function: Function | None
     attempts: list[OrdinarySyncAttempt]
 
@@ -528,11 +533,12 @@ def audit_ordinary_sync(
     bind_physical: bool = False,
     eligible_ids: list[int] | None = None,
     regional_prefixes_with_workspace: bool | None = None,
+    schedule_policy: SyncSchedulePolicy | None = None,
 ) -> OrdinarySyncReport:
     """Audit the normal driver or bind only the regional prefixes candidate.
 
     Pass a boolean to require or omit the row-broadcast workspace for that
-    comparison. The forced candidate requires `bind_physical=True`.
+    comparison. A forced candidate or an explicit schedule policy requires `bind_physical=True`.
     """
     ...
 
@@ -724,7 +730,11 @@ def encode_bound_sync_guards(
     ...
 
 def verify_fixed_sync_encoding(
-    incumbent: Function, candidate: Function, *, parameter_bounds: dict[int, tuple[int, int]] = {}
+    incumbent: Function,
+    candidate: Function,
+    *,
+    parameter_bounds: dict[int, tuple[int, int]] = {},
+    allow_loop_phases: bool = False,
 ) -> bool:
     """Check the candidate's literal command stream against the certified original cuts."""
     ...

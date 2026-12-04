@@ -413,18 +413,33 @@ struct SchedulePhase {
   int64_t first, end, period = 1;
   // Interval specialization alone never supplies an ordinal congruence.
   std::optional<int64_t> residue;
+  std::optional<AxisAP> Ordinals(int64_t count) const {
+    return AxisAP::MakeCanonical(first + residue.value_or(0), end, residue ? period : 1, count);
+  }
 };
-// This scope proof admits no allocations or effectful definitions. Slot views
-// select an existing placed allocation and stay at their original per-visit cut.
-// DeepClone later refreshes their SSA names, not the captured allocation/root.
+// Bound discovery on shared expression DAGs. A missed opportunity leaves
+// the original loop in place.
+bool IsScalarCoordinate(const ExprPtr& expression, size_t& remaining) {
+  if (!remaining || !As<ScalarType>(expression->GetType())) return false;
+  --remaining;
+  if (As<ConstInt>(expression) || As<Var>(expression)) return true;
+  const auto binary = As<BinaryExpr>(expression);
+  return binary && IsCommandCoordinateBinary(expression) && IsScalarCoordinate(binary->left_, remaining) &&
+         IsScalarCoordinate(binary->right_, remaining);
+}
+
+// Only pure coordinate definitions and existing slot views may accompany
+// payloads. Their cloned names continue to be defined at the original cut.
 class RegularBody {
   const std::map<const Call*, const Call*>& admitted_;
   bool yielded_ = false;
+  const bool allow_coordinates_;
 
  public:
   bool valid = true;
   std::vector<const Call*> payloads;
-  explicit RegularBody(const std::map<const Call*, const Call*>& admitted) : admitted_(admitted) {}
+  RegularBody(const std::map<const Call*, const Call*>& admitted, bool allow_coordinates)
+      : admitted_(admitted), allow_coordinates_(allow_coordinates) {}
   void Visit(const StmtPtr& body) {
     if (auto seq = As<SeqStmts>(body)) {
       for (const auto& s : seq->stmts_) Visit(s);
@@ -441,7 +456,9 @@ class RegularBody {
     }
     if (auto assign = As<AssignStmt>(body)) {
       auto call = As<Call>(assign->value_);
-      valid &= IsOp(call, "buffer.slot");
+      size_t remaining = 128;
+      valid &=
+          IsOp(call, "buffer.slot") || (allow_coordinates_ && IsScalarCoordinate(assign->value_, remaining));
       return;
     }
     if (auto branch = As<IfStmt>(body)) {
@@ -471,7 +488,8 @@ struct LoopUse {
   int64_t first, end;
   bool full_outer;
 };
-RegularSchedules CollectRegularLoops(const AssignedRegionSchedule& schedule, PhysicalSyncRealization& work) {
+RegularSchedules CollectRegularLoops(const AssignedRegionSchedule& schedule, PhysicalSyncRealization& work,
+                                     bool phase_encoding) {
   std::map<const Call*, const Call*> admitted;
   std::map<const ForStmt*, std::vector<LoopUse>> uses;
   std::map<const ForStmt*, ForStmtPtr> loops;
@@ -500,8 +518,8 @@ RegularSchedules CollectRegularLoops(const AssignedRegionSchedule& schedule, Phy
           if (frames.empty()) continue;
           // Interval-only phase scheduling has no residue proof for these
           // domains. Keep the exact guarded path instead of widening holes.
-          if (std::any_of(endpoint.domain->steps.begin(), endpoint.domain->steps.end(),
-                          [](int64_t stride) { return stride != 1; }))
+          if (!phase_encoding && std::any_of(endpoint.domain->steps.begin(), endpoint.domain->steps.end(),
+                                             [](int64_t stride) { return stride != 1; }))
             continue;
           loop = frames.back().loop;
           std::tie(first, end) = endpoint.domain->ranges.back();
@@ -537,7 +555,7 @@ RegularSchedules CollectRegularLoops(const AssignedRegionSchedule& schedule, Phy
       continue;
     const auto count = static_cast<int64_t>(wide_count);
     if (__int128(start->value_) + wide_count * step->value_ > std::numeric_limits<int64_t>::max()) continue;
-    RegularBody body(admitted);
+    RegularBody body(admitted, phase_encoding);
     body.Visit(loop->body_);
     if (!body.valid || body.payloads.empty() ||
         std::set<const Call*>(body.payloads.begin(), body.payloads.end()).size() != body.payloads.size())
@@ -555,7 +573,14 @@ RegularSchedules CollectRegularLoops(const AssignedRegionSchedule& schedule, Phy
         valid = false;
         break;
       }
-      if (p > 1) {
+      if (phase_encoding && endpoint.domain && period != 0) {
+        // Advance a whole number of points of the endpoint lattice and of its
+        // bound ID cycle. The outer coordinates stay fixed within this loop.
+        const int64_t stride = endpoint.domain->steps.empty() ? 1 : endpoint.domain->steps.back();
+        const __int128 repeat = __int128(stride) * std::max<int64_t>(p, 1);
+        period = repeat > 4 ? 0 : std::lcm(period, static_cast<int64_t>(repeat));
+        if (period > 4) period = 0;
+      } else if (p > 1) {
         if (endpoint.domain || period == 0 || (period > 1 && period != p)) {
           period = 0;  // Only periodic expansion loses its optional certificate.
         } else {
@@ -678,11 +703,11 @@ class AssignedCommandLowering {
       auto ap = AxisAP::MakeCanonical(raw_first, raw_end, raw_stride, frames[i].count);
       if (!ap) return scoped_domains_.emplace(&domain, std::move(entry)).first->second;
       if (phase_ && frames[i].loop == phase_->loop) {
-        const auto phase_ap = AxisAP::MakeCanonical(phase_->first, phase_->end, 1, frames[i].count);
+        const auto phase_ap = phase_->Ordinals(frames[i].count);
         if (!phase_ap) return scoped_domains_.emplace(&domain, std::move(entry)).first->second;
         ap = CRTIntersect(*ap, *phase_ap, frames[i].count);
         if (!ap) return scoped_domains_.emplace(&domain, std::move(entry)).first->second;
-        if (phase_->first >= raw_first && phase_->end <= raw_end && ap->stride == 1) continue;
+        if (*ap == *phase_ap) continue;
       }
       if (!ap->IsFull(frames[i].count)) {
         if (ap->IsSingleton()) {
@@ -761,7 +786,7 @@ class AssignedCommandLowering {
       for (const auto& frame : seg.nested_frames) {
         if (frame.loop == phase_->loop) {
           const AxisId ax = schedule_.arena->RegisterLoopFrame(frame);
-          const auto ap = AxisAP::MakeCanonical(phase_->first, phase_->end, 1, frame.count);
+          const auto ap = phase_->Ordinals(frame.count);
           if (!ap) return RadixBoxGuard::False();
           if (ap->IsFull(frame.count)) return RadixBoxGuard::True();
           RadixBox box;
@@ -772,7 +797,7 @@ class AssignedCommandLowering {
       if (seg.original_loop == phase_->loop) {
         const SyncLoopFrame frame{seg.original_loop, seg.count, seg.start, seg.step, nullptr};
         const AxisId ax = schedule_.arena->RegisterLoopFrame(frame);
-        const auto ap = AxisAP::MakeCanonical(phase_->first, phase_->end, 1, frame.count);
+        const auto ap = phase_->Ordinals(frame.count);
         if (!ap) return RadixBoxGuard::False();
         if (ap->IsFull(frame.count)) return RadixBoxGuard::True();
         RadixBox box;
@@ -1507,6 +1532,9 @@ bool IsAutomaticSchedule(const SyncSchedulePolicy& policy) {
 }
 
 bool RequestsScheduleMode(const SyncSchedulePolicy& policy, unsigned mode) {
+  if (policy.mode == kExperimentalLoopPhaseMode) {
+    return mode == 6;
+  }
   if (policy.mode == kAutoBoundaryMode) {
     return mode == kBoundaryMode;
   }
@@ -1520,14 +1548,13 @@ std::vector<PreparedSchedulePhase> PrepareLoopSchedule(const RegularLoopSchedule
   std::vector<PreparedSchedulePhase> phases;
   auto prepare = [&](int64_t first, int64_t end, int64_t period) {
     if (first >= end) return;
-    PreparedSchedulePhase prepared{first, end, period, period > 1, {}};
-    for (int64_t residue = 0; residue < period; ++residue) {
-      SchedulePhase phase{plan.loop, first, end, period,
-                          period > 1 ? std::make_optional(residue) : std::nullopt};
-      prepared.visits.push_back(
-          LowerScheduleCuts(assigned, domains, plan.case_cuts, blocks, work, (mode & 6) ? &phase : nullptr));
-    }
-    phases.push_back(std::move(prepared));
+    phases.push_back(
+        PrepareSchedulePhase(first, end, period, [&](PreparedSchedulePhase& prepared, int64_t residue) {
+          SchedulePhase phase{plan.loop, first, end, period,
+                              period > 1 ? std::make_optional(residue) : std::nullopt};
+          prepared.visits.push_back(LowerScheduleCuts(assigned, domains, plan.case_cuts, blocks, work,
+                                                      (mode & 6) ? &phase : nullptr));
+        }));
   };
   const auto intervals = (mode & 2) ? plan.phases : std::vector<std::pair<int64_t, int64_t>>{{0, plan.count}};
   // A single longest interval receives P expansion. Other B intervals retain
@@ -2410,9 +2437,12 @@ PreparedLoops PlanLoopSchedules(const AssignedRegionSchedule& assigned, const Cu
   const auto requested = std::find(kScheduleModes.begin(), kScheduleModes.end(), policy.mode);
   const bool automatic = IsAutomaticSchedule(policy);
   const bool boundary_auto = policy.mode == kAutoBoundaryMode;
-  CHECK(automatic || requested != kScheduleModes.end()) << "Unknown synchronization schedule mode";
+  const bool experimental = policy.mode == kExperimentalLoopPhaseMode;
+  CHECK(automatic || experimental || requested != kScheduleModes.end())
+      << "Unknown synchronization schedule mode";
   PreparedLoops selected;
   size_t payload_debit = 0, control_debit = 0;
+  LoopPhaseBudget phase_budget(policy);
   ScheduleLoopOrder order;
   order.VisitStmt(assigned.owner->body_);
   for (size_t ordinal = 0; ordinal < order.loops.size(); ++ordinal) {
@@ -2439,7 +2469,7 @@ PreparedLoops PlanLoopSchedules(const AssignedRegionSchedule& assigned, const Cu
           continue;
         }
         work.schedule_choices.push_back(
-            {label, kScheduleModes[mode], "cost_unproved",
+            {label, experimental ? policy.mode : kScheduleModes[mode], "cost_unproved",
              "expanded size cannot certify the complete-candidate growth budget"});
       }
     };
@@ -2481,7 +2511,52 @@ PreparedLoops PlanLoopSchedules(const AssignedRegionSchedule& assigned, const Cu
         continue;
       }
       CandidateSchedule candidate;
-      candidate.receipt = {label, kScheduleModes[mode], "ineligible", ""};
+      const auto mode_label = experimental ? policy.mode : kScheduleModes[mode];
+      candidate.receipt = {label, mode_label, "ineligible", ""};
+      // Keep the candidate in a single original loop. The rolled baseline
+      // keeps every original branch and introduces no first/last motion.
+      if (experimental) {
+        if ((depth == 0 && loop.count > 4) || (depth != 0 && (loop.period < 2 || loop.period > 4))) {
+          candidate.receipt.reason = "needs a short top-level loop or a proved inner period from two to four";
+        }
+        if (candidate.receipt.reason.empty()) {
+          const bool fully_peel = depth == 0 && loop.count <= 4;
+          const unsigned phase_mode = !fully_peel && loop.period > 1 && longest_boundary >= loop.period &&
+                                              loop.phases.size() <= kMaxAutoBoundaryPhases
+                                          ? 6
+                                          : (loop.count >= 2 && loop.count <= 4 && depth == 0 ? 2 : 4);
+          const bool short_split = phase_mode == 2 && fully_peel;
+          if (!short_split && !(loop.period >= 2 && loop.period <= 4 && loop.count >= loop.period)) {
+            candidate.receipt.reason = "no complete period or short endpoint phase split";
+          } else {
+            auto phase_loop = loop;
+            if (phase_mode == 2 && fully_peel) {
+              phase_loop.phases.clear();
+              for (int64_t v = 0; v < loop.count; ++v) phase_loop.phases.emplace_back(v, v + 1);
+            }
+            const __int128 minimum = (__int128(SkeletonCopies(phase_loop, phase_mode)) - 1) * body.payloads;
+            if (phase_budget.Fits(minimum > SIZE_MAX ? SIZE_MAX : static_cast<size_t>(minimum), 0,
+                                  candidate.receipt)) {
+              auto phase_policy = policy;
+              phase_policy.boundary_motion = false;
+              candidate = PrepareCandidate(phase_loop, phase_mode, assigned, domains, blocks, phase_policy);
+              candidate.receipt = {label, mode_label, "eligible", ""};
+              if (BoundCandidate(candidate, body, assigned, blocks) &&
+                  phase_budget.Fits(candidate.receipt.payload_sites - body.payloads,
+                                    candidate.receipt.control_node_bound, candidate.receipt)) {
+                MeasureCandidate(candidate, assigned, blocks, model, false);
+                candidate.receipt.model_comparable = Comparable(candidate, baseline);
+                chosen = candidates.size();
+              } else if (candidate.receipt.status != "over_budget") {
+                candidate.receipt.status = "cost_unproved";
+                candidate.receipt.reason = "expanded size cannot certify the growth budget";
+              }
+            }
+          }
+        }
+        candidates.push_back(std::move(candidate));
+        continue;
+      }
       if ((mode & 1) && (assigned.cases.size() < 2 || !assigned.block))
         candidate.receipt.reason = "case versioning needs multiple cases and a dominating launch binding";
       else if ((mode & 2) && loop.phases.size() < 2)
@@ -2557,7 +2632,10 @@ PreparedLoops PlanLoopSchedules(const AssignedRegionSchedule& assigned, const Cu
       accepted.receipt.status = "fallback";
       accepted.receipt.reason = "guarded fallback; requested mode was not admissible";
     }
-    if (chosen) {
+    if (chosen && experimental) {
+      phase_budget.Commit(accepted.receipt.payload_sites - body.payloads, accepted.receipt.control_node_bound,
+                          accepted.receipt);
+    } else if (chosen) {
       payload_debit += accepted.receipt.payload_sites > original.payloads
                            ? accepted.receipt.payload_sites - original.payloads
                            : 0;
@@ -2590,10 +2668,10 @@ PreparedLoops PlanLoopSchedules(const AssignedRegionSchedule& assigned, const Cu
         work.regular_schedule_model_saving += static_cast<size_t>(saving);
     }
     accepted.plan.receipt_label = label;
-    selected.emplace(key, std::move(accepted.plan));
+    if (!experimental || chosen) selected.emplace(key, std::move(accepted.plan));
   }
-  work.schedule_payload_growth_debit = payload_debit;
-  work.schedule_control_growth_debit = control_debit;
+  work.schedule_payload_growth_debit = experimental ? phase_budget.Used()[0] : payload_debit;
+  work.schedule_control_growth_debit = experimental ? phase_budget.Used()[1] : control_debit;
   return selected;
 }
 
@@ -2862,6 +2940,14 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
                                         std::pair<int64_t, int64_t> blocks, const SyncSchedulePolicy& policy,
                                         std::vector<uint8_t>* guarded_archive) {
   AssignedRegionSchedule schedule(owner, cases);
+  const bool experimental = policy.mode == kExperimentalLoopPhaseMode && !guarded_archive;
+  auto emission_policy = policy;
+  if (experimental) {
+    emission_policy.boundary_motion = false;
+    emission_policy.defer_payload_flag_folds = true;
+  } else if (policy.mode == kExperimentalLoopPhaseMode) {
+    emission_policy.mode = "guarded";
+  }
   // All invocation cases share one emitted body and one growth budget. Store
   // the complete expenditure on its first case so callers charge it once.
   auto& work = *schedule.cases.front().work;
@@ -2884,8 +2970,8 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
     if (cut.continuation) domains[cut.continuation.get()] = facts;
   }
   CutDomains(schedule.owner, absent, branches, domains, blocks, work, schedule.block).VisitStmt(schedule.owner->body_);
-  const auto inventory = CollectRegularLoops(schedule, work);
-  auto plans = PlanLoopSchedules(schedule, domains, inventory, blocks, work, policy);
+  const auto inventory = CollectRegularLoops(schedule, work, experimental);
+  auto plans = PlanLoopSchedules(schedule, domains, inventory, blocks, work, emission_policy);
   std::set<const Call*> specialized;
   for (const auto& [loop, plan] : plans)
     specialized.insert(plan.loop.anchors.begin(), plan.loop.anchors.end());
@@ -2898,7 +2984,7 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
   ++work.schedule_name_scans;
   work.schedule_name_visits += names.visits;
   BoundaryScheduleCollector boundary(cuts, plans, work, schedule.arena);
-  if (policy.boundary_motion) boundary.VisitStmt(schedule.owner->body_);
+  if (emission_policy.boundary_motion) boundary.VisitStmt(schedule.owner->body_);
   CommandSeams(cuts, work, &boundary.plans, &plans).Run(schedule.owner->body_);
   FinalizePostBoundaryGuards(cuts, boundary.plans, work);
   if (policy.mode == "auto_boundary" && (!cuts.empty() || !boundary.plans.empty())) {
@@ -2909,7 +2995,7 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
   std::optional<FunctionPtr> portable;
   size_t guarded_work = 0;
   const auto& original = schedule.cases.front();
-  if (schedule.cases.size() == 1 && original.assignment->Protocol()) {
+  if (!experimental && schedule.cases.size() == 1 && original.assignment->Protocol()) {
     PhysicalSyncResources resources{original.input->hardware_target, owner->func_type_, {}};
     for (const auto& [source, destination, id] : work.native_reserved_ids)
       resources.reservations[{source, destination}].insert(id);
@@ -2920,9 +3006,51 @@ FunctionPtr CompileAssignedSyncSchedule(const FunctionPtr& owner, const std::vec
   CHECK(!guarded_archive || portable) << "Selected schedule exceeds guarded-plan proof domain";
   auto function = portable ? *portable
                            : MaterializeSelectedSchedule(selected_plan, work, names,
-                                                         original.input->hardware_target, policy);
-  function = ApplyDeferredPayloadFlagFolds(function, original.input->hardware_target, policy, work);
+                                                         original.input->hardware_target, emission_policy);
   const auto parameters = SharedScheduleParameterBounds(schedule.cases);
+  if (experimental && !selected_plan.loops.empty()) {
+    // Compile the same immutable allocation in its original loop frames. The
+    // proof reads both emitted bodies, independently of candidate projection.
+    PhysicalSyncRealization rolled_work;
+    std::vector<std::vector<size_t>> all(schedule.cases.size());
+    for (size_t i = 0; i < schedule.cuts.size(); ++i) all[schedule.cuts[i].case_index].push_back(i);
+    auto rolled_cuts = LowerScheduleCuts(schedule, domains, all, blocks, rolled_work);
+    CommandSeams(rolled_cuts, rolled_work).Run(owner->body_);
+    BoundarySchedules rolled_boundaries;
+    FinalizePostBoundaryGuards(rolled_cuts, rolled_boundaries, rolled_work);
+    const SelectedSyncSchedule rolled{owner, schedule.block, blocks, std::move(rolled_cuts), {}, {}};
+    SyncTokenNames rolled_names(owner);
+    const auto& target = original.input->hardware_target;
+    auto incumbent = MaterializeSelectedSchedule(rolled, rolled_work, rolled_names, target, emission_policy);
+    SyncNativeReservations reservations;
+    for (const auto& [source, destination, id] : work.native_reserved_ids)
+      reservations[{source, destination}].insert(id);
+    if (!VerifyFixedScheduleEncoding(incumbent, function, target, parameters, {}, reservations, blocks,
+                                     /*allow_loop_phases=*/true)) {
+      function = std::move(incumbent);
+      work.deferred_payload_flag_folds = std::move(rolled_work.deferred_payload_flag_folds);
+      work.regular_schedule_loops = work.regular_schedule_body_copies = work.regular_schedule_payload_copies =
+          0;
+      work.regular_schedule_model_saving = 0;
+      work.schedule_payload_growth_debit = work.schedule_control_growth_debit = 0;
+      std::set<std::string> refused;
+      for (auto& receipt : work.schedule_choices) {
+        if (!receipt.selected || receipt.mode != kExperimentalLoopPhaseMode) continue;
+        refused.insert(receipt.loop);
+        receipt.status = "equivalence_unproved";
+        receipt.reason = "expanded tape did not prove the same original payload and command cuts";
+        receipt.selected = false;
+        receipt.leaf_after = receipt.leaf_before;
+      }
+      for (auto& receipt : work.schedule_choices) {
+        if (receipt.mode != "guarded" || !refused.count(receipt.loop)) continue;
+        receipt.status = "fallback";
+        receipt.reason = "retained verified rolled command schedule";
+        receipt.selected = true;
+      }
+    }
+  }
+  function = ApplyDeferredPayloadFlagFolds(function, original.input->hardware_target, policy, work);
   function = FoldEquivalentSyncBranches(function, original.input->hardware_target, &work, /*final_encoding=*/true);
   if (!guarded_archive && !policy.defer_fixed_recolor) {
     std::vector<PhysicalSyncRealization*> realized;
@@ -2973,6 +3101,83 @@ std::optional<size_t> ExpandedSyncScheduleNodes(const std::vector<StmtPtr>& stat
   return measured.nodes;
 }
 
+PreparedSchedulePhase PrepareSchedulePhase(
+    int64_t first, int64_t end, int64_t period,
+    const std::function<void(PreparedSchedulePhase&, int64_t)>& prepare_visit) {
+  PreparedSchedulePhase phase{first, end, period, period > 1, {}};
+  for (int64_t residue = 0; residue < period; ++residue) prepare_visit(phase, residue);
+  return phase;
+}
+
+ControlForest PrepareAllocatedVisitScripts(const std::vector<AllocatedVisitScript>& scripts,
+                                           const ExprPtr& block, std::pair<int64_t, int64_t> domain,
+                                           const std::vector<ExprPtr>& predicates, const ForStmtPtr& frame,
+                                           const Span& span, size_t& guard_budget,
+                                           PhysicalSyncRealization& work, std::optional<int64_t> visit) {
+  std::vector<FiniteVecActivationVisits> selected(scripts.size());
+  FiniteVecActivationVisits active;
+  for (size_t i = 0; i < scripts.size(); ++i) {
+    for (const auto& [activation, visits] : scripts[i].visits) {
+      if (visit && !visits.count(*visit)) continue;
+      auto& points = selected[i][activation];
+      if (visit) {
+        active[activation].insert(*visit);
+        points.insert(*visit);
+      } else {
+        active[activation].insert(visits.begin(), visits.end());
+        points = visits;
+      }
+    }
+  }
+  ControlForest result;
+  for (size_t i = 0; i < scripts.size(); ++i) {
+    if (scripts[i].commands.empty() || selected[i].empty()) continue;
+    ControlForest commands;
+    for (const auto& call : scripts[i].commands) commands.push_back(ControlCommand(call, span, work));
+    if (auto guard = FiniteVecActivationGuard(block, domain, predicates, frame, selected[i], active, span,
+                                              guard_budget)) {
+      result.push_back(
+          ControlBranch(guard, ControlSequence(std::move(commands), span, work), std::nullopt, span, work));
+    } else {
+      result.insert(result.end(), commands.begin(), commands.end());
+    }
+  }
+  return result;
+}
+
+LoopPhaseBudget::LoopPhaseBudget(const SyncSchedulePolicy& policy)
+    : leaf_{policy.no_clone ? 0 : std::min<size_t>(56, policy.max_extra_payload_sites),
+            std::min<size_t>(4096, policy.max_extra_control_nodes)},
+      remaining_(leaf_),
+      loop_{std::min<size_t>(56, policy.max_loop_extra_payload_sites),
+            std::min<size_t>(4096, policy.max_loop_extra_control_nodes)} {}
+
+bool LoopPhaseBudget::Fits(size_t payloads, size_t controls, SyncScheduleCandidateReceipt& receipt) const {
+  receipt.loop_allowance = loop_;
+  receipt.leaf_before = receipt.leaf_after = remaining_;
+  const std::array<size_t, 2> growth{payloads, controls};
+  const std::array<const char*, 2> dimensions{"payload-site", "expanded control-node"};
+  for (size_t i = 0; i < growth.size(); ++i) {
+    if (growth[i] <= std::min(loop_[i], remaining_[i])) continue;
+    receipt.status = "over_budget";
+    receipt.reason =
+        std::string(dimensions[i]) + (loop_[i] < remaining_[i] ? " per-loop limit" : " remaining leaf limit");
+    return false;
+  }
+  return true;
+}
+
+void LoopPhaseBudget::Commit(size_t payloads, size_t controls, SyncScheduleCandidateReceipt& receipt) {
+  INTERNAL_CHECK(Fits(payloads, controls, receipt)) << "Selected loop phase exceeds its admitted budget";
+  remaining_[0] -= payloads;
+  remaining_[1] -= controls;
+  receipt.leaf_after = remaining_;
+}
+
+std::array<size_t, 2> LoopPhaseBudget::Used() const {
+  return {leaf_[0] - remaining_[0], leaf_[1] - remaining_[1]};
+}
+
 }  // namespace physical
 
 using physical::IsAutomaticSchedule;
@@ -2981,7 +3186,7 @@ using physical::ScheduleTreeSize;
 void FinishSyncScheduleReceipt(const FunctionPtr& function, PhysicalSyncRealization& work,
                                const SyncSchedulePolicy& policy) {
   const bool automatic = IsAutomaticSchedule(policy);
-  CHECK(automatic ||
+  CHECK(automatic || policy.mode == physical::kExperimentalLoopPhaseMode ||
         std::find(kScheduleModes.begin(), kScheduleModes.end(), policy.mode) != kScheduleModes.end())
       << "Unknown synchronization schedule mode";
   if (work.schedule_choices.empty()) {

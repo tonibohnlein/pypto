@@ -1274,11 +1274,19 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                     const std::optional<std::vector<int>>& eligible_ids,
                                     const SyncParameterBounds& parameters,
                                     std::optional<std::pair<int64_t, int64_t>> blocks,
-                                    const SyncSchedulePolicy& policy, SyncExternalPolicy external_policy,
-                                    std::optional<int64_t> launch_count,
+                                    const SyncSchedulePolicy& requested_policy,
+                                    SyncExternalPolicy external_policy, std::optional<int64_t> launch_count,
                                     const SyncNativeReservations& extra_reservations, bool dry_run_only,
                                     bool complete_invocation, bool retained_vector_child,
                                     const GmAliasPartition* gm) {
+  auto policy = requested_policy;
+  const bool experimental = policy.mode == physical::kExperimentalLoopPhaseMode;
+  if (experimental) {
+    policy.max_extra_payload_sites = std::min<size_t>(56, policy.max_extra_payload_sites);
+    policy.max_extra_control_nodes = std::min<size_t>(4096, policy.max_extra_control_nodes);
+    // Hold the directional allocation and event IDs fixed in both test arms.
+    policy.defer_fixed_recolor = true;
+  }
   CheckLogicalSync(function);
   CheckSyncNativeReservations(function, target, extra_reservations);
   RequireBufferSyncScalarLayout(function);
@@ -1341,6 +1349,9 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
       FunctionPtr positive_source, skipped_source;
       auto unfused = arm_policy;
       unfused.defer_fixed_recolor = true;
+      // Case fusion still requires the original common payload shape. The
+      // experimental phase chooser cannot charge separately materialized arms.
+      if (experimental) unfused.no_clone = true;
       auto positive = lower(branch->then_body_, true, unfused, &positive_source);
       auto skipped = lower(*branch->else_body_, false, unfused, &skipped_source);
       FunctionPtr physical = function;
@@ -1429,7 +1440,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                 /*allow_vec_transfer_barriers=*/true)
               .Freeze();
         },
-        eligible_ids, optimize_boundaries);
+        eligible_ids, optimize_boundaries, dry_run_only ? SyncSchedulePolicy{} : policy);
     if (dry_run_only) {
       return {function, result.set_sites, result.wait_sites, {std::move(result)}};
     }
@@ -1440,8 +1451,10 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
                                                blocks, nullptr, dry_run_only ? SyncSchedulePolicy{} : policy,
                                                complete_invocation && !dry_run_only, gm)) {
       if (!dry_run_only) {
-        auto compact =
-            CompactBoundStructuredChain(closed->function, target, parameters, blocks, policy, *closed);
+        auto compact_policy = policy;
+        if (experimental) compact_policy.no_clone = true;
+        auto compact = CompactBoundStructuredChain(closed->function, target, parameters, blocks,
+                                                   compact_policy, *closed);
         if (compact != closed->function) {
           closed->function = FoldEquivalentSyncBranches(compact, target, &*closed);
         }

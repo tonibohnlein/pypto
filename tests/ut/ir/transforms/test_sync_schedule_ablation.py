@@ -27,7 +27,8 @@ from .test_finite_sync_analysis import closure
 from .test_nested_sync_repetition import BOUNDS as NESTED_DMA_BOUNDS
 from .test_nested_sync_repetition import nested_fixture
 from .test_parameterized_token_sync import check, worker
-from .test_streamed_slot_composition import streamed_fixture
+from .test_rotating_sync_analysis import rotating_fixture
+from .test_streamed_slot_composition import SCHEDULE, streamed_fixture
 from .test_sync_case_only_schedule import case_only_fixture
 from .test_sync_command_control import command, guarded, seq
 from .test_sync_range_proofs import caller_program
@@ -275,6 +276,158 @@ def test_period_and_interval_candidates_are_independent(mode):
         assert any(isinstance(s, ir.IfStmt) for loop in expanded for s in statements(loop.body))
     assert any(len(family["ids"]) > 1 for case in result["physical_cases"] for family in case["families"])
     _check_actual_tokens(original, logical, result["function"], check_codegen=False)
+
+
+def test_fixed_phase_replay_rejects_a_wait_moved_past_a_payload():
+    original = streamed_fixture(2, start=5, step=2)
+    span = original.span
+    index = ir.DataType.INDEX
+    first = command(0, ir.PipeType.MTE2, ir.PipeType.V)
+    kwargs = {**dict(first.expr.kwargs), "core_type": "aiv"}
+    give = ir.EvalStmt(ir.Call(ir.get_op("system.set_flag"), [], kwargs, ir.VoidType(), span), span)
+    wait = ir.EvalStmt(ir.Call(ir.get_op("system.wait_flag"), [], kwargs, ir.VoidType(), span), span)
+    allocation, *_, tail = cast(ir.SeqStmts, original.body).stmts
+    tile = allocation.var
+    payload = ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [tile, tile], ir.VoidType(), span), span)
+    x = ir.Var("x", ir.ScalarType(index), span)
+
+    def physical(grouped, *, moved=False, unknown=False, drop_guard=False):
+        iv = ir.Var("phase", ir.ScalarType(index), span)
+        stop = ir.ConstInt(2, index, span)
+        flag = give
+        if unknown and not drop_guard:
+            conditional = ir.Gt(
+                ir.Add(x, ir.ConstInt(1, index, span), index, span), x, ir.DataType.BOOL, span
+            )
+            flag = guarded(conditional, give)
+        cut = [flag, payload, wait] if moved else [flag, wait, payload]
+        # The only intended difference is two explicitly encoded visits in
+        # one group. Swapping the wait with the use must fail its cut replay.
+        body = seq(*(cut * (2 if grouped else 1)), ir.YieldStmt([], span))
+        loop = ir.ForStmt(
+            iv,
+            ir.ConstInt(0, index, span),
+            stop,
+            ir.ConstInt(2 if grouped else 1, index, span),
+            [],
+            body,
+            [],
+            span,
+        )
+        parameters = list(zip(original.params, original.param_directions, strict=True))
+        return ir.Function(
+            original.name,
+            [*parameters, x],
+            original.return_types,
+            seq(allocation, loop, tail),
+            span,
+            original.func_type,
+            ir_stage=original.ir_stage,
+        )
+
+    rolled, phase = physical(False), physical(True)
+    assert not testing.verify_fixed_sync_encoding(rolled, phase)
+    assert testing.verify_fixed_sync_encoding(rolled, phase, allow_loop_phases=True)
+    assert not testing.verify_fixed_sync_encoding(rolled, physical(True, moved=True), allow_loop_phases=True)
+    assert not testing.verify_fixed_sync_encoding(
+        physical(False, unknown=True), physical(True, unknown=True, drop_guard=True), allow_loop_phases=True
+    )
+
+
+def test_experimental_short_loop_matches_rolled_allocation_and_fixed_tape():
+    original = streamed_fixture(2, start=5, step=2)
+    logical = _apply(passes.insert_sync, original)
+    options = {"keep_allocated_events": True}
+    rolled = lower(logical, "experimental_loop_phase", no_clone=True, **options)
+    phase = lower(logical, "experimental_loop_phase", **options)
+    assert any(row["mode"] == "experimental_loop_phase" for row in selected(phase)), phase["schedule"]
+    assert fingerprint(rolled) == fingerprint(phase)
+    assert trace_control(rolled["function"]).trace == trace_control(phase["function"]).trace
+    assert testing.verify_fixed_sync_encoding(rolled["function"], phase["function"], allow_loop_phases=True)
+    _check_actual_tokens(original, logical, phase["function"], check_codegen=False)
+
+
+def test_fixed_phase_replay_covers_a_nested_period_two_and_odd_tail():
+    original = rotating_fixture(5, [(2, 1)], SCHEDULE, start=5, step=3, stream_input=True, stream_output=True)
+    logical = _apply(passes.insert_sync, original)
+    opts = {"keep_allocated_events": True, "boundary_motion": False}
+    rolled = lower(logical, "guarded", **opts)["function"]
+    periodic = lower(logical, "periodic", **opts)
+    assert [row["mode"] for row in selected(periodic)] == ["periodic"]
+    assert [
+        (loop.start.value, loop.stop.value, loop.step.value)
+        for loop in statements(periodic["function"].body)
+        if isinstance(loop, ir.ForStmt)
+    ] == [
+        (5, 17, 6),
+        (17, 20, 3),
+    ]
+    span, index = original.span, ir.DataType.INDEX
+    outer = ir.Var("outer", ir.ScalarType(index), span)
+
+    def nested(function, *, drop_tail=False):
+        allocate, *physical, ret = cast(ir.SeqStmts, function.body).stmts
+        if drop_tail:
+            physical = [
+                item for item in physical if not (isinstance(item, ir.ForStmt) and item.start.value == 17)
+            ]
+        wrapper = ir.ForStmt(
+            outer,
+            ir.ConstInt(0, index, span),
+            ir.ConstInt(2, index, span),
+            ir.ConstInt(1, index, span),
+            [],
+            seq(*physical, ir.YieldStmt([], span)),
+            [],
+            span,
+        )
+        return clone(function, body=seq(allocate, wrapper, ret))
+
+    incumbent, candidate = nested(rolled), nested(periodic["function"])
+    assert testing.verify_fixed_sync_encoding(incumbent, candidate, allow_loop_phases=True)
+    assert trace_control(incumbent).trace == trace_control(candidate).trace
+    assert not testing.verify_fixed_sync_encoding(
+        incumbent, nested(periodic["function"], drop_tail=True), allow_loop_phases=True
+    )
+
+
+@pytest.mark.parametrize(
+    "bound,local_cap,leaf_cap,slot",
+    [
+        ("payload-site", "max_loop_extra_payload_sites", "max_extra_payload_sites", 0),
+        ("expanded control-node", "max_loop_extra_control_nodes", "max_extra_control_nodes", 1),
+    ],
+)
+def test_experimental_phase_growth_debits_both_local_and_shared_leaf_bounds(bound, local_cap, leaf_cap, slot):
+    original = streamed_fixture(2)
+    body = cast(ir.SeqStmts, original.body)
+    loop = cast(ir.ForStmt, body.stmts[-2])
+    copied, _ = ir.deep_clone(loop)
+
+    class DistinctCalls(ir.IRMutator):
+        def visit_call(self, op):
+            return ir.Call(op.op, op.args, op.kwargs, op.type, op.span)
+
+    whole = clone(original, body=seq(*body.stmts[:-1], DistinctCalls().visit_stmt(copied), body.stmts[-1]))
+    logical = _apply(passes.insert_sync, whole)
+    mode = "experimental_loop_phase"
+
+    def trials(result):
+        return [row for row in result["schedule"]["choices"] if row["mode"] == mode]
+
+    unrestricted = trials(lower(logical, mode))
+    assert len(unrestricted) == 2 and all(row["selected"] for row in unrestricted), unrestricted
+    first = unrestricted[0]
+    charge = first["leaf_before"][slot] - first["leaf_after"][slot]
+    assert charge > 0
+    local = trials(lower(logical, mode, **{local_cap: charge - 1}))
+    assert all(row["status"] == "over_budget" and row["reason"] == f"{bound} per-loop limit" for row in local)
+    assert all(row["leaf_before"] == row["leaf_after"] for row in local)
+    aggregate = trials(lower(logical, mode, **{leaf_cap: charge}))
+    assert aggregate[0]["selected"]
+    assert aggregate[0]["leaf_after"][slot] == aggregate[1]["leaf_before"][slot] == 0
+    assert aggregate[1]["reason"] == f"{bound} remaining leaf limit"
+    assert aggregate[1]["leaf_after"] == aggregate[1]["leaf_before"]
 
 
 @pytest.mark.parametrize(

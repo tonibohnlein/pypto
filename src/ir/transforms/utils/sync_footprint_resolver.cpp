@@ -504,38 +504,43 @@ std::optional<backend::BufferSyncByteWindow> SyncFootprintResolver::ExactVecInse
   }
   const auto& call = operation.Operation();
   const auto source = As<BufferType>(call->args_[0]->GetType());
+  const auto destination = As<BufferType>(call->args_[3]->GetType());
   const auto* src_view = ViewOf(call->args_[0]);
-  const auto* view = ViewOf(call->args_[argument]);
-  const auto type = As<BufferType>(call->args_[argument]->GetType());
-  // The qualified source has static validity on its own native descriptor.
-  // A subview with explicit static extents keeps those extents even when a
-  // different descriptor over the same bytes has mutable validity.
-  if (!source || source->valid_shape_.size() != 2 || source->valid_shape_[0] != 1 || !src_view ||
-      IsDynamicValidTouched(call->args_[0].get()) || !type || !view || !view->fixed_vec_origin ||
-      !view->byte_hull || !backend::IsAlignedDenseVecBufferGeometry(type, type->pad_)) {
+  const auto* dst_view = ViewOf(call->args_[3]);
+  // The source's native descriptor determines copy width even if another
+  // descriptor over the same storage has mutable validity.
+  if (!source || !destination || source->dtype_ != destination->dtype_ ||
+      !backend::IsAlignedDenseVecBufferGeometry(source, source->pad_) ||
+      !backend::IsAlignedDenseVecBufferGeometry(destination, destination->pad_) ||
+      source->valid_shape_.size() != 2 || source->valid_shape_[0] != 1 ||
+      IsDynamicValidTouched(call->args_[0].get()) || !src_view || !src_view->fixed_vec_origin ||
+      !src_view->byte_hull || !dst_view || !dst_view->fixed_vec_origin || !dst_view->byte_hull) {
     return std::nullopt;
   }
-  // A2/A3 TInsertVecToVecNDDispatch selects TInsertVecToVecNDAligned
-  // for block-aligned columns. The native copy touches the valid row at
-  // the selected destination offset and has no implicit workspace.
+  // Establish the aligned native copy for both operands before narrowing
+  // either side. Unaligned Vec inserts can access a surrounding block.
+  constexpr int64_t kBlockBytes = 32;
   const auto row = As<ConstInt>(call->args_[1]);
   const auto column = As<ConstInt>(call->args_[2]);
   const auto columns = source->valid_shape_[1];
-  const auto bytes = type->dtype_.GetByte();
+  const auto bytes = source->dtype_.GetByte();
   const auto width = __int128(columns) * bytes;
-  if (!row || !column || columns <= 0 || width % 32 != 0) {
+  if (!row || !column || row->value_ < 0 || row->value_ >= destination->shape_[0] || column->value_ < 0 ||
+      columns <= 0 || columns > source->shape_[1] ||
+      __int128(column->value_) + columns > destination->shape_[1] || width % kBlockBytes != 0) {
     return std::nullopt;
   }
-  const auto r = argument == 3 ? row->value_ : 0;
-  const auto c = argument == 3 ? column->value_ : 0;
-  const auto begin =
-      __int128(view->base_byte_offset) + __int128(r) * view->row_pitch_bytes + __int128(c) * bytes;
-  const auto end = begin + width;
-  if (r < 0 || r >= type->shape_[0] || c < 0 || __int128(c) + columns > type->shape_[1] ||
-      begin < view->byte_hull->begin || end > view->byte_hull->end) {
+  const auto displacement = __int128(column->value_) * bytes;
+  const __int128 src = src_view->base_byte_offset;
+  const auto dst =
+      __int128(dst_view->base_byte_offset) + __int128(row->value_) * dst_view->row_pitch_bytes + displacement;
+  if (displacement % kBlockBytes || src % kBlockBytes || dst % kBlockBytes ||
+      src < src_view->byte_hull->begin || src + width > src_view->byte_hull->end ||
+      dst < dst_view->byte_hull->begin || dst + width > dst_view->byte_hull->end) {
     return std::nullopt;
   }
-  return backend::BufferSyncByteWindow{static_cast<int64_t>(begin), static_cast<int64_t>(end)};
+  const auto begin = argument == 3 ? dst : src;
+  return backend::BufferSyncByteWindow{static_cast<int64_t>(begin), static_cast<int64_t>(begin + width)};
 }
 
 void SyncFootprintResolver::RequireWorkspaceSeparation(const backend::BufferSyncOperation& operation) const {

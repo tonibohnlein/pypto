@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_ORDINARY_SYNC_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_ORDINARY_SYNC_H_
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
@@ -40,6 +41,8 @@ struct OrdinarySyncAttempt {
 struct OrdinarySyncReport {
   std::vector<OrdinarySyncAttempt> attempts;
   FunctionPtr function;
+  // Diagnostic physical encoding at the accepted ownership boundary.
+  std::unique_ptr<sync::PhysicalSyncRealization> schedule_receipt;
   const OrdinarySyncAttempt* FirstRefusal() const;
 };
 
@@ -47,7 +50,8 @@ struct OrdinarySyncReport {
 // The optional palette permits resource refusals to be audited in isolation.
 OrdinarySyncReport AuditOrdinarySync(const ProgramPtr& program, const std::string& function_name,
                                      bool bind_physical, const std::optional<std::vector<int>>& eligible_ids,
-                                     std::optional<bool> regional_prefixes_with_workspace = std::nullopt);
+                                     std::optional<bool> regional_prefixes_with_workspace = std::nullopt,
+                                     const sync::SyncSchedulePolicy* schedule_policy = nullptr);
 
 }  // namespace pypto::ir::pass
 

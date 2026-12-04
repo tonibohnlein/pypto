@@ -15,7 +15,7 @@ from textwrap import indent
 import pypto.language as pl
 import pytest
 from pypto import ir, passes, testing
-from pypto._function_attrs import PYPTO_AUTOSYNC_ATTR
+from pypto._function_attrs import AUTOSYNC_FALLBACK_REASON_ATTR, PYPTO_AUTOSYNC_ATTR
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 from .sync_closed_command_oracle import (
@@ -38,7 +38,9 @@ pytestmark = pytest.mark.usefixtures("ascend_backend")
 SPAN = ir.Span.unknown()
 
 
-def vec_insert_row_fixture(read_row, visits, *, partial=False, scalar_scan=False, source_kind="static"):
+def vec_insert_row_fixture(
+    read_row, visits, *, partial=False, scalar_scan=False, source_kind="static", column=8
+):
     fp32 = ir.DataType.FP32
     index = ir.DataType.INDEX
 
@@ -99,7 +101,7 @@ def vec_insert_row_fixture(read_row, visits, *, partial=False, scalar_scan=False
         load,
         load_source,
         *view_setup,
-        payload("buffer.insert", source, ci(1), ci(8), table),
+        payload("buffer.insert", source, ci(1), ci(column), table),
         payload("buffer.adds", row, ir.ConstFloat(1.0, fp32, SPAN), result)
         if scalar_scan
         else payload("buffer.abs", row, result),
@@ -208,6 +210,17 @@ def test_unaligned_vec_insert_keeps_conservative_destination():
     commands = ClosedCommands(physical, {}, range(8))
     assert (("payload", 2, "C"), ("payload", 3, "I")) in commands.run()
     assert commands.barriers == 1
+
+
+def test_unaligned_vec_insert_column_declines_ownership():
+    original = vec_insert_row_fixture(1, None, scalar_scan=True, column=1)
+    program = ir.Program([original], "UnalignedColumn", SPAN)
+    with passes.PassContext(
+        [], autosync_disjoint_gm=False, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+    ):
+        emitted = passes.realize_sync()(program).get_function(original.name)
+    assert emitted.attrs[PYPTO_AUTOSYNC_ATTR] is False
+    assert "ND Vec insertion geometry" in emitted.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
 
 
 @pytest.mark.parametrize("read_row", [0, 1])

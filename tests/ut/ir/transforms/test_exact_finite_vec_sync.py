@@ -429,6 +429,16 @@ def test_audit_binds_the_same_placed_owner_through_the_regional_prefixes_candida
     program = dispatch_fixture(worker)
     with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
         exact = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+        with pytest.raises(ValueError, match="requires full physical binding"):
+            testing.audit_ordinary_sync(program, "worker", schedule_policy=testing.SyncSchedulePolicy())
+        explicit = testing.audit_ordinary_sync(
+            program,
+            "worker",
+            bind_physical=True,
+            schedule_policy=testing.SyncSchedulePolicy("auto_boundary", 56, 4096, False),
+        )
+        assert "schedule" in explicit
+        ir.assert_structural_equal(exact["function"], explicit["function"], enable_auto_mapping=True)
         regional = testing.audit_ordinary_sync(
             program, "worker", bind_physical=True, regional_prefixes_with_workspace=False
         )
@@ -771,6 +781,34 @@ def test_optional_visits_have_exact_active_prefixes():
         assert maximal["demands"] == [(i, i + 1) for i in range(8)]
         logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
         assert passes.lower_sync()(logical).get_function("worker").attrs["pypto_autosync"]
+
+
+def test_finite_vec_shared_phase_tape_keeps_literal_ids_and_inactive_visits():
+    program = finite_vec()
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        rolled = testing.audit_ordinary_sync(
+            program,
+            "worker",
+            bind_physical=True,
+            schedule_policy=testing.SyncSchedulePolicy("experimental_loop_phase", no_clone=True),
+        )
+        phase = testing.audit_ordinary_sync(
+            program,
+            "worker",
+            bind_physical=True,
+            schedule_policy=testing.SyncSchedulePolicy("experimental_loop_phase", no_clone=False),
+        )
+    assert rolled["function"].attrs["pypto_autosync"]
+    assert phase["function"].attrs["pypto_autosync"]
+    receipt = phase["schedule"]
+    assert any(row["mode"] == "experimental_loop_phase" and row["selected"] for row in receipt["choices"]), (
+        receipt
+    )
+    for rows in (0, 1, 4):
+        assert (
+            trace_control(rolled["function"], {3: rows}).trace
+            == trace_control(phase["function"], {3: rows}).trace
+        )
 
 
 def test_else_payload_cannot_be_erased_from_optional_visit_proof():

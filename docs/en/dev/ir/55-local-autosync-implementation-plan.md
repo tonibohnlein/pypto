@@ -132,6 +132,8 @@ Unchanged 40-layer Qwen yielded identical planner attributes and byte-identical 
 
 The target execution contract also supplies the legal local-pipe set when an authored operation guarantees endpoint-local completion. The two host regression suites passed 404 and 368 tests with pinned PTOAS. All 10 CTest programs passed, including separate assertion-enabled reruns of the radix-box and regional-planning checks against the rebuilt core.
 
+The aligned row proof checks the operand types and dense geometries, the column displacement, and both physical byte intervals before certifying either access. For example, an FP32 insert at column 1 has a four-byte displacement. The A2/A3 operation verifier rejects that form, and the shared footprint calculation independently requires block alignment before certifying any exact bytes. A seven-element masked tail at an aligned column remains a separate conservative case.
+
 ## Gate 5. Lower a fixed command schedule by loop phase
 
 **Deliverable.** Give finite-Vec and regular-loop emitters the same opportunity to encode already allocated commands by visit phase. Keep event ID, direction, command cut and payload visit available until encoding. [Schedule representation](../../../../src/ir/transforms/utils/physical_sync_schedule.h) · [Finite-Vec binding](../../../../src/ir/transforms/utils/finite_vec_token_binding.cpp)
@@ -144,6 +146,38 @@ The target execution contract also supplies the legal local-pipe set when an aut
 6. Expand the chosen encoding back to original visits. Verify the same executed payloads, flags, barriers, IDs, cuts and event lifetimes for every admitted case. Extend the existing fixed-schedule verifier for an unsupported transformation before enabling it. Include a deliberately moved wait as a failing control. [Tape verification](../../../../src/ir/transforms/utils/physical_sync_tape.cpp)
 
 **Acceptance.** Compare the two-trip residual, persistent GEMM, decode projection and partial merge, plus an irregular tail. Record static command and guard sites, dynamic predicate evaluations and divisions per worker, compile time and native text bytes. State worker coverage. Select candidates for paired device timing only when the native objects differ. Use matched payloads, a same-object control and correctness checks before promoting a production default. An outer-loop drain that adds ordering belongs in a separate experiment with its own completion-relation delta.
+
+### Gate 5 host implementation and results
+
+The experimental `experimental_loop_phase` policy runs after event assignment. Compact scheduling can split a literal two- to four-visit top-level loop, or group inner visits by a period of two to four. Pure scalar coordinate definitions and slot selections stay at their original cuts. A phase describes the original ordinal interval and residue. The encoder intersects that set with each endpoint's activation. Finite-Vec hands the allocated cut scripts, including empty activations and exit drains, to the phase preparer before building guard trees. Sparse work with a carried active count retains its rolled loop and exit guard.
+
+The experimental defaults allow 28 additional payload sites and a bound of 2,048 control nodes per loop, and 56 and 4,096 across the leaf. Control accounting conservatively charges the candidate's expanded node bound. Candidates that clone payloads also require a comparison of the emitted visits against the rolled encoding of the same allocation. That check compares each payload and its operands, and each ordered command at its original cut, including literal event IDs. Finite-Vec independently reads back its activation traces. The experiment is available through the binding audit. Production uses `auto_boundary`.
+
+On the unchanged upstream Qwen model and two TileLang GEMMs, the emitted C++ from the production policy matched the Gate 4 build. The following counts come from replay of the C++ control flow on the host. A sync-only guard contains commands and no payloads. The rolled control and trial use the same allocator settings.
+
+| Leaf | Worker and input coverage | Dynamic sync-only guard evaluations, production / rolled / trial | Trial outcome |
+|---|---|---:|---|
+| Decode residual RMS cast | 40 layer indices | 800 / 1,120 / 0 | Fully specialized both visits |
+| Decode Q projection | 50 workers at layers 0 and 39 | 7,400 / 41,800 / 41,800 | No eligible inner period |
+| Prefill partial merge | 48 workers at three history/branch inputs | 19,744 / 19,744 / 19,744 | Retained the rolled schedule |
+| Persistent GEMM | All 20 workers | 970,240 / 1,020,416 / 1,020,416 | Control bound 2,172 exceeded the per-loop allowance of 2,048. With a 4,096 allowance the tape proof declined the candidate |
+| Swizzled tail GEMM | All 20 workers | 356,800 / 506,880 / 506,880 | Tape proof declined the candidate |
+
+In all 324 scenarios the payload/command tapes matched, including flag consumption before reuse. For the residual kernel the rolled/trial static counts were 14/0 sync-only guards, 16/24 SET sites, 16/24 WAIT sites and 5/9 barrier sites. Cloning increased source size from 19,016 to 24,220 C++ bytes. Executed commands and the number of divisions matched. The other four trials produced the same C++ as their rolled controls. Whole-model production recompilation preserved all unit source hashes under both GM contracts. With may-alias GM, ownership was 32/34 decode and 26/32 prefill. With separated external allocations it was 34/34 and 30/32.
+
+Both GEMM refusals first encounter a freshly bound scalar for the same outer-loop parity expression. Matching that definition alone is insufficient. Within an expanded visit the rolled body defines an intermediate INDEX value at a position where the candidate already selects a Mat buffer slot. The verifier compares local definitions in visit order and cannot certify those encodings. A separate nested period-two positive control replays a compact schedule through its odd final visit. Removing that visit or moving a wait across a payload fails verification.
+
+Measured host compile times below are milliseconds, medians of three runs per encoding with alternating arm order. The first number measures planning and physical binding from placed IR. The second measures PTO emission and PTOAS C++ generation. The measurements exclude model lowering and device compilation.
+
+| Leaf | Rolled planner / emission (ms) | Trial planner / emission (ms) |
+|---|---:|---:|
+| Decode residual RMS cast | 10.4 / 55.2 | 14.1 / 53.9 |
+| Decode Q projection | 194.7 / 56.6 | 194.5 / 57.6 |
+| Prefill partial merge | 300.8 / 61.0 | 297.5 / 72.3 |
+| Persistent GEMM | 73.6 / 57.6 | 81.8 / 58.0 |
+| Swizzled tail GEMM | 45.9 / 56.2 | 52.2 / 56.4 |
+
+Native executable size and latency require the 910B2 run. The task includes matched rolled and specialized arms, a production reference, and a same-native-object control. [Device task](../passes/device-task-loop-phase.md)
 
 ## Reproduction and review record
 

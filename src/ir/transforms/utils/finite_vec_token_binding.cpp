@@ -35,6 +35,8 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/deep_clone_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
@@ -42,6 +44,7 @@
 #include "src/ir/transforms/utils/finite_vec_repeated_region.h"
 #include "src/ir/transforms/utils/finite_vec_scalar_flow.h"
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
+#include "src/ir/transforms/utils/physical_sync_schedule.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -74,6 +77,7 @@ using Command = std::tuple<CommandKind, PipeType, PipeType, int>;
 using Commands = std::vector<Command>;
 using Event = std::tuple<const Call*, Command>;
 using EventKey = std::tuple<PipeType, PipeType, int>;
+using PayloadOrigins = std::map<const Call*, const Call*>;
 
 EventKey Key(const Command& command) {
   const auto& [kind, source, destination, id] = command;
@@ -812,13 +816,14 @@ std::vector<Ranks> PhysicalFrontiers(const std::vector<Event>& events,
 class Trace {
  public:
   Trace(const FunctionPtr& owner, const Control& control, const std::string& target, Activation activation,
-        size_t& work, bool replay, bool sparse = false)
+        size_t& work, bool replay, bool sparse = false, const PayloadOrigins* origins = nullptr)
       : control_(control),
         target_(target),
         activation_(activation),
         work_(work),
         replay_(replay),
-        sparse_(sparse) {
+        sparse_(sparse),
+        origins_(origins) {
     if (control_.active_rows) {
       size_t remaining = activation_.second;
       int64_t active = 0;
@@ -862,6 +867,7 @@ class Trace {
   size_t& work_;
   bool replay_;
   bool sparse_;
+  const PayloadOrigins* origins_;
   bool returned_ = false;
   ForStmtPtr loop_;
   int64_t visit_ = 0;
@@ -965,7 +971,8 @@ class Trace {
       if (const auto command = ReadCommand(call)) {
         events.emplace_back(nullptr, *command);
       } else {
-        events.emplace_back(call.get(), Command{});
+        const auto found = origins_ ? origins_->find(call.get()) : PayloadOrigins::const_iterator{};
+        events.emplace_back(origins_ && found != origins_->end() ? found->second : call.get(), Command{});
       }
     } else {
       auto native = MutableCopy(call);
@@ -1319,16 +1326,92 @@ void CloseRepeatedPrefixes(const std::vector<Event>& longest, const std::vector<
 
 using Interval = std::pair<int64_t, int64_t>;
 
+class FiniteBodyCalls final : public IRVisitor {
+ public:
+  std::vector<CallPtr> calls;
+  bool nested = false;
+
+  void VisitStmt(const StmtPtr& statement) override {
+    if (const auto call = transform_utils::GetCallFromStmt(statement)) calls.push_back(call);
+    IRVisitor::VisitStmt(statement);
+  }
+  void VisitStmt_(const ForStmtPtr&) override { nested = true; }
+  void VisitExpr(const ExprPtr&) override {}
+};
+
+using FiniteVariants = std::map<Commands, FiniteVecActivationVisits>;
+
 class Emit final : public SyncStatementMutator {
  public:
   Emit(const FunctionPtr& owner, const Control& control, Interval blocks, const PlacementMap& placements,
-       const std::map<Commands, FiniteVecActivationVisits>& drains)
-      : control_(control), blocks_(blocks), placements_(placements), drains_(drains), names_(owner) {}
+       const FiniteVariants& drains, const std::string& target, const SyncSchedulePolicy& policy)
+      : control_(control),
+        blocks_(blocks),
+        placements_(placements),
+        drains_(drains),
+        target_(target),
+        names_(owner),
+        policy_(policy),
+        growth_(policy) {}
 
   PhysicalSyncRealization result;
+  PayloadOrigins origins;
+
+  // Consume allocated scripts, including empty activations and the exit
+  // drains, before walking source statements or constructing per-cut IfStmts.
+  void Prepare() {
+    shared_ = true;
+    if (control_.repeated) {
+      PrepareRepeatedFrame(control_.repeated->loop);
+      loops_.try_emplace(control_.repeated->loop.get());
+    }
+    for (const auto& [cut, placement] : placements_) {
+      auto scripts = Describe(placement.variants, placement.cut->span_);
+      if (placement.loop) {
+        loops_[placement.loop.get()].push_back(&placement);
+        scripts_.emplace(cut, std::move(scripts));
+      } else {
+        root_cuts_.emplace(cut, PrepareCut(placement, scripts));
+      }
+    }
+    for (const auto& [frame, cuts] : loops_) {
+      const auto literal = LiteralIndexLoop::From(frame, kVisitLimit);
+      const auto count = literal ? literal->count : 0;
+      rolled_.emplace(frame, physical::PrepareSchedulePhase(0, count, 1, [&](auto& phase, int64_t) {
+                        auto& visit = phase.statement_visits.emplace_back();
+                        for (const auto* placement : cuts) {
+                          const auto cut = placement->cut.get();
+                          visit.emplace(cut, PrepareCut(*placement, scripts_.at(cut)));
+                        }
+                      }));
+    }
+    if (control_.repeated) {
+      // The active count is a loop result, so its guard belongs at the exit.
+      const auto& loop = control_.repeated->loop;
+      auto& phase = rolled_.at(loop.get());
+      const auto& span = loop->span_;
+      phase.end = control_.repeated->Count(control_.repeated->workers.first);
+      phase.exit = physical::PrepareAllocatedVisitScripts(
+          Describe(drains_, span), active_count_,
+          {0, control_.repeated->Count(control_.repeated->workers.first)}, control_.predicates, nullptr, span,
+          guard_budget_, result);
+      const auto label = loop->loop_var_->name_hint_ + "#0";
+      result.schedule_choices.push_back(
+          {label, policy_.mode, "ineligible", "sparse original visits use a carried active ordinal"});
+      auto& receipt = result.schedule_choices.emplace_back(
+          SyncScheduleCandidateReceipt{label, "guarded", "fallback", "shared finite visit and exit scripts"});
+      receipt.selected = true;
+    }
+  }
 
   StmtPtr VisitStmt(const StmtPtr& statement) override {
     if (const auto found = placements_.find(statement.get()); found != placements_.end()) {
+      if (phase_) return EmitForest(phase_->at(statement.get()), statement->span_);
+      if (shared_) {
+        const auto& loop = found->second.loop;
+        const auto& cuts = loop ? rolled_.at(loop.get()).statement_visits.front() : root_cuts_;
+        return EmitForest(cuts.at(statement.get()), statement->span_);
+      }
       return CommandsAt(found->second);
     }
     if (const auto eval = As<EvalStmt>(statement); eval && IsOp(As<Call>(eval->expr_), "sync.wait")) {
@@ -1345,6 +1428,9 @@ class Emit final : public SyncStatementMutator {
     auto result_loop = MutableCopy(loop);
     if (control_.repeated && loop == control_.repeated->loop) {
       return RepeatedLoop(result_loop);
+    }
+    if (shared_ && loops_.count(loop.get())) {
+      if (auto phase = TryPhases(loop, loops_.at(loop.get()))) return phase;
     }
     result_loop->body_ = VisitStmt(loop->body_);
     Filter(result_loop->iter_args_);
@@ -1387,9 +1473,21 @@ class Emit final : public SyncStatementMutator {
   Interval blocks_;
   const PlacementMap& placements_;
   const std::map<Commands, FiniteVecActivationVisits>& drains_;
+  const std::string& target_;
   SyncTokenNames names_;
+  const SyncSchedulePolicy& policy_;
+  physical::LoopPhaseBudget growth_;
+  bool shared_ = false;
+  using StatementForest = std::map<const Stmt*, physical::ControlForest>;
+  StatementForest root_cuts_;
+  std::map<const ForStmt*, physical::PreparedSchedulePhase> rolled_;
+  const StatementForest* phase_ = nullptr;
+  std::map<const Stmt*, std::vector<physical::AllocatedVisitScript>> scripts_;
+  std::map<const ForStmt*, std::vector<const Placement*>> loops_;
+  size_t loop_ordinal_ = 0;
   IterArgPtr ordinal_;
   ForStmtPtr ordinal_domain_;
+  VarPtr active_count_;
   std::map<const IfStmt*, VarPtr> mask_outputs_;
   size_t guard_budget_ = kRecipeLimit;
 
@@ -1424,7 +1522,7 @@ class Emit final : public SyncStatementMutator {
     return SeqStmts::Flatten(std::move(statements), body->span_);
   }
 
-  StmtPtr RepeatedLoop(const std::shared_ptr<ForStmt>& loop) {
+  void PrepareRepeatedFrame(const ForStmtPtr& loop) {
     const auto& region = *control_.repeated;
     const auto maximum = region.Count(region.workers.first);
     const auto& span = loop->span_;
@@ -1440,16 +1538,25 @@ class Emit final : public SyncStatementMutator {
     ordinal_domain_ = std::make_shared<ForStmt>(ordinal_, IndexValue(0, span), IndexValue(maximum, span),
                                                 IndexValue(1, span), std::vector<IterArgPtr>{}, Empty(span),
                                                 std::vector<VarPtr>{}, span);
+    active_count_ = std::make_shared<Var>(names_.Next("finite_active_count_"), index_type, span);
+  }
+
+  StmtPtr RepeatedLoop(const std::shared_ptr<ForStmt>& loop) {
+    const auto& region = *control_.repeated;
+    const auto maximum = region.Count(region.workers.first);
+    const auto& span = loop->span_;
+    if (!ordinal_) PrepareRepeatedFrame(loop);
     loop->body_ = WithCountYield(VisitStmt(loop->body_), mask_outputs_.at(region.masks.front().get()));
     Filter(loop->iter_args_);
     Filter(loop->return_vars_);
-    const auto active_count = std::make_shared<Var>(names_.Next("finite_active_count_"), index_type, span);
     loop->iter_args_.push_back(ordinal_);
-    loop->return_vars_.push_back(active_count);
-    return SeqStmts::Flatten({loop, EmitVariants(drains_, active_count, {0, maximum}, nullptr, span)}, span);
+    loop->return_vars_.push_back(active_count_);
+    const auto exit = shared_ ? EmitForest(rolled_.at(region.loop.get()).exit, span)
+                              : EmitVariants(drains_, active_count_, {0, maximum}, nullptr, span);
+    return SeqStmts::Flatten({loop, exit}, span);
   }
 
-  StmtPtr CommandsAt(const Placement& placement) {
+  std::tuple<ExprPtr, Interval, ForStmtPtr> CutFrame(const Placement& placement) const {
     const auto& span = placement.cut->span_;
     ExprPtr block = placement.block_ready ? control_.block : nullptr;
     auto domain = blocks_;
@@ -1468,7 +1575,186 @@ class Emit final : public SyncStatementMutator {
         domain.second = control_.active_rows->count - 1;
       }
     }
-    return EmitVariants(placement.variants, block, domain, loop, span);
+    return {block, domain, loop};
+  }
+
+  StmtPtr CommandsAt(const Placement& placement) {
+    const auto [block, domain, loop] = CutFrame(placement);
+    return EmitVariants(placement.variants, block, domain, loop, placement.cut->span_);
+  }
+
+  static std::vector<physical::AllocatedVisitScript> Describe(const FiniteVariants& variants,
+                                                              const Span& span) {
+    std::vector<physical::AllocatedVisitScript> scripts;
+    for (const auto& [steps, activations] : variants) {
+      auto& script = scripts.emplace_back();
+      script.visits = activations;
+      for (const auto& step : steps) script.commands.push_back(CommandCall(step, span));
+    }
+    return scripts;
+  }
+
+  physical::ControlForest PrepareCut(const Placement& placement,
+                                     const std::vector<physical::AllocatedVisitScript>& scripts,
+                                     std::optional<int64_t> visit = std::nullopt) {
+    const auto [block, domain, loop] = CutFrame(placement);
+    return physical::PrepareAllocatedVisitScripts(scripts, block, domain, control_.predicates, loop,
+                                                  placement.cut->span_, guard_budget_, result, visit);
+  }
+
+  StmtPtr EmitForest(const physical::ControlForest& commands, const Span& span) {
+    // The bounded finite reader knows the original activation and live
+    // ordinal. Keep those expressions inline for its independent readback.
+    return SeqStmts::Flatten(
+        physical::MaterializeFrozenCommands(commands, names_, result, physical::RadixBoxGuard::True(),
+                                            /*share_scalar_bindings=*/false),
+        span);
+  }
+
+  // Repeating a script requires the full activation map to repeat, including
+  // empty and absent cuts. Looking only at nonempty scripts would merge visits
+  // where the same payload branch has a different launch mask.
+  static bool HasPeriod(const std::vector<const Placement*>& placements, int64_t count, int64_t period) {
+    for (const auto* placement : placements) {
+      for (const auto& [steps, activations] : placement->variants) {
+        for (const auto& [key, points] : activations) {
+          for (int64_t visit = period; visit < count; ++visit) {
+            if (points.count(visit) != points.count(visit % period)) return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  StmtPtr TryPhases(const ForStmtPtr& loop, const std::vector<const Placement*>& placements) {
+    const auto label = loop->loop_var_->name_hint_ + "#" + std::to_string(loop_ordinal_++);
+    SyncScheduleCandidateReceipt receipt{label, policy_.mode, "ineligible", ""};
+    auto finish = [&](StmtPtr replacement) {
+      if (replacement) {
+        receipt.selected = true;
+        receipt.status = "selected_forced";
+      } else {
+        auto& fallback = result.schedule_choices.emplace_back(SyncScheduleCandidateReceipt{
+            label, "guarded", "fallback", "retained original finite visit frame"});
+        fallback.selected = true;
+      }
+      result.schedule_choices.push_back(receipt);
+      return replacement;
+    };
+    const auto frame = LiteralIndexLoop::From(loop.get(), kVisitLimit);
+    FiniteBodyCalls source;
+    source.VisitStmt(loop->body_);
+    const auto token_only = [](const auto& var) { return IsToken(var); };
+    if (control_.scalar_scans || control_.repeated || source.nested || !frame || !loop->attrs_.empty() ||
+        loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto ||
+        !std::all_of(loop->iter_args_.begin(), loop->iter_args_.end(), token_only) ||
+        !std::all_of(loop->return_vars_.begin(), loop->return_vars_.end(), token_only)) {
+      receipt.reason = "requires an innermost literal visit frame with no physical carries";
+      return finish(nullptr);
+    }
+    const auto count = frame->count;
+    if (count < 2) {
+      receipt.reason = "fewer than two original visits";
+      return finish(nullptr);
+    }
+    const bool inner = placements.front()->nested;
+    int64_t period = !inner && count <= 4 ? count : 0;
+    if (inner) {
+      for (int64_t trial = 2; trial <= 4 && trial <= count; ++trial) {
+        if (HasPeriod(placements, count, trial)) {
+          period = trial;
+          break;
+        }
+      }
+    }
+    if (!period || __int128(period) * frame->step > std::numeric_limits<int64_t>::max() ||
+        HasPeriod(placements, count, 1)) {
+      receipt.reason = "no finite visit variation in a short loop or a proved inner period";
+      return finish(nullptr);
+    }
+    const auto end = count / period * period;
+    const auto copies = period + count - end;
+    const auto payloads = std::count_if(source.calls.begin(), source.calls.end(), [&](const auto& call) {
+      return !IsOp(call, "sync.record") && !IsOp(call, "sync.wait") && !IsOp(call, "sync.join") &&
+             !IsOp(call, "sync.completed") && !backend::QualifyBufferSyncNonPayload(call, target_);
+    });
+    receipt.payload_sites = copies * payloads;
+    const size_t extra_payloads = (copies - 1) * payloads;
+    if (!growth_.Fits(extra_payloads, 0, receipt)) return finish(nullptr);
+    auto prepare = [&](int64_t first, int64_t last, int64_t stride) {
+      return physical::PrepareSchedulePhase(first, last, stride, [&](auto& phase, int64_t residue) {
+        auto& cuts = phase.statement_visits.emplace_back();
+        for (const auto* placement : placements) {
+          const auto cut = placement->cut.get();
+          cuts.emplace(cut, PrepareCut(*placement, scripts_.at(cut), first + residue));
+        }
+      });
+    };
+    std::vector<physical::PreparedSchedulePhase> phases{prepare(0, end, period)};
+    if (end < count) phases.push_back(prepare(end, count, count - end));
+    PayloadOrigins origins_before;
+    std::vector<StmtPtr> replacement;
+    for (const auto& phase : phases) {
+      replacement.push_back(EmitPhase(loop, phase, *frame, origins_before));
+    }
+    const auto nodes = physical::ExpandedSyncScheduleNodes(replacement);
+    if (!nodes) {
+      receipt.status = "cost_unproved";
+      receipt.reason = "expanded replacement size overflow";
+      return finish(nullptr);
+    }
+    receipt.control_node_bound = *nodes;
+    if (!growth_.Fits(extra_payloads, *nodes, receipt)) return finish(nullptr);
+    growth_.Commit(extra_payloads, *nodes, receipt);
+    origins.merge(origins_before);
+    result.schedule_payload_growth_debit = growth_.Used()[0];
+    result.schedule_control_growth_debit = growth_.Used()[1];
+    ++result.regular_schedule_loops;
+    result.regular_schedule_body_copies += copies;
+    result.regular_schedule_payload_copies += receipt.payload_sites;
+    return finish(SeqStmts::Flatten(std::move(replacement), loop->span_));
+  }
+
+  StmtPtr EmitPhase(const ForStmtPtr& loop, const physical::PreparedSchedulePhase& phase,
+                    const LiteralIndexLoop& frame, PayloadOrigins& pending) {
+    const auto& span = loop->span_;
+    const auto iv =
+        std::make_shared<Var>(names_.Next("finite_phase_visit_"), loop->loop_var_->GetType(), span);
+    std::vector<StmtPtr> visits;
+    for (int64_t i = 0; i < phase.period; ++i) {
+      phase_ = &phase.statement_visits[i];
+      auto body = VisitStmt(loop->body_);
+      phase_ = nullptr;
+      const auto seq = As<SeqStmts>(body);
+      if (seq && !seq->stmts_.empty() && As<YieldStmt>(seq->stmts_.back())) {
+        auto without_yield = MutableCopy(seq);
+        without_yield->stmts_.pop_back();
+        body = without_yield;
+      }
+      ExprPtr coordinate = iv;
+      if (i) {
+        const auto offset = Index(__int128(i) * frame.step);
+        coordinate = std::make_shared<Add>(iv, IndexValue(offset, span), DataType::INDEX, span);
+      }
+      auto cloned =
+          DeepClone(body, {{loop->loop_var_.get(), coordinate}}, true, [&](const std::string& name) {
+            return names_.Next(name + "_finite_phase_");
+          }).cloned_body;
+      FiniteBodyCalls before, after;
+      before.VisitStmt(body);
+      after.VisitStmt(cloned);
+      INTERNAL_CHECK(before.calls.size() == after.calls.size()) << "Finite phase clone changed call sites";
+      for (size_t j = 0; j < before.calls.size(); ++j) {
+        pending.emplace(after.calls[j].get(), before.calls[j].get());
+      }
+      visits.push_back(cloned);
+    }
+    visits.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, span));
+    return std::make_shared<ForStmt>(iv, frame.At(phase.first, span), frame.At(phase.end, span),
+                                     IndexValue(Index(__int128(phase.period) * frame.step), span),
+                                     std::vector<IterArgPtr>{}, SeqStmts::Flatten(std::move(visits), span),
+                                     std::vector<VarPtr>{}, span);
   }
 
   StmtPtr EmitVariants(const std::map<Commands, FiniteVecActivationVisits>& variants_by_script,
@@ -1551,7 +1837,8 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
                                      const std::optional<std::pair<int64_t, int64_t>>& blocks,
                                      const BindFlatVecTokens& allocate,
                                      const std::optional<std::vector<int>>& eligible,
-                                     bool optimize_boundaries, RepeatedReference* reference, bool use_relay) {
+                                     bool optimize_boundaries, const SyncSchedulePolicy& policy,
+                                     RepeatedReference* reference, bool use_relay) {
   CHECK(owner && owner->func_type_ == FunctionType::AIV)
       << "Finite token binding requires a qualified Vec owner";
   const Control control(owner, target, blocks);
@@ -1617,28 +1904,92 @@ PhysicalSyncRealization BindCaptures(const FunctionPtr& owner, const std::string
       }
     }
   }
-  Emit emitter(owner, control, domain, placements, drains);
-  auto physical = MutableCopy(owner);
-  physical->body_ = emitter.VisitStmt(owner->body_);
-  if (control.scalar_scans) {
-    physical->body_ = HoistScanEntryCommands(target).VisitStmt(physical->body_);
-  }
-  emitter.result.function = FoldEquivalentSyncBranches(physical, target, &emitter.result);
-  RequireFiniteVecGuardScope(emitter.result.function);
+  auto emit = [&](Emit& emitter) -> FunctionPtr {
+    auto physical = MutableCopy(owner);
+    physical->body_ = emitter.VisitStmt(owner->body_);
+    if (control.scalar_scans) {
+      physical->body_ = HoistScanEntryCommands(target).VisitStmt(physical->body_);
+    }
+    emitter.result.function = FoldEquivalentSyncBranches(physical, target, &emitter.result);
+    RequireFiniteVecGuardScope(emitter.result.function);
+    return physical;
+  };
   // Re-read the emitted guards; exact equality with the allocated tape
   // preserves both the actual token cuts and the allocator's reuse proof.
-  for (const auto& [activation, expected] : proof) {
-    const auto observed = Trace(emitter.result.function, control, target, activation, work, true);
-    if (control.repeated) {
-      const auto sparse = Trace(emitter.result.function, control, target, activation, work, true, true);
-      CHECK(observed.events == expected && sparse.events == expected)
-          << "Repeated Vec command placement disagrees with the allocated active prefix";
-    } else if (control.active_rows) {
-      CHECK(observed.events == expected)
-          << "Finite active-row script is not uniform over the qualified worker class";
-    } else {
-      INTERNAL_CHECK(observed.events == expected)
-          << "Finite token command placement changed an allocated cut";
+  auto verify = [&](const Emit& emitter, size_t& replay_work) {
+    for (const auto& [activation, expected] : proof) {
+      const Trace observed(emitter.result.function, control, target, activation, replay_work, true, false,
+                           &emitter.origins);
+      if (observed.events != expected) return false;
+      if (control.repeated) {
+        const Trace sparse(emitter.result.function, control, target, activation, replay_work, true, true);
+        if (sparse.events != expected) return false;
+      }
+    }
+    return true;
+  };
+  // Shared loop preparation consumes the allocator inventory before the
+  // incumbent's statement emitter is allowed to lower a per-cut selector.
+  const bool experimental = policy.mode == physical::kExperimentalLoopPhaseMode;
+  std::optional<Emit> trial;
+  FunctionPtr raw_trial;
+  std::string refusal;
+  if (experimental) {
+    try {
+      trial.emplace(owner, control, domain, placements, drains, target, policy);
+      trial->Prepare();
+      raw_trial = emit(*trial);
+      auto replay_work = work;
+      if (!verify(*trial, replay_work)) {
+        refusal = "allocated finite payload or command tape disagrees after phase replay";
+      } else if (trial->origins.empty()) {
+        return std::move(trial->result);
+      }
+    } catch (const pypto::ValueError& error) {
+      refusal = error.what();
+    }
+  }
+  Emit emitter(owner, control, domain, placements, drains, target, policy);
+  const auto raw_incumbent = emit(emitter);
+  const bool matches = verify(emitter, work);
+  if (control.repeated) {
+    CHECK(matches) << "Repeated Vec command placement disagrees with the allocated active prefix";
+  } else if (control.active_rows) {
+    CHECK(matches) << "Finite active-row script is not uniform over the qualified worker class";
+  } else {
+    INTERNAL_CHECK(matches) << "Finite token command placement changed an allocated cut";
+  }
+  if (trial && refusal.empty()) {
+    if (physical::VerifyFixedScheduleEncoding(raw_incumbent, raw_trial, target, {}, {}, native, blocks,
+                                              /*allow_loop_phases=*/true)) {
+      return std::move(trial->result);
+    }
+    refusal = "expanded visits did not prove the same finite payload operands and literal command cuts";
+  }
+  if (trial) {
+    std::set<std::string> refused;
+    for (auto& receipt : trial->result.schedule_choices) {
+      if (receipt.selected && receipt.reason == "shared finite visit and exit scripts") {
+        receipt.reason = "retained incumbent after shared script replay refused: " + refusal;
+      }
+      if (!receipt.selected || receipt.mode != physical::kExperimentalLoopPhaseMode) continue;
+      refused.insert(receipt.loop);
+      receipt.selected = false;
+      receipt.status = "equivalence_unproved";
+      receipt.reason = refusal;
+      receipt.leaf_after = receipt.leaf_before;
+    }
+    for (const auto& label : refused) {
+      auto& rolled = trial->result.schedule_choices.emplace_back(
+          SyncScheduleCandidateReceipt{label, "guarded", "fallback", "retained verified finite encoding"});
+      rolled.selected = true;
+    }
+    emitter.result.schedule_choices = std::move(trial->result.schedule_choices);
+    if (emitter.result.schedule_choices.empty() && !refusal.empty()) {
+      emitter.result.schedule_choices.push_back({"<function>", policy.mode, "equivalence_unproved", refusal});
+      auto& rolled = emitter.result.schedule_choices.emplace_back(SyncScheduleCandidateReceipt{
+          "<function>", "guarded", "fallback", "retained verified finite encoding"});
+      rolled.selected = true;
     }
   }
   if (optimize_boundaries && !control.repeated && !control.active_rows) {
@@ -1658,10 +2009,11 @@ PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const st
                                               const std::optional<std::pair<int64_t, int64_t>>& blocks,
                                               const BindFlatVecTokens& allocate,
                                               const std::optional<std::vector<int>>& eligible,
-                                              bool optimize_boundaries) {
+                                              bool optimize_boundaries, const SyncSchedulePolicy& policy) {
   RepeatedReference reference;
   try {
-    return BindCaptures(owner, target, blocks, allocate, eligible, optimize_boundaries, &reference, false);
+    return BindCaptures(owner, target, blocks, allocate, eligible, optimize_boundaries, policy, &reference,
+                        false);
   } catch (const pypto::ValueError&) {
     if (reference.stale_waits.empty()) throw;
     const auto baseline = std::current_exception();
@@ -1671,8 +2023,8 @@ PhysicalSyncRealization BindFiniteVecCaptures(const FunctionPtr& owner, const st
     for (const auto pipe : {PipeType::MTE2, PipeType::MTE3}) {
       const auto candidate = RepeatedRelay(owner, reference.stale_waits, pipe).VisitFunction(owner);
       try {
-        return BindCaptures(candidate, target, blocks, allocate, eligible, optimize_boundaries, &reference,
-                            true);
+        return BindCaptures(candidate, target, blocks, allocate, eligible, optimize_boundaries, policy,
+                            &reference, true);
       } catch (const pypto::ValueError&) {
         continue;
       }
