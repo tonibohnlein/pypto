@@ -27,6 +27,9 @@ inline constexpr size_t kFiniteVecPredicateLimit = 4;
 using FiniteVecActivation = std::pair<int64_t, size_t>;  // Original block and invariant predicate mask.
 using FiniteVecActivationVisits = std::map<FiniteVecActivation, std::set<int64_t>>;
 
+// Translate a certified ordinal to the original induction expression.
+ExprPtr FiniteVecVisitCoordinate(const ForStmtPtr& loop, int64_t ordinal, const Span& span);
+
 // The static cut already proves its original activity. Factor equal residual
 // worker and visit selectors and reduce their invariant predicate masks on
 // that reachable domain. No expression or command is moved to another cut.

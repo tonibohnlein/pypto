@@ -194,8 +194,8 @@ def compile_family(function):
 
 
 class FlagCuts(ClosedCommands):
-    def __init__(self, function, parameters):
-        super().__init__(function, parameters, range(8))
+    def __init__(self, function, parameters, tensor_bases=None, *, scalar_memory=None):
+        super().__init__(function, parameters, range(8), tensor_bases, scalar_memory=scalar_memory)
         self.flag_cuts = []
         self.authored = []
 
@@ -403,14 +403,16 @@ def test_shared_reader_transfer_keeps_both_reads_when_the_last_visit_skips_the_s
         FlagCuts(wrong_arm, {3: 1, 4: True, 5: False}).run()
 
 
-def _mixed_reader_program(original):
+def _mixed_reader_program(original, *, tensor_indices=(2, 3, 4)):
     """Use the same placed reader and writer cuts with an authored peer ABI."""
     placed = _lower(_event_boundary_mixed_program(1))
     vec = placed.get_function("vec")
     span = vec.span
     roots = {
         old: new
-        for old, new in zip(original.params[:3], (vec.params[2], vec.params[3], vec.params[4]), strict=True)
+        for old, new in zip(
+            original.params[: len(tensor_indices)], (vec.params[i] for i in tensor_indices), strict=True
+        )
     }
 
     class BindRoots(ir.IRMutator):
@@ -430,10 +432,11 @@ def _mixed_reader_program(original):
     owners = []
     for owner in placed.functions.values():
         controls = [
-            ir.Var(parameter.name_hint, parameter.type, owner.span) for parameter in original.params[3:]
+            ir.Var(parameter.name_hint, parameter.type, owner.span)
+            for parameter in original.params[len(tensor_indices) :]
         ]
         if owner.name == "vec":
-            controls = original.params[3:]
+            controls = original.params[len(tensor_indices) :]
             authored = [
                 site
                 for site in owner.body.stmts
@@ -693,14 +696,35 @@ def test_archived_reader_capture_binds_the_supplied_protocol_and_refuses_event_s
         ir.assert_structural_equal(owner, boundary["logical"])
 
         class ReplaceGuard(ir.IRMutator):
+            def __init__(self, invariant):
+                super().__init__()
+                self.invariant = invariant
+
             def visit_if_stmt(self, op):
                 if isinstance(op.condition, ir.And):
-                    return ir.IfStmt(
-                        ir.ConstBool(True, op.span), op.then_body, op.else_body, op.return_vars, op.span
+                    # The original reader and its capture share this branch.
+                    # The edited payload program therefore changes as well.
+                    original_iv = op.condition.right.left.left
+                    condition = (
+                        ir.ConstBool(True, op.span)
+                        if self.invariant
+                        else ir.Lt(
+                            original_iv, ir.ConstInt(2, ir.DataType.INDEX, op.span), ir.DataType.BOOL, op.span
+                        )
                     )
+                    return ir.IfStmt(condition, op.then_body, op.else_body, op.return_vars, op.span)
                 return super().visit_if_stmt(op)
 
-        edited = ReplaceGuard().visit_function(ir.deserialize(ir.serialize(owner)))
+        archived = ir.deserialize(ir.serialize(owner))
+        invariant = ReplaceGuard(True).visit_function(archived)
+        updated = ir.Program([invariant], program.name, program.span)
+        realized = passes.lower_sync()(updated).get_function(original.name)
+        for trips in (0, 1, 5):
+            replay(ReplaceGuard(True).visit_function(original), realized, {3: trips, 4: False, 5: True})
+
+        # A runtime-length loop with an arbitrary visit predicate still
+        # needs an activation certificate from the stored token recipe.
+        edited = ReplaceGuard(False).visit_function(archived)
         edited_program = ir.Program([edited], program.name, program.span)
         with pytest.raises(
             ValueError, match="Regional reader tokens do not prove matched conditional capture"

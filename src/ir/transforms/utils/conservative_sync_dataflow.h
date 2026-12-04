@@ -389,6 +389,15 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
     const ImportedLocalSync* imported = nullptr, bool enable_precise_captures = false,
     bool choose_consumer_prefixes = false, const GmAliasPartition& gm_partition = {},
     const OffsetAlignmentQuery& aligned_offset = {});
+// Production regional prefix analysis for ordinary and imported endpoints.
+// An imported inventory owns its original cuts and overwrite facts.
+ConservativeSyncAnalysis AnalyzeLocalRegionPrefixes(
+    const FunctionPtr& function, const std::string& target, const SyncParameterBounds& parameters,
+    const std::optional<std::pair<int64_t, int64_t>>& blocks, const GmAliasPartition& gm_partition = {},
+    const OffsetAlignmentQuery& aligned_offset = {}, const ImportedLocalSync* imported = nullptr,
+    bool precise_imported_captures = false);
+// No result when the original reader/overwrite cuts do not qualify.
+FunctionPtr TryExportLocalReaderBoundary(const ConservativeSyncAnalysis& analysis);
 // Explicit policy construction. Acknowledgment-induced order is represented
 // here in logical tokens before LowerSync; no physical resource is assigned.
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,

@@ -2142,6 +2142,9 @@ void BindTesting(nb::module_& m) {
         nb::dict result;
         result["function"] = report.function;
         result["attempts"] = attempts;
+        if (!report.regional_reader_limitation.empty()) {
+          result["regional_reader_limitation"] = report.regional_reader_limitation;
+        }
         if (report.schedule_receipt) result["schedule"] = DescribeSchedule(*report.schedule_receipt);
         return result;
       },

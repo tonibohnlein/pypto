@@ -363,5 +363,167 @@ def test_both_groupings_with_real_compact_finite_and_conservative_providers():
     assert (("payload", 5, "C"), ("payload", 9, "I")) in order
 
 
+def _repeated_guarded_tail(nested, *, independent=False):
+    program = sequence_fixture()
+    owner = program.get_function("worker")
+    span = owner.span
+    allocations = list(owner.body.stmts[:3])
+    prefix, guard, terminal = owner.body.stmts[3:]
+    index = ir.DataType.INDEX
+
+    def repeat(name, start, step, count, body):
+        return ir.ForStmt(
+            ir.Var(name, ir.ScalarType(index), span),
+            ir.ConstInt(start, index, span),
+            ir.ConstInt(start + step * count, index, span),
+            ir.ConstInt(step, index, span),
+            [],
+            ir.SeqStmts([*body, ir.YieldStmt([], span)], span),
+            [],
+            span,
+        )
+
+    cuts = list(guard.then_body.stmts)
+    if independent:
+        first, second, overwrite = cuts
+        fill = prefix.body.stmts[1].expr
+        result, allocation = placed_tile("independent", allocations[2].var.type, 96, span)
+        allocations.append(allocation)
+        side = ir.EvalStmt(ir.Call(fill.op, [fill.args[0], result], fill.type, span), span)
+        cuts = [overwrite, first, second, side]
+    else:
+        load, original_fill, yielded = prefix.body.stmts
+        fill = original_fill.expr
+        high = allocations[1].var
+        # The compact V prefix already completes at the first high-half read.
+        # A recurrent return ACK can preserve that relation on later visits.
+        overwrite = ir.EvalStmt(ir.Call(fill.op, [fill.args[0], high], fill.type, span), span)
+        prefix = ir.ForStmt(
+            prefix.loop_var,
+            prefix.start,
+            prefix.stop,
+            prefix.step,
+            [],
+            ir.SeqStmts([load, overwrite, yielded], span),
+            [],
+            span,
+        )
+    inner = repeat("inner", 2, 3, 2, cuts[:-1] if independent else cuts)
+    frames = [inner]
+    if nested:
+        frames.insert(0, repeat("outer", 4, 2, 2, [inner]))
+    body = [frames[0], cuts[-1]] if independent else [frames[0]]
+    tail = ir.IfStmt(guard.condition, ir.SeqStmts(body, span), None, [], span)
+    owner = clone(owner, body=ir.SeqStmts([*allocations, prefix, tail, terminal], span))
+    return ir.Program([owner], "RepeatedRegionSequence", span), prefix, frames, cuts
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_guarded_repeated_sequence_preserves_original_visit_order_and_staged_lowering(nested):
+    program, prefix, frames, cuts = _repeated_guarded_tail(nested)
+    owner = program.get_function("worker")
+    visits = list(product(range(2), repeat=len(frames)))
+    prefix_events = [(prefix.body.stmts[0], [(prefix, 64)], True)]
+    known = prefix_events + [
+        (cut, list(zip(frames, ordinals, strict=True)), complete)
+        for ordinals in visits
+        for cut in cuts
+        for complete in (False, True)
+    ]
+    wrong_frame = [(prefix, 0), *zip(frames[1:], visits[0][1:], strict=True)]
+    missing_visit = list(zip(frames, (2, *visits[0][1:]), strict=True))
+    symbolic_visit = list(zip(frames, (None, *visits[0][1:]), strict=True))
+    events = known + [(cuts[0], path, False) for path in (wrong_frame, missing_visit, symbolic_visit)]
+
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True, region_events=events)
+        selected = audit["attempts"][-1]
+        assert (selected["candidate"], selected["stage"]) == ("regional sequence", "ready"), audit["attempts"]
+        cases = sorted(selected["mathematics"]["cases"], key=lambda case: case["predicate_mask"])
+        assert [case["finite_occurrences"] for case in cases] == [0, 3 * len(visits)]
+        logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+        staged = passes.lower_sync()(passes.optimize_sync()(logical)).get_function("worker")
+        fused = passes.realize_sync()(program).get_function("worker")
+        assert staged.attrs["pypto_autosync"] and fused.attrs["pypto_autosync"]
+        assert logical.get_function("worker").attrs["autosync_region_providers"] == "compact,finite_vec"
+
+    for enabled, case in enumerate(cases):
+        original, _ = _execute(owner, enabled)
+        required = _required_order(original)
+        assert len(original.payloads) == 130 + 3 * enabled * len(visits)
+        vertices = [vertex for vertex in original.vertices if vertex[0] == "payload"]
+        for candidate in (logical.get_function("worker"), audit["function"], staged, fused):
+            actual_trace, actual_order = _execute(candidate, enabled)
+            assert actual_trace.descriptors == original.descriptors
+            assert actual_trace.payloads == original.payloads
+            assert all(
+                ((a, b) in actual_order) == ((a, b) in required) for a, b in product(vertices, repeat=2)
+            )
+
+        # Only the initial scalar issue imports the compact load's prefix.
+        # Later scalar reads additionally depend on the previous visit's
+        # overwrite of the high half, including across enclosing visits.
+        logical_trace, _ = _execute(logical.get_function("worker"), enabled)
+        assert logical_trace.trace.count(("acquire", ir.PipeType.MTE2, ir.PipeType.S)) == enabled
+        assert case["order"][len(known) : len(events)] == ["unavailable", "absent", "unavailable"]
+        if not enabled:
+            assert case["order"][1 : len(known)] == ["absent"] * (len(known) - 1)
+            continue
+        queried = [("payload", 128, "C")] + [
+            ("payload", ordinal, phase)
+            for ordinal in range(130, len(original.payloads))
+            for phase in ("I", "C")
+        ]
+        expected = [
+            "ordered" if a == b or (a, b) in required else "unordered" for a, b in product(queried, repeat=2)
+        ]
+        actual = [case["order"][a * len(events) + b] for a, b in product(range(len(known)), repeat=2)]
+        assert actual == expected
+
+
+def test_repeated_sequence_refuses_a_consuming_repair_that_could_serialize_independent_payloads():
+    program, _, frames, cuts = _repeated_guarded_tail(False, independent=True)
+    original, _ = _execute(program.get_function("worker"), 1)
+    required = _required_order(original)
+    # The high-half read requires the V overwrite. A return ACK after its
+    # wait would also make the disjoint low-half read complete before V fills
+    # the side buffer, which is independent in the original event order.
+    assert (("payload", 133, "C"), ("payload", 135, "I")) in required
+    assert (("payload", 134, "C"), ("payload", 136, "I")) not in required
+    events = [(cuts[1], [(frames[0], 1)], True), (cuts[3], [], False)]
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True, region_events=events)
+    attempt = next(row for row in audit["attempts"] if row["candidate"] == "regional sequence")
+    assert attempt["stage"] != "ready"
+    assert "consuming reuse could add ordering" in attempt["reason"]
+    taken = next(case for case in attempt["mathematics"]["cases"] if case["predicate_mask"])
+    assert taken["order"][1] == "unordered"
+
+
+def test_staged_sequence_refuses_to_bind_a_token_fanout_as_closed_prefix():
+    program = sequence_fixture()
+
+    class Fanout(ir.IRMutator):
+        def visit_eval_stmt(self, stmt):
+            call = stmt.expr
+            if (
+                isinstance(call, ir.Call)
+                and call.op.name == opname("sync.wait")
+                and call.kwargs["dst_pipe"] == int(ir.PipeType.S)
+            ):
+                # Logical tokens allow multiple consumers. The regional
+                # recipe only certifies the single consuming handoff.
+                second = ir.Call(call.op, call.args, dict(call.kwargs), None, call.type, call.span)
+                return ir.SeqStmts([stmt, ir.EvalStmt(second, stmt.span)], stmt.span)
+            return super().visit_eval_stmt(stmt)
+
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+        changed = Fanout().visit_function(logical.get_function("worker"))
+        edited = ir.Program([changed], program.name, program.span)
+        with pytest.raises(ValueError, match="Regional sequence requires its original closed-prefix"):
+            passes.lower_sync()(edited)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

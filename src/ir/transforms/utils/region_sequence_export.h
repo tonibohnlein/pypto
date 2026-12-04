@@ -12,24 +12,40 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_REGION_SEQUENCE_EXPORT_H_
 #define SRC_IR_TRANSFORMS_UTILS_REGION_SEQUENCE_EXPORT_H_
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
-#include <utility>
+#include <vector>
 
 #include "pypto/ir/function.h"
 #include "pypto/ir/pipe.h"
+#include "src/ir/transforms/utils/finite_vec_activation_guard.h"
 
 namespace pypto::ir::sync {
-class EventfulSyncChild;
+inline constexpr char kRegionSequencePolicy[] = "regional_sequence";
 
-// Each original epilogue cut has one destination pipe and a set of source
-// prefixes. The composer has proved the same obligations on every active visit.
-using RegionSequenceServices = std::map<const Stmt*, std::pair<PipeType, std::set<PipeType>>>;
+class EventfulSyncChild;
+struct ExactFiniteVecSync;
+
+struct RegionSequenceVisitServices {
+  FiniteVecActivationVisits active;
+  std::map<PipeType, FiniteVecActivationVisits> sources;
+};
+
+struct RegionSequenceCutServices {
+  PipeType destination;
+  std::vector<ForStmtPtr> frames;
+  // Group by enclosing visit. The innermost ordinal is part of the
+  // activation guard alongside the worker and predicate mask.
+  std::map<std::vector<int64_t>, RegionSequenceVisitServices> visits;
+};
+
+using RegionSequenceServices = std::map<const Stmt*, RegionSequenceCutServices>;
 
 FunctionPtr ExportRegionSequence(const FunctionPtr& owner,
                                  const std::shared_ptr<const EventfulSyncChild>& compact,
-                                 const RegionSequenceServices& services);
+                                 const ExactFiniteVecSync& tail, const RegionSequenceServices& services);
 }  // namespace pypto::ir::sync
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_REGION_SEQUENCE_EXPORT_H_

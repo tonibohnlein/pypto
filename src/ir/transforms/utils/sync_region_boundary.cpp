@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -1033,7 +1034,8 @@ bool IsEmptyLiteralLoop(const ForStmtPtr& loop) {
 // A cut's byte hull encloses every visit. Narrowing a modular slot is legal
 // only using the resolver's absolute partition and the matching frame digit.
 std::optional<ByteWindow> PlacedSlotWindow(const ConservativeLocalByteEffect& footprint,
-                                           const std::vector<RegionByteFact::Visit>& visits) {
+                                           const std::vector<RegionByteFact::Visit>& visits,
+                                           const ForStmt* phase_frame, std::optional<RegionReadPhase> phase) {
   if (!footprint.slot) {
     return std::nullopt;
   }
@@ -1047,10 +1049,19 @@ std::optional<ByteWindow> PlacedSlotWindow(const ConservativeLocalByteEffect& fo
   const auto digit = std::find_if(visits.begin(), visits.end(), [&](const auto& visit) {
     return visit.frame == fiber.frame && visit.ordinal;
   });
-  if (digit == visits.end()) {
+  std::optional<int64_t> ordinal;
+  if (digit != visits.end()) {
+    ordinal = digit->ordinal;
+  } else if (phase && fiber.frame == phase_frame && phase->period % fiber.modulus == 0) {
+    // The original frame ordinal belongs to this residue class. Because
+    // the phase period is divisible by the slot modulus, every occurrence
+    // in the class maps to the same placed byte window.
+    ordinal = phase->residue;
+  }
+  if (!ordinal) {
     return std::nullopt;
   }
-  const auto residue = (__int128(fiber.coeff) * *digit->ordinal + fiber.offset) % fiber.modulus;
+  const auto residue = (__int128(fiber.coeff) * *ordinal + fiber.offset) % fiber.modulus;
   const auto start =
       __int128(basis.byte_origin) + (residue < 0 ? residue + fiber.modulus : residue) * basis.slot_stride;
   const auto end = start + basis.slot_stride;
@@ -1066,16 +1077,22 @@ class StructuredCrossing {
  public:
   StructuredCrossing(const FunctionPtr& owner, const RegionSiteIndex& sites,
                      const RegionStorageDomains& domains, const RegionByteAccess& incoming,
-                     const std::string& target, const ImportedLocalSync* imported)
+                     const std::string& target, const ImportedLocalSync* imported, const ForStmt* phase_frame,
+                     std::optional<RegionReadPhase> phase)
       : owner_(owner),
         sites_(sites),
         domains_(domains),
         incoming_(incoming),
         target_(target),
-        imported_(imported) {}
+        imported_(imported),
+        phase_frame_(phase_frame),
+        phase_(phase) {}
 
   RegionByteBoundary Run(const StmtPtr& scope) {
     CrossingState state;
+    if (phase_) {
+      visits_.push_back({phase_frame_, std::nullopt});
+    }
     if (incoming_.owner != owner_.get() || !Visit(scope, state, nullptr, 0)) {
       return {};
     }
@@ -1231,7 +1248,7 @@ class StructuredCrossing {
       if (effect.space != incoming_.space) {
         continue;
       }
-      const auto slot = PlacedSlotWindow(effect, visits_);
+      const auto slot = PlacedSlotWindow(effect, visits_, phase_frame_, phase_);
       const auto window = slot ? slot : effect.possible;
       // A slot hull can include padding and a narrow or boxed view. Use
       // it for separation, but credit only the resolver's definite bytes.
@@ -1279,6 +1296,8 @@ class StructuredCrossing {
   const RegionByteAccess& incoming_;
   const std::string& target_;
   const ImportedLocalSync* imported_;
+  const ForStmt* phase_frame_;
+  std::optional<RegionReadPhase> phase_;
   size_t work_ = 4096;
   FiniteScalarFacts scalars_;
   std::vector<RegionByteFact::Visit> visits_;
@@ -1290,15 +1309,186 @@ RegionByteBoundary QueryStructuredRegionBytes(const FunctionPtr& owner, const St
                                               const RegionSiteIndex& sites,
                                               const RegionStorageDomains& domains,
                                               const RegionByteAccess& incoming, const std::string& target,
-                                              const ImportedLocalSync* imported) {
+                                              const ImportedLocalSync* imported, const ForStmt* phase_frame,
+                                              std::optional<RegionReadPhase> phase) {
   if (!owner || incoming.owner != owner.get() || (imported && imported->owner != owner) ||
-      (incoming.bytes && (incoming.bytes->begin < 0 || incoming.bytes->end < incoming.bytes->begin))) {
+      (incoming.bytes && (incoming.bytes->begin < 0 || incoming.bytes->end < incoming.bytes->begin)) ||
+      (phase &&
+       (!phase_frame || phase->period <= 0 || phase->residue < 0 || phase->residue >= phase->period))) {
     return {};
   }
   try {
-    return StructuredCrossing(owner, sites, domains, incoming, target, imported).Run(scope);
+    return StructuredCrossing(owner, sites, domains, incoming, target, imported, phase_frame, phase)
+        .Run(scope);
   } catch (const pypto::ValueError&) {
     return {};
+  }
+}
+
+namespace {
+
+bool IsReaderFormal(const FunctionPtr& owner, const ExprPtr& value) {
+  return std::find(owner->params_.begin(), owner->params_.end(), value) != owner->params_.end();
+}
+
+bool ReadyReaderGate(const FunctionPtr& owner, const ExprPtr& value) {
+  return As<ConstBool>(value) || (GetScalarDtype(value) == DataType::BOOL && IsReaderFormal(owner, value));
+}
+
+std::optional<RegionReaderRepeat> PeriodicReaderRepeat(const FunctionPtr& owner, const ForStmtPtr& loop,
+                                                       const ExprPtr& condition, bool bypassed = false) {
+  ExprPtr gate, recurrence = condition;
+  if (const auto conjunction = As<And>(condition)) {
+    if (ReadyReaderGate(owner, conjunction->left_)) {
+      gate = conjunction->left_;
+      recurrence = conjunction->right_;
+    } else if (ReadyReaderGate(owner, conjunction->right_)) {
+      gate = conjunction->right_;
+      recurrence = conjunction->left_;
+    }
+  }
+  if (!ReadRegionPhase(loop, recurrence)) {
+    return std::nullopt;
+  }
+  const auto equality = As<Eq>(recurrence);
+  const auto residue = equality->right_;
+  const auto period = As<FloorMod>(equality->left_)->right_;
+  const auto& span = loop->span_;
+  if (bypassed) {
+    const auto zero = loop->start_, one = loop->step_;
+    const auto two = std::make_shared<ConstInt>(2, DataType::INDEX, span);
+    const auto every_visit = MakeLt(zero, loop->stop_, span);
+    ExprPtr periodic_present = std::make_shared<ConstBool>(false, span);
+    if (As<ConstInt>(period)->value_ > 1) {
+      periodic_present = MakeLt(As<ConstInt>(residue)->value_ == 0 ? one : zero, loop->stop_, span);
+    }
+    // At a bypassed visit, either it is the final visit or the final visit
+    // is taken. A nontrivial period cannot take two adjacent visits.
+    const auto next = MakeAdd(loop->loop_var_, one, span);
+    auto next_taken = MakeEq(MakeFloorMod(next, period, span), residue, span);
+    if (gate) {
+      next_taken = MakeAnd(gate, next_taken, span);
+      periodic_present = MakeOr(MakeAnd(MakeNot(gate, span), every_visit, span), periodic_present, span);
+    }
+    const auto penultimate = MakeEq(loop->loop_var_, MakeSub(loop->stop_, two, span), span);
+    const auto final = MakeGe(loop->loop_var_, MakeSub(loop->stop_, one, span), span);
+    return RegionReaderRepeat{MakeOr(final, MakeAnd(penultimate, next_taken, span), span), periodic_present};
+  }
+  auto present = MakeLt(residue, loop->stop_, span);
+  if (gate) {
+    present = MakeAnd(gate, present, span);
+  }
+  // A taken capture has a positive stop, so subtracting one positive
+  // period is defined at this cut even for the maximum INDEX stop.
+  return RegionReaderRepeat{MakeGe(loop->loop_var_, MakeSub(loop->stop_, period, span), span), present};
+}
+
+std::optional<RegionReaderRepeat> FiniteReaderRepeat(const ForStmtPtr& loop, const ExprPtr& condition) {
+  constexpr int64_t kMaxReaderVisits = 32;
+  const auto frame = LiteralIndexLoop::From(loop.get(), kMaxReaderVisits);
+  auto absent = std::make_shared<ConstBool>(false, loop->span_);
+  if (!frame) {
+    return IsEmptyLiteralLoop(loop) ? std::make_optional(RegionReaderRepeat{absent, absent}) : std::nullopt;
+  }
+  const auto& span = loop->span_;
+  for (int64_t ordinal = frame->count; ordinal > 0; --ordinal) {
+    const auto visit = frame->At(ordinal - 1, span);
+    const auto active = As<ConstBool>(FiniteScalarValue(condition, {{loop->loop_var_.get(), visit}}));
+    if (!active) {
+      return std::nullopt;
+    }
+    if (active->value_) {
+      return RegionReaderRepeat{MakeEq(loop->loop_var_, visit, span),
+                                std::make_shared<ConstBool>(true, span)};
+    }
+  }
+  return RegionReaderRepeat{absent, absent};
+}
+
+}  // namespace
+
+std::optional<RegionReadPhase> ReadRegionPhase(const ForStmtPtr& loop, const ExprPtr& condition) {
+  const auto equality = As<Eq>(condition);
+  const auto remainder = equality ? As<FloorMod>(equality->left_) : nullptr;
+  const auto residue = equality ? As<ConstInt>(equality->right_) : nullptr;
+  const auto period = remainder ? As<ConstInt>(remainder->right_) : nullptr;
+  if (!remainder || remainder->left_ != loop->loop_var_ || !period || !residue || period->value_ <= 0 ||
+      residue->value_ < 0 || residue->value_ >= period->value_ || period->dtype() != DataType::INDEX ||
+      residue->dtype() != DataType::INDEX) {
+    return std::nullopt;
+  }
+  return RegionReadPhase{period->value_, residue->value_};
+}
+
+ExprPtr RegionPhaseCondition(const ForStmtPtr& loop, const RegionReadPhase& phase) {
+  const auto& span = loop->span_;
+  const auto period = std::make_shared<ConstInt>(phase.period, DataType::INDEX, span);
+  const auto residue = std::make_shared<ConstInt>(phase.residue, DataType::INDEX, span);
+  return MakeEq(MakeFloorMod(loop->loop_var_, period, span), residue, span);
+}
+
+std::optional<RegionReaderRepeat> ProveRegionReaderRepeat(const FunctionPtr& owner, const ForStmtPtr& parent,
+                                                          const ForStmtPtr& loop, const ExprPtr& condition,
+                                                          RegionReaderArms arms,
+                                                          std::optional<RegionReadPhase> slot_phase) {
+  const auto start = As<ConstInt>(loop->start_), step = As<ConstInt>(loop->step_);
+  if (loop->kind_ != ForKind::Sequential || !start || !step || start->dtype() != DataType::INDEX ||
+      step->dtype() != DataType::INDEX || GetScalarDtype(loop->loop_var_) != DataType::INDEX ||
+      GetScalarDtype(loop->stop_) != DataType::INDEX || transform_utils::ExprContainsCallLike(condition)) {
+    return std::nullopt;
+  }
+  const bool compact_coordinates =
+      start->value_ == 0 && step->value_ == 1 &&
+      (As<ConstInt>(loop->stop_) || loop->stop_ == parent->loop_var_ || IsReaderFormal(owner, loop->stop_));
+  const auto& span = loop->span_;
+  const bool both_arms = arms == RegionReaderArms::Both;
+  if (!compact_coordinates) {
+    if (slot_phase) {
+      return std::nullopt;
+    }
+    try {
+      auto active = both_arms ? std::make_shared<ConstBool>(true, span) : condition;
+      if (arms == RegionReaderArms::Bypassed) {
+        active = MakeNot(condition, span);
+      }
+      return FiniteReaderRepeat(loop, active);
+    } catch (const pypto::ValueError&) {
+      return std::nullopt;
+    }
+  }
+  if (slot_phase) {
+    const auto phase = RegionPhaseCondition(loop, *slot_phase);
+    auto repeat = PeriodicReaderRepeat(owner, loop, phase);
+    if (!repeat || (!both_arms && !ReadyReaderGate(owner, condition))) {
+      return std::nullopt;
+    }
+    // Logical capture is under the placed phase. The physical binder
+    // strips that token-only branch, so publication must carry the phase
+    // along with the final-period bound.
+    repeat->last_visit = MakeAnd(phase, repeat->last_visit, span);
+    if (!both_arms) {
+      const auto active = arms == RegionReaderArms::Bypassed ? MakeNot(condition, span) : condition;
+      repeat->present = MakeAnd(active, repeat->present, span);
+    }
+    return repeat;
+  }
+  if (both_arms || ReadyReaderGate(owner, condition)) {
+    auto present = MakeLt(start, loop->stop_, span);
+    if (!both_arms) {
+      const auto active = arms == RegionReaderArms::Bypassed ? MakeNot(condition, span) : condition;
+      present = MakeAnd(active, present, span);
+    }
+    return RegionReaderRepeat{MakeGe(loop->loop_var_, MakeSub(loop->stop_, step, span), span), present};
+  }
+  if (const auto periodic =
+          PeriodicReaderRepeat(owner, loop, condition, arms == RegionReaderArms::Bypassed)) {
+    return periodic;
+  }
+  try {
+    const auto active = arms == RegionReaderArms::Bypassed ? MakeNot(condition, span) : condition;
+    return FiniteReaderRepeat(loop, active);
+  } catch (const pypto::ValueError&) {
+    return std::nullopt;
   }
 }
 

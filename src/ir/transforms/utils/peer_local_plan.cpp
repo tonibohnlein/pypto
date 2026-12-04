@@ -309,83 +309,93 @@ FunctionPtr JoinLanes(const FunctionPtr& then_plan, const FunctionPtr& else_plan
   return CompleteTerminalLanes(then_plan, std::move(left), *b->else_body_, completion_op);
 }
 
+FunctionPtr RefineStructuredPrefixes(const PhysicalSyncRealization& physical,
+                                     const ConservativeSyncAnalysis& analysis, const ImportedLocalSync& imported,
+                                     const std::string& target, const SyncNativeReservations& reserved,
+                                     const SyncParameterBounds& parameters, bool precise) {
+  const auto refine = [&](const FunctionPtr& function, const std::vector<EarlierPeerPrefix>& moves) {
+    const auto moved = precise ? MoveEarlierPeerPrefixes(function, analysis, imported, target, parameters, moves)
+                               : function;
+    return RefineLocalCompletionPlan(moved, imported.calls, target, reserved);
+  };
+  const auto baseline = refine(physical.function, {});
+  if (const auto release = TryEarlierReaderReleases(physical, analysis, imported, target, reserved, parameters)) {
+    const auto candidate = refine(release->function, release->moves);
+    if (OnlyAdvancesReaderRelease(baseline, candidate)) {
+      return OmitDrainedWorkEntryPairs(candidate, imported.calls, target, reserved, parameters);
+    }
+  }
+  return OmitDrainedWorkEntryPairs(baseline, imported.calls, target, reserved, parameters);
+}
+
 FunctionPtr PlanStructuredEndpoint(const PeerLocalEffects& effects) {
   const auto& imported = *effects.structured;
-  const auto& target = effects.lanes.front().input.hardware_target;
+  const auto& input = effects.lanes.front().input;
+  const auto& target = input.hardware_target;
   SyncNativeReservations reserved;
   for (const auto& lane : effects.lanes) {
     for (const auto& [direction, ids] : lane.reservations) {
       reserved[direction].insert(ids.begin(), ids.end());
     }
   }
-  using Plan = std::pair<PhysicalSyncRealization, ConservativeSyncAnalysis>;
-  const auto realize = [&](bool precise_captures) -> std::optional<Plan> {
-    auto analysis = AnalyzeConservativeSync(
-        imported.owner, target, {}, {}, /*retain_incoming_diagnostics=*/false,
-        /*automatic_children=*/false, /*enable_refresh_kill=*/false, effects.parameters, std::nullopt,
-        /*enable_loop_prefixes=*/false, &imported, precise_captures);
-    const auto logical = InsertConservativePrefixes(analysis);
-    CheckGeneratedLogicalSync(logical);
-    auto physical = TryLowerClosedPrefixSync(logical, target, std::nullopt, reserved, effects.parameters,
-                                             std::nullopt, &imported);
-    if (!physical) {
-      return std::nullopt;
-    }
-    return Plan{std::move(*physical), std::move(analysis)};
+  const auto bind = [&](const FunctionPtr& logical) {
+    return TryLowerClosedPrefixSync(logical, target, std::nullopt, reserved, effects.parameters,
+                                   input.block_bounds, &imported);
   };
-  // Separating record and wait may keep more event slots live. Use the same
-  // allocator and its consumption proof, with the original adjacent-prefix
-  // schedule available when the directional palette cannot hold both.
-  std::optional<Plan> plan;
-  try {
-    plan = realize(true);
-  } catch (const pypto::ValueError&) {
-    // The unmodified plan remains available for a supported original endpoint.
-  }
-  const bool precise = plan.has_value();
-  if (!plan) {
-    plan = realize(false);
-  }
-  CHECK(plan) << "No closed-prefix schedule for the imported peer endpoint";
-  if (plan->second.ReaderBoundary().status == RegionalReaderBoundary::Status::LastReader) {
-    // The same slot/guard proof and debt replay used in ordinary selection
-    // has qualified this exit. Bind it with the original endpoint inventory
-    // and the native reservations that already constrain its other services.
+
+  // A qualified reader transfer already supplies the release at the original
+  // cut. Reserve and verify it with the native claims before attempting any
+  // of the whole-endpoint closed-prefix refinements.
+  for (const bool precise : {true, false}) {
+    std::optional<ConservativeSyncAnalysis> analysis;
     try {
-      const auto logical = InsertConservativePrefixes(plan->second, {}, false, true);
-      if (logical) {
-        CheckGeneratedLogicalSync(logical);
-        if (const auto physical = TryLowerClosedPrefixSync(logical, target, std::nullopt, reserved,
-                                                            effects.parameters, std::nullopt, &imported)) {
-          auto result = MutableCopy(physical->function);
-          for (auto& [name, value] : result->attrs_) {
-            if (name == kAttrAutosyncRealizationOrder) value = std::string("regional_last_reader");
-          }
-          return result;
-        }
-      }
+      analysis = AnalyzeLocalRegionPrefixes(imported.owner, target, effects.parameters, input.block_bounds,
+                                            {}, {}, &imported, precise);
     } catch (const ValueError&) {
-      // The existing peer allocation is still valid if this seam cannot bind.
+      if (!precise) {
+        throw;
+      }
+      continue;
+    }
+    if (const auto logical = TryExportLocalReaderBoundary(*analysis)) {
+      CheckGeneratedLogicalSync(logical);
+      std::optional<PhysicalSyncRealization> regional;
+      try {
+        regional = bind(logical);
+      } catch (const ValueError&) {
+        // This binding may need more directional resources than the prefix
+        // schedule. The same imported analysis still certifies that schedule.
+      }
+      if (regional) {
+        auto result = MutableCopy(regional->function);
+        for (auto& [name, value] : result->attrs_) {
+          if (name == kAttrAutosyncRealizationOrder) {
+            value = std::string("regional_last_reader");
+          }
+        }
+        return result;
+      }
+    }
+
+    // Separating captures and waits may require more simultaneously live
+    // event IDs. Keep the adjacent-prefix encoding for the remaining classes.
+    const auto logical = InsertConservativePrefixes(*analysis);
+    CheckGeneratedLogicalSync(logical);
+    std::optional<PhysicalSyncRealization> physical;
+    try {
+      physical = bind(logical);
+    } catch (const ValueError&) {
+      if (!precise) {
+        throw;
+      }
+    }
+    if (physical) {
+      return RefineStructuredPrefixes(*physical, *analysis, imported, target, reserved, effects.parameters,
+                                      precise);
     }
   }
-  const auto refine = [&](const FunctionPtr& physical, const std::vector<EarlierPeerPrefix>& moves) {
-    const auto moved =
-        precise ? MoveEarlierPeerPrefixes(physical, plan->second, imported, target, effects.parameters, moves)
-                : physical;
-    return RefineLocalCompletionPlan(moved, imported.calls, target, reserved);
-  };
-  const auto omit_drained_entries = [&](const FunctionPtr& physical) {
-    return OmitDrainedWorkEntryPairs(physical, imported.calls, target, reserved, effects.parameters);
-  };
-  const auto baseline = refine(plan->first.function, {});
-  if (const auto release = TryEarlierReaderReleases(plan->first, plan->second, imported, target, reserved,
-                                                    effects.parameters)) {
-    const auto candidate = refine(release->function, release->moves);
-    if (OnlyAdvancesReaderRelease(baseline, candidate)) {
-      return omit_drained_entries(candidate);
-    }
-  }
-  return omit_drained_entries(baseline);
+  CHECK(false) << "No closed-prefix schedule for the imported peer endpoint";
+  return nullptr;
 }
 
 // The peer importer qualified native commands and original GM effects.
@@ -481,18 +491,20 @@ FunctionPtr RealizePeerLocalPlan(const PeerLocalEffects& effects) {
   return plan;
 }
 
-FunctionPtr TryRealizeExactPeerRegion(const PeerLocalEffects& effects, const VarPtr& workspace,
-                                     const AuthoredGroupLaunch& launch, const GmAliasPartition& gm,
-                                     const ExactPeerRegionPlanner& plan_local) {
+ExactPeerRegionPlan TryRealizeExactPeerRegion(const PeerLocalEffects& effects, const VarPtr& workspace,
+                                             const AuthoredGroupLaunch& launch, const GmAliasPartition& gm,
+                                             const ExactPeerRegionPlanner& plan_local) {
   if (!plan_local || !effects.structured || effects.structured->terminal_branch || effects.lanes.size() != 1 ||
       std::any_of(effects.gm_phases.begin(), effects.gm_phases.end(),
                   [](const auto& phase) { return !phase.scalar_reads.empty(); })) {
-    return nullptr;
+    return {};
   }
   const auto& imported = *effects.structured;
   const auto& owner = imported.owner;
   const auto source = transform_utils::FlattenToStmts(owner->body_);
-  if (source.empty() || !As<ReturnStmt>(source.back())) return nullptr;
+  if (source.empty() || !As<ReturnStmt>(source.back())) {
+    return {};
+  }
 
   AuthoredRegionEnvelope envelope;
   envelope.terminal = source.back();
@@ -541,7 +553,9 @@ FunctionPtr TryRealizeExactPeerRegion(const PeerLocalEffects& effects, const Var
     }
     local.push_back(stmt);
   }
-  if (!setup || !event) return nullptr;
+  if (!setup || !event) {
+    return {};
+  }
   // A nested/authored cut or implicit transport effect cannot cross this
   // isolated region. Effects of ordinary payloads stay with their analyzer.
   for (const auto& [call, cut] : imported.calls) {
@@ -551,19 +565,29 @@ FunctionPtr TryRealizeExactPeerRegion(const PeerLocalEffects& effects, const Var
           IsOp(call->op_, "system.sync_set") || IsOp(call->op_, "system.cacheinvalid") ||
           IsOp(call->op_, "system.fence") || IsOp(call->op_, "system.syncall")) &&
          !markers.count(call))) {
-      return nullptr;
+      return {};
     }
   }
   auto projected = MutableCopy(owner);
   projected->body_ = SeqStmts::Flatten(std::move(local), owner->body_->span_);
   var_collectors::VarDefUseCollector uses;
   uses.VisitStmt(projected->body_);
-  if (uses.var_uses.count(workspace.get())) return nullptr;
-  const auto physical = plan_local(projected, launch, gm, effects.lanes.front().reservations);
-  CHECK(physical) << "Exact local endpoint planning refused";
+  if (uses.var_uses.count(workspace.get())) {
+    return {};
+  }
+  auto plan = plan_local(projected, launch, gm, effects.lanes.front().reservations);
+  if (!plan.function) {
+    return plan;
+  }
   const auto& target = effects.lanes.front().input.hardware_target;
   const auto& execution = backend::RequireLocalSyncExecutionContract(target);
-  return envelope.Attach(owner, physical, execution.terminal_completion_op);
+  try {
+    plan.function = envelope.Attach(owner, plan.function, execution.terminal_completion_op);
+  } catch (const ValueError& error) {
+    plan.function.reset();
+    plan.refusal = error.what();
+  }
+  return plan;
 }
 
 }  // namespace pypto::ir::sync

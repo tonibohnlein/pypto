@@ -551,6 +551,7 @@ class OrdinarySyncAttempt(TypedDict):
     )
 
 class _OptionalOrdinarySyncReport(TypedDict, total=False):
+    regional_reader_limitation: str
     schedule: dict[str, Any]
 
 class OrdinarySyncReport(_OptionalOrdinarySyncReport):

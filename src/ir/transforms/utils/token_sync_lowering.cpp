@@ -54,6 +54,7 @@
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
+#include "src/ir/transforms/utils/region_sequence_export.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
@@ -1427,8 +1428,9 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
   }
   FindLogical(true).VisitFunction(function);
   const bool closed_syntax = HasOnlyClosedPrefixSyntax(function);
-  const bool finite_vec =
-      function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == kExactFiniteVecPolicy;
+  const auto analysis = function->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy);
+  const bool finite_vec = analysis == kExactFiniteVecPolicy;
+  const bool region_sequence = analysis == kRegionSequencePolicy;
   const auto bind_finite = [&]() -> LoweredLogicalSync {
     const bool optimize_boundaries =
         policy.boundary_motion &&
@@ -1459,7 +1461,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
           closed->function = FoldEquivalentSyncBranches(compact, target, &*closed);
         }
       }
-      if (finite_vec) {
+      if (finite_vec || region_sequence) {
         RequireFiniteVecGuardScope(closed->function);
       }
       if (dry_run_only) {
@@ -1469,6 +1471,13 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     }
     return std::nullopt;
   };
+  if (region_sequence) {
+    // The composer checked the order of the closed-prefix binder's optional
+    // reuse repair. Both staged and fused lowering must bind that protocol.
+    auto closed = bind_closed();
+    CHECK(closed) << "Regional sequence requires its original closed-prefix token protocol";
+    return std::move(*closed);
+  }
   if (function->GetAttr<bool>(kFiniteVecRepeatedMasks) || function->GetAttr<bool>(kFiniteVecScalarScans))
     return bind_finite();
   // A complete finite owner can allocate its actual record/wait occurrences

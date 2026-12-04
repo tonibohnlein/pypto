@@ -974,8 +974,8 @@ class DebtState {
     const auto bit = PipeToMask(boundary.destination);
     for (auto it = pending_.begin(); it != pending_.end();) {
       const auto& key = it->first;
-      if (key.space == boundary.space && key.domain == boundary.domain && !key.write &&
-          key.src == boundary.source) {
+      if (key.space == boundary.space && !key.write && key.src == boundary.source &&
+          std::binary_search(boundary.domains.begin(), boundary.domains.end(), key.domain)) {
         it->second &= ~bit;
       }
       if (it->second == 0) {
@@ -1924,12 +1924,18 @@ class Builder {
     cost.certificate_visits += budget.visits;
     if (!covered) {
       reader_boundary.status = RegionalReaderBoundary::Status::Unknown;
+      if (reader_boundary.limitation.empty()) {
+        reader_boundary.limitation = "reader crossing leaves an uncovered parent dependence";
+      }
     }
   }
 
   std::optional<ConservativeRetainedReaderExit> FindRetainedReaderExit(
       const ConservativeSyncChildEntry& child, size_t consumer, const RegionStorageDomains& storage,
       RegionCrossingQueries& crossings) {
+    // Guarded and repeated reader results take the regional reader path.
+    // This transport retains the legacy single root publication already
+    // present in a closed child's recipe.
     if (!child.eventful || child.IsSubblockSlice() || !child.boundary.qualified || child.boundary.may_skip) {
       return std::nullopt;
     }
@@ -2120,7 +2126,8 @@ class Builder {
       const auto index = cfg[vertex].index;
       const auto& site = sites[index];
       auto known = std::move(in[vertex]);
-      ApplySelectedDeliveries(known, index, site.source_pipes, &out, cfg[vertex].withheld_services);
+      ApplySelectedDeliveries(known, index, site.source_pipes, &out, cfg[vertex].withheld_services,
+                              /*checking_site=*/true);
       for (const auto required : site.required_source_pipes) {
         if (known.CoversConflicts(required, site.pipe, site_effect_fibers_[index])) {
           continue;
@@ -3376,7 +3383,7 @@ class Builder {
 
   void ApplySelectedDeliveries(DebtState& state, size_t index, const std::vector<PipeType>& pipes,
                                const std::vector<DebtState>* debt_out = nullptr,
-                               PipeMask withheld_services = 0) const {
+                               PipeMask withheld_services = 0, bool checking_site = false) const {
     ApplyFirstPrefixCapture(state, index);
     const auto destination = sites[index].pipe;
     if (const auto delivery = consumer_prefix_deliveries_.find(index);
@@ -3407,7 +3414,12 @@ class Builder {
       mask &= ~PipeToMask(exit->source);
     }
     if (replay_reader_boundary_ == index) {
-      state.DeliverBoundaryReader(reader_boundary);
+      // A placed phase can select only part of a conservative domain. It
+      // proves this overwrite, but cannot grant that delivery to later
+      // consumers that may also touch the uncaptured bytes of the domain.
+      if (!reader_boundary.phase || checking_site) {
+        state.DeliverBoundaryReader(reader_boundary);
+      }
       mask &= ~PipeToMask(reader_boundary.source);
     }
     state.DeliverSources(mask, destination);
@@ -6078,5 +6090,20 @@ ConservativeSyncAnalysis AnalyzeConservativeSync(
       std::move(builder.domains), retain_incoming_diagnostics, builder.disjoint_gm_, enable_refresh_kill,
       std::move(selection), std::move(captures), std::move(builder.consumer_prefix_sites),
       std::move(builder.reader_boundary));
+}
+
+ConservativeSyncAnalysis AnalyzeLocalRegionPrefixes(
+    const FunctionPtr& function, const std::string& target, const SyncParameterBounds& parameters,
+    const std::optional<std::pair<int64_t, int64_t>>& blocks, const GmAliasPartition& gm_partition,
+    const OffsetAlignmentQuery& aligned_offset, const ImportedLocalSync* imported,
+    bool precise_imported_captures) {
+  // Ordinary children and overwrite refinements can derive new cuts. Adapter
+  // effects are certified against the original cuts and must stay there.
+  const bool derive_regions = !imported;
+  return AnalyzeConservativeSync(
+      function, target, {}, {}, /*retain_incoming_diagnostics=*/false, /*automatic_children=*/derive_regions,
+      /*enable_refresh_kill=*/derive_regions, parameters, blocks, /*enable_loop_prefixes=*/derive_regions,
+      imported, precise_imported_captures, /*choose_consumer_prefixes=*/derive_regions, gm_partition,
+      aligned_offset);
 }
 }  // namespace pypto::ir::sync

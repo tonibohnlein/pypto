@@ -430,6 +430,13 @@ StmtPtr EventfulSyncChild::FreshLogicalRecipe(SyncTokenNames& names, bool first_
   return result;
 }
 
+FunctionPtr TryExportLocalReaderBoundary(const ConservativeSyncAnalysis& analysis) {
+  if (analysis.ReaderBoundary().status != RegionalReaderBoundary::Status::LastReader) {
+    return nullptr;
+  }
+  return InsertConservativePrefixes(analysis, {}, false, true);
+}
+
 FunctionPtr InsertConservativePrefixes(const ConservativeSyncAnalysis& analysis,
                                        const std::vector<EarlierReaderRelease>& releases,
                                        bool use_consumer_prefixes, bool use_reader_boundary,

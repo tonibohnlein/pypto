@@ -380,9 +380,9 @@ class NativeChildScopeRequests : public IRVisitor {
   bool inside_selected_ = false;
 };
 
-// The staged and fused entry points consume the same candidate order and caller
-// facts. Only the fused entry point advances past a successfully exported plan
-// on a physical refusal. Separate stage boundaries retain completed proofs.
+// The staged and fused entry points and the authored endpoint projection use
+// the same local driver. A projected endpoint supplies its unit's stronger
+// ownership and resource constraints. Separate stages retain completed proofs.
 struct OrdinarySyncEvidence {
   const sync::SyncParameterBounds& parameters;
   const std::optional<Bounds>& blocks;
@@ -481,6 +481,8 @@ class OrdinarySyncDriver {
   }
 
  private:
+  enum class SequenceAttempt { Unavailable, Refused, Ready };
+
   OrdinarySyncAttempt& Begin(std::string candidate) {
     if (workspace_) {
       candidate += " with row broadcast workspace";
@@ -550,13 +552,22 @@ class OrdinarySyncDriver {
     }
     if (owner->func_type_ == FunctionType::AIV) {
       const auto count = exact_owner != owner ? evidence_.launch_count : std::nullopt;
-      if (!exact_region_ && (TrySequence(exact_owner, count) || stop_owner_)) return;
-      if (TryExactFiniteVec(exact_owner, {}, count) || stop_owner_) {
+      const auto sequence = TrySequence(exact_owner, count);
+      if (sequence == SequenceAttempt::Ready || stop_owner_ ||
+          (sequence == SequenceAttempt::Refused && exact_region_)) {
         return;
       }
-      const auto& isolated = gm_partition_.IsolatedFormals();
-      if (!isolated.empty() && (TryExactFiniteVec(exact_owner, isolated, count) || stop_owner_)) {
-        return;
+      // Once the composer has proved the region, an unavailable binding can
+      // select the configured conservative closure. Re-analyzing the whole
+      // leaf as finite would bypass the composed region's selected demands.
+      if (sequence == SequenceAttempt::Unavailable) {
+        if (TryExactFiniteVec(exact_owner, {}, count) || stop_owner_) {
+          return;
+        }
+        const auto& isolated = gm_partition_.IsolatedFormals();
+        if (!isolated.empty() && (TryExactFiniteVec(exact_owner, isolated, count) || stop_owner_)) {
+          return;
+        }
       }
     }
     if (!prefix_) {
@@ -586,21 +597,26 @@ class OrdinarySyncDriver {
            UseExport(attempt, sync::SyncExternalPolicy::Geometry, {});
   }
 
-  bool TrySequence(const FunctionPtr& owner, std::optional<int64_t> count) {
+  SequenceAttempt TrySequence(const FunctionPtr& owner, std::optional<int64_t> count) {
     const auto& isolated = gm_partition_.IsolatedFormals();
     std::shared_ptr<const sync::RegionSequenceProof> proof;
     try {
       proof = sync::AnalyzeRegionSequence(owner, target_, evidence_.parameters, evidence_.blocks, isolated);
     } catch (const pypto::ValueError& error) {
       Refuse(Begin("regional sequence"), error);
-      return false;
+      return SequenceAttempt::Unavailable;
     }
-    if (!proof) return false;
+    if (!proof) {
+      return SequenceAttempt::Unavailable;
+    }
     auto& attempt = Begin("regional sequence");
     attempt.mathematics = proof;
-    return TryExport(attempt, [&] { return sync::RealizeRegionSequence(*proof); }) &&
-           UseExport(attempt, sync::SyncExternalPolicy::Geometry, isolated,
-                     InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count));
+    if (TryExport(attempt, [&] { return sync::RealizeRegionSequence(*proof); }) &&
+        UseExport(attempt, sync::SyncExternalPolicy::Geometry, isolated,
+                  InvocationRequirements(owner, {}, evidence_.parameters, evidence_.blocks, count))) {
+      return SequenceAttempt::Ready;
+    }
+    return SequenceAttempt::Refused;
   }
 
   bool TryExactFiniteVec(const FunctionPtr& owner, const std::set<size_t>& isolated,
@@ -673,14 +689,12 @@ class OrdinarySyncDriver {
   }
 
   bool TryRegional(const FunctionPtr& owner) {
-    auto& baseline = Begin("regional prefixes");
     std::map<VarPtr, int64_t> multiples;
     std::optional<sync::ConservativeSyncAnalysis> analysis;
     try {
-      analysis = sync::AnalyzeConservativeSync(
-          owner, target_, {}, {}, false, true, true, evidence_.parameters, evidence_.blocks,
-          /*enable_loop_prefixes=*/true, nullptr, /*enable_precise_captures=*/false,
-          /*choose_consumer_prefixes=*/true, gm_partition_, [&](const ExprPtr& offset, int64_t divisor) {
+      analysis = sync::AnalyzeLocalRegionPrefixes(
+          owner, target_, evidence_.parameters, evidence_.blocks, gm_partition_,
+          [&](const ExprPtr& offset, int64_t divisor) {
             const auto& proof = evidence_.gm.ProveDmaOffsetAlignment(offset, divisor);
             for (const auto& [formal, multiple] : proof.caller_multiples) {
               auto& required = multiples[formal];
@@ -689,23 +703,19 @@ class OrdinarySyncDriver {
             return proof.aligned;
           });
     } catch (const pypto::ValueError& error) {
-      Refuse(baseline, error);
+      Refuse(Begin("regional prefixes"), error);
       return false;
     }
-    // All refinements derive from this same analyzed baseline. Keep it private
-    // until its position in the candidate order is reached.
-    if (!TryExport(baseline, [&] { return sync::InsertConservativePrefixes(*analysis); })) {
-      return false;
+    const auto& boundary = analysis->ReaderBoundary();
+    if (report_.regional_reader_limitation.empty()) {
+      report_.regional_reader_limitation = boundary.limitation;
     }
     const auto required = InvocationRequirements(owner, multiples, evidence_.parameters, evidence_.blocks);
     const auto& isolated = gm_partition_.IsolatedFormals();
     const auto geometry = sync::SyncExternalPolicy::Geometry;
-    if (audit_regional_workspace_) return UseExport(baseline, geometry, isolated, required);
-    const auto logical = baseline.logical;
-    report_.attempts.pop_back();
-    if (analysis->ReaderBoundary().status == sync::RegionalReaderBoundary::Status::LastReader) {
+    if (!audit_regional_workspace_) {
       auto& attempt = Begin("regional last reader");
-      if (TryExport(attempt, [&] { return sync::InsertConservativePrefixes(*analysis, {}, false, true); }) &&
+      if (TryExport(attempt, [&] { return sync::TryExportLocalReaderBoundary(*analysis); }) &&
           UseExport(attempt, geometry, isolated, required)) {
         return true;
       }
@@ -713,6 +723,16 @@ class OrdinarySyncDriver {
         return false;
       }
     }
+    // All remaining refinements derive from this same analyzed baseline.
+    auto& baseline = Begin("regional prefixes");
+    if (!TryExport(baseline, [&] { return sync::InsertConservativePrefixes(*analysis); })) {
+      return false;
+    }
+    if (audit_regional_workspace_) {
+      return UseExport(baseline, geometry, isolated, required);
+    }
+    const auto logical = baseline.logical;
+    report_.attempts.pop_back();
     if (std::any_of(analysis->Sites().begin(), analysis->Sites().end(),
                     [](const auto& site) { return site.retained_reader_exit.has_value(); })) {
       auto& attempt = Begin("retained child reader exits");
@@ -1266,15 +1286,17 @@ Pass RealizeSync(bool require_whole_module) {
             context->GetMemoryPlanner() != MemoryPlanner::PtoAS) {
           const auto plan_exact = [&](const FunctionPtr& local, const sync::AuthoredGroupLaunch& launch,
                                       const sync::GmAliasPartition& local_gm,
-                                      const sync::SyncNativeReservations& reserved) -> FunctionPtr {
+                                      const sync::SyncNativeReservations& reserved) -> sync::ExactPeerRegionPlan {
             const OrdinarySyncEvidence facts{evidence.parameters[local->name_], launch.blocks,
                                              launch.count, gm, GmRowCoverage(evidence, local->name_)};
             const auto plan = OrdinarySyncDriver(*context, facts, true, true, std::nullopt, reserved,
                                                  /*exact_region=*/true).Run(local, &local_gm);
-            CHECK(plan.function && plan.function->GetAttr<bool>(kAttrPyptoAutosync))
-                << (plan.function ? plan.function->GetAttr<std::string>(kAttrAutosyncFallbackReason)
-                                  : "No exact local endpoint plan");
-            return plan.function;
+            if (plan.function && plan.function->GetAttr<bool>(kAttrPyptoAutosync)) {
+              return {plan.function, {}};
+            }
+            return {nullptr,
+                    plan.function ? plan.function->GetAttr<std::string>(kAttrAutosyncFallbackReason)
+                                  : "No exact local endpoint plan"};
           };
           const bool allow_conservative = context->GetAutoSyncPolicy() == "conservative_prefix";
           for (const auto& decision : sync::PlanPeerLocalUnits(program, evidence, gm, plan_exact,

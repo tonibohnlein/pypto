@@ -46,6 +46,8 @@ struct OrdinarySyncAttempt {
 struct OrdinarySyncReport {
   std::vector<OrdinarySyncAttempt> attempts;
   FunctionPtr function;
+  // First missing proof when a repeated reader uses a conservative crossing.
+  std::string regional_reader_limitation;
   // Diagnostic physical encoding at the accepted ownership boundary.
   std::unique_ptr<sync::PhysicalSyncRealization> schedule_receipt;
   const OrdinarySyncAttempt* FirstRefusal() const;

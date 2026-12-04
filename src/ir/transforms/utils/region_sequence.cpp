@@ -12,6 +12,7 @@
 #include "src/ir/transforms/utils/region_sequence.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <set>
@@ -121,7 +122,6 @@ Cuts Partition(const CompactBody& body, const ExactFiniteVecSync& tail) {
       }
       CHECK(!(writes_gm && (op.reads_gm || op.writes_gm)) && !(reads_gm && op.writes_gm))
           << "Region sequence needs a common GM partition for a possible cross-region write";
-      CHECK(op.frames.empty()) << "Finite epilogue needs occurrence-dependent binding inside a loop";
       for (const auto& a : op.local_effects) {
         CHECK(a.definite && a.possible && a.definite->begin == a.possible->begin &&
               a.definite->end == a.possible->end)
@@ -184,18 +184,44 @@ Node CompactNode(const CompactBody& body, const Cuts& cuts) {
   return n;
 }
 
-Node FiniteNode(const ExactFiniteVecSync& tail, RegionCrossingQueries& selections, size_t activation,
+void IndexFinitePositions(RegionSequenceProof& proof, size_t activation) {
+  const auto& trace = proof.epilogue->cases[activation].occurrences;
+  for (size_t i = 0; i < trace.size(); ++i) {
+    const auto& occurrence = trace[i];
+    auto& cut = proof.finite_cuts.at(occurrence.cut.get());
+    std::vector<int64_t> coordinates;
+    INTERNAL_CHECK(cut.frames.size() == occurrence.frames.size()) << "Finite trace lost a lexical frame";
+    for (size_t k = 0; k < cut.frames.size(); ++k) {
+      INTERNAL_CHECK(cut.frames[k] == occurrence.frames[k].first) << "Finite trace changed lexical frames";
+      coordinates.push_back(occurrence.frames[k].second);
+    }
+    const bool unique = cut.positions[activation].emplace(std::move(coordinates), i).second;
+    INTERNAL_CHECK(unique) << "Finite trace repeats an original cut at the same visit";
+  }
+}
+
+size_t FiniteBoundaryPosition(const RegionSequenceFiniteCut& cut, size_t activation,
+                              const RegionByteFact& fact) {
+  INTERNAL_CHECK(cut.frames.size() == fact.visits.size()) << "Finite selector has a different frame depth";
+  std::vector<int64_t> coordinates;
+  for (size_t i = 0; i < fact.visits.size(); ++i) {
+    const auto& visit = fact.visits[i];
+    INTERNAL_CHECK(visit.frame == cut.frames[i].get() && visit.ordinal)
+        << "Finite selector lost its concrete original visit";
+    coordinates.push_back(*visit.ordinal);
+  }
+  return cut.positions.at(activation).at(coordinates);
+}
+
+Node FiniteNode(const RegionSequenceProof& proof, RegionCrossingQueries& selections, size_t activation,
                 const Cuts& cuts) {
-  const auto& t = tail.cases.at(activation);
+  const auto& tail = *proof.epilogue;
+  const auto& t = tail.cases[activation];
   auto n = std::make_shared<NumericalNode>();
   n->leaf = 1;
   n->length = t.occurrences.size();
-  std::map<const Stmt*, size_t> positions;
   for (size_t i = 0; i < t.occurrences.size(); ++i) {
-    const auto& op = t.occurrences[i];
-    CHECK(positions.emplace(op.cut.get(), i).second)
-        << "Original finite cut repeats in a sequence activation";
-    ObservePipe(*n, op.pipe, i, i);
+    ObservePipe(*n, t.occurrences[i].pipe, i, i);
   }
   PopulateStorage(
       *n, cuts,
@@ -205,7 +231,9 @@ Node FiniteNode(const ExactFiniteVecSync& tail, RegionCrossingQueries& selection
                     {tail.owner.get(), space, backend::BufferSyncByteWindow{a, b}, true}, {PipeType::ALL, 0})
             ->Boundary();
       },
-      [&](const auto& fact) { return positions.at(fact.cut.get()); });
+      [&](const auto& fact) {
+        return FiniteBoundaryPosition(proof.finite_cuts.at(fact.cut.get()), activation, fact);
+      });
   size_t ports = 0, queries = 0;
   BuildNumericalLeafOrder(
       *n, [&](Ord i) { return t.occurrences[i].pipe; },
@@ -214,9 +242,75 @@ Node FiniteNode(const ExactFiniteVecSync& tail, RegionCrossingQueries& selection
   return n;
 }
 
-// A current-prefix implementation is legal only when its latest completion
-// is itself required by this issue in the composed order. Earlier captures
-// and occurrence-dependent command placement have independent binders.
+void AddService(RegionSequenceServices& services, const ExactFiniteVecOccurrence& op,
+                const RegionSequenceFiniteCut& original, FiniteVecActivation activation,
+                const std::set<PipeType>& sources) {
+  auto& cut = services.try_emplace(op.cut.get(), RegionSequenceCutServices{op.pipe, original.frames, {}})
+                  .first->second;
+  std::vector<int64_t> enclosing;
+  for (size_t i = 1; i < op.frames.size(); ++i) {
+    enclosing.push_back(op.frames[i - 1].second);
+  }
+  auto& group = cut.visits[std::move(enclosing)];
+  group.active[activation].insert(op.visit);
+  for (const auto source : sources) {
+    group.sources[source][activation].insert(op.visit);
+  }
+}
+
+using CompletionPrefixes = decltype(NumericalNode::last);
+
+void ImportCompletion(CompletionPrefixes& target, const CompletionPrefixes& source,
+                      const CompletionPrefixes& latest, size_t pipe) {
+  for (size_t p = 0; p < target.size(); ++p) {
+    target[p] = std::max(target[p], source[p]);
+  }
+  target[pipe] = std::max(target[pipe], latest[pipe]);
+}
+
+// The closed-prefix binder can append a reverse set/wait to a one-way
+// transaction inside a loop. Bound that repair's order before publishing
+// the logical recipe. The ACK publishes the destination's current prefix
+// after its forward wait, so this replay includes both native completions
+// and accumulated imports. Any subset of such ACKs yields a subset of
+// these relations, including when a cut executes once despite being nested.
+void VerifyServices(const RegionSequenceProof& proof, size_t activation,
+                    const std::vector<std::set<PipeType>>& sources) {
+  const auto& trace = proof.epilogue->cases[activation].occurrences;
+  const auto& prefix = *proof.cases[activation]->left;
+  auto latest = prefix.last;
+  std::array<CompletionPrefixes, kPipeCount> imported{};
+  for (size_t i = 0; i < trace.size(); ++i) {
+    const auto& op = trace[i];
+    const size_t destination = static_cast<size_t>(op.pipe);
+    const auto record_wait = [&](PipeType pipe) {
+      const size_t source = static_cast<size_t>(pipe);
+      ImportCompletion(imported[destination], imported[source], latest, source);
+      if (source != destination && !op.frames.empty()) {
+        ImportCompletion(imported[source], imported[destination], latest, destination);
+      }
+    };
+    if (sources[i].count(op.pipe)) {
+      record_wait(op.pipe);
+    }
+    for (const auto source : sources[i]) {
+      if (source != op.pipe) {
+        record_wait(source);
+      }
+    }
+    for (const auto required : imported[destination]) {
+      CHECK_SPAN(!required || proof.Ordered(activation, {*required, true}, {prefix.length + i, false}) ==
+                                  RegionReachability::Ordered,
+                 op.cut->span_)
+          << "Region sequence consuming reuse could add ordering beyond the composed demand";
+    }
+    latest[destination] = prefix.length + i;
+  }
+}
+
+// A current-prefix implementation is legal only when its latest original
+// source completion is itself required by this issue in the composed order.
+// Record its service domain after checking every concrete execution.
 void SelectServices(const RegionSequenceProof& proof, size_t activation, const CompactBody& body,
                     RegionSequenceServices& services) {
   const auto& t = proof.epilogue->cases[activation];
@@ -242,11 +336,35 @@ void SelectServices(const RegionSequenceProof& proof, size_t activation, const C
             proof.Ordered(activation, {*src, true}, {left.length + i, false}) == RegionReachability::Ordered)
           << "Latest source prefix adds ordering beyond the composed demand";
     }
-    const auto [it, added] = services.emplace(op.cut.get(), std::make_pair(op.pipe, sources[i]));
-    CHECK(added || it->second == std::make_pair(op.pipe, sources[i]))
-        << "Sequence command at a shared cut differs across executed activations";
+    AddService(services, op, proof.finite_cuts.at(op.cut.get()), {t.block.value_or(0), t.predicate_mask},
+               sources[i]);
     latest[static_cast<size_t>(op.pipe)] = left.length + i;
   }
+  VerifyServices(proof, activation, sources);
+}
+RegionReachability FinitePosition(const RegionSequenceFiniteCut& cut, size_t activation,
+                                  const RegionPayloadEvent& event, Ord prefix, NumericalEvent& result) {
+  if (event.visits.size() != cut.frames.size()) {
+    return RegionReachability::Unavailable;
+  }
+  std::vector<int64_t> coordinates;
+  for (size_t i = 0; i < event.visits.size(); ++i) {
+    const auto& [frame, ordinal] = event.visits[i];
+    if (frame != cut.frames[i] || !ordinal || *ordinal < 0) {
+      return RegionReachability::Unavailable;
+    }
+    coordinates.push_back(*ordinal);
+  }
+  const auto visits = cut.positions.find(activation);
+  if (visits == cut.positions.end()) {
+    return RegionReachability::Absent;
+  }
+  const auto position = visits->second.find(coordinates);
+  if (position == visits->second.end()) {
+    return RegionReachability::Absent;
+  }
+  result = {prefix + position->second, event.completion};
+  return RegionReachability::Ordered;
 }
 }  // namespace
 
@@ -255,20 +373,19 @@ RegionReachability RegionSequenceProof::OrderedOriginal(size_t activation, const
   if (activation >= cases.size()) return RegionReachability::Unavailable;
   const auto& loop = compact->ExactAnalysis().State().input.segments[segment];
   const auto lookup = [&](const RegionPayloadEvent& e, NumericalEvent& result) {
-    if (e.visits.empty()) {
-      const auto cut = finite_visits.find(e.cut.get());
-      if (cut == finite_visits.end()) return RegionReachability::Unavailable;
-      const auto visit = cut->second.find(activation);
-      if (visit == cut->second.end()) return RegionReachability::Absent;
-      result = {static_cast<Ord>(loop.count) * loop.sites.size() + visit->second, e.completion};
-    } else {
-      const auto cut = compact_sites.find(e.cut.get());
-      if (e.visits.size() != 1 || e.visits[0].first != compact->Scope() || !e.visits[0].second ||
-          *e.visits[0].second < 0 || cut == compact_sites.end())
-        return RegionReachability::Unavailable;
-      if (*e.visits[0].second >= loop.count) return RegionReachability::Absent;
-      result = {static_cast<Ord>(*e.visits[0].second) * loop.sites.size() + cut->second, e.completion};
+    if (const auto cut = finite_cuts.find(e.cut.get()); cut != finite_cuts.end()) {
+      return FinitePosition(cut->second, activation, e, static_cast<Ord>(loop.count) * loop.sites.size(),
+                            result);
     }
+    const auto cut = compact_sites.find(e.cut.get());
+    if (e.visits.size() != 1 || e.visits[0].first != compact->Scope() || !e.visits[0].second ||
+        *e.visits[0].second < 0 || cut == compact_sites.end()) {
+      return RegionReachability::Unavailable;
+    }
+    if (*e.visits[0].second >= loop.count) {
+      return RegionReachability::Absent;
+    }
+    result = {static_cast<Ord>(*e.visits[0].second) * loop.sites.size() + cut->second, e.completion};
     return RegionReachability::Ordered;  // Reflexive presence of this event.
   };
   NumericalEvent a, b;
@@ -309,24 +426,27 @@ std::shared_ptr<const RegionSequenceProof> AnalyzeRegionSequence(
   const auto seq = As<SeqStmts>(owner->body_);
   if (!seq || owner->func_type_ != FunctionType::AIV) return nullptr;
   ForStmtPtr loop;
-  bool guarded = false;
+  bool structured_suffix = false;
   std::vector<StmtPtr> suffix;
   for (const auto& stmt : seq->stmts_) {
-    if (const auto candidate = As<ForStmt>(stmt)) {
-      if (loop || !candidate->return_vars_.empty() || !candidate->iter_args_.empty()) return nullptr;
-      loop = candidate;
-      continue;
-    }
     if (!loop) {
+      if (const auto candidate = As<ForStmt>(stmt)) {
+        if (!candidate->return_vars_.empty() || !candidate->iter_args_.empty()) {
+          return nullptr;
+        }
+        loop = candidate;
+        continue;
+      }
       const auto def = As<AssignStmt>(stmt);
       if (!def) return nullptr;
       const auto call = As<Call>(def->value_);
       if (!call || !backend::QualifyBufferSyncNonPayload(call, target)) return nullptr;
-    } else if (As<IfStmt>(stmt))
-      guarded = true;
+    } else {
+      structured_suffix |= As<IfStmt>(stmt) || As<ForStmt>(stmt);
+    }
     suffix.push_back(stmt);
   }
-  if (!loop || !guarded) return nullptr;
+  if (!loop || !structured_suffix) return nullptr;
   auto epilogue = MutableCopy(owner);
   epilogue->body_ = std::make_shared<SeqStmts>(std::move(suffix), seq->span_);
   const auto tail = std::make_shared<ExactFiniteVecSync>(
@@ -349,6 +469,9 @@ std::shared_ptr<const RegionSequenceProof> AnalyzeRegionSequence(
   proof->compact = compact.child;
   proof->segment = body.region;
   proof->epilogue = tail;
+  for (const auto& [cut, frames] : tail->original_frames) {
+    proof->finite_cuts.emplace(cut, RegionSequenceFiniteCut{frames, {}});
+  }
   const auto originals = CompactOriginalCuts(*compact.child, body.segment);
   for (size_t i = 0; i < originals.size(); ++i) proof->compact_sites.emplace(originals[i].get(), i);
   for (const auto& [space, points] : cuts) {
@@ -358,9 +481,8 @@ std::shared_ptr<const RegionSequenceProof> AnalyzeRegionSequence(
   }
   const bool scalar_serial = backend::RequireLocalSyncExecutionContract(target).scalar_prefix_serialized;
   for (size_t i = 0; i < tail->cases.size(); ++i) {
-    const auto right = FiniteNode(*tail, selections, i, cuts);
-    const auto& trace = tail->cases[i].occurrences;
-    for (size_t j = 0; j < trace.size(); ++j) proof->finite_visits[trace[j].cut.get()].emplace(i, j);
+    IndexFinitePositions(*proof, i);
+    const auto right = FiniteNode(*proof, selections, i, cuts);
     proof->cases.push_back(MergeNumericalNodes(left, right, {}, scalar_serial));
   }
   return proof;
@@ -371,6 +493,6 @@ FunctionPtr RealizeRegionSequence(const RegionSequenceProof& proof) {
   const CompactBody body{*proof.compact, proof.segment,
                          proof.compact->ExactAnalysis().State().input.segments[proof.segment]};
   for (size_t i = 0; i < proof.cases.size(); ++i) SelectServices(proof, i, body, services);
-  return ExportRegionSequence(proof.compact->Owner(), proof.compact, services);
+  return ExportRegionSequence(proof.compact->Owner(), proof.compact, *proof.epilogue, services);
 }
 }  // namespace pypto::ir::sync

@@ -498,6 +498,7 @@ class RegionInventory {
   std::set<const Stmt*> statements_;
   ExprPtr ready_block_;
   ForStmtPtr active_loop_;
+  std::vector<ForStmtPtr> frames_;
   std::set<const Var*> bound_, definitions_;
   std::vector<const Var*> scope_;
   const IfStmt* optional_arm_ = nullptr;
@@ -524,10 +525,14 @@ class RegionInventory {
   void VisitScope(const StmtPtr& stmt, bool inside_loop, bool inside_branch, const ForStmtPtr& loop = {}) {
     const auto checkpoint = scope_.size();
     if (loop) {
+      frames_.push_back(loop);
       Bind(loop->loop_var_);
       for (const auto& carry : loop->iter_args_) Bind(carry);
     }
     Visit(stmt, inside_loop, inside_branch);
+    if (loop) {
+      frames_.pop_back();
+    }
     while (scope_.size() > checkpoint) {
       bound_.erase(scope_.back());
       scope_.pop_back();
@@ -630,6 +635,9 @@ class RegionInventory {
       CHECK(yield && (analysis_.scalar_scans || yield->value_.empty()))
           << "Unqualified exact finite Vec source control";
       for (const auto& value : yield->value_) RequireReady(value);
+    }
+    if (analysis_.has_crossing_effects && payloads.count(stmt.get())) {
+      analysis_.original_frames.emplace(stmt.get(), frames_);
     }
   }
 

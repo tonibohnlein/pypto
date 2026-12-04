@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -72,6 +73,9 @@ struct ExactFiniteVecSync {
   std::vector<ExprPtr> predicates;
   std::vector<ExactFiniteVecCase> cases;
   bool has_crossing_effects = false;
+  // Payload cuts and their lexical loop frames, including cuts with no
+  // occurrences in any certified activation. The owner retains the cuts.
+  std::map<const Stmt*, std::vector<ForStmtPtr>> original_frames;
 };
 
 ExactFiniteVecSync AnalyzeExactFiniteVecSync(const FunctionPtr& owner, const std::string& target,

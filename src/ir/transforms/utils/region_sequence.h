@@ -12,11 +12,22 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_REGION_SEQUENCE_H_
 #define SRC_IR_TRANSFORMS_UTILS_REGION_SEQUENCE_H_
 
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <vector>
+
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/numerical_sync_merge.h"
 #include "src/ir/transforms/utils/region_crossing_query.h"
 
 namespace pypto::ir::sync {
+struct RegionSequenceFiniteCut {
+  // Outer to inner. An ordinal path is meaningful only for these frames.
+  std::vector<ForStmtPtr> frames;
+  std::map<size_t, std::map<std::vector<int64_t>, size_t>> positions;
+};
+
 // Each activation owns the combined order and byte selectors. Ordinals name
 // original issues in that activation. The compact prefix uses visit * width
 // + original site, without allocating an array proportional to its trip count.
@@ -29,7 +40,8 @@ struct RegionSequenceProof {
 
   // Names are relative to the original placed owner and lexical frame.
   std::map<const Stmt*, size_t> compact_sites;
-  std::map<const Stmt*, std::map<size_t, size_t>> finite_visits;
+  std::map<const Stmt*, RegionSequenceFiniteCut> finite_cuts;
+
   RegionReachability OrderedOriginal(size_t activation, const RegionPayloadEvent& from,
                                      const RegionPayloadEvent& to) const;
   RegionReachability Ordered(size_t activation, NumericalEvent from, NumericalEvent to) const;

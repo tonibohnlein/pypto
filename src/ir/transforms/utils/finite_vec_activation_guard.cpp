@@ -82,19 +82,6 @@ ExprPtr Literal(int64_t value, const Span& span) {
   return std::make_shared<ConstInt>(value, DataType::INDEX, span);
 }
 
-ExprPtr VisitCoordinate(const ForStmtPtr& loop, int64_t ordinal, const Span& span) {
-  if (!ordinal) {
-    return loop->start_;
-  }
-  const auto step = As<ConstInt>(loop->step_);
-  CHECK(step) << "Finite Vec activation guard requires an original literal stride";
-  const __int128 displacement = __int128(ordinal) * step->value_;
-  CHECK(displacement >= 0 && displacement <= std::numeric_limits<int64_t>::max())
-      << "Finite Vec activation guard exceeds its original INDEX representation";
-  return std::make_shared<Add>(loop->start_, Literal(static_cast<int64_t>(displacement), span),
-                               DataType::INDEX, span);
-}
-
 template <typename Coordinate>
 ExprPtr Select(const ExprPtr& value, const Selector& runs, Coordinate coordinate, const Span& span) {
   ExprPtr choice;
@@ -150,6 +137,19 @@ ExprPtr SelectMasks(const std::vector<ExprPtr>& predicates, size_t bits, MaskSet
 
 }  // namespace
 
+ExprPtr FiniteVecVisitCoordinate(const ForStmtPtr& loop, int64_t ordinal, const Span& span) {
+  if (!ordinal) {
+    return loop->start_;
+  }
+  const auto step = As<ConstInt>(loop->step_);
+  CHECK(step) << "Finite Vec activation guard requires an original literal stride";
+  const __int128 displacement = __int128(ordinal) * step->value_;
+  CHECK(displacement >= 0 && displacement <= std::numeric_limits<int64_t>::max())
+      << "Finite Vec activation guard exceeds its original INDEX representation";
+  return std::make_shared<Add>(loop->start_, Literal(static_cast<int64_t>(displacement), span),
+                               DataType::INDEX, span);
+}
+
 ExprPtr FiniteVecActivationGuard(const ExprPtr& block, std::pair<int64_t, int64_t> blocks,
                                  const std::vector<ExprPtr>& predicates, const ForStmtPtr& loop,
                                  const FiniteVecActivationVisits& selected,
@@ -198,10 +198,11 @@ ExprPtr FiniteVecActivationGuard(const ExprPtr& block, std::pair<int64_t, int64_
     const auto worker_guard =
         Select(block, launch, [&](int64_t worker) { return Literal(worker, span); }, span);
     const auto visit_guard =
-        visit.empty() ? nullptr
-                      : Select(
-                            loop->loop_var_, visit,
-                            [&](int64_t ordinal) { return VisitCoordinate(loop, ordinal, span); }, span);
+        visit.empty()
+            ? nullptr
+            : Select(
+                  loop->loop_var_, visit,
+                  [&](int64_t ordinal) { return FiniteVecVisitCoordinate(loop, ordinal, span); }, span);
     const auto mask_guard = SelectMasks(predicates, predicates.size(), active_masks, masks, span);
     const auto guard = Boolean(Boolean(mask_guard, worker_guard, true, span), visit_guard, true, span);
     if (!guard) {

@@ -221,6 +221,27 @@ struct RegionByteBoundary {
   std::vector<std::pair<PipeType, PipeType>> event_directions{};
 };
 
+// A capture script for a sequential loop whose original branch always
+// records, or records only on the taken arm. Both expressions retain the
+// original parameter/frame coordinates and do not evaluate payloads.
+struct RegionReaderRepeat {
+  ExprPtr last_visit;  // Evaluated at an active capture in the loop body.
+  ExprPtr present;     // Evaluated in the parent, including on a skipped loop.
+};
+struct RegionReadPhase {
+  int64_t period, residue;
+  bool operator==(const RegionReadPhase& other) const {
+    return period == other.period && residue == other.residue;
+  }
+};
+enum class RegionReaderArms { Taken, Bypassed, Both };
+std::optional<RegionReadPhase> ReadRegionPhase(const ForStmtPtr& loop, const ExprPtr& condition);
+ExprPtr RegionPhaseCondition(const ForStmtPtr& loop, const RegionReadPhase& phase);
+std::optional<RegionReaderRepeat> ProveRegionReaderRepeat(const FunctionPtr& owner, const ForStmtPtr& parent,
+                                                          const ForStmtPtr& loop, const ExprPtr& condition,
+                                                          RegionReaderArms arms,
+                                                          std::optional<RegionReadPhase> slot_phase = {});
+
 // The compact provider can plan on enclosures. An exact parent requires
 // every local effect to retain its original physical footprint.
 RegionBoundaryQuality CompactLocalRegionPrecision(const CompactSyncView& view);
@@ -263,7 +284,9 @@ RegionByteBoundary QueryStructuredRegionBytes(const FunctionPtr& owner, const St
                                               const RegionSiteIndex& sites,
                                               const RegionStorageDomains& domains,
                                               const RegionByteAccess& incoming, const std::string& target,
-                                              const ImportedLocalSync* imported = nullptr);
+                                              const ImportedLocalSync* imported = nullptr,
+                                              const ForStmt* phase_frame = nullptr,
+                                              std::optional<RegionReadPhase> phase = {});
 
 RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const ConservativeSyncChildEntry& child,
                                                const RegionStorageDomains& domains,

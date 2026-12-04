@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "pypto/ir/function.h"
@@ -24,7 +25,12 @@ namespace pypto::ir::sync {
 
 struct PeerLocalEffects;
 
-using ExactPeerRegionPlanner = std::function<FunctionPtr(
+struct ExactPeerRegionPlan {
+  FunctionPtr function;
+  std::string refusal;
+};
+
+using ExactPeerRegionPlanner = std::function<ExactPeerRegionPlan(
     const FunctionPtr& local_region, const AuthoredGroupLaunch&, const GmAliasPartition&,
     const SyncNativeReservations&)>;
 
@@ -34,9 +40,9 @@ bool RetainsAuthoredPeerPrefix(const std::vector<StmtPtr>& prefix, const std::ve
 
 // Compose the original external cuts with a fully verified ordinary local
 // plan. An unqualified envelope or a changed boundary cut returns no plan.
-FunctionPtr TryRealizeExactPeerRegion(const PeerLocalEffects& effects, const VarPtr& workspace,
-                                     const AuthoredGroupLaunch& launch, const GmAliasPartition& gm,
-                                     const ExactPeerRegionPlanner& plan_local);
+ExactPeerRegionPlan TryRealizeExactPeerRegion(const PeerLocalEffects& effects, const VarPtr& workspace,
+                                             const AuthoredGroupLaunch& launch, const GmAliasPartition& gm,
+                                             const ExactPeerRegionPlanner& plan_local);
 
 // Build and verify a complete endpoint candidate without publishing ownership.
 // The driver publishes local candidates at the granularity of its PTOAS invocation.

@@ -911,7 +911,6 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
       << "Authored GM cached reads require the original publication seam on both endpoints";
   const auto partition = gm.CheckAuthoredGM(dispatch.group, *workspace, phases, disjoint_gm);
   ProjectAuthoredRoundTrip(protocols, empty_exclusive_banks, endpoints);
-  std::vector<PeerLocalDecision> decisions;
   for (size_t index = 0; index < endpoints.size(); ++index) {
     auto& endpoint = endpoints[index];
     for (const auto& phase : endpoint.gm_phases) {
@@ -919,12 +918,14 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
                        endpoint.structured->gm_domains);
     }
   }
-  std::string refusal = "original authored cuts do not enclose one verified exact local region per endpoint";
+  std::string refusal;
+  std::vector<ExactPeerRegionPlan> local_plans(endpoints.size());
   if (plan_exact) {
-    try {
-      const auto launch = gm.AuthoredLaunch(dispatch.group);
-      for (size_t index = 0; index < endpoints.size(); ++index) {
-        const auto& endpoint = endpoints[index];
+    const auto launch = gm.AuthoredLaunch(dispatch.group);
+    for (size_t index = 0; index < endpoints.size(); ++index) {
+      const auto& endpoint = endpoints[index];
+      auto& plan = local_plans[index];
+      try {
         std::map<size_t, size_t> formals;
         for (const auto& phase : endpoint.gm_phases) {
           for (const auto formal : phase.formals) {
@@ -932,20 +933,39 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
           }
         }
         const auto local_gm = partition.exact.ProjectToLocalFormals(endpoint.structured->owner, formals);
-        const auto physical =
-            TryRealizeExactPeerRegion(endpoint, protocols[index].workspace, launch, local_gm, plan_exact);
-        if (!physical) break;
-        decisions.push_back({physical, {}});
+        plan = TryRealizeExactPeerRegion(endpoint, protocols[index].workspace, launch, local_gm, plan_exact);
+      } catch (const ValueError& error) {
+        plan.refusal = error.what();
       }
-      if (decisions.size() == endpoints.size()) return decisions;
-    } catch (const ValueError& error) {
-      refusal = error.what();
+      if (!plan.function) {
+        if (plan.refusal.empty()) {
+          plan.refusal = "original authored cuts do not enclose one verified exact local region";
+        }
+        plan.refusal = endpoint.structured->owner->name_ + ": " + plan.refusal;
+        if (refusal.empty()) {
+          refusal = plan.refusal;
+        }
+      }
     }
-    decisions.clear();
   }
-  CHECK(allow_conservative) << "Authored GM exact local composition refused: " << refusal;
-  for (const auto& endpoint : endpoints) {
-    decisions.push_back({RealizePeerLocalPlan(endpoint), {}});
+  // A projected exact proof may refuse its export or fail to reattach a cut.
+  // The conservative policy can instead bind that endpoint from its already
+  // qualified original effect inventory. The unit-level protocol checks above
+  // are mandatory for both policies, and ownership waits for both endpoints.
+  const bool all_exact = plan_exact && refusal.empty();
+  CHECK(all_exact || allow_conservative) << "Authored GM exact local composition refused: " << refusal;
+  std::vector<PeerLocalDecision> decisions;
+  for (size_t i = 0; i < endpoints.size(); ++i) {
+    auto& plan = local_plans[i];
+    if (!plan.function) {
+      try {
+        plan.function = RealizePeerLocalPlan(endpoints[i]);
+      } catch (const ValueError& error) {
+        const auto& endpoint = endpoints[i].structured->owner;
+        throw ValueError("Conservative local planning for " + endpoint->name_ + ": " + error.what());
+      }
+    }
+    decisions.push_back({std::move(plan.function), {}});
   }
   return decisions;
 }

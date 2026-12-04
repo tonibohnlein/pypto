@@ -20,6 +20,7 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
 
 namespace pypto::ir::sync {
 
@@ -38,12 +39,17 @@ struct RegionalReaderBoundary {
   IfStmtPtr incoming;
   StmtPtr overwrite;
   StmtPtr last_read, incoming_read;
+  // An alternative original capture can share the same consuming event when
+  // the two arms are mutually exclusive and every visit has a reader.
+  StmtPtr alternate_read;
   MemorySpace space = MemorySpace::Vec;
-  size_t domain = 0;
+  std::vector<size_t> domains;
   PipeType source = PipeType::V;
   PipeType destination = PipeType::MTE2;
   // Existing same-pipe demands previously provided through the wider prefix.
   std::vector<StmtPtr> restore_local_services;
+  std::optional<RegionReadPhase> phase;
+  std::string limitation;
 };
 
 RegionalReaderBoundary QueryRegionalReaderBoundary(const FunctionPtr& owner,
@@ -59,7 +65,7 @@ FunctionPtr ExportRegionalReaderBoundary(const FunctionPtr& logical, const Regio
 struct RegionalReaderProtocol {
   FunctionPtr stripped;
   PipeType source, destination;
-  StmtPtr last_reader_cut, incoming_reader_cut, overwrite;
+  StmtPtr last_reader_cut, alternate_reader_cut, incoming_reader_cut, overwrite;
   ExprPtr last_visit, child_present, incoming_present;
   bool reuse_proved;
   int forward = -1, ack = -1;

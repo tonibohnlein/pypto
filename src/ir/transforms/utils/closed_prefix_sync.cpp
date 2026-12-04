@@ -46,9 +46,10 @@
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
+#include "src/ir/transforms/utils/region_sequence_export.h"
+#include "src/ir/transforms/utils/regional_reader_sync.h"
 #include "src/ir/transforms/utils/regional_sync_handoff.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
-#include "src/ir/transforms/utils/regional_reader_sync.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -2562,6 +2563,16 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     } replace(child, unmarked);
     auto actual = MutableCopy(context.binding_owner);
     actual->body_ = replace.VisitStmt(context.binding_owner->body_);
+    if (actual->GetAttr<std::string>(kAttrAutosyncAnalysisPolicy) == kRegionSequencePolicy) {
+      // The temporary owner holds only the retained compact child. The
+      // composed policy certifies the parent protocol at its tail cuts.
+      actual->attrs_.erase(std::remove_if(actual->attrs_.begin(), actual->attrs_.end(),
+                                          [](const auto& attribute) {
+                                            return attribute.first == kAttrAutosyncAnalysisPolicy ||
+                                                   attribute.first == kAttrAutosyncRegionProviders;
+                                          }),
+                           actual->attrs_.end());
+    }
     // Unified per-direction resource management: forward `eligible_ids` along
     // with per-direction parent reservations instead of a flat global subtraction.
     auto child_bounds = ProjectSyncParameterBounds(function, actual, parameters);
