@@ -1556,8 +1556,10 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
   ir::StmtPtr statements = std::make_shared<ir::SeqStmts>(std::move(body), span);
   if (branch_local) {
     auto condition = std::make_shared<ir::ConstBool>(true, span);
-    statements =
-        std::make_shared<ir::IfStmt>(condition, statements, std::nullopt, std::vector<ir::VarPtr>{}, span);
+    auto then_body = std::make_shared<ir::ControlFlowBody>(ir::As<ir::SeqStmts>(statements),
+                                                           std::vector<ir::ExprPtr>{}, span);
+    statements = std::make_shared<ir::IfStmt>(
+        condition, then_body, std::make_shared<ir::ControlFlowBody>(span), std::vector<ir::VarPtr>{}, span);
   }
   std::vector<ir::VarPtr> formals{source, target};
   std::vector<ir::ParamDirection> directions{ir::ParamDirection::In, ir::ParamDirection::InOut};
@@ -1614,7 +1616,7 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
   // Writeback must feed the exact converted tile into both the assignment and
   // the effect statement. Check the typed operands and number of repack moves.
   auto rewritten_body = rewritten->GetFunction("handoff")->body_;
-  if (const auto branch = ir::As<ir::IfStmt>(rewritten_body)) rewritten_body = branch->then_body_;
+  if (const auto branch = ir::As<ir::IfStmt>(rewritten_body)) rewritten_body = branch->then_body_->stmts_;
   // A single direct insert canonicalizes to one statement.
   assert(single || ir::As<ir::SeqStmts>(rewritten_body));
   size_t repacks = 0;
@@ -1794,9 +1796,11 @@ void TestNzRegisterProducerScoring(double strided_cycles, bool tight_ub, bool ex
                                std::make_shared<ir::AssignStmt>(second, write_second, span)},
       span);
   const auto loop = std::make_shared<ir::ForStmt>(
-      row, index(0), index(32), index(1), std::vector<ir::IterArgPtr>{}, writes, std::vector<ir::VarPtr>{},
-      span, ir::ForKind::Sequential, std::vector<std::pair<std::string, std::any>>{},
-      std::vector<std::string>{}, ir::HardwareLoopPolicy::Require);
+      row, index(0), index(32), index(1), std::vector<ir::IterArgPtr>{},
+      std::make_shared<ir::ControlFlowBody>(writes, std::vector<ir::ExprPtr>{}, span),
+      std::vector<ir::VarPtr>{}, span, ir::ForKind::Sequential,
+      std::vector<std::pair<std::string, std::any>>{}, std::vector<std::string>{},
+      ir::HardwareLoopPolicy::Require);
   const auto vf = std::make_shared<ir::Function>(
       "vf", std::vector<ir::VarPtr>{src, vf_seed},
       std::vector<ir::ParamDirection>{ir::ParamDirection::InOut, ir::ParamDirection::In},

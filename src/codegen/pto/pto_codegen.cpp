@@ -2058,10 +2058,11 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
                span)
         << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to its "
            "source handle (including aliases) to be a compile-time multiple of 16";
-    CHECK_SPAN(updates == fs_.tile_valid_shape_updates.end() ||
-                   std::all_of(updates->second.begin(), updates->second.end(),
-                               [max_cols](const auto& shape) { return shape.second <= max_cols; }),
-               span)
+    CHECK_SPAN(
+        updates == fs_.tile_valid_shape_updates.end() ||
+            std::all_of(updates->second.begin(), updates->second.end(),
+                        [width_limit = max_cols](const auto& shape) { return shape.second <= width_limit; }),
+        span)
         << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to fit the Mat window";
   }
   for (const auto& source : fs_.full_handoff_sources) {
