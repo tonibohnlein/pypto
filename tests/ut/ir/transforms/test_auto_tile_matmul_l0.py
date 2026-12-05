@@ -1542,13 +1542,13 @@ class TestAutoTileMatmulL0MNTiling:
         ir.assert_structural_equal(passes.auto_tile_matmul_l0()(Before), Before)
 
     def test_matmul_bias_partial_n_boundary_keeps_logical_store_extent(self):
-        """A 16-column N tail is sliced from bias and stored only at its logical width.
+        """A 48-column N tail is sliced from bias and stored only at its logical width.
 
         ``Expected`` pins the whole fold: the tail's bias arrives as its own
-        narrow ``tile.load(bias, [0, 512], [1, 16], [1, 16])`` routed through
+        narrow ``tile.load(bias, [0, 480], [1, 48], [1, 48])`` routed through
         ``Mem.Bias`` — never as a ``tile.slice`` / ``tile.extract`` of the full
-        ``bias_mat`` — and the tail store lands at column 512 at its logical
-        16-column width.
+        ``bias_mat`` — and the tail store lands at column 480 at its logical
+        48-column width.
         """
         _backend.reset_for_testing()
         _backend.set_backend_type(BackendType.Ascend950)
@@ -1593,48 +1593,48 @@ class TestAutoTileMatmulL0MNTiling:
                     ] = pl.tile.extract(lhs_mat, c_o, 0, [528, 32], target_memory=pl.Mem.Left)
                     for c_i, (c_ic,) in pl.pipeline(
                         0,
-                        512,
-                        64,
+                        480,
+                        96,
                         stage=2,
                         init_values=(c_oc,),
                         attrs={"pipeline_overlap_stores": False},
                     ):
-                        c_b: pl.Tile[[32, 64], pl.BF16, pl.Mem.Right] = pl.tile.extract(
-                            rhs_mat, 0, c_i, [32, 64], target_memory=pl.Mem.Right
+                        c_b: pl.Tile[[32, 96], pl.BF16, pl.Mem.Right] = pl.tile.extract(
+                            rhs_mat, 0, c_i, [32, 96], target_memory=pl.Mem.Right
                         )
                         # The per-tile bias is loaded narrow from GM, not sliced
                         # out of the full-width bias_mat.
                         c_bias_mat: pl.Tile[
-                            [1, 64],
+                            [1, 96],
                             pl.FP32,
                             pl.Mem.Mat,
                             pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box),
-                        ] = pl.tile.load(bias, [0, c_i], [1, 64], [1, 64], target_memory=pl.Mem.Mat)
-                        c_bias: pl.Tile[[1, 64], pl.FP32, pl.Mem.Bias] = pl.tile.move(
+                        ] = pl.tile.load(bias, [0, c_i], [1, 96], [1, 96], target_memory=pl.Mem.Mat)
+                        c_bias: pl.Tile[[1, 96], pl.FP32, pl.Mem.Bias] = pl.tile.move(
                             c_bias_mat, target_memory=pl.Mem.Bias
                         )
-                        c_c: pl.Tile[[528, 64], pl.FP32, pl.Mem.Acc] = pl.tile.matmul_bias(c_a, c_b, c_bias)
+                        c_c: pl.Tile[[528, 96], pl.FP32, pl.Mem.Acc] = pl.tile.matmul_bias(c_a, c_b, c_bias)
                         out_t0: pl.Tensor[[528, 528], pl.FP32] = pl.tile.store(c_c, [c_o, c_i], c_ic)
                         c_irv = pl.yield_(out_t0)
                     c_orv = pl.yield_(c_irv)
-                # The peeled 16-column tail.
+                # The peeled 48-column tail.
                 c_ta1: pl.Tile[
                     [528, 32], pl.BF16, pl.Mem.Left, pl.TileView(blayout=pl.TileLayout.row_major)
                 ] = pl.tile.extract(lhs_mat, 0, 0, [528, 32], target_memory=pl.Mem.Left)
-                c_tb1: pl.Tile[[32, 16], pl.BF16, pl.Mem.Right] = pl.tile.extract(
-                    rhs_mat, 0, 512, [32, 16], target_memory=pl.Mem.Right
+                c_tb1: pl.Tile[[32, 48], pl.BF16, pl.Mem.Right] = pl.tile.extract(
+                    rhs_mat, 0, 480, [32, 48], target_memory=pl.Mem.Right
                 )
                 c_tbias1_mat: pl.Tile[
-                    [1, 16],
+                    [1, 48],
                     pl.FP32,
                     pl.Mem.Mat,
                     pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box),
-                ] = pl.tile.load(bias, [0, 512], [1, 16], [1, 16], target_memory=pl.Mem.Mat)
-                c_tbias1: pl.Tile[[1, 16], pl.FP32, pl.Mem.Bias] = pl.tile.move(
+                ] = pl.tile.load(bias, [0, 480], [1, 48], [1, 48], target_memory=pl.Mem.Mat)
+                c_tbias1: pl.Tile[[1, 48], pl.FP32, pl.Mem.Bias] = pl.tile.move(
                     c_tbias1_mat, target_memory=pl.Mem.Bias
                 )
-                c_tc1: pl.Tile[[528, 16], pl.FP32, pl.Mem.Acc] = pl.tile.matmul_bias(c_ta1, c_tb1, c_tbias1)
-                out_t1: pl.Tensor[[528, 528], pl.FP32] = pl.tile.store(c_tc1, [0, 512], c_orv)
+                c_tc1: pl.Tile[[528, 48], pl.FP32, pl.Mem.Acc] = pl.tile.matmul_bias(c_ta1, c_tb1, c_tbias1)
+                out_t1: pl.Tensor[[528, 528], pl.FP32] = pl.tile.store(c_tc1, [0, 480], c_orv)
                 return out_t1
 
         After = passes.auto_tile_matmul_l0()(Before)
@@ -2950,13 +2950,14 @@ class TestAutoTileMatmulL0MNTiling:
             )
 
     @pytest.mark.parametrize(
-        ("M", "N"),
+        ("target", "M", "N", "K"),
         [
-            (320, 320),  # clean divisible interior, no tail
-            (272, 272),  # 272 = 16·17 → 1×1 interior + partial-boundary tail tiles
+            (BackendType.Ascend910, 320, 320, 64),  # clean divisible interior, no tail
+            (BackendType.Ascend910, 272, 272, 64),  # 272 = 16·17 → 1×1 interior + partial-boundary tail tiles
+            (BackendType.Ascend950, 96, 528, 16),  # A5 charges the 144-column tail at its emitted width.
         ],
     )
-    def test_full_k_direct_gm_generates_valid_pto(self, M: int, N: int):
+    def test_full_k_direct_gm_generates_valid_pto(self, target, M: int, N: int, K: int):
         """Direct-store full-K tiling lowers to valid PTO MLIR (PTOCodegen
         succeeds) — for both a clean divisible grid and a shape whose partial
         boundary is peeled into a straight-line tail (the tail reuses the same
@@ -2964,9 +2965,8 @@ class TestAutoTileMatmulL0MNTiling:
         from pypto.pypto_core import codegen as _codegen_core  # noqa: PLC0415
         from pypto.pypto_core import ir as _ir_core  # noqa: PLC0415
 
-        K = 64
         _backend.reset_for_testing()
-        _backend.set_backend_type(BackendType.Ascend910)
+        _backend.set_backend_type(target)
 
         @pl.program
         class Before:
@@ -2987,10 +2987,17 @@ class TestAutoTileMatmulL0MNTiling:
                 out = pl.store(c, [0, 0], out)
                 return out
 
-        prog = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            prog = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
         generated = False
         for _name, func in prog.functions.items():
             mlir = _codegen_core.PTOCodegen().generate(_ir_core.Program([func], func.name, prog.span))
+            if target == BackendType.Ascend950:
+                # Uniform store pricing picked a single 528-column store on this shape.
+                stores = [line for line in mlir.splitlines() if "pto.tstore " in line]
+                assert len(stores) == 2
+                for store, width in zip(stores, (384, 144), strict=True):
+                    assert "loc=acc" in store and f"partition_tensor_view<96x{width}xf32>" in store
             if "pto." in mlir or "func.func" in mlir:
                 generated = True
         assert generated, "direct-store full-K must generate valid PTO MLIR"

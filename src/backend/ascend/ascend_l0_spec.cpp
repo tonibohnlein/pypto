@@ -47,6 +47,8 @@ AscendL0CostModel Make950CostModel() {
   // constraint forces tiny fp32 tiles -> more drains -> a ~40% LOSS for fp32 (bf16 only
   // ~1.25x). The real absolute-accuracy lever is a5-DEVICE drain data or tail-accurate
   // drain-hidden pricing, not a schedule flip or a bw_drain hand-edit.
+  // Direct ND writeback issues one store per valid window, including peeled tails.
+  m.price_direct_store_edges = true;
   m.bw_drain = 30.0;              // a5-sim FIXP throughput (a2a3: 118; see warning above)
   m.drain_fixed_cycles = 343.4;   // a5-sim per-drain fixed (a2a3: 164)
   m.drain_row_cycles = 4.59;      // a5-sim narrow-N floor (a2a3: 4.45; ~arch-invariant)
