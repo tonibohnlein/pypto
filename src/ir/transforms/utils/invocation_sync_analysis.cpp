@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/op_registry.h"
@@ -579,7 +580,7 @@ SyncInvocationAnalysis AnalyzeSyncInvocation(const FunctionPtr& function, const 
                              gm_row_coverage);
   } catch (const pypto::ValueError&) {
     const auto parameter = TrimZeroParameter(function, parameters);
-    if (!parameter || target != "a2a3") {
+    if (!parameter || !backend::HasA2A3LocalSyncRecipes(target)) {
       throw;
     }
     auto zero = parameters, positive = parameters;

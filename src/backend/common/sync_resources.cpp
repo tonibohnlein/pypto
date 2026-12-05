@@ -12,16 +12,20 @@
 #include <string>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/core/logging.h"
 #include "pypto/sync/resource_catalog.h"
 
 namespace pypto::backend {
 
 const Backend* FindBackendForPtoTarget(const std::string& target) {
+  const Backend* selected = nullptr;
   for (const auto* backend : GetBuiltInBackends()) {
     const auto* catalog = backend->GetExtension<sync::ResourceCatalog>();
-    if (catalog && catalog->GetTarget() == target) return backend;
+    if (!catalog || catalog->GetTarget() != target) continue;
+    CHECK(!selected) << "Ambiguous serialized synchronization target '" << target << "'";
+    selected = backend;
   }
-  return nullptr;
+  return selected;
 }
 
 }  // namespace pypto::backend

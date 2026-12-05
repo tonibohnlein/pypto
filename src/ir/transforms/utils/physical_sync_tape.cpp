@@ -146,7 +146,8 @@ class InstallRecipes : public IRMutator {
   }
 };
 
-std::optional<replay::Step> ReadStep(const ExprPtr& expression, FunctionType core) {
+std::optional<replay::Step> ReadStep(const ExprPtr& expression, FunctionType core,
+                                     const backend::LocalSyncExecutionContract& execution) {
   const auto call = As<Call>(expression);
   if (!call || !call->args_.empty() || !call->attrs_.empty()) return std::nullopt;
   if (core != FunctionType::AIC && core != FunctionType::AIV) return std::nullopt;
@@ -156,19 +157,19 @@ std::optional<replay::Step> ReadStep(const ExprPtr& expression, FunctionType cor
     const auto from = call->GetKwarg<int>("src_pipe", -1), to = call->GetKwarg<int>("dst_pipe", -1);
     if (call->kwargs_.size() != 4 || from < 0 || to < 0 || static_cast<size_t>(from) >= kPipeCount ||
         static_cast<size_t>(to) >= kPipeCount || from == to ||
-        !backend::IsA2A3LocalSyncPipe(core, static_cast<PipeType>(from)) ||
-        !backend::IsA2A3LocalSyncPipe(core, static_cast<PipeType>(to)))
+        !execution.is_local_pipe(core, static_cast<PipeType>(from)) ||
+        !execution.is_local_pipe(core, static_cast<PipeType>(to)))
       return std::nullopt;
     const auto kind = IsOp(call, "system.set_flag") ? replay::StepKind::Set : replay::StepKind::Wait;
     return replay::Step{
         kind, {static_cast<PipeType>(from), static_cast<PipeType>(to)}, call->GetKwarg<int>("event_id", -1)};
   }
   if (call->kwargs_.size() != 1) return std::nullopt;
-  const auto local = core == FunctionType::AIC
-                         ? std::vector<PipeType>{PipeType::MTE2, PipeType::MTE1, PipeType::M, PipeType::FIX}
-                         : std::vector<PipeType>{PipeType::MTE2, PipeType::MTE3, PipeType::V};
-  for (const auto pipe : local) {
-    if (IsOp(call, RequireLocalSyncBarrier(pipe, core))) {
+  for (size_t p = 0; p < kPipeCount; ++p) {
+    const auto pipe = static_cast<PipeType>(p);
+    if (!execution.is_local_pipe(core, pipe)) continue;
+    const auto barrier = RequireLocalSyncBarrier(pipe, core);
+    if (barrier && IsOp(call, barrier)) {
       return replay::Step{replay::StepKind::Barrier, {pipe, pipe}};
     }
   }
@@ -229,7 +230,11 @@ class RecipeSyntax {
   RecipeSyntax(const PhysicalSyncResources& resources, const CompactSyncInput& input,
                const std::optional<std::vector<int>>& restricted,
                const GuardedEligibleIds* qualified = nullptr)
-      : resources_(resources), input_(input), restricted_(restricted), qualified_(qualified) {}
+      : resources_(resources),
+        execution_(backend::RequireLocalSyncExecutionContract(resources.target)),
+        input_(input),
+        restricted_(restricted),
+        qualified_(qualified) {}
 
   size_t Work() const { return kTapeBudget - remaining_; }
 
@@ -260,7 +265,7 @@ class RecipeSyntax {
              ready.insert(assignment->var_.get()).second;
     }
     const auto eval = As<EvalStmt>(stmt);
-    const auto step = eval ? ReadStep(eval->expr_, resources_.core) : std::nullopt;
+    const auto step = eval ? ReadStep(eval->expr_, resources_.core, execution_) : std::nullopt;
     if (!step) return false;
     if (step->kind == replay::StepKind::Barrier) return true;
     const auto [from, to] = step->direction;
@@ -303,6 +308,7 @@ class RecipeSyntax {
 
  private:
   const PhysicalSyncResources& resources_;
+  const backend::LocalSyncExecutionContract& execution_;
   const CompactSyncInput& input_;
   std::optional<std::vector<int>> restricted_;
   const GuardedEligibleIds* qualified_;
@@ -337,7 +343,10 @@ class RecipeSyntax {
 class GuardedTapeReader {
  public:
   GuardedTapeReader(const CompactSyncInput& input, const Recipes& cuts)
-      : input_(input), cuts_(cuts), visits_(input.segments.size()) {
+      : input_(input),
+        execution_(backend::RequireLocalSyncExecutionContract(input.hardware_target)),
+        cuts_(cuts),
+        visits_(input.segments.size()) {
     for (size_t l = 0; l < input.segments.size(); ++l) {
       for (size_t s = 0; s < input.segments[l].sites.size(); ++s) {
         const auto& site = input.segments[l].sites[s];
@@ -362,6 +371,7 @@ class GuardedTapeReader {
 
  private:
   const CompactSyncInput& input_;
+  const backend::LocalSyncExecutionContract& execution_;
   const Recipes& cuts_;
   std::vector<int64_t> visits_;
   std::map<const Call*, std::pair<size_t, size_t>> sites_;
@@ -455,7 +465,7 @@ class GuardedTapeReader {
       return true;
     }
     const auto eval = As<EvalStmt>(stmt);
-    const auto step = eval ? ReadStep(eval->expr_, input_.owner->func_type_) : std::nullopt;
+    const auto step = eval ? ReadStep(eval->expr_, input_.owner->func_type_, execution_) : std::nullopt;
     if (!step) return false;
     tape.push_back({{}, *step});
     return true;
@@ -876,6 +886,7 @@ class FinalEncodingProof {
                      std::optional<std::pair<int64_t, int64_t>> blocks, bool allow_loop_phases)
       : owner_(owner),
         target_(target),
+        execution_(backend::RequireLocalSyncExecutionContract(target)),
         parameters_(parameters),
         reservations_(reservations),
         blocks_(blocks),
@@ -909,6 +920,7 @@ class FinalEncodingProof {
  private:
   const FunctionPtr& owner_;
   const std::string& target_;
+  const backend::LocalSyncExecutionContract& execution_;
   const SyncParameterBounds& parameters_;
   const SyncNativeReservations& reservations_;
   const std::optional<std::pair<int64_t, int64_t>> blocks_;
@@ -973,7 +985,7 @@ class FinalEncodingProof {
              (!branch->HasElse() || IsCommandTree(branch->else_body_->stmts_, depth + 1));
     }
     const auto eval = As<EvalStmt>(stmt);
-    return eval && ReadStep(eval->expr_, owner_->func_type_).has_value();
+    return eval && ReadStep(eval->expr_, owner_->func_type_, execution_).has_value();
   }
 
   bool IsCommandTree(const StmtPtr& stmt, size_t depth) {
@@ -1029,7 +1041,7 @@ class FinalEncodingProof {
                                     ReadGap(branch->else_body_->stmts_, proof, incumbent, false, commands));
     }
     const auto eval = As<EvalStmt>(stmt);
-    auto command = eval ? ReadStep(eval->expr_, owner_->func_type_) : std::nullopt;
+    auto command = eval ? ReadStep(eval->expr_, owner_->func_type_, execution_) : std::nullopt;
     if (!command) return false;
     if (command->kind != replay::StepKind::Barrier) {
       const auto [from, to] = command->direction;
@@ -1181,6 +1193,7 @@ std::optional<bool> VerifyGuardedSyncTape(const ScopedSyncProtocol& protocol,
   if (input.hardware_target != resources.target || input.owner->func_type_ != resources.core) {
     return false;
   }
+  const auto& execution = backend::RequireLocalSyncExecutionContract(resources.target);
   if (SyncNativeClaims(input, resources.target) != resources.reservations) return false;
   size_t budget = kTapeBudget;
   std::vector<int64_t> visits(input.segments.size());
@@ -1214,11 +1227,12 @@ std::optional<bool> VerifyGuardedSyncTape(const ScopedSyncProtocol& protocol,
       const auto& step = entry.command;
       const auto [from, to] = step.direction;
       if (static_cast<size_t>(from) >= kPipeCount || static_cast<size_t>(to) >= kPipeCount ||
+          !execution.is_local_pipe(resources.core, from) || !execution.is_local_pipe(resources.core, to) ||
           step.kind == replay::StepKind::Payload) {
         return false;
       }
       if (step.kind == replay::StepKind::Barrier) {
-        if (from != to || step.id != 0) return false;
+        if (from != to || step.id != 0 || !RequireLocalSyncBarrier(from, resources.core)) return false;
       } else {
         if (from == to || step.id < 0) return false;
         auto found = eligible.find(step.direction);
@@ -1382,8 +1396,9 @@ FunctionPtr RebindGuardedSyncPlan(const ScopedSyncProtocol& protocol, const std:
   const auto source = StripFlatPhysicalSyncPlanEnvelope(saved);
   CHECK(serialization::Serialize(source) == serialization::Serialize(protocol.Tokens()))
       << "Guarded physical plan belongs to a different original function";
-  const auto resources = RebindFlatPhysicalSyncPlan(protocol.Tokens(), serialization::Serialize(saved));
-  CHECK(resources.resources.target == target && resources.handoffs.empty() && resources.barriers.empty())
+  const auto resources =
+      RebindFlatPhysicalSyncPlan(protocol.Tokens(), target, serialization::Serialize(saved));
+  CHECK(resources.handoffs.empty() && resources.barriers.empty())
       << "Guarded physical plan has a different target or command schema";
   const auto commands = As<SeqStmts>(carrier->body_);
   const auto cuts = carrier->GetAttr<std::vector<int32_t>>(kCarrierCuts);

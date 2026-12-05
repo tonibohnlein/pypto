@@ -888,8 +888,7 @@ std::vector<uint8_t> FreezeFiniteLogicalSyncPlan(const FunctionPtr& owner, const
 PhysicalSyncRealization EmitFiniteLogicalSyncPlan(const FunctionPtr& owner, const std::string& target,
                                                   const std::optional<std::vector<int>>& eligible,
                                                   const std::vector<uint8_t>& data) {
-  const auto plan = RebindFlatPhysicalSyncPlan(owner, data);
-  CHECK(plan.resources.target == target) << "Physical synchronization plan target differs from lowering";
+  const auto plan = RebindFlatPhysicalSyncPlan(owner, target, data);
   CheckLogicalSync(owner);
   RequireBufferSyncScalarLayout(owner);
   RequireBufferRuntimeValid(owner);

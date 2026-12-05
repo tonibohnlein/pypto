@@ -48,6 +48,7 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/signature_symbols.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/sync/resource_catalog.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_region_boundary.h"
@@ -235,13 +236,13 @@ bool HasConditional(const StmtPtr& statement) {
 class LaneImporter {
  public:
   LaneImporter(const FunctionPtr& function, const PeerTransportEffects& transport,
-               const backend::Backend& target,
-               const SyncParameterBounds& parameters, InvocationGmEffects& gm,
+               const backend::Backend& target, const SyncParameterBounds& parameters, InvocationGmEffects& gm,
                const SyncControlRangeProver& ranges, const SyncFootprintResolver* footprint,
                ImportedLocalSync* structured, const AuthoredGmCuts* authored_gm,
                std::vector<InvocationGmEffects>& gm_phases)
       : transport_(transport),
         backend_(target),
+        execution_(backend::RequireLocalSyncExecutionContract(target)),
         gm_(gm),
         ranges_(ranges),
         footprint_(footprint),
@@ -249,7 +250,7 @@ class LaneImporter {
         authored_gm_(authored_gm),
         gm_phases_(gm_phases) {
     result_.input.owner = function;
-    result_.input.hardware_target = target.GetHandler()->GetPtoTargetArch();
+    result_.input.hardware_target = target.RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
     result_.input.segments.emplace_back();
     for (const auto& site : transport.sites) {
       CHECK(sites_.emplace(site.statement.get(), &site).second) << "Duplicate peer transport cut";
@@ -345,6 +346,7 @@ class LaneImporter {
  private:
   const PeerTransportEffects& transport_;
   const backend::Backend& backend_;
+  const backend::LocalSyncExecutionContract& execution_;
   MemoryAllocatorPolicyPtr placement_;
   InvocationGmEffects& gm_;
   const SyncControlRangeProver& ranges_;
@@ -474,9 +476,7 @@ class LaneImporter {
     const auto call = GetCallFromStmt(statement);
     CHECK_SPAN(IsA<EvalStmt>(statement) && cross_core_pipe::IsHardMixedSyncAll(call), statement->span_)
         << "Peer local region requires an authored hard MIX SYNCALL";
-    CHECK_SPAN(backend::RequireLocalSyncExecutionContract(result_.input.hardware_target)
-                   .hard_mix_completes_local_pipes,
-               statement->span_)
+    CHECK_SPAN(execution_.hard_mix_completes_local_pipes, statement->span_)
         << "A hard MIX SYNCALL needs a local completion contract";
     CHECK_SPAN(births_.size() == closed_.size(), statement->span_)
         << "A live FIFO handle crosses a hard MIX SYNCALL";
@@ -720,9 +720,9 @@ class LaneImporter {
 
   void ImportScalarGmRead(const CallPtr& call, const VarPtr& result) {
     const auto& owner = result_.input.owner;
-    CHECK_SPAN(
-        result_.input.hardware_target == "a2a3" && result && call->args_.size() == 2 && call->kwargs_.empty(),
-        call->span_)
+    CHECK_SPAN(backend::HasA2A3LocalSyncRecipes(&backend_) && result && call->args_.size() == 2 &&
+                   call->kwargs_.empty(),
+               call->span_)
         << "Peer scalar GM read requires a qualified direct A2/A3 scalar definition";
     const auto tensor = As<TensorType>(call->args_[0]->GetType());
     const auto root = gm_roots_.find(AsVarLike(call->args_[0]).get());
@@ -941,7 +941,7 @@ class LaneImporter {
     for (const auto& operand : call->args_) {
       CheckSyncScalarReadiness(operand, [this](const VarPtr& var) { return ready_.count(var.get()) != 0; });
     }
-    if (auto descriptor = backend::QualifyBufferSyncNonPayload(call, result_.input.hardware_target)) {
+    if (auto descriptor = backend::QualifyBufferSyncNonPayload(call, backend_)) {
       CHECK_SPAN(static_cast<bool>(result) == (descriptor->Result().behavior != BufferResultBehavior::None),
                  call->span_)
           << "Peer Buffer descriptor requires its declared result binding";
@@ -959,8 +959,8 @@ class LaneImporter {
 
   void AddOperation(const StmtPtr& statement, const CallPtr& original, const CallPtr& qualified,
                     const std::vector<ExprPtr>& operands) {
-    const auto operation = backend::QualifyBufferSyncOperation(qualified, result_.input.owner->func_type_,
-                                                               result_.input.hardware_target);
+    const auto operation =
+        backend::QualifyBufferSyncOperation(qualified, result_.input.owner->func_type_, backend_);
     const auto& implementation = operation.Implementation();
     const auto selected = backend_.TryInferPipe(original);
     CHECK_SPAN(selected == implementation.Pipe() && implementation.ImplicitEffects().empty(), original->span_)
@@ -1410,8 +1410,7 @@ class LaneImporter {
       RequireClosedBorrows(statement->span_);
       auto& local = structured_->calls.at(call.get());
       local.is_transport = true;
-      if (AuthorizesLocalRegionCompletion(statement, call, result_.input.owner->func_type_,
-                                          result_.input.hardware_target)) {
+      if (AuthorizesLocalRegionCompletion(statement, call, result_.input.owner->func_type_, execution_)) {
         local.local_completion = ImportedLocalCut::LocalCompletion::Drain;
       }
       return;
@@ -1427,8 +1426,7 @@ class LaneImporter {
       // protocol, which stays at its original cuts.
       using Completion = ImportedLocalCut::LocalCompletion;
       auto& local = structured_->calls.at(call.get());
-      if (AuthorizesLocalRegionCompletion(statement, call, result_.input.owner->func_type_,
-                                          result_.input.hardware_target)) {
+      if (AuthorizesLocalRegionCompletion(statement, call, result_.input.owner->func_type_, execution_)) {
         local.local_completion = Completion::Drain;
       } else if (IsOp(call, "system.cacheinvalid") && result_.input.owner->func_type_ == FunctionType::AIV) {
         local.local_completion = Completion::Preserve;
@@ -1605,8 +1603,7 @@ PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function, const PeerT
                                         const backend::Backend& target, const SyncParameterBounds& parameters,
                                         const std::optional<SyncDispatchCoordinates>& dispatch,
                                         const AuthoredGmCuts* authored_gm) {
-  const auto arch = target.GetHandler()->GetPtoTargetArch();
-  backend::RequireLocalSyncExecutionContract(arch);
+  backend::RequireLocalSyncExecutionContract(target);
   CHECK(function &&
         (function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV) &&
         transport.unavailable.empty() && (authored_gm || !transport.sites.empty()))
@@ -1625,7 +1622,7 @@ PeerLocalEffects ImportPeerLocalEffects(const FunctionPtr& function, const PeerT
   const SyncControlRangeProver ranges(
       function, parameters, std::nullopt,
       !buffer_ir && function->func_type_ == FunctionType::AIV ? RuntimeValidOperands : nullptr, dispatch);
-  const auto footprint = buffer_ir ? std::make_unique<SyncFootprintResolver>(function, &ranges, true, arch,
+  const auto footprint = buffer_ir ? std::make_unique<SyncFootprintResolver>(function, &ranges, true, target,
                                                                              /*resolve_peer_slots=*/true,
                                                                              OffsetAlignmentQuery{}, &*valid)
                                    : nullptr;

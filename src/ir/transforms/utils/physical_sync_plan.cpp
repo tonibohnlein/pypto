@@ -257,11 +257,14 @@ std::vector<uint8_t> SerializeFlatPhysicalSyncPlan(const FunctionPtr& original,
   return data;
 }
 
-FlatPhysicalSyncPlan RebindFlatPhysicalSyncPlan(const FunctionPtr& original,
+FlatPhysicalSyncPlan RebindFlatPhysicalSyncPlan(const FunctionPtr& original, const std::string& target,
                                                 const std::vector<uint8_t>& data) {
   CHECK(!data.empty() && data.size() <= kMaxPlanBytes) << "Invalid physical synchronization plan size";
   const auto envelope = As<Function>(serialization::Deserialize(data));
   const auto decoded_owner = StripFlatPhysicalSyncPlanEnvelope(envelope);
+  CHECK(envelope->GetAttr<std::string>(kTarget) == target)
+      << "Physical synchronization plan target differs from lowering";
+  backend::RequireLocalSyncExecutionContract(target);
   CHECK(serialization::Serialize(decoded_owner) == serialization::Serialize(Envelope(original)))
       << "Physical synchronization plan belongs to a different original function";
   const auto reservations = envelope->GetAttr<std::vector<int32_t>>(kReservations);
@@ -271,8 +274,7 @@ FlatPhysicalSyncPlan RebindFlatPhysicalSyncPlan(const FunctionPtr& original,
         reservations.size() % kReservationFields == 0 && handoffs.size() % kHandoffFields == 0 &&
         barriers.size() % kBarrierFields == 0)
       << "Invalid physical synchronization plan inventory";
-  FlatPhysicalSyncPlan result{
-      {envelope->GetAttr<std::string>(kTarget), decoded_owner->func_type_, {}}, {}, {}};
+  FlatPhysicalSyncPlan result{{target, decoded_owner->func_type_, {}}, {}, {}};
   for (size_t i = 0; i < reservations.size(); i += kReservationFields) {
     const auto direction = SyncDirection{DecodePipe(reservations[i]), DecodePipe(reservations[i + 1])};
     CHECK(reservations[i + 2] >= 0 &&

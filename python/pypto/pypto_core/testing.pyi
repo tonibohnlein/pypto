@@ -681,7 +681,7 @@ def emit_finite_sync_plan(
     """Verify and emit a portable finite plan without reallocating."""
     ...
 
-def corrupt_finite_sync_plan(function: Function, plan: bytes, mutation: str) -> bytes:
+def corrupt_finite_sync_plan(function: Function, plan: bytes, mutation: str, target: str = "a2a3") -> bytes:
     """Create a malformed serialized plan for verifier regression tests."""
     ...
 

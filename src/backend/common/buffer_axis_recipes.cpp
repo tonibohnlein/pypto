@@ -20,9 +20,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/core/any_cast.h"
@@ -146,11 +145,6 @@ const char* A2A3ColumnBroadcastEncodingError(DataType dtype, int64_t rows, int64
 }
 
 namespace {
-
-bool IsConfiguredForA2A3() {
-  return BackendConfig::IsConfigured() &&
-         BackendConfig::GetBackend()->GetHandler()->GetPtoTargetArch() == "a2a3";
-}
 
 const char* BufferColumnBroadcastEncodingError(const BufferAxisRecipe& recipe,
                                                const ir::BufferTypePtr& destination) {
@@ -358,7 +352,8 @@ bool MatchingLogicalRowValid(const BufferAxisRecipe& recipe, const ir::CallPtr& 
 
 }  // namespace
 
-bool SupportsLogicalBufferAxis(const BufferAxisRecipe& recipe, const ir::CallPtr& call) {
+bool SupportsLogicalBufferAxis(const BufferAxisRecipe& recipe, const ir::CallPtr& call,
+                               const Backend* target) {
   // Binary-tree col_sum and optional-scratch/packed row_expand_add have
   // separate storage contracts and remain on Tile.
   if (call->args_.size() != recipe.InputCount() || !HasSupportedKwargs(recipe, call)) return false;
@@ -383,7 +378,9 @@ bool SupportsLogicalBufferAxis(const BufferAxisRecipe& recipe, const ir::CallPtr
     if (OperandError(recipe, types) == nullptr) {
       // Whole-function Buffer admission is A2/A3-only. Ordinary Functional
       // allocations use mutable native validity and may safely run in count mode.
-      return recipe.axis != 0 || recipe.reduction || !IsConfiguredForA2A3() ||
+      const auto* spec = target ? target->GetExtension<AscendBufferIrSpec>() : nullptr;
+      return recipe.axis != 0 || recipe.reduction || !spec ||
+             !spec->requires_a2a3_column_broadcast_encoding ||
              BufferColumnBroadcastEncodingError(recipe, types.back()) == nullptr;
     }
     if (recipe.axis != 1 || !MatchingLogicalRowValid(recipe, call)) return false;

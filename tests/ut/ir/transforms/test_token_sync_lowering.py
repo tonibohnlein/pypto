@@ -586,6 +586,25 @@ def test_optimize_sync_iter_arg_carried_alias_and_wait_bundle():
     assert "sync.join" not in text
 
 
+def test_empty_finite_plan_rebind_checks_selected_backend():
+    original, _ = _two_streams()
+    # A single load needs no flag or barrier. The allocator must still validate
+    # the selected backend, even if there is no command to query a pool for.
+    stmts = original.body.stmts
+    owner = clone(original, body=ir.SeqStmts([*stmts[:3], stmts[-1]], original.span))
+    plan = testing.freeze_finite_sync_plan(owner)
+    saved = ir.deserialize(plan)
+    assert isinstance(saved, ir.Function)
+    assert not saved.attrs["pypto.flat_sync_plan_handoffs"]
+    assert not saved.attrs["pypto.flat_sync_plan_barriers"]
+    with pytest.raises(ValueError, match="target differs"):
+        testing.emit_finite_sync_plan(owner, plan, "a5")
+    retargeted = clone(saved, attrs={**saved.attrs, "pypto.flat_sync_plan_target": "a5"})
+    with pytest.raises(ValueError, match="Unsupported physical target 'a5'"):
+        testing.emit_finite_sync_plan(owner, ir.serialize(retargeted), "a5")
+    ir.assert_structural_equal(testing.emit_finite_sync_plan(owner, plan, "a2a3").body, owner.body)
+
+
 def test_finite_physical_plan_rebinds_original_cuts_and_emits_same_order():
     original, logical = _two_streams(imported_prefix=True, repeated_wait=True, joined=True)
     plan = testing.freeze_finite_sync_plan(logical)

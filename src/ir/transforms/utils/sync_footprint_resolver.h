@@ -275,6 +275,12 @@ class SyncFootprintResolver {
                                  bool resolve_peer_slots = false, OffsetAlignmentQuery aligned_offset = {},
                                  const BufferRuntimeValidAnalysis* runtime_valid = nullptr);
 
+  SyncFootprintResolver(const FunctionPtr& owner, const SyncControlRangeProver* prover,
+                        bool run_scalar_layout_check, const backend::Backend& selected,
+                        bool resolve_peer_slots = false, OffsetAlignmentQuery aligned_offset = {},
+                        const BufferRuntimeValidAnalysis* runtime_valid = nullptr);
+
+  const backend::Backend* SelectedBackend() const { return selected_; }
   const std::vector<SyncCanonicalRoot>& Roots() const { return roots_; }
   const SyncCanonicalRoot* Root(size_t root_id) const;
   const SyncResolvedView* ViewOf(const ExprPtr& expr) const;
@@ -302,6 +308,10 @@ class SyncFootprintResolver {
   const SyncControlRangeProver& Prover() const { return *prover_; }
 
  private:
+  SyncFootprintResolver(const FunctionPtr& owner, const SyncControlRangeProver* prover,
+                        bool run_scalar_layout_check, std::string target, const backend::Backend* selected,
+                        bool resolve_peer_slots, OffsetAlignmentQuery aligned_offset,
+                        const BufferRuntimeValidAnalysis* runtime_valid);
   void PrescanDynamicValidTargets(const StmtPtr& stmt);
   void WalkFunction(const FunctionPtr& owner);
   void WalkStmt(const StmtPtr& stmt);
@@ -312,6 +322,7 @@ class SyncFootprintResolver {
   std::unique_ptr<SyncControlRangeProver> owned_prover_;
   const SyncControlRangeProver* prover_ = nullptr;
   std::string target_;
+  const backend::Backend* selected_;
   bool resolve_peer_slots_;
   const BufferRuntimeValidAnalysis* runtime_valid_;
 

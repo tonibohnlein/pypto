@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -41,7 +40,6 @@
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/verifier.h"
-#include "pypto/sync/resource_catalog.h"
 #include "src/ir/transforms/utils/placed_native_workspace.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
@@ -408,8 +406,25 @@ SyncFootprintResolver::SyncFootprintResolver(const FunctionPtr& owner, const Syn
                                              bool run_scalar_layout_check, std::string target,
                                              bool resolve_peer_slots, OffsetAlignmentQuery aligned_offset,
                                              const BufferRuntimeValidAnalysis* runtime_valid)
+    : SyncFootprintResolver(owner, prover, run_scalar_layout_check, target,
+                            target.empty() ? nullptr : backend::FindBackendForPtoTarget(target),
+                            resolve_peer_slots, std::move(aligned_offset), runtime_valid) {}
+
+SyncFootprintResolver::SyncFootprintResolver(const FunctionPtr& owner, const SyncControlRangeProver* prover,
+                                             bool run_scalar_layout_check, const backend::Backend& selected,
+                                             bool resolve_peer_slots, OffsetAlignmentQuery aligned_offset,
+                                             const BufferRuntimeValidAnalysis* runtime_valid)
+    : SyncFootprintResolver(owner, prover, run_scalar_layout_check, {}, &selected, resolve_peer_slots,
+                            std::move(aligned_offset), runtime_valid) {}
+
+SyncFootprintResolver::SyncFootprintResolver(const FunctionPtr& owner, const SyncControlRangeProver* prover,
+                                             bool run_scalar_layout_check, std::string target,
+                                             const backend::Backend* selected, bool resolve_peer_slots,
+                                             OffsetAlignmentQuery aligned_offset,
+                                             const BufferRuntimeValidAnalysis* runtime_valid)
     : aligned_offset_(std::move(aligned_offset)),
       target_(std::move(target)),
+      selected_(selected),
       resolve_peer_slots_(resolve_peer_slots),
       runtime_valid_(runtime_valid) {
   if (run_scalar_layout_check) RequireBufferSyncScalarLayout(owner);
@@ -683,8 +698,9 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
 
   // Handle GM tensor alias non-payload descriptors (e.g. tensor.view / tensor.alias).
   if (As<TensorType>(var->GetType())) {
-    if (!target_.empty()) {
-      if (const auto descriptor = backend::QualifyBufferSyncNonPayload(call, target_)) {
+    if (selected_ || !target_.empty()) {
+      if (const auto descriptor = selected_ ? backend::QualifyBufferSyncNonPayload(call, *selected_)
+                                            : backend::QualifyBufferSyncNonPayload(call, target_)) {
         const auto& ownership = descriptor->Result();
         if (ownership.behavior == BufferResultBehavior::Alias && ownership.alias_arg &&
             *ownership.alias_arg < call->args_.size()) {
@@ -739,11 +755,9 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
     const int64_t slot_count = multi ? multi->slot_count_ : 1;
     const int64_t slot_bytes = *slot_bytes_opt;
     if (multi && slot_count > 1) {
-      const auto* selected = backend::FindBackendForPtoTarget(target_);
-      if (target_.empty()) {
-        const auto* context = PassContext::Current();
-        selected = context ? context->GetBackend() : backend::GetBackend();
-      }
+      // A placement-only query can use the current placement policy without
+      // qualifying any target-specific payload effects.
+      const auto* selected = !selected_ && target_.empty() ? PassContext::CurrentBackend() : selected_;
       if (!selected) return;
       const auto alignment = selected->GetMemAlignment(elem_type->memory_space_);
       if (!alignment || slot_bytes % alignment != 0) return;
@@ -1148,7 +1162,9 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
 
 backend::BufferSyncOperation SyncFootprintResolver::QualifyPayload(const CallPtr& call, FunctionType core,
                                                                    bool verify_readonly_gm_in_unit) const {
-  auto operation = backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm_in_unit);
+  auto operation =
+      selected_ ? backend::QualifyBufferSyncOperation(call, core, *selected_, verify_readonly_gm_in_unit)
+                : backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm_in_unit);
   RequireVecTransferPlacement(operation);
   RequireWorkspaceSeparation(operation);
   return operation;
@@ -1218,7 +1234,7 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
         out.gm_root = found->second;
       }
     }
-    if (target_ == "a2a3" && call->args_.size() == 4) {
+    if (backend::HasA2A3LocalSyncRecipes(selected_) && call->args_.size() == 4) {
       const auto* local = ViewOf(call->args_[IsOp(call, "buffer.load") ? 3 : 0]);
       out.gm_transfer = ResolveDenseGmTransfer(call, arg_idx, ViewOf(operand), cut, *prover_, aligned_offset_,
                                               runtime_valid_, local && local->static_full_valid);
@@ -1375,9 +1391,9 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
 // dependencies across a loop backedge.
 FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
                                         const backend::Backend& selected_target) {
-  const auto* catalog = selected_target.GetExtension<::pypto::sync::ResourceCatalog>();
-  if (function->func_type_ != FunctionType::AIV || !catalog || catalog->GetTarget() != "a2a3") return nullptr;
-  const auto& arch = catalog->GetTarget();
+  if (function->func_type_ != FunctionType::AIV || !backend::HasA2A3LocalSyncRecipes(&selected_target)) {
+    return nullptr;
+  }
   using Window = backend::BufferSyncByteWindow;
   struct Pair {
     EvalStmtPtr second;
@@ -1425,14 +1441,14 @@ FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
   candidates.VisitFunction(function);
   if (candidates.pairs.empty()) return nullptr;
 
-  const SyncFootprintResolver footprints(function, nullptr, false, arch);
+  const SyncFootprintResolver footprints(function, nullptr, false, selected_target);
   // Include the complete reservation of every allocation (including all
   // slots), and every native reservation, throughout this whole function.
   // Only known placed Vec data and modeled calls can use this allocation.
   class Reservations : public IRVisitor {
    public:
-    Reservations(const SyncFootprintResolver& footprints, const std::string& arch)
-        : footprints_(footprints), arch_(arch) {}
+    Reservations(const SyncFootprintResolver& footprints, const backend::Backend& target)
+        : footprints_(footprints), target_(target) {}
     std::vector<Window> spans;
     void VisitExpr(const ExprPtr& expr) override {
       if (expr && seen_.insert(expr.get()).second) {
@@ -1444,11 +1460,11 @@ FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
         IRVisitor::VisitExpr_(call);
         return;
       }
-      if (const auto metadata = backend::QualifyBufferSyncNonPayload(call, arch_)) {
+      if (const auto metadata = backend::QualifyBufferSyncNonPayload(call, target_)) {
         IRVisitor::VisitExpr_(call);
         return;
       }
-      const auto payload = backend::QualifyBufferSyncOperation(call, FunctionType::AIV, arch_, true);
+      const auto payload = backend::QualifyBufferSyncOperation(call, FunctionType::AIV, target_, true);
       for (const auto& effect : payload.Implementation().ImplicitEffects()) {
         if (effect.space == MemorySpace::Vec) spans.push_back(effect.reserved_workspace);
       }
@@ -1466,9 +1482,9 @@ FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
 
    private:
     const SyncFootprintResolver& footprints_;
-    const std::string& arch_;
+    const backend::Backend& target_;
     std::unordered_set<const Expr*> seen_;
-  } reservations(footprints, arch);
+  } reservations(footprints, selected_target);
   reservations.VisitFunction(function);
   for (const auto& root : footprints.Roots()) {
     if (root.space == MemorySpace::Vec) {
@@ -1563,7 +1579,8 @@ FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
     auto explicit_call = registry.CreateInternal(
         pair.recipe->explicit_workspace_op, {second->args_[0], second->args_[1], scratch, second->args_[2]},
         second->kwargs_, span);
-    const auto qualified = backend::QualifyBufferSyncOperation(explicit_call, FunctionType::AIV, arch, true);
+    const auto qualified =
+        backend::QualifyBufferSyncOperation(explicit_call, FunctionType::AIV, selected_target, true);
     backend::RequireBufferSyncWorkspaceSeparation(
         qualified, [&](const ExprPtr& expr) -> std::optional<Window> {
           if (expr == scratch)

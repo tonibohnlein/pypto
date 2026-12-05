@@ -491,7 +491,8 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       const bool gm_read = ir::IsOp(call, "buffer.gm_read");
       const bool supported_core = function_->func_type_ == ir::FunctionType::AIV ||
                                   (gm_read && function_->func_type_ == ir::FunctionType::AIC);
-      CHECK_SPAN(conversion_supported_ && supported_core, call->span_)
+      const auto* spec = backend_->GetExtension<backend::AscendBufferIrSpec>();
+      CHECK_SPAN(spec && spec->supports_scalar_access && supported_core, call->span_)
           << (gm_read ? "Direct Buffer GM scalar read requires A2/A3 AIC or AIV"
                       : "Direct Buffer local scalar access requires A2/A3 AIV");
       IRVisitor::VisitExpr_(call);
@@ -511,10 +512,10 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       if (axis->explicit_workspace) {
         if (!workspace_footprints_) {
           workspace_footprints_ =
-              std::make_unique<ir::sync::SyncFootprintResolver>(function_, nullptr, false, "a2a3");
+              std::make_unique<ir::sync::SyncFootprintResolver>(function_, nullptr, false, *backend_);
         }
         const auto operation =
-            backend::QualifyBufferSyncOperation(call, function_->func_type_, "a2a3", false);
+            backend::QualifyBufferSyncOperation(call, function_->func_type_, *backend_, false);
         workspace_footprints_->RequireWorkspaceSeparation(operation);
       }
       if (conversion_supported_) {

@@ -21,6 +21,7 @@
 #include "pypto/ir/expr.h"
 
 namespace pypto::backend {
+class Backend;
 
 /// Axis reductions and broadcasts share explicit destination handling. Row
 /// reductions additionally write scratch; column reductions here are sequential
@@ -41,7 +42,8 @@ struct BufferAxisRecipe {
 const std::vector<BufferAxisRecipe>& GetBufferAxisRecipes();
 const BufferAxisRecipe* FindLogicalBufferAxisRecipe(const std::string& name);
 const BufferAxisRecipe* FindBufferAxisRecipe(const std::string& name);
-bool SupportsLogicalBufferAxis(const BufferAxisRecipe& recipe, const ir::CallPtr& call);
+bool SupportsLogicalBufferAxis(const BufferAxisRecipe& recipe, const ir::CallPtr& call,
+                               const Backend* target);
 int64_t A2A3RowBroadcastWorkspaceBytes(const ir::BufferTypePtr& carrier, const ir::BufferTypePtr& dst,
                                        bool explicit_workspace);
 void ValidateBufferAxisOperands(const BufferAxisRecipe& recipe, const std::vector<ir::ExprPtr>& args);

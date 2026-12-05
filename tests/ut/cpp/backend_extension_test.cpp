@@ -37,6 +37,7 @@
 #include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/hardware_loop_capability.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
@@ -426,6 +427,33 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
   }
 }
 
+void TestLocalSyncExecutionContract() {
+  namespace b = pypto::backend;
+  using pypto::ir::FunctionType;
+  using pypto::ir::PipeType;
+  const auto& a2a3 = b::Backend910::Instance();
+  const auto& a5 = b::Backend950::Instance();
+  const auto& execution = b::RequireLocalSyncExecutionContract(a2a3);
+  assert(&execution == &b::RequireLocalSyncExecutionContract("a2a3"));
+  assert(execution.is_local_pipe(FunctionType::AIC, PipeType::FIX));
+  assert(!execution.is_local_pipe(FunctionType::AIV, PipeType::FIX));
+  assert(b::HasA2A3LocalSyncRecipes(&a2a3));
+
+  assert(a5.GetExtension<pypto::sync::ResourceCatalog>());
+  assert(!b::HasA2A3LocalSyncRecipes(&a5));
+  assert(ExpectValueError([&] { b::RequireLocalSyncExecutionContract(a5); }).find("'a5'") !=
+         std::string::npos);
+
+  // A compatible bank inventory and even the same wire identity cannot
+  // supply the selected backend's execution guarantees or native effects.
+  TestBackend other;
+  other.RegisterExtension(a2a3.GetExtension<pypto::sync::ResourceCatalog>());
+  assert(!b::HasA2A3LocalSyncRecipes(&other));
+  assert(ExpectValueError([&] { b::RequireLocalSyncExecutionContract(other); }).find("completion") !=
+         std::string::npos);
+  assert(&b::RequireLocalSyncExecutionContract(a2a3) == &execution);
+}
+
 void TestBuiltInBackends() {
   namespace b = pypto::backend;
   const auto& backends = b::GetBuiltInBackends();
@@ -452,6 +480,7 @@ int main() {
   try {
     TestBuiltInBackends();
     TestExtensionRegistration();
+    TestLocalSyncExecutionContract();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;
     using pypto::backend::GetAscend910TargetSpec;

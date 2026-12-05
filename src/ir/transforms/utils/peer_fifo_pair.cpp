@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/codegen/gm_pipe_layout.h"
 #include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/error.h"
@@ -1058,8 +1059,8 @@ std::map<std::string, FunctionPtr> TestAuthoredRoundTripPlan(const ProgramPtr& p
   CHECK(dispatches.size() == 1 && dispatches[0].endpoints.size() == 2 && dispatches[0].authored_gm)
       << "The epoch test requires one paired authored GM unit";
   const auto invocation = CollectSyncInvocationEvidence(program);
-  const auto* target = backend::FindBackendForPtoTarget("a2a3");
-  INTERNAL_CHECK(target) << "The authored round-trip fixture requires an A2/A3 backend";
+  const auto* target = PassContext::CurrentBackend();
+  backend::RequireLocalSyncExecutionContract(*target);
   InvocationGmEvidence gm(program, invocation, target);
   const auto plans = PlanAuthoredGMUnit(dispatches[0], invocation, gm, false, empty_exclusive_banks, {}, true);
   std::map<std::string, FunctionPtr> result;

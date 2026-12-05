@@ -22,8 +22,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/kind_traits.h"
@@ -544,10 +545,8 @@ void BindBufferAccTrimParameters(const FunctionPtr& function, arith::Analyzer& a
 
 bool IsBufferAccTrimTargetQualified() {
   if (!backend::BackendConfig::IsConfigured()) return false;
-  const auto* context = PassContext::Current();
-  const auto* handler =
-      context ? context->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
-  return handler && handler->GetPtoTargetArch() == "a2a3";
+  const auto* spec = PassContext::CurrentBackend()->GetExtension<backend::AscendBufferIrSpec>();
+  return spec && spec->supports_accumulator_row_trim;
 }
 
 BufferAccTrimAnalysis::BufferAccTrimAnalysis(

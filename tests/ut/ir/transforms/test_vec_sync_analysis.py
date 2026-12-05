@@ -258,6 +258,30 @@ def test_explicit_a2a3_plan_preserves_native_claims_with_a5_process_default():
     assert backend.get_backend_type() == BackendType.Ascend950
 
 
+def test_backend_switch_rechecks_local_ownership_and_restored_plan(tmp_path):
+    original = vec_fixture(operation="buffer.recip")
+    owned = apply_hybrid([original])[original.name]
+    assert owned.attrs[PYPTO_AUTOSYNC_ATTR]
+    path = tmp_path / "owned.msgpack"
+    ir.serialize_to_file(ir.Program([owned], "owned", owned.span), str(path))
+    restored = ir.deserialize_from_file(str(path))
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    refused = apply_hybrid([original])[original.name]
+    assert not refused.attrs[PYPTO_AUTOSYNC_ATTR]
+    assert "Unsupported physical target 'a5'" in refused.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+    ir.assert_structural_equal(refused.body, original.body)
+    with passes.PassContext([]), pytest.raises(ValueError, match="Unsupported physical target 'a5'"):
+        passes.lower_sync()(restored)
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+    ir.assert_structural_equal(owned, apply_hybrid([original])[original.name])
+    with passes.PassContext([]):
+        ir.assert_structural_equal(restored, passes.lower_sync()(restored))
+
+
 def test_explicit_a5_native_plan_refuses_with_a2a3_process_default():
     original = vec_fixture(operation="buffer.recip")
     logical = testing.analyze_placed_sync(original, True).realize()["function"]

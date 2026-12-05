@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/op_registry.h"
@@ -62,9 +63,20 @@ void ReserveNativeClaims(const backend::BufferSyncImplementation& implementation
   for (const auto& claim : implementation.Claims())
     for (auto id : claim.ids) claimed[{claim.pool.src, claim.pool.dst}].insert(static_cast<int>(id));
 }
+const backend::Backend& AllocationBackend(const std::string& target) {
+  const auto* selected = backend::FindBackendForPtoTarget(target);
+  CHECK(selected) << "Unavailable synchronization resource catalog: " << target;
+  return *selected;
+}
+
+const backend::Backend& AllocationBackend(const CompactSyncInput& input, const std::string& target) {
+  CHECK(input.hardware_target == target) << "Synchronization hardware contract differs from lowering target";
+  return AllocationBackend(target);
+}
+
 std::map<Direction, std::set<int>> NativeClaims(const CompactSyncInput& a, const std::string& target) {
-  CHECK(a.hardware_target == target) << "Synchronization hardware contract differs from lowering target";
-  backend::RequireLocalSyncExecutionContract(target);
+  const auto& selected = AllocationBackend(a, target);
+  backend::RequireLocalSyncExecutionContract(selected);
   std::map<Direction, std::set<int>> claimed;
   std::set<const Call*> checked;
   for (const auto& segment : a.segments) {
@@ -73,7 +85,7 @@ std::map<Direction, std::set<int>> NativeClaims(const CompactSyncInput& a, const
       for (const auto& call : {site.original, site.continuation}) {
         if (!call || !checked.insert(call.get()).second) continue;
         const auto implementation =
-            backend::SelectBufferSyncImplementation(call, a.owner->func_type_, target);
+            backend::SelectBufferSyncImplementation(call, a.owner->func_type_, selected);
         CHECK_SPAN(!implementation.RequiresReadOnlyGM(), call->span_)
             << "Cached Buffer GM scalar read requires invocation-wide read-only alias evidence";
         INTERNAL_CHECK(implementation.Pipe() == site.pipe) << "Native binding differs from imported pipe";
@@ -227,7 +239,7 @@ class Allocator {
             const SyncNativeReservations& extra_reservations = {})
       : input_(input),
         order_(order),
-        catalog_(pypto::sync::FindResourceCatalog(target)),
+        execution_(backend::RequireLocalSyncExecutionContract(AllocationBackend(input, target))),
         restricted_(restricted),
         claimed_(order.imported_native_claims ? *order.imported_native_claims
                                               : SyncNativeClaims(input, target)) {
@@ -273,9 +285,6 @@ class Allocator {
       CHECK(last_source < source.count && last_target < target_segment.count)
           << "Direct family endpoint exceeds occurrence domain";
     }
-    CHECK(catalog_) << "Unavailable synchronization resource catalog: " << target;
-    CHECK(input_.hardware_target == target)
-        << "Synchronization hardware contract differs from lowering target";
     if (restricted_) {
       std::set<int> unique;
       for (int id : *restricted_)
@@ -362,7 +371,7 @@ class Allocator {
   };
   const CompactSyncInput& input_;
   const DirectSyncOrder& order_;
-  const pypto::sync::ResourceCatalog* catalog_;
+  const backend::LocalSyncExecutionContract& execution_;
   const std::optional<std::vector<int>>& restricted_;
   std::map<Direction, std::set<int>> claimed_;
   std::map<Direction, std::vector<int>> eligible_;
@@ -396,7 +405,8 @@ class Allocator {
       if (src != dst) continue;
       CHECK(dst != PipeType::S) << "Scalar barriers are forbidden; require qualified native scalar order";
       const bool retained_mte2 = dst == PipeType::MTE2 && order_.retained_mte2_barrier;
-      CHECK((dst == PipeType::M || dst == PipeType::V || order_.allow_transfer_barriers || retained_mte2) &&
+      CHECK(execution_.is_local_pipe(input_.owner->func_type_, dst) &&
+            (dst == PipeType::M || dst == PipeType::V || order_.allow_transfer_barriers || retained_mte2) &&
             RequireLocalSyncBarrier(dst, input_.owner->func_type_))
           << "Unavailable same-pipe barrier mechanism";
       if (retained_mte2) {
@@ -636,17 +646,16 @@ std::vector<int> SyncEligibleIds(const FunctionPtr& owner, const std::string& ta
                                  const SyncNativeReservations& claimed) {
   using pypto::sync::CoreScope;
   using pypto::sync::ResourceKind;
-  const auto* catalog = pypto::sync::FindResourceCatalog(target);
-  CHECK(catalog) << "Unavailable synchronization resource catalog: " << target;
+  const auto& selected = AllocationBackend(target);
+  const auto& execution = backend::RequireLocalSyncExecutionContract(selected);
+  const auto& catalog = selected.RequireExtension<pypto::sync::ResourceCatalog>();
   CHECK(owner && (owner->func_type_ == FunctionType::AIV || owner->func_type_ == FunctionType::AIC))
       << "Directional resources require a qualified AIC/AIV owner";
-  backend::RequireLocalSyncExecutionContract(target);
-  CHECK(direction.first != direction.second &&
-        backend::IsA2A3LocalSyncPipe(owner->func_type_, direction.first) &&
-        backend::IsA2A3LocalSyncPipe(owner->func_type_, direction.second))
+  CHECK(direction.first != direction.second && execution.is_local_pipe(owner->func_type_, direction.first) &&
+        execution.is_local_pipe(owner->func_type_, direction.second))
       << "Directional event pipe is unavailable on the owning synchronization core";
   const auto core = owner->func_type_ == FunctionType::AIV ? CoreScope::AIV : CoreScope::AIC;
-  auto spec = catalog->FindPool({ResourceKind::PipelineEvent, core, direction.first, direction.second});
+  auto spec = catalog.FindPool({ResourceKind::PipelineEvent, core, direction.first, direction.second});
   CHECK(spec) << "Unavailable directional event pool";
   auto legal = spec->legal_ids;
   if (legal.empty()) {

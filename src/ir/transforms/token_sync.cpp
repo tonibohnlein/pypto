@@ -82,6 +82,16 @@ const OrdinarySyncAttempt* OrdinarySyncReport::FirstRefusal() const {
 
 namespace {
 
+// Logical recipes and portable plans carry the catalog identifier. Resolve it
+// against the selected backend before passing it to a plan importer.
+const std::string& LocalSyncTarget(const backend::Backend& selected) {
+  backend::RequireLocalSyncExecutionContract(selected);
+  const auto& target = selected.RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
+  CHECK(backend::FindBackendForPtoTarget(target) == &selected)
+      << "Local synchronization target does not identify the selected backend: " << target;
+  return target;
+}
+
 // Fold only a singleton cardinality proved across every caller. This is
 // scoped specialization of an immutable function, not inference from an index
 // hull. On optional realization failure the caller retains the original body.
@@ -298,12 +308,14 @@ bool HasPhysicalCommands(const sync::LoweredLogicalSync& result) {
 // discharge that obligation using the existing A2/A3 ALL-pipe primitive.
 // Internal child lowering never calls this wrapper: a child may return pending
 // payloads. This changes the invocation boundary, not the internal demand set.
-FunctionPtr CompleteOwnedInvocation(const sync::LoweredLogicalSync& physical, const std::string& target) {
+FunctionPtr CompleteOwnedInvocation(const sync::LoweredLogicalSync& physical,
+                                    const backend::Backend& selected) {
   const auto& function = physical.function;
   CHECK_SPAN(GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS, function->span_)
       << "Synchronization ownership requires PyPTO-placed storage";
   sync::CheckPhysicalSyncResult(function);
-  const auto& execution = backend::RequireLocalSyncExecutionContract(target);
+  const auto& execution = backend::RequireLocalSyncExecutionContract(selected);
+  const auto& target = selected.RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
   for (const auto& plan : physical.physical_cases) {
     if (plan.region_resources) {
       CHECK(plan.region_resources->target == target && plan.region_resources->core == function->func_type_ &&
@@ -411,7 +423,7 @@ class OrdinarySyncDriver {
                      const sync::SyncSchedulePolicy* audit_schedule = nullptr)
       : context_(context),
         evidence_(evidence),
-        target_(context.GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget()),
+        target_(LocalSyncTarget(*context.GetBackend())),
         prefix_(!exact_region && context.GetAutoSyncPolicy() == "conservative_prefix"),
         bind_physical_(bind_physical),
         require_whole_module_(require_whole_module),
@@ -853,7 +865,7 @@ class OrdinarySyncDriver {
                                  !sync::QualifyLocalSyncInvocation(optimized, target_, &gm_partition_) &&
                                  !HasPhysicalCommands(physical)
                              ? sync::SyncOutcome(physical.function, true, "")
-                             : CompleteOwnedInvocation(physical, target_);
+                             : CompleteOwnedInvocation(physical, *context_.GetBackend());
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
       return false;
@@ -930,7 +942,7 @@ std::vector<std::shared_ptr<const sync::NativeSyncChild>> PrepareNativeSyncChild
     return {};  // No evidence is exported; in particular this proves no empty plan.
   }
   NativeChildScopeRequests(scopes).Validate(function);
-  const auto target = context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
+  const auto target = LocalSyncTarget(*context->GetBackend());
   // One explicit whole-root request, not detached scope analysis or automatic
   // backend search. Every returned capability shares this immutable result.
   auto input = sync::ImportPlacedSync(function, context->GetAutoSyncDisjointGM(), target);
@@ -959,7 +971,7 @@ std::vector<std::shared_ptr<const sync::EventfulSyncChild>> PrepareEventfulSyncC
   CHECK(!sync::HasLogicalSync(function)) << "Eventful child preparation requires original payload IR";
   if (scopes.empty()) return {};
   NativeChildScopeRequests(scopes).Validate(function);
-  const auto target = context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
+  const auto target = LocalSyncTarget(*context->GetBackend());
   std::vector<std::shared_ptr<const sync::EventfulSyncChild>> children;
   children.reserve(scopes.size());
   const sync::SyncRegionBindings bindings(function, target);
@@ -977,8 +989,7 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
        eventful_children = std::move(eventful_children)](const ProgramPtr& program) {
         auto* context = PassContext::Current();
         CHECK(context) << "InsertSync requires an active pass context";
-        const auto target =
-            context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
+        const auto& target = LocalSyncTarget(*context->GetBackend());
         const bool prefix = context->GetAutoSyncPolicy() == "conservative_prefix";
         CHECK(prefix || (accepted_children.empty() && eventful_children.empty()))
             << "Accepted synchronization children require the explicit conservative_prefix policy";
@@ -1145,18 +1156,14 @@ Pass LowerSync(bool require_whole_module) {
                         attrs.end());
             function = std::move(checked);
           }
+          const auto& selected = *context->GetBackend();
+          const auto& target = LocalSyncTarget(selected);
           if (!require_whole_module && function->GetAttr<bool>(kAttrPyptoAutosync) &&
               !sync::HasLogicalSync(function)) {
             continue;
           }
           const bool payloads =
-              require_whole_module &&
-              sync::QualifyLocalSyncInvocation(
-                  function,
-                  context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget(),
-                  &gm_partition);
-          const auto target =
-              context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
+              require_whole_module && sync::QualifyLocalSyncInvocation(function, target, &gm_partition);
           const auto lower = [&](sync::SyncExternalPolicy policy) {
             return sync::LowerLogicalSync(function, target, std::nullopt, parameters, blocks,
                                           sync::physical::LocalSyncSchedulePolicy(), policy, launch_count, {},
@@ -1190,7 +1197,7 @@ Pass LowerSync(bool require_whole_module) {
                                            "Candidate has no SET/WAIT marker; preserve lowered barriers");
             }
           } else {
-            function = CompleteOwnedInvocation(result, target);
+            function = CompleteOwnedInvocation(result, selected);
           }
         }
         auto result = std::make_shared<Program>(functions, program->name_, program->span_);
@@ -1211,7 +1218,7 @@ std::string PlacedBufferFallback(const FunctionPtr& function, const PassContext*
       reason += " (" + location + ")";
     }
   }
-  if (ctx->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget() == "a2a3") {
+  if (backend::HasA2A3LocalSyncRecipes(ctx->GetBackend())) {
     const auto peer = cross_core_pipe::AnalyzeConsumerFifo(function);
     if (peer.has_transport) {
       if (!peer.unavailable.empty()) {
@@ -1257,11 +1264,13 @@ Pass RealizeSync(bool require_whole_module) {
         GetFunctionMemoryPlanner(function) == MemoryPlanner::PtoAS) {
       return sync::SyncOutcome(function, false, PlacedBufferFallback(function, ctx));
     }
-    const auto target = ctx->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
-    if (target != "a2a3") {
-      return sync::SyncOutcome(function, false,
-                               "Unsupported physical target '" + target +
-                                   "': local native effects and completion are qualified only for a2a3");
+    const auto* selected = ctx->GetBackend();
+    const auto* resources = selected->GetExtension<::pypto::sync::ResourceCatalog>();
+    if (!selected->GetExtension<backend::LocalSyncExecutionContract>() || !resources) {
+      const auto name = resources ? resources->GetTarget() : selected->GetTypeName();
+      return sync::SyncOutcome(
+          function, false,
+          "Unsupported physical target '" + name + "': local native effects and completion are unavailable");
     }
     const OrdinarySyncEvidence facts{bounds, block_bounds, block_count, gm, row_coverage};
     auto plan = OrdinarySyncDriver(*ctx, facts, true, require_whole_module, std::nullopt).Run(function);
@@ -1290,7 +1299,7 @@ Pass RealizeSync(bool require_whole_module) {
         const auto* resources = backend ? backend->GetExtension<::pypto::sync::ResourceCatalog>() : nullptr;
         if (context && context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
             context->GetMemoryPlanner() != MemoryPlanner::PtoAS && resources &&
-            resources->GetTarget() == "a2a3") {
+            backend->GetExtension<backend::LocalSyncExecutionContract>()) {
           const auto plan_exact = [&](const FunctionPtr& local, const sync::AuthoredGroupLaunch& launch,
                                       const sync::GmAliasPartition& local_gm,
                                       const sync::SyncNativeReservations& reserved) -> sync::ExactPeerRegionPlan {

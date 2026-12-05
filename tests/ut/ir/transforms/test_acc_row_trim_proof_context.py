@@ -266,8 +266,16 @@ def test_original_counted_coordinate_is_ready_without_inferred_trip_bounds():
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_aic_core_kind_does_not_qualify_runtime_acc_store_on_a5(ascend_backend):
     assert ascend_backend == BackendType.Ascend950
-    with pytest.raises(ValueError, match="Runtime Acc row stores require a qualified selected A2/A3"):
-        lower(metric_fixture(0))
+    function = metric_fixture(0)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.BufferIR)
+    program = ir.Program([function], "A5AccTrim", SPAN)
+    diagnostics = passes.PropertyVerifierRegistry.verify(properties, program)
+    assert any("Runtime Acc row stores require a qualified selected A2/A3" in d.message for d in diagnostics)
+    with pytest.raises(
+        ValueError, match="Unsupported physical target 'a5'.*local native effects and completion"
+    ):
+        lower(function)
 
 
 def test_unconfigured_backend_keeps_runtime_acc_native_contract_unproved():

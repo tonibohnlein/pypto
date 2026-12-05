@@ -27,7 +27,6 @@
 #include "memory_reuse/internal.h"
 #include "memory_reuse/storage.h"
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
-#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
@@ -721,9 +720,8 @@ class BufferKernelSupport : public IRVisitor {
                         BufferAdmissionProperty::OperationRecipe);
       if (admission.supported()) CheckTransferParameter(call, 0, /*load=*/true);
     } else if (IsOp(call, "tile.read") || IsOp(call, "tile.write")) {
-      const auto* spec = target_ ? target_->GetExtension<backend::AscendTargetSpec>() : nullptr;
-      const bool scalar_target = spec && spec->toolchain.pto_target_arch == "a2a3";
-      admission.Require(core_ == FunctionType::AIV && scalar_target &&
+      const auto* spec = target_ ? target_->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
+      admission.Require(core_ == FunctionType::AIV && spec && spec->supports_scalar_access &&
                             backend::SupportsLogicalBufferScalar(call) &&
                             (!IsOp(call, "tile.read") || scalar_definition_ == call.get()) &&
                             views_.HasDenseRowPitch(call->args_[0]),
@@ -787,7 +785,7 @@ class BufferKernelSupport : public IRVisitor {
       for (const auto& arg : call->args_)
         admission.Require(!views_.IsWindow(arg), BufferAdmissionProperty::OperationRecipe);
     } else if (const auto* axis_recipe = backend::FindLogicalBufferAxisRecipe(call->op_->name_)) {
-      admission.Require(backend::SupportsLogicalBufferAxis(*axis_recipe, call),
+      admission.Require(backend::SupportsLogicalBufferAxis(*axis_recipe, call, target_),
                         BufferAdmissionProperty::OperationRecipe);
       // Native axis recipes below are dense allocations. A slice retains a
       // different physical pitch and needs its own reduction/broadcast recipe,
@@ -1489,7 +1487,8 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& original, bool device_helper
     support.admission.Require(slots.unsupported_bases.empty(), BufferAdmissionProperty::CanonicalSlots);
   }
   if (support.admission.supported()) {
-    const BufferValidAnalysis valid(function->body_, &acc_trims, function->func_type_ == FunctionType::AIV);
+    const BufferValidAnalysis valid(function->body_, target, &acc_trims,
+                                    function->func_type_ == FunctionType::AIV);
     auto valid_context = support.admission.At(valid.first_obligation()
                                                   ? static_cast<const IRNode*>(valid.first_obligation().get())
                                                   : function.get());

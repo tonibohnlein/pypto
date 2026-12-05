@@ -69,9 +69,13 @@ inline bool HasFullStaticVecExtract(const CallPtr& call) {
 // and yield contracts are checked separately by the whole-kernel selector.
 class BufferValidAnalysis : public IRVisitor {
  public:
-  explicit BufferValidAnalysis(const StmtPtr& body, const BufferAccTrimAnalysis* acc_trims = nullptr,
-                               bool allow_vec_insert = false)
-      : views_(body), inserts_(body, &views_), acc_trims_(acc_trims), allow_vec_insert_(allow_vec_insert) {
+  BufferValidAnalysis(const StmtPtr& body, const backend::Backend* target,
+                      const BufferAccTrimAnalysis* acc_trims, bool allow_vec_insert = false)
+      : views_(body),
+        inserts_(body, &views_),
+        target_(target),
+        acc_trims_(acc_trims),
+        allow_vec_insert_(allow_vec_insert) {
     VisitStmt(body);
   }
   bool supported() const { return valid_ && !(dynamic_ && restricted_); }
@@ -114,7 +118,7 @@ class BufferValidAnalysis : public IRVisitor {
     const bool runtime_axis_op =
         axis_recipe &&
         (axis_recipe->axis == 1 || std::string_view(axis_recipe->buffer_op) == "buffer.col_expand_mul") &&
-        backend::SupportsLogicalBufferAxis(*axis_recipe, call);
+        backend::SupportsLogicalBufferAxis(*axis_recipe, call, target_);
     restricted_ |= (axis_recipe && !runtime_axis_op) || (conversion && !guarded_conversion) ||
                    backend::FindLogicalBufferIndexedRecipe(call->op_->name_) != nullptr;
     bool vector_reshape = backend::SupportsLogicalContiguousVectorReshape(call);
@@ -183,6 +187,7 @@ class BufferValidAnalysis : public IRVisitor {
   ExprPtr first_obligation_, restricted_operation_;
   BufferViewAnalysis views_;
   BufferInsertAnalysis inserts_;
+  const backend::Backend* target_;
   const BufferAccTrimAnalysis* acc_trims_;
   const bool allow_vec_insert_;
   bool valid_ = true;

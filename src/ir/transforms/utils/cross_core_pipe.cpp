@@ -30,8 +30,8 @@
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/buffer_view_semantics.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -1129,7 +1129,7 @@ PeerTransportEffects AnalyzePeerTransportEffects(const FunctionPtr& function,
   if (!selected && backend::BackendConfig::IsConfigured()) {
     selected = backend::BackendConfig::GetBackend();
   }
-  if (!selected || selected->GetHandler()->GetPtoTargetArch() != "a2a3") {
+  if (!backend::HasA2A3LocalSyncRecipes(selected)) {
     return {"Native tile FIFO effects require the A2/A3 transport", {}, {}};
   }
   PeerTransportEffects effects;

@@ -208,9 +208,9 @@ std::vector<OverlapGroup> FindOverlaps(const std::vector<SyncStorage>& storage,
       common_end = std::min(common_end, next_end);
     }
     if (after - begin > 1) {
-      backend::RequireLocalSyncExecutionContract(target);
       const auto* selected = backend::FindBackendForPtoTarget(target);
-      INTERNAL_CHECK(selected) << "Qualified matrix synchronization target lacks a backend";
+      CHECK(backend::HasA2A3LocalSyncRecipes(selected))
+          << "Unsupported physical target '" << target << "' for native matrix byte layouts";
       // Accumulator continuation has one interference counter per domain.
       // Every whole-window Acc effect must really overlap every native view
       // in that domain. A merely transitive component cannot prove this.

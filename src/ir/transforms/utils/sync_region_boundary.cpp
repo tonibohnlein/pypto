@@ -964,11 +964,10 @@ RegionByteAccess ConservativeRegionAccess(const Function* owner, const Conservat
 }
 
 PipeMask AuthorizesLocalRegionCompletion(const StmtPtr& cut, const CallPtr& operation, FunctionType core,
-                                         const std::string& target) {
+                                         const backend::LocalSyncExecutionContract& execution) {
   if (!As<EvalStmt>(cut) || transform_utils::GetCallFromStmt(cut) != operation || !operation) {
     return 0;
   }
-  const auto& execution = backend::RequireLocalSyncExecutionContract(target);
   if (!(cross_core_pipe::IsHardMixedSyncAll(operation) && execution.hard_mix_completes_local_pipes) &&
       !(IsOp(operation, "system.fence") && operation->args_.empty() && operation->kwargs_.empty() &&
         operation->attrs_.empty() && core == FunctionType::AIV &&
@@ -1290,7 +1289,8 @@ class StructuredCrossing {
       state.answer.may_execute_opaque |=
           found->second.HasOpaqueProtocol() || found->second.authored_prefix_delivery.has_value();
       if (found->second.local_completion == ImportedLocalCut::LocalCompletion::Drain) {
-        const auto pipes = AuthorizesLocalRegionCompletion(cut, call, owner_->func_type_, target_);
+        const auto pipes = AuthorizesLocalRegionCompletion(
+            cut, call, owner_->func_type_, backend::RequireLocalSyncExecutionContract(target_));
         if (!pipes) {
           return false;
         }

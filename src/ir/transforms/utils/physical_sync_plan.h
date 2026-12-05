@@ -120,7 +120,7 @@ FunctionPtr FlatPhysicalSyncPlanEnvelope(const FunctionPtr& original, const Flat
 FunctionPtr StripFlatPhysicalSyncPlanEnvelope(const FunctionPtr& envelope);
 std::vector<uint8_t> SerializeFlatPhysicalSyncPlan(const FunctionPtr& original,
                                                    const FlatPhysicalSyncPlan& plan);
-FlatPhysicalSyncPlan RebindFlatPhysicalSyncPlan(const FunctionPtr& original,
+FlatPhysicalSyncPlan RebindFlatPhysicalSyncPlan(const FunctionPtr& original, const std::string& target,
                                                 const std::vector<uint8_t>& data);
 
 }  // namespace pypto::ir::sync

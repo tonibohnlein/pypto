@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -34,6 +33,7 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/sync/resource_catalog.h"
 
 namespace pypto::backend {
 namespace {
@@ -65,24 +65,28 @@ const char* BufferNativeOperation(const ir::CallPtr& call) {
   return nullptr;
 }
 
+const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const Backend& selected) {
+  const auto* execution = selected.GetExtension<LocalSyncExecutionContract>();
+  const auto* catalog = selected.GetExtension<sync::ResourceCatalog>();
+  CHECK(execution) << "Unsupported physical target '"
+                   << (catalog ? catalog->GetTarget() : selected.GetTypeName())
+                   << "': backend has no qualified local native effects and completion contract";
+  return *execution;
+}
+
 const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::string& target) {
-  CHECK(target == "a2a3") << "Unsupported physical target '" << target
-                         << "': local native effects and completion are qualified only for a2a3";
-  // Existing local-pipeline contract: scalar prefixes execute serially. ALL
-  // completes asynchronous payloads at invocation exit; it does not consume flags.
-  // A2/A3 local event semantics: publication observes completion of the issued
-  // source prefix; acquisition consumes the matching flag before its queue can
-  // advance. This is the backend semantic binding used by direct handoffs and
-  // ordered acknowledgment protocols, not a device/wrapper qualification result.
-  // CANN SetFlag/WaitFlag contract (including consuming flag clear):
-  // https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/ascendcopapi/atlasascendc_api_07_0181.html
-  // On AIV, PTO's GM fence lowers to PIPE_ALL followed by DSB. The
-  // manual A2/A3 hard MIX SYNCALL also executes pipe_barrier(PIPE_ALL) on
-  // both endpoints before the cross-core rendezvous (a2a3/SyncAll.hpp).
-  // Neither barrier consumes an outstanding flag or advances FIFO cursors.
-  static const LocalSyncExecutionContract contract{true, "system.bar_all",   true, true, true,
-                                                   true, IsA2A3LocalSyncPipe};
-  return contract;
+  const auto* selected = FindBackendForPtoTarget(target);
+  CHECK(selected) << "Unsupported physical target '" << target << "': no registered backend";
+  return RequireLocalSyncExecutionContract(*selected);
+}
+
+bool HasA2A3LocalSyncRecipes(const Backend* selected) {
+  const auto* execution = selected ? selected->GetExtension<LocalSyncExecutionContract>() : nullptr;
+  return execution && execution->native_recipes == LocalSyncNativeRecipes::AscendA2A3;
+}
+
+bool HasA2A3LocalSyncRecipes(const std::string& target) {
+  return HasA2A3LocalSyncRecipes(FindBackendForPtoTarget(target));
 }
 
 bool IsA2A3LocalSyncPipe(ir::FunctionType core, ir::PipeType pipe) {
@@ -119,6 +123,22 @@ bool IsA2A3FullRowAccStore(const ir::CallPtr& call) {
 
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
                                                         const std::string& target) {
+  return BufferSyncImplementation::Select(call, core, FindBackendForPtoTarget(target), target);
+}
+
+BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
+                                                        const Backend& selected) {
+  const auto& execution = RequireLocalSyncExecutionContract(selected);
+  CHECK(execution.native_recipes == LocalSyncNativeRecipes::AscendA2A3)
+      << "Backend has no qualified Buffer synchronization instruction recipe";
+  return BufferSyncImplementation::Select(call, core, &selected, selected.GetTypeName());
+}
+
+BufferSyncImplementation BufferSyncImplementation::Select(const ir::CallPtr& call, ir::FunctionType core,
+                                                          const Backend* selected,
+                                                          const std::string& target) {
+  const auto* execution = selected ? selected->GetExtension<LocalSyncExecutionContract>() : nullptr;
+  const bool a2a3 = execution && execution->native_recipes == LocalSyncNativeRecipes::AscendA2A3;
   using ir::As;
   using ir::BufferType;
   using ir::FunctionType;
@@ -132,11 +152,9 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
   std::string macro(name + 4);
   std::transform(macro.begin(), macro.end(), macro.begin(),
                  [](unsigned char c) { return c == '.' ? '_' : std::toupper(c); });
-  BufferSyncImplementation result{PipeType::ALL, "pto::" + macro, core, target,
-                                  FindBackendForPtoTarget(target)};
+  BufferSyncImplementation result{PipeType::ALL, "pto::" + macro, core, target, selected};
   if (IsOp(call, "buffer.gm_read")) {
-    CHECK(target == "a2a3") << "Blocking GM scalar access is qualified only for A2/A3, got '" << target
-                           << "'";
+    CHECK(a2a3) << "Blocking GM scalar access is qualified only for A2/A3, got '" << target << "'";
     // PTOAS lowers pto.load on the raw pointer to a cacheable blocking
     // dereference. The invocation must exclude writes to that storage.
     result.pipe_ = PipeType::S;
@@ -144,7 +162,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.requires_read_only_gm_ = true;
     result.audited_signal_free_variant_ = true;
   } else if (IsOp(call, "buffer.read") || IsOp(call, "buffer.write")) {
-    CHECK(core == FunctionType::AIV && target == "a2a3")
+    CHECK(core == FunctionType::AIV && a2a3)
         << "Blocking local scalar access is qualified only for A2/A3 AIV Vec storage";
     // TGETVAL/TSETVAL select Tile::GetValue/SetValue: synchronous typed UB
     // dereferences, without GM DCache accesses, asynchronous scratch or flags.
@@ -156,7 +174,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     const bool load = IsOp(call, "buffer.load");
     const auto gm_tensor = As<ir::TensorType>(call->args_[load ? 0 : 3]->GetType());
     if (SupportsBufferScalarTransfer(call->args_, load)) {
-      CHECK(core == FunctionType::AIV && target == "a2a3")
+      CHECK(core == FunctionType::AIV && a2a3)
           << "Scalar point Buffer DMA requires qualified A2/A3 AIV execution";
       // An ND unit partition in either supported rank gives nBurst=1 and
       // lenBurst=4 in the selected A2/A3 b32 path. TLOAD may write a local
@@ -164,8 +182,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
       // Conservative import covers the full local carrier.
       result.audited_signal_free_variant_ = true;
     } else if (gm_tensor && gm_tensor->shape_.size() == 1) {
-      CHECK(core == FunctionType::AIV && target == "a2a3" &&
-            SupportsBufferVector1DTransfer(call->args_, load))
+      CHECK(core == FunctionType::AIV && a2a3 && SupportsBufferVector1DTransfer(call->args_, load))
           << "Rank-one Buffer DMA requires a qualified A2/A3 AIV vector 1D transfer contract";
     }
     const auto local = As<BufferType>(call->args_[load ? 3 : 0]->GetType());
@@ -175,14 +192,14 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.pipe_ = load                                       ? PipeType::MTE2
                    : local->memory_space_ == MemorySpace::Vec ? PipeType::MTE3
                                                               : PipeType::FIX;
-    if (target == "a2a3" && local->memory_space_ == MemorySpace::Vec) {
+    if (a2a3 && local->memory_space_ == MemorySpace::Vec) {
       // The Vec DMA starts at the local origin. Padded ends of a load
       // do not change the guaranteed first element.
       result.vec_first_element_ = VecFirstElement::NonEmptyTransfer;
     }
     if (!load && call->GetKwarg<int>("atomic", 0) != 0) {
       const auto tensor = As<ir::TensorType>(call->args_[3]->GetType());
-      CHECK(target == "a2a3" && tensor &&
+      CHECK(a2a3 && tensor &&
             SupportsBufferStoreMode(call->GetKwarg<int>("atomic", 0), local->memory_space_, local->dtype_,
                                     tensor->dtype_))
           << "Atomic store requires the qualified A2/A3 FP32 Acc writeback";
@@ -201,7 +218,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
         destination->memory_space_ == MemorySpace::Vec) {
       result.pipe_ = PipeType::V;
       if (!extract) {
-        CHECK(target == "a2a3" && core == FunctionType::AIV && SupportsA2A3VecCopyDescriptor(source))
+        CHECK(a2a3 && core == FunctionType::AIV && SupportsA2A3VecCopyDescriptor(source))
             << "Vec copy needs full static dense A2/A3 AIV block-burst geometry or a qualified "
                "minimum-padded row prefix or contiguous FP32 column";
         // The registered Vec copy has identical descriptors. A2/A3 TMovToVec
@@ -224,7 +241,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     const auto source = As<BufferType>(call->args_[0]->GetType());
     const auto destination = As<BufferType>(call->args_[3]->GetType());
     if (source && source->memory_space_ == MemorySpace::Vec) {
-      CHECK(core == FunctionType::AIV && target == "a2a3" &&
+      CHECK(core == FunctionType::AIV && a2a3 &&
             SupportsA2A3VecInsert(source, destination, call->args_[1], call->args_[2]))
           << "Vec insertion requires qualified A2/A3 AIV ND geometry";
       // ND TINSERT uses PIPE_V block copies and a masked PIPE_V tail.
@@ -245,7 +262,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     // still proves identical physical accumulator storage and no interference.
     // https://asc.gitcode.com/api/SIMD-API/basic_api/cube_compute_ISASI/mmad_compute/Mmad.html
     result.accumulator_size_eligible_ =
-        target == "a2a3" && lhs && rhs && dst && lhs->memory_space_ == MemorySpace::Left &&
+        a2a3 && lhs && rhs && dst && lhs->memory_space_ == MemorySpace::Left &&
         rhs->memory_space_ == MemorySpace::Right && dst->memory_space_ == MemorySpace::Acc &&
         lhs->shape_[0] > 0 && lhs->shape_[0] <= 4095 && lhs->shape_[1] > 0 && lhs->shape_[1] <= 4095 &&
         rhs->shape_[1] > 0 && rhs->shape_[1] <= 4095 && lhs->shape_[1] == rhs->shape_[0] &&
@@ -259,7 +276,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.pipe_ = PipeType::V;
   }
   if (IsOp(call, "buffer.ci_workspace")) {
-    CHECK(target == "a2a3" && core == FunctionType::AIV)
+    CHECK(a2a3 && core == FunctionType::AIV)
         << "Buffer sequence generation requires A2/A3 AIV explicit workspace form";
     // pto-isa a2a3/TCI.hpp: the explicit-workspace TCI variant executes pure
     // vector instructions on explicit tmp without EVENT_ID/TMP_UB_OFFSET.
@@ -268,7 +285,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     CHECK(false) << "Synchronization import requires explicit workspace buffer.ci_workspace";
   }
   if (IsOp(call, "buffer.concat")) {
-    CHECK(target == "a2a3" && core == FunctionType::AIV)
+    CHECK(a2a3 && core == FunctionType::AIV)
         << "Buffer concat requires the qualified A2/A3 AIV implementation";
     // In pto-isa A2/A3 TConcat.hpp the ordinary three-operand overload issues
     // only UB-to-UB copies on PIPE_V for block-aligned source widths. The
@@ -285,7 +302,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
       // consume destination valid rows/columns and explicit source/destination
       // strides, including runtime-row descriptors. Integer scratch/event
       // branches are not selected. Retain existing conservative catalog claims.
-      CHECK(target == "a2a3") << "Direct BF16/FP32 conversion requires a qualified native implementation";
+      CHECK(a2a3) << "Direct BF16/FP32 conversion requires a qualified native implementation";
       if (IsAlignedDenseVecBufferGeometry(source, source->pad_) &&
           IsAlignedDenseVecBufferGeometry(target_type, target_type->pad_)) {
         result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
@@ -293,8 +310,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     }
   }
   if (IsOp(call, "buffer.fillpad")) {
-    CHECK(target == "a2a3" && core == FunctionType::AIV)
-        << "FillPad requires the qualified A2/A3 AIV implementation";
+    CHECK(a2a3 && core == FunctionType::AIV) << "FillPad requires the qualified A2/A3 AIV implementation";
     // The 2/4-byte Vec branch of A2/A3 TFillPad.hpp uses copies and vector
     // duplication on explicit operands. The one-byte helper with a private
     // V-to-S event is excluded by the registered dtype contract.
@@ -309,7 +325,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     }
   }
   if (IsOp(call, "buffer.rsqrt") || IsOp(call, "buffer.rsqrt_workspace")) {
-    CHECK(target == "a2a3") << "Rsqrt requires a qualified native implementation";
+    CHECK(a2a3) << "Rsqrt requires a qualified native implementation";
     // pto-isa 5487a6b0 TUnaryOp.hpp: the admitted two-operand default
     // TRSQRT_IMPL invokes TUNARY_IMPL<RsqrtOp> / vrsqrt, and the explicit
     // high-precision TRSQRT_IMPL uses vector_dup/vsqrt/vmul/vdiv on explicit tmp.
@@ -317,7 +333,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.audited_signal_free_variant_ = true;
   }
   if (const auto row = FindBufferAxisRecipe(call->op_->name_); row && row->reduction && row->axis == 1) {
-    CHECK(target == "a2a3") << "FP32 row reduction requires a qualified native implementation";
+    CHECK(a2a3) << "FP32 row reduction requires a qualified native implementation";
     // PTO-ISA 45435c06 TRowSum, TRowMax and TRowMin dispatch FP32 to TRowReduceInstr on PIPE_V.
     // The explicit scratch and ordinary payload effects remain in the model.
     // The fixed V/S events in the macro catalog belong to the integer overload.
@@ -342,7 +358,7 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     }
   }
   if (IsOp(call, "buffer.col_expand_mul")) {
-    CHECK(target == "a2a3") << "Column broadcast requires a qualified native implementation";
+    CHECK(a2a3) << "Column broadcast requires a qualified native implementation";
     // FP32 row-major TColExpandMul selects NormMode for fixed full columns
     // and CountMode for dynamic valid metadata. Both issue VMUL over explicit
     // inputs/output without temporary storage or numbered events. CountMode
@@ -353,14 +369,14 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     result.audited_signal_free_variant_ = true;
     result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
   }
-  if ((IsOp(call, "buffer.full") || IsOp(call, "buffer.add")) && target == "a2a3") {
+  if ((IsOp(call, "buffer.full") || IsOp(call, "buffer.add")) && a2a3) {
     const auto destination = As<BufferType>(call->args_.back()->GetType());
     if (destination && IsAlignedDenseVecBufferGeometry(destination, destination->pad_)) {
       // Dense scalar broadcast and addition operate on the first active element.
       result.vec_first_element_ = VecFirstElement::NonEmptyOperands;
     }
   }
-  if (core == FunctionType::AIV && target == "a2a3" &&
+  if (core == FunctionType::AIV && a2a3 &&
       (IsOp(call, "buffer.mul") || IsOp(call, "buffer.muls") || IsOp(call, "buffer.adds") ||
        IsOp(call, "buffer.sqrt") || IsOp(call, "buffer.recip") || IsOp(call, "buffer.sub") ||
        IsOp(call, "buffer.maximum") || IsOp(call, "buffer.exp"))) {
@@ -377,12 +393,11 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
     }
   }
   const auto* axis = FindBufferAxisRecipe(call->op_->name_);
-  if (axis && target == "a2a3") {
+  if (axis && a2a3) {
     ValidateA2A3BufferAxisEncoding(*axis, call);
   }
   if (axis && !axis->reduction && axis->axis == 1) {
-    CHECK(target == "a2a3" && core == FunctionType::AIV &&
-          (axis->explicit_workspace || axis->explicit_workspace_op))
+    CHECK(a2a3 && core == FunctionType::AIV && (axis->explicit_workspace || axis->explicit_workspace_op))
         << (axis->explicit_workspace ? "Row broadcast explicit workspace requires"
                                      : "Row broadcast implicit effects require")
         << " a qualified native implementation";
@@ -412,7 +427,9 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
   const bool vector = core == FunctionType::AIV;
   const bool qualified_scalar =
       result.RequiresReadOnlyGM() || (vector && (IsOp(call, "buffer.read") || IsOp(call, "buffer.write")));
-  CHECK(IsA2A3LocalSyncPipe(core, result.pipe_) && (result.pipe_ != PipeType::S || qualified_scalar))
+  // Without a target contract the importer can only analyze the abstract pipe assignment.
+  const auto legal_pipe = execution ? execution->is_local_pipe : IsA2A3LocalSyncPipe;
+  CHECK(legal_pipe(core, result.pipe_) && (result.pipe_ != PipeType::S || qualified_scalar))
       << "Payload pipe is unavailable on the owning synchronization core";
   return result;
 }
@@ -485,7 +502,18 @@ void RequireBufferSyncWorkspaceSeparation(
 }
 
 BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
+                                                const Backend& selected) {
+  return BufferSyncOperation::Describe(call, core, selected);
+}
+
+BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
                                                 const std::string& target) {
+  return BufferSyncOperation::Describe(call, core, target);
+}
+
+template <typename Target>
+BufferSyncOperation BufferSyncOperation::Describe(const ir::CallPtr& call, ir::FunctionType core,
+                                                  const Target& target) {
   auto& registry = ir::OpRegistry::GetInstance();
   registry.ValidateBufferCall(call);
   auto implementation = SelectBufferSyncImplementation(call, core, target);
@@ -498,16 +526,38 @@ BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::Fun
                              BufferSyncOperationKind::Payload);
 }
 
-BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
-                                               const std::string& target, bool verify_readonly_gm_in_unit) {
-  auto operation = DescribeBufferSyncOperation(call, core, target);
-  CHECK_SPAN(!operation.Implementation().RequiresReadOnlyGM() || verify_readonly_gm_in_unit, call->span_)
+namespace {
+BufferSyncOperation CheckReadOnlyGM(BufferSyncOperation operation, bool verify_readonly_gm_in_unit) {
+  CHECK_SPAN(!operation.Implementation().RequiresReadOnlyGM() || verify_readonly_gm_in_unit,
+             operation.Operation()->span_)
       << "Cached Buffer GM scalar read requires invocation-wide read-only alias evidence";
   return operation;
+}
+}  // namespace
+
+BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
+                                               const Backend& selected, bool verify_readonly_gm_in_unit) {
+  return CheckReadOnlyGM(DescribeBufferSyncOperation(call, core, selected), verify_readonly_gm_in_unit);
+}
+
+BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
+                                               const std::string& target, bool verify_readonly_gm_in_unit) {
+  return CheckReadOnlyGM(DescribeBufferSyncOperation(call, core, target), verify_readonly_gm_in_unit);
 }
 
 std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr& call,
                                                                const std::string& target) {
+  return BufferSyncOperation::NonPayload(call, target);
+}
+
+std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr& call,
+                                                               const Backend& selected) {
+  return BufferSyncOperation::NonPayload(call, selected);
+}
+
+template <typename Target>
+std::optional<BufferSyncOperation> BufferSyncOperation::NonPayload(const ir::CallPtr& call,
+                                                                   const Target& target) {
   using ir::IsOp;
   const bool query = IsOp(call, "buffer.get_block_idx") || IsOp(call, "buffer.get_block_num") ||
                      IsOp(call, "buffer.get_subblock_idx");
@@ -516,7 +566,8 @@ std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr
       IsOp(call, "buffer.subview") || IsOp(call, "buffer.reshape") || IsOp(call, "buffer.slot");
   const bool setter = IsOp(call, "buffer.set_validshape");
   if (!query && !allocation && !alias && !setter) return std::nullopt;
-  RequireLocalSyncExecutionContract(target);
+  CHECK(RequireLocalSyncExecutionContract(target).native_recipes == LocalSyncNativeRecipes::AscendA2A3)
+      << "Backend has no qualified Buffer synchronization descriptor recipe";
   auto& registry = ir::OpRegistry::GetInstance();
   registry.ValidateBufferCall(call);
   CHECK(call->kwargs_.empty() && call->attrs_.empty())
@@ -542,8 +593,10 @@ std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr
 }
 
 std::vector<sync::IsaResourceClaim> BufferSyncImplementation::Claims() const {
-  RequireLocalSyncExecutionContract(target_);
-  INTERNAL_CHECK(backend_) << "Qualified synchronization target lacks a backend: " << target_;
+  CHECK(backend_) << "Unsupported physical target '" << target_ << "': no registered backend";
+  const auto& execution = RequireLocalSyncExecutionContract(*backend_);
+  CHECK(execution.native_recipes == LocalSyncNativeRecipes::AscendA2A3)
+      << "Native resource claims require a qualified instruction recipe";
   const auto declaration = backend_->FindIsaMacroResources(macro_);
   if (audited_signal_free_variant_) {
     CHECK(!declaration || declaration->claims.empty())
@@ -581,7 +634,7 @@ std::vector<sync::IsaResourceClaim> BufferSyncImplementation::Claims() const {
     CHECK(claim.pool.kind == ResourceKind::PipelineEvent &&
           claim.pool.core == (core_ == ir::FunctionType::AIV ? CoreScope::AIV : CoreScope::AIC) &&
           claim.pool.replica == 0 && claim.pool.src != claim.pool.dst &&
-          IsA2A3LocalSyncPipe(core_, claim.pool.src) && IsA2A3LocalSyncPipe(core_, claim.pool.dst) &&
+          execution.is_local_pipe(core_, claim.pool.src) && execution.is_local_pipe(core_, claim.pool.dst) &&
           claim.source == IsaIdSource::Fixed && claim.lifetime == IsaResourceLifetime::Invocation)
         << "Unavailable native flag owner/variant binding: " << macro_;
     const auto spec = backend_->RequireExtension<sync::ResourceCatalog>().FindPool(claim.pool);

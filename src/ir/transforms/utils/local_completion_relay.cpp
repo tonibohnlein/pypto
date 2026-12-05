@@ -342,6 +342,8 @@ class SelectRelays final : public SyncStatementMutator {
       : owner_(owner),
         cuts_(cuts),
         target_(target),
+        execution_(backend::RequireLocalSyncExecutionContract(target)),
+        catalog_(pypto::sync::FindResourceCatalog(target)),
         native_(native),
         core_(owner->func_type_ == FunctionType::AIC ? "aic" : "aiv") {
     AllocatedEvents allocated(native_);
@@ -494,18 +496,19 @@ class SelectRelays final : public SyncStatementMutator {
 
     for (size_t p = 0; p < kPipes; ++p) {
       const auto carrier = static_cast<PipeType>(p);
-      if (!IsAsyncPipe(carrier) || carrier == destination || direct[p]) continue;
+      if (!IsAsyncPipe(carrier) || !execution_.is_local_pipe(owner_->func_type_, carrier) ||
+          carrier == destination || direct[p])
+        continue;
       auto replacement = queues;
       replacement.Apply(carrier, destination);
       if (!replacement.Preserves(baseline)) continue;
       const auto rearm = Rearm(steps, end, carrier, destination);
       if (!rearm) continue;
       const SyncDirection direction{carrier, destination};
-      const auto* catalog = pypto::sync::FindResourceCatalog(target_);
       const auto core =
           owner_->func_type_ == FunctionType::AIC ? pypto::sync::CoreScope::AIC : pypto::sync::CoreScope::AIV;
-      if (!catalog ||
-          !catalog->FindPool({pypto::sync::ResourceKind::PipelineEvent, core, carrier, destination}))
+      if (!catalog_ ||
+          !catalog_->FindPool({pypto::sync::ResourceKind::PipelineEvent, core, carrier, destination}))
         continue;
       const auto eligible = SyncEligibleIds(owner_, target_, direction, std::nullopt, allocated_);
       if (eligible.empty()) continue;
@@ -548,6 +551,8 @@ class SelectRelays final : public SyncStatementMutator {
   const FunctionPtr& owner_;
   const ImportedLocalCuts& cuts_;
   const std::string& target_;
+  const backend::LocalSyncExecutionContract& execution_;
+  const pypto::sync::ResourceCatalog* catalog_;
   const SyncNativeReservations& native_;
   const std::string core_;
   SyncNativeReservations allocated_;

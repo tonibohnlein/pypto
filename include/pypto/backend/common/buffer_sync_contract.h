@@ -76,6 +76,10 @@ class BufferSyncImplementation {
  private:
   friend BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr&, ir::FunctionType,
                                                                  const std::string&);
+  friend BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr&, ir::FunctionType,
+                                                                 const Backend&);
+  static BufferSyncImplementation Select(const ir::CallPtr&, ir::FunctionType, const Backend*,
+                                         const std::string& target);
   BufferSyncImplementation(ir::PipeType pipe, std::string macro, ir::FunctionType core,
                            std::string target, const Backend* selected)
       : pipe_(pipe), macro_(std::move(macro)), core_(core), target_(std::move(target)), backend_(selected) {}
@@ -103,6 +107,9 @@ class BufferSyncImplementation {
 // require a selected contract; Claims() always refuses unknown physical targets.
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
                                                         const std::string& target);
+
+BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
+                                                        const Backend& selected);
 
 // Static payload qualification shared by exact and conservative consumers.
 // The original immutable call owns every operand, including Tensor GM operands,
@@ -136,8 +143,15 @@ class BufferSyncOperation {
  private:
   friend BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr&, ir::FunctionType,
                                                          const std::string&);
+  friend BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr&, ir::FunctionType,
+                                                         const Backend&);
+  template <typename Target>
+  static BufferSyncOperation Describe(const ir::CallPtr&, ir::FunctionType, const Target&);
   friend std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr&,
                                                                         const std::string&);
+  friend std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr&, const Backend&);
+  template <typename Target>
+  static std::optional<BufferSyncOperation> NonPayload(const ir::CallPtr&, const Target&);
   BufferSyncOperation(ir::CallPtr operation, std::optional<BufferSyncImplementation> implementation,
                       std::vector<ir::BufferArgEffect> effects, ir::BufferResultSpec result,
                       BufferSyncOperationKind kind)
@@ -159,10 +173,17 @@ BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::Func
                                                const std::string& target,
                                                bool verify_readonly_gm_in_unit = false);
 
+BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
+                                               const Backend& selected,
+                                               bool verify_readonly_gm_in_unit = false);
+
 // Inspect the selected native effects before caller qualification. The caller
 // must discharge Implementation().RequiresReadOnlyGM() before binding a plan.
 BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
                                                 const std::string& target);
+
+BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
+                                                const Backend& selected);
 
 // Placement evidence is separate from selected instruction semantics. A supplied
 // half-open hull must enclose every admitted address of this operand; absence
@@ -180,6 +201,11 @@ void RequireBufferSyncWorkspaceSeparation(
 std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr& call,
                                                                const std::string& target);
 
+std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr& call,
+                                                               const Backend& selected);
+
+enum class LocalSyncNativeRecipes { None, AscendA2A3 };
+
 struct LocalSyncExecutionContract {
   bool scalar_prefix_serialized;
   const char* terminal_completion_op;
@@ -188,9 +214,14 @@ struct LocalSyncExecutionContract {
   bool vector_gm_fence_completes_local_pipes;
   bool hard_mix_completes_local_pipes;
   bool (*is_local_pipe)(ir::FunctionType, ir::PipeType);
+  LocalSyncNativeRecipes native_recipes = LocalSyncNativeRecipes::None;
 };
 // A missing target contract never certifies completion or physical ownership.
+const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const Backend& selected);
+// Resolve a serialized target identity against the registered backends.
 const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::string& target);
+bool HasA2A3LocalSyncRecipes(const Backend* selected);
+bool HasA2A3LocalSyncRecipes(const std::string& target);
 
 // Backend instruction legality is narrower than the catalog's bank prototypes.
 bool IsA2A3LocalSyncPipe(ir::FunctionType core, ir::PipeType pipe);

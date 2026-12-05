@@ -18,6 +18,9 @@
 #include "pypto/sync/resource_catalog.h"
 
 namespace pypto::backend {
+struct LocalSyncExecutionContract;
+
+[[nodiscard]] const LocalSyncExecutionContract& GetAscend910LocalSyncExecutionContract();
 
 [[nodiscard]] sync::ResourceCatalog MakeAscendSyncResourceCatalog(std::string target,
                                                                   uint32_t buffer_credit_count);

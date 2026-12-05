@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/sync/resource_catalog.h"
 
@@ -79,6 +80,30 @@ sync::ResourceCatalog MakeAscendSyncResourceCatalog(std::string target, uint32_t
   // Preserve a registered zero-capacity pool to distinguish unavailable from unknown.
   pools.push_back({{ResourceKind::BufferCredit, CoreScope::AIV}, buffer_credit_count, {}, {}, false});
   return sync::ResourceCatalog(std::move(target), std::move(pools));
+}
+
+const LocalSyncExecutionContract& GetAscend910LocalSyncExecutionContract() {
+  // Existing local-pipeline contract: scalar prefixes execute serially. ALL
+  // completes asynchronous payloads at invocation exit; it does not consume flags.
+  // A2/A3 local event semantics: publication observes completion of the issued
+  // source prefix; acquisition consumes the matching flag before its queue can
+  // advance. This is the backend semantic binding used by direct handoffs and
+  // ordered acknowledgment protocols, not a device/wrapper qualification result.
+  // CANN SetFlag/WaitFlag contract (including consuming flag clear):
+  // https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/ascendcopapi/atlasascendc_api_07_0181.html
+  // On AIV, PTO's GM fence lowers to PIPE_ALL followed by DSB. The
+  // manual A2/A3 hard MIX SYNCALL also executes pipe_barrier(PIPE_ALL) on
+  // both endpoints before the cross-core rendezvous (a2a3/SyncAll.hpp).
+  // Neither barrier consumes an outstanding flag or advances FIFO cursors.
+  static const LocalSyncExecutionContract contract{/*scalar_prefix_serialized=*/true,
+                                                   /*terminal_completion_op=*/"system.bar_all",
+                                                   /*set_completes_source_prefix=*/true,
+                                                   /*wait_consumes_before_advance=*/true,
+                                                   /*vector_gm_fence_completes_local_pipes=*/true,
+                                                   /*hard_mix_completes_local_pipes=*/true,
+                                                   IsA2A3LocalSyncPipe,
+                                                   LocalSyncNativeRecipes::AscendA2A3};
+  return contract;
 }
 
 const sync::ResourceCatalog& GetAscend910SyncResourceCatalog() {

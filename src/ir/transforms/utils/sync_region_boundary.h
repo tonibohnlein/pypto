@@ -261,7 +261,7 @@ RegionStorageDomains IndexRegionStorageDomains(const std::vector<ConservativeSto
 // The selected implementation may complete earlier issues at this original
 // cut. This guarantee neither consumes an event nor releases a native claim.
 PipeMask AuthorizesLocalRegionCompletion(const StmtPtr& cut, const CallPtr& operation, FunctionType core,
-                                         const std::string& target);
+                                         const backend::LocalSyncExecutionContract& execution);
 
 RegionByteAccess ConservativeRegionAccess(const Function* owner,
                                           const std::tuple<MemorySpace, PipeType, bool, size_t>& fact,

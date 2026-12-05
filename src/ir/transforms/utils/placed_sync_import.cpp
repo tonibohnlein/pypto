@@ -964,6 +964,13 @@ class Importer {
         chain_local_effects(chain_local_effects) {}
   const bool recover_accesses, readonly_external, disjoint_readonly, chain_local_effects;
 
+  std::optional<backend::BufferSyncOperation> NonPayload(const CallPtr& call) const {
+    if (const auto* target = resolver->SelectedBackend()) {
+      return backend::QualifyBufferSyncNonPayload(call, *target);
+    }
+    return backend::QualifyBufferSyncNonPayload(call, result.hardware_target);
+  }
+
   bool DeferredCoordinates() const { return readonly_external || disjoint_readonly || chain_local_effects; }
 
   // Project only original read-only formals separated from every possible writer.
@@ -1258,7 +1265,7 @@ class Importer {
         << "Invocation and loop coordinates must retain their original single-assignment identities";
     if (DeferredCoordinates()) {
       if (const auto call = As<Call>(assign->value_)) {
-        const auto descriptor = backend::QualifyBufferSyncNonPayload(call, result.hardware_target);
+        const auto descriptor = NonPayload(call);
         CHECK(descriptor && descriptor->SignalFree())
             << "Opaque scalar needs a ready native metadata contract";
         for (const auto& argument : call->args_) ReadyScalar(argument, segment);
@@ -1558,7 +1565,7 @@ class Importer {
   void Definition(const AssignStmtPtr& assign, const SyncSegment& segment, bool allocations = false) {
     const auto call = As<Call>(assign->value_);
     if (chain_local_effects && call && !As<ScalarType>(assign->var_->GetType())) {
-      const auto descriptor = backend::QualifyBufferSyncNonPayload(call, result.hardware_target);
+      const auto descriptor = NonPayload(call);
       CHECK(descriptor && descriptor->SignalFree())
           << "Exact local chain requires a signal-free definition rather than an untracked payload";
     }
@@ -1681,7 +1688,8 @@ class Importer {
     auto t = multi ? multi->element_type_ : As<BufferType>(a->var_->GetType());
     const auto slot_count = multi ? multi->slot_count_ : 1;
     const bool trim = !multi && backend::IsBufferAccRowTrimDescriptor(t) &&
-                      result.owner->func_type_ == FunctionType::AIC && result.hardware_target == "a2a3";
+                      result.owner->func_type_ == FunctionType::AIC &&
+                      backend::HasA2A3LocalSyncRecipes(resolver->SelectedBackend());
     CHECK(t && t->shape_.size() == 2 && (t->shape_ == t->valid_shape_ || trim) && t->dtype_.GetBit() % 8 == 0)
         << "Synchronization import needs fully valid byte-addressable rank-two buffers";
     CHECK(t->compact_ == CompactMode::null &&
@@ -1704,7 +1712,7 @@ class Importer {
     if (multi && slot_count > 1) {
       // Native multi-tile lowering rounds each slot to the target alignment.
       // Until padded slot geometry is represented, accept only equal strides.
-      const auto* target = backend::FindBackendForPtoTarget(result.hardware_target);
+      const auto* target = resolver->SelectedBackend();
       CHECK(target) << "Multi-buffer placement requires a known target, got '" << result.hardware_target
                     << "'";
       const auto alignment = target->GetMemAlignment(t->memory_space_);
@@ -1965,7 +1973,7 @@ class Importer {
         !trim_handles.count(call->args_[0].get())) {
       return false;
     }
-    const auto qualified = backend::QualifyBufferSyncNonPayload(call, result.hardware_target);
+    const auto qualified = NonPayload(call);
     CHECK(qualified && qualified->SignalFree()) << "Accumulator trim metadata must be signal-free";
     for (const auto& extent : As<MakeTuple>(call->args_[1])->elements_) {
       const auto root = coordinates.Build(extent, segment, parameters, result);
@@ -2041,8 +2049,10 @@ class Importer {
   std::set<size_t> caller_row_extents;
 
   SyncSite Site(const CallPtr& call, const SyncSegment& segment, const Stmt* cut) {
+    const auto* target = resolver->SelectedBackend();
     const auto operation =
-        backend::QualifyBufferSyncOperation(call, result.owner->func_type_, result.hardware_target);
+        target ? backend::QualifyBufferSyncOperation(call, result.owner->func_type_, *target)
+               : backend::QualifyBufferSyncOperation(call, result.owner->func_type_, result.hardware_target);
     const auto& implementation = operation.Implementation();
     CheckExternalEffects(operation, call);
     SyncSite site{call, nullptr, implementation.Pipe(), {}};

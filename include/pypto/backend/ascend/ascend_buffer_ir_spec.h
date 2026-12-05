@@ -17,6 +17,9 @@ namespace pypto::backend {
 struct AscendBufferIrSpec {
   bool supports_selection = false;
   bool supports_conversion_and_indexed_ops = false;
+  bool requires_a2a3_column_broadcast_encoding = false;
+  bool supports_scalar_access = false;
+  bool supports_accumulator_row_trim = false;
 };
 
 [[nodiscard]] const AscendBufferIrSpec& GetAscend910BufferIrSpec();

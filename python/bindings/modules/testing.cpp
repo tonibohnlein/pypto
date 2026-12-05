@@ -1762,10 +1762,11 @@ void BindTesting(nb::module_& m) {
       nb::arg("eligible_ids") = nb::none(), "Verify and emit a portable finite plan without reallocating");
   testing.def(
       "corrupt_finite_sync_plan",
-      [](const ir::FunctionPtr& owner, const nb::bytes& plan, const std::string& mutation) {
+      [](const ir::FunctionPtr& owner, const nb::bytes& plan, const std::string& mutation,
+         const std::string& target) {
         const auto* bytes = static_cast<const uint8_t*>(plan.data());
         const std::vector<uint8_t> saved(bytes, bytes + plan.size());
-        auto parsed = ir::sync::RebindFlatPhysicalSyncPlan(owner, saved);
+        auto parsed = ir::sync::RebindFlatPhysicalSyncPlan(owner, target, saved);
         if (mutation == "remove_barrier") {
           CHECK(!parsed.barriers.empty()) << "Expected an original barrier";
           parsed.barriers.pop_back();
@@ -1784,7 +1785,7 @@ void BindTesting(nb::module_& m) {
         const auto data = ir::sync::SerializeFlatPhysicalSyncPlan(owner, parsed);
         return nb::bytes(reinterpret_cast<const char*>(data.data()), data.size());
       },
-      nb::arg("function"), nb::arg("plan"), nb::arg("mutation"),
+      nb::arg("function"), nb::arg("plan"), nb::arg("mutation"), nb::arg("target") = "a2a3",
       "Create a malformed serialized plan for verifier regression tests");
   testing.def(
       "freeze_closed_prefix_sync_plan",

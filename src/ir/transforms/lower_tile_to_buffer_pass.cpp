@@ -26,9 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -829,8 +829,9 @@ class TileToBufferMutator : public IRMutator {
   TileToBufferMutator(const StorageIndex& storage, bool guarded_valid,
                       const LocalAccumulatorIndex* local_accumulators, const FunctionPtr& function,
                       const cross_core_pipe::PeerTransportEffects& transport,
-                      const BufferAccTrimAnalysis& local_acc_trims)
-      : storage_(storage),
+                      const BufferAccTrimAnalysis& local_acc_trims, const backend::Backend* target)
+      : target_(target),
+        storage_(storage),
         guarded_valid_(guarded_valid),
         function_(function),
         core_(function->func_type_),
@@ -1241,7 +1242,8 @@ class TileToBufferMutator : public IRMutator {
                                      conversion->kind == backend::BufferConversionKind::FillPad) &&
                                     backend::SupportsLogicalBufferConversion(*conversion, call);
     const auto* axis_recipe = backend::FindLogicalBufferAxisRecipe(call->op_->name_);
-    const bool guarded_axis_op = axis_recipe && backend::SupportsLogicalBufferAxis(*axis_recipe, call);
+    const bool guarded_axis_op =
+        axis_recipe && backend::SupportsLogicalBufferAxis(*axis_recipe, call, target_);
     const bool data_operation = guarded_axis_op || store || IsOp(call, "tile.load") ||
                                 IsOp(call, "tile.move") || HasFullStaticVecExtract(call) ||
                                 backend::FindLogicalBufferElementwiseRecipe(call) || guarded_conversion;
@@ -1516,12 +1518,9 @@ class TileToBufferMutator : public IRMutator {
       return std::make_shared<AssignStmt>(result, value, call->span_);
     }
     if (IsOp(call, "tile.read") || IsOp(call, "tile.write")) {
-      const auto* context = PassContext::Current();
-      const bool scalar_target =
-          backend::BackendConfig::IsConfigured() &&
-          (context ? context->GetBackendHandler() : backend::GetBackend()->GetHandler())
-                  ->GetPtoTargetArch() == "a2a3";
-      CHECK_SPAN(core_ == FunctionType::AIV && scalar_target && backend::SupportsLogicalBufferScalar(call),
+      const auto* spec = target_ ? target_->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
+      CHECK_SPAN(core_ == FunctionType::AIV && spec && spec->supports_scalar_access &&
+                     backend::SupportsLogicalBufferScalar(call),
                  call->span_)
           << "LowerTileToBuffer: scalar access needs a qualified A2/A3 AIV Vec point";
       const bool read = IsOp(call, "tile.read");
@@ -1691,7 +1690,7 @@ class TileToBufferMutator : public IRMutator {
                        call->span_);
     }
     if (const auto* axis_recipe = backend::FindLogicalBufferAxisRecipe(call->op_->name_)) {
-      CHECK_SPAN(result && backend::SupportsLogicalBufferAxis(*axis_recipe, call), call->span_)
+      CHECK_SPAN(result && backend::SupportsLogicalBufferAxis(*axis_recipe, call, target_), call->span_)
           << "LowerTileToBuffer: axis recipes require supported static FP32 operands";
       std::vector<StmtPtr> out;
       std::vector<ExprPtr> args;
@@ -2098,6 +2097,7 @@ class TileToBufferMutator : public IRMutator {
     return Empty(call->span_);
   }
 
+  const backend::Backend* target_;
   const StorageIndex& storage_;
   CanonicalSlotCollector canonical_slots_;
   bool guarded_valid_;
@@ -2174,10 +2174,11 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
       local_accumulators.emplace(function->body_);
       local_accumulators->VisitStmt(function->body_);
     }
-    const auto transport = cross_core_pipe::AnalyzePeerTransportEffects(function);
+    const auto* target = backend::BackendConfig::IsConfigured() ? PassContext::CurrentBackend() : nullptr;
+    const auto transport = cross_core_pipe::AnalyzePeerTransportEffects(function, target);
     TileToBufferMutator mutator(storage, function->GetAttr<bool>(kAttrBufferIrSelected, false),
                                 local_accumulators ? &*local_accumulators : nullptr, function, transport,
-                                local_acc_trims);
+                                local_acc_trims, target);
     auto lowered = std::make_shared<Function>(*function);
     lowered->body_ = mutator.VisitStmt(function->body_);
     lowered->ir_stage_ = FunctionIRStage::Buffer;

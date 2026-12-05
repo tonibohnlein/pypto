@@ -23,6 +23,7 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/ir/program.h"
@@ -39,6 +40,7 @@ Backend910::Backend910() : Backend(Create910SoC()) {
   RegisterExtension(&mat_writeback);
   RegisterExtension(&GetAscend910L0Spec());
   RegisterExtension(&GetAscend910CrossCoreSpec());
+  RegisterExtension(&GetAscend910LocalSyncExecutionContract());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend910SyncResourceCatalog());
   RegisterExtension(&GetAscend910BufferIrSpec());
   RegisterExtension(&GetAscend910LocalSoftwarePipelineSpec());

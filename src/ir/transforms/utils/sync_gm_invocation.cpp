@@ -49,7 +49,6 @@
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
-#include "pypto/sync/resource_catalog.h"
 #include "src/ir/transforms/utils/sync_task_occurrence.h"
 
 namespace pypto::ir::sync {
@@ -1238,9 +1237,8 @@ struct InvocationGmEvidence::State {
         max_clusters(target ? target->GetCoreCount(CoreType::CUBE) : 0),
         invocation(proof) {
     const auto* context = PassContext::Current();
-    const auto* catalog = target ? target->GetExtension<::pypto::sync::ResourceCatalog>() : nullptr;
-    task_tracking = context && context->GetRuntime() == RuntimeKind::TensorMapAndRingBuffer && catalog &&
-                    catalog->GetTarget() == "a2a3";
+    task_tracking = context && context->GetRuntime() == RuntimeKind::TensorMapAndRingBuffer &&
+                    backend::HasA2A3LocalSyncRecipes(target);
     for (const auto& [global, function] : program->functions_) {
       if (function->func_type_ == FunctionType::Group || function->func_type_ == FunctionType::Spmd ||
           function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV ||
@@ -1744,7 +1742,7 @@ class OrdinaryGmUses : public IRVisitor {
 };
 
 std::optional<InvocationGmEffects> NativeGmEffects(const FunctionPtr& fn, const OrdinaryGmUses& uses,
-                                                   const std::string& target) {
+                                                   const backend::Backend& target) {
   if (uses.opaque) return std::nullopt;
   InvocationGmEffects effects;
   for (const auto& call : uses.calls) {
@@ -1851,9 +1849,8 @@ void CollectNativeOperationWrites(const ScopedOperation& operation, const Functi
     summary.Unknown(source + " has no selected native effect contract");
     return;
   }
-  const auto* catalog = target.GetExtension<::pypto::sync::ResourceCatalog>();
   if (GetLogicalSyncKind(call->op_) != LogicalSyncKind::None) return;
-  if (!catalog || catalog->GetTarget() != "a2a3") {
+  if (!backend::HasA2A3LocalSyncRecipes(&target)) {
     summary.Unknown(source + " has no target GM effect contract");
     return;
   }
@@ -1882,8 +1879,8 @@ void CollectNativeOperationWrites(const ScopedOperation& operation, const Functi
     summary.Unknown(source + " has no Functional native GM effect contract");
     return;
   }
-  if (backend::QualifyBufferSyncNonPayload(call, catalog->GetTarget())) return;
-  const auto native = backend::DescribeBufferSyncOperation(call, function->func_type_, catalog->GetTarget());
+  if (backend::QualifyBufferSyncNonPayload(call, target)) return;
+  const auto native = backend::DescribeBufferSyncOperation(call, function->func_type_, target);
   // TSTORE and the FIX writeback publish to GM once their native pipe
   // completes. Generated endpoints drain these pipes at kernel return
   // (the terminal completion op on the owned route, PTOAS tail on fallback).
@@ -2078,8 +2075,7 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
       target && uses.has_cached_read &&
       (children == state_->invocation.callees.end() || children->second.empty())) {
     try {
-      if (auto native = NativeGmEffects(
-              leaf, uses, target->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget())) {
+      if (auto native = NativeGmEffects(leaf, uses, *target)) {
         effects = std::move(*native);
       }
     } catch (const pypto::ValueError&) {
