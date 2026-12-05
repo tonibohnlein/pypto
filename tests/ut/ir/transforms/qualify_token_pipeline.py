@@ -79,14 +79,14 @@ def token_inventory(function):
             pending.extend(statement.stmts)
         elif isinstance(statement, ir.ForStmt):
             carries += len(statement.iter_args)
-            pending.append(statement.body)
+            pending.append(statement.body.stmts)
         elif isinstance(statement, ir.IfStmt):
             captures += int(
                 bool(statement.return_vars) and isinstance(statement.return_vars[0].type, ir.SyncTokenType)
             )
-            pending.append(statement.then_body)
-            if statement.else_body is not None:
-                pending.append(statement.else_body)
+            pending.append(statement.then_body.stmts)
+            if statement.has_else():
+                pending.append(statement.else_body.stmts)
         elif isinstance(statement, ir.AssignStmt) and isinstance(statement.value, ir.Call):
             records += int(statement.value.op.name == ir.get_op("sync.record").name)
         elif isinstance(statement, ir.EvalStmt) and isinstance(statement.expr, ir.Call):

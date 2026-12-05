@@ -61,22 +61,36 @@ def scalar_payload_fixture(point="static", view="direct", stage=ir.FunctionIRSta
             carrier = reshaped
     coordinates = ir.MakeTuple([ci(0), count if point == "unbounded" else ci(0)], span)
     scalar = var("loaded_control", ir.ScalarType(fp))
-    body = ir.SeqStmts(
+    body = ir.ControlFlowBody(
         [
             ir.AssignStmt(scalar, call("buffer.read", [carrier, coordinates], scalar.type), span),
             ir.IfStmt(
                 ir.Gt(scalar, ir.ConstFloat(0.0, fp, span), ir.DataType.BOOL, span),
-                op("buffer.write", [carrier, coordinates, ir.ConstFloat(-1.0, fp, span)]),
-                op("buffer.write", [carrier, coordinates, ir.ConstFloat(1.0, fp, span)]),
+                ir.ControlFlowBody(
+                    [op("buffer.write", [carrier, coordinates, ir.ConstFloat(-1.0, fp, span)])], [], span
+                ),
+                ir.ControlFlowBody(
+                    [op("buffer.write", [carrier, coordinates, ir.ConstFloat(1.0, fp, span)])], [], span
+                ),
                 [],
                 span,
             ),
             op("buffer.store", [x, tup([0, 0]), tup([2, 8]), out]),
         ],
+        [],
         span,
     )
     inner = ir.ForStmt(var("i", ir.ScalarType(index)), ci(0), count, ci(1), [], body, [], span)
-    outer = ir.ForStmt(var("visit", ir.ScalarType(index)), ci(0), visits, ci(1), [], inner, [], span)
+    outer = ir.ForStmt(
+        var("visit", ir.ScalarType(index)),
+        ci(0),
+        visits,
+        ci(1),
+        [],
+        ir.ControlFlowBody([inner], [], span),
+        [],
+        span,
+    )
     return ir.Function(
         "scalar_payload",
         [a, (out, ir.ParamDirection.InOut), count, visits],
@@ -144,12 +158,20 @@ def _scalar_scan_fixture(refill_in_scan):
 
     def loop(name, stop, body):
         iv = ir.Var(name, ir.ScalarType(index), span)
-        return ir.ForStmt(iv, ci(0), stop, ci(1), [], seq(*body, ir.YieldStmt([], span)), [], span)
+        return ir.ForStmt(iv, ci(0), stop, ci(1), [], ir.ControlFlowBody(body, [], span), [], span)
 
     scan_body = [ir.AssignStmt(scalar, call("buffer.read", [tile, tup(0, 0)], scalar.type), span)]
     if refill_in_scan:
         negative = ir.Lt(scalar, ir.ConstFloat(0.0, fp, span), ir.DataType.BOOL, span)
-        scan_body.append(ir.IfStmt(negative, load(refill, alias), None, [], span))
+        scan_body.append(
+            ir.IfStmt(
+                negative,
+                ir.ControlFlowBody([load(refill, alias)], [], span),
+                ir.ControlFlowBody(span),
+                [],
+                span,
+            )
+        )
     scan = loop("column", count, scan_body)
     outer = loop("invocation", visits, [load(source, tile), scan, load(refill, alias)])
     # The two independent descriptors intentionally bind the same placed bytes.

@@ -96,6 +96,7 @@ def _run_ptoas(ptoas_bin: str, pto_path: Path, out_cpp: Path) -> None:
     flags = owned_rebuild_flags(pto_path, pto_content)
     if flags is None:
         flags = _ptoas_flags(pto_content)
+    flags = resolve_buffer_id_flags(ptoas_bin, pto_path, flags)
     cmd = [ptoas_bin, str(pto_path), "-o", str(out_cpp), *flags]
     result = subprocess.run(  # noqa: S603 — args are constructed locally, no shell
         cmd,

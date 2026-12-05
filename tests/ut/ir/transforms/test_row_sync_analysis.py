@@ -101,7 +101,7 @@ def row_fixture(count=None, visits=1, scratch_io=False, scratch_alias=False):
                     ci(count),
                     ci(1),
                     [],
-                    ir.SeqStmts([*statements, ir.YieldStmt([], span)], span),
+                    ir.ControlFlowBody([*statements], [], span),
                     [],
                     span,
                 )

@@ -144,7 +144,7 @@ def test_invocation_case_guard_requires_dominating_original_binding():
     assert isinstance(loop, ir.ForStmt)
     # A real payload precedes the block definition; no universal cut dominance
     # can be claimed by the current adapter. Mathematics remains available.
-    body = ir.SeqStmts([allocation, sequence_stmts(loop.body)[0], block, loop, ret], original.span)
+    body = ir.SeqStmts([allocation, loop.body.stmts.stmts[0], block, loop, ret], original.span)
     changed = ir.Function(
         original.name,
         list(zip(original.params, original.param_directions)),
@@ -196,7 +196,7 @@ def test_scoped_barrier_completes_the_pipe_at_each_consumer(intervening):
     definitions = list(sequence_stmts(base.body)[:-2])
     inner = sequence_stmts(base.body)[-2]
     assert isinstance(inner, ir.ForStmt)
-    statements = list(sequence_stmts(inner.body))
+    statements = list(inner.body.stmts.stmts)
     if intervening:
         z = definitions[-1]
         assert isinstance(z, ir.AssignStmt)
@@ -216,7 +216,7 @@ def test_scoped_barrier_completes_the_pipe_at_each_consumer(intervening):
             3, ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [spare, spare], ir.VoidType(), span), span)
         )
     inner = ir.ForStmt(
-        inner.loop_var, inner.start, inner.stop, inner.step, [], ir.SeqStmts(statements, span), [], span
+        inner.loop_var, inner.start, inner.stop, inner.step, [], inner.body.with_stmts(statements), [], span
     )
     outer = ir.ForStmt(
         ir.Var("outer", ir.ScalarType(dtype), span),
@@ -224,13 +224,8 @@ def test_scoped_barrier_completes_the_pipe_at_each_consumer(intervening):
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts(
-            [
-                ir.AssignStmt(ir.Var("marker", ir.ScalarType(dtype), span), ci(0), span),
-                inner,
-                ir.YieldStmt([], span),
-            ],
-            span,
+        ir.ControlFlowBody(
+            [ir.AssignStmt(ir.Var("marker", ir.ScalarType(dtype), span), ci(0), span), inner], [], span
         ),
         [],
         span,

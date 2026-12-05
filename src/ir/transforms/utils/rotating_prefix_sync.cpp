@@ -28,6 +28,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/rotating_prefix_syntax.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
 
@@ -104,12 +105,7 @@ class SimplifyTransport : public SyncStatementMutator {
   std::set<const Stmt*> erase;
   ForStmtPtr loop, reader_loop;
   IfStmtPtr next;
-  YieldStmtPtr loop_yield, next_yield;
-  StmtPtr reader_yield, reader_latch;
   StmtPtr VisitStmt(const StmtPtr& statement) override {
-    if (statement == reader_yield) {
-      return reader_latch;
-    }
     if (erase.count(statement.get())) {
       return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, statement->span_);
     }
@@ -123,7 +119,7 @@ class SimplifyTransport : public SyncStatementMutator {
     auto stripped = std::make_shared<ForStmt>(*statement);
     stripped->iter_args_.clear();
     stripped->return_vars_.clear();
-    stripped->body_ = VisitStmt(statement->body_);
+    stripped->body_ = VisitControlFlowBody(statement->body_)->WithYieldValues({});
     return stripped;
   }
 
@@ -133,26 +129,20 @@ class SimplifyTransport : public SyncStatementMutator {
     }
     auto stripped = std::make_shared<IfStmt>(*branch);
     stripped->return_vars_.clear();
-    stripped->then_body_ = VisitStmt(branch->then_body_);
-    stripped->else_body_.reset();
+    stripped->then_body_ = VisitControlFlowBody(branch->then_body_)->WithYieldValues({});
+    stripped->else_body_ = std::make_shared<ControlFlowBody>(branch->else_body_->span_);
     return stripped;
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& statement) override {
-    if (statement != loop_yield && statement != next_yield) {
-      return statement;
-    }
-    return std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, statement->span_);
-  }
 };
 
-IfStmtPtr NextBranch(const std::vector<StmtPtr>& body, const YieldStmtPtr& yield) {
+IfStmtPtr NextBranch(const std::vector<StmtPtr>& body, const std::vector<ExprPtr>& yield) {
   for (const auto& statement : body) {
     if (const auto branch = As<IfStmt>(statement)) {
-      if (branch->return_vars_.empty() || branch->return_vars_.size() > yield->value_.size()) {
+      if (branch->return_vars_.empty() || branch->return_vars_.size() > yield.size()) {
         continue;
       }
-      if (std::equal(branch->return_vars_.begin(), branch->return_vars_.end(), yield->value_.begin())) {
+      if (std::equal(branch->return_vars_.begin(), branch->return_vars_.end(), yield.begin())) {
         return branch;
       }
     }
@@ -170,10 +160,10 @@ bool CollectReaderRearms(const std::vector<StmtPtr>& body, size_t start, PipeTyp
       found.push_back(*pair);
       return true;
     }
-    if (const auto branch = As<IfStmt>(body[i]); branch && branch->else_body_) {
+    if (const auto branch = As<IfStmt>(body[i]); branch && branch->HasElse()) {
       const auto entry = found.size();
-      if (CollectReaderRearms(Statements(branch->then_body_), 0, destination, source, found) &&
-          CollectReaderRearms(Statements(*branch->else_body_), 0, destination, source, found)) {
+      if (CollectReaderRearms(Statements(branch->then_body_->stmts_), 0, destination, source, found) &&
+          CollectReaderRearms(Statements(branch->else_body_->stmts_), 0, destination, source, found)) {
         return true;
       }
       found.resize(entry);
@@ -194,10 +184,10 @@ std::optional<ReaderWaitSite> FindReaderWait(const std::vector<StmtPtr>& body, c
   std::optional<ReaderWaitSite> result;
   for (size_t i = 0; i < body.size(); ++i) {
     const auto branch = As<IfStmt>(body[i]);
-    if (!branch || branch->else_body_ || !branch->return_vars_.empty()) {
+    if (!branch || branch->HasElse() || !branch->return_vars_.empty()) {
       continue;
     }
-    const auto arm = Statements(branch->then_body_);
+    const auto arm = Statements(branch->then_body_->stmts_);
     const auto wait = arm.size() == 1 ? SyncCall(arm.front(), kWait) : nullptr;
     if (!wait || wait->args_.size() != 1 || wait->args_.front() != token ||
         SyncPipe(wait, "dst_pipe") != destination) {
@@ -206,10 +196,10 @@ std::optional<ReaderWaitSite> FindReaderWait(const std::vector<StmtPtr>& body, c
     size_t pos = i + 1;
     for (; pos < body.size(); ++pos) {
       const auto next_guard = As<IfStmt>(body[pos]);
-      if (!next_guard || next_guard->else_body_ || !next_guard->return_vars_.empty()) {
+      if (!next_guard || next_guard->HasElse() || !next_guard->return_vars_.empty()) {
         break;
       }
-      const auto guarded = Statements(next_guard->then_body_);
+      const auto guarded = Statements(next_guard->then_body_->stmts_);
       const auto next_wait = guarded.size() == 1 ? SyncCall(guarded.front(), kWait) : nullptr;
       const auto next_token =
           next_wait && next_wait->args_.size() == 1 ? AsVarLike(next_wait->args_.front()) : nullptr;
@@ -333,14 +323,14 @@ bool CanAlternateReaderReadiness(const ClosedRotatingPrefixes& parsed, const std
     const auto first = branch ? As<And>(branch->condition_) : nullptr;
     const auto visit = first ? As<Eq>(first->left_) : nullptr;
     const auto phase = first ? As<Eq>(first->right_) : nullptr;
-    if (!visit || !phase || branch->else_body_ || !branch->return_vars_.empty() ||
+    if (!visit || !phase || branch->HasElse() || !branch->return_vars_.empty() ||
         visit->left_ != parsed.visits->loop_var_ ||
         !rotating_prefix::SameIndex(visit->right_, parsed.visits->start_) ||
         phase->left_ != parsed.first_use->loop_var_ ||
         !rotating_prefix::SameIndex(phase->right_, parsed.first_use->start_)) {
       continue;
     }
-    const auto arm = Statements(branch->then_body_);
+    const auto arm = Statements(branch->then_body_->stmts_);
     if (arm.size() == 2 && RearmAt(arm, 0, reader, destination)) {
       return true;
     }
@@ -349,20 +339,19 @@ bool CanAlternateReaderReadiness(const ClosedRotatingPrefixes& parsed, const std
 }
 
 bool ParseReaderReleases(ClosedRotatingPrefixes& parsed, const std::vector<StmtPtr>& outer,
-                         size_t outer_position, const std::vector<StmtPtr>& visits, const YieldStmtPtr& latch,
-                         size_t readiness_count, SimplifyTransport& strip, std::set<const Stmt*>& matched,
-                         std::set<const Var*>& variables) {
+                         size_t outer_position, const std::vector<StmtPtr>& visits,
+                         const std::vector<ExprPtr>& latch, size_t readiness_count, SimplifyTransport& strip,
+                         std::set<const Stmt*>& matched, std::set<const Var*>& variables) {
   const auto& first_use = parsed.first_use;
   const auto& loop = parsed.visits;
   const auto count = first_use->iter_args_.size();
   if (count == 0) {
     return readiness_count == loop->iter_args_.size();
   }
-  const auto body = Statements(first_use->body_);
-  const auto yield = body.empty() ? nullptr : As<YieldStmt>(body.back());
-  if (!yield || count > kMaxFixedReaderPhases || body.size() <= count ||
-      first_use->return_vars_.size() != count || yield->value_.size() != count ||
-      As<ConstInt>(loop->stop_)->value_ < 2) {
+  const auto body = Statements(first_use->body_->stmts_);
+  const auto& yield = first_use->body_->yield_values_;
+  if (count > kMaxFixedReaderPhases || body.size() < count || first_use->return_vars_.size() != count ||
+      yield.size() != count || As<ConstInt>(loop->stop_)->value_ < 2) {
     return false;
   }
   const auto first_use_position =
@@ -372,7 +361,7 @@ bool ParseReaderReleases(ClosedRotatingPrefixes& parsed, const std::vector<StmtP
   size_t cross = readiness_count;
   size_t first_overwrite = body.size();
   size_t last_overwrite = 0;
-  const auto updates = body.size() - count - 1;
+  const auto updates = body.size() - count;
   std::set<int64_t> publisher_phases;
   std::set<std::pair<size_t, int64_t>> consumer_phases;
   std::set<const Var*> transported_waits;
@@ -385,17 +374,16 @@ bool ParseReaderReleases(ClosedRotatingPrefixes& parsed, const std::vector<StmtP
   for (size_t i = 0; i < count; ++i) {
     const auto& carry = first_use->iter_args_[i];
     const auto update = As<IfStmt>(body[updates + i]);
-    if (!update || update->return_vars_.size() != 1 || update->return_vars_.front() != yield->value_[i] ||
-        !update->else_body_) {
+    if (!update || update->return_vars_.size() != 1 || update->return_vars_.front() != yield[i] ||
+        !update->HasElse()) {
       return false;
     }
-    const auto yes = Statements(update->then_body_);
-    const auto no = Statements(*update->else_body_);
-    const auto record = yes.size() == 2 ? SyncCall(yes.front(), kRecord) : nullptr;
-    const auto new_value = record ? As<YieldStmt>(yes.back()) : nullptr;
-    const auto old_value = no.size() == 1 ? As<YieldStmt>(no.front()) : nullptr;
-    if (!new_value || new_value->value_ != std::vector<ExprPtr>{As<AssignStmt>(yes.front())->var_} ||
-        !old_value || old_value->value_ != std::vector<ExprPtr>{carry}) {
+    const auto yes = Statements(update->then_body_->stmts_);
+    const auto no = Statements(update->else_body_->stmts_);
+    const auto record = yes.size() == 1 ? SyncCall(yes.front(), kRecord) : nullptr;
+    if (!record || !no.empty() ||
+        update->then_body_->yield_values_ != std::vector<ExprPtr>{As<AssignStmt>(yes.front())->var_} ||
+        update->else_body_->yield_values_ != std::vector<ExprPtr>{carry}) {
       return false;
     }
     const auto source = SyncPipe(record, "pipe");
@@ -406,7 +394,7 @@ bool ParseReaderReleases(ClosedRotatingPrefixes& parsed, const std::vector<StmtP
     const auto incoming = As<IterArg>(carry->initValue_);
     if (incoming) {
       if (cross >= loop->iter_args_.size() || loop->iter_args_[cross] != incoming ||
-          latch->value_[cross] != first_use->return_vars_[i] ||
+          latch[cross] != first_use->return_vars_[i] ||
           !BindCompleted(outer, outer_position, incoming->initValue_, source, matched, variables)) {
         return false;
       }
@@ -442,9 +430,6 @@ bool ParseReaderReleases(ClosedRotatingPrefixes& parsed, const std::vector<StmtP
     return false;
   }
   strip.reader_loop = first_use;
-  strip.reader_yield = yield;
-  parsed.reader_latch = std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, yield->span_);
-  strip.reader_latch = parsed.reader_latch;
   AssignReaderLanes(parsed.releases, As<ConstInt>(first_use->stop_)->value_);
   if (rearm.size() <= 4 && CanAlternateReaderReadiness(parsed, body, first_overwrite, *reader, destination)) {
     parsed.reader_readiness = std::move(rearm);
@@ -452,18 +437,18 @@ bool ParseReaderReleases(ClosedRotatingPrefixes& parsed, const std::vector<StmtP
   return true;
 }
 
-bool CompletedArm(const StmtPtr& arm, size_t streams) {
-  const auto body = Statements(arm);
-  if (body.size() != streams + 1) {
+bool CompletedArm(const ControlFlowBodyPtr& arm, size_t streams) {
+  const auto& body = arm->stmts_->stmts_;
+  if (body.size() != streams) {
     return false;
   }
-  const auto yield = As<YieldStmt>(body.back());
-  if (!yield || yield->value_.size() != streams) {
+  const auto& yield = arm->yield_values_;
+  if (yield.size() != streams) {
     return false;
   }
   for (size_t i = 0; i < streams; ++i) {
     const auto assignment = As<AssignStmt>(body[i]);
-    if (!assignment || assignment->var_ != yield->value_[i]) {
+    if (!assignment || assignment->var_ != yield[i]) {
       return false;
     }
     if (!SyncCall(assignment, LogicalSyncKind::Completed)) {
@@ -480,13 +465,13 @@ struct WaitSite {
 };
 
 std::optional<WaitSite> FindFirstWait(const ForStmtPtr& loop, const IterArgPtr& token) {
-  const auto body = Statements(loop->body_);
+  const auto body = Statements(loop->body_->stmts_);
   for (size_t i = 0; i + 1 < body.size(); ++i) {
     const auto branch = As<IfStmt>(body[i]);
     if (!branch || !FirstVisit(branch, loop)) {
       continue;
     }
-    const auto guarded = Statements(branch->then_body_);
+    const auto guarded = Statements(branch->then_body_->stmts_);
     if (guarded.size() != 1) {
       continue;
     }
@@ -524,24 +509,24 @@ class FindTransport : public IRVisitor {
  private:
   std::optional<ClosedRotatingPrefixes> Parse(const ForStmtPtr& loop, const std::vector<StmtPtr>& outer,
                                               size_t position) {
-    const auto body = Statements(loop->body_);
+    const auto body = Statements(loop->body_->stmts_);
     const size_t arity = loop->iter_args_.size();
     if (!UnitSequentialLoop(loop) || arity > 4 + kMaxFixedReaderPhases || body.empty() ||
         loop->return_vars_.size() != arity) {
       return std::nullopt;
     }
-    const auto yield = As<YieldStmt>(body.back());
-    const auto branch = yield ? NextBranch(body, yield) : nullptr;
-    if (!branch || yield->value_.size() != arity || branch->return_vars_.size() > 4 || !branch->else_body_) {
+    const auto& yield = loop->body_->yield_values_;
+    const auto branch = NextBranch(body, yield);
+    if (!branch || yield.size() != arity || branch->return_vars_.size() > 4 || !branch->HasElse()) {
       return std::nullopt;
     }
     const auto count = branch->return_vars_.size();
-    if (!NextVisit(branch, loop, body) || !CompletedArm(*branch->else_body_, count)) {
+    if (!NextVisit(branch, loop, body) || !CompletedArm(branch->else_body_, count)) {
       return std::nullopt;
     }
-    const auto produces = Statements(branch->then_body_);
-    const auto backedge = produces.empty() ? nullptr : As<YieldStmt>(produces.back());
-    if (!backedge || backedge->value_.size() != count) {
+    const auto produces = Statements(branch->then_body_->stmts_);
+    const auto& backedge = branch->then_body_->yield_values_;
+    if (backedge.size() != count) {
       return std::nullopt;
     }
 
@@ -559,19 +544,18 @@ class FindTransport : public IRVisitor {
     if (!first_use) {
       return std::nullopt;
     }
-    ClosedRotatingPrefixes candidate{nullptr, loop, first_use, {}, {}, {}, nullptr, {}};
+    ClosedRotatingPrefixes candidate{nullptr, loop, first_use, {}, {}, {}, {}};
     std::set<const Stmt*> matched;
     std::set<const Stmt*> anchors;
     std::set<const Var*> variables;
-    const auto completed_arm = Statements(*branch->else_body_);
-    const auto completed_yield = As<YieldStmt>(completed_arm.back());
+    const auto& completed_yield = branch->else_body_->yield_values_;
     for (size_t i = 0; i < count; ++i) {
       const auto& carry = loop->iter_args_[i];
       if (!As<SyncTokenType>(carry->GetType())) {
         return std::nullopt;
       }
       const auto seed = FindRecord(outer, position, carry->initValue_);
-      const auto next = FindRecord(produces, produces.size() - 1, backedge->value_[i]);
+      const auto next = FindRecord(produces, produces.size(), backedge[i]);
       const auto wait = FindFirstWait(first_use, carry);
       if (!seed || !next || !wait || seed->source != next->source || seed->source == wait->destination) {
         return std::nullopt;
@@ -590,7 +574,7 @@ class FindTransport : public IRVisitor {
       variables.insert(carry.get());
       variables.insert(As<AssignStmt>(seed->record)->var_.get());
       variables.insert(As<AssignStmt>(next->record)->var_.get());
-      variables.insert(As<Var>(completed_yield->value_[i]).get());
+      variables.insert(As<Var>(completed_yield[i]).get());
       variables.insert(branch->return_vars_[i].get());
       variables.insert(loop->return_vars_[i].get());
       anchors.insert(seed->anchor.get());
@@ -612,8 +596,6 @@ class FindTransport : public IRVisitor {
     strip.erase = std::move(matched);
     strip.loop = loop;
     strip.next = branch;
-    strip.loop_yield = yield;
-    strip.next_yield = backedge;
     return candidate;
   }
 };
@@ -634,15 +616,6 @@ class TransportControl : public IRVisitor {
   void VisitStmt_(const ReturnStmtPtr& statement) override { closed &= statement == terminal_return_; }
   void VisitStmt_(const BreakStmtPtr&) override { closed = false; }
   void VisitStmt_(const ContinueStmtPtr&) override { closed = false; }
-  void VisitStmt_(const SeqStmtsPtr& statement) override {
-    for (size_t i = 0; i < statement->stmts_.size(); ++i) {
-      const auto& child = statement->stmts_[i];
-      if (i + 1 < statement->stmts_.size() && As<YieldStmt>(child)) {
-        closed = false;
-      }
-      VisitStmt(child);
-    }
-  }
 
  private:
   ReturnStmtPtr terminal_return_;
@@ -678,15 +651,6 @@ class Materialize : public SyncStatementMutator {
   std::set<const Stmt*> anchors;
 
   StmtPtr VisitStmt(const StmtPtr& statement) override {
-    if (statement == carry_.reader_latch) {
-      MarkAnchor(statement);
-      std::vector<const ClosedReaderRelease*> releases;
-      for (const auto& release : carry_.releases) {
-        releases.push_back(&release);
-      }
-      return SeqStmts::Flatten({ReleaseCommands(releases, true, statement->span_), statement},
-                               statement->span_);
-    }
     for (size_t i = 0; i < carry_.rearms.size(); ++i) {
       const auto& rearm = carry_.rearms[i];
       const bool publish = statement == rearm.record;
@@ -730,11 +694,12 @@ class Materialize : public SyncStatementMutator {
       }
       if (statement == stream.consumer) {
         MarkAnchor(statement);
+        publish_at_latch_ = !carry_.releases.empty();
         const auto& frame = carry_.first_use;
         const auto first = MakeEq(frame->loop_var_, frame->start_, statement->span_);
-        const auto guarded = std::make_shared<IfStmt>(
-            first, Alternating(stream, false, /*next_phase=*/false, statement->span_), std::nullopt,
-            std::vector<VarPtr>{}, statement->span_);
+        const auto guarded =
+            MakeResultlessIf(first, Alternating(stream, false, /*next_phase=*/false, statement->span_),
+                             std::nullopt, statement->span_);
         return WithReaderWaits(statement, SeqStmts::Flatten({guarded, result}, statement->span_));
       }
     }
@@ -742,10 +707,29 @@ class Materialize : public SyncStatementMutator {
   }
 
  private:
+  StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
+    // A preserved consumer cut identifies the exact reader loop occurrence even if
+    // another loop uses the same induction variable. Publish after the full body.
+    const bool parent = std::exchange(publish_at_latch_, false);
+    const auto rewritten = SyncStatementMutator::VisitStmt_(loop);
+    if (!std::exchange(publish_at_latch_, parent)) {
+      return rewritten;
+    }
+    INTERNAL_CHECK(loop->loop_var_ == carry_.first_use->loop_var_)
+        << "Rotating reader moved out of its original frame";
+    MarkAnchor(loop);
+    std::vector<const ClosedReaderRelease*> releases;
+    for (const auto& release : carry_.releases) {
+      releases.push_back(&release);
+    }
+    auto result = std::make_shared<ForStmt>(*As<ForStmt>(rewritten));
+    result->body_ = result->body_->AppendStmt(ReleaseCommands(releases, true, loop->body_->yield_span_));
+    return result;
+  }
+
   StmtPtr Guard(const ExprPtr& guard, StmtPtr body, const Span& span,
                 std::optional<StmtPtr> otherwise = std::nullopt) const {
-    return std::make_shared<IfStmt>(guard, std::move(body), std::move(otherwise), std::vector<VarPtr>{},
-                                    span);
+    return MakeResultlessIf(guard, std::move(body), std::move(otherwise), span);
   }
 
   ExprPtr PhaseEven(const ForStmtPtr& frame, const Span& span) const {
@@ -860,9 +844,10 @@ class Materialize : public SyncStatementMutator {
     const size_t yes = next_phase ? 1 : 0;
     const auto when_even = Command(stream, yes, publish, span);
     const auto when_odd = Command(stream, 1 - yes, publish, span);
-    return std::make_shared<IfStmt>(even, when_even, when_odd, std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(even, when_even, when_odd, span);
   }
 
+  bool publish_at_latch_ = false;
   const ClosedRotatingPrefixes& carry_;
   std::string core_;
 };
@@ -893,7 +878,7 @@ EmittedRotatingPrefixes EmitClosedRotatingPrefixes(const FunctionPtr& physical,
   Materialize emit(prefixes, physical->func_type_);
   result->body_ = emit.VisitStmt(physical->body_);
   INTERNAL_CHECK(emit.anchors.size() == 3 * prefixes.streams.size() + 2 * prefixes.rearms.size() +
-                                            (prefixes.reader_latch ? 1 : 0) +
+                                            (!prefixes.releases.empty() ? 1 : 0) +
                                             2 * prefixes.reader_readiness.size() &&
                  emit.reader_waits == prefixes.releases.size())
       << "Rotating event cut disappeared during closed-prefix realization";

@@ -71,7 +71,12 @@ from pypto.backend._ptoas_locate import PTOAS_RELEASES_URL as _PTOAS_RELEASES_UR
 from pypto.backend._ptoas_locate import check_ptoas_version as _check_ptoas_version
 from pypto.backend._ptoas_locate import find_ptoas_binary as _find_ptoas_binary
 from pypto.backend._ptoas_preprocess import preprocess_ptoas_output as _preprocess_ptoas_output
-from pypto.backend._sync_ownership import OWNED_PTO_MARKER, make_sync_ownership, validate_sync_ownership
+from pypto.backend._sync_ownership import (
+    OWNED_PTO_MARKER,
+    make_sync_ownership,
+    source_sha256,
+    validate_sync_ownership,
+)
 from pypto.compile_profiling import CompileProfiler, StageRecord
 from pypto.pypto_core import DataType as _DataType
 from pypto.pypto_core import backend as _backend_core
@@ -930,10 +935,6 @@ _URMA_PUT_ASYNC_OP = _ir_core.get_op("pld.tensor.put_async").name
 _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
 _URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
-_URMA_TRANSFER_OPS = frozenset({_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, _URMA_SCATTER_OP, _URMA_SESSION_OP})
-_TILE_LOAD_OP = _ir_core.get_op("tile.load").name
-_BUFFER_LOAD_OP = _ir_core.get_op("buffer.load").name
-_LOAD_OPS = frozenset({_TILE_LOAD_OP, _BUFFER_LOAD_OP})
 
 
 def _function_uses_ops(
@@ -1101,38 +1102,11 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     return "\n".join(parts)
 
 
-def _uses_l2_cache_offset(func: _ir_core.Function) -> bool:
-    """Return whether the wrapper must forward the device L2 no-cache alias offset.
-
-    True when the function contains a ``tile.load`` that declared
-    ``CachePolicy.BYPASS`` and the target reaches the uncached mapping through
-    an address alias — a2a3 only. Mirrors the C++ condition in
-    ``PTOCodegen``'s signature emission (``MemRefCollectorVisitor::
-    UsesL2BypassLoad`` gated on ``GetPtoTargetArch()``), because the wrapper's
-    forwarded call args must match the callee signature exactly.
-    """
-
-    if _backend_core.get_handler().get_pto_target_arch() != "a2a3":
-        return False
-
-    class _BypassLoadFinder(_ir_core.IRVisitor):
-        def __init__(self) -> None:
-            super().__init__()
-            self.found = False
-
-        def visit_call(self, op: _ir_core.Call) -> None:
-            if self.found:
-                return
-            ir_op = getattr(op, "op", None)
-            if isinstance(ir_op, _ir_core.Op) and ir_op.name in _LOAD_OPS:
-                if int(op.kwargs.get("cache", 0)) == int(_ir_core.CachePolicy.BYPASS):
-                    self.found = True
-                    return
-            super().visit_call(op)
-
-    finder = _BypassLoadFinder()
-    finder.visit_stmt(func.body)
-    return finder.found
+def _uses_l2_cache_offset(
+    func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
+) -> bool:
+    """Return whether the wrapper must forward the device L2 no-cache alias offset."""
+    return (abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)).uses_l2_cache_offset
 
 
 def _requires_dual_aiv_dispatch(
@@ -2162,6 +2136,19 @@ def _group_memory_planner(
     return default
 
 
+def _group_pto_source(pto_code: str, members: list[_ir_core.Function]) -> str:
+    member_buffer_id_sync = [_requests_buffer_id_sync(func) for func in members]
+    buffer_id_sync = any(member_buffer_id_sync)
+    if buffer_id_sync and not all(member_buffer_id_sync):
+        raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
+    if buffer_id_sync:
+        header, newline, body = pto_code.partition("\n")
+        if 'pto.target_arch = "a5"' not in header or 'pto.backend = "vpto"' in header:
+            raise ValueError("ptoas_buffer_id_sync requires A5 PTO code generation")
+        pto_code = f"{header}{newline}{PTOAS_BUFFER_ID_SYNC_MARKER}\n{body}"
+    return pto_code
+
+
 def _emit_group_output(
     result_files: dict[str, str],
     group_name: str,
@@ -2178,15 +2165,8 @@ def _emit_group_output(
 ) -> None:
     """Emit output files for one grouped MLIR module."""
     memory_planner = _group_memory_planner(members, memory_planner)
-    member_buffer_id_sync = [_requests_buffer_id_sync(func) for func in members]
-    buffer_id_sync = any(member_buffer_id_sync)
-    if buffer_id_sync and not all(member_buffer_id_sync):
-        raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
-    if buffer_id_sync:
-        header, newline, body = pto_code.partition("\n")
-        if 'pto.target_arch = "a5"' not in header or 'pto.backend = "vpto"' in header:
-            raise ValueError("ptoas_buffer_id_sync requires A5 PTO code generation")
-        pto_code = f"{header}{newline}{PTOAS_BUFFER_ID_SYNC_MARKER}\n{body}"
+    if sync_ownership is None:
+        pto_code = _group_pto_source(pto_code, members)
     if skip_ptoas:
         result_files[os.path.join("kernels", f"{group_name}.pto")] = pto_code
         return
@@ -2274,6 +2254,7 @@ class _CodegenUnit:
     entry_helpers: dict[str, list[str]] = field(default_factory=lambda: dict[str, list[str]]())
     entry_uses_reg_saturation: frozenset[str] = frozenset()
     entry_uses_bf16_to_fp16_cast: frozenset[str] = frozenset()
+    allow_reg_spill: bool = True
     # Actual generated subprogram, including peer functions and SIMT helpers;
     # entry ownership alone cannot authorize skipping another body's insertion.
     sync_domains: list[tuple[str, bool]] = field(default_factory=lambda: list[tuple[str, bool]]())
@@ -2303,29 +2284,6 @@ def _emit_unit(
     PTOCodegen has already run; ``unit.pto_code`` contains the MLIR.
     """
     local_files: dict[str, str] = {}
-    sync_ownership = make_sync_ownership(
-        unit.pto_code, unit.sync_domains, [helper.symbol for helper in unit.helpers]
-    )
-    pto_code = (
-        OWNED_PTO_MARKER + unit.pto_code
-        if sync_ownership["owned"] and not unit.pto_code.startswith(OWNED_PTO_MARKER)
-        else unit.pto_code
-    )
-    sync_ownership = make_sync_ownership(
-        pto_code, unit.sync_domains, [helper.symbol for helper in unit.helpers]
-    )
-    local_files[f"ptoas/{unit.name}.sync.json"] = json.dumps(sync_ownership, indent=2) + "\n"
-    paths: list[str] = []
-    if skip_ptoas:
-        # Raw PTO requires the paired manifest and an ownership-aware driver.
-        # The ordinary standalone PTOAS CLI does not inspect this metadata.
-        paths = (
-            [f"kernels/{unit.name}.sync.json"]
-            if unit.is_group
-            else [_get_kernel_output_path(unit.funcs[0], "sync.json")]
-        )
-        for path in paths:
-            local_files[path] = json.dumps(sync_ownership, indent=2) + "\n"
     # Each helper is self-contained. ABI data is retained beside the sources for
     # review, while source contents participate in the runtime binary cache key.
     for helper in unit.helpers:
@@ -2387,19 +2345,33 @@ def _emit_unit(
                         f"{entry}: mixed reg.convert and BF16 -> FP16 cast require a VF adapter"
                     )
                 entry_adapters[entry] = adapters
+        pto_code = unit.pto_code
+        if unit.is_group:
+            pto_code = _group_pto_source(pto_code, unit.funcs)
+            memory_planner = _group_memory_planner(unit.funcs, memory_planner)
+        sync_ownership = make_sync_ownership(
+            pto_code, unit.sync_domains, [helper.symbol for helper in unit.helpers]
+        )
         if unit.sync_whole_requested and not sync_ownership["owned"]:
             raise ValueError(
                 "Explicit whole-module synchronization ownership lacks a qualified peer/helper domain"
             )
         if sync_ownership["owned"]:
-            # Semantic compiler options survive relocation/debug rebuild.
-            # Diagnostic destinations are never serialized as executable flags.
+            if not pto_code.startswith(OWNED_PTO_MARKER):
+                pto_code = OWNED_PTO_MARKER + pto_code
+                sync_ownership["source_sha256"] = source_sha256(pto_code)
+            # Preserve only semantic options when the generated module is rebuilt.
             sync_ownership["compile_flags"] = _get_ptoas_flags(memory_planner, sync_owned=True)
-            manifest = json.dumps(sync_ownership, indent=2) + "\n"
-            local_files[f"ptoas/{unit.name}.sync.json"] = manifest
-            if skip_ptoas:
-                for path in paths:
-                    local_files[path] = manifest
+        manifest = json.dumps(sync_ownership, indent=2) + "\n"
+        local_files[f"ptoas/{unit.name}.sync.json"] = manifest
+        if skip_ptoas:
+            # Raw PTO and its sibling ownership manifest travel together.
+            path = (
+                f"kernels/{unit.name}.sync.json"
+                if unit.is_group
+                else _get_kernel_output_path(unit.funcs[0], "sync.json")
+            )
+            local_files[path] = manifest
         if unit.helpers and not skip_ptoas:
             ptoas_bin = _find_ptoas_binary()
             if ptoas_bin is None:
@@ -3153,7 +3125,7 @@ def _sync_domain_inventory(program: _ir_core.Program) -> list[tuple[str, bool]]:
             and dict(function.attrs).get(AUTOSYNC_WHOLE_MODULE_ATTR) is True
             and not function.requires_runtime_binding
             and _external_source_of(function) is None
-            and _builtin_template_of(function) is None,
+            and BUILTIN_TEMPLATE_DIR_ATTR not in function.attrs,
         )
         for function in program.functions.values()
     ]
@@ -3179,6 +3151,9 @@ def _generate_single_chip(
     (called from the top-level :func:`generate` dispatcher), so each
     sub-program reaching this function has exactly one orch.
     """
+    # Distributed builds retain the results for HOST codegen; single-chip
+    # callers need only the rendered files and use a local result sink.
+    orchestration_results = orchestration_results if orchestration_results is not None else {}
     result_files = _autosync_report(transformed_program)
     errors: list[tuple[str, Exception]] = []
     prof = CompileProfiler.current()
@@ -3285,6 +3260,7 @@ def _generate_single_chip(
                     entry_uses_bf16_to_fp16_cast=frozenset(
                         f.name for f in members if _uses_bf16_to_fp16_tile_cast(f, transformed_program)
                     ),
+                    allow_reg_spill=allow_reg_spill,
                     sync_domains=_sync_domain_inventory(grouped_program),
                     sync_whole_requested=any(
                         dict(f.attrs).get(AUTOSYNC_WHOLE_MODULE_ATTR) is True
@@ -3342,6 +3318,7 @@ def _generate_single_chip(
                     entry_uses_bf16_to_fp16_cast=frozenset({func.name})
                     if _uses_bf16_to_fp16_tile_cast(func, transformed_program)
                     else frozenset(),
+                    allow_reg_spill=allow_reg_spill,
                     sync_domains=_sync_domain_inventory(single_program),
                     sync_whole_requested=any(
                         dict(f.attrs).get(AUTOSYNC_WHOLE_MODULE_ATTR) is True
@@ -3372,6 +3349,7 @@ def _generate_single_chip(
     # generation error checks below; a partial artifact is not a qualified owner.
     task_domains: dict[str, _ir_core.FunctionType] = {}
     task_artifact: str | None = None
+    builtin_sources: list[_codegen_core.BuiltinSourceSpec] = []
     if orch_func is not None:
         try:
             if not skip_ptoas and any(
@@ -3388,6 +3366,8 @@ def _generate_single_chip(
                 )
             task_domains = orch_result.task_domains
             task_artifact = f"orchestration/{orch_func.name}.cpp"
+            orchestration_results[orch_func.name] = orch_result
+            builtin_sources = orch_result.builtin_sources
             result_files[f"orchestration/{orch_func.name}.cpp"] = (
                 f"// Orchestration Function: {orch_func.name}\n"
                 f"// Generated by PyPTO IR Compiler\n\n"

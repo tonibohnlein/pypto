@@ -535,14 +535,14 @@ def test_optimize_sync_iter_arg_carried_alias_and_wait_bundle():
         ci(2),
         ci(1),
         [t_iter],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.AssignStmt(t_alias, t_iter, span),
                 ir.EvalStmt(sync.wait(t_alias, ir.PipeType.V), span),
                 ir.EvalStmt(sync.wait(t_iter, ir.PipeType.V), span),
                 ir.AssignStmt(t_join, sync.join(t_iter, t_iter), span),
-                ir.YieldStmt([t_join], span),
             ],
+            [t_join],
             span,
         ),
         [t_out],

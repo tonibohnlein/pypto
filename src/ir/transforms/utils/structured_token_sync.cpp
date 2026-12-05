@@ -41,19 +41,11 @@ namespace pypto::ir::sync {
 namespace {
 using Site = std::pair<size_t, size_t>;
 StmtPtr Empty(const Span& span) { return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span); }
-bool EmptyBody(const StmtPtr& body) {
-  const auto seq = As<SeqStmts>(body);
-  return seq && seq->stmts_.empty();
-}
-ExprPtr TokenYield(StmtPtr body) {
-  while (auto sequence = As<SeqStmts>(body)) {
-    if (sequence->stmts_.size() != 1) return nullptr;
-    body = sequence->stmts_.front();
-  }
-  auto yield = As<YieldStmt>(body);
-  if (!yield || yield->value_.size() != 1 || !As<SyncTokenType>(yield->value_.front()->GetType()))
+ExprPtr TokenYield(const ControlFlowBodyPtr& body) {
+  const auto& values = body->yield_values_;
+  if (!body->stmts_->stmts_.empty() || values.size() != 1 || !As<SyncTokenType>(values.front()->GetType()))
     return nullptr;
-  return yield->value_.front();
+  return values.front();
 }
 // The erased function is used for shared payload/native import and, only after
 // the parser certifies all actual token cuts, for shared direct-cut emission.
@@ -80,18 +72,18 @@ class Erase : public SyncStatementMutator {
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     for (const auto& result : op->return_vars_) {
       if (!As<SyncTokenType>(result->GetType())) continue;
-      CHECK(op->return_vars_.size() == 1 && op->else_body_ && TokenYield(op->then_body_) &&
-            TokenYield(*op->else_body_))
+      CHECK(op->return_vars_.size() == 1 && op->HasElse() && TokenYield(op->then_body_) &&
+            TokenYield(op->else_body_))
           << "Token capture cannot contain payload or scalar effects";
       ++erased_tokens_;
       return Empty(op->span_);  // Pure token selection; the parser must qualify its recurrence.
     }
     const size_t before = erased_tokens_;
-    auto body = VisitStmt(op->then_body_);
-    auto other = op->else_body_ ? VisitStmt(*op->else_body_) : nullptr;
-    if (EmptyBody(body) && (!other || EmptyBody(other))) return Empty(op->span_);
+    auto body = VisitControlFlowBody(op->then_body_);
+    auto other = VisitControlFlowBody(op->else_body_);
+    if (body->IsEmpty() && other->IsEmpty()) return Empty(op->span_);
     if (erased_tokens_ != before) {
-      CHECK_SPAN(allow_nested_ && op->return_vars_.empty() && op->else_body_, op->span_)
+      CHECK_SPAN(allow_nested_ && op->return_vars_.empty() && op->HasElse(), op->span_)
           << "Scalar or payload effects in a guarded logical-token cut are unavailable";
       // The importer must resolve this original payload branch in every
       // invocation case. Preserve both erased arms until that proof exists.
@@ -119,7 +111,7 @@ class Erase : public SyncStatementMutator {
     }
     const bool parent = active_;
     active_ = true;
-    auto body = VisitStmt(op->body_);
+    auto body = VisitControlFlowBody(op->body_);
     active_ = parent;
     auto loop = std::make_shared<ForStmt>(op->loop_var_, op->start_, op->stop_, op->step_, arguments, body,
                                           results, op->span_, op->kind_, op->attrs_, op->leading_comments_,
@@ -127,16 +119,17 @@ class Erase : public SyncStatementMutator {
     loops.emplace(op.get(), loop);
     return loop;
   }
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    const auto body = SyncStatementMutator::VisitControlFlowBody(op);
     std::vector<ExprPtr> values;
-    for (const auto& value : op->value_) {
+    for (const auto& value : op->yield_values_) {
       if (As<SyncTokenType>(value->GetType())) {
         ++erased_tokens_;
       } else {
         values.push_back(value);
       }
     }
-    return std::make_shared<YieldStmt>(values, op->span_, op->leading_comments_);
+    return values.size() == op->yield_values_.size() ? body : body->WithYieldValues(std::move(values));
   }
 
  private:
@@ -169,7 +162,6 @@ struct Cursor {
   std::optional<size_t> loop;
   std::optional<Site> last;
   std::vector<Wait> pending;
-  YieldStmtPtr yield;
   bool returned = false;
   bool crossed_scalar = false;
 };
@@ -312,9 +304,10 @@ class Parse {
                          [&](const StmtPtr& child) { return HasSiteOrWait(child); });
     }
     if (const auto branch = As<IfStmt>(stmt)) {
-      return HasSiteOrWait(branch->then_body_) || (branch->else_body_ && HasSiteOrWait(*branch->else_body_));
+      return HasSiteOrWait(branch->then_body_->stmts_) ||
+             (branch->HasElse() && HasSiteOrWait(branch->else_body_->stmts_));
     }
-    if (const auto loop = As<ForStmt>(stmt)) return HasSiteOrWait(loop->body_);
+    if (const auto loop = As<ForStmt>(stmt)) return HasSiteOrWait(loop->body_->stmts_);
     if (const auto eval = As<EvalStmt>(stmt)) {
       const auto call = As<Call>(eval->expr_);
       return call && (sites_.count(call.get()) || IsOp(call, "sync.wait"));
@@ -327,14 +320,14 @@ class Parse {
       for (const auto& child : seq->stmts_) Read(child, cursor);
       return;
     }
-    CHECK(!cursor.returned && !cursor.yield) << "Unreachable structured token cut";
+    CHECK(!cursor.returned) << "Unreachable structured token cut";
     if (const auto branch = As<IfStmt>(stmt); branch && branch->return_vars_.empty()) {
       if (const auto resolved = input_.static_branches.find(branch.get());
           resolved != input_.static_branches.end()) {
         if (resolved->second) {
-          Read(branch->then_body_, cursor);
-        } else if (branch->else_body_) {
-          Read(*branch->else_body_, cursor);
+          Read(branch->then_body_->stmts_, cursor);
+        } else if (branch->HasElse()) {
+          Read(branch->else_body_->stmts_, cursor);
         }
         return;
       }
@@ -343,8 +336,8 @@ class Parse {
     if (const auto eval = As<EvalStmt>(stmt)) {
       call = As<Call>(eval->expr_);
     } else if (const auto branch = As<IfStmt>(stmt); branch && branch->return_vars_.empty()) {
-      call = FindSiteCallInStmt(branch->then_body_, sites_);
-      if (!call && branch->else_body_) call = FindSiteCallInStmt(*branch->else_body_, sites_);
+      call = FindSiteCallInStmt(branch->then_body_->stmts_, sites_);
+      if (!call && branch->HasElse()) call = FindSiteCallInStmt(branch->else_body_->stmts_, sites_);
     }
     const auto payload = sites_.find(call.get());
     if (payload != sites_.end()) {
@@ -371,17 +364,17 @@ class Parse {
       if (!branch->return_vars_.empty() &&
           std::none_of(branch->return_vars_.begin(), branch->return_vars_.end(),
                        [](const VarPtr& v) { return static_cast<bool>(As<SyncTokenType>(v->GetType())); }) &&
-          !HasSiteOrWait(branch->then_body_) &&
-          (!branch->else_body_ || !HasSiteOrWait(*branch->else_body_))) {
+          !HasSiteOrWait(branch->then_body_->stmts_) &&
+          (!branch->HasElse() || !HasSiteOrWait(branch->else_body_->stmts_))) {
         CHECK(cursor.pending.empty()) << "Scalar coordinate selection cannot interrupt pending token waits";
         cursor.last.reset();
         return;
       }
       if (!input_.static_branches.empty() && branch->return_vars_.empty()) {
-        const bool then_live = HasSiteOrWait(branch->then_body_);
-        const bool else_live = branch->else_body_ && HasSiteOrWait(*branch->else_body_);
+        const bool then_live = HasSiteOrWait(branch->then_body_->stmts_);
+        const bool else_live = branch->HasElse() && HasSiteOrWait(branch->else_body_->stmts_);
         if (then_live != else_live) {
-          Read(then_live ? branch->then_body_ : *branch->else_body_, cursor);
+          Read(then_live ? branch->then_body_->stmts_ : branch->else_body_->stmts_, cursor);
           return;
         }
         if (!then_live && !else_live) return;
@@ -398,11 +391,11 @@ class Parse {
                                 segment.count);
       CHECK(visits) << "Unsupported token guard: exact visit interval is unavailable";
       if (!branch->return_vars_.empty()) {
-        CHECK(cursor.pending.empty() && branch->return_vars_.size() == 1 && branch->else_body_ &&
+        CHECK(cursor.pending.empty() && branch->return_vars_.size() == 1 && branch->HasElse() &&
               visits->second - visits->first <= 1)
             << "Unavailable token capture control";
         const auto current = TokenYield(branch->then_body_);
-        const auto previous = TokenYield(*branch->else_body_);
+        const auto previous = TokenYield(branch->else_body_);
         CHECK(current && previous && AsVarLike(previous))
             << "Capture must select a current record or its carry";
         auto record = Resolve(current);
@@ -414,8 +407,8 @@ class Parse {
         cursor.last.reset();
         return;
       }
-      CHECK(!branch->else_body_) << "Unsupported conditional token transport";
-      Waits(branch->then_body_, cursor, visits);
+      CHECK(!branch->HasElse()) << "Unsupported conditional token transport";
+      Waits(branch->then_body_->stmts_, cursor, visits);
       return;
     }
     if (auto assign = As<AssignStmt>(stmt)) {
@@ -466,17 +459,16 @@ class Parse {
             << "Structured token carry requires completed entry";
       Cursor body;
       body.loop = region;
-      if (count) Read(loop->body_, body);
+      if (count) Read(loop->body_->stmts_, body);
       CHECK(body.pending.empty()) << "Token wait at loop exit has no direct payload consumer";
-      CHECK(!count || (loop->iter_args_.empty() && (!body.yield || body.yield->value_.empty())) ||
-            (body.yield && body.yield->value_.size() == loop->iter_args_.size()))
+      CHECK(!count || loop->body_->yield_values_.size() == loop->iter_args_.size())
           << "Unavailable unconditional token yield";
       if (count) {
         for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
-          const auto yielded = AsVarLike(body.yield->value_[i]);
+          const auto yielded = AsVarLike(loop->body_->yield_values_[i]);
           const auto captured = yielded ? captures_.find(yielded.get()) : captures_.end();
           if (captured == captures_.end()) {
-            shifts_.emplace(loop->iter_args_[i].get(), std::make_pair(region, body.yield->value_[i]));
+            shifts_.emplace(loop->iter_args_[i].get(), std::make_pair(region, loop->body_->yield_values_[i]));
           } else {
             const auto& capture = captured->second;
             CHECK(capture.previous == loop->iter_args_[i].get() && capture.record.site.first == region)
@@ -498,11 +490,6 @@ class Parse {
           binding = Binding{};
         bindings_.emplace(loop->return_vars_[i].get(), binding);
       }
-      return;
-    }
-    if (auto yield = As<YieldStmt>(stmt)) {
-      CHECK(cursor.loop) << "Token yield outside original loop";
-      cursor.yield = yield;
       return;
     }
     if (As<ReturnStmt>(stmt)) {

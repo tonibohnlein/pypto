@@ -24,7 +24,6 @@
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/core/logging.h"
-#include "src/backend/common/sync_resources.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 
 namespace pypto::ir::sync {

@@ -84,11 +84,11 @@ def walk_stmts(stmt: ir.Stmt):
         for child in stmt.stmts:
             yield from walk_stmts(child)
     elif isinstance(stmt, ir.IfStmt):
-        yield from walk_stmts(stmt.then_body)
-        if stmt.else_body is not None:
-            yield from walk_stmts(stmt.else_body)
+        yield from walk_stmts(stmt.then_body.stmts)
+        if stmt.has_else():
+            yield from walk_stmts(stmt.else_body.stmts)
     elif isinstance(stmt, (ir.ForStmt, ir.WhileStmt)):
-        yield from walk_stmts(stmt.body)
+        yield from walk_stmts(stmt.body.stmts)
 
 
 def walk_exprs(expr: ir.Expr | None):
@@ -334,7 +334,7 @@ def _make_lookahead_tile_body(
     side, ko = ir.Var("side", ir.ScalarType(idx), span), ir.Var("ko", ir.ScalarType(idx), span)
     a_l0, b_l0 = ir.Var("a_l0", left_t, span), ir.Var("b_l0", right_t, span)
 
-    prefetch_body = ir.SeqStmts(
+    prefetch_body = ir.ControlFlowBody(
         [
             ir.AssignStmt(next_slot, ir.FloorMod(next_k, ci(cfg.input_slots), idx, span), span),
             ir.AssignStmt(next_col, ir.Mul(next_k, ci(cfg.k_l1), idx, span), span),
@@ -352,8 +352,8 @@ def _make_lookahead_tile_body(
                 ),
                 span,
             ),
-            ir.YieldStmt([], span),
         ],
+        [],
         span,
     )
     extractions = [
@@ -368,7 +368,7 @@ def _make_lookahead_tile_body(
         ci(loop_kk),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.AssignStmt(side, ir.FloorMod(kk_iv, ci(cfg.operand_slots), idx, span), span),
                 ir.AssignStmt(ko, ir.Mul(kk_iv, ci(cfg.block_k), idx, span), span),
@@ -382,25 +382,25 @@ def _make_lookahead_tile_body(
                         ir.DataType.BOOL,
                         span,
                     ),
-                    ir.SeqStmts(
+                    ir.ControlFlowBody(
                         [
                             ir.EvalStmt(call_op("buffer.matmul", [a_l0, b_l0, acc]), span),
-                            ir.YieldStmt([], span),
                         ],
+                        [],
                         span,
                     ),
-                    ir.SeqStmts(
+                    ir.ControlFlowBody(
                         [
                             ir.EvalStmt(call_op("buffer.matmul_acc", [a_l0, b_l0, acc]), span),
-                            ir.YieldStmt([], span),
                         ],
+                        [],
                         span,
                     ),
                     [],
                     span,
                 ),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -412,16 +412,22 @@ def _make_lookahead_tile_body(
         ci(loop_k),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.AssignStmt(slot, ir.FloorMod(k_iv, ci(cfg.input_slots), idx, span), span),
                 ir.AssignStmt(next_k, ir.Add(k_iv, ci(1), idx, span), span),
-                ir.IfStmt(ir.Lt(next_k, ci(loop_k), ir.DataType.BOOL, span), prefetch_body, None, [], span),
+                ir.IfStmt(
+                    ir.Lt(next_k, ci(loop_k), ir.DataType.BOOL, span),
+                    prefetch_body,
+                    ir.ControlFlowBody(span),
+                    [],
+                    span,
+                ),
                 ir.AssignStmt(a_cur, call_op("buffer.slot", [a_l1_pool, slot], a_mat_t), span),
                 ir.AssignStmt(b_cur, call_op("buffer.slot", [b_l1_pool, slot], b_mat_t), span),
                 kk_loop,
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -532,13 +538,13 @@ def build_tilelang_lookahead_buffer_ir(cfg: LookaheadConfig) -> ir.Program:
             ci(cfg.m // cfg.block_m),
             ci(1),
             [],
-            ir.SeqStmts(
+            ir.ControlFlowBody(
                 [
                     ir.AssignStmt(row_var, ir.Mul(tile_iv, ci(cfg.block_m), idx, span), span),
                     ir.AssignStmt(col_var, ci(0), span),
                     *_make_lookahead_tile_body(cfg, pools, params, (row_var, col_var)),
-                    ir.YieldStmt([], span),
                 ],
+                [],
                 span,
             ),
             [],
@@ -558,7 +564,7 @@ def build_tilelang_lookahead_buffer_ir(cfg: LookaheadConfig) -> ir.Program:
             ci(waves),
             ci(1),
             [],
-            ir.SeqStmts(
+            ir.ControlFlowBody(
                 [
                     ir.AssignStmt(
                         task,
@@ -567,7 +573,7 @@ def build_tilelang_lookahead_buffer_ir(cfg: LookaheadConfig) -> ir.Program:
                     ),
                     ir.IfStmt(
                         ir.Lt(task, ci(total_tiles), ir.DataType.BOOL, span),
-                        ir.SeqStmts(
+                        ir.ControlFlowBody(
                             [
                                 ir.AssignStmt(
                                     row_var,
@@ -584,16 +590,16 @@ def build_tilelang_lookahead_buffer_ir(cfg: LookaheadConfig) -> ir.Program:
                                     span,
                                 ),
                                 *_make_lookahead_tile_body(cfg, pools, params, (row_var, col_var)),
-                                ir.YieldStmt([], span),
                             ],
+                            [],
                             span,
                         ),
-                        None,
+                        ir.ControlFlowBody(span),
                         [],
                         span,
                     ),
-                    ir.YieldStmt([], span),
                 ],
+                [],
                 span,
             ),
             [],

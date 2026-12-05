@@ -65,11 +65,11 @@ def test_qwen_projection_retains_actual_launch_contract(name, blocks):
 
 def loop_inventory(stmt):
     if isinstance(stmt, ir.ForStmt):
-        return [stmt, *loop_inventory(stmt.body)]
+        return [stmt, *loop_inventory(stmt.body.stmts)]
     if isinstance(stmt, ir.SeqStmts):
         return [loop for child in sequence_stmts(stmt) for loop in loop_inventory(child)]
     if isinstance(stmt, ir.IfStmt):
-        return loop_inventory(stmt.then_body) + (loop_inventory(stmt.else_body) if stmt.else_body else [])
+        return loop_inventory(stmt.then_body.stmts) + loop_inventory(stmt.else_body.stmts)
     return []
 
 
@@ -254,7 +254,7 @@ def activation_fixture(offset=3, modulus=8, stop=5, overflow=False, stride=1):
         ir.ConstInt(stop, ir.DataType.INDEX, span),
         ir.ConstInt(modulus, ir.DataType.INDEX, span),
         [],
-        ir.SeqStmts(list(sequence_stmts(original.body)[1:3]), span),
+        ir.ControlFlowBody(list(sequence_stmts(original.body)[1:3]), [], span),
         [],
         span,
     )

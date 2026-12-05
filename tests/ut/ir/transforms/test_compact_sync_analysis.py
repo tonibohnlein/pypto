@@ -108,7 +108,16 @@ def test_unavailable_is_not_absence():
                 [],
                 op.span,
             )
-            return ir.ForStmt(op.loop_var, op.start, op.stop, op.step, [], inner, [], op.span)
+            return ir.ForStmt(
+                op.loop_var,
+                op.start,
+                op.stop,
+                op.step,
+                [],
+                ir.ControlFlowBody([inner], [], op.span),
+                [],
+                op.span,
+            )
 
     with pytest.raises(ValueError, match="Initialization guard must test consecutive first-visit frames"):
         testing.analyze_placed_sync(Nested().visit_function(staged_fixture(2)), True)
@@ -251,7 +260,7 @@ def matrix_overlap_fixture(
         ci(48),
         ci(16),
         [],
-        ir.SeqStmts([ir.EvalStmt(extract, span), ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([ir.EvalStmt(extract, span)], [], span),
         [],
         span,
     )

@@ -612,9 +612,12 @@ class ClosedCommands:
             self.conditional(statement, env)
         elif isinstance(statement, (ir.ForStmt, ir.WhileStmt)):
             self.loop(statement, env)
-        elif isinstance(statement, ir.YieldStmt):
-            self.result_dependencies = tuple(self.dependencies([x]) for x in statement.value)
-            return tuple(value(x, env) for x in statement.value)
+        elif isinstance(statement, ir.ControlFlowBody):
+            early = self.execute(statement.stmts, env)
+            if early is not None:
+                return early
+            self.result_dependencies = tuple(self.dependencies([x]) for x in statement.yield_values)
+            return tuple(value(x, env) for x in statement.yield_values)
         else:
             assert isinstance(statement, ir.ReturnStmt)
             node = ("return", len(self.returns))

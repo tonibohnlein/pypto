@@ -61,7 +61,7 @@ class SourceIndex : public IRVisitor {
   }
   void VisitStmt_(const ForStmtPtr& loop) override {
     loops.push_back(loop);
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
   }
   void VisitStmt_(const EvalStmtPtr& statement) override {
     const auto call = As<Call>(statement->expr_);

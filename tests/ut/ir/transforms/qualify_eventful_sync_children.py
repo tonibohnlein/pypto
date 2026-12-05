@@ -58,11 +58,11 @@ def static_commands(function):
         if isinstance(statement, ir.SeqStmts):
             pending.extend(statement.stmts)
         elif isinstance(statement, ir.ForStmt):
-            pending.append(statement.body)
+            pending.append(statement.body.stmts)
         elif isinstance(statement, ir.IfStmt):
-            pending.append(statement.then_body)
-            if statement.else_body is not None:
-                pending.append(statement.else_body)
+            pending.append(statement.then_body.stmts)
+            if statement.has_else():
+                pending.append(statement.else_body.stmts)
         elif isinstance(statement, ir.EvalStmt) and isinstance(statement.expr, ir.Call):
             name = statement.expr.op.name
             if name == ir.get_op("system.set_flag").name:
@@ -267,7 +267,6 @@ for number in [1, 2, 4, 8]:
     for index in range(1, number):
         coordinate = ir.Var(f"child_{index}", first.loop_var.type, first.span)
         cloned, _ = ir.deep_clone(first.body)
-        statements = list(sequence_stmts(cloned))
         scopes.append(
             ir.ForStmt(
                 coordinate,
@@ -275,7 +274,7 @@ for number in [1, 2, 4, 8]:
                 first.stop,
                 first.step,
                 [],
-                ir.SeqStmts(statements, first.span),
+                cloned,
                 [],
                 first.span,
             )
@@ -285,13 +284,26 @@ for number in [1, 2, 4, 8]:
     assert isinstance(outer, ir.ForStmt)
     scope_statements: list[ir.Stmt] = [scope for scope in scopes]
     body = [
-        ir.IfStmt(member.condition, ir.SeqStmts(scope_statements, first.span), None, [], member.span)
-        if isinstance(member, ir.IfStmt) and member.then_body is first
+        ir.IfStmt(
+            member.condition,
+            ir.ControlFlowBody(scope_statements, [], first.span),
+            ir.ControlFlowBody(member.span),
+            [],
+            member.span,
+        )
+        if isinstance(member, ir.IfStmt) and member.then_body.stmts.stmts == [first]
         else member
-        for member in sequence_stmts(outer.body)
+        for member in sequence_stmts(outer.body.stmts)
     ]
     wrapper = ir.ForStmt(
-        outer.loop_var, outer.start, outer.stop, outer.step, [], ir.SeqStmts(body, outer.span), [], outer.span
+        outer.loop_var,
+        outer.start,
+        outer.stop,
+        outer.step,
+        [],
+        ir.ControlFlowBody(body, [], outer.span),
+        [],
+        outer.span,
     )
     original = clone(original, body=ir.SeqStmts([*root[:-2], wrapper, root[-1]], original.span))
     start = time.perf_counter()

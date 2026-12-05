@@ -116,15 +116,15 @@ def static_control_inventory(function: ir.Function) -> dict[str, Any]:
             pending.extend(reversed(statement.stmts))
         elif isinstance(statement, ir.ForStmt):
             counts[f"for:{statement.kind}"] += 1
-            pending.append(statement.body)
+            pending.append(statement.body.stmts)
         elif isinstance(statement, ir.WhileStmt):
             counts["while"] += 1
-            pending.append(statement.body)
+            pending.append(statement.body.stmts)
         elif isinstance(statement, ir.IfStmt):
             counts["if"] += 1
-            pending.append(statement.then_body)
-            if statement.else_body is not None:
-                pending.append(statement.else_body)
+            pending.append(statement.then_body.stmts)
+            if statement.has_else():
+                pending.append(statement.else_body.stmts)
         elif isinstance(statement, (ir.ScopeStmt, ir.SimtScopeStmt)):
             counts[f"scope:{type(statement).__name__}"] += 1
             pending.append(statement.body)

@@ -83,10 +83,10 @@ inline bool IsFiniteScalarValueRegion(const StmtPtr& stmt, size_t depth = 0) {
     return As<ScalarType>(assign->var_->GetType()) && !As<Call>(assign->value_);
   }
   if (const auto branch = As<IfStmt>(stmt)) {
-    return IsFiniteScalarValueRegion(branch->then_body_, depth + 1) &&
-           IsFiniteScalarValueRegion(branch->else_body_.value_or(nullptr), depth + 1);
+    return IsFiniteScalarValueRegion(branch->then_body_->stmts_, depth + 1) &&
+           IsFiniteScalarValueRegion(branch->else_body_->stmts_, depth + 1);
   }
-  return As<YieldStmt>(stmt) != nullptr;
+  return false;
 }
 
 inline void AssignFiniteScalarResults(const std::vector<VarPtr>& results, const std::vector<ExprPtr>& values,

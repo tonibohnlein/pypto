@@ -218,7 +218,7 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
     }
     ++epoch_;
     bound_cache_.clear();
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     RestoreScalars(checkpoint);
     ++epoch_;
   }
@@ -228,7 +228,7 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
     ++epoch_;
     {
       BufferAccTrimGuardScope constraint(loop->condition_, true, analyzer_, guard_aliases_);
-      VisitStmt(loop->body_);
+      VisitControlFlowBody(loop->body_);
       RestoreScalars(checkpoint);
     }
     ++epoch_;
@@ -238,12 +238,12 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
     // tokens, but cannot replace a Buffer descriptor or its valid extents.
     // Preserve incoming metadata across that scope. Payload arms still use
     // the normal epoch invalidation, including when only one arm mutates.
-    if (IsTokenOnlyBody(branch->then_body_) &&
-        (!branch->else_body_ || IsTokenOnlyBody(*branch->else_body_))) {
+    if (IsTokenOnlyRegion(branch->then_body_) &&
+        (!branch->HasElse() || IsTokenOnlyRegion(branch->else_body_))) {
       return;
     }
     const auto checkpoint = scalar_definitions_.size();
-    if (collect_guards_ && !branch->else_body_ && branch->return_vars_.empty() &&
+    if (collect_guards_ && !branch->HasElse() && branch->return_vars_.empty() &&
         branch->leading_comments_.empty()) {
       auto [entry, inserted] = redundant_guards_.emplace(branch.get(), true);
       if (entry->second) entry->second = ProvesValidityGuard(branch->condition_);
@@ -261,7 +261,7 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
           previous = std::exchange(entry->second, tail->second);
         }
       }
-      VisitStmt(branch->then_body_);
+      VisitControlFlowBody(branch->then_body_);
       if (tail) {
         if (previous) {
           tail_guards_.at(tail->first) = std::move(previous);
@@ -274,16 +274,21 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
     // Neither arm's mutations prove the other's initial metadata. The initial
     // slice conservatively requires fresh setters in that arm when necessary.
     ++epoch_;
-    if (branch->else_body_) {
+    if (branch->HasElse()) {
       bound_cache_.clear();
       BufferAccTrimGuardScope constraint(branch->condition_, false, analyzer_, guard_aliases_);
-      VisitStmt(*branch->else_body_);
+      VisitControlFlowBody(branch->else_body_);
       RestoreScalars(checkpoint);
     }
     ++epoch_;
   }
 
  private:
+  static bool IsTokenOnlyRegion(const ControlFlowBodyPtr& body) {
+    return IsTokenOnlyBody(body->stmts_) &&
+           std::all_of(body->yield_values_.begin(), body->yield_values_.end(),
+                       [](const auto& value) { return As<SyncTokenType>(value->GetType()) != nullptr; });
+  }
   static bool IsTokenOnlyBody(const StmtPtr& statement) {
     if (const auto sequence = As<SeqStmts>(statement)) {
       return std::all_of(sequence->stmts_.begin(), sequence->stmts_.end(), IsTokenOnlyBody);
@@ -300,10 +305,6 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
       const auto call = As<Call>(assignment->value_);
       return AsVarLike(assignment->value_) || IsOp(call, "sync.record") || IsOp(call, "sync.completed") ||
              IsOp(call, "sync.join");
-    }
-    if (const auto yield = As<YieldStmt>(statement)) {
-      return std::all_of(yield->value_.begin(), yield->value_.end(),
-                         [](const auto& value) { return As<SyncTokenType>(value->GetType()) != nullptr; });
     }
     return false;
   }

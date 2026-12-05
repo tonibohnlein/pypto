@@ -50,9 +50,7 @@ def scaling_fixture(size, *, diagonal=False, count=3, offsets=None, read_hole=Fa
         iv = ir.Var("i", ir.ScalarType(index), span)
         loop = [emit("buffer.abs", [buf, buf]) for _ in range(size)]
         body.append(
-            ir.ForStmt(
-                iv, ci(0), ci(count), ci(1), [], ir.SeqStmts([*loop, ir.YieldStmt([], span)], span), [], span
-            )
+            ir.ForStmt(iv, ci(0), ci(count), ci(1), [], ir.ControlFlowBody([*loop], [], span), [], span)
         )
         body.append(emit("buffer.store", [buf, tup([0, 0]), tup([2, 8]), out]))
     body.append(ir.ReturnStmt([out], span))
@@ -142,7 +140,7 @@ def test_interior_crossing_ports_and_empty_middle_region(count):
     assert isinstance(load, ir.Call)
     second_load = ir.EvalStmt(ir.Call(load.op, [*load.args[:-1], other], load.type, span), span)
     loop = body[2]
-    assert isinstance(loop, ir.ForStmt) and isinstance(loop.body, ir.SeqStmts)
+    assert isinstance(loop, ir.ForStmt)
     middle = ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [other, other], ir.VoidType(), span), span)
     loop = ir.ForStmt(
         loop.loop_var,
@@ -150,7 +148,7 @@ def test_interior_crossing_ports_and_empty_middle_region(count):
         loop.stop,
         loop.step,
         [],
-        ir.SeqStmts([loop.body.stmts[0], middle, *loop.body.stmts[1:]], span),
+        loop.body.with_stmts([loop.body.stmts.stmts[0], middle, *loop.body.stmts.stmts[1:]]),
         [],
         span,
     )

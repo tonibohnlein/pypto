@@ -28,6 +28,7 @@
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
@@ -236,15 +237,14 @@ class DrainedEntries final : public SyncStatementMutator {
 
   StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
     const bool incoming = drained_;
-    const auto then_body = VisitStmt(branch->then_body_);
+    const auto then_body = VisitControlFlowBody(branch->then_body_);
     const bool then_drained = std::exchange(drained_, incoming);
-    auto else_body = branch->else_body_;
-    if (else_body) else_body = VisitStmt(*else_body);
+    const auto else_body = VisitControlFlowBody(branch->else_body_);
     drained_ &= then_drained;
     if (then_body == branch->then_body_ && else_body == branch->else_body_) return branch;
     auto result = MutableCopy(branch);
     result->then_body_ = then_body;
-    result->else_body_ = std::move(else_body);
+    result->else_body_ = else_body;
     return result;
   }
 
@@ -283,7 +283,7 @@ class DrainedEntries final : public SyncStatementMutator {
         (!As<ConstInt>(loop->start_) && !AsVarLike(loop->start_))) {
       return loop;
     }
-    auto body = transform_utils::FlattenToStmts(loop->body_);
+    auto body = loop->body_->stmts_->stmts_;
     const auto first = std::find_if(body.begin(), body.end(),
                                     [&](const StmtPtr& statement) { return !IsEntryMetadata(statement); });
     const size_t at = first - body.begin();
@@ -297,8 +297,7 @@ class DrainedEntries final : public SyncStatementMutator {
     const auto& span = body[at]->span_;
     if (!ranges_->IsAtMostOneTrip(original.get())) {
       const auto pair = std::make_shared<SeqStmts>(std::vector<StmtPtr>{body[at], body[at + 1]}, span);
-      body[at] = std::make_shared<IfStmt>(MakeNe(loop->loop_var_, loop->start_, span), pair, std::nullopt,
-                                          std::vector<VarPtr>{}, span);
+      body[at] = MakeResultlessIf(MakeNe(loop->loop_var_, loop->start_, span), pair, std::nullopt, span);
       body.erase(body.begin() + at + 1);
     } else {
       body.erase(body.begin() + at, body.begin() + at + 2);
@@ -310,7 +309,7 @@ class DrainedEntries final : public SyncStatementMutator {
     // reuse route through the omitted pair is already covered by the drain.
     changed_ = true;
     auto result = MutableCopy(loop);
-    result->body_ = std::make_shared<SeqStmts>(std::move(body), loop->body_->span_);
+    result->body_ = loop->body_->WithStmts(std::move(body));
     return result;
   }
 };

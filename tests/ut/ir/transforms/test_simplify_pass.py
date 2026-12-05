@@ -5161,7 +5161,7 @@ def test_cyclic_carry_normalization_preserves_final_value(period, count, initial
     updated = ir.Var("updated", ty, sp)
     result = ir.Var("result", ty, sp)
     update = ir.FloorMod(ir.Add(carry, c(increment), DataType.INDEX, sp), c(period), DataType.INDEX, sp)
-    body = ir.SeqStmts([ir.AssignStmt(updated, update, sp), ir.YieldStmt([updated], sp)], sp)
+    body = ir.ControlFlowBody([ir.AssignStmt(updated, update, sp)], [updated], sp)
     loop = ir.ForStmt(i, c(0), c(count), c(step), [carry], body, [result], sp)
     before = ir.Program(
         [ir.Function("main", [], [ty], ir.SeqStmts([loop, ir.ReturnStmt([result], sp)], sp), sp)],
@@ -5194,7 +5194,7 @@ def test_cyclic_carry_normalization_preserves_final_value(period, count, initial
                         return answer
             elif isinstance(stmt, ir.AssignStmt):
                 values[stmt.var.name_hint] = expr(stmt.value)
-            elif isinstance(stmt, (ir.ReturnStmt, ir.YieldStmt)):
+            elif isinstance(stmt, ir.ReturnStmt):
                 return [expr(x) for x in stmt.value]
             elif isinstance(stmt, ir.ForStmt):
                 carried = [expr(x.initValue) for x in stmt.iter_args]
@@ -5202,8 +5202,8 @@ def test_cyclic_carry_normalization_preserves_final_value(period, count, initial
                     values[stmt.loop_var.name_hint] = iteration
                     for arg, value in zip(stmt.iter_args, carried):
                         values[arg.name_hint] = value
-                    carried = run(stmt.body)
-                    assert carried is not None, "Counted-loop fixture must yield its carried values"
+                    run(stmt.body.stmts)
+                    carried = [expr(value) for value in stmt.body.yield_values]
                 for var, value in zip(stmt.return_vars, carried):
                     values[var.name_hint] = value
             else:

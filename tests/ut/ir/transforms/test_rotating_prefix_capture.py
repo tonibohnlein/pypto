@@ -178,7 +178,7 @@ class RewriteControl(ir.IRMutator):
             op.stop,
             op.step,
             op.iter_args,
-            self.visit_stmt(op.body),
+            self.visit_control_flow_body(op.body),
             op.return_vars,
             op.span,
         )
@@ -186,8 +186,8 @@ class RewriteControl(ir.IRMutator):
     def visit_if_stmt(self, op):
         return ir.IfStmt(
             op.condition,
-            self.visit_stmt(op.then_body),
-            self.visit_stmt(op.else_body) if op.else_body is not None else None,
+            self.visit_control_flow_body(op.then_body),
+            self.visit_control_flow_body(op.else_body),
             op.return_vars,
             op.span,
         )
@@ -224,7 +224,15 @@ class RepeatReader(RewriteControl):
             assert self.phase is not None
             skip = ir.ConstInt(self.skip_phase, ir.DataType.INDEX, stmt.span)
             guard = ir.Ne(self.phase, skip, ir.DataType.BOOL, stmt.span)
-            repeats = [ir.IfStmt(guard, ir.SeqStmts(repeats, stmt.span), None, [], stmt.span)]
+            repeats = [
+                ir.IfStmt(
+                    guard,
+                    ir.ControlFlowBody(repeats, [], stmt.span),
+                    ir.ControlFlowBody(stmt.span),
+                    [],
+                    stmt.span,
+                )
+            ]
         return ir.SeqStmts([stmt, *repeats], stmt.span)
 
 
@@ -337,7 +345,7 @@ class ChangeCarryWait(RewriteControl):
         self.changed = False
 
     def visit_if_stmt(self, op):
-        body = op.then_body
+        body = op.then_body.stmts
         if isinstance(body, ir.SeqStmts) and len(body.stmts) == 1:
             body = body.stmts[0]
         if self.changed or not isinstance(body, ir.EvalStmt):
@@ -361,7 +369,9 @@ class ChangeCarryWait(RewriteControl):
         if not self.duplicate:
             return ir.SeqStmts([], op.span)
         waits = ir.SeqStmts([body, ir.EvalStmt(call, body.span)], op.span)
-        return ir.IfStmt(op.condition, waits, op.else_body, op.return_vars, op.span)
+        return ir.IfStmt(
+            op.condition, ir.ControlFlowBody([waits], [], op.span), op.else_body, op.return_vars, op.span
+        )
 
 
 def test_carry_fanout_is_refused_and_missing_wait_breaks_raw_order():
@@ -481,14 +491,16 @@ def test_optional_reader_arm_keeps_the_conservative_service():
         changed = False
 
         def visit_if_stmt(self, op):
-            if op.else_body is not None and any(
+            if op.has_else() and any(
                 isinstance(stmt, ir.EvalStmt)
                 and isinstance(stmt.expr, ir.Call)
                 and stmt.expr.op.name == opname("buffer.matmul_acc")
-                for stmt in walk_stmts(op.else_body)
+                for stmt in walk_stmts(op.else_body.stmts)
             ):
                 self.changed = True
-                return ir.IfStmt(op.condition, op.then_body, None, op.return_vars, op.span)
+                return ir.IfStmt(
+                    op.condition, op.then_body, ir.ControlFlowBody(op.span), op.return_vars, op.span
+                )
             return super().visit_if_stmt(op)
 
     program, options = _capture_cube(fragments=4)
@@ -528,10 +540,19 @@ def _vector_streams(count):
         return ir.EvalStmt(call(name, operands, ir.VoidType()), span)
 
     def body(*statements):
-        return ir.SeqStmts([*statements, ir.YieldStmt([], span)], span)
+        return ir.SeqStmts([*statements], span)
 
     def repeat(iv, trips, *statements):
-        return ir.ForStmt(iv, number(0), number(trips), number(1), [], body(*statements), [], span)
+        return ir.ForStmt(
+            iv,
+            number(0),
+            number(trips),
+            number(1),
+            [],
+            ir.ControlFlowBody([body(*statements)], [], span),
+            [],
+            span,
+        )
 
     def slots(prefix, coordinate):
         variables = [ir.Var(f"{prefix}{i}", local, span) for i in range(count)]
@@ -569,8 +590,8 @@ def _vector_streams(count):
     advance = ir.AssignStmt(following, ir.Add(visit, number(1), index, span), span)
     prefetch = ir.IfStmt(
         ir.Lt(following, number(3), ir.DataType.BOOL, span),
-        body(*next_defs, *loads(next_buffers, following)),
-        None,
+        ir.ControlFlowBody([body(*next_defs, *loads(next_buffers, following))], [], span),
+        ir.ControlFlowBody(span),
         [],
         span,
     )
@@ -637,9 +658,10 @@ class ChangePublication(RewriteControl):
         if self.change == "last-visit-publish":
             return ir.IfStmt(ir.ConstBool(True, op.span), op.then_body, op.else_body, op.return_vars, op.span)
         if self.change == "empty-prefetch":
-            return ir.IfStmt(op.condition, ir.SeqStmts([], op.span), op.else_body, op.return_vars, op.span)
-        assert isinstance(op.then_body, ir.SeqStmts)
-        body = list(op.then_body.stmts)
+            # Leave a type-correct completed token in each lane while removing the prefetch.
+            completed, _ = core_ir.deep_clone(op.else_body)
+            return ir.IfStmt(op.condition, completed, op.else_body, op.return_vars, op.span)
+        body = list(op.then_body.stmts.stmts)
         reverse_wait = next(
             i
             for i, stmt in enumerate(body)
@@ -651,7 +673,7 @@ class ChangePublication(RewriteControl):
         del body[reverse_wait - 1 : reverse_wait + 1]
         return ir.IfStmt(
             op.condition,
-            ir.SeqStmts(body, op.span),
+            op.then_body.with_stmts(body),
             op.else_body,
             op.return_vars,
             op.span,

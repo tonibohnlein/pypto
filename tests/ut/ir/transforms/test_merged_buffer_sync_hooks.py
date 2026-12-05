@@ -212,7 +212,7 @@ def _wrap_inner_loop_in_while(function: ir.Function) -> tuple[ir.Function, ir.Fo
     cond = ir.Lt(counter, limit, ir.DataType.BOOL, span)
     next_counter = ir.Add(counter, ir.ConstInt(1, index, span), index, span)
     while_stmt = ir.WhileStmt(
-        cond, [counter], ir.SeqStmts([inner, ir.YieldStmt([next_counter], span)], span), [final_counter], span
+        cond, [counter], ir.ControlFlowBody([inner], [next_counter], span), [final_counter], span
     )
     new_body = ir.SeqStmts([*stmts[:for_idx], while_stmt, *stmts[for_idx + 1 :]], span)
     wrapped = ir.Function(

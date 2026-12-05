@@ -76,28 +76,11 @@ def test_logical_constant_construction_through_large_trip_counts():
     assert all(s == signatures[0] for s in signatures)
 
 
-def test_optional_original_empty_yield():
-    class RemoveYield(ir.IRMutator):
-        removed = 0
-
-        def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            body = [s for s in op.body.stmts if not isinstance(s, ir.YieldStmt)]
-            self.removed += len(op.body.stmts) - len(body)
-            return ir.ForStmt(
-                op.loop_var,
-                op.start,
-                op.stop,
-                op.step,
-                op.iter_args,
-                ir.SeqStmts(body, op.span),
-                op.return_vars,
-                op.span,
-            )
-
-    mutation = RemoveYield()
-    function = mutation.visit_function(staged_fixture(3, visits=2))
-    assert mutation.removed == 2
+def test_resultless_original_loops():
+    function = staged_fixture(3, visits=2)
+    loops = [stmt for stmt in function.body.stmts if isinstance(stmt, ir.ForStmt)]
+    assert len(loops) == 2
+    assert all(not loop.body.yield_values for loop in loops)
     check(function)
 
 
@@ -168,10 +151,11 @@ def test_oracle_rejects_missing_wait():
 
 def test_oracle_rejects_wrong_carried_source():
     class WrongSource(ir.IRMutator):
-        def visit_yield_stmt(self, op):
-            if len(op.value) > 1:
-                return ir.YieldStmt([op.value[1], *op.value[1:]], op.span)
-            return op
+        def visit_control_flow_body(self, op):
+            body = super().visit_control_flow_body(op)
+            if len(body.yield_values) > 1:
+                return body.with_yield_values([body.yield_values[1], *body.yield_values[1:]])
+            return body
 
     function = staged_fixture(3, visits=2)
     emitted = testing.analyze_placed_sync(function, True).realize()["function"]
@@ -184,8 +168,7 @@ def test_oracle_rejects_late_record():
         changed = False
 
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            statements = list(op.body.stmts)
+            statements = list(op.body.stmts.stmts)
             for i, s in enumerate(statements[:-1]):
                 following = statements[i + 1]
                 if (
@@ -205,7 +188,7 @@ def test_oracle_rejects_late_record():
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(statements, op.span),
+                op.body.with_stmts(statements),
                 op.return_vars,
                 op.span,
             )
@@ -243,15 +226,14 @@ def test_shared_affine_dag_name_collection_is_linear():
 def test_realization_refusal_retains_mathematics():
     class SharedCall(ir.IRMutator):
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            body = [op.body.stmts[0], *op.body.stmts]
+            body = [op.body.stmts.stmts[0], *op.body.stmts.stmts]
             return ir.ForStmt(
                 op.loop_var,
                 op.start,
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(body, op.span),
+                op.body.with_stmts(body),
                 op.return_vars,
                 op.span,
             )

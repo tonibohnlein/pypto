@@ -66,7 +66,7 @@ class CallerFixture:
             self.ci(stop),
             self.ci(1),
             [],
-            ir.SeqStmts([*statements, ir.YieldStmt([], SPAN)], SPAN),
+            ir.ControlFlowBody(statements, [], SPAN),
             [],
             SPAN,
         )
@@ -104,7 +104,13 @@ def test_original_definition_relations_reach_call_and_submit(submit):
 def test_original_comparison_scopes_and_false_arm_restore(dtype):
     f = CallerFixture(dtype)
     condition = ir.Lt(f.iv, f.ci(2), ir.DataType.BOOL, SPAN)
-    branch = ir.IfStmt(condition, f.call("then_arm", f.iv), f.call("else_arm", f.iv), [], SPAN)
+    branch = ir.IfStmt(
+        condition,
+        ir.ControlFlowBody([f.call("then_arm", f.iv)], [], SPAN),
+        ir.ControlFlowBody([f.call("else_arm", f.iv)], [], SPAN),
+        [],
+        SPAN,
+    )
     program = f.program([branch, f.call("after_join", f.iv)])
     assert _bounds(program, "then_arm") == {0: (0, 1)}
     assert _bounds(program, "else_arm") == {0: (2, 3)}
@@ -116,23 +122,24 @@ def test_branch_local_definition_and_nested_constraint_do_not_escape():
     local = f.var("local")
     inner = ir.IfStmt(
         ir.Ge(f.iv, f.ci(1), ir.DataType.BOOL, SPAN),
-        f.call("nested", f.iv),
-        None,
+        ir.ControlFlowBody([f.call("nested", f.iv)], [], SPAN),
+        ir.ControlFlowBody(SPAN),
         [],
         SPAN,
     )
     branch = ir.IfStmt(
         ir.Lt(f.iv, f.ci(2), ir.DataType.BOOL, SPAN),
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.AssignStmt(local, f.binary(ir.Add, f.iv, f.ci(10)), SPAN),
                 f.call("local", local),
                 inner,
                 f.call("after_inner", f.iv),
             ],
+            [],
             SPAN,
         ),
-        f.call("sibling", f.iv),
+        ir.ControlFlowBody([f.call("sibling", f.iv)], [], SPAN),
         [],
         SPAN,
     )
@@ -184,15 +191,16 @@ def test_later_branch_cannot_legitimize_an_earlier_overflowing_definition():
         ir.AssignStmt(bad, f.binary(ir.Add, f.iv, f.ci(127)), SPAN),
         ir.IfStmt(
             condition,
-            ir.SeqStmts(
+            ir.ControlFlowBody(
                 [
                     f.call("unproved", f.binary(ir.Sub, bad, bad)),
                     ir.AssignStmt(good, f.binary(ir.Add, f.iv, f.ci(127)), SPAN),
                     f.call("proved", f.binary(ir.Sub, good, good)),
                 ],
+                [],
                 SPAN,
             ),
-            None,
+            ir.ControlFlowBody(SPAN),
             [],
             SPAN,
         ),
@@ -265,8 +273,8 @@ def test_unknown_predicate_does_not_create_caller_assumptions():
     f = CallerFixture()
     branch = ir.IfStmt(
         ir.Lt(f.external, f.ci(2), ir.DataType.BOOL, SPAN),
-        f.call("child", f.external),
-        None,
+        ir.ControlFlowBody([f.call("child", f.external)], [], SPAN),
+        ir.ControlFlowBody(SPAN),
         [],
         SPAN,
     )
@@ -292,15 +300,15 @@ def test_correlated_caller_offset_reaches_real_dma_sync_consumer():
         ci(4),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.AssignStmt(shifted, ir.Add(iv, ci(16), dtype, SPAN), SPAN),
                 ir.EvalStmt(
                     ir.Call(ir.GlobalVar(function.name), [source, offset, output, rows], tensor_type, SPAN),
                     SPAN,
                 ),
-                ir.YieldStmt([], SPAN),
             ],
+            [],
             SPAN,
         ),
         [],
@@ -324,13 +332,7 @@ def test_while_carried_and_phi_values_remain_unproved():
     loop = ir.WhileStmt(
         ir.Lt(carried, f.ci(3), ir.DataType.BOOL, SPAN),
         [carried],
-        ir.SeqStmts(
-            [
-                f.call("carried_child", carried),
-                ir.YieldStmt([f.binary(ir.Add, carried, f.ci(1))], SPAN),
-            ],
-            SPAN,
-        ),
+        ir.ControlFlowBody([f.call("carried_child", carried)], [f.binary(ir.Add, carried, f.ci(1))], SPAN),
         [final],
         SPAN,
     )

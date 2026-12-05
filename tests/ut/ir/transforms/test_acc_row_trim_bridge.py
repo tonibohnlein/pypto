@@ -448,7 +448,7 @@ def test_metadata_observers_and_runtime_alias_carries_refuse_transactionally(kin
                     one,
                     one,
                     [carried],
-                    ir.YieldStmt([carried], span),
+                    ir.ControlFlowBody([], [carried], span),
                     [result],
                     span,
                 )
@@ -588,11 +588,11 @@ def contains_runtime_acc_store(body):
         if isinstance(op, ir.SeqStmts):
             pending.extend(op.stmts)
         elif isinstance(op, ir.IfStmt):
-            pending.append(op.then_body)
-            if op.else_body is not None:
-                pending.append(op.else_body)
+            pending.append(op.then_body.stmts)
+            if op.has_else():
+                pending.append(op.else_body.stmts)
         elif isinstance(op, (ir.ForStmt, ir.WhileStmt)):
-            pending.append(op.body)
+            pending.append(op.body.stmts)
     return False
 
 
@@ -636,9 +636,9 @@ def test_direct_buffer_runtime_alias_requires_complete_store_contract(kind):
             return super().visit_call(op)
 
         def visit_if_stmt(self, op):
-            if kind == "unguarded" and contains_runtime_acc_store(op.then_body):
+            if kind == "unguarded" and contains_runtime_acc_store(op.then_body.stmts):
                 self.changed = True
-                return self.visit_stmt(op.then_body)
+                return self.visit_stmt(op.then_body.stmts)
             return super().visit_if_stmt(op)
 
     mutation = BreakContract()

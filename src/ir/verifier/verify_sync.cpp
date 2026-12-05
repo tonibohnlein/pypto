@@ -196,8 +196,8 @@ class LogicalSyncChecker : public IRVisitor {
     VisitExpr(statement->condition_);
     RejectConditionToken(statement->condition_);
     VisitBranch(statement->then_body_, statement->return_vars_);
-    if (statement->else_body_) {
-      VisitBranch(*statement->else_body_, statement->return_vars_);
+    if (statement->HasElse()) {
+      VisitBranch(statement->else_body_, statement->return_vars_);
     } else if (AnyToken(statement->return_vars_)) {
       Error("IfStmt with SyncToken results requires both branches and matching terminal yields",
             statement->span_);
@@ -219,28 +219,6 @@ class LogicalSyncChecker : public IRVisitor {
 
   void VisitStmt_(const WhileStmtPtr& statement) override {
     VisitLoop(statement->iter_args_, statement->return_vars_, statement->body_, statement->condition_);
-  }
-
-  void VisitStmt_(const YieldStmtPtr& statement) override {
-    bool token_yield = false;
-    for (const auto& value : statement->value_) {
-      token_yield = token_yield || ContainsToken(value->GetType());
-      VisitExpr(value);
-    }
-    if (!token_yield && !AnyToken(yield_results_)) return;
-    if (statement.get() != terminal_yield_) {
-      Error("SyncToken must be yielded at the terminal position of its owning If/For/While region",
-            statement->span_);
-      return;
-    }
-    if (statement->value_.size() != yield_results_.size()) {
-      Error("SyncToken control-flow yield/result count mismatch", statement->span_);
-      return;
-    }
-    for (size_t index = 0; index < statement->value_.size(); ++index) {
-      CheckMatchingTypes(statement->value_[index]->GetType(), yield_results_[index]->GetType(),
-                         statement->span_);
-    }
   }
 
   void VisitStmt_(const RegScopeStmtPtr& statement) override {
@@ -559,35 +537,28 @@ class LogicalSyncChecker : public IRVisitor {
                        [this](const auto& variable) { return ContainsToken(variable->GetType()); });
   }
 
-  /// Find the region terminator by following only trailing SeqStmts edges.
-  static YieldStmtPtr LastYield(StmtPtr body) {
-    while (auto sequence = As<SeqStmts>(body)) {
-      if (sequence->stmts_.empty()) return nullptr;
-      body = sequence->stmts_.back();
-    }
-    return As<YieldStmt>(body);
-  }
-
-  /// Visit one region with isolated definitions and an explicit terminal-yield contract.
-  void VisitBranch(const StmtPtr& body, const std::vector<VarPtr>& results) {
+  /// Region result operands use definitions that are live at the end of the region.
+  void VisitBranch(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& results) {
     const auto checkpoint = introduced_.size();
-    const auto previous_yield = terminal_yield_;
-    auto previous_results = std::move(yield_results_);
-    auto terminal = LastYield(body);
-    terminal_yield_ = terminal.get();
-    yield_results_ = results;
-    if (AnyToken(results) && !terminal) {
-      Error("SyncToken control-flow results require a terminal YieldStmt", body->span_);
+    VisitStmt(body->stmts_);
+    ++position_;
+    for (const auto& value : body->yield_values_) VisitExpr(value);
+    if (AnyToken(results) || AnyToken(body->yield_values_)) {
+      if (results.size() != body->yield_values_.size()) {
+        Error("SyncToken control-flow yield/result count mismatch", body->yield_span_);
+      } else {
+        for (size_t i = 0; i < results.size(); ++i) {
+          CheckMatchingTypes(body->yield_values_[i]->GetType(), results[i]->GetType(), body->yield_span_);
+        }
+      }
     }
-    VisitStmt(body);
     Restore(checkpoint);
-    terminal_yield_ = previous_yield;
-    yield_results_ = std::move(previous_results);
   }
 
   /// Validate initial/carry/result types before entering a loop's strict lexical scope.
   void VisitLoop(const std::vector<IterArgPtr>& arguments, const std::vector<VarPtr>& results,
-                 const StmtPtr& body, const ExprPtr& condition, const VarPtr& induction = nullptr) {
+                 const ControlFlowBodyPtr& body, const ExprPtr& condition,
+                 const VarPtr& induction = nullptr) {
     for (const auto& argument : arguments) {
       VisitExpr(argument->initValue_);
       CheckMatchingTypes(argument->GetType(), argument->initValue_->GetType(), argument->span_);
@@ -650,8 +621,6 @@ class LogicalSyncChecker : public IRVisitor {
   std::unordered_map<const Type*, size_t> token_shapes_;
   std::map<std::vector<size_t>, size_t> interned_shapes_;
   std::vector<const Var*> introduced_;
-  std::vector<VarPtr> yield_results_;
-  const YieldStmt* terminal_yield_ = nullptr;
   const Call* assignment_root_ = nullptr;
   const Call* evaluation_root_ = nullptr;
   IRNodePtr nonlocal_invocation_;

@@ -26,6 +26,8 @@
 
 #include "memory_reuse/internal.h"
 #include "memory_reuse/storage.h"
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
@@ -86,8 +88,9 @@ namespace {
 class BufferKernelSupport : public IRVisitor {
  public:
   explicit BufferKernelSupport(const FunctionPtr& function, const BufferAccTrimAnalysis& acc_trims,
-                               const std::vector<int>& positive_formals)
-      : acc_trims_(acc_trims),
+                               const std::vector<int>& positive_formals, const backend::Backend* target)
+      : target_(target),
+        acc_trims_(acc_trims),
         function_(function),
         core_(function->func_type_),
         body_(function->body_),
@@ -311,7 +314,7 @@ class BufferKernelSupport : public IRVisitor {
     const auto call = assign ? As<Call>(assign->value_) : nullptr;
     auto context = admission.At(call ? static_cast<const IRNode*>(call.get()) : stmt.get());
     if (!As<SeqStmts>(stmt) && !As<AssignStmt>(stmt) && !As<EvalStmt>(stmt) && !As<ReturnStmt>(stmt) &&
-        !As<IfStmt>(stmt) && !As<ForStmt>(stmt) && !As<WhileStmt>(stmt) && !As<YieldStmt>(stmt)) {
+        !As<IfStmt>(stmt) && !As<ForStmt>(stmt) && !As<WhileStmt>(stmt)) {
       admission.Require(false, BufferAdmissionProperty::StatementForm);
       return;
     }
@@ -498,7 +501,7 @@ class BufferKernelSupport : public IRVisitor {
     Region then_region(branch->return_vars_);
     CheckRegion(branch->then_body_, then_region);
     Region else_region(branch->return_vars_);
-    if (branch->else_body_) CheckRegion(*branch->else_body_, else_region);
+    if (branch->HasElse()) CheckRegion(branch->else_body_, else_region);
     for (size_t i = 0; admission.supported() && i < branch->return_vars_.size(); ++i) {
       const auto& result = branch->return_vars_[i];
       CheckRegionType(result->GetType());
@@ -513,21 +516,23 @@ class BufferKernelSupport : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const YieldStmtPtr& yield) override {
-    if (!region_ || yield->value_.size() != region_->results.size()) {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& yield) override {
+    VisitStmt(yield->stmts_);
+    if (yield->yield_values_.empty()) return;
+    if (!region_ || yield->yield_values_.size() != region_->results.size()) {
       admission.Require(false, BufferAdmissionProperty::OperationRecipe);
       return;
     }
     region_->yielded = true;
-    for (size_t i = 0; admission.supported() && i < yield->value_.size(); ++i) {
+    for (size_t i = 0; admission.supported() && i < yield->yield_values_.size(); ++i) {
       CheckRegionType(region_->results[i]->GetType());
       VisitExpr(yield->yield_values_[i]);
       CheckRegionValid(yield->yield_values_[i]->GetType(), region_->results[i]->GetType());
       // A region result cannot export a branch-local window handle. Window
       // carries require scalar metadata and explicit reconstruction first.
-      admission.Require(!views_.IsWindow(yield->value_[i]), BufferAdmissionProperty::OperationRecipe);
+      admission.Require(!views_.IsWindow(yield->yield_values_[i]), BufferAdmissionProperty::OperationRecipe);
       if (NeedsStableAlias(region_->results[i]->GetType())) {
-        region_->aliases[i] = StableAlias(yield->value_[i]);
+        region_->aliases[i] = StableAlias(yield->yield_values_[i]);
         admission.Require(region_->aliases[i] != nullptr, BufferAdmissionProperty::OperationRecipe);
       }
     }
@@ -582,7 +587,7 @@ class BufferKernelSupport : public IRVisitor {
       }
     }
     // Selection must reject metadata that the final lowering cannot carry.
-    if (!StripAttr(call->attrs_, kPipelineMembershipAttr).empty()) {
+    if (!StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr).empty()) {
       admission.Require(false, BufferAdmissionProperty::OperationRecipe);
       return;
     }
@@ -716,11 +721,8 @@ class BufferKernelSupport : public IRVisitor {
                         BufferAdmissionProperty::OperationRecipe);
       if (admission.supported()) CheckTransferParameter(call, 0, /*load=*/true);
     } else if (IsOp(call, "tile.read") || IsOp(call, "tile.write")) {
-      const auto* context = PassContext::Current();
-      const bool scalar_target =
-          backend::BackendConfig::IsConfigured() &&
-          (context ? context->GetBackendHandler() : backend::GetBackend()->GetHandler())
-                  ->GetPtoTargetArch() == "a2a3";
+      const auto* spec = target_ ? target_->GetExtension<backend::AscendTargetSpec>() : nullptr;
+      const bool scalar_target = spec && spec->toolchain.pto_target_arch == "a2a3";
       admission.Require(core_ == FunctionType::AIV && scalar_target &&
                             backend::SupportsLogicalBufferScalar(call) &&
                             (!IsOp(call, "tile.read") || scalar_definition_ == call.get()) &&
@@ -1022,9 +1024,7 @@ class BufferKernelSupport : public IRVisitor {
     const auto capacity = allocation_capacities_.find(memory->base_.get());
     const auto bytes = TileBytes(tile);
     const auto origin = FixedMultiBufferBase(memory);
-    const auto* context = PassContext::Current();
-    const auto* target = context ? context->GetBackend() : backend::GetBackend();
-    const auto alignment = target->GetMemAlignment(*space);
+    const auto alignment = target_ ? target_->GetMemAlignment(*space) : 0;
     if (!bytes || !origin || *origin != 0 || !alignment || *bytes % alignment != 0 ||
         memory->size_ != *bytes || capacity == allocation_capacities_.end() ||
         capacity->second / memory->slot_count_ != *bytes || capacity->second % memory->slot_count_ != 0) {
@@ -1151,13 +1151,16 @@ class BufferKernelSupport : public IRVisitor {
         }
         return;
       }
-      admission.Require(source->GetMemorySpace() == MemorySpace::Mat &&
+      admission.Require(!GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
+                            !GetKwargOr<bool>(call->kwargs_, "pre_relu", false) &&
+                            source->GetMemorySpace() == MemorySpace::Mat &&
                             (destination->GetMemorySpace() == MemorySpace::Left ||
                              destination->GetMemorySpace() == MemorySpace::Right) &&
                             source->dtype_ == destination->dtype_,
                         BufferAdmissionProperty::MatrixRecipe);
       if (IsOp(call, "tile.move")) {
-        admission.Require(SameShape(source->shape_, destination->shape_) &&
+        admission.Require(call->args_.size() == 1 && GetIntKwarg(call->kwargs_, "st_phase", 0) == 0 &&
+                              SameShape(source->shape_, destination->shape_) &&
                               SameShape(ValidShape(source), ValidShape(destination)),
                           BufferAdmissionProperty::MatrixRecipe);
       } else {
@@ -1263,6 +1266,7 @@ class BufferKernelSupport : public IRVisitor {
     return memory_reuse::SamePhysicalWindow(planned(left, a), planned(right, b));
   }
 
+  const backend::Backend* target_;
   const BufferAccTrimAnalysis& acc_trims_;
   const FunctionPtr& function_;
   std::optional<BufferRuntimeValidAnalysis> logical_validity_;
@@ -1282,7 +1286,7 @@ class BufferKernelSupport : public IRVisitor {
   void CheckRegion(const ControlFlowBodyPtr& body, Region& region) {
     auto* outer = region_;
     region_ = &region;
-    VisitStmt(body);
+    VisitControlFlowBody(body);
     admission.Require(region.results.empty() || region.yielded, BufferAdmissionProperty::RegionYield);
     region_ = outer;
   }
@@ -1422,10 +1426,12 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& original, bool device_helper
     return original;
   }
   const auto* context = PassContext::Current();
+  const auto* target =
+      context ? context->TryGetBackend()
+              : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  const auto* spec = target ? target->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
   auto function = original;
-  if (!device_helper && (!context || context->GetEnableBufferIR()) &&
-      backend::BackendConfig::IsConfigured() &&
-      backend::BackendConfig::GetBackend()->GetHandler()->GetPtoTargetArch() == "a2a3") {
+  if (!device_helper && (!context || context->GetEnableBufferIR()) && spec && spec->supports_selection) {
     // Value-definedness and observable-use evidence qualify an explicit Tile
     // candidate; they do not weaken whole-function recipe/storage admission.
     // In particular, no normalized metadata escapes on the Functional route.
@@ -1451,14 +1457,13 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& original, bool device_helper
       positive_formals.push_back(static_cast<int>(index));
     }
   }
-  BufferKernelSupport support(function, acc_trims, positive_formals);
+  BufferKernelSupport support(function, acc_trims, positive_formals, target);
   auto function_context = support.admission.At(function.get());
   support.admission.Require(!device_helper, BufferAdmissionProperty::DeviceHelper);
   support.admission.Require(!context || context->GetEnableBufferIR(), BufferAdmissionProperty::Disabled);
-  support.admission.Require(backend::BackendConfig::IsConfigured(), BufferAdmissionProperty::Backend);
+  support.admission.Require(target != nullptr, BufferAdmissionProperty::Backend);
   if (support.admission.supported()) {
-    const auto arch = backend::BackendConfig::GetBackend()->GetHandler()->GetPtoTargetArch();
-    support.admission.Require(arch == "a2a3", BufferAdmissionProperty::Target);
+    support.admission.Require(spec && spec->supports_selection, BufferAdmissionProperty::Target);
   }
   for (const auto& param : function->params_) {
     auto parameter_context = support.admission.At(param.get());

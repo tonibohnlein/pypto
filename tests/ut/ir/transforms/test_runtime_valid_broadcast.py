@@ -221,7 +221,7 @@ def test_transfer_guard_requires_positivity_at_every_use(kind, transfers, guards
         # A shared Call identity requires a witness at every occurrence.
         outside = transfer if kind == "shared" else call("buffer.load", transfer.args, ir.VoidType())
         tail[:0] = [setter, ir.EvalStmt(outside, SPAN)]
-    guarded = ir.IfStmt(condition, ir.SeqStmts(arm, SPAN), None, [], SPAN)
+    guarded = ir.IfStmt(condition, ir.ControlFlowBody(arm, [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN)
     body = ir.SeqStmts([allocation, guarded, *tail], SPAN)
     function = ir.Function(
         "transfer",
@@ -242,7 +242,9 @@ def test_transfer_guard_requires_positivity_at_every_use(kind, transfers, guards
             carrier, call("buffer.alloc", [ir.MakeTuple([], SPAN), ci(512)], carrier_type), SPAN
         )
         broadcast = ir.EvalStmt(call("buffer.col_expand_mul", [tile, carrier, tile], ir.VoidType()), SPAN)
-        unguarded = ir.IfStmt(condition, ir.SeqStmts([*arm, broadcast], SPAN), None, [], SPAN)
+        unguarded = ir.IfStmt(
+            condition, ir.ControlFlowBody([*arm, broadcast], [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN
+        )
         body = ir.SeqStmts([allocation, carrier_alloc, unguarded, *tail], SPAN)
         function = ir.Function(
             "transfer",
@@ -352,18 +354,20 @@ def metadata_fixture(kind="matched"):
         positive = ir.Gt(ir.Add(r1, ci(1), ir.DataType.INDEX, span), ci(1), ir.DataType.BOOL, span)
     if kind == "guarded_equal":
         positive = ir.And(positive, ir.Eq(r1, r2, ir.DataType.BOOL, span), ir.DataType.BOOL, span)
-    body = ir.IfStmt(positive, native, None, [], span)
+    body = ir.IfStmt(positive, ir.ControlFlowBody([native], [], span), ir.ControlFlowBody(span), [], span)
     if kind == "unchecked_arithmetic_else":
-        body = ir.IfStmt(positive, ir.SeqStmts([], span), ir.SeqStmts([*setters, native], span), [], span)
+        body = ir.IfStmt(
+            positive, ir.ControlFlowBody(span), ir.ControlFlowBody([*setters, native], [], span), [], span
+        )
     if kind == "unguarded":
         body = native
     if kind == "join":
-        setters = [ir.IfStmt(positive, ir.SeqStmts(setters, span), None, [], span)]
+        setters = [
+            ir.IfStmt(positive, ir.ControlFlowBody(setters, [], span), ir.ControlFlowBody(span), [], span)
+        ]
     if kind == "reset":
         iv = ir.Var("i", ir.ScalarType(ir.DataType.INDEX), span)
-        body = ir.ForStmt(
-            iv, ci(0), ci(2), ci(1), [], ir.SeqStmts([body, ir.YieldStmt([], span)], span), [], span
-        )
+        body = ir.ForStmt(iv, ci(0), ci(2), ci(1), [], ir.ControlFlowBody([body], [], span), [], span)
     return ir.Function(
         "metadata",
         [r1, r2],

@@ -320,17 +320,17 @@ class RegionOriginalCuts final : public IRVisitor {
     qualified &= parents.emplace(loop.get(), parent_).second;
     const auto saved = parent_;
     parent_ = loop.get();
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     parent_ = saved;
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {
     const auto parent = guard_;
     guard_ = std::make_shared<RegionGuard>(RegionGuard{parent, branch->condition_, true});
-    VisitStmt(branch->then_body_);
-    if (branch->else_body_) {
+    VisitControlFlowBody(branch->then_body_);
+    if (branch->HasElse()) {
       guard_ = std::make_shared<RegionGuard>(RegionGuard{parent, branch->condition_, false});
-      VisitStmt(*branch->else_body_);
+      VisitControlFlowBody(branch->else_body_);
     }
     guard_ = parent;
   }
@@ -1102,6 +1102,20 @@ class StructuredCrossing {
  private:
   static constexpr int64_t kMaxFiniteVisits = 32;
 
+  bool Visit(const ControlFlowBodyPtr& body, CrossingState& state, std::shared_ptr<const RegionGuard> guard,
+             size_t depth) {
+    if (std::any_of(body->yield_values_.begin(), body->yield_values_.end(),
+                    transform_utils::ExprContainsCallLike)) {
+      return false;
+    }
+    // Every region owns a flat sequence. Charge its statements at the depth of
+    // the arm or loop body, so this mandatory container adds no nesting level.
+    for (const auto& statement : body->stmts_->stmts_) {
+      if (!Visit(statement, state, guard, depth)) return false;
+    }
+    return true;
+  }
+
   bool Visit(const StmtPtr& cut, CrossingState& state, std::shared_ptr<const RegionGuard> guard,
              size_t depth) {
     if (!cut) {
@@ -1140,9 +1154,6 @@ class StructuredCrossing {
     if (const auto assignment = As<AssignStmt>(cut)) {
       return !ExprContainsCallLike(assignment->value_);
     }
-    if (const auto yield = As<YieldStmt>(cut)) {
-      return pure(yield->value_);
-    }
     if (const auto terminal = As<ReturnStmt>(cut)) {
       return pure(terminal->value_);
     }
@@ -1158,12 +1169,12 @@ class StructuredCrossing {
     const auto bypass = std::make_shared<RegionGuard>(RegionGuard{guard, branch->condition_, false});
     if (const auto condition = As<ConstBool>(FiniteScalarValue(branch->condition_, scalars_))) {
       return condition->value_ ? Visit(branch->then_body_, state, taken, depth)
-                               : Visit(branch->else_body_.value_or(nullptr), state, bypass, depth);
+                               : Visit(branch->else_body_, state, bypass, depth);
     }
     auto alternative = state;
     const auto entry = state;
     if (!Visit(branch->then_body_, state, taken, depth) ||
-        !Visit(branch->else_body_.value_or(nullptr), alternative, bypass, depth)) {
+        !Visit(branch->else_body_, alternative, bypass, depth)) {
       return false;
     }
     state.Join(std::move(alternative), entry);

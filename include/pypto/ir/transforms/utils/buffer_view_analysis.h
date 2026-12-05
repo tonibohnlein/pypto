@@ -38,7 +38,8 @@ namespace pypto::ir {
 inline bool IsIdentityTileSlice(const AssignStmtPtr& assign) {
   const auto call = As<Call>(assign->value_);
   if (!IsOp(call, "tile.slice") || call->args_.size() != 3 || !call->kwargs_.empty() ||
-      !StripAttr(call->attrs_, kPipelineMembershipAttr).empty() || !AsVarLike(call->args_[0])) {
+      !StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr).empty() ||
+      !AsVarLike(call->args_[0])) {
     return false;
   }
   const auto source = As<TileType>(call->args_[0]->GetType());

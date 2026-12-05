@@ -63,13 +63,13 @@ def assert_physical_site_counts(result):
         statement = todo.pop()
         if isinstance(statement, ir.IfStmt):
             branches += 1
-            todo.append(statement.then_body)
-            if statement.else_body is not None:
-                todo.append(statement.else_body)
+            todo.append(statement.then_body.stmts)
+            if statement.has_else():
+                todo.append(statement.else_body.stmts)
         elif isinstance(statement, ir.SeqStmts):
             todo.extend(statement.stmts)
         elif isinstance(statement, (ir.ForStmt, ir.WhileStmt)):
-            todo.append(statement.body)
+            todo.append(statement.body.stmts)
         elif isinstance(statement, ir.EvalStmt):
             call = statement.expr
             if isinstance(call, ir.Call):
@@ -100,8 +100,8 @@ def test_fold_uniform_physical_guard_arms(mode):
     services = Services()
     nested = ir.IfStmt(
         nested_select,
-        seq(*services.closed(source, target)),
-        seq(*services.closed(source, alternate)),
+        ir.ControlFlowBody(services.closed(source, target), [], span),
+        ir.ControlFlowBody([*services.closed(source, alternate)], [], span),
         [],
         span,
     )
@@ -120,11 +120,19 @@ def test_fold_uniform_physical_guard_arms(mode):
         params.append(divisor)
         quotient = ir.FloorDiv(ci(4), divisor, ir.DataType.INDEX, span)
         condition = ir.Gt(quotient, ci(0), ir.DataType.BOOL, span)
-    decision = ir.IfStmt(condition, seq(*services.closed(source, target)), seq(nested), [], span)
+    decision = ir.IfStmt(
+        condition,
+        ir.ControlFlowBody(services.closed(source, target), [], span),
+        ir.ControlFlowBody([nested], [], span),
+        [],
+        span,
+    )
     if mode in ("empty", "one-trip"):
         iv = ir.Var("signed_visit", ir.ScalarType(ir.DataType.INDEX), span)
         stop = -1 if mode == "one-trip" else -2
-        decision = ir.ForStmt(iv, ci(-2), ci(stop), ci(3), [], seq(decision), [], span)
+        decision = ir.ForStmt(
+            iv, ci(-2), ci(stop), ci(3), [], ir.ControlFlowBody([decision], [], span), [], span
+        )
     logical = ir.Function(
         "uniform_flag_arms",
         params,
@@ -211,7 +219,7 @@ def test_factor_generated_guards_across_one_payload(mode):
         flags = [
             _event_statement(name, source, destination, event, span) for name in ("set_flag", "wait_flag")
         ]
-        return ir.IfStmt(predicate, seq(*flags), None, [], span)
+        return ir.IfStmt(predicate, ir.ControlFlowBody(flags, [], span), ir.ControlFlowBody(span), [], span)
 
     before = group(1, ir.PipeType.MTE2, ir.PipeType.V, 0)
     after = group(2 if mode == "different" else 1, ir.PipeType.V, ir.PipeType.MTE3, 1)
@@ -237,14 +245,15 @@ def test_factor_generated_guards_across_one_payload(mode):
         factored = next(
             statement for statement in encoded["function"].body.stmts if isinstance(statement, ir.IfStmt)
         )
-        assert factored.else_body is not None
+        assert factored.has_else()
+        (else_payload,) = factored.else_body.stmts.stmts
         then_payload = next(
             statement
-            for statement in factored.then_body.stmts
+            for statement in factored.then_body.stmts.stmts
             if statement.expr.op.name == opname("buffer.full")
         )
-        assert then_payload.expr.op.name == factored.else_body.expr.op.name
-        assert not then_payload.expr.same_as(factored.else_body.expr)
+        assert then_payload.expr.op.name == else_payload.expr.op.name
+        assert not then_payload.expr.same_as(else_payload.expr)
     else:
         ir.assert_structural_equal(baseline["function"], encoded["function"])
     if mode not in ("result", "native-scratch"):
@@ -295,8 +304,12 @@ def test_factor_generated_guards_across_one_payload_and_flag(mode):
         return seq(*pair(source, destination), *pair(destination, source))
 
     issue, continuation = payload(1), payload(2)
-    before = ir.IfStmt(condition, exchange(vec, load), None, [], span)
-    after = ir.IfStmt(condition, exchange(vec, store), None, [], span)
+    before = ir.IfStmt(
+        condition, ir.ControlFlowBody(exchange(vec, load), [], span), ir.ControlFlowBody(span), [], span
+    )
+    after = ir.IfStmt(
+        condition, ir.ControlFlowBody(exchange(vec, store), [], span), ir.ControlFlowBody(span), [], span
+    )
     set_flag = flag("set_flag", vec, load)
     gap = [] if mode == "authored" else [set_flag]
     close = [flag("wait_flag", vec, load)]
@@ -304,7 +317,7 @@ def test_factor_generated_guards_across_one_payload_and_flag(mode):
         gap.extend(close)
         close = []
     steps = [issue, *([set_flag] if mode == "authored" else []), continuation]
-    loop = ir.ForStmt(visit, ci(0), ci(3), ci(1), [], seq(*steps, ir.YieldStmt([], span)), [], span)
+    loop = ir.ForStmt(visit, ci(0), ci(3), ci(1), [], ir.ControlFlowBody(steps, [], span), [], span)
     cuts = [(issue.expr, before, seq(*gap)), (continuation.expr, seq(after, *close, *pair(load, vec)), seq())]
     owner_issues = [loop]
     if mode == "shared-dag":
@@ -314,7 +327,13 @@ def test_factor_generated_guards_across_one_payload_and_flag(mode):
         for _ in range(40):
             expression = ir.Add(expression, expression, ir.DataType.INDEX, span)
         dead = ir.AssignStmt(ir.Var("unused", index, span), expression, span)
-        unrelated = ir.IfStmt(ir.ConstBool(False, span), dead, None, [], span)
+        unrelated = ir.IfStmt(
+            ir.ConstBool(False, span),
+            ir.ControlFlowBody([dead], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
         owner_issues.append(unrelated)
     if mode == "unit-priority":
         # A later, cheaper fold claims the only credit even though the
@@ -390,7 +409,7 @@ def test_payload_copy_debits_tensor_dimensions(shape_depth, expected_debit):
 
     def guarded(command):
         flag = _event_statement(command, ir.PipeType.MTE2, ir.PipeType.V, 0, span)
-        return ir.IfStmt(predicate, flag, None, [], span)
+        return ir.IfStmt(predicate, ir.ControlFlowBody([flag], [], span), ir.ControlFlowBody(span), [], span)
 
     result = testing.emit_sync_boundary_commands(
         owner,
@@ -447,7 +466,7 @@ def test_fused_scalar_cases_report_only_the_final_physical_body():
     rows = ir.Var("rows", ir.ScalarType(ir.DataType.INDEX), span)
     position = len(logical.params)
     body = logical.body.stmts
-    arm = seq(*body[:-1], ir.YieldStmt([], span))
+    arm = ir.ControlFlowBody([*body[:-1]], [], span)
     zero, _ = ir.deep_clone(arm)
     branch = ir.IfStmt(ir.Gt(rows, ci(0), ir.DataType.BOOL, span), arm, zero, [], span)
     partitioned = ir.Function(
@@ -498,11 +517,13 @@ def test_adjacent_flag_guards_require_ready_nonoverflowing_coordinates(mode):
 
     def guarded(command):
         flag = _event_statement(command, source, target, 0, span)
-        outer = ir.IfStmt(first, seq(flag, ir.YieldStmt([], span)), None, [], span)
-        inner = ir.IfStmt(second, flag, None, [], span)
-        return outer, ir.IfStmt(reaches_second, inner, None, [], span)
+        outer = ir.IfStmt(first, ir.ControlFlowBody([flag], [], span), ir.ControlFlowBody(span), [], span)
+        inner = ir.IfStmt(second, ir.ControlFlowBody([flag], [], span), ir.ControlFlowBody(span), [], span)
+        return outer, ir.IfStmt(
+            reaches_second, ir.ControlFlowBody([inner], [], span), ir.ControlFlowBody(span), [], span
+        )
 
-    body = seq(*guarded("set_flag"), *guarded("wait_flag"), ir.YieldStmt([], span))
+    body = ir.ControlFlowBody([*guarded("set_flag"), *guarded("wait_flag")], [], span)
     loop = ir.ForStmt(visit, ci(-2), ci(3), ci(2), [], body, [], span)
     function = ir.Function(
         "disjoint_flag_chain",
@@ -565,7 +586,10 @@ def test_signed_floor_guard_preserves_every_side_of_the_cut(
             "floor_guard",
             [coordinate],
             [],
-            seq(ir.IfStmt(guard, commands, None, [], span), ir.ReturnStmt([], span)),
+            seq(
+                ir.IfStmt(guard, ir.ControlFlowBody(commands, [], span), ir.ControlFlowBody(span), [], span),
+                ir.ReturnStmt([], span),
+            ),
             span,
             ir.FunctionType.AIV,
             ir_stage=ir.FunctionIRStage.Buffer,
@@ -605,7 +629,10 @@ def test_signed_floor_reuses_a_guarded_dividend_only_at_its_original_evaluation_
             "guarded_dividend",
             [left, right, ready],
             [],
-            seq(ir.IfStmt(guard, commands, None, [], span), ir.ReturnStmt([], span)),
+            seq(
+                ir.IfStmt(guard, ir.ControlFlowBody(commands, [], span), ir.ControlFlowBody(span), [], span),
+                ir.ReturnStmt([], span),
+            ),
             span,
             ir.FunctionType.AIV,
             ir_stage=ir.FunctionIRStage.Buffer,
@@ -646,7 +673,10 @@ def test_floor_guard_keeps_an_unrepresentable_or_nonpositive_division(dtype, div
         "unfolded_floor_guard",
         [coordinate],
         [],
-        seq(ir.IfStmt(test, flag, None, [], span), ir.ReturnStmt([], span)),
+        seq(
+            ir.IfStmt(test, ir.ControlFlowBody([flag], [], span), ir.ControlFlowBody(span), [], span),
+            ir.ReturnStmt([], span),
+        ),
         span,
         ir.FunctionType.AIV,
         ir_stage=ir.FunctionIRStage.Buffer,
@@ -676,7 +706,13 @@ def test_final_encoding_checks_command_order_and_payload_cuts():
             ir_stage=ir.FunctionIRStage.Buffer,
         )
 
-    guarded_set = ir.IfStmt(condition, first_set, first_set, [], span)
+    guarded_set = ir.IfStmt(
+        condition,
+        ir.ControlFlowBody([first_set], [], span),
+        ir.ControlFlowBody([first_set], [], span),
+        [],
+        span,
+    )
     original = body(guarded_set, second_set, cut, first_wait, second_wait)
     assert testing.verify_fixed_sync_encoding(
         original, body(first_set, second_set, cut, first_wait, second_wait)
@@ -689,7 +725,15 @@ def test_final_encoding_checks_command_order_and_payload_cuts():
     )
     assert not testing.verify_fixed_sync_encoding(
         original,
-        body(ir.IfStmt(condition, first_set, None, [], span), second_set, cut, first_wait, second_wait),
+        body(
+            ir.IfStmt(
+                condition, ir.ControlFlowBody([first_set], [], span), ir.ControlFlowBody(span), [], span
+            ),
+            second_set,
+            cut,
+            first_wait,
+            second_wait,
+        ),
     )
 
 

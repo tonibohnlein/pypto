@@ -300,11 +300,11 @@ ControlPtr ImportCommandsImpl(const StmtPtr& stmt, PhysicalSyncRealization& work
   }
   if (auto branch = As<IfStmt>(stmt)) {
     CHECK(branch->return_vars_.empty()) << "Command schedule cannot move definitions";
-    auto then_ctrl = ImportCommandsImpl(branch->then_body_, work, arena, loop_vars);
-    auto else_ctrl =
-        branch->else_body_
-            ? std::optional<ControlPtr>(ImportCommandsImpl(*branch->else_body_, work, arena, loop_vars))
-            : std::nullopt;
+    CHECK(branch->return_vars_.empty()) << "Physical command branches must be result-free";
+    auto then_ctrl = ImportCommandsImpl(branch->then_body_->stmts_, work, arena, loop_vars);
+    auto else_ctrl = branch->HasElse() ? std::optional<ControlPtr>(ImportCommandsImpl(
+                                             branch->else_body_->stmts_, work, arena, loop_vars))
+                                       : std::nullopt;
     // Validate predicate syntax & qualification first without double-charging descriptor count.
     const size_t saved_descriptors = work.control_descriptors;
     auto opaque = ControlBranch(branch->condition_, then_ctrl, else_ctrl, stmt->span_, work);

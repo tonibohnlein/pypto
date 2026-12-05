@@ -193,7 +193,7 @@ std::vector<std::vector<StmtPtr>> PeerLaneStatements(const FunctionPtr& function
   const auto branch = As<IfStmt>(statements.back());
   if (!branch) return {std::move(statements)};
   const auto condition = As<Eq>(branch->condition_);
-  CHECK_SPAN(function->func_type_ == FunctionType::AIV && condition && branch->else_body_ &&
+  CHECK_SPAN(function->func_type_ == FunctionType::AIV && condition && branch->HasElse() &&
                  branch->return_vars_.empty(),
              branch->span_)
       << "Peer local planning requires a terminal AIV subblock guard with two independent arms";
@@ -216,8 +216,8 @@ std::vector<std::vector<StmtPtr>> PeerLaneStatements(const FunctionPtr& function
              branch->span_)
       << "Peer local planning cannot prove the original AIV subblock guard";
   auto other = statements;
-  Flatten(branch->then_body_, statements);
-  Flatten(*branch->else_body_, other);
+  Flatten(branch->then_body_->stmts_, statements);
+  Flatten(branch->else_body_->stmts_, other);
   return {std::move(statements), std::move(other)};
 }
 
@@ -229,7 +229,7 @@ bool HasConditional(const StmtPtr& statement) {
     return std::any_of(seq->stmts_.begin(), seq->stmts_.end(), HasConditional);
   }
   const auto loop = As<ForStmt>(statement);
-  return loop && HasConditional(loop->body_);
+  return loop && HasConditional(loop->body_->stmts_);
 }
 
 class LaneImporter {
@@ -389,7 +389,7 @@ class LaneImporter {
         CHECK_SPAN(Ready(branch->condition_) && branch->return_vars_.empty(), branch->span_)
             << "Peer conditional requires ready control and no carried values";
         ImportStructuredArm(branch->then_body_);
-        if (branch->else_body_) ImportStructuredArm(*branch->else_body_);
+        if (branch->HasElse()) ImportStructuredArm(branch->else_body_);
       } else if (const auto loop = As<ForStmt>(statement)) {
         RequireClosedBorrows(loop->span_);
         CHECK_SPAN(loop->kind_ == ForKind::Sequential && loop->iter_args_.size() == loop->return_vars_.size(),
@@ -398,13 +398,9 @@ class LaneImporter {
         QualifyWorkLoop(loop);
         for (const auto& arg : loop->iter_args_) BindAlias(arg, arg->initValue_);
         ready_.insert(loop->loop_var_.get());
-        std::vector<StmtPtr> item;
-        Flatten(loop->body_, item);
-        const auto yield = item.empty() ? nullptr : As<YieldStmt>(item.back());
-        if (yield) item.pop_back();
         const auto entry = ordinals_;
-        ImportStructuredSequence(item);
-        BindLoopResults(loop, yield);
+        ImportStructuredSequence(loop->body_->stmts_->stmts_);
+        BindLoopResults(loop);
         // The next actual cursor depends on the path and trip count. Only
         // representative ordinals for one closed lexical borrow are needed.
         ordinals_ = entry;
@@ -415,17 +411,9 @@ class LaneImporter {
     if (!body.empty()) RequireClosedBorrows(body.back()->span_);
   }
 
-  void ImportStructuredArm(const StmtPtr& arm) {
-    std::vector<StmtPtr> body;
-    Flatten(arm, body);
-    if (!body.empty()) {
-      if (const auto yield = As<YieldStmt>(body.back())) {
-        CHECK_SPAN(yield->value_.empty(), yield->span_) << "Peer conditional cannot yield a value";
-        body.pop_back();
-      }
-    }
+  void ImportStructuredArm(const ControlFlowBodyPtr& arm) {
     const auto entry = ordinals_;
-    ImportStructuredSequence(body);
+    ImportStructuredSequence(arm->stmts_->stmts_);
     ordinals_ = entry;
   }
 
@@ -1285,14 +1273,12 @@ class LaneImporter {
         << "Peer runtime work loop requires ready nonnegative bounds and a proved positive, bounded stride";
   }
 
-  void BindLoopResults(const ForStmtPtr& loop, const YieldStmtPtr& yield) {
-    CHECK_SPAN(loop->iter_args_.empty() ? !yield || yield->value_.empty()
-                                        : yield && yield->value_.size() == loop->iter_args_.size(),
-               loop->span_)
-        << "Unsupported loop yield";
+  void BindLoopResults(const ForStmtPtr& loop) {
+    const auto& values = loop->body_->yield_values_;
+    CHECK_SPAN(values.size() == loop->iter_args_.size(), loop->span_) << "Unsupported loop yield";
     for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       const auto& arg = loop->iter_args_[i];
-      const auto value = AsVarLike(yield->value_[i]);
+      const auto value = AsVarLike(values[i]);
       CHECK_SPAN(value && gm_roots_.count(arg.get()) && gm_roots_.count(value.get()) &&
                      gm_roots_.at(arg.get()) == gm_roots_.at(value.get()),
                  loop->span_)
@@ -1302,8 +1288,7 @@ class LaneImporter {
     CHECK_SPAN(births_.size() == closed_.size(), loop->span_) << "A live FIFO handle crosses a loop backedge";
   }
 
-  void ImportWorkLoop(const ForStmtPtr& loop, bool allow_runtime, const std::vector<StmtPtr>& body,
-                      const YieldStmtPtr& yield) {
+  void ImportWorkLoop(const ForStmtPtr& loop, bool allow_runtime, const std::vector<StmtPtr>& body) {
     CHECK_SPAN(allow_runtime && !work_loop_, loop->span_)
         << "Peer local planning requires at most one outer runtime work loop per region";
     QualifyWorkLoop(loop);
@@ -1318,7 +1303,7 @@ class LaneImporter {
         Import(stmt, false);
       }
     }
-    BindLoopResults(loop, yield);
+    BindLoopResults(loop);
     std::map<size_t, int64_t> advance;
     for (const auto& [id, domain] : ring_domains_) {
       advance.emplace(domain, (ordinals_.at(id) - entry.at(id)) % result_.input.storage[domain].slot_count);
@@ -1340,14 +1325,11 @@ class LaneImporter {
     CHECK_SPAN(loop->kind_ == ForKind::Sequential, loop->span_) << "Peer endpoint requires sequential loops";
     CHECK_SPAN(births_.size() == closed_.size(), loop->span_) << "A live FIFO handle crosses loop entry";
     CHECK_SPAN(loop->iter_args_.size() == loop->return_vars_.size(), loop->span_) << "Invalid loop carry";
-    std::vector<StmtPtr> body;
-    Flatten(loop->body_, body);
-    const auto yield = body.empty() ? nullptr : As<YieldStmt>(body.back());
-    if (yield) body.pop_back();
+    const auto& body = loop->body_->stmts_->stmts_;
     for (const auto& arg : loop->iter_args_) BindAlias(arg, arg->initValue_);
     ready_.insert(loop->loop_var_.get());
     if (!start || !stop || !step) {
-      ImportWorkLoop(loop, allow_runtime, body, yield);
+      ImportWorkLoop(loop, allow_runtime, body);
       return;
     }
     CHECK_SPAN(*step > 0, loop->span_) << "Peer endpoint requires a positive sequential loop stride";
@@ -1370,7 +1352,7 @@ class LaneImporter {
           << "Peer loop body requires a single sequential region";
       Import(stmt, false);
     }
-    BindLoopResults(loop, yield);
+    BindLoopResults(loop);
     for (const auto& [id, n] : pops_per_visit_) {
       const auto first = entry.find(id);
       const auto end = (first == entry.end() ? 0 : first->second) + trips * n;

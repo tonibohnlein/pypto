@@ -114,7 +114,7 @@ def test_child_entry_wait_requires_record_after_previous_child(early_record: boo
             ci(2),
             ci(1),
             [],
-            seq(record, wait, ir.YieldStmt([], SPAN)),
+            ir.ControlFlowBody([record, wait], [], SPAN),
             [],
             SPAN,
             attrs=attrs,

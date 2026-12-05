@@ -339,7 +339,7 @@ def test_unused_launch_evidence_preserves_uniform_scalar_loop(symbolic_start):
             # Exactly one visit under the caller domain. It initializes its own
             # accumulator irrespective of its original starting coordinate.
             payloads = [
-                s.then_body if isinstance(s, ir.IfStmt) else s for s in sequence_stmts(statement.body)
+                s.then_body.stmts if isinstance(s, ir.IfStmt) else s for s in sequence_stmts(statement.body)
             ]
             statement = ir.ForStmt(
                 statement.loop_var,
@@ -347,7 +347,7 @@ def test_unused_launch_evidence_preserves_uniform_scalar_loop(symbolic_start):
                 ci(2),
                 ci(2),
                 [],
-                ir.SeqStmts(payloads, span),
+                ir.ControlFlowBody(payloads, [], span),
                 [],
                 span,
             )

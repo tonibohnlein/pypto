@@ -32,6 +32,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -80,11 +81,9 @@ bool IsIndex(const ExprPtr& value) {
   return type && type->dtype_ == DataType::INDEX;
 }
 
-ExprPtr TakeYield(Statements& statements) {
-  const auto yield = !statements.empty() ? As<YieldStmt>(statements.back()) : nullptr;
-  CHECK(yield && yield->value_.size() == 1) << "Compact chain needs one original history result";
-  statements.pop_back();
-  return yield->value_[0];
+ExprPtr HistoryResult(const ControlFlowBodyPtr& body) {
+  CHECK(body->yield_values_.size() == 1) << "Compact chain needs one original history result";
+  return body->yield_values_.front();
 }
 
 class PrefixLimits {
@@ -190,17 +189,17 @@ struct Pair {
 Pair HistoryArm(const StmtPtr& statement, const VarPtr& history, int64_t pipe, size_t& budget) {
   CHECK(budget) << "Compact chain predecessor dispatch exceeds its proof budget";
   --budget;
-  if (const auto branch = As<IfStmt>(statement)) {
+  const auto leaves = Items(statement);
+  if (const auto branch = leaves.size() == 1 ? As<IfStmt>(leaves.front()) : nullptr) {
     const auto equality = As<Eq>(branch->condition_);
     const auto compared = equality ? As<ConstInt>(equality->right_) : nullptr;
     CHECK(compared && equality->left_ == history && branch->return_vars_.empty())
         << "Compact chain needs the actual predecessor dispatch";
     if (compared->value_ == pipe) {
-      return HistoryArm(branch->then_body_, history, pipe, budget);
+      return HistoryArm(branch->then_body_->stmts_, history, pipe, budget);
     }
-    return branch->else_body_ ? HistoryArm(*branch->else_body_, history, pipe, budget) : Pair{};
+    return branch->HasElse() ? HistoryArm(branch->else_body_->stmts_, history, pipe, budget) : Pair{};
   }
-  const auto leaves = Items(statement);
   if (leaves.empty()) {
     return {};
   }
@@ -257,7 +256,7 @@ class ContinuationBody final : public SyncStatementMutator {
     if (branch->condition_ != guard_) {
       return SyncStatementMutator::VisitStmt_(branch);
     }
-    return taken_ ? branch->then_body_ : SeqStmts::Flatten({}, branch->span_);
+    return taken_ ? branch->then_body_->stmts_ : SeqStmts::Flatten({}, branch->span_);
   }
 
  private:
@@ -293,8 +292,8 @@ class Compactor {
     removed_.insert(history_.get());
     removed_.insert(loop->return_vars_[0].get());
 
-    auto active = Items(loop->body_);
-    auto next_history = TakeYield(active);
+    auto active = loop->body_->stmts_->stmts_;
+    auto next_history = HistoryResult(loop->body_);
     Statements induction_prefix;
     auto end = loop->stop_;
     if (const auto branch = !active.empty() ? As<IfStmt>(active.back()) : nullptr;
@@ -302,8 +301,8 @@ class Compactor {
       active.pop_back();
       end = PrefixLimits(owner_, loop, upper->value_).Limit(active, branch->condition_);
       induction_prefix = std::move(active);
-      active = Items(branch->then_body_);
-      next_history = TakeYield(active);
+      active = branch->then_body_->stmts_->stmts_;
+      next_history = HistoryResult(branch->then_body_);
       removed_.insert(branch->return_vars_[0].get());
     }
     PrepareEntry(active);
@@ -379,13 +378,12 @@ class Compactor {
   }
 
   bool IsActivePrefix(const IfStmtPtr& branch, const ExprPtr& output) const {
-    if (!branch || branch->return_vars_.size() != 1 || branch->return_vars_[0] != output ||
-        !branch->else_body_) {
+    if (!branch || branch->return_vars_.size() != 1 || branch->return_vars_[0] != output) {
       return false;
     }
-    const auto skipped = Items(*branch->else_body_);
-    const auto yield = skipped.size() == 1 ? As<YieldStmt>(skipped.front()) : nullptr;
-    return yield && yield->value_.size() == 1 && yield->value_[0] == history_;
+    const auto& skipped = branch->else_body_;
+    return skipped->stmts_->stmts_.empty() && skipped->yield_values_.size() == 1 &&
+           skipped->yield_values_.front() == history_;
   }
 
   bool PureAssignment(const StmtPtr& statement) {
@@ -446,7 +444,7 @@ class Compactor {
     auto result = MutableCopy(loop);
     result->start_ = start;
     result->stop_ = end;
-    result->body_ = body;
+    result->body_ = loop->body_->WithStmts(EnsureFlatSeqStmts(body))->WithYieldValues({});
     result->iter_args_.clear();
     result->return_vars_.clear();
     return result;
@@ -467,23 +465,27 @@ class Compactor {
       CHECK(Last(statements, prior) == pipe->value_ && pipe->value_ >= 0)
           << "Terminal history differs from its actual predecessor payload";
       auto pair = Transfer(pipe->value_);
-      statements.push_back(std::make_shared<IfStmt>(continuation, SeqStmts::Flatten(pair.commands, span),
-                                                    std::nullopt, std::vector<VarPtr>{}, span));
+      statements.push_back(
+          MakeResultlessIf(continuation, SeqStmts::Flatten(pair.commands, span), std::nullopt, span));
     } else {
       const auto tail = !statements.empty() ? As<IfStmt>(statements.back()) : nullptr;
-      CHECK(tail && tail->else_body_ && tail->return_vars_.size() == 1 && tail->return_vars_[0] == output)
+      CHECK(tail && tail->HasElse() && tail->return_vars_.size() == 1 && tail->return_vars_[0] == output)
           << "Compact chain terminal selection has no original predecessor arms";
       statements.pop_back();
       prior = Last(statements, prior);
-      auto then_body = Items(tail->then_body_), else_body = Items(*tail->else_body_);
-      const auto then_pipe = TakeYield(then_body), else_pipe = TakeYield(else_body);
+      const auto& then_body = tail->then_body_;
+      const auto& else_body = tail->else_body_;
       removed_.insert(tail->return_vars_[0].get());
-      statements.push_back(std::make_shared<IfStmt>(
-          tail->condition_, AtExits(std::move(then_body), then_pipe, prior, continuation, tail->span_),
-          AtExits(std::move(else_body), else_pipe, prior, continuation, tail->span_), std::vector<VarPtr>{},
-          tail->span_, tail->leading_comments_));
+      auto rewritten = MutableCopy(tail);
+      rewritten->return_vars_.clear();
+      auto rewrite_arm = [&](const ControlFlowBodyPtr& arm) {
+        auto body = AtExits(arm->stmts_->stmts_, HistoryResult(arm), prior, continuation, tail->span_);
+        return arm->WithStmts(EnsureFlatSeqStmts(body))->WithYieldValues({});
+      };
+      rewritten->then_body_ = rewrite_arm(then_body);
+      rewritten->else_body_ = rewrite_arm(else_body);
+      statements.push_back(rewritten);
     }
-    statements.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, span));
     return SeqStmts::Flatten(statements, span);
   }
 
@@ -526,10 +528,9 @@ class Compactor {
     // nonfinal visits. They still execute the existing matched transfer at
     // the exit of the selected arm. A carry of the last steady IV avoids
     // computing a new division or induction addition on each visit.
-    auto steady = Items(ContinuationBody(continuation, true).VisitStmt(body));
-    INTERNAL_CHECK(!steady.empty() && As<YieldStmt>(steady.back())) << "Missing compact chain loop yield";
-    steady.back() = std::make_shared<YieldStmt>(std::vector<ExprPtr>{loop->loop_var_}, span);
-    auto prefix = MutableCopy(WithoutHistory(loop, loop->start_, threshold, SeqStmts::Flatten(steady, span)));
+    const auto steady = ContinuationBody(continuation, true).VisitStmt(body);
+    auto prefix = MutableCopy(WithoutHistory(loop, loop->start_, threshold, steady));
+    prefix->body_ = prefix->body_->WithYieldValues({loop->loop_var_});
     const auto seed = std::make_shared<Sub>(loop->start_, loop->step_, DataType::INDEX, span);
     const auto previous = std::make_shared<Var>(names_.Next("sync_last_steady_iv_"), type, span);
     prefix->iter_args_.push_back(
@@ -546,7 +547,7 @@ class Compactor {
                                  [&](const auto&) { return names_.Next("sync_tail_"); });
     const auto nonempty = std::make_shared<Lt>(loop->start_, bound, DataType::BOOL, span);
     const auto region = SeqStmts::Flatten({prefix, tail_iv, clone.cloned_body}, span);
-    return std::make_shared<IfStmt>(nonempty, region, std::nullopt, std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(nonempty, region, std::nullopt, span);
   }
 
   FunctionPtr Peel(const Statements& root, const ForStmtPtr& loop, const Statements& active,
@@ -569,7 +570,6 @@ class Compactor {
     if (frame->count > 1) {
       auto steady = following.commands;
       steady.insert(steady.end(), active.begin(), active.end());
-      steady.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, span));
       prefix.push_back(
           WithoutHistory(loop, frame->At(1, span), loop->stop_, SeqStmts::Flatten(steady, span)));
       if (const auto result = FinishClone(root, prefix)) return result;

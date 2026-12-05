@@ -46,7 +46,6 @@
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
-#include "src/backend/common/sync_resources.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
@@ -1271,22 +1270,20 @@ class Importer {
     scalar_defs.emplace_back(assign->var_, assign->value_);
     coordinates.Define(assign->var_, assign->value_, segment, parameters, result, DeferredCoordinates());
   }
-  static bool ValidatePureScalarArm(const StmtPtr& stmt, size_t expected_yields) {
-    auto stmts = Statements(stmt);
-    if (stmts.empty()) return false;
-    const auto yield = As<YieldStmt>(stmts.back());
-    if (!yield || yield->value_.size() != expected_yields) return false;
-    for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+  static bool ValidatePureScalarArm(const ControlFlowBodyPtr& arm, size_t expected_yields) {
+    if (arm->yield_values_.size() != expected_yields) return false;
+    const auto& stmts = arm->stmts_->stmts_;
+    for (size_t i = 0; i < stmts.size(); ++i) {
       if (const auto assign = As<AssignStmt>(stmts[i])) {
         if (!As<ScalarType>(assign->var_->GetType())) return false;
         if (const auto call = As<Call>(assign->value_); call && !IsOp(call, "buffer.get_block_idx"))
           return false;
       } else if (const auto nested = As<IfStmt>(stmts[i])) {
-        if (nested->return_vars_.empty() || !nested->else_body_) return false;
+        if (nested->return_vars_.empty() || !nested->HasElse()) return false;
         for (const auto& rv : nested->return_vars_)
           if (!As<ScalarType>(rv->GetType())) return false;
         if (!ValidatePureScalarArm(nested->then_body_, nested->return_vars_.size()) ||
-            !ValidatePureScalarArm(*nested->else_body_, nested->return_vars_.size()))
+            !ValidatePureScalarArm(nested->else_body_, nested->return_vars_.size()))
           return false;
       } else {
         return false;
@@ -1322,7 +1319,7 @@ class Importer {
     Collector(vars).VisitExpr(expr);
     return vars;
   }
-  std::vector<ExprPtr> ResolvePureScalarArm(const StmtPtr& arm, const SyncSegment& segment,
+  std::vector<ExprPtr> ResolvePureScalarArm(const ControlFlowBodyPtr& arm, const SyncSegment& segment,
                                             const arith::AnalyzerPtr& analyzer,
                                             const std::map<const Var*, ExprPtr>& bool_defs,
                                             const std::map<const Var*, ExprPtr>& unconstrained_defs) {
@@ -1342,8 +1339,8 @@ class Importer {
       }
       return analyzer->Simplify(expr);
     };
-    auto stmts = Statements(arm);
-    for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+    const auto& stmts = arm->stmts_->stmts_;
+    for (size_t i = 0; i < stmts.size(); ++i) {
       if (const auto assign = As<AssignStmt>(stmts[i])) {
         const auto resolved = eval_expr(assign->value_);
         local_defs[assign->var_.get()] = resolved;
@@ -1364,8 +1361,10 @@ class Importer {
         {
           auto ctx = analyzer->GetConstraintContext(MakeNot(expanded_cond));
           else_res =
-              ResolvePureScalarArm(*nested->else_body_, segment, analyzer, bool_defs, unconstrained_defs);
+              ResolvePureScalarArm(nested->else_body_, segment, analyzer, bool_defs, unconstrained_defs);
         }
+        if (then_res.size() != nested->return_vars_.size() || else_res.size() != nested->return_vars_.size())
+          return {};
         for (size_t k = 0; k < nested->return_vars_.size(); ++k) {
           const auto& rv = nested->return_vars_[k];
           if (SameControlExpr(then_res[k], else_res[k])) {
@@ -1378,14 +1377,13 @@ class Importer {
         }
       }
     }
-    const auto yield = As<YieldStmt>(stmts.back());
     std::vector<ExprPtr> out;
-    out.reserve(yield->value_.size());
-    for (const auto& value : yield->value_) out.push_back(eval_expr(value));
+    out.reserve(arm->yield_values_.size());
+    for (const auto& value : arm->yield_values_) out.push_back(eval_expr(value));
     return out;
   }
   bool TryPureScalarBranch(const IfStmtPtr& branch, const SyncSegment& segment) {
-    if (branch->return_vars_.empty() || !branch->else_body_) return false;
+    if (branch->return_vars_.empty() || !branch->HasElse()) return false;
     for (const auto& rv : branch->return_vars_) {
       if (!As<ScalarType>(rv->GetType())) return false;
       if (parameters.count(rv.get()) || coordinates.Defined(rv) ||
@@ -1393,7 +1391,7 @@ class Importer {
         return false;
     }
     if (!ValidatePureScalarArm(branch->then_body_, branch->return_vars_.size()) ||
-        !ValidatePureScalarArm(*branch->else_body_, branch->return_vars_.size()))
+        !ValidatePureScalarArm(branch->else_body_, branch->return_vars_.size()))
       return false;
 
     auto analyzer = std::make_shared<arith::Analyzer>();
@@ -1449,8 +1447,8 @@ class Importer {
       std::vector<ExprPtr> selected;
       {
         auto ctx = analyzer->GetConstraintContext(*verdict ? cond_expanded : MakeNot(cond_expanded));
-        selected = ResolvePureScalarArm(*verdict ? branch->then_body_ : *branch->else_body_, segment,
-                                        analyzer, bool_defs, unconstrained_defs);
+        selected = ResolvePureScalarArm(*verdict ? branch->then_body_ : branch->else_body_, segment, analyzer,
+                                        bool_defs, unconstrained_defs);
       }
       if (selected.size() != branch->return_vars_.size()) return false;
       for (size_t k = 0; k < branch->return_vars_.size(); ++k)
@@ -1465,7 +1463,7 @@ class Importer {
     }
     {
       auto ctx = analyzer->GetConstraintContext(MakeNot(cond_expanded));
-      else_res = ResolvePureScalarArm(*branch->else_body_, segment, analyzer, bool_defs, unconstrained_defs);
+      else_res = ResolvePureScalarArm(branch->else_body_, segment, analyzer, bool_defs, unconstrained_defs);
     }
     if (then_res.size() != branch->return_vars_.size() || else_res.size() != branch->return_vars_.size())
       return false;
@@ -2475,16 +2473,9 @@ class Importer {
     }
     return site;
   }
-  EvalStmtPtr InitializationCut(const StmtPtr& statement, const SyncSegment& segment) {
-    auto statements = Statements(statement);
-    // A void original branch may terminate with the explicit empty yield
-    // introduced by Buffer lowering. It carries no payload/result and is not
-    // an additional event. Never skip a value-bearing or nonterminal yield.
-    if (!statements.empty()) {
-      if (const auto yield = As<YieldStmt>(statements.back()); yield && yield->value_.empty()) {
-        statements.pop_back();
-      }
-    }
+  EvalStmtPtr InitializationCut(const ControlFlowBodyPtr& arm, const SyncSegment& segment) {
+    CHECK(arm->yield_values_.empty()) << "Initialization alternatives must be result-free";
+    const auto& statements = arm->stmts_->stmts_;
     CHECK(!statements.empty()) << "Conditional synchronization body must contain one payload";
     // Buffer lowering materializes slot handles at each original use. Such
     // definitions describe storage, not extra payload events. Qualify them in
@@ -2514,19 +2505,9 @@ class Importer {
            x->second.frame == y->second.frame && x->second.scope == y->second.scope;
   }
   static bool IsInitializationContinuationBranch(const IfStmtPtr& branch) {
-    if (!branch || !branch->else_body_ || !branch->return_vars_.empty()) return false;
-    auto single_call = [](const StmtPtr& stmt) -> CallPtr {
-      std::vector<StmtPtr> stmts;
-      if (const auto seq = As<SeqStmts>(stmt)) {
-        stmts = seq->stmts_;
-      } else {
-        stmts.push_back(stmt);
-      }
-      if (!stmts.empty()) {
-        if (const auto yield = As<YieldStmt>(stmts.back()); yield && yield->value_.empty()) {
-          stmts.pop_back();
-        }
-      }
+    if (!branch || !branch->HasElse() || !branch->return_vars_.empty()) return false;
+    auto single_call = [](const ControlFlowBodyPtr& arm) -> CallPtr {
+      const auto& stmts = arm->stmts_->stmts_;
       if (stmts.empty()) return nullptr;
       for (size_t i = 0; i + 1 < stmts.size(); ++i) {
         const auto assign = As<AssignStmt>(stmts[i]);
@@ -2539,7 +2520,7 @@ class Importer {
       return eval ? As<Call>(eval->expr_) : nullptr;
     };
     const auto first = single_call(branch->then_body_);
-    const auto later = single_call(*branch->else_body_);
+    const auto later = single_call(branch->else_body_);
     return first && later && IsOp(first, "buffer.matmul") && IsOp(later, "buffer.matmul_acc");
   }
   void Body(const StmtPtr& stmt, SyncSegment& segment) {
@@ -2562,9 +2543,9 @@ class Importer {
           if (const auto verdict = EvaluateStaticBranchCondition(branch->condition_, segment)) {
             RecordStaticBranch(branch, *verdict);
             if (*verdict) {
-              Body(branch->then_body_, segment);
-            } else if (branch->else_body_) {
-              Body(*branch->else_body_, segment);
+              Body(branch->then_body_->stmts_, segment);
+            } else if (branch->HasElse()) {
+              Body(branch->else_body_->stmts_, segment);
             }
             continue;
           }
@@ -2614,7 +2595,7 @@ class Importer {
           }
           return first_visits.emplace(eq->left_.get(), value->value_).second;
         };
-        CHECK(segment.original_loop && collect(branch->condition_) && branch->else_body_ &&
+        CHECK(segment.original_loop && collect(branch->condition_) && branch->HasElse() &&
               branch->return_vars_.empty())
             << "Only first-visit initialization/continuation selection is qualified";
         CHECK((!first_visits.empty() || has_parameter_guard) && first_visits.size() <= frames.size())
@@ -2633,7 +2614,7 @@ class Importer {
               << "Initialization guard must test consecutive first-visit frames";
         }
         const auto first_cut = InitializationCut(branch->then_body_, segment);
-        const auto later_cut = InitializationCut(*branch->else_body_, segment);
+        const auto later_cut = InitializationCut(branch->else_body_, segment);
         const auto first = As<Call>(first_cut->expr_);
         const auto later = As<Call>(later_cut->expr_);
         CHECK(IsOp(first, "buffer.matmul") && IsOp(later, "buffer.matmul_acc") &&
@@ -2664,8 +2645,7 @@ class Importer {
           segment.sites.push_back(std::move(site));
         }
       } else {
-        CHECK(As<YieldStmt>(s)) << "Nested or data-dependent control is outside this compact provider";
-        CHECK(As<YieldStmt>(s)->value_.empty()) << "Loop-carried scalar readiness is not qualified";
+        CHECK(false) << "Nested or data-dependent control is outside this compact provider";
       }
     }
   }
@@ -2675,7 +2655,7 @@ class Importer {
 std::pair<bool, bool> NestedShape(const StmtPtr& statement, std::map<const ForStmt*, bool>& nested) {
   if (!statement) return {false, false};
   if (auto loop = As<ForStmt>(statement)) {
-    const auto child = NestedShape(loop->body_, nested);
+    const auto child = NestedShape(loop->body_->stmts_, nested);
     nested.emplace(loop.get(), child.first);
     // Invocation-varying starts need the source-frame-aware numerical path,
     // including a nonnested zero/one loop after analytic case qualification.
@@ -2690,8 +2670,8 @@ std::pair<bool, bool> NestedShape(const StmtPtr& statement, std::map<const ForSt
   if (auto sequence = As<SeqStmts>(statement)) {
     for (const auto& child : sequence->stmts_) join(child);
   } else if (auto branch = As<IfStmt>(statement)) {
-    join(branch->then_body_);
-    if (branch->else_body_) join(*branch->else_body_);
+    join(branch->then_body_->stmts_);
+    if (branch->HasElse()) join(branch->else_body_->stmts_);
   }
   return result;
 }
@@ -2774,7 +2754,7 @@ SyncRegion ImportStructuredBody(Importer& importer, const StmtPtr& statement,
       }
       parents.push_back(frame);
       if (nested.at(loop.get())) {
-        auto region = ImportStructuredBody(importer, loop->body_, parents, nested);
+        auto region = ImportStructuredBody(importer, loop->body_->stmts_, parents, nested);
         region.repetition = frame;
         sequence.children.push_back(std::move(region));
       } else {
@@ -2784,7 +2764,7 @@ SyncRegion ImportStructuredBody(Importer& importer, const StmtPtr& statement,
         segment.step = frame.step;
         segment.count = frame.count;
         segment.nested_frames = parents;
-        importer.Body(loop->body_, segment);
+        importer.Body(loop->body_->stmts_, segment);
         add(std::move(segment));
       }
       parents.pop_back();
@@ -2793,23 +2773,22 @@ SyncRegion ImportStructuredBody(Importer& importer, const StmtPtr& statement,
       if (branch->return_vars_.empty() && !Importer::IsInitializationContinuationBranch(branch)) {
         if (const auto verdict = importer.EvaluateStaticBranchCondition(branch->condition_, finite)) {
           importer.RecordStaticBranch(branch, *verdict);
-          const std::optional<StmtPtr> live_arm =
-              *verdict ? std::optional<StmtPtr>(branch->then_body_) : branch->else_body_;
-          if (live_arm) {
+          const auto& live_arm = *verdict ? branch->then_body_ : branch->else_body_;
+          if (!live_arm->IsEmpty()) {
             std::function<bool(const StmtPtr&)> has_for = [&](const StmtPtr& st) {
               if (As<ForStmt>(st) || As<WhileStmt>(st)) return true;
               if (const auto s = As<SeqStmts>(st))
                 return std::any_of(s->stmts_.begin(), s->stmts_.end(), has_for);
               if (const auto b = As<IfStmt>(st))
-                return has_for(b->then_body_) || (b->else_body_ && has_for(*b->else_body_));
+                return has_for(b->then_body_->stmts_) || has_for(b->else_body_->stmts_);
               return false;
             };
-            if (has_for(*live_arm)) {
+            if (has_for(live_arm->stmts_)) {
               flush();
-              auto sub = ImportStructuredBody(importer, *live_arm, parents, nested);
+              auto sub = ImportStructuredBody(importer, live_arm->stmts_, parents, nested);
               for (auto& c : sub.children) sequence.children.push_back(std::move(c));
             } else {
-              importer.Body(*live_arm, finite);
+              importer.Body(live_arm->stmts_, finite);
             }
           }
           continue;
@@ -2818,7 +2797,7 @@ SyncRegion ImportStructuredBody(Importer& importer, const StmtPtr& statement,
       importer.Body(child, finite);
     } else if (auto assign = As<AssignStmt>(child)) {
       importer.Definition(assign, finite, true);
-    } else if (!As<YieldStmt>(child) && !As<ReturnStmt>(child)) {
+    } else if (!As<ReturnStmt>(child)) {
       importer.Body(child, finite);
     }
   }
@@ -3211,15 +3190,15 @@ class InvocationBounds : public IRVisitor {
       definitions_.pop_back();
     }
   }
-  void VisitBranch(const StmtPtr& body, const ExprPtr& condition) {
+  void VisitBranch(const ControlFlowBodyPtr& body, const ExprPtr& condition) {
     const auto first = definitions_.size();
     Invalidate();
     if (condition) {
       auto scope = analyzer_->GetConstraintContext(condition);
-      VisitStmt(body);
+      VisitControlFlowBody(body);
       ForgetDefinitions(first);
     } else {
-      VisitStmt(body);
+      VisitControlFlowBody(body);
       ForgetDefinitions(first);
     }
     // ConstraintContext restores every analyzer, including substitutions.
@@ -3475,11 +3454,11 @@ class InvocationBounds : public IRVisitor {
     VisitExpr(branch->condition_);
     const bool qualified = QualifiedCondition(branch->condition_);
     VisitBranch(branch->then_body_, qualified ? branch->condition_ : nullptr);
-    if (branch->else_body_) {
+    if (branch->HasElse()) {
       ExprPtr complement =
           qualified ? std::make_shared<Not>(branch->condition_, DataType::BOOL, branch->condition_->span_)
                     : nullptr;
-      VisitBranch(*branch->else_body_, complement);
+      VisitBranch(branch->else_body_, complement);
     }
   }
   void VisitStmt_(const WhileStmtPtr& loop) override {
@@ -3518,7 +3497,7 @@ class InvocationBounds : public IRVisitor {
     // in empty/unknown loops do not manufacture vacuous range certificates.
     Invalidate();
     const auto first = definitions_.size();
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     ForgetDefinitions(first);
     Unbind(loop->loop_var_);
     tiled_loops_.erase(loop->loop_var_.get());
@@ -4081,7 +4060,7 @@ static CompactSyncInput ImportQualifiedSync(
       s.start = start;
       s.step = step;
       s.count = count;
-      importer.Body(loop->body_, s);
+      importer.Body(loop->body_->stmts_, s);
       importer.result.segments.push_back(std::move(s));
     } else {
       // Keep maximal adjacent finite statements in one numerical region.

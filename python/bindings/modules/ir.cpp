@@ -124,6 +124,18 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       throw pypto::TypeError("external return parameters must be a list of parameter Vars");
     }
 
+    if (key == kAttrCcuBindings) {
+      if (!nb::isinstance<nb::list>(item.second) && !nb::isinstance<nb::tuple>(item.second)) {
+        throw pypto::TypeError("ccu_bindings must be a list of registration Vars");
+      }
+      auto values = nb::cast<std::vector<VarPtr>>(item.second);
+      for (const auto& value : values) {
+        CHECK(value && IsA<CcuRegistrationType>(value->GetType()))
+            << "ccu_bindings expects CcuRegistration Vars";
+      }
+      kwargs.emplace_back(key, std::move(values));
+      continue;
+    }
     if (key == kAttrAutosyncRequiredInvocationFacts && !nb::isinstance<Expr>(item.second)) {
       const auto is_sequence = [](nb::handle value) {
         return nb::isinstance<nb::list>(value) || nb::isinstance<nb::tuple>(value);

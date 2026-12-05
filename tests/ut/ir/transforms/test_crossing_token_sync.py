@@ -66,11 +66,9 @@ def test_capture_serialization_and_fanout(tmp_path):
     logical = _apply(passes.insert_sync, original)
     loops = [s for s in sequence_stmts(logical.body) if isinstance(s, ir.ForStmt)]
     first = loops[0]
-    statements = list(sequence_stmts(first.body))
+    statements = list(sequence_stmts(first.body.stmts))
     selected = next(s.return_vars[0] for s in statements if isinstance(s, ir.IfStmt) and _capture(s))
-    last = statements[-1]
-    assert isinstance(last, ir.YieldStmt)
-    result = first.return_vars[next(i for i, v in enumerate(last.value) if v.same_as(selected))]
+    result = first.return_vars[next(i for i, v in enumerate(first.body.yield_values) if v.same_as(selected))]
 
     class Fanout(ir.IRMutator):
         done = False
@@ -116,12 +114,12 @@ def test_unqualified_capture_refuses_without_mutation(mutation):
             if self.done or not _capture(op):
                 return super().visit_if_stmt(op)
             self.done = True
-            assert isinstance(op.then_body, ir.YieldStmt)
-            assert isinstance(op.else_body, ir.YieldStmt)
+            assert not op.then_body.stmts.stmts
+            assert not op.else_body.stmts.stmts
             if mutation == "wrong_carry":
-                previous = op.else_body.value[0]
+                previous = op.else_body.yield_values[0]
                 other = next(c for c in self.carries if c.type == previous.type and not c.same_as(previous))
-                wrong = ir.YieldStmt([other], op.span)
+                wrong = op.else_body.with_yield_values([other])
                 return ir.IfStmt(op.condition, op.then_body, wrong, op.return_vars, op.span)
             if mutation == "wrong_guard":
                 assert isinstance(op.condition, ir.Eq)
@@ -131,7 +129,7 @@ def test_unqualified_capture_refuses_without_mutation(mutation):
             call = self.payload
             payload = ir.EvalStmt(ir.Call(call.op, call.args, call.type, call.span), call.span)
             if mutation == "effectful_arm":
-                arm = ir.SeqStmts([payload, op.then_body], op.span)
+                arm = op.then_body.prepend_stmt(payload)
                 return ir.IfStmt(op.condition, arm, op.else_body, op.return_vars, op.span)
             wait = ir.EvalStmt(sync.wait(op.return_vars[0], ir.PipeType.V), op.span)
             return ir.SeqStmts([op, wait, payload], op.span)

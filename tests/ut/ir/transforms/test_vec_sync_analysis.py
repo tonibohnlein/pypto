@@ -121,7 +121,7 @@ def vec_fixture(count=None, visits=1, view="dense", operation="buffer.add", inpl
                     ci(count),
                     ci(1),
                     [],
-                    ir.SeqStmts([*statements, ir.YieldStmt([], span)], span),
+                    ir.ControlFlowBody(list(statements), [], span),
                     [],
                     span,
                 )
@@ -386,7 +386,7 @@ def test_unavailable_metadata_and_coordinate_contracts_delegate(kind):
             var = ir.Var("slot_view", ty, span)
             offsets = ir.MakeTuple([iv, ir.ConstInt(0, ir.DataType.INDEX, span)], span)
             call = ir.Call(ir.get_op("buffer.subview"), [root, offsets], ty, span)
-            inner = ir.SeqStmts([ir.AssignStmt(var, call, span), ir.YieldStmt([], span)], span)
+            inner = ir.ControlFlowBody([ir.AssignStmt(var, call, span)], [], span)
             assert isinstance(root.type, ir.BufferType)
             values = [ir.ConstInt(x, ir.DataType.INDEX, span) for x in [0, root.type.shape[0], 1]]
             stmts.insert(1, ir.ForStmt(iv, *values, [], inner, [], span))

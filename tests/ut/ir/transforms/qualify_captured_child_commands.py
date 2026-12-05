@@ -257,11 +257,11 @@ def scope_named(statement, name):
         elif isinstance(current, ir.ForStmt):
             if current.loop_var.name_hint == name:
                 found.append(current)
-            pending.append(current.body)
+            pending.append(current.body.stmts)
         elif isinstance(current, ir.IfStmt):
-            pending.append(current.then_body)
-            if current.else_body is not None:
-                pending.append(current.else_body)
+            pending.append(current.then_body.stmts)
+            if current.has_else():
+                pending.append(current.else_body.stmts)
     assert len(found) == 1
     return found[0]
 

@@ -137,6 +137,10 @@ std::string IRPropertyToString(IRProperty prop) {
       return "SimtSpecialized";
     case IRProperty::AsyncHandleProvenance:
       return "AsyncHandleProvenance";
+    case IRProperty::ClosedTypeSymbols:
+      return "ClosedTypeSymbols";
+    case IRProperty::RuntimeScopeLifetimeValid:
+      return "RuntimeScopeLifetimeValid";
     case IRProperty::LogicalSyncValid:
       return "LogicalSyncValid";
     default:

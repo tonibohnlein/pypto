@@ -59,7 +59,7 @@ inline PipeType SyncPipe(const CallPtr& call, const char* name) {
 
 inline bool FirstVisit(const IfStmtPtr& gate, const ForStmtPtr& loop) {
   const auto eq = As<Eq>(gate->condition_);
-  return eq && eq->left_ == loop->loop_var_ && SameIndex(eq->right_, loop->start_) && !gate->else_body_ &&
+  return eq && eq->left_ == loop->loop_var_ && SameIndex(eq->right_, loop->start_) && !gate->HasElse() &&
          gate->return_vars_.empty();
 }
 

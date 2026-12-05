@@ -42,7 +42,7 @@ def loop_function(body: ir.SeqStmts, params: list[ir.Var]) -> ir.Function:
         ir.ConstInt(3, index, SPAN),
         ir.ConstInt(1, index, SPAN),
         [],
-        seq(*body, ir.YieldStmt([], SPAN)),
+        ir.ControlFlowBody(body, [], SPAN),
         [],
         SPAN,
     )
@@ -88,11 +88,8 @@ def loop_commands(function: ir.Function) -> list[tuple[str, ir.PipeType, ir.Pipe
     assert isinstance(function.body, ir.SeqStmts)
     loop = function.body.stmts[0]
     assert isinstance(loop, ir.ForStmt)
-    assert isinstance(loop.body, ir.SeqStmts)
     commands = []
-    for statement in loop.body:
-        if isinstance(statement, ir.YieldStmt):
-            continue
+    for statement in loop.body.stmts.stmts:
         assert isinstance(statement, ir.EvalStmt) and isinstance(statement.expr, ir.Call)
         call = statement.expr
         commands.append(
@@ -127,9 +124,9 @@ def test_staggered_capture_suffix_work_is_linear(groups: int):
     (physical,) = result["physical_cases"]
     assert physical["set_sites"] == physical["wait_sites"] == 2 * groups
 
-    # The outer sequence contains a loop and return. Its loop body adds a yield
-    # and four cuts per group. The two captures in each group add two more visits.
-    assert physical["closed_prefix_suffix_visits"] == 3 + 6 * groups
+    # The outer sequence contains a loop and return. Each group contributes
+    # four executable cuts and two extra visits for the captured prefixes.
+    assert physical["closed_prefix_suffix_visits"] == 2 + 6 * groups
 
 
 @pytest.mark.parametrize("late_capture", [False, True])
@@ -140,7 +137,13 @@ def test_loop_suffix_capture_spanning_nested_branch(late_capture: bool, both_arm
     choice = ir.Var("choice", ir.ScalarType(ir.DataType.BOOL), SPAN)
     then_body = seq(*record_and_wait("then_transfer", VECTOR, STORE))
     else_body = seq(*record_and_wait("else_transfer", VECTOR, STORE)) if both_arms else None
-    branch = ir.IfStmt(choice, then_body, else_body, [], SPAN)
+    branch = ir.IfStmt(
+        choice,
+        ir.ControlFlowBody([then_body], [], SPAN),
+        ir.ControlFlowBody([else_body] if else_body is not None else [], [], SPAN),
+        [],
+        SPAN,
+    )
     middle = [branch, return_record] if late_capture else [return_record, branch]
     logical = loop_function(seq(probe_record, probe_wait, *middle, return_wait), [choice])
     result = testing.lower_sync_schedule(logical)

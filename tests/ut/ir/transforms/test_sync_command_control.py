@@ -47,7 +47,7 @@ def seq(*children):
 
 
 def guarded(condition, *children):
-    return ir.IfStmt(condition, seq(*children), None, [], SPAN)
+    return ir.IfStmt(condition, ir.ControlFlowBody(children, [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN)
 
 
 def evaluate(statement, environment):
@@ -76,7 +76,7 @@ def test_bound_exhaustive_cut_guards_keep_one_identical_nested_wait(negated):
         wait = ir.EvalStmt(
             ir.Call(ir.get_op("system.wait_flag"), [], record.kwargs, ir.UnknownType(), SPAN), SPAN
         )
-        return guarded(ready, wait, ir.YieldStmt(SPAN))
+        return guarded(ready, wait)
 
     original = seq(guarded(left, nested()), guarded(right, nested()))
     encoded = encode_bound(original, x, ready)
@@ -126,8 +126,8 @@ def test_bound_adjacent_fold_rejects_changed_trace_or_control_protocol(case):
     if case == "result_yield":
         first = ir.IfStmt(
             left,
-            seq(command(literal=True), ir.YieldStmt([x], SPAN)),
-            seq(ir.YieldStmt([x], SPAN)),
+            ir.ControlFlowBody([command(literal=True)], [x], SPAN),
+            ir.ControlFlowBody([], [x], SPAN),
             [ir.Var("result", x.type, SPAN)],
             SPAN,
         )
@@ -183,9 +183,7 @@ def test_bound_quotient_cut_declines_overflowing_literal_arithmetic_and_payload(
     quotient = ir.FloorDiv(x, ir.ConstInt(3, dtype, SPAN), dtype, SPAN)
     one = ir.ConstInt(1, dtype, SPAN)
     overflow = ir.Add(ir.ConstInt(2**63 - 1, dtype, SPAN), one, dtype, SPAN)
-    guarded_command = guarded(
-        ir.Ge(quotient, overflow, ir.DataType.BOOL, SPAN), command(literal=True)
-    )
+    guarded_command = guarded(ir.Ge(quotient, overflow, ir.DataType.BOOL, SPAN), command(literal=True))
     payload = ir.EvalStmt(ir.Call(ir.GlobalVar("payload"), [], ir.UnknownType(), SPAN), SPAN)
     guarded_payload = guarded(ir.Ge(quotient, one, ir.DataType.BOOL, SPAN), payload)
     original = seq(guarded_command, guarded_payload)
@@ -210,12 +208,12 @@ def test_consecutive_prefixes_keep_duplicate_leaves_and_guard_order():
     assert len(output.stmts) == 3
     first = output.stmts[0]
     assert isinstance(first, ir.IfStmt)
-    assert isinstance(first.then_body, ir.SeqStmts)
-    assert len(first.then_body.stmts) == 2
-    nested = first.then_body.stmts[1]
+    assert isinstance(first.then_body, ir.ControlFlowBody)
+    assert len(first.then_body.stmts.stmts) == 2
+    nested = first.then_body.stmts.stmts[1]
     assert isinstance(nested, ir.IfStmt)
-    assert isinstance(nested.then_body, ir.SeqStmts)
-    assert len(nested.then_body.stmts) == 2
+    assert isinstance(nested.then_body, ir.ControlFlowBody)
+    assert len(nested.then_body.stmts.stmts) == 2
     for av in (False, True):
         for bv in (False, True):
             before, after = evaluate(original, {a: av, b: bv}), evaluate(output, {a: av, b: bv})
@@ -226,7 +224,9 @@ def test_consecutive_prefixes_keep_duplicate_leaves_and_guard_order():
 def test_free_variable_identity_and_shared_else():
     a = ir.Var("same", ir.ScalarType(ir.DataType.BOOL), SPAN)
     b = ir.Var("same", a.type, SPAN)
-    choice = ir.IfStmt(a, command(1), command(2), [], SPAN)
+    choice = ir.IfStmt(
+        a, ir.ControlFlowBody([command(1)], [], SPAN), ir.ControlFlowBody([command(2)], [], SPAN), [], SPAN
+    )
     original = seq(guarded(a, command()), guarded(b, command()), choice, guarded(a, command(3)))
     output = testing.share_sync_command_guards(original)
     assert isinstance(output, ir.SeqStmts)
@@ -242,7 +242,9 @@ def test_adjacent_nested_decisions_share_both_arms_without_deduplication():
     b = ir.Var("inner", a.type, SPAN)
 
     def choice(condition, yes, no):
-        return ir.IfStmt(condition, yes, no, [], SPAN)
+        return ir.IfStmt(
+            condition, ir.ControlFlowBody([yes], [], SPAN), ir.ControlFlowBody([no], [], SPAN), [], SPAN
+        )
 
     original = seq(
         choice(a, command(0), choice(b, command(1), command(2))),
@@ -254,10 +256,10 @@ def test_adjacent_nested_decisions_share_both_arms_without_deduplication():
     assert len(output.stmts) == 1
     branch = output.stmts[0]
     assert isinstance(branch, ir.IfStmt)
-    assert isinstance(branch.then_body, ir.SeqStmts)
-    assert isinstance(branch.else_body, ir.SeqStmts)
-    assert len(branch.then_body.stmts) == 3
-    assert len(branch.else_body.stmts) == 1
+    assert isinstance(branch.then_body, ir.ControlFlowBody)
+    assert isinstance(branch.else_body, ir.ControlFlowBody)
+    assert len(branch.then_body.stmts.stmts) == 3
+    assert len(branch.else_body.stmts.stmts) == 1
     for av in (False, True):
         for bv in (False, True):
             before, after = evaluate(original, {a: av, b: bv}), evaluate(output, {a: av, b: bv})
@@ -267,7 +269,9 @@ def test_adjacent_nested_decisions_share_both_arms_without_deduplication():
 
 def test_unconditional_command_fences_decision_sharing():
     a = ir.Var("a", ir.ScalarType(ir.DataType.BOOL), SPAN)
-    decision = ir.IfStmt(a, command(1), command(2), [], SPAN)
+    decision = ir.IfStmt(
+        a, ir.ControlFlowBody([command(1)], [], SPAN), ir.ControlFlowBody([command(2)], [], SPAN), [], SPAN
+    )
     original = seq(decision, command(3), decision)
     output = testing.share_sync_command_guards(original)
     assert isinstance(output, ir.SeqStmts)
@@ -287,7 +291,13 @@ def test_partial_residue_decisions_do_not_acquire_an_exhaustive_else():
     residue = ir.FloorMod(x, literal(3), ir.DataType.INDEX, SPAN)
     zero = ir.Eq(residue, literal(0), ir.DataType.BOOL, SPAN)
     two = ir.Eq(residue, literal(2), ir.DataType.BOOL, SPAN)
-    decision = ir.IfStmt(zero, command(0), guarded(two, command(2)), [], SPAN)
+    decision = ir.IfStmt(
+        zero,
+        ir.ControlFlowBody([command(0)], [], SPAN),
+        ir.ControlFlowBody([guarded(two, command(2))], [], SPAN),
+        [],
+        SPAN,
+    )
     original = seq(decision, decision)
     output = testing.share_sync_command_guards(original)
     for value in range(9):
@@ -302,7 +312,13 @@ def test_unproved_decision_expression_keeps_separate_trees():
     divisor = ir.Var("divisor", x.type, SPAN)
     residue = ir.FloorMod(x, divisor, ir.DataType.INDEX, SPAN)
     condition = ir.Eq(residue, ir.ConstInt(0, ir.DataType.INDEX, SPAN), ir.DataType.BOOL, SPAN)
-    choice = ir.IfStmt(condition, command(0), command(1), [], SPAN)
+    choice = ir.IfStmt(
+        condition,
+        ir.ControlFlowBody([command(0)], [], SPAN),
+        ir.ControlFlowBody([command(1)], [], SPAN),
+        [],
+        SPAN,
+    )
     original = seq(choice, choice)
     output = testing.share_sync_command_guards(original)
     # The descriptor service has no positive-divisor premise for this value.

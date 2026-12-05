@@ -23,6 +23,7 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 
@@ -60,16 +61,15 @@ class FreshChildTokens : public IRMutator {
     std::vector<VarPtr> results;
     for (const auto& variable : loop->return_vars_) results.push_back(Fresh(variable));
     return std::make_shared<ForStmt>(loop->loop_var_, loop->start_, loop->stop_, loop->step_, arguments,
-                                     VisitStmt(loop->body_), results, loop->span_, loop->kind_, loop->attrs_,
-                                     loop->leading_comments_, loop->hardware_loop_policy_);
+                                     VisitControlFlowBody(loop->body_), results, loop->span_, loop->kind_,
+                                     loop->attrs_, loop->leading_comments_, loop->hardware_loop_policy_);
   }
   StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
     std::vector<VarPtr> results;
     for (const auto& variable : branch->return_vars_) results.push_back(Fresh(variable));
-    const auto other =
-        branch->else_body_ ? std::optional<StmtPtr>{VisitStmt(*branch->else_body_)} : std::nullopt;
-    return std::make_shared<IfStmt>(branch->condition_, VisitStmt(branch->then_body_), other, results,
-                                    branch->span_, branch->leading_comments_);
+    const auto other = VisitControlFlowBody(branch->else_body_);
+    return std::make_shared<IfStmt>(branch->condition_, VisitControlFlowBody(branch->then_body_), other,
+                                    results, branch->span_, branch->leading_comments_);
   }
 
  private:
@@ -196,9 +196,9 @@ class Insert : public IRMutator {
         std::vector<StmtPtr> commands;
         const auto& span = site.cut->span_;
         AppendPair(site.pipe, site.guarded_capture->destination, commands, span);
-        const auto guarded = std::make_shared<IfStmt>(site.guarded_capture->condition,
-                                                      SeqStmts::Flatten(std::move(commands), span),
-                                                      std::nullopt, std::vector<VarPtr>{}, span);
+        const auto guarded =
+            MakeResultlessIf(site.guarded_capture->condition, SeqStmts::Flatten(std::move(commands), span),
+                             std::nullopt, span);
         capture = capture ? SeqStmts::Flatten({capture, guarded}, span) : StmtPtr(guarded);
       }
       Wrap(site.cut, services, nullptr, post, phased, capture, wait == waits.end() ? exit_wait : wait->second,
@@ -222,9 +222,9 @@ class Insert : public IRMutator {
             std::vector<StmtPtr> pair;
             const auto& span = first_stmt->span_;
             AppendPair(source, destination, pair, span);
-            statements.push_back(std::make_shared<IfStmt>(entry.guarded_entry_service->condition,
-                                                          SeqStmts::Flatten(std::move(pair), span),
-                                                          std::nullopt, std::vector<VarPtr>{}, span));
+            statements.push_back(MakeResultlessIf(entry.guarded_entry_service->condition,
+                                                  SeqStmts::Flatten(std::move(pair), span), std::nullopt,
+                                                  span));
           } else {
             AppendPair(source, destination, statements, first_stmt->span_);
           }
@@ -337,16 +337,15 @@ class Insert : public IRMutator {
     }
     StmtPtr entry = std::make_shared<SeqStmts>(std::move(entry_commands), span);
     if (phase.guard_nonempty) {
-      entry = std::make_shared<IfStmt>(MakeLt(loop->start_, loop->stop_, span), entry, std::nullopt,
-                                       std::vector<VarPtr>{}, span);
+      entry = MakeResultlessIf(MakeLt(loop->start_, loop->stop_, span), entry, std::nullopt, span);
     }
     if (!phase.entry_only.empty()) {
       INTERNAL_CHECK(entries_.emplace(loop.get(), std::move(entry)).second)
           << "Internal error: multiple entry plans for one loop";
     }
     if (phase.backedge_only.empty()) return nullptr;
-    return std::make_shared<IfStmt>(MakeNe(loop->loop_var_, loop->start_, span), pairs(phase.backedge_only),
-                                    std::nullopt, std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(MakeNe(loop->loop_var_, loop->start_, span), pairs(phase.backedge_only),
+                            std::nullopt, span);
   }
 
   void Wrap(const StmtPtr& cut, const std::vector<std::pair<PipeType, PipeType>>& services,
@@ -376,9 +375,8 @@ class Insert : public IRMutator {
         } else {
           std::vector<StmtPtr> pair;
           AppendPair(source, destination, pair, cut->span_);
-          statements.push_back(std::make_shared<IfStmt>(service->condition,
-                                                        SeqStmts::Flatten(std::move(pair), cut->span_),
-                                                        std::nullopt, std::vector<VarPtr>{}, cut->span_));
+          statements.push_back(MakeResultlessIf(
+              service->condition, SeqStmts::Flatten(std::move(pair), cut->span_), std::nullopt, cut->span_));
         }
       }
     }

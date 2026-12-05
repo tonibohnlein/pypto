@@ -130,7 +130,9 @@ def test_single_visit_edge_is_not_a_uniform_reset_proof():
             ):
                 zero = ir.ConstInt(0, ir.DataType.INDEX, op.span)
                 guard = ir.Eq(self.visit, zero, ir.DataType.BOOL, op.span)
-                return ir.IfStmt(guard, op, None, [], op.span)
+                return ir.IfStmt(
+                    guard, ir.ControlFlowBody([op], [], op.span), ir.ControlFlowBody(op.span), [], op.span
+                )
             return op
 
     logical = FirstVisitWaits().visit_function(logical)

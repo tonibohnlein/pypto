@@ -1880,8 +1880,8 @@ class TorchCodegen(_ir.IRVisitor):
         self._backend_handler: _backend.BackendHandler | None = None
         self._hardware_c2v_split = False
         if backend_type is not None:
-            handler = _backend.get_backend_instance(backend_type).get_handler()
-            self._hardware_c2v_split = handler.splits_cube_to_vector_transport_in_hardware()
+            self._backend_handler = _backend.get_backend_instance(backend_type).get_handler()
+            self._hardware_c2v_split = self._backend_handler.splits_cube_to_vector_transport_in_hardware()
         self._function_type = _ir.FunctionType.InCore
 
     # -- helpers --
@@ -1967,13 +1967,7 @@ class TorchCodegen(_ir.IRVisitor):
         """Emit an indented suite, including pass when its IR emits no statements."""
         self._indent += 1
         start = len(self._lines)
-        # A bare nested branch can re-enter the Python IF callback while the
-        # C++ trampoline is already dispatching it. Call it directly so its
-        # condition and both suites survive, including an empty final else.
-        if isinstance(stmt, _ir.IfStmt):
-            self.visit_if_stmt(stmt)
-        else:
-            self.visit_stmt(stmt)
+        self.visit_control_flow_body(body)
         if len(self._lines) == start:
             self._emit("pass")
         self._indent -= 1

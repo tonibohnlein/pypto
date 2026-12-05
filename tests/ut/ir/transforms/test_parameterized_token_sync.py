@@ -231,7 +231,9 @@ def test_dynamic_coordinate_guard_does_not_use_placeholder_zero():
                 condition = ir.Eq(
                     outer.loop_var, ir.ConstInt(0, ir.DataType.INDEX, op.span), ir.DataType.BOOL, op.span
                 )
-                return ir.IfStmt(condition, op, None, [], op.span)
+                return ir.IfStmt(
+                    condition, ir.ControlFlowBody([op], [], op.span), ir.ControlFlowBody(op.span), [], op.span
+                )
             return op
 
     modified = callers(Guard().visit_function(logical))
@@ -457,7 +459,7 @@ def launch_vec(stop=68, blocks=24, moving_output=False):
         ci(stop),
         ci(blocks),
         [],
-        Accesses().visit_stmt(old_loop.body),
+        Accesses().visit_control_flow_body(old_loop.body),
         [],
         span,
     )
@@ -605,7 +607,7 @@ def test_visit_owned_launch_output_keeps_scope_and_separation_refusals(kind):
             ci(1),
             ci(1),
             [],
-            ir.SeqStmts([original_loop, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody([original_loop], [], span),
             [],
             span,
         )
@@ -614,7 +616,7 @@ def test_visit_owned_launch_output_keeps_scope_and_separation_refusals(kind):
             span,
         )
     elif kind in {"outside_read", "two_owners"}:
-        first_load = cast(ir.EvalStmt, cast(ir.SeqStmts, original_loop.body).stmts[0]).expr
+        first_load = cast(ir.EvalStmt, original_loop.body.stmts.stmts[0]).expr
         assert isinstance(first_load, ir.Call)
         args = list(first_load.args)
         args[0] = function.params[2]
@@ -635,7 +637,7 @@ def test_visit_owned_launch_output_keeps_scope_and_separation_refusals(kind):
             # A second translated write interval is another owner even if its
             # counter starts at the same value and reuses the same local tile.
             iv = ir.Var("second_visit", original_loop.loop_var.type, span)
-            store = cast(ir.EvalStmt, cast(ir.SeqStmts, original_loop.body).stmts[-2]).expr
+            store = cast(ir.EvalStmt, original_loop.body.stmts.stmts[-1]).expr
             assert isinstance(store, ir.Call)
             args = list(store.args)
             args[1] = ir.MakeTuple([ir.Mul(iv, ci(2), ir.DataType.INDEX, span), ci(0)], span)
@@ -645,10 +647,7 @@ def test_visit_owned_launch_output_keeps_scope_and_separation_refusals(kind):
                 original_loop.stop,
                 original_loop.step,
                 [],
-                ir.SeqStmts(
-                    [ir.EvalStmt(ir.Call(store.op, args, store.type, span), span), ir.YieldStmt([], span)],
-                    span,
-                ),
+                ir.ControlFlowBody([ir.EvalStmt(ir.Call(store.op, args, store.type, span), span)], [], span),
                 [],
                 span,
             )
@@ -719,6 +718,7 @@ def test_launch_count_stride_uses_all_caller_evidence(blocks, via_graph):
     with pytest.raises(ValueError, match="launch count"):
         apply(passes.lower_sync, callers(archived, blocks=blocks - 1))
     if via_graph:
+
         class ChangeWidth(ir.IRMutator):
             def visit_call(self, op):
                 if op.op.name == "launch":

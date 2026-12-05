@@ -43,11 +43,11 @@ def main():
         elif isinstance(statement, ir.ForStmt):
             if statement.loop_var.name_hint == args.scope:
                 scopes.append(statement)
-            pending.append(statement.body)
+            pending.append(statement.body.stmts)
         elif isinstance(statement, ir.IfStmt):
-            pending.append(statement.then_body)
-            if statement.else_body is not None:
-                pending.append(statement.else_body)
+            pending.append(statement.then_body.stmts)
+            if statement.has_else():
+                pending.append(statement.else_body.stmts)
     assert len(scopes) == 1, "request must identify exactly one original loop"
     backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend910)

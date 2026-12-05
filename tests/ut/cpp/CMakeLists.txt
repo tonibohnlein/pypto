@@ -82,7 +82,16 @@ target_link_libraries(pypto_sync_isa_macro_resources_test PRIVATE libbacktrace)
 target_compile_options(pypto_sync_isa_macro_resources_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_sync_isa_macro_resources_test COMMAND pypto_sync_isa_macro_resources_test)
 
-# Supplied-edge numerical composition is independent of storage-demand analysis.
+add_executable(pypto_backend_extension_test backend_extension_test.cpp)
+target_link_libraries(pypto_backend_extension_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_backend_extension_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_backend_extension_test COMMAND pypto_backend_extension_test)
+
+add_executable(pypto_signature_contract_test signature_contract_test.cpp)
+target_link_libraries(pypto_signature_contract_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_signature_contract_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_signature_contract_test COMMAND pypto_signature_contract_test)
+
 add_executable(pypto_numerical_sync_order_test
     numerical_sync_order_test.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/transforms/utils/finite_sync_analysis.cpp
@@ -115,31 +124,12 @@ target_link_libraries(pypto_conservative_sync_completion_test PRIVATE libbacktra
 target_compile_options(pypto_conservative_sync_completion_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_conservative_sync_completion_test COMMAND pypto_conservative_sync_completion_test)
 
-list(TRANSFORM PYPTO_SOURCES PREPEND "${CMAKE_SOURCE_DIR}/" OUTPUT_VARIABLE TEST_PYPTO_SOURCES)
-add_executable(pypto_radix_box_guard_test
-    radix_box_guard_test.cpp
-    ${TEST_PYPTO_SOURCES}
-)
-target_include_directories(pypto_radix_box_guard_test PRIVATE
-    ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/include
-    ${LIBBACKTRACE_INSTALL_DIR}/include
-    ${CMAKE_SOURCE_DIR}/runtime/src/common
-)
-target_link_libraries(pypto_radix_box_guard_test PRIVATE libbacktrace msgpackc-cxx)
+add_executable(pypto_radix_box_guard_test radix_box_guard_test.cpp)
+target_link_libraries(pypto_radix_box_guard_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_radix_box_guard_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_radix_box_guard_test COMMAND pypto_radix_box_guard_test)
 
-add_executable(pypto_refactor_b_test
-    refactor_b_test.cpp
-    ${TEST_PYPTO_SOURCES}
-)
-target_include_directories(pypto_refactor_b_test PRIVATE
-    ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/include
-    ${LIBBACKTRACE_INSTALL_DIR}/include
-    ${CMAKE_SOURCE_DIR}/runtime/src/common
-)
-target_link_libraries(pypto_refactor_b_test PRIVATE libbacktrace msgpackc-cxx)
+add_executable(pypto_refactor_b_test refactor_b_test.cpp)
+target_link_libraries(pypto_refactor_b_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_refactor_b_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_refactor_b_test COMMAND pypto_refactor_b_test)

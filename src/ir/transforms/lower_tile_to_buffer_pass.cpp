@@ -73,12 +73,13 @@
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
-#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 
 namespace pypto {
 namespace ir {
@@ -1338,7 +1339,7 @@ class TileToBufferMutator : public IRMutator {
     const auto minimum =
         std::make_shared<ConstFloat>(-std::numeric_limits<float>::infinity(), DataType::FP32, span);
     const auto empty = Operation("buffer.full", {minimum, destination}, span);
-    return std::make_shared<IfStmt>(positive, nonempty, empty, std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(positive, nonempty, empty, span);
   }
 
   // A definition of a dynamic handle first states the valid extents it
@@ -1442,8 +1443,7 @@ class TileToBufferMutator : public IRMutator {
           "buffer.insert", {active_source, offsets->elements_[0], offsets->elements_[1], destination}, span));
       StmtPtr block = SeqStmts::Flatten(std::move(body), span);
       // Every possible extent appears once. The last arm needs no comparison.
-      remaining =
-          guard ? std::make_shared<IfStmt>(guard, block, remaining, std::vector<VarPtr>{}, span) : block;
+      remaining = guard ? MakeResultlessIf(guard, block, remaining, span) : block;
     }
     out.push_back(std::move(remaining));
     return SeqStmts::Flatten(std::move(out), span);
@@ -1648,8 +1648,7 @@ class TileToBufferMutator : public IRMutator {
         const auto empty_result = Operation("buffer.full", {zero, destination}, call->span_);
         if (empty) return empty_result;
         const auto fill_copy = Operation(conversion->buffer_op, {source, destination}, call->span_);
-        return std::make_shared<IfStmt>(positive_prefix, fill_copy, empty_result, std::vector<VarPtr>{},
-                                        call->span_);
+        return MakeResultlessIf(positive_prefix, fill_copy, empty_result, call->span_);
       }
       std::vector<ExprPtr> args;
       std::vector<StmtPtr> out;
@@ -2010,6 +2009,11 @@ class TileToBufferMutator : public IRMutator {
           << "Internal error: tile.extract requires source, offsets, shape and a result";
       const auto& entry = OpRegistry::GetInstance().GetEntry(call->op_->name_);
       ValidateKwargs(call->kwargs_, entry.GetOp()->GetAttrs(), call->op_->name_);
+      CHECK_SPAN(
+          !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") && !call->GetKwarg<bool>("pre_relu", false) &&
+              As<TileType>(call->args_[0]->GetType())->dtype_ == As<TileType>(result->GetType())->dtype_,
+          call->span_)
+          << "LowerTileToBuffer: tile.extract FIXPIPE conversion requires TileIR";
       std::vector<StmtPtr> definitions;
       const bool static_vec = HasFullStaticVecExtract(call);
       // A static Vec extract may reuse a handle whose metadata is mutable.
@@ -2195,17 +2199,8 @@ FunctionPtr ElideDominatedValidityGuards(const FunctionPtr& function) {
    protected:
     StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
       if (!validity_.Elides(branch)) return IRMutator::VisitStmt_(branch);
-      const auto body = VisitStmt(branch->then_body_);
-      const auto sequence = As<SeqStmts>(body);
-      std::vector<StmtPtr> statements = sequence ? sequence->stmts_ : std::vector<StmtPtr>{body};
-      // This proven arm has no results. Its empty terminator belongs to the
-      // deleted branch, while all metadata and payload effects retain their cut.
-      if (!statements.empty()) {
-        if (const auto yield = As<YieldStmt>(statements.back()); yield && yield->value_.empty()) {
-          statements.pop_back();
-        }
-      }
-      return SeqStmts::Flatten(std::move(statements), branch->span_);
+      CHECK(branch->return_vars_.empty()) << "Eliding a validity guard must preserve all region results";
+      return VisitStmt(branch->then_body_->stmts_);
     }
 
    private:

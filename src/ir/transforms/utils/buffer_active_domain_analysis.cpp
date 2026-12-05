@@ -246,8 +246,8 @@ class DomainIndex : public IRVisitor {
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {
-    Enter([&] { VisitStmt(branch->then_body_); });
-    if (branch->else_body_) Enter([&] { VisitStmt(*branch->else_body_); });
+    Enter([&] { VisitControlFlowBody(branch->then_body_); });
+    if (branch->HasElse()) Enter([&] { VisitControlFlowBody(branch->else_body_); });
     for (const auto& result : branch->return_vars_) {
       Define(result);
       if (As<TileType>(result->GetType())) nodes.emplace(result.get(), Node{result, nullptr, {}, {}, {}});
@@ -257,13 +257,13 @@ class DomainIndex : public IRVisitor {
   void VisitStmt_(const ForStmtPtr& loop) override {
     // One round, with only direct invariant add recurrences admitted. An inner
     // carry that creates a new outer recurrence does not trigger another scan.
-    const auto yield = transform_utils::GetLastYieldStmt(loop->body_);
+    const auto yield = loop->body_;
     const auto parent = current_scope_;
     const auto entry = ++clock_;
     std::vector<ExprPtr> backedges;
     for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       const auto& carry = loop->iter_args_[i];
-      const auto backedge = yield && i < yield->value_.size() ? yield->value_[i] : nullptr;
+      const auto backedge = yield && i < yield->yield_values_.size() ? yield->yield_values_[i] : nullptr;
       backedges.push_back(backedge);
       const auto initial = Get(carry->initValue_);
       auto domain = initial;
@@ -296,7 +296,7 @@ class DomainIndex : public IRVisitor {
     Enter([&] {
       Define(loop->loop_var_);
       for (const auto& carry : loop->iter_args_) Define(carry);
-      VisitStmt(loop->body_);
+      VisitControlFlowBody(loop->body_);
     });
     for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
       const auto& result = loop->return_vars_[i];
@@ -316,7 +316,7 @@ class DomainIndex : public IRVisitor {
     // No loop-invariant prefix proof for arbitrary while carries in this slice.
     for (const auto& carry : loop->iter_args_)
       if (As<TileType>(carry->GetType())) invalid_carry = true;
-    Enter([&] { VisitStmt(loop->body_); });
+    Enter([&] { VisitControlFlowBody(loop->body_); });
     for (const auto& result : loop->return_vars_) {
       Define(result);
       if (As<TileType>(result->GetType())) nodes.emplace(result.get(), Node{result, nullptr, {}, {}, {}});
@@ -790,10 +790,6 @@ class PrefixRewriter : public IRMutator {
     CountStatement();
     return IRMutator::VisitStmt_(statement);
   }
-  StmtPtr VisitStmt_(const YieldStmtPtr& statement) override {
-    CountStatement();
-    return IRMutator::VisitStmt_(statement);
-  }
   StmtPtr VisitStmt_(const ReturnStmtPtr& statement) override {
     CountStatement();
     return IRMutator::VisitStmt_(statement);
@@ -885,7 +881,7 @@ class PrefixRewriter : public IRMutator {
       results[i] = std::make_shared<Var>(results[i]->name_hint_, initial->GetType(), results[i]->span_);
       Bind(original->return_vars_[i].get(), results[i]);
     }
-    auto body = VisitStmt(original->body_);
+    auto body = VisitControlFlowBody(original->body_);
     auto attributes = MutateScopeAttrs(original->attrs_).first;
     for (const auto& carry : original->iter_args_) var_remap_.erase(carry.get());
     auto loop = MutableCopy(As<ForStmt>(loop_repair::RebuildForStmt(original, carries, body, results)));
@@ -1070,7 +1066,7 @@ class GuardedRowUses : public IRVisitor {
                          __int128(stop->value_) - 1 + step->value_ <= std::numeric_limits<int64_t>::max() &&
                          GetScalarDtype(loop->loop_var_) == DataType::INDEX;
     if (bounded) analyzer_->Bind(loop->loop_var_, start->value_, stop->value_);
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     if (bounded) analyzer_->Unbind(loop->loop_var_);
     for (const auto& arg : loop->return_vars_) names.insert(arg->name_hint_);
   }
@@ -1078,11 +1074,11 @@ class GuardedRowUses : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& stmt) override {
     {
       BufferAccTrimGuardScope guard(stmt->condition_, true, analyzer_, guards_);
-      VisitStmt(stmt->then_body_);
+      VisitControlFlowBody(stmt->then_body_);
     }
-    if (stmt->else_body_) {
+    if (stmt->HasElse()) {
       BufferAccTrimGuardScope guard(stmt->condition_, false, analyzer_, guards_);
-      VisitStmt(*stmt->else_body_);
+      VisitControlFlowBody(stmt->else_body_);
     }
     for (const auto& arg : stmt->return_vars_) names.insert(arg->name_hint_);
   }

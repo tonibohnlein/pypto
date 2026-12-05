@@ -27,9 +27,10 @@
 
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_scalar_recipes.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -81,7 +82,8 @@ std::string pto_ops_detail::GetTransferTensorView(const ir::VarPtr& tensor, cons
                                                   codegen::PTOCodegen& codegen) {
   const auto type = AsTensorTypeLike(tensor->GetType());
   const auto columns = type && type->shape_.size() == 2 ? As<ir::ConstInt>(type->shape_.back()) : nullptr;
-  if (!columns || columns->value_ != 1 || codegen.GetBackendHandler()->GetPtoTargetArch() != "a2a3") {
+  const auto* target = codegen.GetBackend().GetExtension<AscendTargetSpec>();
+  if (!columns || columns->value_ != 1 || !target || target->toolchain.pto_target_arch != "a2a3") {
     return codegen.GetOrCreateTensorView(tensor);
   }
   const bool buffer_load = ir::IsOp(transfer, "buffer.load");

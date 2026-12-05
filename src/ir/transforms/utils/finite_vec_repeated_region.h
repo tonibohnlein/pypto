@@ -68,22 +68,16 @@ inline std::optional<FiniteVecRepeatedRegion> RecognizeFiniteVecRepeatedRegion(
           std::numeric_limits<int64_t>::max()) {
     return std::nullopt;
   }
-  auto inactive = [](const StmtPtr& statement) {
-    const auto children = ActiveRowsStatements(statement);
-    return std::all_of(children.begin(), children.end(),
-                       [](const auto& stmt) { return !stmt || As<YieldStmt>(stmt); });
-  };
   auto body = loop->body_;
   while (result.masks.size() < 4) {
     IfStmtPtr arm;
-    for (const auto& child : ActiveRowsStatements(body)) {
-      if (As<YieldStmt>(child)) continue;
+    for (const auto& child : body->stmts_->stmts_) {
       if (const auto assign = As<AssignStmt>(child);
           !arm && assign && !As<SyncTokenType>(assign->var_->GetType())) {
         continue;
       }
       const auto candidate = As<IfStmt>(child);
-      if (arm || !candidate || !inactive(candidate->else_body_.value_or(nullptr))) {
+      if (arm || !candidate || !candidate->else_body_->stmts_->stmts_.empty()) {
         arm.reset();
         break;
       }

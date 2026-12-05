@@ -31,11 +31,11 @@ def statements(statement):
         for child in statement.stmts:
             yield from statements(child)
     elif isinstance(statement, ir.IfStmt):
-        yield from statements(statement.then_body)
-        if statement.else_body is not None:
-            yield from statements(statement.else_body)
-    elif isinstance(statement, ir.ForStmt):
-        yield from statements(statement.body)
+        yield from statements(statement.then_body.stmts)
+        if statement.has_else():
+            yield from statements(statement.else_body.stmts)
+    elif isinstance(statement, (ir.ForStmt, ir.WhileStmt)):
+        yield from statements(statement.body.stmts)
 
 
 def expression_nodes(expression):

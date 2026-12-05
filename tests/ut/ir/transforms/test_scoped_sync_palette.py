@@ -169,7 +169,11 @@ def test_palette_preserves_overlapping_residue_uses_and_holes():
                 normalized = ir.Sub(self.frame, zero, ir.DataType.INDEX, op.span)
                 residue = ir.FloorMod(normalized, divisor, ir.DataType.INDEX, op.span)
                 guard = ir.Eq(residue, zero, ir.DataType.BOOL, op.span)
-                branches.append(ir.IfStmt(guard, op, None, [], op.span))
+                branches.append(
+                    ir.IfStmt(
+                        guard, ir.ControlFlowBody([op], [], op.span), ir.ControlFlowBody(op.span), [], op.span
+                    )
+                )
             return ir.SeqStmts(branches, op.span)
 
     check_palette(ResidueUses().visit_function(logical))
@@ -317,7 +321,9 @@ def test_successor_normalization_retains_general_grammar_for_unproved_shapes(kin
                 ir.DataType.BOOL,
                 op.span,
             )
-            return ir.IfStmt(guard, op, None, [], op.span)
+            return ir.IfStmt(
+                guard, ir.ControlFlowBody([op], [], op.span), ir.ControlFlowBody(op.span), [], op.span
+            )
 
     altered = AlterUses()
     actual = altered.visit_function(logical)

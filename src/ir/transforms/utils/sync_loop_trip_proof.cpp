@@ -1363,13 +1363,6 @@ class SyncControlRangeProver::Impl {
     }
 
     if (const auto branch = As<IfStmt>(stmt)) {
-      auto trailing_yield = [](const StmtPtr& arm) -> YieldStmtPtr {
-        if (const auto y = As<YieldStmt>(arm)) return y;
-        if (const auto seq = As<SeqStmts>(arm); seq && !seq->stmts_.empty()) {
-          return As<YieldStmt>(seq->stmts_.back());
-        }
-        return nullptr;
-      };
       std::vector<std::optional<Bound128>> then_bounds, else_bounds;
       const size_t then_scope = scopes_.size();
       scopes_.push_back(ScopeNode{scope_id, ScopeNode::Kind::IfBranch, branch->condition_, true, nullptr});
@@ -1377,15 +1370,15 @@ class SyncControlRangeProver::Impl {
       {
         std::vector<arith::ConstraintContext> ctxs;
         PushGuardConstraints(branch->condition_, true, analyzer_, guard_aliases_, ready_, ctxs);
-        VisitBody(branch->then_body_, then_scope);
-        if (!branch->return_vars_.empty() && branch->else_body_) {
-          if (const auto ty = trailing_yield(branch->then_body_);
-              ty && ty->value_.size() == branch->return_vars_.size()) {
+        VisitBody(branch->then_body_->stmts_, then_scope);
+        if (!branch->return_vars_.empty() && branch->HasElse()) {
+          if (const auto ty = branch->then_body_;
+              ty && ty->yield_values_.size() == branch->return_vars_.size()) {
             then_bounds.resize(branch->return_vars_.size());
             std::unordered_map<const Expr*, std::optional<Bound128>> cache;
             for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
-              if (IsSignedIntOrIndex(branch->return_vars_[i]) && IsSignedIntOrIndex(ty->value_[i])) {
-                then_bounds[i] = BoundNonOverflowingScalar(ty->value_[i], *analyzer_, ready_, cache);
+              if (IsSignedIntOrIndex(branch->return_vars_[i]) && IsSignedIntOrIndex(ty->yield_values_[i])) {
+                then_bounds[i] = BoundNonOverflowingScalar(ty->yield_values_[i], *analyzer_, ready_, cache);
               }
             }
           }
@@ -1393,21 +1386,21 @@ class SyncControlRangeProver::Impl {
         ExitScope(then_scope);
         for (auto it = ctxs.rbegin(); it != ctxs.rend(); ++it) it->ExitScope();
       }
-      if (branch->else_body_) {
+      if (branch->HasElse()) {
         const size_t else_scope = scopes_.size();
         scopes_.push_back(ScopeNode{scope_id, ScopeNode::Kind::IfBranch, branch->condition_, false, nullptr});
         scopes_.back().entry = cut.position;
         std::vector<arith::ConstraintContext> ctxs;
         PushGuardConstraints(branch->condition_, false, analyzer_, guard_aliases_, ready_, ctxs);
-        VisitBody(*branch->else_body_, else_scope);
+        VisitBody(branch->else_body_->stmts_, else_scope);
         if (!branch->return_vars_.empty() && !then_bounds.empty()) {
-          if (const auto ey = trailing_yield(*branch->else_body_);
-              ey && ey->value_.size() == branch->return_vars_.size()) {
+          if (const auto ey = branch->else_body_;
+              ey && ey->yield_values_.size() == branch->return_vars_.size()) {
             else_bounds.resize(branch->return_vars_.size());
             std::unordered_map<const Expr*, std::optional<Bound128>> cache;
             for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
-              if (then_bounds[i] && IsSignedIntOrIndex(ey->value_[i])) {
-                else_bounds[i] = BoundNonOverflowingScalar(ey->value_[i], *analyzer_, ready_, cache);
+              if (then_bounds[i] && IsSignedIntOrIndex(ey->yield_values_[i])) {
+                else_bounds[i] = BoundNonOverflowingScalar(ey->yield_values_[i], *analyzer_, ready_, cache);
               }
             }
           }
@@ -1521,7 +1514,7 @@ class SyncControlRangeProver::Impl {
         }
       }
       active_loops_.push_back(loop.get());
-      VisitBody(loop->body_, body_scope);
+      VisitBody(loop->body_->stmts_, body_scope);
       active_loops_.pop_back();
       ExitScope(body_scope);
       for (auto it = ctxs.rbegin(); it != ctxs.rend(); ++it) it->ExitScope();
@@ -1556,7 +1549,7 @@ class SyncControlRangeProver::Impl {
           RecordDef(body_scope, {arg, nullptr, false, nullptr, std::nullopt});
         }
       }
-      VisitBody(loop->body_, body_scope);
+      VisitBody(loop->body_->stmts_, body_scope);
       ExitScope(body_scope);
       for (const auto& arg : loop->iter_args_) {
         if (IsSignedIntOrIndex(arg)) {

@@ -1430,6 +1430,30 @@ class ColumnMove:
         assert torch.all(output[:, rows:] == -1)
 
 
+def test_pipeline_identity_acc_slice_keeps_the_matmul_storage():
+    @pl.program
+    class PipelineAccSlice:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(
+            self,
+            lhs: pl.Tensor[[64, 32], pl.FP16],
+            rhs: pl.Tensor[[32, 16], pl.FP16],
+            out: pl.Out[pl.Tensor[[64, 16], pl.FP32]],
+        ) -> pl.Tensor[[64, 16], pl.FP32]:
+            for i, (output,) in pl.pipeline(4, stage=2, init_values=(out,)):
+                x = pl.load(lhs, [i * 16, 0], [16, 32], target_memory=pl.Mem.Mat)
+                y = pl.load(rhs, [0, 0], [32, 16], target_memory=pl.Mem.Mat)
+                product = pl.matmul(x, y)
+                full = pl.slice(product, [16, 16], [0, 0])
+                stored = pl.store(full, [i * 16, 0], output)
+                output = pl.yield_(stored)
+            return output
+
+    lowered = _lower(PipelineAccSlice, passes.MemoryPlanner.PYPTO)
+    assert _kernel(lowered).ir_stage == ir.FunctionIRStage.Buffer
+    assert "buffer.subview" not in lowered.as_python()
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("window", ["identity", "offset", "valid"])

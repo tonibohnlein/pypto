@@ -1189,15 +1189,14 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
         b->value_ < 0 || d->value_ != 1 || GetScalarDtype(loop->loop_var_) != DataType::INDEX ||
         redefined_.count(loop->loop_var_.get()))
       return updates;
-    const auto body = As<SeqStmts>(loop->body_);
-    if (!body || body->stmts_.empty()) return updates;
-    const auto yield = As<YieldStmt>(body->stmts_.back());
-    if (!yield || yield->value_.size() != arguments.size()) return updates;
+    const auto& body = loop->body_->stmts_;
+    const auto& backedges = loop->body_->yield_values_;
+    if (backedges.size() != arguments.size()) return updates;
     std::unordered_map<const Var*, AssignStmtPtr> definitions;
     for (const auto& statement : body->stmts_)
       if (const auto assign = As<AssignStmt>(statement)) definitions.emplace(assign->var_.get(), assign);
     for (size_t i = 0; i < arguments.size(); ++i) {
-      const auto found = definitions.find(AsVarLike(yield->value_[i]).get());
+      const auto found = definitions.find(AsVarLike(backedges[i]).get());
       if (found == definitions.end()) continue;
       const auto& assign = found->second;
       const auto mod = As<FloorMod>(assign->value_);

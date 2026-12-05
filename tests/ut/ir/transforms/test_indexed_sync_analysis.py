@@ -79,7 +79,7 @@ def indexed_fixture(scatter=False, count=None, visits=1, alias=False, partial=Fa
                     ci(count),
                     ci(1),
                     [],
-                    ir.SeqStmts([*statements, ir.YieldStmt([], span)], span),
+                    ir.ControlFlowBody(statements, [], span),
                     [],
                     span,
                 )

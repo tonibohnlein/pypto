@@ -188,7 +188,7 @@ def test_codegen_finds_pure_logical_predicates_inside_metadata(location):
             ir.ConstInt(1, DataType.INDEX, span),
             ir.ConstInt(1, DataType.INDEX, span),
             [],
-            body,
+            ir.ControlFlowBody([body], [], span),
             [],
             span,
             attrs={"hidden": predicate},

@@ -30,7 +30,6 @@
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/cube_operand_types.h"
 #include "pypto/backend/common/op_rules.h"
@@ -226,11 +225,6 @@ static bool RequiresRowMajorLayout(std::string_view op_name) {
   return RowMajorOps().count(op_name) > 0;
 }
 
-// Helper function for N-ary operations (unary, binary, ternary, etc.)
-// Defined below, next to the matmul codegen it guards.
-static void CheckMatmulOperandArch(const CallPtr& op, size_t lhs_index, size_t rhs_index,
-                                   codegen::PTOCodegen& codegen);
-
 static int64_t NativeTileRowStride(std::string_view type, const ir::Span& span) {
   // PTO-ISA's Tile::RowStride is Cols for row-major and 1 for col-major.
   if (type.find(", blayout=col_major,") != std::string_view::npos) {
@@ -304,7 +298,7 @@ static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t ari
     };
     const auto lhs = materialize(op->args_[0], mat_tag + "_mat");
     const auto rhs = materialize(op->args_[1], mat_tag + "_vec");
-    if (codegen.GetBackendHandler()->GetPtoTargetArch() == "a2a3") {
+    if (codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch == "a2a3") {
       CheckA2A3ColumnBroadcastEncoding(op, codegen.GetCurrentResultTileBufTypeString(), lhs.second,
                                        rhs.second);
     }
@@ -1005,7 +999,8 @@ static void CheckA2A3RsqrtWorkspace(const CallPtr& op, codegen::PTOCodegen& code
       << "tile.rsqrt on A2/A3 requires scratch disjoint from source and destination";
 }
 
-static std::string MakePreluCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakePreluCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
+                                       codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   CheckArity(op, "pto.tprelu", 3);
   auto src_type = As<ir::TileType>(op->args_[0]->GetType());
@@ -1375,12 +1370,12 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   // Per ISA, both inputs (when present) and the output must be row_major.
   if (ShouldRegister(exclude_ops, "tile.rsqrt")) {
     backend.RegisterOp("tile.rsqrt")
-        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           size_t arity = op->args_.size();
           INTERNAL_CHECK_SPAN(arity == 1 || arity == 2, op->span_)
               << "tile.rsqrt requires 1 or 2 arguments, but got " << arity;
           auto& pto_codegen = AsPto(codegen);
-          if (arity == 2 && pto_codegen.GetBackendHandler()->GetPtoTargetArch() == "a2a3") {
+          if (arity == 2 && pto_target == AscendPtoTarget::kA2A3) {
             CheckA2A3RsqrtWorkspace(op, pto_codegen);
           }
           std::string code = "pto.trsqrt " + GenerateInsOutsClause(op, pto_codegen);

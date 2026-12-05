@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/core/any_cast.h"
@@ -43,7 +44,6 @@
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
-#include "src/backend/common/sync_resources.h"
 #include "src/ir/transforms/utils/region_crossing_query.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
@@ -1189,9 +1189,7 @@ struct CfgVertex {
 };
 
 struct End {
-  std::optional<size_t> yield;
   bool returned = false;
-  bool Terminal() const { return yield.has_value() || returned; }
 };
 
 class Builder {
@@ -1378,12 +1376,12 @@ class Builder {
         const auto saved_tokens = local_tokens;
         const PipeMask saved_written = written_pipes;
         written_pipes = 0;
-        const size_t then_exit = build(branch->then_body_, cur);
+        const size_t then_exit = build(branch->then_body_->stmts_, cur);
         const auto then_tokens = local_tokens;
         const PipeMask then_written = written_pipes;
         local_tokens = saved_tokens;
         written_pipes = 0;
-        const size_t else_exit = branch->else_body_ ? build(*branch->else_body_, cur) : cur;
+        const size_t else_exit = branch->HasElse() ? build(branch->else_body_->stmts_, cur) : cur;
         const PipeMask else_written = written_pipes;
         written_pipes = saved_written | then_written | else_written;
         for (auto it = local_tokens.begin(); it != local_tokens.end();) {
@@ -1412,7 +1410,7 @@ class Builder {
             (unit_const || (trip_prover && child_scope && trip_prover->IsPositiveTrip(child_scope) &&
                             trip_prover->IsAtMostOneTrip(child_scope)));
         if (exact_one_trip) {
-          return build(loop->body_, cur);
+          return build(loop->body_->stmts_, cur);
         }
         const auto saved_tokens = local_tokens;
         const PipeMask outer_written = written_pipes;
@@ -1420,7 +1418,7 @@ class Builder {
         const size_t hdr = new_vertex(CompletionVertex{});
         edges.emplace_back(cur, hdr);
         local_tokens.clear();
-        const size_t body_exit = build(loop->body_, hdr);
+        const size_t body_exit = build(loop->body_->stmts_, hdr);
         edges.emplace_back(body_exit, hdr);
         const PipeMask loop_written = written_pipes;
         local_tokens = saved_tokens;
@@ -1435,7 +1433,7 @@ class Builder {
         const size_t hdr = new_vertex(CompletionVertex{});
         edges.emplace_back(cur, hdr);
         local_tokens.clear();
-        const size_t body_exit = build(loop->body_, hdr);
+        const size_t body_exit = build(loop->body_->stmts_, hdr);
         edges.emplace_back(body_exit, hdr);
         const PipeMask loop_written = written_pipes;
         local_tokens = saved_tokens;
@@ -2215,8 +2213,9 @@ class Builder {
       const size_t branch_entry = entry;
       size_t taken = entry, skipped = entry;
       do {
-        taken = BuildSubCfg(branch->then_body_, taken, cfg, phases, first_visit);
-        if (branch->else_body_) skipped = BuildSubCfg(*branch->else_body_, skipped, cfg, phases, first_visit);
+        taken = BuildSubCfg(branch->then_body_->stmts_, taken, cfg, phases, first_visit);
+        if (branch->HasElse())
+          skipped = BuildSubCfg(branch->else_body_->stmts_, skipped, cfg, phases, first_visit);
         ++i;
         while (i < end && !site_index_.count(stmts[i].get()) && !child_index_.count(stmts[i].get()) &&
                PrefixMetadata(stmts[i]))
@@ -2281,17 +2280,18 @@ class Builder {
         size_t budget = 16;
         if (const auto value = EvaluateVisitCondition(branch->condition_, overwrite->active, budget)) {
           if (*value) {
-            return BuildSubCfg(branch->then_body_, entry, cfg, phases, first_visit, overwrite);
+            return BuildSubCfg(branch->then_body_->stmts_, entry, cfg, phases, first_visit, overwrite);
           }
-          return branch->else_body_
-                     ? BuildSubCfg(*branch->else_body_, entry, cfg, phases, first_visit, overwrite)
+          return branch->HasElse()
+                     ? BuildSubCfg(branch->else_body_->stmts_, entry, cfg, phases, first_visit, overwrite)
                      : entry;
         }
       }
-      const size_t then_exit = BuildSubCfg(branch->then_body_, entry, cfg, phases, first_visit, overwrite);
-      const size_t else_exit =
-          branch->else_body_ ? BuildSubCfg(*branch->else_body_, entry, cfg, phases, first_visit, overwrite)
-                             : entry;
+      const size_t then_exit =
+          BuildSubCfg(branch->then_body_->stmts_, entry, cfg, phases, first_visit, overwrite);
+      const size_t else_exit = branch->HasElse() ? BuildSubCfg(branch->else_body_->stmts_, entry, cfg, phases,
+                                                               first_visit, overwrite)
+                                                 : entry;
       const size_t merge = cfg.size();
       cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
       AddCfgEdge(cfg, then_exit, merge);
@@ -2318,13 +2318,15 @@ class Builder {
         if (split_overwrite) {
           overwrite->active.emplace_back(loop.get(), true);
         }
-        const size_t first_exit = BuildSubCfg(loop->body_, entry, cfg, phases, split_legacy, overwrite);
+        const size_t first_exit =
+            BuildSubCfg(loop->body_->stmts_, entry, cfg, phases, split_legacy, overwrite);
         const size_t steady_header = cfg.size();
         cfg.push_back({CfgVertex::Kind::Nop, 0, {}, {}});
         if (split_overwrite) {
           overwrite->active.back().second = false;
         }
-        const size_t steady_exit = BuildSubCfg(loop->body_, steady_header, cfg, nullptr, false, overwrite);
+        const size_t steady_exit =
+            BuildSubCfg(loop->body_->stmts_, steady_header, cfg, nullptr, false, overwrite);
         if (split_overwrite) {
           overwrite->active.pop_back();
         }
@@ -2343,9 +2345,9 @@ class Builder {
       }
       if (!As<ConstInt>(loop->start_) && at_most_one) {
         if (positive) {
-          return wrap_exit(BuildSubCfg(loop->body_, entry, cfg, phases, false, overwrite));
+          return wrap_exit(BuildSubCfg(loop->body_->stmts_, entry, cfg, phases, false, overwrite));
         }
-        const size_t body_exit = BuildSubCfg(loop->body_, entry, cfg, phases, false, overwrite);
+        const size_t body_exit = BuildSubCfg(loop->body_->stmts_, entry, cfg, phases, false, overwrite);
         const size_t merge = cfg.size();
         cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
         AddCfgEdge(cfg, entry, merge);
@@ -2353,7 +2355,7 @@ class Builder {
         return wrap_exit(merge);
       }
       if (IsSpmdAtMostOneTripFor(loop, ssa_defs_)) {
-        const size_t body_exit = BuildSubCfg(loop->body_, entry, cfg, phases, false, overwrite);
+        const size_t body_exit = BuildSubCfg(loop->body_->stmts_, entry, cfg, phases, false, overwrite);
         const size_t merge = cfg.size();
         cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
         AddCfgEdge(cfg, entry, merge);
@@ -2363,7 +2365,7 @@ class Builder {
       const size_t header = cfg.size();
       cfg.push_back({CfgVertex::Kind::Nop, 0, {}, {}});
       AddCfgEdge(cfg, entry, header);
-      const size_t body_exit = BuildSubCfg(loop->body_, header, cfg, phases, false, overwrite);
+      const size_t body_exit = BuildSubCfg(loop->body_->stmts_, header, cfg, phases, false, overwrite);
       if (has_fibers) {
         const size_t backedge = cfg.size();
         cfg.push_back({CfgVertex::Kind::LoopBackedge, 0, {}, {}, loop.get()});
@@ -2378,7 +2380,7 @@ class Builder {
       const size_t header = cfg.size();
       cfg.push_back({CfgVertex::Kind::Nop, 0, {}, {}});
       AddCfgEdge(cfg, entry, header);
-      const size_t body_exit = BuildSubCfg(loop->body_, header, cfg, phases, false, overwrite);
+      const size_t body_exit = BuildSubCfg(loop->body_->stmts_, header, cfg, phases, false, overwrite);
       AddCfgEdge(cfg, body_exit, header);
       return header;
     }
@@ -2898,8 +2900,8 @@ class Builder {
       }
       if (const auto branch = As<IfStmt>(stmt)) {
         auto alternative = state;
-        if (!visit(visit, branch->then_body_, state)) return false;
-        if (branch->else_body_ && !visit(visit, *branch->else_body_, alternative)) return false;
+        if (!visit(visit, branch->then_body_->stmts_, state)) return false;
+        if (branch->HasElse() && !visit(visit, branch->else_body_->stmts_, alternative)) return false;
         state.Intersect(alternative);
         return true;
       }
@@ -2909,7 +2911,7 @@ class Builder {
         }
         internal_coordinates.insert(loop->loop_var_.get());
         auto body = state;
-        if (!visit(visit, loop->body_, body)) {
+        if (!visit(visit, loop->body_->stmts_, body)) {
           return false;
         }
         const auto literal = LiteralIndexLoop::From(loop.get(), std::numeric_limits<int64_t>::max());
@@ -2999,7 +3001,7 @@ class Builder {
     if (call) {
       return backend::QualifyBufferSyncNonPayload(call, target_).has_value();
     }
-    return As<AssignStmt>(stmt) || As<EvalStmt>(stmt) || As<YieldStmt>(stmt);
+    return As<AssignStmt>(stmt) || As<EvalStmt>(stmt);
   }
 
   bool CoversChildEntry(size_t index, const DebtState& after) const {
@@ -3569,14 +3571,14 @@ class Builder {
       }
       finish();
     } else if (const auto branch = As<IfStmt>(statement)) {
-      NominateConsumerPrefixes(branch->then_body_);
-      if (branch->else_body_) {
-        NominateConsumerPrefixes(*branch->else_body_);
+      NominateConsumerPrefixes(branch->then_body_->stmts_);
+      if (branch->HasElse()) {
+        NominateConsumerPrefixes(branch->else_body_->stmts_);
       }
     } else if (const auto loop = As<ForStmt>(statement)) {
-      NominateConsumerPrefixes(loop->body_);
+      NominateConsumerPrefixes(loop->body_->stmts_);
     } else if (const auto loop = As<WhileStmt>(statement)) {
-      NominateConsumerPrefixes(loop->body_);
+      NominateConsumerPrefixes(loop->body_->stmts_);
     }
   }
 
@@ -4011,11 +4013,11 @@ class Builder {
       return count;
     }
     if (const auto branch = As<IfStmt>(statement)) {
-      return NominatePreciseCaptures(branch->then_body_) +
-             (branch->else_body_ ? NominatePreciseCaptures(*branch->else_body_) : 0);
+      return NominatePreciseCaptures(branch->then_body_->stmts_) +
+             (branch->HasElse() ? NominatePreciseCaptures(branch->else_body_->stmts_) : 0);
     }
-    if (const auto loop = As<ForStmt>(statement)) return NominatePreciseCaptures(loop->body_);
-    if (const auto loop = As<WhileStmt>(statement)) return NominatePreciseCaptures(loop->body_);
+    if (const auto loop = As<ForStmt>(statement)) return NominatePreciseCaptures(loop->body_->stmts_);
+    if (const auto loop = As<WhileStmt>(statement)) return NominatePreciseCaptures(loop->body_->stmts_);
     return 0;
   }
 
@@ -4084,7 +4086,7 @@ class Builder {
         !IsPrefixBoundValue(loop->stop_)) {
       return std::nullopt;
     }
-    auto head = FirstPrefixOperation(loop->body_);
+    auto head = FirstPrefixOperation(loop->body_->stmts_);
     auto guard = MakeLt(loop->start_, loop->stop_, loop->span_);
     if (const auto branch = As<IfStmt>(head)) {
       const auto test = As<Lt>(branch->condition_);
@@ -4093,7 +4095,7 @@ class Builder {
         return std::nullopt;
       }
       guard = MakeAnd(guard, MakeLt(loop->start_, test->right_, test->span_), loop->span_);
-      head = FirstPrefixOperation(branch->then_body_);
+      head = FirstPrefixOperation(branch->then_body_->stmts_);
     }
     const auto consumer = site_index_.find(head.get());
     if (consumer == site_index_.end() ||
@@ -4163,9 +4165,9 @@ class Builder {
     }
     if (const auto branch = As<IfStmt>(statement)) {
       return !guard.condition && branch->return_vars_.empty() &&
-             CollectProducerPaths(branch->then_body_, {branch->condition_, true}, paths, first) &&
-             (!branch->else_body_ ||
-              CollectProducerPaths(*branch->else_body_, {branch->condition_, false}, paths, first));
+             CollectProducerPaths(branch->then_body_->stmts_, {branch->condition_, true}, paths, first) &&
+             (!branch->HasElse() ||
+              CollectProducerPaths(branch->else_body_->stmts_, {branch->condition_, false}, paths, first));
     }
     if (As<ForStmt>(statement) || As<WhileStmt>(statement)) return false;
     if (const auto found = site_index_.find(statement.get()); found != site_index_.end()) {
@@ -4195,7 +4197,7 @@ class Builder {
                                                        bool head_only = false, bool fanout = false) {
     if (!loop || loop->kind_ != ForKind::Sequential) return std::nullopt;
     std::vector<std::optional<PathGuard>> paths(end - first);
-    if (!CollectProducerPaths(loop->body_, {}, paths, first)) return std::nullopt;
+    if (!CollectProducerPaths(loop->body_->stmts_, {}, paths, first)) return std::nullopt;
     std::array<std::vector<size_t>, kPhysicalPipeCount> sites_by_pipe;
     for (size_t i = first; i < end; ++i) {
       const auto pipe = static_cast<size_t>(sites[i].pipe);
@@ -4400,9 +4402,9 @@ class Builder {
         CollectLoopEntrySites(child, conditional, body_sites);
       }
     } else if (const auto branch = As<IfStmt>(statement)) {
-      CollectLoopEntrySites(branch->then_body_, true, body_sites);
-      if (branch->else_body_) {
-        CollectLoopEntrySites(*branch->else_body_, true, body_sites);
+      CollectLoopEntrySites(branch->then_body_->stmts_, true, body_sites);
+      if (branch->HasElse()) {
+        CollectLoopEntrySites(branch->else_body_->stmts_, true, body_sites);
       }
     } else if (const auto found = site_index_.find(statement.get()); found != site_index_.end()) {
       body_sites.emplace_back(found->second, conditional);
@@ -4427,7 +4429,7 @@ class Builder {
       return;
     }
     std::vector<std::pair<size_t, bool>> body_sites;
-    CollectLoopEntrySites(loop->body_, false, body_sites);
+    CollectLoopEntrySites(loop->body_->stmts_, false, body_sites);
     // The first payload must issue on every nonempty invocation. Moving its
     // wait to the entry then crosses only scalar and metadata operations.
     if (body_sites.empty()) {
@@ -4499,18 +4501,18 @@ class Builder {
       return contains_loop;
     }
     if (const auto branch = As<IfStmt>(statement)) {
-      const bool then_has_loop = VisitLeafLoops(branch->then_body_, visit);
-      const bool else_has_loop = branch->else_body_ && VisitLeafLoops(*branch->else_body_, visit);
+      const bool then_has_loop = VisitLeafLoops(branch->then_body_->stmts_, visit);
+      const bool else_has_loop = branch->HasElse() && VisitLeafLoops(branch->else_body_->stmts_, visit);
       return then_has_loop || else_has_loop;
     }
     if (const auto loop = As<ForStmt>(statement)) {
-      if (!VisitLeafLoops(loop->body_, visit)) {
+      if (!VisitLeafLoops(loop->body_->stmts_, visit)) {
         visit(loop);
       }
       return true;
     }
     if (const auto loop = As<WhileStmt>(statement)) {
-      VisitLeafLoops(loop->body_, visit);
+      VisitLeafLoops(loop->body_->stmts_, visit);
       return true;
     }
     return false;
@@ -4577,7 +4579,7 @@ class Builder {
     ForStmtPtr selected_loop;
     VisitLeafLoops(function_->body_, [&](const ForStmtPtr& loop) {
       std::vector<std::pair<size_t, bool>> body;
-      CollectLoopEntrySites(loop->body_, false, body);
+      CollectLoopEntrySites(loop->body_->stmts_, false, body);
       if (body.empty() || body.front().second) return;
       const auto head = body.front().first;
       if (!candidate && body.size() < sites.size() && CanDistinguishLoopEntry(loop)) {
@@ -4665,12 +4667,12 @@ class Builder {
         }
       }
     } else if (const auto branch = As<IfStmt>(statement)) {
-      CollectReaderReleasePreheaders(branch->then_body_, preheaders);
-      if (branch->else_body_) CollectReaderReleasePreheaders(*branch->else_body_, preheaders);
+      CollectReaderReleasePreheaders(branch->then_body_->stmts_, preheaders);
+      if (branch->HasElse()) CollectReaderReleasePreheaders(branch->else_body_->stmts_, preheaders);
     } else if (const auto loop = As<ForStmt>(statement)) {
-      CollectReaderReleasePreheaders(loop->body_, preheaders);
+      CollectReaderReleasePreheaders(loop->body_->stmts_, preheaders);
     } else if (const auto loop = As<WhileStmt>(statement)) {
-      CollectReaderReleasePreheaders(loop->body_, preheaders);
+      CollectReaderReleasePreheaders(loop->body_->stmts_, preheaders);
     }
   }
 
@@ -4743,7 +4745,7 @@ class Builder {
     size_t replayed_entries = 0;
     VisitLeafLoops(function_->body_, [&](const ForStmtPtr& loop) {
       std::vector<std::pair<size_t, bool>> body;
-      CollectLoopEntrySites(loop->body_, false, body);
+      CollectLoopEntrySites(loop->body_->stmts_, false, body);
       if (body.empty() || body.front().second) return;
       const auto head = body.front().first;
       auto release = CanDistinguishLoopEntry(loop)
@@ -4901,12 +4903,12 @@ class Builder {
         result.Include(CollectOverwriteLoops(child, readers, phases));
       }
     } else if (const auto branch = As<IfStmt>(stmt)) {
-      result.Include(CollectOverwriteLoops(branch->then_body_, readers, phases));
-      if (branch->else_body_) {
-        result.Include(CollectOverwriteLoops(*branch->else_body_, readers, phases));
+      result.Include(CollectOverwriteLoops(branch->then_body_->stmts_, readers, phases));
+      if (branch->HasElse()) {
+        result.Include(CollectOverwriteLoops(branch->else_body_->stmts_, readers, phases));
       }
     } else if (const auto loop = As<ForStmt>(stmt)) {
-      result = CollectOverwriteLoops(loop->body_, readers, phases);
+      result = CollectOverwriteLoops(loop->body_->stmts_, readers, phases);
       // Enclosing loops can supply the reader for a nested overwrite.
       // Distinguish their entry too, before the reader has ever executed.
       const auto incoming = result.reader_services & ~result.issued;
@@ -4916,7 +4918,7 @@ class Builder {
         result.has_split = true;
       }
     } else if (const auto loop = As<WhileStmt>(stmt)) {
-      result = CollectOverwriteLoops(loop->body_, readers, phases);
+      result = CollectOverwriteLoops(loop->body_->stmts_, readers, phases);
     }
     return result;
   }
@@ -5350,14 +5352,14 @@ class Builder {
         }
       }
     } else if (const auto branch = As<IfStmt>(statement)) {
-      CollectEntryCaptures(branch->then_body_, entries, candidates);
-      if (branch->else_body_) {
-        CollectEntryCaptures(*branch->else_body_, entries, candidates);
+      CollectEntryCaptures(branch->then_body_->stmts_, entries, candidates);
+      if (branch->HasElse()) {
+        CollectEntryCaptures(branch->else_body_->stmts_, entries, candidates);
       }
     } else if (const auto loop = As<ForStmt>(statement)) {
-      CollectEntryCaptures(loop->body_, entries, candidates);
+      CollectEntryCaptures(loop->body_->stmts_, entries, candidates);
     } else if (const auto loop = As<WhileStmt>(statement)) {
-      CollectEntryCaptures(loop->body_, entries, candidates);
+      CollectEntryCaptures(loop->body_->stmts_, entries, candidates);
     }
   }
 
@@ -5365,7 +5367,7 @@ class Builder {
     LoopEntryPhases phases{{}, std::vector<std::optional<size_t>>(sites.size()), {}};
     VisitLeafLoops(function_->body_, [&](const ForStmtPtr& loop) {
       std::vector<std::pair<size_t, bool>> body;
-      CollectLoopEntrySites(loop->body_, false, body);
+      CollectLoopEntrySites(loop->body_->stmts_, false, body);
       if (body.empty() || body.front().second) {
         return;
       }
@@ -5708,15 +5710,15 @@ class Builder {
       for (const auto& child : sequence->stmts_) CollectChildEffects(child, out, child_sites, guard, frame);
     } else if (const auto branch = As<IfStmt>(statement)) {
       const auto taken = std::make_shared<const RegionGuard>(RegionGuard{guard, branch->condition_, true});
-      CollectChildEffects(branch->then_body_, out, child_sites, taken, frame);
-      if (branch->else_body_) {
+      CollectChildEffects(branch->then_body_->stmts_, out, child_sites, taken, frame);
+      if (branch->HasElse()) {
         const auto skipped = std::make_shared<const RegionGuard>(RegionGuard{guard, branch->condition_, false});
-        CollectChildEffects(*branch->else_body_, out, child_sites, skipped, frame);
+        CollectChildEffects(branch->else_body_->stmts_, out, child_sites, skipped, frame);
       }
     } else if (const auto loop = As<ForStmt>(statement)) {
-      CollectChildEffects(loop->body_, out, child_sites, guard, loop.get());
+      CollectChildEffects(loop->body_->stmts_, out, child_sites, guard, loop.get());
     } else if (const auto loop = As<WhileStmt>(statement)) {
-      CollectChildEffects(loop->body_, out, child_sites, guard, frame);
+      CollectChildEffects(loop->body_->stmts_, out, child_sites, guard, frame);
     }
   }
 
@@ -5837,6 +5839,12 @@ class Builder {
     if (ready_result) Bind(result);
   }
 
+  End ReadRegion(const ControlFlowBodyPtr& body) {
+    const auto end = Read(body->stmts_);
+    for (const auto& value : body->yield_values_) Ready(value);
+    return end;
+  }
+
   End Read(const StmtPtr& statement) {
     if (child_index_.count(statement.get())) seen_children_.insert(statement.get());
     ++cost.statements;
@@ -5845,7 +5853,7 @@ class Builder {
       const auto wit = window_slices_by_seq_.find(seq.get());
       if (wit == window_slices_by_seq_.end() || wit->second.empty()) {
         for (const auto& child : seq->stmts_) {
-          CHECK_SPAN(!end.Terminal(), child->span_)
+          CHECK_SPAN(!end.returned, child->span_)
               << "Conservative synchronization: statements after a terminal cut are unavailable";
           end = Read(child);
         }
@@ -5854,7 +5862,7 @@ class Builder {
       const auto& slices = wit->second;
       size_t slice_idx = 0;
       for (size_t i = 0; i < seq->stmts_.size(); ++i) {
-        CHECK_SPAN(!end.Terminal(), seq->stmts_[i]->span_)
+        CHECK_SPAN(!end.returned, seq->stmts_[i]->span_)
             << "Conservative synchronization: statements after a terminal cut are unavailable";
         const bool entering_slice = slice_idx < slices.size() && i == slices[slice_idx].begin;
         if (entering_slice) {
@@ -5894,12 +5902,12 @@ class Builder {
       Ready(branch->condition_);
       ++control_depth_;
       scopes_.emplace_back();
-      const auto then_end = Read(branch->then_body_);
+      const auto then_end = ReadRegion(branch->then_body_);
       PopScope();
       End else_end;
-      if (branch->else_body_) {
+      if (branch->HasElse()) {
         scopes_.emplace_back();
-        else_end = Read(*branch->else_body_);
+        else_end = ReadRegion(branch->else_body_);
         PopScope();
       }
       --control_depth_;
@@ -5908,7 +5916,9 @@ class Builder {
                  statement->span_)
           << "Conservative synchronization: nested invocation exits are unavailable";
       const auto count = branch->return_vars_.size();
-      CHECK_SPAN(then_end.yield.value_or(0) == count && else_end.yield.value_or(0) == count, statement->span_)
+      CHECK_SPAN(branch->then_body_->yield_values_.size() == count &&
+                     branch->else_body_->yield_values_.size() == count,
+                 statement->span_)
           << "Conservative synchronization: branch result/yield arity mismatch";
       for (const auto& variable : branch->return_vars_) Bind(variable);
       return {};
@@ -5926,16 +5936,12 @@ class Builder {
       ReadLoop(statement, loop->body_, loop->iter_args_, loop->return_vars_, nullptr, loop->condition_);
       return {};
     }
-    if (const auto yield = As<YieldStmt>(statement)) {
-      for (const auto& value : yield->value_) Ready(value);
-      return {yield->value_.size(), false};
-    }
     if (const auto ret = As<ReturnStmt>(statement)) {
       CHECK_SPAN(control_depth_ == 0 || (control_depth_ == 1 && imported_ && imported_->terminal_branch),
                  statement->span_)
           << "Conservative synchronization: nested invocation exits are unavailable";
       for (const auto& value : ret->value_) Ready(value);
-      return {std::nullopt, true};
+      return {true};
     }
     CHECK_SPAN(false, statement->span_)
         << "Conservative synchronization: unsupported structured control or command statement: "
@@ -5943,7 +5949,7 @@ class Builder {
     return {};
   }
 
-  void ReadLoop(const StmtPtr& loop, const StmtPtr& body, const std::vector<IterArgPtr>& arguments,
+  void ReadLoop(const StmtPtr& loop, const ControlFlowBodyPtr& body, const std::vector<IterArgPtr>& arguments,
                 const std::vector<VarPtr>& results, const VarPtr& index, const ExprPtr& condition) {
     CHECK_SPAN(arguments.size() == results.size(), loop->span_)
         << "Conservative synchronization: loop result/initializer arity mismatch";
@@ -5957,10 +5963,10 @@ class Builder {
         << "Conservative synchronization: retained child scopes must not overlap";
     if (child) ++native_child_depth_;
     ++control_depth_;
-    const auto end = Read(body);
+    const auto end = ReadRegion(body);
     --control_depth_;
     if (child) --native_child_depth_;
-    CHECK_SPAN(!end.returned && end.yield.value_or(0) == arguments.size(), body->span_)
+    CHECK_SPAN(!end.returned && body->yield_values_.size() == arguments.size(), body->span_)
         << "Conservative synchronization: loop backedge lacks matching ready yields";
     PopScope();
     for (const auto& result : results) Bind(result);

@@ -50,7 +50,6 @@ using pypto::ir::OpRegistry;
 using pypto::ir::Or;
 using pypto::ir::PipeType;
 using pypto::ir::ScalarType;
-using pypto::ir::SeqStmts;
 using pypto::ir::Span;
 using pypto::ir::Sub;
 using pypto::ir::Var;
@@ -139,7 +138,7 @@ ForStmtPtr MakeTestLoop(const std::string& name, int64_t start, int64_t count, i
   auto s_expr = std::make_shared<ConstInt>(start, DataType::INDEX, Span::unknown());
   auto stop_expr = std::make_shared<ConstInt>(start + count * step, DataType::INDEX, Span::unknown());
   auto step_expr = std::make_shared<ConstInt>(step, DataType::INDEX, Span::unknown());
-  auto body = std::make_shared<SeqStmts>(std::vector<pypto::ir::StmtPtr>{}, Span::unknown());
+  auto body = std::make_shared<pypto::ir::ControlFlowBody>(Span::unknown());
   return std::make_shared<ForStmt>(var, s_expr, stop_expr, step_expr, std::vector<pypto::ir::IterArgPtr>{},
                                    body, std::vector<VarPtr>{}, Span::unknown(), ForKind::Sequential);
 }

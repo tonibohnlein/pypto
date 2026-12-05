@@ -118,7 +118,7 @@ def vec_insert_row_fixture(
             ci(visits),
             ci(1),
             [],
-            ir.SeqStmts([*statements, ir.YieldStmt([], SPAN)], SPAN),
+            ir.ControlFlowBody([*statements], [], SPAN),
             [],
             SPAN,
         )
@@ -510,10 +510,23 @@ def paired_gm_stores(
     if repeated or nested_moduli:
         for modulus in reversed(nested_moduli):
             guard = ir.Eq(ir.FloorMod(i, ci(modulus), idx, SPAN), ci(1), ir.DataType.BOOL, SPAN)
-            arm = ir.SeqStmts([*steps, ir.YieldStmt([], SPAN)], SPAN)
-            steps = [ir.IfStmt(guard, arm, None, [], SPAN)]
-        body = ir.SeqStmts([*steps, ir.YieldStmt([], SPAN)], SPAN)
-        steps = [ir.ForStmt(i, ci(0), ci(4), ci(1 if nested_moduli else 2), [], body, [], SPAN)]
+            arm = ir.SeqStmts([*steps], SPAN)
+            steps = [
+                ir.IfStmt(guard, ir.ControlFlowBody([arm], [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN)
+            ]
+        body = ir.SeqStmts([*steps], SPAN)
+        steps = [
+            ir.ForStmt(
+                i,
+                ci(0),
+                ci(4),
+                ci(1 if nested_moduli else 2),
+                [],
+                ir.ControlFlowBody([body], [], SPAN),
+                [],
+                SPAN,
+            )
+        ]
     return ir.Function(
         "paired_gm_stores",
         params,
@@ -641,7 +654,9 @@ def test_caller_gm_proof_requires_separation_from_every_loop_and_branch_origin(s
     # zero-trip initializer. The second operand is always the fresh output.
     init = output if scenario == "shared-zero-trip" else independent
     carry = ir.IterArg("carry", tensor, init, SPAN)
-    branch = ir.IfStmt(flag, ir.YieldStmt([left], SPAN), ir.YieldStmt([right], SPAN), [joined], SPAN)
+    branch = ir.IfStmt(
+        flag, ir.ControlFlowBody([], [left], SPAN), ir.ControlFlowBody([], [right], SPAN), [joined], SPAN
+    )
     # Additional roots reach the first carry over successive backedges.
     shifted = extra_carries[1:] + extra_carries[-1:]
     loop = ir.ForStmt(
@@ -650,7 +665,7 @@ def test_caller_gm_proof_requires_separation_from_every_loop_and_branch_origin(s
         trip_count,
         ir.ConstInt(1, ir.DataType.INDEX, SPAN),
         [carry, *extra_carries],
-        ir.SeqStmts([branch, ir.YieldStmt([joined, *shifted], SPAN)], SPAN),
+        ir.ControlFlowBody([branch], [joined, *shifted], SPAN),
         [selected, *extra_results],
         SPAN,
     )
@@ -691,7 +706,16 @@ def test_caller_gm_proof_requires_consistent_returns(returns_agree):
         [left, right, condition],
         [tensor],
         ir.SeqStmts(
-            [ir.IfStmt(condition, first_return, None, [], SPAN), ir.ReturnStmt([left], SPAN)],
+            [
+                ir.IfStmt(
+                    condition,
+                    ir.ControlFlowBody([first_return], [], SPAN),
+                    ir.ControlFlowBody(SPAN),
+                    [],
+                    SPAN,
+                ),
+                ir.ReturnStmt([left], SPAN),
+            ],
             SPAN,
         ),
         SPAN,
@@ -1250,13 +1274,7 @@ def test_unqualified_tensor_result_origins_remain_gm_wildcards(kind):
         target = ir.IterArg("carried_output", out.type, out, SPAN)
         final = ir.Var("final_output", out.type, SPAN)
         rewritten = ir.Call(store.expr.op, [*store.expr.args[:3], target], store.expr.type, SPAN)
-        loop_body = ir.SeqStmts(
-            [
-                ir.EvalStmt(rewritten, SPAN),
-                ir.YieldStmt([target], SPAN),
-            ],
-            SPAN,
-        )
+        loop_body = ir.ControlFlowBody([ir.EvalStmt(rewritten, SPAN)], [target], SPAN)
         zero, one = [ir.ConstInt(i, ir.DataType.INDEX, SPAN) for i in (0, 1)]
         wrapper = ir.ForStmt(
             ir.Var("visit", ir.ScalarType(ir.DataType.INDEX), SPAN),
@@ -1273,8 +1291,8 @@ def test_unqualified_tensor_result_origins_remain_gm_wildcards(kind):
         target = ir.Var("selected_output", out.type, SPAN)
         branch = ir.IfStmt(
             ir.ConstBool(True, SPAN),
-            ir.YieldStmt([out], SPAN),
-            ir.YieldStmt([out], SPAN),
+            ir.ControlFlowBody([], [out], SPAN),
+            ir.ControlFlowBody([], [out], SPAN),
             [target],
             SPAN,
         )
@@ -1415,13 +1433,21 @@ def _vector_reader_between_tiles(geometry, fresh, epilogue):
         definitions.append(ir.AssignStmt(initial_dst, output_def.value, SPAN))
 
     def block(*statements):
-        return ir.SeqStmts([*statements, ir.YieldStmt([], SPAN)], SPAN)
+        return ir.SeqStmts([*statements], SPAN)
 
     def loop(iv, trips, *statements):
-        return ir.ForStmt(iv, ci(0), ci(trips), ci(1), [], block(*statements), [], SPAN)
+        return ir.ForStmt(
+            iv, ci(0), ci(trips), ci(1), [], ir.ControlFlowBody([block(*statements)], [], SPAN), [], SPAN
+        )
 
     def branch(test, yes, no=None):
-        return ir.IfStmt(test, yes, no, [], SPAN)
+        return ir.IfStmt(
+            test,
+            ir.ControlFlowBody([yes], [], SPAN),
+            ir.ControlFlowBody([no] if no is not None else [], [], SPAN),
+            [],
+            SPAN,
+        )
 
     def test_eq(iv, n):
         return ir.Eq(iv, ci(n), ir.DataType.BOOL, SPAN)
@@ -1850,7 +1876,13 @@ def test_certified_full_overwrite_kill_and_unsafe_refusals():
                 alloc_x,
                 alloc_y,
                 payload("buffer.load", [a, tup([0, 0]), tup([2, 8]), x]),
-                ir.IfStmt(ir.ConstBool(True, SPAN), payload("buffer.abs", [y, x]), None, [], SPAN),
+                ir.IfStmt(
+                    ir.ConstBool(True, SPAN),
+                    ir.ControlFlowBody([payload("buffer.abs", [y, x])], [], SPAN),
+                    ir.ControlFlowBody(SPAN),
+                    [],
+                    SPAN,
+                ),
                 payload("buffer.store", [x, tup([0, 0]), tup([2, 8]), out]),
                 ir.ReturnStmt([out], SPAN),
             ],
@@ -2016,7 +2048,7 @@ def test_disjoint_domain_delivery_and_loop_invariant_pruning():
                     ci(4),
                     ci(1),
                     [],
-                    ir.SeqStmts([payload("buffer.abs", [x, z2]), ir.YieldStmt([], SPAN)], SPAN),
+                    ir.ControlFlowBody([payload("buffer.abs", [x, z2])], [], SPAN),
                     [],
                     SPAN,
                 ),
@@ -2052,12 +2084,12 @@ def test_disjoint_domain_delivery_and_loop_invariant_pruning():
                     ci(4),
                     ci(1),
                     [],
-                    ir.SeqStmts(
+                    ir.ControlFlowBody(
                         [
                             payload("buffer.abs", [x, z2]),
                             payload("buffer.load", [a, tup([0, 0]), tup([2, 8]), x]),
-                            ir.YieldStmt([], SPAN),
                         ],
+                        [],
                         SPAN,
                     ),
                     [],

@@ -574,11 +574,11 @@ return out""",
     vector = result.get_function("vector")
     assert vector is not None and isinstance(vector.body, ir.SeqStmts)
     branch = vector.body.stmts[-1]
-    assert isinstance(branch, ir.IfStmt) and isinstance(branch.then_body, ir.SeqStmts)
-    loop = [stmt for stmt in branch.then_body.stmts if isinstance(stmt, ir.ForStmt)][-1]
-    assert isinstance(loop.body, ir.SeqStmts)
+    assert isinstance(branch, ir.IfStmt) and isinstance(branch.then_body, ir.ControlFlowBody)
+    loop = [stmt for stmt in branch.then_body.stmts.stmts if isinstance(stmt, ir.ForStmt)][-1]
+    assert isinstance(loop.body, ir.ControlFlowBody)
     calls: list[ir.Call] = []
-    for stmt in loop.body.stmts:
+    for stmt in loop.body.stmts.stmts:
         if isinstance(stmt, (ir.AssignStmt, ir.EvalStmt)):
             call = stmt.value if isinstance(stmt, ir.AssignStmt) else stmt.expr
             assert isinstance(call, ir.Call)
@@ -750,11 +750,11 @@ def _rewrite_void_exits(fn, implicit_arms):
     assert isinstance(body, ir.SeqStmts)
     terminal = body.stmts[-1]
     if isinstance(terminal, ir.IfStmt):
-        assert terminal.else_body is not None
+        assert terminal.has_else()
         branch = ir.IfStmt(
             terminal.condition,
-            rewrite(terminal.then_body, 0),
-            rewrite(terminal.else_body, 1),
+            terminal.then_body.with_stmts(rewrite(terminal.then_body.stmts, 0)),
+            terminal.else_body.with_stmts(rewrite(terminal.else_body.stmts, 1)),
             terminal.return_vars,
             terminal.span,
         )
@@ -907,13 +907,13 @@ def _with_matrix_slot_work(placed):
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 define(slot, "buffer.slot", ring, ir.FloorMod(iv, ci(2), index, span)),
                 payload("buffer.load", tensor, tup(0, 0), tup(32, 16), slot),
                 payload("buffer.extract", slot, ir.Mul(iv, ci(16), index, span), ci(0), left),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -955,7 +955,13 @@ def _with_matrix_slot_work(placed):
 
     # This authored, nonterminal conditional selects the structured peer
     # importer. Block 0 executes the exact same original loop in both versions.
-    branch = ir.IfStmt(ir.Eq(block, ci(0), ir.DataType.BOOL, span), loop, None, [], span)
+    branch = ir.IfStmt(
+        ir.Eq(block, ci(0), ir.DataType.BOOL, span),
+        ir.ControlFlowBody([loop], [], span),
+        ir.ControlFlowBody(span),
+        [],
+        span,
+    )
     return replace_cube(loop), replace_cube(branch)
 
 

@@ -26,6 +26,7 @@
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 
@@ -99,8 +100,7 @@ class Export : public SyncStatementMutator {
     std::vector<StmtPtr> commands{std::make_shared<AssignStmt>(token, record, span),
                                   std::make_shared<EvalStmt>(wait, span)};
     if (guard) {
-      output.push_back(std::make_shared<IfStmt>(guard, SeqStmts::Flatten(commands, span), std::nullopt,
-                                                std::vector<VarPtr>{}, span));
+      output.push_back(MakeResultlessIf(guard, SeqStmts::Flatten(commands, span), std::nullopt, span));
     } else {
       output.insert(output.end(), commands.begin(), commands.end());
     }

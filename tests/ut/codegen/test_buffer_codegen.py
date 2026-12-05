@@ -712,7 +712,9 @@ def test_runtime_for_step_fails_before_emission(dtype, expression):
     step_param = _scalar("step", dtype)
     step = ir.Add(step_param, _int(1, dtype), dtype, SPAN) if expression else step_param
     _, allocation = _alloc("storage")
-    loop = ir.ForStmt(_scalar("i"), _int(0), _int(16), step, [], allocation, [], SPAN)
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), _int(16), step, [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
+    )
     with pytest.raises(ValueError, match="requires a provably positive for-loop step"):
         _emit(_program([loop], [step_param]))
 
@@ -720,7 +722,9 @@ def test_runtime_for_step_fails_before_emission(dtype, expression):
 @pytest.mark.parametrize("step", [_int(0), _int(-1), ir.Neg(_int(1), DataType.INDEX, SPAN)])
 def test_nonpositive_for_step_fails_before_emission(step):
     _, allocation = _alloc("storage")
-    loop = ir.ForStmt(_scalar("i"), _int(0), _int(16), step, [], allocation, [], SPAN)
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), _int(16), step, [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
+    )
     with pytest.raises(ValueError, match="requires a provably positive for-loop step"):
         _emit(_program([loop]))
 
@@ -981,7 +985,9 @@ def test_rank_one_transfer_uses_fixed_row_descriptor_extent(subview, matches):
         definitions = [allocation]
     transfer = _eval("buffer.load", source, _window(0), _window(requested), tile)
     # The native descriptor keeps its initial column across loop iterations.
-    loop = ir.ForStmt(_scalar("i"), _int(0), _int(2), _int(1), [], transfer, [], SPAN)
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), _int(2), _int(1), [], ir.ControlFlowBody([transfer], [], SPAN), [], SPAN
+    )
     params = [source, extent] if matches else [source, extent, requested]
     program = _program([*definitions, loop], params, ir_stage=ir.FunctionIRStage.Buffer)
     if matches:
@@ -998,7 +1004,9 @@ def test_mutable_rank_one_transfer_rejects_stale_extent_at_loop_backedge():
     transfer = _eval("buffer.load", source, _window(0), _window(extent), tile)
     update = _eval("buffer.set_validshape", tile, _window(1, next_extent))
     body = ir.SeqStmts([transfer, update], SPAN)
-    loop = ir.ForStmt(_scalar("i"), _int(0), _int(2), _int(1), [], body, [], SPAN)
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), _int(2), _int(1), [], ir.ControlFlowBody(body, [], SPAN), [], SPAN
+    )
     program = _program([allocation, loop], [source, extent, next_extent], ir_stage=ir.FunctionIRStage.Buffer)
     with pytest.raises(ValueError, match=r"Runtime rank-one transfer requires restored valid shape"):
         _emit(program, flag=False)

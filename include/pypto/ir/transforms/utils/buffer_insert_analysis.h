@@ -109,15 +109,11 @@ class BufferInsertAnalysis : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& branch) override {
     IRVisitor::VisitStmt_(branch);
-    const auto lhs = transform_utils::GetLastYieldStmt(branch->then_body_);
-    const auto rhs = branch->else_body_ ? transform_utils::GetLastYieldStmt(*branch->else_body_) : nullptr;
-    if (!lhs || !rhs || lhs->value_.size() != branch->return_vars_.size() ||
-        rhs->value_.size() != branch->return_vars_.size()) {
-      return;
-    }
+    const auto& lhs = branch->then_body_->yield_values_;
+    const auto& rhs = branch->else_body_->yield_values_;
     for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
-      const auto a = Values(lhs->value_[i]);
-      const auto b = Values(rhs->value_[i]);
+      const auto a = Values(lhs[i]);
+      const auto b = Values(rhs[i]);
       if (a.empty() || b.empty()) continue;
       std::set<int64_t> joined;
       std::set_union(a.begin(), a.end(), b.begin(), b.end(), std::inserter(joined, joined.begin()));

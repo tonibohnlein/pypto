@@ -58,12 +58,12 @@ def sequence_fixture(trips=65, *, write_source=False, consume_scalar=False):
         number(trips),
         number(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 payload("buffer.load", source, coords(0, 0), coords(1, 16), wide),
                 payload("buffer.full", fill, side),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -80,8 +80,8 @@ def sequence_fixture(trips=65, *, write_source=False, consume_scalar=False):
         last = payload("buffer.full", fill, high)
     epilogue = ir.IfStmt(
         ir.Gt(enabled, number(0), ir.DataType.BOOL, span),
-        ir.SeqStmts([first, second, last], span),
-        None,
+        ir.ControlFlowBody([first, second, last], [], span),
+        ir.ControlFlowBody(span),
         [],
         span,
     )
@@ -105,7 +105,7 @@ def sequence_store_fixture():
     allocations = list(original.body.stmts[:3])
     wide, high = (a.var for a in allocations[:2])
     loop, guard, terminal = original.body.stmts[3:]
-    fill = loop.body.stmts[1].expr
+    fill = loop.body.stmts.stmts[1].expr
     write = ir.EvalStmt(ir.Call(fill.op, [fill.args[0], wide], fill.type, span), span)
     repeated = ir.ForStmt(
         loop.loop_var,
@@ -113,13 +113,15 @@ def sequence_store_fixture():
         loop.stop,
         loop.step,
         [],
-        ir.SeqStmts([write, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([write], [], span),
         [],
         span,
     )
-    store = guard.then_body.stmts[-1].expr
+    store = guard.then_body.stmts.stmts[-1].expr
     publish = ir.EvalStmt(ir.Call(store.op, [high, *store.args[1:]], store.type, span), span)
-    tail = ir.IfStmt(guard.condition, ir.SeqStmts([publish], span), None, [], span)
+    tail = ir.IfStmt(
+        guard.condition, ir.ControlFlowBody([publish], [], span), ir.ControlFlowBody(span), [], span
+    )
     owner = clone(original, body=ir.SeqStmts([*allocations, repeated, tail, terminal], span))
     return ir.Program([owner], "RegionStoreSequence", span)
 
@@ -190,11 +192,11 @@ def test_sequence_preserves_payloads_and_complete_event_order_on_both_activation
     original = program.get_function("worker")
     with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
         loop, epilogue = original.body.stmts[3:5]
-        load, side_fill = loop.body.stmts[:2]
+        load, side_fill = loop.body.stmts.stmts[:2]
         events = [
             (load, [(loop, 64)], True),
             (side_fill, [(loop, 64)], True),
-            (epilogue.then_body.stmts[0], [], False),
+            (epilogue.then_body.stmts.stmts[0], [], False),
             (load, [(loop, 65)], False),
             (load, [(loop, None)], True),
         ]
@@ -318,8 +320,8 @@ def test_both_groupings_with_real_compact_finite_and_conservative_providers():
     allocations = list(owner.body.stmts[:3])
     wide, _, side = (stmt.var for stmt in allocations)
     loop, epilogue, terminal = owner.body.stmts[3:]
-    read = epilogue.then_body.stmts[0].value
-    fill = loop.body.stmts[1].expr
+    read = epilogue.then_body.stmts.stmts[0].value
+    fill = loop.body.stmts.stmts[1].expr
     c_read = ir.AssignStmt(
         ir.Var("side_value", read.type, span),
         ir.Call(read.op, [side, read.args[1]], read.type, span),
@@ -378,21 +380,21 @@ def _repeated_guarded_tail(nested, *, independent=False):
             ir.ConstInt(start + step * count, index, span),
             ir.ConstInt(step, index, span),
             [],
-            ir.SeqStmts([*body, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody(body, [], span),
             [],
             span,
         )
 
-    cuts = list(guard.then_body.stmts)
+    cuts = list(guard.then_body.stmts.stmts)
     if independent:
         first, second, overwrite = cuts
-        fill = prefix.body.stmts[1].expr
+        fill = prefix.body.stmts.stmts[1].expr
         result, allocation = placed_tile("independent", allocations[2].var.type, 96, span)
         allocations.append(allocation)
         side = ir.EvalStmt(ir.Call(fill.op, [fill.args[0], result], fill.type, span), span)
         cuts = [overwrite, first, second, side]
     else:
-        load, original_fill, yielded = prefix.body.stmts
+        load, original_fill = prefix.body.stmts.stmts
         fill = original_fill.expr
         high = allocations[1].var
         # The compact V prefix already completes at the first high-half read.
@@ -404,7 +406,7 @@ def _repeated_guarded_tail(nested, *, independent=False):
             prefix.stop,
             prefix.step,
             [],
-            ir.SeqStmts([load, overwrite, yielded], span),
+            prefix.body.with_stmts([load, overwrite]),
             [],
             span,
         )
@@ -413,7 +415,7 @@ def _repeated_guarded_tail(nested, *, independent=False):
     if nested:
         frames.insert(0, repeat("outer", 4, 2, 2, [inner]))
     body = [frames[0], cuts[-1]] if independent else [frames[0]]
-    tail = ir.IfStmt(guard.condition, ir.SeqStmts(body, span), None, [], span)
+    tail = ir.IfStmt(guard.condition, ir.ControlFlowBody(body, [], span), ir.ControlFlowBody(span), [], span)
     owner = clone(owner, body=ir.SeqStmts([*allocations, prefix, tail, terminal], span))
     return ir.Program([owner], "RepeatedRegionSequence", span), prefix, frames, cuts
 
@@ -423,7 +425,7 @@ def test_guarded_repeated_sequence_preserves_original_visit_order_and_staged_low
     program, prefix, frames, cuts = _repeated_guarded_tail(nested)
     owner = program.get_function("worker")
     visits = list(product(range(2), repeat=len(frames)))
-    prefix_events = [(prefix.body.stmts[0], [(prefix, 64)], True)]
+    prefix_events = [(prefix.body.stmts.stmts[0], [(prefix, 64)], True)]
     known = prefix_events + [
         (cut, list(zip(frames, ordinals, strict=True)), complete)
         for ordinals in visits

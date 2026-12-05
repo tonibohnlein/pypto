@@ -66,7 +66,7 @@ class Operations : public IRVisitor {
   void VisitStmt(const StmtPtr& statement) override {
     if (!available) return;
     if (!(As<SeqStmts>(statement) || As<AssignStmt>(statement) || As<EvalStmt>(statement) ||
-          As<IfStmt>(statement) || As<ForStmt>(statement) || As<YieldStmt>(statement))) {
+          As<IfStmt>(statement) || As<ForStmt>(statement))) {
       Refuse("Child contains an unsupported scope or invocation exit");
       return;
     }
@@ -91,13 +91,13 @@ class Operations : public IRVisitor {
     const auto& static_branches = mathematics_.State().input.static_branches;
     if (const auto resolved = static_branches.find(branch.get()); resolved != static_branches.end()) {
       if (resolved->second)
-        VisitStmt(branch->then_body_);
-      else if (branch->else_body_)
-        VisitStmt(*branch->else_body_);
+        VisitControlFlowBody(branch->then_body_);
+      else if (branch->HasElse())
+        VisitControlFlowBody(branch->else_body_);
       return;
     }
-    VisitStmt(branch->then_body_);
-    if (branch->else_body_) VisitStmt(*branch->else_body_);
+    VisitControlFlowBody(branch->then_body_);
+    if (branch->HasElse()) VisitControlFlowBody(branch->else_body_);
   }
   void VisitStmt_(const ForStmtPtr& loop) override {
     if (loop->kind_ != ForKind::Sequential) {
@@ -996,8 +996,7 @@ std::optional<InlineExactSubBlock> TryPrepareInlineExactSubBlock(
     const auto span = seq->span_;
     auto win_iv = std::make_shared<Var>("_sync_win_iv", std::make_shared<ScalarType>(DataType::INDEX), span);
     std::vector<StmtPtr> win_stmts(seq->stmts_.begin() + win_a, seq->stmts_.begin() + win_b);
-    win_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, span));
-    auto win_body = std::make_shared<SeqStmts>(std::move(win_stmts), span);
+    auto win_body = std::make_shared<ControlFlowBody>(std::move(win_stmts), std::vector<ExprPtr>{}, span);
     auto unit_loop = std::make_shared<ForStmt>(win_iv, std::make_shared<ConstInt>(0, DataType::INDEX, span),
                                                std::make_shared<ConstInt>(1, DataType::INDEX, span),
                                                std::make_shared<ConstInt>(1, DataType::INDEX, span),
@@ -1239,8 +1238,7 @@ EventfulSyncChildAttempt TryPrepareSubblockWindow(const FunctionPtr& owner, cons
     const auto span = seq->span_;
     auto win_iv = std::make_shared<Var>("_sync_win_iv", std::make_shared<ScalarType>(DataType::INDEX), span);
     std::vector<StmtPtr> win_stmts(seq->stmts_.begin() + win_a, seq->stmts_.begin() + win_b);
-    win_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, span));
-    auto win_body = std::make_shared<SeqStmts>(std::move(win_stmts), span);
+    auto win_body = std::make_shared<ControlFlowBody>(std::move(win_stmts), std::vector<ExprPtr>{}, span);
     auto win_loop = std::make_shared<ForStmt>(win_iv, std::make_shared<ConstInt>(0, DataType::INDEX, span),
                                               std::make_shared<ConstInt>(1, DataType::INDEX, span),
                                               std::make_shared<ConstInt>(1, DataType::INDEX, span),
@@ -1300,20 +1298,20 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
       return sum;
     }
     if (const auto branch = As<IfStmt>(stmt)) {
-      sum.MergeFrom(prescreen(branch->then_body_));
-      if (branch->else_body_) sum.MergeFrom(prescreen(*branch->else_body_));
+      sum.MergeFrom(prescreen(branch->then_body_->stmts_));
+      if (branch->HasElse()) sum.MergeFrom(prescreen(branch->else_body_->stmts_));
       stmt_summaries.emplace(stmt.get(), sum);
       return sum;
     }
     if (const auto loop = As<ForStmt>(stmt)) {
-      const auto body_sum = prescreen(loop->body_);
+      const auto body_sum = prescreen(loop->body_->stmts_);
       sum = body_sum;
       if (loop->kind_ != ForKind::Sequential) sum.has_disqualifying_control = true;
       stmt_summaries.emplace(stmt.get(), sum);
       return sum;
     }
     if (const auto loop = As<WhileStmt>(stmt)) {
-      prescreen(loop->body_);
+      prescreen(loop->body_->stmts_);
       sum.has_disqualifying_control = true;
       stmt_summaries.emplace(stmt.get(), sum);
       return sum;
@@ -1413,7 +1411,7 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
 
           auto try_tier1_for = [&](const ForStmtPtr& loop) {
             if (promote_loop(loop)) return;
-            discover(loop->body_, true, loop.get());
+            discover(loop->body_->stmts_, true, loop.get());
           };
 
           auto prepare_slice = [&](auto& process_slices, size_t a, size_t b) {
@@ -1499,15 +1497,15 @@ AutomaticSyncChildren PrepareAutomaticSyncChildren(const FunctionPtr& owner, con
             }
           }
         } else if (const auto branch = As<IfStmt>(statement)) {
-          discover(branch->then_body_, true, scope_key);
-          if (branch->else_body_) discover(*branch->else_body_, true, scope_key);
+          discover(branch->then_body_->stmts_, true, scope_key);
+          if (branch->HasElse()) discover(branch->else_body_->stmts_, true, scope_key);
         } else if (const auto loop = As<ForStmt>(statement)) {
           if (loop->kind_ == ForKind::Sequential) {
             if (promote_loop(loop)) return;
           }
-          discover(loop->body_, true, loop.get());
+          discover(loop->body_->stmts_, true, loop.get());
         } else if (const auto loop = As<WhileStmt>(statement)) {
-          discover(loop->body_, true, loop.get());
+          discover(loop->body_->stmts_, true, loop.get());
         }
       };
   discover(owner->body_, false, owner->body_.get());

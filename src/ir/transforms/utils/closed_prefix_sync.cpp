@@ -212,16 +212,16 @@ RelayMatrix ComputeChildLoopRelayMatrix(const StmtPtr& root, const SyncControlRa
     }
     if (const auto branch = As<IfStmt>(stmt)) {
       const TokenMap saved = tokens;
-      const RelayMatrix then_cur = walk(branch->then_body_, cur);
+      const RelayMatrix then_cur = walk(branch->then_body_->stmts_, cur);
       tokens = saved;
-      const RelayMatrix else_cur = branch->else_body_ ? walk(*branch->else_body_, cur) : cur;
+      const RelayMatrix else_cur = branch->HasElse() ? walk(branch->else_body_->stmts_, cur) : cur;
       tokens = saved;
       return IntersectRelay(then_cur, else_cur);
     }
     if (const auto loop = As<ForStmt>(stmt)) {
       if (!prover.IsPositiveTripCompatible(loop.get())) return cur;
       const TokenMap saved = tokens;
-      const RelayMatrix out = walk(loop->body_, cur);
+      const RelayMatrix out = walk(loop->body_->stmts_, cur);
       tokens = saved;
       return out;
     }
@@ -377,8 +377,8 @@ class Discover : public IRVisitor {
     has_if = true;
     control_stack_.push_back(branch.get());
     VisitExpr(branch->condition_);
-    VisitStmt(branch->then_body_);
-    if (branch->else_body_) VisitStmt(*branch->else_body_);
+    VisitStmt(branch->then_body_->stmts_);
+    if (branch->HasElse()) VisitStmt(branch->else_body_->stmts_);
     control_stack_.pop_back();
   }
   void VisitStmt_(const ForStmtPtr& loop) override {
@@ -603,7 +603,7 @@ class NativeOperations : public IRVisitor {
     if (in_child_scope_ == 0) {
       CHECK(As<SeqStmts>(statement) || As<AssignStmt>(statement) || As<EvalStmt>(statement) ||
             As<IfStmt>(statement) || As<ForStmt>(statement) || As<WhileStmt>(statement) ||
-            As<YieldStmt>(statement) || As<ReturnStmt>(statement))
+            As<ReturnStmt>(statement))
           << "Closed prefix protocols require local structured sequential control";
     }
     IRVisitor::VisitStmt(statement);
@@ -611,7 +611,7 @@ class NativeOperations : public IRVisitor {
   void VisitStmt_(const ForStmtPtr& loop) override {
     if (loop->HasAttr(kClosedSyncChildAttr)) {
       ++in_child_scope_;
-      VisitStmt(loop->body_);
+      VisitControlFlowBody(loop->body_);
       --in_child_scope_;
       return;
     }
@@ -620,7 +620,7 @@ class NativeOperations : public IRVisitor {
           << "Closed prefix reuse requires a sequential loop after scheduling";
       for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
     }
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
   }
   void VisitExpr_(const SubmitPtr&) override {
     CHECK(false) << "Closed prefix protocols require an intra-leaf execution owner";
@@ -757,25 +757,26 @@ class Assignment {
         return total;
       }
       if (const auto branch = As<IfStmt>(s)) {
-        if (branch->then_body_) ancestors[branch->then_body_.get()] = {branch.get(), 0};
-        if (branch->else_body_) ancestors[(*branch->else_body_).get()] = {branch.get(), 0};
-        const RelayMatrix then_sum = precompute(branch->then_body_);
-        const RelayMatrix else_sum = branch->else_body_ ? precompute(*branch->else_body_) : IdentityRelay();
+        ancestors[branch->then_body_->stmts_.get()] = {branch.get(), 0};
+        if (branch->HasElse()) ancestors[branch->else_body_->stmts_.get()] = {branch.get(), 0};
+        const RelayMatrix then_sum = precompute(branch->then_body_->stmts_);
+        const RelayMatrix else_sum =
+            branch->HasElse() ? precompute(branch->else_body_->stmts_) : IdentityRelay();
         return IntersectRelay(then_sum, else_sum);
       }
       if (const auto loop = As<ForStmt>(s)) {
         if (loop->HasAttr(kClosedSyncChildAttr)) {
           return prover.IsPositiveTripCompatible(loop.get())
-                     ? ComputeChildLoopRelayMatrix(loop->body_, prover)
+                     ? ComputeChildLoopRelayMatrix(loop->body_->stmts_, prover)
                      : IdentityRelay();
         }
-        if (loop->body_) ancestors[loop->body_.get()] = {loop.get(), 0};
-        const RelayMatrix body_relay = precompute(loop->body_);
+        ancestors[loop->body_->stmts_.get()] = {loop.get(), 0};
+        const RelayMatrix body_relay = precompute(loop->body_->stmts_);
         return prover.IsPositiveTrip(loop.get()) ? body_relay : IdentityRelay();
       }
       if (const auto loop = As<WhileStmt>(s)) {
-        if (loop->body_) ancestors[loop->body_.get()] = {loop.get(), 0};
-        precompute(loop->body_);
+        ancestors[loop->body_->stmts_.get()] = {loop.get(), 0};
+        precompute(loop->body_->stmts_);
         return IdentityRelay();
       }
       return IdentityRelay();
@@ -1031,10 +1032,10 @@ class Assignment {
       }
       if (const auto branch = As<IfStmt>(stmt)) {
         auto saved = active_by_dir;
-        allocate_walk(branch->then_body_);
+        allocate_walk(branch->then_body_->stmts_);
         auto then_active = active_by_dir;
         active_by_dir = saved;
-        if (branch->else_body_) {
+        if (branch->HasElse()) {
           if (loop_depth > 0) {
             std::map<SyncDirection, std::set<int>> then_touched;
             for (const auto& [dir, then_vec] : then_active) {
@@ -1056,10 +1057,10 @@ class Assignment {
               }
             }
             branch_disjoint_ids_.push_back(std::move(then_touched));
-            allocate_walk(*branch->else_body_);
+            allocate_walk(branch->else_body_->stmts_);
             branch_disjoint_ids_.pop_back();
           } else {
-            allocate_walk(*branch->else_body_);
+            allocate_walk(branch->else_body_->stmts_);
           }
         }
         for (auto& [dir, vec] : active_by_dir) {
@@ -1112,7 +1113,7 @@ class Assignment {
       if (const auto loop = As<ForStmt>(stmt)) {
         if (loop->HasAttr(kClosedSyncChildAttr)) {
           if (prover.IsPositiveTripCompatible(loop.get())) {
-            const RelayMatrix child_relay = ComputeChildLoopRelayMatrix(loop->body_, prover);
+            const RelayMatrix child_relay = ComputeChildLoopRelayMatrix(loop->body_->stmts_, prover);
             const uint64_t seq_now = next_seq++;
             for (auto& [dir, vec] : active_by_dir) {
               for (auto& entry : vec) {
@@ -1132,12 +1133,12 @@ class Assignment {
         const bool positive_trip = prover.IsPositiveTrip(loop.get());
         const bool at_most_one = prover.IsAtMostOneTrip(loop.get());
         if (positive_trip && at_most_one) {
-          allocate_walk(loop->body_);
+          allocate_walk(loop->body_->stmts_);
           return;
         }
         if (discovered.spmd_one_trip_loops.count(loop.get()) || (!positive_trip && at_most_one)) {
           auto saved = active_by_dir;
-          allocate_walk(loop->body_);
+          allocate_walk(loop->body_->stmts_);
           for (auto& [dir, vec] : active_by_dir) {
             const auto sit = saved.find(dir);
             if (sit == saved.end()) {
@@ -1170,7 +1171,7 @@ class Assignment {
         auto saved = active_by_dir;
         ++loop_depth;
         walk_loop_scopes.push_back(this_scope_id);
-        allocate_walk(loop->body_);
+        allocate_walk(loop->body_->stmts_);
         walk_loop_scopes.pop_back();
         --loop_depth;
         merge_loop_exit(saved, outer_scope_id, this_scope_id, positive_trip);
@@ -1182,7 +1183,7 @@ class Assignment {
         auto saved = active_by_dir;
         ++loop_depth;
         walk_loop_scopes.push_back(this_scope_id);
-        allocate_walk(loop->body_);
+        allocate_walk(loop->body_->stmts_);
         walk_loop_scopes.pop_back();
         --loop_depth;
         merge_loop_exit(saved, outer_scope_id, this_scope_id, /*positive_trip=*/false);
@@ -2189,11 +2190,11 @@ class ChildEntryVerifier : public IRVisitor {
   void VisitExpr(const ExprPtr&) override {}
   void VisitStmt_(const IfStmtPtr& branch) override {
     const uint64_t before = prior_directions_;
-    VisitStmt(branch->then_body_);
+    VisitStmt(branch->then_body_->stmts_);
     const uint64_t after_then = prior_directions_;
     prior_directions_ = before;
-    if (branch->else_body_) {
-      VisitStmt(*branch->else_body_);
+    if (branch->HasElse()) {
+      VisitStmt(branch->else_body_->stmts_);
     }
     prior_directions_ |= after_then;
   }
@@ -2670,25 +2671,13 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
         if (const auto lowered_loop = As<ForStmt>(statement);
             lowered_loop && lowered_loop->loop_var_ == child->loop_var_) {
           var_collectors::VarDefUseCollector uses;
-          uses.VisitStmt(lowered_loop->body_);
+          uses.VisitStmt(lowered_loop->body_->stmts_);
           INTERNAL_CHECK(!uses.var_uses.count(child->loop_var_.get()))
               << "Internal error: lowered sub-block window retains synthetic loop coordinate uses";
-          if (const auto inner_seq = As<SeqStmts>(lowered_loop->body_)) {
-            for (size_t i = 0; i < inner_seq->stmts_.size(); ++i) {
-              const auto& inner_stmt = inner_seq->stmts_[i];
-              if (const auto yield = As<YieldStmt>(inner_stmt); yield && i + 1 == inner_seq->stmts_.size()) {
-                INTERNAL_CHECK(yield->value_.empty())
-                    << "Internal error: sub-block unwrap encountered non-empty loop yield";
-                continue;
-              }
-              recipe.push_back(inner_stmt);
-            }
-          } else if (const auto yield = As<YieldStmt>(lowered_loop->body_)) {
-            INTERNAL_CHECK(yield->value_.empty())
-                << "Internal error: sub-block unwrap encountered non-empty loop yield";
-          } else {
-            recipe.push_back(lowered_loop->body_);
-          }
+          INTERNAL_CHECK(lowered_loop->body_->yield_values_.empty())
+              << "Internal error: sub-block unwrap encountered non-empty loop yield";
+          const auto& inner = lowered_loop->body_->stmts_->stmts_;
+          recipe.insert(recipe.end(), inner.begin(), inner.end());
           continue;
         }
       }

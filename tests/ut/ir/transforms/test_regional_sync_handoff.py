@@ -59,7 +59,7 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
             ci(1),
             ci(1),
             [],
-            ir.SeqStmts([payload, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody([payload], [], span),
             [],
             span,
             attrs={"pypto.closed_sync_child": 1, "pypto.closed_sync_child_first_visit": True},
@@ -88,8 +88,8 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
             # trip bound alone cannot prove the reverse relay redundant.
             repeat = ir.IfStmt(
                 ir.Eq(iv, ci(1), ir.DataType.BOOL, span),
-                ir.SeqStmts(services.closed(source, consumer), span),
-                None,
+                ir.ControlFlowBody(services.closed(source, consumer), [], span),
+                ir.ControlFlowBody(span),
                 [],
                 span,
             )
@@ -102,7 +102,7 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
                 ci(stop),
                 ci(3),
                 [],
-                ir.SeqStmts([*body, ir.YieldStmt([], span)], span),
+                ir.ControlFlowBody(body, [], span),
                 [],
                 span,
             )
@@ -131,10 +131,16 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
             # physical proof cannot model it, but can audit safe preceding work.
             result = ir.Var("sibling_result", coordinate.type, span)
             statements.append(
-                ir.IfStmt(guard, ir.YieldStmt([ci(0)], span), ir.YieldStmt([ci(1)], span), [result], span)
+                ir.IfStmt(
+                    guard,
+                    ir.ControlFlowBody([], [ci(0)], span),
+                    ir.ControlFlowBody([], [ci(1)], span),
+                    [result],
+                    span,
+                )
             )
         else:
-            statements.append(ir.IfStmt(guard, ir.SeqStmts([], span), None, [], span))
+            statements.append(ir.IfStmt(guard, ir.ControlFlowBody(span), ir.ControlFlowBody(span), [], span))
     logical = ir.Function(
         original.name,
         parameters,
@@ -155,7 +161,7 @@ def test_retained_region_handoff_preserves_selected_payload_order(mode):
         body = list(sequence_stmts(function.body))
         if nested:
             outer = next(stmt for stmt in reversed(body) if isinstance(stmt, ir.ForStmt))
-            return list(sequence_stmts(outer.body))
+            return list(sequence_stmts(outer.body.stmts))
         return body
 
     def handoff(function):
@@ -240,7 +246,7 @@ def test_one_retained_child_distinguishes_cold_and_recurring_entries(skip_altern
         ci(1),
         ci(1),
         [],
-        ir.SeqStmts([load, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([load], [], span),
         [],
         span,
         attrs={"pypto.closed_sync_child": 1},
@@ -258,10 +264,8 @@ def test_one_retained_child_distinguishes_cold_and_recurring_entries(skip_altern
     if skip_alternate:
         parity = ir.FloorMod(visit, ci(2), ir.DataType.INDEX, span)
         active = ir.Eq(parity, ci(0), ir.DataType.BOOL, span)
-        body = [ir.IfStmt(active, ir.SeqStmts(body, span), None, [], span)]
-    outer = ir.ForStmt(
-        visit, ci(0), stop, ci(1), [], ir.SeqStmts([*body, ir.YieldStmt([], span)], span), [], span
-    )
+        body = [ir.IfStmt(active, ir.ControlFlowBody(body, [], span), ir.ControlFlowBody(span), [], span)]
+    outer = ir.ForStmt(visit, ci(0), stop, ci(1), [], ir.ControlFlowBody(body, [], span), [], span)
     parameters = [
         *zip(original.params, original.param_directions, strict=True),
         (worker, ir.ParamDirection.In),
@@ -285,9 +289,9 @@ def test_one_retained_child_distinguishes_cold_and_recurring_entries(skip_altern
 
     def entry(function):
         outer = next(stmt for stmt in sequence_stmts(function.body) if isinstance(stmt, ir.ForStmt))
-        statements = sequence_stmts(outer.body)
+        statements = sequence_stmts(outer.body.stmts)
         if skip_alternate:
-            statements = sequence_stmts(statements[0].then_body)
+            statements = sequence_stmts(statements[0].then_body.stmts)
         return statements[: next(i for i, stmt in enumerate(statements) if isinstance(stmt, ir.ForStmt))]
 
     original_entry = entry(baseline)
@@ -303,7 +307,7 @@ def test_one_retained_child_distinguishes_cold_and_recurring_entries(skip_altern
     (recurring,) = entry(physical)
     assert isinstance(recurring, ir.IfStmt)
     assert isinstance(recurring.condition, ir.Ne)
-    recurring_calls = [stmt.expr for stmt in sequence_stmts(recurring.then_body)]
+    recurring_calls = [stmt.expr for stmt in sequence_stmts(recurring.then_body.stmts)]
     assert [call.op.name for call in recurring_calls] == [set_flag, wait_flag]
     assert all(
         call.kwargs["src_pipe"] == int(output) and call.kwargs["dst_pipe"] == int(source)
@@ -334,7 +338,7 @@ def test_guarded_exit_relay_at_repeated_child_entry(invariant):
         ci(1),
         ci(1),
         [],
-        ir.SeqStmts([load, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([load], [], span),
         [],
         span,
         attrs={"pypto.closed_sync_child": 1},
@@ -348,11 +352,16 @@ def test_guarded_exit_relay_at_repeated_child_entry(invariant):
         compute,
         *services.closed(consumer, output),
         store,
-        ir.IfStmt(condition, ir.SeqStmts(services.closed(output, source), span), None, [], span),
-        ir.YieldStmt([], span),
+        ir.IfStmt(
+            condition,
+            ir.ControlFlowBody(services.closed(output, source), [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        ),
     ]
     stop = ir.FloorMod(visits, ci(1024), ir.DataType.INDEX, span)
-    loop = ir.ForStmt(visit, ci(0), stop, ci(1), [], ir.SeqStmts(body, span), [], span)
+    loop = ir.ForStmt(visit, ci(0), stop, ci(1), [], ir.ControlFlowBody(body, [], span), [], span)
     params = list(zip(original.params, original.param_directions, strict=True))
     logical = ir.Function(
         original.name,
@@ -391,7 +400,7 @@ def test_unknown_inner_stride_cannot_inherit_outer_first_visit():
     services = Services()
 
     def sequence(*statements):
-        return ir.SeqStmts([*statements, ir.YieldStmt([], span)], span)
+        return ir.ControlFlowBody(statements, [], span)
 
     child = ir.ForStmt(
         iv,
@@ -459,7 +468,7 @@ def test_gate_up_entries_retain_distinct_storage_obligations():
     # Request the original children separately to exercise the parent handoff.
     # Disjoint GM inputs let the first up load proceed while the store is live.
     task = next(stmt for stmt in sequence_stmts(worker.body) if isinstance(stmt, ir.ForStmt))
-    gate, up = [stmt for stmt in sequence_stmts(task.body) if isinstance(stmt, ir.ForStmt)]
+    gate, up = [stmt for stmt in sequence_stmts(task.body.stmts) if isinstance(stmt, ir.ForStmt)]
     program = ir.Program([worker], worker.name, worker.span)
     with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
         children = passes.prepare_eventful_sync_children(worker, [gate, up])
@@ -495,7 +504,7 @@ def test_child_exit_keeps_last_readers_of_independent_slots(visits):
             ci(count),
             ci(1),
             [],
-            ir.SeqStmts([*statements, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody(statements, [], span),
             [],
             span,
         )
@@ -514,8 +523,8 @@ def test_child_exit_keeps_last_readers_of_independent_slots(visits):
     )
     middle = ir.IfStmt(
         alternative,
-        ir.SeqStmts([repeat("optional", 2, separate), ir.YieldStmt([], span)], span),
-        None,
+        ir.ControlFlowBody([repeat("optional", 2, separate)], [], span),
+        ir.ControlFlowBody(span),
         [],
         span,
     )
@@ -592,8 +601,8 @@ def test_same_retained_child_protects_either_predecessor_reader():
     mode = ir.Var("use_vector_reader", ir.ScalarType(ir.DataType.BOOL), span)
     predecessor = ir.IfStmt(
         mode,
-        ir.SeqStmts([compute, ir.YieldStmt([], span)], span),
-        ir.SeqStmts([store, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([compute], [], span),
+        ir.ControlFlowBody([store], [], span),
         [],
         span,
     )
@@ -605,7 +614,7 @@ def test_same_retained_child_protects_either_predecessor_reader():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts([reload, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([reload], [], span),
         [],
         span,
     )
@@ -652,9 +661,9 @@ def test_same_retained_child_protects_either_predecessor_reader():
     owner = logical[function.name]
     statements = sequence_stmts(owner.body)
     (retained,) = (stmt for stmt in statements if isinstance(stmt, ir.ForStmt))
-    *body, exported = sequence_stmts(retained.body)
-    assert isinstance(exported, ir.YieldStmt) and len(exported.value) == 1
-    assert isinstance(body[-1], ir.AssignStmt) and body[-1].var is exported.value[0]
+    body = retained.body.stmts.stmts
+    (exported,) = retained.body.yield_values
+    assert isinstance(body[-1], ir.AssignStmt) and body[-1].var is exported
     # The next visit's wait still refers to the first load's prefix. A barrier
     # there would also complete this independent later load.
     revised_loop = ir.ForStmt(
@@ -663,7 +672,7 @@ def test_same_retained_child_protects_either_predecessor_reader():
         retained.stop,
         retained.step,
         retained.iter_args,
-        ir.SeqStmts([*body, independent_load, exported], span),
+        retained.body.append_stmt(independent_load),
         retained.return_vars,
         retained.span,
         kind=retained.kind,
@@ -696,7 +705,7 @@ def test_ack_removal_precedes_payload_handoff_reduction():
             ci(1),
             ci(1),
             [],
-            ir.SeqStmts([*body, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody(body, [], span),
             [],
             span,
             attrs=attrs,
@@ -793,14 +802,15 @@ def test_ack_removal_compares_directional_bank_realizations(trips, second, palet
         ci(trips),
         ci(1),
         [],
-        ir.SeqStmts(
-            [*first, compute, *services.closed(consumer, consumer), *next_pair, ir.YieldStmt([], span)],
+        ir.ControlFlowBody(
+            [*first, compute, *services.closed(consumer, consumer), *next_pair],
+            [],
             span,
         ),
         [],
         span,
     )
-    branch = ir.IfStmt(enabled, ir.SeqStmts([loop], span), None, [], span)
+    branch = ir.IfStmt(enabled, ir.ControlFlowBody([loop], [], span), ir.ControlFlowBody(span), [], span)
     logical = ir.Function(
         "shared_forward_bank",
         [*zip(original.params, original.param_directions, strict=True), (enabled, ir.ParamDirection.In)],
@@ -839,10 +849,10 @@ def test_ack_removal_compares_directional_bank_realizations(trips, second, palet
     physical_branch = next(
         stmt for stmt in sequence_stmts(baseline["function"].body) if isinstance(stmt, ir.IfStmt)
     )
-    (physical_loop,) = sequence_stmts(physical_branch.then_body)
+    (physical_loop,) = sequence_stmts(physical_branch.then_body.stmts)
     reverse = [
         stmt
-        for stmt in sequence_stmts(physical_loop.body)
+        for stmt in sequence_stmts(physical_loop.body.stmts)
         if isinstance(stmt, ir.EvalStmt)
         and stmt.expr.op.name in (opname("system.set_flag"), opname("system.wait_flag"))
         and stmt.expr.kwargs["src_pipe"] == int(consumer)
@@ -875,7 +885,7 @@ def test_ack_removal_does_not_rebind_to_reserved_scalar_vector_id():
         ci(1),
         ci(1),
         [],
-        ir.SeqStmts([*calls, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody(calls, [], span),
         [],
         span,
     )

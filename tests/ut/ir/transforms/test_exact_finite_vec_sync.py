@@ -39,7 +39,9 @@ def finite_vec(*, separate_output=False, unguarded_cast=False, independent_mask=
 
     def guarded(statement):
         predicate = ir.Gt(rows, number(0), ir.DataType.BOOL, span)
-        return ir.IfStmt(predicate, statement, None, [], span)
+        return ir.IfStmt(
+            predicate, ir.ControlFlowBody([statement], [], span), ir.ControlFlowBody(span), [], span
+        )
 
     def allocate(name, dtype, address, *, dynamic):
         shape = [4, 32] if dynamic else [1, 32]
@@ -82,8 +84,8 @@ def finite_vec(*, separate_output=False, unguarded_cast=False, independent_mask=
         prefix.append(
             ir.IfStmt(
                 ir.Gt(choice, number(0), ir.DataType.BOOL, span),
-                ir.AssignStmt(dummy, number(0), span),
-                None,
+                ir.ControlFlowBody([ir.AssignStmt(dummy, number(0), span)], [], span),
+                ir.ControlFlowBody(span),
                 [],
                 span,
             )
@@ -94,7 +96,7 @@ def finite_vec(*, separate_output=False, unguarded_cast=False, independent_mask=
         number(3),
         number(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 set_rows(a),
                 guarded(payload("buffer.load", source, coords(0, column), coords(rows, 32), a)),
@@ -108,8 +110,8 @@ def finite_vec(*, separate_output=False, unguarded_cast=False, independent_mask=
                 guarded(payload("buffer.cast", b, c, mode=1, saturation_mode=0)),
                 set_rows(c),
                 guarded(payload("buffer.store", c, coords(0, column), coords(rows, 32), output)),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -272,7 +274,7 @@ def test_captured_activation_reduces_only_redundant_mask_bits():
         visit = loop.loop_var
         choice = function.params[4]
         guards = []
-        for stmt in statements(loop.body):
+        for stmt in statements(loop.body.stmts):
             if not isinstance(stmt, ir.IfStmt):
                 continue
             nodes = tuple(expression_nodes(stmt.condition))
@@ -323,13 +325,19 @@ def test_finite_vec_guard_operands_must_dominate_command_cut(loop_op, read_befor
 
     fill = payload("buffer.full", [ir.ConstFloat(1.0, fp32, span), work_tile])
     action_args = fill.expr.args if loop_op == "buffer.full" else [source, offset, size, work_tile]
-    loop_body = ir.SeqStmts([payload(loop_op, action_args), ir.YieldStmt([], span)], span)
+    loop_body = ir.ControlFlowBody([payload(loop_op, action_args)], [], span)
     loop = ir.ForStmt(visit, zero, three, one, [], loop_body, [], span)
     read = ir.AssignStmt(
         scalar, ir.Call(ir.get_op("buffer.read"), [scalar_tile, offset], scalar.type, span), span
     )
     condition = ir.Gt(scalar, ir.ConstFloat(0.0, fp32, span), ir.DataType.BOOL, span)
-    branch = ir.IfStmt(condition, payload(loop_op, action_args), None, [], span)
+    branch = ir.IfStmt(
+        condition,
+        ir.ControlFlowBody([payload(loop_op, action_args)], [], span),
+        ir.ControlFlowBody(span),
+        [],
+        span,
+    )
     middle = [read, loop] if read_before_loop else [loop, read]
     body = ir.SeqStmts(
         [alloc_scalar, alloc_work, load(scalar_tile), fill, *middle, branch, ir.ReturnStmt([], span)], span
@@ -357,7 +365,7 @@ def test_finite_vec_guard_operands_must_dominate_command_cut(loop_op, read_befor
         (logical_loop,) = (stmt for stmt in statements(logical.body) if isinstance(stmt, ir.ForStmt))
         assert any(
             node.same_as(scalar)
-            for stmt in statements(logical_loop.body)
+            for stmt in statements(logical_loop.body.stmts)
             if isinstance(stmt, ir.IfStmt)
             for node in expression_nodes(stmt.condition)
         )
@@ -654,18 +662,17 @@ def block_column_worker(*, use_block_column=True):
         payload("buffer.store", a, point(column), shape, tensor),
         ir.IfStmt(
             ir.Gt(enabled, number(0), ir.DataType.BOOL, span),
-            ir.SeqStmts(
+            ir.ControlFlowBody(
                 [
                     payload("buffer.load", tensor, point(number(8)), shape, b),
-                    ir.YieldStmt([], span),
                 ],
+                [],
                 span,
             ),
-            None,
+            ir.ControlFlowBody(span),
             [],
             span,
         ),
-        ir.YieldStmt([], span),
     ]
     loop = ir.ForStmt(
         ir.Var("visit", scalar, span),
@@ -673,7 +680,7 @@ def block_column_worker(*, use_block_column=True):
         number(1),
         number(1),
         [],
-        ir.SeqStmts(loop_body, span),
+        ir.ControlFlowBody(loop_body, [], span),
         [],
         span,
     )
@@ -775,11 +782,13 @@ def optional_visits(*, else_load=False, independent_prefetch=False):
     items.append(payload("buffer.add", tile, tile, tile))
     if not independent_prefetch:
         items.append(payload("buffer.store", tile, origin, shape, tensor))
-    active = ir.SeqStmts(items, span)
+    active = ir.ControlFlowBody(items, [], span)
     predicate = ir.Lt(ir.FloorMod(visit, number(2), index, span), extent, ir.DataType.BOOL, span)
-    branch = ir.IfStmt(predicate, active, load() if else_load else None, [], span)
+    branch = ir.IfStmt(
+        predicate, active, ir.ControlFlowBody([load()] if else_load else [], [], span), [], span
+    )
     loop = ir.ForStmt(
-        visit, block, number(7), number(3), [], ir.SeqStmts([branch, ir.YieldStmt([], span)], span), [], span
+        visit, block, number(7), number(3), [], ir.ControlFlowBody([branch], [], span), [], span
     )
     worker = ir.Function(
         "worker",
@@ -916,7 +925,9 @@ def loop_event_fixture(*, trips=12, unrelated_prefix=False, independent_first_pr
         # The later reverse handoffs protect the incumbent's event reuse.
         # The first V publication has no path from a newly inserted MTE2 wait.
         later = ir.Gt(visit, number(0), ir.DataType.BOOL, span)
-        reverse_wait = ir.IfStmt(later, reverse_wait, None, [], span)
+        reverse_wait = ir.IfStmt(
+            later, ir.ControlFlowBody([reverse_wait], [], span), ir.ControlFlowBody(span), [], span
+        )
         compute_source = other
     loop = ir.ForStmt(
         visit,
@@ -924,14 +935,17 @@ def loop_event_fixture(*, trips=12, unrelated_prefix=False, independent_first_pr
         number(trips),
         number(1),
         [carry],
-        seq(
-            wait(carry, mte2),
-            load(tile),
-            record(loaded, mte2),
-            reverse_wait,
-            compute(compute_source, local),
-            record(done, v),
-            ir.YieldStmt([done], span),
+        ir.ControlFlowBody(
+            [
+                wait(carry, mte2),
+                load(tile),
+                record(loaded, mte2),
+                reverse_wait,
+                compute(compute_source, local),
+                record(done, v),
+            ],
+            [done],
+            span,
         ),
         [token("unused", v)],
         span,
@@ -950,7 +964,7 @@ def loop_event_fixture(*, trips=12, unrelated_prefix=False, independent_first_pr
             alloc_other,
             *prefix,
             ir.AssignStmt(init, sync.completed(v), span),
-            ir.IfStmt(active, loop, None, [], span),
+            ir.IfStmt(active, ir.ControlFlowBody([loop], [], span), ir.ControlFlowBody(span), [], span),
             compute(local, other),
             record(terminal, v),
             wait(terminal, mte2),

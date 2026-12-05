@@ -22,7 +22,7 @@ def wrapped_collective(visits=2, patterns=None):
     span = original.span
     iv = ir.Var("outer", ir.ScalarType(ir.DataType.INDEX), span)
     bounds = [ir.ConstInt(x, ir.DataType.INDEX, span) for x in [1, 1 + 2 * visits, 2]]
-    loop = ir.ForStmt(iv, *bounds, [], ir.SeqStmts([*body, ir.YieldStmt([], span)], span), [], span)
+    loop = ir.ForStmt(iv, *bounds, [], ir.ControlFlowBody([*body], [], span), [], span)
     return ir.Function(
         original.name,
         list(zip(original.params, original.param_directions)),
@@ -75,12 +75,20 @@ def collective_fixture(rows=8, patterns=None, *, incomplete=False, invalid_view=
                 ir.EvalStmt(
                     call("buffer.load", [a, ir.MakeTuple([iv, ci(0)], span), tup([1, 8]), selected]), span
                 ),
-                ir.YieldStmt([], span),
             ]
         )
         body = ir.SeqStmts(body_statements, span)
         statements.append(
-            ir.ForStmt(iv, ci(0), ci(rows - 1 if incomplete else rows), ci(1), [], body, [], span)
+            ir.ForStmt(
+                iv,
+                ci(0),
+                ci(rows - 1 if incomplete else rows),
+                ci(1),
+                [],
+                ir.ControlFlowBody([body], [], span),
+                [],
+                span,
+            )
         )
         for reader, (lo, hi) in enumerate(pattern):
             reader_type = ir.BufferType([hi - lo, 8], fp, ir.MemorySpace.Vec)

@@ -136,18 +136,24 @@ def staged_fixture(
                 loop_body.append(
                     ir.IfStmt(
                         ir.Eq(iv, ci(start), ir.DataType.BOOL, span),
-                        payload("buffer.matmul", args),
-                        payload("buffer.matmul_acc", args),
+                        ir.ControlFlowBody([payload("buffer.matmul", args)], [], span),
+                        ir.ControlFlowBody([payload("buffer.matmul_acc", args)], [], span),
                         [],
                         span,
                     )
                 )
             else:
                 loop_body.append(payload("buffer.matmul_acc", args))
-        loop_body.append(ir.YieldStmt([], span))
         body.append(
             ir.ForStmt(
-                iv, ci(start), ci(start + count * step), ci(step), [], ir.SeqStmts(loop_body, span), [], span
+                iv,
+                ci(start),
+                ci(start + count * step),
+                ci(step),
+                [],
+                ir.ControlFlowBody(loop_body, [], span),
+                [],
+                span,
             )
         )
         if count:

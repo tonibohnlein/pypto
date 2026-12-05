@@ -88,17 +88,12 @@ struct Use {
 struct Cursor {
   std::optional<Site> last;
   std::vector<Wait> pending;
-  YieldStmtPtr yield;
   bool returned = false;
   bool crossed_scalar = false;
 };
-ExprPtr PureYield(StmtPtr body) {
-  while (auto sequence = As<SeqStmts>(body)) {
-    if (sequence->stmts_.size() != 1) return nullptr;
-    body = sequence->stmts_.front();
-  }
-  const auto yield = As<YieldStmt>(body);
-  return yield && yield->value_.size() == 1 ? yield->value_.front() : nullptr;
+ExprPtr PureYield(const ControlFlowBodyPtr& body) {
+  const auto& values = body->yield_values_;
+  return body->stmts_->stmts_.empty() && values.size() == 1 ? values.front() : nullptr;
 }
 class Parser {
  public:
@@ -351,10 +346,10 @@ class Parser {
       return;
     }
     if (auto branch = As<IfStmt>(statement)) {
-      CHECK(branch->return_vars_.empty() && !branch->else_body_) << "Unsupported scoped wait branch";
+      CHECK(branch->return_vars_.empty() && !branch->HasElse()) << "Unsupported scoped wait branch";
       auto selected = domain;
       const bool selected_case = Guard(branch->condition_, selected);
-      Waits(branch->then_body_, selected, cursor, enabled && selected_case);
+      Waits(branch->then_body_->stmts_, selected, cursor, enabled && selected_case);
       return;
     }
     const auto eval = As<EvalStmt>(statement);
@@ -375,18 +370,14 @@ class Parser {
       for (const auto& child : sequence->stmts_) Read(child, cursor);
       return;
     }
-    CHECK(!cursor.returned && !cursor.yield) << "Unreachable scoped token cut";
+    CHECK(!cursor.returned) << "Unreachable scoped token cut";
     if (const auto branch = As<IfStmt>(statement); branch && branch->return_vars_.empty()) {
       if (const auto resolved = input_.static_branches.find(branch.get());
           resolved != input_.static_branches.end()) {
         if (resolved->second) {
-          Read(branch->then_body_, cursor);
-        } else if (branch->else_body_) {
-          Read(*branch->else_body_, cursor);
-        }
-        if (cursor.yield) {
-          CHECK(cursor.yield->value_.empty()) << "Resolved scoped branch has an unexpected token result";
-          cursor.yield.reset();
+          Read(branch->then_body_->stmts_, cursor);
+        } else if (branch->HasElse()) {
+          Read(branch->else_body_->stmts_, cursor);
         }
         return;
       }
@@ -395,8 +386,8 @@ class Parser {
     if (const auto eval = As<EvalStmt>(statement)) {
       call = As<Call>(eval->expr_);
     } else if (const auto branch = As<IfStmt>(statement); branch && branch->return_vars_.empty()) {
-      call = FindSiteCallInStmt(branch->then_body_, sites_);
-      if (!call && branch->else_body_) call = FindSiteCallInStmt(*branch->else_body_, sites_);
+      call = FindSiteCallInStmt(branch->then_body_->stmts_, sites_);
+      if (!call && branch->HasElse()) call = FindSiteCallInStmt(branch->else_body_->stmts_, sites_);
     }
     const auto payload = sites_.find(call.get());
     if (payload != sites_.end()) {
@@ -438,7 +429,7 @@ class Parser {
         return;
       }
       CHECK(cursor.pending.empty() && !scope_.empty() && branch->return_vars_.size() == 1 &&
-            branch->else_body_)
+            branch->HasElse())
           << "Unsupported scoped token capture";
       Domain capture;
       CHECK(Guard(branch->condition_, capture) && capture.size() == 1 &&
@@ -447,7 +438,7 @@ class Parser {
       const auto frame = capture.begin()->first;
       const auto selected = capture.begin()->second;
       const auto value = PureYield(branch->then_body_);
-      const auto previous = PureYield(*branch->else_body_);
+      const auto previous = PureYield(branch->else_body_);
       CHECK(value && previous && AsVarLike(previous)) << "Scoped capture must select pure token facts";
       equations_.emplace(
           branch->return_vars_.front().get(),
@@ -493,13 +484,6 @@ class Parser {
       return;
     }
     CHECK(cursor.pending.empty()) << "Scoped wait crosses an unsupported control cut";
-    if (auto yield = As<YieldStmt>(statement)) {
-      CHECK(!scope_.empty()) << "Scoped token yield is outside a loop";
-      // A resolved result-free arm can terminate explicitly before the record
-      // at its dominating branch cut. Yield does not issue another payload.
-      cursor.yield = yield;
-      return;
-    }
     cursor.last.reset();
     if (auto loop = As<ForStmt>(statement)) {
       CHECK(loops_.count(loop.get())) << "Missing scoped token original frame";
@@ -511,12 +495,11 @@ class Parser {
       Cursor body;
       scope_.push_back(frame);
       active_frames_.insert(frame);
-      if (count) Read(loop->body_, body);
+      if (count) Read(loop->body_->stmts_, body);
       active_frames_.erase(frame);
       scope_.pop_back();
       CHECK(body.pending.empty()) << "Scoped wait has no consumer before loop exit";
-      CHECK(!count || (loop->iter_args_.empty() && (!body.yield || body.yield->value_.empty())) ||
-            (body.yield && body.yield->value_.size() == loop->iter_args_.size()))
+      CHECK(!count || loop->body_->yield_values_.size() == loop->iter_args_.size())
           << "Scoped loop requires unconditional simultaneous token yields";
       for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
         if (!As<SyncTokenType>(loop->iter_args_[i]->GetType())) continue;
@@ -524,7 +507,7 @@ class Parser {
           resolved_.emplace(loop->return_vars_[i].get(), Pattern{});
           continue;
         }
-        const auto value = body.yield->value_[i];
+        const auto value = loop->body_->yield_values_[i];
         const auto carry = loop->iter_args_[i].get();
         equations_.emplace(carry, Equation{EquationKind::Carry, value, frame, carry});
         equations_.emplace(loop->return_vars_[i].get(), Equation{EquationKind::Exit, value, frame, carry});

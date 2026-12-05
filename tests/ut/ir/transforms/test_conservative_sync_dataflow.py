@@ -62,10 +62,14 @@ def conservative_fixture(kind="for", literal_count=None):
     store = payload("buffer.store", [z, tup([0, 0]), tup([2, 8]), out])
     conditional_write = payload("buffer.abs", [x, x])
     body: list[ir.Stmt] = [
-        ir.IfStmt(selected, conditional_load, None, [], span),
+        ir.IfStmt(
+            selected, ir.ControlFlowBody([conditional_load], [], span), ir.ControlFlowBody(span), [], span
+        ),
         compute,
         store,
-        ir.IfStmt(selected, ir.SeqStmts([], span), conditional_write, [], span),
+        ir.IfStmt(
+            selected, ir.ControlFlowBody(span), ir.ControlFlowBody([conditional_write], [], span), [], span
+        ),
     ]
     stop = count if literal_count is None else ci(literal_count)
     if kind == "while":
@@ -74,13 +78,22 @@ def conservative_fixture(kind="for", literal_count=None):
         inner = ir.WhileStmt(
             ir.Lt(iv, stop, ir.DataType.BOOL, span),
             [iv],
-            ir.SeqStmts([*body, ir.YieldStmt([ir.Add(iv, ci(1), index, span)], span)], span),
+            ir.ControlFlowBody([*body], [ir.Add(iv, ci(1), index, span)], span),
             [final],
             span,
         )
     else:
-        inner = ir.ForStmt(iv, ci(0), stop, ci(1), [], ir.SeqStmts(body, span), [], span)
-    outer = ir.ForStmt(var("visit", ir.ScalarType(index)), ci(0), visits, ci(1), [], inner, [], span)
+        inner = ir.ForStmt(iv, ci(0), stop, ci(1), [], ir.ControlFlowBody(body, [], span), [], span)
+    outer = ir.ForStmt(
+        var("visit", ir.ScalarType(index)),
+        ci(0),
+        visits,
+        ci(1),
+        [],
+        ir.ControlFlowBody([inner], [], span),
+        [],
+        span,
+    )
     final_store = payload("buffer.store", [x, tup([0, 0]), tup([2, 8]), out])
     return ir.Function(
         "conservative",
@@ -170,7 +183,9 @@ def test_repeated_predicate_preserves_completed_load(independent_reader):
     def guarded(value, payload):
         zero = ir.ConstInt(0, ir.DataType.INDEX, span)
         condition = ir.Gt(value, zero, ir.DataType.BOOL, span)
-        return ir.IfStmt(condition, payload, None, [], span)
+        return ir.IfStmt(
+            condition, ir.ControlFlowBody([payload], [], span), ir.ControlFlowBody(span), [], span
+        )
 
     body = ir.SeqStmts(
         [
@@ -237,7 +252,12 @@ def test_unproved_control_readiness_is_refused(condition):
             ir.ScalarType(ir.DataType.BOOL),
             span,
         )
-    candidate = clone(function, body=ir.IfStmt(value, function.body, None, [], span))
+    candidate = clone(
+        function,
+        body=ir.IfStmt(
+            value, ir.ControlFlowBody([function.body], [], span), ir.ControlFlowBody(span), [], span
+        ),
+    )
     before = ir.serialize(candidate)
     with pytest.raises(ValueError, match="ready definition|readiness.*visibility"):
         testing.analyze_conservative_sync(candidate)
@@ -278,7 +298,7 @@ def test_nested_control_uses_one_retained_parent_index():
                 ir.ConstInt(1, ir.DataType.INDEX, span),
                 ir.ConstInt(1, ir.DataType.INDEX, span),
                 [],
-                ir.SeqStmts([ir.EvalStmt(compute, span), nested], span),
+                ir.ControlFlowBody([ir.EvalStmt(compute, span), nested], [], span),
                 [],
                 span,
             )

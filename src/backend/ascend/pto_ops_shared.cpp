@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/pto_native_ops.h"
@@ -46,7 +47,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -805,7 +806,7 @@ std::string MaterializeSubviewOperandIfNeeded(const ir::ExprPtr& expr, codegen::
       << " columns) would repack strided -> dense on top of its own live source and corrupt it. "
          "CanonicalizeTileSlice must rewrite this slice into a tile.extract with a fresh buffer";
 
-  if (codegen.GetBackendHandler()->GetPtoTargetArch() == "a2a3") {
+  if (codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch == "a2a3") {
     CheckA2A3ExtractCoordinate(mat->row_offset, "row");
     CheckA2A3ExtractCoordinate(mat->col_offset, "column");
     const auto destination = As<ir::TileType>(var->GetType());

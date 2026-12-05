@@ -53,7 +53,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/sync/resource_catalog.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -821,7 +821,7 @@ void pto_ops_detail::EmitBufferPeerTransport(const CallPtr& op, codegen::PTOCode
 static void CheckPipelineEvent(const CallPtr& op, const codegen::PTOCodegen& codegen, ir::PipeType src,
                                ir::PipeType dst, std::optional<int64_t> id) {
   using sync::CoreScope;
-  const auto& catalog = codegen.GetBackendHandler()->GetSyncResourceCatalog();
+  const auto& catalog = codegen.GetBackend().RequireExtension<sync::ResourceCatalog>();
   const auto check_bank = [&](CoreScope core) {
     const sync::PoolKey key{sync::ResourceKind::PipelineEvent, core, src, dst};
     const auto pool = catalog.FindPool(key);
@@ -846,7 +846,29 @@ static void CheckPipelineEvent(const CallPtr& op, const codegen::PTOCodegen& cod
   }
 }
 
-void RegisterCrossCoreOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
+// PTOAS 0.79 accepts a PIPE_* attribute syntactically but its EmitC
+// legalization for get_buf/rls_buf consumes an operation endpoint.
+static const char* BufferTokenEndpoint(ir::PipeType pipe) {
+  switch (pipe) {
+    case ir::PipeType::MTE1:
+      return "TMOV_M2L";
+    case ir::PipeType::MTE2:
+      return "TLOAD";
+    case ir::PipeType::MTE3:
+      return "TSTORE_VEC";
+    case ir::PipeType::M:
+      return "TMATMUL";
+    case ir::PipeType::V:
+      return "TVEC";
+    case ir::PipeType::FIX:
+      return "TSTORE_ACC";
+    default:
+      throw ValueError("Unsupported A5 buffer token pipe: " + ir::PipeTypeToString(pipe));
+  }
+}
+
+void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
+                          const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
   auto reg = [&](const char* op_name, BackendCodegenFunc fn) {
     if (!ShouldRegister(exclude_ops, op_name)) return;

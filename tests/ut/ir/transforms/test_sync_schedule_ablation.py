@@ -118,6 +118,11 @@ class ExpandedCensus:
         else:
             assert isinstance(op, (ir.ConstInt, ir.ConstFloat, ir.ConstBool)), type(op)
 
+    def visit_region(self, body):
+        self.visit_stmt(body.stmts)
+        for value in body.yield_values:
+            self.visit_expr(value)
+
     def visit_stmt(self, op):
         self.nodes += 1
         if isinstance(op, ir.SeqStmts):
@@ -129,22 +134,21 @@ class ExpandedCensus:
             self.visit_expr(op.value)
         elif isinstance(op, ir.IfStmt):
             self.visit_expr(op.condition)
-            self.visit_stmt(op.then_body)
-            if op.else_body is not None:
-                self.visit_stmt(op.else_body)
+            self.visit_region(op.then_body)
+            self.visit_region(op.else_body)
             for variable in op.return_vars:
                 self.visit_expr(variable)
         elif isinstance(op, ir.ForStmt):
             for expression in (op.loop_var, op.start, op.stop, op.step, *op.iter_args):
                 self.visit_expr(expression)
-            self.visit_stmt(op.body)
+            self.visit_region(op.body)
             for variable in op.return_vars:
                 self.visit_expr(variable)
         elif isinstance(op, ir.EvalStmt):
             self.count_issue(op.expr, True)
             self.visit_expr(op.expr)
         else:
-            assert isinstance(op, (ir.YieldStmt, ir.ReturnStmt)), type(op)
+            assert isinstance(op, ir.ReturnStmt), type(op)
             for value in op.value:
                 self.visit_expr(value)
 
@@ -273,7 +277,7 @@ def test_period_and_interval_candidates_are_independent(mode):
         loops = [s for s in statements(result["function"].body) if isinstance(s, ir.ForStmt)]
         expanded = [loop for loop in loops if isinstance(loop.step, ir.ConstInt) and loop.step.value > 2]
         assert expanded
-        assert any(isinstance(s, ir.IfStmt) for loop in expanded for s in statements(loop.body))
+        assert any(isinstance(s, ir.IfStmt) for loop in expanded for s in statements(loop.body.stmts))
     assert any(len(family["ids"]) > 1 for case in result["physical_cases"] for family in case["families"])
     _check_actual_tokens(original, logical, result["function"], check_codegen=False)
 
@@ -303,7 +307,7 @@ def test_fixed_phase_replay_rejects_a_wait_moved_past_a_payload():
         cut = [flag, payload, wait] if moved else [flag, wait, payload]
         # The only intended difference is two explicitly encoded visits in
         # one group. Swapping the wait with the use must fail its cut replay.
-        body = seq(*(cut * (2 if grouped else 1)), ir.YieldStmt([], span))
+        body = ir.ControlFlowBody(cut * (2 if grouped else 1), [], span)
         loop = ir.ForStmt(
             iv,
             ir.ConstInt(0, index, span),
@@ -377,7 +381,7 @@ def test_fixed_phase_replay_covers_a_nested_period_two_and_odd_tail():
             ir.ConstInt(2, index, span),
             ir.ConstInt(1, index, span),
             [],
-            seq(*physical, ir.YieldStmt([], span)),
+            ir.ControlFlowBody(physical, [], span),
             [],
             span,
         )
@@ -578,9 +582,7 @@ def test_retained_projection_children_share_a_payload_growth_budget():
 def _nested_staged_matmul():
     original = staged_fixture(3, start=3, step=2, n=160)
     outer = next(stmt for stmt in original.body.stmts if isinstance(stmt, ir.ForStmt))
-    load_a, load_b, move_a, move_b, init, load_c, load_d, move_c, move_d, accumulate, loop_yield = (
-        outer.body.stmts
-    )
+    load_a, load_b, move_a, move_b, init, load_c, load_d, move_c, move_d, accumulate = outer.body.stmts.stmts
     span, index = outer.span, ir.DataType.INDEX
 
     def inner_counter(name):
@@ -593,7 +595,7 @@ def _nested_staged_matmul():
             ir.ConstInt(17, index, span),
             ir.ConstInt(4, index, span),
             [],
-            seq(*payloads, loop_yield),
+            ir.ControlFlowBody(list(payloads), [], span),
             [],
             span,
         )
@@ -615,30 +617,33 @@ def _nested_staged_matmul():
         outer.stop,
         outer.step,
         [],
-        seq(
-            load_a,
-            load_b,
-            load_c,
-            load_d,
-            inner_loop(
-                inner,
-                move_a,
-                move_b,
-                ir.IfStmt(first, init.then_body, init.else_body, [], span),
-                copy_payload(move_c, [move_a.expr.args[0], move_c.expr.args[1]]),
-                copy_payload(move_d, [move_b.expr.args[0], move_d.expr.args[1]]),
-                accumulate,
-            ),
-            inner_loop(
-                inner_counter("second"),
-                copy_payload(move_a, [move_c.expr.args[0], move_a.expr.args[1]]),
-                copy_payload(move_b, [move_d.expr.args[0], move_b.expr.args[1]]),
-                copy_payload(init.else_body),
-                copy_payload(move_c),
-                copy_payload(move_d),
-                copy_payload(accumulate),
-            ),
-            loop_yield,
+        ir.ControlFlowBody(
+            [
+                load_a,
+                load_b,
+                load_c,
+                load_d,
+                inner_loop(
+                    inner,
+                    move_a,
+                    move_b,
+                    ir.IfStmt(first, init.then_body, init.else_body, [], span),
+                    copy_payload(move_c, [move_a.expr.args[0], move_c.expr.args[1]]),
+                    copy_payload(move_d, [move_b.expr.args[0], move_d.expr.args[1]]),
+                    accumulate,
+                ),
+                inner_loop(
+                    inner_counter("second"),
+                    copy_payload(move_a, [move_c.expr.args[0], move_a.expr.args[1]]),
+                    copy_payload(move_b, [move_d.expr.args[0], move_b.expr.args[1]]),
+                    copy_payload(init.else_body.stmts.stmts[0]),
+                    copy_payload(move_c),
+                    copy_payload(move_d),
+                    copy_payload(accumulate),
+                ),
+            ],
+            [],
+            span,
         ),
         [],
         span,
@@ -796,9 +801,18 @@ def add_independent_dma_tile(function):
         output = []
         for stmt in body:
             if isinstance(stmt, ir.ForStmt):
-                nested = duplicate_payload(cast(ir.SeqStmts, stmt.body).stmts)
+                nested = duplicate_payload(stmt.body.stmts.stmts)
                 output.append(
-                    ir.ForStmt(stmt.loop_var, stmt.start, stmt.stop, stmt.step, [], nested, [], span)
+                    ir.ForStmt(
+                        stmt.loop_var,
+                        stmt.start,
+                        stmt.stop,
+                        stmt.step,
+                        [],
+                        stmt.body.with_stmts(nested),
+                        [],
+                        span,
+                    )
                 )
             else:
                 output.append(stmt)
@@ -942,7 +956,7 @@ def invocation_scaling_fixture(case_count):
                 ir.ConstInt(boundary, ir.DataType.INDEX, span),
                 ir.ConstInt(case_count, ir.DataType.INDEX, span),
                 [],
-                ir.SeqStmts([ir.YieldStmt([], span)], span),
+                ir.ControlFlowBody([], [], span),
                 [],
                 span,
             )
@@ -1070,7 +1084,7 @@ def test_actual_token_lowering_refuses_interior_launch_predicate_before_scheduli
                     op.stop,
                     ir.ConstInt(4, ir.DataType.INDEX, op.span),
                     op.iter_args,
-                    self.visit_stmt(op.body),
+                    self.visit_control_flow_body(op.body),
                     op.return_vars,
                     op.span,
                 )

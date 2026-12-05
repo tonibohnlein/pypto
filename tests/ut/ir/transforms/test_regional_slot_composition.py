@@ -57,7 +57,7 @@ def regional_fixture(counts, slots=3, start=0, step=1, schedules=None):
                 def visit_var(self, op):
                     return loop_start if op.name_hint == loop_var.name_hint else op
 
-            finite = Resolve().visit_stmt(ir.SeqStmts(list(sequence_stmts(loop.body)[:-1]), loop.span))
+            finite = Resolve().visit_stmt(loop.body.stmts)
             loops.extend(sequence_stmts(finite))
     return ir.Function(
         "rotating_sequence",
@@ -81,7 +81,7 @@ def repeated_fixture(inner, outer, slots=3, inner_start=0, inner_step=1):
         ir.ConstInt(2 + outer * 3, index, span),
         ir.ConstInt(3, index, span),
         [],
-        ir.SeqStmts([sequence_stmts(function.body)[-2], ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([sequence_stmts(function.body)[-2]], [], span),
         [],
         span,
     )

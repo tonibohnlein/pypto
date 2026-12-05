@@ -559,9 +559,9 @@ def test_active_domain_normalization_preserves_shared_scalar_guard_dag():
             # Visit statement occurrences, not the very DAG whose sharing this
             # regression checks. Using the ordinary recursive visitor here
             # would make the checker itself perform exponential work.
-            self.visit_stmt(op.then_body)
-            if op.else_body is not None:
-                self.visit_stmt(op.else_body)
+            self.visit_control_flow_body(op.then_body)
+            if op.has_else():
+                self.visit_control_flow_body(op.else_body)
 
         def visit_expr(self, expr: ir.Expr) -> None:
             pass
@@ -627,7 +627,7 @@ def test_nested_scalar_tile_observation_prevents_active_domain_normalization(kin
                 # Its body only references the carry; the checker must
                 # inspect the declaration without following every use.
                 carried = ir.IterArg("observed_carry", value.type, nested, span)
-                body = ir.YieldStmt([carried], span)
+                body = ir.ControlFlowBody([], [carried], span)
                 if site == "for_initializer":
                     index = ir.Var("observation_index", ir.ScalarType(ir.DataType.INDEX), span)
                     zero = ir.ConstInt(0, ir.DataType.INDEX, span)
@@ -721,7 +721,7 @@ def test_shared_scalar_call_dag_is_classified_once_across_many_prefix_bindings(s
                     self.bindings.append(scalar)
                 else:
                     carried = ir.IterArg(f"shared_carry_{index}", scalar.type, self.expression, span)
-                    body = ir.YieldStmt([carried], span)
+                    body = ir.ControlFlowBody([], [carried], span)
                     if site == "for_initializer":
                         clock = ir.Var(f"scalar_clock_{index}", ir.ScalarType(ir.DataType.INDEX), span)
                         zero = ir.ConstInt(0, ir.DataType.INDEX, span)
@@ -739,9 +739,7 @@ def test_shared_scalar_call_dag_is_classified_once_across_many_prefix_bindings(s
                 # A single lexical chain, rather than separate simplified
                 # inputs per use: the innermost scalar identity is referenced
                 # U times, and its initializer reaches D enclosing carries.
-                body = ir.SeqStmts(
-                    [*statements[additions_begin:], ir.YieldStmt([self.carried[-1]], span)], span
-                )
+                body = ir.ControlFlowBody([*statements[additions_begin:]], [self.carried[-1]], span)
                 del statements[additions_begin:]
                 zero, unit = [ir.ConstInt(n, ir.DataType.INDEX, span) for n in [0, 1]]
                 for index in reversed(range(len(self.carried))):
@@ -757,7 +755,7 @@ def test_shared_scalar_call_dag_is_classified_once_across_many_prefix_bindings(s
                         span,
                     )
                     if index:
-                        body = ir.SeqStmts([loop, ir.YieldStmt([self.carried[index - 1]], span)], span)
+                        body = ir.ControlFlowBody([loop], [self.carried[index - 1]], span)
                     else:
                         statements.append(loop)
             self.changed = True
@@ -791,11 +789,11 @@ def test_shared_scalar_call_dag_is_classified_once_across_many_prefix_bindings(s
                     for carry in statement.iter_args:
                         if carry.initValue.same_as(mutation.expression):
                             bindings.append(carry)
-                    pending.append(statement.body)
+                    pending.append(statement.body.stmts)
                 elif isinstance(statement, ir.IfStmt):
-                    pending.append(statement.then_body)
-                    if statement.else_body is not None:
-                        pending.append(statement.else_body)
+                    pending.append(statement.then_body.stmts)
+                    if statement.has_else():
+                        pending.append(statement.else_body.stmts)
             assert len(bindings) == consumers
             assert all(any(actual.same_as(expected) for actual in bindings) for expected in mutation.bindings)
             assert all(any(actual.same_as(expected) for actual in carried) for expected in mutation.carried)

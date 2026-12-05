@@ -59,20 +59,23 @@ def _programs(repeated):
             return ir.ConstInt(n, ir.DataType.INDEX, span)
 
         row = ir.Var("row", ir.ScalarType(ir.DataType.INDEX), span)
-        call = guard.then_body.expr
+        (guarded_store,) = guard.then_body.stmts.stmts
+        call = guarded_store.expr
         tile, _, extent, output = call.args
         store = ir.EvalStmt(
             ir.Call(call.op, [tile, ir.MakeTuple([row, number(0)], span), extent, output], call.type, span),
             span,
         )
-        guard = ir.IfStmt(guard.condition, ir.SeqStmts([store], span), None, [], span)
+        guard = ir.IfStmt(
+            guard.condition, ir.ControlFlowBody([store], [], span), ir.ControlFlowBody(span), [], span
+        )
         tail = ir.ForStmt(
             row,
             number(3),
             number(9),
             number(3),
             [],
-            ir.SeqStmts([guard, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody([guard], [], span),
             [],
             span,
         )

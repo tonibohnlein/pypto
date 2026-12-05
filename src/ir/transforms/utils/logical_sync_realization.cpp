@@ -25,6 +25,7 @@
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_placement.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 
@@ -118,8 +119,8 @@ class Realizer : public SyncPlacement {
     const size_t region = loops_.at(op.get());
     if (input_.segments[region].count == 0) return op;
     std::vector<StmtPtr> statements;
-    std::vector<IterArgPtr> arguments;
-    std::vector<VarPtr> outputs;
+    auto arguments = op->iter_args_;
+    auto outputs = op->return_vars_;
     for (auto site : carried_[region]) {
       const auto& source = sources_.at(site);
       statements.push_back(std::make_shared<AssignStmt>(
@@ -131,27 +132,9 @@ class Realizer : public SyncPlacement {
         outputs.push_back(capture.exported);
       }
     }
-    active_loop_ = region;
-    auto body = VisitStmt(op->body_);
-    auto seq = As<SeqStmts>(body);
-    const bool has_yield =
-        As<YieldStmt>(body) || (seq && !seq->stmts_.empty() && As<YieldStmt>(seq->stmts_.back()));
-    if (!has_yield) {
-      auto empty = std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, op->span_);
-      body = SeqStmts::Flatten({body, VisitStmt(empty)}, op->span_);
-    }
-    active_loop_.reset();
-    // Importer admits coordinate-only loops; carry only retained completion
-    // facts, and preserve all original scheduling attributes and coordinates.
-    statements.push_back(std::make_shared<ForStmt>(op->loop_var_, op->start_, op->stop_, op->step_, arguments,
-                                                   body, outputs, op->span_, op->kind_, op->attrs_,
-                                                   op->leading_comments_, op->hardware_loop_policy_));
-    return std::make_shared<SeqStmts>(statements, op->span_);
-  }
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
-    INTERNAL_CHECK(active_loop_ && op->value_.empty()) << "Unexpected original yield";
-    std::vector<ExprPtr> values;
-    for (auto site : carried_[*active_loop_]) {
+    auto body = VisitControlFlowBody(op->body_);
+    auto values = body->yield_values_;
+    for (auto site : carried_[region]) {
       const auto& source = sources_.at(site);
       if (source.history) values.push_back(source.current);
       // Yield is simultaneous: older entries see the previous visit, never
@@ -159,14 +142,16 @@ class Realizer : public SyncPlacement {
       for (size_t lag = 1; lag < source.previous.size(); ++lag) values.push_back(source.previous[lag - 1]);
       for (const auto& [visit, capture] : source.captures) values.push_back(capture.selected);
     }
-    return std::make_shared<YieldStmt>(values, op->span_, op->leading_comments_);
+    body = body->WithYieldValues(std::move(values));
+    statements.push_back(std::make_shared<ForStmt>(op->loop_var_, op->start_, op->stop_, op->step_, arguments,
+                                                   body, outputs, op->span_, op->kind_, op->attrs_,
+                                                   op->leading_comments_, op->hardware_loop_policy_));
+    return std::make_shared<SeqStmts>(statements, op->span_);
   }
-
  private:
   std::map<Site, Source> sources_;
   std::map<Site, std::vector<Incoming>> incoming_;
   std::map<size_t, std::vector<Site>> carried_;
-  std::optional<size_t> active_loop_;
   SyncTokenNames names_;
   std::string Name() { return names_.Next(); }
   VarPtr Variable(const TypePtr& type) { return std::make_shared<Var>(Name(), type, Span::unknown()); }
@@ -205,8 +190,7 @@ class Realizer : public SyncPlacement {
         else
           condition =
               std::make_shared<Eq>(segment.original_loop->loop_var_, start, DataType::BOOL, payload->span_);
-        statement = std::make_shared<IfStmt>(condition, statement, std::nullopt, std::vector<VarPtr>{},
-                                             payload->span_);
+        statement = MakeResultlessIf(condition, statement, std::nullopt, payload->span_);
         ++result.guarded_wait_sites;
       }
       statements.push_back(statement);
@@ -225,9 +209,11 @@ class Realizer : public SyncPlacement {
             segment.original_loop->loop_var_,
             std::make_shared<ConstInt>(static_cast<int64_t>(coordinate), DataType::INDEX, payload->span_),
             DataType::BOOL, payload->span_);
-        auto selected =
-            std::make_shared<YieldStmt>(std::vector<ExprPtr>{source->second.current}, payload->span_);
-        auto retained = std::make_shared<YieldStmt>(std::vector<ExprPtr>{capture.previous}, payload->span_);
+        auto selected = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{},
+                                                          std::vector<ExprPtr>{source->second.current},
+                                                          payload->span_, payload->span_);
+        auto retained = std::make_shared<ControlFlowBody>(
+            std::vector<StmtPtr>{}, std::vector<ExprPtr>{capture.previous}, payload->span_, payload->span_);
         statements.push_back(std::make_shared<IfStmt>(condition, selected, retained,
                                                       std::vector<VarPtr>{capture.selected}, payload->span_));
       }

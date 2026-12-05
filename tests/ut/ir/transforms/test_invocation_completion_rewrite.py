@@ -35,7 +35,7 @@ def test_owned_completion_preserves_shared_guard_and_original_frame(depth):
         guards.append(guard)
         return [
             *Services().closed(ir.PipeType.MTE2, ir.PipeType.MTE1),
-            ir.IfStmt(guard, store(row), None, [], SPAN),
+            ir.IfStmt(guard, ir.ControlFlowBody([store(row)], [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN),
         ]
 
     function = fixture(body)

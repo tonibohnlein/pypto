@@ -29,6 +29,7 @@
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
 #include "src/ir/transforms/utils/rotating_prefix_syntax.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
@@ -150,8 +151,7 @@ class Candidate : public IRVisitor {
     // The conservative importer has already qualified non-payload
     // assignments, scalar expressions and metadata. Any other container is
     // an independent control path and is not transparent to this proof.
-    return !Site(statement) &&
-           (As<AssignStmt>(statement) || As<EvalStmt>(statement) || As<YieldStmt>(statement));
+    return !Site(statement) && (As<AssignStmt>(statement) || As<EvalStmt>(statement));
   }
 
   std::optional<TailIssues> GatherTail(const StmtPtr& statement, Sites& tail, ReaderPositions& positions,
@@ -165,9 +165,9 @@ class Candidate : public IRVisitor {
       if (!branch->return_vars_.empty()) {
         return std::nullopt;
       }
-      const auto yes = GatherTail(branch->then_body_, tail, positions, preceding);
-      const auto no = branch->else_body_ ? GatherTail(*branch->else_body_, tail, positions, preceding)
-                                         : std::optional<TailIssues>(TailIssues{});
+      const auto yes = GatherTail(branch->then_body_->stmts_, tail, positions, preceding);
+      const auto no = branch->HasElse() ? GatherTail(branch->else_body_->stmts_, tail, positions, preceding)
+                                        : std::optional<TailIssues>(TailIssues{});
       return yes && no ? std::optional<TailIssues>(
                              TailIssues{std::min(yes->min, no->min), std::max(yes->max, no->max)})
                        : std::nullopt;
@@ -418,7 +418,7 @@ class Candidate : public IRVisitor {
     }
     ForStmtPtr inner;
     IfStmtPtr carry;
-    const auto statements = Statements(loop->body_);
+    const auto statements = Statements(loop->body_->stmts_);
     for (const auto& statement : statements) {
       const auto branch = As<IfStmt>(statement);
       const auto child = As<ForStmt>(statement);
@@ -430,12 +430,12 @@ class Candidate : public IRVisitor {
         return std::nullopt;
       }
     }
-    if (!inner || !carry || carry->else_body_ || !UnitSequentialLoop(inner) || !carry->return_vars_.empty() ||
+    if (!inner || !carry || carry->HasElse() || !UnitSequentialLoop(inner) || !carry->return_vars_.empty() ||
         !inner->iter_args_.empty()) {
       return std::nullopt;
     }
     Sites next;
-    for (const auto& statement : Statements(carry->then_body_)) {
+    for (const auto& statement : Statements(carry->then_body_->stmts_)) {
       if (const auto site = Site(statement)) {
         next.push_back(site);
       } else if (!Metadata(statement)) {
@@ -467,7 +467,7 @@ class Candidate : public IRVisitor {
     ReaderPositions reader_positions;
     TailIssues tail_issues;
     bool in_tail = false;
-    for (const auto& statement : Statements(inner->body_)) {
+    for (const auto& statement : Statements(inner->body_->stmts_)) {
       const auto site = Site(statement);
       if (!in_tail && site && (uses.empty() || site->pipe == uses.front()->pipe)) {
         uses.push_back(site);
@@ -823,7 +823,7 @@ class BindCapturedPrefixes : public SyncStatementMutator {
                                            {{"dst_pipe", static_cast<int>(stream.destination)}}, span),
           span);
       const auto first = MakeEq(plan.uses->loop_var_, plan.uses->start_, span);
-      const auto guard = std::make_shared<IfStmt>(first, wait, std::nullopt, std::vector<VarPtr>{}, span);
+      const auto guard = MakeResultlessIf(first, wait, std::nullopt, span);
       before_.emplace(stream.consumer.get(), guard);
     }
     if (precise_releases_) {
@@ -853,8 +853,7 @@ class BindCapturedPrefixes : public SyncStatementMutator {
                                         MakeNe(plan_.visits->loop_var_, plan_.visits->start_, span), span)
                                : MakeAnd(MakeNe(frame->loop_var_, frame->start_, span),
                                          MakeLt(frame->loop_var_, wrap, span), span);
-      before_.emplace(cut.get(),
-                      std::make_shared<IfStmt>(earlier, pair, std::nullopt, std::vector<VarPtr>{}, span));
+      before_.emplace(cut.get(), MakeResultlessIf(earlier, pair, std::nullopt, span));
     }
   }
 
@@ -872,8 +871,7 @@ class BindCapturedPrefixes : public SyncStatementMutator {
         return SeqStmts::Flatten({}, span);
       }
       if (statement == old_reader_.front()) {
-        return std::make_shared<IfStmt>(WrapGuard(span), SeqStmts::Flatten(old_reader_, span), std::nullopt,
-                                        std::vector<VarPtr>{}, span);
+        return MakeResultlessIf(WrapGuard(span), SeqStmts::Flatten(old_reader_, span), std::nullopt, span);
       }
     }
     auto result = SyncStatementMutator::VisitStmt(statement);
@@ -903,10 +901,7 @@ class BindCapturedPrefixes : public SyncStatementMutator {
       auto result = std::make_shared<ForStmt>(*loop);
       result->iter_args_ = inner_args_;
       result->return_vars_ = inner_results_;
-      auto statements = Statements(VisitStmt(loop->body_));
-      if (!statements.empty() && As<YieldStmt>(statements.back())) {
-        statements.pop_back();
-      }
+      auto statements = Statements(VisitStmt(loop->body_->stmts_));
       statements.insert(statements.end(), release_updates_.begin(), release_updates_.end());
       result->body_ = WithYield(SeqStmts::Flatten(std::move(statements), loop->span_), updates_, loop->span_);
       return result;
@@ -919,7 +914,7 @@ class BindCapturedPrefixes : public SyncStatementMutator {
     result->return_vars_ = results_;
     auto next = selected_;
     next.insert(next.end(), cross_visit_results_.begin(), cross_visit_results_.end());
-    result->body_ = WithYield(VisitStmt(loop->body_), next, loop->span_);
+    result->body_ = WithYield(VisitStmt(loop->body_->stmts_), next, loop->span_);
     return result;
   }
 
@@ -929,7 +924,7 @@ class BindCapturedPrefixes : public SyncStatementMutator {
     }
     auto result = std::make_shared<IfStmt>(*branch);
     result->return_vars_ = selected_;
-    result->then_body_ = WithYield(VisitStmt(branch->then_body_), next_tokens_, branch->span_);
+    result->then_body_ = WithYield(VisitStmt(branch->then_body_->stmts_), next_tokens_, branch->span_);
     result->else_body_ = WithYield(SeqStmts::Flatten(last_body_, branch->span_), last_tokens_, branch->span_);
     return result;
   }
@@ -977,29 +972,25 @@ class BindCapturedPrefixes : public SyncStatementMutator {
           span);
       const auto consumes = ReaderPhaseGuard(plan_.visits, plan_.uses, release.overwrite_phase,
                                              release.crosses_visit, /*publish=*/false, span);
-      release_waits_[release.overwrite.get()].push_back(
-          std::make_shared<IfStmt>(consumes, wait, std::nullopt, std::vector<VarPtr>{}, span));
+      release_waits_[release.overwrite.get()].push_back(MakeResultlessIf(consumes, wait, std::nullopt, span));
 
       const auto record = NewToken(source, span);
       const auto selected = NewToken(source, span);
       const auto publishes = ReaderPhaseGuard(plan_.visits, plan_.uses, release.reader_phase,
                                               release.crosses_visit, /*publish=*/true, span);
       auto ready = WithYield(Define(record, source, "sync.record"), {record}, span);
-      auto saved = std::make_shared<YieldStmt>(std::vector<ExprPtr>{carry}, span);
+      auto saved =
+          std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{}, std::vector<ExprPtr>{carry}, span, span);
       release_updates_.push_back(
           std::make_shared<IfStmt>(publishes, ready, saved, std::vector<VarPtr>{selected}, span));
       updates_.push_back(selected);
     }
   }
 
-  StmtPtr WithYield(const StmtPtr& body, const std::vector<VarPtr>& values, const Span& span) const {
-    auto statements = Statements(body);
-    if (!statements.empty() && As<YieldStmt>(statements.back())) {
-      statements.pop_back();
-    }
-    statements.push_back(
-        std::make_shared<YieldStmt>(std::vector<ExprPtr>(values.begin(), values.end()), span));
-    return SeqStmts::Flatten(std::move(statements), span);
+  ControlFlowBodyPtr WithYield(const StmtPtr& stmts, const std::vector<VarPtr>& values,
+                               const Span& span) const {
+    return std::make_shared<ControlFlowBody>(EnsureFlatSeqStmts(stmts),
+                                             std::vector<ExprPtr>(values.begin(), values.end()), span, span);
   }
 
   VarPtr NewToken(PipeType pipe, const Span& span) {
@@ -1055,9 +1046,9 @@ FunctionPtr CaptureRotatingPrefixes(const FunctionPtr& logical, const RotatingPr
   if (!source_loop.result) {
     return logical;
   }
-  const auto outer = Statements(source_loop.result->body_);
+  const auto outer = Statements(source_loop.result->body_->stmts_);
   FindUseFrame use_loop(plan.uses->loop_var_);
-  use_loop.VisitStmt(source_loop.result->body_);
+  use_loop.VisitStmt(source_loop.result->body_->stmts_);
   if (!use_loop.result) {
     return logical;
   }
@@ -1074,7 +1065,7 @@ FunctionPtr CaptureRotatingPrefixes(const FunctionPtr& logical, const RotatingPr
   if (!next_guard) {
     return logical;
   }
-  const auto body = Statements(use_loop.result->body_);
+  const auto body = Statements(use_loop.result->body_->stmts_);
   const auto& stream = plan.streams.front();
   const auto& service_scope = plan.source_at_entry ? outer : body;
   const auto source = AdjacentPair(service_scope, stream.source, stream.destination);
@@ -1090,7 +1081,7 @@ FunctionPtr CaptureRotatingPrefixes(const FunctionPtr& logical, const RotatingPr
   const std::vector<StmtPtr> source_pair{service_scope[*source], service_scope[*source + 1]};
   std::vector<StmtPtr> redundant_barrier;
   if (plan.redundant_next_load_barrier_cut) {
-    const auto next = Statements(next_guard->then_body_);
+    const auto next = Statements(next_guard->then_body_->stmts_);
     const auto barrier = AdjacentPair(next, stream.source, stream.source);
     const auto rearm = AdjacentPair(next, stream.destination, stream.source);
     if (barrier && rearm && *rearm < *barrier && *barrier + 2 < next.size() &&

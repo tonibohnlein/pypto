@@ -60,10 +60,9 @@ def slot_fixture(count=5, slots=3, stride=1, phase=0, start=0, step=1, alias=Fal
         ir.EvalStmt(call("buffer.load", [a, tup([0, 0]), tup([1, 32]), x]), span),
         ir.EvalStmt(call("buffer.abs", [x, x]), span),
         ir.EvalStmt(call("buffer.store", [y, tup([0, 0]), tup([1, 32]), out]), span),
-        ir.YieldStmt([], span),
     ]
     loop = ir.ForStmt(
-        iv, ci(start), ci(start + count * step), ci(step), [], ir.SeqStmts(body, span), [], span
+        iv, ci(start), ci(start + count * step), ci(step), [], ir.ControlFlowBody(body, [], span), [], span
     )
     return ir.Function(
         "rotating_vec",
@@ -118,7 +117,7 @@ def test_slot_reuse_waits_for_both_readers_and_leaves_the_other_slot_available()
     allocation, loop, ret = sequence_stmts(original.body)
     assert isinstance(allocation, ir.AssignStmt) and isinstance(allocation.value, ir.Call)
     assert isinstance(loop, ir.ForStmt)
-    select, _, load, vector, store, _ = sequence_stmts(loop.body)
+    select, _, load, vector, store = loop.body.stmts.stmts
     assert isinstance(select, ir.AssignStmt) and isinstance(select.value, ir.Call)
     assert isinstance(load, ir.EvalStmt) and isinstance(load.expr, ir.Call)
     assert isinstance(store, ir.EvalStmt) and isinstance(store.expr, ir.Call)
@@ -297,7 +296,7 @@ def matrix_insert_fixture(*, rotating=False, transposed=False, overlaps=True, in
         return ir.AssignStmt(var, call(name, [tup([]), ci(address)], var.type), span)
 
     def loop(iv, start, stop, step, body):
-        block = ir.SeqStmts([*body, ir.YieldStmt([], span)], span)
+        block = ir.ControlFlowBody(body, [], span)
         return ir.ForStmt(iv, ci(start), ci(stop), ci(step), [], block, [], span)
 
     fp16 = ir.DataType.FP16
@@ -549,14 +548,14 @@ def test_selection_from_another_occurrence_frame_is_refused():
     iv = ir.Var("other", ir.ScalarType(ir.DataType.INDEX), span)
     # Deliberately retain a selected handle from the previous loop. Even when
     # its descriptor and modulus agree, it is not a selection in this visit.
-    store = sequence_stmts(original.body)[-2]
+    store = original.body.stmts.stmts[-1]
     second = ir.ForStmt(
         iv,
         original.start,
         original.stop,
         original.step,
         [],
-        ir.SeqStmts([store, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([store], [], span),
         [],
         span,
     )
@@ -632,7 +631,6 @@ def nested_slot_fixture(outer_count=3, inner_count=4, *, coupled=False, escaped=
         ir.EvalStmt(call("buffer.load", [source, offsets, tup([1, 32]), selected]), span),
         ir.EvalStmt(call("buffer.abs", [selected, selected]), span),
         ir.EvalStmt(call("buffer.store", [selected, offsets, tup([1, 32]), output]), span),
-        ir.YieldStmt([], span),
     ]
     inner = ir.ForStmt(
         inner_iv,
@@ -640,7 +638,7 @@ def nested_slot_fixture(outer_count=3, inner_count=4, *, coupled=False, escaped=
         ci(inner_count),
         ci(1),
         [],
-        ir.SeqStmts([*(definitions if coupled else []), *body], span),
+        ir.ControlFlowBody([*(definitions if coupled else []), *body], [], span),
         [],
         span,
     )
@@ -650,7 +648,7 @@ def nested_slot_fixture(outer_count=3, inner_count=4, *, coupled=False, escaped=
         ci(1 + 2 * outer_count),
         ci(2),
         [],
-        ir.SeqStmts([*([] if coupled else definitions), inner, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([*([] if coupled else definitions), inner], [], span),
         [],
         span,
     )
@@ -751,16 +749,14 @@ def test_framed_moving_slot_rectangle_is_exact_without_an_interval_export(boxed,
         call("buffer.extract", [selected, ci(0), ir.Mul(inner_iv, ci(16), index, span), target_alloc.var]),
         span,
     )
-    inner = ir.ForStmt(
-        inner_iv, ci(0), ci(2), ci(1), [], ir.SeqStmts([extract, ir.YieldStmt([], span)], span), [], span
-    )
+    inner = ir.ForStmt(inner_iv, ci(0), ci(2), ci(1), [], ir.ControlFlowBody([extract], [], span), [], span)
     outer = ir.ForStmt(
         outer_iv,
         ci(start),
         ci(start + 3 * step),
         ci(step),
         [],
-        ir.SeqStmts([select, load, inner, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([select, load, inner], [], span),
         [],
         span,
     )
@@ -794,9 +790,10 @@ def test_initialization_macro_qualifies_arm_local_slot_definitions(kind):
     span, index = original.span, ir.DataType.INDEX
     statements = sequence_stmts(original.body)
     loop = next(statement for statement in statements if isinstance(statement, ir.ForStmt))
-    branch = next(statement for statement in sequence_stmts(loop.body) if isinstance(statement, ir.IfStmt))
-    assert isinstance(branch.then_body, ir.EvalStmt) and isinstance(branch.then_body.expr, ir.Call)
-    element = branch.then_body.expr.args[0].type
+    branch = next(statement for statement in loop.body.stmts.stmts if isinstance(statement, ir.IfStmt))
+    (initial,) = branch.then_body.stmts.stmts
+    assert isinstance(initial, ir.EvalStmt) and isinstance(initial.expr, ir.Call)
+    element = initial.expr.args[0].type
     assert isinstance(element, ir.BufferType)
     multi = ir.MultiBufferType(element, 2)
     group = ir.Var("arm_ring", multi, span)
@@ -811,13 +808,14 @@ def test_initialization_macro_qualifies_arm_local_slot_definitions(kind):
         group, call("buffer.alloc_multi", [ir.MakeTuple([], span), ci(8192)], multi), span
     )
 
-    def arm(body, name, slot):
+    def arm(region, name, slot):
+        (body,) = region.stmts.stmts
         selected = ir.Var(name, element, span)
         prefix = ir.AssignStmt(selected, call("buffer.slot", [group, ci(slot)], element), span)
         payload = ir.EvalStmt(
             ir.Call(body.expr.op, [selected, *body.expr.args[1:]], body.expr.type, span), span
         )
-        return ir.SeqStmts([prefix, *([payload] if kind == "extra_payload" else []), payload], span)
+        return region.with_stmts([prefix, *([payload] if kind == "extra_payload" else []), payload])
 
     class Replace(ir.IRMutator):
         def visit_if_stmt(self, op):

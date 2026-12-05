@@ -31,6 +31,7 @@
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/verifier/sync.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
@@ -140,12 +141,12 @@ class ScopedRealizer : public IRMutator {
   }
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     if (const auto resolved = static_branches_.find(op.get()); resolved != static_branches_.end()) {
+      CHECK(op->return_vars_.empty()) << "Eliding a resolved branch requires a result-free region";
       if (resolved->second) {
         // The original validity guard is also a local backend proof. Leave it
         // around the writeback even when the invocation side proves it true.
-        const auto sequence = As<SeqStmts>(op->then_body_);
-        const auto statements = sequence ? sequence->stmts_ : std::vector<StmtPtr>{op->then_body_};
-        if (!op->else_body_ && op->return_vars_.empty()) {
+        const auto& statements = op->then_body_->stmts_->stmts_;
+        if (!op->HasElse()) {
           const Call* trim = nullptr;
           size_t effects = 0;
           for (const auto& statement : statements) {
@@ -155,7 +156,7 @@ class ScopedRealizer : public IRMutator {
                 backend::IsBufferAccRowTrimDescriptor(As<BufferType>(call->args_[0]->GetType()))) {
               trim = call.get();
             }
-            if (!IsOp(call, "buffer.set_validshape") && !As<YieldStmt>(statement)) {
+            if (!IsOp(call, "buffer.set_validshape")) {
               ++effects;
             }
           }
@@ -165,9 +166,9 @@ class ScopedRealizer : public IRMutator {
             return cut == cuts_.end() ? op : Wrap(op, *cut->second);
           }
         }
-        return VisitStmt(op->then_body_);
+        return VisitStmt(op->then_body_->stmts_);
       }
-      if (op->else_body_) return VisitStmt(*op->else_body_);
+      if (op->HasElse()) return VisitStmt(op->else_body_->stmts_);
       return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, op->span_);
     }
     // Qualified initialization/accumulation is one payload macro. Never move
@@ -190,17 +191,12 @@ class ScopedRealizer : public IRMutator {
       find(body);
       return found;
     };
-    auto found = cuts_.find(arm(op->then_body_));
+    auto found = cuts_.find(arm(op->then_body_->stmts_));
     if (found == cuts_.end()) {
-      // Branch yields belong to the branch. Any nested loop installs its
-      // own scope during traversal and publishes only its own token carries.
-      const auto previous = std::exchange(active_, nullptr);
-      const auto branch = IRMutator::VisitStmt_(op);
-      active_ = previous;
-      return branch;
+      return IRMutator::VisitStmt_(op);
     }
-    CHECK(op->else_body_) << "Scoped logical macro requires original initialization alternatives";
-    const auto other = cuts_.find(arm(*op->else_body_));
+    CHECK(op->HasElse()) << "Scoped logical macro requires original initialization alternatives";
+    const auto other = cuts_.find(arm(op->else_body_->stmts_));
     CHECK(other != cuts_.end() && other->second == found->second)
         << "Scoped logical initialization alternatives have incompatible cuts";
     return Wrap(op, *found->second);
@@ -208,16 +204,9 @@ class ScopedRealizer : public IRMutator {
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
     // Inventories are keyed by actual loop identity, not a representative leaf.
     if (!active_loops_.count(op.get())) return op;
-    const auto previous = active_;
-    active_ = op.get();
-    auto body = VisitStmt(op->body_);
-    auto seq = As<SeqStmts>(body);
-    const bool has_yield =
-        As<YieldStmt>(body) || (seq && !seq->stmts_.empty() && As<YieldStmt>(seq->stmts_.back()));
-    if (!has_yield)
-      body = SeqStmts::Flatten(
-          {body, VisitStmt(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, op->span_))}, op->span_);
-    active_ = previous;
+    auto body = VisitControlFlowBody(op->body_);
+    auto values = body->yield_values_;
+    auto body_statements = body->stmts_->stmts_;
     std::vector<StmtPtr> statements;
     std::vector<IterArgPtr> arguments = op->iter_args_;
     std::vector<VarPtr> outputs = op->return_vars_;
@@ -228,7 +217,20 @@ class ScopedRealizer : public IRMutator {
           op->span_));
       arguments.push_back(transport.previous);
       outputs.push_back(transport.exported);
+      if (transport.capture) {
+        const auto& condition = transport.capture;
+        auto selected = std::make_shared<ControlFlowBody>(
+            std::vector<StmtPtr>{}, std::vector<ExprPtr>{transport.value}, op->span_, op->span_);
+        auto previous = std::make_shared<ControlFlowBody>(
+            std::vector<StmtPtr>{}, std::vector<ExprPtr>{transport.previous}, op->span_, op->span_);
+        body_statements.push_back(std::make_shared<IfStmt>(
+            condition, selected, previous, std::vector<VarPtr>{transport.selected}, op->span_));
+        values.push_back(transport.selected);
+      } else {
+        values.push_back(transport.value);
+      }
     }
+    body = body->WithStmts(std::move(body_statements))->WithYieldValues(std::move(values));
     CHECK(op->iter_args_.size() == op->return_vars_.size())
         << "Scoped token insertion requires consistent original loop results";
     statements.push_back(std::make_shared<ForStmt>(op->loop_var_, op->start_, op->stop_, op->step_, arguments,
@@ -236,31 +238,8 @@ class ScopedRealizer : public IRMutator {
                                                    op->leading_comments_, op->hardware_loop_policy_));
     return SeqStmts::Flatten(statements, op->span_);
   }
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
-    if (!active_) {
-      return op;
-    }
-    std::vector<StmtPtr> statements;
-    std::vector<ExprPtr> values = op->value_;
-    for (const auto& transport : transports_[active_]) {
-      if (transport.capture) {
-        const auto& condition = transport.capture;
-        auto selected = std::make_shared<YieldStmt>(std::vector<ExprPtr>{transport.value}, op->span_);
-        auto previous = std::make_shared<YieldStmt>(std::vector<ExprPtr>{transport.previous}, op->span_);
-        statements.push_back(std::make_shared<IfStmt>(condition, selected, previous,
-                                                      std::vector<VarPtr>{transport.selected}, op->span_));
-        values.push_back(transport.selected);
-      } else {
-        values.push_back(transport.value);
-      }
-    }
-    statements.push_back(std::make_shared<YieldStmt>(values, op->span_, op->leading_comments_));
-    return SeqStmts::Flatten(statements, op->span_);
-  }
-
  private:
   SyncTokenNames names_;
-  const ForStmt* active_ = nullptr;
   std::set<const ForStmt*> active_loops_;
   std::set<const Call*> initialization_calls_;
   bool seen_case_ = false;
@@ -397,8 +376,7 @@ class ScopedRealizer : public IRMutator {
           "sync.wait", {incoming.token}, {{"dst_pipe", static_cast<int>(cut.pipe)}}, payload->span_);
       StmtPtr statement = std::make_shared<EvalStmt>(wait, payload->span_);
       if (incoming.condition) {
-        statement = std::make_shared<IfStmt>(incoming.condition, statement, std::nullopt,
-                                             std::vector<VarPtr>{}, payload->span_);
+        statement = MakeResultlessIf(incoming.condition, statement, std::nullopt, payload->span_);
         ++result.guarded_wait_sites;
       }
       statements.push_back(statement);
@@ -431,7 +409,7 @@ FunctionPtr MergeSyncNonzeroArms(const FunctionPtr& owner, size_t parameter, con
         << "Scalar invocation arms require a canonical return";
     auto statements = seq->stmts_;
     const auto ret = As<ReturnStmt>(statements.back());
-    statements.back() = std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, ret->span_);
+    statements.pop_back();
     return std::pair<StmtPtr, ReturnStmtPtr>{std::make_shared<SeqStmts>(std::move(statements), seq->span_),
                                              ret};
   };
@@ -447,8 +425,7 @@ FunctionPtr MergeSyncNonzeroArms(const FunctionPtr& owner, size_t parameter, con
       << "Scalar invocation arms must return shared ABI values";
   const auto zero_value = std::make_shared<ConstInt>(0, DataType::INDEX, span);
   const auto condition = std::make_shared<Gt>(owner->params_.at(parameter), zero_value, DataType::BOOL, span);
-  auto branch = std::make_shared<IfStmt>(condition, then_body, DeepClone(else_body).cloned_body,
-                                         std::vector<VarPtr>{}, span);
+  auto branch = MakeResultlessIf(condition, then_body, DeepClone(else_body).cloned_body, span);
   auto result = std::make_shared<Function>(*owner);
   result->body_ = std::make_shared<SeqStmts>(std::vector<StmtPtr>{branch, then_ret}, span);
   return result;

@@ -21,8 +21,10 @@ from pypto import ir
 from .test_finite_sync_analysis import PIPES, closure, reference
 
 
-def sequence_stmts(stmt: ir.Stmt) -> list[ir.Stmt]:
+def sequence_stmts(stmt: ir.Stmt | ir.ControlFlowBody) -> list[ir.Stmt]:
     """Require a sequence without flattening or changing occurrence structure."""
+    if isinstance(stmt, ir.ControlFlowBody):
+        stmt = stmt.stmts
     assert isinstance(stmt, ir.SeqStmts)
     return stmt.stmts
 
@@ -415,8 +417,9 @@ def interpret(
                 env.update(zip(stmt.return_vars, yielded, strict=True))
             else:
                 assert yielded is None or not yielded
-        elif isinstance(stmt, ir.YieldStmt):
-            return tuple(integer(value, env) for value in stmt.value)
+        elif isinstance(stmt, ir.ControlFlowBody):
+            early = execute(stmt.stmts, env)
+            return early if early is not None else tuple(integer(value, env) for value in stmt.yield_values)
         elif stmt is None or isinstance(stmt, ir.ReturnStmt):
             return
         elif isinstance(stmt, ir.EvalStmt):
@@ -447,13 +450,13 @@ def protected_accumulator_pairs(function, calls, target="a2a3"):
 
     class BranchScope(ir.IRVisitor):
         def visit_for_stmt(self, op):
-            body = op.body.stmts if isinstance(op.body, ir.SeqStmts) else [op.body]
+            body = op.body.stmts.stmts
             seen_matrix = False
             for stmt in body:
                 if isinstance(stmt, ir.IfStmt):
 
                     def calls_in(arm):
-                        seq = arm.stmts if isinstance(arm, ir.SeqStmts) else [arm]
+                        seq = arm.stmts.stmts
                         return [s.expr for s in seq if isinstance(s, ir.EvalStmt)]
 
                     arms = calls_in(stmt.then_body) + calls_in(stmt.else_body)

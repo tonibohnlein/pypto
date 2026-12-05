@@ -74,21 +74,28 @@ def command_fixture(kind="for", orientations="both"):
         else ir.Var("i", ir.ScalarType(ir.DataType.INDEX), SPAN)
     )
     active = ir.Eq(ir.FloorMod(iv, ci(2), ir.DataType.INDEX, SPAN), choice, ir.DataType.BOOL, SPAN)
-    body = ir.IfStmt(active, seq(*commands), None, [], SPAN)
+    body = ir.IfStmt(active, ir.ControlFlowBody([*commands], [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN)
     if kind == "while":
         assert isinstance(iv, ir.IterArg)
         final = ir.Var("final", ir.ScalarType(ir.DataType.INDEX), SPAN)
         inner = ir.WhileStmt(
             ir.Lt(iv, count, ir.DataType.BOOL, SPAN),
             [iv],
-            seq(body, ir.YieldStmt([ir.Add(iv, ci(1), ir.DataType.INDEX, SPAN)], SPAN)),
+            ir.ControlFlowBody([body], [ir.Add(iv, ci(1), ir.DataType.INDEX, SPAN)], SPAN),
             [final],
             SPAN,
         )
     else:
-        inner = ir.ForStmt(iv, ci(0), count, ci(1), [], seq(body), [], SPAN)
+        inner = ir.ForStmt(iv, ci(0), count, ci(1), [], ir.ControlFlowBody([body], [], SPAN), [], SPAN)
     outer = ir.ForStmt(
-        ir.Var("visit", ir.ScalarType(ir.DataType.INDEX), SPAN), ci(0), visits, ci(1), [], inner, [], SPAN
+        ir.Var("visit", ir.ScalarType(ir.DataType.INDEX), SPAN),
+        ci(0),
+        visits,
+        ci(1),
+        [],
+        ir.ControlFlowBody([inner], [], SPAN),
+        [],
+        SPAN,
     )
     return ir.Function(
         "empty_prefixes",
@@ -228,7 +235,7 @@ def test_unsupported_native_owners_and_controls_are_refused(failure):
                 op.stop,
                 op.step,
                 [carry],
-                seq(op.body, ir.YieldStmt([carry], SPAN)),
+                op.body.with_yield_values([carry]),
                 [final],
                 SPAN,
             )
@@ -454,11 +461,15 @@ def test_straight_line_and_branch_one_way_tokens_lower_to_two_commands():
     t1 = ir.Var("t1", ir.SyncTokenType(ir.PipeType.V), SPAN)
     branch = ir.IfStmt(
         cond,
-        seq(
-            ir.AssignStmt(t1, sync.record(ir.PipeType.V), SPAN),
-            ir.EvalStmt(sync.wait(t1, ir.PipeType.MTE3), SPAN),
+        ir.ControlFlowBody(
+            [
+                ir.AssignStmt(t1, sync.record(ir.PipeType.V), SPAN),
+                ir.EvalStmt(sync.wait(t1, ir.PipeType.MTE3), SPAN),
+            ],
+            [],
+            SPAN,
         ),
-        None,
+        ir.ControlFlowBody(SPAN),
         [],
         SPAN,
     )
@@ -551,8 +562,7 @@ def test_loop_one_way_closed_cycle_stays_two_cmd_and_unclosed_falls_back(closed_
                 ir.EvalStmt(sync.wait(t_rev, ir.PipeType.MTE2), SPAN),
             ]
         )
-    body_stmts.append(ir.YieldStmt([], SPAN))
-    loop = ir.ForStmt(iv, ci(0), count, ci(1), [], seq(*body_stmts), [], SPAN)
+    loop = ir.ForStmt(iv, ci(0), count, ci(1), [], ir.ControlFlowBody([*body_stmts], [], SPAN), [], SPAN)
     logical = ir.Function(
         "loop_cycle_mode",
         [count],
@@ -601,28 +611,31 @@ def test_parent_child_per_direction_reservations_allow_disjoint_direction_id_reu
         ci(2),
         ci(1),
         [c_carry],
-        seq(
-            ir.IfStmt(
-                ir.Gt(iv, ci(0), ir.DataType.BOOL, SPAN),
-                ir.EvalStmt(sync.wait(c_carry, ir.PipeType.MTE2), SPAN),
-                None,
-                [],
-                SPAN,
-            ),
-            ir.EvalStmt(
-                ir.Call(
-                    ir.get_op("buffer.load"),
-                    [a, ir.MakeTuple([ci(0), ci(0)], SPAN), ir.MakeTuple([ci(2), ci(8)], SPAN), buf],
-                    ir.VoidType(),
+        ir.ControlFlowBody(
+            [
+                ir.IfStmt(
+                    ir.Gt(iv, ci(0), ir.DataType.BOOL, SPAN),
+                    ir.ControlFlowBody([ir.EvalStmt(sync.wait(c_carry, ir.PipeType.MTE2), SPAN)], [], SPAN),
+                    ir.ControlFlowBody(SPAN),
+                    [],
                     SPAN,
                 ),
-                SPAN,
-            ),
-            ir.AssignStmt(c_tok, sync.record(ir.PipeType.MTE2), SPAN),
-            ir.EvalStmt(sync.wait(c_tok, ir.PipeType.V), SPAN),
-            ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [buf, out_buf], ir.VoidType(), SPAN), SPAN),
-            ir.AssignStmt(c_end, sync.record(ir.PipeType.V), SPAN),
-            ir.YieldStmt([c_end], SPAN),
+                ir.EvalStmt(
+                    ir.Call(
+                        ir.get_op("buffer.load"),
+                        [a, ir.MakeTuple([ci(0), ci(0)], SPAN), ir.MakeTuple([ci(2), ci(8)], SPAN), buf],
+                        ir.VoidType(),
+                        SPAN,
+                    ),
+                    SPAN,
+                ),
+                ir.AssignStmt(c_tok, sync.record(ir.PipeType.MTE2), SPAN),
+                ir.EvalStmt(sync.wait(c_tok, ir.PipeType.V), SPAN),
+                ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [buf, out_buf], ir.VoidType(), SPAN), SPAN),
+                ir.AssignStmt(c_end, sync.record(ir.PipeType.V), SPAN),
+            ],
+            [c_end],
+            SPAN,
         ),
         [c_ret],
         SPAN,
@@ -686,12 +699,12 @@ def test_zero_trip_loop_prevents_post_loop_id_reuse():
         n,
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.AssignStmt(t_loop, sync.record(ir.PipeType.V), span),
                 ir.EvalStmt(sync.wait(t_loop, ir.PipeType.MTE2), span),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -749,8 +762,8 @@ def test_unbalanced_bare_unwaited_and_carried_syntax_routed_safely():
                 ir.AssignStmt(t0, sync.record(ir.PipeType.MTE2), span),
                 ir.IfStmt(
                     cond,
-                    ir.EvalStmt(sync.wait(t0, ir.PipeType.V), span),
-                    None,
+                    ir.ControlFlowBody([ir.EvalStmt(sync.wait(t0, ir.PipeType.V), span)], [], span),
+                    ir.ControlFlowBody(span),
                     [],
                     span,
                 ),
@@ -778,8 +791,8 @@ def test_unbalanced_bare_unwaited_and_carried_syntax_routed_safely():
                 ir.AssignStmt(t_cross, sync.record(ir.PipeType.MTE2), span),
                 ir.IfStmt(
                     cond,
-                    ir.SeqStmts([ir.EvalStmt(sync.wait(t_cross, ir.PipeType.V), span)], span),
-                    None,
+                    ir.ControlFlowBody([ir.EvalStmt(sync.wait(t_cross, ir.PipeType.V), span)], [], span),
+                    ir.ControlFlowBody(span),
                     [],
                     span,
                 ),
@@ -851,7 +864,7 @@ def test_unbalanced_bare_unwaited_and_carried_syntax_routed_safely():
                     ci(2),
                     ci(1),
                     [t_iter],
-                    ir.SeqStmts(
+                    ir.ControlFlowBody(
                         [
                             ir.EvalStmt(sync.wait(t_iter, ir.PipeType.V), span),
                             ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span),
@@ -865,8 +878,8 @@ def test_unbalanced_bare_unwaited_and_carried_syntax_routed_safely():
                                 span,
                             ),
                             ir.AssignStmt(t_next, sync.record(ir.PipeType.MTE2), span),
-                            ir.YieldStmt([t_next], span),
                         ],
+                        [t_next],
                         span,
                     ),
                     [t_out],
@@ -937,7 +950,6 @@ def test_intra_loop_set_wait_ack_reuses_ids_without_exhaustion():
         tok = ir.Var(f"tok_{i}", ir.SyncTokenType(ir.PipeType.MTE2), span)
         stmts.append(ir.AssignStmt(tok, sync.record(ir.PipeType.MTE2), span))
         stmts.append(ir.EvalStmt(sync.wait(tok, ir.PipeType.V), span))
-    stmts.append(ir.YieldStmt([], span))
 
     fn = ir.Function(
         "intra_loop_reuse",
@@ -945,7 +957,7 @@ def test_intra_loop_set_wait_ack_reuses_ids_without_exhaustion():
         [],
         ir.SeqStmts(
             [
-                ir.ForStmt(k, ci(0), n, ci(1), [], ir.SeqStmts(stmts, span), [], span),
+                ir.ForStmt(k, ci(0), n, ci(1), [], ir.ControlFlowBody(stmts, [], span), [], span),
                 ir.ReturnStmt([], span),
             ],
             span,
@@ -997,31 +1009,48 @@ def test_loop_if_else_cross_arm_payloads_and_open_edges_never_collide():
         n,
         ci(1),
         [],
-        seq(
-            ir.IfStmt(
-                cond,
-                seq(
-                    ir.EvalStmt(
-                        ir.Call(
-                            ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), z], ir.VoidType(), span
-                        ),
+        ir.ControlFlowBody(
+            [
+                ir.IfStmt(
+                    cond,
+                    ir.ControlFlowBody(
+                        [
+                            ir.EvalStmt(
+                                ir.Call(
+                                    ir.get_op("buffer.load"),
+                                    [src, tup([0, 0]), tup([2, 8]), z],
+                                    ir.VoidType(),
+                                    span,
+                                ),
+                                span,
+                            ),
+                            ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [z, w], ir.VoidType(), span), span),
+                        ],
+                        [],
                         span,
                     ),
-                    ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [z, w], ir.VoidType(), span), span),
-                ),
-                seq(
-                    ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span),
-                    ir.EvalStmt(
-                        ir.Call(
-                            ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span
-                        ),
+                    ir.ControlFlowBody(
+                        [
+                            ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span),
+                            ir.EvalStmt(
+                                ir.Call(
+                                    ir.get_op("buffer.load"),
+                                    [src, tup([0, 0]), tup([2, 8]), x],
+                                    ir.VoidType(),
+                                    span,
+                                ),
+                                span,
+                            ),
+                        ],
+                        [],
                         span,
                     ),
-                ),
-                [],
-                span,
-            ),
-            ir.YieldStmt([], span),
+                    [],
+                    span,
+                )
+            ],
+            [],
+            span,
         ),
         [],
         span,
@@ -1074,21 +1103,32 @@ def test_loop_if_else_cross_arm_payloads_and_open_edges_never_collide():
                 n,
                 ci(1),
                 [],
-                seq(
-                    ir.IfStmt(
-                        cond,
-                        seq(
-                            ir.AssignStmt(t_then, sync.record(ir.PipeType.MTE2), span),
-                            ir.EvalStmt(sync.wait(t_then, ir.PipeType.V), span),
-                        ),
-                        seq(
-                            ir.AssignStmt(t_else, sync.record(ir.PipeType.V), span),
-                            ir.EvalStmt(sync.wait(t_else, ir.PipeType.MTE2), span),
-                        ),
-                        [],
-                        span,
-                    ),
-                    ir.YieldStmt([], span),
+                ir.ControlFlowBody(
+                    [
+                        ir.IfStmt(
+                            cond,
+                            ir.ControlFlowBody(
+                                [
+                                    ir.AssignStmt(t_then, sync.record(ir.PipeType.MTE2), span),
+                                    ir.EvalStmt(sync.wait(t_then, ir.PipeType.V), span),
+                                ],
+                                [],
+                                span,
+                            ),
+                            ir.ControlFlowBody(
+                                [
+                                    ir.AssignStmt(t_else, sync.record(ir.PipeType.V), span),
+                                    ir.EvalStmt(sync.wait(t_else, ir.PipeType.MTE2), span),
+                                ],
+                                [],
+                                span,
+                            ),
+                            [],
+                            span,
+                        )
+                    ],
+                    [],
+                    span,
                 ),
                 [],
                 span,
@@ -1128,14 +1168,20 @@ def test_ten_sequential_unpromoted_loops_reuse_single_event_id(kind):
         if kind == "while":
             iv = ir.IterArg(f"i_{li}", ir.ScalarType(idx), ci(0), span)
             final = ir.Var(f"fin_{li}", ir.ScalarType(idx), span)
-            body_stmts.append(ir.YieldStmt([ir.Add(iv, ci(1), idx, span)], span))
             loops.append(
-                ir.WhileStmt(ir.Lt(iv, n, ir.DataType.BOOL, span), [iv], seq(*body_stmts), [final], span)
+                ir.WhileStmt(
+                    ir.Lt(iv, n, ir.DataType.BOOL, span),
+                    [iv],
+                    ir.ControlFlowBody(body_stmts, [ir.Add(iv, ci(1), idx, span)], span),
+                    [final],
+                    span,
+                )
             )
         else:
             iv = ir.Var(f"i_{li}", ir.ScalarType(idx), span)
-            body_stmts.append(ir.YieldStmt([], span))
-            loops.append(ir.ForStmt(iv, ci(0), n, ci(1), [], seq(*body_stmts), [], span))
+            loops.append(
+                ir.ForStmt(iv, ci(0), n, ci(1), [], ir.ControlFlowBody([*body_stmts], [], span), [], span)
+            )
 
     fn = ir.Function(
         f"ten_seq_{kind}_loops",
@@ -1191,12 +1237,14 @@ def test_closed_prefix_completes_earlier_and_intervening_loads_at_wait(control):
         middle = ir.WhileStmt(
             active,
             [active],
-            seq(*stale_seq.stmts, ir.YieldStmt([ir.ConstBool(False, span)], span)),
+            ir.ControlFlowBody([*stale_seq.stmts], [ir.ConstBool(False, span)], span),
             [done],
             span,
         )
     else:
-        middle = ir.IfStmt(cond, stale_seq, None, [], span)
+        middle = ir.IfStmt(
+            cond, ir.ControlFlowBody([stale_seq], [], span), ir.ControlFlowBody(span), [], span
+        )
 
     fn = ir.Function(
         f"stale_same_pipe_{control}",
@@ -1268,10 +1316,12 @@ def test_128_sequential_one_sided_ifs_reuse_ids_without_pool_exhaustion(in_loop)
     for i in range(128):
         lhs = ci(i) if not in_loop else ir.Add(k, ci(i), idx, span)
         cond = ir.Eq(ir.FloorMod(lhs, ci(2), idx, span), choice, ir.DataType.BOOL, span)
-        branches.append(ir.IfStmt(cond, make_arm(i), None, [], span))
+        branches.append(
+            ir.IfStmt(cond, ir.ControlFlowBody([make_arm(i)], [], span), ir.ControlFlowBody(span), [], span)
+        )
 
     if in_loop:
-        body = seq(ir.ForStmt(k, ci(0), n, ci(1), [], seq(*branches, ir.YieldStmt([], span)), [], span))
+        body = seq(ir.ForStmt(k, ci(0), n, ci(1), [], ir.ControlFlowBody([*branches], [], span), [], span))
     else:
         body = seq(*branches)
 
@@ -1319,13 +1369,17 @@ def test_loop_one_sided_if_set_wait_ack_propagates_relay_and_reuses_ids():
         branches.append(
             ir.IfStmt(
                 cond,
-                seq(
-                    ir.AssignStmt(t_s3, sync.record(ir.PipeType.S), span),
-                    ir.EvalStmt(sync.wait(t_s3, ir.PipeType.MTE3), span),
-                    ir.AssignStmt(t_3s, sync.record(ir.PipeType.MTE3), span),
-                    ir.EvalStmt(sync.wait(t_3s, ir.PipeType.S), span),
+                ir.ControlFlowBody(
+                    [
+                        ir.AssignStmt(t_s3, sync.record(ir.PipeType.S), span),
+                        ir.EvalStmt(sync.wait(t_s3, ir.PipeType.MTE3), span),
+                        ir.AssignStmt(t_3s, sync.record(ir.PipeType.MTE3), span),
+                        ir.EvalStmt(sync.wait(t_3s, ir.PipeType.S), span),
+                    ],
+                    [],
+                    span,
                 ),
-                None,
+                ir.ControlFlowBody(span),
                 [],
                 span,
             )
@@ -1336,7 +1390,7 @@ def test_loop_one_sided_if_set_wait_ack_propagates_relay_and_reuses_ids():
         [n, choice],
         [],
         seq(
-            ir.ForStmt(k, ci(0), n, ci(1), [], seq(*branches, ir.YieldStmt([], span)), [], span),
+            ir.ForStmt(k, ci(0), n, ci(1), [], ir.ControlFlowBody([*branches], [], span), [], span),
             ir.ReturnStmt([], span),
         ),
         span,
@@ -1360,9 +1414,8 @@ def test_interleaved_loop_records_require_return_ack_and_reviewer_probes():
         ir.AssignStmt(b, sync.record(ir.PipeType.V), SPAN),
         ir.EvalStmt(sync.wait(a, ir.PipeType.V), SPAN),
         ir.EvalStmt(sync.wait(b, ir.PipeType.MTE2), SPAN),
-        ir.YieldStmt([], SPAN),
     )
-    for_loop = ir.ForStmt(iv, ci(0), ci(3), ci(1), [], loop_body, [], SPAN)
+    for_loop = ir.ForStmt(iv, ci(0), ci(3), ci(1), [], ir.ControlFlowBody([loop_body], [], SPAN), [], SPAN)
     fn_for = ir.Function(
         "interleaved_for",
         [],
@@ -1591,10 +1644,16 @@ def first_visit_transactions(mode):
         return services.closed(start, stop)[:2]
 
     def branch(condition, body, alternate=None):
-        return ir.IfStmt(condition, seq(*body), seq(*alternate) if alternate else None, [], SPAN)
+        return ir.IfStmt(
+            condition,
+            ir.ControlFlowBody([*body], [], SPAN),
+            ir.ControlFlowBody([*alternate], [], SPAN) if alternate else ir.ControlFlowBody(SPAN),
+            [],
+            SPAN,
+        )
 
     def loop(iv, start, stop, body):
-        return ir.ForStmt(iv, start, stop, ci(1), [], seq(*body, ir.YieldStmt([], SPAN)), [], SPAN)
+        return ir.ForStmt(iv, start, stop, ci(1), [], ir.ControlFlowBody([*body], [], SPAN), [], SPAN)
 
     forward = transfer(source, destination)
     reverse = transfer(destination, source)
@@ -1682,8 +1741,8 @@ def test_ack_omission_checks_feasible_publications(mode):
 
     if mode in ("siblings", "siblings-skipped"):
         outer_loop = result["function"].body.stmts[0]
-        middle = outer_loop.body.stmts[0].then_body.stmts[0]
-        first_visit = middle.body.stmts[0].then_body.stmts
+        middle = outer_loop.body.stmts.stmts[0].then_body.stmts.stmts[0]
+        first_visit = middle.body.stmts.stmts[0].then_body.stmts.stmts
         forward_ids = [
             statement.expr.kwargs["event_id"]
             for statement in first_visit
@@ -1703,8 +1762,8 @@ def test_ack_omission_checks_feasible_publications(mode):
             # Removing the ACK without rebinding a forward pair lets the
             # second publication overtake the previous consuming wait.
             old_outer_loop = baseline["function"].body.stmts[0]
-            old_middle = old_outer_loop.body.stmts[0].then_body.stmts[0]
-            old_first_visit = old_middle.body.stmts[0].then_body.stmts
+            old_middle = old_outer_loop.body.stmts.stmts[0].then_body.stmts.stmts[0]
+            old_first_visit = old_middle.body.stmts.stmts[0].then_body.stmts.stmts
             acknowledgment = old_first_visit[2:4]
             assert [stmt.expr.op.name for stmt in acknowledgment] == [
                 opname("system.set_flag"),
@@ -1731,7 +1790,7 @@ def test_ack_omission_single_trip_and_one_id():
         ci(1),
         ci(1),
         [],
-        seq(*Services().closed(source, destination)[:2], ir.YieldStmt([], SPAN)),
+        ir.ControlFlowBody([*Services().closed(source, destination)[:2]], [], SPAN),
         [],
         SPAN,
     )

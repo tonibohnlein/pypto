@@ -46,6 +46,7 @@
 #include "src/ir/transforms/utils/fold_uniform_sync_branches.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
 #include "src/ir/transforms/utils/physical_sync_schedule.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -310,9 +311,9 @@ class Control final : public IRVisitor {
       }
       const auto incoming = ready_;
       ++depth_;
-      VisitStmt(branch->then_body_);
+      VisitControlFlowBody(branch->then_body_);
       ready_ = incoming;
-      if (branch->else_body_) VisitStmt(*branch->else_body_);
+      if (branch->HasElse()) VisitControlFlowBody(branch->else_body_);
       ready_ = incoming;
       --depth_;
       for (const auto& result : branch->return_vars_) ready_.insert(result.get());
@@ -328,13 +329,13 @@ class Control final : public IRVisitor {
     if (branch == active_rows->arm) {
       ++active_rows_depth_;
       ++depth_;
-      VisitStmt(branch->then_body_);
+      VisitControlFlowBody(branch->then_body_);
       --depth_;
       --active_rows_depth_;
       return;
     }
-    if (active_rows_depth_ && branch->return_vars_.empty() && !branch->else_body_ &&
-        IsOnlyWait(branch->then_body_)) {
+    if (active_rows_depth_ && branch->return_vars_.empty() && !branch->HasElse() &&
+        IsOnlyWait(branch->then_body_->stmts_)) {
       // Synthesized waits may distinguish original loop digits. The row
       // extent is intentionally unavailable here: the work prefix already
       // accounts for its only influence on payload activity.
@@ -347,7 +348,7 @@ class Control final : public IRVisitor {
           IsImpliedActiveRowGuard(*active_rows, branch->condition_, scalar_definitions_))
         << "Finite token inner guard lacks an original active-row implication";
     ++depth_;
-    VisitStmt(branch->then_body_);
+    VisitControlFlowBody(branch->then_body_);
     --depth_;
   }
 
@@ -365,7 +366,7 @@ class Control final : public IRVisitor {
         ready_.insert(carry.get());
       }
       ++depth_;
-      VisitStmt(loop->body_);
+      VisitControlFlowBody(loop->body_);
       --depth_;
       ready_ = std::move(incoming);
       for (const auto& result : loop->return_vars_) ready_.insert(result.get());
@@ -378,9 +379,10 @@ class Control final : public IRVisitor {
     --depth_;
   }
 
-  void VisitStmt_(const YieldStmtPtr& yield) override {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    VisitStmt(body->stmts_);
     if (scalar_scans)
-      for (const auto& result : yield->value_) RequirePure(result);
+      for (const auto& result : body->yield_values_) RequirePure(result);
   }
 
  private:
@@ -401,9 +403,9 @@ class Control final : public IRVisitor {
       return std::any_of(seq->stmts_.begin(), seq->stmts_.end(),
                          [&](const auto& child) { return HasNativePayload(child); });
     }
-    if (const auto loop = As<ForStmt>(statement)) return HasNativePayload(loop->body_);
+    if (const auto loop = As<ForStmt>(statement)) return HasNativePayload(loop->body_->stmts_);
     if (const auto branch = As<IfStmt>(statement)) {
-      return HasNativePayload(branch->then_body_) || HasNativePayload(branch->else_body_.value_or(nullptr));
+      return HasNativePayload(branch->then_body_->stmts_) || HasNativePayload(branch->else_body_->stmts_);
     }
     if (const auto assign = As<AssignStmt>(statement)) return IsOp(As<Call>(assign->value_), "buffer.read");
     if (const auto eval = As<EvalStmt>(statement)) {
@@ -413,32 +415,27 @@ class Control final : public IRVisitor {
     return false;
   }
 
-  static YieldStmtPtr TerminalYield(const StmtPtr& statement) {
-    if (const auto sequence = As<SeqStmts>(statement)) {
-      return sequence->stmts_.empty() ? nullptr : As<YieldStmt>(sequence->stmts_.back());
-    }
-    return As<YieldStmt>(statement);
-  }
 
   void RequireSkippedCarryIdentity() const {
     const auto& region = *repeated;
     const auto& incoming = region.loop->iter_args_;
-    const auto backedge = TerminalYield(region.loop->body_);
-    CHECK(incoming.empty() || (backedge && backedge->value_.size() == incoming.size()))
+    const auto backedge = region.loop->body_;
+    CHECK(incoming.empty() || (backedge && backedge->yield_values_.size() == incoming.size()))
         << "Repeated Vec skipped visits require explicit loop token yields";
     for (size_t i = 0; i < incoming.size(); ++i) {
-      auto next = backedge->value_[i];
+      auto next = backedge->yield_values_[i];
       for (const auto& mask : region.masks) {
         if (next == incoming[i]) break;
         const auto& outputs = mask->return_vars_;
         const auto result = std::find(outputs.begin(), outputs.end(), next);
-        const auto alternate = TerminalYield(mask->else_body_.value_or(nullptr));
-        const auto active = TerminalYield(mask->then_body_);
-        CHECK(result != outputs.end() && alternate && active && alternate->value_.size() == outputs.size() &&
-              active->value_.size() == outputs.size() &&
-              alternate->value_[result - outputs.begin()] == incoming[i])
+        const auto alternate = mask->else_body_;
+        const auto active = mask->then_body_;
+        CHECK(result != outputs.end() && alternate && active &&
+              alternate->yield_values_.size() == outputs.size() &&
+              active->yield_values_.size() == outputs.size() &&
+              alternate->yield_values_[result - outputs.begin()] == incoming[i])
             << "Repeated Vec skipped visits must preserve each incoming loop token";
-        next = active->value_[result - outputs.begin()];
+        next = active->yield_values_[result - outputs.begin()];
       }
     }
   }
@@ -544,16 +541,16 @@ class HoistScanEntryCommands final : public SyncStatementMutator {
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
     const auto rewritten = As<ForStmt>(SyncStatementMutator::VisitStmt_(loop));
     const auto frame = LiteralIndexLoop::From(loop.get(), kFiniteScalarScanVisits);
-    const auto body = As<SeqStmts>(rewritten->body_);
+    const auto body = rewritten->body_->stmts_;
     if (!frame || frame->count <= 1 || !body) return rewritten;
     std::vector<StmtPtr> before, retained;
     bool at_entry = true;
     for (const auto& statement : body->stmts_) {
       if (at_entry) {
         const auto branch = As<IfStmt>(statement);
-        if (branch && !branch->else_body_ && branch->return_vars_.empty() &&
-            CommandsOnly(branch->then_body_) && FirstVisit(branch, loop, *frame)) {
-          before.push_back(branch->then_body_);
+        if (branch && !branch->HasElse() && branch->return_vars_.empty() &&
+            CommandsOnly(branch->then_body_->stmts_) && FirstVisit(branch, loop, *frame)) {
+          before.push_back(branch->then_body_->stmts_);
           continue;
         }
         at_entry = ReadySetup(statement);
@@ -562,7 +559,7 @@ class HoistScanEntryCommands final : public SyncStatementMutator {
     }
     if (before.empty()) return rewritten;
     auto steady = MutableCopy(rewritten);
-    steady->body_ = SeqStmts::Flatten(std::move(retained), loop->span_);
+    steady->body_ = rewritten->body_->WithStmts(std::move(retained));
     before.push_back(steady);
     return SeqStmts::Flatten(std::move(before), loop->span_);
   }
@@ -618,28 +615,28 @@ class LoopEventBoundaries final : public IRVisitor {
   void VisitStmt_(const ForStmtPtr& loop) override {
     if (inside_) {
       nested_ = true;
-      VisitStmt(loop->body_);
+      VisitControlFlowBody(loop->body_);
       return;
     }
     std::map<EventKey, size_t> inside;
     inside_ = &inside;
     nested_ = false;
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     inside_ = nullptr;
     // Two added pairs cost four commands. Require at least twice that
     // many removed checks even on the shortest admitted execution.
     const auto frame = LiteralIndexLoop::From(loop.get(), kFiniteScalarScanVisits);
-    const auto body = As<SeqStmts>(loop->body_);
+    const auto body = loop->body_->stmts_;
     if (nested_ || !frame || frame->count < 4 || !body) {
       return;
     }
     std::map<EventKey, std::pair<StmtPtr, StmtPtr>> guards;
     for (const auto& stmt : body->stmts_) {
       const auto branch = As<IfStmt>(stmt);
-      if (!branch || branch->else_body_ || !branch->return_vars_.empty()) {
+      if (!branch || branch->HasElse() || !branch->return_vars_.empty()) {
         continue;
       }
-      auto single = branch->then_body_;
+      StmtPtr single = branch->then_body_->stmts_;
       if (const auto seq = As<SeqStmts>(single); seq && seq->stmts_.size() == 1) {
         single = seq->stmts_[0];
       }
@@ -710,14 +707,14 @@ class PrimeAndDrainLoopEvent final : public SyncStatementMutator {
     }
     // Both sites are direct body children and dominate every actual visit.
     // Keep all payload cuts and the existing inter-visit transfers in place.
-    auto body = MutableCopy(As<SeqStmts>(loop->body_));
+    auto body = MutableCopy(loop->body_->stmts_);
     for (auto& stmt : body->stmts_) {
       if (stmt == boundary_.wait_guard || stmt == boundary_.set_guard) {
-        stmt = As<IfStmt>(stmt)->then_body_;
+        stmt = As<IfStmt>(stmt)->then_body_->stmts_;
       }
     }
     auto steady = MutableCopy(loop);
-    steady->body_ = SeqStmts::Flatten(body->stmts_, body->span_);
+    steady->body_ = loop->body_->WithStmts(body);
     const auto [source, destination, id] = boundary_.event;
     const auto publish = PhysicalSyncCommandCall({replay::StepKind::Set, {source, destination}, id},
                                                  FunctionType::AIV, loop->span_);
@@ -851,8 +848,7 @@ class Trace {
     input.owner = owner;
     input.hardware_target = target;
     input.segments.emplace_back();
-    const auto yield = Read(owner->body_);
-    CHECK(!yield) << "Finite token owner yielded outside a source region";
+    Read(owner->body_);
     if (!replay_) {
       auto body = MutableCopy(owner);
       body->body_ = SeqStmts::Flatten(flat_, owner->span_);
@@ -1001,13 +997,12 @@ class Trace {
     }
   }
 
-  std::vector<ExprPtr> YieldValues(const YieldStmtPtr& yield, size_t count) const {
-    CHECK((yield ? yield->value_.size() : 0) == count) << "Finite token region result arity mismatch";
+  std::vector<ExprPtr> ReadValues(const ControlFlowBodyPtr& body, size_t count) {
+    Read(body->stmts_);
+    CHECK(body->yield_values_.size() == count) << "Finite token region result arity mismatch";
     std::vector<ExprPtr> result;
-    if (yield) {
-      for (const auto& value : yield->value_) {
-        result.push_back(CarryValue(value));
-      }
+    for (const auto& value : body->yield_values_) {
+      result.push_back(CarryValue(value));
     }
     return result;
   }
@@ -1069,7 +1064,7 @@ class Trace {
       for (size_t i = 0; i < carries.size(); ++i) {
         BindCarry(loop->iter_args_[i], carries[i]);
       }
-      carries = YieldValues(Read(loop->body_), carries.size());
+      carries = ReadValues(loop->body_, carries.size());
       ++visit_;
     }
     values_.erase(loop->loop_var_.get());
@@ -1084,48 +1079,41 @@ class Trace {
   }
 
   void ScalarBranch(const IfStmtPtr& branch) {
-    auto evaluate = [&](const StmtPtr& arm) {
-      const auto yielded = arm ? Read(arm) : nullptr;
-      return YieldValues(yielded, branch->return_vars_.size());
+    auto evaluate = [&](const ControlFlowBodyPtr& arm) {
+      return ReadValues(arm, branch->return_vars_.size());
     };
     std::vector<ExprPtr> values;
     const auto taken = control_.ScalarTaken(branch->condition_, scalar_facts_, activation_.second, work_);
     if (taken) {
-      values = evaluate(*taken ? branch->then_body_ : branch->else_body_.value_or(nullptr));
+      values = evaluate(*taken ? branch->then_body_ : branch->else_body_);
     } else {
       CHECK(IsFiniteScalarValueRegion(branch)) << "Finite token scan has a data-dependent payload guard";
       const auto incoming = scalar_facts_;
       auto then_values = evaluate(branch->then_body_);
       scalar_facts_ = incoming;
-      values = JoinFiniteScalarValues(std::move(then_values), evaluate(branch->else_body_.value_or(nullptr)));
+      values = JoinFiniteScalarValues(std::move(then_values), evaluate(branch->else_body_));
       scalar_facts_ = incoming;
     }
     for (size_t i = 0; i < values.size(); ++i) BindCarry(branch->return_vars_[i], values[i]);
   }
 
-  YieldStmtPtr Read(const StmtPtr& stmt) {
+  void Read(const StmtPtr& stmt) {
     Control::Debit(work_);
     CHECK(!returned_) << "Finite token owner has statements after its terminal return";
     if (const auto seq = As<SeqStmts>(stmt)) {
-      YieldStmtPtr result;
-      for (const auto& child : seq->stmts_) {
-        CHECK(!result) << "Finite token region has an early yield";
-        result = Read(child);
-      }
-      return result;
+      for (const auto& child : seq->stmts_) Read(child);
+      return;
     }
     if (const auto branch = As<IfStmt>(stmt)) {
       if (control_.scalar_scans) {
         ScalarBranch(branch);
-        return nullptr;
+        return;
       }
       const bool masked = control_.repeated && control_.masks.count(branch->condition_.get());
       const auto taken =
           masked ? MaskTaken() : control_.Taken(branch->condition_, values_, activation_.second, work_);
-      const auto yielded = taken                ? Read(branch->then_body_)
-                           : branch->else_body_ ? Read(*branch->else_body_)
-                                                : nullptr;
-      const auto values = YieldValues(yielded, branch->return_vars_.size());
+      const auto values =
+          ReadValues(taken ? branch->then_body_ : branch->else_body_, branch->return_vars_.size());
       for (size_t i = 0; i < values.size(); ++i) {
         BindCarry(branch->return_vars_[i], values[i]);
       }
@@ -1135,13 +1123,12 @@ class Trace {
       Evaluate(eval);
     } else if (const auto assign = As<AssignStmt>(stmt)) {
       Assign(assign);
-    } else if (const auto yield = As<YieldStmt>(stmt)) {
-      return yield;
+
     } else {
       CHECK(As<ReturnStmt>(stmt) && !loop_) << "Unqualified finite token source statement";
       returned_ = true;
     }
-    return nullptr;
+    return;
   }
 };
 
@@ -1430,7 +1417,7 @@ class Emit final : public PhysicalSyncCutMaterializer {
     if (shared_ && loops_.count(loop.get())) {
       if (auto phase = TryPhases(loop, loops_.at(loop.get()))) return phase;
     }
-    result_loop->body_ = VisitStmt(loop->body_);
+    result_loop->body_ = VisitControlFlowBody(loop->body_);
     Filter(result_loop->iter_args_);
     Filter(result_loop->return_vars_);
     return result_loop;
@@ -1450,20 +1437,21 @@ class Emit final : public PhysicalSyncCutMaterializer {
               ? ExprPtr(std::make_shared<Add>(ordinal_, IndexValue(1, span), DataType::INDEX, span))
               : ExprPtr(mask_outputs_.at(next->get()));
       updated->then_body_ = WithCountYield(updated->then_body_, active);
-      updated->else_body_ = WithCountYield(updated->else_body_.value_or(Empty(span)), ordinal_);
+      updated->else_body_ = WithCountYield(updated->else_body_, ordinal_);
       updated->return_vars_.push_back(mask->second);
       return updated;
     }
-    if (NoCommands(updated->then_body_) && (!updated->else_body_ || NoCommands(*updated->else_body_))) {
+    if (updated->return_vars_.empty() && updated->then_body_->IsEmpty() && updated->else_body_->IsEmpty()) {
       return Empty(branch->span_);
     }
     return updated;
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& yield) override {
-    auto updated = MutableCopy(yield);
-    Filter(updated->value_);
-    return updated;
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    auto updated = SyncStatementMutator::VisitControlFlowBody(body);
+    auto values = updated->yield_values_;
+    Filter(values);
+    return values == updated->yield_values_ ? updated : updated->WithYieldValues(std::move(values));
   }
 
  private:
@@ -1491,10 +1479,6 @@ class Emit final : public PhysicalSyncCutMaterializer {
 
   static StmtPtr Empty(const Span& span) { return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span); }
 
-  static bool NoCommands(const StmtPtr& statement) {
-    const auto seq = As<SeqStmts>(statement);
-    return seq && seq->stmts_.empty();
-  }
 
   template <typename Item>
   static void Filter(std::vector<Item>& values) {
@@ -1505,19 +1489,10 @@ class Emit final : public PhysicalSyncCutMaterializer {
     return std::make_shared<ConstInt>(value, DataType::INDEX, span);
   }
 
-  static StmtPtr WithCountYield(const StmtPtr& body, const ExprPtr& count) {
-    const auto seq = As<SeqStmts>(body);
-    auto statements = seq ? seq->stmts_ : std::vector<StmtPtr>{body};
-    std::vector<ExprPtr> yields;
-    if (!statements.empty()) {
-      if (const auto previous = As<YieldStmt>(statements.back())) {
-        yields = previous->value_;
-        statements.pop_back();
-      }
-    }
-    yields.push_back(count);
-    statements.push_back(std::make_shared<YieldStmt>(yields, body->span_));
-    return SeqStmts::Flatten(std::move(statements), body->span_);
+  static ControlFlowBodyPtr WithCountYield(const ControlFlowBodyPtr& body, const ExprPtr& count) {
+    auto values = body->yield_values_;
+    values.push_back(count);
+    return body->WithYieldValues(std::move(values));
   }
 
   void PrepareRepeatedFrame(const ForStmtPtr& loop) {
@@ -1533,9 +1508,9 @@ class Emit final : public PhysicalSyncCutMaterializer {
     }
     // This synthetic frame only describes the guard coordinate to the shared
     // selector emitter. The physical owner keeps its one original work loop.
-    ordinal_domain_ = std::make_shared<ForStmt>(ordinal_, IndexValue(0, span), IndexValue(maximum, span),
-                                                IndexValue(1, span), std::vector<IterArgPtr>{}, Empty(span),
-                                                std::vector<VarPtr>{}, span);
+    ordinal_domain_ = std::make_shared<ForStmt>(
+        ordinal_, IndexValue(0, span), IndexValue(maximum, span), IndexValue(1, span),
+        std::vector<IterArgPtr>{}, std::make_shared<ControlFlowBody>(span), std::vector<VarPtr>{}, span);
     active_count_ = std::make_shared<Var>(names_.Next("finite_active_count_"), index_type, span);
   }
 
@@ -1544,7 +1519,8 @@ class Emit final : public PhysicalSyncCutMaterializer {
     const auto maximum = region.Count(region.workers.first);
     const auto& span = loop->span_;
     if (!ordinal_) PrepareRepeatedFrame(loop);
-    loop->body_ = WithCountYield(VisitStmt(loop->body_), mask_outputs_.at(region.masks.front().get()));
+    loop->body_ =
+        WithCountYield(VisitControlFlowBody(loop->body_), mask_outputs_.at(region.masks.front().get()));
     Filter(loop->iter_args_);
     Filter(loop->return_vars_);
     loop->iter_args_.push_back(ordinal_);
@@ -1644,7 +1620,7 @@ class Emit final : public PhysicalSyncCutMaterializer {
     };
     const auto frame = LiteralIndexLoop::From(loop.get(), kVisitLimit);
     FiniteBodyCalls source;
-    source.VisitStmt(loop->body_);
+    source.VisitControlFlowBody(loop->body_);
     const auto token_only = [](const auto& var) { return IsToken(var); };
     if (control_.scalar_scans || control_.repeated || source.nested || !frame || !loop->attrs_.empty() ||
         loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto ||
@@ -1724,14 +1700,8 @@ class Emit final : public PhysicalSyncCutMaterializer {
     std::vector<StmtPtr> visits;
     for (int64_t i = 0; i < phase.period; ++i) {
       phase_ = &phase.statement_visits[i];
-      auto body = VisitStmt(loop->body_);
+      auto body = VisitStmt(loop->body_->stmts_);
       phase_ = nullptr;
-      const auto seq = As<SeqStmts>(body);
-      if (seq && !seq->stmts_.empty() && As<YieldStmt>(seq->stmts_.back())) {
-        auto without_yield = MutableCopy(seq);
-        without_yield->stmts_.pop_back();
-        body = without_yield;
-      }
       ExprPtr coordinate = iv;
       if (i) {
         const auto offset = Index(__int128(i) * frame.step);
@@ -1750,11 +1720,11 @@ class Emit final : public PhysicalSyncCutMaterializer {
       }
       visits.push_back(cloned);
     }
-    visits.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, span));
-    return std::make_shared<ForStmt>(iv, frame.At(phase.first, span), frame.At(phase.end, span),
-                                     IndexValue(Index(__int128(phase.period) * frame.step), span),
-                                     std::vector<IterArgPtr>{}, SeqStmts::Flatten(std::move(visits), span),
-                                     std::vector<VarPtr>{}, span);
+    return std::make_shared<ForStmt>(
+        iv, frame.At(phase.first, span), frame.At(phase.end, span),
+        IndexValue(Index(__int128(phase.period) * frame.step), span), std::vector<IterArgPtr>{},
+        std::make_shared<ControlFlowBody>(std::move(visits), std::vector<ExprPtr>{}, span),
+        std::vector<VarPtr>{}, span);
   }
 
   StmtPtr EmitVariants(const FiniteVariants& variants_by_script, const ExprPtr& block, Interval domain,
@@ -1789,7 +1759,7 @@ class Emit final : public PhysicalSyncCutMaterializer {
       auto sequence = MaterializeSyncPlacementScript(steps, FunctionType::AIV, span);
       if (const auto condition = FiniteVecActivationGuard(block, domain, control_.predicates, loop, variants,
                                                           active, span, guard_budget_)) {
-        sequence = std::make_shared<IfStmt>(condition, sequence, std::nullopt, std::vector<VarPtr>{}, span);
+        sequence = MakeResultlessIf(condition, sequence, std::nullopt, span);
       }
       commands.push_back(sequence);
     }

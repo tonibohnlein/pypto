@@ -31,6 +31,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/physical_sync_replay.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_coordinate_eval.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
@@ -334,11 +335,6 @@ class RegionalProgram {
     }
     if (const auto loop = As<ForStmt>(stmt)) return ReadLoop(loop, region, depth + 1);
     if (const auto branch = As<IfStmt>(stmt)) return ReadBranch(branch, region, depth + 1);
-    if (const auto yield = As<YieldStmt>(stmt)) {
-      return yield->value_.empty() ||
-             (ack_prover_ && std::all_of(yield->value_.begin(), yield->value_.end(),
-                                         [&](const ExprPtr& value) { return PlainExpression(value); }));
-    }
     if (const auto assign = As<AssignStmt>(stmt)) {
       if (const auto call = As<Call>(assign->value_)) {
         Bind(assign->var_.get(), nullptr);
@@ -362,24 +358,30 @@ class RegionalProgram {
     return false;
   }
 
+  bool ReadBody(const ControlFlowBodyPtr& body, Region& region, size_t depth) {
+    if (!Read(body->stmts_, region, depth)) return false;
+    return body->yield_values_.empty() ||
+           (ack_prover_ && std::all_of(body->yield_values_.begin(), body->yield_values_.end(),
+                                       [&](const ExprPtr& value) { return PlainExpression(value); }));
+  }
+
   bool ReadBranch(const IfStmtPtr& branch, Region& region, size_t depth) {
     // Result values remain unknown after the branch. The event-only proof
     // can still inspect both control paths and all their commands.
     if ((!ack_prover_ && !branch->return_vars_.empty()) || !PlainExpression(branch->condition_)) return false;
     const auto incoming = coordinate_changes_.size();
     if (const auto result = As<ConstBool>(Evaluate(branch->condition_))) {
-      const auto supported = result->value_
-                                 ? Read(branch->then_body_, region, depth)
-                                 : (!branch->else_body_ || Read(*branch->else_body_, region, depth));
+      const auto supported =
+          ReadBody(result->value_ ? branch->then_body_ : branch->else_body_, region, depth);
       Restore(incoming);
       return supported;
     }
     RegionOp choice;
     choice.kind = RegionOp::Kind::Choice;
     choice.original_choice = branch.get();
-    if (!Read(branch->then_body_, choice.body, depth)) return false;
+    if (!ReadBody(branch->then_body_, choice.body, depth)) return false;
     Restore(incoming);
-    if (branch->else_body_ && !Read(*branch->else_body_, choice.alternative, depth)) return false;
+    if (!ReadBody(branch->else_body_, choice.alternative, depth)) return false;
     Restore(incoming);
     if (!choice.body.empty() || !choice.alternative.empty()) region.push_back(std::move(choice));
     return true;
@@ -490,7 +492,7 @@ class RegionalProgram {
     auto iv = start;
     for (size_t i = 0; i < count; ++i, iv += step) {
       Bind(loop->loop_var_.get(), arith::MakeConstInt(iv, DataType::INDEX));
-      if (!Read(loop->body_, region, depth)) return false;
+      if (!ReadBody(loop->body_, region, depth)) return false;
       Restore(incoming);
     }
     return true;
@@ -512,7 +514,7 @@ class RegionalProgram {
     const auto read = [&](Region& target, bool first) {
       Bind(loop->loop_var_.get(), (first || at_most_one) ? start : nullptr);
       if (model_phase) phases_.push_back({loop.get(), first});
-      const bool supported = Read(loop->body_, target, depth);
+      const bool supported = ReadBody(loop->body_, target, depth);
       if (model_phase) phases_.pop_back();
       Restore(incoming);
       return supported;
@@ -784,16 +786,15 @@ class RemoveHandoffCommands : public SyncStatementMutator {
           const size_t begin = i++;
           while (i < recurring.size() && (bits_.at({recurring[i].get(), 0}) & exit_mask_)) ++i;
           std::vector<StmtPtr> skipped(recurring.begin() + begin, recurring.begin() + i);
-          specialized.push_back(std::make_shared<IfStmt>(skipped_exit_, SeqStmts::Flatten(skipped, span),
-                                                         std::nullopt, std::vector<VarPtr>{}, span));
+          specialized.push_back(
+              MakeResultlessIf(skipped_exit_, SeqStmts::Flatten(skipped, span), std::nullopt, span));
           exit_guard_nodes_ += exit_guard_size_;
         }
         recurring = std::move(specialized);
       }
       const auto guard = MakeNe(guarded_parent->loop_var_, guarded_parent->start_, span);
-      preserved.push_back(std::make_shared<IfStmt>(guard,
-                                                   std::make_shared<SeqStmts>(std::move(recurring), span),
-                                                   std::nullopt, std::vector<VarPtr>{}, span));
+      preserved.push_back(MakeResultlessIf(guard, std::make_shared<SeqStmts>(std::move(recurring), span),
+                                           std::nullopt, span));
       recurring.clear();
       ++guards_;
     };
@@ -867,12 +868,9 @@ std::optional<InvariantExit> FindInvariantExit(const FunctionPtr& function, cons
     const auto phases = visit_candidates.find(fact->second.original);
     if (phases == visit_candidates.end()) continue;
     const auto local = phases->second & first_only;
-    const auto seq = As<SeqStmts>(loop->body_);
-    if (!local || !seq || seq->stmts_.empty()) continue;
-    auto last = seq->stmts_.rbegin();
-    if (As<YieldStmt>(*last)) ++last;
-    if (last == seq->stmts_.rend()) continue;
-    const auto exit = As<IfStmt>(*last);
+    const auto& body = loop->body_->stmts_->stmts_;
+    if (!local || body.empty()) continue;
+    const auto exit = As<IfStmt>(body.back());
     if (!exit || !IsReadySyncPredicate(exit->condition_, ready, remaining)) continue;
     return InvariantExit{exit.get(), local, kPredicateBudget - remaining};
   }

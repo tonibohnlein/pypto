@@ -42,14 +42,13 @@ def make_program(groups: int) -> ir.Program:
                 ir.EvalStmt(sync.wait(b, load), SPAN),
             ]
         )
-    body.append(ir.YieldStmt([], SPAN))
     loop = ir.ForStmt(
         ir.Var("i", index_type, SPAN),
         ir.ConstInt(0, ir.DataType.INDEX, SPAN),
         ir.ConstInt(3, ir.DataType.INDEX, SPAN),
         ir.ConstInt(1, ir.DataType.INDEX, SPAN),
         [],
-        ir.SeqStmts(body, SPAN),
+        ir.ControlFlowBody(body, [], SPAN),
         [],
         SPAN,
     )

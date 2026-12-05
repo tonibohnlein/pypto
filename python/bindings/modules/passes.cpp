@@ -185,6 +185,9 @@ void BindPass(nb::module_& m) {
       .value("SimtSpecialized", IRProperty::SimtSpecialized, "SIMT helper resources match their launches")
       .value("AsyncHandleProvenance", IRProperty::AsyncHandleProvenance,
              "Distributed async events and sessions trace to matching SSA definitions")
+      .value("ClosedTypeSymbols", IRProperty::ClosedTypeSymbols, "Function signature symbols are bound")
+      .value("RuntimeScopeLifetimeValid", IRProperty::RuntimeScopeLifetimeValid,
+             "Tensor uses respect materialized runtime scope lifetimes")
       .value("LogicalSyncValid", IRProperty::LogicalSyncValid, "Logical completion ownership and schemas");
 
   // Bind IRPropertySet
@@ -409,6 +412,8 @@ void BindPass(nb::module_& m) {
           "get_backend", [](const PassContext& ctx) -> const backend::Backend* { return ctx.GetBackend(); },
           nb::rv_policy::reference,
           "Get the configured backend for operator queries; does not bind a new target")
+      .def("try_get_backend", &PassContext::TryGetBackend, nb::rv_policy::reference,
+           "Get the configured backend, or None if no target has been selected")
       .def("get_enable_pypto_autosync", &PassContext::GetEnablePyptoAutoSync,
            "Whether to try PyPTO synchronization before PTOAS")
       .def("get_autosync_disjoint_gm", &PassContext::GetAutoSyncDisjointGM,

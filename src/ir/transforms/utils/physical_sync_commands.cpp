@@ -31,6 +31,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_coordinate_eval.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
@@ -2171,8 +2172,8 @@ std::vector<StmtPtr> EmitFrozen(const FrozenCommandForest& plan, SyncTokenNames&
       alternative = std::make_shared<SeqStmts>(EmitFrozen(*command.alternative, names, work), node->span);
       ++work.materialized_control_statements;
     }
-    output.push_back(std::make_shared<IfStmt>(EmitScalarRecipe(command.condition, slots), body, alternative,
-                                              std::vector<VarPtr>{}, node->span));
+    output.push_back(
+        MakeResultlessIf(EmitScalarRecipe(command.condition, slots), body, alternative, node->span));
     ++work.materialized_control_statements;
   }
   return output;

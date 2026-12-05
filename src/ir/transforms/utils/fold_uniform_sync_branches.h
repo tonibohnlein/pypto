@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "src/ir/transforms/utils/regional_sync_handoff.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 
@@ -150,8 +151,9 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
       if (condition != branch->condition_) {
         size_t arm_work = kArmWork;
         std::vector<StmtPtr> commands;
-        if (ReadArm(branch->then_body_, commands, arm_work) &&
-            (!branch->else_body_ || ReadArm(*branch->else_body_, commands, arm_work)) && !commands.empty()) {
+        if (ReadArm(branch->then_body_->stmts_, commands, arm_work) &&
+            (!branch->HasElse() || ReadArm(branch->else_body_->stmts_, commands, arm_work)) &&
+            !commands.empty()) {
           auto rewritten = MutableCopy(branch);
           rewritten->condition_ = std::move(condition);
           branch = std::move(rewritten);
@@ -159,7 +161,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
         }
       }
     }
-    if (signed_floor_only_ || !branch->else_body_ || !branch->return_vars_.empty() ||
+    if (signed_floor_only_ || !branch->HasElse() || !branch->return_vars_.empty() ||
         !branch->leading_comments_.empty()) {
       return branch;
     }
@@ -169,9 +171,8 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     }
     std::vector<StmtPtr> then_commands, else_commands;
     size_t remaining = kArmWork;
-    bool then_yield = false, else_yield = false;
-    if (!ReadCommands(branch->then_body_, then_commands, remaining, then_yield) || then_commands.empty() ||
-        !ReadCommands(*branch->else_body_, else_commands, remaining, else_yield) ||
+    if (!ReadCommands(branch->then_body_->stmts_, then_commands, remaining) || then_commands.empty() ||
+        !ReadCommands(branch->else_body_->stmts_, else_commands, remaining) ||
         !std::equal(then_commands.begin(), then_commands.end(), else_commands.begin(), else_commands.end(),
                     SameCommand)) {
       return branch;
@@ -369,8 +370,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   bool ReadArm(const StmtPtr& body, std::vector<StmtPtr>& commands, size_t& remaining) {
     // Strip a result-free arm's empty terminator. Nested arms keep their
     // original body and terminator when selected as a single tree.
-    bool terminated = false;
-    return ReadCommands(body, commands, remaining, terminated, /*allow_nested_guards=*/true);
+    return ReadCommands(body, commands, remaining, /*allow_nested_guards=*/true);
   }
 
   bool SameArm(const StmtPtr& left, const StmtPtr& right) {
@@ -385,11 +385,11 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     }
     if (const auto a = As<IfStmt>(left)) {
       const auto b = As<IfStmt>(right);
-      return a->else_body_.has_value() == b->else_body_.has_value() &&
-             SamePredicate(a->condition_, b->condition_) && SameArm(a->then_body_, b->then_body_) &&
-             (!a->else_body_ || SameArm(*a->else_body_, *b->else_body_));
+      return a->HasElse() == b->HasElse() && SamePredicate(a->condition_, b->condition_) &&
+             SameArm(a->then_body_->stmts_, b->then_body_->stmts_) &&
+             (!a->HasElse() || SameArm(a->else_body_->stmts_, b->else_body_->stmts_));
     }
-    return As<YieldStmt>(left) || SameCommand(left, right);
+    return SameCommand(left, right);
   }
 
   struct GuardedFlag {
@@ -421,26 +421,21 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
       --remaining;
       ++inspected_statements_;
       if (const auto branch = As<IfStmt>(stmt)) {
-        if (branch->else_body_ || !branch->return_vars_.empty() ||
+        if (branch->HasElse() || !branch->return_vars_.empty() ||
             !FlagGuardReady(branch->condition_, cut, result.inline_arithmetic)) {
           return std::nullopt;
         }
         result.guards.push_back(branch->condition_);
-        stmt = branch->then_body_;
+        stmt = branch->then_body_->stmts_;
       } else if (const auto seq = As<SeqStmts>(stmt)) {
-        if (seq->stmts_.size() != 1) {
-          if (seq->stmts_.size() != 2) return std::nullopt;
-          const auto end = As<YieldStmt>(seq->stmts_.back());
-          if (!end || !end->value_.empty() || !end->leading_comments_.empty()) return std::nullopt;
-        }
+        if (seq->stmts_.size() != 1) return std::nullopt;
         stmt = seq->stmts_.front();
       } else {
         std::vector<StmtPtr> commands;
-        bool yield = false;
         const auto eval = As<EvalStmt>(stmt);
         const auto call = eval ? As<Call>(eval->expr_) : nullptr;
         if (result.guards.empty() || (!IsOp(call, "system.set_flag") && !IsOp(call, "system.wait_flag")) ||
-            !ReadCommands(stmt, commands, remaining, yield)) {
+            !ReadCommands(stmt, commands, remaining)) {
           return std::nullopt;
         }
         result.effect = stmt;
@@ -504,13 +499,13 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     };
     auto either = std::make_shared<Or>(conjunction(a->guards), conjunction(b->guards), DataType::BOOL, span);
     ++folded_branches_;
-    return std::make_shared<IfStmt>(either, a->effect, std::nullopt, std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(either, a->effect, std::nullopt, span);
   }
 
   StmtPtr CombineAdjacent(const StmtPtr& first, const StmtPtr& second, const Stmt* cut) {
     const auto a = As<IfStmt>(first);
     const auto b = As<IfStmt>(second);
-    if (!a || !b || a->else_body_ || b->else_body_ || !a->return_vars_.empty() || !b->return_vars_.empty() ||
+    if (!a || !b || a->HasElse() || b->HasElse() || !a->return_vars_.empty() || !b->return_vars_.empty() ||
         !a->leading_comments_.empty() || !b->leading_comments_.empty()) {
       return nullptr;
     }
@@ -524,8 +519,8 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     }
     size_t remaining = kArmWork;
     std::vector<StmtPtr> left, right;
-    if (!ReadArm(a->then_body_, left, remaining) || left.empty() ||
-        !ReadArm(b->then_body_, right, remaining) || right.empty()) {
+    if (!ReadArm(a->then_body_->stmts_, left, remaining) || left.empty() ||
+        !ReadArm(b->then_body_->stmts_, right, remaining) || right.empty()) {
       return nullptr;
     }
     if (!same && !std::equal(left.begin(), left.end(), right.begin(), right.end(),
@@ -538,7 +533,7 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     auto body = std::make_shared<SeqStmts>(std::move(left), first->span_);
     if (!same) return body;
     auto combined = MutableCopy(a);
-    combined->then_body_ = std::move(body);
+    combined->then_body_ = a->then_body_->WithStmts(std::move(body));
     return combined;
   }
 
@@ -548,9 +543,8 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
     }
     std::vector<ClosedPrefixCommandSite> then_sites, else_sites;
     size_t remaining = kArmWork;
-    bool then_yield = false, else_yield = false;
-    if (!ReadOverlayCommands(branch->then_body_, then_sites, remaining, then_yield) || then_sites.empty() ||
-        !ReadOverlayCommands(*branch->else_body_, else_sites, remaining, else_yield) ||
+    if (!ReadOverlayCommands(branch->then_body_->stmts_, then_sites, remaining) || then_sites.empty() ||
+        !ReadOverlayCommands(branch->else_body_->stmts_, else_sites, remaining) ||
         !std::equal(then_sites.begin(), then_sites.end(), else_sites.begin(), else_sites.end(),
                     [&](const ClosedPrefixCommandSite& a, const ClosedPrefixCommandSite& b) {
                       const auto& left = overlay_->at(a.cut).at(a.slot);
@@ -577,20 +571,15 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   }
 
   bool ReadOverlayCommands(const StmtPtr& statement, std::vector<ClosedPrefixCommandSite>& sites,
-                           size_t& remaining, bool& terminated) {
-    if (!statement || !remaining || terminated || !statement->leading_comments_.empty()) {
+                           size_t& remaining) {
+    if (!statement || !remaining || !statement->leading_comments_.empty()) {
       return false;
     }
     --remaining;
     ++inspected_statements_;
     if (const auto seq = As<SeqStmts>(statement)) {
-      return std::all_of(seq->stmts_.begin(), seq->stmts_.end(), [&](const StmtPtr& child) {
-        return ReadOverlayCommands(child, sites, remaining, terminated);
-      });
-    }
-    if (const auto yield = As<YieldStmt>(statement)) {
-      terminated = true;
-      return yield->value_.empty();
+      return std::all_of(seq->stmts_.begin(), seq->stmts_.end(),
+                         [&](const StmtPtr& child) { return ReadOverlayCommands(child, sites, remaining); });
     }
     if (const auto branch = As<IfStmt>(statement)) {
       const auto chosen = arm_selections_.find(branch.get());
@@ -616,28 +605,23 @@ class FoldUniformSyncBranches : public SyncStatementMutator {
   }
 
   bool ReadCommands(const StmtPtr& statement, std::vector<StmtPtr>& commands, size_t& remaining,
-                    bool& terminated, bool allow_nested_guards = false) {
-    if (!statement || !remaining || terminated || !statement->leading_comments_.empty()) {
+                    bool allow_nested_guards = false) {
+    if (!statement || !remaining || !statement->leading_comments_.empty()) {
       return false;
     }
     --remaining;
     ++inspected_statements_;
     if (const auto seq = As<SeqStmts>(statement)) {
       return std::all_of(seq->stmts_.begin(), seq->stmts_.end(), [&](const StmtPtr& child) {
-        return ReadCommands(child, commands, remaining, terminated, allow_nested_guards);
+        return ReadCommands(child, commands, remaining, allow_nested_guards);
       });
-    }
-    if (const auto yield = As<YieldStmt>(statement)) {
-      // Empty arm terminator. Never retain a yield outside the arm.
-      terminated = true;
-      return yield->value_.empty();
     }
     if (const auto branch = As<IfStmt>(statement); allow_nested_guards && branch) {
       size_t predicate_work = kPredicateWork;
       std::vector<StmtPtr> nested;
       if (!branch->return_vars_.empty() || !InspectArmPredicate(branch->condition_, predicate_work) ||
-          !ReadArm(branch->then_body_, nested, remaining) ||
-          (branch->else_body_ && !ReadArm(*branch->else_body_, nested, remaining)) || nested.empty()) {
+          !ReadArm(branch->then_body_->stmts_, nested, remaining) ||
+          (branch->HasElse() && !ReadArm(branch->else_body_->stmts_, nested, remaining)) || nested.empty()) {
         return false;
       }
       commands.push_back(statement);

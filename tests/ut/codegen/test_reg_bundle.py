@@ -9,6 +9,7 @@
 
 """Separate VF execution bundles preserve caller storage and diagnostic codegen."""
 
+import hashlib
 import json
 import re
 import subprocess
@@ -620,6 +621,10 @@ def test_ptoas_orders_store_completion_before_fifo_credit(tmp_path, buffer_id_sy
         )
     if unsupported:
         return
+
+    (source,) = (tmp_path / "ptoas").glob("*.pto")
+    manifest = json.loads(source.with_suffix(".sync.json").read_text())
+    assert manifest["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
 
     (wrapper,) = (tmp_path / "kernels/aiv").glob("*.cpp")
     cpp = wrapper.read_text()

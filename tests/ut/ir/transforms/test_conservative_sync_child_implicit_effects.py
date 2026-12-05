@@ -29,7 +29,7 @@ def hierarchical_broadcasts(names=("sub", "div"), count=1):
         ir.ConstInt(2, index, span),
         ir.ConstInt(1, index, span),
         [],
-        ir.SeqStmts([scope, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([scope], [], span),
         [],
         span,
     )

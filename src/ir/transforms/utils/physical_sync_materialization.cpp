@@ -178,7 +178,7 @@ StmtPtr PayloadGuardEncoding::FactorPayloadGuard(const StmtPtr& first, const Stm
   const auto left = As<IfStmt>(first), right = As<IfStmt>(second);
   const auto payload = As<EvalStmt>(gap);
   if (!left || !right || !payload || !command_guards_.count(left) || !command_guards_.count(right) ||
-      left->else_body_ || right->else_body_ || !left->leading_comments_.empty() ||
+      left->HasElse() || right->HasElse() || !left->leading_comments_.empty() ||
       !right->leading_comments_.empty() || !payload->leading_comments_.empty())
     return nullptr;
   size_t predicate_room = 16;
@@ -187,8 +187,8 @@ StmtPtr PayloadGuardEncoding::FactorPayloadGuard(const StmtPtr& first, const Stm
     return nullptr;
   std::vector<StmtPtr> before, after;
   size_t command_room = 16;
-  if (!FlatCommands(left->then_body_, command_room, before) || before.empty() ||
-      !FlatCommands(right->then_body_, command_room, after) || after.empty())
+  if (!FlatCommands(left->then_body_->stmts_, command_room, before) || before.empty() ||
+      !FlatCommands(right->then_body_->stmts_, command_room, after) || after.empty())
     return nullptr;
   const auto copy_cost = PayloadCopyCost(payload);
   constexpr size_t kFlagCopyCost = 2;  // One evaluation and call, without operands.
@@ -212,8 +212,8 @@ StmtPtr PayloadGuardEncoding::FactorPayloadGuard(const StmtPtr& first, const Stm
   ++work_.simplified_guard_sites;
   ++work_.schedule_payload_growth_debit;
   work_.schedule_control_growth_debit += control_cost;
-  return std::make_shared<IfStmt>(left->condition_,
-                                  std::make_shared<SeqStmts>(std::move(before), left->span_), otherwise,
+  return std::make_shared<IfStmt>(left->condition_, left->then_body_->WithStmts(std::move(before)),
+                                  left->else_body_->WithStmts(EnsureFlatSeqStmts(otherwise)),
                                   std::vector<VarPtr>{}, left->span_);
 }
 
@@ -370,14 +370,8 @@ class ScheduleMaterializer : public IRMutator {
                 static_cast<int64_t>(__int128(plan.start) + __int128(end - 1) * plan.step);
             payload.loop_ranges_.push_back(LoopRange{plan.loop->loop_var_, loop_start, plan.step, loop_last});
           }
-          auto body = payload.VisitStmt(plan.loop->body_);
-          // Empty yield belongs to the new enclosing group, not each copied visit.
-          class NoYield : public IRMutator {
-            StmtPtr VisitStmt_(const YieldStmtPtr& y) override {
-              return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, y->span_);
-            }
-          };
-          body = NoYield().VisitStmt(body);
+          CHECK(plan.loop->body_->yield_values_.empty());
+          auto body = payload.VisitStmt(plan.loop->body_->stmts_);
           ExprPtr coordinate = phase_iv;
           if (residue) {
             auto variable = std::make_shared<Var>(names_.Next("sync_visit_"), plan.loop->loop_var_->GetType(),
@@ -397,7 +391,6 @@ class ScheduleMaterializer : public IRMutator {
           ++work_.regular_schedule_body_copies;
           work_.regular_schedule_payload_copies += plan.payloads;
         }
-        bodies.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, plan.loop->span_));
         auto bound = [&](int64_t digit) {
           return std::make_shared<ConstInt>(
               static_cast<int64_t>(__int128(plan.start) + __int128(digit) * plan.step), DataType::INDEX,
@@ -409,8 +402,8 @@ class ScheduleMaterializer : public IRMutator {
             selected.identity
                 ? plan.loop->step_
                 : std::make_shared<ConstInt>(period * plan.step, DataType::INDEX, plan.loop->span_),
-            std::vector<IterArgPtr>{}, SeqStmts::Flatten(std::move(bodies), plan.loop->span_),
-            std::vector<VarPtr>{}, plan.loop->span_, ForKind::Sequential);
+            std::vector<IterArgPtr>{}, plan.loop->body_->WithStmts(std::move(bodies)), std::vector<VarPtr>{},
+            plan.loop->span_, ForKind::Sequential);
         const auto entry = MaterializeFrozenCommands(prepared.entry, names_, work_);
         output.insert(output.end(), entry.begin(), entry.end());
         output.push_back(loop);
@@ -425,8 +418,9 @@ class ScheduleMaterializer : public IRMutator {
     const auto& block = block_;
     for (size_t i = groups.size() - 1; i-- > 0;)
       result = std::make_shared<IfStmt>(
-          InvocationGroupGuard(block, blocks_, groups[i].intervals, plan.loop->span_), emit_group(i), result,
-          std::vector<VarPtr>{}, plan.loop->span_);
+          InvocationGroupGuard(block, blocks_, groups[i].intervals, plan.loop->span_),
+          plan.loop->body_->WithStmts(EnsureFlatSeqStmts(emit_group(i))),
+          plan.loop->body_->WithStmts(EnsureFlatSeqStmts(result)), std::vector<VarPtr>{}, plan.loop->span_);
     return result;
   }
   StmtPtr WrapForests(const StmtPtr& payload, const ControlForest& before, const ControlForest& after) {
@@ -481,7 +475,7 @@ class ScheduleMaterializer : public IRMutator {
     auto output = MaterializeFrozenCommands(plan.entry, names_, work_);
     const auto* previous = schedule_;
     schedule_ = &plan;
-    auto body = VisitStmt(loop->body_);
+    auto body = VisitControlFlowBody(loop->body_);
     schedule_ = previous;
     pop_range();
     output.push_back(std::make_shared<ForStmt>(
@@ -494,11 +488,6 @@ class ScheduleMaterializer : public IRMutator {
   static const Call* ArmCall(StmtPtr arm) {
     while (auto seq = As<SeqStmts>(arm)) {
       size_t end = seq->stmts_.size();
-      if (end > 0) {
-        if (const auto yield = As<YieldStmt>(seq->stmts_[end - 1]); yield && yield->value_.empty()) {
-          --end;
-        }
-      }
       if (end == 0) return nullptr;
       for (size_t i = 0; i + 1 < end; ++i) {
         const auto assign = As<AssignStmt>(seq->stmts_[i]);
@@ -523,14 +512,14 @@ class ScheduleMaterializer : public IRMutator {
     return found == inventory_.end() ? statement : Wrap(statement, *found->second);
   }
   StmtPtr VisitStmt_(const IfStmtPtr& statement) override {
-    const auto found = inventory_.find(ArmCall(statement->then_body_));
-    if (found == inventory_.end() || !statement->else_body_) {
+    const auto found = inventory_.find(ArmCall(statement->then_body_->stmts_));
+    if (found == inventory_.end() || !statement->HasElse()) {
       // A resolved single-arm payload is still a validity-guarded occurrence.
       // Apply its cut inside the arm; only paired matrix initialization macros
       // use the shared command cut around a branch.
       return IRMutator::VisitStmt_(statement);
     }
-    const auto other = inventory_.find(ArmCall(*statement->else_body_));
+    const auto other = inventory_.find(ArmCall(statement->else_body_->stmts_));
     CHECK(other != inventory_.end() && other->second == found->second)
         << "Invocation initialization alternatives have incompatible command cuts";
     const auto& cuts = *found->second;
@@ -553,8 +542,8 @@ class ScheduleMaterializer : public IRMutator {
         if (!moved_reversed.empty()) {
           ControlForest moved(moved_reversed.rbegin(), moved_reversed.rend());
           auto prefix = MaterializeFrozenCommands(moved, names_, work_);
-          prefix.push_back(statement->then_body_);
-          auto merged_then = SeqStmts::Flatten(std::move(prefix), statement->then_body_->span_);
+          prefix.push_back(statement->then_body_->stmts_);
+          auto merged_then = statement->then_body_->WithStmts(std::move(prefix));
           auto rewritten = std::make_shared<IfStmt>(statement->condition_, merged_then, statement->else_body_,
                                                     statement->return_vars_, statement->span_);
           return WrapForests(rewritten, before, after);

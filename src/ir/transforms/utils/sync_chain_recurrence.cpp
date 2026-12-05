@@ -128,7 +128,7 @@ class Recurrence {
 
   bool Prove(const FunctionPtr& owner) {
     States states{{kInitial, {}}};
-    return Region(owner->body_, states, {}, true);
+    return Statements(owner->body_, states, true);
   }
 
  private:
@@ -147,11 +147,7 @@ class Recurrence {
       Assume(states, branch->condition_, true);
       Assume(alternative, branch->condition_, false);
       if (!Region(branch->then_body_, states, branch->return_vars_)) return false;
-      if (branch->else_body_) {
-        if (!Region(*branch->else_body_, alternative, branch->return_vars_)) return false;
-      } else if (!branch->return_vars_.empty()) {
-        return false;
-      }
+      if (!Region(branch->else_body_, alternative, branch->return_vars_)) return false;
       for (const auto& [last, environment] : alternative) Include(states, last, environment);
       return true;
     }
@@ -178,7 +174,7 @@ class Recurrence {
       return BindResults(states, loop->return_vars_,
                          std::vector<ExprPtr>(arguments.begin(), arguments.end()));
     }
-    if (const auto seq = As<SeqStmts>(statement)) return Region(seq, states, {});
+    if (const auto seq = As<SeqStmts>(statement)) return Statements(seq, states);
     if (const auto assign = As<AssignStmt>(statement)) {
       for (auto& [last, environment] : states) environment.erase(assign->var_.get());
       return true;
@@ -186,17 +182,18 @@ class Recurrence {
     return static_cast<bool>(As<EvalStmt>(statement));
   }
 
-  bool Region(const StmtPtr& body, States& states, const std::vector<VarPtr>& results, bool root = false) {
+  bool Region(const ControlFlowBodyPtr& body, States& states, const std::vector<VarPtr>& results) {
+    return Statements(body->stmts_, states) && Charge(body->yield_values_.size()) &&
+           BindResults(states, results, body->yield_values_);
+  }
+
+  bool Statements(const StmtPtr& body, States& states, bool root = false) {
     if (!Charge(1)) return false;
     const auto seq = As<SeqStmts>(body);
     const size_t length = seq ? seq->stmts_.size() : 1;
     for (size_t i = 0; i < length; ++i) {
       if (!Charge(1)) return false;
       const auto& stmt = seq ? seq->stmts_[i] : body;
-      if (const auto yield = As<YieldStmt>(stmt)) {
-        return !root && i + 1 == length && Charge(yield->value_.size()) &&
-               BindResults(states, results, yield->value_);
-      }
       if (As<ReturnStmt>(stmt)) return root && i + 1 == length;
       const auto record = pairs_.find(stmt.get());
       if (record != pairs_.end()) {
@@ -212,7 +209,7 @@ class Recurrence {
         return false;
       }
     }
-    return results.empty();
+    return true;
   }
 };
 

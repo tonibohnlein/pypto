@@ -35,10 +35,16 @@ def point_chain(shape, *, disjoint=False, extra_reader=False, start=0, stop=4, s
         return ir.EvalStmt(ir.Call(ir.get_op(op), list(args), ir.VoidType(), span), span)
 
     def sequence(*statements):
-        return ir.SeqStmts([*statements, ir.YieldStmt([], span)], span)
+        return ir.ControlFlowBody(list(statements), [], span)
 
     def guard(left, right, *statements):
-        return ir.IfStmt(ir.Lt(left, right, ir.DataType.BOOL, span), sequence(*statements), None, [], span)
+        return ir.IfStmt(
+            ir.Lt(left, right, ir.DataType.BOOL, span),
+            sequence(*statements),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
 
     def read(name):
         scalar = ir.Var(name, ir.ScalarType(integer), span)
@@ -262,6 +268,19 @@ def test_structured_chain_peels_only_bounded_contiguous_tails(shape, start, stop
     text = ir.python_print(bound)
     assert ("sync_tail_iv_" in text) == peeled
     assert ("sync_history_" in text) == (shape == "holey_lookup")
+    if shape == "data_guarded_lookup":
+        # Both terminal pipes feed the next lookup. The second predecessor
+        # dispatch is a single IfStmt inside the first dispatch's else region.
+        assert any(
+            isinstance(branch, ir.IfStmt)
+            and isinstance(branch.condition, ir.Eq)
+            and len(arm := branch.else_body.stmts.stmts) == 1
+            and isinstance(arm[0], ir.IfStmt)
+            and isinstance(arm[0].condition, ir.Eq)
+            and arm[0].condition.left.same_as(branch.condition.left)
+            for branch in statements(reference.body)
+        )
+        assert "sync_active_end_" in text
 
     payload_names = {ir.get_op(name).name for name in ("buffer.load", "buffer.read", "buffer.store")}
 
@@ -397,25 +416,23 @@ def test_serialized_structured_chain_rechecks_consumption_after_history_is_damag
         changed = 0
 
         def visit_for_stmt(self, loop):
-            *body, terminal = loop.body.stmts
+            body = loop.body.stmts.stmts
             # The preceding pipe is either S or MTE3, so one branch decides
             # which pair to execute at the first load of each visit.
-            assert isinstance(body[0], ir.IfStmt) and body[0].else_body is not None
-            assert isinstance(terminal, ir.YieldStmt)
-            *original_results, history = terminal.value
+            assert isinstance(body[0], ir.IfStmt) and body[0].has_else()
+            *original_results, history = loop.body.yield_values
             assert isinstance(history, ir.ConstInt) and history.value == int(ir.PipeType.MTE3)
             # Pretend that the previous visit ended on S. This suppresses the
             # true MTE3 -> MTE2 relay between consecutive row transfers.
-            wrong = ir.ConstInt(int(ir.PipeType.S), ir.DataType.INDEX, terminal.span)
+            wrong = ir.ConstInt(int(ir.PipeType.S), ir.DataType.INDEX, loop.body.yield_span)
             self.changed += 1
-            body.append(ir.YieldStmt([*original_results, wrong], terminal.span))
             return ir.ForStmt(
                 loop.loop_var,
                 loop.start,
                 loop.stop,
                 loop.step,
                 loop.iter_args,
-                ir.SeqStmts(body, loop.span),
+                loop.body.with_yield_values([*original_results, wrong]),
                 loop.return_vars,
                 loop.span,
             )

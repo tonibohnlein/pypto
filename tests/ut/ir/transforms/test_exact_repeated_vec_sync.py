@@ -37,7 +37,7 @@ def repeated_worker(*, overlap=False, changing_mode=False, busy_relay=False, scr
         return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), span), span)
 
     def body(*items):
-        return ir.SeqStmts([*items, ir.YieldStmt([], span)], span)
+        return ir.ControlFlowBody(list(items), [], span)
 
     gm = ir.Var("gm", ir.TensorType([128, 24], fp32), span)
     limit, first, second, mode, block, work, alias, row = [
@@ -76,9 +76,7 @@ def repeated_worker(*, overlap=False, changing_mode=False, busy_relay=False, scr
             )
         )
     if scratch_collision:
-        column_type = ir.BufferType(
-            [8, 1], fp32, ir.MemorySpace.Vec, blayout=ir.TileLayout.col_major
-        )
+        column_type = ir.BufferType([8, 1], fp32, ir.MemorySpace.Vec, blayout=ir.TileLayout.col_major)
         scratch_type = ir.BufferType([1, 64], fp32, ir.MemorySpace.Vec)
         column, alloc_column = placed_tile("column", column_type, 1024, span)
         scratch, alloc_scratch = placed_tile("scratch", scratch_type, 0, span)
@@ -232,13 +230,20 @@ def test_exact_binding_refuses_a_relay_with_independent_outstanding_work_on_both
     assert attempt["stage"] == "physical binding", report["attempts"]
     assert "exact captured completion frontier" in attempt["reason"]
 
+
 @pytest.mark.parametrize("edit", ["extra_wait", "swap_tokens"])
 def test_staged_repeated_plan_refuses_changed_skipped_token_transport(edit):
     class ChangeSkippedArm(ir.IRMutator):
         def visit_for_stmt(self, loop):
             return ir.ForStmt(
-                loop.loop_var, loop.start, loop.stop, loop.step, loop.iter_args,
-                self.rewrite(loop.body), loop.return_vars, loop.span,
+                loop.loop_var,
+                loop.start,
+                loop.stop,
+                loop.step,
+                loop.iter_args,
+                loop.body.with_stmts(self.rewrite(loop.body.stmts)),
+                loop.return_vars,
+                loop.span,
             )
 
         def rewrite(self, statement):
@@ -248,35 +253,38 @@ def test_staged_repeated_plan_refuses_changed_skipped_token_transport(edit):
                 return statement
             if not isinstance(statement.condition, ir.Or):
                 return ir.IfStmt(
-                    statement.condition, self.rewrite(statement.then_body), statement.else_body,
-                    statement.return_vars, statement.span,
+                    statement.condition,
+                    statement.then_body.with_stmts(self.rewrite(statement.then_body.stmts)),
+                    statement.else_body,
+                    statement.return_vars,
+                    statement.span,
                 )
             branch = statement
             span = branch.span
             inactive = branch.else_body
-            assert isinstance(inactive, ir.YieldStmt)
+            assert not inactive.stmts.stmts and inactive.yield_values
             if edit == "extra_wait":
                 pipe = ir.PipeType.V
                 completed = ir.Call(
                     ir.get_op("sync.completed"), [], {"pipe": int(pipe)}, ir.SyncTokenType(pipe), span
                 )
                 wait = ir.EvalStmt(
-                    ir.Call(ir.get_op("sync.wait"), [completed], {"dst_pipe": int(pipe)}, ir.VoidType(), span),
+                    ir.Call(
+                        ir.get_op("sync.wait"), [completed], {"dst_pipe": int(pipe)}, ir.VoidType(), span
+                    ),
                     span,
                 )
-                alternate = ir.SeqStmts([wait, inactive], span)
+                alternate = inactive.append_stmt(wait)
             else:
-                tokens = list(inactive.value)
+                tokens = list(inactive.yield_values)
                 a, b = next(
                     (i, j)
                     for i, x in enumerate(tokens)
                     for j, y in enumerate(tokens)
-                    if i < j
-                    and x.type.pipe == y.type.pipe == ir.PipeType.MTE3
-                    and x.name_hint != y.name_hint
+                    if i < j and x.type.pipe == y.type.pipe == ir.PipeType.MTE3 and x.name_hint != y.name_hint
                 )
                 tokens[a], tokens[b] = tokens[b], tokens[a]
-                alternate = ir.YieldStmt(tokens, span)
+                alternate = inactive.with_yield_values(tokens)
             return ir.IfStmt(branch.condition, branch.then_body, alternate, branch.return_vars, span)
 
     program = repeated_worker()
@@ -291,6 +299,8 @@ def test_staged_repeated_plan_refuses_changed_skipped_token_transport(edit):
             staged.name,
             staged.span,
         )
-        failure = "original repeated mask region" if edit == "extra_wait" else "preserve each incoming loop token"
+        failure = (
+            "original repeated mask region" if edit == "extra_wait" else "preserve each incoming loop token"
+        )
         with pytest.raises(ValueError, match=failure):
             passes.lower_sync()(revised)

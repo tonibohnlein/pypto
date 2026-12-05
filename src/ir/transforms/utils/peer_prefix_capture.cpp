@@ -28,6 +28,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
@@ -185,7 +186,7 @@ class Nominate {
     std::optional<Event> event;
     bool author_wait = false;
     size_t publication_prefix_size = 0;
-    const auto body = transform_utils::FlattenToStmts(branch->then_body_);
+    const auto& body = branch->then_body_->stmts_->stmts_;
     for (size_t i = 0; i < body.size(); ++i) {
       const auto& statement = body[i];
       if (const auto imported = Imported(statement); imported && imported->pipe) {
@@ -198,8 +199,8 @@ class Nominate {
       }
 
       if (const auto guarded = As<IfStmt>(statement);
-          guarded && !guarded->else_body_ && guarded->return_vars_.empty()) {
-        const auto guarded_body = transform_utils::FlattenToStmts(guarded->then_body_);
+          guarded && !guarded->HasElse() && guarded->return_vars_.empty()) {
+        const auto& guarded_body = guarded->then_body_->stmts_->stmts_;
         if (guarded_body.size() != 2) {
           break;
         }
@@ -237,10 +238,7 @@ class Nominate {
 
   std::optional<Suffix> TrailingSource(const Cuts& statements, const Event& moving) const {
     Suffix suffix;
-    size_t begin = statements.size();
-    if (begin && As<YieldStmt>(statements.back())) {
-      --begin;
-    }
+    const size_t begin = statements.size();
     for (size_t i = begin; i > 0; --i) {
       const auto& statement = statements[i - 1];
       if (!Crossable(statement, moving)) {
@@ -299,16 +297,15 @@ class Nominate {
   }
 
   void Sibling(const IfStmtPtr& from, const IfStmtPtr& to, const Cuts& between) {
-    if (!from->else_body_ || !ComparisonReady(to->condition_, ready_)) {
+    if (!from->HasElse() || !ComparisonReady(to->condition_, ready_)) {
       return;
     }
     const auto receiver = LeadingReceiver(to);
     if (!receiver || receiver->steady_guard || !EntryTransparent(*receiver)) {
       return;
     }
-    const auto then_tail = TrailingSource(transform_utils::FlattenToStmts(from->then_body_), receiver->event);
-    const auto else_tail =
-        TrailingSource(transform_utils::FlattenToStmts(*from->else_body_), receiver->event);
+    const auto then_tail = TrailingSource(from->then_body_->stmts_->stmts_, receiver->event);
+    const auto else_tail = TrailingSource(from->else_body_->stmts_->stmts_, receiver->event);
     if (then_tail && else_tail) {
       Receiver joined = *receiver;
       joined.prefix.insert(joined.prefix.end(), between.begin(), between.end());
@@ -379,9 +376,9 @@ class Nominate {
             Sibling(branch, sibling, between);
           }
         }
-        Visit(branch->then_body_);
-        if (branch->else_body_) {
-          Visit(*branch->else_body_);
+        Visit(branch->then_body_->stmts_);
+        if (branch->HasElse()) {
+          Visit(branch->else_body_->stmts_);
         }
         for (const auto& result : branch->return_vars_) {
           Bind(result, bindings);
@@ -392,7 +389,7 @@ class Nominate {
         for (const auto& item : loop->iter_args_) {
           Bind(item, local);
         }
-        const auto nested = transform_utils::FlattenToStmts(loop->body_);
+        const auto& nested = loop->body_->stmts_->stmts_;
         Latch(loop, nested);
         VisitSeq(nested);
         for (const auto* variable : local) {
@@ -434,9 +431,7 @@ class Rewrite final : public SyncStatementMutator {
       for (const auto& anchor : move.anchors) {
         const auto& span = move.publication->span_;
         auto publication = std::make_shared<EvalStmt>(As<EvalStmt>(move.publication)->expr_, span);
-        auto body = SeqStmts::Flatten({publication}, span);
-        auto guarded =
-            std::make_shared<IfStmt>(move.guard, std::move(body), std::nullopt, std::vector<VarPtr>{}, span);
+        auto guarded = MakeResultlessIf(move.guard, publication, std::nullopt, span);
         inserted_.emplace(anchor.get(), SeqStmts::Flatten({guarded, anchor}, span));
       }
     }
@@ -659,18 +654,18 @@ class EventCuts final : public IRVisitor {
  protected:
   void VisitStmt_(const IfStmtPtr& branch) override {
     scopes_[scope_].anchors.emplace_back(Control::Then, nullptr);
-    VisitScope(branch->then_body_, Control::Then, branch->condition_);
-    if (branch->else_body_) {
-      VisitScope(*branch->else_body_, Control::Else, branch->condition_);
+    VisitScope(branch->then_body_->stmts_, Control::Then, branch->condition_);
+    if (branch->HasElse()) {
+      VisitScope(branch->else_body_->stmts_, Control::Else, branch->condition_);
     }
   }
   void VisitStmt_(const ForStmtPtr& loop) override {
     scopes_[scope_].anchors.emplace_back(Control::For, nullptr);
-    VisitScope(loop->body_, Control::For, loop->loop_var_);
+    VisitScope(loop->body_->stmts_, Control::For, loop->loop_var_);
   }
   void VisitStmt_(const WhileStmtPtr& loop) override {
     scopes_[scope_].anchors.emplace_back(Control::While, nullptr);
-    VisitScope(loop->body_, Control::While, loop->condition_);
+    VisitScope(loop->body_->stmts_, Control::While, loop->condition_);
   }
 
  private:

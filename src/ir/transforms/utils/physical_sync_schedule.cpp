@@ -92,7 +92,7 @@ class CutDomains : public IRVisitor {
     const bool inserted = scope_.ready.insert(loop->loop_var_.get()).second;
     auto* saved_loop = enclosing_loop_;
     enclosing_loop_ = loop.get();
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     enclosing_loop_ = saved_loop;
     if (inserted) scope_.ready.erase(loop->loop_var_.get());
     uniform_variables_ = std::move(saved_variables);
@@ -109,16 +109,16 @@ class CutDomains : public IRVisitor {
     };
     ++conditional_depth_;
     if (found == branches_.end()) {
-      VisitStmt(branch->then_body_);
-      if (branch->else_body_) {
-        VisitStmt(*branch->else_body_);
+      VisitControlFlowBody(branch->then_body_);
+      if (branch->HasElse()) {
+        VisitControlFlowBody(branch->else_body_);
       }
     } else {
       // The importer proved these whole cases select a specific original
       // arm. Coordinates without such a proof remain possible in both arms.
-      visit(branch->then_body_, found->second.then_arm);
-      if (branch->else_body_) {
-        visit(*branch->else_body_, found->second.else_arm);
+      visit(branch->then_body_->stmts_, found->second.then_arm);
+      if (branch->HasElse()) {
+        visit(branch->else_body_->stmts_, found->second.else_arm);
       }
     }
     --conditional_depth_;
@@ -390,11 +390,6 @@ class AssignedRegionSchedule {
 const Call* SingletonCall(StmtPtr body) {
   while (auto seq = As<SeqStmts>(body)) {
     size_t end = seq->stmts_.size();
-    if (end > 0) {
-      if (const auto yield = As<YieldStmt>(seq->stmts_[end - 1]); yield && yield->value_.empty()) {
-        --end;
-      }
-    }
     if (end == 0) return nullptr;
     for (size_t i = 0; i + 1 < end; ++i) {
       const auto assign = As<AssignStmt>(seq->stmts_[i]);
@@ -432,7 +427,6 @@ bool IsScalarCoordinate(const ExprPtr& expression, size_t& remaining) {
 // payloads. Their cloned names continue to be defined at the original cut.
 class RegularBody {
   const std::map<const Call*, const Call*>& admitted_;
-  bool yielded_ = false;
   const bool allow_coordinates_;
 
  public:
@@ -440,18 +434,13 @@ class RegularBody {
   std::vector<const Call*> payloads;
   RegularBody(const std::map<const Call*, const Call*>& admitted, bool allow_coordinates)
       : admitted_(admitted), allow_coordinates_(allow_coordinates) {}
+  void Visit(const ControlFlowBodyPtr& region) {
+    valid &= region->yield_values_.empty();
+    Visit(region->stmts_);
+  }
   void Visit(const StmtPtr& body) {
     if (auto seq = As<SeqStmts>(body)) {
       for (const auto& s : seq->stmts_) Visit(s);
-      return;
-    }
-    if (yielded_) {
-      valid = false;
-      return;
-    }
-    if (auto yield = As<YieldStmt>(body)) {
-      valid &= yield->value_.empty();
-      yielded_ = true;
       return;
     }
     if (auto assign = As<AssignStmt>(body)) {
@@ -462,8 +451,9 @@ class RegularBody {
       return;
     }
     if (auto branch = As<IfStmt>(body)) {
-      auto a = admitted_.find(SingletonCall(branch->then_body_));
-      auto b = branch->else_body_ ? admitted_.find(SingletonCall(*branch->else_body_)) : admitted_.end();
+      auto a = admitted_.find(SingletonCall(branch->then_body_->stmts_));
+      auto b =
+          branch->HasElse() ? admitted_.find(SingletonCall(branch->else_body_->stmts_)) : admitted_.end();
       if (!branch->return_vars_.empty() || a == admitted_.end() || b == admitted_.end() ||
           a->second != b->second) {
         valid = false;
@@ -1045,34 +1035,28 @@ CutInventory LowerScheduleCuts(const AssignedRegionSchedule& schedule, const Cut
 class BoundaryInput {
   const CutInventory& inventory_;
   PhysicalSyncRealization& work_;
-  bool yielded_ = false;
 
  public:
   bool valid = true;
   std::vector<const PhysicalCuts*> cuts;
   BoundaryInput(const CutInventory& inventory, PhysicalSyncRealization& work)
       : inventory_(inventory), work_(work) {}
+  void Visit(const ControlFlowBodyPtr& region) {
+    valid &= region->yield_values_.empty();
+    Visit(region->stmts_);
+  }
   void Visit(const StmtPtr& stmt) {
     ++work_.schedule_body_visits;
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& child : seq->stmts_) Visit(child);
       return;
     }
-    if (yielded_) {
-      valid = false;
-      return;
-    }
-    if (auto yield = As<YieldStmt>(stmt)) {
-      valid &= yield->value_.empty();
-      yielded_ = true;
-      return;
-    }
     const auto call = SingletonCall(stmt);
     auto found = inventory_.find(call);
     if (auto branch = As<IfStmt>(stmt)) {
-      found = inventory_.find(SingletonCall(branch->then_body_));
+      found = inventory_.find(SingletonCall(branch->then_body_->stmts_));
       const auto other =
-          branch->else_body_ ? inventory_.find(SingletonCall(*branch->else_body_)) : inventory_.end();
+          branch->HasElse() ? inventory_.find(SingletonCall(branch->else_body_->stmts_)) : inventory_.end();
       if (!branch->return_vars_.empty() || found == inventory_.end() || other == inventory_.end() ||
           found->second != other->second) {
         valid = false;
@@ -1692,9 +1676,9 @@ class CommandSeams {
         IRVisitor::VisitStmt_(loop);
       }
       void VisitStmt_(const IfStmtPtr& branch) override {
-        const auto first = owner_.cuts_.find(SingletonCall(branch->then_body_));
-        const auto second =
-            branch->else_body_ ? owner_.cuts_.find(SingletonCall(*branch->else_body_)) : owner_.cuts_.end();
+        const auto first = owner_.cuts_.find(SingletonCall(branch->then_body_->stmts_));
+        const auto second = branch->HasElse() ? owner_.cuts_.find(SingletonCall(branch->else_body_->stmts_))
+                                              : owner_.cuts_.end();
         if (branch->return_vars_.empty() && first != owner_.cuts_.end() && second != owner_.cuts_.end() &&
             first->second == second->second) {
           // Initialization/accumulation alternatives are one wrapped payload
@@ -1746,7 +1730,7 @@ class CommandSeams {
       pending_ = nullptr;
       auto* previous = boundary_;
       boundary_ = plan;
-      Visit(loop->body_);
+      Visit(loop->body_->stmts_);
       boundary_ = previous;
       pending_ = plan ? &plan->exit : nullptr;
       return;
@@ -1757,8 +1741,9 @@ class CommandSeams {
     auto found = cuts_.find(assignment ? As<Call>(assignment->value_).get() : SingletonCall(stmt));
     const auto branch = As<IfStmt>(stmt);
     if (branch) {
-      found = cuts_.find(SingletonCall(branch->then_body_));
-      const auto other = branch->else_body_ ? cuts_.find(SingletonCall(*branch->else_body_)) : cuts_.end();
+      found = cuts_.find(SingletonCall(branch->then_body_->stmts_));
+      const auto other =
+          branch->HasElse() ? cuts_.find(SingletonCall(branch->else_body_->stmts_)) : cuts_.end();
       if (!branch->return_vars_.empty() || found == cuts_.end() || other == cuts_.end() ||
           found->second != other->second)
         found = cuts_.end();
@@ -1773,9 +1758,9 @@ class CommandSeams {
     }
     pending_ = nullptr;
     if (branch) {
-      Visit(branch->then_body_);
+      Visit(branch->then_body_->stmts_);
       pending_ = nullptr;
-      if (branch->else_body_) Visit(*branch->else_body_);
+      if (branch->HasElse()) Visit(branch->else_body_->stmts_);
       pending_ = nullptr;
     }
   }
@@ -2185,7 +2170,7 @@ CandidateSchedule PrepareCandidate(const RegularLoopSchedule& loop, unsigned mod
                    : CopyScheduleCuts(cuts);
       }
       if (policy.boundary_motion) PrepareBoundaryMotion(loop, phase, assigned.arena, candidate.work);
-      for (auto& cuts : phase.visits) CommandSeams(cuts, candidate.work).Run(loop.loop->body_);
+      for (auto& cuts : phase.visits) CommandSeams(cuts, candidate.work).Run(loop.loop->body_->stmts_);
       auto finalize = [&](ControlForest& forest) {
         if (!forest.empty()) forest = ShareCommandGuards(forest, candidate.work, false, true);
       };
@@ -2453,7 +2438,7 @@ PreparedLoops PlanLoopSchedules(const AssignedRegionSchedule& assigned, const Cu
     const auto label = loop.loop->loop_var_->name_hint_ + "#" + std::to_string(ordinal);
     ScheduleTreeSize original, body;
     original.VisitStmt(loop.loop);
-    body.VisitStmt(loop.loop->body_);
+    body.VisitStmt(loop.loop->body_->stmts_);
     work.schedule_inspected_descriptors += original.statements + body.statements;
     work.schedule_inspected_expressions += original.inspected_expressions + body.inspected_expressions;
     const auto unproved_size = [&]() {
@@ -2731,7 +2716,7 @@ class SelectedCutPhases : public IRVisitor {
     auto found = boundaries_.find(loop.get());
     boundary_ = found == boundaries_.end() ? nullptr : &found->second;
     if (boundary_) Factor(boundary_->entry);
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     if (boundary_) Factor(boundary_->exit);
     boundary_ = outer;
   }

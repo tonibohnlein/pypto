@@ -712,8 +712,9 @@ FunctionPtr ProcessNoSplitDualAivFunction(const FunctionPtr& func) {
 
   ExprReplacementMap lane1_replacements;
   auto lane1_stmts = BuildNoSplitLane1ReplayStmts(hoisted_prefix.branch_stmts, lane1_replacements);
-  auto lane1_body =
-      loop_repair::MakeBody(dce::EliminateDeadCode(lane1_stmts, CanRemoveUnusedEmptyReplayTile), func->span_);
+  ControlFlowBodyPtr lane1_body =
+      std::make_shared<ControlFlowBody>(dce::EliminateDeadCode(lane1_stmts, CanRemoveUnusedEmptyReplayTile),
+                                        std::vector<ExprPtr>{}, func->span_);
   auto [lane1_cloned_body, lane1_clone_map_unused] = DeepClone(lane1_body);
   (void)lane1_clone_map_unused;
   lane1_body = lane1_cloned_body;

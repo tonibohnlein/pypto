@@ -247,8 +247,7 @@ def test_oracle_rejects_wrong_wait_id():
 def test_textually_matched_reuse_still_needs_causal_order():
     class Interleave(ir.IRMutator):
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            stmts = list(op.body.stmts)
+            stmts = list(op.body.stmts.stmts)
             # load A, copy A, load B, copy B: flag uses alternate textually,
             # but MTE1's first WAIT does not reach MTE2's second publication.
             stmts[:4] = [stmts[0], stmts[2], stmts[1], stmts[3]]
@@ -258,7 +257,7 @@ def test_textually_matched_reuse_still_needs_causal_order():
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(stmts, op.span),
+                op.body.with_stmts(stmts),
                 op.return_vars,
                 op.span,
             )
@@ -374,8 +373,7 @@ def test_matrix_chain_interference_and_aliases(kind):
 
     class Change(ir.IRMutator):
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            stmts = list(op.body.stmts)
+            stmts = list(op.body.stmts.stmts)
             second = stmts[9]
             assert isinstance(second, ir.EvalStmt) and isinstance(second.expr, ir.Call)
             args = list(second.expr.args)
@@ -392,7 +390,9 @@ def test_matrix_chain_interference_and_aliases(kind):
                     ir.get_op("buffer.store"), [acc, tup([0, 0]), tup([32, 80]), output], ir.VoidType(), span
                 )
                 stmts.insert(5, ir.EvalStmt(store, span))
-            return ir.ForStmt(op.loop_var, op.start, op.stop, op.step, [], ir.SeqStmts(stmts, span), [], span)
+            return ir.ForStmt(
+                op.loop_var, op.start, op.stop, op.step, [], op.body.with_stmts(stmts), [], span
+            )
 
     function = Change().visit_function(original)
     if kind in {"physical_alias", "other_accumulator"}:
@@ -435,8 +435,8 @@ def test_accumulator_protection_crosses_composed_regions(count):
 
     class ContinueAccumulation(ir.IRMutator):
         def visit_if_stmt(self, op):
-            assert op.else_body is not None
-            return op.else_body
+            assert op.has_else()
+            return op.else_body.stmts
 
     stmts = list(original.body.stmts)
     loops = [i for i, s in enumerate(stmts) if isinstance(s, ir.ForStmt)]
@@ -464,18 +464,21 @@ def test_nonleading_conditional_initializer_stays_conservative():
 
     class LaterInitialization(ir.IRMutator):
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            stmts = list(op.body.stmts)
+            stmts = list(op.body.stmts.stmts)
             later = stmts[9]
             assert isinstance(later, ir.EvalStmt) and isinstance(later.expr, ir.Call)
             init = ir.EvalStmt(
                 ir.Call(ir.get_op("buffer.matmul"), later.expr.args, ir.VoidType(), op.span), op.span
             )
             stmts[9] = ir.IfStmt(
-                ir.Eq(op.loop_var, op.start, ir.DataType.BOOL, op.span), init, later, [], op.span
+                ir.Eq(op.loop_var, op.start, ir.DataType.BOOL, op.span),
+                ir.ControlFlowBody([init], [], op.span),
+                ir.ControlFlowBody([later], [], op.span),
+                [],
+                op.span,
             )
             return ir.ForStmt(
-                op.loop_var, op.start, op.stop, op.step, [], ir.SeqStmts(stmts, op.span), [], op.span
+                op.loop_var, op.start, op.stop, op.step, [], op.body.with_stmts(stmts), [], op.span
             )
 
     function = LaterInitialization().visit_function(original)

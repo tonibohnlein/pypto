@@ -19,7 +19,9 @@ from .test_compact_sync_analysis import placed_tile
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def scan_program(*, payload_inside_scan=False, narrow_overflow=False, partial_transfer=False, gm_unordered=False):
+def scan_program(
+    *, payload_inside_scan=False, narrow_overflow=False, partial_transfer=False, gm_unordered=False
+):
     span = ir.Span.unknown()
     index, i32, i8, fp32, boolean = (
         ir.DataType.INDEX,
@@ -38,8 +40,8 @@ def scan_program(*, payload_inside_scan=False, narrow_overflow=False, partial_tr
     def seq(*items):
         return ir.SeqStmts(list(items), span)
 
-    def result(*values):
-        return ir.YieldStmt(list(values), span)
+    def region(*stmts, values=()):
+        return ir.ControlFlowBody(list(stmts), list(values), span)
 
     def op(name, *args):
         return ir.EvalStmt(ir.Call(ir.get_op(name), list(args), ir.VoidType(), span), span)
@@ -76,10 +78,10 @@ def scan_program(*, payload_inside_scan=False, narrow_overflow=False, partial_tr
         prefix.append(ir.AssignStmt(wrapped, ir.Add(int_(127, i8), int_(1, i8), i8, span), span))
         condition = ir.Eq(wrapped, int_(-128, i8), boolean, span)
         payload_inside_scan = True
-    set_choice = result(ir.Cast(offset, i32, span))
+    set_choice = region(values=[ir.Cast(offset, i32, span)])
     if payload_inside_scan:
-        set_choice = seq(op("buffer.full", int_(0, i32), dst), set_choice)
-    body = seq(
+        set_choice = set_choice.append_stmt(op("buffer.full", int_(0, i32), dst))
+    body = region(
         ir.AssignStmt(offset, ir.Sub(int_(95), iteration, index, span), span),
         ir.AssignStmt(
             value,
@@ -87,14 +89,14 @@ def scan_program(*, payload_inside_scan=False, narrow_overflow=False, partial_tr
             span,
         ),
         *prefix,
-        ir.IfStmt(condition, set_choice, result(choice), [update], span),
-        result(update),
+        ir.IfStmt(condition, set_choice, region(values=[choice]), [update], span),
+        values=[update],
     )
     scan = ir.ForStmt(iteration, int_(0), int_(96), int_(1), [choice], body, [selected], span)
     selected_arm = ir.IfStmt(
         ir.Eq(selected, int_(95, i32), boolean, span),
-        seq(op("buffer.full", int_(0, i32), dst), result()),
-        seq(op("buffer.full", int_(1, i32), dst), result()),
+        region(op("buffer.full", int_(0, i32), dst)),
+        region(op("buffer.full", int_(1, i32), dst)),
         [],
         span,
     )
@@ -146,15 +148,18 @@ def test_long_static_scan_keeps_scalar_choices_and_unconditional_may_alias_order
     (scan,) = [s for s in statements(body) if isinstance(s, ir.ForStmt)]
     # Initial waits execute outside the fixed scan. The remaining condition
     # selects the original scalar value without affecting payload traffic.
-    assert sum(isinstance(s, ir.IfStmt) for s in statements(scan.body)) == 1
+    assert sum(isinstance(s, ir.IfStmt) for s in statements(scan.body.stmts)) == 1
     reads = [
-        s for s in statements(body)
+        s
+        for s in statements(body)
         if isinstance(s, ir.AssignStmt) and isinstance(s.value, ir.Call) and s.value.op.name == "buffer.read"
     ]
     assert len(reads) == 1
 
 
-@pytest.mark.parametrize("variant", ["payload_inside_scan", "narrow_overflow", "partial_transfer", "gm_unordered"])
+@pytest.mark.parametrize(
+    "variant", ["payload_inside_scan", "narrow_overflow", "partial_transfer", "gm_unordered"]
+)
 def test_finite_scan_refuses_unproved_native_shape_or_dynamic_payload_selection(variant):
     with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
         report = testing.audit_ordinary_sync(scan_program(**{variant: True}), "scan")

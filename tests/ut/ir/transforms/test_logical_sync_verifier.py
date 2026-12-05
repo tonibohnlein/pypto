@@ -201,7 +201,13 @@ def test_record_requires_its_own_assignment(placement):
         value = ir.MakeTuple([record], SPAN)
         body = ir.AssignStmt(ir.Var("pair", value.type, SPAN), value, SPAN)
     else:
-        body = ir.IfStmt(ir.ConstBool(True, SPAN), ir.YieldStmt([record], SPAN), None, [], SPAN)
+        body = ir.IfStmt(
+            ir.ConstBool(True, SPAN),
+            ir.ControlFlowBody([], [record], SPAN),
+            ir.ControlFlowBody([], [record], SPAN),
+            [_token()],
+            SPAN,
+        )
     _assert_error(_program(body), "own AssignStmt")
 
 
@@ -270,7 +276,13 @@ def test_token_use_before_definition_and_multiple_definitions_are_rejected():
 
 def test_branch_local_token_cannot_leak_without_explicit_result():
     ready = _token()
-    branch = ir.IfStmt(ir.ConstBool(True, SPAN), _record(ready), None, [], SPAN)
+    branch = ir.IfStmt(
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody([_record(ready)], [], SPAN),
+        ir.ControlFlowBody(SPAN),
+        [],
+        SPAN,
+    )
     _assert_error(_program(_seq(branch, _wait(ready))), "same lexical scope")
 
 
@@ -278,8 +290,8 @@ def test_explicit_branch_result_is_valid_and_preserves_source_type():
     first, second, result = _token("first"), _token("second"), _token("result")
     branch = ir.IfStmt(
         ir.ConstBool(True, SPAN),
-        _seq(_record(first), ir.YieldStmt([first], SPAN)),
-        _seq(ir.AssignStmt(second, sync.completed(ir.PipeType.MTE2), SPAN), ir.YieldStmt([second], SPAN)),
+        ir.ControlFlowBody([_record(first)], [first], SPAN),
+        ir.ControlFlowBody([ir.AssignStmt(second, sync.completed(ir.PipeType.MTE2), SPAN)], [second], SPAN),
         [result],
         SPAN,
     )
@@ -293,18 +305,19 @@ def test_explicit_branch_result_is_valid_and_preserves_source_type():
 @pytest.mark.parametrize("missing", ["else", "yield", "count", "source"])
 def test_token_branch_result_requires_matching_terminal_yields(missing):
     ready, result = _token(), _token("result")
-    then = _seq(_record(ready), ir.YieldStmt([ready], SPAN))
+    then = ir.ControlFlowBody([_record(ready)], [ready], SPAN)
     other = _token("other", ir.PipeType.V if missing == "source" else ir.PipeType.MTE2)
-    otherwise = _seq(_record(other), ir.YieldStmt([] if missing == "count" else [other], SPAN))
-    if missing == "yield":
-        otherwise = _record(other)
-    branch = ir.IfStmt(
-        ir.ConstBool(True, SPAN), then, None if missing == "else" else otherwise, [result], SPAN
+    otherwise = ir.ControlFlowBody(
+        [] if missing == "else" else [_record(other)],
+        [other, other] if missing == "count" else [other] if missing == "source" else [],
+        SPAN,
     )
-    _assert_error(
-        _program(branch),
-        "mismatch" if missing in ("count", "source") else "yield" if missing == "else" else "YieldStmt",
-    )
+    if missing != "source":
+        with pytest.raises(ValueError, match="yield counts"):
+            ir.IfStmt(ir.ConstBool(True, SPAN), then, otherwise, [result], SPAN)
+        return
+    branch = ir.IfStmt(ir.ConstBool(True, SPAN), then, otherwise, [result], SPAN)
+    _assert_error(_program(branch), "mismatch")
 
 
 @pytest.mark.parametrize("kind", ["for", "while"])
@@ -312,7 +325,7 @@ def test_loop_token_carry_has_explicit_lexical_lifetime(kind):
     initial, result = _token("initial"), _token("result")
     carried = ir.IterArg("carried", initial.type, initial, SPAN)
     fresh = _token("fresh")
-    body = _seq(_wait(carried), _record(fresh), ir.YieldStmt([fresh], SPAN))
+    body = ir.ControlFlowBody([_wait(carried), _record(fresh)], [fresh], SPAN)
     loop = (
         ir.ForStmt(
             ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN),
@@ -336,7 +349,9 @@ def test_loop_declared_source_cannot_relabel_its_initial_token():
     initial = _token("initial")
     carried = ir.IterArg("carried", ir.SyncTokenType(ir.PipeType.V), initial, SPAN)
     result = _token("result", ir.PipeType.V)
-    loop = ir.WhileStmt(ir.ConstBool(False, SPAN), [carried], ir.YieldStmt([carried], SPAN), [result], SPAN)
+    loop = ir.WhileStmt(
+        ir.ConstBool(False, SPAN), [carried], ir.ControlFlowBody([], [carried], SPAN), [result], SPAN
+    )
     _assert_error(_program(_seq(_record(initial), loop)), "source-pipeline/type mismatch")
 
 
@@ -359,7 +374,7 @@ def test_token_cannot_be_reinterpreted_as_scalar_data(kind):
         statement = ir.EvalStmt(ir.Cast(ready, DataType.INDEX, SPAN), SPAN)
         message = "cast"
     else:
-        statement = ir.IfStmt(ready, _seq(), None, [], SPAN)
+        statement = ir.IfStmt(ready, ir.ControlFlowBody(SPAN), ir.ControlFlowBody(SPAN), [], SPAN)
         message = "condition"
     _assert_error(_program(_seq(_record(ready), statement)), message)
 
@@ -370,8 +385,8 @@ def test_temporary_nested_tuple_can_cross_an_explicit_branch_result():
     result = ir.Var("result", value.type, SPAN)
     branch = ir.IfStmt(
         ir.ConstBool(True, SPAN),
-        ir.YieldStmt([value], SPAN),
-        ir.YieldStmt([value], SPAN),
+        ir.ControlFlowBody([], [value], SPAN),
+        ir.ControlFlowBody([], [value], SPAN),
         [result],
         SPAN,
     )
@@ -530,7 +545,13 @@ def test_shared_completion_expression_rechecks_each_use_context(form, escape):
     shared = _shared_completion_expression(ready, form)
     use = _use_shared_completion(shared, form)
     if escape == "sibling_branch":
-        body = ir.IfStmt(ir.ConstBool(True, SPAN), _seq(_record(ready), use), use, [], SPAN)
+        body = ir.IfStmt(
+            ir.ConstBool(True, SPAN),
+            ir.ControlFlowBody([_record(ready), use], [], SPAN),
+            ir.ControlFlowBody([use], [], SPAN),
+            [],
+            SPAN,
+        )
         message = "same lexical scope"
     elif escape == "after_loop":
         loop = ir.ForStmt(
@@ -539,7 +560,7 @@ def test_shared_completion_expression_rechecks_each_use_context(form, escape):
             _index(4),
             _index(1),
             [],
-            _seq(_record(ready), use),
+            ir.ControlFlowBody([_record(ready), use], [], SPAN),
             [],
             SPAN,
         )
@@ -654,7 +675,14 @@ def test_for_induction_variable_cannot_manufacture_completion(nested, used):
     # No record, completed value or incoming carry provides this token. Reject
     # the induction type even when unused, before any wait can legitimize it.
     loop = ir.ForStmt(
-        induction, _index(0), _index(4), _index(1), [], _wait(token) if used else _seq(), [], SPAN
+        induction,
+        _index(0),
+        _index(4),
+        _index(1),
+        [],
+        ir.ControlFlowBody([_wait(token)], [], SPAN) if used else ir.ControlFlowBody(SPAN),
+        [],
+        SPAN,
     )
     _assert_error(_program(loop), "induction variable cannot contain SyncToken")
 

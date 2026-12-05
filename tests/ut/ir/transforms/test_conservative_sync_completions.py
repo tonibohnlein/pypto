@@ -169,7 +169,7 @@ def test_loop_carried_scalar_writes_keep_only_cross_pipe_requirements():
         ir.ConstInt(3, index, span),
         ir.ConstInt(1, index, span),
         [],
-        ir.SeqStmts([first, second, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([first, second], [], span),
         [],
         span,
     )
@@ -304,7 +304,9 @@ def branch_completion_fixture(kind):
     if kind == "unrelated":
         arm = harmless
     elif kind == "nested":
-        arm = ir.IfStmt(condition, harmless, None, [], span)
+        arm = ir.IfStmt(
+            condition, ir.ControlFlowBody([harmless], [], span), ir.ControlFlowBody(span), [], span
+        )
     elif kind == "new_write":
         arm = reload()
     elif kind == "new_read":
@@ -320,7 +322,13 @@ def branch_completion_fixture(kind):
         alternate = reload()
     else:
         raise AssertionError(kind)
-    branch = ir.IfStmt(condition, arm, alternate, [], span)
+    branch = ir.IfStmt(
+        condition,
+        ir.ControlFlowBody([arm], [], span),
+        ir.ControlFlowBody([alternate] if alternate is not None else [], [], span),
+        [],
+        span,
+    )
     body = sequence(*prefix, branch, final, *original.body.stmts[-2:])
     return clone(original, body=body), final
 
@@ -388,13 +396,20 @@ def producer_capture_loop(late_reader):
         visits,
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
-                ir.IfStmt(active, load, None, [], span),
-                ir.IfStmt(active, first_reader, fill, [], span),
+                ir.IfStmt(active, ir.ControlFlowBody([load], [], span), ir.ControlFlowBody(span), [], span),
+                ir.IfStmt(
+                    active,
+                    ir.ControlFlowBody([first_reader], [], span),
+                    ir.ControlFlowBody([fill], [], span),
+                    [],
+                    span,
+                ),
                 later,
                 store_y,
             ],
+            [],
             span,
         ),
         [],
@@ -449,7 +464,14 @@ def test_nested_reader_release_preserves_entry_and_aliased_readers(constraint):
 
     def loop(name, stop, *statements):
         return ir.ForStmt(
-            ir.Var(name, index, span), ci(0), stop, ci(1), [], ir.SeqStmts(list(statements), span), [], span
+            ir.Var(name, index, span),
+            ci(0),
+            stop,
+            ci(1),
+            [],
+            ir.ControlFlowBody(list(statements), [], span),
+            [],
+            span,
         )
 
     # The preheader writes x; the inner reader releases x. The later add
@@ -538,13 +560,14 @@ def test_store_release_allows_next_input_load_to_overlap_an_independent_store():
         ci(4),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 payload("buffer.full", ir.ConstFloat(7.0, ir.DataType.FP32, span), z),
                 load,
                 payload("buffer.store", x, offset, valid, out),
                 payload("buffer.store", z, offset, valid, original.params[1]),
             ],
+            [],
             span,
         ),
         [],
@@ -593,8 +616,8 @@ def loop_entry_reader_fixture(revisit_reader=False, *, skip_first=False, precedi
         statements.append(
             ir.IfStmt(
                 ir.Eq(iv, one, ir.DataType.BOOL, span),
-                payload("buffer.abs", alias, alloc_z.var),
-                None,
+                ir.ControlFlowBody([payload("buffer.abs", alias, alloc_z.var)], [], span),
+                ir.ControlFlowBody(span),
                 [],
                 span,
             )
@@ -603,8 +626,14 @@ def loop_entry_reader_fixture(revisit_reader=False, *, skip_first=False, precedi
         definitions = [alloc_x, alloc_z]
     body: ir.Stmt = ir.SeqStmts(statements, span)
     if skip_first:
-        body = ir.IfStmt(ir.Gt(iv, zero, ir.DataType.BOOL, span), body, None, [], span)
-    loop = ir.ForStmt(iv, zero, stop, one, [], body, [], span)
+        body = ir.IfStmt(
+            ir.Gt(iv, zero, ir.DataType.BOOL, span),
+            ir.ControlFlowBody([body], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
+    loop = ir.ForStmt(iv, zero, stop, one, [], ir.ControlFlowBody([body], [], span), [], span)
     prologue: list[ir.Stmt] = list(definitions)
     if preceding_store:
         _, offsets, valid, _ = store.args
@@ -695,7 +724,7 @@ def _parent_capture_fixture(kind: str) -> ir.Function:
         count if kind == "empty" else ci(3),
         ci(1),
         [],
-        ir.SeqStmts([child_load, child_store, *tail, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([child_load, child_store, *tail], [], span),
         [],
         span,
     )
@@ -706,14 +735,16 @@ def _parent_capture_fixture(kind: str) -> ir.Function:
         definitions.append(ir.AssignStmt(fill_target, alloc_x.value, span))
     fill = payload("buffer.full", ir.ConstFloat(0.0, ir.DataType.FP32, span), fill_target)
     active = ir.Ne(group, ci(1), ir.DataType.BOOL, span)
-    work = ir.IfStmt(active, ir.SeqStmts([read_x, fill, child], span), None, [], span)
+    work = ir.IfStmt(
+        active, ir.ControlFlowBody([read_x, fill, child], [], span), ir.ControlFlowBody(span), [], span
+    )
     outer = ir.ForStmt(
         group,
         ci(0),
         ci(3),
         ci(1),
         [],
-        ir.SeqStmts([work, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([work], [], span),
         [],
         span,
     )
@@ -822,7 +853,7 @@ def _fanout_reader_fixture(mode):
         return payload("buffer.full", ir.ConstFloat(value, ir.DataType.FP32, span), tile)
 
     def loop(var, stop, *body):
-        return ir.ForStmt(var, ci(0), stop, ci(1), [], ir.SeqStmts(list(body), span), [], span)
+        return ir.ForStmt(var, ci(0), stop, ci(1), [], ir.ControlFlowBody(list(body), [], span), [], span)
 
     def visit(name):
         return ir.Var(name, count.type, span)
@@ -845,7 +876,15 @@ def _fanout_reader_fixture(mode):
         alias = ir.Var("weight_alias", y.type, span)
         definitions.append(ir.AssignStmt(alias, alloc_y.value, span))
         participating = ir.Ne(chunk, ci(1), ir.DataType.BOOL, span)
-        late_reader.append(ir.IfStmt(participating, payload("buffer.abs", alias, alias), None, [], span))
+        late_reader.append(
+            ir.IfStmt(
+                participating,
+                ir.ControlFlowBody([payload("buffer.abs", alias, alias)], [], span),
+                ir.ControlFlowBody(span),
+                [],
+                span,
+            )
+        )
     update = loop(
         chunk,
         count if mode == "skippable" else ci(3),
@@ -859,7 +898,11 @@ def _fanout_reader_fixture(mode):
     )
     active = ir.Ne(group, ci(1), ir.DataType.BOOL, span)
     work = ir.SeqStmts([fill(x if mode == "outer-alias" else norm), reduction, fill(norm, 2.0), update], span)
-    outer = loop(group, ci(3), ir.IfStmt(active, work, None, [], span))
+    outer = loop(
+        group,
+        ci(3),
+        ir.IfStmt(active, ir.ControlFlowBody([work], [], span), ir.ControlFlowBody(span), [], span),
+    )
     return ir.Function(
         "two_reader_loops",
         [*zip(original.params, original.param_directions, strict=True), count],
@@ -933,17 +976,23 @@ def nested_loop_entry_fixture():
 
     # Only the second loop issues stores, but an earlier row's store can
     # still be reading x when the first loop starts overwriting it.
-    reduce = ir.ForStmt(col, zero, visits, one, [], ir.SeqStmts([load, read_x], span), [], span)
+    reduce = ir.ForStmt(col, zero, visits, one, [], ir.ControlFlowBody([load, read_x], [], span), [], span)
     tail_load = ir.EvalStmt(load.expr, span)
     tail_store = ir.EvalStmt(
         ir.Call(ir.get_op("buffer.store"), [alloc_x.var, *store.args[1:]], ir.VoidType(), span),
         span,
     )
-    write = ir.ForStmt(tail, zero, two, one, [], ir.SeqStmts([tail_load, tail_store], span), [], span)
-    body = ir.IfStmt(
-        ir.Lt(row, rows, ir.DataType.BOOL, span), ir.SeqStmts([reduce, write], span), None, [], span
+    write = ir.ForStmt(
+        tail, zero, two, one, [], ir.ControlFlowBody([tail_load, tail_store], [], span), [], span
     )
-    outer = ir.ForStmt(row, zero, three, one, [], body, [], span)
+    body = ir.IfStmt(
+        ir.Lt(row, rows, ir.DataType.BOOL, span),
+        ir.ControlFlowBody([reduce, write], [], span),
+        ir.ControlFlowBody(span),
+        [],
+        span,
+    )
+    outer = ir.ForStmt(row, zero, three, one, [], ir.ControlFlowBody([body], [], span), [], span)
     final_load = ir.EvalStmt(load.expr, span)
     return ir.Function(
         "nested_loop_entry",
@@ -980,18 +1029,18 @@ def test_nested_loop_delivers_idle_store_completion_at_entry(disjoint):
         if isinstance(stmt, ir.ForStmt):
             if stmt.loop_var.name_hint == "col":
                 yield stmt
-            yield from find_reduction(stmt.body)
+            yield from find_reduction(stmt.body.stmts)
         elif isinstance(stmt, ir.IfStmt):
-            yield from find_reduction(stmt.then_body)
-            if stmt.else_body is not None:
-                yield from find_reduction(stmt.else_body)
+            yield from find_reduction(stmt.then_body.stmts)
+            if stmt.has_else():
+                yield from find_reduction(stmt.else_body.stmts)
         elif isinstance(stmt, ir.SeqStmts):
             for child in stmt.stmts:
                 yield from find_reduction(child)
 
     (reduction,) = find_reduction(plans[-1].body)
     commands = FlagDirections()
-    commands.visit_stmt(reduction.body)
+    commands.visit_control_flow_body(reduction.body)
     # MTE3 delivers its prefix at entry and issues no payload here. The
     # physical loop needs neither the forward flag nor its return ACK.
     assert all(ir.PipeType.MTE3 not in direction for direction in commands.flags)
@@ -1172,7 +1221,13 @@ def test_parent_capture_for_inline_child(overlap):
         return ir.EvalStmt(ir.Call(ir.get_op("buffer.full"), [value, dst], ir.VoidType(), span), span)
 
     # Only the destination of the second fill differs between the two cases.
-    guard = ir.IfStmt(ir.Gt(n, zero, ir.DataType.BOOL, span), fill(x), None, [], span)
+    guard = ir.IfStmt(
+        ir.Gt(n, zero, ir.DataType.BOOL, span),
+        ir.ControlFlowBody([fill(x)], [], span),
+        ir.ControlFlowBody(span),
+        [],
+        span,
+    )
     definition = ir.AssignStmt(escaped, zero, span)
     body = ir.SeqStmts(
         [
@@ -1347,10 +1402,20 @@ def _guarded_inline_entry_fixture(mode):
     count = ir.Var("count", ir.ScalarType(ir.DataType.INDEX), span)
     visit = ir.Var("visit", count.type, span)
     active = ir.Ne(visit, ci(1), ir.DataType.BOOL, span)
-    active_fill = ir.IfStmt(active, fill(x), None, [], span)
+    active_fill = ir.IfStmt(
+        active, ir.ControlFlowBody([fill(x)], [], span), ir.ControlFlowBody(span), [], span
+    )
     load_guard = ir.Gt(visit, ci(0), ir.DataType.BOOL, span) if mode == "separate-guard" else active
-    active_load = ir.IfStmt(load_guard, load(x), None, [], span)
-    late_fill = ir.IfStmt(active, fill(y if mode == "overlap" else z), fill(y), [], span)
+    active_load = ir.IfStmt(
+        load_guard, ir.ControlFlowBody([load(x)], [], span), ir.ControlFlowBody(span), [], span
+    )
+    late_fill = ir.IfStmt(
+        active,
+        ir.ControlFlowBody([fill(y if mode == "overlap" else z)], [], span),
+        ir.ControlFlowBody([fill(y)], [], span),
+        [],
+        span,
+    )
 
     def abs_y():
         return ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [y, x], ir.VoidType(), span), span)
@@ -1362,7 +1427,7 @@ def _guarded_inline_entry_fixture(mode):
         count,
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 active_fill,
                 active_load,
@@ -1372,8 +1437,8 @@ def _guarded_inline_entry_fixture(mode):
                 abs_y(),
                 load(y),
                 fill(y),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],

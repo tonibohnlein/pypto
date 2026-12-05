@@ -46,7 +46,7 @@ def loop_body(loop: ir.ForStmt, body: list[ir.Stmt]) -> ir.ForStmt:
         loop.stop,
         loop.step,
         [],
-        ir.SeqStmts(body, loop.span),
+        loop.body.with_stmts(body),
         [],
         loop.span,
         loop.kind,
@@ -73,7 +73,7 @@ class Substitute(ir.IRMutator):
 
 
 def schedule_projection(projection: ir.ForStmt, *, lookahead: bool) -> ir.ForStmt:
-    projection_body = statements(projection.body)
+    projection_body = statements(projection.body.stmts)
     loops = [i for i, stmt in enumerate(projection_body) if isinstance(stmt, ir.ForStmt)]
     assert len(loops) == 1
     loop_index = loops[0]
@@ -83,14 +83,14 @@ def schedule_projection(projection: ir.ForStmt, *, lookahead: bool) -> ir.ForStm
     start, stop, step = k_loop.start, k_loop.stop, k_loop.step
     assert isinstance(start, ir.ConstInt) and isinstance(stop, ir.ConstInt) and isinstance(step, ir.ConstInt)
     assert (start.value, stop.value, step.value) == (0, 20, 2)
-    k_body = statements(k_loop.body)
+    k_body = statements(k_loop.body.stmts)
     definitions = {stmt.var: stmt.value for stmt in k_body if isinstance(stmt, ir.AssignStmt)}
     loads = [i for i, stmt in enumerate(k_body) if operation(stmt) == "buffer.load"]
     inner = [i for i, stmt in enumerate(k_body) if isinstance(stmt, ir.ForStmt)]
     assert len(loads) == 4 and len(inner) == 2 and loads[-1] < inner[0]
     extract_loop, second = (k_body[i] for i in inner)
     assert isinstance(extract_loop, ir.ForStmt) and isinstance(second, ir.ForStmt)
-    ext_body = statements(extract_loop.body)
+    ext_body = statements(extract_loop.body.stmts)
     assert isinstance(extract_loop.start, ir.ConstInt) and extract_loop.start.value == 0
     assert [operation(stmt) for stmt in ext_body[:4]] == ["buffer.extract"] * 4
 
@@ -110,8 +110,8 @@ def schedule_projection(projection: ir.ForStmt, *, lookahead: bool) -> ir.ForStm
     # first or last visit and does not add payload predicates to the steady loop.
     assert isinstance(ext_body[4], ir.IfStmt)
     initial = ext_body[4]
-    accumulate = initial.else_body
-    assert accumulate is not None and not initial.return_vars
+    assert initial.has_else() and not initial.return_vars
+    accumulate = initial.else_body.stmts
     assert isinstance(extract_loop.step, ir.ConstInt) and extract_loop.step.value == 64
     assert isinstance(extract_loop.stop, ir.ConstInt) and extract_loop.stop.value == 256
 
@@ -145,7 +145,7 @@ def schedule_projection(projection: ir.ForStmt, *, lookahead: bool) -> ir.ForStm
             # uniform and performs only accumulator updates.
             zero = Substitute({extract_loop.loop_var: extract_loop.start})
             phase_body.extend(replace_stmt(zero.visit_stmt(s)) for s in ext_body[:4])
-            first_mma = initial.then_body if first else accumulate
+            first_mma = initial.then_body.stmts if first else accumulate
             phase_body.extend(replace_stmt(s) for s in statements(first_mma))
             phase_body.append(replace_stmt(ext_body[5]))
         phase_body.append(
@@ -155,18 +155,17 @@ def schedule_projection(projection: ir.ForStmt, *, lookahead: bool) -> ir.ForStm
                 extract_loop.stop,
                 extract_loop.step,
                 [],
-                ir.SeqStmts([replace_stmt(s) for s in extract_body], span),
+                extract_loop.body.with_stmts([replace_stmt(s) for s in extract_body]),
                 [],
                 span,
             )
         )
         if lookahead and prefetch:
             phase_body.extend(setup(ir.Add(kvar, k_loop.step, DataType.INDEX, span)))
-        second_body = ir.SeqStmts([replace_stmt(s) for s in statements(second.body)], span)
+        second_body = second.body.with_stmts([replace_stmt(s) for s in statements(second.body.stmts)])
         phase_body.append(ir.ForStmt(ko2, second.start, second.stop, second.step, [], second_body, [], span))
-        phase_body.append(ir.YieldStmt(span))
         return ir.ForStmt(
-            kvar, index(start), index(stop), k_loop.step, [], ir.SeqStmts(phase_body, span), [], span
+            kvar, index(start), index(stop), k_loop.step, [], k_loop.body.with_stmts(phase_body), [], span
         )
 
     projection_body[loop_index : loop_index + 1] = [

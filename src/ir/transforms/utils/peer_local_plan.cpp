@@ -284,11 +284,15 @@ class CompletePeerPath : public SyncStatementMutator {
 };
 
 FunctionPtr CompleteTerminalLanes(const FunctionPtr& owner, std::vector<StmtPtr> statements,
-                                  const StmtPtr& else_body, const char* completion_op) {
+                                  const ControlFlowBodyPtr& else_body, const char* completion_op) {
   const auto original = As<IfStmt>(statements.back());
   auto branch = MutableCopy(original);
-  branch->then_body_ = CompletePeerPath(owner->func_type_, completion_op).Run(original->then_body_);
-  branch->else_body_ = CompletePeerPath(owner->func_type_, completion_op).Run(else_body);
+  const auto complete = [&](const ControlFlowBodyPtr& arm) {
+    auto statements = CompletePeerPath(owner->func_type_, completion_op).Run(arm->stmts_);
+    return arm->WithStmts(EnsureFlatSeqStmts(statements, arm->stmts_));
+  };
+  branch->then_body_ = complete(original->then_body_);
+  branch->else_body_ = complete(else_body);
   statements.back() = branch;
   auto result = MutableCopy(owner);
   result->body_ = SeqStmts::Flatten(std::move(statements), owner->span_);
@@ -304,7 +308,7 @@ FunctionPtr JoinLanes(const FunctionPtr& then_plan, const FunctionPtr& else_plan
   CHECK(!left.empty() && left.size() == right.size())
       << "Peer local lane schedules disagree before the branch";
   const auto a = As<IfStmt>(left.back()), b = As<IfStmt>(right.back());
-  CHECK(a && b && a->else_body_ && b->else_body_ && a->condition_ == b->condition_)
+  CHECK(a && b && a->HasElse() && b->HasElse() && a->condition_ == b->condition_)
       << "Missing original peer subblock branch";
   for (size_t i = 0; i + 1 < left.size(); ++i) {
     if (left[i] == right[i]) continue;
@@ -312,7 +316,7 @@ FunctionPtr JoinLanes(const FunctionPtr& then_plan, const FunctionPtr& else_plan
     const auto lhs = As<EvalStmt>(left[i]), rhs = As<EvalStmt>(right[i]);
     CHECK(lhs && rhs && structural_equal(lhs, rhs)) << "Peer local lane schedules disagree before the branch";
   }
-  return CompleteTerminalLanes(then_plan, std::move(left), *b->else_body_, completion_op);
+  return CompleteTerminalLanes(then_plan, std::move(left), b->else_body_, completion_op);
 }
 
 FunctionPtr RefineStructuredPrefixes(const PhysicalSyncRealization& physical,
@@ -462,11 +466,10 @@ FunctionPtr RealizePeerLocalPlan(const PeerLocalEffects& effects) {
   if (effects.structured && effects.structured->terminal_branch) {
     auto body = transform_utils::FlattenToStmts(plan->body_);
     const auto branch = body.empty() ? nullptr : As<IfStmt>(body.back());
-    INTERNAL_CHECK(branch && branch->else_body_ &&
+    INTERNAL_CHECK(branch && branch->HasElse() &&
                    branch->condition_ == effects.structured->terminal_branch->condition_)
         << "Original terminal peer branches must retain their control cut";
-    plan =
-        CompleteTerminalLanes(plan, std::move(body), *branch->else_body_, execution.terminal_completion_op);
+    plan = CompleteTerminalLanes(plan, std::move(body), branch->else_body_, execution.terminal_completion_op);
   } else if (effects.lanes.size() == 2) {
     const auto& other = effects.lanes.back();
     INTERNAL_CHECK(other.input.owner == input.owner && other.input.hardware_target == input.hardware_target);

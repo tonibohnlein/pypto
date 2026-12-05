@@ -69,9 +69,8 @@ def rotating_fixture(
             assert operation == "rmw"
             payload = call("buffer.add", [tile, tile, tile])
         body.append(ir.EvalStmt(payload, span))
-    body.append(ir.YieldStmt([], span))
     loop = ir.ForStmt(
-        iv, ci(start), ci(start + count * step), ci(step), [], ir.SeqStmts(body, span), [], span
+        iv, ci(start), ci(start + count * step), ci(step), [], ir.ControlFlowBody(body, [], span), [], span
     )
     return ir.Function(
         "rotating",

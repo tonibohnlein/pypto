@@ -1651,7 +1651,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   }
   const auto& ffts_workspace_vars = collector.GetFFTSWorkspaceVars();
   const auto parameters = PrepareEntryParameters(*func, ffts_workspace_vars, fs_.gm_pipe_workspace_parameter);
-  if (uses_sdma_workspace) {
+  if (abi.uses_sdma_workspace) {
     fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
   }
   if (abi.uses_raw_dispatch_args) {
@@ -3264,6 +3264,8 @@ void PTOCodegen::EmitExtraAllocTiles() {
 // ========================================================================
 
 void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
+  const bool region_boundary = !As<ir::AssignStmt>(stmt) && !As<ir::EvalStmt>(stmt);
+  if (region_boundary) fs_.slot_index_ssa.clear();
   // Defensive: the first-class SplitAivScopeStmt region is consumed and erased
   // by LowerAutoVectorSplit (pass 23), well before codegen. There is no
   // ScopeStmt handler here, so a survivor would be silently unwrapped by the
@@ -3282,7 +3284,30 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
     // and keeps PTOAS responsible for its ordinary automatic synchronization.
     Emit("pto.barrier <PIPE_ALL>");
   }
-  ir::IRVisitor::VisitStmt(stmt);
+  if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {
+    const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
+    const size_t entry = fs_.shape_position;
+    const size_t header = fs_.shape_nodes.size();
+    const size_t first_move = fs_.scaled_move_shapes.size();
+    const size_t first_insert = fs_.scaled_insert_shapes.size();
+    fs_.shape_nodes.push_back({{}, {}, {entry}});
+    fs_.shape_position = header;
+    ir::IRVisitor::VisitStmt(stmt);
+    if (trip_count == 0) {
+      fs_.shape_position = entry;
+      while (fs_.scaled_move_shapes.size() > first_move) fs_.scaled_move_shapes.pop_back();
+      while (fs_.scaled_insert_shapes.size() > first_insert) fs_.scaled_insert_shapes.pop_back();
+    } else {
+      if ((!trip_count || *trip_count > 1) && fs_.shape_position != header) {
+        fs_.shape_nodes[header].predecessors.push_back(fs_.shape_position);
+      }
+      // A dynamic loop can exit without executing the body.
+      if (!trip_count) fs_.shape_position = header;
+    }
+  } else {
+    ir::IRVisitor::VisitStmt(stmt);
+  }
+  if (region_boundary) fs_.slot_index_ssa.clear();
 }
 
 void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {

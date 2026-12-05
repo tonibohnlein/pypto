@@ -605,12 +605,18 @@ def test_authored_cache_publication_requires_dominating_ffts_setup(setup):
     original = statements[at]
     span = original.span
     if setup == "conditional":
-        statements[at] = ir.IfStmt(ir.ConstBool(False, span), original, None, [], span)
+        statements[at] = ir.IfStmt(
+            ir.ConstBool(False, span),
+            ir.ControlFlowBody([original], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
     elif setup == "zero-trip":
         index = ir.DataType.INDEX
         iv = ir.Var("empty", ir.ScalarType(index), span)
         zero, one = (ir.ConstInt(value, index, span) for value in (0, 1))
-        body = ir.SeqStmts([original, ir.YieldStmt([], span)], span)
+        body = ir.ControlFlowBody([original], [], span)
         statements[at] = ir.ForStmt(iv, zero, zero, one, [], body, [], span)
     else:
         statements.insert(at, original)
@@ -799,12 +805,12 @@ def _guarded_vec_prefix_program(alias_tail, *, boundary=None, alias_displaced=Fa
         )
         wait = ir.Call(authored.op, authored.args, authored.kwargs, authored.type, span)
         payloads.insert(0, ir.EvalStmt(wait, span))
-    step = ir.IfStmt(during_work, ir.SeqStmts(payloads, span), None, [], span)
-    loop_body = step
+    step = ir.IfStmt(during_work, ir.ControlFlowBody(payloads, [], span), ir.ControlFlowBody(span), [], span)
+    loop_body = [step]
     if boundary is not None:
         displaced = carrier if alias_displaced else scratch
         if boundary == "latch":
-            loop_body = ir.SeqStmts([step, fill(displaced)], span)
+            loop_body = [step, fill(displaced)]
         else:
             scalar_write = next(
                 statement.expr
@@ -822,7 +828,7 @@ def _guarded_vec_prefix_program(alias_tail, *, boundary=None, alias_displaced=Fa
                 arm: list[ir.Stmt] = [fill(carrier), fill(scratch), ir.EvalStmt(write, span), fill(scratch)]
                 if alias_displaced:
                     arm.append(fill(displaced))
-                return ir.SeqStmts(arm, span)
+                return ir.ControlFlowBody(arm, [], span)
 
             prior = ir.IfStmt(
                 ir.Eq(induction, ci(0), ir.DataType.BOOL, span),
@@ -831,14 +837,14 @@ def _guarded_vec_prefix_program(alias_tail, *, boundary=None, alias_displaced=Fa
                 [],
                 span,
             )
-            loop_body = ir.SeqStmts([prior, step], span)
+            loop_body = [prior, step]
     loop = ir.ForStmt(
         induction,
         ci(0),
         ir.Add(visits, ci(1), index_type, span),
         ci(1),
         [],
-        loop_body,
+        ir.ControlFlowBody(loop_body, [], span),
         [],
         span,
     )
@@ -943,8 +949,17 @@ def _drained_work_loop_program(boundary):
     visit = ir.Var("visit", visits.type, span)
     child = ir.Var("child", visits.type, span)
     zero, one, two = (ir.ConstInt(n, index, span) for n in range(3))
-    nested = ir.ForStmt(child, zero, ir.FloorMod(visit, two, index, span), one, [], store, [], span)
-    work = ir.ForStmt(visit, zero, visits, one, [], ir.SeqStmts([load, nested], span), [], span)
+    nested = ir.ForStmt(
+        child,
+        zero,
+        ir.FloorMod(visit, two, index, span),
+        one,
+        [],
+        ir.ControlFlowBody([store], [], span),
+        [],
+        span,
+    )
+    work = ir.ForStmt(visit, zero, visits, one, [], ir.ControlFlowBody([load, nested], [], span), [], span)
     define_visits = ir.AssignStmt(visits, ir.Cast(read.var, index, span), span)
     if boundary == "before-fence":
         cuts = [load, store, work, *seam]

@@ -35,7 +35,7 @@ def eq(x, n):
 
 
 def loop(i, start, stop, step, body):
-    return ir.ForStmt(i, ci(start), ci(stop), ci(step), [], body, [], SPAN)
+    return ir.ForStmt(i, ci(start), ci(stop), ci(step), [], ir.ControlFlowBody([body], [], SPAN), [], SPAN)
 
 
 def emit(body, cuts, enabled=True):
@@ -127,7 +127,13 @@ def test_guard_holes_and_else_commands_do_not_become_boundary_only():
     i = variable("i")
     a = payload()
     sparse = ir.Or(eq(i, 0), eq(i, 2), ir.DataType.BOOL, SPAN)
-    choice = ir.IfStmt(eq(i, 0), command(2), command(3), [], SPAN)
+    choice = ir.IfStmt(
+        eq(i, 0),
+        ir.ControlFlowBody([command(2)], [], SPAN),
+        ir.ControlFlowBody([command(3)], [], SPAN),
+        [],
+        SPAN,
+    )
     cuts = [(a.expr, seq(guarded(sparse, command(1)), choice), seq())]
     result = compare(loop(i, 0, 4, 1, seq(a)), cuts)
     assert result["scheduled_loops"] == 0
@@ -175,7 +181,7 @@ def test_symbolic_and_overflowing_iteration_domains_remain_unproved():
     i, stop = variable("i"), variable("stop")
     a = payload()
     cuts = [(a.expr, guarded(eq(i, 0), command(1)), seq())]
-    symbolic = ir.ForStmt(i, ci(0), stop, ci(1), [], seq(a), [], SPAN)
+    symbolic = ir.ForStmt(i, ci(0), stop, ci(1), [], ir.ControlFlowBody([seq(a)], [], SPAN), [], SPAN)
     assert emit(symbolic, cuts)["scheduled_loops"] == 0
     maximum = (1 << 63) - 1
     overflowing = loop(i, maximum - 5, maximum, 4, seq(a))
@@ -196,8 +202,20 @@ def test_decision_sharing_only_across_one_executable_command_gap(fence):
     a, b, unrelated = payload(), payload(), payload()
     choice = variable("choice")
     condition = eq(choice, 1)
-    left = ir.IfStmt(condition, command(0), command(1), [], SPAN)
-    right = ir.IfStmt(condition, command(2), command(3), [], SPAN)
+    left = ir.IfStmt(
+        condition,
+        ir.ControlFlowBody([command(0)], [], SPAN),
+        ir.ControlFlowBody([command(1)], [], SPAN),
+        [],
+        SPAN,
+    )
+    right = ir.IfStmt(
+        condition,
+        ir.ControlFlowBody([command(2)], [], SPAN),
+        ir.ControlFlowBody([command(3)], [], SPAN),
+        [],
+        SPAN,
+    )
     between = {
         "none": [],
         "definition": [ir.AssignStmt(variable("local"), ci(1), SPAN)],

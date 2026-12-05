@@ -132,7 +132,7 @@ def test_retained_child_stays_executable_and_refuses_parent_only_snapshot():
         ci(1),
         ci(1),
         [],
-        seq(compute, ir.YieldStmt([], span)),
+        ir.ControlFlowBody([compute], [], span),
         [],
         span,
         attrs={"pypto.closed_sync_child": 1, "pypto.closed_sync_child_first_visit": True},
@@ -205,7 +205,7 @@ def test_flat_and_counted_authored_plans_rebind_the_same_payload_orders():
         ci(2),
         ci(2),
         [],
-        seq(*visit(), ir.YieldStmt([], span)),
+        ir.ControlFlowBody([*visit()], [], span),
         [],
         span,
     )
@@ -249,13 +249,19 @@ def test_child_resource_summary_preserves_forward_and_reverse_reuse_on_skips(swa
             ci(2),
             ci(1),
             [],
-            seq(*services.closed(source, destination)[:2], ir.YieldStmt([], span)),
+            ir.ControlFlowBody([*services.closed(source, destination)[:2]], [], span),
             [],
             span,
             attrs=attrs,
         )
 
-    optional = ir.IfStmt(enabled, seq(child("first", dma, vector, first_visit=True)), None, [], span)
+    optional = ir.IfStmt(
+        enabled,
+        ir.ControlFlowBody([child("first", dma, vector, first_visit=True)], [], span),
+        ir.ControlFlowBody(span),
+        [],
+        span,
+    )
     rearm = services.closed(dma, vector)
     second = child("second", vector, dma) if swap_second else child("second", dma, vector)
     relay_source, relay_target = (dma, vector) if swap_second else (vector, dma)
@@ -313,9 +319,9 @@ def test_child_resource_summary_preserves_forward_and_reverse_reuse_on_skips(swa
     original = result["function"]
     statements = list(sequence_stmts(original.body))
     first_branch = next(statement for statement in statements if isinstance(statement, ir.IfStmt))
-    testing.check_retained_recipe_banks(first_branch.then_body, first_summary["consuming"])
+    testing.check_retained_recipe_banks(first_branch.then_body.stmts, first_summary["consuming"])
     with pytest.raises(ValueError, match="claim disagrees"):
-        testing.check_retained_recipe_banks(first_branch.then_body, [(dma, vector, 1)])
+        testing.check_retained_recipe_banks(first_branch.then_body.stmts, [(dma, vector, 1)])
     if swap_second:
         kept = [statement for statement in statements if retained_command(statement)]
         assert len(statements) - len(kept) == 2
@@ -324,9 +330,9 @@ def test_child_resource_summary_preserves_forward_and_reverse_reuse_on_skips(swa
         # final synthetic ACK delivers its forward consumption to the next
         # publisher directly, so the parent relay can disappear.
         assert all(retained_command(statement) for statement in statements)
-        (first_loop,) = sequence_stmts(first_branch.then_body)
+        (first_loop,) = sequence_stmts(first_branch.then_body.stmts)
         assert isinstance(first_loop, ir.ForStmt)
-        body = list(sequence_stmts(first_loop.body))
+        body = list(sequence_stmts(first_loop.body.stmts))
         ack = [
             i
             for i, statement in enumerate(body)
@@ -341,21 +347,33 @@ def test_child_resource_summary_preserves_forward_and_reverse_reuse_on_skips(swa
         # Keep the ACK within the first child but skip its last execution.
         # The next child then lacks a causal path from the last forward WAIT.
         before_final = ir.Ne(first_loop.loop_var, ci(1), ir.DataType.BOOL, span)
-        guarded_ack = ir.IfStmt(before_final, seq(*body[ack[0] : ack[1] + 1]), None, [], span)
+        guarded_ack = ir.IfStmt(
+            before_final,
+            ir.ControlFlowBody([*body[ack[0] : ack[1] + 1]], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
         broken_loop = ir.ForStmt(
             first_loop.loop_var,
             first_loop.start,
             first_loop.stop,
             first_loop.step,
             first_loop.iter_args,
-            seq(*body[: ack[0]], guarded_ack, *body[ack[1] + 1 :]),
+            ir.ControlFlowBody([*body[: ack[0]], guarded_ack, *body[ack[1] + 1 :]], [], span),
             first_loop.return_vars,
             span,
             first_loop.kind,
             first_loop.attrs,
             first_loop.hardware_loop_policy,
         )
-        broken_branch = ir.IfStmt(first_branch.condition, seq(broken_loop), None, [], span)
+        broken_branch = ir.IfStmt(
+            first_branch.condition,
+            ir.ControlFlowBody([broken_loop], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
         kept = [broken_branch if statement is first_branch else statement for statement in statements]
     damaged = ir.Function(
         original.name,

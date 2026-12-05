@@ -98,7 +98,13 @@ def metadata_function(operation="buffer.cast", kind="matched", rows=8, columns=3
     )
     native: ir.Stmt = evaluate(operation, arguments)
     if kind != "unguarded":
-        native = ir.IfStmt(ir.Gt(r1, ci(0), ir.DataType.BOOL, S), native, None, [], S)
+        native = ir.IfStmt(
+            ir.Gt(r1, ci(0), ir.DataType.BOOL, S),
+            ir.ControlFlowBody([native], [], S),
+            ir.ControlFlowBody(S),
+            [],
+            S,
+        )
     return ir.Function(
         "metadata",
         [r1, r2],
@@ -231,7 +237,15 @@ def test_dynamic_column_elementwise_requires_qualified_axis_interpretation(opera
     native = ir.EvalStmt(
         ir.Call(ir.get_op(operation), [buffers[0], buffers[1], buffers[2]], ir.VoidType(), S), S
     )
-    statements.append(ir.IfStmt(ir.Gt(rows, ci(0), ir.DataType.BOOL, S), native, None, [], S))
+    statements.append(
+        ir.IfStmt(
+            ir.Gt(rows, ci(0), ir.DataType.BOOL, S),
+            ir.ControlFlowBody([native], [], S),
+            ir.ControlFlowBody(S),
+            [],
+            S,
+        )
+    )
     statements.append(ir.ReturnStmt([], S))
     function = ir.Function(
         "columns",

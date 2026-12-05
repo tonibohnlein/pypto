@@ -57,11 +57,7 @@ def transfer_sequence(trips, *, store_y=True):
     if trips > 1:
         counter = ir.Var("visit", ir.ScalarType(ir.DataType.INDEX), span)
         start, stop, step = (ir.ConstInt(n, ir.DataType.INDEX, span) for n in (0, trips, 1))
-        body = [
-            ir.ForStmt(
-                counter, start, stop, step, [], ir.SeqStmts([*body, ir.YieldStmt([], span)], span), [], span
-            )
-        ]
+        body = [ir.ForStmt(counter, start, stop, step, [], ir.ControlFlowBody(body, [], span), [], span)]
     body = [*allocations, *body, ir.ReturnStmt([], span)]
     return ir.Function(
         "transfers",

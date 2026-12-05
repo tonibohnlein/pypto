@@ -46,7 +46,15 @@ def make_shared_join_program(use: str, depth: int) -> ir.Program:
         # The first use is a dead assignment inside a branch. It must neither
         # keep the DAG live nor stop the later live assignment from reaching it.
         inactive = ir.AssignStmt(unused, shared, span)
-        body.append(ir.IfStmt(ir.ConstBool(False, span), ir.SeqStmts([inactive], span), None, [], span))
+        body.append(
+            ir.IfStmt(
+                ir.ConstBool(False, span),
+                ir.ControlFlowBody([inactive], [], span),
+                ir.ControlFlowBody(span),
+                [],
+                span,
+            )
+        )
         body.append(ir.AssignStmt(joined, shared, span))
         body.append(ir.EvalStmt(sync.wait(joined, ir.PipeType.V), span))
     else:
@@ -67,7 +75,7 @@ def _check_optimization(use: str, depth: int) -> None:
     if use == "binding":
         assert set(definitions) == {"earlier", "later", "joined"}
         branch = next(stmt for stmt in statements if isinstance(stmt, ir.IfStmt))
-        assert isinstance(branch.then_body, ir.SeqStmts) and not branch.then_body.stmts
+        assert branch.then_body.is_empty()
         assert waits[-1].args[0] is definitions["joined"].var
         shared = definitions["joined"].value
     else:

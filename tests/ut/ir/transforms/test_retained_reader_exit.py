@@ -76,7 +76,9 @@ def fixture(
         column = ir.Mul(iv, ci(8), index, span)
         read = store(first, column, out)
         if skipped:
-            read = ir.IfStmt(enabled, ir.SeqStmts([read], span), None, [], span)
+            read = ir.IfStmt(
+                enabled, ir.ControlFlowBody([read], [], span), ir.ControlFlowBody(span), [], span
+            )
         loop_body = [fill(first), read]
         if late_destination:
             # This V read must finish before the parent V overwrite. The
@@ -86,10 +88,11 @@ def fixture(
             [
                 fill(second),
                 store(second, ir.Add(column, ci(8), index, span), out),
-                ir.YieldStmt([], span),
             ]
         )
-        body.append(ir.ForStmt(iv, ci(0), ci(count * 2), ci(2), [], ir.SeqStmts(loop_body, span), [], span))
+        body.append(
+            ir.ForStmt(iv, ci(0), ci(count * 2), ci(2), [], ir.ControlFlowBody(loop_body, [], span), [], span)
+        )
         if i < seams:
             tail = ci(count * 16)
             if dynamic_parent:

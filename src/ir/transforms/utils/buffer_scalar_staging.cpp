@@ -96,23 +96,23 @@ class Stage : public IRMutator {
     return changed ? SeqStmts::Flatten(children, statement->span_) : statement;
   }
   StmtPtr VisitStmt_(const ForStmtPtr& statement) override {
-    const auto body = VisitStmt(statement->body_);
+    const auto body = VisitControlFlowBody(statement->body_);
     if (body == statement->body_) return statement;
     const auto result = std::make_shared<ForStmt>(*statement);
     result->body_ = body;
     return result;
   }
   StmtPtr VisitStmt_(const WhileStmtPtr& statement) override {
-    const auto body = VisitStmt(statement->body_);
+    const auto body = VisitControlFlowBody(statement->body_);
     if (body == statement->body_) return statement;
     const auto result = std::make_shared<WhileStmt>(*statement);
     result->body_ = body;
     return result;
   }
   StmtPtr VisitStmt_(const IfStmtPtr& statement) override {
-    const auto then_body = VisitStmt(statement->then_body_);
+    const auto then_body = VisitControlFlowBody(statement->then_body_);
     auto else_body = statement->else_body_;
-    if (else_body) else_body = VisitStmt(*else_body);
+    if (statement->HasElse()) else_body = VisitControlFlowBody(else_body);
     if (then_body == statement->then_body_ && else_body == statement->else_body_) return statement;
     const auto result = std::make_shared<IfStmt>(*statement);
     result->then_body_ = then_body;

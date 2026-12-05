@@ -78,12 +78,13 @@ class SyncPlacement : public IRMutator {
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     if (const auto resolved = input_.static_branches.find(op.get());
         resolved != input_.static_branches.end()) {
-      if (resolved->second) return VisitStmt(op->then_body_);
-      if (op->else_body_) return VisitStmt(*op->else_body_);
+      CHECK(op->return_vars_.empty()) << "Eliding a resolved branch requires a result-free region";
+      if (resolved->second) return VisitStmt(op->then_body_->stmts_);
+      if (op->HasElse()) return VisitStmt(op->else_body_->stmts_);
       return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, op->span_);
     }
-    auto call = FindSiteCallInStmt(op->then_body_, anchors_);
-    if (!call && op->else_body_) call = FindSiteCallInStmt(*op->else_body_, anchors_);
+    auto call = FindSiteCallInStmt(op->then_body_->stmts_, anchors_);
+    if (!call && op->HasElse()) call = FindSiteCallInStmt(op->else_body_->stmts_, anchors_);
     INTERNAL_CHECK(call) << "Missing initialization payload";
     auto it = anchors_.find(call.get());
     INTERNAL_CHECK(it != anchors_.end() && Payload(it->second).continuation) << "Unqualified original branch";

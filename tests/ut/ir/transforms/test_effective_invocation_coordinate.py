@@ -76,7 +76,9 @@ def rotated_dma(launch=8, stop=5, *, unrelated=False, foreign=False, narrow=Fals
         ],
         span,
     )
-    loop = ir.ForStmt(visit, effective, ci(stop), ci(launch), [], body, [], span)
+    loop = ir.ForStmt(
+        visit, effective, ci(stop), ci(launch), [], ir.ControlFlowBody([body], [], span), [], span
+    )
     function = ir.Function(
         "rotated_dma",
         [source, (output, ir.ParamDirection.InOut), rotation],
@@ -227,7 +229,7 @@ def test_foreign_loop_frame_and_unknown_caller_do_not_gain_evidence():
         loop.stop,
         loop.step,
         loop.iter_args,
-        ForeignFrame().visit_stmt(loop.body),
+        ForeignFrame().visit_control_flow_body(loop.body),
         loop.return_vars,
         loop.span,
     )
@@ -347,7 +349,7 @@ def test_coordinate_preflight_shares_aliases_and_ignores_unneeded_scalar_dags():
             loop.stop,
             loop.step,
             [],
-            ir.SeqStmts([], original.span),
+            ir.ControlFlowBody(original.span),
             [],
             original.span,
         )
@@ -356,7 +358,9 @@ def test_coordinate_preflight_shares_aliases_and_ignores_unneeded_scalar_dags():
     predicate = ir.ConstBool(True, original.span)
     for _ in range(28):
         predicate = ir.And(predicate, predicate, ir.DataType.BOOL, original.span)
-    unrelated = ir.IfStmt(predicate, ir.SeqStmts([], original.span), None, [], original.span)
+    unrelated = ir.IfStmt(
+        predicate, ir.ControlFlowBody(original.span), ir.ControlFlowBody(original.span), [], original.span
+    )
     function = with_body(original, [*setup, *loops, unrelated, sequence_stmts(original.body)[-1]])
     # The deliberately missing independent launch certificate stops before
     # access extraction. Discovery itself must process distinct definitions,

@@ -159,11 +159,12 @@ class OccurrenceProof {
   void Bind(const VarPtr& lhs, const ExprPtr& rhs, State& state, const TaskOccurrenceSite* site,
             Wait incoming, bool watching);
   States Step(const StmtPtr& stmt, const VarPtr& lhs, const ExprPtr& rhs, State state);
+  States Walk(const ControlFlowBodyPtr& body, States states, size_t depth);
   States Walk(const StmtPtr& stmt, States states, size_t depth);
   States WalkOne(const StmtPtr& stmt, State state, size_t depth);
   States Branch(const IfStmtPtr& branch, const State& entry, size_t depth);
-  States Repeat(const StmtPtr& body, const std::vector<IterArgPtr>& args, const std::vector<VarPtr>& results,
-                const ForStmtPtr& loop, const State& entry, size_t depth);
+  States Repeat(const ControlFlowBodyPtr& body, const std::vector<IterArgPtr>& args,
+                const std::vector<VarPtr>& results, const ForStmtPtr& loop, const State& entry, size_t depth);
   void CheckSink(Wait incoming, const TaskOccurrenceSite* site);
 };
 
@@ -512,7 +513,7 @@ static void ExitScope(State& state, const State& entry, bool preserve_backing_al
 States OccurrenceProof::Branch(const IfStmtPtr& branch, const State& entry, size_t depth) {
   const auto condition = Resolve(branch->condition_, entry).integer;
   States joined;
-  const auto arm = [&](const StmtPtr& body) {
+  const auto arm = [&](const ControlFlowBodyPtr& body) {
     for (auto& state : Walk(body, {entry}, depth + 1)) {
       ExitScope(state, entry);
       BindValues(state, branch->return_vars_, BoundValues(branch->return_vars_, state.yields));
@@ -523,7 +524,7 @@ States OccurrenceProof::Branch(const IfStmtPtr& branch, const State& entry, size
     arm(branch->then_body_);
   }
   if (!condition || !*condition) {
-    arm(branch->else_body_.value_or(nullptr));
+    arm(branch->else_body_);
   }
   return joined;
 }
@@ -551,7 +552,7 @@ static TripPlan SmallTripPlan(const ForStmtPtr& loop) {
   return {true, *trips, start, step};
 }
 
-States OccurrenceProof::Repeat(const StmtPtr& body, const std::vector<IterArgPtr>& args,
+States OccurrenceProof::Repeat(const ControlFlowBodyPtr& body, const std::vector<IterArgPtr>& args,
                                const std::vector<VarPtr>& results, const ForStmtPtr& loop, const State& entry,
                                size_t depth) {
   const std::vector<VarPtr> carries(args.begin(), args.end());
@@ -673,18 +674,22 @@ States OccurrenceProof::WalkOne(const StmtPtr& stmt, State state, size_t depth) 
     }
     return states;
   }
-  if (const auto yield = As<YieldStmt>(stmt)) {
-    state.yields.emplace();
-    for (const auto& expr : yield->value_) {
-      state.yields->push_back(Resolve(expr, state));
-    }
-  } else if (As<InlineStmt>(stmt) || As<SimtLaunchStmt>(stmt)) {
+  if (As<InlineStmt>(stmt) || As<SimtLaunchStmt>(stmt)) {
     return Step(stmt, nullptr, nullptr, std::move(state));
   } else if (!As<ReturnStmt>(stmt)) {
     failure_ = "unsupported statement in task occurrence proof";
   }
   // The CHIP emitter's ReturnStmt emits no C++ return.
   return {std::move(state)};
+}
+
+States OccurrenceProof::Walk(const ControlFlowBodyPtr& body, States states, size_t depth) {
+  auto exits = Walk(body->stmts_, std::move(states), depth);
+  for (auto& exit : exits) {
+    exit.yields.emplace();
+    for (const auto& expr : body->yield_values_) exit.yields->push_back(Resolve(expr, exit));
+  }
+  return exits;
 }
 
 States OccurrenceProof::Walk(const StmtPtr& stmt, States states, size_t depth) {

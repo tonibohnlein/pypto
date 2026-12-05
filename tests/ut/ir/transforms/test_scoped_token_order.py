@@ -115,6 +115,7 @@ def check_order(logical, *, physical=True):
 
         boundary = TerminalDrain()
         internal = boundary.visit_function(lowered)
+
         # Compare each executed command at its payload cut and the actual SET
         # consumed by each WAIT. Physical IDs may differ after the final fold.
         class CommandTrace(PhysicalExecution):
@@ -325,8 +326,8 @@ def test_same_pipe_certificate_uses_original_native_predecessor():
     iv = ir.Var("outer", ir.ScalarType(ir.DataType.INDEX), span)
     marker = ir.Var("marker", ir.ScalarType(ir.DataType.INDEX), span)
     bounds = [ir.ConstInt(i, ir.DataType.INDEX, span) for i in (0, 2, 1)]
-    body = ir.SeqStmts([ir.AssignStmt(marker, bounds[0], span), inner, ir.YieldStmt([], span)], span)
-    outer = ir.ForStmt(iv, *bounds, [], body, [], span)
+    body = ir.SeqStmts([ir.AssignStmt(marker, bounds[0], span), inner], span)
+    outer = ir.ForStmt(iv, *bounds, [], ir.ControlFlowBody([body], [], span), [], span)
     nested = ir.Function(
         original.name,
         list(zip(original.params, original.param_directions)),

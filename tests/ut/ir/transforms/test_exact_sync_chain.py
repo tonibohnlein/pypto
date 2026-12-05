@@ -59,13 +59,16 @@ def fixture(*, suffix=None, separate=False, same_pipe=False, pairs=1):
     active = [producer, consumer]
     for _ in range(1, pairs):
         active.extend(call(stmt.expr.op.name, stmt.expr.args) for stmt in (producer, consumer))
-    active.append(ir.YieldStmt([], span))
     if suffix is not None:
         # A punctured activation cannot use the previous physical visit as the
         # previous payload. It must never receive this exact certificate.
         condition = suffix(threshold, iv, ir.DataType.BOOL, span)
-        active = [ir.IfStmt(condition, ir.SeqStmts(active, span), None, [], span), ir.YieldStmt([], span)]
-    loop = ir.ForStmt(iv, constant(2), constant(10), constant(2), [], ir.SeqStmts(active, span), [], span)
+        active = [
+            ir.IfStmt(condition, ir.ControlFlowBody(active, [], span), ir.ControlFlowBody(span), [], span)
+        ]
+    loop = ir.ForStmt(
+        iv, constant(2), constant(10), constant(2), [], ir.ControlFlowBody(active, [], span), [], span
+    )
     body = [allocation, *([other] if other is not None else []), loop, ir.ReturnStmt([], span)]
     return ir.Function(
         "serial_chain",
@@ -207,17 +210,17 @@ def test_standalone_archive_rechecks_the_actual_history_guard(mutation):
         logical = passes.insert_sync()(program).get_function(original.name)
     span = logical.span
     allocation, loop, terminal = logical.body.stmts
-    branch, loop_yield = loop.body.stmts
-    history, *straight_line = branch.then_body.stmts
+    (branch,) = loop.body.stmts.stmts
+    history, *straight_line = branch.then_body.stmts.stmts
     assert isinstance(history.condition, ir.And)
     if mutation == "history guard":
-        prefix = [ir.IfStmt(ir.ConstBool(False, span), history.then_body, None, [], span)]
+        prefix = [ir.IfStmt(ir.ConstBool(False, span), history.then_body, ir.ControlFlowBody(span), [], span)]
     else:
         threshold = logical.params[2]
         rebind = ir.AssignStmt(threshold, ir.ConstInt(1000, ir.DataType.INDEX, span), span)
         prefix = [rebind, history]
     replacement = ir.IfStmt(
-        branch.condition, ir.SeqStmts([*prefix, *straight_line], span), branch.else_body, [], span
+        branch.condition, branch.then_body.with_stmts([*prefix, *straight_line]), branch.else_body, [], span
     )
     damaged_loop = ir.ForStmt(
         loop.loop_var,
@@ -225,7 +228,7 @@ def test_standalone_archive_rechecks_the_actual_history_guard(mutation):
         loop.stop,
         loop.step,
         [],
-        ir.SeqStmts([replacement, loop_yield], span),
+        loop.body.with_stmts([replacement]),
         [],
         span,
     )

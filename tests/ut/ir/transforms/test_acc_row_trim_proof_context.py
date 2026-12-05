@@ -128,7 +128,13 @@ def test_public_lower_shared_boolean_dag_keeps_atomic_guard_facts(inverse, named
                 guard = alias
         native = store(row)
         empty = seq([])
-        branch = ir.IfStmt(guard, empty if inverse else native, native if inverse else None, [], SPAN)
+        branch = ir.IfStmt(
+            guard,
+            ir.ControlFlowBody([empty], [], SPAN) if inverse else ir.ControlFlowBody([native], [], SPAN),
+            ir.ControlFlowBody([native], [], SPAN) if inverse else ir.ControlFlowBody(SPAN),
+            [],
+            SPAN,
+        )
         return [*definitions, branch]
 
     result = lower(fixture(body))
@@ -174,7 +180,13 @@ def test_guard_bounds_do_not_leak_to_unproved_store_context(location):
         # the failure must be the missing positive/bounded-row proof, not stale
         # metadata ownership or the absence of a dominating setter.
         bad = store(row)
-        branch = ir.IfStmt(bounded_guard(row, 32), good, bad if location == "else" else None, [], SPAN)
+        branch = ir.IfStmt(
+            bounded_guard(row, 32),
+            ir.ControlFlowBody([good], [], SPAN),
+            ir.ControlFlowBody([bad], [], SPAN) if location == "else" else ir.ControlFlowBody(SPAN),
+            [],
+            SPAN,
+        )
         return [branch, bad] if location == "after" else [branch]
 
     function = fixture(body)
@@ -241,7 +253,7 @@ def test_original_counted_coordinate_is_ready_without_inferred_trip_bounds():
                 row,
                 ci(1),
                 [],
-                seq([ir.AssignStmt(rows, bounded, SPAN), store(rows)]),
+                ir.ControlFlowBody([ir.AssignStmt(rows, bounded, SPAN), store(rows)], [], SPAN),
                 [],
                 SPAN,
             )

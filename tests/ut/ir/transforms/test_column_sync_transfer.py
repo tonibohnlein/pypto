@@ -65,7 +65,7 @@ class PackedColumns:
                     ci(replay),
                     ci(1),
                     [],
-                    ir.SeqStmts([op, ir.YieldStmt([], span)], span),
+                    ir.ControlFlowBody([op], [], span),
                     [],
                     span,
                 )

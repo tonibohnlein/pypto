@@ -247,9 +247,9 @@ class RecipeSyntax {
           !Expr(branch->condition_, ready, depth + 1))
         return false;
       auto branch_vars = ready;
-      if (!Script(branch->then_body_, branch_vars, depth + 1)) return false;
+      if (!Script(branch->then_body_->stmts_, branch_vars, depth + 1)) return false;
       branch_vars = ready;
-      return !branch->else_body_ || Script(*branch->else_body_, branch_vars, depth + 1);
+      return !branch->HasElse() || Script(branch->else_body_->stmts_, branch_vars, depth + 1);
     }
     if (const auto assignment = As<AssignStmt>(stmt)) {
       const auto type = As<ScalarType>(assignment->var_->GetType());
@@ -284,12 +284,12 @@ class RecipeSyntax {
       return true;
     }
     if (const auto branch = As<IfStmt>(stmt)) {
-      return Owner(branch->then_body_, recipes, axes, depth + 1) &&
-             (!branch->else_body_ || Owner(*branch->else_body_, recipes, axes, depth + 1));
+      return Owner(branch->then_body_->stmts_, recipes, axes, depth + 1) &&
+             (!branch->HasElse() || Owner(branch->else_body_->stmts_, recipes, axes, depth + 1));
     }
     if (const auto loop = As<ForStmt>(stmt)) {
       if (!axes.insert(loop->loop_var_.get()).second) return false;
-      const bool result = Owner(loop->body_, recipes, axes, depth + 1);
+      const bool result = Owner(loop->body_->stmts_, recipes, axes, depth + 1);
       axes.erase(loop->loop_var_.get());
       return result;
     }
@@ -443,8 +443,8 @@ class GuardedTapeReader {
       const auto type = As<ScalarType>(branch->condition_->GetType());
       const auto value = Evaluate(branch->condition_, depth + 1);
       if (!type || type->dtype_ != DataType::BOOL || !value) return false;
-      return *value ? Script(branch->then_body_, depth + 1)
-                    : !branch->else_body_ || Script(*branch->else_body_, depth + 1);
+      return *value ? Script(branch->then_body_->stmts_, depth + 1)
+                    : !branch->HasElse() || Script(branch->else_body_->stmts_, depth + 1);
     }
     if (const auto assign = As<AssignStmt>(stmt)) {
       if (original_vars_.count(assign->var_.get()) || !local_vars_.insert(assign->var_.get()).second)
@@ -505,7 +505,7 @@ class GuardedTapeReader {
         coordinates_.insert_or_assign(
             loop->loop_var_.get(),
             static_cast<int64_t>(__int128(visits->start) + __int128(digit) * visits->step));
-        if (!Walk(loop->body_, depth + 1)) return false;
+        if (!Walk(loop->body_->stmts_, depth + 1)) return false;
       }
       coordinates_.erase(loop->loop_var_.get());
       return true;
@@ -518,8 +518,8 @@ class GuardedTapeReader {
                              ? Evaluate(branch->condition_, depth + 1)
                              : std::nullopt;
       if (!value) return false;
-      return *value ? Walk(branch->then_body_, depth + 1)
-                    : !branch->else_body_ || Walk(*branch->else_body_, depth + 1);
+      return *value ? Walk(branch->then_body_->stmts_, depth + 1)
+                    : !branch->HasElse() || Walk(branch->else_body_->stmts_, depth + 1);
     }
     if (const auto call = transform_utils::GetCallFromStmt(statement)) return AtCall(call, depth);
     if (const auto assign = As<AssignStmt>(statement)) {
@@ -529,7 +529,6 @@ class GuardedTapeReader {
         coordinates_.erase(assign->var_.get());
       return true;
     }
-    if (const auto yield = As<YieldStmt>(statement)) return yield->value_.empty();
     return As<ReturnStmt>(statement) != nullptr;
   }
 };
@@ -779,8 +778,7 @@ class FixedVisit : public IRMutator {
 
   StmtPtr VisitStmt(const StmtPtr& stmt) override {
     Spend();
-    CHECK(As<SeqStmts>(stmt) || As<IfStmt>(stmt) || As<AssignStmt>(stmt) || As<EvalStmt>(stmt) ||
-          As<YieldStmt>(stmt))
+    CHECK(As<SeqStmts>(stmt) || As<IfStmt>(stmt) || As<AssignStmt>(stmt) || As<EvalStmt>(stmt))
         << "Loop phase replay needs innermost visit statements";
     return IRMutator::VisitStmt(stmt);
   }
@@ -839,21 +837,16 @@ class FixedVisit : public IRMutator {
     CHECK(branch->return_vars_.empty()) << "Loop phase replay needs an uncarried branch";
     const auto condition = VisitExpr(branch->condition_);
     if (const auto known = As<ConstBool>(condition)) {
-      return known->value_        ? VisitStmt(branch->then_body_)
-             : branch->else_body_ ? VisitStmt(*branch->else_body_)
-                                  : Empty(branch->span_);
+      return known->value_       ? VisitStmt(branch->then_body_->stmts_)
+             : branch->HasElse() ? VisitStmt(branch->else_body_->stmts_)
+                                 : Empty(branch->span_);
     }
     const auto incoming = var_remap_;
-    const auto yes = VisitStmt(branch->then_body_);
+    const auto yes = VisitControlFlowBody(branch->then_body_);
     var_remap_ = incoming;
-    const auto no = branch->else_body_ ? std::make_optional(VisitStmt(*branch->else_body_)) : std::nullopt;
+    const auto no = VisitControlFlowBody(branch->else_body_);
     var_remap_ = incoming;
     return std::make_shared<IfStmt>(condition, yes, no, std::vector<VarPtr>{}, branch->span_);
-  }
-
-  StmtPtr VisitStmt_(const YieldStmtPtr& yield) override {
-    CHECK(yield->value_.empty()) << "Loop phase replay needs an uncarried visit";
-    return Empty(yield->span_);
   }
 
  private:
@@ -955,13 +948,13 @@ class FinalEncodingProof {
           const auto coordinate =
               static_cast<int64_t>(__int128(source->start) + __int128(visit) * source->step);
           expected.push_back(FixedVisit(incumbent->loop_var_, coordinate, definitions, next, remaining_)
-                                 .VisitStmt(incumbent->body_));
+                                 .VisitStmt(incumbent->body_->stmts_));
         }
         const auto group_start = static_cast<int64_t>(start + __int128(group) * range->step);
         const auto expected_definitions = definitions.size();
         next = 0;
-        const auto observed =
-            FixedVisit(phase->loop_var_, group_start, definitions, next, remaining_).VisitStmt(phase->body_);
+        const auto observed = FixedVisit(phase->loop_var_, group_start, definitions, next, remaining_)
+                                  .VisitStmt(phase->body_->stmts_);
         if (next != expected_definitions ||
             !Body(SeqStmts::Flatten(std::move(expected), incumbent->span_), observed))
           return false;
@@ -976,10 +969,9 @@ class FinalEncodingProof {
                          [&](const auto& child) { return IsCommandTree(child, depth + 1); });
     }
     if (const auto branch = As<IfStmt>(stmt)) {
-      return branch->return_vars_.empty() && IsCommandTree(branch->then_body_, depth + 1) &&
-             (!branch->else_body_ || IsCommandTree(*branch->else_body_, depth + 1));
+      return branch->return_vars_.empty() && IsCommandTree(branch->then_body_->stmts_, depth + 1) &&
+             (!branch->HasElse() || IsCommandTree(branch->else_body_->stmts_, depth + 1));
     }
-    if (const auto yield = As<YieldStmt>(stmt)) return yield->value_.empty();
     const auto eval = As<EvalStmt>(stmt);
     return eval && ReadStep(eval->expr_, owner_->func_type_).has_value();
   }
@@ -999,15 +991,17 @@ class FinalEncodingProof {
           loop->return_vars_ != now->return_vars_) return false;
       auto envelope = MutableCopy(now);
       envelope->body_ = loop->body_;
-      return structural_equal(loop, envelope) && Body(loop->body_, now->body_, depth);
+      return structural_equal(loop, envelope) && loop->body_->yield_values_ == now->body_->yield_values_ &&
+             Body(loop->body_->stmts_, now->body_->stmts_, depth);
     }
     if (const auto branch = As<IfStmt>(before)) {
       const auto now = As<IfStmt>(after);
       return now && branch->return_vars_ == now->return_vars_ &&
-             branch->else_body_.has_value() == now->else_body_.has_value() &&
-             structural_equal(branch->condition_, now->condition_) &&
-             Body(branch->then_body_, now->then_body_, depth) &&
-             (!branch->else_body_ || Body(*branch->else_body_, *now->else_body_, depth));
+             branch->then_body_->yield_values_ == now->then_body_->yield_values_ &&
+             branch->else_body_->yield_values_ == now->else_body_->yield_values_ &&
+             branch->HasElse() == now->HasElse() && structural_equal(branch->condition_, now->condition_) &&
+             Body(branch->then_body_->stmts_, now->then_body_->stmts_, depth) &&
+             (!branch->HasElse() || Body(branch->else_body_->stmts_, now->else_body_->stmts_, depth));
     }
     if (const auto assignment = As<AssignStmt>(before)) {
       const auto now = As<AssignStmt>(after);
@@ -1026,15 +1020,14 @@ class FinalEncodingProof {
     if (const auto branch = As<IfStmt>(stmt)) {
       if (collect) {
         return proof.Add(branch->condition_, incumbent) &&
-               ReadGap(branch->then_body_, proof, incumbent, true, commands) &&
-               (!branch->else_body_ || ReadGap(*branch->else_body_, proof, incumbent, true, commands));
+               ReadGap(branch->then_body_->stmts_, proof, incumbent, true, commands) &&
+               (!branch->HasElse() || ReadGap(branch->else_body_->stmts_, proof, incumbent, true, commands));
       }
       const auto taken = proof.Value(branch->condition_);
-      return taken && (*taken ? ReadGap(branch->then_body_, proof, incumbent, false, commands)
-                               : !branch->else_body_ ||
-                                     ReadGap(*branch->else_body_, proof, incumbent, false, commands));
+      return taken && (*taken ? ReadGap(branch->then_body_->stmts_, proof, incumbent, false, commands)
+                              : !branch->HasElse() ||
+                                    ReadGap(branch->else_body_->stmts_, proof, incumbent, false, commands));
     }
-    if (As<YieldStmt>(stmt)) return true;
     const auto eval = As<EvalStmt>(stmt);
     auto command = eval ? ReadStep(eval->expr_, owner_->func_type_) : std::nullopt;
     if (!command) return false;
@@ -1095,10 +1088,11 @@ class FinalEncodingProof {
                                [&](const auto& a, const auto& b) { return SameCommandsAtCut(a, b, depth + 1); });
     }
     const auto old = As<IfStmt>(before), now = As<IfStmt>(after);
-    return old && now && old->else_body_.has_value() == now->else_body_.has_value() &&
-           SameGuardAtCut(old->condition_, now->condition_) &&
-           SameCommandsAtCut(old->then_body_, now->then_body_, depth + 1) &&
-           (!old->else_body_ || SameCommandsAtCut(*old->else_body_, *now->else_body_, depth + 1));
+    return old && now && old->return_vars_.empty() && now->return_vars_.empty() &&
+           old->HasElse() == now->HasElse() && SameGuardAtCut(old->condition_, now->condition_) &&
+           SameCommandsAtCut(old->then_body_->stmts_, now->then_body_->stmts_, depth + 1) &&
+           (!old->HasElse() ||
+            SameCommandsAtCut(old->else_body_->stmts_, now->else_body_->stmts_, depth + 1));
   }
 
   bool VerifyGap(const std::vector<StmtPtr>& before, const std::vector<StmtPtr>& after) {

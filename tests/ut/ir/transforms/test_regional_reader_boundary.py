@@ -55,12 +55,12 @@ def family(
         return ir.EvalStmt(ir.Call(ir.get_op(name), args, ir.VoidType(), span), span)
 
     def loop(iv, stop, statements):
-        return ir.ForStmt(
-            iv, zero, stop, one, [], ir.SeqStmts([*statements, ir.YieldStmt([], span)], span), [], span
-        )
+        return ir.ForStmt(iv, zero, stop, one, [], ir.ControlFlowBody(statements, [], span), [], span)
 
     def when(condition, statement):
-        return ir.IfStmt(condition, ir.SeqStmts([statement], span), None, [], span)
+        return ir.IfStmt(
+            condition, ir.ControlFlowBody([statement], [], span), ir.ControlFlowBody(span), [], span
+        )
 
     activation = (
         ir.Lt(inner, two, boolean, span)
@@ -91,7 +91,13 @@ def family(
             readers[1] = when(incoming, last)
         elif conditional_reader == "disjoint":
             readers.append(when(incoming, payload("buffer.abs", [y, y])))
-        guarded = ir.IfStmt(condition, ir.SeqStmts([*readers, independent], span), alternative, [], span)
+        guarded = ir.IfStmt(
+            condition,
+            ir.ControlFlowBody([*readers, independent], [], span),
+            ir.ControlFlowBody([alternative], [], span),
+            [],
+            span,
+        )
         first = payload("buffer.abs", [x, z])
         tail = payload("buffer.abs", [y, y])
     else:
@@ -380,7 +386,7 @@ def test_shared_reader_transfer_keeps_both_reads_when_the_last_visit_skips_the_s
 
     class WaitOnBypass(ir.IRMutator):
         def visit_if_stmt(self, op):
-            then_body = op.then_body.stmts if isinstance(op.then_body, ir.SeqStmts) else [op.then_body]
+            then_body = op.then_body.stmts.stmts
             first = then_body[0].expr if then_body and isinstance(then_body[0], ir.EvalStmt) else None
             if isinstance(first, ir.Call) and first.op.name == opname("system.wait_flag"):
                 kw = first.kwargs

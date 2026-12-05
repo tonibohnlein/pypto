@@ -165,7 +165,7 @@ def test_same_child_byte_query_with_overlapping_matrix_layouts():
         scope.stop,
         scope.step,
         [],
-        ir.SeqStmts([load_wide, ir.EvalStmt(read_narrow, span), ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([load_wide, ir.EvalStmt(read_narrow, span)], [], span),
         [],
         span,
     )
@@ -199,14 +199,14 @@ def test_enclosed_write_cannot_kill_a_possible_reader():
         ir.get_op("buffer.alloc"), [ir.MakeTuple([], span), ir.ConstInt(2048, i64, span)], shadow.type, span
     )
     read_before_reduction = ir.Call(ir.get_op("buffer.copy"), [scratch, shadow], ir.VoidType(), span)
-    sites = scope.body.stmts
+    sites = scope.body.stmts.stmts
     loop = ir.ForStmt(
         scope.loop_var,
         scope.start,
         scope.stop,
         scope.step,
         [],
-        ir.SeqStmts([sites[0], ir.EvalStmt(read_before_reduction, span), *sites[1:]], span),
+        scope.body.with_stmts([sites[0], ir.EvalStmt(read_before_reduction, span), *sites[1:]]),
         [],
         span,
     )
@@ -234,8 +234,7 @@ def test_entry_candidate_keeps_its_lexical_guard():
     before = statements[-2]
     span = function.span
     guard = ir.Lt(before.loop_var, before.stop, ir.DataType.BOOL, span)
-    payloads = ir.SeqStmts(before.body.stmts[:-1], span)
-    body = ir.SeqStmts([ir.IfStmt(guard, payloads, None, [], span), before.body.stmts[-1]], span)
+    body = ir.ControlFlowBody([ir.IfStmt(guard, before.body, ir.ControlFlowBody(span), [], span)], [], span)
     loop = ir.ForStmt(before.loop_var, before.start, before.stop, before.step, [], body, [], span)
     owner = clone(function, body=ir.SeqStmts([*statements[:-2], loop, statements[-1]], span))
     report = _query(owner, loop, 16, write=True)["conservative"]
@@ -266,7 +265,7 @@ def test_finite_vec_exports_real_endpoints_for_each_byte(address):
         ir.ConstInt(3, ir.DataType.INDEX, span),
         original.step,
         [],
-        ir.SeqStmts([*reads, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody(reads, [], span),
         [],
         span,
     )
@@ -314,7 +313,7 @@ def test_branch_join_keeps_shared_prefix_once_under_nested_unknown_guards():
     flag = ir.Var("flag", ir.ScalarType(ir.DataType.BOOL), span)
     nested = ir.SeqStmts([], span)
     for _ in range(16):
-        nested = ir.IfStmt(flag, nested, None, [], span)
+        nested = ir.IfStmt(flag, ir.ControlFlowBody([nested], [], span), ir.ControlFlowBody(span), [], span)
     owner = ir.Function(
         function.name,
         [*zip(function.params, function.param_directions, strict=True), flag],
@@ -398,7 +397,7 @@ def test_finite_crossing_slices_outer_visits_before_selecting_readers():
             ci(stop),
             ci(step),
             [],
-            ir.SeqStmts([*statements, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody(statements, [], span),
             [],
             span,
         )
@@ -469,7 +468,14 @@ def test_finite_crossing_slices_outer_visits_before_selecting_readers():
         owner.name,
         [*zip(owner.params, owner.param_directions, strict=True), enabled],
         owner.return_types,
-        ir.SeqStmts([*prefix, ir.IfStmt(guard, outer, None, [], span), owner.body.stmts[-1]], span),
+        ir.SeqStmts(
+            [
+                *prefix,
+                ir.IfStmt(guard, ir.ControlFlowBody([outer], [], span), ir.ControlFlowBody(span), [], span),
+                owner.body.stmts[-1],
+            ],
+            span,
+        ),
         span,
         owner.func_type,
         ir_stage=owner.ir_stage,
@@ -518,7 +524,7 @@ def test_compact_and_finite_answer_the_same_placed_selectors_and_event_queries()
         ir.ConstInt(2, ir.DataType.INDEX, span),
         ir.ConstInt(1, ir.DataType.INDEX, span),
         [],
-        ir.SeqStmts([first, store, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([first, store], [], span),
         [],
         span,
     )
@@ -531,7 +537,7 @@ def test_compact_and_finite_answer_the_same_placed_selectors_and_event_queries()
                 oracle.edge(("payload", a, "C"), ("payload", b, "I"))
     order = closure(oracle.vertices, oracle.edges)
     events, nodes = [], []
-    cuts = scope.body.stmts[:-1]
+    cuts = scope.body.stmts.stmts
     for i, (call, env, _, _, _) in enumerate(oracle.calls):
         if scope.loop_var not in env:
             continue

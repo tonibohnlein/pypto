@@ -57,7 +57,7 @@ def terminal_dispatch(*, after_store=False, extra_visit=False):
             child.stop,
             child.step,
             [],
-            ir.SeqStmts([payload("buffer.matmul_acc", left, right, acc), ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody([payload("buffer.matmul_acc", left, right, acc)], [], span),
             [],
             span,
         )
@@ -72,7 +72,7 @@ def terminal_dispatch(*, after_store=False, extra_visit=False):
         ]
         if after_store:
             body.append(payload("buffer.load", dynamic, zero, shape(mat_a), mat_a))
-        return ir.SeqStmts([*body, ir.YieldStmt([], span)], span)
+        return ir.ControlFlowBody(body, [], span)
 
     split = ir.IfStmt(
         ir.Lt(worker, ci(1), ir.DataType.BOOL, span),
@@ -87,7 +87,7 @@ def terminal_dispatch(*, after_store=False, extra_visit=False):
         ci(4 if extra_visit else 2),
         ci(2),
         [],
-        ir.SeqStmts([split, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([split], [], span),
         [],
         span,
     )

@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend.h"
 #include "pypto/codegen/gm_pipe_layout.h"
 #include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/error.h"
@@ -36,7 +37,6 @@
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
-#include "src/backend/common/sync_resources.h"
 #include "src/ir/transforms/utils/peer_local_effects.h"
 #include "src/ir/transforms/utils/peer_local_plan.h"
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
@@ -188,20 +188,20 @@ class ProjectStreams {
           if (!left.empty() && !right.empty() && (left == "subblock" || right == "subblock")) {
             const auto& other = left == "subblock" ? right : left;
             if (other == "0" || other == "1") {
-              return Run(other == std::to_string(*subblock_) ? branch->then_body_
-                                                             : branch->else_body_.value_or(nullptr),
+              return Run(other == std::to_string(*subblock_) ? branch->then_body_->stmts_
+                                                             : branch->else_body_->stmts_,
                          terminal);
             }
           }
         }
       }
-      const auto first = Run(branch->then_body_, terminal);
-      const auto second = branch->else_body_ ? Run(*branch->else_body_, terminal) : Words{};
+      const auto first = Run(branch->then_body_->stmts_, terminal);
+      const auto second = Run(branch->else_body_->stmts_, terminal);
       if (first != second) return Fail("conditional arms have different peer streams");
       return first;
     }
     if (const auto loop = As<ForStmt>(stmt)) {
-      auto body = Run(loop->body_, false);
+      auto body = Run(loop->body_->stmts_, false);
       if (body.empty()) return {};
       if (loop->kind_ != ForKind::Sequential) return Fail("peer loop is not sequential");
       if (auto trips = transform_utils::EvalConstTripCount(loop)) {
@@ -236,7 +236,7 @@ class ProjectStreams {
       if (!value.empty()) bounds_[assignment->var_.get()] = std::move(value);
       return {};
     }
-    if (As<EvalStmt>(stmt) || As<YieldStmt>(stmt) || (terminal && As<ReturnStmt>(stmt))) return {};
+    if (As<EvalStmt>(stmt) || (terminal && As<ReturnStmt>(stmt))) return {};
     return Fail("unmodeled control or early exit in peer schedule");
   }
 

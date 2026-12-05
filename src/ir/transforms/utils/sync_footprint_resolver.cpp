@@ -23,7 +23,6 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -42,7 +41,7 @@
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/verifier.h"
-#include "src/backend/common/sync_resources.h"
+#include "pypto/sync/resource_catalog.h"
 #include "src/ir/transforms/utils/placed_native_workspace.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
@@ -594,12 +593,12 @@ void SyncFootprintResolver::PrescanDynamicValidTargets(const StmtPtr& stmt) {
   if (const auto seq = As<SeqStmts>(stmt)) {
     for (const auto& c : seq->stmts_) PrescanDynamicValidTargets(c);
   } else if (const auto branch = As<IfStmt>(stmt)) {
-    PrescanDynamicValidTargets(branch->then_body_);
-    if (branch->else_body_) PrescanDynamicValidTargets(*branch->else_body_);
+    PrescanDynamicValidTargets(branch->then_body_->stmts_);
+    if (branch->HasElse()) PrescanDynamicValidTargets(branch->else_body_->stmts_);
   } else if (const auto loop = As<ForStmt>(stmt)) {
-    PrescanDynamicValidTargets(loop->body_);
+    PrescanDynamicValidTargets(loop->body_->stmts_);
   } else if (const auto loop = As<WhileStmt>(stmt)) {
-    PrescanDynamicValidTargets(loop->body_);
+    PrescanDynamicValidTargets(loop->body_->stmts_);
   } else if (const auto eval = As<EvalStmt>(stmt)) {
     if (const auto call = As<Call>(eval->expr_);
         call && IsOp(call, "buffer.set_validshape") && !call->args_.empty()) {
@@ -629,12 +628,12 @@ void SyncFootprintResolver::WalkStmt(const StmtPtr& stmt) {
   if (const auto seq = As<SeqStmts>(stmt)) {
     for (const auto& c : seq->stmts_) WalkStmt(c);
   } else if (const auto branch = As<IfStmt>(stmt)) {
-    WalkStmt(branch->then_body_);
-    if (branch->else_body_) WalkStmt(*branch->else_body_);
+    WalkStmt(branch->then_body_->stmts_);
+    if (branch->HasElse()) WalkStmt(branch->else_body_->stmts_);
   } else if (const auto loop = As<ForStmt>(stmt)) {
-    WalkStmt(loop->body_);
+    WalkStmt(loop->body_->stmts_);
   } else if (const auto loop = As<WhileStmt>(stmt)) {
-    WalkStmt(loop->body_);
+    WalkStmt(loop->body_->stmts_);
   } else if (const auto assign = As<AssignStmt>(stmt)) {
     ResolveAssign(assign);
   }
@@ -1342,9 +1341,9 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
 // dependencies across a loop backedge.
 FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
                                         const backend::Backend& selected_target) {
-  const auto& target = *selected_target.GetHandler();
-  const std::string arch = target.GetPtoTargetArch();
-  if (function->func_type_ != FunctionType::AIV || arch != "a2a3") return nullptr;
+  const auto* catalog = selected_target.GetExtension<::pypto::sync::ResourceCatalog>();
+  if (function->func_type_ != FunctionType::AIV || !catalog || catalog->GetTarget() != "a2a3") return nullptr;
+  const auto& arch = catalog->GetTarget();
   using Window = backend::BufferSyncByteWindow;
   struct Pair {
     EvalStmtPtr second;
@@ -1445,7 +1444,7 @@ FunctionPtr SelectRowBroadcastWorkspace(const FunctionPtr& function,
       reservations.spans.push_back({root.address, root.address + root.bytes});
     }
   }
-  const auto capacity = target.GetCapacityBytes(MemorySpace::Vec);
+  const auto capacity = selected_target.GetMemSize(MemorySpace::Vec);
   for (const auto& reservation : reservations.spans) {
     CHECK(reservation.begin >= 0 && reservation.end > reservation.begin)
         << "Invalid native workspace reservation";

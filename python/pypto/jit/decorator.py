@@ -1270,6 +1270,13 @@ class JITFunction:
         # compile-time value is part of what gets compiled, so the key has to
         # identify it too.
         constexpr_bindings = self._resolve_constexpr_bindings(specialization.constexpr_values)
+        sdk_roots = None
+        persistent_digest = None
+        if cache_config.enabled and self._get_dep_graph_state().has_extern_include_dirs:
+            # Both parts of the artifact key must use the same SDK identities.
+            # The ordinary in-memory source hash recursively reads all includes.
+            sdk_roots = identified_sdk_roots()
+            persistent_digest = self._persistent_source_digest(sdk_roots=sdk_roots)
         from pypto.pypto_core import passes as sync_passes  # noqa: PLC0415
 
         sync_context = sync_passes.PassContext.current()
@@ -1298,6 +1305,7 @@ class JITFunction:
                 compile_kwargs.get("enable_software_pipeline")
             ),
             runtime=runtime,
+            allow_reg_spill=compile_kwargs["allow_reg_spill"],
             enable_pypto_autosync=sync_context.get_enable_pypto_autosync() if sync_context else False,
             autosync_disjoint_gm=sync_context.get_autosync_disjoint_gm() if sync_context else False,
             autosync_policy=sync_context.get_autosync_policy() if sync_context else "exact",

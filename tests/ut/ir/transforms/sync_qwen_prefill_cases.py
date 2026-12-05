@@ -184,6 +184,9 @@ def control_calls(
     events = []
 
     def walk(stmt, env):
+        if isinstance(stmt, ir.ControlFlowBody):
+            assert not stmt.yield_values
+            return walk(stmt.stmts, env)
         if isinstance(stmt, ir.SeqStmts):
             for child in stmt.stmts:
                 walk(child, env)
@@ -204,7 +207,7 @@ def control_calls(
             assert isinstance(stmt.expr, ir.Call)
             events.append((stmt.expr, env.copy()))
         else:
-            assert isinstance(stmt, (ir.YieldStmt, ir.ReturnStmt))
+            assert isinstance(stmt, ir.ReturnStmt)
 
     walk(function.body, {**(parameters or {}), "__block_index__": block})
     return events

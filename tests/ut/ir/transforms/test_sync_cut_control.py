@@ -24,7 +24,7 @@ pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
 def test_accounting_singleton_axes_preserve_occurrence_coordinates():
-    loop = ir.ForStmt(variable("i"), ci(0), ci(3), ci(1), [], seq(), [], SPAN)
+    loop = ir.ForStmt(variable("i"), ci(0), ci(3), ci(1), [], ir.ControlFlowBody(SPAN), [], SPAN)
     base = {"source": (0, 7, 1), "target": (1, 2, 0), "axes": []}
     singleton = {**base, "axes": [(loop, 1, 100, 20)]}
     assert family_key(base) == family_key(singleton)

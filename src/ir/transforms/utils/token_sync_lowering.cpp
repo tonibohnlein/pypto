@@ -57,6 +57,7 @@
 #include "src/ir/transforms/utils/region_sequence_export.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -596,9 +597,10 @@ class ForwardSyncOptimizer : public SyncStatementMutator {
     return op;
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    auto body = SyncStatementMutator::VisitControlFlowBody(op);
     bool changed = false;
-    std::vector<ExprPtr> values = op->value_;
+    auto values = body->yield_values_;
     for (auto& value : values) {
       if (const auto tok = AsVarLike(value); tok && As<SyncTokenType>(tok->GetType())) {
         const VarPtr root = Canonical(tok);
@@ -608,8 +610,7 @@ class ForwardSyncOptimizer : public SyncStatementMutator {
         }
       }
     }
-    if (!changed) return op;
-    return std::make_shared<YieldStmt>(std::move(values), op->span_, op->leading_comments_);
+    return changed ? body->WithYieldValues(std::move(values)) : body;
   }
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
@@ -617,17 +618,17 @@ class ForwardSyncOptimizer : public SyncStatementMutator {
     const auto saved_completed = completed_;
     const auto saved_aliases = alias_of_;
     scope_depth_ = next_scope_id_++;
-    StmtPtr then_body = VisitStmt(op->then_body_);
+    auto then_body = VisitControlFlowBody(op->then_body_);
     const auto then_waited = std::move(waited_masks_);
     waited_masks_ = saved_waited;
     completed_ = saved_completed;
     alias_of_ = saved_aliases;
-    std::optional<StmtPtr> else_body;
-    if (op->else_body_) {
+    auto else_body = op->else_body_;
+    if (op->HasElse()) {
       scope_depth_ = next_scope_id_++;
-      else_body = VisitStmt(*op->else_body_);
+      else_body = VisitControlFlowBody(op->else_body_);
     }
-    const auto& else_waited = op->else_body_ ? waited_masks_ : saved_waited;
+    const auto& else_waited = op->HasElse() ? waited_masks_ : saved_waited;
     std::unordered_map<const Var*, uint32_t> intersected;
     for (const auto& [tok, then_mask] : then_waited) {
       const auto eit = else_waited.find(tok);
@@ -659,7 +660,7 @@ class ForwardSyncOptimizer : public SyncStatementMutator {
     }
     const size_t outer_scope = next_scope_id_++;
     scope_depth_ = next_scope_id_++;
-    StmtPtr body = VisitStmt(op->body_);
+    auto body = VisitControlFlowBody(op->body_);
     waited_masks_ = saved_waited;
     completed_ = saved_completed;
     alias_of_ = saved_aliases;
@@ -681,7 +682,7 @@ class ForwardSyncOptimizer : public SyncStatementMutator {
     }
     const size_t outer_scope = next_scope_id_++;
     scope_depth_ = next_scope_id_++;
-    StmtPtr body = VisitStmt(op->body_);
+    auto body = VisitControlFlowBody(op->body_);
     waited_masks_ = saved_waited;
     completed_ = saved_completed;
     alias_of_ = saved_aliases;
@@ -1025,8 +1026,8 @@ class ScalarSyncCaseFusion {
                            [&](const auto& item) { return CommandOnly(item); });
       }
       if (const auto branch = As<IfStmt>(statement)) {
-        return branch->return_vars_.empty() && CommandOnly(branch->then_body_) &&
-               (!branch->else_body_ || CommandOnly(*branch->else_body_));
+        return branch->return_vars_.empty() && CommandOnly(branch->then_body_->stmts_) &&
+               CommandOnly(branch->else_body_->stmts_);
       }
       return false;
     }();
@@ -1035,12 +1036,12 @@ class ScalarSyncCaseFusion {
   }
   bool OptionalTrim(const StmtPtr& statement) {
     const auto branch = As<IfStmt>(statement);
-    if (!branch || branch->else_body_ || !branch->return_vars_.empty()) {
+    if (!branch || branch->HasElse() || !branch->return_vars_.empty()) {
       return false;
     }
     size_t stores = 0;
-    for (const auto& child : Statements(branch->then_body_)) {
-      if (CommandOnly(child) || As<YieldStmt>(child)) {
+    for (const auto& child : Statements(branch->then_body_->stmts_)) {
+      if (CommandOnly(child)) {
         continue;
       }
       const auto eval = As<EvalStmt>(child);
@@ -1059,11 +1060,9 @@ class ScalarSyncCaseFusion {
   StmtPtr Choose(const StmtPtr& positive, const StmtPtr& zero) const {
     const auto span = positive ? positive->span_ : zero->span_;
     if (!positive) {
-      return std::make_shared<IfStmt>(std::make_shared<Not>(active_, DataType::BOOL, span), zero,
-                                      std::nullopt, std::vector<VarPtr>{}, span);
+      return MakeResultlessIf(std::make_shared<Not>(active_, DataType::BOOL, span), zero, std::nullopt, span);
     }
-    return std::make_shared<IfStmt>(active_, positive, zero ? std::optional<StmtPtr>(zero) : std::nullopt,
-                                    std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(active_, positive, zero ? std::optional<StmtPtr>(zero) : std::nullopt, span);
   }
   StmtPtr ShareCommandPredicate(const StmtPtr& positive, const StmtPtr& zero) {
     const auto first = As<IfStmt>(positive);
@@ -1075,15 +1074,12 @@ class ScalarSyncCaseFusion {
     // selecting the script, and retain each arm's original command order.
     auto result = MutableCopy(first);
     std::vector<StmtPtr> then_commands, else_commands;
-    AddCommands(Statements(first->then_body_), Statements(second->then_body_), then_commands, first->span_);
-    AddCommands(first->else_body_ ? Statements(*first->else_body_) : std::vector<StmtPtr>{},
-                second->else_body_ ? Statements(*second->else_body_) : std::vector<StmtPtr>{}, else_commands,
+    AddCommands(first->then_body_->stmts_->stmts_, second->then_body_->stmts_->stmts_, then_commands,
                 first->span_);
-    result->then_body_ = SeqStmts::Flatten(std::move(then_commands), first->span_);
-    result->else_body_ =
-        else_commands.empty()
-            ? std::nullopt
-            : std::optional<StmtPtr>(SeqStmts::Flatten(std::move(else_commands), first->span_));
+    AddCommands(first->else_body_->stmts_->stmts_, second->else_body_->stmts_->stmts_, else_commands,
+                first->span_);
+    result->then_body_ = first->then_body_->WithStmts(std::move(then_commands));
+    result->else_body_ = first->else_body_->WithStmts(std::move(else_commands));
     return result;
   }
   void AddCommands(const std::vector<StmtPtr>& left, const std::vector<StmtPtr>& right,
@@ -1142,8 +1138,8 @@ class ScalarSyncCaseFusion {
         }
       }
     } positive, zero;
-    positive.VisitStmt(left->body_);
-    zero.VisitStmt(right->body_);
+    positive.VisitStmt(left->body_->stmts_);
+    zero.VisitStmt(right->body_->stmts_);
     // Guard counts differ only when the two scripts have divergent work.
     // This forecast is a source-size heuristic, not a claim about cycles.
     const auto payloads = std::max(positive.payloads, zero.payloads);
@@ -1187,19 +1183,20 @@ class ScalarSyncCaseFusion {
           << "Scalar cases have repeated loop frame definitions";
       auto loop = MutableCopy(a);
       ++loop_depth_;
-      loop->body_ = Merge(a->body_, b->body_);
+      loop->body_ = a->body_->WithStmts(EnsureFlatSeqStmts(Merge(a->body_->stmts_, b->body_->stmts_)));
       --loop_depth_;
       return loop;
     } else if (const auto a = As<IfStmt>(positive)) {
       const auto b = As<IfStmt>(zero);
-      CHECK(b && a->return_vars_.empty() && b->return_vars_.empty() &&
-            a->else_body_.has_value() == b->else_body_.has_value() &&
+      CHECK(b && a->return_vars_.empty() && b->return_vars_.empty() && a->HasElse() == b->HasElse() &&
             structural_equal(left(a->condition_), right(b->condition_)))
           << "Scalar cases have different original control";
       auto branch = MutableCopy(a);
-      branch->then_body_ = Merge(a->then_body_, b->then_body_);
-      if (a->else_body_) {
-        branch->else_body_ = Merge(*a->else_body_, *b->else_body_);
+      branch->then_body_ =
+          a->then_body_->WithStmts(EnsureFlatSeqStmts(Merge(a->then_body_->stmts_, b->then_body_->stmts_)));
+      if (a->HasElse()) {
+        branch->else_body_ =
+            a->else_body_->WithStmts(EnsureFlatSeqStmts(Merge(a->else_body_->stmts_, b->else_body_->stmts_)));
       }
       return branch;
     } else {
@@ -1263,17 +1260,12 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
     const auto branch = As<IfStmt>(sequence->stmts_.front());
     const auto condition = branch ? As<Gt>(branch->condition_) : nullptr;
     const auto zero = condition ? As<ConstInt>(condition->right_) : nullptr;
-    CHECK(branch && branch->else_body_ && branch->return_vars_.empty() && condition &&
+    CHECK(branch && branch->return_vars_.empty() && condition &&
           condition->left_ == function->params_[parameter] && zero && zero->value_ == 0)
         << "Scalar synchronization cases require the original nonzero guard";
-    auto lower = [&](const StmtPtr& body, bool positive, const SyncSchedulePolicy& arm_policy,
+    auto lower = [&](const ControlFlowBodyPtr& body, bool positive, const SyncSchedulePolicy& arm_policy,
                      FunctionPtr* source = nullptr) {
-      const auto seq = As<SeqStmts>(body);
-      CHECK(seq && !seq->stmts_.empty()) << "Missing scalar invocation arm";
-      auto statements = seq->stmts_;
-      if (const auto yield = As<YieldStmt>(statements.back()); yield && yield->value_.empty()) {
-        statements.pop_back();
-      }
+      auto statements = body->stmts_->stmts_;
       statements.push_back(sequence->stmts_.back());
       auto arm = std::make_shared<Function>(*function);
       arm->body_ = std::make_shared<SeqStmts>(std::move(statements), body->span_);
@@ -1298,7 +1290,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
       return lower(branch->then_body_, true, policy);
     }
     if (bounds->second.second == 0) {
-      return lower(*branch->else_body_, false, policy);
+      return lower(branch->else_body_, false, policy);
     }
     // Each case has its own physical proof. Share the surrounding payload
     // skeleton while keeping hot, divergent command scripts in their loops.
@@ -1310,7 +1302,7 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
       // experimental phase chooser cannot charge separately materialized arms.
       if (experimental) unfused.no_clone = true;
       auto positive = lower(branch->then_body_, true, unfused, &positive_source);
-      auto skipped = lower(*branch->else_body_, false, unfused, &skipped_source);
+      auto skipped = lower(branch->else_body_, false, unfused, &skipped_source);
       FunctionPtr physical = function;
       auto sets = positive.set_sites + skipped.set_sites;
       auto waits = positive.wait_sites + skipped.wait_sites;

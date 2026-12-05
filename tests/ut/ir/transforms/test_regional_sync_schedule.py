@@ -66,7 +66,7 @@ def test_phase_and_residue_schedule_preserves_accesses_matching_and_reuse(count,
         assert len(steady) == 1
         # This fixture has no payload branches. Its steady body contains only
         # literal commands, the original slot accesses and coordinate bindings.
-        assert not any(isinstance(s, ir.IfStmt) for s in statements(steady[0].body))
+        assert not any(isinstance(s, ir.IfStmt) for s in statements(steady[0].body.stmts))
         assert result["regular_schedule_payload_copies"] == 3 * result["regular_schedule_body_copies"]
     else:
         assert not steady

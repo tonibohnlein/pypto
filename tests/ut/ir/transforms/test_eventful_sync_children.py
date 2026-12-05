@@ -43,12 +43,13 @@ def eventful_fixture(count=3, alias=False):
         old_child.stop,
         old_child.step,
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 payload("buffer.copy", [a, repeated_left]),
                 payload("buffer.copy", [b, right]),
-                *sequence_stmts(old_child.body),
+                *sequence_stmts(old_child.body.stmts),
             ],
+            [],
             span,
         ),
         [],
@@ -63,11 +64,20 @@ def eventful_fixture(count=3, alias=False):
     outer = root[-2]
     assert isinstance(outer, ir.ForStmt)
     outer_body = [
-        ir.IfStmt(execute, child, None, [], span) if member is old_child else member
-        for member in sequence_stmts(outer.body)
+        ir.IfStmt(execute, ir.ControlFlowBody([child], [], span), ir.ControlFlowBody(span), [], span)
+        if member is old_child
+        else member
+        for member in sequence_stmts(outer.body.stmts)
     ]
     wrapper = ir.ForStmt(
-        outer.loop_var, outer.start, visits, outer.step, [], ir.SeqStmts(outer_body, span), [], span
+        outer.loop_var,
+        outer.start,
+        visits,
+        outer.step,
+        [],
+        ir.ControlFlowBody(outer_body, [], span),
+        [],
+        span,
     )
     body = ir.SeqStmts([*root[:-2], wrapper, root[-1]], span)
     if alias:
@@ -275,8 +285,8 @@ def test_missing_child_entry_rearm_or_capacity_is_an_explicit_refusal():
         if isinstance(statement, ir.IfStmt):
             return ir.IfStmt(
                 statement.condition,
-                remove_entry(statement.then_body),
-                remove_entry(statement.else_body) if statement.else_body is not None else None,
+                statement.then_body.with_stmts(remove_entry(statement.then_body.stmts)),
+                statement.else_body.with_stmts(remove_entry(statement.else_body.stmts)),
                 statement.return_vars,
                 statement.span,
             )
@@ -287,7 +297,7 @@ def test_missing_child_entry_rearm_or_capacity_is_an_explicit_refusal():
                 statement.stop,
                 statement.step,
                 statement.iter_args,
-                remove_entry(statement.body),
+                statement.body.with_stmts(remove_entry(statement.body.stmts)),
                 statement.return_vars,
                 statement.span,
                 statement.kind,
@@ -311,12 +321,18 @@ def test_enclosing_coordinate_is_not_replaced_by_a_representative():
     )
 
     root = list(sequence_stmts(function.body))
-    assert isinstance(outer.body, ir.SeqStmts)
+    assert isinstance(outer.body, ir.ControlFlowBody)
     changed_body = [
-        ir.IfStmt(member.condition, changed, None, [], member.span)
-        if isinstance(member, ir.IfStmt) and member.then_body is scope
+        ir.IfStmt(
+            member.condition,
+            ir.ControlFlowBody([changed], [], member.span),
+            ir.ControlFlowBody(member.span),
+            [],
+            member.span,
+        )
+        if isinstance(member, ir.IfStmt) and member.then_body.stmts.stmts == [scope]
         else member
-        for member in outer.body.stmts
+        for member in outer.body.stmts.stmts
     ]
     changed_outer = ir.ForStmt(
         outer.loop_var,
@@ -324,7 +340,7 @@ def test_enclosing_coordinate_is_not_replaced_by_a_representative():
         outer.stop,
         outer.step,
         [],
-        ir.SeqStmts(changed_body, outer.span),
+        ir.ControlFlowBody(changed_body, [], outer.span),
         [],
         outer.span,
     )
@@ -361,7 +377,7 @@ def test_sibling_children_share_parent_naming_and_rearm_private_palettes():
     coordinate = ir.Var("second_k", scope.loop_var.type, scope.span)
     sibling_body = [
         ir.EvalStmt(member.expr, member.span) if isinstance(member, ir.EvalStmt) else member
-        for member in sequence_stmts(scope.body)
+        for member in sequence_stmts(scope.body.stmts)
     ]
     sibling = ir.ForStmt(
         coordinate,
@@ -369,7 +385,7 @@ def test_sibling_children_share_parent_naming_and_rearm_private_palettes():
         scope.stop,
         scope.step,
         [],
-        ir.SeqStmts(sibling_body, scope.span),
+        ir.ControlFlowBody(sibling_body, [], scope.span),
         [],
         scope.span,
     )
@@ -377,14 +393,25 @@ def test_sibling_children_share_parent_naming_and_rearm_private_palettes():
     outer = root[-2]
     assert isinstance(outer, ir.ForStmt)
     body = []
-    for member in sequence_stmts(outer.body):
-        if isinstance(member, ir.IfStmt) and member.then_body is scope:
+    for member in sequence_stmts(outer.body.stmts):
+        if isinstance(member, ir.IfStmt) and member.then_body.stmts.stmts == [scope]:
             member = ir.IfStmt(
-                member.condition, ir.SeqStmts([scope, sibling], scope.span), None, [], member.span
+                member.condition,
+                ir.ControlFlowBody([scope, sibling], [], scope.span),
+                ir.ControlFlowBody(member.span),
+                [],
+                member.span,
             )
         body.append(member)
     wrapper = ir.ForStmt(
-        outer.loop_var, outer.start, outer.stop, outer.step, [], ir.SeqStmts(body, outer.span), [], outer.span
+        outer.loop_var,
+        outer.start,
+        outer.stop,
+        outer.step,
+        [],
+        ir.ControlFlowBody(body, [], outer.span),
+        [],
+        outer.span,
     )
     original = clone(function, body=ir.SeqStmts([*root[:-2], wrapper, root[-1]], function.span))
     with passes.PassContext([]):
@@ -405,12 +432,12 @@ def test_sibling_children_share_parent_naming_and_rearm_private_palettes():
             variables = [statement.var]
         elif isinstance(statement, ir.ForStmt):
             variables = [*statement.iter_args, *statement.return_vars]
-            pending.append(statement.body)
+            pending.append(statement.body.stmts)
         elif isinstance(statement, ir.IfStmt):
             variables = statement.return_vars
-            pending.append(statement.then_body)
-            if statement.else_body is not None:
-                pending.append(statement.else_body)
+            pending.append(statement.then_body.stmts)
+            if statement.has_else():
+                pending.append(statement.else_body.stmts)
         names.extend(
             variable.name_hint for variable in variables if isinstance(variable.type, ir.SyncTokenType)
         )
@@ -439,11 +466,10 @@ def count_statements(statement):
         if isinstance(current, ir.SeqStmts):
             pending.extend(current.stmts)
         elif isinstance(current, ir.ForStmt):
-            pending.append(current.body)
+            pending.append(current.body.stmts)
         elif isinstance(current, ir.IfStmt):
-            pending.append(current.then_body)
-            if current.else_body is not None:
-                pending.append(current.else_body)
+            pending.append(current.then_body.stmts)
+            pending.append(current.else_body.stmts)
     return count
 
 
@@ -455,7 +481,7 @@ def test_shared_original_context_index_tracks_static_input_once(children):
         coordinate = ir.Var(f"child_k_{child}", first.loop_var.type, first.span)
         body = [
             ir.EvalStmt(member.expr, member.span) if isinstance(member, ir.EvalStmt) else member
-            for member in sequence_stmts(first.body)
+            for member in sequence_stmts(first.body.stmts)
         ]
         scopes.append(
             ir.ForStmt(
@@ -464,7 +490,7 @@ def test_shared_original_context_index_tracks_static_input_once(children):
                 first.stop,
                 first.step,
                 [],
-                ir.SeqStmts(body, first.span),
+                ir.ControlFlowBody(body, [], first.span),
                 [],
                 first.span,
             )
@@ -474,14 +500,25 @@ def test_shared_original_context_index_tracks_static_input_once(children):
     assert isinstance(outer, ir.ForStmt)
     body = []
     scope_statements: list[ir.Stmt] = [scope for scope in scopes]
-    for member in sequence_stmts(outer.body):
-        if isinstance(member, ir.IfStmt) and member.then_body is first:
+    for member in sequence_stmts(outer.body.stmts):
+        if isinstance(member, ir.IfStmt) and member.then_body.stmts.stmts == [first]:
             member = ir.IfStmt(
-                member.condition, ir.SeqStmts(scope_statements, first.span), None, [], member.span
+                member.condition,
+                ir.ControlFlowBody(scope_statements, [], first.span),
+                ir.ControlFlowBody(member.span),
+                [],
+                member.span,
             )
         body.append(member)
     wrapper = ir.ForStmt(
-        outer.loop_var, outer.start, outer.stop, outer.step, [], ir.SeqStmts(body, outer.span), [], outer.span
+        outer.loop_var,
+        outer.start,
+        outer.stop,
+        outer.step,
+        [],
+        ir.ControlFlowBody(body, [], outer.span),
+        [],
+        outer.span,
     )
     original = clone(function, body=ir.SeqStmts([*root[:-2], wrapper, root[-1]], function.span))
     with passes.PassContext([]):
@@ -529,7 +566,7 @@ def test_command_only_child_pipes_require_their_own_entry_evidence():
         ci(3),
         ci(1),
         [],
-        ir.SeqStmts([*Services().closed(ir.PipeType.MTE1, ir.PipeType.FIX), ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([*Services().closed(ir.PipeType.MTE1, ir.PipeType.FIX)], [], span),
         [],
         span,
         attrs={"pypto.closed_sync_child": 1},
@@ -582,22 +619,42 @@ def readonly_external_fixture(count=3, *, local_offset_scale=None):
             "buffer.load",
             [function.params[1], rectangle([ci(0), ci(0)]), rectangle([ci(32), ci(64)]), handles[1]],
         ),
-        *sequence_stmts(previous.body),
+        *sequence_stmts(previous.body.stmts),
     ]
     if local_offset_scale is not None:
         body[3] = payload("buffer.extract", [handles[0], address, ci(0), handles[2]])
     child = ir.ForStmt(
-        previous.loop_var, previous.start, previous.stop, previous.step, [], ir.SeqStmts(body, span), [], span
+        previous.loop_var,
+        previous.start,
+        previous.stop,
+        previous.step,
+        [],
+        ir.ControlFlowBody(body, [], span),
+        [],
+        span,
     )
     enclosing = []
-    for member in sequence_stmts(outer.body):
-        if isinstance(member, ir.IfStmt) and member.then_body is previous:
+    for member in sequence_stmts(outer.body.stmts):
+        if isinstance(member, ir.IfStmt) and member.then_body.stmts.stmts == [previous]:
             # This later guard does not establish a range at address's original
             # defining cut, and is never imported as an unstated caller premise.
-            member = ir.IfStmt(member.condition, child, None, [], member.span)
+            member = ir.IfStmt(
+                member.condition,
+                ir.ControlFlowBody([child], [], member.span),
+                ir.ControlFlowBody(member.span),
+                [],
+                member.span,
+            )
         enclosing.append(member)
     wrapper = ir.ForStmt(
-        outer.loop_var, outer.start, outer.stop, outer.step, [], ir.SeqStmts(enclosing, span), [], span
+        outer.loop_var,
+        outer.start,
+        outer.stop,
+        outer.step,
+        [],
+        ir.ControlFlowBody(enclosing, [], span),
+        [],
+        span,
     )
     original = clone(function, body=ir.SeqStmts([*root[:-2], wrapper, root[-1]], span))
     oracle = ir.Function(
@@ -681,7 +738,7 @@ def test_opaque_external_coordinate_cannot_supply_a_local_numeric_proof():
 def test_readonly_projection_cannot_capture_a_future_enclosing_coordinate():
     original, scope, _ = readonly_external_fixture(3)
     root = list(sequence_stmts(original.body))
-    child_body = list(sequence_stmts(scope.body))
+    child_body = list(sequence_stmts(scope.body.stmts))
     address = child_body.pop(0)
     assert isinstance(address, ir.AssignStmt)
     changed = ir.ForStmt(
@@ -690,17 +747,23 @@ def test_readonly_projection_cannot_capture_a_future_enclosing_coordinate():
         scope.stop,
         scope.step,
         [],
-        ir.SeqStmts(child_body, scope.span),
+        ir.ControlFlowBody(child_body, [], scope.span),
         [],
         scope.span,
     )
     outer = root[-2]
     assert isinstance(outer, ir.ForStmt)
     outer_body = [
-        ir.IfStmt(member.condition, changed, None, [], member.span)
-        if isinstance(member, ir.IfStmt) and member.then_body is scope
+        ir.IfStmt(
+            member.condition,
+            ir.ControlFlowBody([changed], [], member.span),
+            ir.ControlFlowBody(member.span),
+            [],
+            member.span,
+        )
+        if isinstance(member, ir.IfStmt) and member.then_body.stmts.stmts == [scope]
         else member
-        for member in sequence_stmts(outer.body)
+        for member in sequence_stmts(outer.body.stmts)
     ]
     wrapper = ir.ForStmt(
         outer.loop_var,
@@ -708,7 +771,7 @@ def test_readonly_projection_cannot_capture_a_future_enclosing_coordinate():
         outer.stop,
         outer.step,
         [],
-        ir.SeqStmts(outer_body, outer.span),
+        ir.ControlFlowBody(outer_body, [], outer.span),
         [],
         outer.span,
     )
@@ -756,12 +819,12 @@ def physical_shape_fixture(*, foreign=False, valid_shape_only=False):
     root = list(sequence_stmts(updated.body))
     outer = root[-2]
     assert isinstance(outer, ir.ForStmt)
-    branch = next(member for member in sequence_stmts(outer.body) if isinstance(member, ir.IfStmt))
-    scope = branch.then_body
+    branch = next(member for member in sequence_stmts(outer.body.stmts) if isinstance(member, ir.IfStmt))
+    (scope,) = branch.then_body.stmts.stmts
     assert isinstance(scope, ir.ForStmt) and scope.loop_var is old_scope.loop_var
     if foreign or valid_shape_only:
         foreign_extent = ir.Var(extent.name_hint, extent.type, extent.span) if foreign else extent
-        child_body = list(sequence_stmts(scope.body))
+        child_body = list(sequence_stmts(scope.body.stmts))
         first = child_body[0]
         assert isinstance(first, ir.AssignStmt)
         child_body[0] = ir.AssignStmt(first.var, foreign_extent, first.span)
@@ -771,15 +834,21 @@ def physical_shape_fixture(*, foreign=False, valid_shape_only=False):
             scope.stop,
             scope.step,
             [],
-            ir.SeqStmts(child_body, scope.span),
+            ir.ControlFlowBody(child_body, [], scope.span),
             [],
             scope.span,
         )
         outer_body = [
-            ir.IfStmt(member.condition, replacement, None, [], member.span)
+            ir.IfStmt(
+                member.condition,
+                ir.ControlFlowBody([replacement], [], member.span),
+                ir.ControlFlowBody(member.span),
+                [],
+                member.span,
+            )
             if isinstance(member, ir.IfStmt) and member is branch
             else member
-            for member in sequence_stmts(outer.body)
+            for member in sequence_stmts(outer.body.stmts)
         ]
         wrapper = ir.ForStmt(
             outer.loop_var,
@@ -787,7 +856,7 @@ def physical_shape_fixture(*, foreign=False, valid_shape_only=False):
             outer.stop,
             outer.step,
             [],
-            ir.SeqStmts(outer_body, outer.span),
+            ir.ControlFlowBody(outer_body, [], outer.span),
             [],
             outer.span,
         )
@@ -847,7 +916,7 @@ def test_eventful_child_preserves_preexisting_debt_across_partial_completion():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.EvalStmt(
                     ir.Call(
@@ -856,8 +925,8 @@ def test_eventful_child_preserves_preexisting_debt_across_partial_completion():
                     span,
                 ),
                 ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -878,7 +947,7 @@ def test_eventful_child_preserves_preexisting_debt_across_partial_completion():
                     ),
                     span,
                 ),
-                ir.IfStmt(flag, child, None, [], span),
+                ir.IfStmt(flag, ir.ControlFlowBody([child], [], span), ir.ControlFlowBody(span), [], span),
                 ir.EvalStmt(
                     ir.Call(
                         ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span
@@ -944,7 +1013,7 @@ def test_eventful_child_does_not_claim_post_record_write_complete():
         ci(1),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.EvalStmt(
                     ir.Call(
@@ -959,8 +1028,8 @@ def test_eventful_child_does_not_claim_post_record_write_complete():
                     span,
                 ),
                 ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [a, b], ir.VoidType(), span), span),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -1037,7 +1106,7 @@ def test_eventful_child_preserves_unrelated_self_pipe_debt():
         ci(1),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.EvalStmt(
                     ir.Call(
@@ -1045,8 +1114,8 @@ def test_eventful_child_preserves_unrelated_self_pipe_debt():
                     ),
                     span,
                 ),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -1141,8 +1210,8 @@ def test_readonly_child_binds_if_return_var_scalars():
 
     branch = ir.IfStmt(
         cond,
-        ir.SeqStmts([ir.YieldStmt([ci(0)], span)], span),
-        ir.SeqStmts([ir.YieldStmt([ci(1)], span)], span),
+        ir.ControlFlowBody([], [ci(0)], span),
+        ir.ControlFlowBody([], [ci(1)], span),
         [row_phi],
         span,
     )
@@ -1152,7 +1221,7 @@ def test_readonly_child_binds_if_return_var_scalars():
         ci(4),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.EvalStmt(
                     ir.Call(
@@ -1164,8 +1233,8 @@ def test_readonly_child_binds_if_return_var_scalars():
                     span,
                 ),
                 ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x_buf, y], ir.VoidType(), span), span),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -1234,7 +1303,7 @@ def test_readonly_child_binds_if_return_var_scalars():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.AssignStmt(
                     a_slot, ir.Call(ir.get_op("buffer.slot"), [a_pool, row_phi], mat_t, span), span
@@ -1248,8 +1317,8 @@ def test_readonly_child_binds_if_return_var_scalars():
                     ),
                     span,
                 ),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -1429,8 +1498,8 @@ def test_qwen3_jit_pipeline_unrolled_acc_children_promote():
         mm_call = (
             ir.IfStmt(
                 ir.Eq(loop_var, ci(0), ir.DataType.BOOL, span),
-                ir.SeqStmts([mm_stmt], span),
-                ir.SeqStmts([mm_acc_stmt], span),
+                ir.ControlFlowBody([mm_stmt], [], span),
+                ir.ControlFlowBody([mm_acc_stmt], [], span),
                 [],
                 span,
             )
@@ -1445,7 +1514,7 @@ def test_qwen3_jit_pipeline_unrolled_acc_children_promote():
             ci(128),
             ci(64),
             [],
-            ir.SeqStmts(
+            ir.ControlFlowBody(
                 [
                     ir.EvalStmt(
                         ir.Call(ir.get_op("buffer.extract"), [ma, ci(0), loop_var, la], ir.VoidType(), span),
@@ -1456,8 +1525,8 @@ def test_qwen3_jit_pipeline_unrolled_acc_children_promote():
                         span,
                     ),
                     mm_call,
-                    ir.YieldStmt([], span),
                 ],
+                [],
                 span,
             ),
             [],
@@ -1481,7 +1550,7 @@ def test_qwen3_jit_pipeline_unrolled_acc_children_promote():
         ci(6),
         ci(2),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.AssignStmt(k0, ir.Mul(kb, ci(128), idx, span), span),
                 ir.AssignStmt(k1, ir.Add(k0, ci(128), idx, span), span),
@@ -1491,14 +1560,14 @@ def test_qwen3_jit_pipeline_unrolled_acc_children_promote():
                 load_mat(b, k1, ci(0), [128, 256], m7),
                 ir.IfStmt(
                     ir.Eq(k0, ci(0), ir.DataType.BOOL, span),
-                    ir.SeqStmts([acc_loop(ko, m4, m5, l9, r10, True), ir.YieldStmt([], span)], span),
-                    ir.SeqStmts([acc_loop(ko1, m4, m5, l9, r10, False), ir.YieldStmt([], span)], span),
+                    ir.ControlFlowBody([acc_loop(ko, m4, m5, l9, r10, True)], [], span),
+                    ir.ControlFlowBody([acc_loop(ko1, m4, m5, l9, r10, False)], [], span),
                     [],
                     span,
                 ),
                 acc_loop(ko2, m6, m7, l21, r22, False),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],

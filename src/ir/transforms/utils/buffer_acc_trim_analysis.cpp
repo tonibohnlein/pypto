@@ -182,13 +182,13 @@ class CandidateIndex : public IRVisitor {
     {
       bound_cache_.emplace_back();
       BufferAccTrimGuardScope constraint(branch->condition_, true, analyzer_, guard_aliases_);
-      VisitStmt(branch->then_body_);
+      VisitControlFlowBody(branch->then_body_);
       Restore(checkpoint);
     }
-    if (branch->else_body_) {
+    if (branch->HasElse()) {
       bound_cache_.emplace_back();
       BufferAccTrimGuardScope constraint(branch->condition_, false, analyzer_, guard_aliases_);
-      VisitStmt(*branch->else_body_);
+      VisitControlFlowBody(branch->else_body_);
       Restore(checkpoint);
     }
   }
@@ -196,13 +196,13 @@ class CandidateIndex : public IRVisitor {
     const auto checkpoint = bound_.size();
     bound_cache_.emplace_back();
     Define(loop->loop_var_, {arith::ConstIntBound::kNegInf, arith::ConstIntBound::kPosInf});
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     Restore(checkpoint);
   }
   void VisitStmt_(const WhileStmtPtr& loop) override {
     const auto checkpoint = bound_.size();
     bound_cache_.emplace_back();
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     Restore(checkpoint);
   }
 
@@ -309,9 +309,10 @@ class Uses : public IRVisitor {
     IRVisitor::VisitStmt_(statement);
     observing_ = previous;
   }
-  void VisitStmt_(const YieldStmtPtr& statement) override {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    VisitStmt(body->stmts_);
     // Static Acc loop carries remain admitted; runtime aliases may not escape.
-    for (const auto& value : statement->value_) {
+    for (const auto& value : body->yield_values_) {
       if (Acc(value->GetType()) && !StaticFull(As<TileType>(value->GetType()))) supported = false;
       VisitExpr(value);
     }

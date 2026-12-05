@@ -45,7 +45,7 @@ def case_only_fixture(trips=12):
         ci(1),
         ci(2),
         [],
-        ir.SeqStmts([prefix_payload, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([prefix_payload], [], span),
         [],
         span,
     )
@@ -67,7 +67,13 @@ def case_only_fixture(trips=12):
     )
     repeated.insert(
         repeated.index(first_wait) + 1,
-        ir.IfStmt(ir.Lt(block, ci(1), ir.DataType.BOOL, span), first_wait, None, [], span),
+        ir.IfStmt(
+            ir.Lt(block, ci(1), ir.DataType.BOOL, span),
+            ir.ControlFlowBody([first_wait], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        ),
     )
     repeated.extend(
         [
@@ -84,7 +90,7 @@ def case_only_fixture(trips=12):
             ci(5 + 2 * trips - 1),
             ci(2),
             [],
-            ir.SeqStmts([*body, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody(body, [], span),
             [],
             span,
         )

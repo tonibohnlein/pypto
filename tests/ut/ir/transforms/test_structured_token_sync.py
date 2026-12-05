@@ -59,9 +59,7 @@ def _wait_statement(stmt):
     if isinstance(stmt, ir.SeqStmts):
         return bool(stmt.stmts) and all(_wait_statement(child) for child in stmt.stmts)
     return (
-        isinstance(stmt, ir.EvalStmt)
-        and isinstance(stmt.expr, ir.Call)
-        and stmt.expr.op.name == "sync.wait"
+        isinstance(stmt, ir.EvalStmt) and isinstance(stmt.expr, ir.Call) and stmt.expr.op.name == "sync.wait"
     )
 
 
@@ -75,7 +73,7 @@ def test_structured_guards_use_exact_reachable_coordinates(comparison):
         changed = False
 
         def visit_if_stmt(self, op):
-            if not _wait_statement(op.then_body):
+            if not _wait_statement(op.then_body.stmts):
                 return super().visit_if_stmt(op)
             cond = op.condition
             if isinstance(cond, ir.Gt):
@@ -113,13 +111,19 @@ def test_structured_guard_handles_signed_extremes(start, comparison, threshold):
         changed = False
 
         def visit_for_stmt(self, op):
-            body = list(op.body.stmts)
+            body = list(op.body.stmts.stmts)
             if not self.changed:
                 for pos, stmt in enumerate(body):
                     if _wait_statement(stmt):
                         literal = ir.ConstInt(threshold, ir.DataType.INDEX, stmt.span)
                         cond = comparison(op.loop_var, literal, ir.DataType.BOOL, stmt.span)
-                        body[pos] = ir.IfStmt(cond, stmt, None, [], stmt.span)
+                        body[pos] = ir.IfStmt(
+                            cond,
+                            ir.ControlFlowBody([stmt], [], stmt.span),
+                            ir.ControlFlowBody(stmt.span),
+                            [],
+                            stmt.span,
+                        )
                         self.changed = True
                         break
             return ir.ForStmt(
@@ -128,7 +132,7 @@ def test_structured_guard_handles_signed_extremes(start, comparison, threshold):
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(body, op.span),
+                op.body.with_stmts(body),
                 op.return_vars,
                 op.span,
                 op.kind,
@@ -157,10 +161,11 @@ def test_structured_token_cuts_only_cross_pure_scalar_definitions(placement, def
         def visit_for_stmt(self, op):
             if self.changed:
                 return op
-            body = list(op.body.stmts)
+            body = list(op.body.stmts.stmts)
             for pos, stmt in enumerate(body):
                 is_record = (
-                    isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+                    isinstance(stmt, ir.AssignStmt)
+                    and isinstance(stmt.value, ir.Call)
                     and stmt.value.op.name == "sync.record"
                 )
                 before_record = placement == "before_record" and is_record
@@ -171,8 +176,12 @@ def test_structured_token_cuts_only_cross_pure_scalar_definitions(placement, def
                     else:
                         src = original.params[0]
                         coordinate = ir.MakeTuple([ir.ConstInt(0, index, span)] * 2, span)
-                        expr = ir.Call(ir.get_op("buffer.gm_read"), [src, coordinate],
-                                       ir.ScalarType(ir.DataType.FP32), span)
+                        expr = ir.Call(
+                            ir.get_op("buffer.gm_read"),
+                            [src, coordinate],
+                            ir.ScalarType(ir.DataType.FP32),
+                            span,
+                        )
                     scalar = ir.Var("scalar_at_token_cut", expr.type, span)
                     at = pos + (placement == "after_wait")
                     body.insert(at, ir.AssignStmt(scalar, expr, span))
@@ -184,7 +193,7 @@ def test_structured_token_cuts_only_cross_pure_scalar_definitions(placement, def
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(body, span),
+                op.body.with_stmts(body),
                 op.return_vars,
                 op.span,
                 op.kind,
@@ -212,9 +221,9 @@ def test_structured_capture_keeps_the_same_record_across_a_scalar_definition():
     loop, wait = statements[pos : pos + 2]
     previous_result = wait.expr.args[0]
     slot = next(i for i, value in enumerate(loop.return_vars) if value.same_as(previous_result))
-    body = list(loop.body.stmts)
-    yielded = body.pop()
-    captured = yielded.value[slot]
+    body = list(loop.body.stmts.stmts)
+    yielded = loop.body.yield_values
+    captured = yielded[slot]
     span = loop.span
     initial = ir.Var("capture_initial", captured.type, span)
     previous = ir.IterArg("capture_previous", captured.type, initial, span)
@@ -230,14 +239,24 @@ def test_structured_capture_keeps_the_same_record_across_a_scalar_definition():
     # comparison selects that visit on the original {5, 8, 11} lattice.
     phase = ir.Le(ir.ConstInt(10, ir.DataType.INDEX, span), loop.loop_var, ir.DataType.BOOL, span)
     capture = ir.IfStmt(
-        phase, ir.YieldStmt([captured], span), ir.YieldStmt([previous], span), [selected], span
+        phase,
+        ir.ControlFlowBody([], [captured], span),
+        ir.ControlFlowBody([], [previous], span),
+        [selected],
+        span,
     )
-    body.extend([capture, ir.YieldStmt([*yielded.value, selected], span)])
+    body.append(capture)
     statements[pos : pos + 2] = [
         ir.AssignStmt(initial, sync.completed(captured.type.pipe), span),
         ir.ForStmt(
-            loop.loop_var, loop.start, loop.stop, loop.step, [*loop.iter_args, previous],
-            ir.SeqStmts(body, span), [*loop.return_vars, result], span,
+            loop.loop_var,
+            loop.start,
+            loop.stop,
+            loop.step,
+            [*loop.iter_args, previous],
+            ir.ControlFlowBody(body, [*yielded, selected], span),
+            [*loop.return_vars, result],
+            span,
         ),
         ir.EvalStmt(sync.wait(result, ir.PipeType.FIX), span),
     ]
@@ -270,9 +289,7 @@ def test_structured_scalar_pipe_cuts_reject_intervening_evaluation(gap):
     addition = ir.AssignStmt(ir.Var("scalar_pipe_addition", one.type, span), value, span)
 
     def program(window):
-        loop = ir.ForStmt(
-            iv, zero, three, one, [], ir.SeqStmts([*window, ir.YieldStmt([], span)], span), [], span
-        )
+        loop = ir.ForStmt(iv, zero, three, one, [], ir.ControlFlowBody([*window], [], span), [], span)
         return clone(base, body=ir.SeqStmts([*original[:3], loop, *original[7:]], span))
 
     original_window = [load, record, wait, compute]
@@ -312,7 +329,10 @@ def test_split_k_uses_standalone_token_program():
     assert text.count("system.set_flag") == 13
     assert text.count("system.wait_flag") == 13
     assert sum(1 for line in text.splitlines() if line.lstrip().startswith("if ")) == 7
-    assert "if c__tile_t1_l0_ko_sync_boundary_1 < 64:\n            pl.system.wait_flag(src_pipe=pl.PipeType.FIX" not in text
+    assert (
+        "if c__tile_t1_l0_ko_sync_boundary_1 < 64:\n            pl.system.wait_flag(src_pipe=pl.PipeType.FIX"
+        not in text
+    )
 
 
 def test_structured_serialization_without_sidecar(tmp_path):
@@ -329,7 +349,7 @@ def test_structured_serialization_without_sidecar(tmp_path):
 def _guarded_plan_fixture(count=3, *, store=True):
     class UnconditionalMatmul(ir.IRMutator):
         def visit_if_stmt(self, stmt):
-            return stmt.then_body
+            return stmt.then_body.stmts
 
     flat = UnconditionalMatmul().visit_function(staged_fixture(count, stages=1))
     span = flat.span
@@ -337,14 +357,14 @@ def _guarded_plan_fixture(count=3, *, store=True):
     iv = ir.Var("outer_visit", ir.ScalarType(index), span)
     assert isinstance(flat.body, ir.SeqStmts)
     inner = next(stmt for stmt in flat.body.stmts if isinstance(stmt, ir.ForStmt))
-    body = ir.SeqStmts([inner, ir.YieldStmt([], span)], span)
+    body = ir.SeqStmts([inner], span)
     one_visit = ir.ForStmt(
         iv,
         ir.ConstInt(0, index, span),
         ir.ConstInt(1, index, span),
         ir.ConstInt(1, index, span),
         [],
-        body,
+        ir.ControlFlowBody([body], [], span),
         [],
         span,
     )
@@ -439,15 +459,19 @@ def test_guarded_physical_plan_rejects_changed_recipe_or_original(mutation):
                 return ir.SeqStmts([self.rewrite_recipe(child) for child in stmt.stmts], stmt.span)
             if isinstance(stmt, ir.IfStmt):
                 if self.changed or mutation not in ("omit_guard", "inactive_payload", "bool_overflow"):
-                    then_body = self.rewrite_recipe(stmt.then_body)
-                    else_body = self.rewrite_recipe(stmt.else_body) if stmt.else_body else None
+                    then_body = stmt.then_body.with_stmts([self.rewrite_recipe(stmt.then_body.stmts)])
+                    else_body = stmt.else_body.with_stmts([self.rewrite_recipe(stmt.else_body.stmts)])
                     return ir.IfStmt(stmt.condition, then_body, else_body, [], stmt.span)
                 self.changed = True
                 if mutation == "omit_guard":
-                    return stmt.then_body
+                    return stmt.then_body.stmts
                 if mutation == "inactive_payload":
                     branch = ir.IfStmt(
-                        ir.ConstBool(False, stmt.span), ir.ReturnStmt([], stmt.span), None, [], stmt.span
+                        ir.ConstBool(False, stmt.span),
+                        ir.ControlFlowBody([ir.ReturnStmt([], stmt.span)], [], stmt.span),
+                        ir.ControlFlowBody(stmt.span),
+                        [],
+                        stmt.span,
                     )
                     return ir.SeqStmts([branch, stmt], stmt.span)
                 one = ir.ConstBool(True, stmt.span)
@@ -527,14 +551,21 @@ def test_previous_record_yield_is_not_assumed_to_be_current():
     logical = _apply(passes.insert_sync, original)
 
     class PreviousYield(ir.IRMutator):
-        args = []
-
         def visit_for_stmt(self, op):
-            self.args = op.iter_args
-            return super().visit_for_stmt(op)
-
-        def visit_yield_stmt(self, op):
-            return ir.YieldStmt(list(self.args), op.span)
+            rewritten = super().visit_for_stmt(op)
+            return ir.ForStmt(
+                rewritten.loop_var,
+                rewritten.start,
+                rewritten.stop,
+                rewritten.step,
+                rewritten.iter_args,
+                rewritten.body.with_yield_values(list(rewritten.iter_args)),
+                rewritten.return_vars,
+                rewritten.span,
+                rewritten.kind,
+                rewritten.attrs,
+                rewritten.hardware_loop_policy,
+            )
 
     invalid = PreviousYield().visit_function(logical)
     before = str(invalid)
@@ -576,17 +607,14 @@ def test_zero_trip_export_is_completed_before_a_live_region():
     iv = ir.Var("zero_iv", ir.ScalarType(ir.DataType.INDEX), span)
     zero = ir.ConstInt(0, ir.DataType.INDEX, span)
     one = ir.ConstInt(1, ir.DataType.INDEX, span)
-    empty_loop = ir.ForStmt(iv, zero, zero, one, [], ir.YieldStmt([], span), [], span)
+    empty_loop = ir.ForStmt(iv, zero, zero, one, [], ir.ControlFlowBody(span), [], span)
     token_loop = ir.ForStmt(
         iv,
         zero,
         zero,
         one,
         [carry],
-        ir.SeqStmts(
-            [ir.AssignStmt(recorded, sync.record(ir.PipeType.MTE2), span), ir.YieldStmt([recorded], span)],
-            span,
-        ),
+        ir.ControlFlowBody([ir.AssignStmt(recorded, sync.record(ir.PipeType.MTE2), span)], [recorded], span),
         [final],
         span,
     )
@@ -632,8 +660,7 @@ def test_record_displaced_after_a_pending_wait_refuses():
         changed = False
 
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            body = list(op.body.stmts)
+            body = list(op.body.stmts.stmts)
             for i, stmt in enumerate(body[:-1]):
                 if (
                     not self.changed
@@ -651,7 +678,7 @@ def test_record_displaced_after_a_pending_wait_refuses():
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(body, op.span),
+                op.body.with_stmts(body),
                 op.return_vars,
                 op.span,
             )

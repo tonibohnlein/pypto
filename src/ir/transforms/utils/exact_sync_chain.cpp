@@ -26,6 +26,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -39,16 +40,6 @@ std::vector<StmtPtr> Statements(const StmtPtr& body) {
     return seq->stmts_;
   }
   return {body};
-}
-
-std::vector<StmtPtr> BeforeYield(const StmtPtr& body) {
-  auto statements = Statements(body);
-  if (!statements.empty()) {
-    if (const auto yield = As<YieldStmt>(statements.back()); yield && yield->value_.empty()) {
-      statements.pop_back();
-    }
-  }
-  return statements;
 }
 
 bool IsIndex(const ExprPtr& expression) {
@@ -97,8 +88,7 @@ ForStmtPtr FindOnlyPayloadLoop(const FunctionPtr& owner) {
 // suffix property. The expression itself retains its original machine type.
 std::pair<ExprPtr, bool> QualifySuffix(const FunctionPtr& owner, const ForStmtPtr& loop,
                                        const IfStmtPtr& activation) {
-  CHECK(activation->return_vars_.empty() &&
-        (!activation->else_body_ || BeforeYield(*activation->else_body_).empty()))
+  CHECK(activation->return_vars_.empty() && !activation->HasElse())
       << "Exact local chain activation requires an empty inactive arm";
   const auto condition = activation->condition_;
   const auto binary = As<BinaryExpr>(condition);
@@ -139,10 +129,10 @@ ExprPtr HistoryGuard(const ForStmtPtr& loop, const ExprPtr& threshold, bool stri
   return std::make_shared<And>(has_previous, active, DataType::BOOL, span);
 }
 
-std::vector<EvalStmtPtr> CollectPayloads(const StmtPtr& body) {
+std::vector<EvalStmtPtr> CollectPayloads(const ControlFlowBodyPtr& body) {
   std::vector<EvalStmtPtr> payloads;
   std::set<const Call*> calls;
-  for (const auto& statement : BeforeYield(body)) {
+  for (const auto& statement : body->stmts_->stmts_) {
     if (As<AssignStmt>(statement)) {
       continue;
     }
@@ -224,7 +214,7 @@ class InsertPairs : public SyncStatementMutator {
 
   StmtPtr GuardBackedge(StmtPtr pair, const Span& span) const {
     auto condition = HistoryGuard(analysis_.Loop(), threshold_, strict_, span);
-    return std::make_shared<IfStmt>(condition, pair, std::nullopt, std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(condition, pair, std::nullopt, span);
   }
 };
 
@@ -246,8 +236,8 @@ class ChainTokenRecurrence {
     }
   }
 
-  bool Prove(const StmtPtr& active_body, const ExprPtr& expected_history) {
-    const auto statements = BeforeYield(active_body);
+  bool Prove(const ControlFlowBodyPtr& active_body, const ExprPtr& expected_history) {
+    const auto statements = active_body->stmts_->stmts_;
     bool has_history = false;
     for (size_t i = 0; i < statements.size(); ++i) {
       const auto& statement = statements[i];
@@ -299,11 +289,11 @@ class ChainTokenRecurrence {
   }
 
   bool MatchHistory(const IfStmtPtr& branch, const ExprPtr& expected) {
-    if (!branch->return_vars_.empty() || (branch->else_body_ && !BeforeYield(*branch->else_body_).empty()) ||
+    if (!branch->return_vars_.empty() || branch->HasElse() ||
         !structural_equal(branch->condition_, expected)) {
       return false;
     }
-    const auto body = BeforeYield(branch->then_body_);
+    const auto body = branch->then_body_->stmts_->stmts_;
     return body.size() == 2 && MatchPair(body[0], body[1]);
   }
 };
@@ -315,7 +305,7 @@ ExactSyncChain AnalyzeExactSyncChain(const FunctionPtr& function, const std::str
   analysis.owner_ = function;
   analysis.loop_ = FindOnlyPayloadLoop(function);
   auto active_body = analysis.loop_->body_;
-  const auto body = BeforeYield(active_body);
+  const auto body = active_body->stmts_->stmts_;
   if (body.size() == 1) {
     analysis.activation_ = As<IfStmt>(body.front());
   }
@@ -328,7 +318,8 @@ ExactSyncChain AnalyzeExactSyncChain(const FunctionPtr& function, const std::str
   const auto payloads = CollectPayloads(active_body);
   RequireBufferSyncScalarLayout(function);
   RequireBufferRuntimeValid(function);
-  const auto effects = ImportExactSyncChainLocalEffects(function, target, analysis.loop_, active_body);
+  const auto effects =
+      ImportExactSyncChainLocalEffects(function, target, analysis.loop_, active_body->stmts_);
   const auto& segment = effects.segments.front();
   INTERNAL_CHECK(segment.sites.size() == payloads.size()) << "Qualified chain lost an original payload";
   CHECK(segment.count > 1) << "Exact local chain requires repeated source visits";
@@ -359,7 +350,7 @@ bool ProveExactSyncChainTokenRecurrence(const FunctionPtr& owner,
   try {
     const auto loop = FindOnlyPayloadLoop(owner);
     auto active_body = loop->body_;
-    const auto statements = BeforeYield(active_body);
+    const auto statements = active_body->stmts_->stmts_;
     ExprPtr threshold;
     bool strict = false;
     if (statements.size() == 1) {

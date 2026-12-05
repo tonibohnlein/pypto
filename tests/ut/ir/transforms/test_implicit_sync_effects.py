@@ -181,7 +181,7 @@ def independent_broadcasts(
             ci(count),
             ci(1),
             [],
-            ir.SeqStmts([*computations, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody(computations, [], span),
             [],
             span,
         )

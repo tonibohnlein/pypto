@@ -75,9 +75,7 @@ def test_output_tile_map_cannot_discharge_enclosing_replay_conflicts():
         return ir.ConstInt(n, ir.DataType.INDEX, span)
 
     repeat = ir.Var("repeat", ir.ScalarType(ir.DataType.INDEX), span)
-    loop = ir.ForStmt(
-        repeat, ci(0), ci(2), ci(1), [], ir.SeqStmts([outer, ir.YieldStmt([], span)], span), [], span
-    )
+    loop = ir.ForStmt(repeat, ci(0), ci(2), ci(1), [], ir.ControlFlowBody([outer], [], span), [], span)
     changed = ir.Function(
         function.name,
         list(zip(function.params, function.param_directions, strict=True)),
@@ -108,7 +106,7 @@ def test_original_void_initialization_arms_may_end_in_empty_yield():
     class ExplicitYield(ir.IRMutator):
         def visit_if_stmt(self, op):
             def arm(body):
-                return ir.SeqStmts([*body.stmts, ir.YieldStmt([], op.span)], op.span)
+                return body.with_yield_values([], op.span)
 
             return ir.IfStmt(op.condition, arm(op.then_body), arm(op.else_body), [], op.span)
 
@@ -283,18 +281,22 @@ def test_symbolic_innermost_frame_keeps_original_start_for_branch_proof():
     get_block = ir.AssignStmt(block, ir.Call(ir.get_op("buffer.get_block_idx"), [], block.type, span), span)
     assert isinstance(source.body, ir.SeqStmts)
     original_loop, _, returned = source.body.stmts[-3:]
-    assert isinstance(original_loop, ir.ForStmt) and isinstance(original_loop.body, ir.SeqStmts)
+    assert isinstance(original_loop, ir.ForStmt) and isinstance(original_loop.body, ir.ControlFlowBody)
     var = original_loop.loop_var
-    payload = original_loop.body.stmts[0]
+    payload = original_loop.body.stmts.stmts[0]
     assert isinstance(payload, ir.EvalStmt) and isinstance(payload.expr, ir.Call)
     load = payload.expr
     offsets = ir.MakeTuple([ci(0), ci(0)], span)
     first = ir.EvalStmt(ir.Call(load.op, [load.args[0], offsets, *load.args[2:]], load.type, span), span)
     second = ir.EvalStmt(ir.Call(load.op, [load.args[0], offsets, *load.args[2:]], load.type, span), span)
-    branch = ir.IfStmt(ir.Gt(var, ci(24), ir.DataType.BOOL, span), second, None, [], span)
-    loop = ir.ForStmt(
-        var, block, ci(68), ci(24), [], ir.SeqStmts([first, branch, ir.YieldStmt([], span)], span), [], span
+    branch = ir.IfStmt(
+        ir.Gt(var, ci(24), ir.DataType.BOOL, span),
+        ir.ControlFlowBody([second], [], span),
+        ir.ControlFlowBody(span),
+        [],
+        span,
     )
+    loop = ir.ForStmt(var, block, ci(68), ci(24), [], ir.ControlFlowBody([first, branch], [], span), [], span)
     changed = ir.Function(
         source.name,
         list(zip(source.params, source.param_directions, strict=True)),

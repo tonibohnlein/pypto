@@ -32,6 +32,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -42,21 +43,6 @@ namespace pypto::ir::sync {
 namespace {
 
 constexpr const char* kRegionalReader = "autosync_regional_reader_boundary";
-
-std::vector<StmtPtr> Statements(const StmtPtr& stmt) {
-  if (auto seq = As<SeqStmts>(stmt)) {
-    return seq->stmts_;
-  }
-  return {stmt};
-}
-
-std::vector<StmtPtr> PayloadBlock(const StmtPtr& stmt) {
-  auto items = Statements(stmt);
-  if (!items.empty() && As<YieldStmt>(items.back())) {
-    items.pop_back();
-  }
-  return items;
-}
 
 bool IsFormal(const FunctionPtr& owner, const ExprPtr& expression) {
   return std::find(owner->params_.begin(), owner->params_.end(), expression) != owner->params_.end();
@@ -71,13 +57,13 @@ bool ReaderFrameFallsThrough(const StmtPtr& statement) {
     return std::all_of(body->stmts_.begin(), body->stmts_.end(), ReaderFrameFallsThrough);
   }
   if (const auto branch = As<IfStmt>(statement)) {
-    return ReaderFrameFallsThrough(branch->then_body_) &&
-           (!branch->else_body_ || ReaderFrameFallsThrough(*branch->else_body_));
+    return ReaderFrameFallsThrough(branch->then_body_->stmts_) &&
+           ReaderFrameFallsThrough(branch->else_body_->stmts_);
   }
   if (const auto loop = As<ForStmt>(statement)) {
-    return loop->kind_ == ForKind::Sequential && ReaderFrameFallsThrough(loop->body_);
+    return loop->kind_ == ForKind::Sequential && ReaderFrameFallsThrough(loop->body_->stmts_);
   }
-  return As<AssignStmt>(statement) || As<EvalStmt>(statement) || As<YieldStmt>(statement);
+  return As<AssignStmt>(statement) || As<EvalStmt>(statement);
 }
 
 const ImportedLocalCut* OriginalImportedCut(const ConservativeSyncSite& site,
@@ -199,7 +185,7 @@ class RegionalCaptureSelector {
     if (outer->kind_ != ForKind::Sequential) {
       return {};
     }
-    const auto body = PayloadBlock(outer->body_);
+    const auto& body = outer->body_->stmts_->stmts_;
     RegionalReaderBoundary fallback;
     bool seen_loop = false;
     for (size_t i = 0; i < body.size(); ++i) {
@@ -228,7 +214,7 @@ class RegionalCaptureSelector {
         }
         --budget;
         // A return or other early exit could bypass the consuming wait.
-        if (!ReaderFrameFallsThrough(outer->body_)) {
+        if (!ReaderFrameFallsThrough(outer->body_->stmts_)) {
           return UnavailableReader("reader region can leave before its consuming cut");
         }
         auto result = SelectToken(outer, body, i, writer, *slot, source);
@@ -321,8 +307,8 @@ class RegionalCaptureSelector {
     ReaderCapture active_taken, active_bypass;
     for (int64_t residue = 0; residue < period; ++residue) {
       const RegionReadPhase phase{period, residue};
-      auto yes = ArmCapture(branch->then_body_, slot, source, loop.get(), phase);
-      auto no = ArmCapture(branch->else_body_.value_or(nullptr), slot, source, loop.get(), phase);
+      auto yes = ArmCapture(branch->then_body_->stmts_, slot, source, loop.get(), phase);
+      auto no = ArmCapture(branch->else_body_->stmts_, slot, source, loop.get(), phase);
       if (!yes || !no) {
         return {};
       }
@@ -372,7 +358,7 @@ class RegionalCaptureSelector {
           return {};
         }
         loop = inner;
-        for (const auto& cut : PayloadBlock(loop->body_)) {
+        for (const auto& cut : loop->body_->stmts_->stmts_) {
           const auto branch = As<IfStmt>(cut);
           const auto effects = Query(cut, slot, source);
           if (!effects) {
@@ -387,8 +373,8 @@ class RegionalCaptureSelector {
             }
             continue;
           }
-          auto taken = ArmCapture(branch->then_body_, slot, source);
-          auto bypass = ArmCapture(branch->else_body_.value_or(nullptr), slot, source);
+          auto taken = ArmCapture(branch->then_body_->stmts_, slot, source);
+          auto bypass = ArmCapture(branch->else_body_->stmts_, slot, source);
           if (!taken || !bypass) {
             return UnavailableReader("reader arm has no guaranteed capture");
           }
@@ -421,8 +407,8 @@ class RegionalCaptureSelector {
       if (loop || incoming || !branch || !IsReadyBoolean(owner_, branch->condition_)) {
         return {};
       }
-      const auto bypass = Query(branch->else_body_.value_or(nullptr), slot, source);
-      auto capture = ArmCapture(branch->then_body_, slot, source);
+      const auto bypass = Query(branch->else_body_->stmts_, slot, source);
+      auto capture = ArmCapture(branch->then_body_->stmts_, slot, source);
       if (!bypass || !bypass->reads.empty() || !capture || !capture->guaranteed ||
           !branch->return_vars_.empty()) {
         return {};
@@ -485,10 +471,6 @@ VarPtr MakeToken(SyncTokenNames& names, const TypePtr& type, const Span& span) {
   return std::make_shared<Var>(names.Next("sync_regional_reader_"), type, span);
 }
 
-StmtPtr CreateYield(const ExprPtr& value, const Span& span) {
-  return std::make_shared<YieldStmt>(std::vector<ExprPtr>{value}, span);
-}
-
 // Sync insertion can rebuild a join while preserving its guard and every
 // original payload. An original payload identifies which occurrence joined.
 class ReaderCutPayload : public IRVisitor {
@@ -533,20 +515,16 @@ struct ReaderCut {
   StmtPtr payload;
 };
 
-std::optional<std::vector<StmtPtr>> AppendArmCapture(const StmtPtr& arm, const StmtPtr& reader,
-                                                     const VarPtr& prior, PipeType source,
-                                                     SyncTokenNames& names, const ExprPtr& phase,
-                                                     const Span& span) {
-  auto body = arm ? PayloadBlock(arm) : std::vector<StmtPtr>{};
-  if (!reader) {
-    body.push_back(CreateYield(prior, span));
-    return body;
-  }
+ControlFlowBodyPtr AppendArmCapture(const ControlFlowBodyPtr& arm, const StmtPtr& reader, const VarPtr& prior,
+                                    PipeType source, SyncTokenNames& names, const ExprPtr& phase,
+                                    const Span& span) {
+  if (!reader) return arm->WithYieldValues({prior}, span);
+  auto body = arm->stmts_->stmts_;
   const ReaderCut anchor(reader);
   const auto cut =
       std::find_if(body.begin(), body.end(), [&](const auto& item) { return anchor.Matches(item); });
   if (cut == body.end()) {
-    return std::nullopt;
+    return nullptr;
   }
   const auto record =
       OpRegistry::GetInstance().Create("sync.record", {}, {{"pipe", static_cast<int>(source)}}, span);
@@ -555,28 +533,29 @@ std::optional<std::vector<StmtPtr>> AppendArmCapture(const StmtPtr& arm, const S
   auto selected = recorded;
   if (phase) {
     selected = MakeToken(names, prior->GetType(), span);
-    auto taken = SeqStmts::Flatten({capture, CreateYield(recorded, span)}, span);
-    capture = std::make_shared<IfStmt>(phase, std::move(taken), CreateYield(prior, span),
-                                       std::vector<VarPtr>{selected}, span);
+    auto taken = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{capture},
+                                                   std::vector<ExprPtr>{recorded}, span, span);
+    auto skipped =
+        std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{}, std::vector<ExprPtr>{prior}, span, span);
+    capture = std::make_shared<IfStmt>(phase, taken, skipped, std::vector<VarPtr>{selected}, span);
   }
   body.insert(std::next(cut), std::move(capture));
-  body.push_back(CreateYield(selected, span));
-  return body;
+  return arm->WithStmts(std::move(body))->WithYieldValues({selected}, span);
 }
 
 IfStmtPtr AppendReaderToken(const IfStmtPtr& branch, const StmtPtr& reader, const StmtPtr& alternate,
                             const VarPtr& prior, PipeType source, SyncTokenNames& names,
                             const ExprPtr& phase = nullptr) {
+  if (!branch || !branch->return_vars_.empty()) return nullptr;
   const auto& span = branch->span_;
   auto taken = AppendArmCapture(branch->then_body_, reader, prior, source, names, phase, span);
-  auto bypass =
-      AppendArmCapture(branch->else_body_.value_or(nullptr), alternate, prior, source, names, phase, span);
+  auto bypass = AppendArmCapture(branch->else_body_, alternate, prior, source, names, phase, span);
   if (!taken || !bypass) {
     return nullptr;
   }
   auto replacement = MutableCopy(branch);
-  replacement->then_body_ = std::make_shared<SeqStmts>(std::move(*taken), span);
-  replacement->else_body_ = SeqStmts::Flatten(std::move(*bypass), span);
+  replacement->then_body_ = std::move(taken);
+  replacement->else_body_ = std::move(bypass);
   replacement->return_vars_ = {MakeToken(names, prior->GetType(), span)};
   return replacement;
 }
@@ -594,15 +573,15 @@ FunctionPtr RewriteOuter(const FunctionPtr& function, Replace replace) {
     if (!outer) {
       continue;
     }
-    const auto body = As<SeqStmts>(outer->body_);
-    if (!body || outer->kind_ != ForKind::Sequential) {
+    const auto body = outer->body_->stmts_;
+    if (outer->kind_ != ForKind::Sequential) {
       continue;
     }
     auto updated = replace(outer, body->stmts_);
     if (updated) {
       CHECK(!replaced) << "Regional reader protocol requires one outer invocation";
       auto copy = MutableCopy(outer);
-      copy->body_ = std::make_shared<SeqStmts>(std::move(*updated), body->span_);
+      copy->body_ = outer->body_->WithStmts(std::move(*updated));
       statement = std::move(copy);
       replaced = true;
     }
@@ -657,17 +636,14 @@ struct ParsedCapture {
 
 std::optional<RegionReadPhase> ParseCapturePhase(const IfStmtPtr& branch, const ForStmtPtr& loop,
                                                  const VarPtr& prior, PipeType source) {
-  if (!loop || !branch->else_body_) {
+  if (!loop || !branch->else_body_->stmts_->stmts_.empty() ||
+      branch->else_body_->yield_values_ != std::vector<ExprPtr>{prior}) {
     return std::nullopt;
   }
-  const auto bypass_body = Statements(*branch->else_body_);
-  const auto bypass = bypass_body.size() == 1 ? As<YieldStmt>(bypass_body.front()) : nullptr;
-  const auto capture = Statements(branch->then_body_);
-  if (!bypass || bypass->value_ != std::vector<ExprPtr>{prior} || capture.size() != 2) {
-    return std::nullopt;
-  }
-  const auto yield = As<YieldStmt>(capture.back());
-  const auto value = yield && yield->value_.size() == 1 ? As<Var>(yield->value_.front()) : nullptr;
+  const auto& capture = branch->then_body_->stmts_->stmts_;
+  const auto& values = branch->then_body_->yield_values_;
+  if (capture.size() != 1 || values.size() != 1) return std::nullopt;
+  const auto value = As<Var>(values.front());
   const auto record = value ? AssignedCall(capture.front(), "sync.record", value) : nullptr;
   if (!record || RequireSyncPipeKwarg(record, "pipe") != source) {
     return std::nullopt;
@@ -675,14 +651,11 @@ std::optional<RegionReadPhase> ParseCapturePhase(const IfStmtPtr& branch, const 
   return ReadRegionPhase(loop, branch->condition_);
 }
 
-std::optional<ParsedCapture> StripArmCapture(std::vector<StmtPtr>& body, const ForStmtPtr& loop,
-                                             const VarPtr& prior, PipeType source, PipeType destination) {
-  const auto yield = body.empty() ? nullptr : As<YieldStmt>(body.back());
-  if (!yield || yield->value_.size() != 1) {
-    return std::nullopt;
-  }
-  const auto value = yield->value_.front();
-  body.pop_back();
+std::optional<ParsedCapture> StripArmCapture(std::vector<StmtPtr>& body, const std::vector<ExprPtr>& values,
+                                             const ForStmtPtr& loop, const VarPtr& prior, PipeType source,
+                                             PipeType destination) {
+  if (values.size() != 1) return std::nullopt;
+  const auto& value = values.front();
   if (value == prior) {
     return ParsedCapture{};
   }
@@ -724,13 +697,15 @@ struct ParsedArm {
 
 std::optional<ParsedArm> StripReaderArm(const IfStmtPtr& branch, const VarPtr& prior, PipeType source,
                                         PipeType destination, const ForStmtPtr& loop = nullptr) {
-  if (!branch || !branch->else_body_ || branch->return_vars_.size() != 1) {
+  if (!branch || branch->return_vars_.size() != 1) {
     return std::nullopt;
   }
-  auto taken = Statements(branch->then_body_);
-  auto bypass = Statements(*branch->else_body_);
-  const auto yes = StripArmCapture(taken, loop, prior, source, destination);
-  const auto no = StripArmCapture(bypass, loop, prior, source, destination);
+  auto taken = branch->then_body_->stmts_->stmts_;
+  auto bypass = branch->else_body_->stmts_->stmts_;
+  const auto yes =
+      StripArmCapture(taken, branch->then_body_->yield_values_, loop, prior, source, destination);
+  const auto no =
+      StripArmCapture(bypass, branch->else_body_->yield_values_, loop, prior, source, destination);
   const auto plain = [](const auto& item) {
     return As<EvalStmt>(item) || As<AssignStmt>(item) || As<IfStmt>(item);
   };
@@ -740,12 +715,8 @@ std::optional<ParsedArm> StripReaderArm(const IfStmtPtr& branch, const VarPtr& p
     return std::nullopt;
   }
   auto stripped = MutableCopy(branch);
-  stripped->then_body_ = std::make_shared<SeqStmts>(std::move(taken), branch->then_body_->span_);
-  if (bypass.empty()) {
-    stripped->else_body_.reset();
-  } else {
-    stripped->else_body_ = std::make_shared<SeqStmts>(std::move(bypass), (*branch->else_body_)->span_);
-  }
+  stripped->then_body_ = branch->then_body_->WithStmts(std::move(taken))->WithYieldValues({});
+  stripped->else_body_ = branch->else_body_->WithStmts(std::move(bypass))->WithYieldValues({});
   stripped->return_vars_.clear();
   return ParsedArm{stripped, *yes, *no};
 }
@@ -869,7 +840,7 @@ FunctionPtr ExportRegionalReaderBoundary(const FunctionPtr& logical, const Regio
             }
             const auto arg = std::make_shared<IterArg>(names.Next("sync_regional_reader_"), before->GetType(),
                                                        before, span);
-            auto inner_body = PayloadBlock(inner->body_);
+            auto inner_body = inner->body_->stmts_->stmts_;
             const ReaderCut anchor(boundary.child);
             const auto selected = std::find_if(inner_body.begin(), inner_body.end(),
                                                [&](const auto& item) { return anchor.Matches(item); });
@@ -880,9 +851,9 @@ FunctionPtr ExportRegionalReaderBoundary(const FunctionPtr& logical, const Regio
                                   boundary.source, names, phase);
             if (!updated) return std::nullopt;
             *selected = updated;
-            inner_body.push_back(CreateYield(updated->return_vars_.front(), span));
             auto carried = MutableCopy(inner);
-            carried->body_ = std::make_shared<SeqStmts>(std::move(inner_body), span);
+            carried->body_ = inner->body_->WithStmts(std::move(inner_body))
+                                 ->WithYieldValues({updated->return_vars_.front()}, span);
             carried->iter_args_ = {arg};
             result_token = MakeToken(names, before->GetType(), span);
             carried->return_vars_ = {result_token};
@@ -929,7 +900,7 @@ std::optional<RegionalReaderProtocol> ParseRegionalReaderProtocol(const Function
           return loop && loop->GetAttr<bool>(kRegionalReader);
         });
         if (marked == body.end()) return std::nullopt;
-        if (!ReaderFrameFallsThrough(outer->body_)) return std::nullopt;
+        if (!ReaderFrameFallsThrough(outer->body_->stmts_)) return std::nullopt;
         const auto inner = As<ForStmt>(*marked);
         if (inner->iter_args_.size() != 1 || inner->return_vars_.size() != 1) return std::nullopt;
 
@@ -952,11 +923,9 @@ std::optional<RegionalReaderProtocol> ParseRegionalReaderProtocol(const Function
         auto empty = initial;
         if (incoming_at != marked) {
           const auto branch = As<IfStmt>(*incoming_at);
-          if (!branch->else_body_) return std::nullopt;
-          const auto bypass = Statements(*branch->else_body_);
-          const auto yield = bypass.empty() ? nullptr : As<YieldStmt>(bypass.back());
-          if (!yield || yield->value_.size() != 1) return std::nullopt;
-          empty = As<Var>(yield->value_.front());
+          const auto& values = branch->else_body_->yield_values_;
+          if (values.size() != 1) return std::nullopt;
+          empty = As<Var>(values.front());
           if (!empty) return std::nullopt;
         }
         const auto completed_at = std::find_if(body.begin(), incoming_at, [&](const auto& item) {
@@ -977,13 +946,12 @@ std::optional<RegionalReaderProtocol> ParseRegionalReaderProtocol(const Function
           incoming_present = branch->condition_;
           *incoming_at = incoming->stripped;
         }
-        auto tail = Statements(inner->body_);
-        const auto yield = tail.empty() ? nullptr : As<YieldStmt>(tail.back());
-        if (!yield || yield->value_.size() != 1) return std::nullopt;
-        const auto selected = std::find_if(tail.begin(), std::prev(tail.end()), [&](const auto& item) {
-          return defines_if(item, yield->value_.front());
-        });
-        if (selected == std::prev(tail.end())) return std::nullopt;
+        auto tail = inner->body_->stmts_->stmts_;
+        const auto& values = inner->body_->yield_values_;
+        if (values.size() != 1) return std::nullopt;
+        const auto selected = std::find_if(
+            tail.begin(), tail.end(), [&](const auto& item) { return defines_if(item, values.front()); });
+        if (selected == tail.end()) return std::nullopt;
         const auto branch = As<IfStmt>(*selected);
         const auto taken = StripReaderArm(branch, inner->iter_args_.front(), source, destination, inner);
         if (!taken) return std::nullopt;
@@ -995,9 +963,8 @@ std::optional<RegionalReaderProtocol> ParseRegionalReaderProtocol(const Function
           return std::nullopt;
         }
         *selected = taken->stripped;
-        tail.back() = std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, yield->span_);
         auto child = MutableCopy(inner);
-        child->body_ = std::make_shared<SeqStmts>(std::move(tail), inner->span_);
+        child->body_ = inner->body_->WithStmts(std::move(tail))->WithYieldValues({});
         child->iter_args_.clear();
         child->return_vars_.clear();
         auto& loop_attrs = child->attrs_;
@@ -1075,8 +1042,7 @@ FunctionPtr EmitRegionalReaderProtocol(const FunctionPtr& physical, const Region
   };
   const auto guarded = [](const ExprPtr& condition, std::vector<StmtPtr> commands,
                           const Span& span) -> StmtPtr {
-    return std::make_shared<IfStmt>(condition, SeqStmts::Flatten(std::move(commands), span), std::nullopt,
-                                    std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(condition, SeqStmts::Flatten(std::move(commands), span), std::nullopt, span);
   };
   struct CommandAtCut {
     ReaderCut cut;
@@ -1141,10 +1107,10 @@ bool RetainedReaderFrameMustReachYield(const StmtPtr& statement) {
     return std::all_of(body->stmts_.begin(), body->stmts_.end(), RetainedReaderFrameMustReachYield);
   }
   if (const auto branch = As<IfStmt>(statement)) {
-    return RetainedReaderFrameMustReachYield(branch->then_body_) &&
-           (!branch->else_body_ || RetainedReaderFrameMustReachYield(*branch->else_body_));
+    return RetainedReaderFrameMustReachYield(branch->then_body_->stmts_) &&
+           RetainedReaderFrameMustReachYield(branch->else_body_->stmts_);
   }
-  return As<AssignStmt>(statement) || As<EvalStmt>(statement) || As<YieldStmt>(statement);
+  return As<AssignStmt>(statement) || As<EvalStmt>(statement);
 }
 
 bool HasRetainedReaderRearm(const std::vector<StmtPtr>& statements, size_t first, size_t end,
@@ -1185,21 +1151,20 @@ std::vector<std::optional<RetainedReaderCapture>> FindRetainedReaderCaptures(con
       loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto) {
     return {};
   }
-  const auto body = As<SeqStmts>(loop->body_);
-  const auto yield = body && !body->stmts_.empty() ? As<YieldStmt>(body->stmts_.back()) : nullptr;
-  if (!yield || yield->value_.size() != loop->return_vars_.size() ||
-      !RetainedReaderFrameMustReachYield(body)) {
+  const auto& body = loop->body_->stmts_;
+  const auto& values = loop->body_->yield_values_;
+  if (values.size() != loop->return_vars_.size() || !RetainedReaderFrameMustReachYield(body)) {
     return {};
   }
   std::vector<std::optional<RetainedReaderCapture>> results(loop->return_vars_.size());
   std::unordered_map<const Var*, std::vector<size_t>> yielded;
   for (size_t result = 0; result < results.size(); ++result) {
-    if (const auto value = As<Var>(yield->value_[result]);
+    if (const auto value = As<Var>(values[result]);
         value && As<SyncTokenType>(loop->return_vars_[result]->GetType())) {
       yielded[value.get()].push_back(result);
     }
   }
-  for (size_t i = 1; i + 1 < body->stmts_.size(); ++i) {
+  for (size_t i = 1; i < body->stmts_.size(); ++i) {
     const auto record = AssignedCall(body->stmts_[i], "sync.record");
     if (!record) {
       continue;
@@ -1225,7 +1190,7 @@ bool RetainedReaderAcquires(const ForStmtPtr& loop, const RetainedReaderCapture&
   VarPtr recorded;
   // Both commands must execute on the selected final visit. Track only
   // direct cuts after the last conflicting origin access.
-  for (const auto& statement : As<SeqStmts>(loop->body_)->stmts_) {
+  for (const auto& statement : loop->body_->stmts_->stmts_) {
     if (statement == capture.reader) {
       break;
     }
@@ -1379,12 +1344,10 @@ std::optional<bool> FinalReaderBranch(const IfStmtPtr& branch, const VarPtr& iv,
 
 IfStmtPtr AddReaderPublication(const IfStmtPtr& branch, bool on_true, const StmtPtr& publication) {
   auto result = MutableCopy(branch);
-  const auto& span = publication->span_;
   if (on_true) {
-    result->then_body_ = SeqStmts::Flatten({publication, branch->then_body_}, span);
+    result->then_body_ = branch->then_body_->PrependStmt(publication);
   } else {
-    result->else_body_ =
-        branch->else_body_ ? SeqStmts::Flatten({publication, *branch->else_body_}, span) : publication;
+    result->else_body_ = branch->else_body_->PrependStmt(publication);
   }
   return result;
 }
@@ -1426,7 +1389,7 @@ FunctionPtr EmitRetainedReaderProtocol(const FunctionPtr& physical, const Retain
     const auto original =
         LiteralIndexLoop::From(child->second.front()->loop.get(), std::numeric_limits<int64_t>::max());
     const auto emitted = LiteralIndexLoop::From(loop.get(), std::numeric_limits<int64_t>::max());
-    const auto body = As<SeqStmts>(loop->body_);
+    const auto body = loop->body_->stmts_;
     CHECK_SPAN(body && emitted && emitted->start == original->start && emitted->step == original->step &&
                    emitted->count == original->count,
                loop->span_)
@@ -1460,8 +1423,7 @@ FunctionPtr EmitRetainedReaderProtocol(const FunctionPtr& physical, const Retain
           branch = AddReaderPublication(branch, *final_arm, command);
         } else {
           if (transport->final_visit) {
-            command = std::make_shared<IfStmt>(transport->final_visit, command, std::nullopt,
-                                               std::vector<VarPtr>{}, span);
+            command = MakeResultlessIf(transport->final_visit, command, std::nullopt, span);
           }
           commands.push_back(std::move(command));
         }
@@ -1473,7 +1435,7 @@ FunctionPtr EmitRetainedReaderProtocol(const FunctionPtr& physical, const Retain
       }
     }
     auto updated = MutableCopy(loop);
-    updated->body_ = std::make_shared<SeqStmts>(std::move(commands), body->span_);
+    updated->body_ = loop->body_->WithStmts(std::move(commands));
     auto& attrs = updated->attrs_;
     attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
                                [](const auto& attr) { return attr.first == kRetainedReaderExports; }),

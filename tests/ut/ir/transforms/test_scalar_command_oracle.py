@@ -60,8 +60,8 @@ def oracle_fixture(kind, count=1):
         body = [read, payload("buffer.adds", [y, scalar, y])]
     elif kind == "branch":
         condition = ir.Gt(scalar, ir.ConstFloat(0.0, fp, SPAN), ir.DataType.BOOL, SPAN)
-        selected = ir.SeqStmts(services.closed(ir.PipeType.MTE2, ir.PipeType.V), SPAN)
-        body = [read, ir.IfStmt(condition, selected, None, [], SPAN), independent]
+        selected = ir.ControlFlowBody(services.closed(ir.PipeType.MTE2, ir.PipeType.V), [], SPAN)
+        body = [read, ir.IfStmt(condition, selected, ir.ControlFlowBody(SPAN), [], SPAN), independent]
     else:
         assert kind in ("for", "while")
         initial = ir.Cast(scalar, index, SPAN)
@@ -73,7 +73,7 @@ def oracle_fixture(kind, count=1):
                 initial,
                 ci(1),
                 [],
-                ir.SeqStmts([*commands, ir.YieldStmt([], SPAN)], SPAN),
+                ir.ControlFlowBody(commands, [], SPAN),
                 [],
                 SPAN,
             )
@@ -81,9 +81,7 @@ def oracle_fixture(kind, count=1):
             carry = ir.IterArg("remaining", ir.ScalarType(index), initial, SPAN)
             result = ir.Var("done_remaining", ir.ScalarType(index), SPAN)
             condition = ir.Gt(carry, ci(0), ir.DataType.BOOL, SPAN)
-            loop_body = ir.SeqStmts(
-                [*commands, ir.YieldStmt([ir.Sub(carry, ci(1), index, SPAN)], SPAN)], SPAN
-            )
+            loop_body = ir.ControlFlowBody(commands, [ir.Sub(carry, ci(1), index, SPAN)], SPAN)
             loop = ir.WhileStmt(condition, [carry], loop_body, [result], SPAN)
         body = [read, loop, independent]
     function = ir.Function(

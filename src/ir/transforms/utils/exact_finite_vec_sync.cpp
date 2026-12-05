@@ -422,22 +422,20 @@ const IfStmt* OptionalVisitArm(const FunctionPtr& owner) {
       return nullptr;
     }
   }
-  const auto body = loop ? As<SeqStmts>(loop->body_) : nullptr;
+  const auto body = loop ? loop->body_->stmts_ : nullptr;
   if (!body) return nullptr;
   const IfStmt* arm = nullptr;
   for (const auto& stmt : body->stmts_) {
     if (const auto branch = As<IfStmt>(stmt); branch && !arm) {
-      if (branch->else_body_ &&
-          !AllDirectStatements(*branch->else_body_, [](const auto& s) { return bool(As<YieldStmt>(s)); })) {
+      if (!branch->else_body_->stmts_->stmts_.empty()) {
         return nullptr;
       }
-      if (!AllDirectStatements(branch->then_body_, [](const auto& s) {
-            return As<AssignStmt>(s) || As<EvalStmt>(s) || As<YieldStmt>(s);
-          })) {
+      if (!AllDirectStatements(branch->then_body_->stmts_,
+                               [](const auto& s) { return As<AssignStmt>(s) || As<EvalStmt>(s); })) {
         return nullptr;
       }
       arm = branch.get();
-    } else if (!As<AssignStmt>(stmt) && !As<YieldStmt>(stmt)) {
+    } else if (!As<AssignStmt>(stmt)) {
       return nullptr;
     }
   }
@@ -522,14 +520,18 @@ class RegionInventory {
     CHECK(scalar_work_ <= kMaxScalarWork) << "Exact finite Vec scalar readiness work budget exceeded";
   }
 
-  void VisitScope(const StmtPtr& stmt, bool inside_loop, bool inside_branch, const ForStmtPtr& loop = {}) {
+  void VisitScope(const ControlFlowBodyPtr& body, bool inside_loop, bool inside_branch,
+                  const ForStmtPtr& loop = {}) {
     const auto checkpoint = scope_.size();
     if (loop) {
       frames_.push_back(loop);
       Bind(loop->loop_var_);
       for (const auto& carry : loop->iter_args_) Bind(carry);
     }
-    Visit(stmt, inside_loop, inside_branch);
+    Visit(body->stmts_, inside_loop, inside_branch);
+    CHECK(analysis_.scalar_scans || body->yield_values_.empty())
+        << "Unqualified exact finite Vec source control";
+    for (const auto& value : body->yield_values_) RequireReady(value);
     if (loop) {
       frames_.pop_back();
     }
@@ -556,8 +558,8 @@ class RegionInventory {
       inside_active_rows_ |= nested_rows_ && branch == nested_rows_->arm;
       VisitScope(branch->then_body_, inside_loop, true);
       inside_active_rows_ = previous;
-      if (branch->else_body_ && !implied.count(branch.get())) {
-        VisitScope(*branch->else_body_, inside_loop, true);
+      if (branch->HasElse() && !implied.count(branch.get())) {
+        VisitScope(branch->else_body_, inside_loop, true);
       }
       for (const auto& result : branch->return_vars_) BindScalarResult(result);
     } else if (const auto loop = As<ForStmt>(stmt)) {
@@ -631,10 +633,7 @@ class RegionInventory {
       }
       returned_ = true;
     } else {
-      const auto yield = As<YieldStmt>(stmt);
-      CHECK(yield && (analysis_.scalar_scans || yield->value_.empty()))
-          << "Unqualified exact finite Vec source control";
-      for (const auto& value : yield->value_) RequireReady(value);
+      CHECK(false) << "Unqualified exact finite Vec source control";
     }
     if (analysis_.has_crossing_effects && payloads.count(stmt.get())) {
       analysis_.original_frames.emplace(stmt.get(), frames_);
@@ -830,15 +829,15 @@ void Trace(const StmtPtr& stmt, const RegionInventory& inventory, ExactFiniteVec
   } else if (const auto branch = As<IfStmt>(stmt)) {
     if (branch.get() == inventory.ActiveVisitArm() || inventory.implied.count(branch.get()) ||
         IsTaken(branch, inventory, activation, parent, visit)) {
-      Trace(branch->then_body_, inventory, activation, work, frames);
-    } else if (branch->else_body_) {
-      Trace(*branch->else_body_, inventory, activation, work, frames);
+      Trace(branch->then_body_->stmts_, inventory, activation, work, frames);
+    } else if (branch->HasElse()) {
+      Trace(branch->else_body_->stmts_, inventory, activation, work, frames);
     }
   } else if (const auto loop = As<ForStmt>(stmt)) {
     const auto count = inventory.loops.at(loop.get()).count;
     for (int64_t i = 0; i < count; ++i) {
       frames.emplace_back(loop, i);
-      Trace(loop->body_, inventory, activation, work, frames);
+      Trace(loop->body_->stmts_, inventory, activation, work, frames);
       frames.pop_back();
     }
   } else if (const auto found = inventory.payloads.find(stmt.get()); found != inventory.payloads.end()) {
@@ -856,7 +855,7 @@ class ScalarScanTrace {
   std::vector<Payload> payloads;
   void Run(const StmtPtr& body) {
     FiniteScalarFacts facts;
-    CHECK(!Read(body, facts)) << "A finite scan cannot yield out of its root";
+    Read(body, facts);
   }
 
  private:
@@ -865,25 +864,25 @@ class ScalarScanTrace {
   size_t& work_;
   std::vector<std::pair<ForStmtPtr, int64_t>> frames_;
 
-  std::optional<std::vector<ExprPtr>> Read(const StmtPtr& stmt, FiniteScalarFacts& facts) {
-    if (!stmt) return std::nullopt;
+  std::vector<ExprPtr> ReadRegion(const ControlFlowBodyPtr& body, FiniteScalarFacts& facts) {
+    Read(body->stmts_, facts);
+    std::vector<ExprPtr> values;
+    for (const auto& value : body->yield_values_) {
+      values.push_back(FiniteScalarValue(value, facts));
+    }
+    return values;
+  }
+
+  void Read(const StmtPtr& stmt, FiniteScalarFacts& facts) {
     CHECK(++work_ <= kMaxTraceWork) << "Exact scalar scans exceed the combined control budget";
     if (const auto seq = As<SeqStmts>(stmt)) {
-      std::optional<std::vector<ExprPtr>> yield;
-      for (const auto& child : seq->stmts_) {
-        CHECK(!yield) << "Finite scalar scans cannot execute after a yield";
-        yield = Read(child, facts);
-      }
-      return yield;
+      for (const auto& child : seq->stmts_) Read(child, facts);
+      return;
     }
     if (const auto branch = As<IfStmt>(stmt)) {
       Branch(branch, facts);
     } else if (const auto loop = As<ForStmt>(stmt)) {
       Loop(loop, facts);
-    } else if (const auto yield = As<YieldStmt>(stmt)) {
-      std::vector<ExprPtr> values;
-      for (const auto& value : yield->value_) values.push_back(FiniteScalarValue(value, facts));
-      return values;
     } else {
       if (const auto found = inventory_.payloads.find(stmt.get()); found != inventory_.payloads.end()) {
         AddPayload(stmt, found->second, facts);
@@ -892,26 +891,23 @@ class ScalarScanTrace {
         facts[assign->var_.get()] = FiniteScalarValue(assign->value_, facts);
       }
     }
-    return std::nullopt;
   }
 
   void Branch(const IfStmtPtr& branch, FiniteScalarFacts& facts) {
-    auto evaluate = [&](const StmtPtr& arm) {
+    auto evaluate = [&](const ControlFlowBodyPtr& arm) {
       auto inside = facts;
-      return Read(arm, inside).value_or(std::vector<ExprPtr>{});
+      return ReadRegion(arm, inside);
     };
     std::vector<ExprPtr> results;
     if (const auto guard = inventory_.guards.find(branch.get()); guard != inventory_.guards.end()) {
-      results = evaluate((activation_.predicate_mask & (size_t{1} << guard->second))
-                             ? branch->then_body_
-                             : branch->else_body_.value_or(nullptr));
+      results = evaluate((activation_.predicate_mask & (size_t{1} << guard->second)) ? branch->then_body_
+                                                                                     : branch->else_body_);
     } else if (const auto taken = As<ConstBool>(FiniteScalarValue(branch->condition_, facts))) {
-      results = evaluate(taken->value_ ? branch->then_body_ : branch->else_body_.value_or(nullptr));
+      results = evaluate(taken->value_ ? branch->then_body_ : branch->else_body_);
     } else {
       CHECK(inventory_.value_arms.count(branch.get()))
           << "Finite scalar-dependent payload inside a scan has no original static case";
-      results = JoinFiniteScalarValues(evaluate(branch->then_body_),
-                                       evaluate(branch->else_body_.value_or(nullptr)));
+      results = JoinFiniteScalarValues(evaluate(branch->then_body_), evaluate(branch->else_body_));
     }
     AssignFiniteScalarResults(branch->return_vars_, results, facts);
   }
@@ -927,7 +923,7 @@ class ScalarScanTrace {
                      std::make_shared<ConstInt>(coordinate, DataType::INDEX, loop->span_));
       for (size_t j = 0; j < carried.size(); ++j) inside[loop->iter_args_[j].get()] = carried[j];
       frames_.emplace_back(loop, i);
-      carried = Read(loop->body_, inside).value_or(std::vector<ExprPtr>{});
+      carried = ReadRegion(loop->body_, inside);
       CHECK(carried.size() == loop->iter_args_.size()) << "Finite scan loop carry arity mismatch";
       frames_.pop_back();
     }

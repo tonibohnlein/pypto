@@ -27,6 +27,7 @@
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
 #include "src/ir/transforms/utils/finite_vec_active_rows.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 
@@ -157,10 +158,9 @@ class Export final : public SyncStatementMutator {
       if (first.empty()) {
         statements.push_back(Guard(std::make_shared<Not>(condition, DataType::BOOL, span), steady, span));
       } else {
-        statements.push_back(std::make_shared<IfStmt>(
+        statements.push_back(MakeResultlessIf(
             condition, SeqStmts::Flatten(first, span),
-            steady.empty() ? std::nullopt : std::optional<StmtPtr>(SeqStmts::Flatten(steady, span)),
-            std::vector<VarPtr>{}, span));
+            steady.empty() ? std::nullopt : std::optional<StmtPtr>(SeqStmts::Flatten(steady, span)), span));
       }
     }
     statements.push_back(stmt);
@@ -173,8 +173,7 @@ class Export final : public SyncStatementMutator {
   SyncTokenNames names_;
 
   static StmtPtr Guard(const ExprPtr& condition, const std::vector<StmtPtr>& body, const Span& span) {
-    return std::make_shared<IfStmt>(condition, SeqStmts::Flatten(body, span), std::nullopt,
-                                    std::vector<VarPtr>{}, span);
+    return MakeResultlessIf(condition, SeqStmts::Flatten(body, span), std::nullopt, span);
   }
 
   void Emit(const std::map<size_t, PipeSet>& by_mask, PipeType destination, const Span& span,
@@ -395,17 +394,14 @@ class CaptureExport {
     return OpRegistry::GetInstance().Create(op, {}, {{"pipe", static_cast<int>(pipe)}}, span);
   }
 
-  static StmtPtr Yield(const StmtPtr& body, const Tokens& facts) {
-    const auto seq = As<SeqStmts>(body);
-    std::vector<StmtPtr> statements = seq ? seq->stmts_ : std::vector<StmtPtr>{body};
-    const auto original = statements.empty() ? nullptr : As<YieldStmt>(statements.back());
-    Tokens values = original ? original->value_ : Tokens{};
-    if (original) {
-      statements.pop_back();
-    }
+  static ControlFlowBodyPtr AppendYields(const ControlFlowBodyPtr& body, const Tokens& facts) {
+    auto values = body->yield_values_;
     values.insert(values.end(), facts.begin(), facts.end());
-    statements.push_back(std::make_shared<YieldStmt>(values, body->span_));
-    return SeqStmts::Flatten(statements, body->span_);
+    return body->WithYieldValues(std::move(values));
+  }
+
+  ControlFlowBodyPtr RewriteBody(const ControlFlowBodyPtr& body, Tokens& tokens) {
+    return body->WithStmts(EnsureFlatSeqStmts(Rewrite(body->stmts_, tokens), body->stmts_));
   }
 
   StmtPtr Rewrite(const StmtPtr& stmt, Tokens& tokens) {
@@ -424,11 +420,8 @@ class CaptureExport {
   StmtPtr RewriteBranch(const IfStmtPtr& branch, Tokens& tokens) {
     auto then_tokens = tokens;
     auto else_tokens = tokens;
-    auto then_body = Rewrite(branch->then_body_, then_tokens);
-    auto else_body = branch->else_body_;
-    if (else_body) {
-      else_body = Rewrite(*else_body, else_tokens);
-    }
+    auto then_body = RewriteBody(branch->then_body_, then_tokens);
+    auto else_body = RewriteBody(branch->else_body_, else_tokens);
     auto outputs = branch->return_vars_;
     const auto& span = branch->span_;
     Tokens then_yields, else_yields;
@@ -443,9 +436,8 @@ class CaptureExport {
       tokens[i] = output;
     }
     if (!then_yields.empty()) {
-      then_body = Yield(then_body, then_yields);
-      const auto missing = std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span);
-      else_body = Yield(else_body.value_or(missing), else_yields);
+      then_body = AppendYields(then_body, then_yields);
+      else_body = AppendYields(else_body, else_yields);
     }
     return std::make_shared<IfStmt>(branch->condition_, then_body, else_body, outputs, span,
                                     branch->leading_comments_);
@@ -471,13 +463,13 @@ class CaptureExport {
       tokens[i] = output;
       carried.push_back(i);
     }
-    auto rewritten = Rewrite(loop->body_, inside);
+    auto rewritten = RewriteBody(loop->body_, inside);
     if (!carried.empty()) {
       Tokens yields;
       for (auto id : carried) {
         yields.push_back(inside[id]);
       }
-      rewritten = Yield(rewritten, yields);
+      rewritten = AppendYields(rewritten, yields);
     }
     return std::make_shared<ForStmt>(loop->loop_var_, loop->start_, loop->stop_, loop->step_, arguments,
                                      rewritten, outputs, span, loop->kind_, loop->attrs_,
@@ -504,8 +496,7 @@ class CaptureExport {
       const auto body = SeqStmts::Flatten(commands, span);
       if (auto guard = FiniteVecActivationGuard(selector, blocks, analysis_.predicates, cut.loop, selected,
                                                 cut.active, span, guard_budget_)) {
-        statements.push_back(
-            std::make_shared<IfStmt>(guard, body, std::nullopt, std::vector<VarPtr>{}, span));
+        statements.push_back(MakeResultlessIf(guard, body, std::nullopt, span));
       } else {
         statements.push_back(body);
       }

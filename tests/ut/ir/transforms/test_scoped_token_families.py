@@ -179,7 +179,7 @@ def _symbolic_start_guard_fixture(
             elif foreign_origin:
                 origin = ir.Add(block, ci(6), ir.DataType.INDEX, span)
             threshold = origin if offset == 0 else ir.Add(origin, ci(offset), ir.DataType.INDEX, span)
-            statements = list(cast(ir.SeqStmts, op.body).stmts)
+            statements = list(op.body.stmts.stmts)
             at = next(
                 i
                 for i, stmt in enumerate(statements)
@@ -190,7 +190,11 @@ def _symbolic_start_guard_fixture(
             statements.insert(
                 at + 1,
                 ir.IfStmt(
-                    comparison(op.loop_var, threshold, ir.DataType.BOOL, span), statements[at], None, [], span
+                    comparison(op.loop_var, threshold, ir.DataType.BOOL, span),
+                    ir.ControlFlowBody([statements[at]], [], span),
+                    ir.ControlFlowBody(span),
+                    [],
+                    span,
                 ),
             )
             return ir.ForStmt(
@@ -199,7 +203,7 @@ def _symbolic_start_guard_fixture(
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(statements, span),
+                op.body.with_stmts(statements),
                 op.return_vars,
                 span,
             )
@@ -356,7 +360,7 @@ def test_unsupported_equations_refuse_without_mutation(mode):
                 collect(child)
         elif isinstance(stmt, ir.ForStmt):
             carries.extend(stmt.iter_args)
-            collect(stmt.body)
+            collect(stmt.body.stmts)
 
     collect(logical.body)
 
@@ -370,8 +374,8 @@ def test_unsupported_equations_refuse_without_mutation(mode):
                 return ir.IfStmt(guard, op.then_body, op.else_body, op.return_vars, op.span)
             if op.return_vars and isinstance(op.return_vars[0].type, ir.SyncTokenType):
                 if mode == "wrong_carry":
-                    assert isinstance(op.else_body, ir.YieldStmt)
-                    previous = op.else_body.value[0]
+                    assert not op.else_body.stmts.stmts
+                    previous = op.else_body.yield_values[0]
                     previous_type = previous.type
                     assert isinstance(previous_type, ir.SyncTokenType)
                     other = next(
@@ -383,12 +387,16 @@ def test_unsupported_equations_refuse_without_mutation(mode):
                     )
                     self.changed = True
                     return ir.IfStmt(
-                        op.condition, op.then_body, ir.YieldStmt([other], op.span), op.return_vars, op.span
+                        op.condition,
+                        op.then_body,
+                        ir.ControlFlowBody([], [other], op.span),
+                        op.return_vars,
+                        op.span,
                     )
                 if mode == "nonpersistent_capture":
                     # The false arm no longer preserves the selected visit.
                     # This describes a different token, not an own-carry capture.
-                    assert isinstance(op.else_body, ir.YieldStmt)
+                    assert not op.else_body.stmts.stmts
                     self.changed = True
                     return ir.IfStmt(op.condition, op.then_body, op.then_body, op.return_vars, op.span)
             return super().visit_if_stmt(op)
@@ -420,16 +428,13 @@ def test_scoped_cut_qualification(mode):
                 op.stop,
                 op.step,
                 op.iter_args,
-                self.visit_stmt(op.body),
+                self.visit_control_flow_body(op.body),
                 op.return_vars,
                 op.span,
                 kind=op.kind,
                 attrs=dict(op.attrs),
                 hardware_loop_policy=op.hardware_loop_policy,
             )
-
-        def visit_yield_stmt(self, op):
-            return op
 
         def visit_return_stmt(self, op):
             return op
@@ -455,7 +460,7 @@ def test_scoped_cut_qualification(mode):
         def visit_if_stmt(self, op):
             if mode == "intermediate_capture" and op.return_vars and not self.done:
                 if isinstance(op.return_vars[0].type, ir.SyncTokenType):
-                    assert isinstance(op.else_body, ir.YieldStmt)
+                    assert not op.else_body.stmts.stmts
                     self.done = True
                     # Feeding the captured value back through another carry
                     # would require interpreting its piecewise intermediate state.
@@ -464,8 +469,8 @@ def test_scoped_cut_qualification(mode):
                     return ir.SeqStmts([op, wait], op.span)
             return ir.IfStmt(
                 op.condition,
-                self.visit_stmt(op.then_body),
-                self.visit_stmt(op.else_body) if op.else_body is not None else None,
+                self.visit_control_flow_body(op.then_body),
+                self.visit_control_flow_body(op.else_body),
                 op.return_vars,
                 op.span,
             )
@@ -503,16 +508,14 @@ def test_cyclic_outer_history_is_explicitly_unavailable():
 
     class Cycle(ir.IRMutator):
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            statements = list(cast(ir.SeqStmts, op.body).stmts)
-            statements[-1] = ir.YieldStmt(list(op.iter_args), op.span)
+            body = op.body.with_yield_values(list(op.iter_args))
             return ir.ForStmt(
                 op.loop_var,
                 op.start,
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(statements, op.span),
+                body,
                 op.return_vars,
                 op.span,
             )
@@ -574,7 +577,7 @@ def test_phase_capture_requires_exact_original_lattice(mode):
 
             condition = alter(op.condition)
             if condition is None:
-                return op.then_body
+                return op.then_body.stmts
             return ir.IfStmt(condition, op.then_body, op.else_body, op.return_vars, op.span)
 
     edit = Change()
@@ -595,15 +598,14 @@ def test_capture_followed_by_second_same_frame_history_requires_proof():
         changed = False
 
         def visit_for_stmt(self, op):
-            if self.changed or not isinstance(op.body, ir.SeqStmts):
+            if self.changed:
                 return super().visit_for_stmt(op)
             captures = [
                 stmt.return_vars[0]
-                for stmt in cast(ir.SeqStmts, op.body).stmts
+                for stmt in op.body.stmts.stmts
                 if isinstance(stmt, ir.IfStmt) and stmt.return_vars
             ]
-            yielded = cast(ir.SeqStmts, op.body).stmts[-1]
-            assert isinstance(yielded, ir.YieldStmt)
+            yielded = op.body.yield_values
 
             class WaitArguments(ir.IRVisitor):
                 def __init__(self):
@@ -618,10 +620,10 @@ def test_capture_followed_by_second_same_frame_history_requires_proof():
                     super().visit_eval_stmt(statement)
 
             arguments = WaitArguments()
-            arguments.visit_stmt(op.body)
+            arguments.visit_stmt(op.body.stmts)
             candidates = [
                 i
-                for i, expr in enumerate(yielded.value)
+                for i, expr in enumerate(yielded)
                 if any(expr.same_as(capture) for capture in captures)
                 and any(op.iter_args[i].same_as(value) for value in arguments.values)
             ]
@@ -650,10 +652,9 @@ def test_capture_followed_by_second_same_frame_history_requires_proof():
                     return statement
 
             replace = ReplaceWait()
-            body = replace.visit_stmt(op.body)
+            body = replace.visit_control_flow_body(op.body)
             assert replace.count
-            assert isinstance(body, ir.SeqStmts)
-            body = ir.SeqStmts([*body.stmts[:-1], ir.YieldStmt([*yielded.value, previous], op.span)], op.span)
+            body = body.with_yield_values([*yielded, previous])
             self.changed = True
             return ir.ForStmt(
                 op.loop_var,
@@ -756,11 +757,11 @@ def test_guarded_nonempty_loop_with_only_completed_token_carry_refuses_before_im
         ir.ConstInt(2, ir.DataType.INDEX, span),
         ir.ConstInt(1, ir.DataType.INDEX, span),
         [carried],
-        ir.SeqStmts([effect, ir.YieldStmt([carried], span)], span),
+        ir.ControlFlowBody([effect], [carried], span),
         [returned],
         span,
     )
-    branch = ir.IfStmt(condition, loop, None, [], span)
+    branch = ir.IfStmt(condition, ir.ControlFlowBody([loop], [], span), ir.ControlFlowBody(span), [], span)
     function = ir.Function(
         "GuardedCarryCut",
         [condition, destination],

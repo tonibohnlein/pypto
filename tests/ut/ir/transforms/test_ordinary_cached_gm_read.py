@@ -45,7 +45,12 @@ def _owner(vector=False):
     # the same storage exclusion as an unconditional write at invocation scope.
     condition = ir.Gt(scalar, ir.ConstFloat(0.0, fp, span), ir.DataType.BOOL, span)
     body = ir.SeqStmts(
-        [ir.AssignStmt(scalar, read, span), *work, ir.IfStmt(condition, store, None, [], span), result],
+        [
+            ir.AssignStmt(scalar, read, span),
+            *work,
+            ir.IfStmt(condition, ir.ControlFlowBody([store], [], span), ir.ControlFlowBody(span), [], span),
+            result,
+        ],
         span,
     )
     return ir.Function(
@@ -216,12 +221,12 @@ def _forward(callee, name, *, guarded=False, alias=False, kind=ir.FunctionType.G
         shape = ir.MakeTuple(list(output.type.shape), span)
         fresh = ir.Var("branch_local_output", output.type, span)
         create = ir.AssignStmt(fresh, ir.Call(ir.get_op("tensor.create"), [shape], output.type, span), span)
-        other = ir.YieldStmt([table if alias else fresh], span)
+        other = ir.ControlFlowBody([create], [table if alias else fresh], span)
         statements.append(
             ir.IfStmt(
                 condition,
-                ir.YieldStmt([output], span),
-                ir.SeqStmts([create, other], span),
+                ir.ControlFlowBody([], [output], span),
+                other,
                 [selected],
                 span,
             )
@@ -283,20 +288,26 @@ def _tuple_caller(owner, case):
     if case == "reassigned":
         definitions = [
             ir.AssignStmt(pair, aliased, span),
-            ir.IfStmt(condition, ir.AssignStmt(pair, fresh, span), None, [], span),
+            ir.IfStmt(
+                condition,
+                ir.ControlFlowBody([ir.AssignStmt(pair, fresh, span)], [], span),
+                ir.ControlFlowBody(span),
+                [],
+                span,
+            ),
         ]
     else:
-        alternate = ir.YieldStmt([aliased], span)
+        alternate = ir.ControlFlowBody([], [aliased], span)
         if case == "fresh-join":
             other = ir.Var("other_allocation", table.type, span)
-            alternate = ir.SeqStmts(
+            alternate = ir.ControlFlowBody(
                 [
                     ir.AssignStmt(other, create.value, span),
-                    ir.YieldStmt([ir.MakeTuple([other, table], span)], span),
                 ],
+                [ir.MakeTuple([other, table], span)],
                 span,
             )
-        definitions = [ir.IfStmt(condition, ir.YieldStmt([fresh], span), alternate, [pair], span)]
+        definitions = [ir.IfStmt(condition, ir.ControlFlowBody([], [fresh], span), alternate, [pair], span)]
     output, read = (ir.Var(name, table.type, span) for name in ("output", "read"))
     call = ir.Call(ir.GlobalVar(owner.name), [lhs, rhs, output, read], invoke.value.type, span)
     body = ir.SeqStmts(
@@ -405,7 +416,13 @@ def test_graph_does_not_supply_opaque_or_unqualified_dispatch_evidence(uncertain
         )
         wrapper = _forward(owner, "guarded", kind=ir.FunctionType.Spmd)
         invoke = wrapper.body.stmts[0].value
-        guard = ir.IfStmt(wrapper.params[-1], ir.EvalStmt(invoke, span), None, [], span)
+        guard = ir.IfStmt(
+            wrapper.params[-1],
+            ir.ControlFlowBody([ir.EvalStmt(invoke, span)], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
         body = ir.SeqStmts([guard, ir.ReturnStmt([wrapper.params[2]], span)], span)
         wrapper = clone(wrapper, body=body)
         functions = [owner, wrapper, _caller(wrapper, "fresh", guard=True)]

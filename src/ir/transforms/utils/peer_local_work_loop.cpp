@@ -125,25 +125,11 @@ class WorkLoopSeams : public SyncStatementMutator {
   const PeerWorkSeamIds& ids_;
   const FunctionType type_;
 
-  StmtPtr CompleteItem(const StmtPtr& original, const std::vector<SyncDirection>& exit,
-                       const Span& span) const {
-    auto flattened = original;
-    if (const auto seq = As<SeqStmts>(original)) {
-      // A terminal yield can sit under arbitrarily nested transparent
-      // sequences. Do not enter child loops: they own their own yield.
-      flattened = RewriteSyncSequence(seq, [](const StmtPtr& stmt) { return stmt; });
-    }
-    auto body = transform_utils::FlattenToStmts(flattened);
-    StmtPtr yield;
-    if (!body.empty() && IsA<YieldStmt>(body.back())) {
-      yield = body.back();
-      body.pop_back();
-    }
+  ControlFlowBodyPtr CompleteItem(const ControlFlowBodyPtr& original, const std::vector<SyncDirection>& exit,
+                                  const Span& span) const {
+    auto body = original->stmts_->stmts_;
     AppendSeam(body, exit, ids_, type_, span);
-    if (yield) {
-      body.push_back(std::move(yield));
-    }
-    return SeqStmts::Flatten(std::move(body), original->span_);
+    return original->WithStmts(std::move(body));
   }
 
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override {

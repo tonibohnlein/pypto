@@ -107,23 +107,19 @@ inline std::optional<FiniteVecActiveRows> RecognizeFiniteVecActiveRows(
   }
   std::map<const Expr*, ExprPtr> definitions;
   IfStmtPtr arm;
-  for (const auto& child : ActiveRowsStatements(outer->body_)) {
+  for (const auto& child : outer->body_->stmts_->stmts_) {
     if (const auto assign = As<AssignStmt>(child); assign && !arm) {
       definitions.emplace(assign->var_.get(), assign->value_);
     } else if (const auto branch = As<IfStmt>(child); branch && !arm) {
       arm = branch;
-    } else if (!As<YieldStmt>(child)) {
+    } else {
       return std::nullopt;
     }
   }
   if (!arm) {
     return std::nullopt;
   }
-  for (const auto& child : ActiveRowsStatements(arm->else_body_.value_or(nullptr))) {
-    if (child && !As<YieldStmt>(child)) {
-      return std::nullopt;
-    }
-  }
+  if (!arm->else_body_->stmts_->stmts_.empty()) return std::nullopt;
   const auto condition = As<Lt>(arm->condition_);
   const auto extent = condition ? As<Var>(condition->right_) : nullptr;
   if (!extent || !IsActiveRowsIndex(extent) || !IsActiveRowsIndex(condition->left_) ||
@@ -140,7 +136,7 @@ inline std::optional<FiniteVecActiveRows> RecognizeFiniteVecActiveRows(
   }
   // This adapter serves nested regions only. Keep the existing straight-line
   // prefix proof and its handling of unrelated activation predicates.
-  const auto children = ActiveRowsStatements(arm->then_body_);
+  const auto children = arm->then_body_->stmts_->stmts_;
   if (std::none_of(children.begin(), children.end(), [](const auto& stmt) { return As<ForStmt>(stmt); })) {
     return std::nullopt;
   }

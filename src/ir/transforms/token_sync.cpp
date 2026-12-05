@@ -22,7 +22,7 @@
 #include <variant>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/simplify.h"
 #include "pypto/ir/verifier/sync.h"
+#include "pypto/sync/resource_catalog.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
 #include "src/ir/transforms/utils/ordinary_sync.h"
@@ -410,7 +411,7 @@ class OrdinarySyncDriver {
                      const sync::SyncSchedulePolicy* audit_schedule = nullptr)
       : context_(context),
         evidence_(evidence),
-        target_(context.GetBackendHandler()->GetPtoTargetArch()),
+        target_(context.GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget()),
         prefix_(!exact_region && context.GetAutoSyncPolicy() == "conservative_prefix"),
         bind_physical_(bind_physical),
         require_whole_module_(require_whole_module),
@@ -929,7 +930,7 @@ std::vector<std::shared_ptr<const sync::NativeSyncChild>> PrepareNativeSyncChild
     return {};  // No evidence is exported; in particular this proves no empty plan.
   }
   NativeChildScopeRequests(scopes).Validate(function);
-  const auto target = context->GetBackendHandler()->GetPtoTargetArch();
+  const auto target = context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
   // One explicit whole-root request, not detached scope analysis or automatic
   // backend search. Every returned capability shares this immutable result.
   auto input = sync::ImportPlacedSync(function, context->GetAutoSyncDisjointGM(), target);
@@ -958,7 +959,7 @@ std::vector<std::shared_ptr<const sync::EventfulSyncChild>> PrepareEventfulSyncC
   CHECK(!sync::HasLogicalSync(function)) << "Eventful child preparation requires original payload IR";
   if (scopes.empty()) return {};
   NativeChildScopeRequests(scopes).Validate(function);
-  const auto target = context->GetBackendHandler()->GetPtoTargetArch();
+  const auto target = context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
   std::vector<std::shared_ptr<const sync::EventfulSyncChild>> children;
   children.reserve(scopes.size());
   const sync::SyncRegionBindings bindings(function, target);
@@ -976,7 +977,8 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
        eventful_children = std::move(eventful_children)](const ProgramPtr& program) {
         auto* context = PassContext::Current();
         CHECK(context) << "InsertSync requires an active pass context";
-        const auto target = context->GetBackendHandler()->GetPtoTargetArch();
+        const auto target =
+            context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
         const bool prefix = context->GetAutoSyncPolicy() == "conservative_prefix";
         CHECK(prefix || (accepted_children.empty() && eventful_children.empty()))
             << "Accepted synchronization children require the explicit conservative_prefix policy";
@@ -1149,9 +1151,12 @@ Pass LowerSync(bool require_whole_module) {
           }
           const bool payloads =
               require_whole_module &&
-              sync::QualifyLocalSyncInvocation(function, context->GetBackendHandler()->GetPtoTargetArch(),
-                                               &gm_partition);
-          const auto target = context->GetBackendHandler()->GetPtoTargetArch();
+              sync::QualifyLocalSyncInvocation(
+                  function,
+                  context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget(),
+                  &gm_partition);
+          const auto target =
+              context->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
           const auto lower = [&](sync::SyncExternalPolicy policy) {
             return sync::LowerLogicalSync(function, target, std::nullopt, parameters, blocks,
                                           sync::physical::LocalSyncSchedulePolicy(), policy, launch_count, {},
@@ -1206,7 +1211,7 @@ std::string PlacedBufferFallback(const FunctionPtr& function, const PassContext*
       reason += " (" + location + ")";
     }
   }
-  if (ctx->GetBackendHandler()->GetPtoTargetArch() == "a2a3") {
+  if (ctx->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget() == "a2a3") {
     const auto peer = cross_core_pipe::AnalyzeConsumerFifo(function);
     if (peer.has_transport) {
       if (!peer.unavailable.empty()) {
@@ -1252,7 +1257,7 @@ Pass RealizeSync(bool require_whole_module) {
         GetFunctionMemoryPlanner(function) == MemoryPlanner::PtoAS) {
       return sync::SyncOutcome(function, false, PlacedBufferFallback(function, ctx));
     }
-    const auto target = ctx->GetBackendHandler()->GetPtoTargetArch();
+    const auto target = ctx->GetBackend()->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget();
     if (target != "a2a3") {
       return sync::SyncOutcome(function, false,
                                "Unsupported physical target '" + target +
@@ -1278,12 +1283,14 @@ Pass RealizeSync(bool require_whole_module) {
         }
         auto evidence = sync::CollectSyncInvocationEvidence(program);
         const auto* context = PassContext::Current();
-        sync::InvocationGmEvidence gm(program, evidence, context ? context->GetBackend() : nullptr);
+        const auto* backend = context ? context->TryGetBackend() : nullptr;
+        sync::InvocationGmEvidence gm(program, evidence, backend);
         auto functions = program->functions_;
         std::set<std::string> paired;
-        if (context && context->GetBackendHandler()->GetPtoTargetArch() == "a2a3" &&
-            context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
-            context->GetMemoryPlanner() != MemoryPlanner::PtoAS) {
+        const auto* resources = backend ? backend->GetExtension<::pypto::sync::ResourceCatalog>() : nullptr;
+        if (context && context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
+            context->GetMemoryPlanner() != MemoryPlanner::PtoAS && resources &&
+            resources->GetTarget() == "a2a3") {
           const auto plan_exact = [&](const FunctionPtr& local, const sync::AuthoredGroupLaunch& launch,
                                       const sync::GmAliasPartition& local_gm,
                                       const sync::SyncNativeReservations& reserved) -> sync::ExactPeerRegionPlan {

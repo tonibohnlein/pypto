@@ -34,7 +34,6 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
-#include "src/backend/common/sync_resources.h"
 
 namespace pypto::backend {
 namespace {
@@ -585,7 +584,7 @@ std::vector<sync::IsaResourceClaim> BufferSyncImplementation::Claims() const {
           IsA2A3LocalSyncPipe(core_, claim.pool.src) && IsA2A3LocalSyncPipe(core_, claim.pool.dst) &&
           claim.source == IsaIdSource::Fixed && claim.lifetime == IsaResourceLifetime::Invocation)
         << "Unavailable native flag owner/variant binding: " << macro_;
-    const auto spec = backend_->GetHandler()->GetSyncResourceCatalog().FindPool(claim.pool);
+    const auto spec = backend_->RequireExtension<sync::ResourceCatalog>().FindPool(claim.pool);
     CHECK(spec && std::all_of(claim.ids.begin(), claim.ids.end(), [&](uint32_t id) {
             return id < spec->capacity &&
                    (spec->legal_ids.empty() ||

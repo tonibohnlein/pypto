@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
@@ -48,9 +49,9 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/core_side_ops.h"
-#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -142,15 +143,15 @@ std::pair<ReturnStmtPtr, ReturnStmtPtr> TerminalPeerLaneReturns(const FunctionPt
   }
   const auto statements = transform_utils::FlattenToStmts(function->body_);
   const auto branch = statements.empty() ? nullptr : As<IfStmt>(statements.back());
-  if (!branch || !branch->else_body_ || !branch->return_vars_.empty()) {
+  if (!branch || !branch->HasElse() || !branch->return_vars_.empty()) {
     return {};
   }
   const auto tail_return = [](const StmtPtr& arm) -> ReturnStmtPtr {
     const auto body = transform_utils::FlattenToStmts(arm);
     return body.empty() ? nullptr : As<ReturnStmt>(body.back());
   };
-  const auto then_return = tail_return(branch->then_body_);
-  const auto else_return = tail_return(*branch->else_body_);
+  const auto then_return = tail_return(branch->then_body_->stmts_);
+  const auto else_return = tail_return(branch->else_body_->stmts_);
   if (!then_return || !else_return || then_return->value_ != else_return->value_) {
     return {};
   }
@@ -327,13 +328,13 @@ class ConsumerFifo {
     if (const auto seq = As<SeqStmts>(stmt)) {
       for (const auto& child : seq->stmts_) Read(child, scope, parallel);
     } else if (const auto loop = As<ForStmt>(stmt)) {
-      Scope(loop->body_, scope,
+      Scope(loop->body_->stmts_, scope,
             parallel || loop->kind_ == ForKind::Parallel || loop->kind_ == ForKind::Pipeline);
     } else if (const auto loop = As<WhileStmt>(stmt)) {
-      Scope(loop->body_, scope, parallel);
+      Scope(loop->body_->stmts_, scope, parallel);
     } else if (const auto branch = As<IfStmt>(stmt)) {
-      Scope(branch->then_body_, scope, parallel);
-      if (branch->else_body_) Scope(*branch->else_body_, scope, parallel);
+      Scope(branch->then_body_->stmts_, scope, parallel);
+      if (branch->HasElse()) Scope(branch->else_body_->stmts_, scope, parallel);
     } else if (const auto region = As<ScopeStmt>(stmt)) {
       Scope(region->body_, scope, true);
     } else if (const auto region = As<SimtScopeStmt>(stmt)) {
@@ -528,14 +529,14 @@ class C2VReceiveSites : public IRVisitor {
   }
 
  private:
-  void VisitLoop(const StmtPtr& loop, const StmtPtr& body) {
+  void VisitLoop(const StmtPtr& loop, const ControlFlowBodyPtr& body) {
     const auto enclosing = loop_;
     const bool unconditional = unconditional_;
     if (!enclosing) {
       loop_ = loop.get();
     }
     unconditional_ = !enclosing;
-    VisitStmt(body);
+    VisitControlFlowBody(body);
     loop_ = enclosing;
     unconditional_ = unconditional;
   }

@@ -11,8 +11,6 @@
 
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
 
-#include "src/ir/transforms/utils/sync_task_occurrence.h"
-
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -29,7 +27,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/error.h"
@@ -52,6 +49,8 @@
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
+#include "pypto/sync/resource_catalog.h"
+#include "src/ir/transforms/utils/sync_task_occurrence.h"
 
 namespace pypto::ir::sync {
 
@@ -313,7 +312,7 @@ class GmForwardingBody final : public IRVisitor {
   void VisitStmt(const StmtPtr& stmt) override {
     if (!stmt || !valid) return;
     valid = As<SeqStmts>(stmt) || As<AssignStmt>(stmt) || As<EvalStmt>(stmt) || As<IfStmt>(stmt) ||
-            As<ForStmt>(stmt) || As<ReturnStmt>(stmt) || As<YieldStmt>(stmt) || As<RuntimeScopeStmt>(stmt);
+            As<ForStmt>(stmt) || As<ReturnStmt>(stmt) || As<RuntimeScopeStmt>(stmt);
     if (valid) IRVisitor::VisitStmt(stmt);
   }
 
@@ -679,20 +678,18 @@ class RootInventory final : public IRVisitor {
     VisitExpr(branch->condition_);
     const auto depth = live_order_.size();
     const bool incoming_ffts = ffts_configured_;
-    const auto walk_arm = [&](const StmtPtr& body) {
+    const auto walk_arm = [&](const ControlFlowBodyPtr& body) {
       ffts_configured_ = incoming_ffts;
-      if (body) VisitStmt(body);
-      const auto yield = transform_utils::GetLastYieldStmt(body);
+      VisitControlFlowBody(body);
       for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
-        Connect(branch->return_vars_[i], YieldValue(yield, i));
+        Connect(branch->return_vars_[i], YieldValue(body, i));
       }
       Restore(depth);
       return ffts_configured_;
     };
     const auto condition = As<ConstBool>(branch->condition_);
     const bool then_ready = (condition && !condition->value_) || walk_arm(branch->then_body_);
-    const bool else_ready =
-        (condition && condition->value_) || walk_arm(branch->else_body_.value_or(nullptr));
+    const bool else_ready = (condition && condition->value_) || walk_arm(branch->else_body_);
     ffts_configured_ = then_ready && else_ready;
     for (const auto& result : branch->return_vars_) Define(result);
   }
@@ -845,11 +842,11 @@ class RootInventory final : public IRVisitor {
     });
   }
 
-  static ExprPtr YieldValue(const YieldStmtPtr& yield, size_t i) {
-    return yield && i < yield->value_.size() ? yield->value_[i] : nullptr;
+  static ExprPtr YieldValue(const ControlFlowBodyPtr& body, size_t i) {
+    return body && i < body->yield_values_.size() ? body->yield_values_[i] : nullptr;
   }
 
-  void VisitLoop(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
+  void VisitLoop(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
                  const std::vector<VarPtr>& results) {
     const auto depth = live_order_.size();
     for (const auto& arg : iter_args) {
@@ -861,9 +858,8 @@ class RootInventory final : public IRVisitor {
     const bool incoming_ffts = ffts_configured_;
     inside_loop_ = true;
     if (body) {
-      VisitStmt(body);
-      const auto yield = transform_utils::GetLastYieldStmt(body);
-      for (size_t i = 0; i < iter_args.size(); ++i) Connect(iter_args[i], YieldValue(yield, i));
+      VisitControlFlowBody(body);
+      for (size_t i = 0; i < iter_args.size(); ++i) Connect(iter_args[i], YieldValue(body, i));
     }
     inside_loop_ = previous_loop;
     ffts_configured_ = incoming_ffts;
@@ -1234,8 +1230,9 @@ struct InvocationGmEvidence::State {
         max_clusters(target ? target->GetCoreCount(CoreType::CUBE) : 0),
         invocation(proof) {
     const auto* context = PassContext::Current();
-    task_tracking = context && context->GetRuntime() == RuntimeKind::TensorMapAndRingBuffer && target &&
-                    target->GetHandler()->GetPtoTargetArch() == "a2a3";
+    const auto* catalog = target ? target->GetExtension<::pypto::sync::ResourceCatalog>() : nullptr;
+    task_tracking = context && context->GetRuntime() == RuntimeKind::TensorMapAndRingBuffer && catalog &&
+                    catalog->GetTarget() == "a2a3";
     for (const auto& [global, function] : program->functions_) {
       if (function->func_type_ == FunctionType::Group || function->func_type_ == FunctionType::Spmd ||
           function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV ||
@@ -1846,9 +1843,9 @@ void CollectNativeOperationWrites(const ScopedOperation& operation, const Functi
     summary.Unknown(source + " has no selected native effect contract");
     return;
   }
-  const auto arch = target.GetHandler()->GetPtoTargetArch();
+  const auto* catalog = target.GetExtension<::pypto::sync::ResourceCatalog>();
   if (GetLogicalSyncKind(call->op_) != LogicalSyncKind::None) return;
-  if (arch != "a2a3") {
+  if (!catalog || catalog->GetTarget() != "a2a3") {
     summary.Unknown(source + " has no target GM effect contract");
     return;
   }
@@ -1877,8 +1874,8 @@ void CollectNativeOperationWrites(const ScopedOperation& operation, const Functi
     summary.Unknown(source + " has no Functional native GM effect contract");
     return;
   }
-  if (backend::QualifyBufferSyncNonPayload(call, arch)) return;
-  const auto native = backend::DescribeBufferSyncOperation(call, function->func_type_, arch);
+  if (backend::QualifyBufferSyncNonPayload(call, catalog->GetTarget())) return;
+  const auto native = backend::DescribeBufferSyncOperation(call, function->func_type_, catalog->GetTarget());
   // TSTORE and the FIX writeback publish to GM once their native pipe
   // completes. Generated endpoints drain these pipes at kernel return
   // (the terminal completion op on the owned route, PTOAS tail on fallback).
@@ -2073,7 +2070,8 @@ GmAliasPartition InvocationGmEvidence::OrdinaryGmPartition(const FunctionPtr& le
       target && uses.has_cached_read &&
       (children == state_->invocation.callees.end() || children->second.empty())) {
     try {
-      if (auto native = NativeGmEffects(leaf, uses, target->GetHandler()->GetPtoTargetArch())) {
+      if (auto native = NativeGmEffects(
+              leaf, uses, target->RequireExtension<::pypto::sync::ResourceCatalog>().GetTarget())) {
         effects = std::move(*native);
       }
     } catch (const pypto::ValueError&) {

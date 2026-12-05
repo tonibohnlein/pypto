@@ -121,8 +121,8 @@ class WorkItemShape : public IRVisitor {
     if (const auto branch = As<IfStmt>(stmt)) {
       valid = branch->return_vars_.empty();
       VisitExpr(branch->condition_);
-      const bool then_commands = Collect(branch->then_body_);
-      const bool else_commands = !branch->else_body_ || Collect(*branch->else_body_);
+      const bool then_commands = Collect(branch->then_body_->stmts_);
+      const bool else_commands = !branch->HasElse() || Collect(branch->else_body_->stmts_);
       if (then_commands && else_commands) {
         // One decision rewrites every occurrence of this node. A shared
         // branch reached under different enclosing predicates can have
@@ -197,9 +197,9 @@ class VisitGuardFacts {
       }
       // Definitions are unique SSA binders. Arm-local definitions cannot
       // escape except via result variables, which this shape excludes.
-      Collect(branch->then_body_);
-      if (branch->else_body_) {
-        Collect(*branch->else_body_);
+      Collect(branch->then_body_->stmts_);
+      if (branch->HasElse()) {
+        Collect(branch->else_body_->stmts_);
       }
     }
   }
@@ -232,9 +232,9 @@ struct Projection {
       decisions.emplace(branch.get(), (possible & fact.yes) == possible);
       savings += __builtin_popcount(certain);
     }
-    Collect(branch->then_body_, guards, possible & ~no, certain & fact.yes);
-    if (branch->else_body_) {
-      Collect(*branch->else_body_, guards, possible & ~fact.yes, certain & no);
+    Collect(branch->then_body_->stmts_, guards, possible & ~no, certain & fact.yes);
+    if (branch->HasElse()) {
+      Collect(branch->else_body_->stmts_, guards, possible & ~fact.yes, certain & no);
     }
   }
 };
@@ -248,10 +248,10 @@ class FoldGuards : public SyncStatementMutator {
       return SyncStatementMutator::VisitStmt_(branch);
     }
     if (found->second) {
-      return VisitStmt(branch->then_body_);
+      return VisitStmt(branch->then_body_->stmts_);
     }
-    if (branch->else_body_) {
-      return VisitStmt(*branch->else_body_);
+    if (branch->HasElse()) {
+      return VisitStmt(branch->else_body_->stmts_);
     }
     return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, branch->span_);
   }
@@ -295,38 +295,32 @@ class SpecializedLoop {
   }
 
   ForStmtPtr Emit(const VarPtr& iv, const ExprPtr& start, const ExprPtr& stop, const ExprPtr& step,
-                  const StmtPtr& body, bool first) const {
+                  std::vector<StmtPtr> statements, bool first) const {
+    const auto body = loop_->body_->WithStmts(std::move(statements));
     return std::make_shared<ForStmt>(iv, start, stop, step, std::vector<IterArgPtr>{}, body,
-                                     std::vector<VarPtr>{}, loop_->span_, ForKind::Sequential, loop_->attrs_,
-                                     first ? loop_->leading_comments_ : std::vector<std::string>{});
+                                     std::vector<VarPtr>{}, loop_->span_, loop_->kind_, loop_->attrs_,
+                                     first ? loop_->leading_comments_ : std::vector<std::string>{},
+                                     loop_->hardware_loop_policy_);
   }
 
  public:
   SpecializedLoop(const ForStmtPtr& loop, SyncTokenNames& names) : loop_(loop), names_(names) {}
 
-  StmtPtr Run(const LiteralIndexLoop& frame, const Candidate& candidate, const StmtPtr& body,
-              const YieldStmtPtr& yield) const {
+  StmtPtr Run(const LiteralIndexLoop& frame, const Candidate& candidate, const StmtPtr& body) const {
     const auto& span = loop_->span_;
-    const auto append_yield = [&](std::vector<StmtPtr> statements) {
-      if (yield) {
-        statements.push_back(yield);
-      }
-      return SeqStmts::Flatten(std::move(statements), span);
-    };
     const auto first_iv = Coordinate(), second_iv = Coordinate();
     const auto first = CloneVisit(body, candidate.copies[0], first_iv);
     const auto second = CloneVisit(body, candidate.copies[1], second_iv);
     if (candidate.split) {
       const auto boundary = frame.At(*candidate.split, span);
-      return SeqStmts::Flatten(
-          {Emit(first_iv, loop_->start_, boundary, loop_->step_, append_yield({first}), true),
-           Emit(second_iv, boundary, loop_->stop_, loop_->step_, append_yield({second}), false)},
-          span);
+      return SeqStmts::Flatten({Emit(first_iv, loop_->start_, boundary, loop_->step_, {first}, true),
+                                Emit(second_iv, boundary, loop_->stop_, loop_->step_, {second}, false)},
+                               span);
     }
     const auto offset = std::make_shared<AssignStmt>(
         second_iv, std::make_shared<Add>(first_iv, loop_->step_, DataType::INDEX, span), span);
     const auto step = std::make_shared<ConstInt>(2 * frame.step, DataType::INDEX, span);
-    return Emit(first_iv, loop_->start_, loop_->stop_, step, append_yield({first, offset, second}), true);
+    return Emit(first_iv, loop_->start_, loop_->stop_, step, {first, offset, second}, true);
   }
 };
 
@@ -342,15 +336,7 @@ StmtPtr SpecializeLeaf(const ForStmtPtr& loop, SyncTokenNames& names, GrowthBudg
   // using the same per-leaf limits as ordinary local scheduling.
   const size_t body_limit = (remaining.nodes - kLoopGrowthAllowance) / 2;
   WorkItemShape shape(body_limit);
-  auto stmts = transform_utils::FlattenToStmts(loop->body_);
-  const auto yield = stmts.empty() ? nullptr : As<YieldStmt>(stmts.back());
-  if (yield && !yield->value_.empty()) {
-    return loop;
-  }
-  if (yield) {
-    stmts.pop_back();
-  }
-  const auto body = std::make_shared<SeqStmts>(std::move(stmts), loop->body_->span_);
+  const auto& body = loop->body_->stmts_;
   shape.Collect(body);
   if (!shape.valid || shape.guards.empty() || shape.payloads > remaining.payloads) {
     return loop;
@@ -377,7 +363,7 @@ StmtPtr SpecializeLeaf(const ForStmtPtr& loop, SyncTokenNames& names, GrowthBudg
   }
   remaining.nodes -= kLoopGrowthAllowance + 2 * (body_limit - shape.Remaining());
   remaining.payloads -= shape.payloads;
-  return SpecializedLoop(loop, names).Run(*frame, best, body, yield);
+  return SpecializedLoop(loop, names).Run(*frame, best, body);
 }
 
 StmtPtr SpecializeItem(const StmtPtr& body, SyncTokenNames& names, GrowthBudget& remaining) {
@@ -406,12 +392,12 @@ class WorkGuardSpecializer : public SyncStatementMutator {
     if (!work_ivs_.count(loop->loop_var_.get())) {
       return loop;
     }
-    auto body = SpecializeItem(loop->body_, names_, remaining_);
-    if (body == loop->body_) {
+    auto body = SpecializeItem(loop->body_->stmts_, names_, remaining_);
+    if (body == loop->body_->stmts_) {
       return loop;
     }
     auto copy = MutableCopy(loop);
-    copy->body_ = std::move(body);
+    copy->body_ = loop->body_->WithStmts(EnsureFlatSeqStmts(body, loop->body_->stmts_));
     return copy;
   }
 

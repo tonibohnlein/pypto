@@ -97,18 +97,14 @@ def test_permuted_carries_keep_simultaneous_update_and_serialization(tmp_path):
 
     class Permute(ir.IRMutator):
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            statements = list(op.body.stmts)
-            last = statements[-1]
-            assert isinstance(last, ir.YieldStmt)
-            statements[-1] = ir.YieldStmt(list(reversed(last.value)), last.span)
+            body = op.body.with_yield_values(list(reversed(op.body.yield_values)))
             return ir.ForStmt(
                 op.loop_var,
                 op.start,
                 op.stop,
                 op.step,
                 list(reversed(op.iter_args)),
-                ir.SeqStmts(statements, op.span),
+                body,
                 list(reversed(op.return_vars)),
                 op.span,
             )
@@ -187,16 +183,14 @@ def test_cyclic_shift_equations_refuse_transactionally():
 
     class Cycle(ir.IRMutator):
         def visit_for_stmt(self, op):
-            assert isinstance(op.body, ir.SeqStmts)
-            statements = list(op.body.stmts)
-            statements[-1] = ir.YieldStmt([op.iter_args[-1], *op.iter_args[:-1]], op.span)
+            body = op.body.with_yield_values([op.iter_args[-1], *op.iter_args[:-1]])
             return ir.ForStmt(
                 op.loop_var,
                 op.start,
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts(statements, op.span),
+                body,
                 op.return_vars,
                 op.span,
             )
@@ -218,18 +212,14 @@ def test_live_older_loop_result_is_not_the_final_source_visit():
     class OlderResult(ir.IRMutator):
         def visit_for_stmt(self, op):
             if op.same_as(first):
-                assert isinstance(op.body, ir.SeqStmts)
-                statements = list(op.body.stmts)
-                last = statements[-1]
-                assert isinstance(last, ir.YieldStmt)
-                statements[-1] = ir.YieldStmt([*last.value, arg], last.span)
+                body = op.body.with_yield_values([*op.body.yield_values, arg])
                 return ir.ForStmt(
                     op.loop_var,
                     op.start,
                     op.stop,
                     op.step,
                     [*op.iter_args, older],
-                    ir.SeqStmts(statements, op.span),
+                    body,
                     [*op.return_vars, result],
                     op.span,
                 )

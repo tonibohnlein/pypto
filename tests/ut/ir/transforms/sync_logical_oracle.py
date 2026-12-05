@@ -210,8 +210,9 @@ class CommandExecution:
             values = () if yielded is None else yielded
             assert len(values) == len(stmt.return_vars)
             env.update(zip(stmt.return_vars, values))
-        elif isinstance(stmt, ir.YieldStmt):
-            return tuple(value(x, env) for x in stmt.value)
+        elif isinstance(stmt, ir.ControlFlowBody):
+            early = self.execute(stmt.stmts, env)
+            return early if early is not None else tuple(value(x, env) for x in stmt.yield_values)
         elif isinstance(stmt, ir.ReturnStmt):
             return ()
         elif isinstance(stmt, ir.EvalStmt):

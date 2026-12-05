@@ -47,6 +47,7 @@
 #include "src/ir/transforms/utils/peer_local_work_loop.h"
 #include "src/ir/transforms/utils/physical_sync_allocation.h"
 #include "src/ir/transforms/utils/retained_sync_child.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 #include "src/ir/transforms/utils/sync_loop_trip_proof.h"
 #include "src/ir/transforms/utils/sync_transform_common.h"
@@ -54,6 +55,10 @@
 namespace pypto::ir::sync {
 namespace {
 const Span kSpan = Span::unknown();
+
+ControlFlowBodyPtr Region(std::vector<StmtPtr> statements, std::vector<ExprPtr> results = {}) {
+  return std::make_shared<ControlFlowBody>(std::move(statements), std::move(results), kSpan);
+}
 
 ConstIntPtr CI(int64_t val, DataType dtype = DataType::INDEX) {
   return std::make_shared<ConstInt>(val, dtype, kSpan);
@@ -180,10 +185,9 @@ MultiBufferTypePtr MultiVecType(int64_t slots, int64_t rows, int64_t cols, DataT
 
 ForStmtPtr SimpleFor(const VarPtr& iv, ExprPtr start, ExprPtr stop, ExprPtr step,
                      std::vector<StmtPtr> body_stmts) {
-  body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan));
-  auto seq = std::make_shared<SeqStmts>(std::move(body_stmts), kSpan);
+  auto body = Region(std::move(body_stmts));
   return std::make_shared<ForStmt>(iv, std::move(start), std::move(stop), std::move(step),
-                                   std::vector<IterArgPtr>{}, seq, std::vector<VarPtr>{}, kSpan);
+                                   std::vector<IterArgPtr>{}, body, std::vector<VarPtr>{}, kSpan);
 }
 
 FunctionPtr MakeAicFn(const std::string& name, std::vector<VarPtr> params, std::vector<ParamDirection> dirs,
@@ -221,9 +225,9 @@ RelayProfile RelayPayloadPredecessors(const FunctionPtr& physical, const Importe
     if (const auto sequence = As<SeqStmts>(stmt)) {
       for (const auto& child : sequence->stmts_) self(self, child);
     } else if (const auto branch = As<IfStmt>(stmt)) {
-      if (taken) self(self, branch->then_body_);
+      if (taken) self(self, branch->then_body_->stmts_);
     } else if (const auto loop = As<ForStmt>(stmt)) {
-      for (int n = 0; n < trips; ++n) self(self, loop->body_);
+      for (int n = 0; n < trips; ++n) self(self, loop->body_->stmts_);
     } else if (const auto eval = As<EvalStmt>(stmt)) {
       const auto call = As<Call>(eval->expr_);
       if (const auto cut = imported.find(call.get()); cut != imported.end() && cut->second.pipe) {
@@ -348,9 +352,8 @@ void TestPhysicalCompletionRelay() {
       // The opaque branch starts a new proof window while this earlier matrix
       // payload can still be in flight. Its issue and completed prefix differ.
       definitions.push_back(prior_matmul);
-      definitions.push_back(
-          std::make_shared<IfStmt>(gate, std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, kSpan),
-                                   std::nullopt, std::vector<VarPtr>{}, kSpan));
+      definitions.push_back(MakeResultlessIf(gate, std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, kSpan),
+                                             std::nullopt, kSpan));
     }
     auto cuts = definitions;
     cuts.push_back(first_load);
@@ -364,8 +367,7 @@ void TestPhysicalCompletionRelay() {
     if (which == Case::ConditionalAcquisition) {
       std::vector<StmtPtr> arm;
       pair(arm, b, carrier, 0);
-      cuts.push_back(std::make_shared<IfStmt>(gate, std::make_shared<SeqStmts>(arm, kSpan), std::nullopt,
-                                              std::vector<VarPtr>{}, kSpan));
+      cuts.push_back(MakeResultlessIf(gate, std::make_shared<SeqStmts>(arm, kSpan), std::nullopt, kSpan));
     } else {
       pair(cuts, b, carrier, 0);
     }
@@ -378,8 +380,8 @@ void TestPhysicalCompletionRelay() {
         if (which == Case::LoopHiddenRearm) {
           std::vector<StmtPtr> guarded;
           pair(guarded, consumer, carrier, 0);
-          sequence.push_back(std::make_shared<IfStmt>(gate, std::make_shared<SeqStmts>(guarded, kSpan),
-                                                      std::nullopt, std::vector<VarPtr>{}, kSpan));
+          sequence.push_back(
+              MakeResultlessIf(gate, std::make_shared<SeqStmts>(guarded, kSpan), std::nullopt, kSpan));
           sequence.push_back(EvalCall("system.bar_all", {}));
         } else {
           pair(sequence, consumer, carrier, 0);
@@ -589,10 +591,10 @@ void TestBoundedWorkGuards() {
         for (auto i = value(value, loop->start_); i < value(value, loop->stop_);
              i += value(value, loop->step_)) {
           env[loop->loop_var_.get()] = i;
-          self(self, loop->body_);
+          self(self, loop->body_->stmts_);
         }
       } else if (const auto b = As<IfStmt>(stmt)) {
-        if (value(value, b->condition_)) self(self, b->then_body_);
+        if (value(value, b->condition_)) self(self, b->then_body_->stmts_);
       } else if (const auto assign = As<AssignStmt>(stmt)) {
         env[assign->var_.get()] = value(value, assign->value_);
       } else if (const auto eval = As<EvalStmt>(stmt)) {
@@ -604,7 +606,7 @@ void TestBoundedWorkGuards() {
           tape.push_back(-1);
         }
       } else {
-        assert(As<YieldStmt>(stmt));
+        assert(false && "Unexpected statement in bounded-work guard trace");
       }
     };
     walk(walk, f->body_);
@@ -614,8 +616,7 @@ void TestBoundedWorkGuards() {
     auto condition = trips == 3 ? MakeEq(iv, CI(2)) : MakeEq(MakeFloorMod(iv, CI(2)), CI(0));
     std::vector<StmtPtr> body;
     for (size_t i = 0; i < 4; ++i) {
-      body.push_back(std::make_shared<IfStmt>(condition, EvalCall("system.bar_v", {}), std::nullopt,
-                                              std::vector<VarPtr>{}, kSpan));
+      body.push_back(MakeResultlessIf(condition, EvalCall("system.bar_v", {}), std::nullopt, kSpan));
       body.push_back(EvalCall("buffer.load", {point, MakeTup({iv, CI(0)}), ConstTup({1, 8}), buf}));
     }
     auto inner = SimpleFor(iv, CI(2), CI(2 + trips), CI(1), std::move(body));
@@ -629,9 +630,8 @@ void TestBoundedWorkGuards() {
   // The same IR branch can be reached on different subsets of visits.
   // Its pointer alone cannot identify an arm-specific folding decision.
   const auto pred = MakeEq(MakeFloorMod(iv, CI(2)), CI(0));
-  const auto shared = std::make_shared<IfStmt>(pred, EvalCall("system.bar_v", {}), std::nullopt,
-                                               std::vector<VarPtr>{}, kSpan);
-  const auto both = std::make_shared<IfStmt>(pred, shared, shared, std::vector<VarPtr>{}, kSpan);
+  const auto shared = MakeResultlessIf(pred, EvalCall("system.bar_v", {}), std::nullopt, kSpan);
+  const auto both = MakeResultlessIf(pred, shared, shared, kSpan);
   const auto inner = SimpleFor(iv, CI(0), CI(8), CI(1), {both});
   const auto dag = MakeAicFn("shared_guard", {}, {}, {SimpleFor(work, CI(0), CI(1), CI(1), {inner})});
   assert(structural_equal(dag->body_, SpecializePeerWorkGuards(dag, {work.get()})->body_));
@@ -688,7 +688,7 @@ void TestIndependentPhysicalCaptures() {
       std::vector<StmtPtr>{flag(true, reverse, 0), flag(false, reverse, 0), load_page, flag(true, forward, 0),
                            flag(false, forward, 0), read_shared, read_page},
       kSpan);
-  const auto branch = std::make_shared<IfStmt>(gate, arm, std::nullopt, std::vector<VarPtr>{}, kSpan);
+  const auto branch = MakeResultlessIf(gate, arm, std::nullopt, kSpan);
   const auto baseline =
       MakeAicFn("independent_captures", {input, gate, visits},
                 {ParamDirection::In, ParamDirection::In, ParamDirection::In},
@@ -767,7 +767,7 @@ void TestEarlierReaderReleases() {
   const backend::BufferSyncByteWindow third_party{0, 1024};
   const auto call_of = [](const StmtPtr& stmt) { return As<Call>(As<EvalStmt>(stmt)->expr_); };
   const auto branch = [&](const StmtPtr& operation) {
-    return std::make_shared<IfStmt>(gate, operation, std::nullopt, std::vector<VarPtr>{}, kSpan);
+    return MakeResultlessIf(gate, operation, std::nullopt, kSpan);
   };
   enum class Case { Single, Shared, KeepsRelay, DownstreamReader, DownstreamRelay, Opaque, LostRearm };
   for (const auto which : {Case::Single, Case::Shared, Case::KeepsRelay, Case::DownstreamReader,
@@ -879,15 +879,14 @@ void TestB1SyncControlRangeProver() {
 
   auto iv2 = MakeVar("i2", IndexType());
   auto loop_guarded = SimpleFor(iv2, CI(0), n_var, CI(1), {});
-  auto if_n_pos = std::make_shared<IfStmt>(std::make_shared<Ge>(n_var, CI(1), DataType::BOOL, kSpan),
-                                           loop_guarded, std::nullopt, std::vector<VarPtr>{}, kSpan);
+  auto if_n_pos = MakeResultlessIf(std::make_shared<Ge>(n_var, CI(1), DataType::BOOL, kSpan), loop_guarded,
+                                   std::nullopt, kSpan);
 
   auto iv3 = MakeVar("i3", IndexType());
   auto loop_bool_alias = SimpleFor(iv3, CI(0), n_var, CI(1), {});
   auto assign_cond = std::make_shared<AssignStmt>(
       cond_var, std::make_shared<Gt>(n_var, CI(0), DataType::BOOL, kSpan), kSpan);
-  auto if_bool_alias =
-      std::make_shared<IfStmt>(cond_var, loop_bool_alias, std::nullopt, std::vector<VarPtr>{}, kSpan);
+  auto if_bool_alias = MakeResultlessIf(cond_var, loop_bool_alias, std::nullopt, kSpan);
 
   // Inner loop in tiled loop: for b in range(0, N, 64): len = min(N - b, 64); for j in range(0, len, 1):
   auto b_var = MakeVar("b", IndexType());
@@ -915,8 +914,7 @@ void TestB1SyncControlRangeProver() {
   auto safe_guard = std::make_shared<And>(std::make_shared<Ge>(base_var, CI(0), DataType::BOOL, kSpan),
                                           std::make_shared<Le>(base_var, CI(1024), DataType::BOOL, kSpan),
                                           DataType::BOOL, kSpan);
-  auto if_safe_corr =
-      std::make_shared<IfStmt>(safe_guard, loop_safe_corr, std::nullopt, std::vector<VarPtr>{}, kSpan);
+  auto if_safe_corr = MakeResultlessIf(safe_guard, loop_safe_corr, std::nullopt, kSpan);
 
   auto fn = MakeAicFn("test_prover", {n_var, base_var}, {ParamDirection::In, ParamDirection::In},
                       {loop_unbounded, if_n_pos, assign_cond, if_bool_alias, outer_tiled, loop_overflow_risk,
@@ -970,7 +968,7 @@ void TestB1RangeUseCuts() {
     then_stmts.push_back(BufferSubview(dst, parent, iv, CI(0), row_type));
   }
   auto then_body = std::make_shared<SeqStmts>(then_stmts, kSpan);
-  auto branch = std::make_shared<IfStmt>(condition, then_body, else_view, std::vector<VarPtr>{}, kSpan);
+  auto branch = MakeResultlessIf(condition, then_body, else_view, kSpan);
   loop_body.push_back(assign_guard);
   loop_body.push_back(branch);
   auto loop = SimpleFor(iv, CI(0), CI(2), CI(1), std::move(loop_body));
@@ -1357,9 +1355,8 @@ void TestB4InitGuardAndSubblockPromotion() {
   auto init_cond =
       std::make_shared<And>(std::make_shared<Eq>(k0, CI(0), DataType::BOOL, kSpan),
                             std::make_shared<Eq>(ko, CI(0), DataType::BOOL, kSpan), DataType::BOOL, kSpan);
-  auto init_branch = std::make_shared<IfStmt>(init_cond, EvalCall("buffer.matmul", {l_buf, r_buf, acc}),
-                                              EvalCall("buffer.matmul_acc", {l_buf, r_buf, acc}),
-                                              std::vector<VarPtr>{}, kSpan);
+  auto init_branch = MakeResultlessIf(init_cond, EvalCall("buffer.matmul", {l_buf, r_buf, acc}),
+                                      EvalCall("buffer.matmul_acc", {l_buf, r_buf, acc}), kSpan);
   auto inner_ko = SimpleFor(ko, CI(0), CI(2), CI(1), {init_branch});
   auto outer_kb = SimpleFor(
       kb, CI(0), CI(4), CI(1),
@@ -1384,7 +1381,7 @@ void TestB4InitGuardAndSubblockPromotion() {
   assert(attempt.child != nullptr);
 
   // End-to-end InsertSync + LowerSync on both StructuredTokenSync (single loop under projected k0)
-  // and ScopedTokenFamilies (nested kb/ko), including buffer.slot + YieldStmt inside arms.
+  // and ScopedTokenFamilies (nested kb/ko), including buffer.slot inside resultless arms.
   {
     struct ScopedPassCtx {
       PassContext ctx;
@@ -1406,28 +1403,22 @@ void TestB4InitGuardAndSubblockPromotion() {
     auto acc0 = MakeVar("acc0", acc_t);
     auto acc1 = MakeVar("acc1", acc_t);
     auto acc_out = MakeVar("acc_out", acc_t);
-    auto slot_arm0 = std::make_shared<SeqStmts>(
-        std::vector<StmtPtr>{BufferSlot(acc0, macc, CI(0), acc_t),
-                             EvalCall("buffer.matmul", {l_buf, r_buf, acc0}),
-                             std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)},
-        kSpan);
-    auto slot_arm1 = std::make_shared<SeqStmts>(
-        std::vector<StmtPtr>{BufferSlot(acc1, macc, CI(0), acc_t),
-                             EvalCall("buffer.matmul_acc", {l_buf, r_buf, acc1}),
-                             std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)},
-        kSpan);
-    auto slot_branch =
-        std::make_shared<IfStmt>(init_cond, slot_arm0, slot_arm1, std::vector<VarPtr>{}, kSpan);
+    auto slot_arm0 =
+        std::make_shared<SeqStmts>(std::vector<StmtPtr>{BufferSlot(acc0, macc, CI(0), acc_t),
+                                                        EvalCall("buffer.matmul", {l_buf, r_buf, acc0})},
+                                   kSpan);
+    auto slot_arm1 =
+        std::make_shared<SeqStmts>(std::vector<StmtPtr>{BufferSlot(acc1, macc, CI(0), acc_t),
+                                                        EvalCall("buffer.matmul_acc", {l_buf, r_buf, acc1})},
+                                   kSpan);
+    auto slot_branch = MakeResultlessIf(init_cond, slot_arm0, slot_arm1, kSpan);
     auto inner_slot = SimpleFor(ko, CI(0), CI(2), CI(1),
                                 {EvalCall("buffer.load", {gm_a, ConstTup({0, 0}), ConstTup({16, 32}), m_a}),
                                  EvalCall("buffer.copy", {m_a, l_buf}), slot_branch});
 
     // Single-loop StructuredTokenSync child (with outer 1-trip kb + WhileStmt forcing child promotion).
-    auto dummy_w = std::make_shared<WhileStmt>(
-        cond_k, std::vector<IterArgPtr>{},
-        std::make_shared<SeqStmts>(
-            std::vector<StmtPtr>{std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)}, kSpan),
-        std::vector<VarPtr>{}, kSpan);
+    auto dummy_w = std::make_shared<WhileStmt>(cond_k, std::vector<IterArgPtr>{},
+                                               Region(std::vector<StmtPtr>{}), std::vector<VarPtr>{}, kSpan);
     auto kb_1trip = SimpleFor(
         kb, CI(0), CI(1), CI(1),
         {dummy_w,
@@ -1505,10 +1496,9 @@ void TestB4InitGuardAndSubblockPromotion() {
                            EvalCall("buffer.load", {gm_v, ConstTup({0, 0}), ConstTup({3, 8}), sub_a}),
                            EvalCall("buffer.load", {gm_v, ConstTup({0, 0}), ConstTup({16, 64}), x1}),
                            EvalCall("buffer.add", {x1, x1, y1}),
-                           EvalCall("buffer.add", {sub_b, sub_b, sub_b}),
-                           std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)},
+                           EvalCall("buffer.add", {sub_b, sub_b, sub_b})},
       kSpan);
-  auto while_stmt = std::make_shared<WhileStmt>(cond_w, std::vector<IterArgPtr>{}, while_body,
+  auto while_stmt = std::make_shared<WhileStmt>(cond_w, std::vector<IterArgPtr>{}, Region(while_body->stmts_),
                                                 std::vector<VarPtr>{}, kSpan);
 
   auto fn_sub =
@@ -1555,11 +1545,10 @@ void TestB4InitGuardAndSubblockPromotion() {
   auto fn_class_a_while_body = std::make_shared<SeqStmts>(
       std::vector<StmtPtr>{EvalCall("buffer.load", {gm_v, ConstTup({0, 0}), ConstTup({16, 64}), x1}),
                            SimpleFor(iv_c, CI(0), CI(2), CI(1), {EvalCall("buffer.add", {x1, x1, y1})}),
-                           EvalCall("buffer.mul", {y1, y1, z1}),
-                           std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)},
+                           EvalCall("buffer.mul", {y1, y1, z1})},
       kSpan);
-  auto while_a = std::make_shared<WhileStmt>(cond_w, std::vector<IterArgPtr>{}, fn_class_a_while_body,
-                                             std::vector<VarPtr>{}, kSpan);
+  auto while_a = std::make_shared<WhileStmt>(
+      cond_w, std::vector<IterArgPtr>{}, Region(fn_class_a_while_body->stmts_), std::vector<VarPtr>{}, kSpan);
   auto fn_class_a =
       MakeAicFn("class_a_subblock_window", {gm_v, out_v, cond_w},
                 {ParamDirection::In, ParamDirection::InOut, ParamDirection::In},
@@ -1577,16 +1566,15 @@ void TestB4InitGuardAndSubblockPromotion() {
   const auto lowered_a = TryLowerClosedPrefixSync(logical_a, "a2a3", std::nullopt);
   assert(lowered_a.has_value());
   // After unwrapping kClosedSyncChildSubblockAttr, the lowered WhileStmt body must NOT contain any
-  // synthetic _sync_win_iv ForStmt or YieldStmt before its end!
+  // synthetic _sync_win_iv ForStmt or exported value.
   const auto seq_a = As<SeqStmts>(lowered_a->function->body_);
   assert(seq_a);
   for (const auto& s : seq_a->stmts_) {
     if (const auto ws = As<WhileStmt>(s)) {
-      const auto wb = As<SeqStmts>(ws->body_);
-      assert(wb && !wb->stmts_.empty() && As<YieldStmt>(wb->stmts_.back()));
-      for (size_t i = 0; i + 1 < wb->stmts_.size(); ++i) {
-        assert(!As<YieldStmt>(wb->stmts_[i]));
-        if (const auto fl = As<ForStmt>(wb->stmts_[i])) {
+      const auto& body = ws->body_;
+      assert(!body->stmts_->stmts_.empty() && body->yield_values_.empty());
+      for (const auto& statement : body->stmts_->stmts_) {
+        if (const auto fl = As<ForStmt>(statement)) {
           assert(fl->loop_var_->name_hint_ != "_sync_win_iv");
         }
       }
@@ -1613,10 +1601,8 @@ void TestRound1AuditFixes() {
     auto sub = MakeVar("sub", row_t);
 
     auto cond_odd = MakeEq(MakeFloorMod(iv, CI(2)), CI(1));
-    auto br = std::make_shared<IfStmt>(
-        cond_odd, std::make_shared<YieldStmt>(std::vector<ExprPtr>{CI(-1)}, kSpan),
-        std::optional<StmtPtr>{std::make_shared<YieldStmt>(std::vector<ExprPtr>{CI(0)}, kSpan)},
-        std::vector<VarPtr>{delta}, kSpan);
+    auto br = std::make_shared<IfStmt>(cond_odd, Region({}, {CI(-1)}), Region({}, {CI(0)}),
+                                       std::vector<VarPtr>{delta}, kSpan);
     auto assign_row = std::make_shared<AssignStmt>(row_idx, MakeAdd(iv, delta), kSpan);
     auto sub_stmt = BufferSubview(sub, buf, row_idx, CI(0), row_t);
     auto load_sub = EvalCall("buffer.load", {gm_in, MakeTup({CI(0), CI(0)}), ConstTup({1, 64}), sub});
@@ -1660,11 +1646,8 @@ void TestRound1AuditFixes() {
         {BufferSubview(s_dyn, buf, MakeAdd(p, MakeMul(CI(2), iv)), CI(0), row_t),
          BufferSubview(s_odd, buf, MakeAdd(CI(1), MakeMul(CI(2), iv)), CI(0), row_t), load_dyn, add_odd});
     auto guard = MakeAnd(MakeGe(p, CI(0)), MakeLe(p, CI(1)));
-    auto if_stmt = std::make_shared<IfStmt>(
-        guard,
-        std::make_shared<SeqStmts>(
-            std::vector<StmtPtr>{loop, std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)}, kSpan),
-        std::nullopt, std::vector<VarPtr>{}, kSpan);
+    auto if_stmt = MakeResultlessIf(guard, std::make_shared<SeqStmts>(std::vector<StmtPtr>{loop}, kSpan),
+                                    std::nullopt, kSpan);
     auto fn = MakeAicFn("bug2_strided_sym_base", {gm_in, gm_out, p},
                         {ParamDirection::In, ParamDirection::InOut, ParamDirection::In},
                         {AllocBuf(buf, 0, buf_t), if_stmt,
@@ -1865,27 +1848,22 @@ void TestRound1AuditFixes() {
 
     auto w1 = std::make_shared<WhileStmt>(
         cond, std::vector<IterArgPtr>{},
-        std::make_shared<SeqStmts>(
-            std::vector<StmtPtr>{BufferReshape(r1, p1, r_t), BufferSubview(sa1, p1, CI(0), CI(0), va_t),
-                                 BufferSubview(sb1, r1, CI(0), CI(8), vb_t),
-                                 EvalCall("buffer.load", {gm_in, ConstTup({0, 0}), ConstTup({3, 8}), sa1}),
-                                 EvalCall("buffer.add", {a1, a1, a2}), EvalCall("buffer.add", {a1, a2, a3}),
-                                 EvalCall("buffer.mul", {a2, a3, a1}),
-                                 EvalCall("buffer.add", {sb1, sb1, sb1}),
-                                 std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)},
-            kSpan),
+        Region(std::vector<StmtPtr>{
+            BufferReshape(r1, p1, r_t), BufferSubview(sa1, p1, CI(0), CI(0), va_t),
+            BufferSubview(sb1, r1, CI(0), CI(8), vb_t),
+            EvalCall("buffer.load", {gm_in, ConstTup({0, 0}), ConstTup({3, 8}), sa1}),
+            EvalCall("buffer.add", {a1, a1, a2}), EvalCall("buffer.add", {a1, a2, a3}),
+            EvalCall("buffer.mul", {a2, a3, a1}), EvalCall("buffer.add", {sb1, sb1, sb1})}),
         std::vector<VarPtr>{}, kSpan);
     auto w2 = std::make_shared<WhileStmt>(
         cond, std::vector<IterArgPtr>{},
-        std::make_shared<SeqStmts>(
+        Region(
             std::vector<StmtPtr>{BufferReshape(r2, p2, r_t), BufferSubview(sa2, p2, CI(0), CI(0), va_t),
                                  BufferSubview(sb2, r2, CI(0), CI(8), vb_t),
                                  EvalCall("buffer.load", {gm_in, ConstTup({0, 0}), ConstTup({3, 8}), sa2}),
                                  EvalCall("buffer.load", {gm_in, ConstTup({0, 0}), ConstTup({16, 64}), b1}),
                                  EvalCall("buffer.add", {b1, b1, b2}), EvalCall("buffer.mul", {b2, b2, b3}),
-                                 EvalCall("buffer.add", {sb2, sb2, sb2}),
-                                 std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)},
-            kSpan),
+                                 EvalCall("buffer.add", {sb2, sb2, sb2})}),
         std::vector<VarPtr>{}, kSpan);
     auto fn = MakeAicFn("bug6b_multi_inline_subblock_and_same_pipe_dedup", {gm_in, gm_out, cond},
                         {ParamDirection::In, ParamDirection::InOut, ParamDirection::In},
@@ -1973,13 +1951,12 @@ void TestRound2AuditAndCleanupFixes() {
     auto c_cond = std::make_shared<And>(std::make_shared<Ge>(c_var, CI(0), DataType::BOOL, kSpan),
                                         std::make_shared<Le>(c_var, CI(1), DataType::BOOL, kSpan),
                                         DataType::BOOL, kSpan);
-    auto inner_seq = std::make_shared<SeqStmts>(
-        std::vector<StmtPtr>{BufferSubview(sub_move, buf, CI(0), c_var, sub8_t),
-                             BufferSubview(c0, sub_move, CI(0), CI(0), sub4_t),
-                             BufferSubview(c1, sub_move, CI(0), CI(4), sub4_t),
-                             std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)},
-        kSpan);
-    auto br = std::make_shared<IfStmt>(c_cond, inner_seq, std::nullopt, std::vector<VarPtr>{}, kSpan);
+    auto inner_seq =
+        std::make_shared<SeqStmts>(std::vector<StmtPtr>{BufferSubview(sub_move, buf, CI(0), c_var, sub8_t),
+                                                        BufferSubview(c0, sub_move, CI(0), CI(0), sub4_t),
+                                                        BufferSubview(c1, sub_move, CI(0), CI(4), sub4_t)},
+                                   kSpan);
+    auto br = MakeResultlessIf(c_cond, inner_seq, std::nullopt, kSpan);
     auto fn =
         MakeAicFn("bp1_2", {c_var}, {ParamDirection::In},
                   {AllocBuf(buf, 0, buf_t), br, std::make_shared<ReturnStmt>(std::vector<ExprPtr>{}, kSpan)},
@@ -2082,11 +2059,9 @@ void TestRound2AuditAndCleanupFixes() {
     auto z1 = MakeVar("z1", vx_t);
     auto w_ns = std::make_shared<WhileStmt>(
         cond, std::vector<IterArgPtr>{},
-        std::make_shared<SeqStmts>(
+        Region(
             std::vector<StmtPtr>{EvalCall("buffer.load", {gm_in, ConstTup({0, 0}), ConstTup({16, 64}), x1}),
-                                 EvalCall("buffer.add", {x1, x1, y1}), EvalCall("buffer.mul", {y1, y1, z1}),
-                                 std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan)},
-            kSpan),
+                                 EvalCall("buffer.add", {x1, x1, y1}), EvalCall("buffer.mul", {y1, y1, z1})}),
         std::vector<VarPtr>{}, kSpan);
     auto fn_ns = MakeAicFn("bp2_8_non_sharp", {gm_in, gm_out, cond},
                            {ParamDirection::In, ParamDirection::InOut, ParamDirection::In},
@@ -2128,9 +2103,7 @@ void TestRound2AuditAndCleanupFixes() {
     for (int idx = 0; idx < 5; ++idx) {
       body.push_back(EvalCall("buffer.add", {u_bufs[idx], u_bufs[idx], v_bufs[idx]}));
     }
-    body.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan));
-    auto w_cap = std::make_shared<WhileStmt>(cond, std::vector<IterArgPtr>{},
-                                             std::make_shared<SeqStmts>(std::move(body), kSpan),
+    auto w_cap = std::make_shared<WhileStmt>(cond, std::vector<IterArgPtr>{}, Region(std::move(body)),
                                              std::vector<VarPtr>{}, kSpan);
     allocs.push_back(w_cap);
     allocs.push_back(EvalCall("buffer.store", {v_bufs.back(), ConstTup({0, 0}), ConstTup({16, 64}), gm_out}));
@@ -2201,9 +2174,7 @@ void TestRound2AuditAndCleanupFixes() {
       for (int idx = 0; idx < n_pairs; ++idx) {
         wbody.push_back(EvalCall("buffer.add", {us[idx], us[idx], vs[idx]}));
       }
-      wbody.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{}, kSpan));
-      auto w = std::make_shared<WhileStmt>(cond, std::vector<IterArgPtr>{},
-                                           std::make_shared<SeqStmts>(std::move(wbody), kSpan),
+      auto w = std::make_shared<WhileStmt>(cond, std::vector<IterArgPtr>{}, Region(std::move(wbody)),
                                            std::vector<VarPtr>{}, kSpan);
       auto iv = MakeVar(pfx + "_i", IndexType());
       return SimpleFor(iv, CI(0), CI(2), CI(1), {w});

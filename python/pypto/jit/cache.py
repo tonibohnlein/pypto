@@ -143,6 +143,7 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     runtime: RuntimeKind = RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     enable_buffer_ir: bool = True,
     enable_software_pipeline: bool = False,
+    allow_reg_spill: bool = True,
     enable_pypto_autosync: bool = False,
     autosync_disjoint_gm: bool = False,
     autosync_policy: str = "exact",
@@ -153,8 +154,8 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     Args:
         source_hash: Hash of captured source dependencies, including folded constants.
         autosync_policy: Logical producer selected by the active PassContext.
-        enable_scalar_gm_dma: Explicit scalar GM DMA implementation choice.
             Exact and conservative_prefix requests must not share artifacts.
+        enable_scalar_gm_dma: Explicit scalar GM DMA implementation choice.
         param_names: Ordered list of all parameter names (preserves arg order).
         tensor_shapes: Concrete shape per tensor parameter name.
         tensor_dtypes: DataType per tensor parameter name.
@@ -259,6 +260,7 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         # backing, even when Buffer IR is disabled. Invalidate pre-contract kernels.
         ("gather_compare_scratch_version", 2),
         ("enable_software_pipeline", enable_software_pipeline),
+        ("allow_reg_spill", allow_reg_spill),
         ("enable_pypto_autosync", enable_pypto_autosync),
         ("autosync_disjoint_gm", autosync_disjoint_gm),
         ("autosync_policy", autosync_policy),

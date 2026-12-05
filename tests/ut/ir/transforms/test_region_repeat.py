@@ -44,9 +44,7 @@ def rotating_reader(target_slot, arms, *, moving_origin=False, overwrite_both=Fa
         return v, ir.AssignStmt(v, op("alloc", [ir.MakeTuple([], span), ci(address)], kind), span)
 
     def loop(iv, stop, body):
-        return ir.ForStmt(
-            iv, ci(0), stop, ci(1), [], ir.SeqStmts([*body, ir.YieldStmt([], span)], span), [], span
-        )
+        return ir.ForStmt(iv, ci(0), stop, ci(1), [], ir.ControlFlowBody(body, [], span), [], span)
 
     slot_type = ir.BufferType([1, 64], fp, ir.MemorySpace.Vec)
     half_type = ir.BufferType([1, 32], fp, ir.MemorySpace.Vec)
@@ -76,7 +74,13 @@ def rotating_reader(target_slot, arms, *, moving_origin=False, overwrite_both=Fa
         no = payload("rsqrt", slot if arms == "equivalent" else other, dest)
     if arms == "else_only":
         yes, no = payload("rsqrt", other, dest), yes
-    branch = ir.IfStmt(enabled, yes, no, [], span)
+    branch = ir.IfStmt(
+        enabled,
+        ir.ControlFlowBody([yes], [], span),
+        ir.ControlFlowBody([no] if no is not None else [], [], span),
+        [],
+        span,
+    )
     trailing = payload("full", ir.ConstFloat(3.0, fp, span), other)
     inner_loop = loop(inner, outer, [select, branch, trailing])
     overwrite = payload("load", x, pair(0, 0), pair(1, 32), partial)
@@ -231,7 +235,7 @@ def test_nested_live_reader_keeps_staged_conservative_prefix():
             iv = ir.Var("nested_reader", ir.ScalarType(index), span)
             zero, one = ir.ConstInt(0, index, span), ir.ConstInt(1, index, span)
             reader = ir.EvalStmt(ir.Call(call.op, call.args, call.type, call.span), span)
-            body = ir.SeqStmts([reader, ir.YieldStmt([], span)], span)
+            body = ir.ControlFlowBody([reader], [], span)
             nested = ir.ForStmt(iv, zero, one, one, [], body, [], span)
             return ir.SeqStmts([nested, stmt], span)
 

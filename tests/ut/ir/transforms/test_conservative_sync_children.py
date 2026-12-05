@@ -54,8 +54,8 @@ def resident_child_fixture(count=3, visits=2, m=64, n=64, initialize_in_child=Fa
     if initialize_in_child:
         compute = ir.IfStmt(
             ir.Eq(coordinate, ci(0), ir.DataType.BOOL, span),
-            payload("buffer.matmul", args),
-            compute,
+            ir.ControlFlowBody([payload("buffer.matmul", args)], [], span),
+            ir.ControlFlowBody([compute], [], span),
             [],
             span,
         )
@@ -65,7 +65,7 @@ def resident_child_fixture(count=3, visits=2, m=64, n=64, initialize_in_child=Fa
         ci(count),
         ci(1),
         [],
-        ir.SeqStmts([compute, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([compute], [], span),
         [],
         span,
     )
@@ -75,7 +75,7 @@ def resident_child_fixture(count=3, visits=2, m=64, n=64, initialize_in_child=Fa
         ci(visits),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 payload("buffer.load", [a, tup([0, 0]), tup([m, 32]), mat_a]),
                 payload("buffer.load", [b, tup([0, 0]), tup([32, n]), mat_b]),
@@ -84,8 +84,8 @@ def resident_child_fixture(count=3, visits=2, m=64, n=64, initialize_in_child=Fa
                 payload("buffer.matmul", args),
                 child,
                 payload("buffer.store", [acc, tup([0, 0]), tup([m, n]), out]),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -107,14 +107,14 @@ def loop_scopes(statement):
     """Walk actual structured children directly, including nested For bodies."""
     if isinstance(statement, ir.ForStmt):
         yield statement
-        yield from loop_scopes(statement.body)
+        yield from loop_scopes(statement.body.stmts)
     elif isinstance(statement, ir.SeqStmts):
         for child in statement.stmts:
             yield from loop_scopes(child)
     elif isinstance(statement, ir.IfStmt):
-        yield from loop_scopes(statement.then_body)
-        if statement.else_body is not None:
-            yield from loop_scopes(statement.else_body)
+        yield from loop_scopes(statement.then_body.stmts)
+        if statement.has_else():
+            yield from loop_scopes(statement.else_body.stmts)
 
 
 def exported(function, child):
@@ -218,7 +218,7 @@ def test_compound_native_flag_claims_prevent_resource_empty_export(uses_native_e
         ci(1),
         ci(1),
         [],
-        ir.SeqStmts([row, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([row], [], span),
         [],
         span,
     )
@@ -228,7 +228,7 @@ def test_compound_native_flag_claims_prevent_resource_empty_export(uses_native_e
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts([load, child, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([load, child], [], span),
         [],
         span,
     )
@@ -261,7 +261,7 @@ def test_external_storage_does_not_inherit_disjoint_gm_from_mathematics():
         ci(1),
         ci(1),
         [],
-        ir.SeqStmts([statements[3], ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([statements[3]], [], span),
         [],
         span,
     )
@@ -271,7 +271,7 @@ def test_external_storage_does_not_inherit_disjoint_gm_from_mathematics():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts([child, *statements[4:-1], ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([child, *statements[4:-1]], [], span),
         [],
         span,
     )

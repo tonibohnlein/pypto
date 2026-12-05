@@ -483,7 +483,7 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   // Internal Buffer operators carry placed types and result-less writes.
   // Restore their registered operation and recorded type without DSL inference.
   const bool buffer_call = op->op_->name_.rfind("buffer.", 0) == 0 && !As<GlobalVar>(op->op_);
-  if (!storage_call && !folded_flag && !dimension_call && !buffer_call &&
+  if (!storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call && !buffer_call &&
       (!distributed_type || (comm_domain_depth_ == 0 && !distributed_type->window_buffer_.has_value()))) {
     PrintCall(op);
     return;

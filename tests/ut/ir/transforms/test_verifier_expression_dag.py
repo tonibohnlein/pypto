@@ -38,7 +38,13 @@ def guard(variable, depth):
 
 
 def branch(condition, body=None, other=None):
-    return ir.IfStmt(condition, body if body is not None else seq([]), other, [], SPAN)
+    return ir.IfStmt(
+        condition,
+        ir.ControlFlowBody([body], [], SPAN) if body is not None else ir.ControlFlowBody(SPAN),
+        ir.ControlFlowBody([other] if other is not None else [], [], SPAN),
+        [],
+        SPAN,
+    )
 
 
 def program(body, parameters=(), *, selected=False, function_type=ir.FunctionType.AIV):
@@ -108,7 +114,9 @@ def test_valid_branch_use_cannot_hide_sibling_or_join_scope_error(depth, sibling
 def test_loop_local_guard_does_not_become_visible_after_reset(depth):
     coordinate = ir.Var("loop_index", INDEX, SPAN)
     condition = guard(coordinate, depth)
-    loop = ir.ForStmt(coordinate, ci(0), ci(2), ci(1), [], seq([branch(condition)]), [], SPAN)
+    loop = ir.ForStmt(
+        coordinate, ci(0), ci(2), ci(1), [], ir.ControlFlowBody([branch(condition)], [], SPAN), [], SPAN
+    )
     diagnostics = verify(program([loop, branch(condition)]))
     assert any("loop_index" in item.message for item in diagnostics)
 

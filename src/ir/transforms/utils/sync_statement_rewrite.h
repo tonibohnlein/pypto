@@ -58,7 +58,6 @@ class SyncStatementMutator : public IRMutator {
       case ObjectKind::AssignStmt:
       case ObjectKind::EvalStmt:
       case ObjectKind::ReturnStmt:
-      case ObjectKind::YieldStmt:
       case ObjectKind::InCoreScopeStmt:
       case ObjectKind::ClusterScopeStmt:
       case ObjectKind::GraphScopeStmt:
@@ -78,14 +77,18 @@ class SyncStatementMutator : public IRMutator {
   ExprPtr VisitExpr(const ExprPtr& expression) override { return expression; }
 
  protected:
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    auto stmts = EnsureFlatSeqStmts(VisitStmt(body->stmts_), body->stmts_);
+    return stmts == body->stmts_ ? body : body->WithStmts(stmts);
+  }
   StmtPtr VisitStmt_(const SeqStmtsPtr& sequence) override {
     return RewriteSyncSequence(sequence, [this](const StmtPtr& child) { return VisitStmt(child); });
   }
   StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
-    const auto then_body = VisitStmt(branch->then_body_);
+    const auto then_body = VisitControlFlowBody(branch->then_body_);
     auto else_body = branch->else_body_;
-    if (else_body) {
-      else_body = VisitStmt(*else_body);
+    if (branch->HasElse()) {
+      else_body = VisitControlFlowBody(else_body);
     }
     if (then_body == branch->then_body_ && else_body == branch->else_body_) {
       return branch;
@@ -98,7 +101,6 @@ class SyncStatementMutator : public IRMutator {
   StmtPtr VisitStmt_(const AssignStmtPtr& statement) override { return statement; }
   StmtPtr VisitStmt_(const EvalStmtPtr& statement) override { return statement; }
   StmtPtr VisitStmt_(const ReturnStmtPtr& statement) override { return statement; }
-  StmtPtr VisitStmt_(const YieldStmtPtr& statement) override { return statement; }
   StmtPtr VisitStmt_(const ForStmtPtr& statement) override { return RewriteBody(statement); }
   StmtPtr VisitStmt_(const WhileStmtPtr& statement) override { return RewriteBody(statement); }
   StmtPtr VisitStmt_(const InCoreScopeStmtPtr& statement) override { return RewriteBody(statement); }
@@ -113,9 +115,12 @@ class SyncStatementMutator : public IRMutator {
   StmtPtr VisitStmt_(const SimtScopeStmtPtr& statement) override { return RewriteBody(statement); }
 
  private:
+  StmtPtr RewriteContents(const StmtPtr& body) { return VisitStmt(body); }
+  ControlFlowBodyPtr RewriteContents(const ControlFlowBodyPtr& body) { return VisitControlFlowBody(body); }
+
   template <typename Statement>
   StmtPtr RewriteBody(const std::shared_ptr<const Statement>& original) {
-    const auto body = VisitStmt(original->body_);
+    const auto body = RewriteContents(original->body_);
     if (body == original->body_) {
       return original;
     }

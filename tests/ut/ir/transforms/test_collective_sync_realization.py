@@ -36,8 +36,10 @@ def repeat_collective(rows=5, visits=3, *, start=1, step=2, split=False):
     # Include a harmless scalar definition so split=True exercises the actual
     # structured repeated-subtree certificate, not the perfect-nest refusal.
     ready = ir.Var("ready", ir.ScalarType(ir.DataType.INDEX), span)
-    body = ir.SeqStmts([ir.AssignStmt(ready, ci(0), span), *selected, ir.YieldStmt([], span)], span)
-    loop = ir.ForStmt(iv, ci(start), ci(start + visits * step), ci(step), [], body, [], span)
+    body = ir.SeqStmts([ir.AssignStmt(ready, ci(0), span), *selected], span)
+    loop = ir.ForStmt(
+        iv, ci(start), ci(start + visits * step), ci(step), [], ir.ControlFlowBody([body], [], span), [], span
+    )
     remaining = statements[1:] if split else []
     return ir.Function(
         original.name,
@@ -123,7 +125,7 @@ def nested_collective(rows, counts):
         span = function.span
         iv = ir.Var(f"outer_{depth}", ir.ScalarType(ir.DataType.INDEX), span)
         bounds = [ir.ConstInt(x, ir.DataType.INDEX, span) for x in [0, count, 1]]
-        wrapper = ir.ForStmt(iv, *bounds, [], ir.SeqStmts([loop, ir.YieldStmt([], span)], span), [], span)
+        wrapper = ir.ForStmt(iv, *bounds, [], ir.ControlFlowBody([loop], [], span), [], span)
         function = ir.Function(
             function.name,
             list(zip(function.params, function.param_directions)),

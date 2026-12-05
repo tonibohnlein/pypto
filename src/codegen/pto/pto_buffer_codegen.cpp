@@ -23,6 +23,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_kernel_abi.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
@@ -262,9 +265,6 @@ class BufferFunctionDetector : public ir::IRVisitor {
 // representation verifier separately owns SSA, dominance, and op contracts.
 class BufferEmissionPreflight : public ir::IRVisitor {
  public:
-  bool uses_spmd_blocks = false;
-  bool uses_spmd_subblock = false;
-  bool uses_l2_bypass_load = false;
   explicit BufferEmissionPreflight(ir::FunctionPtr function, bool conversion_supported,
                                    const backend::Backend* backend)
       : function_(std::move(function)),
@@ -357,6 +357,11 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     CHECK_SPAN(!As<ir::Submit>(expr) && !As<ir::TupleGetItemExpr>(expr), expr->span_)
         << "Direct Buffer IR codegen does not yet support task submissions or tuple projections";
     IRVisitor::VisitExpr(expr);
+  }
+
+  void VisitControlFlowBody(const ir::ControlFlowBodyPtr& body) override {
+    CheckScalarRegionValues(body->yield_values_, body->yield_span_);
+    IRVisitor::VisitControlFlowBody(body);
   }
 
   void CheckDescriptor(const ir::BufferTypePtr& type, const ir::Span& span) const {
@@ -482,8 +487,6 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       IRVisitor::VisitExpr_(call);
       return;
     }
-    uses_spmd_blocks |= ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num");
-    uses_spmd_subblock |= ir::IsOp(call, "buffer.get_subblock_idx");
     if (ir::IsOp(call, "buffer.read") || ir::IsOp(call, "buffer.write") || ir::IsOp(call, "buffer.gm_read")) {
       const bool gm_read = ir::IsOp(call, "buffer.gm_read");
       const bool supported_core = function_->func_type_ == ir::FunctionType::AIV ||
@@ -607,7 +610,6 @@ class BufferEmissionPreflight : public ir::IRVisitor {
         const auto policy = static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0));
         CHECK_SPAN(policy == ir::CachePolicy::kDefault || policy == ir::CachePolicy::kBypass, call->span_)
             << "Direct Buffer load supports only DEFAULT and BYPASS cache policies";
-        uses_l2_bypass_load |= (policy == ir::CachePolicy::kBypass);
       }
     }
     if (ir::IsOp(call, "buffer.set_validshape")) {
@@ -686,7 +688,9 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
         << "Direct Buffer IR codegen currently supports only scalar and ordinary GM tensor parameters; "
            "the device buffer-parameter ABI is not yet implemented";
   }
-  BufferEmissionPreflight preflight(func, GetBackendHandler()->GetPtoTargetArch() == "a2a3", backend_);
+  const auto* spec = backend_->GetExtension<backend::AscendBufferIrSpec>();
+  BufferEmissionPreflight preflight(func, spec && spec->supports_conversion_and_indexed_ops, backend_);
+  const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
   const auto parameters = PrepareEntryParameters(*func, {}, fs_.gm_pipe_workspace_parameter);
@@ -739,14 +743,14 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
     stream_ << binding << ": i32";
     has_parameters = true;
   };
-  if (preflight.uses_l2_bypass_load && GetBackendHandler()->GetPtoTargetArch() == "a2a3") {
+  if (abi.uses_l2_cache_offset) {
     fs_.l2_cache_offset_arg = "%__pypto_l2_cache_offset";
     fs_.used_ssa_names.insert("__pypto_l2_cache_offset");
     if (has_parameters) stream_ << ", ";
     stream_ << fs_.l2_cache_offset_arg << ": i64";
     has_parameters = true;
   }
-  if (preflight.uses_spmd_blocks) {
+  if (abi.uses_spmd_block_ops) {
     append_identity(fs_.spmd_block_idx_arg, "__pypto_spmd_block_idx");
     append_identity(fs_.spmd_block_num_arg, "__pypto_spmd_block_num");
   }
@@ -1032,7 +1036,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     const std::string operation = backend::BufferNativeOperation(call);
     std::string attributes;
     if (load && static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)) == ir::CachePolicy::kBypass) {
-      if (GetBackendHandler()->GetPtoTargetArch() == "a5") {
+      if (backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch == "a5") {
         attributes = " {l2_hint = #pto.load_l2_hint<not_alloc_keep>}";
       } else {
         attributes = " {cache_policy = #pto.load_cache_policy<l2_bypass>}";
@@ -1042,10 +1046,12 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
       }
     } else if (!load && call->GetKwarg<int>("atomic", 0) != 0) {
       const auto source = As<ir::BufferType>(buffer->GetType());
-      CHECK_SPAN(GetBackendHandler()->GetPtoTargetArch() == "a2a3" && source &&
-                     backend::SupportsBufferStoreMode(call->GetKwarg<int>("atomic", 0), source->memory_space_,
-                                                      source->dtype_, type->dtype_),
-                 call->span_)
+      CHECK_SPAN(
+          backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch == "a2a3" &&
+              source &&
+              backend::SupportsBufferStoreMode(call->GetKwarg<int>("atomic", 0), source->memory_space_,
+                                               source->dtype_, type->dtype_),
+          call->span_)
           << "Atomic store requires the qualified A2/A3 FP32 Acc writeback";
       attributes = " {atomicType = #pto<atomic_type atomic_add>}";
     }
@@ -1120,9 +1126,11 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     if (accumulate) inputs.insert(inputs.begin(), call->args_[2]);
     Emit((std::string(backend::BufferNativeOperation(call)) + " ") +
          BufferInsOutsClause(inputs, call->args_[2]) +
-         FormatMatmulTf32Attr(call, GetBackendHandler()->GetPtoTargetArch()));
+         FormatMatmulTf32Attr(
+             call, backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch));
   } else if (ir::IsOp(call, "buffer.extract") || ir::IsOp(call, "buffer.insert")) {
-    if (ir::IsOp(call, "buffer.extract") && GetBackendHandler()->GetPtoTargetArch() == "a2a3") {
+    if (ir::IsOp(call, "buffer.extract") &&
+        backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch == "a2a3") {
       INTERNAL_CHECK_SPAN(call->args_.size() == 4 && call->args_[0] && call->args_[3], call->span_)
           << "Internal error: buffer.extract requires a source buffer, offsets and a destination buffer";
       const auto source = As<ir::BufferType>(call->args_[0]->GetType());

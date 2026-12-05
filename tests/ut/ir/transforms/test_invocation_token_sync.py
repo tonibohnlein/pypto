@@ -86,7 +86,7 @@ def test_actual_case_wait_edits(edit):
             ):
                 changed += 1
                 if edit == "unguard":
-                    return op.then_body
+                    return op.then_body.stmts
                 if edit == "straddle":
                     condition = ir.Lt(
                         op.condition.left,

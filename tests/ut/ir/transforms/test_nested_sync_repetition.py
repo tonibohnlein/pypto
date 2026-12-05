@@ -71,7 +71,7 @@ def nested_fixture(counts, repeats=1, moving=False, parent_consumers=True, outer
                 span,
             )
             child_load = ir.EvalStmt(ir.Call(call.op, args, call.type, span), span)
-        child = ir.SeqStmts([child_load, clone(store), ir.YieldStmt([], span)], span)
+        child = ir.ControlFlowBody([child_load, clone(store)], [], span)
         for depth in reversed(range(len(counts))):
             # Distinct, nonzero/nonunit coordinates make accidental reuse of
             # the innermost counter as the global ordinal observable.
@@ -79,8 +79,8 @@ def nested_fixture(counts, repeats=1, moving=False, parent_consumers=True, outer
             loop = ir.ForStmt(
                 variables[depth], ci(start), ci(start + counts[depth] * step), ci(step), [], child, [], span
             )
-            child = ir.SeqStmts([loop, ir.YieldStmt([], span)], span)
-        body.append(loop)
+            child = ir.ControlFlowBody([loop], [], span)
+        body.extend(child.stmts.stmts)
         if parent_consumers:
             body.append(consume())
         body.append(clone(store))
@@ -228,7 +228,7 @@ def test_accumulator_reset_is_not_global_first_visit():
                 ir.ConstInt(2, index, span),
                 ir.ConstInt(1, index, span),
                 [],
-                ir.SeqStmts([stmt, ir.YieldStmt([], span)], span),
+                ir.ControlFlowBody([stmt], [], span),
                 [],
                 span,
             )
@@ -327,19 +327,17 @@ def resident_read_nest(inner, outer, refill=True):
     j = ir.Var("reader", ir.ScalarType(index), span)
     v = ir.Var("visit", ir.ScalarType(index), span)
     offset = ir.Mul(j, ci(32), index, span)
-    body = ir.SeqStmts(
+    body = ir.ControlFlowBody(
         [
             payload("buffer.extract", [a1, ci(0), offset, left]),
             payload("buffer.extract", [b1, offset, ci(0), right]),
             payload("buffer.matmul", [left, right, acc]),
-            ir.YieldStmt([], span),
         ],
+        [],
         span,
     )
     loop = ir.ForStmt(j, ci(0), ci(inner), ci(1), [], body, [], span)
-    nest = ir.ForStmt(
-        v, ci(0), ci(outer), ci(1), [], ir.SeqStmts([loop, ir.YieldStmt([], span)], span), [], span
-    )
+    nest = ir.ForStmt(v, ci(0), ci(outer), ci(1), [], ir.ControlFlowBody([loop], [], span), [], span)
 
     def fills():
         return [
@@ -415,7 +413,7 @@ def resident_pipeline_tree(inner, outer, replay):
         ir.ConstInt(2 + replay * 3, index, span),
         ir.ConstInt(3, index, span),
         [],
-        ir.SeqStmts([*body, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([*body], [], span),
         [],
         span,
     )
@@ -475,7 +473,7 @@ def replay_staged_body(count, replay, m=16, n=16):
         ir.ConstInt(replay, index, span),
         ir.ConstInt(1, index, span),
         [],
-        ir.SeqStmts([marker, *body, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([marker, *body], [], span),
         [],
         span,
     )
@@ -527,7 +525,7 @@ def test_nested_moving_writer_remains_unavailable():
         outer.stop,
         outer.step,
         [],
-        MoveWrite().visit_stmt(outer.body),
+        MoveWrite().visit_control_flow_body(outer.body),
         [],
         outer.span,
     )
@@ -563,9 +561,8 @@ def two_phase_accumulator_tree(count, replay, intermediate_read=False, second_co
             return ir.Call(op.op, [self.visit_expr(a) for a in op.args], op.type, op.span)
 
         def visit_if_stmt(self, op):
-            assert op.else_body is not None
-            assert op.else_body is not None
-            return self.visit_stmt(op.else_body)
+            assert op.has_else()
+            return self.visit_stmt(op.else_body.stmts)
 
     second = ir.ForStmt(
         second_iv,
@@ -573,7 +570,7 @@ def two_phase_accumulator_tree(count, replay, intermediate_read=False, second_co
         ir.ConstInt(second_count, index, span),
         loop.step,
         [],
-        Continuation().visit_stmt(loop.body),
+        Continuation().visit_control_flow_body(loop.body),
         [],
         span,
     )
@@ -583,7 +580,7 @@ def two_phase_accumulator_tree(count, replay, intermediate_read=False, second_co
         assert isinstance(store, ir.EvalStmt)
         assert isinstance(store.expr, ir.Call)
         body.append(ir.EvalStmt(ir.Call(store.expr.op, store.expr.args, store.expr.type, span), span))
-    body.extend([second, store, ir.YieldStmt([], span)])
+    body.extend([second, store])
     iv = ir.Var("replay", ir.ScalarType(index), span)
     repeat = ir.ForStmt(
         iv,
@@ -591,7 +588,7 @@ def two_phase_accumulator_tree(count, replay, intermediate_read=False, second_co
         ir.ConstInt(replay, index, span),
         ir.ConstInt(1, index, span),
         [],
-        ir.SeqStmts(body, span),
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -623,9 +620,11 @@ def scoped_startup_tree(
     original = two_phase_accumulator_tree(inner, replay, intermediate_read)
     span, index = original.span, ir.DataType.INDEX
     invocation = next(s for s in sequence_stmts(original.body) if isinstance(s, ir.ForStmt))
-    phases = list(sequence_stmts(invocation.body)[:-2])
-    # No accumulator read is valid if the complete K invocation was skipped.
-    store = sequence_stmts(invocation.body)[-2] if k_count else ir.SeqStmts([], span)
+    phases = list(sequence_stmts(invocation.body))
+    # The source omits its final accumulator read when the inner loop is empty.
+    store = phases.pop() if inner else ir.SeqStmts([], span)
+    if not k_count:
+        store = ir.SeqStmts([], span)
     k_var = ir.Var("k_pair", ir.ScalarType(index), span)
     k_first = ir.Eq(k_var, ir.ConstInt(3, index, span), ir.DataType.BOOL, span)
 
@@ -645,7 +644,7 @@ def scoped_startup_tree(
         ir.ConstInt(3 + 2 * k_count, index, span),
         ir.ConstInt(2, index, span),
         [],
-        ir.SeqStmts([*phases, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([*phases], [], span),
         [],
         span,
     )
@@ -655,7 +654,7 @@ def scoped_startup_tree(
         invocation.stop,
         invocation.step,
         [],
-        ir.SeqStmts([k_loop, store, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([k_loop, store], [], span),
         [],
         span,
     )
@@ -718,7 +717,7 @@ def test_scoped_startup_refuses_unrepresented_intermediate_seams(middle_count):
         ir.ConstInt(middle_count, index, span),
         ir.ConstInt(1, index, span),
         [],
-        ir.SeqStmts([Guard().visit_stmt(first), ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([Guard().visit_stmt(first)], [], span),
         [],
         span,
     )
@@ -728,7 +727,7 @@ def test_scoped_startup_refuses_unrepresented_intermediate_seams(middle_count):
         loop.stop,
         loop.step,
         [],
-        ir.SeqStmts([empty_or_repeated, *rest], span),
+        loop.body.with_stmts([empty_or_repeated, *rest]),
         [],
         span,
     )
@@ -738,7 +737,7 @@ def test_scoped_startup_refuses_unrepresented_intermediate_seams(middle_count):
         invocation.stop,
         invocation.step,
         [],
-        ir.SeqStmts([k_loop, *sequence_stmts(invocation.body)[1:]], span),
+        invocation.body.with_stmts([k_loop, *sequence_stmts(invocation.body)[1:]]),
         [],
         span,
     )
@@ -766,8 +765,8 @@ def structured_scaling_fixture(axis, size):
             return ir.Call(op.op, [self.visit_expr(a) for a in op.args], op.type, op.span)
 
         def visit_if_stmt(self, op):
-            assert op.else_body is not None
-            return self.visit_stmt(op.else_body)
+            assert op.has_else()
+            return self.visit_stmt(op.else_body.stmts)
 
     body = []
     allocations = []
@@ -776,16 +775,16 @@ def structured_scaling_fixture(axis, size):
             allocations.append(stmt)
             continue
         if axis == "sites" and isinstance(stmt, ir.ForStmt):
-            payloads = list(sequence_stmts(stmt.body)[:-1])
+            payloads = list(sequence_stmts(stmt.body))
             for _ in range(size - 1):
-                payloads.extend(Clone().visit_stmt(p) for p in sequence_stmts(stmt.body)[:-1])
+                payloads.extend(Clone().visit_stmt(p) for p in sequence_stmts(stmt.body))
             stmt = ir.ForStmt(
                 stmt.loop_var,
                 stmt.start,
                 stmt.stop,
                 stmt.step,
                 [],
-                ir.SeqStmts([*payloads, ir.YieldStmt([], span)], span),
+                ir.ControlFlowBody([*payloads], [], span),
                 [],
                 span,
             )
@@ -797,7 +796,7 @@ def structured_scaling_fixture(axis, size):
         ir.ConstInt(2, index, span),
         ir.ConstInt(1, index, span),
         [],
-        ir.SeqStmts([*body, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([*body], [], span),
         [],
         span,
     )
@@ -971,7 +970,7 @@ def test_symbolic_singleton_start_is_not_constant_zero_initialization():
         ir.ConstInt(2, index, span),
         ir.ConstInt(2, index, span),
         [],
-        Guard().visit_stmt(k_loop.body),
+        Guard().visit_control_flow_body(k_loop.body),
         [],
         span,
     )
@@ -981,7 +980,7 @@ def test_symbolic_singleton_start_is_not_constant_zero_initialization():
         outer.stop,
         outer.step,
         [],
-        ir.SeqStmts([singleton, *sequence_stmts(outer.body)[1:]], span),
+        outer.body.with_stmts([singleton, *sequence_stmts(outer.body)[1:]]),
         [],
         span,
     )

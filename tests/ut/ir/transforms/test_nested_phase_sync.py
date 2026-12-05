@@ -95,8 +95,10 @@ def nested_matrix_fixture(count, visits=1, slices=2, m=16, n=16, micro_repeats=N
         # Real lowering emits fresh descriptors inside each original arm.
         lhs, ld = slot(left, inner, name + "_left")
         rhs, rd = slot(right, inner, name + "_right")
-        return ir.SeqStmts(
-            [ld, rd, payload("buffer.matmul_acc" if accumulate else "buffer.matmul", [lhs, rhs, acc])], span
+        return ir.ControlFlowBody(
+            [ld, rd, payload("buffer.matmul_acc" if accumulate else "buffer.matmul", [lhs, rhs, acc])],
+            [],
+            span,
         )
 
     startup = ir.And(
@@ -107,15 +109,15 @@ def nested_matrix_fixture(count, visits=1, slices=2, m=16, n=16, micro_repeats=N
     )
     if micro_repeats is not None:
         startup = ir.Eq(inner, ci(0), ir.DataType.BOOL, span)
-    inner_body = ir.SeqStmts(
+    inner_body = ir.ControlFlowBody(
         [
             l_def,
             r_def,
             payload("buffer.extract", [a_slot, ci(0), mul(inner, 16), l_slot]),
             payload("buffer.extract", [b_slot, mul(inner, 16), ci(0), r_slot]),
             ir.IfStmt(startup, matrix_arm("initialize", False), matrix_arm("accumulate", True), [], span),
-            ir.YieldStmt([], span),
         ],
+        [],
         span,
     )
     inner_loop = ir.ForStmt(inner, ci(0), ci(slices), ci(1), [], inner_body, [], span)
@@ -127,19 +129,19 @@ def nested_matrix_fixture(count, visits=1, slices=2, m=16, n=16, micro_repeats=N
             ci(micro_repeats),
             ci(1),
             [],
-            ir.SeqStmts([inner_loop, ir.YieldStmt([], span)], span),
+            ir.ControlFlowBody([inner_loop], [], span),
             [],
             span,
         )
-    k_body = ir.SeqStmts(
+    k_body = ir.ControlFlowBody(
         [
             a_def,
             b_def,
             payload("buffer.load", [a, tup([row_offset, mul(k, chunk)]), tup([m, chunk]), a_slot]),
             payload("buffer.load", [b, tup([mul(k, chunk), column_offset]), tup([chunk, n]), b_slot]),
             inner_loop,
-            ir.YieldStmt([], span),
         ],
+        [],
         span,
     )
     k_loop = ir.ForStmt(k, ci(0), ci(count), ci(1), [], k_body, [], span)
@@ -147,8 +149,9 @@ def nested_matrix_fixture(count, visits=1, slices=2, m=16, n=16, micro_repeats=N
     # Zero K does not read an uninitialized accumulator.
     if count:
         outer_body.append(payload("buffer.store", [acc, tup([row_offset, column_offset]), tup([m, n]), out]))
-    outer_body.append(ir.YieldStmt([], span))
-    outer_loop = ir.ForStmt(outer, ci(0), ci(visits), ci(1), [], ir.SeqStmts(outer_body, span), [], span)
+    outer_loop = ir.ForStmt(
+        outer, ci(0), ci(visits), ci(1), [], ir.ControlFlowBody(outer_body, [], span), [], span
+    )
     return ir.Function(
         "nested_matrix_phase",
         [a, b, (out, ir.ParamDirection.InOut)],
@@ -207,7 +210,7 @@ def test_local_geometry_cannot_borrow_a_representative_phase_binding(coordinate)
     def collect(stmt):
         if isinstance(stmt, ir.ForStmt):
             frames[stmt.loop_var.name_hint] = stmt.loop_var
-            collect(stmt.body)
+            collect(stmt.body.stmts)
         elif isinstance(stmt, ir.SeqStmts):
             for child in stmt.stmts:
                 collect(child)
@@ -280,8 +283,8 @@ def test_phase_provider_cannot_assume_an_outer_startup_is_reset_locally():
 def test_phase_snapshot_refuses_a_nested_repeated_subregion():
     function = nested_matrix_fixture(3, visits=2, micro_repeats=3)
     outer = next(stmt for stmt in sequence_stmts(function.body) if isinstance(stmt, ir.ForStmt))
-    k_loop = next(stmt for stmt in sequence_stmts(outer.body) if isinstance(stmt, ir.ForStmt))
-    wrapper = next(stmt for stmt in sequence_stmts(k_loop.body) if isinstance(stmt, ir.ForStmt))
+    k_loop = next(stmt for stmt in outer.body.stmts.stmts if isinstance(stmt, ir.ForStmt))
+    wrapper = next(stmt for stmt in k_loop.body.stmts.stmts if isinstance(stmt, ir.ForStmt))
     assert wrapper.loop_var.name_hint == "micro_repeat"
     with pytest.raises(ValueError, match="Nested repeated microbody"):
         testing.analyze_placed_sync(function, True)
@@ -292,9 +295,9 @@ def test_unprotected_unconditional_matmul_remains_an_invariant_rotating_payload(
     statements = sequence_stmts(original.body)
     outer = statements[-2]
     assert isinstance(outer, ir.ForStmt)
-    k_loop, store, _ = sequence_stmts(outer.body)
+    k_loop, store = outer.body.stmts.stmts
     assert isinstance(k_loop, ir.ForStmt)
-    k_body = sequence_stmts(k_loop.body)
+    k_body = k_loop.body.stmts.stmts
 
     class SingleInvocation(ir.IRMutator):
         def visit_var(self, op):
@@ -303,7 +306,7 @@ def test_unprotected_unconditional_matmul_remains_an_invariant_rotating_payload(
         def visit_if_stmt(self, op):
             # Every matrix operation overwrites ACC. This has invariant effects
             # and no >=10 native exemption, unlike conditional accumulation.
-            return self.visit_stmt(op.then_body)
+            return self.visit_stmt(op.then_body.stmts)
 
         def visit_call(self, op):
             if op.op.name == ir.get_op("buffer.extract").name:
@@ -314,7 +317,7 @@ def test_unprotected_unconditional_matmul_remains_an_invariant_rotating_payload(
             return super().visit_call(op)
 
     body = SingleInvocation().visit_stmt(
-        ir.SeqStmts([*statements[:-2], *k_body[:-1], store, statements[-1]], original.span)
+        ir.SeqStmts([*statements[:-2], *k_body, store, statements[-1]], original.span)
     )
     function = ir.Function(
         original.name,

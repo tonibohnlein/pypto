@@ -38,7 +38,7 @@ def row_reduction(width, *, overlap_scratch=True, unproved_tail=False):
         return ir.EvalStmt(call(name, *args), span)
 
     def body(*statements):
-        return ir.SeqStmts([*statements, ir.YieldStmt([], span)], span)
+        return ir.ControlFlowBody(list(statements), [], span)
 
     def loop(iv, count, *statements):
         return ir.ForStmt(iv, ci(0), ci(count), ci(1), [], body(*statements), [], span)
@@ -79,11 +79,15 @@ def row_reduction(width, *, overlap_scratch=True, unproved_tail=False):
         eval_("buffer.load", source, tup(row0, offset), tup(rows, width), data),
         eval_("buffer.set_validshape", result, tup(rows, 1)),
         eval_("buffer.row_sum", data, scratch, result),
-        ir.IfStmt(condition, body(gamma_load), None, [], span),
+        ir.IfStmt(condition, body(gamma_load), ir.ControlFlowBody(span), [], span),
     )
     work_shape = ir.AssignStmt(rows, ir.Min(ir.Sub(total, row0, index, span), ci(8), index, span), span)
     selected = ir.IfStmt(
-        ir.Lt(row0, total, ir.DataType.BOOL, span), body(work_shape, work_body), None, [], span
+        ir.Lt(row0, total, ir.DataType.BOOL, span),
+        body(work_shape, work_body),
+        ir.ControlFlowBody(span),
+        [],
+        span,
     )
     visits = loop(work, 2, ir.AssignStmt(row0, ir.Mul(work, ci(8), index, span), span), selected)
     leaf = ir.Function(

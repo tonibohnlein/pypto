@@ -25,6 +25,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "src/ir/transforms/utils/exact_sync_chain.h"
 #include "src/ir/transforms/utils/sync_chain_footprint.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 #include "src/ir/transforms/utils/sync_token_names.h"
 
@@ -93,7 +94,7 @@ class ChainAnalysis {
  public:
   ChainAnalysis(const FunctionPtr& owner, const std::string& target) : footprints_(owner, target) {
     Bind(owner->params_);
-    QualifyRegion(owner->body_, owner->return_types_.size(), true);
+    QualifyStatements(owner->body_, owner->return_types_.size(), nullptr);
     AnalyzeCuts(owner->body_, {});
     CHECK(!cuts.empty()) << "Structured Vec chain requires at least one payload";
   }
@@ -165,38 +166,32 @@ class ChainAnalysis {
 
   using Values = std::vector<ExprPtr>;
 
-  void QualifyTerminator(const StmtPtr& stmt, size_t arity, bool root) {
-    const Values* values = nullptr;
-    if (root) {
-      if (const auto ret = As<ReturnStmt>(stmt)) {
-        values = &ret->value_;
-      }
-    } else if (const auto yield = As<YieldStmt>(stmt)) {
-      values = &yield->value_;
-    }
-    CHECK(values && values->size() == arity)
-        << "Structured Vec chain needs an original terminal of matching arity";
-    for (const auto& value : *values) {
-      RequireReady(value);
-    }
+  History QualifyRegion(const ControlFlowBodyPtr& body, size_t arity) {
+    return QualifyStatements(body->stmts_, arity, &body->yield_values_);
   }
 
-  History QualifyRegion(const StmtPtr& body, size_t arity, bool root = false) {
+  History QualifyStatements(const StmtPtr& body, size_t arity, const Values* region_results) {
     const auto base = scope_stack_.size();
     const auto seq = As<SeqStmts>(body);
     const auto statements = seq ? seq->stmts_ : std::vector<StmtPtr>{body};
     History result;
-    bool has_terminator = false;
+    const Values* values = region_results;
+    bool returned = false;
     for (const auto& stmt : statements) {
-      CHECK(!has_terminator) << "Structured Vec chain requires a final yield or return";
-      has_terminator = As<YieldStmt>(stmt) || As<ReturnStmt>(stmt);
-      if (has_terminator) {
-        QualifyTerminator(stmt, arity, root);
+      CHECK(!returned) << "Structured Vec chain requires a final return";
+      if (const auto ret = As<ReturnStmt>(stmt)) {
+        CHECK(!region_results) << "Structured Vec chain requires a root return";
+        values = &ret->value_;
+        returned = true;
       } else {
         result = Exit(Qualify(stmt), result);
       }
     }
-    CHECK(has_terminator || arity == 0) << "Structured Vec chain has an unterminated result region";
+    CHECK((values ? values->size() : 0) == arity)
+        << "Structured Vec chain needs an original terminal of matching arity";
+    if (values) {
+      for (const auto& value : *values) RequireReady(value);
+    }
     EndScope(base);
     return result;
   }
@@ -205,9 +200,8 @@ class ChainAnalysis {
     if (const auto branch = As<IfStmt>(stmt)) {
       RequireReady(branch->condition_);
       const auto arity = branch->return_vars_.size();
-      CHECK(branch->else_body_ || arity == 0) << "Structured Vec chain needs both result arms";
       const auto taken = QualifyRegion(branch->then_body_, arity);
-      const auto skipped = branch->else_body_ ? QualifyRegion(*branch->else_body_, arity) : History{};
+      const auto skipped = QualifyRegion(branch->else_body_, arity);
       Bind(branch->return_vars_);
       return Join(taken, skipped);
     }
@@ -279,8 +273,8 @@ class ChainAnalysis {
       return history;
     }
     if (const auto branch = As<IfStmt>(stmt)) {
-      const auto taken = AnalyzeCuts(branch->then_body_, input);
-      const auto skipped = branch->else_body_ ? AnalyzeCuts(*branch->else_body_, input) : input;
+      const auto taken = AnalyzeCuts(branch->then_body_->stmts_, input);
+      const auto skipped = AnalyzeCuts(branch->else_body_->stmts_, input);
       return Join(taken, skipped);
     }
     if (const auto loop = As<ForStmt>(stmt)) {
@@ -289,7 +283,7 @@ class ChainAnalysis {
       // preserve either value. This closed set includes the backedge without
       // expanding trips or iterating over possible values of branch guards.
       const auto end = Join(input, {loop_exits_.at(loop.get()).last, false});
-      AnalyzeCuts(loop->body_, end);
+      AnalyzeCuts(loop->body_->stmts_, end);
       return end;
     }
     const auto it = payloads_.find(stmt.get());
@@ -335,19 +329,10 @@ bool SameHistory(const ExprPtr& a, const ExprPtr& b) {
   return a == b || (ca && cb && ca->value_ == cb->value_);
 }
 
-StmtPtr AppendHistoryYield(const StmtPtr& body, const ExprPtr& history, const Span& span) {
-  const auto seq = As<SeqStmts>(body);
-  auto stmts = seq ? seq->stmts_ : std::vector<StmtPtr>{body};
-  if (!stmts.empty()) {
-    if (const auto yield = As<YieldStmt>(stmts.back())) {
-      auto values = yield->value_;
-      values.push_back(history);
-      stmts.back() = std::make_shared<YieldStmt>(std::move(values), yield->span_, yield->leading_comments_);
-      return std::make_shared<SeqStmts>(std::move(stmts), span);
-    }
-  }
-  stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{history}, span));
-  return std::make_shared<SeqStmts>(std::move(stmts), span);
+ControlFlowBodyPtr AppendHistoryYield(const ControlFlowBodyPtr& body, const ExprPtr& history) {
+  auto values = body->yield_values_;
+  values.push_back(history);
+  return body->WithYieldValues(std::move(values));
 }
 
 struct Rewritten {
@@ -388,27 +373,21 @@ class ChainExport {
   const TypePtr history_type_ = std::make_shared<ScalarType>(DataType::INDEX);
 
   Rewritten RewriteIf(const IfStmtPtr& branch, const ExprPtr& history) {
-    auto taken = Rewrite(branch->then_body_, history);
-    std::optional<StmtPtr> skipped_body;
-    auto skipped_history = history;
-    if (branch->else_body_) {
-      auto skipped = Rewrite(*branch->else_body_, history);
-      skipped_body = std::move(skipped.statement);
-      skipped_history = std::move(skipped.history);
-    }
+    auto taken = Rewrite(branch->then_body_->stmts_, history);
+    auto skipped = Rewrite(branch->else_body_->stmts_, history);
+    auto then_body = branch->then_body_->WithStmts(EnsureFlatSeqStmts(taken.statement));
+    auto else_body = branch->else_body_->WithStmts(EnsureFlatSeqStmts(skipped.statement));
     auto results = branch->return_vars_;
     const auto& span = branch->span_;
-    if (!SameHistory(taken.history, skipped_history)) {
+    if (!SameHistory(taken.history, skipped.history)) {
       const auto result = std::make_shared<Var>(names_.Next("sync_history_"), history_type_, span);
       results.push_back(result);
-      taken.statement = AppendHistoryYield(taken.statement, taken.history, span);
-      skipped_body =
-          AppendHistoryYield(skipped_body.value_or(std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span)),
-                             skipped_history, span);
+      then_body = AppendHistoryYield(then_body, taken.history);
+      else_body = AppendHistoryYield(else_body, skipped.history);
       taken.history = result;
     }
-    return {std::make_shared<IfStmt>(branch->condition_, taken.statement, skipped_body, std::move(results),
-                                     span, branch->leading_comments_),
+    return {std::make_shared<IfStmt>(branch->condition_, then_body, else_body, std::move(results), span,
+                                     branch->leading_comments_),
             taken.history};
   }
 
@@ -420,8 +399,9 @@ class ChainExport {
     auto results = loop->return_vars_;
     arguments.push_back(iter);
     results.push_back(result);
-    const auto body = Rewrite(loop->body_, iter);
-    const auto with_yield = AppendHistoryYield(body.statement, body.history, span);
+    const auto body = Rewrite(loop->body_->stmts_, iter);
+    const auto with_yield =
+        AppendHistoryYield(loop->body_->WithStmts(EnsureFlatSeqStmts(body.statement)), body.history);
     return {std::make_shared<ForStmt>(loop->loop_var_, loop->start_, loop->stop_, loop->step_,
                                       std::move(arguments), with_yield, std::move(results), span, loop->kind_,
                                       loop->attrs_, loop->leading_comments_, loop->hardware_loop_policy_),
@@ -455,7 +435,7 @@ class ChainExport {
         auto pair = MakePair(source, cut.target_pipe, span);
         if (choice || !exhaustive) {
           const auto guard = std::make_shared<Eq>(history, PipeConstant(source, span), DataType::BOOL, span);
-          pair = std::make_shared<IfStmt>(guard, pair, choice, std::vector<VarPtr>{}, span);
+          pair = MakeResultlessIf(guard, pair, choice, span);
         }
         choice = std::move(pair);
       }

@@ -72,8 +72,8 @@ def direct_slots(start=0, stop=2, step=1, *, dtype=DataType.INDEX, mode="direct"
             [
                 ir.IfStmt(
                     ir.Eq(index, integer(0), DataType.BOOL, SPAN),
-                    selections("then"),
-                    selections("else"),
+                    ir.ControlFlowBody([selections("then")], [], SPAN),
+                    ir.ControlFlowBody([selections("else")], [], SPAN),
                     [],
                     SPAN,
                 ),
@@ -81,10 +81,21 @@ def direct_slots(start=0, stop=2, step=1, *, dtype=DataType.INDEX, mode="direct"
             ],
             SPAN,
         )
-    loop = ir.ForStmt(index, integer(start), integer(stop), integer(step), [], body, [], SPAN)
+    loop = ir.ForStmt(
+        index,
+        integer(start),
+        integer(stop),
+        integer(step),
+        [],
+        ir.ControlFlowBody([body], [], SPAN),
+        [],
+        SPAN,
+    )
     if mode == "reset":
         outer = ir.Var("visit", ir.ScalarType(DataType.INDEX), SPAN)
-        loop = ir.ForStmt(outer, integer(0), integer(3), integer(1), [], loop, [], SPAN)
+        loop = ir.ForStmt(
+            outer, integer(0), integer(3), integer(1), [], ir.ControlFlowBody([loop], [], SPAN), [], SPAN
+        )
     function = ir.Function(
         "kernel",
         [foreign] if mode == "foreign" else [],
@@ -169,7 +180,7 @@ class ShortSlotLoop:
         if isinstance(statement, ir.SeqStmts):
             pending.extend(statement.stmts)
         elif isinstance(statement, ir.ForStmt):
-            pending.append(statement.body)
+            pending.append(statement.body.stmts)
         elif isinstance(statement, ir.AssignStmt) and isinstance(statement.value, ir.Call):
             if statement.value.op.name == ir.get_op("buffer.slot").name:
                 slots.append(statement.value.args[1])

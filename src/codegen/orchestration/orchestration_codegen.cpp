@@ -753,7 +753,13 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   oss << "}\n\n";
   oss << "}  // extern \"C\"\n";
 
-  return OrchestrationResult{oss.str(), std::move(registrations.entries), std::move(orchestration_signature),
+  auto ccu_modules = CollectCcuModules(program, registrations.entries);
+  auto builtin_sources = CollectBuiltinSources(program, registrations.entries, ccu_modules);
+  return OrchestrationResult{oss.str(),
+                             std::move(registrations.entries),
+                             std::move(builtin_sources),
+                             std::move(ccu_modules),
+                             std::move(orchestration_signature),
                              std::move(registrations.task_domains)};
 }
 

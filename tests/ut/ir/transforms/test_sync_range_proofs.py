@@ -203,7 +203,7 @@ def test_caller_loop_increment_is_checked_in_original_width(dtype, stop, overflo
         ir.ConstInt(bound, dtype, span),
         ir.ConstInt(2, dtype, span),
         [],
-        ir.SeqStmts([ir.EvalStmt(call, span), ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([ir.EvalStmt(call, span)], [], span),
         [],
         span,
     )

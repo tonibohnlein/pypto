@@ -68,8 +68,7 @@ def interval_pipeline(
         address += shape[0] * shape[1] * 4
         selected = select(reader + 1, f"slice_{reader}")
         body.append(ir.EvalStmt(call("buffer.extract", [selected, ci(lo), ci(0), target]), span))
-    body.append(ir.YieldStmt([], span))
-    loop = ir.ForStmt(iv, ci(0), ci(count), ci(1), [], ir.SeqStmts(body, span), [], span)
+    loop = ir.ForStmt(iv, ci(0), ci(count), ci(1), [], ir.ControlFlowBody(body, [], span), [], span)
     return ir.Function(
         "interval_pipeline",
         [arg],

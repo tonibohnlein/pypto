@@ -56,7 +56,7 @@ def trim_program(
     allocs = base.body.stmts[:5]
     data, weights, _ = base.params
     old_loop = base.body.stmts[5]
-    assert isinstance(old_loop, ir.ForStmt) and isinstance(old_loop.body, ir.SeqStmts)
+    assert isinstance(old_loop, ir.ForStmt) and isinstance(old_loop.body, ir.ControlFlowBody)
     active = var("active")
     leading = var("leading") if correlated else active
     row_origin = var("row_origin") if correlated else ci(0)
@@ -83,19 +83,19 @@ def trim_program(
     store = payload("buffer.store", trim, tup(row_origin, column), row_count, out)
     arm = [payload("buffer.set_validshape", trim, row_count), store]
     if another_payload:
-        first_transfer = old_loop.body.stmts[0]
+        first_transfer = old_loop.body.stmts.stmts[0]
         assert isinstance(first_transfer, ir.EvalStmt) and isinstance(first_transfer.expr, ir.Call)
         # A further DMA after writeback would have its own synchronization cut.
         arm.append(payload(first_transfer.expr.op.name, *first_transfer.expr.args))
     guard = ir.Gt(rows, ci(0), ir.DataType.BOOL, span)
     if correlated:
         guard = ir.And(guard, ir.Le(rows, ci(16), ir.DataType.BOOL, span), ir.DataType.BOOL, span)
-    selected = ir.IfStmt(guard, seq(*arm, ir.YieldStmt([], span)), None, [], span)
-    body = seq(*old_loop.body.stmts[:-2], selected, ir.YieldStmt([], span))
+    selected = ir.IfStmt(guard, ir.ControlFlowBody(arm, [], span), ir.ControlFlowBody(span), [], span)
+    body = old_loop.body.with_stmts([*old_loop.body.stmts.stmts[:-1], selected])
     outer = ir.ForStmt(old_loop.loop_var, ci(0), ci(2), ci(1), [], body, [], span)
     if repeat:
         outer = ir.ForStmt(
-            var("revisit"), ci(0), ci(2), ci(1), [], seq(outer, ir.YieldStmt([], span)), [], span
+            var("revisit"), ci(0), ci(2), ci(1), [], ir.ControlFlowBody([outer], [], span), [], span
         )
     tail = [row_origin] if correlated else []
     leaf_params = [active, data, weights, (out, ir.ParamDirection.Out), *tail]
@@ -154,7 +154,7 @@ def trim_program(
         count = ir.AssignStmt(host_rows, ir.Min(remaining, ci(16), index, span), span)
         upper = ir.FloorDiv(ir.Add(host_leading, ci(15), index, span), ci(16), index, span)
         host_call = ir.ForStmt(
-            slab, ci(0), upper, ci(1), [], seq(origin, count, host_call, ir.YieldStmt([], span)), [], span
+            slab, ci(0), upper, ci(1), [], ir.ControlFlowBody([origin, count, host_call], [], span), [], span
         )
     extra = []
     if bad_call:

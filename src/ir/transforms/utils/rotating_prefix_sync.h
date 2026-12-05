@@ -63,7 +63,6 @@ struct ClosedRotatingPrefixes {
   std::vector<RotatingPrefixStream> streams;
   std::array<RotatingPrefixRearm, 2> rearms;
   std::vector<ClosedReaderRelease> releases;
-  StmtPtr reader_latch;
   std::vector<RotatingPrefixRearm> reader_readiness;
 };
 

@@ -109,7 +109,7 @@ def vector_child(count, operation="buffer.abs"):
         ir.ConstInt(count, index, span),
         ir.ConstInt(1, index, span),
         [],
-        ir.SeqStmts([load, compute, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([load, compute], [], span),
         [],
         span,
     )
@@ -151,8 +151,15 @@ def test_retained_child_with_gm_writes_models_overlapping_arguments():
         logical = passes.insert_sync(eventful_children=[child])(program)
         physical = passes.lower_sync()(logical)
     for bases in (BASES, {0: 0, 1: 32, 2: 0}, {0: 0, 1: 32, 2: 32}):
-        check_closed_commands(logical.get_function(original.name), physical.get_function(original.name),
-                              {}, range(8), tensor_bases=bases, compare_commands=False, hardware_source=original)
+        check_closed_commands(
+            logical.get_function(original.name),
+            physical.get_function(original.name),
+            {},
+            range(8),
+            tensor_bases=bases,
+            compare_commands=False,
+            hardware_source=original,
+        )
 
 
 def test_automatic_preparation_does_not_unfold_count():
@@ -186,7 +193,13 @@ def test_indexed_discovery_preserves_legacy_lexical_escape_cuts():
     a, b, same_name = (ir.Var(name, scalar, span) for name in ("a", "b", "a"))
     payload = ir.EvalStmt(zero, span)
     use_a = ir.EvalStmt(a, span)
-    nested = ir.IfStmt(ir.ConstBool(True, span), ir.SeqStmts([ir.EvalStmt(b, span)], span), None, [], span)
+    nested = ir.IfStmt(
+        ir.ConstBool(True, span),
+        ir.ControlFlowBody([ir.EvalStmt(b, span)], [], span),
+        ir.ControlFlowBody(span),
+        [],
+        span,
+    )
     def_a = ir.AssignStmt(a, zero, span)
     def_b = ir.AssignStmt(b, a, span)
 
@@ -210,7 +223,9 @@ def test_indexed_discovery_preserves_legacy_lexical_escape_cuts():
 
     # The very same statement object occurs within the window and beneath
     # a later sibling. Reuse of its pointer cannot hide the later occurrence.
-    later = ir.IfStmt(ir.ConstBool(True, span), ir.SeqStmts([use_a], span), None, [], span)
+    later = ir.IfStmt(
+        ir.ConstBool(True, span), ir.ControlFlowBody([use_a], [], span), ir.ControlFlowBody(span), [], span
+    )
     repeated = ir.SeqStmts([payload, def_a, use_a, later], span)
     owner = clone(base, body=repeated)
     cuts = testing.compare_retained_sync_child_slices(owner, repeated, 0, 3, [1])
@@ -236,7 +251,13 @@ def test_indexed_discovery_matches_legacy_on_generated_slices():
             else:
                 use = ir.EvalStmt(value, span)
                 if rng.choice([False, True]):
-                    use = ir.IfStmt(ir.ConstBool(True, span), ir.SeqStmts([use], span), None, [], span)
+                    use = ir.IfStmt(
+                        ir.ConstBool(True, span),
+                        ir.ControlFlowBody([use], [], span),
+                        ir.ControlFlowBody(span),
+                        [],
+                        span,
+                    )
                 statements.append(use)
         sequence = ir.SeqStmts(statements, span)
         owner = clone(base, body=sequence)
@@ -267,10 +288,13 @@ def _discovery_window(count, escaping):
             value = definition
     end = len(statements)
     condition = ir.Lt(value, ir.ConstInt(1, ir.DataType.INDEX, span), ir.DataType.BOOL, span)
+
     def nested_suffix():
         suffix = new_payload()
         for _ in range(8):
-            suffix = ir.IfStmt(condition, ir.SeqStmts([suffix], span), None, [], span)
+            suffix = ir.IfStmt(
+                condition, ir.ControlFlowBody([suffix], [], span), ir.ControlFlowBody(span), [], span
+            )
         return suffix
 
     # The unused-definitions control has a long suffix and no recursive cuts.
@@ -324,18 +348,16 @@ def test_disjoint_children_share_one_signature_index():
         loops = []
         for number in range(repetitions):
             body = []
-            for statement in sequence_stmts(template.body):
-                if isinstance(statement, ir.EvalStmt):
-                    call = statement.expr
-                    assert isinstance(call, ir.Call)
-                    body.append(
-                        ir.EvalStmt(
-                            ir.Call(call.op, call.args, dict(call.kwargs), None, call.type, call.span), span
-                        )
+            assert not template.body.yield_values
+            for statement in template.body.stmts.stmts:
+                assert isinstance(statement, ir.EvalStmt)
+                call = statement.expr
+                assert isinstance(call, ir.Call)
+                body.append(
+                    ir.EvalStmt(
+                        ir.Call(call.op, call.args, dict(call.kwargs), None, call.type, call.span), span
                     )
-                else:
-                    assert isinstance(statement, ir.YieldStmt)
-                    body.append(ir.YieldStmt([], span))
+                )
             loops.append(
                 ir.ForStmt(
                     ir.Var(f"child_{number}", template.loop_var.type, span),
@@ -343,7 +365,7 @@ def test_disjoint_children_share_one_signature_index():
                     template.stop,
                     template.step,
                     [],
-                    ir.SeqStmts(body, span),
+                    ir.ControlFlowBody(body, [], span),
                     [],
                     span,
                 )
@@ -525,7 +547,7 @@ def test_top_down_region_discovery_and_guarded_exact_if():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts([payload("buffer.abs", [x, y]), ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([payload("buffer.abs", [x, y])], [], span),
         [],
         span,
     )
@@ -535,14 +557,14 @@ def test_top_down_region_discovery_and_guarded_exact_if():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts([inner_loop, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([inner_loop], [], span),
         [],
         span,
     )
     while_wrapper = ir.WhileStmt(
         cond_flag,
         [],
-        ir.SeqStmts([outer_exact_nest, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([outer_exact_nest], [], span),
         [],
         span,
     )
@@ -594,17 +616,17 @@ def test_top_down_region_discovery_and_guarded_exact_if():
                     ci(2),
                     ci(1),
                     [],
-                    ir.SeqStmts(
+                    ir.ControlFlowBody(
                         [
                             ir.IfStmt(
                                 ir.Lt(i_var, ci(4), ir.DataType.BOOL, span),
-                                payload("buffer.abs", [x, y]),
-                                dead_store,
+                                ir.ControlFlowBody([payload("buffer.abs", [x, y])], [], span),
+                                ir.ControlFlowBody([dead_store], [], span),
                                 [],
                                 span,
                             ),
-                            ir.YieldStmt([], span),
                         ],
+                        [],
                         span,
                     ),
                     [],
@@ -620,7 +642,9 @@ def test_top_down_region_discovery_and_guarded_exact_if():
         ir_stage=ir.FunctionIRStage.Buffer,
     )
     program = ir.Program([guarded_fn], "GuardedExactIf", span)
-    with passes.PassContext([], enable_pypto_autosync=True, autosync_disjoint_gm=True, autosync_policy="exact"):
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_disjoint_gm=True, autosync_policy="exact"
+    ):
         physical = next(iter(passes.realize_sync()(program).functions.values()))
     assert dict(physical.attrs)["pypto_autosync"] is True
     with passes.PassContext(
@@ -633,6 +657,7 @@ def test_top_down_region_discovery_and_guarded_exact_if():
 def _ddr_store_child_program(caller_kind, *, alias=False):
     span = ir.Span.unknown()
     idx = ir.DataType.INDEX
+
     def ci(v):
         return ir.ConstInt(v, idx, span)
 
@@ -659,28 +684,33 @@ def _ddr_store_child_program(caller_kind, *, alias=False):
         ci(4),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.EvalStmt(
-                    ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span),
+                    ir.Call(
+                        ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span
+                    ),
                     span,
                 ),
                 ir.IfStmt(
                     ir.Gt(n_alias, ci(0), ir.DataType.BOOL, span),
-                    ir.SeqStmts(
+                    ir.ControlFlowBody(
                         [ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span)],
+                        [],
                         span,
                     ),
-                    None,
+                    ir.ControlFlowBody(span),
                     [],
                     span,
                 ),
                 ir.EvalStmt(
-                    ir.Call(ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span),
+                    ir.Call(
+                        ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span
+                    ),
                     span,
                 ),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -690,14 +720,16 @@ def _ddr_store_child_program(caller_kind, *, alias=False):
     while_stmt = ir.WhileStmt(
         cond,
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.EvalStmt(
-                    ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span),
+                    ir.Call(
+                        ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span
+                    ),
                     span,
                 ),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -877,12 +909,17 @@ def test_prescreen_skips_outer_loop_with_while_without_losing_inner_promotion():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
-                ir.EvalStmt(ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span), span),
+                ir.EvalStmt(
+                    ir.Call(
+                        ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span
+                    ),
+                    span,
+                ),
                 ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -894,11 +931,11 @@ def test_prescreen_skips_outer_loop_with_while_without_losing_inner_promotion():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
-                ir.WhileStmt(cond, [], ir.SeqStmts([inner_child, ir.YieldStmt([], span)], span), [], span),
-                ir.YieldStmt([], span),
+                ir.WhileStmt(cond, [], ir.ControlFlowBody([inner_child], [], span), [], span),
             ],
+            [],
             span,
         ),
         [],
@@ -913,7 +950,12 @@ def test_prescreen_skips_outer_loop_with_while_without_losing_inner_promotion():
                 ir.AssignStmt(x, ir.Call(ir.get_op("buffer.alloc"), [tup([]), ci(0)], vec_t, span), span),
                 ir.AssignStmt(y, ir.Call(ir.get_op("buffer.alloc"), [tup([]), ci(128)], vec_t, span), span),
                 outer_for,
-                ir.EvalStmt(ir.Call(ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span), span),
+                ir.EvalStmt(
+                    ir.Call(
+                        ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span
+                    ),
+                    span,
+                ),
                 ir.ReturnStmt([out], span),
             ],
             span,
@@ -937,23 +979,31 @@ def test_prescreen_skips_outer_loop_with_while_without_losing_inner_promotion():
         ci(2),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
                 ir.WhileStmt(
                     cond,
                     [],
-                    ir.SeqStmts(
+                    ir.ControlFlowBody(
                         [
-                            ir.EvalStmt(ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span), span),
-                            ir.YieldStmt([], span),
+                            ir.EvalStmt(
+                                ir.Call(
+                                    ir.get_op("buffer.load"),
+                                    [src, tup([0, 0]), tup([2, 8]), x],
+                                    ir.VoidType(),
+                                    span,
+                                ),
+                                span,
+                            ),
                         ],
+                        [],
                         span,
                     ),
                     [],
                     span,
                 ),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -966,7 +1016,12 @@ def test_prescreen_skips_outer_loop_with_while_without_losing_inner_promotion():
                 ir.AssignStmt(x, ir.Call(ir.get_op("buffer.alloc"), [tup([]), ci(0)], vec_t, span), span),
                 ir.AssignStmt(y, ir.Call(ir.get_op("buffer.alloc"), [tup([]), ci(128)], vec_t, span), span),
                 empty_outer,
-                ir.EvalStmt(ir.Call(ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span), span),
+                ir.EvalStmt(
+                    ir.Call(
+                        ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span
+                    ),
+                    span,
+                ),
                 ir.ReturnStmt([out], span),
             ],
             span,
@@ -999,12 +1054,17 @@ def test_local_only_and_readonly_children_receive_caller_bounds_without_disjoint
         ci(4),
         ci(1),
         [],
-        ir.SeqStmts(
+        ir.ControlFlowBody(
             [
-                ir.EvalStmt(ir.Call(ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span), span),
+                ir.EvalStmt(
+                    ir.Call(
+                        ir.get_op("buffer.load"), [src, tup([0, 0]), tup([2, 8]), x], ir.VoidType(), span
+                    ),
+                    span,
+                ),
                 ir.EvalStmt(ir.Call(ir.get_op("buffer.abs"), [x, y], ir.VoidType(), span), span),
-                ir.YieldStmt([], span),
             ],
+            [],
             span,
         ),
         [],
@@ -1019,7 +1079,12 @@ def test_local_only_and_readonly_children_receive_caller_bounds_without_disjoint
                 ir.AssignStmt(x, ir.Call(ir.get_op("buffer.alloc"), [tup([]), ci(0)], vec_t, span), span),
                 ir.AssignStmt(y, ir.Call(ir.get_op("buffer.alloc"), [tup([]), ci(128)], vec_t, span), span),
                 child,
-                ir.EvalStmt(ir.Call(ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span), span),
+                ir.EvalStmt(
+                    ir.Call(
+                        ir.get_op("buffer.store"), [y, tup([0, 0]), tup([2, 8]), out], ir.VoidType(), span
+                    ),
+                    span,
+                ),
                 ir.ReturnStmt([out], span),
             ],
             span,
@@ -1121,7 +1186,11 @@ def test_inline_first_use_orders_prefetch_across_guarded_visits(overlap):
     active = ir.Var("active", ir.ScalarType(ir.DataType.BOOL), span)
     trips = ir.Var("trips", ir.ScalarType(idx), span)
     branch = ir.IfStmt(
-        active, ir.SeqStmts([load_x, abs_x, load_y, add, consume, store], span), None, [], span
+        active,
+        ir.ControlFlowBody([load_x, abs_x, load_y, add, consume, store], [], span),
+        ir.ControlFlowBody(span),
+        [],
+        span,
     )
     loop = ir.ForStmt(
         ir.Var("i", trips.type, span),
@@ -1129,7 +1198,7 @@ def test_inline_first_use_orders_prefetch_across_guarded_visits(overlap):
         trips,
         ci(1),
         [],
-        ir.SeqStmts([prefetch, branch, ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([prefetch, branch], [], span),
         [],
         span,
     )

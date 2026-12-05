@@ -82,8 +82,7 @@ def streamed_sequence(count, outside_reader=False, resident_reader=False):
                     return function.params[1]
                 return shared.get(op.name_hint, op)
 
-        body = ir.SeqStmts(list(sequence_stmts(loop.body)[:-1]), function.span)
-        return list(sequence_stmts(Bind().visit_stmt(body)))
+        return list(sequence_stmts(Bind().visit_stmt(loop.body.stmts)))
 
     roots = [
         *sequence_stmts(function.body)[:-2],
@@ -117,7 +116,7 @@ def streamed_reset(inner, outer):
         ir.ConstInt(outer, index, span),
         ir.ConstInt(1, index, span),
         [],
-        ir.SeqStmts([sequence_stmts(function.body)[-2], ir.YieldStmt([], span)], span),
+        ir.ControlFlowBody([sequence_stmts(function.body)[-2]], [], span),
         [],
         span,
     )

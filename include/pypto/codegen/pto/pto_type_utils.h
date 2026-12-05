@@ -30,6 +30,8 @@ namespace codegen {
 /// Convert DataType to MLIR type string (e.g., FP32 -> "f32", INT32 -> "i32")
 std::string DataTypeToMLIR(DataType dtype);
 
+/// Whether the ordinary GM column shape selects PTOAS's implicit DN descriptor.
+bool UsesImplicitColumnTensorLayout(const ir::TensorType& tensor);
 /// Format an IEEE scalar constant, preserving target-width bit patterns for infinities and NaNs.
 std::string FormatFloatConstant(double value, DataType dtype);
 
