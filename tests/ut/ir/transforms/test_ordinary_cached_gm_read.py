@@ -903,6 +903,25 @@ def test_cached_read_checks_the_substituted_native_write(case, mixed):
         assert "writer operation buffer.store" in reason
 
 
+def test_unqualified_credit_does_not_discharge_a_dispatch_write():
+    placed = _placed_manual_submits("fresh")
+    writer = placed["writer"]
+    slot = ir.ConstInt(0, ir.DataType.INDEX, writer.span)
+    credit = ir.create_op_call("system.rls_buf", [slot], {"pipe": int(ir.PipeType.V)}, writer.span)
+    body = ir.SeqStmts([ir.EvalStmt(credit, writer.span), *writer.body.stmts], writer.span)
+    changed_writer = clone(writer, body=body)
+    changed = ir.Program(
+        [changed_writer if fn.name == writer.name else fn for fn in placed.functions.values()],
+        placed.name,
+        placed.span,
+    )
+    with _context(False):
+        assert passes.realize_sync()(placed)["reader"].attrs[PYPTO_AUTOSYNC_ATTR]
+        reader = passes.realize_sync()(changed)["reader"]
+    assert not reader.attrs[PYPTO_AUTOSYNC_ATTR]
+    assert "unknown write reach" in reader.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("manual", [False, True])
 def test_hidden_native_write_cannot_be_bounded_by_the_dispatch_abi(mixed, manual):

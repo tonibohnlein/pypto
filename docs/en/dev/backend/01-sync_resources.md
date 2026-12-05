@@ -58,7 +58,14 @@ The built-in rules follow the PTOAS resource model:
 | -------- | -------------- | ----------- |
 | Pipeline event, per core and directed pipe pair | 8 | 8 |
 | Intra-block signal, logical base IDs | 16 | 16 |
-| Buffer credit | 0 | 32 |
+| Buffer credit, per AIC or AIV executor | 0 | 32 |
+
+For authored A5 `get_buf` and `rls_buf`, the pipe identifies where the
+command executes. Pipes on the same endpoint share the credit ID bank.
+For MTE2 the enclosing AIC or AIV function supplies the endpoint. A literal
+names one credit; a dynamic INDEX may use any legal ID in that bank. A credit
+operation preserves its place in the command stream and supplies no general
+pipeline-completion guarantee. [Authored token semantics](../../api/system.md)
 
 On A5, the physical `base + 16` companion does not create an independently
 allocatable signal base. A zero capacity records an unavailable resource family.

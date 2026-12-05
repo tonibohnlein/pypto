@@ -2804,7 +2804,7 @@ std::optional<size_t> CountFixedScheduleGuards(const FunctionPtr& function, bool
    public:
     explicit Census(bool require_unbound) : require_unbound_(require_unbound) {}
     size_t remaining = 8192, guards = 0;
-    bool has_authored_flags = false;
+    bool has_authored_resources = false;
     void VisitExpr(const ExprPtr&) override {}
     void VisitStmt(const StmtPtr& stmt) override {
       if (!stmt || remaining == 0) return;
@@ -2812,7 +2812,8 @@ std::optional<size_t> CountFixedScheduleGuards(const FunctionPtr& function, bool
       guards += static_cast<bool>(As<IfStmt>(stmt));
       if (require_unbound_) {
         const auto call = transform_utils::GetCallFromStmt(stmt);
-        has_authored_flags |= IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag");
+        has_authored_resources |= IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
+                                  core_affinity::IsBufferToken(call);
       }
       IRVisitor::VisitStmt(stmt);
     }
@@ -2821,7 +2822,8 @@ std::optional<size_t> CountFixedScheduleGuards(const FunctionPtr& function, bool
     bool require_unbound_;
   } census(require_unbound);
   census.VisitStmt(function->body_);
-  return census.remaining && !census.has_authored_flags ? std::make_optional(census.guards) : std::nullopt;
+  return census.remaining && !census.has_authored_resources ? std::make_optional(census.guards)
+                                                            : std::nullopt;
 }
 
 }  // namespace

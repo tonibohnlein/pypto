@@ -54,6 +54,44 @@ def _event_statement(command, source, destination, event, span):
     )
 
 
+def test_fixed_flag_encoding_preserves_authored_credit_cuts():
+    # The tape checker must treat instructions outside its local event
+    # model as fixed occurrences, including credits with the same numeric ID.
+    span = ir.Span.unknown()
+    slot = ir.Var("slot", ir.ScalarType(ir.DataType.INDEX), span)
+
+    def credit(name, token):
+        return ir.EvalStmt(
+            ir.create_op_call(f"system.{name}", [token], {"pipe": int(ir.PipeType.V)}, span),
+            span,
+        )
+
+    def owner(*statements):
+        return ir.Function(
+            "credits", [slot], [], seq(*statements, ir.ReturnStmt([], span)), span,
+            ir.FunctionType.AIV, ir_stage=ir.FunctionIRStage.Buffer,
+        )
+
+    acquire = credit("get_buf", slot)
+    release = credit("rls_buf", slot)
+    publish = _event_statement("set_flag", ir.PipeType.MTE2, ir.PipeType.V, 0, span)
+    wait = _event_statement("wait_flag", ir.PipeType.MTE2, ir.PipeType.V, 0, span)
+    predicate = ir.Eq(slot, ci(0), ir.DataType.BOOL, span)
+    arm = ir.ControlFlowBody([publish], [], span)
+    guarded = ir.IfStmt(predicate, arm, arm, [], span)
+    original = owner(acquire, guarded, release, wait)
+    folded = testing.encode_bound_sync_guards(original)
+    ir.assert_structural_equal(folded, owner(acquire, publish, release, wait))
+    assert testing.verify_fixed_sync_encoding(original, folded)
+    for changed in (
+        owner(acquire, publish, wait),
+        owner(acquire, acquire, publish, release, wait),
+        owner(acquire, release, publish, wait),
+        owner(credit("get_buf", ci(0)), publish, release, wait),
+    ):
+        assert not testing.verify_fixed_sync_encoding(original, changed)
+
+
 def assert_physical_site_counts(result):
     # Walk statement occurrences explicitly. Calling a base typed visitor in
     # a Python override may bypass Python callbacks for nested conditionals.

@@ -30,6 +30,7 @@
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -903,36 +904,48 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     return emit_flag(op, base, "wait_flag");
   });
 
-  auto emit_buffer_lock = [pto_target](const ir::CallPtr& op, codegen::CodegenBase& base,
-                                       const char* instruction) {
+  auto check_buffer_credit = [pto_target](const CallPtr& call) -> OpSupportResult {
+    if (pto_target != AscendPtoTarget::kA5) {
+      return {OpSupportStatus::Unsupported, call->op_->name_ + " requires A5 and an AIC or AIV function"};
+    }
+    if (!call->attrs_.empty() || call->args_.size() != 1 || !call->args_.front()) {
+      return {OpSupportStatus::Unsupported, "A buffer credit requires one ID and no internal attributes"};
+    }
+    const auto& entry = ir::OpRegistry::GetInstance().GetEntry(call->op_->name_);
+    try {
+      entry.GetDeduceType()(call->args_, call->kwargs_);
+    } catch (const ValueError& error) {
+      return {OpSupportStatus::Unsupported, error.what()};
+    } catch (const TypeError& error) {
+      return {OpSupportStatus::Unsupported, error.what()};
+    }
+    return {OpSupportStatus::Supported, {}};
+  };
+  auto emit_buffer_credit = [](const CallPtr& op, codegen::CodegenBase& base) {
     auto& codegen = AsPto(base);
-    CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && (codegen.IsAICFunction() || codegen.IsAIVFunction()),
-               op->span_)
-        << op->op_->name_ << " requires A5 and an AIC or AIV function";
-    INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_) << "Buffer lock requires one buffer ID";
-    const auto pipe = static_cast<ir::PipeType>(op->GetKwarg<int>("pipe"));
-    const auto affinity = ir::core_affinity::ClassifyCallAffinity(op);
-    using ir::core_affinity::CoreAffinity;
-    CHECK_SPAN(affinity != CoreAffinity::CUBE || codegen.IsAICFunction(), op->span_)
-        << op->op_->name_ << " on PIPE_" << ir::PipeTypeToString(pipe) << " requires an AIC function";
-    CHECK_SPAN(affinity != CoreAffinity::VECTOR || codegen.IsAIVFunction(), op->span_)
-        << op->op_->name_ << " on PIPE_" << ir::PipeTypeToString(pipe) << " requires an AIV function";
+    const auto core = codegen.IsAICFunction()   ? ir::FunctionType::AIC
+                      : codegen.IsAIVFunction() ? ir::FunctionType::AIV
+                                                : ir::FunctionType::Opaque;
+    std::string refusal;
+    const auto credit = DescribeAuthoredBufferCredit(op, core, codegen.GetBackend(), &refusal);
+    CHECK_SPAN(credit, op->span_) << refusal;
     codegen.RecordManualBufferToken();
-    const std::string endpoint = std::string(" \"") + BufferTokenEndpoint(pipe) + "\", ";
-    if (auto id = As<ir::ConstInt>(op->args_[0])) {
-      codegen.Emit(std::string("pto.") + instruction + endpoint + std::to_string(id->value_) + ", 0");
+    const std::string instruction =
+        credit->action == BufferCreditAction::Acquire ? "pto.get_buf" : "pto.rls_buf";
+    const std::string endpoint = std::string(" \"") + BufferTokenEndpoint(credit->pipe) + "\", ";
+    if (credit->static_id) {
+      codegen.Emit(instruction + endpoint + std::to_string(*credit->static_id) + ", 0");
     } else {
       const auto dynamic_id = EmitIndexOperand(codegen, op->args_[0], "buffer lock ID");
-      codegen.Emit(std::string("pto.") + instruction + "_dyn" + endpoint + dynamic_id + ", 0");
+      codegen.Emit(instruction + "_dyn" + endpoint + dynamic_id + ", 0");
     }
     return std::string("");
   };
-  reg("system.get_buf", [emit_buffer_lock](const ir::CallPtr& op, codegen::CodegenBase& base) {
-    return emit_buffer_lock(op, base, "get_buf");
-  });
-  reg("system.rls_buf", [emit_buffer_lock](const ir::CallPtr& op, codegen::CodegenBase& base) {
-    return emit_buffer_lock(op, base, "rls_buf");
-  });
+  for (const auto* name : {"system.get_buf", "system.rls_buf"}) {
+    if (ShouldRegister(exclude_ops, name)) {
+      backend.RegisterOp(name).f_codegen(emit_buffer_credit).f_check_support(check_buffer_credit);
+    }
+  }
 
   reg("tile.tpush_to_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpushCodegenPTO("aiv", op, codegen);

@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/codegen/gm_pipe_layout_evidence.h"
@@ -1746,6 +1747,9 @@ std::optional<InvocationGmEffects> NativeGmEffects(const FunctionPtr& fn, const 
   if (uses.opaque) return std::nullopt;
   InvocationGmEffects effects;
   for (const auto& call : uses.calls) {
+    // The instruction touches the credit bank. The visitor records any call
+    // that computes its dynamic ID separately.
+    if (backend::DescribeAuthoredBufferCredit(call, fn->func_type_, target)) continue;
     if (backend::QualifyBufferSyncNonPayload(call, target)) continue;
     const auto op = backend::DescribeBufferSyncOperation(call, fn->func_type_, target);
     const auto& native = op.Implementation();
@@ -1850,6 +1854,9 @@ void CollectNativeOperationWrites(const ScopedOperation& operation, const Functi
     return;
   }
   if (GetLogicalSyncKind(call->op_) != LogicalSyncKind::None) return;
+  // RootInventory visits the ID operand too. Its evaluation can have GM
+  // effects even when the selected get_buf/rls_buf instruction has none.
+  if (backend::DescribeAuthoredBufferCredit(call, function->func_type_, target)) return;
   if (!backend::HasA2A3LocalSyncRecipes(&target)) {
     summary.Unknown(source + " has no target GM effect contract");
     return;
