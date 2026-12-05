@@ -32,6 +32,7 @@ from .test_closed_prefix_sync import lower
 from .test_conservative_sync_dataflow import conservative_fixture
 from .test_implicit_sync_effects import independent_broadcasts
 from .test_logical_sync_realization import verify
+from .test_slot_sync_import import matrix_insert_fixture
 from .test_vec_sync_analysis import vec_fixture
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
@@ -1643,6 +1644,39 @@ def _replay_matrix_commands(original, function, parameters=None):
         if completed and not issued_as_completion:
             assert (("payload", producer, "C"), ("payload", consumer, "I")) in order
     return calls, order
+
+
+@pytest.mark.parametrize("route", ["exact", "conservative"])
+@pytest.mark.parametrize("overlaps", [False, True])
+def test_matrix_reader_survives_partial_insert_until_full_overwrite(route, overlaps):
+    original, _, _, _ = matrix_insert_fixture(overlaps=overlaps)
+    *prefix, load, read, insert, ret = original.body.stmts
+    # Reload the entire Mat slot after the partial FIX write. The earlier MTE1
+    # reader still matters even when it touched only the other 16x16 block.
+    reload = ir.EvalStmt(ir.Call(ir.get_op("buffer.load"), load.expr.args, ir.VoidType(), SPAN), SPAN)
+    original = ir.Function(
+        original.name,
+        original.params,
+        [],
+        ir.SeqStmts([*prefix, load, read, insert, reload, ret], SPAN),
+        SPAN,
+        ir.FunctionType.AIC,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    if route == "exact":
+        demand = testing.analyze_placed_sync(original, True)
+        physical = demand.realize_physical("a2a3", list(range(8)))["function"]
+    else:
+        with passes.PassContext([], autosync_disjoint_gm=True):
+            logical = testing.insert_conservative_prefixes(original)
+            physical = testing.lower_sync_schedule(logical, eligible_ids=list(range(8)))["function"]
+    calls, order = _replay_matrix_commands(original, physical)
+    reader, part, whole = range(len(calls) - 3, len(calls))
+    assert bool(calls[reader][3] & calls[part][4]) == overlaps
+    assert calls[reader][3] & calls[whole][4]
+    assert (("payload", reader, "C"), ("payload", whole, "I")) in order
+    if overlaps or route == "exact":
+        assert ((("payload", reader, "C"), ("payload", part, "I")) in order) == overlaps
 
 
 @pytest.mark.parametrize(

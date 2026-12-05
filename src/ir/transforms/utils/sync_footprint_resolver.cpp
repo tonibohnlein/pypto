@@ -183,6 +183,28 @@ bool IsIdenticalMatLayout(const SyncCanonicalRoot& root, const BufferTypePtr& ty
          root.canonical_layout->slayout_ == type->slayout_;
 }
 
+// A full FIXPIPE insert fills complete 16x16 fractals in the selected slot.
+// Its slot may move, but its geometry and valid extents must hold on every visit.
+bool HasFullInsertSlot(const SyncFootprintResolver& resolver, const SyncResolvedView* view) {
+  if (!view || !view->valid_matrix_coords || view->peer_borrow || !view->byte_hull ||
+      !HasFullStaticValidShape(view->type) || resolver.OverlapsDynamicValid(view->space, *view->byte_hull)) {
+    return false;
+  }
+  const auto& type = view->type;
+  const auto* root = resolver.Root(view->root_id);
+  if (!root || (!IsIdenticalMatLayout(*root, type) && !IsTransposedMatPair(*root, type))) return false;
+  if (!view->static_full_valid && !(view->kind == SyncViewKind::Slot && view->slot_selector &&
+                                    HasFullStaticValidShape(root->canonical_layout))) {
+    return false;
+  }
+  const bool native_axes =
+      (type->blayout_ == TileLayout::col_major && type->slayout_ == TileLayout::row_major) ||
+      (type->blayout_ == TileLayout::row_major && type->slayout_ == TileLayout::col_major);
+  return native_axes && type->fractal_ == 16 * 16 * type->dtype_.GetByte() && type->shape_[0] % 16 == 0 &&
+         type->shape_[1] % 16 == 0 &&
+         backend::SupportsMatrixBufferPadding(view->space, type->dtype_, type->pad_, true);
+}
+
 bool IsFullOverwriteOpOperand(const CallPtr& call, BufferAccess mode, MemorySpace space,
                               const ExprPtr& operand) {
   if (space == MemorySpace::DDR) return false;
@@ -192,11 +214,8 @@ bool IsFullOverwriteOpOperand(const CallPtr& call, BufferAccess mode, MemorySpac
     const auto buf = As<BufferType>(operand->GetType());
     return buf && buf->shape_.size() >= 2;
   }
-  // A Vec insertion writes only the source prefix at the requested offset.
-  // Its conservative footprint covers the destination without killing it.
-  if (name == "buffer.insert" && space == MemorySpace::Vec) return false;
-  if (name == "buffer.copy" || name == "buffer.extract" || name == "buffer.insert" ||
-      name == "buffer.matmul") {
+  // Insert coverage depends on its source extent and offsets, on both Vec and Mat.
+  if (IsOp(call, "buffer.copy") || IsOp(call, "buffer.extract") || IsOp(call, "buffer.matmul")) {
     return mode == BufferAccess::Write;
   }
   if (name == "buffer.ci_workspace") {
@@ -1215,8 +1234,9 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
   }
   out.root_id = view->root_id;
   out.byte_hull = view->byte_hull;
-  out.writes_full_view = IsFullOverwriteOpOperand(call, mode, space, operand) &&
-                         HasFullStaticValidShape(view->type) && !IsDynamicValidTouched(operand.get());
+  const bool full_write_operand = IsFullOverwriteOpOperand(call, mode, space, operand);
+  out.writes_full_view =
+      full_write_operand && HasFullStaticValidShape(view->type) && !IsDynamicValidTouched(operand.get());
   out.slot_fiber = view->slot_fiber;
   out.fiber = view->fiber;
 
@@ -1226,10 +1246,10 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
       out.vec_lattice = StridedByteFootprint{out.byte_hull->begin, out.byte_hull->end - out.byte_hull->begin,
                                              1, out.byte_hull->end - out.byte_hull->begin, false};
     }
-    if (IsFullOverwriteOpOperand(call, mode, space, operand) && ExactFullWindow(operand).has_value()) {
+    if (full_write_operand && ExactFullWindow(operand).has_value()) {
       out.definite_overwrite = out.byte_hull;
       if (out.vec_lattice) out.vec_lattice->exact = true;
-    } else if (out.vec_lattice && !IsFullOverwriteOpOperand(call, mode, space, operand)) {
+    } else if (out.vec_lattice && !full_write_operand) {
       // Partial scalar writes (e.g. buffer.write) or indexed reads are not exact full overwrites.
       if (IsOp(call, "buffer.write") || IsOp(call, "buffer.read")) {
         out.vec_lattice->exact = false;
@@ -1282,13 +1302,27 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
       const int64_t slot_lo = view->slot_selector ? view->slot_selector->lo : 0;
       const int64_t slot_hi = view->slot_selector ? view->slot_selector->hi : 0;
       const bool single_slot = slot_lo == slot_hi;
-      const bool box_exact = const_coords && single_slot && view->static_full_valid &&
+      const bool in_bounds = r_opt && c_opt && r_opt->lo >= 0 && c_opt->lo >= 0 &&
+                             r_opt->hi <= root.rows - sub_rows && c_opt->hi <= root.columns - sub_cols;
+      if (in_bounds) {
+        out.matrix_subtile = MatrixSubtileFootprint{*r_opt, *c_opt, sub_rows, sub_cols};
+      }
+      const bool insert_geometry =
+          !is_mat_insert ||
+          (sub_type->memory_space_ == MemorySpace::Acc && sub_type->dtype_ == DataType::FP32 &&
+           (view->type->dtype_ == DataType::FP16 || view->type->dtype_ == DataType::BF16) &&
+           HasFullInsertSlot(*this, ViewOf(call->args_[0])) && HasFullInsertSlot(*this, view));
+      const bool exact_insert =
+          !is_mat_insert || (in_bounds && insert_geometry && r_begin % 16 == 0 && c_begin % 16 == 0);
+      const bool box_exact = const_coords && single_slot && exact_insert && view->static_full_valid &&
                              (!out.byte_hull || !OverlapsDynamicValid(space, *out.byte_hull));
       out.matrix_box =
           MatrixBoxFootprint{view->root_id, slot_lo, slot_hi, r_begin, r_end, c_begin, c_end, box_exact};
-      if (r_opt && c_opt && r_opt->lo >= 0 && c_opt->lo >= 0 && r_opt->hi <= root.rows - sub_rows &&
-          c_opt->hi <= root.columns - sub_cols) {
-        out.matrix_subtile = MatrixSubtileFootprint{*r_opt, *c_opt, sub_rows, sub_cols};
+      if (is_mat_insert) {
+        // A range of partial inserts can enclose the whole root. Only one
+        // rectangle covering it on every occurrence retires the whole view.
+        out.writes_full_view = mode == BufferAccess::Write && insert_geometry && in_bounds &&
+                               sub_rows == root.rows && sub_cols == root.columns;
       }
 
       // A comparable within-slot row or column fiber can coexist with the
@@ -1323,7 +1357,7 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(const Stmt* cut, 
     }
   }
 
-  if (IsFullOverwriteOpOperand(call, mode, space, operand) && out.matrix_box && out.matrix_box->exact &&
+  if (out.writes_full_view && out.matrix_box && out.matrix_box->exact &&
       out.matrix_box->slot_lo == out.matrix_box->slot_hi && out.matrix_box->row_begin == 0 &&
       out.matrix_box->row_end == root.rows && out.matrix_box->col_begin == 0 &&
       out.matrix_box->col_end == root.columns &&

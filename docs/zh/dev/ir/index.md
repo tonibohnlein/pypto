@@ -23,6 +23,7 @@ IR 定义是整个编译器的真源：pass 可以重写，IR 节点定义不可
 | [单核 AutoSync 架构](53-local-autosync-architecture.md) | 操作效应、物理存储、完成需求、事件规划及所有权 |
 | [修订计划](54-local-autosync-revision-plan.md) | 区域组合、事件复用和守卫成本的验收步骤 |
 | [区域组合实施计划](56-local-autosync-region-composition-plan.md) | 按需请求子区域能力、组合不同分析结果以及迁移物理绑定 |
+| [上游契约集成计划](57-local-autosync-upstream-integration-plan.md) | 插入覆盖证明、FIFO 准入、元组别名、后端能力和手工信用资源 |
 | [块内跨核同步（intra-block synchronization）](12-intra-block-sync.md) | 同一执行块内 AIC/AIV 的事件同步、流水线顺序、核归属及事件资源 |
 | [有限同步需求分析](12-sync-demand-analysis.md) | 数值存储生成边、最小需求、可达性与边界契约 |
 | [逻辑需求实现](14-logical-demand-realization.md) | 保留需求到完成 token 的构造与独立命令验证 |

@@ -1266,6 +1266,7 @@ void TestIndependentSlotAndSubtileFrames() {
   assert(inserted.root_id == read.root_id && inserted.slot_fiber.HasComparableCoordinates(read.slot_fiber));
   assert(inserted.matrix_subtile && inserted.matrix_subtile->col.affine_frame == inner.get());
   assert(inserted.matrix_subtile->rows == 32 && inserted.matrix_subtile->columns == 16);
+  assert(!inserted.writes_full_view);  // The two partial visits together cover the slot.
   assert(!inserted.definite_overwrite && !inserted.DefinitelyOverwritesWindow(inserted.byte_hull));
   assert(write.byte_hull && write.byte_hull->begin == 0 && write.byte_hull->end == 4096);
   assert(!write.definite_overwrite && !write.DefinitelyOverwrites(read));
@@ -1281,6 +1282,51 @@ void TestIndependentSlotAndSubtileFrames() {
   assert(projected.DefinitelyOverwritesWindow(projected.definite_overwrite));
   projected.read = true;
   assert(!projected.DefinitelyOverwritesWindow(projected.definite_overwrite));
+}
+
+void TestMatrixInsertOverwriteCoverage() {
+  // A full FIX insert has a slot-relative guarantee even when the slot moves.
+  // Only a fixed slot has an absolute overwrite interval.
+  const auto pool_type = MultiMatType(2, 32, 32);
+  const auto mat = pool_type->element_type_;
+  const auto pool = MakeVar("pool", pool_type), fixed = MakeVar("fixed", mat),
+             moving = MakeVar("moving", mat);
+  const auto full = MakeVar("full", AccType(32, 32)), half = MakeVar("half", AccType(16, 32));
+  const auto invalid = MakeVar("invalid", AccType(32, 32));
+  const auto runtime_acc = std::make_shared<BufferType>(std::vector<int64_t>{32, 32}, DataType::FP32,
+                                                        MemorySpace::Acc, std::vector<int64_t>{-1, 32},
+                                                        TileLayout::row_major, TileLayout::col_major, 1024);
+  const auto invalid_alias = MakeVar("invalid_alias", runtime_acc);
+  const auto i = MakeVar("i", IndexType()), offset = MakeVar("offset", IndexType());
+  const auto insert = [](const VarPtr& src, const ExprPtr& row, const VarPtr& dst) {
+    return EvalCall("buffer.insert", {src, row, CI(0), dst});
+  };
+  const auto fixed_full = insert(full, CI(0), fixed), moving_full = insert(full, CI(0), moving);
+  const auto partial = insert(half, CI(16), fixed), unproved = insert(full, offset, fixed);
+  const auto dynamic_source = insert(invalid, CI(0), fixed);
+  const auto fn =
+      MakeAicFn("matrix_insert_coverage", {offset}, {ParamDirection::In},
+                {AllocBuf(pool, 4096, pool_type, "buffer.alloc_multi"), AllocBuf(full, 0, full->GetType()),
+                 AllocBuf(half, 4096, half->GetType()), AllocBuf(invalid, 8192, invalid->GetType()),
+                 AllocBuf(invalid_alias, 8192, runtime_acc),
+                 EvalCall("buffer.set_validshape", {invalid_alias, ConstTup({16, 32})}),
+                 BufferSlot(fixed, pool, CI(1), mat), fixed_full, partial, unproved, dynamic_source,
+                 SimpleFor(i, CI(0), CI(4), CI(1),
+                           {BufferSlot(moving, pool, MakeFloorMod(i, CI(2)), mat), moving_full})},
+                FunctionType::AIC);
+  const SyncFootprintResolver resolver(fn);
+  const auto effect = [&](const StmtPtr& statement) {
+    return resolver.ResolveOperand(statement.get(), As<Call>(As<EvalStmt>(statement)->expr_), 3,
+                                   BufferAccess::Write, MemorySpace::Mat);
+  };
+  const auto fixed_write = effect(fixed_full), moving_write = effect(moving_full);
+  assert(fixed_write.writes_full_view && fixed_write.definite_overwrite);
+  assert(fixed_write.definite_overwrite->begin == 6144 && fixed_write.definite_overwrite->end == 8192);
+  assert(moving_write.writes_full_view && !moving_write.definite_overwrite);
+  for (const auto& statement : {partial, unproved, dynamic_source}) {
+    const auto write = effect(statement);
+    assert(!write.writes_full_view && !write.definite_overwrite);
+  }
 }
 
 void TestAffineVecPhysicalByteOrigins() {
@@ -2217,6 +2263,7 @@ int main() {
   pypto::ir::sync::TestMatrixAtomProjectionBudget();
   pypto::ir::sync::TestB3IterationFiberRefinement();
   pypto::ir::sync::TestIndependentSlotAndSubtileFrames();
+  pypto::ir::sync::TestMatrixInsertOverwriteCoverage();
   pypto::ir::sync::TestAffineVecPhysicalByteOrigins();
   pypto::ir::sync::TestB4InitGuardAndSubblockPromotion();
   pypto::ir::sync::TestRound1AuditFixes();
