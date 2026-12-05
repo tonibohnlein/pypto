@@ -1473,6 +1473,8 @@ class TileToBufferMutator : public IRMutator {
       return result ? StmtPtr(std::make_shared<AssignStmt>(result, call, call->span_))
                     : StmtPtr(std::make_shared<EvalStmt>(call, call->span_));
     }
+    CHECK_SPAN(transport_.unavailable.empty(), call->span_)
+        << "LowerTileToBuffer: " << transport_.unavailable;
     if (op_predicates::IsTPop(call)) {
       const auto& pipe = transport_.pipes.at(call->GetKwarg<int>("id", 0));
       const auto& reserve = peer_reserves_.at(pipe.receive->reserve.get());

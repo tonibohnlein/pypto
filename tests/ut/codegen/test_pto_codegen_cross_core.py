@@ -332,6 +332,67 @@ def test_unqualified_matrix_pad_keeps_functional_unit(dtype, pad):
 
 
 @pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "operation,options,diagnostic",
+    [
+        ("tile.tpush_to_aiv", {}, ""),
+        ("tile.tpush_to_aiv", {"lane_stride": 16}, "lane_stride"),
+        ("tile.tpop_from_aic", {"lane_stride": 16}, "lane_stride"),
+        (
+            "system.aic_initialize_pipe",
+            {"acc_push_epilogue": {"layout": "nz2nd", "quant": "no_convert", "relu": "normal_relu"}},
+            "ordinary A2/A3",
+        ),
+        ("tile.tpush_to_aiv", {"pre_quant": 0.5}, "pre_quant"),
+        ("tile.tpush_to_aiv", {"pre_relu": True}, "pre_relu"),
+    ],
+)
+def test_fifo_options_at_buffer_selection(operation, options, diagnostic):
+    class WithOptions(ir.IRMutator):
+        def visit_call(self, op):
+            if op.op.name == ir.get_op(operation).name:
+                return ir.Call(op.op, op.args, dict(op.kwargs) | options, op.type, op.span)
+            return super().visit_call(op)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        program = _paired_consumer(2)
+        for transform in manager.passes[: manager.get_pass_names().index("SelectBufferIRFunctions")]:
+            program = transform(program)
+        if "lane_stride" in options:
+            # Standalone lowering must also diagnose a selection made stale by
+            # a later IR rewrite, including on the receiving endpoint.
+            selected = passes.select_buffer_ir_functions()(program)
+            with pytest.raises(ValueError, match="LowerTileToBuffer: .*lane_stride"):
+                passes.lower_tile_to_buffer()(WithOptions().visit_program(selected))
+        program = WithOptions().visit_program(program)
+        owner = "vector" if operation == "tile.tpop_from_aic" else "cube"
+        effects = _peer_transport_effects(program, owner)
+        if diagnostic:
+            assert diagnostic in effects["unavailable"] and not effects["sites"]
+        else:
+            assert not effects["unavailable"] and effects["sites"]
+
+        if "pre_quant" in options or "pre_relu" in options:
+            # Explicit IR calls bypass the DSL builder. The error must name the
+            # original operation while selection still has the Tile program.
+            with pytest.raises(
+                ValueError, match=rf"Unknown kwarg '{diagnostic}' for operator 'tile\.tpush_to_aiv'"
+            ):
+                passes.select_buffer_ir_functions()(program)
+            return
+        lowered = passes.lower_tile_to_buffer()(passes.select_buffer_ir_functions()(program))
+        for name in ("cube", "vector"):
+            endpoint = lowered.get_function(name)
+            if diagnostic:
+                assert endpoint.ir_stage == ir.FunctionIRStage.Functional
+                ir.assert_structural_equal(endpoint.body, program.get_function(name).body)
+            else:
+                assert endpoint.ir_stage == ir.FunctionIRStage.Buffer
+                assert not _peer_transport_effects(lowered, name)["unavailable"]
+
+
+@pytest.mark.usefixtures("ascend_backend")
 def test_buffer_selection_checks_every_device_member_of_peer_emission_unit():
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
         manager = ir.PassManager(ir.OptimizationStrategy.Default)

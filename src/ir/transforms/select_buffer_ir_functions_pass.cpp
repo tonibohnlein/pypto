@@ -609,10 +609,10 @@ class BufferKernelSupport : public IRVisitor {
       }
     } else if (op_predicates::IsTPush(call) || op_predicates::IsTPop(call) || op_predicates::IsTFree(call)) {
       has_peer_payload = true;
-      admission.Require(
-          call->GetKwarg<int>("split", op_predicates::IsTPop(call) ? kSplitNone : -1) == kSplitNone &&
-              !call->HasKwarg("lane_stride"),
-          BufferAdmissionProperty::PeerTransport);
+      // Buffer peer_free carries the split from its originating pop explicitly.
+      // Tile effects can also be inspected before StampTfreeSplit has run.
+      admission.Require(!op_predicates::IsTFree(call) || call->HasKwarg("split"),
+                        BufferAdmissionProperty::PeerTransport);
     } else if (IsOp(call, "tile.load")) {
       has_load = true;
       const auto tile = As<TileType>(call->GetType());
@@ -1529,8 +1529,15 @@ class DeviceHelperCollector : public IRVisitor {
  protected:
   void VisitVarLike_(const VarPtr&) override {}
   void VisitExpr_(const CallPtr& call) override {
-    has_peer |= cross_core_pipe::IsPeerPipeSetup(call) || op_predicates::IsTPush(call) ||
-                op_predicates::IsTPop(call) || op_predicates::IsTFree(call);
+    const bool fifo =
+        op_predicates::IsTPush(call) || op_predicates::IsTPop(call) || op_predicates::IsTFree(call);
+    if (fifo) {
+      // Explicitly typed IR calls can bypass the registry builder. Diagnose a
+      // malformed source operation even if another site delegates this unit.
+      const auto& schema = OpRegistry::GetInstance().GetOp(call->op_->name_)->GetAttrs();
+      ValidateKwargs(call->kwargs_, schema, call->op_->name_);
+    }
+    has_peer |= fifo || cross_core_pipe::IsPeerPipeSetup(call);
     if (IsOp(call, "system.import_peer_buffer")) {
       imported_peers.insert(call->GetKwarg<std::string>("peer_func", ""));
     }

@@ -982,7 +982,8 @@ PeerPipeBinding BindNativePipe(const CallPtr& call, core_affinity::CoreSide side
   const int64_t stride = call->GetKwarg<int>("slot_size", 0);
   CHECK(mask >= 1 && mask <= 3 && call->args_.size() == 2 && depth > 0 && stride > 0)
       << "Unqualified tile FIFO direction or ring geometry";
-  CHECK(!call->HasKwarg("c2v_dtype") && !call->GetKwarg<bool>("pre_relu", false))
+  CHECK(!call->HasKwarg("c2v_dtype") && !call->HasKwarg("acc_push_epilogue") &&
+        !call->GetKwarg<bool>("pre_relu", false))
       << "Peer FIFO requires ordinary A2/A3 tile transport";
   // The pinned TPipe computes its bidirectional GM partition in int and
   // computes its tile-offset products before widening to a GM address.
@@ -1001,6 +1002,10 @@ PeerTransportSite BindNativeSite(const StmtPtr& stmt, int id, core_affinity::Cor
   const bool buffer_stage = IsBufferPeerTransport(call);
   CHECK(!push || buffer_stage || IsOp(call, core_side_ops::TPushOp(side)))
       << "Peer push belongs to the other core";
+  // Buffer lowering forwards the options unchanged. Qualify them against the
+  // receiving operation so admission and standalone effect analysis agree.
+  const char* buffer_op = push ? "buffer.peer_push" : (pop ? "buffer.peer_pop" : "buffer.peer_free");
+  ValidateKwargs(call->kwargs_, OpRegistry::GetInstance().GetOp(buffer_op)->GetAttrs(), buffer_op);
   CHECK(call->GetKwarg<int>("split", push ? -1 : kSplitNone) == kSplitNone)
       << "Peer FIFO requires no-split tile transfer";
   const bool cube = side == core_affinity::CoreSide::AIC;
