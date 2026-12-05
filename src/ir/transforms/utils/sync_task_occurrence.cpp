@@ -150,6 +150,7 @@ class OccurrenceProof {
             stmt->GetKind() == ObjectKind::InlineStmt || stmt->GetKind() == ObjectKind::SimtLaunchStmt);
   }
   bool Spend(size_t depth);
+  bool CanEvaluateYield(const ExprPtr& expr, size_t depth);
   void Add(States& states, State state);
   Binding Resolve(const ExprPtr& expr, const State& state, size_t depth = 0);
   Binding ArrayRead(const CallPtr& call, const State& state, size_t depth);
@@ -683,8 +684,32 @@ States OccurrenceProof::WalkOne(const StmtPtr& stmt, State state, size_t depth) 
   return {std::move(state)};
 }
 
+// Resolve reads bindings without executing a statement. In unflattened IR,
+// even an unused tuple field may mutate a task array that a later submit reads.
+bool OccurrenceProof::CanEvaluateYield(const ExprPtr& expr, size_t depth) {
+  if (!expr || !Spend(depth)) return false;
+  const auto operand = [&](const ExprPtr& arg) { return CanEvaluateYield(arg, depth + 1); };
+  if (const auto call = As<Call>(expr)) {
+    return (IsOp(call, "array.get_element") || IsOp(call, "system.task_invalid")) &&
+           std::all_of(call->args_.begin(), call->args_.end(), operand);
+  }
+  if (const auto tuple = As<MakeTuple>(expr))
+    return std::all_of(tuple->elements_.begin(), tuple->elements_.end(), operand);
+  if (const auto project = As<TupleGetItemExpr>(expr)) return operand(project->tuple_);
+  if (const auto binary = As<BinaryExpr>(expr)) return operand(binary->left_) && operand(binary->right_);
+  if (const auto unary = As<UnaryExpr>(expr)) return operand(unary->operand_);
+  return AsVarLike(expr) || As<ConstInt>(expr) || As<ConstBool>(expr) || As<ConstFloat>(expr);
+}
+
 States OccurrenceProof::Walk(const ControlFlowBodyPtr& body, States states, size_t depth) {
   auto exits = Walk(body->stmts_, std::move(states), depth);
+  if (exits.empty() || !failure_.empty()) return exits;
+  for (const auto& value : body->yield_values_) {
+    if (!CanEvaluateYield(value, depth)) {
+      if (failure_.empty()) failure_ = "unmodeled expression in task occurrence yield";
+      return {};
+    }
+  }
   for (auto& exit : exits) {
     exit.yields.emplace();
     for (const auto& expr : body->yield_values_) exit.yields->push_back(Resolve(expr, exit));

@@ -20,6 +20,7 @@ from pypto._function_attrs import (
     PYPTO_AUTOSYNC_ATTR,
 )
 from pypto.ir.compile import compile as compile_ir
+from pypto.ir.op.distributed import tensor_ops
 from pypto.ir.pass_manager import PassManager
 
 from .sync_matmul_cases import staged_fixture
@@ -351,6 +352,43 @@ def test_tuple_origins_follow_reaching_definitions(case):
             out = realized[owner.name]
             assert not out.attrs[PYPTO_AUTOSYNC_ATTR]
             assert "invocation-wide read-only alias evidence" in out.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize("output", ["fresh", "same-root", "event"])
+def test_transfer_destination_origin_does_not_certify_a_cached_read(output):
+    owner = _owner()
+    root = _caller(owner, "same-root" if output == "same-root" else "fresh")
+    span = root.span
+    table = root.params[-1]
+    remote = ir.Var("window", ir.DistributedTensorType(table.type.shape, table.type.dtype), span)
+    transfer = tensor_ops.get_async_event(table, 0, remote)
+    pair = ir.Var("transfer_result", transfer.type, span)
+    # An explicitly constructed invocation can supply the event to a tensor
+    # formal. The staged proof must refuse this mismatched ABI.
+    projected = ir.TupleGetItemExpr(pair, int(output == "event"), span)
+    read = ir.Var("read_actual", projected.type, span)
+    *setup, invoke, ret = root.body.stmts
+    args = [*invoke.value.args[:-1], read]
+    body = [
+        *setup,
+        ir.AssignStmt(pair, transfer, span),
+        ir.AssignStmt(read, projected, span),
+        ir.AssignStmt(invoke.var, ir.Call(invoke.value.op, args, invoke.value.type, span), span),
+        ret,
+    ]
+    caller = ir.Function(
+        root.name, [*root.params, remote], root.return_types, ir.SeqStmts(body, span), span, root.func_type
+    )
+    with _context(False):
+        attrs = passes.realize_sync()(ir.Program([owner, caller], "CachedTransfer", span))[owner.name].attrs
+    assert not attrs[PYPTO_AUTOSYNC_ATTR]
+    reason = attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+    expected = {
+        "event": "unknown actual",
+        "same-root": "aliases a GM write in the dispatch",
+        "fresh": "unknown write reach from caller operation pld.tensor.get_async_event",
+    }
+    assert expected[output] in reason, reason
 
 
 def _opaque_actual_caller(owner, helper, order):
@@ -963,6 +1001,61 @@ def _occurrence_result(body, *, runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUF
     if check_codegen:
         assert ".set_dependencies(" in codegen.generate_orchestration(result, result["main"]).code
     return result["reader"].attrs
+
+
+@pytest.mark.parametrize("overwrite", [False, True], ids=["read", "overwrite"])
+@pytest.mark.parametrize("flatten", [False, True], ids=["standalone", "flattened"])
+def test_task_array_effect_inside_yield(overwrite, flatten):
+    program = _placed_manual_submits(
+        "unordered-alias",
+        body="""
+        slots = pl.array.create(1, pl.TASK_ID)
+        with pl.manual_scope():
+            written, writer_id = pl.submit(self.writer, a, table)
+            slots[0] = writer_id
+            depends = slots[0]
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[depends])
+    """,
+    )
+    main = program["main"]
+
+    class InjectYield(ir.IRMutator):
+        inserted = False
+
+        def visit_assign_stmt(self, stmt):
+            read = stmt.value
+            if not isinstance(read, ir.Call) or read.op.name != ir.get_op("array.get_element").name:
+                return super().visit_assign_stmt(stmt)
+            self.inserted = True
+            span = stmt.span
+            value = read
+            if overwrite:
+                invalid = ir.create_op_call("system.task_invalid", [], {}, span)
+                value = ir.create_op_call("array.update_element", [*read.args, invalid], {}, span)
+            # The first element executes even though the projection returns only the index.
+            zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+            projected = ir.TupleGetItemExpr(ir.MakeTuple([value, zero], span), 1, span)
+            branch = ir.IfStmt(
+                main.params[-1],
+                ir.ControlFlowBody([], [projected], span),
+                ir.ControlFlowBody([], [zero], span),
+                [ir.Var("marker", zero.type, span)],
+                span,
+            )
+            return ir.SeqStmts([branch, stmt], span)
+
+    inject = InjectYield()
+    changed = clone(main, body=inject.visit_stmt(main.body))
+    assert inject.inserted
+    program = ir.Program([program["reader"], program["writer"], changed], program.name, program.span)
+    if flatten:
+        program = passes.flatten_call_expr()(program)
+    with _context(False):
+        attrs = passes.realize_sync()(program)["reader"].attrs
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (not overwrite), attrs
+    if overwrite:
+        reason = "no authored dependency" if flatten else "unmodeled expression in task occurrence yield"
+        assert reason in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
 
 
 @pytest.mark.parametrize("relay", [False, True], ids=["direct", "relay"])

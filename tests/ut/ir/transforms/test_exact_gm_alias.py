@@ -13,6 +13,7 @@ from itertools import combinations, product
 
 import pytest
 from pypto import ir, passes, testing
+from pypto.ir.op.distributed import tensor_ops
 
 from .sync_closed_command_oracle import ClosedCommands
 from .test_compact_sync_analysis import placed_tile
@@ -209,6 +210,65 @@ def dispatch_transfers(leaf, arguments, caller_type=ir.FunctionType.Orchestratio
         caller_type,
     )
     return ir.Program([leaf, main], "CallerAlias", span)
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["automatic", "manual"])
+@pytest.mark.parametrize("origin", ["distinct", "same-destination", "loop-carried"])
+def test_transfer_result_provenance_through_wrapper(manual, origin):
+    leaf = transfer_sequence(1, store_y=False)
+    span = leaf.span
+    forward = dispatch_transfers(leaf, [0, 1, 2], ir.FunctionType.Graph)["main"]
+    wrapper = ir.Function("forward", forward.params, [], forward.body, span, ir.FunctionType.Graph)
+    x, y, z = [ir.Var(v.name_hint, v.type, span) for v in leaf.params]
+    window = ir.Var("remote", ir.DistributedTensorType(z.type.shape, z.type.dtype), span)
+    transfer = tensor_ops.get_async_event(y if origin == "same-destination" else z, 0, window)
+    pair = ir.Var("transfer_result", transfer.type, span)
+    nested = ir.MakeTuple([pair], span)
+    packet = ir.Var("packet", nested.type, span)
+    destination = ir.TupleGetItemExpr(ir.TupleGetItemExpr(packet, 0, span), 0, span)
+    assert isinstance(ir.TupleGetItemExpr(pair, 1, span).type, ir.AsyncEventType)
+    selected = ir.Var("destination", destination.type, span)
+    bindings = [ir.AssignStmt(selected, destination, span)]
+    params = [x, y, z, window]
+    if origin == "loop-carried":
+        # The initial y reaches the consumer on a skipped loop. Each taken
+        # visit replaces the carry with the declared z destination.
+        index = ir.ScalarType(ir.DataType.INDEX)
+        trips, visit = (ir.Var(name, index, span) for name in ("trips", "visit"))
+        params.append(trips)
+        carry = ir.IterArg("prior_destination", y.type, y, span)
+        zero, one = (ir.ConstInt(i, ir.DataType.INDEX, span) for i in (0, 1))
+        last = ir.Var("last_destination", y.type, span)
+        bindings.append(
+            ir.ForStmt(
+                visit, zero, trips, one, [carry], ir.ControlFlowBody([], [selected], span), [last], span
+            )
+        )
+        selected = last
+    args = [x, y, selected]
+    launch = (
+        ir.Submit(ir.GlobalVar(wrapper.name), args, [], ir.ScalarType(ir.DataType.TASK_ID), span)
+        if manual
+        else ir.Call(ir.GlobalVar(wrapper.name), args, ir.VoidType(), span)
+    )
+    scope = ir.RuntimeScopeStmt(manual, body=ir.SeqStmts([ir.EvalStmt(launch, span)], span), span=span)
+    body = [
+        ir.AssignStmt(pair, transfer, span),
+        ir.AssignStmt(packet, nested, span),
+        *bindings,
+        scope,
+        ir.ReturnStmt([], span),
+    ]
+    main = ir.Function("main", params, [], ir.SeqStmts(body, span), span, ir.FunctionType.Orchestration)
+    program = ir.Program([main, wrapper, leaf], "ProjectedDestination", span)
+
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_disjoint_gm=True):
+        planned = passes.realize_sync()(program)[leaf.name]
+    assert planned.attrs["pypto_autosync"]
+    aliased = origin != "distinct"
+    bases = {1: 4096, 2: 4096} if aliased else {}
+    order = ClosedCommands(planned, {}, range(8), tensor_bases=bases).run()
+    assert ((("payload", 1, "C"), ("payload", 2, "I")) in order) is aliased
 
 
 @pytest.mark.parametrize("policy", ["exact", "conservative_prefix"])

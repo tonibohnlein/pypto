@@ -8,7 +8,7 @@ This implementation plan uses upstream `de35597f1` and the rebased AutoSync head
 |---|---|
 | Structured control-flow bodies (#3652, #3703) | Visitors consume statements and separate yield operands. Rewrites preserve loop-carried values and branch results. |
 | Explicit result storage (#3581), slot specialization and disjoint loop seeds | Footprints follow placed allocations, offsets and selected slots. The integration fix `37634be14` preserves a dominating selector across nested regions during PTO emission. Dynamic selections still require a proof for the queried visit. |
-| Submit TaskId capture (#3628) and single-result `tensor.write` aliases (#3675) | Caller analysis uses the captured task and follows the declared output-to-input storage alias. Tuple projections are the remaining opportunity in Gate 3. |
+| Submit TaskId capture (#3628) and single-result `tensor.write` aliases (#3675) | Caller analysis uses the captured task and follows the declared output-to-input storage alias. Gate 3 extends this evidence to registered tuple-result aliases. |
 | Ascend backend refactor and Simpler runtime update (#3676) | Operator support and target resources are available from the selected backend. The pinned A2/A3 runtime still invalidates scalar cache at pickup before the early-dispatch doorbell. This preserves the existing distinction between pickup and execution dependencies. |
 
 The reference build generated all 29 prefill and 33 decode native units under both external GM policies. PyPTO owned 26/32 prefill and 32/34 decode leaves with may-alias GM, and 30/32 and 34/34 with separated allocations. These are ownership counts. A change to one of them needs an explanation at the first affected proof. The preceding work defines the [region-composition contract](56-local-autosync-region-composition-plan.md).
@@ -31,6 +31,8 @@ The reference build generated all 29 prefill and 33 decode native units under bo
 
 **Accept when** the ordinary supported FIFO still lowers, a valid unsupported variant retains its native Tile behavior, and illegal attributes produce a deterministic diagnostic before Buffer emission. Verify both endpoints of a real FIFO fixture. No change to automatic cross-core synchronization is needed.
 
+**Gate 2 host result.** At `d6fd939bd`, an explicitly typed FIFO push with `pre_relu` passed selection and failed during Buffer lowering. Selection now checks the registered Tile attributes, and native transport binding checks the attributes forwarded to the corresponding Buffer operation. An ordinary pair lowers both endpoints. A lane-strided push or pop keeps both endpoints in Tile IR. A typed FIXPIPE initializer also stays on the Tile path, and its A5 PTO is byte-identical with Buffer selection enabled and disabled. PTOAS compiled the typed epilogue and direct writeback controls. The peer and code-generation run passed 131 Python cases, and all 12 CTest checks passed.
+
 ## Gate 3 — Recover declared tuple aliases in caller proofs
 
 **Change.** In `RootInventory::SourceOf`, resolve the selected field with `TupleResultAliasOperands(call)` and recurse on the remaining projection path. Preserve current single-result handling and call-return summaries. A missing mapping, opaque result, invalid index or ambiguous reaching definition yields unknown provenance. This recovers the identity of a transfer destination. Execution order, DMA completion and scalar-cache visibility each still require their existing evidence. [Alias API](../../../../src/ir/transforms/utils/result_alias_utils.cpp) · [Caller analysis](../../../../src/ir/transforms/utils/sync_gm_invocation.cpp)
@@ -38,6 +40,12 @@ The reference build generated all 29 prefill and 33 decode native units under bo
 **Control-flow follow-up.** Check the public flattened path and a standalone IR body with an effectful call in a yield operand. When the occurrence prover cannot model the effect, invalidate the affected task fact or refuse the proof. Preserve pure yielded values. [Occurrence prover](../../../../src/ir/transforms/utils/sync_task_occurrence.cpp)
 
 **Accept when** a declared destination projection reaches its original formal through a tuple binding and a wrapper, an event projection supplies no tensor origin, and a repeated or skipped update cannot certify a stale destination or TaskId. An unordered writer to that destination must still block the cached read. Exercise both automatic and manual submit scopes.
+
+**Gate 3 host result.** Caller analysis follows the operation registry's destination-field alias through nested tuple bindings and a forwarding wrapper. In automatic and manual scopes, command replay removed the load-to-store wait for distinct destinations and preserved it for a shared destination or a possibly skipped update. An event supplied to a tensor formal remained unknown. A cached scalar read still required an independent proof that no unordered write could reach its storage.
+
+A separate regression exercised a task-ID array overwrite inside a yielded tuple. The pre-gate prover accepted the stale dependency in standalone IR. The revised prover declines the unmodeled yield. After `FlattenCallExpr`, it sees the overwrite and rejects the dependency on the merits. Both paths accept the read-only control.
+
+All 339 Python tests in the caller, transfer, flattening and related suites and all 12 CTest checks passed. Recompiling unchanged 40-layer Qwen produced the same routes and byte-identical generated C++ as the rebased reference for every prefill and decode unit under both GM policies. Ownership remained 26/32 and 32/34 with may-alias GM, and 30/32 and 34/34 with the separated-allocation contract.
 
 ## Gate 4 — Ask the selected backend for local synchronization capabilities
 

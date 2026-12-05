@@ -893,6 +893,14 @@ class RootInventory final : public IRVisitor {
       if (path.empty()) {
         if (view && !call->args_.empty()) return SourceOf(call->args_.front());
         if (const auto alias = ResultAliasedArgIndex(call)) return SourceOf(call->args_[*alias]);
+      } else if (!As<GlobalVar>(call->op_)) {
+        // The registry maps only storage-bearing results. A sibling completion
+        // event cannot inherit the transfer destination's identity.
+        const auto aliases = TupleResultAliasOperands(call);
+        const auto field = path.front();
+        if (field >= aliases.size() || !aliases[field]) return {};
+        path.erase(path.begin());
+        return SourceOf(aliases[field], std::move(path));
       }
       return path.size() <= 1 ? StorageSlot{ReturnOrigin(call, path.empty() ? 0 : path.front()), {}}
                               : StorageSlot{};
