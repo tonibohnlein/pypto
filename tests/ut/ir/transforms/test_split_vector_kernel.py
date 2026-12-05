@@ -813,7 +813,11 @@ def _count_op_calls(stmt, op_name: str) -> int:
         nonlocal count
         if s is None:
             return
-        if isinstance(s, ir.SeqStmts):
+        if isinstance(s, ir.ControlFlowBody):
+            visit_stmt(s.stmts)
+            for value in s.yield_values:
+                visit_expr(value)
+        elif isinstance(s, ir.SeqStmts):
             for child in s.stmts:
                 visit_stmt(child)
         elif isinstance(s, ir.AssignStmt):
@@ -841,7 +845,9 @@ def _find_assign_tile_shape(stmt, var_name_prefix: str) -> list[int] | None:
         nonlocal result
         if result is not None or s is None:
             return
-        if isinstance(s, ir.SeqStmts):
+        if isinstance(s, ir.ControlFlowBody):
+            visit_stmt(s.stmts)
+        elif isinstance(s, ir.SeqStmts):
             for child in s.stmts:
                 visit_stmt(child)
         elif isinstance(s, ir.AssignStmt):
@@ -1441,6 +1447,8 @@ def test_explicit_pop_leaves_unrelated_loop_carry_without_a_lane_companion():
     loop = next(stmt for stmt in vector.body.stmts if isinstance(stmt, ir.ForStmt))
     assert len(loop.iter_args) == 2
     assert all(not isinstance(arg.type, ir.ScalarType) for arg in loop.iter_args)
+
+
 @pytest.mark.parametrize("mutates_input", [False, True])
 def test_empty_replay_preserves_minimum_pad_and_mutating_producers(mutates_input):
     backend.reset_for_testing()
@@ -1467,10 +1475,11 @@ class Program:
     function = transformed.get_function("main_aiv")
     assert function is not None and isinstance(function.body, ir.SeqStmts)
     branch = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.IfStmt))
-    assert isinstance(branch.else_body, ir.SeqStmts)
+    assert branch.has_else()
+    replay = branch.else_body.stmts.stmts
     replay_result = next(
         stmt.value
-        for stmt in branch.else_body.stmts
+        for stmt in replay
         if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint.startswith("result")
     )
     expected = operation if mutates_input else "tile.create"
@@ -1481,12 +1490,10 @@ class Program:
     assert len(view.valid_shape) == 2
     assert all(isinstance(dim, ir.ConstInt) and dim.value == 0 for dim in view.valid_shape)
     assert all(
-        not stmt.var.name_hint.startswith("unused_")
-        for stmt in branch.else_body.stmts
-        if isinstance(stmt, ir.AssignStmt)
+        not stmt.var.name_hint.startswith("unused_") for stmt in replay if isinstance(stmt, ir.AssignStmt)
     )
-    text = python_print(transformed)
-    assert text.count("pl.tile.tpush_to_aic(") == 2, text
+    for lane in (branch.then_body, branch.else_body):
+        assert _count_op_calls(lane, ir.get_op("tile.tpush_to_aic").name) == 1, python_print(transformed)
 
 
 if __name__ == "__main__":

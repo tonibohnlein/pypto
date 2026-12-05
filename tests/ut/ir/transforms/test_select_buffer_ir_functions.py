@@ -2518,22 +2518,23 @@ def test_slot_selector_cache_does_not_escape_sibling_regions(tmp_path):
     )
 
     def selections(prefix):
-        return ir.SeqStmts(
-            [
-                ir.AssignStmt(
-                    ir.Var(f"{prefix}_{number}", element, span),
-                    internal(
-                        "buffer.slot", [group, ir.FloorMod(index, integer(2), DataType.INDEX, span)], element
-                    ),
-                    span,
-                )
-                for number in range(2)
-            ],
-            span,
-        )
+        return [
+            ir.AssignStmt(
+                ir.Var(f"{prefix}_{number}", element, span),
+                internal(
+                    "buffer.slot", [group, ir.FloorMod(index, integer(2), DataType.INDEX, span)], element
+                ),
+                span,
+            )
+            for number in range(2)
+        ]
 
     branch = ir.IfStmt(
-        ir.Eq(index, integer(0), DataType.BOOL, span), selections("then"), selections("else"), [], span
+        ir.Eq(index, integer(0), DataType.BOOL, span),
+        ir.ControlFlowBody(selections("then"), [], span),
+        ir.ControlFlowBody(selections("else"), [], span),
+        [],
+        span,
     )
     loop = ir.ForStmt(
         index,
@@ -2541,7 +2542,7 @@ def test_slot_selector_cache_does_not_escape_sibling_regions(tmp_path):
         integer(4),
         integer(1),
         [],
-        ir.SeqStmts([branch, selections("after")], span),
+        ir.ControlFlowBody([branch, *selections("after")], [], span),
         [],
         span,
     )
