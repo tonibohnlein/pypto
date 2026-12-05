@@ -130,7 +130,7 @@ class StorePlan : public IRVisitor {
     const auto prior = invocations_;
     invocations_ *= static_cast<double>(stop->value_);
     row_limits_.emplace(stmt->loop_var_.get(), stop->value_);
-    VisitStmt(stmt->body_);
+    VisitControlFlowBody(stmt->body_);
     row_limits_.erase(stmt->loop_var_.get());
     invocations_ = prior;
   }
