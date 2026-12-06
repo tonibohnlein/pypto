@@ -109,6 +109,17 @@ struct VecToMatSingleUseModel {
   [[nodiscard]] std::optional<RouteCosts> Estimate(int64_t rows, int64_t columns) const;
 };
 
+/// Padded versus plain NZ for one full-window handoff group on physical 950PR.
+enum class RepackRank { Plain, Padded, Tie };
+
+struct VecToMatDeviceRanking {
+  [[nodiscard]] static std::optional<RepackRank> Ordinary(VecToMatProtocol protocol, DataType dtype,
+                                                          int64_t rows, int64_t cols, size_t fanout,
+                                                          int64_t epochs);
+  [[nodiscard]] static std::optional<RepackRank> RegisterCast(VecToMatProtocol protocol, int64_t rows,
+                                                              int64_t cols, int64_t stores, int64_t epochs);
+};
+
 struct VecToMatCostTable {
   const VecToMatRepackCosts* repacks = nullptr;
   size_t num_repacks = 0;
@@ -133,6 +144,7 @@ struct AscendLayoutSpec {
   /// target's existing handoff lowering.
   VecToMatCostTable vec_to_mat_costs = {};
   std::optional<VecToMatSingleUseModel> single_use_vec_to_mat = std::nullopt;
+  bool has_device_repack_ranking = false;
 };
 
 /// The AIV-only FP16/BF16 insertion family handled by native MTE3. Callers

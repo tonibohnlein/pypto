@@ -9,8 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_NZ_REGISTER_PRODUCER_H_
-#define PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_NZ_REGISTER_PRODUCER_H_
+#ifndef SRC_IR_TRANSFORMS_AUTO_LAYOUT_NZ_REGISTER_PRODUCER_H_
+#define SRC_IR_TRANSFORMS_AUTO_LAYOUT_NZ_REGISTER_PRODUCER_H_
 
 #include <cstdint>
 #include <map>
@@ -33,9 +33,13 @@ struct NzRegisterProducerPlan {
 using NzRegisterProducerPlans =
     std::unordered_map<const Call*, std::shared_ptr<const NzRegisterProducerPlan>>;
 
+/// Number of contiguous 64-lane stores in an outlined, fully active FP32-to-BF16
+/// copy. This describes the existing producer; it grants no permission to rewrite it.
+int64_t CountMeasuredRegisterCastStores(const FunctionPtr& vf);
+
 /// Discover direct NZ alternatives on the original IR, before layout selection.
 NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
                                                 const backend::AscendLayoutSpec& target);
 }  // namespace pypto::ir::auto_layout
 
-#endif  // PYPTO_SRC_IR_TRANSFORMS_AUTO_LAYOUT_NZ_REGISTER_PRODUCER_H_
+#endif  // SRC_IR_TRANSFORMS_AUTO_LAYOUT_NZ_REGISTER_PRODUCER_H_

@@ -29,7 +29,7 @@ from pypto import DataType, backend, codegen, ir, passes
 from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
-from pypto.language.diagnostics import InvalidOperationError
+from pypto.language.diagnostics import InvalidOperationError, ParserSyntaxError
 
 # ============================================================================
 # Operation to PTO API Mapping
@@ -3654,6 +3654,26 @@ class Program:
             assert "blayout=col_major, slayout=row_major" in insert.split("outs(")[0]
         else:
             assert "blayout=row_major, slayout=none_box" in insert.split("outs(")[0]
+
+    @pytest.mark.parametrize(
+        ("valid_shape", "row_offset"),
+        [((8, 256), 16), ((16, 128), 16), ((16, 256), "width")],
+        ids=["partial-height", "partial-width", "dynamic-offset"],
+    )
+    def test_a5_bf16_nz_partial_window_requires_plain_source(self, valid_shape, row_offset):
+        backend.set_backend_type(BackendType.Ascend950)
+
+        def make_program(layout):
+            return self._bf16_nz_vec_mat_program(
+                offsets=((row_offset, 0),), valid_shape=valid_shape, storage={"layout": layout}
+            )
+
+        assert "pto.tinsert" in codegen.PTOCodegen().generate(make_program("NZ"))
+        if valid_shape != (16, 256):
+            with pytest.raises(ParserSyntaxError, match="RowPlusOne requires the full logical tile"):
+                make_program("RowPlusOne")
+        else:
+            assert "pto.tinsert" in codegen.PTOCodegen().generate(make_program("RowPlusOne"))
 
     @pytest.mark.ptoas_compile
     def test_a5_fp16_row_plus_one_vec_mat_assemble_ptoas(self, tmp_path):

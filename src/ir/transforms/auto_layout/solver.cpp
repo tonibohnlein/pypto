@@ -515,11 +515,55 @@ std::pair<std::vector<LayoutConversion>, std::vector<std::string>> BuildConversi
   return {std::move(conversions), std::move(issues)};
 }
 
-LayoutSolverResult BuildResult(const IncrementalState& state, int64_t evaluated_moves, int64_t moves_applied,
+// The device comparison covers one repack shared by all four readers. Their
+// two handoff configurations have identical boundary layouts and cycle costs.
+// Resolve this group together before reporting conversions or testing capacity.
+void SelectSharedRepacks(IncrementalState& state, bool preserve_uniform) {
+  const auto& problem = state.Problem();
+  for (ValueId v = 0; v < problem.NumValues(); ++v) {
+    const auto& info = problem.Values()[v];
+    if (info.consumers.size() != 4) continue;  // Only fanout four has a shared-repack ranking.
+    const auto& value = problem.Instance().values.at(info.name);
+    if (!value.preferred_shared_repack) continue;
+    const auto mask = state.DemandMasks()[v];
+    if (preserve_uniform && !HasMultipleRepresentations(mask)) continue;
+
+    auto available = info.common_consumer_layouts;
+    if (!info.unsupported_target_masks.empty())
+      available &= ~info.unsupported_target_masks[state.Sources()[v]];
+    // When restoring a feasible incumbent, a split seed can always use the
+    // smaller plain copy over the union of the original copies' lifetimes.
+    const bool padded_first =
+        !preserve_uniform && *value.preferred_shared_repack == CompactMode::row_plus_one;
+    const auto plain = LayoutSpec::FractalNZ(), padded = LayoutSpec::FractalNZRowPlusOne();
+    for (const auto& layout : {padded_first ? padded : plain, padded_first ? plain : padded}) {
+      const int idx = info.FindLayoutIndex(layout);
+      if (idx < 0 || !(available & (uint64_t{1} << idx))) continue;
+      const uint64_t target = uint64_t{1} << idx;
+      if (mask == target) break;
+      std::vector<IncrementalState::ChoiceChange> changes;
+      for (const auto& consumer : info.consumers) {
+        const auto& uses = problem.Ops()[consumer.op_id].config_uses;
+        if (uses[state.Choices()[consumer.op_id]][consumer.input_slot].demand_mask == target) continue;
+        const auto match = std::find_if(uses.begin(), uses.end(), [&](const auto& inputs) {
+          return inputs[consumer.input_slot].demand_mask == target;
+        });
+        changes.emplace_back(consumer.op_id, static_cast<uint16_t>(match - uses.begin()));
+      }
+      const auto delta = state.EvaluateBlock(changes);
+      if (BetterGain({}, {delta.violation_reduction, delta.gain})) continue;
+      state.ApplyBlock(changes, delta);
+      break;
+    }
+  }
+}
+
+LayoutSolverResult BuildResult(IncrementalState& state, int64_t evaluated_moves, int64_t moves_applied,
                                int64_t greedy_sweeps, double initial_cost_cycles,
                                const std::string& termination_reason,
                                const std::optional<TreewidthStats>& tw_stats = std::nullopt,
-                               int64_t unreported_width = 0) {
+                               int64_t unreported_width = 0, bool preserve_uniform = false) {
+  SelectSharedRepacks(state, preserve_uniform);
   const auto& problem = state.Problem();
   CostBreakdown breakdown = detail::EvaluateAssignmentForSearch(problem.Instance(), state.ToAssignment());
   const double diff = std::abs(state.Cost() - breakdown.total_cost_cycles);
@@ -3056,7 +3100,8 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
     IndexedProblem problem(instance);
     IncrementalState state(problem, problem.InitialChoices(assignment));
     return BuildResult(state, totals.evaluated_moves, totals.moves_applied, totals.greedy_sweeps,
-                       totals.initial_cost_cycles, reason, result.treewidth_stats, result.stats.treewidth);
+                       totals.initial_cost_cycles, reason, result.treewidth_stats, result.stats.treewidth,
+                       /*preserve_uniform=*/true);
   };
   auto feasible_incumbent = [&]() -> std::optional<LayoutSolverResult> {
     std::optional<LayoutSolverResult> best;

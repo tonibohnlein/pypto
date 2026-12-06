@@ -252,6 +252,18 @@ void TestCostModelHardwareEquations() {
               "A5 narrow ND drain uses row floor");
   RequireNear(a2a3.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::ND()), acc_tile.ByteSize() / 118.0,
               1e-9, "A2/A3 retains its ND drain cost");
+  const auto& nz_rate = pypto::backend::GetAscend910L0Spec().cost_model.bw_drain_nz;
+  Require(nz_rate.has_value(), "A2/A3 supplies the direct NZ drain rate");
+  RequireNear(a2a3.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::NZ()), acc_tile.ByteSize() / *nz_rate,
+              1e-9, "A2/A3 prices NZ stores at the backend rate");
+  Require(!pypto::backend::GetAscend950L0Spec().cost_model.bw_drain_nz, "A5 has no NZ drain calibration");
+  RequireNear(a5.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::NZ()), acc_tile.ByteSize() / 122.0, 1e-9,
+              "A5 retains its historical NZ estimate");
+  a2a3.fixpipe_acc_to_nz_bytes_per_cycle = 64.0;
+  RequireNear(a2a3.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::NZ()), acc_tile.ByteSize() / 64.0,
+              1e-9, "explicit NZ store rate overrides backend calibration");
+  RequireNear(a2a3.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::ND()), acc_tile.ByteSize() / 118.0,
+              1e-9, "NZ override is independent of the ND rate");
   auto lhs_fp32 = l0a;
   lhs_fp32.dtype = DataType::FP32;
   auto rhs_fp32 = l0b;

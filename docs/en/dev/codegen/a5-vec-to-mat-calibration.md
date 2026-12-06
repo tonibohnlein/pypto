@@ -89,7 +89,25 @@ Rows are multiples of 16, up to 128, and tiles contain at most 8,192 elements. N
 
 The resumed 950PR campaign at `d1928ba5` (archive SHA-256 `5a77e2c4ce8e348b8d5621c9aefa9cf09e42539c9cddf2fefeba62f319a9dedf`) supplies the fit. In `scores/training-rankings.json`, select fanout one and pool both protocols and dtypes. Fit plain minus direct against an intercept and row count on six one-panel groups. At greater widths, fit plain minus padded through the origin against rows × (panels − 1) on four groups. The one-panel table treats both packed routes alike. Sixteen single-consumer groups from the archived holdout agree on the fastest route. The form of this fit was chosen after the rankings were known.
 
-Shared handoffs use separate component prices when supplied, otherwise the backend retains its established lowering. The component calibration fits repacks against an intercept, vector iterations (rows × ceil(columns/128)) and active 32-byte blocks (rows × columns/16). Its padded insert contrast uses the number of source gaps (columns/16 − 1). Single-consumer timings do not establish those component coefficients.
+Shared handoffs outside the measured device groups use separate component prices when supplied. The component calibration fits repacks against an intercept, vector iterations (rows × ceil(columns/128)) and active 32-byte blocks (rows × columns/16). Its padded insert contrast uses the number of source gaps (columns/16 − 1). Single-consumer timings do not establish those component coefficients.
+
+### Physical 950PR repack rankings
+
+For a full-window load into Vec followed by one or four distinct Mat handoffs, the backend uses physical rankings at the measured trip counts. Four handoffs must read the same allocation in the same basic block and account for all its reads. The writer shares one repack and the solver checks its padded footprint through the last consumer. The trip count counts iterations within one kernel dispatch. A loader reuse horizon does not change it.
+
+| Ordinary source | Protocol | Fanout | Preferred repack at 1 / 16 / 64 epochs |
+| --------------- | -------- | ------ | -------------------------------------- |
+| BF16 32×64 | FIFO | 1 | tie / padded / plain |
+| BF16 32×64 | Explicit insert | 1 | tie / padded / padded |
+| BF16 32×64 | Both | 4 | padded / padded / padded |
+| BF16 64×64 | Both | 1 or 4 | padded / padded / padded |
+| FP16 64×64 | FIFO | 1 or 4 | padded / padded / padded |
+
+These are empirical rankings from the December 5 forced-route archive (SHA-256 `704e0ca1c6f6c64faa9192ebf4b13872805aa0ab14980c9965ac270f891e96c8`). For each finite trip count, take the median per arm in each of eight paired blocks, then the 95% Student-t interval on the log ratios. A winner must clear the same-binary control interval in both directions about parity. The fanout-four FIFO runs include a first-handoff advantage even where the incremental slope is tied. The rejected fanout-one FIFO slope is never interpolated.
+
+For a straight-line, fully active FP32-to-BF16 register cast followed by a reshape and one mixed-FIFO handoff, the 950PR measurements cover 16, 32, 48 and 64 rows at widths 64 and 128, plus 32×192. Each shape was tested at 1, 16 and 64 epochs. The frozen physical-device fit estimates the time saved by padded repacking over plain repacking in ns as `(epochs - 1) * stores * (0.84525 + 0.14425 * panels)`, with 64 lanes per store and 16 columns per panel. The training same-object band is `328.845 + (epochs - 1) * 7.768` ns. First use ties. The extended sweep at 64×64, 64×128 and 32×192 confirmed the padded route at 16 and 64 epochs. At 32×192 and 64 epochs the fit predicted a 15.58 µs saving across the sequence and the device measured 11.94 µs. The solver uses the direction of the difference. Direct plain and padded register writes were also timed using authored kernels. The compiler applies this contrast only to its two repack alternatives.
+
+The device model orders equivalent legal repack configurations, with plain first on a tie. For a measured four-reader group, the solver selects one common repack before checking UB capacity. Capacity repair can switch the whole group to plain NZ if the padded copy does not fit. Both retain their allocation requirements. These local contrasts add no absolute cycles to the global objective. The direct register-write routes, FP8, unmeasured fanouts and dynamic trip counts have no device price from this campaign.
 
 ### Writing NZ in the vector producer
 

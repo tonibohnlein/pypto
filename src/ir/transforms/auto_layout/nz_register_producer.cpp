@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -208,6 +209,59 @@ TileTypePtr PlainNzDestination(const VarPtr& source, const VarPtr& param, const 
 }
 
 }  // namespace
+
+int64_t CountMeasuredRegisterCastStores(const FunctionPtr& vf) {
+  if (vf->params_.size() != 2 || vf->return_types_.size() != 1) return 0;
+  const auto input = As<TileType>(vf->params_[0]->GetType());
+  const auto output = As<TileType>(vf->params_[1]->GetType());
+  if (!input || !output || input->dtype_ != DataType::FP32 || output->dtype_ != DataType::BF16 ||
+      input->shape_.size() != 1 || output->shape_.size() != 1)
+    return 0;
+  const auto body = As<SeqStmts>(vf->body_);
+  if (!body || body->stmts_.size() != 2) return 0;
+  const auto scope = As<RegScopeStmt>(body->stmts_.front());
+  const auto ret = As<ReturnStmt>(body->stmts_.back());
+  const auto seq = scope ? As<SeqStmts>(scope->body_) : nullptr;
+  if (!ret || ret->value_.size() != 1 || !seq || seq->stmts_.size() < 4 || (seq->stmts_.size() - 1) % 3 != 0)
+    return 0;
+  auto mask = As<AssignStmt>(seq->stmts_.front());
+  const auto mask_call = StmtCall(seq->stmts_.front());
+  const auto has_vector = [](const VarPtr& var, DataType dtype) {
+    const auto reg = As<RegType>(var->GetType());
+    return reg && reg->GetRegKind() == RegKind::VecReg && reg->GetLanes() == 64 && reg->GetDType() == dtype;
+  };
+  const bool all_lanes_active = IsOp(mask_call, "reg.full_mask") ||
+                                (IsOp(mask_call, "reg.active_mask") && mask_call->args_.size() == 1 &&
+                                 IsConstValue(mask_call->args_[0], 64));
+  if (!mask || !IsMaskRegType(mask->var_->GetType()) || !all_lanes_active ||
+      As<RegType>(mask->var_->GetType())->GetLanes() != 64)
+    return 0;
+  // Match data flow, offsets and lane coverage, independent of SSA names.
+  auto dest = vf->params_[1];
+  int64_t offset = 0;
+  for (size_t i = 1; i < seq->stmts_.size(); i += 3, offset += 64) {
+    const auto load = StmtCall(seq->stmts_[i]);
+    const auto convert = StmtCall(seq->stmts_[i + 1]);
+    const auto store = StmtCall(seq->stmts_[i + 2]);
+    const auto loaded = As<AssignStmt>(seq->stmts_[i]);
+    const auto converted = As<AssignStmt>(seq->stmts_[i + 1]);
+    const auto stored = As<AssignStmt>(seq->stmts_[i + 2]);
+    if (!loaded || !converted || !stored || !IsOp(load, "reg.load") || !IsOp(convert, "reg.convert") ||
+        !IsOp(store, "reg.store") || load->args_.size() != 2 || convert->args_.size() != 1 ||
+        load->args_[0] != vf->params_[0] || !IsConstValue(load->args_[1], offset) ||
+        !has_vector(loaded->var_, DataType::FP32) || !has_vector(converted->var_, DataType::BF16) ||
+        convert->args_[0] != loaded->var_ || convert->GetKwarg<std::string>("rounding", "") != "R" ||
+        convert->GetKwarg<bool>("saturate", true) || store->GetKwarg<int>("block_stride", 1) != 1 ||
+        store->args_.size() != 4 || store->args_[0] != dest || !IsConstValue(store->args_[1], offset) ||
+        store->args_[2] != converted->var_ || store->args_[3] != mask->var_)
+      return 0;
+    dest = stored->var_;
+  }
+  if ((ret->value_[0] != dest && ret->value_[0] != vf->params_[1]) ||
+      !IsConstValue(input->shape_[0], offset) || !IsConstValue(output->shape_[0], offset))
+    return 0;
+  return offset / 64;
+}
 
 NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
                                                 const backend::AscendLayoutSpec& target) {

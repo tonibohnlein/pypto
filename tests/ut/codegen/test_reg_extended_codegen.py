@@ -826,6 +826,54 @@ def test_compact_scale_packing_and_float_payload_interleave(kind, tmp_path):
         assert lowered.count("pto.vcvt") == 4
 
 
+@pytest.mark.parametrize(
+    ("mask", "expect_padding"),
+    [
+        ("pl.reg.full_mask(lanes=64)", False),
+        ("pl.reg.active_mask(64, lanes=64)", False),
+        ("pl.reg.active_mask(32, lanes=64)", True),
+    ],
+)
+def test_register_cast_repack_ranking_requires_all_lanes(mask, expect_padding):
+    # The measured single-handoff cast ties and keeps plain NZ. Partial masks
+    # fall outside that model and use the ordinary one-handoff estimate.
+    stores = []
+    for offset in range(0, 64 * 64, 64):
+        stores.extend(
+            [
+                f"v = pl.reg.load(src, {offset}, lanes=64)",
+                'w = pl.reg.convert(v, dtype=pl.BF16, rounding="R", saturate=False)',
+                f"y = pl.reg.store(y, {offset}, w, mask)",
+            ]
+        )
+    body = "\n        ".join(stores)
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.InCore)
+def kernel(a: pl.Tensor[[64,64],pl.FP32], b: pl.Tensor[[64,64],pl.BF16],
+           out: pl.Out[pl.Tensor[[64,64],pl.FP32]]) -> pl.Tensor[[64,64],pl.FP32]:
+    x = pl.load(a, [0,0], [64,64], target_memory=pl.Mem.Vec)
+    src = pl.reshape(x, [4096])
+    y = pl.tile.full([4096], pl.BF16, 0)
+    with pl.reg_scope():
+        mask = {mask}
+        {body}
+    mat = pl.tile.move(pl.reshape(y, [64,64]), target_memory=pl.Mem.Mat)
+    rhs = pl.load(b, [0,0], [64,64], target_memory=pl.Mem.Mat)
+    return pl.store(pl.matmul(mat, rhs), [0,0], out)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext(
+        [],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
+    ):
+        manager = PassManager.get_strategy(OptimizationStrategy.AutoLayout)
+        lowered = manager.run_passes(ir.Program([function], "RegisterCast", SPAN))
+    vector = next(f for f in lowered.functions.values() if f.func_type == pl.FunctionType.AIV)
+    emitted = python_print(vector)
+    assert "fractal_nz" in emitted
+    assert ("fractal_nz_row_plus_one" in emitted) == expect_padding
+
+
 def _nz_register_producer_program(
     strategy,
     extra_use,
@@ -875,6 +923,7 @@ def producer({params}):
     {extra}
     {pressure_store}
 """)
+    assert isinstance(function, ir.Function)
     with passes.PassContext(
         [],
         memory_planner=passes.MemoryPlanner.PYPTO,
@@ -903,7 +952,9 @@ def producer({params}):
                 timeout=120,
                 check=True,
             )
-            lowered = suffix.run(ir.deserialize_from_file(str(after)))
+            selected = ir.deserialize_from_file(str(after))
+            assert isinstance(selected, ir.Program)
+            lowered = suffix.run(selected)
         else:
             lowered = manager.run_passes(program)
     functions = [
@@ -957,8 +1008,10 @@ def test_automatic_nz_register_producer_ptoas(tmp_path, direct_nz_probe):
     pto = tmp_path / "caller.pto"
     cpp = tmp_path / "caller.cpp"
     pto.write_text(bundle.caller_source)
+    compiler = find_ptoas_binary()
+    assert compiler is not None
     result = subprocess.run(
-        [find_ptoas_binary(), str(pto), "--pto-arch=a5", "--pto-level=level3", "-o", str(cpp)],
+        [compiler, str(pto), "--pto-arch=a5", "--pto-level=level3", "-o", str(cpp)],
         capture_output=True,
         text=True,
         timeout=120,
@@ -989,12 +1042,12 @@ def test_nz_register_producer_addresses(direct, request):
             self.stores = []
             self.moves = []
 
-        def visit_call(self, call):
-            if call.op.name == "reg.store":
-                self.stores.append(call)
-            elif call.op.name == "tile.move":
-                self.moves.append(call)
-            super().visit_call(call)
+        def visit_call(self, op):
+            if op.op.name == ir.get_op("reg.store").name:
+                self.stores.append(op)
+            elif op.op.name == ir.get_op("tile.move").name:
+                self.moves.append(op)
+            super().visit_call(op)
 
     def address(expr, row):
         if isinstance(expr, ir.ConstInt):
@@ -1010,7 +1063,7 @@ def test_nz_register_producer_addresses(direct, request):
     ops = MemoryOps()
     ops.visit_function(vf)
     assert len(ops.stores) == 2
-    physical = [None] * (32 * 128)
+    physical: list[int | None] = [None] * (32 * 128)
     for half, store in enumerate(ops.stores):
         for row in range(32):
             base = address(store.args[1], row)
@@ -1037,7 +1090,7 @@ def test_nz_register_producer_addresses(direct, request):
         assert view.compact == ir.CompactMode.row_plus_one
         # Replay the selected TMOV's ND input and padded NZ output using
         # distinct coordinate labels. The panel padding has no logical element.
-        packed = [None] * (33 * 128)
+        packed: list[int | None] = [None] * (33 * 128)
         for row in range(32):
             for col in range(128):
                 packed[(col // 16 * 33 + row) * 16 + col % 16] = physical[row * 128 + col]
@@ -1097,6 +1150,7 @@ class Bf16CastToCube:
         b_right = pl.move(b_mat, pl.Mem.Right)
         pl.store(pl.matmul(a_left, b_right), [0,0], out)
 """)
+    assert isinstance(program, ir.Program)
     ir.compile(
         program,
         strategy=OptimizationStrategy.AutoLayout,

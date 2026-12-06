@@ -295,7 +295,8 @@ bool LayoutCostModel::PlansVecToMat(backend::VecToMatProtocol protocol) const {
   return vec_to_mat_force
              ? layout_spec_->supports_vec_to_mat_handoff && vec_to_mat_force->protocol == protocol
              : HasVecToMatPrices() ||
-                   (!vec_to_mat_override && layout_spec_->single_use_vec_to_mat.has_value());
+                   (!vec_to_mat_override && (layout_spec_->single_use_vec_to_mat.has_value() ||
+                                             layout_spec_->has_device_repack_ranking));
 }
 
 bool LayoutCostModel::HasVecToMatPrices() const {
@@ -670,8 +671,10 @@ double LayoutCostModel::EstimateStoreCost(const ValueNode& src_node, const Value
     return EstimateVecGmTransferCost(*this, src_node, dst_node, dst_layout, mte3_vec_bytes_per_cycle,
                                      mte3_vec_strided_bytes_per_cycle);
   }
-  const double bw = (dst_layout == LayoutSpec::NZ())
-                        ? fixpipe_acc_to_nz_bytes_per_cycle
+  const double nz_bw =
+      l0_costs_.bw_drain_nz.value_or(backend::AscendL0CostModel::kInitialNzDrainBytesPerCycle);
+  const double bw = dst_layout == LayoutSpec::NZ()
+                        ? fixpipe_acc_to_nz_bytes_per_cycle.value_or(nz_bw)
                         : fixpipe_acc_to_nd_bytes_per_cycle.value_or(l0_costs_.bw_drain);
   const int64_t m_rows = src_node.shape.size() >= 2 ? src_node.shape[src_node.shape.size() - 2] : 1;
   const int64_t n_cols = !src_node.shape.empty() ? src_node.shape.back() : 1;
@@ -773,8 +776,9 @@ double LayoutCostModel::EstimateConversionCost(const ValueNode& val_node, const 
              EstimateVbrcbCost(rows);
     }
     if (dst_layout.IsVecToMatNz()) {
-      // A forced compiler probe compares no handoff routes.
-      if (vec_to_mat_force && vec_to_mat_force->source == dst_layout) return 0.0;
+      // A forced probe or a whole-group ordinal comparison has no independent repack price.
+      if (val_node.preferred_shared_repack || (vec_to_mat_force && vec_to_mat_force->source == dst_layout))
+        return 0.0;
       return FindVecToMatRepackCost(val_node, dst_layout).value_or(vec_unsupported_conversion_cycles);
     }
     // TTRANS reads the original tile and writes its transposed copy. The

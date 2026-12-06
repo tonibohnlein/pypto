@@ -1769,6 +1769,98 @@ void TestMixedVecToMatRoute(int64_t width, bool forced = true) {
   assert(planned.slot_sizes == baseline.slot_sizes);
 }
 
+void TestPhysicalFifoRank(int64_t epochs, size_t fanout, bool padded, bool use_fm = false) {
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto type =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 64}, DataType::BF16, std::nullopt);
+  const auto gm = std::make_shared<ir::Var>("input", type, span);
+  const auto zero = ir::MakeIndexConst(0);
+  const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
+  const auto shape = std::make_shared<ir::MakeTuple>(type->shape_, span);
+  const auto load = registry.Create("tile.load", {gm, offsets, shape, shape},
+                                    {{"target_memory", ir::MemorySpace::Vec}}, span);
+  const auto source = std::make_shared<ir::Var>("source", load->GetType(), span);
+  std::vector<ir::StmtPtr> body{std::make_shared<ir::AssignStmt>(source, load, span)};
+  for (size_t i = 0; i < fanout; ++i) {
+    const auto move = registry.Create("tile.move", {source}, {{"target_memory", ir::MemorySpace::Mat}}, span);
+    const auto target = std::make_shared<ir::Var>("mat" + std::to_string(i), move->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(target, move, span));
+  }
+  ir::StmtPtr stmts = std::make_shared<ir::SeqStmts>(std::move(body), span);
+  if (epochs > 1) {
+    const auto i = std::make_shared<ir::Var>("i", zero->GetType(), span);
+    const auto loop_body =
+        std::make_shared<ir::ControlFlowBody>(ir::As<ir::SeqStmts>(stmts), std::vector<ir::ExprPtr>{}, span);
+    stmts = std::make_shared<ir::ForStmt>(i, zero, ir::MakeIndexConst(epochs), ir::MakeIndexConst(1),
+                                          std::vector<ir::IterArgPtr>{}, loop_body, std::vector<ir::VarPtr>{},
+                                          span);
+  }
+  const auto kernel = std::make_shared<ir::Function>(
+      "mixed", std::vector<ir::VarPtr>{gm}, std::vector<ir::ParamDirection>{ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{}, stmts, span, ir::FunctionType::InCore);
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "rank_test", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950));
+  model.expected_uses = 100;  // Dispatch count is independent of iterations inside a kernel.
+  al::LayoutWritebackBindings bindings;
+  auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  al::LayoutAssignment seed;
+  size_t reader = 0;
+  for (auto& op : instance.operations) {
+    if (fanout == 4 && op.op_name == "tile.move") {
+      assert(op.configs.size() == 2);
+      if (++reader % 2 == 0) std::reverse(op.configs.begin(), op.configs.end());
+    }
+    seed.op_configs.emplace(op.op_id, op.configs.front());
+  }
+  const auto solution = use_fm ? al::SolveGreedyFM(instance) : al::SolveTreewidthDP(instance);
+  if (fanout == 4) {
+    const auto seeded = al::SolveGreedy(instance, seed);
+    assert(seeded.WritebackAssignment().op_configs.size() == instance.operations.size());
+    assert(seeded.conversions.size() == 1);
+    assert(seeded.conversions.front().target_layout == al::LayoutSpec::FractalNZRowPlusOne());
+
+    // UB can hold the 32x64 BF16 source and one equally sized plain copy.
+    // The padded destination needs another 32 bytes per column panel.
+    auto tight = instance;
+    assert(tight.vec_memory_regions.size() == 1);
+    tight.vec_memory_regions.front().capacity = 2 * 32 * 64 * sizeof(uint16_t);
+    assert(!al::CheckVecConversionCapacity(tight, seeded.Assignment()).empty());
+    const auto repaired = al::SolveGreedy(tight, seed);
+    assert(al::CheckVecConversionCapacity(tight, repaired.WritebackAssignment()).empty());
+    assert(repaired.conversions.size() == 1);
+    assert(repaired.conversions.front().target_layout == al::LayoutSpec::FractalNZ());
+    assert(repaired.conversions.front().consumer_op_ids.size() == fanout);
+  }
+  size_t handoffs = 0;
+  for (const auto& op : instance.operations) {
+    if (op.op_name != "tile.move") continue;
+    ++handoffs;
+    const auto& cfg = solution.Assignment().op_configs.at(op.op_id);
+    assert(cfg.vec_to_mat_source == 0);
+    assert(cfg.ExecutionInputLayout(0) ==
+           (padded ? al::LayoutSpec::FractalNZRowPlusOne() : al::LayoutSpec::FractalNZ()));
+    assert(cfg.local_vec_conversions.size() == (fanout == 1 ? 1 : 0));
+  }
+  assert(handoffs == fanout);
+  assert(solution.conversions.size() == (fanout == 4 ? 1 : 0));
+  struct CountRepacks : ir::IRVisitor {
+    size_t repacks = 0;
+    void VisitExpr_(const ir::CallPtr& call) override {
+      if (ir::IsOp(call, "tile.move")) {
+        const auto tile = ir::As<ir::TileType>(call->GetType());
+        if (tile && tile->GetMemorySpace() == ir::MemorySpace::Vec) ++repacks;
+      }
+      IRVisitor::VisitExpr_(call);
+    }
+  } count;
+  const auto rewritten =
+      al::detail::ApplySolvedLayout(instance, std::move(bindings), solution.WritebackAssignment());
+  count.VisitStmt(rewritten->GetFunction("mixed")->body_);
+  assert(count.repacks == 1);
+}
+
 void TestNzRegisterProducerScoring(double strided_cycles, bool tight_ub, bool expect_direct,
                                    bool specialized = false) {
   using Memory = ir::MemorySpace;
@@ -2050,6 +2142,37 @@ int main() {
   assert(!costs.Estimate(17, 16));
   const auto wide = costs.Estimate(64, 128).value();
   assert(!wide.direct && wide.padded == 0 && std::abs(wide.plain - 224.448) < 1e-6);
+  TestPhysicalFifoRank(1, 1, false);
+  TestPhysicalFifoRank(16, 1, true);
+  TestPhysicalFifoRank(64, 1, false);
+  TestPhysicalFifoRank(1, 4, true);
+  TestPhysicalFifoRank(16, 1, true, true);
+  TestPhysicalFifoRank(1, 4, true, true);
+  using Rank = pypto::backend::VecToMatDeviceRanking;
+  using Protocol = pypto::backend::VecToMatProtocol;
+  using Choice = pypto::backend::RepackRank;
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 48, 128, 96, 16) == Choice::Padded);
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 48, 128, 96, 1) == Choice::Tie);
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 32, 64, 32, 16) == Choice::Padded);
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 16, 64, 16, 16) == Choice::Tie);
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 16, 64, 16, 64) == Choice::Padded);
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 48, 64, 48, 16) == Choice::Padded);
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 16, 128, 32, 16) == Choice::Padded);
+  for (const auto& [rows, cols] : {std::pair{64, 64}, std::pair{64, 128}, std::pair{32, 192}}) {
+    const int stores = rows * cols / 64;
+    assert(Rank::RegisterCast(Protocol::MixedFifo, rows, cols, stores, 1) == Choice::Tie);
+    assert(Rank::RegisterCast(Protocol::MixedFifo, rows, cols, stores, 16) == Choice::Padded);
+    assert(Rank::RegisterCast(Protocol::MixedFifo, rows, cols, stores, 64) == Choice::Padded);
+  }
+  assert(!Rank::RegisterCast(Protocol::MixedFifo, 48, 192, 144, 16));
+  assert(!Rank::RegisterCast(Protocol::MixedFifo, 80, 128, 160, 16));
+  assert(!Rank::RegisterCast(Protocol::MixedFifo, 24, 64, 24, 16));
+  assert(!Rank::RegisterCast(Protocol::MixedFifo, 32, 64, 31, 16));
+  assert(!Rank::RegisterCast(Protocol::MixedFifo, 32, 64, 32, 32));
+  assert(!Rank::RegisterCast(Protocol::AivInsert, 48, 128, 96, 16));
+  assert(!Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 2, 16));
+  assert(!Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 1, 6));
+  assert(!Rank::Ordinary(Protocol::AivInsert, DataType::FP16, 64, 64, 1, 16));
   TestMixedVecToMatRoute(16, false);
   TestMixedVecToMatRoute(32, false);
   TestMixedVecToMatRoute(16);

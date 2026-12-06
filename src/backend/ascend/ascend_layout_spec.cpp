@@ -103,14 +103,13 @@ VecToMatHandoff ClassifyVecToMatHandoff(const AscendLayoutSpec& spec, const ir::
     return unsupported;
   }
 
-  const bool full_static_window = row_offset && valid_rows && rows == valid_rows->value_ && width == cols;
+  const bool full_source = valid_rows && rows == valid_rows->value_ && width == cols;
+  const bool full_static_window = row_offset && full_source;
   if (IsNZ(src_view) &&
       (src_view.compact == ir::CompactMode::null || src_view.compact == ir::CompactMode::row_plus_one)) {
-    // The copied region uses valid width and height. The source box defines
-    // panel pitch, even if the valid region is smaller. Existing BF16 NZ
-    // inserts may also use a dynamic row offset that TINSERT checks at run time.
-    // Each burst spans validRows 32-byte blocks; width / 16 is the burst count
-    // and gives at most 4095 bursts. The remaining panel rows form each gap.
+    // Plain BF16 permits a partial source. The padded writer and reader agree
+    // on a full source panel pitch; the destination row can still be dynamic.
+    if (src_view.compact == ir::CompactMode::row_plus_one && !full_source) return unsupported;
     return cols % kPanelCols == 0 && rows % kPanelRows == 0 &&
                    (source.dtype_ == DataType::BF16 || full_static_window)
                ? VecToMatHandoff::DirectNZ
@@ -216,6 +215,44 @@ std::optional<VecToMatSingleUseModel::RouteCosts> VecToMatSingleUseModel::Estima
   return RouteCosts{std::nullopt, wide_cycles_per_extra_panel_row * rows * (columns / 16 - 1), 0.0};
 }
 
+std::optional<RepackRank> VecToMatDeviceRanking::Ordinary(VecToMatProtocol protocol, DataType dtype,
+                                                          int64_t rows, int64_t cols, size_t fanout,
+                                                          int64_t epochs) {
+  // Paired finite-loop measurements, including the first handoff. The
+  // refuted FIFO F=1 slope is never extrapolated to another trip count.
+  if ((epochs != 1 && epochs != 16 && epochs != 64) || (fanout != 1 && fanout != 4) || cols != 64)
+    return std::nullopt;
+  if (rows == 64 &&
+      (dtype == DataType::BF16 || (dtype == DataType::FP16 && protocol == VecToMatProtocol::MixedFifo)))
+    return RepackRank::Padded;
+  if (rows != 32 || dtype != DataType::BF16) return std::nullopt;
+  if (fanout == 1 && epochs == 1) return RepackRank::Tie;
+  if (fanout == 1 && protocol == VecToMatProtocol::MixedFifo && epochs == 64) return RepackRank::Plain;
+  return RepackRank::Padded;
+}
+
+std::optional<RepackRank> VecToMatDeviceRanking::RegisterCast(VecToMatProtocol protocol, int64_t rows,
+                                                              int64_t cols, int64_t stores, int64_t epochs) {
+  if (protocol != VecToMatProtocol::MixedFifo || (epochs != 1 && epochs != 16 && epochs != 64))
+    return std::nullopt;
+  const bool measured_shape = ((cols == 64 || cols == 128) && rows >= 16 && rows <= 64 && rows % 16 == 0) ||
+                              (rows == 32 && cols == 192);
+  if (!measured_shape || stores != rows * cols / 64) return std::nullopt;
+  // 950PR, full BF16 cast, one mixed-FIFO reader. The frozen B-A fit
+  // estimates ns saved by padded repacking relative to plain repacking.
+  // First-handoff contrast was unresolved. Each later handoff contributes
+  // one store-count term whose rate depends on the number of NZ panels.
+  constexpr double kSavedNsPerStore = 0.8452473958333384;
+  constexpr double kSavedNsPerStorePanel = 0.14424845377604095;
+  constexpr double kFirstHandoffBandNs = 328.8447541783438;
+  constexpr double kIncrementalBandNs = 7.768229166666671;
+  const int64_t repeats = epochs - 1;
+  const int64_t panels = cols / 16;
+  const double saving = repeats * stores * (kSavedNsPerStore + panels * kSavedNsPerStorePanel);
+  const double band = kFirstHandoffBandNs + repeats * kIncrementalBandNs;
+  return saving > band ? RepackRank::Padded : RepackRank::Tie;
+}
+
 const AscendLayoutSpec& GetAscend910LayoutSpec() {
   static constexpr AscendLayoutSpec spec{NzMatLoadEncoding::Gap16WithSplit};
   return spec;
@@ -233,6 +270,7 @@ const AscendLayoutSpec& GetAscend950LayoutSpec() {
       // FP16/BF16, explicit and FIFO, 950PR_9599 camodel. See the training
       // contrasts and experiment scope in a5-vec-to-mat-calibration.md.
       /*single_use_vec_to_mat=*/VecToMatSingleUseModel{18.17, 1.072, 0.501},
+      /*has_device_repack_ranking=*/true,
   };
   return spec;
 }

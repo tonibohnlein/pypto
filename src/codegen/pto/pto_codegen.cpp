@@ -3112,6 +3112,9 @@ void PTOCodegen::RequireFullHandoffSource(const std::string& ssa_name, const ir:
   auto rows = As<ir::ConstInt>(type.shape_[0]);
   auto cols = As<ir::ConstInt>(type.shape_[1]);
   INTERNAL_CHECK_SPAN(rows && cols, span) << "Internal error: A5 Vec->Mat handoff source must be static";
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(type);
+  CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, type.shape_), span)
+      << "A5 Vec->Mat handoff requires a full initial source valid shape";
   fs_.full_handoff_sources.push_back({ssa_name, {rows->value_, cols->value_}, span, synthesized_repack});
 }
 

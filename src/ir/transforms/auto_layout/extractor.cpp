@@ -53,6 +53,7 @@
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/declared_allocation.h"
 #include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
@@ -2167,11 +2168,72 @@ void RecordVecMemoryRegion(LayoutProblemInstance& instance, VecMemoryRegion regi
 
 class VecToMatPlacementConstraints : public IRVisitor {
  public:
+  VecToMatPlacementConstraints(const ProgramPtr& program, const backend::AscendLayoutSpec& spec, bool is_aiv)
+      : program_(program), spec_(spec), explicit_insert_(is_aiv) {}
+  std::unordered_map<const Var*, size_t> load_handoffs;
+  std::unordered_map<const Var*, int64_t> register_cast_stores;
   std::unordered_map<const Var*, size_t> tile_reads;
   bool uses_manual_flags = false;
   bool uses_explicit_split_or_pipe = false;
 
  private:
+  ProgramPtr program_;
+  const backend::AscendLayoutSpec& spec_;
+  bool explicit_insert_;
+  std::unordered_map<const Function*, int64_t> vf_stores_;
+
+  void VisitStmt_(const SeqStmtsPtr& seq) override {
+    if (spec_.has_device_repack_ranking) CollectHandoffs(seq);
+    IRVisitor::VisitStmt_(seq);
+  }
+
+  void CollectHandoffs(const SeqStmtsPtr& seq) {
+    // Count distinct full Mat destinations in the producer's own basic block.
+    // The caller also requires these to account for every read of this SSA tile.
+    std::unordered_map<const Var*, std::unordered_set<const Var*>> destinations;
+    std::unordered_map<const Var*, int64_t> returned_casts;
+    for (const auto& stmt : seq->stmts_) {
+      const auto call = transform_utils::GetCallFromStmt(stmt);
+      if (!call) continue;
+      const auto assign = As<AssignStmt>(stmt);
+      if (assign && IsOp(call, "tile.load")) {
+        destinations.try_emplace(assign->var_.get());
+      } else if (assign && IsOp(call, "tile.reshape") && !call->args_.empty()) {
+        if (auto it = returned_casts.find(AsVarLike(call->args_[0]).get()); it != returned_casts.end())
+          register_cast_stores.emplace(assign->var_.get(), it->second);
+      } else if (const auto vf = ResolveVFCall(call, program_); vf && assign) {
+        auto [it, fresh] = vf_stores_.try_emplace(vf.get(), 0);
+        if (fresh) it->second = CountMeasuredRegisterCastStores(vf);
+        if (it->second) returned_casts.emplace(assign->var_.get(), it->second);
+      } else {
+        const bool insert = IsOp(call, "tile.assemble");
+        if (!insert && (!assign || !IsOp(call, "tile.move"))) continue;
+        if (call->args_.size() < (insert ? 3U : 1U)) continue;
+        const auto src = AsVarLike(call->args_[insert ? 1 : 0]);
+        auto it = destinations.find(src.get());
+        if (it == destinations.end()) continue;
+        const auto dst = insert ? AsVarLike(call->args_[0]) : assign->var_;
+        const auto target = dst ? As<TileType>(dst->GetType()) : nullptr;
+        const auto source = As<TileType>(src->GetType());
+        if (!target || !source || !backend::IsNativeVecToMatHandoff(spec_, *source, *target) ||
+            !tile_view_semantics::ShapeExprListsEquivalent(source->shape_, target->shape_) ||
+            !tile_view_semantics::ShapeExprListsEquivalent(
+                target->shape_, tile_view_semantics::GetEffectiveTileView(*target).valid_shape))
+          continue;
+        if (insert) {
+          const auto offsets = As<MakeTuple>(call->args_[2]);
+          if (!offsets || offsets->elements_.size() != 2 || !IsConstValue(offsets->elements_[0], 0) ||
+              !IsConstValue(offsets->elements_[1], 0))
+            continue;
+        }
+        // A mixed kernel and an explicit AIV kernel lower different handoff protocols.
+        if (insert == explicit_insert_) it->second.insert(dst.get());
+      }
+    }
+    for (const auto& [source, uses] : destinations)
+      if (uses.size() == 1 || uses.size() == 4) load_handoffs.emplace(source, uses.size());
+  }
+
   void VisitVarLike_(const VarPtr& var) override {
     if (As<TileType>(var->GetType())) ++tile_reads[var.get()];
   }
@@ -2235,9 +2297,11 @@ class PostInferInstanceExtractor {
     // prices for competing routes. The test fixture explicitly enables them.
     using Protocol = backend::VecToMatProtocol;
     if (spec && (model_.PlansVecToMat(Protocol::AivInsert) || model_.PlansVecToMat(Protocol::MixedFifo))) {
-      VecToMatPlacementConstraints constraints;
+      VecToMatPlacementConstraints constraints(program_, *spec, func->func_type_ == FunctionType::AIV);
       constraints.VisitStmt(func->body_);
       tile_reads_ = std::move(constraints.tile_reads);
+      load_handoffs_ = std::move(constraints.load_handoffs);
+      register_cast_stores_ = std::move(constraints.register_cast_stores);
       can_plan_aiv_insert_ = model_.PlansVecToMat(Protocol::AivInsert) &&
                              func->func_type_ == FunctionType::AIV && !constraints.uses_manual_flags;
       const auto split = func->GetSplitMode();
@@ -3339,22 +3403,44 @@ class PostInferInstanceExtractor {
       }
       if (complete) register_costs.emplace(nd, nz);
     }
-    // Whole-route measurements include one repack immediately before one insert.
-    // Reusing a produced copy in another consumer or loop iteration requires
-    // component prices. Already-packed sources also have a different baseline.
-    std::optional<backend::VecToMatSingleUseModel::RouteCosts> single;
-    if (!costs && !force && !model_.vec_to_mat_override && spec->single_use_vec_to_mat &&
+    // Match the number of full destinations and the source definition domain.
+    // Already-packed sources and conversions hoisted out of loops have different costs.
+    std::optional<backend::RepackRank> device_rank;
+    std::optional<backend::VecToMatSingleUseModel::RouteCosts> whole_route;
+    if (!costs && !force && !model_.vec_to_mat_override &&
         value.current_layout == LayoutSpec::RowMajorFlat() && value.shape.size() == 2 &&
         value.shape == output.shape && window[0] == 0 && window[1] == 0 &&
-        (tile_reads_[source_var.get()] == 1 || register_plan) &&
         vec_definition_domains_.at(value.name) == vec_execution_domain_) {
-      single = spec->single_use_vec_to_mat->Estimate(value.shape[0], value.shape[1]);
+      const size_t reads = tile_reads_[source_var.get()];
+      const auto rows = value.shape[0], cols = value.shape[1];
+      const auto cast = register_cast_stores_.find(source_var.get());
+      const auto load = load_handoffs_.find(source_var.get());
+      if (cast != register_cast_stores_.end() && reads == 1 && value.dtype == DataType::BF16) {
+        device_rank =
+            backend::VecToMatDeviceRanking::RegisterCast(protocol, rows, cols, cast->second, handoff_epochs_);
+      } else if (load != load_handoffs_.end() && load->second == reads) {
+        device_rank = backend::VecToMatDeviceRanking::Ordinary(protocol, value.dtype, rows, cols, reads,
+                                                               handoff_epochs_);
+      }
+      if (device_rank) {
+        // All measured wide routes have the same boundary layouts. Keep the
+        // common cost offset at zero and use physical ordering to break ties.
+        if (reads == 4) {
+          value.preferred_shared_repack =
+              *device_rank == backend::RepackRank::Padded ? CompactMode::row_plus_one : CompactMode::null;
+        }
+        whole_route = backend::VecToMatSingleUseModel::RouteCosts{std::nullopt, 0, 0};
+      } else if (spec->single_use_vec_to_mat && (reads == 1 || register_plan) &&
+                 (handoff_epochs_ == 1 || cols == 16 ||
+                  (cast == register_cast_stores_.end() && load == load_handoffs_.end()))) {
+        whole_route = spec->single_use_vec_to_mat->Estimate(rows, cols);
+      }
     }
     const auto insert_cost = [&](const LayoutSpec& layout) -> std::optional<double> {
       if (force) return force->source == layout ? std::optional<double>(0.0) : std::nullopt;
-      if (single) {
-        if (layout == LayoutSpec::RowMajorFlat()) return single->direct;
-        return layout.compact == CompactMode::row_plus_one ? single->padded : single->plain;
+      if (whole_route) {
+        if (layout == LayoutSpec::RowMajorFlat()) return whole_route->direct;
+        return layout.compact == CompactMode::row_plus_one ? whole_route->padded : whole_route->plain;
       }
       if (!costs) return std::nullopt;
       if (layout == LayoutSpec::RowMajorFlat()) return costs->direct_nd_insert;
@@ -3365,7 +3451,7 @@ class PostInferInstanceExtractor {
     // including the one-panel geometry for which direct ND is also legal.
     const bool uses_plain_repack = incumbent == Route::RepackNZ || (!offsets && incumbent == Route::DirectND);
     const bool incumbent_unpriced =
-        !force && !single &&
+        !force && !whole_route &&
         ((uses_plain_repack && (!model_.FindVecToMatRepackCost(value, plain) || !insert_cost(plain))) ||
          (!uses_plain_repack && !insert_cost(value.current_layout)));
     if (incumbent_unpriced && !register_plan) {
@@ -3388,10 +3474,11 @@ class PostInferInstanceExtractor {
       // loop-local read cannot speculate a repack into its enclosing scope,
       // and a private register allocation is only initialized by the VF call.
       if (execution != value.current_layout &&
-          (register_plan || single || vec_definition_domains_.at(value.name) != vec_execution_domain_)) {
+          (register_plan || (whole_route && !value.preferred_shared_repack) ||
+           vec_definition_domains_.at(value.name) != vec_execution_domain_)) {
         config.input_layouts[source_slot] = value.current_layout;
         config.local_vec_conversions.emplace_back(source_slot, execution);
-        if (!single && !incumbent_unpriced)
+        if (!whole_route && !incumbent_unpriced)
           config.op_cost_cycles += model_.EstimateConversionCost(value, value.current_layout, execution);
       }
       op.configs.push_back(std::move(config));
@@ -3432,7 +3519,8 @@ class PostInferInstanceExtractor {
     }
 
     if (value.current_layout == LayoutSpec::RowMajorFlat()) {
-      for (const auto& layout : {plain, padded}) {
+      const bool prefer_padded = device_rank == backend::RepackRank::Padded;
+      for (const auto& layout : {prefer_padded ? padded : plain, prefer_padded ? plain : padded}) {
         auto view = source_view;
         view.stride.clear();
         view.blayout = layout.blayout;
@@ -3443,7 +3531,7 @@ class PostInferInstanceExtractor {
         value.allows_vec_to_mat_repack = true;
         if (!model_.SupportsVecTileConversion(value, value.current_layout, layout)) continue;
         const auto cost = insert_cost(layout);
-        if (cost && (single || force || model_.FindVecToMatRepackCost(value, layout))) {
+        if (cost && (whole_route || force || model_.FindVecToMatRepackCost(value, layout))) {
           append(layout, ordinary_store_cost + *cost);
         }
       }
@@ -4250,7 +4338,8 @@ class PostInferInstanceExtractor {
   }
 
   void WalkLoop(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
-                const std::vector<VarPtr>& return_vars, int64_t trip_count, bool may_repeat) {
+                const std::vector<VarPtr>& return_vars, int64_t trip_count, bool may_repeat,
+                int64_t known_epochs) {
     const int64_t outer_mult = loop_multiplier_;
     const int64_t body_mult = InvocationCount(outer_mult, trip_count);
     const int64_t entry_count = InvocationCount(model_.expected_uses, outer_mult);
@@ -4304,7 +4393,7 @@ class PostInferInstanceExtractor {
       }
     }
     loop_multiplier_ = body_mult;
-    WalkInVecExecutionDomain(body->stmts_, body_domain);
+    WalkInVecExecutionDomain(body->stmts_, body_domain, vec_execution_domain_ == 0 ? known_epochs : 0);
     if (may_repeat) {
       vec_memory_.loops[loop_index].end = vec_position_;
       vec_loop_scope_ = parent_scope;
@@ -4326,11 +4415,14 @@ class PostInferInstanceExtractor {
     }
   }
 
-  void WalkInVecExecutionDomain(const StmtPtr& stmt, size_t domain) {
+  void WalkInVecExecutionDomain(const StmtPtr& stmt, size_t domain, int64_t epochs = 0) {
     const auto previous = vec_execution_domain_;
+    const auto prior_epochs = handoff_epochs_;
+    handoff_epochs_ = epochs;
     vec_execution_domain_ = domain;
     WalkStmt(stmt);
     vec_execution_domain_ = previous;
+    handoff_epochs_ = prior_epochs;
   }
 
   void WalkStmt(const StmtPtr& stmt) {
@@ -4360,12 +4452,12 @@ class PostInferInstanceExtractor {
       }
     } else if (auto fs = As<ForStmt>(stmt)) {
       const auto trips = StaticForTripCount(fs, scalar_defs_);
-      WalkLoop(fs->iter_args_, fs->body_, fs->return_vars_, trips.value_or(1), !trips || *trips > 1);
+      WalkLoop(fs->iter_args_, fs->body_, fs->return_vars_, trips.value_or(1), !trips || *trips > 1, trips.value_or(0));
       return;
     } else if (auto ws = As<WhileStmt>(stmt)) {
       const auto condition = As<ConstBool>(ws->condition_);
       const bool may_execute = !condition || condition->value_;
-      WalkLoop(ws->iter_args_, ws->body_, ws->return_vars_, may_execute ? 1 : 0, may_execute);
+      WalkLoop(ws->iter_args_, ws->body_, ws->return_vars_, may_execute ? 1 : 0, may_execute, 0);
       return;
     } else if (auto es = As<EvalStmt>(stmt)) {
       WalkEffect(es->expr_);
@@ -4514,6 +4606,9 @@ class PostInferInstanceExtractor {
   std::unordered_map<std::string, std::unordered_set<size_t>> vec_storage_inputs_;
   VecMemoryRegion vec_memory_{};
   std::unordered_map<const Var*, size_t> tile_reads_;
+  std::unordered_map<const Var*, size_t> load_handoffs_;
+  std::unordered_map<const Var*, int64_t> register_cast_stores_;
+  int64_t handoff_epochs_ = 1;
   std::unordered_map<const Var*, size_t> mx_quantizer_results_;
   const NzRegisterProducerPlans* register_producers_ = nullptr;
   LayoutWritebackBindings* bindings_ = nullptr;

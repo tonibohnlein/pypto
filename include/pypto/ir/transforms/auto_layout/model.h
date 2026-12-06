@@ -149,6 +149,9 @@ struct ValueNode {
 
   // An eligible Vec-to-Mat consumer can materialize a separate NZ copy of this backing.
   bool allows_vec_to_mat_repack = false;
+  // All four consumers share the measured copy. The ranking compares complete
+  // routes and supplies no independent cycle price for this common repack.
+  std::optional<CompactMode> preferred_shared_repack;
 
   [[nodiscard]] int64_t NumElements() const;
   [[nodiscard]] int64_t ByteSize() const;
@@ -280,7 +283,7 @@ struct LayoutCostModel {
   double vec_row_expand_issue_cycles = 4.0;
   double vec_unsupported_conversion_cycles = 1e12;
   std::optional<double> fixpipe_acc_to_nd_bytes_per_cycle;
-  double fixpipe_acc_to_nz_bytes_per_cycle = 122.0;
+  std::optional<double> fixpipe_acc_to_nz_bytes_per_cycle;
   std::optional<double> fixpipe_drain_fixed_cycles;
   std::optional<double> fixpipe_odd_n1_penalty_cycles;
   double gm_pack_bytes_per_cycle = 64.0;
