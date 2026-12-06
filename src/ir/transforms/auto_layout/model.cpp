@@ -276,6 +276,7 @@ bool OperatorConfig::operator==(const OperatorConfig& other) const {
          local_vec_load_layout == other.local_vec_load_layout &&
          vec_to_mat_source == other.vec_to_mat_source &&
          vec_to_mat_register_producer == other.vec_to_mat_register_producer &&
+         register_padding_begin == other.register_padding_begin &&
          vec_to_mat_unpriced_fallback == other.vec_to_mat_unpriced_fallback &&
          issue_cycles == other.issue_cycles;
 }
@@ -369,8 +370,8 @@ void LayoutCostModel::ValidateUseHorizon() const {
   if (vec_to_mat_force) {
     CHECK(vec_to_mat_force->source == LayoutSpec::RowMajorFlat() || vec_to_mat_force->source.IsVecToMatNz())
         << "Forced Vec-to-Mat source must be ND, plain NZ, or RowPlusOne NZ";
-    CHECK(!vec_to_mat_force->register_producer || vec_to_mat_force->source == LayoutSpec::FractalNZ())
-        << "A forced NZ register producer requires a plain NZ Vec-to-Mat source";
+    CHECK(!vec_to_mat_force->register_producer || vec_to_mat_force->source.IsVecToMatNz())
+        << "A forced NZ register producer requires an NZ Vec-to-Mat source";
   }
   if (vec_to_mat_override) {
     const auto validate = [](const std::optional<double>& cycles) {

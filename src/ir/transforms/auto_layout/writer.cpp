@@ -482,8 +482,14 @@ class LayoutAssignmentWriter : public IRMutator {
       INTERNAL_CHECK(it != bindings.nz_register_producers.end())
           << "Selected Vec-to-Mat register producer has no writeback plan for " << id;
       const auto& plan = *it->second;
-      nz_register_allocations_.emplace(plan.allocation.get(), plan.nz_type);
-      nz_register_helpers_.emplace(plan.nz_producer->name_, plan.nz_producer);
+      const auto& type = config.register_padding_begin ? plan.padded_type : plan.nz_type;
+      const auto helper = MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
+      nz_register_allocations_.emplace(plan.allocation.get(), type);
+      nz_register_helpers_.emplace(helper->name_, helper);
+      if (plan.returned) {
+        nz_register_allocations_.emplace(plan.returned.get(), type);
+        nz_register_allocations_.emplace(plan.reshaped.get(), type);
+      }
     }
     if (inferred_) {
       for (const auto& op : instance_.operations) {
@@ -1056,10 +1062,27 @@ class LayoutAssignmentWriter : public IRMutator {
     CallPtr rhs = As<Call>(op->value_);
     if (const auto allocation = nz_register_allocations_.find(op->var_.get());
         allocation != nz_register_allocations_.end()) {
-      INTERNAL_CHECK_SPAN(IsOp(rhs, kOpTileCreate), op->span_)
-          << "Direct NZ register producer must write a private allocation";
-      return FinishVecAssign(op->var_, WithCallType(As<Call>(VisitExpr(rhs)), allocation->second),
-                             std::nullopt, op->span_, op);
+      const auto& type = allocation->second;
+      ExprPtr value;
+      if (IsOp(rhs, "tile.reshape")) {
+        // The VF now returns the final 2-D tile. Forward it to the FIFO
+        // without emitting a second tile descriptor at the same address.
+        local_var_remap_[op->var_.get()] = AsVarLike(VisitExpr(rhs->args_[0]));
+        return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, op->span_);
+      } else if (IsOp(rhs, kOpTileCreate) && As<TileType>(op->var_->GetType())->shape_.size() == 2) {
+        value = WithCallType(As<Call>(VisitExpr(rhs)), type);
+      } else if (IsOp(rhs, kOpTileCreate) || IsOp(rhs, "tile.full")) {
+        const auto shape = std::make_shared<MakeTuple>(type->shape_, op->span_);
+        value =
+            WithCallType(CreateOpCallWithAttrs(kOpTileCreate, {shape},
+                                               {{"dtype", type->dtype_}, {"target_memory", MemorySpace::Vec}},
+                                               rhs->attrs_, rhs->span_),
+                         type);
+      } else {
+        INTERNAL_CHECK_SPAN(rhs && As<GlobalVar>(rhs->op_), op->span_) << "Expected the register producer";
+        value = WithCallType(As<Call>(VisitExpr(rhs)), type);
+      }
+      return FinishVecAssign(op->var_, std::move(value), std::nullopt, op->span_, op);
     }
     if (IsOp(rhs, kOpTensorCreate) && target_tensor_layout.has_value() &&
         !IsA<DistributedTensorType>(op->var_->GetType())) {
@@ -2360,7 +2383,9 @@ class LayoutAssignmentWriter : public IRMutator {
     auto source = GetVecOperand(original, config.input_layouts.at(slot), config, slot, call->span_, setup);
     const auto type = As<TileType>(source->GetType());
     const auto physical =
-        config.vec_to_mat_register_producer ? LayoutSpec::FractalNZ() : config.ExecutionInputLayout(slot);
+        config.vec_to_mat_register_producer
+            ? (config.register_padding_begin ? LayoutSpec::FractalNZRowPlusOne() : LayoutSpec::FractalNZ())
+            : config.ExecutionInputLayout(slot);
     INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == physical, call->span_)
         << "Vec-to-Mat handoff did not receive its selected source layout";
     auto args = call->args_;

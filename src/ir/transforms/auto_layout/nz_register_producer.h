@@ -28,7 +28,14 @@ struct NzRegisterProducerPlan {
   // Executed stores per producer call, grouped by register lanes.
   std::map<int64_t, double> stores;
   bool all_lanes_active;
+  // For a full-write flat cast, these SSA results alias the selected 2-D backing.
+  VarPtr returned = nullptr;
+  VarPtr reshaped = nullptr;
+  TileTypePtr padded_type = nullptr;
 };
+
+/// Materialize only the producer selected by the solver.
+FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded);
 
 using NzRegisterProducerPlans =
     std::unordered_map<const Call*, std::shared_ptr<const NzRegisterProducerPlan>>;

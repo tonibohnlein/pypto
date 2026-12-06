@@ -11,6 +11,7 @@
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 
+#include <algorithm>
 #include <any>
 #include <cstdint>
 #include <memory>
@@ -231,26 +232,55 @@ std::optional<RepackRank> VecToMatDeviceRanking::Ordinary(VecToMatProtocol proto
   return RepackRank::Padded;
 }
 
-std::optional<RepackRank> VecToMatDeviceRanking::RegisterCast(VecToMatProtocol protocol, int64_t rows,
-                                                              int64_t cols, int64_t stores, int64_t epochs) {
+namespace {
+struct RegisterContrasts {
+  std::array<double, 4> ns;
+  double band;
+};
+
+std::optional<RegisterContrasts> EstimateRegisterContrasts(VecToMatProtocol protocol, int64_t rows,
+                                                           int64_t cols, int64_t stores, int64_t epochs) {
   if (protocol != VecToMatProtocol::MixedFifo || (epochs != 1 && epochs != 16 && epochs != 64))
     return std::nullopt;
   const bool measured_shape = ((cols == 64 || cols == 128) && rows >= 16 && rows <= 64 && rows % 16 == 0) ||
                               (rows == 32 && cols == 192);
   if (!measured_shape || stores != rows * cols / 64) return std::nullopt;
-  // 950PR, full BF16 cast, one mixed-FIFO reader. The frozen B-A fit
-  // estimates ns saved by padded repacking relative to plain repacking.
-  // First-handoff contrast was unresolved. Each later handoff contributes
-  // one store-count term whose rate depends on the number of NZ panels.
-  constexpr double kSavedNsPerStore = 0.8452473958333384;
-  constexpr double kSavedNsPerStorePanel = 0.14424845377604095;
-  constexpr double kFirstHandoffBandNs = 328.8447541783438;
-  constexpr double kIncrementalBandNs = 7.768229166666671;
-  const int64_t repeats = epochs - 1;
-  const int64_t panels = cols / 16;
-  const double saving = repeats * stores * (kSavedNsPerStore + panels * kSavedNsPerStorePanel);
-  const double band = kFirstHandoffBandNs + repeats * kIncrementalBandNs;
-  return saving > band ? RepackRank::Padded : RepackRank::Tie;
+  // 950PR BF16 mixed FIFO. Frozen full-dispatch contrasts use one first
+  // handoff plus epochs - 1 incremental handoffs, each with stores 64-lane writes.
+  const double repeats = epochs - 1;
+  const double panels = cols / 16;
+  return RegisterContrasts{
+      {0., stores * repeats * (-0.8452473958333349 - 0.14424845377604242 * panels),
+       stores * repeats * (-3.36483154296875 + 0.6261098225911462 * panels),
+       stores * (-2.4057812499999955 + repeats * (-4.703507486979168 + 0.6889099121093752 * panels))},
+      328.8447541783438 + repeats * 7.768229166666671};
+}
+}  // namespace
+
+std::optional<RepackRank> VecToMatDeviceRanking::RegisterCast(VecToMatProtocol protocol, int64_t rows,
+                                                              int64_t cols, int64_t stores, int64_t epochs) {
+  const auto fit = EstimateRegisterContrasts(protocol, rows, cols, stores, epochs);
+  if (!fit) return std::nullopt;
+  return -fit->ns[1] > fit->band ? RepackRank::Padded : RepackRank::Tie;
+}
+
+std::optional<VecToMatDeviceRanking::RegisterOrder> VecToMatDeviceRanking::RegisterCastOrder(
+    VecToMatProtocol protocol, int64_t rows, int64_t cols, int64_t stores, int64_t epochs) {
+  const auto fit = EstimateRegisterContrasts(protocol, rows, cols, stores, epochs);
+  if (!fit) return std::nullopt;
+  using Route = RegisterHandoff;
+  RegisterOrder order{Route::RepackPlain, Route::RepackPadded, Route::WritePlain, Route::WritePadded};
+  const auto time = [&](Route r) { return fit->ns[static_cast<size_t>(r)]; };
+  std::stable_sort(order.begin(), order.end(), [&](Route a, Route b) { return time(a) < time(b); });
+  // Keep the incumbent first within the measured uncertainty of the best
+  // remaining route. Pairwise approximate equality is not transitive.
+  for (auto begin = order.begin(); begin != order.end();) {
+    const double limit = time(*begin) + fit->band;
+    const auto end = std::find_if(begin, order.end(), [&](Route r) { return time(r) > limit; });
+    std::sort(begin, end);
+    begin = end;
+  }
+  return order;
 }
 
 const AscendLayoutSpec& GetAscend910LayoutSpec() {

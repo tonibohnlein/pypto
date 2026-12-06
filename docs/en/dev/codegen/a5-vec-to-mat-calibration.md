@@ -105,9 +105,11 @@ For a full-window load into Vec followed by one or four distinct Mat handoffs, t
 
 These are empirical rankings from the December 5 forced-route archive (SHA-256 `704e0ca1c6f6c64faa9192ebf4b13872805aa0ab14980c9965ac270f891e96c8`). For each finite trip count, take the median per arm in each of eight paired blocks, then the 95% Student-t interval on the log ratios. A winner must clear the same-binary control interval in both directions about parity. The fanout-four FIFO runs include a first-handoff advantage even where the incremental slope is tied. The rejected fanout-one FIFO slope is never interpolated.
 
-For a straight-line, fully active FP32-to-BF16 register cast followed by a reshape and one mixed-FIFO handoff, the 950PR measurements cover 16, 32, 48 and 64 rows at widths 64 and 128, plus 32×192. Each shape was tested at 1, 16 and 64 epochs. The frozen physical-device fit estimates the time saved by padded repacking over plain repacking in ns as `(epochs - 1) * stores * (0.84525 + 0.14425 * panels)`, with 64 lanes per store and 16 columns per panel. The training same-object band is `328.845 + (epochs - 1) * 7.768` ns. First use ties. The extended sweep at 64×64, 64×128 and 32×192 confirmed the padded route at 16 and 64 epochs. At 32×192 and 64 epochs the fit predicted a 15.58 µs saving across the sequence and the device measured 11.94 µs. The solver uses the direction of the difference. Direct plain and padded register writes were also timed using authored kernels. The compiler applies this contrast only to its two repack alternatives.
+For a straight-line, fully active FP32-to-BF16 register cast followed by a reshape and one mixed-FIFO handoff, the 950PR measurements cover 16, 32, 48 and 64 rows at widths 64 and 128, plus 32×192. Each shape was tested at 1, 16 and 64 epochs. The frozen physical-device fit estimates the time saved by padded repacking over plain repacking in ns as `(epochs - 1) * stores * (0.84525 + 0.14425 * panels)`, with 64 lanes per store and 16 columns per panel. The training same-object band is `328.845 + (epochs - 1) * 7.768` ns. First use ties. The extended sweep at 64×64, 64×128 and 32×192 confirmed the padded route at 16 and 64 epochs. At 32×192 and 64 epochs the fit predicted a 15.58 µs saving across the sequence and the device measured 11.94 µs. The solver uses the direction of the difference.
 
-The device model orders equivalent legal repack configurations, with plain first on a tie. For a measured four-reader group, the solver selects one common repack before checking UB capacity. Capacity repair can switch the whole group to plain NZ if the padded copy does not fit. Both retain their allocation requirements. These local contrasts add no absolute cycles to the global objective. The direct register-write routes, FP8, unmeasured fanouts and dynamic trip counts have no device price from this campaign.
+For an exclusive, fully overwritten destination the compiler also offers plain and RowPlusOne NZ register writes. It ranks all four implementations with the frozen physical-device contrasts from `inputs/refit.json` in archive `dc6667dbde9ae914ea76674c5a75ba0c2c1fa72b3579faad92046c11ffd781a4`. Routes within the same-object band of the fastest available estimate use the stable order plain repack, padded repack, direct plain, direct padded. A direct write uses one UB allocation from the producer through the handoff. Its block stride is the row count for plain NZ and the row count plus one for RowPlusOne. The latter reserves an additional 32 bytes per panel.
+
+The device model orders equivalent legal repack configurations, with plain first on a tie. For a measured four-reader group, the solver selects one common repack before checking UB capacity. Capacity repair can switch the whole group to plain NZ if the padded copy does not fit. Both retain their allocation requirements. These local contrasts add no absolute cycles to the global objective. FP8, unmeasured fanouts and dynamic trip counts have no device price from this campaign.
 
 ### Writing NZ in the vector producer
 
@@ -118,7 +120,7 @@ and one following Mat handoff. Each recognized register store starts on a
 the original UB allocation. A separate repack requires a second allocation
 and a conversion after the producer runs.
 
-The solver compares a direct producer's block-strided store and plain-NZ
+Outside the measured flat-cast family, the solver compares a direct producer's block-strided store and plain-NZ
 insert costs with the contiguous store, repack and insert costs of the
 ordinary alternatives. Store prices match the register lane count and the
 32-byte block stride. The existing relative calibration starts from
@@ -132,7 +134,7 @@ cost does not participate in route ranking.
 For a camodel comparison, start with the same BF16 register-cast program
 before AutoLayout. Run `auto_layout_solver force-vec-to-mat` with
 `register-nz`, `plain`, and `row-plus-one`, then run the production suffix
-and PTOAS for each arm. Compare completed task cycles in both protocols
+and PTOAS for each arm. The measured flat-cast FIFO family also accepts `register-row-plus-one`. Compare completed task cycles in both protocols
 with the same input, cast, Mat destination and Cube reader. Verify the full
 Mat payload and Cube output before using cycles. This comparison ranks the
 complete routes. Separate matched controls are required to fit store,

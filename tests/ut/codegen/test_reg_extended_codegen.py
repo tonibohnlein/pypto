@@ -874,6 +874,140 @@ def kernel(a: pl.Tensor[[64,64],pl.FP32], b: pl.Tensor[[64,64],pl.BF16],
     assert ("fractal_nz_row_plus_one" in emitted) == expect_padding
 
 
+def _register_fifo_input(cols, *, second_reader=False):
+    stores = []
+    for offset in range(0, 32 * cols, 64):
+        stores.extend(
+            [
+                f"v = pl.reg.load(flat, {offset}, lanes=64)",
+                'w = pl.reg.convert(v, dtype=pl.BF16, rounding="R", saturate=False)',
+                f"y = pl.reg.store(y, {offset}, w, mask)",
+            ]
+        )
+    body = "\n            ".join(stores)
+    side_param = f", side: pl.Out[pl.Tensor[[32,{cols}],pl.BF16]]" if second_reader else ""
+    observe_nd = "pl.store(nd, [0,0], side)" if second_reader else ""
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.InCore)
+def kernel(a: pl.Tensor[[2,32,{cols}],pl.FP32], b: pl.Tensor[[{cols},64],pl.BF16],
+           out: pl.Out[pl.Tensor[[32,64],pl.FP32]]{side_param}) -> pl.Tensor[[32,64],pl.FP32]:
+    for e in pl.range(64):
+        x = pl.tile.load(a, [e%2,0,0], [1,32,{cols}], [1,32,{cols}], target_memory=pl.Mem.Vec)
+        flat = pl.reshape(x, [{32 * cols}])
+        y = pl.tile.full([{32 * cols}], pl.BF16, 0)
+        with pl.reg_scope():
+            mask = pl.reg.full_mask(lanes=64)
+            {body}
+        nd = pl.reshape(y, [32,{cols}])
+        {observe_nd}
+        rhs = pl.load(b, [0,0], [{cols},64], target_memory=pl.Mem.Mat)
+        mat = pl.tile.move(nd, target_memory=pl.Mem.Mat)
+        out = pl.store(pl.matmul(mat, rhs), [0,0], out)
+    return out
+""")
+    assert isinstance(function, ir.Function)
+    return ir.Program([function], "RegisterFifo", SPAN)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("cols", "route", "pitch", "repack"),
+    [
+        (64, "plain", 1, True),
+        (64, "row-plus-one", 1, True),
+        (64, "register-nz", 32, False),
+        (64, "register-row-plus-one", 33, False),
+        (64, None, 33, False),
+        (128, "register-row-plus-one", 33, False),
+        (128, None, 1, True),
+    ],
+)
+def test_measured_register_fifo_routes(cols, route, pitch, repack, direct_nz_probe):
+    # One source program for all four routes, including the ordinary unforced compiler.
+    solver, directory = direct_nz_probe
+    with passes.PassContext(
+        [],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
+    ):
+        program = _register_fifo_input(cols)
+        for step in PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes:
+            if route and step.get_name() == "AutoLayout":
+                before, after = directory / "before.msgpack", directory / "after.msgpack"
+                ir.serialize_to_file(program, str(before))
+                subprocess.run(
+                    [str(solver), "force-vec-to-mat", str(before), str(after), "mixed-fifo", route],
+                    check=True,
+                    timeout=120,
+                )
+                selected = ir.deserialize_from_file(str(after))
+                assert isinstance(selected, ir.Program)
+                program = selected
+            else:
+                program = step(program)
+    vf = next(f for f in program.functions.values() if f.func_type == pl.FunctionType.VF)
+    endpoints = [
+        f for f in program.functions.values() if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC)
+    ]
+    bundle = codegen.PTOCodegen().generate_bundle(
+        ir.Program([*endpoints, vf], "RegisterFifo", SPAN), emit_tile_addr=True, emit_source_loc=False
+    )
+    (push,) = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line]
+    assert "pto.tpop_from_aiv" in bundle.caller_source
+    assert ("compact=2" in push) == (route in ("row-plus-one", "register-row-plus-one", None))
+    repacks = re.findall(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", bundle.caller_source)
+    assert len(repacks) == int(repack)
+    assert len(bundle.helpers) == 1
+    vpto = _compile_native_register_source(bundle.helpers[0].source, directory)
+    if not repack:
+        assert vpto.lower().count("pto.vsstb ") == 32 * cols // 64
+        # Reconstruct every element address from the final stores and compare
+        # against the NZ panel mapping, including the untouched padding rows.
+        register_ir = python_print(vf)
+        stores = re.findall(r"pl\.reg\.store\([^,]+, (\d+),[^\n]+block_stride=(\d+)", register_ir)
+        assert len(stores) == 32 * cols // 64
+        for store, (base, stride) in enumerate(stores):
+            assert int(stride) == pitch
+            for lane in range(64):
+                row, col = divmod(store * 64 + lane, cols)
+                address = int(base) + (lane // 16) * int(stride) * 16 + lane % 16
+                assert address == ((col // 16) * pitch + row) * 16 + col % 16
+    pto, cpp = directory / "caller.pto", directory / "caller.cpp"
+    pto.write_text(bundle.caller_source)
+    ptoas = find_ptoas_binary()
+    assert ptoas is not None
+    subprocess.run(
+        [ptoas, str(pto), "--pto-arch=a5", "--pto-level=level3", "-o", str(cpp)],
+        check=True,
+        timeout=120,
+    )
+
+
+def test_direct_register_fifo_preserves_other_reader(direct_nz_probe):
+    solver, directory = direct_nz_probe
+    with passes.PassContext(
+        [],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
+    ):
+        program = _register_fifo_input(64, second_reader=True)
+        for step in PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes:
+            if step.get_name() == "AutoLayout":
+                break
+            program = step(program)
+        before, after = directory / "before.msgpack", directory / "after.msgpack"
+        ir.serialize_to_file(program, str(before))
+        result = subprocess.run(
+            [str(solver), "force-vec-to-mat", str(before), str(after), "mixed-fifo", "register-row-plus-one"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "unavailable" in result.stderr
+        assert not after.exists()
+
+
 def _nz_register_producer_program(
     strategy,
     extra_use,

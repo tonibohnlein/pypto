@@ -726,6 +726,7 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
     }
     std::map<std::pair<std::string, LayoutSpec>, size_t> copy_by_demand;
     std::vector<VecCopy> copies;
+    std::vector<size_t> padded_producers;
     auto original = region.original_bytes;
     if (has_handoff) ReleaseRepackedSources(instance, assignment, region, produced, original);
     for (size_t i = 0; i < region.operation_positions.size(); ++i) {
@@ -800,6 +801,7 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
           }
         }
       }
+      if (cfg.register_padding_begin) padded_producers.push_back(i);
       const uint64_t operation_bytes = local_destinations + local_scratch;
       if (operation_bytes != 0) {
         if (!FitsVecCapacity(original[position], region.capacity, operation_bytes)) {
@@ -810,10 +812,26 @@ VecCapacityConflicts FindVecCapacityConflicts(const LayoutProblemInstance& insta
         original[position] += static_cast<int64_t>(operation_bytes);
       }
     }
+    if (copies.empty() && padded_producers.empty()) continue;
+    VecPressure pressure(original);
+    for (size_t i : padded_producers) {
+      const auto& op = instance.operations[region.first_operation + i];
+      const auto& cfg = assignment.op_configs.at(op.op_id);
+      const auto& value = instance.values.at(op.inputs.at(*cfg.vec_to_mat_source));
+      const size_t first = *cfg.register_padding_begin;
+      const size_t last = region.EffectiveLastUse(first, region.operation_positions[i]);
+      if (first > last || last >= original.size())
+        throw pypto::ValueError("Direct register allocation has an invalid lifetime");
+      const int64_t bytes = value.PhysicalVecByteSize(LayoutSpec::FractalNZRowPlusOne()) - value.ByteSize();
+      if (!FitsVecCapacity(pressure.Peak(first, last), region.capacity, bytes)) {
+        conflicts.issues.push_back("Vec capacity exceeded by register panel padding at '" + op.op_id + "'");
+        conflicts.operation_configs.emplace_back(region.first_operation + i, cfg);
+      }
+      pressure.Add(first, last, bytes);
+    }
     if (copies.empty()) continue;
     std::stable_sort(copies.begin(), copies.end(),
                      [](const VecCopy& a, const VecCopy& b) { return a.first < b.first; });
-    VecPressure pressure(original);
     size_t insertion = copies.front().first;
     uint64_t insertion_scratch = 0;
     for (const auto& copy : copies) {

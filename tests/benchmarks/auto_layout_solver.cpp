@@ -87,7 +87,7 @@ class CheckForcedHandoffs : public ir::IRVisitor {
 int ForceVecToMat(int argc, char** argv) {
   if (argc != 6) {
     std::cerr << "Usage: auto_layout_solver force-vec-to-mat <input.msgpack> <output.msgpack> "
-                 "<aiv-insert|mixed-fifo> <direct|plain|row-plus-one|register-nz>\n";
+                 "<aiv-insert|mixed-fifo> <direct|plain|row-plus-one|register-nz|register-row-plus-one>\n";
     return 2;
   }
   try {
@@ -103,7 +103,7 @@ int ForceVecToMat(int argc, char** argv) {
       layout = al::LayoutSpec::RowMajorFlat();
     } else if (route == "plain" || route == "register-nz") {
       layout = al::LayoutSpec::FractalNZ();
-    } else if (route == "row-plus-one") {
+    } else if (route == "row-plus-one" || route == "register-row-plus-one") {
       layout = al::LayoutSpec::FractalNZRowPlusOne();
     } else {
       throw pypto::ValueError("Unknown Vec-to-Mat route: " + route);
@@ -114,7 +114,7 @@ int ForceVecToMat(int argc, char** argv) {
     CheckForcedHandoffs(protocol, layout).Check(program, /*before_writeback=*/true);
     pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend950);
     al::LayoutCostModel model;
-    model.vec_to_mat_force = {protocol, layout, route == "register-nz"};
+    model.vec_to_mat_force = {protocol, layout, route == "register-nz" || route == "register-row-plus-one"};
     al::LayoutWritebackBindings bindings;
     const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
     const auto result = al::SolveAutoLayout(instance);

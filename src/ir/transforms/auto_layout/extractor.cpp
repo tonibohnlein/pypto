@@ -3406,6 +3406,18 @@ class PostInferInstanceExtractor {
     // Match the number of full destinations and the source definition domain.
     // Already-packed sources and conversions hoisted out of loops have different costs.
     std::optional<backend::RepackRank> device_rank;
+    std::optional<backend::VecToMatDeviceRanking::RegisterOrder> register_order;
+    if (register_plan && register_plan->reshaped) {
+      const auto cast = register_cast_stores_.find(source_var.get());
+      if (cast != register_cast_stores_.end() && !costs && !model_.vec_to_mat_override &&
+          value.shape == output.shape && tile_reads_[source_var.get()] == 1 &&
+          register_allocation_positions_.count(register_plan->allocation.get()) &&
+          vec_definition_domains_.at(value.name) == vec_execution_domain_) {
+        register_order = backend::VecToMatDeviceRanking::RegisterCastOrder(
+            protocol, value.shape[0], value.shape[1], cast->second, handoff_epochs_);
+      }
+      if (!register_order) register_plan.reset();
+    }
     std::optional<backend::VecToMatSingleUseModel::RouteCosts> whole_route;
     if (!costs && !force && !model_.vec_to_mat_override &&
         value.current_layout == LayoutSpec::RowMajorFlat() && value.shape.size() == 2 &&
@@ -3485,7 +3497,29 @@ class PostInferInstanceExtractor {
     };
 
     const bool force_register = force && force->register_producer;
-    if (register_plan && (!force || force_register)) {
+    if (register_order) {
+      using Handoff = backend::RegisterHandoff;
+      for (const auto route : *register_order) {
+        const bool direct = route == Handoff::WritePlain || route == Handoff::WritePadded;
+        const bool with_padding = route == Handoff::WritePadded || route == Handoff::RepackPadded;
+        const auto& physical = with_padding ? padded : plain;
+        if (force && (force_register != direct || force->source != physical)) continue;
+        if (direct) {
+          append(value.current_layout, 0.0, true);
+          if (with_padding) {
+            op.configs.back().register_padding_begin =
+                register_allocation_positions_.at(register_plan->allocation.get());
+          }
+        } else {
+          value.allows_vec_to_mat_repack = true;
+          if (model_.SupportsVecTileConversion(value, value.current_layout, physical)) append(physical, 0.0);
+        }
+      }
+      CHECK_SPAN(!op.configs.empty(), call->span_) << "Requested register handoff is unavailable";
+      if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
+      return true;
+    }
+    if (register_plan && (!force || (force_register && force->source == plain))) {
       const bool priced = register_costs && !incumbent_unpriced;
       const double cost = priced ? *costs->plain_nz_insert + register_costs->second : 0.0;
       append(value.current_layout, cost, true);
@@ -4209,6 +4243,9 @@ class PostInferInstanceExtractor {
       scalar_defs_[op->var_.get()] = op->value_;
     }
     if (auto rhs = As<Call>(op->value_)) {
+      if (register_producers_ && !register_producers_->empty() &&
+          (IsOp(rhs, "tile.create") || IsOp(rhs, "tile.full")))
+        register_allocation_positions_.emplace(op->var_.get(), vec_position_ + 1);
       RecordImplicitVecScratch(rhs, vec_position_ + 1);
       RecordVecAccesses(rhs);
       if (const auto helper = ResolveVFCall(rhs, program_)) {
@@ -4626,6 +4663,7 @@ class PostInferInstanceExtractor {
   std::unordered_map<std::string, size_t> vec_definitions_;
   std::unordered_map<std::string, size_t> vec_other_uses_;
   std::vector<std::pair<size_t, int64_t>> implicit_vec_scratch_;
+  std::unordered_map<const Var*, size_t> register_allocation_positions_;
   size_t vec_position_ = 0;
   std::unordered_map<const Var*, ExprPtr> scalar_defs_;
   std::unordered_set<const Var*> vec_tmp_vars_;

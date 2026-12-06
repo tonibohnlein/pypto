@@ -182,10 +182,12 @@ struct OperatorConfig {
 
   // Input slot whose selected representation must reach the native handoff.
   std::optional<size_t> vec_to_mat_source = std::nullopt;
-  // The private allocation and the sole producer become plain NZ together.
-  // The logical source slot still refers to the same allocation and bytes,
-  // so this alternative has no standalone Vec conversion or scratch.
+  // The sole register producer writes the selected NZ representation directly
+  // into its private backing. No standalone Vec conversion is materialized.
   bool vec_to_mat_register_producer = false;
+  // For a direct padded write, the allocation grows from its definition
+  // through the sole handoff. The start is an event in the Vec memory region.
+  std::optional<size_t> register_padding_begin = std::nullopt;
   // Available only during capacity recovery. Its cost is unknown.
   bool vec_to_mat_unpriced_fallback = false;
 

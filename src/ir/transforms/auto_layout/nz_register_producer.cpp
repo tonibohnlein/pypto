@@ -24,6 +24,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 
@@ -263,6 +264,111 @@ int64_t CountMeasuredRegisterCastStores(const FunctionPtr& vf) {
   return offset / 64;
 }
 
+namespace {
+// OutlineRegScope returns the updated 1-D Vec tile. Only collapse its reshape
+// into the allocation when all elements are overwritten and all three SSA
+// values (allocation, returned tile and reshape) have exactly one use.
+class FlatCastHandoffs : public IRVisitor {
+ public:
+  FlatCastHandoffs(const ProgramPtr& program, const backend::AscendLayoutSpec& target, const References& refs,
+                   NzRegisterProducerPlans& plans)
+      : program_(program), target_(target), refs_(refs), plans_(plans) {}
+
+ private:
+  void VisitStmt_(const SeqStmtsPtr& seq) override {
+    // Follow SSA definitions within this block. Independent instructions
+    // between the VF, its shape view and the push preserve this proof.
+    std::unordered_map<const Var*, CallPtr> definitions;
+    const auto definition = [&](const VarPtr& var) -> CallPtr {
+      const auto it = definitions.find(var.get());
+      return it == definitions.end() ? nullptr : it->second;
+    };
+    for (const auto& statement : seq->stmts_) {
+      const auto assigned = As<AssignStmt>(statement);
+      if (!assigned) continue;
+      const auto handoff = As<Call>(assigned->value_);
+      if (!handoff) continue;
+      definitions.emplace(assigned->var_.get(), handoff);
+      if (!IsOp(handoff, "tile.move") || handoff->args_.empty()) continue;
+      const auto reshaped = AsVarLike(handoff->args_[0]);
+      const auto view = definition(reshaped);
+      if (!IsOp(view, "tile.reshape") || view->args_.empty() || refs_.reads.at(reshaped.get()) != 1) continue;
+      const auto returned = AsVarLike(view->args_[0]);
+      const auto call = definition(returned);
+      if (!call || !As<GlobalVar>(call->op_) || call->args_.size() != 2 ||
+          refs_.reads.at(returned.get()) != 1)
+        continue;
+      const auto allocation = AsVarLike(call->args_[1]);
+      const auto create = definition(allocation);
+      if ((!IsOp(create, "tile.create") && !IsOp(create, "tile.full")) ||
+          refs_.reads.at(allocation.get()) != 1)
+        continue;
+      const auto vf = ResolveVFCall(call, program_);
+      if (!vf || refs_.callees.at(vf->name_) != 1) continue;
+      const int64_t stores = CountMeasuredRegisterCastStores(vf);
+      if (!stores) continue;
+      const auto flat = As<TileType>(allocation->GetType());
+      if (!flat || flat->memref_ || flat->dtype_ != DataType::BF16 ||
+          flat->GetMemorySpace() != MemorySpace::Vec || flat->shape_.size() != 1 ||
+          !IsConstValue(flat->shape_[0], stores * 64))
+        continue;
+      const auto flat_view = tile_view_semantics::GetEffectiveTileView(*flat);
+      if (flat_view.start_offset || flat_view.compact != CompactMode::null ||
+          flat_view.blayout != TileLayout::row_major || flat_view.slayout != TileLayout::none_box ||
+          (!flat_view.stride.empty() &&
+           (flat_view.stride.size() != 1 || !IsConstValue(flat_view.stride[0], 1))) ||
+          !tile_view_semantics::ShapeExprListsEquivalent(flat_view.valid_shape, flat->shape_))
+        continue;
+      const auto boxed = PlainNzDestination(reshaped, reshaped, handoff, false, target_);
+      if (!boxed) continue;
+      const auto rows = As<ConstInt>(boxed->shape_[0])->value_;
+      const auto cols = As<ConstInt>(boxed->shape_[1])->value_;
+      if (rows >= INT16_MAX || cols <= 0 || cols % 64 || (stores * 64) % cols || (stores * 64) / cols != rows)
+        continue;
+      auto panel_view = *boxed->tile_view_;
+      panel_view.compact = CompactMode::row_plus_one;
+      const auto padded = std::make_shared<TileType>(boxed->shape_, boxed->dtype_, std::nullopt, panel_view,
+                                                     MemorySpace::Vec);
+      const auto mat = As<TileType>(handoff->GetType());
+      if (backend::ClassifyVecToMatFifoHandoff(target_, *padded, *mat) != backend::VecToMatHandoff::DirectNZ)
+        continue;
+      plans_.emplace(
+          handoff.get(),
+          std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
+              allocation, boxed, vf, {{64, static_cast<double>(stores)}}, true, returned, reshaped, padded}));
+    }
+    IRVisitor::VisitStmt_(seq);
+  }
+
+  const ProgramPtr& program_;
+  const backend::AscendLayoutSpec& target_;
+  const References& refs_;
+  NzRegisterProducerPlans& plans_;
+};
+}  // namespace
+
+FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded) {
+  if (!plan.returned) return plan.nz_producer;
+  const auto& type = padded ? plan.padded_type : plan.nz_type;
+  const auto pitch = As<ConstInt>(type->shape_[0])->value_ + static_cast<int>(padded);
+  const auto cols = As<ConstInt>(type->shape_[1])->value_;
+  const auto& vf = plan.nz_producer;
+  Retype rewrite(type, pitch);
+  rewrite.Bind(vf->params_[1]);
+  const auto scope = As<RegScopeStmt>(As<SeqStmts>(vf->body_)->stmts_.front());
+  for (const auto& statement : As<SeqStmts>(scope->body_)->stmts_) {
+    const auto call = StmtCall(statement);
+    if (!IsOp(call, "reg.store")) continue;
+    const auto offset = As<ConstInt>(call->args_[1])->value_;
+    rewrite.Bind(As<AssignStmt>(statement)->var_);
+    rewrite.calls.emplace(call.get(),
+                          MakeIndexConst((offset % cols) * pitch + offset / cols * 16, call->span_));
+  }
+  auto helper = MutableCopy(rewrite.VisitFunction(vf));
+  helper->return_types_ = {type};
+  return helper;
+}
+
 NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
                                                 const backend::AscendLayoutSpec& target) {
   NzRegisterProducerPlans result;
@@ -281,6 +387,9 @@ NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
     References local;
     local.VisitStmt(seq);
     if (local.manual_sync || local.callees.empty()) continue;
+    if (!explicit_insert && target.has_device_repack_ranking) {
+      FlatCastHandoffs(program, target, refs, result).VisitStmt(seq);
+    }
     std::unordered_set<const Var*> creates;
     for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
       const auto& stmt = seq->stmts_[i];

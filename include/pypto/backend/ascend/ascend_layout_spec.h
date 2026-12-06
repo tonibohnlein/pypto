@@ -12,6 +12,7 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_LAYOUT_SPEC_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_LAYOUT_SPEC_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -112,7 +113,13 @@ struct VecToMatSingleUseModel {
 /// Padded versus plain NZ for one full-window handoff group on physical 950PR.
 enum class RepackRank { Plain, Padded, Tie };
 
+// Hardware time relative to writing a flat tile and repacking to plain NZ.
+enum class RegisterHandoff { RepackPlain, RepackPadded, WritePlain, WritePadded };
 struct VecToMatDeviceRanking {
+  using RegisterOrder = std::array<RegisterHandoff, 4>;
+  [[nodiscard]] static std::optional<RegisterOrder> RegisterCastOrder(VecToMatProtocol protocol, int64_t rows,
+                                                                      int64_t cols, int64_t stores,
+                                                                      int64_t epochs);
   [[nodiscard]] static std::optional<RepackRank> Ordinary(VecToMatProtocol protocol, DataType dtype,
                                                           int64_t rows, int64_t cols, size_t fanout,
                                                           int64_t epochs);

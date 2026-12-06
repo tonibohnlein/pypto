@@ -1134,6 +1134,41 @@ void TestVecToMatFanoutAndPhysicalFootprint() {
           "After the repack, the original source dies and a later tile can reuse its bytes");
 }
 
+void TestDirectRegisterPaddingLifetime() {
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto nz = al::LayoutSpec::FractalNZ();
+  al::LayoutProblemInstance instance;
+  instance.cost_model.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
+  auto src = MakeValue("cast", std::nullopt, MemorySpace::Vec, false, false, {row});
+  src.shape = {32, 64};
+  src.dtype = DataType::BF16;
+  instance.AddValue(src);
+  instance.AddValue(MakeValue("mat", "push", MemorySpace::Mat, false, false, {nz}));
+  auto push = MakeOp("push", {"cast"}, "mat", {{{row}, nz, 0}, {{row}, nz, 0}}, 1, "tile.move");
+  for (auto& cfg : push.configs) {
+    cfg.vec_to_mat_register_producer = true;
+    cfg.vec_to_mat_source = 0;
+  }
+  push.configs.front().register_padding_begin = 1;
+  instance.operations.push_back(push);
+  al::VecMemoryRegion region{};
+  region.operation_positions = {4};
+  region.original_bytes = {8192, 4096, 8064, 4096, 4096};
+  region.capacity = 8192;
+  instance.vec_memory_regions.push_back(region);
+  al::LayoutAssignment selected;
+  selected.op_configs.emplace("push", push.configs.front());
+  Require(al::CheckVecConversionCapacity(instance, selected).empty(),
+          "Four padding rows fit exactly through the producer and FIFO");
+  ++instance.vec_memory_regions.front().original_bytes[2];
+  Require(!al::CheckVecConversionCapacity(instance, selected).empty(),
+          "Overlapping scratch at the producer must invalidate padded NZ even when the FIFO has room");
+  auto repaired = al::SolveAutoLayout(instance, selected);
+  Require(repaired.writeback_issues.empty() &&
+              !repaired.Assignment().op_configs.at("push").register_padding_begin,
+          "Capacity repair must select a feasible direct register route");
+}
+
 void TestCapacityRepairOfExplicitTranspose() {
   const auto row = al::LayoutSpec::RowMajorFlat();
   const auto col = al::LayoutSpec::ColMajorFlat();
@@ -1877,6 +1912,7 @@ int main() {
     TestSeedComparesPositiveSingleAndFanoutGains();
     TestFMRestartsAtLateFanout();
     TestFMPolishesRetainedPrefix();
+    TestDirectRegisterPaddingLifetime();
     TestCapacityRepairOfExplicitTranspose();
     TestVecToMatFanoutAndPhysicalFootprint();
     TestUphillFanoutMovesAndRollsBackAtomically();
