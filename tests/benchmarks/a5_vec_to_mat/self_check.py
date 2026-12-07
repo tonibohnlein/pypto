@@ -12,16 +12,39 @@ import math
 import struct
 import tarfile
 import time
+from argparse import Namespace
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from compiler_witness import inspect_pto, outputs
 from evidence_archive import verify as verify_archive
 from evidence_archive import write as write_archive
 from oracle import make_buffers
 from ranking import assess, freeze, nonnegative_fit, repack_features, score
-from sweep import DTYPES, HOLDOUT, TRAIN, cases, check_launch, legal, parse_cycles, symbol_body
+from sweep import DTYPES, HOLDOUT, TRAIN, Campaign, cases, check_launch, legal, parse_cycles, symbol_body
+
+
+def check_gate_only() -> None:
+    args = Namespace(out=Path("."), gate_only=True, budget_minutes=2, package_minutes=1)
+    for failure in (None, "gate", "negative", "fifo_wrap", "timeout"):
+        campaign = Campaign(args)
+        if failure == "timeout":
+            campaign.deadline = campaign.started
+
+        def launch(phase, *args, corrupt_golden=False, **kwargs):
+            status = "expected_failure" if corrupt_golden else "verified"
+            return {"status": "unverified" if phase == failure else status}
+
+        with patch.object(campaign, "preflight"), patch.object(campaign, "launch", side_effect=launch):
+            try:
+                campaign.execute()
+            except RuntimeError as error:
+                assert failure is not None and "Gate incomplete" in str(error)
+            else:
+                assert failure is None and campaign.stages["gate"] == "verified"
+                assert len(campaign.gated) == 20
 
 
 def check_oracle() -> None:
@@ -286,6 +309,7 @@ def check_archive() -> None:
 
 
 if __name__ == "__main__":
+    check_gate_only()
     check_oracle()
     check_ranking()
     check_cycles_and_disassembly()

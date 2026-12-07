@@ -227,7 +227,15 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
                op->span_)
         << diagnostic << "a compile-time valid column count and column offset that are each a multiple of "
         << block_cols << ", spanning at most " << kMaxA5NZInsertPanels << " NZ panels per transfer";
-    codegen.RequireNZInsertSourceAlignment(src, op->span_, block_cols);
+    const auto parent_cols = ir::As<ir::ConstInt>(target_tile_type->shape_[1]);
+    const auto source_cols = ir::As<ir::ConstInt>(source_tile_type->shape_[1]);
+    std::optional<int64_t> max_cols;
+    if (parent_cols && source_cols) {
+      CHECK_SPAN(col_offset->value_ >= 0 && col_offset->value_ <= parent_cols->value_, op->span_)
+          << diagnostic << "a column offset inside the Mat window";
+      max_cols = std::min(source_cols->value_, parent_cols->value_ - col_offset->value_);
+    }
+    codegen.RequireNZInsertSourceAlignment(src, op->span_, block_cols, max_cols);
   }
   if (native_handoff && (!a5_nz_mat_insert || source_view.compact == ir::CompactMode::row_plus_one)) {
     const auto handoff =
@@ -266,7 +274,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
       INTERNAL_CHECK_SPAN(parent_cols && offset_cols && source_cols, op->span_)
           << "Internal error: native NZ insertion must have a static column window";
       codegen.RequireNZInsertSourceAlignment(
-          src, std::min(source_cols->value_, parent_cols->value_ - offset_cols->value_), op->span_);
+          src, op->span_, 16, std::min(source_cols->value_, parent_cols->value_ - offset_cols->value_));
     }
   }
 

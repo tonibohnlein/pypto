@@ -31,7 +31,7 @@ from pypto._target import (
 from pypto.backend import BackendType
 from pypto.backend._ptoas_fp4 import uses_mx_cube
 from pypto.backend._sync_strategy import validate_sync_strategy
-from pypto.backend.driver import PartialCodegenError, get_compile_driver
+from pypto.backend.driver import BackendCompileDriver, PartialCodegenError, get_compile_driver
 from pypto.compile_profiling import CompileProfiler, get_active_profiler
 from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import ir as _ir_core
@@ -181,6 +181,7 @@ class _CompilationResult(NamedTuple):
     return_aliases: tuple[int, ...] | None
     runtime_name: str
     distributed_input_layouts: "dict[int, DistributedInputLayout]"
+    driver: BackendCompileDriver
     comm_context_bindings: tuple[tuple[int, int], ...] | None = None
 
 
@@ -627,8 +628,7 @@ def compile(  # noqa: PLR0913
             _input_layout_world_size=host_world_size if result.distributed_input_layouts else None,
         )
 
-    driver = get_compile_driver(_backend_core.get_backend_instance(result.backend_type))
-    names = sorted(driver.multi_chip_orch_names(lowered_program))
+    names = sorted(result.driver.multi_chip_orch_names(lowered_program))
     if names:
         children: dict[str, CompiledArtifact] = {}
         for name in names:
@@ -917,6 +917,7 @@ def _compile_to_files(  # noqa: PLR0913
         aliases,
         runtime_implementation_name(effective_runtime, platform),
         distributed_layouts,
+        driver,
         comm_context_bindings,
     )
 

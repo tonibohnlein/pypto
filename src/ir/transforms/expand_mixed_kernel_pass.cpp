@@ -28,7 +28,6 @@
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -116,7 +115,9 @@ class SplitRegionFinder : public IRVisitor {
 // handle during expansion. Explicit AIV kernels already have both handles.
 class NativeVecToMatTransferValidator : public IRVisitor {
  public:
-  explicit NativeVecToMatTransferValidator(const backend::AscendLayoutSpec* layout) : layout_(layout) {}
+  explicit NativeVecToMatTransferValidator(const backend::Backend* target)
+      : layout_(target ? target->GetExtension<backend::AscendLayoutSpec>() : nullptr),
+        cross_core_(target ? target->GetExtension<backend::AscendCrossCoreSpec>() : nullptr) {}
 
  protected:
   void VisitExpr_(const CallPtr& call) override {
@@ -127,12 +128,8 @@ class NativeVecToMatTransferValidator : public IRVisitor {
       auto source = As<TileType>(call->args_[insert ? 1 : 0]->GetType());
       if (source && target && source->GetMemorySpace() == MemorySpace::Vec &&
           target->GetMemorySpace() == MemorySpace::Mat) {
-        const auto* spec = insert && backend::BackendConfig::IsConfigured()
-                               ? PassContext::CurrentBackend()->GetExtension<backend::AscendCrossCoreSpec>()
-                               : nullptr;
-        const bool nz_insert =
-            spec &&
-            spec->RequiresAIVNZMatInsert(source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
+        const bool nz_insert = insert && cross_core_ &&
+                               cross_core_->RequiresAIVNZMatInsert(source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
         const bool layout_handoff = layout_ && insert && backend::IsNativeVecToMatHandoff(*layout_, *source, *target);
         CHECK_SPAN(!source->dtype_.IsPackedFp4() && (!(nz_insert || layout_handoff) || call->HasAttr(resident_mat::kReservation)),
                    call->span_)
@@ -147,6 +144,7 @@ class NativeVecToMatTransferValidator : public IRVisitor {
 
  private:
   const backend::AscendLayoutSpec* layout_;
+  const backend::AscendCrossCoreSpec* cross_core_;
 };
 
 // Shallow-copy only the statement receiving an erased wrapper's comments.
@@ -3342,8 +3340,7 @@ Pass ExpandMixedKernel() {
     std::unordered_map<std::string, RewriteInfo> rewrite_map;
     std::vector<FunctionPtr> new_functions;
     const auto* target = PassContext::Current()->TryGetBackend();
-    NativeVecToMatTransferValidator native_transfer_validator(
-        target ? target->GetExtension<backend::AscendLayoutSpec>() : nullptr);
+    NativeVecToMatTransferValidator native_transfer_validator(target);
 
     for (const auto& [gvar, original_func] : program->functions_) {
       auto func = original_func;

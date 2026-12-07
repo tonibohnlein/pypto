@@ -115,4 +115,32 @@ AutoLayout 可考虑让已提取的 BF16 向量函数直接写普通 NZ。编译
 使用周期数据前检查完整的 Mat 数据与 Cube 输出。该对比给出完整路径的排名。
 拟合写入、重排和插入的分项代价需要单独设计配对对照。
 
+## 直接生成 NZ 的首个生产验收用例
+
+使用 pypto-lib 的 DeepSeek V4 Flash MTP 预填充入口 `prefill_fwd.l3_prefill_fwd`，参考版本为 `77d40edbc69c5d20232ec5f0c590e5fb41a4e16f`。`prefill_sparse_attn.py` 中的混合核 `native_hca_raw_qk_pv` 计算带掩码的 FP32 概率。行求和读取 FP32 tile，PV 读取以 `rint` 舍入的 32×128 BF16 转换结果。
+
+使用 `Ascend950`、两个逻辑 rank、固定外部布局及 `OptimizationStrategy.AutoLayoutIntermediates` 编译该入口并运行 PTOAS。检查 `next_levels/_prefill_request/ptoas/native_hca_raw_qk_pv.pto` 及其生成的 AIV 和 AIC 源码。
+
+```bash
+PYTHONPATH="$PYPTO_LIB_ROOT/models/deepseek_v4_flash_mtp:$PYPTO_LIB_ROOT:${PYTHONPATH:-}" python - <<'PYTHON'
+from pypto import backend, ir
+from pypto._target import ExecutionMode
+
+backend.set_backend_type(backend.BackendType.Ascend950)
+from prefill_fwd import l3_prefill_fwd
+
+ir.compile(l3_prefill_fwd.specialize(), output_dir="build/mtp-prefill-a5",
+           backend_type=backend.BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD,
+           strategy=ir.OptimizationStrategy.AutoLayoutIntermediates,
+           distributed_config=ir.DistributedConfig(device_ids=[0, 1]), dump_passes=False)
+PYTHON
+```
+
+1. 确认行求和与 BF16 转换读取同一个 FP32 输入，保留掩码、舍入模式和 FP32 行求和。
+2. 跟踪转换结果，直到 Vec 到 Cube 的 FIFO push，以及向 PV 左操作数供数的 Mat pop。基线先写入平面 BF16 tile，再将其重排到第二个 NZ tile 并推送。仅见带填充的 push 也可能是这条基线路径。
+3. 直接生成路径的验收条件为：生产者按所选 NZ 描述符的面板间距写入 FIFO 源缓冲区，且该边上的平面到 NZ 搬移消失。32 行时，普通 NZ 和 RowPlusOne 的面板间距分别为 32 和 33 个 32 字节块。若使用寄存器写入，还须检查抽取的辅助函数。
+4. 设备验收在相同输入下，用独立参考实现比较带掩码的行求和与 PV 输出。分别记录生成代码、数值结果和配对核延迟。强制路由仅用于验证可行性。
+
+上述 pypto-lib 版本在未强制路由时生成的 `TROWSUM` 与 `TCVT` 读取同一 FP32 tile。随后 `TMOV` 将结果重排到 RowPlusOne 缓冲区，再执行 `TPUSH`。此序列是该核的独立重排基线。
+
 [FP8 向量到 Cube 的交接](a5-fp8-vec-to-cube-layout-design.md)

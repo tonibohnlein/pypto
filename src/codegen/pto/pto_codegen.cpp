@@ -2036,42 +2036,27 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   ValidateFixpipeWritebackShapes();
   ValidateFixpipeInsertShapes();
 
-  // A later textual update may execute before an insertion on a loop backedge.
-  // Check every potentially nonempty update to the consumed descriptor. An
-  // aligned write in another branch must not erase an unsafe possibility.
-  for (const auto& node : fs_.shape_nodes) {
-    const auto insert = fs_.nz_insert_alignments.find(node.descriptor);
-    if (insert == fs_.nz_insert_alignments.end()) continue;
-    const auto& [column_block, span] = insert->second;
-    CHECK_SPAN(backend::IsValidA5NZInsertWindow(node.shape, column_block), span)
-        << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update for a potentially "
-           "nonempty source window (including updates through aliases) to be a compile-time multiple of "
-        << column_block << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
-  }
-  // Conservatively require every update to a consumed descriptor to be aligned;
-  // an aligned write in another branch must not erase an unsafe possibility.
-  for (const auto& [source, max_cols, span] : fs_.nz_insert_sources) {
-    const auto updates = fs_.tile_valid_shape_updates.find(source);
-    CHECK_SPAN(updates == fs_.tile_valid_shape_updates.end() ||
-                   std::all_of(updates->second.begin(), updates->second.end(),
-                               [](const auto& shape) { return shape.second % 16 == 0; }),
-               span)
-        << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to its "
-           "source handle (including aliases) to be a compile-time multiple of 16";
-    CHECK_SPAN(
-        updates == fs_.tile_valid_shape_updates.end() ||
-            std::all_of(updates->second.begin(), updates->second.end(),
-                        [width_limit = max_cols](const auto& shape) { return shape.second <= width_limit; }),
-        span)
-        << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to fit the Mat window";
+  for (const auto& source : fs_.nz_insert_sources) {
+    for (const auto pos : GetReachingTileShapeDefinitions(source.ssa_name, source.position)) {
+      const auto& shape = fs_.shape_nodes[pos].shape;
+      const auto cols = shape.size() == 2 ? As<ir::ConstInt>(shape.back()) : nullptr;
+      CHECK_SPAN(backend::IsValidA5NZInsertWindow(shape, source.column_block), source.span)
+          << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update reaching the "
+             "insert to be a compile-time multiple of " << source.column_block
+          << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
+      CHECK_SPAN(!source.max_cols || ir::tile_view_semantics::HasZeroValidExtent(shape) ||
+                     (cols && cols->value_ <= *source.max_cols), source.span)
+          << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to fit the Mat "
+             "window";
+    }
   }
   for (const auto& source : fs_.full_handoff_sources) {
-    const auto updates = fs_.tile_valid_shape_updates.find(source.ssa_name);
-    CHECK_SPAN(updates == fs_.tile_valid_shape_updates.end() ||
-                   (updates->second.size() == 1 && *updates->second.begin() == source.shape),
-               source.span)
-        << "A5 Vec->Mat handoff requires every valid shape update to its source handle "
-           "(including aliases) to preserve the full tile";
+    for (const auto pos : GetReachingTileShapeDefinitions(source.ssa_name, source.position)) {
+      CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(fs_.shape_nodes[pos].shape, source.shape),
+                 source.span)
+          << "A5 Vec->Mat handoff requires every valid shape update reaching the handoff to preserve the "
+             "full tile";
+    }
     // PTOAS skips automatic synchronization with static flags. A compiler
     // inserted TMOV would need a new V->MTE3 dependency after the authored flags.
     CHECK_SPAN(!source.synthesized_repack || !fs_.has_static_pipe_flags, source.span)
@@ -2767,7 +2752,8 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
 
   RegisterTileBufType(tile_buf, fields.type_str, tile_type);
   RegisterMutableTileName(tile_buf);
-  if (tile_type->GetMemorySpace() == ir::MemorySpace::Acc) {
+  if (tile_type->GetMemorySpace() == ir::MemorySpace::Acc ||
+      tile_type->GetMemorySpace() == ir::MemorySpace::Vec) {
     // A loop-local alloc_tile initializes the descriptor on every iteration.
     RecordTileShapeDefinition(tile_buf, ir::GetValidShape(tile_type));
   }
@@ -3013,13 +2999,8 @@ bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
 }
 
 void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
-                                                int64_t column_block) {
-  fs_.nz_insert_alignments.emplace(ssa_name, FunctionState::NZInsertAlignment{column_block, span});
-}
-
-void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, int64_t max_cols,
-                                                const ir::Span& span) {
-  fs_.nz_insert_sources.push_back({ssa_name, max_cols, span});
+                                               int64_t column_block, std::optional<int64_t> max_cols) {
+  fs_.nz_insert_sources.push_back({ssa_name, max_cols, column_block, span, fs_.shape_position});
 }
 
 void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement) {
@@ -3115,15 +3096,12 @@ void PTOCodegen::RequireFullHandoffSource(const std::string& ssa_name, const ir:
   const auto view = ir::tile_view_semantics::GetEffectiveTileView(type);
   CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, type.shape_), span)
       << "A5 Vec->Mat handoff requires a full initial source valid shape";
-  fs_.full_handoff_sources.push_back({ssa_name, {rows->value_, cols->value_}, span, synthesized_repack});
+  fs_.full_handoff_sources.push_back({ssa_name, type.shape_, span, synthesized_repack, fs_.shape_position});
 }
 
 void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& valid_rows,
                                             const ir::ExprPtr& valid_cols) {
   RecordWindowEmptiness(fs_.descriptor_update_emptiness, ssa_name, {valid_rows, valid_cols});
-  const auto rows = As<ir::ConstInt>(valid_rows);
-  const auto cols = As<ir::ConstInt>(valid_cols);
-  fs_.tile_valid_shape_updates[ssa_name].emplace(rows ? rows->value_ : -1, cols ? cols->value_ : -1);
   RecordTileShapeDefinition(ssa_name, {valid_rows, valid_cols});
 }
 

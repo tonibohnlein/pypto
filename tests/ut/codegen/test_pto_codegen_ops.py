@@ -3269,7 +3269,8 @@ class TestTileAssembleCodegen:
         source_address = storage.get("source_address", 0)
         layout = "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512"
         element_bytes = getattr(pl, dtype).get_byte()
-        source_bytes = 16 * source_cols * element_bytes
+        source_rows = 17 if source_layout == "RowPlusOne" else 16
+        source_bytes = source_rows * source_cols * element_bytes
         target_type = (
             f'pl.Tile[[128, {target_cols}], pl.{dtype}, pl.MemRef("l1", 0, {128 * target_cols * element_bytes}), '
             f"pl.Mem.Mat, pl.TileView({layout})]"
@@ -3664,7 +3665,7 @@ class Program:
         backend.set_backend_type(BackendType.Ascend950)
 
         def make_program(layout):
-            return self._bf16_nz_vec_mat_program(
+            return self._nz_vec_mat_program(
                 offsets=((row_offset, 0),), valid_shape=valid_shape, storage={"layout": layout}
             )
 
@@ -3715,6 +3716,19 @@ class Program:
             optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
         with pytest.raises(ValueError, match="every valid shape update.*preserve the full tile"):
             codegen.PTOCodegen().generate(optimized, emit_tile_addr=False)
+
+    @pytest.mark.parametrize("layout", ["ND", "NZ"])
+    def test_a5_vec_mat_allows_narrowing_after_last_insert(self, layout):
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            valid_shape=(16, 64),
+            source_cols=64,
+            storage={"layout": layout, "target_cols": 64},
+            after_insert="        pl.tile.set_validshape(source, 16, 31)\n",
+        )
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized)
+        assert mlir.index("pto.tinsert") < mlir.index("pto.set_validshape")
 
     def test_a5_wide_nd_vec_mat_assemble_rejects_unaligned_columns(self):
         backend.set_backend_type(BackendType.Ascend950)

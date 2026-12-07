@@ -90,7 +90,11 @@ class Probe:
     if forced is None:
         entry.compile(
             config=run_config(
-                platform="a5", codegen_only=True, save_kernels=True, save_kernels_dir=str(output)
+                platform="a5",
+                strategy=importlib.import_module("pypto.ir").OptimizationStrategy.AutoLayout,
+                codegen_only=True,
+                save_kernels=True,
+                save_kernels_dir=str(output),
             )
         )
         return

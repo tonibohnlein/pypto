@@ -53,7 +53,6 @@
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/declared_allocation.h"
 #include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
@@ -62,6 +61,7 @@
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
@@ -4489,7 +4489,8 @@ class PostInferInstanceExtractor {
       }
     } else if (auto fs = As<ForStmt>(stmt)) {
       const auto trips = StaticForTripCount(fs, scalar_defs_);
-      WalkLoop(fs->iter_args_, fs->body_, fs->return_vars_, trips.value_or(1), !trips || *trips > 1, trips.value_or(0));
+      WalkLoop(fs->iter_args_, fs->body_, fs->return_vars_, trips.value_or(1), !trips || *trips > 1,
+               trips.value_or(0));
       return;
     } else if (auto ws = As<WhileStmt>(stmt)) {
       const auto condition = As<ConstBool>(ws->condition_);

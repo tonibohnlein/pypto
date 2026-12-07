@@ -140,4 +140,32 @@ Mat payload and Cube output before using cycles. This comparison ranks the
 complete routes. Separate matched controls are required to fit store,
 repack and insert costs.
 
+## First production acceptance case for the direct producer
+
+Use pypto-lib's DeepSeek V4 Flash MTP prefill entry `prefill_fwd.l3_prefill_fwd`. The reference revision is `77d40edbc69c5d20232ec5f0c590e5fb41a4e16f`. In `prefill_sparse_attn.py`, the mixed kernel `native_hca_raw_qk_pv` computes masked FP32 probabilities. The row sum consumes the FP32 tile; PV consumes its 32×128 BF16 cast with round-to-nearest (`rint`).
+
+Compile the entry with `Ascend950`, two logical ranks, fixed external layouts and `OptimizationStrategy.AutoLayoutIntermediates`. Enable PTOAS. Inspect `next_levels/_prefill_request/ptoas/native_hca_raw_qk_pv.pto` and the corresponding AIV and AIC generated sources.
+
+```bash
+PYTHONPATH="$PYPTO_LIB_ROOT/models/deepseek_v4_flash_mtp:$PYPTO_LIB_ROOT:${PYTHONPATH:-}" python - <<'PYTHON'
+from pypto import backend, ir
+from pypto._target import ExecutionMode
+
+backend.set_backend_type(backend.BackendType.Ascend950)
+from prefill_fwd import l3_prefill_fwd
+
+ir.compile(l3_prefill_fwd.specialize(), output_dir="build/mtp-prefill-a5",
+           backend_type=backend.BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD,
+           strategy=ir.OptimizationStrategy.AutoLayoutIntermediates,
+           distributed_config=ir.DistributedConfig(device_ids=[0, 1]), dump_passes=False)
+PYTHON
+```
+
+1. Trace the FP32 input of the row sum to the input of the BF16 conversion. Preserve the mask, rounding and FP32 row sum.
+2. Trace the converted bytes to the Vec-to-Cube FIFO push and the matching Mat pop that feeds PV's left operand. The repack baseline writes a flat BF16 tile, moves it into a second NZ tile and pushes the latter. A padded push alone is compatible with this baseline.
+3. Accept a direct producer when its stores target the FIFO source backing, with the pitch required by the selected NZ descriptor, and the separate flat-to-NZ move disappears on that edge. For 32 rows, plain and RowPlusOne pitches are respectively 32 and 33 blocks of 32 bytes. Inspect the outlined helper when the producer uses register stores.
+4. For device acceptance, compare masked row sums and the PV output with an independent reference on identical inputs. Record generated-code acceptance, numerical agreement and paired kernel latency separately. A forced route only establishes feasibility.
+
+At the reference pypto-lib revision the unforced compiler emits `TROWSUM` and `TCVT` from the same FP32 tile, followed by `TMOV` into the RowPlusOne buffer and `TPUSH`. This establishes the separate-repack baseline for this kernel.
+
 [FP8 vector-to-Cube handoffs](a5-fp8-vec-to-cube-layout-design.md)

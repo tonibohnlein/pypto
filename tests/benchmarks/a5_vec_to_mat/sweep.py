@@ -436,15 +436,18 @@ class Campaign:
             print(f"{phase}/{identifier}: {rec['reason']}", flush=True)
         return rec
 
-    def gate(self, phase: str, table: list[tuple]) -> None:
+    def gate(self, phase: str, table: list[tuple]) -> bool:
         unique_cases = sorted({(rows, cols, dtype, 4, protocol) for rows, cols, dtype, _, protocol in table})
+        verified = bool(unique_cases)
         for case in unique_cases:
             if not self.remaining(1):
-                return
+                return False
             rows, cols, dtype, _, protocol = case
             for n, route in enumerate(legal(cols)):
                 ok = self.launch(phase, case, route, "full", 0, n, verify=True)["status"] == "verified"
                 self.gated[rows, cols, dtype, protocol, route] = ok
+                verified &= ok
+        return verified
 
     def negative_oracle(self) -> None:
         case = 16, 16, "bf16", 1, "explicit"
@@ -587,10 +590,18 @@ class Campaign:
         train = cases(TRAIN, (1, 4))
         holdout = cases(HOLDOUT, (1, 2, 4))
         if self.args.gate_only:
-            self.gate("gate", [row for row in train if row[:2] in {(16, 16), (32, 128)}])
+            ordinary_ok = self.gate("gate", [row for row in train if row[:2] in {(16, 16), (32, 128)}])
             self.negative_oracle()
             self.fifo_wrap()
-            self.stages["gate"] = "see per-route receipts"
+            if (
+                not ordinary_ok
+                or self.stages.get("negative_oracle") != "expected_failure"
+                or self.stages.get("fifo_wrap") != "verified"
+            ):
+                raise RuntimeError(
+                    "Gate incomplete: every route, the corruption oracle and FIFO wrap must pass"
+                )
+            self.stages["gate"] = "verified"
             return
         # Reserve time for testing frozen predictions, fresh confirmation, and
         # components even if a training case stalls. Unused time carries over.

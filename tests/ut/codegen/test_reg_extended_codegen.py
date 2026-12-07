@@ -1018,6 +1018,7 @@ def _nz_register_producer_program(
     *,
     rows=32,
     held_width=None,
+    two_slots=False,
 ):
     # The VF computes an ordinary BF16 tile. Only its sole Mat reader can
     # consume the new physical order; a second reader keeps the original layout.
@@ -1037,6 +1038,9 @@ def _nz_register_producer_program(
     pressure_load = (
         f"held = pl.load(src, [0,0], [128,{held_width}], target_memory=pl.Mem.Vec)" if held_width else ""
     )
+    if two_slots:
+        binding = f'pl.Tile[[128,{held_width}], pl.FP16, pl.MemRef("held_slots", slots=2)[1], pl.Mem.Vec]'
+        pressure_load = pressure_load.replace("held =", f"held: {binding} =")
     pressure_store = "pl.store(held, [0,0], sink)" if held_width else ""
     function = pl.parse(f"""@pl.function(type=pl.FunctionType.{func_type})
 def producer({params}):
@@ -1255,12 +1259,17 @@ def test_nz_register_producer_late_mat_allocation(extra_use, direct_nz_probe):
     assert "arith.constant 32 : i16" in bundle.helpers[0].source
 
 
-@pytest.mark.parametrize("rows,held_width", [(32, 912), (80, 848)])
-def test_unpriced_nz_register_producer_can_fit_without_repack(rows, held_width):
+@pytest.mark.parametrize("rows,held_width,two_slots", [(32, 912, False), (80, 848, False), (32, 456, True)])
+def test_unpriced_nz_register_producer_can_fit_without_repack(rows, held_width, two_slots):
     # A live FP16 tile leaves room for the register output but no repack.
     # The larger output also lies outside the measured single-use fit.
     program = _nz_register_producer_program(
-        OptimizationStrategy.AutoLayout, False, late_destination=True, rows=rows, held_width=held_width
+        OptimizationStrategy.AutoLayout,
+        False,
+        late_destination=True,
+        rows=rows,
+        held_width=held_width,
+        two_slots=two_slots,
     )
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_tile_addr=True, emit_source_loc=False)
     assert f"arith.constant {rows} : i16" in bundle.helpers[0].source

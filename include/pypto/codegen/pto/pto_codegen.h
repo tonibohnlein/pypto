@@ -589,17 +589,13 @@ class PTOCodegen : public CodegenBase {
     bool requires_full_width;
   };
   void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
-                                      int64_t column_block = 16);
+                                      int64_t column_block = 16, std::optional<int64_t> max_cols = std::nullopt);
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);
   /// FIXPIPE moves and NZ stores read the live Acc descriptor. Its valid
   /// shape must agree with the source handle at the writeback.
   void RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span);
-  /// Require all live valid-column updates of this BF16 NZ insert source to
-  /// remain multiples of 16 and fit the destination window. Checked after the whole function is emitted so
-  /// aliases, branches, and loop backedges cannot evade the requirement.
-  void RequireNZInsertSourceAlignment(const std::string& ssa_name, int64_t max_cols, const ir::Span& span);
   void RequireDirectNDHandoffSource(const ir::ExprPtr& source, const ir::Span& span);
   void RequireFullHandoffSource(const std::string& ssa_name, const ir::TileType& type, const ir::Span& span,
                                 bool synthesized_repack);
@@ -1318,11 +1314,6 @@ class PTOCodegen : public CodegenBase {
     bool inside_repeating_shape_loop = false;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
-    struct NZInsertAlignment {
-      int64_t column_block;
-      ir::Span span;
-    };
-    std::map<std::string, NZInsertAlignment> nz_insert_alignments;
     // Node zero is function entry. Writes name the emitted descriptor. Empty
     // names are joins with predecessors from both branches or a loop backedge.
     struct ShapeNode {
@@ -1347,19 +1338,20 @@ class PTOCodegen : public CodegenBase {
     std::vector<ScaledInsertShape> scaled_insert_shapes;
     struct NZInsertSource {
       std::string ssa_name;
-      int64_t max_cols;
+      std::optional<int64_t> max_cols;
+      int64_t column_block;
       ir::Span span;
+      size_t position;
     };
     std::vector<NZInsertSource> nz_insert_sources;
     struct FullHandoffSource {
       std::string ssa_name;
-      std::pair<int64_t, int64_t> shape;
+      std::vector<ir::ExprPtr> shape;
       ir::Span span;
       bool synthesized_repack;
+      size_t position;
     };
     std::vector<FullHandoffSource> full_handoff_sources;
-    // An unknown dimension is represented by -1.
-    std::map<std::string, std::set<std::pair<int64_t, int64_t>>> tile_valid_shape_updates;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
     std::set<std::string> tpop_tile_names;
     struct C2VView {
@@ -1518,13 +1510,11 @@ class PTOCodegen : public CodegenBase {
       loop_update_emptiness.clear();
       inside_repeating_shape_loop = false;
       nz_insert_sources.clear();
-      nz_insert_alignments.clear();
       shape_nodes.assign(1, ShapeNode{});
       shape_position = 0;
       writeback_shapes.clear();
       scaled_insert_shapes.clear();
       full_handoff_sources.clear();
-      tile_valid_shape_updates.clear();
       tpop_tile_names.clear();
       c2v_views.clear();
       vec_reservations.clear();
