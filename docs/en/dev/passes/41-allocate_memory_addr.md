@@ -145,10 +145,32 @@ store result or of a tensor with the same known GM base cannot supply this
 additional witness. The GM dependence can require ordering at any local
 placement. All previously recognized relations retain their unit cost.
 
+On the A2/A3 Tile path, unary `tile.col_expand` supplies only its second
+argument as payload. The first argument supplies the result shape and validity.
+For a positive, full-width destination, the recognizer can prove that the
+instruction reads the complete aligned source row. A dense, fully valid
+destination on a separate allocation gives a whole-allocation write.
+`tile.gather_mask` reads one source and compacts the selected lanes into a
+separate result. For supported static patterns and dense, fully valid shapes,
+the result can be proved a whole-allocation write even though the source is
+tracked only by an upper bound. The masked source cannot witness an exact
+handoff. Indexed gather has separate index and scratch operands and retains
+the existing conservative classification, including on the selected Buffer
+IR path. A5 uses different native access forms and does not use these proofs.
+
+These operand proofs can add a forward Vec/DMA penalty when both handoff
+endpoints have exact whole-allocation footprints in the same branch and loop
+context. For example, the result of a fixed-mask gather can later supply an
+ordinary Vec store that hands off to a separate full-tile fill. The added
+proofs preserve the previous penalty edges, hard separations, and lifetime
+constraints.
+
 `testing.explain_dsa_reuse_penalties` reports one interval pair before placement.
 It includes the production edges, which rule emitted the requested edge,
-operand footprints, and any proved GM value dependence. Local asynchronous
-completion is reported separately from GM dependence and indexed order.
+operand roles and footprints, and any proved GM value dependence. For the
+operand-role rule it also includes the forward witness when available. Local
+asynchronous completion is reported separately from GM dependence and indexed
+order.
 
 Ordering comes from a chain-cover reachability index rather than per-statement
 transitive predecessor sets. Each abstract resource is one completion-ordered

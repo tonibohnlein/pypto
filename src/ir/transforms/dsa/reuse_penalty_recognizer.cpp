@@ -12,6 +12,7 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -121,6 +123,7 @@ enum class AccessResource : uint8_t {
 
 constexpr size_t kResourceCount = static_cast<size_t>(AccessResource::ScalarAccess) + 1;
 constexpr size_t kNoAccessRecord = std::numeric_limits<size_t>::max();
+constexpr int64_t kVecBlockBytes = 32;
 
 size_t ResourceIndex(AccessResource resource) { return static_cast<size_t>(resource); }
 
@@ -168,6 +171,7 @@ struct AccessEndpoint {
   size_t record = kNoAccessRecord;
   bool proved_explicit_store = false;
   bool proved_whole_load = false;
+  bool exact_operand_role_access = false;
 };
 
 struct AllocationAccessSummary {
@@ -175,6 +179,13 @@ struct AllocationAccessSummary {
   /// Accesses whose range, evidence, or backend support is not established.
   /// A single one disqualifies the whole allocation from promotion.
   size_t unsupported_accesses = 0;
+};
+
+struct OperandRoleUpdate {
+  // Legacy charges one unsupported access per touched interval and statement.
+  // Replace it only if every role of the interval in that statement is proved.
+  size_t resolved_statements = 0;
+  std::vector<AccessEndpoint> accesses;
 };
 
 // ---------------------------------------------------------------------------
@@ -249,7 +260,7 @@ class OrderIndex {
 
   [[nodiscard]] uint64_t ChainIndexOf(size_t node) const { return chain_index_[node]; }
 
-  /// Insert diagnostic-only nodes into the same abstract resource chains.
+  /// Insert newly proved nodes into the same abstract resource chains.
   /// Existing edges are retained and become redundant where a node is inserted.
   OrderIndex WithAdditionalAccesses(const std::map<size_t, AccessResource>& additions) const {
     OrderIndex augmented = *this;
@@ -599,6 +610,24 @@ bool IsExactOrdinaryDma(const CallPtr& call, const TileTypePtr& tile, AccessKind
   return false;
 }
 
+bool IsExactVectorFill(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
+                       std::optional<PipeType> pipe) {
+  if (!tile || kind != AccessKind::Write || pipe != PipeType::V || !IsOp(call, "tile.full") ||
+      call->args_.size() != 2) {
+    return false;
+  }
+  // A2/A3 TEXPANDS writes the complete valid rectangle of these native
+  // types. The caller still has to establish that it fills the allocation.
+  if (tile->dtype_ != DataType::FP16 && tile->dtype_ != DataType::FP32 && tile->dtype_ != DataType::INT16 &&
+      tile->dtype_ != DataType::INT32) {
+    return false;
+  }
+  const auto shape = As<MakeTuple>(call->args_[0]);
+  return shape && AreExprVectorsEqual(shape->elements_, tile->shape_) &&
+         (As<ConstInt>(call->args_[1]) || As<ConstFloat>(call->args_[1])) &&
+         call->GetKwarg<DataType>("dtype", DataType{}) == tile->dtype_;
+}
+
 /// Prove that one view covers a complete allocation in ordinary row-major
 /// order. MemRef size alone cannot distinguish padding or inherited pitch.
 bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const BufferViewAnalysis& views) {
@@ -714,6 +743,20 @@ class AccessCollector : public IRVisitor {
   const OrderIndex& Order() const { return order_; }
   const std::map<size_t, AccessResource>& ProvedStoreNodes() const { return proved_store_nodes_; }
   const std::map<size_t, std::vector<AccessEndpoint>>& ProvedStores() const { return proved_stores_; }
+  const std::map<size_t, AccessResource>& OperandRoleNodes() const { return operand_role_nodes_; }
+  const std::map<size_t, OperandRoleUpdate>& OperandRoleUpdates() const { return operand_role_updates_; }
+
+  bool IsExactOperandRoleEndpoint(const AccessEndpoint& access, size_t interval) const {
+    if (access.exact_operand_role_access) return true;
+    const auto [call, result] = GetStatementCall(access.statement);
+    if (!call) return false;
+    const auto value =
+        access.access_kind == AccessKind::Read && IsOp(call, "tile.store") && !call->args_.empty()
+            ? AsVarLike(call->args_[0])
+            : result;
+    return FindInterval(value) == interval &&
+           HasExactVectorFootprint(call, value, access.access_kind, backend_->TryInferPipe(call), interval);
+  }
 
   bool IsProvedWholeLoad(const AccessEndpoint& access, uint64_t bytes) const {
     if (access.access_kind != AccessKind::Write || access.route.resource != AccessResource::InboundDma) {
@@ -723,7 +766,7 @@ class AccessCollector : public IRVisitor {
     return result && call && IsOp(call, "tile.load") &&
            IsExactOrdinaryDma(call, As<TileType>(result->GetType()), AccessKind::Write,
                               backend_->TryInferPipe(call)) &&
-           IsWholeDenseVecView(result, bytes, *views_) && AlignedDmaRows(result);
+           IsWholeDenseVecView(result, bytes, *views_) && HasBlockAlignedRows(result);
   }
 
   const char* SharedGmBlocker(const AccessEndpoint& store, const AccessEndpoint& load) const {
@@ -899,6 +942,14 @@ class AccessCollector : public IRVisitor {
     size_t index;
   };
 
+  enum class PayloadCoverage : uint8_t { Unknown, Bounded, Whole };
+
+  struct VectorOperandProof {
+    size_t payload_index;
+    PayloadCoverage payload_coverage = PayloadCoverage::Unknown;
+    bool whole_result = false;
+  };
+
   size_t GetResultIndex(const VarPtr& output, const VarPtr& binding) const {
     if (output == binding) return 0;
     for (const auto& [index, value] : tuple_results_.at(binding.get())) {
@@ -974,12 +1025,185 @@ class AccessCollector : public IRVisitor {
     return root;
   }
 
-  bool AlignedDmaRows(const VarPtr& value) const {
-    // Limit the exact DMA proof to complete 32-byte Vec transfer blocks so
-    // it does not depend on the target's tail copying or padding behavior.
-    constexpr int64_t kDmaBlockBytes = 32;
+  bool HasBlockAlignedRows(const VarPtr& value) const {
     const auto pitch = views_->Get(value).row_bytes;
-    return pitch && *pitch % kDmaBlockBytes == 0;
+    return pitch && *pitch % kVecBlockBytes == 0;
+  }
+
+  bool IsFullVectorBlockView(const VarPtr& value) {
+    const auto interval = FindInterval(value);
+    if (!interval) return false;
+    const auto bytes = plan_.intervals[*interval].size;
+    const auto type = As<TileType>(value->GetType());
+    const auto memref = GetDefinedMemRef(type);
+    if (memref->slot_count_ != 1 || memref->slot_index_) return false;
+    if (IsWholeDenseVecView(value, bytes, Views())) return HasBlockAlignedRows(value);
+
+    // A packed rank-one load can be relabeled as the single row of
+    // TCOLEXPAND. BufferViewAnalysis has no pitch for rank one, so prove this
+    // specific relabel without assuming that arbitrary reshapes are dense.
+    const auto reshape = As<Call>(Views().DefinitionOf(value));
+    if (type->shape_.size() != 2 || ConstantValue(type->shape_[0]) != 1 || Views().IsWindow(value) ||
+        bytes % kVecBlockBytes != 0 || !IsOp(reshape, "tile.reshape") || reshape->args_.size() != 2) {
+      return false;
+    }
+    const auto parent = AsVarLike(reshape->args_[0]);
+    if (!SameAllocation(value, parent)) return false;
+    const auto parent_type = As<TileType>(parent->GetType());
+    const auto load = As<Call>(Views().DefinitionOf(parent));
+    if (!IsOp(load, "tile.load") || parent_type->shape_.size() != 1 ||
+        !AreExprsEqual(type->shape_[1], parent_type->shape_[0]) || type->dtype_ != parent_type->dtype_) {
+      return false;
+    }
+    for (const auto& tile : {type, parent_type}) {
+      const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+      const auto reference = GetDefinedMemRef(tile);
+      if (tile->memory_space_ != MemorySpace::Vec || view.blayout != TileLayout::row_major ||
+          view.slayout != TileLayout::none_box || view.pad != PadValue::null ||
+          view.compact != CompactMode::null || (view.start_offset && ConstantValue(view.start_offset) != 0) ||
+          !view.stride.empty() || !IsFullyValidTile(tile) || ConstantValue(reference->byte_offset_) != 0 ||
+          reference->slot_count_ != 1 || reference->slot_index_ || reference->size_ != bytes ||
+          utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec) != bytes) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool UsesDenseVectorOperandContract() const {
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    return !buffer_ir_selected_ && target && target->toolchain.has_dense_tcolexpand_and_mask_tgather_contract;
+  }
+
+  bool HasExactVectorFootprint(const CallPtr& call, const VarPtr& value, AccessKind kind,
+                               std::optional<PipeType> pipe, size_t interval) const {
+    const auto tile = value ? As<TileType>(value->GetType()) : nullptr;
+    return (IsExactOrdinaryDma(call, tile, kind, pipe) ||
+            (UsesDenseVectorOperandContract() && IsExactVectorFill(call, tile, kind, pipe))) &&
+           IsWholeDenseVecView(value, plan_.intervals[interval].size, *views_) && HasBlockAlignedRows(value);
+  }
+
+  std::optional<VectorOperandProof> ProveVectorOperandRoles(const CallPtr& call, const VarPtr& result,
+                                                            std::optional<PipeType> pipe) {
+    const bool broadcast = IsOp(call, "tile.col_expand");
+    if (!broadcast && !IsOp(call, "tile.gather_mask")) return std::nullopt;
+    // Neither unary form has a Buffer recipe. The similarly named binary
+    // broadcast and indexed gather lower to different, multi-input ops.
+    if (!UsesDenseVectorOperandContract() || pipe != PipeType::V ||
+        call->args_.size() != (broadcast ? 2U : 1U) || !result) {
+      return std::nullopt;
+    }
+
+    const size_t payload_index = broadcast ? 1 : 0;
+    const auto source = AsVarLike(call->args_[payload_index]);
+    const auto src = source ? As<TileType>(source->GetType()) : nullptr;
+    const auto dst = As<TileType>(result->GetType());
+    if (!src || !dst || src->memory_space_ != MemorySpace::Vec || dst->memory_space_ != MemorySpace::Vec ||
+        src->shape_.size() != 2 || dst->shape_.size() != 2 || !IsByteAddressableUnpacked(src->dtype_)) {
+      return std::nullopt;
+    }
+    if (broadcast) {
+      // The Tile emitter passes only arg 1 to TCOLEXPAND. Arg 0 supplies
+      // the shape and validity from which the result descriptor was inferred.
+      const auto shape = As<TileType>(call->args_[0]->GetType());
+      if (!call->kwargs_.empty() || !shape || shape->memory_space_ != MemorySpace::Vec) return std::nullopt;
+      VectorOperandProof proof{payload_index};
+      const auto valid = GetValidShape(dst);
+      if (IsFullVectorBlockView(source) && src->dtype_ == dst->dtype_ && ConstantValue(src->shape_[0]) == 1 &&
+          AreExprsEqual(src->shape_[1], dst->shape_[1]) && valid.size() == 2 &&
+          ConstantValue(valid[0]).value_or(0) > 0 && AreExprsEqual(src->shape_[1], valid[1]) &&
+          (src->dtype_.GetByte() == 1 || src->dtype_.GetByte() == 2 || src->dtype_.GetByte() == 4)) {
+        proof.payload_coverage = PayloadCoverage::Whole;
+        proof.whole_result = AreExprVectorsEqual(shape->shape_, dst->shape_) &&
+                             AreExprVectorsEqual(GetValidShape(shape), GetValidShape(dst)) &&
+                             !SameAllocation(source, result) && IsFullVectorBlockView(result);
+      }
+      return proof;
+    }
+
+    // Exactly the row-axis TGATHER mask overload: the pattern is an
+    // instruction attribute. There are no index or scratch operands.
+    int pattern = 0;
+    DataType output_dtype = src->dtype_;
+    for (const auto& [key, value] : call->kwargs_) {
+      if (key == "mask_pattern") {
+        const auto* mask = std::any_cast<int>(&value);
+        if (!mask) return std::nullopt;
+        pattern = *mask;
+      } else if (key == "output_dtype") {
+        const auto* dtype = std::any_cast<DataType>(&value);
+        if (!dtype) return std::nullopt;
+        output_dtype = *dtype;
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (pattern < 1 || pattern > 7 ||
+        (src->dtype_ != DataType::FP16 && src->dtype_ != DataType::FP32 && src->dtype_ != DataType::INT16 &&
+         src->dtype_ != DataType::INT32) ||
+        dst->dtype_ != output_dtype || dst->dtype_.GetBit() != src->dtype_.GetBit()) {
+      return std::nullopt;
+    }
+    VectorOperandProof proof{payload_index};
+    if (!IsFullVectorBlockView(source)) return proof;
+
+    // A2/A3 VREDUCEv2 consumes source rows in whole blocks and compacts
+    // the selected lanes into a dense destination. Keep the source as an
+    // upper bound because the selected lanes are not its physical access map.
+    constexpr int64_t kMaxRepeatField = 255;
+    const auto rows = ConstantValue(src->shape_[0]);
+    const auto cols = ConstantValue(src->shape_[1]);
+    const auto pitch = Views().Get(source).row_bytes;
+    if (!rows || !cols || !pitch || *rows > kMaxRepeatField || *pitch / kVecBlockBytes > kMaxRepeatField) {
+      return proof;
+    }
+    proof.payload_coverage = PayloadCoverage::Bounded;
+    const int64_t stride = pattern == 7 ? 1 : (pattern <= 2 ? 2 : 4);
+    proof.whole_result = *cols % stride == 0 && ConstantValue(dst->shape_[0]) == *rows &&
+                         ConstantValue(dst->shape_[1]) == *cols / stride && !SameAllocation(source, result) &&
+                         IsFullVectorBlockView(result);
+    return proof;
+  }
+
+  void RecordVectorCall(const CallPtr& call, const VarPtr& result, const VectorOperandProof& proof,
+                        const AccessRoute& route, const std::vector<Operand>& reads,
+                        const std::vector<Operand>& writes) {
+    const size_t node = node_stack_.back();
+    // Compound headers can host multiple calls and resources. The augmented
+    // ordering model can place only a single executable statement on V.
+    const bool eligible = proof.whole_result && node_statement_[node]->GetKind() == ObjectKind::AssignStmt &&
+                          route.resource == AccessResource::VectorCompute;
+    std::map<size_t, OperandRoleUpdate> updates;
+    std::unordered_set<size_t> unresolved;
+    for (const auto* operands : {&reads, &writes}) {
+      const bool write = operands == &writes;
+      for (const auto& operand : *operands) {
+        auto endpoint = MakeEndpoint(write ? AccessKind::Write : AccessKind::Read, route);
+        endpoint.record =
+            RecordOperand(operand, endpoint, call, result, call->span_, call->op_->name_.c_str(),
+                          "unclassified_access", route, PipeType::V, "not_evaluated", &proof);
+        if (!eligible) continue;
+        const bool descriptor = !write && operand.index != proof.payload_index;
+        const bool whole = write ? proof.whole_result : proof.payload_coverage == PayloadCoverage::Whole;
+        if (!descriptor && !whole) {
+          unresolved.insert(operand.interval);
+          continue;
+        }
+        auto& update = updates[operand.interval];
+        if (descriptor) continue;
+        endpoint.memory_space = MemorySpace::Vec;
+        endpoint.byte_size = plan_.intervals[operand.interval].size;
+        endpoint.range_known = endpoint.full_allocation = endpoint.exact_operand_role_access = true;
+        update.accesses.push_back(std::move(endpoint));
+      }
+    }
+    for (auto& [interval, update] : updates) {
+      if (unresolved.count(interval)) continue;
+      auto& accumulated = operand_role_updates_[interval];
+      ++accumulated.resolved_statements;
+      accumulated.accesses.insert(accumulated.accesses.end(), update.accesses.begin(), update.accesses.end());
+      if (!update.accesses.empty()) operand_role_nodes_.emplace(node, route.resource);
+    }
   }
 
   bool HasDenseVecProvenance(VarPtr value, uint64_t bytes) {
@@ -1064,7 +1288,7 @@ class AccessCollector : public IRVisitor {
     if (!HasDenseVecProvenance(operand.value, plan_.intervals[operand.interval].size)) {
       return "unproved_dense_vec_provenance";
     }
-    if (!AlignedDmaRows(operand.value)) return "unaligned_dma_rows";
+    if (!HasBlockAlignedRows(operand.value)) return "unaligned_dma_rows";
     return "proved_whole_contiguous_nd_store";
   }
 
@@ -1164,7 +1388,8 @@ class AccessCollector : public IRVisitor {
   size_t RecordOperand(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
                        const VarPtr& result, const Span& span, const char* op, const char* reason,
                        std::optional<AccessRoute> route, std::optional<PipeType> pipe,
-                       const char* store_proof = "not_evaluated") {
+                       const char* store_proof = "not_evaluated",
+                       const VectorOperandProof* vector_proof = nullptr) {
     if (!recorder_ || !recorder_->Includes(operand.interval)) return kNoAccessRecord;
     const auto tile = As<TileType>(operand.value->GetType());
     const auto range = GetAccessRange(operand.value, operand.interval);
@@ -1211,16 +1436,35 @@ class AccessCollector : public IRVisitor {
 
     // Legacy support classifies whole-root accesses. Exact contiguous bytes
     // require the stronger dense-view proof and a known transfer contract.
-    const bool ordinary_transfer = supported && IsExactOrdinaryDma(call, tile, endpoint.access_kind, pipe) &&
-                                   IsWholeDenseVecView(operand.value, allocation_bytes, *views_) &&
-                                   AlignedDmaRows(operand.value);
-    const bool exact = proved_store || ordinary_transfer;
+    const bool exact =
+        proved_store || (supported && HasExactVectorFootprint(call, operand.value, endpoint.access_kind, pipe,
+                                                              operand.interval));
     record.footprint = metadata ? "none" : exact ? "exact" : supported ? "upper_bound" : "unknown";
     if (exact || supported) {
       record.byte_offset = 0;
       record.byte_size = allocation_bytes;
     }
     record.first_write_coverage = !write || metadata ? "not_applicable" : exact ? "proved" : "unknown";
+    if (vector_proof) {
+      const bool descriptor = !write && operand.index != vector_proof->payload_index;
+      const bool full =
+          write ? vector_proof->whole_result : vector_proof->payload_coverage == PayloadCoverage::Whole;
+      const bool bounded = !write && vector_proof->payload_coverage == PayloadCoverage::Bounded;
+      record.operand_role = descriptor ? "shape_descriptor" : write ? "result" : "payload";
+      record.effect = descriptor ? "metadata" : write ? "write" : "read";
+      if (descriptor) {
+        record.issue_pipe = "none";
+        record.resource = "none";
+        record.footprint = "none";
+      } else {
+        record.footprint = full ? "exact" : bounded ? "upper_bound" : "unknown";
+        if (full || bounded) {
+          record.byte_offset = 0;
+          record.byte_size = allocation_bytes;
+        }
+      }
+      record.first_write_coverage = write ? (full ? "proved" : "unknown") : "not_applicable";
+    }
     for (const auto& branch : endpoint.branch_path)
       record.branches.emplace_back(branch.id, branch.alternative);
     record.loops = endpoint.loop_stack;
@@ -1312,7 +1556,8 @@ class AccessCollector : public IRVisitor {
     if (evidence == ExecutionMemoryAccessEvidence::Unknown) {
       const bool explicit_store =
           IsOp(call, "tile.store") && call->args_.size() == 4 && !reads.empty() && reads.front().index == 0;
-      if (explicit_store || recorder_) {
+      const bool vector_form = IsOp(call, "tile.col_expand") || IsOp(call, "tile.gather_mask");
+      if (explicit_store || recorder_ || vector_form) {
         const auto route = ClassifyOperationRoute(call, results);
         const auto pipe = backend_->TryInferPipe(call);
         const char* proof = "not_evaluated";
@@ -1333,7 +1578,12 @@ class AccessCollector : public IRVisitor {
             proof = "unsupported_store_route";
           }
         }
-        record("unclassified_access", route, pipe, proof);
+        const auto vector_proof = vector_form ? ProveVectorOperandRoles(call, result, pipe) : std::nullopt;
+        if (vector_proof && route) {
+          RecordVectorCall(call, result, *vector_proof, *route, reads, writes);
+        } else {
+          record("unclassified_access", route, pipe, proof);
+        }
       }
       Poison(reads, writes);
       return;
@@ -1395,6 +1645,8 @@ class AccessCollector : public IRVisitor {
   mutable std::unordered_map<const Var*, const Var*> gm_roots_;
   std::map<size_t, AccessResource> proved_store_nodes_;
   std::map<size_t, std::vector<AccessEndpoint>> proved_stores_;
+  std::map<size_t, AccessResource> operand_role_nodes_;
+  std::map<size_t, OperandRoleUpdate> operand_role_updates_;
   std::vector<AllocationAccessSummary> summaries_;
   OrderIndex order_;
   /// Node a later dependant observes in place of a statement: its own node,
@@ -1422,6 +1674,8 @@ struct AllocationFrontier {
   /// A minimal access is not a write, so axiom A3's initialization guarantee
   /// is unproven and the allocation must not be reused as a penalty target.
   bool conservative_initial_anchor = false;
+  /// At least one otherwise unsupported statement has been resolved for this allocation.
+  bool used_operand_role_proof = false;
   std::vector<AccessEndpoint> terminal;
   std::vector<AccessEndpoint> initial_write;
   /// Resources appearing in `terminal` / `initial_write`, for the sweep index.
@@ -1570,6 +1824,51 @@ AllocationFrontier BuildExtendedFrontier(const AccessCollector& collector, const
   return frontier;
 }
 
+AllocationFrontier BuildOperandRoleFrontier(const AccessCollector& collector, const OrderIndex& order,
+                                            const AllocationPlan& plan, size_t interval) {
+  if (plan.intervals[interval].memory_space != MemorySpace::Vec) return {};
+  const auto& original = collector.Summaries()[interval];
+  const auto found = collector.OperandRoleUpdates().find(interval);
+  const bool updated = found != collector.OperandRoleUpdates().end();
+  const size_t resolved = updated ? found->second.resolved_statements : 0;
+  INTERNAL_CHECK(original.unsupported_accesses >= resolved);
+  if (original.unsupported_accesses != resolved) return {};
+
+  AllocationFrontier frontier;
+  if (updated) {
+    auto summary = original;
+    summary.unsupported_accesses = 0;
+    const auto& accesses = found->second.accesses;
+    summary.accesses.insert(summary.accesses.end(), accesses.begin(), accesses.end());
+    frontier = BuildFrontier(summary, order, /*require_path_coverage=*/true);
+    frontier.used_operand_role_proof = true;
+  } else {
+    frontier = BuildFrontier(original, order, /*require_path_coverage=*/true);
+  }
+  // Check endpoint precision after computing the frontiers. A classified
+  // access with unproved coverage still constrains which accesses are last
+  // or first and may prevent an earlier exact witness from qualifying.
+  const auto filter_exact = [&](std::vector<AccessEndpoint>& accesses) {
+    accesses.erase(std::remove_if(accesses.begin(), accesses.end(),
+                                  [&](const AccessEndpoint& access) {
+                                    return !collector.IsExactOperandRoleEndpoint(access, interval);
+                                  }),
+                   accesses.end());
+    return DistinctResources(accesses);
+  };
+  frontier.terminal_resources = filter_exact(frontier.terminal);
+  const auto initial_count = frontier.initial_write.size();
+  frontier.initial_resources = filter_exact(frontier.initial_write);
+  frontier.conservative_initial_anchor |= frontier.initial_write.size() != initial_count;
+  return frontier;
+}
+
+struct FrontierModels {
+  std::vector<AllocationFrontier> legacy;
+  std::vector<AllocationFrontier> explicit_store;
+  std::vector<AllocationFrontier> operand_roles;
+};
+
 // ---------------------------------------------------------------------------
 // Pair promotion
 // ---------------------------------------------------------------------------
@@ -1640,6 +1939,41 @@ bool RequiresExplicitStoreHandoff(const AccessCollector& collector, const Alloca
   return false;
 }
 
+const char* OperandRoleRuleBlocker(const AllocationFrontier& prior, const AllocationFrontier& next,
+                                   const AccessEndpoint& terminal, const AccessEndpoint& initial) {
+  if (!prior.used_operand_role_proof && !next.used_operand_role_proof) return "requires_operand_role_proof";
+  if (terminal.branch_path != initial.branch_path || terminal.loop_stack != initial.loop_stack) {
+    return "different_control_context";
+  }
+  const auto old = terminal.route.resource;
+  const auto later = initial.route.resource;
+  const auto is_dma = [](AccessResource resource) {
+    return resource == AccessResource::InboundDma || resource == AccessResource::OutboundDma;
+  };
+  return (old == AccessResource::VectorCompute && is_dma(later)) ||
+                 (later == AccessResource::VectorCompute && is_dma(old))
+             ? nullptr
+             : "requires_vector_dma_handoff";
+}
+
+bool RequiresOperandRoleHandoff(const AllocationFrontier& prior, const AllocationFrontier& next) {
+  if (FrontierBlocker(prior, next)) return false;
+  return std::any_of(prior.terminal.begin(), prior.terminal.end(), [&](const AccessEndpoint& terminal) {
+    return std::any_of(next.initial_write.begin(), next.initial_write.end(),
+                       [&](const AccessEndpoint& initial) {
+                         return !HandoffBlocker(terminal, initial, false) &&
+                                !OperandRoleRuleBlocker(prior, next, terminal, initial);
+                       });
+  });
+}
+
+bool OperandRoleLifetimesPermitReuse(const AllocationPlan& plan, size_t earlier, size_t later) {
+  // Equality admits a same-point read/write boundary in the coarse lifetime
+  // test. The allocator may keep the old root live through that write.
+  // Keep this forward rule off that boundary, including descriptor-only uses.
+  return plan.intervals[earlier].last_use_point < plan.intervals[later].def_point;
+}
+
 bool LifetimesPermitReuse(const LifetimeInterval& first, const LifetimeInterval& second) {
   return first.last_use_point <= second.def_point || second.last_use_point <= first.def_point;
 }
@@ -1679,10 +2013,9 @@ PairKey LifetimeOrder(const AllocationPlan& plan, PairKey pair) {
 /// Shared promotion decision for one ordered allocation pair.
 class PairPromoter {
  public:
-  PairPromoter(const AllocationPlan& plan, const std::vector<AllocationFrontier>& frontiers,
-               const std::vector<AllocationFrontier>& extended, const AccessCollector& collector,
+  PairPromoter(const AllocationPlan& plan, const FrontierModels& models, const AccessCollector& collector,
                PairRecorder* recorder)
-      : plan_(plan), frontiers_(frontiers), extended_(extended), collector_(collector), recorder_(recorder) {
+      : plan_(plan), models_(models), collector_(collector), recorder_(recorder) {
     // A correctness separation removes the pair from the model entirely, and a
     // pipeline-only separation is performance intent owned by the no-fit
     // relaxation. Neither may also carry a hazard penalty.
@@ -1705,23 +2038,29 @@ class PairPromoter {
     if (LifetimePairBlocker(first_lifetime, second_lifetime)) return;
     const auto [earlier, later] = LifetimeOrder(plan_, pair);
 
-    // Evaluate the original frontier before considering the extra store
-    // witness. Inserting a new DMA into the order index cannot remove or
-    // reprice a relation already selected by the original policy.
-    const bool legacy = RequiresHandoff(frontiers_[earlier], frontiers_[later], false) ||
-                        RequiresHandoff(frontiers_[later], frontiers_[earlier], true);
-    if (!legacy && (extended_.empty() ||
-                    !RequiresExplicitStoreHandoff(collector_, extended_[earlier], extended_[later]))) {
+    // Each additional proof uses its own augmented order. An inserted
+    // resource-chain node cannot remove or reprice an established relation.
+    const auto& [legacy, explicit_store, operand_roles] = models_;
+    const char* origin = nullptr;
+    if (RequiresHandoff(legacy[earlier], legacy[later], false) ||
+        RequiresHandoff(legacy[later], legacy[earlier], true)) {
+      origin = "legacy";
+    } else if (!explicit_store.empty() &&
+               RequiresExplicitStoreHandoff(collector_, explicit_store[earlier], explicit_store[later])) {
+      origin = "explicit_nd_store";
+    } else if (!operand_roles.empty() && OperandRoleLifetimesPermitReuse(plan_, earlier, later) &&
+               RequiresOperandRoleHandoff(operand_roles[earlier], operand_roles[later])) {
+      origin = "operand_roles";
+    } else {
       return;
     }
-    if (recording) recorder_->explanation.edge_origin = legacy ? "legacy" : "explicit_nd_store";
+    if (recording) recorder_->explanation.edge_origin = origin;
     penalties->push_back({pair.first, pair.second, 1});
   }
 
  private:
   const AllocationPlan& plan_;
-  const std::vector<AllocationFrontier>& frontiers_;
-  const std::vector<AllocationFrontier>& extended_;
+  const FrontierModels& models_;
   const AccessCollector& collector_;
   PairRecorder* recorder_;
   std::unordered_set<PairKey, PairKeyHash> separated_;
@@ -1731,14 +2070,13 @@ class PairPromoter {
 /// Readable specification of the pair universe: every allocation pair. Used by
 /// tests to pin the indexed sweep below.
 std::vector<RecognizedReusePenalty> EnumerateAllPairs(const AllocationPlan& plan,
-                                                      const std::vector<AllocationFrontier>& frontiers,
-                                                      const std::vector<AllocationFrontier>& extended,
+                                                      const FrontierModels& models,
                                                       const AccessCollector& collector,
                                                       PairRecorder* recorder) {
-  PairPromoter promoter(plan, frontiers, extended, collector, recorder);
+  PairPromoter promoter(plan, models, collector, recorder);
   std::vector<RecognizedReusePenalty> penalties;
-  for (size_t first = 0; first < frontiers.size(); ++first) {
-    for (size_t second = first + 1; second < frontiers.size(); ++second) {
+  for (size_t first = 0; first < models.legacy.size(); ++first) {
+    for (size_t second = first + 1; second < models.legacy.size(); ++second) {
       promoter.Consider(first, second, &penalties);
     }
   }
@@ -1746,19 +2084,14 @@ std::vector<RecognizedReusePenalty> EnumerateAllPairs(const AllocationPlan& plan
 }
 
 template <typename Visit>
-void VisitIndexedResources(const std::vector<AllocationFrontier>& frontiers,
-                           const std::vector<AllocationFrontier>& extended, size_t interval, bool terminal,
-                           Visit visit) {
-  const auto choose_resources = [&](const AllocationFrontier& frontier) -> const std::vector<size_t>& {
-    static const std::vector<size_t> empty;
-    if (terminal) return frontier.terminal_resources;
-    return frontier.conservative_initial_anchor ? empty : frontier.initial_resources;
-  };
-  const auto& original = choose_resources(frontiers[interval]);
-  for (size_t resource : original) visit(resource);
-  if (!extended.empty()) {
-    for (size_t resource : choose_resources(extended[interval])) {
-      if (std::find(original.begin(), original.end(), resource) == original.end()) visit(resource);
+void VisitIndexedResources(const FrontierModels& models, size_t interval, bool terminal, Visit visit) {
+  std::array<bool, kResourceCount> visited{};
+  for (const auto* model : {&models.legacy, &models.explicit_store, &models.operand_roles}) {
+    if (model->empty()) continue;
+    const auto& frontier = (*model)[interval];
+    if (!terminal && frontier.conservative_initial_anchor) continue;
+    for (size_t resource : terminal ? frontier.terminal_resources : frontier.initial_resources) {
+      if (!std::exchange(visited[resource], true)) visit(resource);
     }
   }
 }
@@ -1768,16 +2101,19 @@ void VisitIndexedResources(const std::vector<AllocationFrontier>& frontiers,
 /// when it already shares a memory space, has compatible lifetimes, and offers
 /// two different resources.
 std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& plan,
-                                                          const std::vector<AllocationFrontier>& frontiers,
-                                                          const std::vector<AllocationFrontier>& extended,
+                                                          const FrontierModels& models,
                                                           const AccessCollector& collector,
                                                           PairRecorder* recorder) {
-  PairPromoter promoter(plan, frontiers, extended, collector, recorder);
+  PairPromoter promoter(plan, models, collector, recorder);
   std::vector<RecognizedReusePenalty> penalties;
 
   std::map<MemorySpace, std::vector<size_t>> active_by_space;
-  for (size_t index = 0; index < frontiers.size(); ++index) {
-    if (!frontiers[index].complete && (extended.empty() || !extended[index].complete)) continue;
+  for (size_t index = 0; index < models.legacy.size(); ++index) {
+    if (!models.legacy[index].complete &&
+        (models.explicit_store.empty() || !models.explicit_store[index].complete) &&
+        (models.operand_roles.empty() || !models.operand_roles[index].complete)) {
+      continue;
+    }
     active_by_space[plan.intervals[index].memory_space].push_back(index);
   }
 
@@ -1804,14 +2140,14 @@ std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& 
       while (end_cursor < by_end.size() &&
              plan.intervals[by_end[end_cursor]].last_use_point <= current_definition) {
         const size_t closed = by_end[end_cursor++];
-        VisitIndexedResources(frontiers, extended, closed, true,
+        VisitIndexedResources(models, closed, true,
                               [&](size_t resource) { terminal_bucket[resource].push_back(closed); });
-        VisitIndexedResources(frontiers, extended, closed, false,
+        VisitIndexedResources(models, closed, false,
                               [&](size_t resource) { initial_bucket[resource].push_back(closed); });
       }
 
       // Forward handoff: a closed allocation hands its bytes to `current`.
-      VisitIndexedResources(frontiers, extended, current, false, [&](size_t initial_resource) {
+      VisitIndexedResources(models, current, false, [&](size_t initial_resource) {
         for (size_t resource = 0; resource < kResourceCount; ++resource) {
           if (resource == initial_resource) continue;
           for (size_t prior : terminal_bucket[resource]) {
@@ -1821,7 +2157,7 @@ std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& 
       });
       // Loop-carried handoff: `current` hands its bytes back to a closed
       // allocation's first write in the next iteration.
-      VisitIndexedResources(frontiers, extended, current, true, [&](size_t terminal_resource) {
+      VisitIndexedResources(models, current, true, [&](size_t terminal_resource) {
         for (size_t resource = 0; resource < kResourceCount; ++resource) {
           if (resource == terminal_resource) continue;
           for (size_t next : initial_bucket[resource]) {
@@ -1961,10 +2297,12 @@ void RecordGmDependencies(PairRecorder& recorder, const OrderIndex& order) {
   }
 }
 
+enum class HandoffRule : uint8_t { Legacy, ExplicitStore, OperandRoles };
+
 ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_carried,
                                            const AllocationFrontier& prior, const AllocationFrontier& later,
                                            const PairRecorder& recorder, const OrderIndex& order,
-                                           const AccessCollector* extended_collector) {
+                                           const AccessCollector& collector, HandoffRule rule) {
   ReuseDirectionExplanation direction{old, next, loop_carried, "no_handoff", {}};
   if (const char* blocker = FrontierBlocker(prior, later)) {
     direction.reason = blocker;
@@ -1975,10 +2313,13 @@ ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_ca
     for (const auto& initial : later.initial_write) {
       std::optional<size_t> loop;
       const char* blocker = HandoffBlocker(terminal, initial, loop_carried, &loop);
-      const char* extension_blocker =
-          extended_collector && !blocker
-              ? ExplicitStoreRuleBlocker(*extended_collector, terminal, initial, loop_carried)
-              : nullptr;
+      const char* extension_blocker = nullptr;
+      if (rule == HandoffRule::ExplicitStore && !blocker) {
+        extension_blocker = ExplicitStoreRuleBlocker(collector, terminal, initial, loop_carried);
+      }
+      if (rule == HandoffRule::OperandRoles && !blocker) {
+        extension_blocker = OperandRoleRuleBlocker(prior, later, terminal, initial);
+      }
       const bool eligible = !blocker && !extension_blocker;
       if (extension_blocker && direction.reason == "no_handoff") direction.reason = "no_qualified_handoff";
       if (direction.witnesses.size() == kWitnessLimit) {
@@ -1990,8 +2331,10 @@ ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_ca
         direction.witnesses.pop_back();
       }
       if (eligible) direction.reason = "candidate";
-      auto witness = DescribeWitness(recorder, order, terminal, initial, loop_carried, blocker, loop);
-      if (extended_collector && !blocker) {
+      const auto* witness_blocker =
+          rule == HandoffRule::OperandRoles && !blocker ? extension_blocker : blocker;
+      auto witness = DescribeWitness(recorder, order, terminal, initial, loop_carried, witness_blocker, loop);
+      if (rule == HandoffRule::ExplicitStore && !blocker) {
         witness.explicit_store_rule = extension_blocker ? extension_blocker : "qualified";
         if (witness.explicit_store_rule == "shared_gm_storage") {
           witness.value_dependency = "proved_shared_gm_storage_unknown_window";
@@ -2005,9 +2348,8 @@ ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_ca
 }
 
 void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& collector,
-                          const std::vector<AllocationFrontier>& frontiers,
-                          const std::vector<AllocationFrontier>& extended, const OrderIndex* extended_order,
-                          PairRecorder& recorder) {
+                          const FrontierModels& models, const OrderIndex* extended_order,
+                          const OrderIndex* operand_role_order, PairRecorder& recorder) {
   auto& explanation = recorder.explanation;
   RecordGmDependencies(recorder, collector.Order());
   const PairKey requested{recorder.first, recorder.second};
@@ -2028,7 +2370,7 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
     explanation.enumeration_reason = "visited";
   } else if (explanation.pair_gate != "eligible" && explanation.pair_gate != "hard_separation") {
     explanation.enumeration_reason = explanation.pair_gate;
-  } else if (!frontiers[requested.first].complete || !frontiers[requested.second].complete) {
+  } else if (!models.legacy[requested.first].complete || !models.legacy[requested.second].complete) {
     explanation.enumeration_reason = "incomplete_accesses";
   } else {
     explanation.enumeration_reason = "no_cross_resource_frontiers";
@@ -2037,16 +2379,28 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
   const auto ordered = LifetimeOrder(plan, requested);
   if (explanation.pair_gate != "eligible") return;
   const auto describe = [&](const std::vector<AllocationFrontier>& views, const OrderIndex& order,
-                            const AccessCollector* extension) {
+                            HandoffRule rule) {
     return std::vector<ReuseDirectionExplanation>{
         ExplainDirection(ordered.first, ordered.second, false, views[ordered.first], views[ordered.second],
-                         recorder, order, extension),
+                         recorder, order, collector, rule),
         ExplainDirection(ordered.second, ordered.first, true, views[ordered.second], views[ordered.first],
-                         recorder, order, extension)};
+                         recorder, order, collector, rule)};
   };
-  explanation.legacy_directions = describe(frontiers, collector.Order(), nullptr);
-  explanation.explicit_store_directions = extended_order ? describe(extended, *extended_order, &collector)
-                                                         : describe(frontiers, collector.Order(), &collector);
+  explanation.legacy_directions = describe(models.legacy, collector.Order(), HandoffRule::Legacy);
+  explanation.explicit_store_directions =
+      extended_order ? describe(models.explicit_store, *extended_order, HandoffRule::ExplicitStore)
+                     : describe(models.legacy, collector.Order(), HandoffRule::ExplicitStore);
+  if (operand_role_order) {
+    const auto& views = models.operand_roles;
+    if (OperandRoleLifetimesPermitReuse(plan, ordered.first, ordered.second)) {
+      explanation.operand_role_direction =
+          ExplainDirection(ordered.first, ordered.second, false, views[ordered.first], views[ordered.second],
+                           recorder, *operand_role_order, collector, HandoffRule::OperandRoles);
+    } else {
+      explanation.operand_role_direction =
+          ReuseDirectionExplanation{ordered.first, ordered.second, false, "same_lifetime_point", {}};
+    }
+  }
 }
 
 std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const AllocationPlan& allocation_plan,
@@ -2067,32 +2421,43 @@ std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const All
                             &backend, recorder, func->GetAttr<bool>(kAttrBufferIrSelected, false));
   collector.Collect(func->body_);
 
-  std::vector<AllocationFrontier> frontiers(collector.Summaries().size());
+  FrontierModels models;
+  const auto interval_count = collector.Summaries().size();
+  models.legacy.reserve(interval_count);
   for (size_t index = 0; index < collector.Summaries().size(); ++index) {
-    frontiers[index] = BuildFrontier(collector.Summaries()[index], collector.Order());
+    models.legacy.push_back(BuildFrontier(collector.Summaries()[index], collector.Order()));
   }
   std::optional<OrderIndex> extended_order;
-  std::vector<AllocationFrontier> extended;
   if (!collector.ProvedStores().empty()) {
     extended_order.emplace(collector.Order().WithAdditionalAccesses(collector.ProvedStoreNodes()));
-    extended.reserve(frontiers.size());
-    for (size_t index = 0; index < frontiers.size(); ++index) {
-      extended.push_back(BuildExtendedFrontier(collector, *extended_order, allocation_plan, index));
+    models.explicit_store.reserve(interval_count);
+    for (size_t index = 0; index < interval_count; ++index) {
+      models.explicit_store.push_back(
+          BuildExtendedFrontier(collector, *extended_order, allocation_plan, index));
+    }
+  }
+  std::optional<OrderIndex> operand_role_order;
+  if (!collector.OperandRoleNodes().empty()) {
+    operand_role_order.emplace(collector.Order().WithAdditionalAccesses(collector.OperandRoleNodes()));
+    models.operand_roles.reserve(interval_count);
+    for (size_t index = 0; index < interval_count; ++index) {
+      models.operand_roles.push_back(
+          BuildOperandRoleFrontier(collector, *operand_role_order, allocation_plan, index));
     }
   }
 
   std::vector<RecognizedReusePenalty> penalties =
       enumeration == ReuseEnumeration::ReferenceAllPairs
-          ? EnumerateAllPairs(allocation_plan, frontiers, extended, collector, recorder)
-          : EnumerateIndexedSweep(allocation_plan, frontiers, extended, collector, recorder);
+          ? EnumerateAllPairs(allocation_plan, models, collector, recorder)
+          : EnumerateIndexedSweep(allocation_plan, models, collector, recorder);
   std::sort(penalties.begin(), penalties.end(),
             [](const RecognizedReusePenalty& lhs, const RecognizedReusePenalty& rhs) {
               return std::tie(lhs.first_interval, lhs.second_interval) <
                      std::tie(rhs.first_interval, rhs.second_interval);
             });
   if (recorder) {
-    ExplainRequestedPair(allocation_plan, collector, frontiers, extended,
-                         extended_order ? &*extended_order : nullptr, *recorder);
+    ExplainRequestedPair(allocation_plan, collector, models, extended_order ? &*extended_order : nullptr,
+                         operand_role_order ? &*operand_role_order : nullptr, *recorder);
   }
   return penalties;
 }

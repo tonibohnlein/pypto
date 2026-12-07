@@ -35,6 +35,9 @@ struct AscendToolchainSpec {
   /// PTO-ISA selects the requested algorithm using the precisionType attribute.
   bool honors_high_precision_algorithm = false;
   bool supports_packed_fp4_incore = false;
+  /// Dense TCOLEXPAND and row-axis TGATHER have the A2/A3 Vec block-access
+  /// contract used by DSA-RP. A5 uses a different vector-load implementation.
+  bool has_dense_tcolexpand_and_mask_tgather_contract = false;
 };
 
 struct AscendKernelAbiSpec {

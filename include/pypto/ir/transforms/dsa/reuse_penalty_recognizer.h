@@ -73,7 +73,9 @@ enum class ReuseEnumeration : uint8_t {
  * The route taxonomy is target independent. The active backend supplies the
  * issue pipe. A proved Tile-path explicit ND store can price a same-context
  * forward handoff to an exact ordinary Vec load when their GM storage is not
- * known to be shared. This additional rule retains the original relations.
+ * known to be shared. A2/A3 also admits exact forward Vec/DMA handoffs
+ * exposed by the operand roles of unary column broadcast and fixed-mask row
+ * gather. These additional rules retain previously recognized relations.
  */
 [[nodiscard]] std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
@@ -95,6 +97,7 @@ struct ReuseOperandAccess {
   std::string view;
   std::string base;
   std::string effect;
+  std::string operand_role = "not_evaluated";
   std::string legacy_reason;
   std::string issue_pipe;
   std::string resource;
@@ -148,6 +151,7 @@ struct ReusePairExplanation {
   std::vector<ReuseOperandAccess> accesses;
   std::vector<ReuseDirectionExplanation> legacy_directions;
   std::vector<ReuseDirectionExplanation> explicit_store_directions;
+  std::optional<ReuseDirectionExplanation> operand_role_direction;
   /// Direct store-to-load SSA dependencies can be established on a partial
   /// window even when it has no whole-allocation frontier witness.
   std::vector<ReuseHandoffWitness> gm_dependencies;
