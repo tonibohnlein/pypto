@@ -124,6 +124,7 @@ class DsaOperandAccess(TypedDict):
     view: str
     base: str
     effect: str
+    operand_role: str
     legacy_reason: str
     issue_pipe: str
     resource: str
@@ -168,12 +169,13 @@ class DsaPairExplanation(TypedDict):
     visited_by_enumerator: bool
     enumeration_reason: str
     pair_gate: str
-    edge_origin: Literal["none", "legacy", "explicit_nd_store"]
+    edge_origin: Literal["none", "legacy", "explicit_nd_store", "operand_roles"]
     separations: list[str]
     production_edges: list[DsaReusePenaltyEdge]
     accesses: list[DsaOperandAccess]
     legacy_directions: list[DsaDirectionExplanation]
     explicit_store_directions: list[DsaDirectionExplanation]
+    operand_role_direction: DsaDirectionExplanation | None
     gm_dependencies: list[DsaHandoffWitness]
 
 def explain_dsa_reuse_penalties(
@@ -184,6 +186,7 @@ def explain_dsa_reuse_penalties(
     ``old_access`` and ``new_access`` index ``accesses``. ``legacy_directions`` shows
     the original frontier decisions. ``explicit_store_directions`` includes the added store
     evidence and each witness's eligibility under the explicit store rule.
+    The operand-role direction shows the forward handoff from proved Tile operand roles.
     ``edge_origin`` identifies which rule emitted the requested pair's edge.
     Footprints are relative to the corresponding allocation base. Indexed
     ordering and a GM value dependency do not establish async completion.

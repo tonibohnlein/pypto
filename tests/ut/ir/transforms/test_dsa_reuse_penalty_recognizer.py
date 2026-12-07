@@ -11,6 +11,7 @@ import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes, testing
 from pypto.backend import BackendType
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 
 def _plan_with_dsa_rp(program, *, enable_buffer_ir=True):
@@ -19,6 +20,18 @@ def _plan_with_dsa_rp(program, *, enable_buffer_ir=True):
     ):
         initialized = passes.init_mem_ref()(program)
         return passes.allocate_memory_addr()(initialized)
+
+
+def _run_default_dsa_rp_to_allocation(program, *, enable_buffer_ir, allocate):
+    with passes.PassContext(
+        [], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=enable_buffer_ir
+    ):
+        manager = PassManager(OptimizationStrategy.Default)
+        stop = manager.pass_names.index("AllocateMemoryAddr") + int(allocate)
+        pipeline = passes.PassPipeline()
+        for pass_obj in manager.passes[:stop]:
+            pipeline.add_pass(pass_obj)
+        return pipeline.run(program)
 
 
 def _edge_set(function, reference_enumeration: bool) -> set[tuple[str, str, int]]:
@@ -38,7 +51,10 @@ def _explain_pair(program, first, second, *, enable_buffer_ir=False):
         if enable_buffer_ir:
             initialized = passes.select_buffer_ir_functions()(initialized)
         initialized = passes.materialize_semantic_aliases()(initialized)
-    function = next(iter(initialized.functions.values()))
+    return _explain_function_pair(next(iter(initialized.functions.values())), first, second)
+
+
+def _explain_function_pair(function, first, second):
     intervals = testing.get_dsa_allocation_plan(function)["intervals"]
     indices = {item["name"]: index for index, item in enumerate(intervals)}
     ids = (indices[first], indices[second])
@@ -48,6 +64,7 @@ def _explain_pair(program, first, second, *, enable_buffer_ir=False):
     assert indexed["production_edges"] == testing.recognize_dsa_reuse_penalties(function)
     assert indexed["legacy_directions"] == reference["legacy_directions"]
     assert indexed["explicit_store_directions"] == reference["explicit_store_directions"]
+    assert indexed["operand_role_direction"] == reference["operand_role_direction"]
     assert indexed["edge_origin"] == reference["edge_origin"]
     return indexed, ids
 
@@ -1058,6 +1075,223 @@ def test_dsa_rp_explains_partial_store_reload(ascend_backend, enable_buffer_ir):
     assert reload["valid_shape"] == [None, 32]
     assert reload["footprint"] == "upper_bound"
     assert reload["first_write_coverage"] == "unknown"
+
+
+def _assert_operand_role_handoff(handoff, ids, old_op, new_op, expected):
+    matching = [
+        edge
+        for edge in handoff["production_edges"]
+        if (edge["first_interval"], edge["second_interval"]) == ids
+    ]
+    if not expected:
+        assert not matching
+        return
+    assert [edge["cost"] for edge in matching] == [1]
+    assert handoff["edge_origin"] == "operand_roles"
+    direction = handoff["operand_role_direction"]
+    assert direction is not None and direction["reason"] == "candidate"
+    (witness,) = [w for w in direction["witnesses"] if w["reason"] == "candidate"]
+    earlier, later = (handoff["accesses"][witness[key]] for key in ("old_access", "new_access"))
+    assert (earlier["op"], later["op"]) == (ir.get_op(old_op).name, ir.get_op(new_op).name)
+    assert (earlier["footprint"], later["footprint"]) == ("exact", "exact")
+    assert witness["local_intersection"] == "proved_at_equal_bases"
+
+
+@pytest.mark.parametrize("enable_buffer_ir", [False, True])
+@pytest.mark.parametrize(("rows", "dst_cols", "src_cols"), [(8, 8, 8), (7, 8, 8), (8, 4, 8), (8, 8, 4)])
+def test_dsa_rp_explains_column_broadcast_operands(
+    ascend_backend, enable_buffer_ir, rows, dst_cols, src_cols
+):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, inp: pl.Tensor[[8, 8], pl.FP32], values: pl.Tensor[[1, 8], pl.FP32],
+             scratch: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+             out: pl.Out[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
+        prior = pl.load(inp, [0, 0], [8, 8], target_memory=pl.Mem.Vec)
+        _stored = pl.store(prior, [0, 0], scratch)
+        descriptor = pl.load(inp, [0, 0], [8, 8], valid_shape=[{rows}, {dst_cols}], target_memory=pl.Mem.Vec)
+        source = pl.load(values, [0, 0], [1, 8], valid_shape=[1, {src_cols}], target_memory=pl.Mem.Vec)
+        expanded = pl.tile.col_expand(descriptor, source)
+        return pl.store(expanded, [0, 0], out)
+""")
+    by_shape, _ = _explain_pair(program, "descriptor", "expanded", enable_buffer_ir=enable_buffer_ir)
+    by_source, _ = _explain_pair(program, "source", "expanded", enable_buffer_ir=enable_buffer_ir)
+    handoff, ids = _explain_pair(program, "prior", "expanded", enable_buffer_ir=enable_buffer_ir)
+    assert not by_shape["buffer_ir_selected"]
+    assert by_source["pair_gate"] != "eligible"
+    op = ir.get_op("tile.col_expand").name
+    descriptor, expanded = [access for access in by_shape["accesses"] if access["op"] == op]
+    assert (descriptor["operand_role"], descriptor["effect"], descriptor["footprint"]) == (
+        "shape_descriptor",
+        "metadata",
+        "none",
+    )
+    assert descriptor["byte_size"] is None
+    source, _ = [access for access in by_source["accesses"] if access["op"] == op]
+    assert (source["index"], source["operand_role"], source["effect"]) == (1, "payload", "read")
+    assert source["footprint"] == ("exact" if dst_cols == src_cols == 8 else "unknown")
+    assert (expanded["position"], expanded["operand_role"], expanded["issue_pipe"]) == (
+        "result",
+        "result",
+        "V",
+    )
+    full_write = rows == dst_cols == src_cols == 8
+    assert expanded["first_write_coverage"] == ("proved" if full_write else "unknown")
+    assert expanded["byte_size"] == (256 if full_write else None)
+    _assert_operand_role_handoff(handoff, ids, "tile.store", "tile.col_expand", full_write)
+    if full_write:
+        # A metadata-only use leaves the storage lifetime established by the
+        # allocation plan intact, including the broadcast's write point.
+        assert by_shape["edge_origin"] == "none"
+        direction = by_shape["operand_role_direction"]
+        assert direction is not None and direction["reason"] == "same_lifetime_point"
+        allocated = _run_default_dsa_rp_to_allocation(
+            program, enable_buffer_ir=enable_buffer_ir, allocate=True
+        )
+        ranges = _tile_ranges(allocated)
+        assert not _overlap(ranges["prior__ssa_v0"], ranges["expanded__ssa_v0"])
+
+
+@pytest.mark.parametrize("enable_buffer_ir", [False, True])
+@pytest.mark.parametrize(
+    ("columns", "pattern", "width"), [(64, "P1010", 32), (32, "P1010", 32), (64, "P1111", 64)]
+)
+def test_dsa_rp_explains_fixed_mask_gather_operands(
+    ascend_backend, enable_buffer_ir, columns, pattern, width
+):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, inp: pl.Tensor[[1, 64], pl.FP32], picked: pl.Out[pl.Tensor[[1, {width}], pl.INT32]],
+             out: pl.Out[pl.Tensor[[1, {width}], pl.INT32]]) -> pl.Tensor[[1, {width}], pl.INT32]:
+        source = pl.load(inp, [0, 0], [1, 64], valid_shape=[1, {columns}], target_memory=pl.Mem.Vec)
+        gathered = pl.tile.gather_mask(source, pl.tile.MaskPattern.{pattern}, output_dtype=pl.INT32)
+        _stored = pl.store(gathered, [0, 0], picked)
+        flags = pl.tile.full([1, {width}], pl.INT32, 1)
+        return pl.store(flags, [0, 0], out)
+""")
+    explanation, _ = _explain_pair(program, "source", "gathered", enable_buffer_ir=enable_buffer_ir)
+    handoff, ids = _explain_pair(program, "gathered", "flags", enable_buffer_ir=enable_buffer_ir)
+    assert not explanation["buffer_ir_selected"]
+    assert explanation["pair_gate"] == "hard_separation"
+    op = ir.get_op("tile.gather_mask").name
+    source, gathered = [a for a in explanation["accesses"] if a["op"] == op]
+    assert (source["index"], source["operand_role"], source["effect"]) == (0, "payload", "read")
+    assert source["footprint"] == ("upper_bound" if columns == 64 else "unknown")
+    assert (gathered["position"], gathered["operand_role"], gathered["dtype"]) == (
+        "result",
+        "result",
+        "INT32",
+    )
+    assert gathered["first_write_coverage"] == ("proved" if columns == 64 else "unknown")
+    assert gathered["byte_size"] == (width * 4 if columns == 64 else None)
+    _assert_operand_role_handoff(handoff, ids, "tile.store", "tile.full", columns == 64)
+    if columns == 64:
+        allocated = _run_default_dsa_rp_to_allocation(
+            program, enable_buffer_ir=enable_buffer_ir, allocate=True
+        )
+        ranges = _tile_ranges(allocated)
+        assert not _overlap(ranges["gathered__ssa_v0"], ranges["flags__ssa_v0"])
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("op", ["col_expand", "gather_mask"])
+def test_dsa_rp_operand_role_proof_requires_supported_target(ascend_backend, op):
+    operation = (
+        "pl.tile.col_expand(prior, row)"
+        if op == "col_expand"
+        else "pl.tile.gather_mask(prior, pl.tile.MaskPattern.P1111)"
+    )
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, inp: pl.Tensor[[8, 8], pl.FP32], values: pl.Tensor[[1, 8], pl.FP32],
+             out: pl.Out[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
+        prior = pl.load(inp, [0, 0], [8, 8], target_memory=pl.Mem.Vec)
+        row = pl.load(values, [0, 0], [1, 8], target_memory=pl.Mem.Vec)
+        value = {operation}
+        return pl.store(value, [0, 0], out)
+""")
+    trace, _ = _explain_pair(program, "prior", "value", enable_buffer_ir=True)
+    accesses = [a for a in trace["accesses"] if a["op"] == ir.get_op(f"tile.{op}").name]
+    assert len(accesses) == 2
+    assert {a["operand_role"] for a in accesses} == {"not_evaluated"}
+    assert {a["footprint"] for a in accesses} == {"unknown"}
+    assert trace["operand_role_direction"] is None
+
+
+def test_dsa_rp_mask_gather_result_alias_lacks_fresh_write_proof(ascend_backend):
+    """Same-base source and result must never be used as a fresh destination."""
+    program = pl.parse_program("""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, inp: pl.Tensor[[1, 64], pl.FP32],
+             out: pl.Out[pl.Tensor[[1, 64], pl.FP32]]) -> pl.Tensor[[1, 64], pl.FP32]:
+        source: pl.Tile[[1, 64], pl.FP32, pl.MemRef("same"), pl.Mem.Vec] = pl.load(inp, [0, 0], [1, 64])
+        value: pl.Tile[[1, 64], pl.FP32, pl.MemRef("same"), pl.Mem.Vec] = pl.tile.gather_mask(
+            source, pl.tile.MaskPattern.P1111)
+        flags = pl.tile.full([1, 64], pl.FP32, 1.0)
+        return pl.store(pl.tile.add(value, flags), [0, 0], out)
+""")
+    initialized = passes.init_mem_ref()(program)
+    function = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+    same = next(index for index, item in enumerate(intervals) if item["name"] == "source")
+    flags = next(index for index, item in enumerate(intervals) if item["name"] == "flags")
+    trace = testing.explain_dsa_reuse_penalties(function, same, flags)
+    source, value = [
+        access for access in trace["accesses"] if access["op"] == ir.get_op("tile.gather_mask").name
+    ]
+    assert source["base"] == value["base"]
+    assert value["first_write_coverage"] == "unknown"
+    assert value["footprint"] == "unknown"
+    assert trace["edge_origin"] == "none"
+
+
+@pytest.mark.parametrize("enable_buffer_ir", [False, True])
+def test_dsa_rp_indexed_gather_stays_unknown_on_tile_and_selected_buffer(ascend_backend, enable_buffer_ir):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            table: pl.Tensor[[8, 64], pl.FP32],
+            idx: pl.Tensor[[4, 32], pl.INT32],
+            out: pl.InOut[pl.Tensor[[12, 64], pl.FP32]],
+        ) -> pl.Tensor[[12, 64], pl.FP32]:
+            source = pl.load(table, [0, 0], [8, 64], target_memory=pl.Mem.Vec)
+            indices = pl.load(idx, [0, 0], [4, 32], target_memory=pl.Mem.Vec)
+            scratch = pl.tile.create([4, 32], pl.INT32, target_memory=pl.Mem.Vec)
+            gathered = pl.tile.gather(source, indices, scratch)
+            out = pl.store(gathered, [0, 0], out)
+            return pl.store(source, [4, 0], out)
+
+    pre_allocation = _run_default_dsa_rp_to_allocation(
+        Before, enable_buffer_ir=enable_buffer_ir, allocate=False
+    )
+    function = pre_allocation.get_function("main")
+    assert function is not None
+    inputs, _ = _explain_function_pair(function, "source__ssa_v0", "indices__ssa_v0")
+    outputs, _ = _explain_function_pair(function, "scratch__ssa_v0", "gathered__ssa_v0")
+    assert inputs["buffer_ir_selected"] == enable_buffer_ir
+    assert outputs["buffer_ir_selected"] == enable_buffer_ir
+    op = ir.get_op("tile.gather").name
+    accesses = [a for trace in (inputs, outputs) for a in trace["accesses"] if a["op"] == op]
+    assert {a["view"] for a in accesses} == {
+        "source__ssa_v0",
+        "indices__ssa_v0",
+        "scratch__ssa_v0",
+        "gathered__ssa_v0",
+    }
+    assert {a["effect"] for a in accesses} == {"unknown"}
+    assert {a["first_write_coverage"] for a in accesses} == {"unknown", "not_applicable"}
+    assert {a["footprint"] for a in accesses} == {"unknown"}
+    assert {a["operand_role"] for a in accesses} == {"not_evaluated"}
 
 
 @pytest.mark.parametrize("op_name", ["tile.create", "tensor.view"])

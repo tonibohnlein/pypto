@@ -286,18 +286,20 @@ nb::list ReuseWitnesses(const std::vector<ir::dsa_adapter::ReuseHandoffWitness>&
   return records;
 }
 
+nb::dict ReuseDirection(const ir::dsa_adapter::ReuseDirectionExplanation& direction) {
+  nb::dict item;
+  item["old_interval"] = direction.old_interval;
+  item["new_interval"] = direction.new_interval;
+  item["loop_carried"] = direction.loop_carried;
+  item["reason"] = direction.reason;
+  item["witnesses"] = ReuseWitnesses(direction.witnesses);
+  item["witnesses_truncated"] = direction.witnesses_truncated;
+  return item;
+}
+
 nb::list ReuseDirections(const std::vector<ir::dsa_adapter::ReuseDirectionExplanation>& directions) {
   nb::list records;
-  for (const auto& direction : directions) {
-    nb::dict item;
-    item["old_interval"] = direction.old_interval;
-    item["new_interval"] = direction.new_interval;
-    item["loop_carried"] = direction.loop_carried;
-    item["reason"] = direction.reason;
-    item["witnesses"] = ReuseWitnesses(direction.witnesses);
-    item["witnesses_truncated"] = direction.witnesses_truncated;
-    records.append(std::move(item));
-  }
+  for (const auto& direction : directions) records.append(ReuseDirection(direction));
   return records;
 }
 
@@ -340,6 +342,7 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
     item["view"] = access.view;
     item["base"] = access.base;
     item["effect"] = access.effect;
+    item["operand_role"] = access.operand_role;
     item["legacy_reason"] = access.legacy_reason;
     item["issue_pipe"] = access.issue_pipe;
     item["resource"] = access.resource;
@@ -373,6 +376,11 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
   result["accesses"] = std::move(accesses);
   result["legacy_directions"] = ReuseDirections(explanation.legacy_directions);
   result["explicit_store_directions"] = ReuseDirections(explanation.explicit_store_directions);
+  if (explanation.operand_role_direction) {
+    result["operand_role_direction"] = ReuseDirection(*explanation.operand_role_direction);
+  } else {
+    result["operand_role_direction"] = nb::none();
+  }
   result["gm_dependencies"] = ReuseWitnesses(explanation.gm_dependencies);
   return result;
 }
