@@ -238,13 +238,8 @@ std::vector<std::tuple<std::string, std::string>> GetDsaTargetHazardPairsForTest
  * consume the same recognizer through MemRefDsaAdapter, while unit tests need
  * to distinguish edge construction from solver tie-breaking.
  */
-nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, bool reference_enumeration) {
-  const ir::dsa_adapter::AllocationPlan plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
-  const auto penalties = ir::dsa_adapter::RecognizeReusePenalties(
-      func, plan, *backend::BackendConfig::GetBackend(),
-      reference_enumeration ? ir::dsa_adapter::ReuseEnumeration::ReferenceAllPairs
-                            : ir::dsa_adapter::ReuseEnumeration::IndexedSweep);
-
+nb::list ReusePenaltyEdges(const ir::dsa_adapter::AllocationPlan& plan,
+                           const std::vector<ir::dsa_adapter::RecognizedReusePenalty>& penalties) {
   nb::list result;
   for (const auto& penalty : penalties) {
     INTERNAL_CHECK(penalty.first_interval < plan.intervals.size());
@@ -257,6 +252,128 @@ nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, bool 
     edge["cost"] = penalty.cost;
     result.append(std::move(edge));
   }
+  return result;
+}
+
+ir::dsa_adapter::ReuseEnumeration ReuseEnumerationForTesting(bool reference) {
+  return reference ? ir::dsa_adapter::ReuseEnumeration::ReferenceAllPairs
+                   : ir::dsa_adapter::ReuseEnumeration::IndexedSweep;
+}
+
+nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, bool reference_enumeration) {
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+  return ReusePenaltyEdges(
+      plan, ir::dsa_adapter::RecognizeReusePenalties(func, plan, *backend::BackendConfig::GetBackend(),
+                                                     ReuseEnumerationForTesting(reference_enumeration)));
+}
+
+nb::list ReuseWitnesses(const std::vector<ir::dsa_adapter::ReuseHandoffWitness>& witnesses) {
+  nb::list records;
+  for (const auto& witness : witnesses) {
+    nb::dict item;
+    item["old_access"] = witness.old_access;
+    item["new_access"] = witness.new_access;
+    item["crossed_loop"] = witness.crossed_loop;
+    item["reason"] = witness.reason;
+    item["local_intersection"] = witness.local_intersection;
+    item["indexed_order"] = witness.indexed_order;
+    item["value_dependency"] = witness.value_dependency;
+    item["completion"] = witness.completion;
+    item["gm_base"] = witness.gm_base;
+    item["explicit_store_rule"] = witness.explicit_store_rule;
+    records.append(std::move(item));
+  }
+  return records;
+}
+
+nb::list ReuseDirections(const std::vector<ir::dsa_adapter::ReuseDirectionExplanation>& directions) {
+  nb::list records;
+  for (const auto& direction : directions) {
+    nb::dict item;
+    item["old_interval"] = direction.old_interval;
+    item["new_interval"] = direction.new_interval;
+    item["loop_carried"] = direction.loop_carried;
+    item["reason"] = direction.reason;
+    item["witnesses"] = ReuseWitnesses(direction.witnesses);
+    item["witnesses_truncated"] = direction.witnesses_truncated;
+    records.append(std::move(item));
+  }
+  return records;
+}
+
+nb::list AllocationSeparationReasons(const std::vector<ir::dsa_adapter::AllocationSeparationReason>& values) {
+  nb::list reasons;
+  for (const auto reason : values) {
+    switch (reason) {
+      case ir::dsa_adapter::AllocationSeparationReason::PipelineStage:
+        reasons.append("pipeline_stage");
+        break;
+      case ir::dsa_adapter::AllocationSeparationReason::TargetHazard:
+        reasons.append("target_hazard");
+        break;
+      case ir::dsa_adapter::AllocationSeparationReason::SemanticNoAlias:
+        reasons.append("semantic_no_alias");
+        break;
+      case ir::dsa_adapter::AllocationSeparationReason::DeclaredAllocation:
+        reasons.append("declared_allocation");
+        break;
+    }
+  }
+  return reasons;
+}
+
+nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t first_interval,
+                                            size_t second_interval, bool reference_enumeration) {
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+  const auto explanation = ir::dsa_adapter::ExplainReusePenalties(
+      func, plan, *backend::BackendConfig::GetBackend(), first_interval, second_interval,
+      ReuseEnumerationForTesting(reference_enumeration));
+  nb::list accesses;
+  for (const auto& access : explanation.accesses) {
+    nb::dict item;
+    item["interval"] = access.interval;
+    item["statement"] = access.statement;
+    item["span"] = access.span.to_string();
+    item["op"] = access.op;
+    item["position"] = access.position;
+    item["index"] = access.index;
+    item["view"] = access.view;
+    item["base"] = access.base;
+    item["effect"] = access.effect;
+    item["legacy_reason"] = access.legacy_reason;
+    item["issue_pipe"] = access.issue_pipe;
+    item["resource"] = access.resource;
+    item["footprint"] = access.footprint;
+    item["byte_offset"] = access.byte_offset;
+    item["byte_size"] = access.byte_size;
+    item["memref_byte_offset"] = access.memref_byte_offset;
+    item["memref_byte_size"] = access.memref_byte_size;
+    item["first_write_coverage"] = access.first_write_coverage;
+    item["dtype"] = access.dtype;
+    item["shape"] = access.shape;
+    item["valid_shape"] = access.valid_shape;
+    nb::list branches;
+    for (const auto& [id, alternative] : access.branches) branches.append(nb::make_tuple(id, alternative));
+    item["branches"] = std::move(branches);
+    item["loops"] = access.loops;
+    item["store_proof"] = access.store_proof;
+    item["row_pitch_bytes"] = access.row_pitch_bytes;
+    item["partition_shape"] = access.partition_shape;
+    accesses.append(std::move(item));
+  }
+  nb::dict result;
+  result["target"] = explanation.target;
+  result["buffer_ir_selected"] = explanation.buffer_ir_selected;
+  result["visited_by_enumerator"] = explanation.visited_by_enumerator;
+  result["enumeration_reason"] = explanation.enumeration_reason;
+  result["pair_gate"] = explanation.pair_gate;
+  result["edge_origin"] = explanation.edge_origin;
+  result["separations"] = AllocationSeparationReasons(explanation.separations);
+  result["production_edges"] = ReusePenaltyEdges(plan, explanation.production_edges);
+  result["accesses"] = std::move(accesses);
+  result["legacy_directions"] = ReuseDirections(explanation.legacy_directions);
+  result["explicit_store_directions"] = ReuseDirections(explanation.explicit_store_directions);
+  result["gm_dependencies"] = ReuseWitnesses(explanation.gm_dependencies);
   return result;
 }
 
@@ -289,25 +406,8 @@ nb::dict GetDsaAllocationPlanForTesting(const ir::FunctionPtr& func) {
 
   nb::list separations;
   for (const ir::dsa_adapter::AllocationSeparation& separation : plan.separations) {
-    nb::list reasons;
-    for (const ir::dsa_adapter::AllocationSeparationReason reason : separation.reasons) {
-      switch (reason) {
-        case ir::dsa_adapter::AllocationSeparationReason::PipelineStage:
-          reasons.append("pipeline_stage");
-          break;
-        case ir::dsa_adapter::AllocationSeparationReason::TargetHazard:
-          reasons.append("target_hazard");
-          break;
-        case ir::dsa_adapter::AllocationSeparationReason::SemanticNoAlias:
-          reasons.append("semantic_no_alias");
-          break;
-        case ir::dsa_adapter::AllocationSeparationReason::DeclaredAllocation:
-          reasons.append("declared_allocation");
-          break;
-      }
-    }
-    separations.append(
-        nb::make_tuple(name_of(separation.first), name_of(separation.second), std::move(reasons)));
+    separations.append(nb::make_tuple(name_of(separation.first), name_of(separation.second),
+                                      AllocationSeparationReasons(separation.reasons)));
   }
 
   nb::list same_base_or_disjoint;
@@ -465,6 +565,11 @@ void BindTesting(nb::module_& m) {
               "Return recognized DSA-RP edges without running placement. Set "
               "reference_enumeration to compare the compiler's indexed sweep against the "
               "all-pairs specification of the same promotion policy.");
+
+  testing.def(
+      "explain_dsa_reuse_penalties", &ExplainDsaReusePenaltiesForTesting, nb::arg("function"),
+      nb::arg("first_interval"), nb::arg("second_interval"), nb::arg("reference_enumeration") = false,
+      "Explain one pair using the same pre-allocation recognizer and interval IDs as the allocation plan.");
 
   testing.def("get_dsa_allocation_plan", &GetDsaAllocationPlanForTesting, nb::arg("function"),
               "Return DSA allocation lifetimes, hard separations, and in-place relations");

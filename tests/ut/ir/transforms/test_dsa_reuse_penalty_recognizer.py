@@ -30,6 +30,28 @@ def _edge_set(function, reference_enumeration: bool) -> set[tuple[str, str, int]
     }
 
 
+def _explain_pair(program, first, second, *, enable_buffer_ir=False):
+    with passes.PassContext(
+        [], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=enable_buffer_ir
+    ):
+        initialized = passes.init_mem_ref()(program)
+        if enable_buffer_ir:
+            initialized = passes.select_buffer_ir_functions()(initialized)
+        initialized = passes.materialize_semantic_aliases()(initialized)
+    function = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+    indices = {item["name"]: index for index, item in enumerate(intervals)}
+    ids = (indices[first], indices[second])
+    indexed = testing.explain_dsa_reuse_penalties(function, *ids)
+    reference = testing.explain_dsa_reuse_penalties(function, *ids, reference_enumeration=True)
+    assert indexed["production_edges"] == reference["production_edges"]
+    assert indexed["production_edges"] == testing.recognize_dsa_reuse_penalties(function)
+    assert indexed["legacy_directions"] == reference["legacy_directions"]
+    assert indexed["explicit_store_directions"] == reference["explicit_store_directions"]
+    assert indexed["edge_origin"] == reference["edge_origin"]
+    return indexed, ids
+
+
 def _recognized_edges(program) -> set[tuple[str, str, int]]:
     """Inspect recognizer output before placement or solver tie-breaking.
 
@@ -187,6 +209,9 @@ def test_dsa_rp_preserves_not_inplace_safe_semantic_separation():
 
     ranges = _tile_ranges(_plan_with_dsa_rp(Before))
     assert not _overlap(ranges["source"], ranges["result"])
+    explanation, _ = _explain_pair(Before, "source", "result")
+    assert explanation["pair_gate"] == "hard_separation"
+    assert "semantic_no_alias" in explanation["separations"]
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
@@ -825,6 +850,10 @@ def test_dsa_rp_rejects_mutually_exclusive_branch_handoff():
 
     ranges = _tile_ranges(_plan_with_dsa_rp(Before))
     assert _overlap(ranges["branch_prior"], ranges["_branch_next"])
+    explanation, _ = _explain_pair(Before, "branch_prior", "_branch_next")
+    forward = explanation["legacy_directions"][0]
+    assert forward["reason"] == "no_handoff"
+    assert any(witness["reason"] == "mutually_exclusive" for witness in forward["witnesses"])
 
 
 def test_dsa_rp_keeps_logically_ordered_cross_pipe_handoff():
@@ -846,6 +875,189 @@ def test_dsa_rp_keeps_logically_ordered_cross_pipe_handoff():
 
     ranges = _tile_ranges(_plan_with_dsa_rp(Before))
     assert not _overlap(ranges["prior"], ranges["next_value"])
+    explanation, ids = _explain_pair(Before, "prior", "next_value")
+    assert explanation["edge_origin"] == "legacy"
+    forward = explanation["legacy_directions"][0]
+    assert (forward["old_interval"], forward["new_interval"], forward["loop_carried"]) == (*ids, False)
+    (witness,) = explanation["gm_dependencies"]
+    assert witness["value_dependency"] == "proved_same_gm_raw"
+    assert witness["completion"] == "unknown_async_release"
+    assert witness["indexed_order"] == "ordered_in_index"
+    assert explanation["accesses"][witness["old_access"]]["issue_pipe"] == "MTE3"
+    assert explanation["accesses"][witness["new_access"]]["issue_pipe"] == "MTE2"
+
+
+@pytest.mark.parametrize(
+    ("store_shape", "atomic", "dtype", "pitched", "expected"),
+    [
+        ("[1, 2, 1, 512]", 0, "BF16", False, "proved_whole_contiguous_nd_store"),
+        ("[1, 2, 1, 512]", 1, "BF16", False, "atomic_store"),
+        ("[1, 2, 1, 256]", 0, "BF16", False, "partition_shape_mismatch"),
+        ("[1, 2, 1, 512]", 0, "FP4E2M1X2", False, "packed_or_mismatched_dtype"),
+        ("[1, 2, 1, 64]", 0, "BF16", True, "unproved_dense_vec_provenance"),
+    ],
+)
+def test_dsa_rp_explains_explicit_nd_store(ascend_backend, store_shape, atomic, dtype, pitched, expected):
+    """A rank-N partition reads the full dense Tile root only if the shapes agree."""
+    if dtype == "FP4E2M1X2":
+        # Packed Tile types cannot be reshaped. Use a directly loaded tile.
+        load_shape, view_definition, store_source = "[2, 512]", "", "prior"
+    else:
+        load_shape, store_source = "[8, 128]", "source_view"
+        source_view = "prior[0:2, 0:64]" if pitched else "pl.tile.reshape(reshaped, [2, 512])"
+        view_definition = f"reshaped = pl.tile.reshape(prior, [2, 512])\n        source_view = {source_view}"
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[8, 512], pl.{dtype}], dst: pl.Out[pl.Tensor[[1, 2, 1, 512], pl.{dtype}]],
+             other: pl.Tensor[[8, 16], pl.BF16],
+             output: pl.Out[pl.Tensor[[8, 16], pl.BF16]]) -> pl.Tensor[[8, 16], pl.BF16]:
+        prior = pl.load(src, [0, 0], {load_shape}, target_memory=pl.Mem.Vec)
+        {view_definition}
+        updated: pl.Tensor[[1, 2, 1, 512], pl.{dtype}] = pl._dump.call(
+            "tile.store", [{store_source}, [0, 0, 0, 0], dst, {store_shape}],
+            pl.Tensor[[1, 2, 1, 512], pl.{dtype}], kwargs={{"atomic": {atomic}}})
+        next_value = pl.load(other, [0, 0], [8, 16], target_memory=pl.Mem.Vec)
+        return pl.store(next_value, [0, 0], output)
+""")
+    explanation, (old, new) = _explain_pair(program, "prior", "next_value", enable_buffer_ir=True)
+    assert not explanation["buffer_ir_selected"]
+    assert explanation["pair_gate"] == "eligible"
+    (store,) = [a for a in explanation["accesses"] if a["op"] == "tile.store" and a["interval"] == old]
+    assert (store["position"], store["index"], store["view"]) == ("argument", 0, store_source)
+    if pitched:
+        assert (store["shape"], store["row_pitch_bytes"]) == ([2, 64], 256)
+    assert store["store_proof"] == expected
+    assert store["legacy_reason"] == "unclassified_access"
+    forward = explanation["explicit_store_directions"][0]
+    assert (forward["old_interval"], forward["new_interval"]) == (old, new)
+    if expected != "proved_whole_contiguous_nd_store":
+        assert explanation["production_edges"] == []
+        assert explanation["edge_origin"] == "none"
+        assert not explanation["visited_by_enumerator"]
+        assert explanation["enumeration_reason"] == "incomplete_accesses"
+        assert store["footprint"] == "unknown"
+        assert forward["reason"] == "incomplete_old_accesses"
+        return
+    assert (store["shape"], store["valid_shape"], store["row_pitch_bytes"]) == ([2, 512], [2, 512], 1024)
+    assert _recognized_edges(program) == {("prior", "next_value", 1)}
+    assert explanation["edge_origin"] == "explicit_nd_store"
+    ranges = _tile_ranges(_plan_with_dsa_rp(program, enable_buffer_ir=False))
+    assert not _overlap(ranges["prior"], ranges["next_value"])
+    assert (store["footprint"], store["byte_offset"], store["byte_size"]) == ("exact", 0, 2048)
+    (witness,) = forward["witnesses"]
+    assert witness["explicit_store_rule"] == "qualified"
+    assert witness["value_dependency"] == "unknown_gm_alias"
+    assert witness["local_intersection"] == "proved_at_equal_bases"
+    reload = explanation["accesses"][witness["new_access"]]
+    assert (reload["op"], reload["issue_pipe"], reload["byte_size"]) == ("tile.load", "MTE2", 256)
+    assert reload["first_write_coverage"] == "proved"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [("updated", "placement_independent_store_reload"), ("original_view", "shared_gm_storage")],
+)
+def test_dsa_rp_excludes_explicit_store_reload_from_new_rule(ascend_backend, source, expected):
+    """A reload can use the same GM bytes even if it bypasses the store's result."""
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[2, 512], pl.BF16], scratch: pl.InOut[pl.Tensor[[1, 2, 1, 512], pl.BF16]],
+             output: pl.Out[pl.Tensor[[2, 512], pl.BF16]]) -> pl.Tensor[[2, 512], pl.BF16]:
+        original_view = pl.tensor.view(scratch, [1, 2, 1, 512])
+        prior = pl.load(src, [0, 0], [2, 512], target_memory=pl.Mem.Vec)
+        updated: pl.Tensor[[1, 2, 1, 512], pl.BF16] = pl._dump.call(
+            "tile.store", [prior, [0, 0, 0, 0], scratch, [1, 2, 1, 512]], pl.Tensor[[1, 2, 1, 512], pl.BF16])
+        next_value: pl.Tile[[2, 512], pl.BF16, pl.Mem.Vec] = pl._dump.call(
+            "tile.load", [{source}, [0, 0, 0, 0], [1, 2, 1, 512], [1, 2, 1, 512]],
+            pl.Tile[[2, 512], pl.BF16, pl.Mem.Vec], kwargs={{"target_memory": pl.Mem.Vec}})
+        return pl.store(next_value, [0, 0], output)
+""")
+    explanation, _ = _explain_pair(program, "prior", "next_value")
+    assert explanation["edge_origin"] == "none"
+    assert explanation["production_edges"] == []
+    forward = explanation["explicit_store_directions"][0]
+    assert forward["reason"] == "no_qualified_handoff"
+    (witness,) = forward["witnesses"]
+    assert witness["explicit_store_rule"] == expected
+    assert witness["value_dependency"] == (
+        "proved_same_gm_raw" if source == "updated" else "proved_shared_gm_storage_unknown_window"
+    )
+    assert witness["completion"] == "unknown_async_release"
+    ranges = _tile_ranges(_plan_with_dsa_rp(program, enable_buffer_ir=False))
+    assert _overlap(ranges["prior"], ranges["next_value"])
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_dsa_rp_explicit_store_control_scope(ascend_backend, guarded):
+    """The additional price requires a same-context forward witness."""
+    load_old = "prior = pl.load(src, [0, 0], [2, 512], target_memory=pl.Mem.Vec)"
+    store_old = (
+        "updated: pl.Tensor[[1, 2, 1, 512], pl.BF16] = pl._dump.call("
+        '"tile.store", [prior, [0, 0, 0, 0], dst, [1, 2, 1, 512]], pl.Tensor[[1, 2, 1, 512], pl.BF16])'
+    )
+    load_new = "next_value = pl.load(src, [0, 0], [2, 512], target_memory=pl.Mem.Vec)"
+    consume_new = "result = pl.store(next_value, [0, 0], output)"
+    if guarded:
+        statements = [load_old, "if predicate > 0:", f"    {store_old}", load_new, consume_new]
+    else:
+        statements = [
+            "for i in pl.range(2):",
+            *(f"    {stmt}" for stmt in (load_new, consume_new, load_old, store_old)),
+        ]
+    body = "\n".join(f"        {stmt}" for stmt in statements)
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, src: pl.Tensor[[2, 512], pl.BF16], dst: pl.Out[pl.Tensor[[1, 2, 1, 512], pl.BF16]],
+             output: pl.Out[pl.Tensor[[2, 512], pl.BF16]], predicate: pl.Scalar[pl.INDEX]
+             ) -> pl.Tensor[[2, 512], pl.BF16]:
+{body}
+        return output
+""")
+    explanation, (old, new) = _explain_pair(program, "prior", "next_value")
+    assert explanation["edge_origin"] == "none"
+    direction = next(item for item in explanation["explicit_store_directions"] if item["old_interval"] == old)
+    assert direction["new_interval"] == new
+    assert direction["loop_carried"] != guarded
+    assert direction["reason"] == "no_qualified_handoff"
+    reason = "different_control_context" if guarded else "unproved_next_iteration"
+    (witness,) = [item for item in direction["witnesses"] if item["explicit_store_rule"] == reason]
+    assert (witness["crossed_loop"] is None) == guarded
+
+
+@pytest.mark.parametrize("enable_buffer_ir", [False, True])
+def test_dsa_rp_explains_partial_store_reload(ascend_backend, enable_buffer_ir):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            src: pl.Tensor[[8, 32], pl.BF16],
+            scratch: pl.InOut[pl.Tensor[[8, 32], pl.BF16]],
+            output: pl.Out[pl.Tensor[[8, 32], pl.BF16]],
+            rows: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[8, 32], pl.BF16]:
+            prior = pl.load(src, [0, 0], [8, 32], valid_shape=[rows, 32], target_memory=pl.Mem.Vec)
+            updated = pl.store(prior, [0, 0], scratch)
+            next_value = pl.load(updated, [0, 0], [8, 32], valid_shape=[rows, 32], target_memory=pl.Mem.Vec)
+            result = pl.store(next_value, [0, 0], output)
+            return result
+
+    explanation, _ = _explain_pair(Before, "prior", "next_value", enable_buffer_ir=enable_buffer_ir)
+    assert explanation["buffer_ir_selected"] == enable_buffer_ir
+    assert explanation["production_edges"] == []
+    (witness,) = explanation["gm_dependencies"]
+    assert witness["value_dependency"] == "proved_same_gm_raw"
+    assert witness["completion"] == "unknown_async_release"
+    reload = explanation["accesses"][witness["new_access"]]
+    assert reload["valid_shape"] == [None, 32]
+    assert reload["footprint"] == "upper_bound"
+    assert reload["first_write_coverage"] == "unknown"
 
 
 @pytest.mark.parametrize("op_name", ["tile.create", "tensor.view"])

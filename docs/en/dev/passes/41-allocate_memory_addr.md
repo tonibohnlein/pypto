@@ -130,9 +130,25 @@ reuse, so they are left to the same-base-or-disjoint relation above.
 
 An access is identified by a target-independent route — its source and
 destination memory classes — which names the engine class that must complete.
-The active backend decides only whether the selected SoC can perform an
-operation's transfer at all; an operation it cannot classify leaves its
-allocations unpenalized. The recognizer never invokes or simulates ptoas.
+The active backend supplies the operation's issue pipe. An unclassified access
+leaves its allocation ineligible for recognition. The recognizer never invokes
+or simulates ptoas.
+
+The Tile lowering path also recognizes an ordinary Vec-to-GM `tile.store`
+with a static explicit ND partition. It proves that the partition consumes the
+whole local allocation in row-major order, in complete DMA blocks. Dense
+reshapes and byte-preserving reinterpret views can supply this proof. Partial,
+pitched, packed, atomic, and FIXPIPE transfers do not qualify. A terminal MTE3
+read of this form can price reuse with an exact whole-allocation MTE2 load in
+the same branch and loop context, in forward execution order. A reload of the
+store result or of a tensor with the same known GM base cannot supply this
+additional witness. The GM dependence can require ordering at any local
+placement. All previously recognized relations retain their unit cost.
+
+`testing.explain_dsa_reuse_penalties` reports one interval pair before placement.
+It includes the production edges, which rule emitted the requested edge,
+operand footprints, and any proved GM value dependence. Local asynchronous
+completion is reported separately from GM dependence and indexed order.
 
 Ordering comes from a chain-cover reachability index rather than per-statement
 transitive predecessor sets. Each abstract resource is one completion-ordered
