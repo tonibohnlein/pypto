@@ -114,6 +114,81 @@ def recognize_dsa_reuse_penalties(
             tests use this to pin one strategy against the other.
     """
 
+class DsaOperandAccess(TypedDict):
+    interval: int
+    statement: int
+    span: str
+    op: str
+    position: str
+    index: int
+    view: str
+    base: str
+    effect: str
+    legacy_reason: str
+    issue_pipe: str
+    resource: str
+    footprint: Literal["none", "exact", "upper_bound", "unknown"]
+    byte_offset: int | None
+    byte_size: int | None
+    memref_byte_offset: int | None
+    memref_byte_size: int
+    first_write_coverage: str
+    dtype: str
+    shape: list[int | None]
+    valid_shape: list[int | None]
+    branches: list[tuple[int, bool]]
+    loops: list[int]
+    store_proof: str
+    row_pitch_bytes: int | None
+    partition_shape: list[int | None]
+
+class DsaHandoffWitness(TypedDict):
+    old_access: int
+    new_access: int
+    crossed_loop: int | None
+    reason: str
+    local_intersection: str
+    indexed_order: str
+    value_dependency: str
+    completion: str
+    gm_base: str
+    explicit_store_rule: str
+
+class DsaDirectionExplanation(TypedDict):
+    old_interval: int
+    new_interval: int
+    loop_carried: bool
+    reason: str
+    witnesses: list[DsaHandoffWitness]
+    witnesses_truncated: bool
+
+class DsaPairExplanation(TypedDict):
+    target: str
+    buffer_ir_selected: bool
+    visited_by_enumerator: bool
+    enumeration_reason: str
+    pair_gate: str
+    edge_origin: Literal["none", "legacy", "explicit_nd_store"]
+    separations: list[str]
+    production_edges: list[DsaReusePenaltyEdge]
+    accesses: list[DsaOperandAccess]
+    legacy_directions: list[DsaDirectionExplanation]
+    explicit_store_directions: list[DsaDirectionExplanation]
+    gm_dependencies: list[DsaHandoffWitness]
+
+def explain_dsa_reuse_penalties(
+    function: Function, first_interval: int, second_interval: int, reference_enumeration: bool = False
+) -> DsaPairExplanation:
+    """Explain one pair of pre-allocation interval IDs without running placement.
+
+    ``old_access`` and ``new_access`` index ``accesses``. ``legacy_directions`` shows
+    the original frontier decisions. ``explicit_store_directions`` includes the added store
+    evidence and each witness's eligibility under the explicit store rule.
+    ``edge_origin`` identifies which rule emitted the requested pair's edge.
+    Footprints are relative to the corresponding allocation base. Indexed
+    ordering and a GM value dependency do not establish async completion.
+    """
+
 def try_infer_pipe(call: Call) -> int | None:
     """Return the exact backend pipe for a Call, or None."""
 

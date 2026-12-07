@@ -14,6 +14,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "pypto/ir/function.h"
@@ -68,12 +70,92 @@ enum class ReuseEnumeration : uint8_t {
  * chain, so one query costs O(1) and the whole index costs O(V + E) for a
  * fixed number of resources. The recognizer does not invoke or simulate ptoas.
  *
- * The route taxonomy is target independent. The active backend decides only
- * whether the selected SoC can perform an operation's transfer at all, and an
- * operation it cannot classify leaves its allocations unpenalized.
+ * The route taxonomy is target independent. The active backend supplies the
+ * issue pipe. A proved Tile-path explicit ND store can price a same-context
+ * forward handoff to an exact ordinary Vec load when their GM storage is not
+ * known to be shared. This additional rule retains the original relations.
  */
 [[nodiscard]] std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
+    ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep);
+
+/// Diagnostic records are scoped to one pre-allocation function and one pair.
+/// Byte offsets are relative to the allocation base. An upper bound is not a
+/// proof that every byte in that range is accessed.
+struct ReuseOperandAccess {
+  ReuseOperandAccess(size_t interval, size_t statement, const Span& span)
+      : interval(interval), statement(statement), span(span) {}
+
+  size_t interval;
+  size_t statement;
+  Span span;
+  std::string op;
+  std::string position;
+  size_t index = 0;
+  std::string view;
+  std::string base;
+  std::string effect;
+  std::string legacy_reason;
+  std::string issue_pipe;
+  std::string resource;
+  std::string footprint;
+  std::optional<uint64_t> byte_offset;
+  std::optional<uint64_t> byte_size;
+  std::optional<uint64_t> memref_byte_offset;
+  uint64_t memref_byte_size = 0;
+  std::string first_write_coverage;
+  std::string dtype;
+  std::vector<std::optional<int64_t>> shape;
+  std::vector<std::optional<int64_t>> valid_shape;
+  std::vector<std::pair<size_t, bool>> branches;
+  std::vector<size_t> loops;
+  std::string store_proof = "not_evaluated";
+  std::optional<int64_t> row_pitch_bytes;
+  std::vector<std::optional<int64_t>> partition_shape;
+};
+
+struct ReuseHandoffWitness {
+  size_t old_access;
+  size_t new_access;
+  std::optional<size_t> crossed_loop;
+  std::string reason;
+  std::string local_intersection;
+  std::string indexed_order;
+  std::string value_dependency;
+  std::string completion;
+  std::string gm_base;
+  std::string explicit_store_rule;
+};
+
+struct ReuseDirectionExplanation {
+  size_t old_interval;
+  size_t new_interval;
+  bool loop_carried;
+  std::string reason;
+  std::vector<ReuseHandoffWitness> witnesses;
+  bool witnesses_truncated = false;
+};
+
+struct ReusePairExplanation {
+  std::string target;
+  bool buffer_ir_selected;
+  bool visited_by_enumerator = false;
+  std::string enumeration_reason;
+  std::string pair_gate;
+  std::string edge_origin = "none";
+  std::vector<AllocationSeparationReason> separations;
+  std::vector<RecognizedReusePenalty> production_edges;
+  std::vector<ReuseOperandAccess> accesses;
+  std::vector<ReuseDirectionExplanation> legacy_directions;
+  std::vector<ReuseDirectionExplanation> explicit_store_directions;
+  /// Direct store-to-load SSA dependencies can be established on a partial
+  /// window even when it has no whole-allocation frontier witness.
+  std::vector<ReuseHandoffWitness> gm_dependencies;
+};
+
+[[nodiscard]] ReusePairExplanation ExplainReusePenalties(
+    const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
+    size_t first_interval, size_t second_interval,
     ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep);
 
 }  // namespace dsa_adapter

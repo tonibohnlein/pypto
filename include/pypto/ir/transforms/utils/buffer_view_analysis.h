@@ -65,6 +65,9 @@ class BufferViewAnalysis : public IRVisitor {
   }
 
  protected:
+  /// Allow an analysis to index additional facts in the same lexical traversal.
+  BufferViewAnalysis() = default;
+
   void VisitVarLike_(const VarPtr&) override {}
   void VisitExpr_(const IterArgPtr&) override {}
 
