@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/ir/program.h"
@@ -33,16 +34,16 @@ struct NzRegisterProducerPlan {
   VarPtr returned = nullptr;
   VarPtr reshaped = nullptr;
   TileTypePtr padded_type = nullptr;
-  // A tile.cast can synthesize its vector helper when a direct route is selected.
-  bool synthesize_cast = false;
+  // A native tile producer is replaced by a vector helper only for a selected direct route.
+  CallPtr tile_producer = nullptr;
 };
 
 /// Materialize only the producer selected by the solver.
 FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded);
 
-/// Generate a full-window FP32-to-BF16 RINT cast into the selected NZ backing.
-FunctionPtr BuildNzCastHelper(const std::string& name, const TileTypePtr& source, const TileTypePtr& dest,
-                              const Span& span);
+/// Generate the proven native operation with block-strided stores into the FIFO backing.
+FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer,
+                                const std::vector<VarPtr>& inputs, const TileTypePtr& dest, const Span& span);
 
 using NzRegisterProducerPlans =
     std::unordered_map<const Call*, std::shared_ptr<const NzRegisterProducerPlan>>;

@@ -484,7 +484,7 @@ class LayoutAssignmentWriter : public IRMutator {
       const auto& plan = *it->second;
       const auto& type = config.register_padding_begin ? plan.padded_type : plan.nz_type;
       nz_register_allocations_.emplace(plan.allocation.get(), type);
-      if (plan.synthesize_cast) continue;
+      if (plan.tile_producer) continue;
       const auto helper = MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
       nz_register_helpers_.emplace(helper->name_, helper);
       if (plan.returned) {
@@ -582,7 +582,7 @@ class LayoutAssignmentWriter : public IRMutator {
     for (auto it = orch.caller_first_order.rbegin(); it != orch.caller_first_order.rend(); ++it) {
       rewrite(func_by_name.at(*it));
     }
-    new_funcs.insert(new_funcs.end(), cast_helpers_.begin(), cast_helpers_.end());
+    new_funcs.insert(new_funcs.end(), producer_helpers_.begin(), producer_helpers_.end());
     if (!changed) return program;
     return std::make_shared<Program>(std::move(new_funcs), program->name_, program->span_);
   }
@@ -1068,7 +1068,8 @@ class LayoutAssignmentWriter : public IRMutator {
         allocation != nz_register_allocations_.end()) {
       const auto& type = allocation->second;
       ExprPtr value;
-      if (IsOp(rhs, "tile.cast")) return RewriteDirectCast(op, rhs, type);
+      if (IsOp(rhs, "tile.cast") || IsOp(rhs, "tile.col_expand_mul"))
+        return RewriteDirectTileProducer(op, rhs, type);
       if (IsOp(rhs, "tile.reshape")) {
         // The VF now returns the final 2-D tile. Forward it to the FIFO
         // without emitting a second tile descriptor at the same address.
@@ -2932,34 +2933,41 @@ class LayoutAssignmentWriter : public IRMutator {
                                       op->span_);
   }
 
-  StmtPtr RewriteDirectCast(const AssignStmtPtr& op, const CallPtr& rhs, const TileTypePtr& dest) {
+  StmtPtr RewriteDirectTileProducer(const AssignStmtPtr& op, const CallPtr& rhs, const TileTypePtr& dest) {
     const auto span = op->span_;
     std::vector<StmtPtr> setup;
     const auto& cfg = assign_op_cfg_.at(op->var_.get());
-    auto src = GetVecOperand(AsVarLike(rhs->args_[0]), LayoutSpec::RowMajorFlat(), cfg, 0, span, setup);
-    const auto type = As<TileType>(src->GetType());
-    INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == LayoutSpec::RowMajorFlat(), span)
-        << "Direct NZ cast requires row-major input";
-    // A 1-D alias presents the contiguous input through the normal VF ABI.
+    const std::string stem = IsOp(rhs, "tile.cast") ? "cast" : "col_expand_mul";
+    std::vector<ExprPtr> args;
+    std::vector<VarPtr> params;
+    for (size_t i = 0; i < rhs->args_.size(); ++i) {
+      auto src = GetVecOperand(AsVarLike(rhs->args_[i]), LayoutSpec::RowMajorFlat(), cfg, i, span, setup);
+      const auto type = As<TileType>(src->GetType());
+      INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == LayoutSpec::RowMajorFlat(), span)
+          << "Direct NZ tile producer requires row-major inputs";
+      const auto elems = As<ConstInt>(type->shape_[0])->value_ * As<ConstInt>(type->shape_[1])->value_;
+      std::vector<ExprPtr> dims{MakeIndexConst(elems, span)};
+      auto flat_shape = std::make_shared<MakeTuple>(dims, span);
+      auto reshape = CreateOpCallWithAttrs(kOpTileReshape, {src, flat_shape}, {}, {}, span);
+      auto flat = std::make_shared<Var>(i == 0 ? stem + "_input" : "scale_row", reshape->GetType(), span);
+      setup.push_back(std::make_shared<AssignStmt>(flat, reshape, span));
+      args.push_back(flat);
+      auto formal =
+          std::make_shared<TileType>(dims, type->dtype_, std::nullopt, std::nullopt, MemorySpace::Vec);
+      params.push_back(std::make_shared<Var>(i == 0 ? "source" : "scale", formal, span));
+    }
     auto shape = std::make_shared<MakeTuple>(dest->shape_, span);
-    const auto elems = As<ConstInt>(dest->shape_[0])->value_ * As<ConstInt>(dest->shape_[1])->value_;
-    auto flat_shape = std::make_shared<MakeTuple>(std::vector<ExprPtr>{MakeIndexConst(elems, span)}, span);
-    auto reshape = CreateOpCallWithAttrs("tile.reshape", {src, flat_shape}, {}, {}, span);
-    auto flat = std::make_shared<Var>("cast_input", reshape->GetType(), span);
-    setup.push_back(std::make_shared<AssignStmt>(flat, reshape, span));
-    auto buffer = std::make_shared<Var>("cast_dest", dest, span);
+    auto buffer = std::make_shared<Var>(stem + "_dest", dest, span);
     auto create = CreateOpCallWithAttrs(
         kOpTileCreate, {shape}, {{"dtype", dest->dtype_}, {"target_memory", MemorySpace::Vec}}, {}, span);
     setup.push_back(std::make_shared<AssignStmt>(buffer, WithCallType(create, dest), span));
     std::string name;
     do {
-      name = current_func_name_ + "_cast_nz_" + std::to_string(next_cast_helper_++);
+      name = current_func_name_ + "_" + stem + "_nz_" + std::to_string(next_producer_helper_++);
     } while (!function_names_.insert(name).second);
-    // Helper formals own their descriptors independently of caller allocation.
-    auto flat_type = std::make_shared<TileType>(std::vector<ExprPtr>{MakeIndexConst(elems, span)},
-                                                DataType::FP32, std::nullopt, std::nullopt, MemorySpace::Vec);
-    cast_helpers_.push_back(BuildNzCastHelper(name, flat_type, dest, span));
-    auto call = std::make_shared<Call>(std::make_shared<GlobalVar>(name), std::vector<ExprPtr>{flat, buffer},
+    producer_helpers_.push_back(BuildNzTileProducer(name, rhs, params, dest, span));
+    args.push_back(buffer);
+    auto call = std::make_shared<Call>(std::make_shared<GlobalVar>(name), std::move(args),
                                        std::vector<std::pair<std::string, std::any>>{}, dest, span);
     setup.push_back(FinishVecAssign(op->var_, call, std::nullopt, span, op));
     return std::make_shared<SeqStmts>(std::move(setup), span);
@@ -3043,8 +3051,8 @@ class LayoutAssignmentWriter : public IRMutator {
   std::unordered_map<const Var*, TileTypePtr> nz_register_allocations_;
   std::unordered_map<std::string, FunctionPtr> nz_register_helpers_;
   std::unordered_set<std::string> function_names_;
-  std::vector<FunctionPtr> cast_helpers_;
-  size_t next_cast_helper_ = 0;
+  std::vector<FunctionPtr> producer_helpers_;
+  size_t next_producer_helper_ = 0;
   std::string current_func_name_;
 
   // Per-function prescan state.

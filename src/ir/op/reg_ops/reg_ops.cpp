@@ -153,8 +153,9 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   int64_t capacity = Product(t->shape_);
   const bool row_plus_one = t->tile_view_ && t->tile_view_->compact == CompactMode::row_plus_one;
   const auto& view = t->tile_view_;
+  const bool nz_store_dtype = t->dtype_ == DataType::BF16 || t->dtype_ == DataType::FP16;
   const bool plain_nz_store =
-      view && !read && block_stride > 0 && t->dtype_ == DataType::BF16 && t->shape_.size() == 2 &&
+      view && !read && block_stride > 0 && nz_store_dtype && t->shape_.size() == 2 &&
       view->blayout == TileLayout::col_major && view->slayout == TileLayout::row_major &&
       view->fractal == 512 && view->compact == CompactMode::null && view->pad == PadValue::null &&
       view->stride.empty() && (!view->start_offset || IsConstValue(view->start_offset, 0)) &&
@@ -168,8 +169,8 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
     // contiguous/indexed loads and stores must not reinterpret padded bytes.
     const auto rows = Constant(t->shape_[0], "RowPlusOne rows");
     const auto cols = Constant(t->shape_[1], "RowPlusOne columns");
-    CHECK(!read && t->dtype_ == DataType::BF16 && block_stride == rows + 1)
-        << "RowPlusOne BF16 register stores require block_stride equal to rows + 1";
+    CHECK(!read && nz_store_dtype && block_stride == rows + 1)
+        << "RowPlusOne FP16/BF16 register stores require block_stride equal to rows + 1";
     CHECK(capacity <= std::numeric_limits<int64_t>::max() - cols) << "RowPlusOne capacity overflows";
     capacity += cols;
   }
@@ -177,12 +178,11 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   int64_t offset = offset_const ? offset_const->value_ : 0;
   CHECK(lanes <= capacity && (!offset_const || (offset >= 0 && offset <= capacity - lanes)))
       << "Register access exceeds capacity bounds";
-  if (plain_nz_store && offset_const)
-    CHECK(offset % 16 == 0) << "BF16 NZ store requires a panel-aligned offset";
+  if (plain_nz_store && offset_const) CHECK(offset % 16 == 0) << "NZ store requires a panel-aligned offset";
   if (row_plus_one && offset_const) {
     const auto rows = Constant(t->shape_[0], "RowPlusOne rows");
-    constexpr int64_t kBf16BlockElements = 16;
-    CHECK(offset % kBf16BlockElements == 0 && offset / kBf16BlockElements % (rows + 1) < rows)
+    constexpr int64_t kPanelElements = 16;
+    CHECK(offset % kPanelElements == 0 && offset / kPanelElements % (rows + 1) < rows)
         << "RowPlusOne store offset must address a 32-byte aligned logical row, not padding";
   }
   if (linear_destination) {

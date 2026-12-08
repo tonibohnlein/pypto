@@ -3400,8 +3400,11 @@ class PostInferInstanceExtractor {
     const auto plain = LayoutSpec::FractalNZ();
     const auto padded = LayoutSpec::FractalNZRowPlusOne();
     std::optional<std::pair<double, double>> register_costs;
-    if (register_plan && !register_plan->synthesize_cast && register_plan->all_lanes_active && !force &&
-        model_.PlansVecToMatRegisterProducer() && costs && costs->plain_nz_insert) {
+    // The register-store component measurements used BF16. Other supported
+    // types can use the implementation without inheriting those timings.
+    if (register_plan && value.dtype == DataType::BF16 && !register_plan->tile_producer &&
+        register_plan->all_lanes_active && !force && model_.PlansVecToMatRegisterProducer() && costs &&
+        costs->plain_nz_insert) {
       double nd = 0.0, nz = 0.0;
       bool complete = true;
       for (const auto& [lanes, count] : register_plan->stores) {
@@ -3420,7 +3423,7 @@ class PostInferInstanceExtractor {
     // Already-packed sources and conversions hoisted out of loops have different costs.
     std::optional<backend::RepackRank> device_rank;
     std::optional<backend::VecToMatDeviceRanking::RegisterOrder> register_order;
-    if (register_plan && register_plan->synthesize_cast &&
+    if (register_plan && register_plan->tile_producer &&
         (value.shape != output.shape || tile_reads_[source_var.get()] != 1 ||
          !register_allocation_positions_.count(source_var.get()) ||
          vec_definition_domains_.at(value.name) != vec_execution_domain_))
@@ -3547,15 +3550,16 @@ class PostInferInstanceExtractor {
     };
 
     const bool force_register = force && force->register_producer;
-    if (register_plan && register_plan->synthesize_cast) {
-      // TCVT and a synthesized VF have different producer costs. The measured
+    if (register_plan && register_plan->tile_producer) {
+      // Native tile operations and synthesized VFs have different costs. The measured
       // existing-register contrasts cannot price that change of instruction.
       if (!force || force_register) {
         for (const auto& layout : {plain, padded}) {
           if (force && force->source != layout) continue;
           append(value.current_layout, 0.0, true);
           auto& cfg = op.configs.back();
-          cfg.notes = "Vec-to-Mat fused tile.cast " + layout.ShortName() + " (unpriced)";
+          cfg.notes = "Vec-to-Mat fused " + register_plan->tile_producer->op_->name_ + " " +
+                      layout.ShortName() + " (unpriced)";
           cfg.vec_to_mat_unpriced_fallback = !force;
           if (layout == padded)
             cfg.register_padding_begin = register_allocation_positions_.at(source_var.get());
@@ -3563,7 +3567,7 @@ class PostInferInstanceExtractor {
         if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
         if (force_register) return !op.configs.empty();
       }
-      // Keep native TCVT + repack as the priced alternatives.
+      // Keep the native producer plus repack as the priced alternatives.
       register_plan.reset();
     }
     // Explicit component prices use the shared insert, store and conversion accounting below.
@@ -4292,7 +4296,8 @@ class PostInferInstanceExtractor {
     }
     if (auto rhs = As<Call>(op->value_)) {
       if (register_producers_ && !register_producers_->empty() &&
-          (IsOp(rhs, "tile.create") || IsOp(rhs, "tile.full") || IsOp(rhs, "tile.cast")))
+          (IsOp(rhs, "tile.create") || IsOp(rhs, "tile.full") || IsOp(rhs, "tile.cast") ||
+           IsOp(rhs, "tile.col_expand_mul")))
         register_allocation_positions_.emplace(op->var_.get(), vec_position_ + 1);
       RecordImplicitVecScratch(rhs, vec_position_ + 1);
       RecordVecAccesses(rhs);

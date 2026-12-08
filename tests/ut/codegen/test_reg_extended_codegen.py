@@ -1038,11 +1038,12 @@ def _nz_register_producer_program(
     late_destination=False,
     probe=None,
     *,
+    dtype="BF16",
     rows=32,
     held_width=None,
     two_slots=False,
 ):
-    # The VF computes an ordinary BF16 tile. Only its sole Mat reader can
+    # The VF computes an ordinary flat tile. Only its sole Mat reader can
     # consume the new physical order; a second reader keeps the original layout.
     func_type = "InCore" if mixed else "AIV"
     consumer = (
@@ -1051,7 +1052,7 @@ def _nz_register_producer_program(
         else "result = pl.tile.assemble(l1,y,[0,0])"
     )
     extra = "again = pl.tile.assemble(l1, y, [0,0])" if extra_use else ""
-    destination = f"l1 = pl.tile.create([{rows},128], dtype=pl.BF16, target_memory=pl.Mem.Mat)"
+    destination = f"l1 = pl.tile.create([{rows},128], dtype=pl.{dtype}, target_memory=pl.Mem.Mat)"
     params = (
         f"src: pl.Tensor[[128,{held_width}],pl.FP16], sink: pl.Out[pl.Tensor[[128,{held_width}],pl.FP16]]"
         if held_width
@@ -1068,13 +1069,13 @@ def _nz_register_producer_program(
 def producer({params}):
     {pressure_load}
     seed = pl.tile.full([64], pl.FP32, 1)
-    y: pl.Tile[[{rows},128], pl.BF16, pl.Mem.Vec, pl.TileView(stride=[128,1])] = pl.tile.create(
-        [{rows},128], dtype=pl.BF16, target_memory=pl.Mem.Vec
+    y: pl.Tile[[{rows},128], pl.{dtype}, pl.Mem.Vec, pl.TileView(stride=[128,1])] = pl.tile.create(
+        [{rows},128], dtype=pl.{dtype}, target_memory=pl.Mem.Vec
     )
     {"" if late_destination else destination}
     with pl.reg_scope():
         v = pl.reg.load(seed, lanes=64)
-        w = pl.reg.convert(v, dtype=pl.BF16, rounding="R", saturate=False)
+        w = pl.reg.convert(v, dtype=pl.{dtype}, rounding="R", saturate=False)
         for row in pl.hardware_loop({rows - 1 if cross_row else rows}):
             lo = pl.reg.store(y,row*128,w)
             hi = pl.reg.store(lo,row*128+{96 if cross_row else 64},w)
@@ -1124,10 +1125,12 @@ def producer({params}):
 
 
 def _nz_register_producer_bundle(
-    strategy, extra_use, mixed=False, cross_row=False, late_destination=False, probe=None
+    strategy, extra_use, mixed=False, cross_row=False, late_destination=False, probe=None, *, dtype="BF16"
 ):
     return codegen.PTOCodegen().generate_bundle(
-        _nz_register_producer_program(strategy, extra_use, mixed, cross_row, late_destination, probe),
+        _nz_register_producer_program(
+            strategy, extra_use, mixed, cross_row, late_destination, probe, dtype=dtype
+        ),
         emit_tile_addr=True,
         emit_source_loc=False,
     )
@@ -1161,8 +1164,11 @@ def direct_nz_probe(tmp_path):
 
 
 @pytest.mark.ptoas_compile
-def test_automatic_nz_register_producer_ptoas(tmp_path, direct_nz_probe):
-    bundle = _nz_register_producer_bundle(OptimizationStrategy.AutoLayout, False, probe=direct_nz_probe)
+@pytest.mark.parametrize("dtype", ["FP16", "BF16"])
+def test_automatic_nz_register_producer_ptoas(tmp_path, direct_nz_probe, dtype):
+    bundle = _nz_register_producer_bundle(
+        OptimizationStrategy.AutoLayout, False, probe=direct_nz_probe, dtype=dtype
+    )
     vf = _compile_native_register_source(bundle.helpers[0].source, tmp_path)
     assert "vsstb" in vf.lower()
     pto = tmp_path / "caller.pto"
@@ -1398,17 +1404,26 @@ class CastFifo:
 
 
 @pytest.mark.ptoas_compile
-def test_unpriced_tile_cast_fifo_fits_without_repack(tmp_path):
-    # The large tile becomes live after the cast. Its overlap with two BF16
+@pytest.mark.parametrize("producer", ["cast", "col_expand_mul"])
+def test_unpriced_tile_producer_fifo_fits_without_repack(tmp_path, producer):
+    # The large tile becomes live after the producer. Its overlap with two BF16
     # buffers would exceed Vec capacity, while one direct NZ destination fits.
-    program = pl.parse("""@pl.program
+    matrix_dtype = "FP32" if producer == "cast" else "BF16"
+    product = (
+        'pl.cast(a, pl.BF16, mode="rint", saturation_mode="off")'
+        if producer == "cast"
+        else "pl.col_expand_mul(a,s)"
+    )
+    program = pl.parse(f"""@pl.program
 class CastPressure:
     @pl.function(type=pl.FunctionType.InCore)
-    def gemm(self, x: pl.Tensor[[32,128],pl.FP32], w: pl.Tensor[[128,32],pl.BF16],
-             src: pl.Tensor[[128,912],pl.FP16], sink: pl.Out[pl.Tensor[[128,912],pl.FP16]],
+    def gemm(self, x: pl.Tensor[[32,128],pl.{matrix_dtype}], w: pl.Tensor[[128,32],pl.BF16],
+             scale: pl.Tensor[[1,128],pl.BF16], src: pl.Tensor[[128,912],pl.FP16],
+             sink: pl.Out[pl.Tensor[[128,912],pl.FP16]],
              out: pl.Out[pl.Tensor[[32,32],pl.FP32]]):
         a = pl.load(x, [0,0], [32,128], target_memory=pl.Mem.Vec)
-        y = pl.cast(a, pl.BF16, mode="rint", saturation_mode="off")
+        s = pl.load(scale, [0,0], [1,128], target_memory=pl.Mem.Vec)
+        y = {product}
         held = pl.load(src, [0,0], [128,912], target_memory=pl.Mem.Vec)
         m = pl.move(y, pl.Mem.Mat)
         b = pl.load(w, [0,0], [128,32], target_memory=pl.Mem.Mat)
@@ -1423,5 +1438,113 @@ class CastPressure:
         output_dir=str(tmp_path),
     )
     caller = (tmp_path / "ptoas/gemm.pto").read_text()
-    assert "pto.tpush_to_aic(%cast_dest" in caller
-    assert "pto.tcvt" not in caller
+    assert f"pto.tpush_to_aic(%{producer}_dest" in caller
+    assert "pto.tcvt" not in caller and "pto.tcolexpandmul" not in caller
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("dtype", "shape", "route", "second_reader"),
+    [
+        ("FP16", (32, 128), "register-nz", False),
+        ("FP16", (32, 128), "register-row-plus-one", False),
+        ("FP16", (64, 240), "register-row-plus-one", False),
+        ("FP16", (32, 16), "register-nz", False),
+        ("BF16", (32, 16), "register-row-plus-one", False),
+        ("FP16", (32, 16), None, False),
+        ("BF16", (48, 48), "register-nz", False),
+        ("FP16", (32, 128), None, False),
+        ("FP16", (32, 128), "plain", False),
+        ("FP16", (32, 128), "row-plus-one", False),
+        ("FP16", (32, 128), "register-nz", True),
+    ],
+)
+def test_col_expand_mul_fifo(dtype, shape, route, second_reader, direct_nz_probe):
+    # The two independent products share a matrix. The first NZ write must
+    # leave that matrix available for the second vector function.
+    rows, columns = shape
+    solver, directory = direct_nz_probe
+    extra_param = f", side: pl.Out[pl.Tensor[[{rows},{columns}],pl.{dtype}]]" if second_reader else ""
+    extra_store = "pl.store(v0, [0,0], side)" if second_reader else ""
+    program = pl.parse(f"""@pl.program
+class BroadcastFifo:
+    @pl.function(type=pl.FunctionType.InCore)
+    def gemm(self, x: pl.Tensor[[{rows},{columns}],pl.{dtype}], s: pl.Tensor[[2,{columns}],pl.{dtype}],
+             b: pl.Tensor[[{columns},32],pl.{dtype}],
+             out: pl.Out[pl.Tensor[[{2 * rows},32],pl.FP32]]{extra_param}):
+        a = pl.load(x, [0,0], [{rows},{columns}], target_memory=pl.Mem.Vec)
+        s0 = pl.load(s, [0,0], [1,{columns}], target_memory=pl.Mem.Vec)
+        s1 = pl.load(s, [1,0], [1,{columns}], target_memory=pl.Mem.Vec)
+        v0 = pl.col_expand_mul(a,s0)
+        v1 = pl.col_expand_mul(a,s1)
+        bm = pl.load(b, [0,0], [{columns},32], target_memory=pl.Mem.Mat)
+        {extra_store}
+        m0 = pl.move(v0, pl.Mem.Mat)
+        m1 = pl.move(v1, pl.Mem.Mat)
+        pl.store(pl.matmul(m0,bm), [0,0], out)
+        pl.store(pl.matmul(m1,bm), [{rows},0], out)
+""")
+    if second_reader:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            _lower_fifo_route(program, route, solver, directory)
+        assert "unavailable" in failure.value.stderr
+        return
+    lowered = _lower_fifo_route(program, route, solver, directory)
+    endpoints = [
+        f
+        for f in lowered.functions.values()
+        if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC, pl.FunctionType.VF)
+    ]
+    bundle = codegen.PTOCodegen().generate_bundle(
+        ir.Program(endpoints, "BroadcastFifo", SPAN), emit_tile_addr=True, emit_source_loc=False
+    )
+    caller = bundle.caller_source
+    pushes = [line for line in caller.splitlines() if "pto.tpush_to_aic(" in line]
+    assert len(pushes) == 2
+    if route in (None, "plain", "row-plus-one"):
+        assert caller.count("pto.tcolexpandmul ") == 2 and not bundle.helpers
+        if columns == 16 and route is None:
+            assert all("slayout=none_box" in push for push in pushes), pushes
+        if route is not None:
+            assert all(("compact=2" in push) == (route == "row-plus-one") for push in pushes)
+        return
+    assert len(bundle.helpers) == 2 and "pto.tcolexpandmul " not in caller
+    assert not re.search(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", caller)
+    padded = route == "register-row-plus-one"
+    assert all(("compact=2" in push) == padded for push in pushes)
+    # The call ABI can reorder arguments. Compare the allocated byte ranges of
+    # the matrix and destination by their tile shapes instead of argument index.
+    for helper in bundle.helpers:
+        captures = dict(zip(helper.caller_parameter_types, helper.capture_byte_offsets, strict=True))
+        matrix = next(offset for typ, offset in captures.items() if f"rows=1, cols={rows * columns}," in typ)
+        dest = next(offset for typ, offset in captures.items() if f"rows={rows}, cols={columns}," in typ)
+        assert matrix + 2 * rows * columns <= dest or dest + 2 * (rows + padded) * columns <= matrix
+        source = helper.source
+        assert f"arith.constant {rows + padded} : i16" in source
+        lowered_helper = _compile_native_register_source(source, directory)
+        assert "pto.vmul " in lowered_helper and "pto.vsstb " in lowered_helper
+        assert ("pto.vgather" in lowered_helper) == (columns % 128 != 0)
+
+
+@pytest.mark.parametrize(
+    ("compact", "pitch", "offset", "error"),
+    [
+        ("null", 33, 0, "contiguous row-major"),
+        ("row_plus_one", 32, 0, "block_stride equal to rows"),
+        ("row_plus_one", 33, 32 * 16, "not padding"),
+        ("null", 32, 32 * 128, "capacity bounds"),
+    ],
+)
+def test_fp16_nz_store_checks(compact, pitch, offset, error):
+    with pytest.raises((ValueError, ParserError), match=error):
+        pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
+def check():
+    src = pl.tile.full([128], pl.FP16, 2)
+    dst: pl.Tile[[32,128], pl.FP16, pl.Mem.Vec,
+                 pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                             fractal=512, compact=pl.CompactMode.{compact})
+                 ] = pl.tile.create([32,128], pl.FP16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        value = pl.reg.load(src, lanes=128)
+        res = pl.reg.store(dst, {offset}, value, block_stride={pitch})
+""")
