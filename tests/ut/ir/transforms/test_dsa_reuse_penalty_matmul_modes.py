@@ -9,17 +9,26 @@
 
 """Diagnostic MAD modes do not establish whole-accumulator coverage."""
 
+from textwrap import indent
+
 import pypto.language as pl
 import pytest
 from pypto import ir, testing
 from pypto.backend import BackendType
 
 
-def _explain_pair(function: ir.Function, first: str, second: str, *, reference: bool = False):
+def _explain_pair(
+    function: ir.Function,
+    first: str,
+    second: str,
+    *,
+    reference: bool = False,
+    program: ir.Program | None = None,
+):
     intervals = testing.get_dsa_allocation_plan(function)["intervals"]
     ids = {item["name"]: index for index, item in enumerate(intervals)}
     return testing.explain_dsa_reuse_penalties(
-        function, ids[first], ids[second], reference_enumeration=reference
+        function, ids[first], ids[second], reference_enumeration=reference, program=program
     )
 
 
@@ -302,7 +311,7 @@ def test_acc_handoff_needs_initialization_and_tracks_fix_completion(
     assert proof["accesses"][handoff["new_access"]]["effect"] == "write"
 
 
-def _issue_dependency_function(mode: str) -> ir.Function:
+def _issue_dependency_source(mode: str) -> str:
     # Materialize both inputs by real GM loads and L1-to-L0 moves. A barrier
     # before FIX closes the pre-FIX GM reads without completing FIX itself.
     fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if mode != "unfenced" else ""
@@ -344,7 +353,7 @@ def _issue_dependency_function(mode: str) -> ir.Function:
         )
         after = "\n".join(lines)
         lhs = "late_left"
-    parsed = pl.parse(f"""\
+    return f"""\
 @pl.function(type=pl.FunctionType.InCore)
 def main(lhs: pl.Tensor[[16, 16], pl.BF16], rhs: pl.Tensor[[16, 16], pl.BF16],
          out: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INDEX]):
@@ -371,7 +380,11 @@ def main(lhs: pl.Tensor[[16, 16], pl.BF16], rhs: pl.Tensor[[16, 16], pl.BF16],
     for k in pl.range(1):
         updated: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul_acc(
             seed, {lhs}, right, init_cond=(k == 0))
-""")
+"""
+
+
+def _issue_dependency_function(mode: str) -> ir.Function:
+    parsed = pl.parse(_issue_dependency_source(mode))
     assert isinstance(parsed, ir.Function)
     return parsed
 
@@ -399,6 +412,71 @@ def test_acc_issue_dependency_and_shadow_window(ascend_backend, mode, dependency
     if has_window:
         assert witness["shadow_windows"] == [(0, 1024, 0, 1024)]
     assert witness["completion"] == "potentially_outstanding"
+
+
+@pytest.mark.parametrize(
+    ("mode", "second_site", "expected_pairs", "has_window"),
+    [
+        ("unfenced", "", [(2, 0), (2, 1)], True),
+        ("post_load", "", [(2, 0)], True),
+        # A second, async caller with two external parameters invalidates
+        # only the rhs proof. The fresh lhs remains independently allocated.
+        ("unfenced", "external", [(2, 0)], False),
+        # A view of the destination in another call defeats the lhs proof.
+        ("post_load", "alias", [], False),
+    ],
+)
+def test_acc_handoff_caller_storage(ascend_backend, mode, second_site, expected_pairs, has_window):
+    kernel = _issue_dependency_source(mode).replace("def main(", "def kernel(self, ")
+    # Model the production tuple writeback and SPMD wrapper. Permute the
+    # wrapper arguments so matching by position across functions would fail.
+    producer = """@pl.function(type=pl.FunctionType.InCore)
+def prepare(self, other: pl.Out[pl.Tensor[[16, 16], pl.BF16]],
+            dst: pl.Out[pl.Tensor[[16, 16], pl.BF16]]) -> tuple[pl.Tensor[[16, 16], pl.BF16],
+                                                                  pl.Tensor[[16, 16], pl.BF16]]:
+    return other, dst
+"""
+    wrapper = """@pl.function(type=pl.FunctionType.Spmd)
+def dispatch(self, out: pl.Tensor[[16, 16], pl.FP32], lhs: pl.Tensor[[16, 16], pl.BF16],
+             rhs: pl.Tensor[[16, 16], pl.BF16]):
+    self.kernel(lhs, rhs, out, 1)
+"""
+    caller = """@pl.function(type=pl.FunctionType.Orchestration)
+def launch(self, weight: pl.Tensor[[16, 16], pl.BF16], ext: pl.Tensor[[16, 16], pl.FP32]):
+    activation = pl.create_tensor([16, 16], dtype=pl.BF16)
+    result = pl.create_tensor([16, 16], dtype=pl.FP32)
+    other = pl.create_tensor([16, 16], dtype=pl.BF16)
+    unused, produced = self.prepare(other, activation)
+    self.dispatch(result, produced, weight)
+"""
+    if second_site == "external":
+        caller += """    with pl.manual_scope():
+        task = pl.submit(self.kernel, activation, weight, ext, 1)
+"""
+    if second_site == "alias":
+        caller += """    alias = pl.reinterpret_view(result, pl.BF16, shape=[16, 32])
+    sliced = pl.slice(alias, [16, 16], [0, 0])
+    self.kernel(sliced, weight, result, 1)
+"""
+    program = pl.parse(
+        "@pl.program\nclass Module:\n" + indent("\n".join((kernel, producer, wrapper, caller)), "    ")
+    )
+    assert isinstance(program, ir.Program)
+    function = program.get_function("kernel")
+    assert isinstance(function, ir.Function)
+    proof = _explain_pair(function, "prior", "seed", program=program)
+    (witness,) = proof["accumulator_handoffs"]
+    assert witness["gm_disjoint_parameters"] == expected_pairs
+    assert witness["gm_alias"] == ("proved_caller_disjoint" if has_window else "unknown_gm_alias")
+    assert bool(witness["shadow_windows"]) == has_window
+    bare = _explain_pair(function, "prior", "seed")
+    assert bare["accumulator_handoffs"][0]["gm_alias"] == "unknown_gm_alias"
+    assert proof["production_edges"] == bare["production_edges"]
+    no_calls = ir.Program([function], "standalone", function.span)
+    assert (
+        _explain_pair(function, "prior", "seed", program=no_calls)["accumulator_handoffs"]
+        == bare["accumulator_handoffs"]
+    )
 
 
 def test_acc_issue_uninitialized_input_is_unknown(ascend_backend):

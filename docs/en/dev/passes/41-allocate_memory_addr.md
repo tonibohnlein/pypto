@@ -188,6 +188,14 @@ operand-role rule it also includes the forward witness when available. Local
 asynchronous completion is reported separately from GM dependence and indexed
 order.
 
+For an accumulator handoff, the optional `program` argument supplies caller storage evidence.
+`gm_disjoint_parameters` lists (FIX destination, MAD input load source) parameter indices proved
+disjoint across every call in that program, including forwarding wrappers and asynchronous submits.
+A fresh `tensor.create` has distinct storage from a different live creation or incoming argument.
+Two external arguments, missing arguments and unresolved views leave the relation unknown.
+Only when every outstanding GM load is covered can this evidence clear the GM check for a diagnostic
+byte window. The FIX completion check and production placement policy are independent.
+
 An operand's optional `physical_footprint` gives testing-only byte bounds for
 ordinary A2/A3 Tile-path Vec-to-ND stores, dense literal fills and boxed accumulator MADs. Each reported
 set has an allocation-relative `offset`, a row count `rows`, and a `pitch` and

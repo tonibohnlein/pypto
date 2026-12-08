@@ -1,0 +1,155 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+#include "caller_gm_disjointness.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/type.h"
+
+namespace pypto::ir::dsa_adapter {
+namespace {
+
+struct Caller {
+  FunctionPtr function;
+  std::vector<VarPtr> roots;
+  std::vector<ExprPtr> actuals;
+  std::optional<std::vector<std::optional<size_t>>> origins;
+};
+
+struct Site {
+  Caller* caller;
+  size_t begin;
+  size_t count;
+};
+
+constexpr size_t kMaxCallerDepth = 32;
+
+// Build the reverse call graph once per diagnostic, including asynchronous
+// launches. Storage lineage is needed only on call paths reaching the query.
+class CallerStorage : public IRVisitor {
+ public:
+  explicit CallerStorage(const ProgramPtr& program) : program_(program) {
+    for (const auto& [_, func] : program->functions_) {
+      if (!func->body_) continue;
+      auto& caller = callers_[func.get()];
+      caller.function = func;
+      caller.roots = func->params_;
+      current_ = &caller;
+      VisitStmt(func->body_);
+    }
+  }
+
+  bool Disjoint(const FunctionPtr& callee, size_t a, size_t b, size_t depth = 0) {
+    if (a == b || depth >= kMaxCallerDepth) return false;
+    const auto key = std::make_tuple(callee->name_, std::min(a, b), std::max(a, b));
+    // A recursive or unobserved entry cannot establish a no-alias contract.
+    auto [entry, inserted] = memo_.try_emplace(key, false);
+    if (!inserted) return entry->second;
+    const auto sites = sites_.find(callee.get());
+    if (sites == sites_.end()) return false;
+    for (const auto& site : sites->second) {
+      if (a >= site.count || b >= site.count) return false;
+      auto& caller = *site.caller;
+      if (!caller.origins) {
+        // Index this body and trace its actuals once, even for many repeated
+        // calls. Strict tuple/writeback lineage rejects ambiguous returns.
+        caller.origins = return_lineage::TraceExprsToParamIndices(
+            caller.actuals, caller.function->body_, caller.roots, program_, caller.function->params_.size(),
+            /*trace_if_merges=*/true);
+      }
+      const auto x = (*caller.origins)[site.begin + a];
+      const auto y = (*caller.origins)[site.begin + b];
+      if (!x || !y || x == y) return false;
+      const size_t params = caller.function->params_.size();
+      // A fresh local is disjoint from every incoming parameter and other
+      // fresh allocation. Two forwarded parameters must be proved upstream.
+      if (*x < params && *y < params && !Disjoint(caller.function, *x, *y, depth + 1)) return false;
+    }
+    entry->second = true;
+    return true;
+  }
+
+ protected:
+  void VisitExpr_(const CallPtr& op) override {
+    Record(op->op_, op->args_);
+    IRVisitor::VisitExpr_(op);
+  }
+  void VisitExpr_(const SubmitPtr& op) override {
+    Record(op->op_, op->args_);
+    IRVisitor::VisitExpr_(op);
+  }
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override {
+    Record(op->callee_, op->args_);
+    IRVisitor::VisitStmt_(op);
+  }
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (IsOp(As<Call>(op->value_), "tensor.create")) current_->roots.push_back(op->var_);
+    IRVisitor::VisitStmt_(op);
+  }
+
+ private:
+  const ProgramPtr& program_;
+  Caller* current_ = nullptr;
+  std::unordered_map<const Function*, Caller> callers_;
+  std::unordered_map<const Function*, std::vector<Site>> sites_;
+  std::map<std::tuple<std::string, size_t, size_t>, bool> memo_;
+
+  void Record(const OpPtr& op, const std::vector<ExprPtr>& args) {
+    if (!op) return;
+    const auto target = program_->GetFunction(op->name_);
+    if (!target) return;
+    // Submit can omit trailing output parameters ahead of the CommCtx suffix.
+    // Only the supplied prefix has positional GM provenance. A zero-length
+    // site still counts and prevents a proof for missing arguments.
+    const auto ctx = transform_utils::TrailingCommCtxParamCount(target);
+    const size_t count = args.size() >= ctx && args.size() <= target->params_.size() ? args.size() - ctx : 0;
+    sites_[target.get()].push_back({current_, current_->actuals.size(), count});
+    current_->actuals.insert(current_->actuals.end(), args.begin(),
+                             args.begin() + static_cast<std::ptrdiff_t>(count));
+  }
+};
+
+}  // namespace
+
+std::vector<std::pair<size_t, size_t>> ProveCallerGmDisjointness(
+    const ProgramPtr& program, const FunctionPtr& callee, const Var* destination,
+    const std::unordered_set<const Var*>& loads) {
+  std::vector<std::pair<size_t, size_t>> pairs;
+  if (!program || !destination || loads.empty()) return pairs;
+  const auto& params = callee->params_;
+  const auto store = std::find_if(params.begin(), params.end(),
+                                  [destination](const VarPtr& param) { return param.get() == destination; });
+  if (store == params.end() || !As<TensorType>((*store)->GetType())) return pairs;
+  const size_t dst = static_cast<size_t>(store - params.begin());
+  CallerStorage storage(program);
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (loads.count(params[i].get()) && As<TensorType>(params[i]->GetType()) &&
+        storage.Disjoint(callee, dst, i)) {
+      pairs.emplace_back(dst, i);
+    }
+  }
+  return pairs;
+}
+}  // namespace pypto::ir::dsa_adapter

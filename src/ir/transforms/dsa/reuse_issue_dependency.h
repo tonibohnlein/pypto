@@ -27,8 +27,12 @@ namespace pypto::ir::dsa_adapter::reuse_access {
 struct IssueDependency {
   size_t budget = 512;
   bool reaches_store_result = false;
-  bool post_store_load = false;
-  bool unfinished_pre_store_load = false;
+  // Every unfenced pre-store load and every post-store load must be accounted
+  // for. A null entry keeps an unrecognised base unresolved.
+  std::unordered_set<const Var*> gm_load_bases;
+  void RecordGmLoad(const CallPtr& load) {
+    gm_load_bases.insert(load->args_.empty() ? nullptr : AsVarLike(load->args_[0]).get());
+  }
   const char* blocker = nullptr;
   std::unordered_set<const Var*> active;
 
@@ -85,7 +89,7 @@ struct IssueDependency {
         if (IsOp(call, "tile.load") && *node < context.store_node) {
           // Issue order does not complete a load. Without an all-path fence,
           // a load from potentially aliased GM remains an independent unknown.
-          if (!context.PreStoreLoadFinished(*node)) unfinished_pre_store_load = true;
+          if (!context.PreStoreLoadFinished(*node)) RecordGmLoad(call);
         } else {
           Visit(definition, context);
         }
@@ -139,7 +143,7 @@ struct IssueDependency {
         }
         return;
       }
-      if (load) post_store_load = true;
+      if (load) RecordGmLoad(call);
       // Expression-bearing attributes are not covered by the argument walk.
       for (const auto& [key, value] : call->kwargs_) {
         if (budget == 0) {

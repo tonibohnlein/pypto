@@ -15,7 +15,7 @@ Internal testing utilities (do not use in production)
 
 from typing import Literal, NoReturn, TypedDict
 
-from .ir import BufferAccess, BufferResultBehavior, Call, Expr, Function, OpIRStage, Type
+from .ir import BufferAccess, BufferResultBehavior, Call, Expr, Function, OpIRStage, Program, Type
 
 def validate_buffer_op_contract(
     stage: OpIRStage,
@@ -179,6 +179,7 @@ class DsaHandoffWitness(TypedDict):
     indexed_order: str
     value_dependency: str
     gm_alias: str
+    gm_disjoint_parameters: list[tuple[int, int]]
     shadow_windows: list[tuple[int, int, int, int]]
     issue_blocking_node: int | None
     issue_blocking_interval: int | None
@@ -242,9 +243,16 @@ class DsaPairExplanation(TypedDict):
     index_dependencies: list[DsaIndexDependency]
 
 def explain_dsa_reuse_penalties(
-    function: Function, first_interval: int, second_interval: int, reference_enumeration: bool = False
+    function: Function,
+    first_interval: int,
+    second_interval: int,
+    reference_enumeration: bool = False,
+    program: Program | None = None,
 ) -> DsaPairExplanation:
     """Explain one pair of pre-allocation interval IDs without running placement.
+
+    Supply the owning pre-allocation program to check FIX destination/load source parameter pairs
+    across its call sites. Without callers the GM alias result stays conservative.
 
     ``index_dependencies`` reports a bounded SSA path from a tile writer through
     a scalar ``tile.read`` and optional casts to another tile read's index.

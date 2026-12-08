@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "pypto/ir/function.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
@@ -178,6 +179,8 @@ struct ReuseHandoffWitness {
   std::optional<uint64_t> new_byte_size;
   // GM aliasing is separate from SSA dependence and asynchronous completion.
   std::string gm_alias = "not_evaluated";
+  // (FIX destination, GM load source) formal indices proved separate at every observed call.
+  std::vector<std::pair<size_t, size_t>> gm_disjoint_parameters;
   std::vector<dsa::PairedReuseWindow> shadow_windows;
   std::optional<size_t> issue_blocking_node;
   std::optional<size_t> issue_blocking_interval;
@@ -239,7 +242,7 @@ struct ReusePairExplanation {
 [[nodiscard]] ReusePairExplanation ExplainReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
     size_t first_interval, size_t second_interval,
-    ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep);
+    ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep, const ProgramPtr& program = nullptr);
 
 /// Testing-only limits on a query against a supplied pre-allocation placement.
 inline constexpr size_t kLoopPlacementRootLimit = 32;

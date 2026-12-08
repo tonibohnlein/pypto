@@ -45,6 +45,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
@@ -291,6 +292,7 @@ nb::list ReuseWitnesses(const std::vector<ir::dsa_adapter::ReuseHandoffWitness>&
     item["indexed_order"] = witness.indexed_order;
     item["value_dependency"] = witness.value_dependency;
     item["gm_alias"] = witness.gm_alias;
+    item["gm_disjoint_parameters"] = witness.gm_disjoint_parameters;
     nb::list shadow_windows;
     for (const auto& window : witness.shadow_windows) {
       shadow_windows.append(
@@ -416,11 +418,12 @@ nb::dict ReuseOperandForTesting(const ir::dsa_adapter::ReuseOperandAccess& acces
 }
 
 nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t first_interval,
-                                            size_t second_interval, bool reference_enumeration) {
+                                            size_t second_interval, bool reference_enumeration,
+                                            const ir::ProgramPtr& program) {
   const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
   const auto explanation = ir::dsa_adapter::ExplainReusePenalties(
       func, plan, *backend::BackendConfig::GetBackend(), first_interval, second_interval,
-      ReuseEnumerationForTesting(reference_enumeration));
+      ReuseEnumerationForTesting(reference_enumeration), program);
   nb::list accesses;
   for (const auto& access : explanation.accesses) {
     accesses.append(ReuseOperandForTesting(access));
@@ -742,6 +745,7 @@ void BindTesting(nb::module_& m) {
   testing.def(
       "explain_dsa_reuse_penalties", &ExplainDsaReusePenaltiesForTesting, nb::arg("function"),
       nb::arg("first_interval"), nb::arg("second_interval"), nb::arg("reference_enumeration") = false,
+      nb::arg("program") = nb::none(),
       "Explain one pair using the same pre-allocation recognizer and interval IDs as the allocation plan.");
 
   testing.def("explain_dsa_loop_placement", &LoopPlacementForTesting, nb::arg("function"), nb::arg("offsets"),

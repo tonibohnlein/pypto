@@ -201,6 +201,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/dsa/allocation_plan.cpp
     src/ir/transforms/dsa/dsa_reuse_penalty_solver.cpp
     src/ir/transforms/dsa/memref_dsa_adapter.cpp
+    src/ir/transforms/dsa/caller_gm_disjointness.cpp
     src/ir/transforms/dsa/reuse_penalty_recognizer.cpp
     src/ir/transforms/allocate_memory_addr_pass.cpp
     src/ir/transforms/block_mx_scale_tensor_views_pass.cpp

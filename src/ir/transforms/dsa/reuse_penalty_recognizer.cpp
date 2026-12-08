@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "caller_gm_disjointness.h"
 #include "loop_placement_ranges.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
@@ -988,8 +989,14 @@ struct AccessRecorder {
 };
 
 struct PairRecorder {
-  PairRecorder(size_t first, size_t second, ReusePairExplanation& explanation)
-      : first(first), second(second), explanation(explanation), inventory(explanation.accesses) {
+  PairRecorder(size_t first, size_t second, ReusePairExplanation& explanation, const FunctionPtr& callee,
+               const ProgramPtr& program)
+      : first(first),
+        second(second),
+        explanation(explanation),
+        inventory(explanation.accesses),
+        callee(callee),
+        program(program) {
     inventory.pair.emplace(first, second);
   }
 
@@ -997,6 +1004,8 @@ struct PairRecorder {
   size_t second;
   ReusePairExplanation& explanation;
   AccessRecorder inventory;
+  const FunctionPtr& callee;
+  const ProgramPtr& program;
 
   [[nodiscard]] bool Matches(size_t lhs, size_t rhs) const { return lhs == first && rhs == second; }
 };
@@ -4668,9 +4677,15 @@ void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPl
                                                         : "proved_no_store_result_ssa_path";
   // An SSA path in an index or another operand does not identify the base of
   // a GM load. Even a shared base would need a separate range-overlap proof.
-  witness.gm_alias = issue.blocker                                              ? "unknown_not_examined"
-                     : issue.post_store_load || issue.unfinished_pre_store_load ? "unknown_gm_alias"
-                                                                                : "not_applicable";
+  if (!issue.blocker && !issue.gm_load_bases.empty() && store.call->args_.size() > 2) {
+    witness.gm_disjoint_parameters = ProveCallerGmDisjointness(
+        recorder.program, recorder.callee, AsVarLike(store.call->args_[2]).get(), issue.gm_load_bases);
+  }
+  const bool gm_clear = witness.gm_disjoint_parameters.size() == issue.gm_load_bases.size();
+  witness.gm_alias = issue.blocker                 ? "unknown_not_examined"
+                     : issue.gm_load_bases.empty() ? "not_applicable"
+                     : gm_clear                    ? "proved_caller_disjoint"
+                                                   : "unknown_gm_alias";
   // A single contiguous must==may range is representable as a paired solver
   // window. It stays diagnostic until completion, feasibility and policy gates.
   const auto exact = [](const ReusePhysicalFootprint& footprint) {
@@ -4680,9 +4695,8 @@ void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPl
     return a.rows == 1 && b.rows == 1 && a.offset == b.offset && a.width == b.width &&
            a.offset <= std::numeric_limits<uint64_t>::max() - a.width && a.width != 0;
   };
-  if (!issue.reaches_store_result && !issue.blocker && !issue.post_store_load &&
-      !issue.unfinished_pre_store_load && exact(*read_range) && exact(*write_range) &&
-      write_bytes.offset == 0 && write_bytes.width == plan.intervals[following].size &&
+  if (!issue.reaches_store_result && !issue.blocker && gm_clear && exact(*read_range) &&
+      exact(*write_range) && write_bytes.offset == 0 && write_bytes.width == plan.intervals[following].size &&
       witness.completion == "potentially_outstanding") {
     const auto& old_bytes = *read_range->must;
     witness.shadow_windows.push_back({{old_bytes.offset, old_bytes.offset + old_bytes.width},
@@ -5546,15 +5560,18 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& f
 
 ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const AllocationPlan& allocation_plan,
                                            const backend::Backend& backend, size_t first_interval,
-                                           size_t second_interval, ReuseEnumeration enumeration) {
+                                           size_t second_interval, ReuseEnumeration enumeration,
+                                           const ProgramPtr& program) {
   CHECK(func && first_interval != second_interval && first_interval < allocation_plan.intervals.size() &&
         second_interval < allocation_plan.intervals.size())
       << "ExplainReusePenalties requires two distinct interval IDs in the supplied allocation plan";
+  CHECK(!program || program->GetFunction(func->name_) == func)
+      << "Caller evidence requires the exact function from the supplied program";
   ReusePairExplanation result;
   result.target = backend.GetTargetName();
   result.buffer_ir_selected = func->GetAttr<bool>(kAttrBufferIrSelected, false);
   const auto pair = NormalizePair(first_interval, second_interval);
-  PairRecorder recorder{pair.first, pair.second, result};
+  PairRecorder recorder{pair.first, pair.second, result, func, program};
   const auto collector = CollectAccesses(func, allocation_plan, backend, &recorder.inventory);
   result.production_edges = RecognizeCollected(allocation_plan, collector, enumeration, &recorder);
   return result;
