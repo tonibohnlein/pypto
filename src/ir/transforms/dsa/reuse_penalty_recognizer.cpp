@@ -1919,6 +1919,269 @@ class AccessCollector : public IRVisitor {
            HasBlockAlignedRows(result);
   }
 
+  bool HasDenseAbsFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
+                            AccessKind kind, std::optional<PipeType> pipe) {
+    // A2/A3 TABS uses TUNARY with matching full valid FP32 rectangles. Its
+    // vector mask covers exactly the dense rectangle; partial valid shapes,
+    // aliases and other target implementations need independent proof.
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
+        pipe != PipeType::V || !IsOp(call, "tile.abs") || call->args_.size() != 1 || !call->kwargs_.empty() ||
+        operand.index != 0 || !result) {
+      return false;
+    }
+    const auto source = AsVarLike(call->args_[0]);
+    const auto source_interval = FindInterval(source);
+    const auto dest_interval = FindInterval(result);
+    if (!source_interval || !dest_interval || *source_interval == *dest_interval ||
+        operand.value != (kind == AccessKind::Read ? source : result)) {
+      return false;
+    }
+    const auto src = As<TileType>(source->GetType());
+    const auto dst = As<TileType>(result->GetType());
+    if (!src || !dst || !src->memref_ || !dst->memref_ || src->dtype_ != DataType::FP32 ||
+        dst->dtype_ != src->dtype_ || !AreExprVectorsEqual(src->shape_, dst->shape_)) {
+      return false;
+    }
+    for (const auto& value : {source, result}) {
+      const auto ref = GetDefinedMemRef(As<TileType>(value->GetType()));
+      const auto interval = FindInterval(value);
+      const auto shape = GetStaticRectangle(As<TileType>(value->GetType())->shape_);
+      if (ref->slot_count_ != 1 || ref->slot_index_ || !interval || !shape ||
+          !IsWholeDenseVecView(value, plan_.intervals[*interval].size, Views()) ||
+          !Views().AllowsStaticValidity(ref->base_.get(), *shape, Views().IsWindow(value)) ||
+          !HasBlockAlignedRows(value)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Bounds only constants and monotone min/max, with bounded SSA following.
+  // Unknown arithmetic stays unknown; this avoids overflow-prone evaluation.
+  std::pair<std::optional<int64_t>, std::optional<int64_t>> ScalarBounds(const ExprPtr& expr,
+                                                                         size_t& budget) {
+    if (!expr || budget == 0) {
+      return {};
+    }
+    --budget;
+    if (const auto value = ConstantValue(expr)) {
+      return {*value, *value};
+    }
+    if (const auto var = AsVarLike(expr)) {
+      return ScalarBounds(Views().DefinitionOf(var), budget);
+    }
+    const auto minimum = As<Min>(expr);
+    const auto maximum = As<Max>(expr);
+    if (!minimum && !maximum) {
+      return {};
+    }
+    const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr);
+    const auto [left_lo, left_hi] = ScalarBounds(binary->left_, budget);
+    const auto [right_lo, right_hi] = ScalarBounds(binary->right_, budget);
+    if (minimum) {
+      const auto lo = left_lo && right_lo ? std::optional{std::min(*left_lo, *right_lo)} : std::nullopt;
+      const auto hi = left_hi && right_hi ? std::optional{std::min(*left_hi, *right_hi)}
+                      : left_hi           ? left_hi
+                                          : right_hi;
+      return {lo, hi};
+    }
+    const auto lo = left_lo && right_lo ? std::optional{std::max(*left_lo, *right_lo)}
+                    : left_lo           ? left_lo
+                                        : right_lo;
+    const auto hi = left_hi && right_hi ? std::optional{std::max(*left_hi, *right_hi)} : std::nullopt;
+    return {lo, hi};
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribeFillpadSource(const CallPtr& call, const Operand& operand,
+                                                              const VarPtr& result) {
+    ReusePhysicalFootprint unknown{std::nullopt, std::nullopt, std::nullopt,
+                                   "fillpad_source_footprint_unproved"};
+    if (call->args_.size() != 1 || !result || FindInterval(result) == operand.interval ||
+        !FindInterval(result)) {
+      return unknown;
+    }
+    const auto source = AsVarLike(call->args_[0]);
+    const auto tile = source ? As<TileType>(source->GetType()) : nullptr;
+    const auto output = As<TileType>(call->GetType());
+    const auto src_ref = tile && tile->memref_ ? GetDefinedMemRef(tile) : nullptr;
+    if (!tile || !output || !src_ref || tile->dtype_ != DataType::FP32 || output->dtype_ != tile->dtype_ ||
+        !AreExprVectorsEqual(tile->shape_, output->shape_) || Views().IsWindow(source) ||
+        !IsOp(As<Call>(Views().DefinitionOf(source)), "tile.load") || src_ref->slot_count_ != 1 ||
+        src_ref->slot_index_ || ConstantValue(src_ref->byte_offset_) != 0) {
+      return unknown;
+    }
+    const auto shape = GetStaticRectangle(tile->shape_);
+    const auto valid = GetValidShape(tile);
+    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+    const auto pitch = Views().Get(source).row_bytes;
+    if (!shape || (*shape)[0] <= 0 || (*shape)[1] <= 0 ||
+        static_cast<uint64_t>((*shape)[1]) > std::numeric_limits<uint64_t>::max() / 4 || valid.size() != 2 ||
+        !AreExprsEqual(valid[1], tile->shape_[1]) || !pitch || *pitch <= 0 ||
+        static_cast<uint64_t>(*pitch) != static_cast<uint64_t>((*shape)[1]) * 4 ||
+        static_cast<uint64_t>((*shape)[0]) >
+            std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(*pitch) ||
+        *pitch % kVecBlockBytes != 0 || view.blayout != TileLayout::row_major ||
+        view.slayout != TileLayout::none_box || view.pad != PadValue::null ||
+        view.compact != CompactMode::null || !view.stride.empty() ||
+        (view.start_offset && ConstantValue(view.start_offset) != 0) ||
+        !Views().AllowsStaticValidity(src_ref->base_.get(), *shape, false) ||
+        src_ref->size_ != plan_.intervals[operand.interval].size ||
+        src_ref->size_ != static_cast<uint64_t>((*shape)[0]) * static_cast<uint64_t>(*pitch)) {
+      return unknown;
+    }
+    size_t bounds_budget = 64;
+    const auto [lower_rows, upper_rows] = ScalarBounds(valid[0], bounds_budget);
+    if (!lower_rows || !upper_rows || *lower_rows < 0 || *upper_rows > (*shape)[0]) {
+      return unknown;
+    }
+    const ReuseByteRows may{0, static_cast<uint64_t>((*shape)[0]), static_cast<uint64_t>(*pitch),
+                            static_cast<uint64_t>(*pitch)};
+    // Even a static source descriptor does not prove a read: TFILLPAD can
+    // return when its destination descriptor is empty or was narrowed.
+    return ReusePhysicalFootprint{std::nullopt, std::nullopt, may, "proved_fillpad_source_rows"};
+  }
+
+  static std::optional<int> GatherMaskPattern(const CallPtr& call, const TileTypePtr& src,
+                                              const TileTypePtr& dst) {
+    int pattern = 0;
+    DataType output_dtype = src->dtype_;
+    for (const auto& [key, value] : call->kwargs_) {
+      if (key == "mask_pattern") {
+        const auto* mask = std::any_cast<int>(&value);
+        if (!mask) {
+          return std::nullopt;
+        }
+        pattern = *mask;
+      } else if (key == "output_dtype") {
+        const auto* dtype = std::any_cast<DataType>(&value);
+        if (!dtype) {
+          return std::nullopt;
+        }
+        output_dtype = *dtype;
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (pattern < 1 || pattern > 7 ||
+        (src->dtype_ != DataType::FP16 && src->dtype_ != DataType::FP32 && src->dtype_ != DataType::INT16 &&
+         src->dtype_ != DataType::INT32) ||
+        dst->dtype_ != output_dtype || dst->dtype_.GetBit() != src->dtype_.GetBit()) {
+      return std::nullopt;
+    }
+    return pattern;
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribeAlternatingGatherResult(const CallPtr& call,
+                                                                        const Operand& operand,
+                                                                        const VarPtr& result) {
+    if (call->args_.size() != 1 || !result || result != operand.value) {
+      return std::nullopt;
+    }
+    // This diagnostic accepts the two alternating-lane patterns only. The
+    // input may be a checked contiguous slice of a larger dense root, as in
+    // top-k; no source-range fact is inferred from the compacted result.
+    const auto source = AsVarLike(call->args_[0]);
+    const auto src = source ? As<TileType>(source->GetType()) : nullptr;
+    const auto dst = As<TileType>(result->GetType());
+    const auto source_interval = FindInterval(source);
+    if (!src || !dst || !src->memref_ || !dst->memref_ || !source_interval ||
+        *source_interval == operand.interval || src->dtype_ != DataType::FP32 ||
+        (dst->dtype_ != DataType::FP32 && dst->dtype_ != DataType::INT32) ||
+        GetDefinedMemRef(src)->slot_count_ != 1 || GetDefinedMemRef(src)->slot_index_ ||
+        GetDefinedMemRef(dst)->slot_count_ != 1 || GetDefinedMemRef(dst)->slot_index_) {
+      return std::nullopt;
+    }
+    const auto pattern = GatherMaskPattern(call, src, dst);
+    if (!pattern || (*pattern != 1 && *pattern != 2)) {
+      return std::nullopt;
+    }
+    const auto src_shape = GetStaticRectangle(src->shape_);
+    const auto dst_shape = GetStaticRectangle(dst->shape_);
+    const auto root = Views().Get(source).root;
+    const auto root_type = root ? As<TileType>(root->GetType()) : nullptr;
+    const auto root_shape = root_type ? GetStaticRectangle(root_type->shape_) : std::nullopt;
+    if (!src_shape || !dst_shape || !root_type || !root_type->memref_ || !root_shape ||
+        (*src_shape)[0] != 1 || (*dst_shape)[0] != 1 || (*src_shape)[1] <= 0 || (*src_shape)[1] > 2040 ||
+        (*src_shape)[1] % 16 != 0 || (*dst_shape)[1] != (*src_shape)[1] / 2 || !IsFullyValidTile(src) ||
+        !IsWholeDenseVecView(result, plan_.intervals[operand.interval].size, Views()) ||
+        !Views().AllowsStaticValidity(GetDefinedMemRef(root_type)->base_.get(), *root_shape, false) ||
+        !Views().AllowsStaticValidity(GetDefinedMemRef(dst)->base_.get(), *dst_shape, false) ||
+        !(IsFullVectorBlockView(source) || ContiguousSlice(source, *source_interval))) {
+      return std::nullopt;
+    }
+    const auto bytes = plan_.intervals[operand.interval].size;
+    return ReusePhysicalFootprint{std::nullopt, ReuseByteRows{0, 1, 0, bytes}, ReuseByteRows{0, 1, 0, bytes},
+                                  "proved_alternating_gather_result"};
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribeRowMaxScratch(const CallPtr& call, const Operand& operand,
+                                                              const VarPtr& result) {
+    if (call->args_.size() != 2) {
+      return std::nullopt;
+    }
+    ReusePhysicalFootprint unknown{std::nullopt, std::nullopt, std::nullopt,
+                                   "row_max_scratch_geometry_unproved"};
+    const auto source = AsVarLike(call->args_[0]);
+    const auto source_interval = FindInterval(source);
+    const auto tile = As<TileType>(operand.value->GetType());
+    const auto src = source ? As<TileType>(source->GetType()) : nullptr;
+    const auto result_interval = FindInterval(result);
+    if (!source_interval || !result_interval || *result_interval == *source_interval ||
+        *result_interval == operand.interval || *source_interval == operand.interval || !tile || !src ||
+        !tile->memref_ || !src->memref_ || tile->dtype_ != DataType::FP32 || src->dtype_ != DataType::FP32 ||
+        !IsWholeDenseVecView(source, plan_.intervals[*source_interval].size, Views()) ||
+        !IsWholeDenseVecView(operand.value, plan_.intervals[operand.interval].size, Views()) ||
+        GetDefinedMemRef(tile)->slot_count_ != 1 || GetDefinedMemRef(tile)->slot_index_ ||
+        GetDefinedMemRef(src)->slot_count_ != 1 || GetDefinedMemRef(src)->slot_index_) {
+      return unknown;
+    }
+    const auto source_shape = GetStaticRectangle(src->shape_);
+    const auto scratch_shape = GetStaticRectangle(tile->shape_);
+    if (!source_shape || source_shape != scratch_shape ||
+        !Views().AllowsStaticValidity(GetDefinedMemRef(src)->base_.get(), *source_shape,
+                                      Views().IsWindow(source))) {
+      return unknown;
+    }
+    const auto [rows, cols] = *source_shape;
+    // The optimized specializations use a different scratch layout. The
+    // generic FillTmp writes one repeat per row when there are at least two
+    // complete repeats, then TmpProc and the reduction reread only that repeat.
+    // Bound strides and row count so no alternate wide-stride or split path is
+    // needed, and exclude a trailing partial repeat.
+    const bool optimized = (rows == 64 && cols == 128) || (rows == 32 && cols == 256) ||
+                           (rows == 16 && cols == 512) || (rows == 8 && cols == 1024);
+    if (optimized || rows <= 0 || rows >= 255 || cols < 128 || cols % 64 != 0 || cols / 8 > 255) {
+      return unknown;
+    }
+    const ReuseByteRows bytes{0, static_cast<uint64_t>(rows), static_cast<uint64_t>(cols) * 4, 256};
+    return ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_row_max_scratch_rows"};
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribeSpecialOperandFootprint(const CallPtr& call,
+                                                                        const Operand& operand,
+                                                                        const VarPtr& result,
+                                                                        std::optional<PipeType> pipe) {
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
+        pipe != PipeType::V || !call) {
+      return std::nullopt;
+    }
+    if (IsOp(call, "tile.fillpad") && operand.index == 0 &&
+        std::string_view(operand.position) == "argument") {
+      return DescribeFillpadSource(call, operand, result);
+    }
+    if (IsOp(call, "tile.gather_mask") && operand.index == 0 &&
+        std::string_view(operand.position) == "result") {
+      return DescribeAlternatingGatherResult(call, operand, result);
+    }
+    if (IsOp(call, "tile.row_max") && operand.index == 1 &&
+        std::string_view(operand.position) == "argument") {
+      return DescribeRowMaxScratch(call, operand, result);
+    }
+    return std::nullopt;
+  }
+
   std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) {
     const auto view = Views().Get(value);
     const auto tile = As<TileType>(value->GetType());
@@ -2065,27 +2328,8 @@ class AccessCollector : public IRVisitor {
 
     // Exactly the row-axis TGATHER mask overload: the pattern is an
     // instruction attribute. There are no index or scratch operands.
-    int pattern = 0;
-    DataType output_dtype = src->dtype_;
-    for (const auto& [key, value] : call->kwargs_) {
-      if (key == "mask_pattern") {
-        const auto* mask = std::any_cast<int>(&value);
-        if (!mask) return std::nullopt;
-        pattern = *mask;
-      } else if (key == "output_dtype") {
-        const auto* dtype = std::any_cast<DataType>(&value);
-        if (!dtype) return std::nullopt;
-        output_dtype = *dtype;
-      } else {
-        return std::nullopt;
-      }
-    }
-    if (pattern < 1 || pattern > 7 ||
-        (src->dtype_ != DataType::FP16 && src->dtype_ != DataType::FP32 && src->dtype_ != DataType::INT16 &&
-         src->dtype_ != DataType::INT32) ||
-        dst->dtype_ != output_dtype || dst->dtype_.GetBit() != src->dtype_.GetBit()) {
-      return std::nullopt;
-    }
+    const auto pattern = GatherMaskPattern(call, src, dst);
+    if (!pattern) return std::nullopt;
     VectorOperandProof proof{payload_index};
     if (!IsFullVectorBlockView(source)) return proof;
 
@@ -2100,7 +2344,7 @@ class AccessCollector : public IRVisitor {
       return proof;
     }
     proof.payload_coverage = PayloadCoverage::Bounded;
-    const int64_t stride = pattern == 7 ? 1 : (pattern <= 2 ? 2 : 4);
+    const int64_t stride = *pattern == 7 ? 1 : (*pattern <= 2 ? 2 : 4);
     proof.whole_result = *cols % stride == 0 && ConstantValue(dst->shape_[0]) == *rows &&
                          ConstantValue(dst->shape_[1]) == *cols / stride && !SameAllocation(source, result) &&
                          IsFullVectorBlockView(result);
@@ -2474,6 +2718,18 @@ class AccessCollector : public IRVisitor {
     }
     if (!metadata && !descriptor) {
       record.physical_footprint = DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
+      if (const auto special = DescribeSpecialOperandFootprint(call, operand, result, pipe)) {
+        record.physical_footprint = special;
+      }
+      if (supported && HasDenseAbsFootprint(call, operand, result, endpoint.access_kind, pipe)) {
+        const auto shape = GetStaticRectangle(tile->shape_);
+        const auto pitch = Views().Get(operand.value).row_bytes;
+        if (shape && pitch) {
+          const ReuseByteRows bytes{0, static_cast<uint64_t>((*shape)[0]), static_cast<uint64_t>(*pitch),
+                                    static_cast<uint64_t>(*pitch)};
+          record.physical_footprint = ReusePhysicalFootprint{bytes, bytes, bytes, "proved_dense_abs"};
+        }
+      }
       if (write && accumulator_mode && pipe == PipeType::M) {
         if (const auto bytes = MadWriteBytes(operand, call, result)) {
           record.physical_footprint =
@@ -2519,7 +2775,14 @@ class AccessCollector : public IRVisitor {
       record.branches.emplace_back(branch.id, branch.alternative);
     }
     record.loops = endpoint.loop_stack;
-    RecordDirectional(operand, endpoint, call, pipe, fact, metadata || descriptor);
+    auto directional_fact = fact;
+    // Pair explanations may use the compact-gather footprint in the existing
+    // first/terminal query. Production recognition retains its frozen facts.
+    if (recorder_->pair && write && record.physical_footprint &&
+        record.physical_footprint->reason == "proved_alternating_gather_result") {
+      directional_fact.whole_bytes = ByteSpan{0, allocation_bytes};
+    }
+    RecordDirectional(operand, endpoint, call, pipe, directional_fact, metadata || descriptor);
     recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode});
     recorder_->accesses.push_back(std::move(record));
     return record_index;
@@ -4516,6 +4779,33 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
             terminal.front().Overlaps(initial.front()) ? "proved_at_equal_bases" : "disjoint_at_equal_bases";
         witness.reason = "candidate";
         result.reason = "candidate";
+        const auto old_call = GetStatementCall(old.endpoint.statement).first;
+        const auto source = writer && !writer->args_.empty() ? AsVarLike(writer->args_[0]) : nullptr;
+        const auto source_interval = collector.IntervalOf(source);
+        // A shadow window requires issue independence in addition to the
+        // first/terminal byte query. In particular, the gather must not read
+        // the reused old root, and its already-defined input must be stable.
+        // Identical scope and no unresolved fence keep both endpoints on the
+        // same visit; later consumers of the gathered value are unaffected.
+        const auto& records = recorder.explanation.accesses;
+        const auto& result_footprint = next.endpoint.record < records.size()
+                                           ? records[next.endpoint.record].physical_footprint
+                                           : std::optional<ReusePhysicalFootprint>{};
+        if (!carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 &&
+            old.endpoint.access_kind == AccessKind::Read && old.endpoint.operand_index == 0 &&
+            IsOp(writer, "tile.gather_mask") && next.pipe == PipeType::V &&
+            next.endpoint.access_kind == AccessKind::Write &&
+            next.endpoint.operand_position == OperandPosition::Result && result_footprint &&
+            result_footprint->reason == "proved_alternating_gather_result" && source_interval &&
+            *source_interval != old_interval && *source_interval != new_interval &&
+            old.endpoint.branch_path == next.endpoint.branch_path &&
+            old.endpoint.loop_stack == next.endpoint.loop_stack && !collector.HasEarlyExit() &&
+            !collector.HasUnmodelledSync() &&
+            collector.OperandsPredateStore(writer, old.endpoint, next.endpoint) &&
+            !HasUnresolvedFence(old, next, scenario, false, collector)) {
+          witness.shadow_windows.push_back(
+              {{terminal.front().begin, terminal.front().end}, {initial.front().begin, initial.front().end}});
+        }
         break;
       }
       if (result.witnesses.size() == kWitnessLimit) {

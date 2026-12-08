@@ -136,6 +136,58 @@ def test_reference_bounded_loop(trips):
     assert len(path) == trips * 2
 
 
+@pytest.mark.parametrize("mode", ["straight", "fenced", "opposite"])
+def test_gather_shadow_matches_independent_byte_interpreter(ascend_backend, mode):
+    old = _Access("old", "a", "read", 0, 256)
+    new = _Access("new", "b", "write", 0, 128)
+    if mode == "opposite":
+        events = (_If("p", True, (old,)), _If("p", False, (new,)))
+        handoff = """if predicate:
+        _stored = pl.store(prior, [0, 0], first)
+    else:
+        result = pl.tile.gather_mask(source, pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+        _out = pl.store(result, [0, 0], second)"""
+    else:
+        events = (old, _FENCE, new) if mode == "fenced" else (old, new)
+        fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if mode == "fenced" else ""
+        handoff = f"""_stored = pl.store(prior, [0, 0], first)
+    {fence}
+    result = pl.tile.gather_mask(source, pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+    _out = pl.store(result, [0, 0], second)"""
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(first: pl.Tensor[[1, 64], pl.FP32], second: pl.Tensor[[1, 32], pl.INT32],
+         predicate: pl.Scalar[pl.BOOL]):
+    source = pl.tile.full([1, 64], dtype=pl.FP32, value=1.0)
+    prior = pl.tile.full([1, 64], dtype=pl.FP32, value=2.0)
+    {handoff}
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        initialized = passes.materialize_semantic_aliases()(
+            passes.init_mem_ref()(ir.Program([function], "main", function.span))
+        )
+    lowered = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(lowered)["intervals"]
+    ids = {entry["name"]: i for i, entry in enumerate(intervals)}
+    explanation = testing.explain_dsa_reuse_penalties(lowered, ids["prior"], ids["result"])
+    shadows = [
+        window
+        for direction in explanation["directional_proofs"]
+        for witness in direction["witnesses"]
+        for window in witness["shadow_windows"]
+    ]
+    paths = _paths(events, ("p",) if mode == "opposite" else ())
+    for base in (0, 128, 256):
+        interpreted = {
+            byte
+            for byte in range(384)
+            if any(_witness(path, "old", "new", byte, {"a": 0, "b": base}) for path in paths)
+        }
+        reported = {byte for a, b, c, d in shadows for byte in range(max(a, base + c), min(b, base + d))}
+        assert reported == interpreted
+
+
 def test_reference_later_access_does_not_complete_pending_read():
     old = _Access("old", "a", "read", 0, 4)
     later = _Access("later", "a", "read", 0, 4)

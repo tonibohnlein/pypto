@@ -1520,6 +1520,133 @@ def _store_access(trace: "DsaPairExplanation", interval: int) -> "DsaOperandAcce
     return record
 
 
+def test_dsa_rp_fillpad_unknown_source_does_not_label_result(ascend_backend):
+    function = pl.parse("""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]]):
+    source = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
+    result = pl.tile.fillpad(source)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (old, new) = _explain_pair(ir.Program([function], "main", function.span), "source", "result")
+    accesses = [a for a in trace["accesses"] if a["op"] == "tile.fillpad"]
+    (read,) = [a for a in accesses if a["interval"] == old and a["phase"] == "read"]
+    (write,) = [a for a in accesses if a["interval"] == new and a["phase"] == "write"]
+    read_footprint = read["physical_footprint"]
+    assert read_footprint is not None
+    assert read_footprint["reason"] == "fillpad_source_footprint_unproved"
+    assert read_footprint["must"] is None
+    assert write["physical_footprint"] is None
+
+
+@pytest.mark.parametrize("rows", ["4", "n", "pl.min(pl.max(n, 0), 4)"])
+def test_dsa_rp_fillpad_source_rows_bound(ascend_backend, rows):
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(src: pl.Tensor[[4, 8], pl.FP32], dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
+         n: pl.Scalar[pl.INDEX]):
+    source = pl.load(src, [0, 0], [4, 8], valid_shape=[{rows}, 8], target_memory=pl.Mem.Vec)
+    result = pl.tile.fillpad(source)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (old, _) = _explain_pair(ir.Program([function], "main", function.span), "source", "result")
+    (read,) = [a for a in trace["accesses"] if a["interval"] == old and a["op"] == "tile.fillpad"]
+    footprint = read["physical_footprint"]
+    assert footprint is not None
+    if rows == "n":
+        assert footprint["reason"] == "fillpad_source_footprint_unproved"
+        assert footprint["must"] is None and footprint["may"] is None
+        return
+    assert footprint["reason"] == "proved_fillpad_source_rows"
+    assert footprint["may"] is not None
+    assert _reported_bytes(footprint["may"]) == set(range(128))
+    # Either the source row count or destination validity can be zero.
+    assert footprint["must"] is None
+
+
+@pytest.mark.parametrize("columns", [512, 256, 64])
+def test_dsa_rp_row_max_scratch_footprint_is_geometry_specific(ascend_backend, columns):
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[8, 1], pl.FP32]]):
+    source = pl.tile.full([8, {columns}], dtype=pl.FP32, value=1.0)
+    scratch = pl.tile.create([8, {columns}], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    result = pl.tile.row_max(source, scratch)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (_, scratch) = _explain_pair(ir.Program([function], "main", function.span), "source", "scratch")
+    (access,) = [a for a in trace["accesses"] if a["op"] == "tile.row_max" and a["interval"] == scratch]
+    footprint = access["physical_footprint"]
+    assert footprint is not None
+    if columns >= 128:
+        assert footprint["reason"] == "proved_row_max_scratch_rows"
+        assert footprint["must"] == footprint["may"]
+        assert footprint["must"] is not None
+        assert _reported_bytes(footprint["must"]) == {
+            row * columns * 4 + byte for row in range(8) for byte in range(256)
+        }
+    else:
+        # The one-repeat implementation can avoid scratch altogether.
+        assert footprint["reason"] == "row_max_scratch_geometry_unproved"
+        assert footprint["must"] is None and footprint["may"] is None
+
+
+def test_dsa_rp_row_max_scratch_rejects_slotted_source(ascend_backend):
+    slots = pl.MemRef(slots=2)
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, inp: pl.Tensor[[8, 512], pl.FP32], dst: pl.Out[pl.Tensor[[8, 1], pl.FP32]]):
+            source: pl.Tile[[8, 512], pl.FP32, slots[1], pl.Mem.Vec] = pl.load(
+                inp, [0, 0], [8, 512], target_memory=pl.Mem.Vec
+            )
+            scratch = pl.tile.create([8, 512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            result = pl.tile.row_max(source, scratch)
+            return pl.store(result, [0, 0], dst)
+
+    trace, (_, scratch) = _explain_pair(Before, "source", "scratch")
+    (access,) = [a for a in trace["accesses"] if a["op"] == "tile.row_max" and a["interval"] == scratch]
+    footprint = access["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "row_max_scratch_geometry_unproved"
+    assert footprint["must"] is None and footprint["may"] is None
+
+
+@pytest.mark.parametrize("mode", ["full", "partial", "prior_update"])
+def test_dsa_rp_abs_physical_footprint_requires_full_valid_rectangle(ascend_backend, mode):
+    # The full ABS rectangle has an exact footprint; a partial valid
+    # rectangle does not establish the same full-allocation footprint.
+    view = {
+        "full": "view = source",
+        "partial": "view = pl.tile.set_validshape(source, 1, 4)",
+        "prior_update": "narrow = pl.tile.set_validshape(source, 1, 4)\n    view = source",
+    }[mode]
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[1, 8], pl.FP32]]):
+    source = pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0)
+    {view}
+    result = pl.tile.abs(view)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (old, new) = _explain_pair(ir.Program([function], "main", function.span), "source", "result")
+    accesses = [a for a in trace["accesses"] if a["op"] == "tile.abs"]
+    for interval, phase in ((old, "read"), (new, "write")):
+        (access,) = [a for a in accesses if a["interval"] == interval and a["phase"] == phase]
+        footprint = access["physical_footprint"]
+        if mode != "full":
+            assert footprint is None
+        else:
+            assert footprint is not None and footprint["reason"] == "proved_dense_abs"
+            assert footprint["must"] == footprint["may"]
+            assert footprint["must"] is not None
+            assert _reported_bytes(footprint["must"]) == set(range(32))
+
+
 @pytest.mark.parametrize("valid_columns", [6, 8])
 def test_dsa_rp_store_footprint_distinguishes_logical_bytes_and_padding(ascend_backend, valid_columns):
     view = "view = prior" if valid_columns == 8 else "view = pl.tile.set_validshape(prior, 4, 6)"
@@ -1785,6 +1912,75 @@ class Before:
         )
         ranges = _tile_ranges(allocated)
         assert not _overlap(ranges["prior__ssa_v0"], ranges["expanded__ssa_v0"])
+
+
+@pytest.mark.parametrize("mode", ["independent", "shared", "fence", "partial", "opposite", "all_lanes"])
+def test_dsa_rp_gather_shadow_requires_independent_same_path(ascend_backend, mode):
+    source = "prior" if mode == "shared" else "source"
+    if mode == "partial":
+        source = "view"
+    setup = "view = pl.tile.set_validshape(source, 1, 32)" if mode == "partial" else ""
+    barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)" if mode == "fence" else ""
+    pattern = "P1111" if mode == "all_lanes" else "P1010"
+    output_width = 64 if mode == "all_lanes" else 32
+    if mode == "opposite":
+        handoff = """if flag:
+        stored = pl.store(prior, [0, 0], first)
+    else:
+        result = pl.tile.gather_mask(source, pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+        _done = pl.store(result, [0, 0], second)"""
+    else:
+        handoff = f"""stored = pl.store(prior, [0, 0], first)
+    {barrier}
+    result = pl.tile.gather_mask({source}, pl.tile.MaskPattern.{pattern}, output_dtype=pl.INT32)
+    _done = pl.store(result, [0, 0], second)"""
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(first: pl.Out[pl.Tensor[[1, 64], pl.FP32]], second: pl.Out[pl.Tensor[[1, {output_width}], pl.INT32]],
+         flag: pl.Scalar[pl.BOOL]):
+    source = pl.tile.full([1, 64], dtype=pl.FP32, value=1.0)
+    prior = pl.tile.full([1, 64], dtype=pl.FP32, value=2.0)
+    {setup}
+    {handoff}
+""")
+    assert isinstance(function, ir.Function)
+    proof, _ = _explain_pair(ir.Program([function], "main", function.span), "prior", "result")
+    shadows = [
+        witness["shadow_windows"]
+        for direction in proof["directional_proofs"]
+        for witness in direction["witnesses"]
+        if not direction["loop_carried"]
+    ]
+    if mode == "independent":
+        assert [(0, 256, 0, 128)] in shadows
+    else:
+        assert not any(shadows)
+
+
+@pytest.mark.parametrize("columns", [32, 64])
+@pytest.mark.parametrize("narrow", [False, True])
+def test_dsa_rp_gather_result_slice_footprint(ascend_backend, columns, narrow):
+    view = f"view = pl.tile.set_validshape(sliced, 1, {columns // 2})" if narrow else "view = sliced"
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[1, {columns // 2}], pl.INT32]]):
+    source = pl.tile.full([1, {columns * 2}], dtype=pl.FP32, value=1.0)
+    sliced = pl.tile.slice(source, [1, {columns}], [0, 0])
+    {view}
+    result = pl.tile.gather_mask(view, pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (_, result) = _explain_pair(ir.Program([function], "main", function.span), "source", "result")
+    (write,) = [a for a in trace["accesses"] if a["interval"] == result and a["op"] == "tile.gather_mask"]
+    footprint = write["physical_footprint"]
+    if narrow:
+        assert footprint is None
+    else:
+        assert footprint is not None and footprint["reason"] == "proved_alternating_gather_result"
+        assert footprint["must"] is not None
+        assert _reported_bytes(footprint["must"]) == set(range(columns * 2))
+        assert footprint["must"] == footprint["may"]
 
 
 @pytest.mark.parametrize("enable_buffer_ir", [False, True])
