@@ -63,11 +63,23 @@
 #include "pypto/ir/transforms/utils/stmt_dependency_analysis.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "reuse_access_facts.h"
 
 namespace pypto {
 namespace ir {
 namespace dsa_adapter {
 namespace {
+
+using reuse_access::AccessKind;
+using reuse_access::ByteSpan;
+using reuse_access::ExplicitStoreAccess;
+using reuse_access::ExplicitStoreStatus;
+using reuse_access::Occurrence;
+using reuse_access::OperandPosition;
+using reuse_access::PayloadCoverage;
+using reuse_access::Site;
+using reuse_access::VectorOperandFact;
+using reuse_access::VectorOperandRole;
 
 // Complexity. Let V be the statements of one InCore function, E its
 // dependency edges, D its control nesting depth, A its recorded allocation
@@ -100,11 +112,6 @@ namespace {
 // that C collapses to near zero when the kernel has no cross-resource reuse,
 // where an all-pairs scan would still pay Theta(B^2). Nothing here performs a
 // nested scan over IR nodes.
-
-enum class AccessKind : uint8_t {
-  Read,
-  Write,
-};
 
 /// Portable memory classes used to identify an access route. L0A/L0B/L0C stay
 /// separate physical arenas; they are merged only in this taxonomy.
@@ -184,35 +191,20 @@ struct AccessEndpoint {
   bool range_known = false;
   bool full_allocation = false;
   size_t record = kNoAccessRecord;
+  // Node, expression and phase are already stored above; retain just the
+  // operand coordinates here so frontiers do not duplicate the full site.
+  size_t operand_index = 0;
+  OperandPosition operand_position = OperandPosition::Argument;
+  [[nodiscard]] Site GetSite() const {
+    return {node, global_order, operand_position, operand_index, access_kind};
+  }
+  void SetSite(const Site& site) {
+    operand_position = site.position;
+    operand_index = site.operand;
+  }
   bool proved_explicit_store = false;
   bool proved_whole_load = false;
   bool exact_operand_role_access = false;
-};
-
-// The explicit ND store proof applies to a whole allocation. Unknown or failed
-// proofs carry no byte range; the diagnostic label is rendered only at output.
-enum class ExplicitStoreStatus : uint8_t {
-  NotEvaluated,
-  FixpipeControl,
-  AtomicStore,
-  UnsupportedStoreRoute,
-  NonDenseNdDestination,
-  PackedOrMismatchedDtype,
-  UnsupportedPartitionSignature,
-  PartialOrDynamicValidity,
-  NonStaticPartition,
-  PartitionOutOfBounds,
-  PartitionShapeMismatch,
-  UnprovedDenseVecProvenance,
-  UnalignedDmaRows,
-  ProvedWholeContiguousNdStore,
-};
-
-struct ExplicitStoreAccess {
-  ExplicitStoreStatus status = ExplicitStoreStatus::NotEvaluated;
-  uint64_t byte_size = 0;
-
-  [[nodiscard]] bool proved() const { return status == ExplicitStoreStatus::ProvedWholeContiguousNdStore; }
 };
 
 const char* ExplicitStoreStatusName(ExplicitStoreStatus status) {
@@ -248,14 +240,6 @@ const char* ExplicitStoreStatusName(ExplicitStoreStatus status) {
   }
   INTERNAL_UNREACHABLE << "Internal error: unknown explicit store status";
 }
-
-struct ByteSpan {
-  uint64_t begin;
-  uint64_t end;
-
-  [[nodiscard]] bool Contains(ByteSpan other) const { return begin <= other.begin && other.end <= end; }
-  [[nodiscard]] bool Overlaps(ByteSpan other) const { return begin < other.end && other.begin < end; }
-};
 
 // Convert a row/column in a proven view to an allocation-relative address.
 // The callers establish geometry and ownership independently; this helper only
@@ -1356,18 +1340,6 @@ class AccessCollector : public IRVisitor {
     size_t index;
   };
 
-  enum class PayloadCoverage : uint8_t { Unknown, Bounded, Whole };
-
-  enum class VectorOperandRole : uint8_t { Descriptor, Payload, Result };
-
-  struct VectorOperandFact {
-    VectorOperandRole role;
-    PayloadCoverage coverage;
-
-    [[nodiscard]] bool descriptor() const { return role == VectorOperandRole::Descriptor; }
-    [[nodiscard]] bool whole() const { return coverage == PayloadCoverage::Whole; }
-  };
-
   struct VectorOperandProof {
     size_t payload_index;
     PayloadCoverage payload_coverage = PayloadCoverage::Unknown;
@@ -1383,15 +1355,6 @@ class AccessCollector : public IRVisitor {
       return {VectorOperandRole::Payload, payload_coverage};
     }
   };
-
-  size_t GetResultIndex(const VarPtr& output, const VarPtr& binding) const {
-    if (output == binding) return 0;
-    for (const auto& [index, value] : tuple_results_.at(binding.get())) {
-      if (value == output) return static_cast<size_t>(index);
-    }
-    INTERNAL_CHECK(false) << "Internal error: missing projected result index";
-    return 0;
-  }
 
   AccessRange GetAccessRange(const VarPtr& var, size_t interval) const {
     AccessRange range;
@@ -1948,7 +1911,7 @@ class AccessCollector : public IRVisitor {
   }
 
   void RecordDirectional(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
-                         std::optional<PipeType> pipe, std::optional<ByteSpan> whole_bytes, bool metadata) {
+                         std::optional<PipeType> pipe, const Occurrence& fact, bool metadata) {
     const auto& interval = plan_.intervals[operand.interval];
     if (exceeds_directional_control_depth_ || metadata || interval.memory_space != MemorySpace::Vec) return;
     auto& accesses = directional_accesses_[operand.interval];
@@ -1960,10 +1923,10 @@ class AccessCollector : public IRVisitor {
     std::optional<ByteSpan> bytes;
     bool initial_only = false;
     if (reference->slot_count_ == 1 && !reference->slot_index_) {
-      if (whole_bytes) {
-        bytes = whole_bytes;
-      } else if (!buffer_ir_selected_ && IsExactOrdinaryDma(call, tile, endpoint.access_kind, pipe)) {
-        bytes = ContiguousSlice(operand.value, operand.interval);
+      if (fact.whole_bytes) {
+        bytes = fact.whole_bytes;
+      } else if (fact.contiguous_dma) {
+        bytes = fact.directional_bytes;
       } else if (const auto lane = ScalarLane(call, operand)) {
         if (IsOp(call, "tile.write") && endpoint.access_kind == AccessKind::Read) {
           // tsetval only accesses one physical lane. Its returned value still
@@ -2082,17 +2045,20 @@ class AccessCollector : public IRVisitor {
       const bool write = operands == &writes;
       for (const auto& operand : *operands) {
         auto endpoint = MakeEndpoint(write ? AccessKind::Write : AccessKind::Read, route);
+        const auto fact = MakeOccurrence(operand, endpoint, call, result, "unclassified_access", PipeType::V,
+                                         {}, proof.ForOperand(operand, write));
+        endpoint.SetSite(fact.site);
         endpoint.record =
             RecordOperand(operand, endpoint, call, result, call->span_, call->op_->name_.c_str(),
-                          "unclassified_access", route, PipeType::V, {}, &proof);
+                          "unclassified_access", route, PipeType::V, fact);
         if (!eligible) continue;
-        const auto fact = proof.ForOperand(operand, write);
-        if (!fact.descriptor() && !fact.whole()) {
+        const auto& role = *fact.vector_role;
+        if (!role.descriptor() && !role.whole()) {
           unresolved.insert(operand.interval);
           continue;
         }
         auto& update = updates[operand.interval];
-        if (fact.descriptor()) continue;
+        if (role.descriptor()) continue;
         endpoint.memory_space = MemorySpace::Vec;
         endpoint.byte_size = plan_.intervals[operand.interval].size;
         endpoint.range_known = endpoint.full_allocation = endpoint.exact_operand_role_access = true;
@@ -2291,47 +2257,90 @@ class AccessCollector : public IRVisitor {
     return endpoint;
   }
 
+  bool IncludesRecordedAccess(size_t interval) const {
+    return recorder_ && (recorder_->pair || plan_.intervals[interval].memory_space == MemorySpace::Vec) &&
+           recorder_->Includes(interval, loop_stack_);
+  }
+
+  Occurrence MakeOccurrence(const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call,
+                            const VarPtr& result, const char* reason, std::optional<PipeType> pipe,
+                            ExplicitStoreAccess store = {},
+                            std::optional<VectorOperandFact> vector_role = std::nullopt) {
+    const auto position = std::string_view(operand.position) == "argument" ? OperandPosition::Argument
+                          : std::string_view(operand.position) == "result" ? OperandPosition::Result
+                                                                           : OperandPosition::Dependency;
+    Occurrence fact{{endpoint.node, endpoint.global_order, position, operand.index, endpoint.access_kind},
+                    operand.interval,
+                    store,
+                    vector_role,
+                    std::nullopt,
+                    std::nullopt,
+                    false,
+                    false,
+                    false,
+                    false};
+    if (!IncludesRecordedAccess(operand.interval) &&
+        (!use_directional_policy_ || plan_.intervals[operand.interval].memory_space != MemorySpace::Vec)) {
+      return fact;
+    }
+    fact.metadata = std::string_view(reason) == "metadata_only";
+    fact.supported = std::string_view(reason) == "classified";
+    const bool write = fact.site.phase == AccessKind::Write;
+    fact.exact = operand.index == 0 && !write && fact.store.proved();
+    // Whole-root evidence and directional windows have different contracts:
+    // a pitched physical footprint must not become one contiguous span.
+    if (!fact.exact && fact.supported &&
+        (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
+      Views();
+      fact.exact = HasExactVectorFootprint(call, operand.value, fact.site.phase, pipe, operand.interval,
+                                           /*allow_bf16=*/true);
+    }
+    if (!fact.exact && fact.supported) {
+      fact.exact = HasExactScalarElementwiseFootprint(call, operand, result, fact.site.phase, pipe);
+    }
+    if (fact.exact || (fact.vector_role && fact.vector_role->whole())) {
+      fact.whole_bytes = ByteSpan{0, plan_.intervals[operand.interval].size};
+    }
+    const auto& interval = plan_.intervals[operand.interval];
+    const auto accesses = directional_accesses_.find(operand.interval);
+    const bool within_limit =
+        accesses == directional_accesses_.end() || accesses->second.size() <= kDirectionalAccessLimit;
+    if (!fact.whole_bytes && !exceeds_directional_control_depth_ && within_limit && !fact.metadata &&
+        !(fact.vector_role && fact.vector_role->descriptor()) && interval.memory_space == MemorySpace::Vec) {
+      const auto tile = As<TileType>(operand.value->GetType());
+      const auto reference = GetDefinedMemRef(tile);
+      if (reference->slot_count_ == 1 && !reference->slot_index_ && !buffer_ir_selected_ &&
+          IsExactOrdinaryDma(call, tile, fact.site.phase, pipe)) {
+        fact.contiguous_dma = true;
+        fact.directional_bytes = ContiguousSlice(operand.value, operand.interval);
+      }
+    }
+    return fact;
+  }
+
   size_t RecordOperand(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
                        const VarPtr& result, const Span& span, const char* op, const char* reason,
                        std::optional<AccessRoute> route, std::optional<PipeType> pipe,
-                       ExplicitStoreAccess store_access = {},
-                       const VectorOperandProof* vector_proof = nullptr) {
-    const bool record_access =
-        recorder_ &&
-        (recorder_->pair || plan_.intervals[operand.interval].memory_space == MemorySpace::Vec) &&
-        recorder_->Includes(operand.interval, loop_stack_);
+                       const Occurrence& fact) {
+    endpoint.SetSite(fact.site);
+    const bool record_access = IncludesRecordedAccess(fact.interval);
     if (!record_access &&
-        (!use_directional_policy_ || plan_.intervals[operand.interval].memory_space != MemorySpace::Vec)) {
+        (!use_directional_policy_ || plan_.intervals[fact.interval].memory_space != MemorySpace::Vec)) {
       return kNoAccessRecord;
     }
-    const bool metadata = std::string_view(reason) == "metadata_only";
-    const bool supported = std::string_view(reason) == "classified";
-    const bool write = endpoint.access_kind == AccessKind::Write;
-    const bool proved_store = operand.index == 0 && !write && store_access.proved();
-    // Legacy support classifies whole-root accesses. Exact contiguous bytes
-    // require the stronger dense-view proof and a known transfer contract.
-    bool exact = proved_store;
-    if (!exact && supported &&
-        (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
-      Views();
-      exact = HasExactVectorFootprint(call, operand.value, endpoint.access_kind, pipe, operand.interval,
-                                      /*allow_bf16=*/true);
-    }
-    if (!exact && supported) {
-      exact = HasExactScalarElementwiseFootprint(call, operand, result, endpoint.access_kind, pipe);
-    }
-    const auto vector_fact =
-        vector_proof ? std::optional{vector_proof->ForOperand(operand, write)} : std::nullopt;
+    const bool metadata = fact.metadata;
+    const bool supported = fact.supported;
+    const bool write = fact.site.phase == AccessKind::Write;
+    const bool proved_store = fact.site.operand == 0 && !write && fact.store.proved();
+    const bool exact = fact.exact;
+    const auto& vector_fact = fact.vector_role;
     const bool descriptor = vector_fact && vector_fact->descriptor();
     const bool full_vector_role = vector_fact && vector_fact->whole();
-    const auto allocation_bytes = plan_.intervals[operand.interval].size;
-    // This span is a whole-allocation proof, shared with directional analysis.
-    // Pitched-store must/may rows have a different target-specific contract and
-    // cannot be promoted to exact directional bytes from their outer envelope.
-    const std::optional<ByteSpan> whole_bytes =
-        exact || full_vector_role ? std::optional{ByteSpan{0, allocation_bytes}} : std::nullopt;
+    const auto allocation_bytes = plan_.intervals[fact.interval].size;
+    const auto& whole_bytes = fact.whole_bytes;
+    const auto& store_access = fact.store;
     if (!record_access) {
-      RecordDirectional(operand, std::move(endpoint), call, pipe, whole_bytes, metadata || descriptor);
+      RecordDirectional(operand, std::move(endpoint), call, pipe, fact, metadata || descriptor);
       return kNoAccessRecord;
     }
 
@@ -2347,7 +2356,10 @@ class AccessCollector : public IRVisitor {
     ReuseOperandAccess record(operand.interval, endpoint.node, span);
     record.op = op;
     record.position = operand.position;
-    record.index = operand.index;
+    const Site site = endpoint.GetSite();
+    record.index = site.operand;
+    record.expression = site.expression;
+    record.phase = write ? "write" : "read";
     record.view = operand.value->name_hint_;
     record.base = GetDefinedMemRef(tile)->base_->name_hint_;
     record.effect = metadata ? "metadata" : supported ? (write ? "write" : "read") : "unknown";
@@ -2432,10 +2444,18 @@ class AccessCollector : public IRVisitor {
       record.branches.emplace_back(branch.id, branch.alternative);
     }
     record.loops = endpoint.loop_stack;
-    RecordDirectional(operand, endpoint, call, pipe, whole_bytes, metadata || descriptor);
+    RecordDirectional(operand, endpoint, call, pipe, fact, metadata || descriptor);
     recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode});
     recorder_->accesses.push_back(std::move(record));
     return record_index;
+  }
+
+  size_t RecordOperand(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
+                       const VarPtr& result, const Span& span, const char* op, const char* reason,
+                       std::optional<AccessRoute> route, std::optional<PipeType> pipe,
+                       ExplicitStoreAccess store = {}) {
+    const auto fact = MakeOccurrence(operand, endpoint, call, result, reason, pipe, store);
+    return RecordOperand(operand, std::move(endpoint), call, result, span, op, reason, route, pipe, fact);
   }
 
   void RecordValue(const ExprPtr& value, const VarPtr& result) {
@@ -2500,15 +2520,28 @@ class AccessCollector : public IRVisitor {
         write_arguments.push_back(var);
       }
     }
+    // Resolve each tuple projection once. Repeated aliases retain the first
+    // projection, matching the previous diagnostic lookup without a scan per result.
+    std::unordered_map<const Var*, size_t> result_indices;
+    if (result && As<TupleType>(result->GetType())) {
+      const auto found = tuple_results_.find(result.get());
+      if (found != tuple_results_.end()) {
+        for (const auto& [index, value] : found->second) {
+          result_indices.emplace(value.get(), static_cast<size_t>(index));
+        }
+      }
+    }
     for (const VarPtr& output : results) {
       if (ResultWriteIsRepresentedByArgument(output, write_arguments)) continue;
       if (const auto interval = FindInterval(output)) {
-        writes.push_back({*interval, output, "result", recorder_ ? GetResultIndex(output, result) : 0});
+        const size_t result_index = output == result ? 0 : result_indices.at(output.get());
+        writes.push_back({*interval, output, "result", result_index});
       }
     }
     if (reads.empty() && writes.empty()) return;
 
     const ExecutionMemoryAccessEvidence evidence = ResolveAccessEvidence(call, results);
+    std::optional<Occurrence> store_fact;
     const auto record = [&](const char* reason, std::optional<AccessRoute> route = std::nullopt,
                             std::optional<PipeType> pipe = std::nullopt,
                             ExplicitStoreAccess store_access = {}) {
@@ -2516,8 +2549,14 @@ class AccessCollector : public IRVisitor {
       for (const auto* operands : {&reads, &writes}) {
         const auto kind = operands == &reads ? AccessKind::Read : AccessKind::Write;
         for (const auto& operand : *operands) {
-          RecordOperand(operand, MakeEndpoint(kind, route), call, result, call->span_,
-                        call->op_->name_.c_str(), reason, route, pipe, store_access);
+          auto endpoint = MakeEndpoint(kind, route);
+          if (store_fact && kind == AccessKind::Read && operand.index == 0) {
+            RecordOperand(operand, std::move(endpoint), call, result, call->span_, call->op_->name_.c_str(),
+                          reason, route, pipe, *store_fact);
+          } else {
+            RecordOperand(operand, std::move(endpoint), call, result, call->span_, call->op_->name_.c_str(),
+                          reason, route, pipe, store_access);
+          }
         }
       }
     };
@@ -2537,16 +2576,19 @@ class AccessCollector : public IRVisitor {
           const auto& source = reads.front();
           proof = DescribeExplicitStore(call, source, pipe);
           const auto statement_kind = node_statement_[node_stack_.back()]->GetKind();
-          if (proof.proved() && route && route->resource == AccessResource::OutboundDma &&
-              (statement_kind == ObjectKind::AssignStmt || statement_kind == ObjectKind::EvalStmt)) {
-            AccessEndpoint endpoint = MakeEndpoint(AccessKind::Read, route);
+          const bool eligible =
+              route && route->resource == AccessResource::OutboundDma &&
+              (statement_kind == ObjectKind::AssignStmt || statement_kind == ObjectKind::EvalStmt);
+          if (proof.proved() && !eligible) proof = {ExplicitStoreStatus::UnsupportedStoreRoute};
+          AccessEndpoint endpoint = MakeEndpoint(AccessKind::Read, route);
+          store_fact = MakeOccurrence(source, endpoint, call, result, "unclassified_access", pipe, proof);
+          if (store_fact->store.proved()) {
+            endpoint.SetSite(store_fact->site);
             endpoint.memory_space = MemorySpace::Vec;
-            endpoint.byte_size = proof.byte_size;
+            endpoint.byte_size = store_fact->store.byte_size;
             endpoint.range_known = endpoint.full_allocation = endpoint.proved_explicit_store = true;
             proved_store_nodes_.emplace(endpoint.node, route->resource);
-            proved_stores_[source.interval].push_back(std::move(endpoint));
-          } else if (proof.proved()) {
-            proof = {ExplicitStoreStatus::UnsupportedStoreRoute};
+            proved_stores_[store_fact->interval].push_back(std::move(endpoint));
           }
         }
         const auto vector_proof = vector_form ? ProveVectorOperandRoles(call, result, pipe) : std::nullopt;
@@ -2595,11 +2637,14 @@ class AccessCollector : public IRVisitor {
 
     for (const auto* operands : {&reads, &writes}) {
       const auto kind = operands == &reads ? AccessKind::Read : AccessKind::Write;
-      AccessEndpoint endpoint = MakeEndpoint(kind, route);
+      const AccessEndpoint endpoint = MakeEndpoint(kind, route);
       for (const auto& operand : *operands) {
-        endpoint.record = RecordOperand(operand, endpoint, call, result, call->span_,
-                                        call->op_->name_.c_str(), "classified", route, pipe);
-        RecordAccess(operand.interval, endpoint, operand.value);
+        auto access = endpoint;
+        const auto fact = MakeOccurrence(operand, access, call, result, "classified", pipe);
+        access.SetSite(fact.site);
+        access.record = RecordOperand(operand, access, call, result, call->span_, call->op_->name_.c_str(),
+                                      "classified", route, pipe, fact);
+        RecordAccess(operand.interval, std::move(access), operand.value);
       }
     }
   }

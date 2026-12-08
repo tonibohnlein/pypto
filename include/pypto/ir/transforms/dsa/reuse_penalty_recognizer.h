@@ -122,6 +122,9 @@ struct ReuseOperandAccess {
   std::string op;
   std::string position;
   size_t index = 0;
+  size_t expression = 0;
+  // Operand phase remains distinct from an unknown or metadata diagnostic effect.
+  std::string phase;
   std::string view;
   std::string base;
   std::string effect;

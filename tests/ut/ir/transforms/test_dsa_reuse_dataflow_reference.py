@@ -178,6 +178,7 @@ def main(scratch: pl.Tensor[[8, 32], pl.FP32], dst: pl.Tensor[[8, 6], pl.INT32],
     partial = pl.tile.set_validshape(following, 8, 6)
     _followed = pl.store(partial, [0, 0], dst)
 """)
+    assert isinstance(function, ir.Function)
     program = ir.Program([function], "main", function.span)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         initialized = passes.materialize_semantic_aliases()(passes.init_mem_ref()(program))
@@ -220,6 +221,7 @@ def main(
     following = pl.tile.full([1, 8], dtype=pl.FP32, value=1.0)
     return stored, pl.store(following, [0, 0], second)
 """)
+    assert isinstance(function, ir.Function)
     program = ir.Program([function], "main", function.span)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         manager = PassManager(OptimizationStrategy.Default)
@@ -233,6 +235,7 @@ def main(
     explanation = testing.explain_dsa_reuse_penalties(lowered, ids["prior__ssa_v0"], ids["following__ssa_v0"])
     assert explanation["edge_origin"] == "directional_windows"
     (edge,) = explanation["production_edges"]
+    assert "windows" in edge
     (old_start, old_end, new_start, new_end) = edge["windows"][0]
     assert (old_start, old_end, new_start, new_end) == (128, 192, 0, 32)
     path = [_Access("old", "a", "read", 128, 192), _Access("new", "b", "write", 0, 32)]
@@ -290,6 +293,70 @@ class Before:
         lowered, ids["prior"], ids["following"], reference_enumeration=True
     )
     assert explanation["production_edges"] == all_pairs["production_edges"]
+
+
+def test_operand_site_identity_is_independent_of_pair_recording(ascend_backend):
+    """Two stores in one return have distinct expression IDs across pair filters."""
+    function = pl.parse("""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    first: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
+    second: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
+    third_out: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
+    fourth: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
+) -> tuple[pl.Tensor[[4, 8], pl.FP32], pl.Tensor[[4, 8], pl.FP32],
+           pl.Tensor[[4, 8], pl.FP32], pl.Tensor[[4, 8], pl.FP32]]:
+    prior = pl.tile.full([4, 8], dtype=pl.FP32, value=0.0)
+    following = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
+    other = pl.tile.full([4, 8], dtype=pl.FP32, value=2.0)
+    return pl.store(prior, [0, 0], first), pl.store(prior, [0, 0], second), \\
+        pl.store(following, [0, 0], third_out), pl.store(other, [0, 0], fourth)
+""")
+    assert isinstance(function, ir.Function)
+    initialized = passes.init_mem_ref()(ir.Program([function], "main", function.span))
+    lowered = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(lowered)["intervals"]
+    ids = {entry["name"]: index for index, entry in enumerate(intervals)}
+
+    def stores(second):
+        explanation = testing.explain_dsa_reuse_penalties(lowered, ids["prior"], ids[second])
+        return [
+            (access["statement"], access["expression"], access["position"], access["index"], access["phase"])
+            for access in explanation["accesses"]
+            if access["interval"] == ids["prior"] and access["op"] == "tile.store"
+        ]
+
+    first_pair, second_pair = stores("following"), stores("other")
+    assert first_pair == second_pair
+    assert len(first_pair) == 2
+    assert first_pair[0][0] == first_pair[1][0]
+    assert first_pair[0][1] != first_pair[1][1]
+    assert all(site[2:] == ("argument", 0, "read") for site in first_pair)
+
+
+def test_in_place_operand_has_distinct_read_and_write_sites(ascend_backend):
+    function = pl.parse("""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Tensor[[4, 8], pl.FP32]):
+    prior = pl.tile.full([4, 8], dtype=pl.FP32, value=0.0)
+    padded = pl.tile.fillpad_inplace(prior)
+    following = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
+    _stored = pl.store(following, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    initialized = passes.init_mem_ref()(ir.Program([function], "main", function.span))
+    lowered = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(lowered)["intervals"]
+    ids = {entry["name"]: index for index, entry in enumerate(intervals)}
+    explanation = testing.explain_dsa_reuse_penalties(lowered, ids["prior"], ids["following"])
+    sites = [
+        (access["statement"], access["expression"], access["position"], access["index"], access["phase"])
+        for access in explanation["accesses"]
+        if access["interval"] == ids["prior"] and access["op"] == "tile.fillpad_inplace"
+    ]
+    assert len(sites) == 2
+    assert sites[0][:-1] == sites[1][:-1]
+    assert {site[-1] for site in sites} == {"read", "write"}
 
 
 if __name__ == "__main__":

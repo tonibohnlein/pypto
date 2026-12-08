@@ -141,6 +141,8 @@ class DsaOperandAccess(TypedDict):
     op: str
     position: str
     index: int
+    expression: int
+    phase: Literal["read", "write"]
     view: str
     base: str
     effect: str

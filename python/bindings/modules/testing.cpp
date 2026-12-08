@@ -372,6 +372,8 @@ nb::dict ReuseOperandForTesting(const ir::dsa_adapter::ReuseOperandAccess& acces
   item["op"] = access.op;
   item["position"] = access.position;
   item["index"] = access.index;
+  item["expression"] = access.expression;
+  item["phase"] = access.phase;
   item["view"] = access.view;
   item["base"] = access.base;
   item["effect"] = access.effect;
