@@ -483,8 +483,9 @@ class LayoutAssignmentWriter : public IRMutator {
           << "Selected Vec-to-Mat register producer has no writeback plan for " << id;
       const auto& plan = *it->second;
       const auto& type = config.register_padding_begin ? plan.padded_type : plan.nz_type;
-      const auto helper = MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
       nz_register_allocations_.emplace(plan.allocation.get(), type);
+      if (plan.synthesize_cast) continue;
+      const auto helper = MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
       nz_register_helpers_.emplace(helper->name_, helper);
       if (plan.returned) {
         nz_register_allocations_.emplace(plan.returned.get(), type);
@@ -537,6 +538,7 @@ class LayoutAssignmentWriter : public IRMutator {
     std::vector<FunctionPtr> incore_funcs;
     for (const auto& [_, fn] : program->functions_) {
       func_by_name.emplace(fn->name_, fn);
+      function_names_.insert(fn->name_);
       if (IsInCoreType(fn->func_type_)) {
         incore_funcs.push_back(fn);
       }
@@ -572,6 +574,7 @@ class LayoutAssignmentWriter : public IRMutator {
       changed |= rewritten.get() != func.get();
       new_funcs.push_back(std::move(rewritten));
     };
+    for (const auto& fn : extra_incore) function_names_.insert(fn->name_);
     for (const auto& func : incore_funcs) rewrite(func);
     for (const auto& func : extra_incore) rewrite(func);
     // After the InCore signatures and specializations, publish each callee's
@@ -579,6 +582,7 @@ class LayoutAssignmentWriter : public IRMutator {
     for (auto it = orch.caller_first_order.rbegin(); it != orch.caller_first_order.rend(); ++it) {
       rewrite(func_by_name.at(*it));
     }
+    new_funcs.insert(new_funcs.end(), cast_helpers_.begin(), cast_helpers_.end());
     if (!changed) return program;
     return std::make_shared<Program>(std::move(new_funcs), program->name_, program->span_);
   }
@@ -1064,6 +1068,7 @@ class LayoutAssignmentWriter : public IRMutator {
         allocation != nz_register_allocations_.end()) {
       const auto& type = allocation->second;
       ExprPtr value;
+      if (IsOp(rhs, "tile.cast")) return RewriteDirectCast(op, rhs, type);
       if (IsOp(rhs, "tile.reshape")) {
         // The VF now returns the final 2-D tile. Forward it to the FIFO
         // without emitting a second tile descriptor at the same address.
@@ -2927,6 +2932,39 @@ class LayoutAssignmentWriter : public IRMutator {
                                       op->span_);
   }
 
+  StmtPtr RewriteDirectCast(const AssignStmtPtr& op, const CallPtr& rhs, const TileTypePtr& dest) {
+    const auto span = op->span_;
+    std::vector<StmtPtr> setup;
+    const auto& cfg = assign_op_cfg_.at(op->var_.get());
+    auto src = GetVecOperand(AsVarLike(rhs->args_[0]), LayoutSpec::RowMajorFlat(), cfg, 0, span, setup);
+    const auto type = As<TileType>(src->GetType());
+    INTERNAL_CHECK_SPAN(type && EffectiveTileLayout(type) == LayoutSpec::RowMajorFlat(), span)
+        << "Direct NZ cast requires row-major input";
+    // A 1-D alias presents the contiguous input through the normal VF ABI.
+    auto shape = std::make_shared<MakeTuple>(dest->shape_, span);
+    const auto elems = As<ConstInt>(dest->shape_[0])->value_ * As<ConstInt>(dest->shape_[1])->value_;
+    auto flat_shape = std::make_shared<MakeTuple>(std::vector<ExprPtr>{MakeIndexConst(elems, span)}, span);
+    auto reshape = CreateOpCallWithAttrs("tile.reshape", {src, flat_shape}, {}, {}, span);
+    auto flat = std::make_shared<Var>("cast_input", reshape->GetType(), span);
+    setup.push_back(std::make_shared<AssignStmt>(flat, reshape, span));
+    auto buffer = std::make_shared<Var>("cast_dest", dest, span);
+    auto create = CreateOpCallWithAttrs(
+        kOpTileCreate, {shape}, {{"dtype", dest->dtype_}, {"target_memory", MemorySpace::Vec}}, {}, span);
+    setup.push_back(std::make_shared<AssignStmt>(buffer, WithCallType(create, dest), span));
+    std::string name;
+    do {
+      name = current_func_name_ + "_cast_nz_" + std::to_string(next_cast_helper_++);
+    } while (!function_names_.insert(name).second);
+    // Helper formals own their descriptors independently of caller allocation.
+    auto flat_type = std::make_shared<TileType>(std::vector<ExprPtr>{MakeIndexConst(elems, span)},
+                                                DataType::FP32, std::nullopt, std::nullopt, MemorySpace::Vec);
+    cast_helpers_.push_back(BuildNzCastHelper(name, flat_type, dest, span));
+    auto call = std::make_shared<Call>(std::make_shared<GlobalVar>(name), std::vector<ExprPtr>{flat, buffer},
+                                       std::vector<std::pair<std::string, std::any>>{}, dest, span);
+    setup.push_back(FinishVecAssign(op->var_, call, std::nullopt, span, op));
+    return std::make_shared<SeqStmts>(std::move(setup), span);
+  }
+
   StmtPtr RewriteVecGenericAssign(const AssignStmtPtr& op, const CallPtr& rhs, const OperatorConfig& cfg) {
     if (detail::CanCopySingletonRowSum(rhs) && AsVarLike(rhs->args_[0])) {
       return RewriteSingletonRowSum(op, rhs);
@@ -3004,6 +3042,9 @@ class LayoutAssignmentWriter : public IRMutator {
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> wrapper_returns_;
   std::unordered_map<const Var*, TileTypePtr> nz_register_allocations_;
   std::unordered_map<std::string, FunctionPtr> nz_register_helpers_;
+  std::unordered_set<std::string> function_names_;
+  std::vector<FunctionPtr> cast_helpers_;
+  size_t next_cast_helper_ = 0;
   std::string current_func_name_;
 
   // Per-function prescan state.

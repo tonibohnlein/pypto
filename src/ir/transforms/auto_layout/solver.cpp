@@ -515,14 +515,13 @@ std::pair<std::vector<LayoutConversion>, std::vector<std::string>> BuildConversi
   return {std::move(conversions), std::move(issues)};
 }
 
-// The device comparison covers one repack shared by all four readers. Their
+// The device comparison covers one repack shared by the whole reader group. Their
 // two handoff configurations have identical boundary layouts and cycle costs.
 // Resolve this group together before reporting conversions or testing capacity.
 void SelectSharedRepacks(IncrementalState& state, bool preserve_uniform) {
   const auto& problem = state.Problem();
   for (ValueId v = 0; v < problem.NumValues(); ++v) {
     const auto& info = problem.Values()[v];
-    if (info.consumers.size() != 4) continue;  // Only fanout four has a shared-repack ranking.
     const auto& value = problem.Instance().values.at(info.name);
     if (!value.preferred_shared_repack) continue;
     const auto mask = state.DemandMasks()[v];

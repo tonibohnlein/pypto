@@ -2168,11 +2168,16 @@ void RecordVecMemoryRegion(LayoutProblemInstance& instance, VecMemoryRegion regi
   instance.vec_memory_regions.push_back(std::move(region));
 }
 
+struct OrdinaryHandoffs {
+  size_t destinations;
+  bool from_load;
+};
+
 class VecToMatPlacementConstraints : public IRVisitor {
  public:
   VecToMatPlacementConstraints(const ProgramPtr& program, const backend::AscendLayoutSpec& spec, bool is_aiv)
       : program_(program), spec_(spec), explicit_insert_(is_aiv) {}
-  std::unordered_map<const Var*, size_t> load_handoffs;
+  std::unordered_map<const Var*, OrdinaryHandoffs> ordinary_handoffs;
   std::unordered_map<const Var*, int64_t> register_cast_stores;
   std::unordered_map<const Var*, size_t> tile_reads;
   bool uses_manual_flags = false;
@@ -2194,13 +2199,20 @@ class VecToMatPlacementConstraints : public IRVisitor {
     // The caller also requires these to account for every read of this SSA tile.
     std::unordered_map<const Var*, std::unordered_set<const Var*>> destinations;
     std::unordered_map<const Var*, int64_t> returned_casts;
+    PackedFifoSources fresh;
+    std::unordered_set<const Var*> loads;
     for (const auto& stmt : seq->stmts_) {
       const auto call = transform_utils::GetCallFromStmt(stmt);
       if (!call) continue;
       const auto assign = As<AssignStmt>(stmt);
-      if (assign && IsOp(call, "tile.load")) {
-        destinations.try_emplace(assign->var_.get());
-      } else if (assign && IsOp(call, "tile.reshape") && !call->args_.empty()) {
+      if (assign) {
+        fresh.Record(assign);
+        if (fresh.Contains(assign->var_)) {
+          destinations.try_emplace(assign->var_.get());
+          if (IsOp(call, "tile.load")) loads.insert(assign->var_.get());
+        }
+      }
+      if (assign && IsOp(call, "tile.reshape") && !call->args_.empty()) {
         if (auto it = returned_casts.find(AsVarLike(call->args_[0]).get()); it != returned_casts.end())
           register_cast_stores.emplace(assign->var_.get(), it->second);
       } else if (const auto vf = ResolveVFCall(call, program_); vf && assign) {
@@ -2234,7 +2246,8 @@ class VecToMatPlacementConstraints : public IRVisitor {
       }
     }
     for (const auto& [source, uses] : destinations)
-      if (uses.size() == 1 || uses.size() == 4) load_handoffs.emplace(source, uses.size());
+      if (!uses.empty())
+        ordinary_handoffs.emplace(source, OrdinaryHandoffs{uses.size(), loads.count(source) != 0});
   }
 
   void VisitVarLike_(const VarPtr& var) override {
@@ -2303,7 +2316,7 @@ class PostInferInstanceExtractor {
       VecToMatPlacementConstraints constraints(program_, *spec, func->func_type_ == FunctionType::AIV);
       constraints.VisitStmt(func->body_);
       tile_reads_ = std::move(constraints.tile_reads);
-      load_handoffs_ = std::move(constraints.load_handoffs);
+      ordinary_handoffs_ = std::move(constraints.ordinary_handoffs);
       register_cast_stores_ = std::move(constraints.register_cast_stores);
       can_plan_aiv_insert_ = model_.PlansVecToMat(Protocol::AivInsert) &&
                              func->func_type_ == FunctionType::AIV && !constraints.uses_manual_flags;
@@ -3387,7 +3400,7 @@ class PostInferInstanceExtractor {
     const auto plain = LayoutSpec::FractalNZ();
     const auto padded = LayoutSpec::FractalNZRowPlusOne();
     std::optional<std::pair<double, double>> register_costs;
-    if (register_plan && register_plan->all_lanes_active && !force &&
+    if (register_plan && !register_plan->synthesize_cast && register_plan->all_lanes_active && !force &&
         model_.PlansVecToMatRegisterProducer() && costs && costs->plain_nz_insert) {
       double nd = 0.0, nz = 0.0;
       bool complete = true;
@@ -3407,16 +3420,21 @@ class PostInferInstanceExtractor {
     // Already-packed sources and conversions hoisted out of loops have different costs.
     std::optional<backend::RepackRank> device_rank;
     std::optional<backend::VecToMatDeviceRanking::RegisterOrder> register_order;
+    if (register_plan && register_plan->synthesize_cast &&
+        (value.shape != output.shape || tile_reads_[source_var.get()] != 1 ||
+         !register_allocation_positions_.count(source_var.get()) ||
+         vec_definition_domains_.at(value.name) != vec_execution_domain_))
+      register_plan.reset();
     if (register_plan && register_plan->reshaped) {
       const auto cast = register_cast_stores_.find(source_var.get());
-      if (cast != register_cast_stores_.end() && !costs && !model_.vec_to_mat_override &&
-          value.shape == output.shape && tile_reads_[source_var.get()] == 1 &&
-          register_allocation_positions_.count(register_plan->allocation.get()) &&
-          vec_definition_domains_.at(value.name) == vec_execution_domain_) {
+      if (value.shape != output.shape || tile_reads_[source_var.get()] != 1 ||
+          !register_allocation_positions_.count(register_plan->allocation.get()) ||
+          vec_definition_domains_.at(value.name) != vec_execution_domain_) {
+        register_plan.reset();
+      } else if (cast != register_cast_stores_.end()) {
         register_order = backend::VecToMatDeviceRanking::RegisterCastOrder(
             protocol, value.shape[0], value.shape[1], cast->second, handoff_epochs_);
       }
-      if (!register_order) register_plan.reset();
     }
     std::optional<backend::VecToMatSingleUseModel::RouteCosts> whole_route;
     if (!costs && !force && !model_.vec_to_mat_override &&
@@ -3426,25 +3444,30 @@ class PostInferInstanceExtractor {
       const size_t reads = tile_reads_[source_var.get()];
       const auto rows = value.shape[0], cols = value.shape[1];
       const auto cast = register_cast_stores_.find(source_var.get());
-      const auto load = load_handoffs_.find(source_var.get());
+      const auto group = ordinary_handoffs_.find(source_var.get());
+      const bool all_handoffs = group != ordinary_handoffs_.end() && group->second.destinations == reads;
+      const bool from_load = group != ordinary_handoffs_.end() && group->second.from_load;
       if (cast != register_cast_stores_.end() && reads == 1 && value.dtype == DataType::BF16) {
         device_rank =
             backend::VecToMatDeviceRanking::RegisterCast(protocol, rows, cols, cast->second, handoff_epochs_);
-      } else if (load != load_handoffs_.end() && load->second == reads) {
+      } else if (all_handoffs && from_load) {
         device_rank = backend::VecToMatDeviceRanking::Ordinary(protocol, value.dtype, rows, cols, reads,
                                                                handoff_epochs_);
+      } else if (all_handoffs && reads > 1 && cols > 16) {
+        device_rank = backend::RepackRank::Tie;
       }
       if (device_rank) {
         // All measured wide routes have the same boundary layouts. Keep the
         // common cost offset at zero and use physical ordering to break ties.
-        if (reads == 4) {
+        if (reads > 1) {
           value.preferred_shared_repack =
               *device_rank == backend::RepackRank::Padded ? CompactMode::row_plus_one : CompactMode::null;
         }
         whole_route = backend::VecToMatSingleUseModel::RouteCosts{std::nullopt, 0, 0};
-      } else if (spec->single_use_vec_to_mat && (reads == 1 || register_plan) &&
+      } else if (spec->single_use_vec_to_mat &&
+                 (reads == 1 || register_plan || (cols == 16 && all_handoffs)) &&
                  (handoff_epochs_ == 1 || cols == 16 ||
-                  (cast == register_cast_stores_.end() && load == load_handoffs_.end()))) {
+                  (cast == register_cast_stores_.end() && !from_load))) {
         whole_route = spec->single_use_vec_to_mat->Estimate(rows, cols);
       }
     }
@@ -3504,6 +3527,9 @@ class PostInferInstanceExtractor {
           output.current_layout,
           route_cost + post_move_cycles,
           direct_register ? "Vec-to-Mat direct NZ register producer" : "Vec-to-Mat " + execution.ShortName()};
+      if (whole_route && whole_route->extrapolated_geometry && !direct_register) {
+        config.notes += " (extrapolated single-use geometry)";
+      }
       config.vec_to_mat_source = source_slot;
       config.vec_to_mat_register_producer = direct_register;
       // The shared-copy writer inserts at the definition. A branch- or
@@ -3521,9 +3547,33 @@ class PostInferInstanceExtractor {
     };
 
     const bool force_register = force && force->register_producer;
-    if (register_order) {
+    if (register_plan && register_plan->synthesize_cast) {
+      // TCVT and a synthesized VF have different producer costs. The measured
+      // existing-register contrasts cannot price that change of instruction.
+      if (!force || force_register) {
+        for (const auto& layout : {plain, padded}) {
+          if (force && force->source != layout) continue;
+          append(value.current_layout, 0.0, true);
+          auto& cfg = op.configs.back();
+          cfg.notes = "Vec-to-Mat fused tile.cast " + layout.ShortName() + " (unpriced)";
+          cfg.vec_to_mat_unpriced_fallback = !force;
+          if (layout == padded)
+            cfg.register_padding_begin = register_allocation_positions_.at(source_var.get());
+        }
+        if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
+        if (force_register) return !op.configs.empty();
+      }
+      // Keep native TCVT + repack as the priced alternatives.
+      register_plan.reset();
+    }
+    // Explicit component prices use the shared insert, store and conversion accounting below.
+    if (register_plan && register_plan->reshaped && (force || (!costs && !model_.vec_to_mat_override))) {
       using Handoff = backend::RegisterHandoff;
-      for (const auto route : *register_order) {
+      // Construction, ownership and liveness prove these alternatives even
+      // when the trip count or a relative timing price is unknown.
+      const backend::VecToMatDeviceRanking::RegisterOrder tied{Handoff::RepackPlain, Handoff::RepackPadded,
+                                                               Handoff::WritePlain, Handoff::WritePadded};
+      for (const auto route : register_order.value_or(tied)) {
         const bool direct = route == Handoff::WritePlain || route == Handoff::WritePadded;
         const bool with_padding = route == Handoff::WritePadded || route == Handoff::RepackPadded;
         const auto& physical = with_padding ? padded : plain;
@@ -3531,6 +3581,7 @@ class PostInferInstanceExtractor {
         if (direct) {
           append(value.current_layout, 0.0, true);
           if (with_padding) {
+            op.configs.back().notes += " (RowPlusOne)";
             op.configs.back().register_padding_begin =
                 register_allocation_positions_.at(register_plan->allocation.get());
           }
@@ -4241,7 +4292,7 @@ class PostInferInstanceExtractor {
     }
     if (auto rhs = As<Call>(op->value_)) {
       if (register_producers_ && !register_producers_->empty() &&
-          (IsOp(rhs, "tile.create") || IsOp(rhs, "tile.full")))
+          (IsOp(rhs, "tile.create") || IsOp(rhs, "tile.full") || IsOp(rhs, "tile.cast")))
         register_allocation_positions_.emplace(op->var_.get(), vec_position_ + 1);
       RecordImplicitVecScratch(rhs, vec_position_ + 1);
       RecordVecAccesses(rhs);
@@ -4641,7 +4692,7 @@ class PostInferInstanceExtractor {
   std::unordered_map<std::string, std::unordered_set<size_t>> vec_storage_inputs_;
   VecMemoryRegion vec_memory_{};
   std::unordered_map<const Var*, size_t> tile_reads_;
-  std::unordered_map<const Var*, size_t> load_handoffs_;
+  std::unordered_map<const Var*, OrdinaryHandoffs> ordinary_handoffs_;
   std::unordered_map<const Var*, int64_t> register_cast_stores_;
   int64_t handoff_epochs_ = 1;
   std::unordered_map<const Var*, size_t> mx_quantizer_results_;

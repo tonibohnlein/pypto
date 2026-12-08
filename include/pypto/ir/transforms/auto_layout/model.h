@@ -149,7 +149,7 @@ struct ValueNode {
 
   // An eligible Vec-to-Mat consumer can materialize a separate NZ copy of this backing.
   bool allows_vec_to_mat_repack = false;
-  // All four consumers share the measured copy. The ranking compares complete
+  // All consumers in this handoff group share one copy. The ranking compares complete
   // routes and supplies no independent cycle price for this common repack.
   std::optional<CompactMode> preferred_shared_repack;
 

@@ -874,9 +874,9 @@ def kernel(a: pl.Tensor[[64,64],pl.FP32], b: pl.Tensor[[64,64],pl.BF16],
     assert ("fractal_nz_row_plus_one" in emitted) == expect_padding
 
 
-def _register_fifo_input(cols, *, second_reader=False):
+def _register_fifo_input(cols, *, rows=32, second_reader=False, epochs: int | str = 64):
     stores = []
-    for offset in range(0, 32 * cols, 64):
+    for offset in range(0, rows * cols, 64):
         stores.extend(
             [
                 f"v = pl.reg.load(flat, {offset}, lanes=64)",
@@ -885,19 +885,21 @@ def _register_fifo_input(cols, *, second_reader=False):
             ]
         )
     body = "\n            ".join(stores)
-    side_param = f", side: pl.Out[pl.Tensor[[32,{cols}],pl.BF16]]" if second_reader else ""
+    side_param = f", side: pl.Out[pl.Tensor[[{rows},{cols}],pl.BF16]]" if second_reader else ""
     observe_nd = "pl.store(nd, [0,0], side)" if second_reader else ""
+    trip_param = ", trips: pl.Scalar[pl.INDEX]" if epochs == "trips" else ""
     function = pl.parse(f"""@pl.function(type=pl.FunctionType.InCore)
-def kernel(a: pl.Tensor[[2,32,{cols}],pl.FP32], b: pl.Tensor[[{cols},64],pl.BF16],
-           out: pl.Out[pl.Tensor[[32,64],pl.FP32]]{side_param}) -> pl.Tensor[[32,64],pl.FP32]:
-    for e in pl.range(64):
-        x = pl.tile.load(a, [e%2,0,0], [1,32,{cols}], [1,32,{cols}], target_memory=pl.Mem.Vec)
-        flat = pl.reshape(x, [{32 * cols}])
-        y = pl.tile.full([{32 * cols}], pl.BF16, 0)
+def kernel(a: pl.Tensor[[2,{rows},{cols}],pl.FP32], b: pl.Tensor[[{cols},64],pl.BF16],
+           out: pl.Out[pl.Tensor[[{rows},64],pl.FP32]]{side_param}{trip_param}
+           ) -> pl.Tensor[[{rows},64],pl.FP32]:
+    for e in pl.range({epochs}):
+        x = pl.tile.load(a, [e%2,0,0], [1,{rows},{cols}], [1,{rows},{cols}], target_memory=pl.Mem.Vec)
+        flat = pl.reshape(x, [{rows * cols}])
+        y = pl.tile.full([{rows * cols}], pl.BF16, 0)
         with pl.reg_scope():
             mask = pl.reg.full_mask(lanes=64)
             {body}
-        nd = pl.reshape(y, [32,{cols}])
+        nd = pl.reshape(y, [{rows},{cols}])
         {observe_nd}
         rhs = pl.load(b, [0,0], [{cols},64], target_memory=pl.Mem.Mat)
         mat = pl.tile.move(nd, target_memory=pl.Mem.Mat)
@@ -908,28 +910,12 @@ def kernel(a: pl.Tensor[[2,32,{cols}],pl.FP32], b: pl.Tensor[[{cols},64],pl.BF16
     return ir.Program([function], "RegisterFifo", SPAN)
 
 
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize(
-    ("cols", "route", "pitch", "repack"),
-    [
-        (64, "plain", 1, True),
-        (64, "row-plus-one", 1, True),
-        (64, "register-nz", 32, False),
-        (64, "register-row-plus-one", 33, False),
-        (64, None, 33, False),
-        (128, "register-row-plus-one", 33, False),
-        (128, None, 1, True),
-    ],
-)
-def test_measured_register_fifo_routes(cols, route, pitch, repack, direct_nz_probe):
-    # One source program for all four routes, including the ordinary unforced compiler.
-    solver, directory = direct_nz_probe
+def _lower_fifo_route(program, route, solver, directory):
     with passes.PassContext(
         [],
         memory_planner=passes.MemoryPlanner.PYPTO,
         _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
     ):
-        program = _register_fifo_input(cols)
         for step in PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes:
             if route and step.get_name() == "AutoLayout":
                 before, after = directory / "before.msgpack", directory / "after.msgpack"
@@ -937,6 +923,8 @@ def test_measured_register_fifo_routes(cols, route, pitch, repack, direct_nz_pro
                 subprocess.run(
                     [str(solver), "force-vec-to-mat", str(before), str(after), "mixed-fifo", route],
                     check=True,
+                    capture_output=True,
+                    text=True,
                     timeout=120,
                 )
                 selected = ir.deserialize_from_file(str(after))
@@ -944,6 +932,37 @@ def test_measured_register_fifo_routes(cols, route, pitch, repack, direct_nz_pro
                 program = selected
             else:
                 program = step(program)
+    assert isinstance(program, ir.Program)
+    return program
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("shape", "epochs", "route", "pitch", "repack"),
+    [
+        ((32, 64), 64, "plain", 1, True),
+        ((32, 64), 64, "row-plus-one", 1, True),
+        ((32, 64), 64, "register-nz", 32, False),
+        ((32, 64), 64, "register-row-plus-one", 33, False),
+        ((32, 64), 64, None, 33, False),
+        ((32, 128), 64, "register-row-plus-one", 33, False),
+        ((32, 128), 64, None, 1, True),
+        ((16, 256), 15, "plain", 1, True),
+        ((16, 256), 15, "row-plus-one", 1, True),
+        ((16, 256), 15, "register-nz", 16, False),
+        ((16, 256), 15, "register-row-plus-one", 17, False),
+        ((16, 256), 15, None, 1, True),
+        ((32, 64), "trips", "register-row-plus-one", 33, False),
+        ((32, 64), "trips", None, 1, True),
+    ],
+)
+def test_register_fifo_routes(shape, epochs, route, pitch, repack, direct_nz_probe):
+    rows, cols = shape
+    # One source program for all four routes, including the ordinary unforced compiler.
+    solver, directory = direct_nz_probe
+    program = _lower_fifo_route(
+        _register_fifo_input(cols, rows=rows, epochs=epochs), route, solver, directory
+    )
     vf = next(f for f in program.functions.values() if f.func_type == pl.FunctionType.VF)
     endpoints = [
         f for f in program.functions.values() if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC)
@@ -953,18 +972,21 @@ def test_measured_register_fifo_routes(cols, route, pitch, repack, direct_nz_pro
     )
     (push,) = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line]
     assert "pto.tpop_from_aiv" in bundle.caller_source
-    assert ("compact=2" in push) == (route in ("row-plus-one", "register-row-plus-one", None))
+    expect_padded = route in ("row-plus-one", "register-row-plus-one") or (
+        route is None and epochs != "trips"
+    )
+    assert ("compact=2" in push) == expect_padded
     repacks = re.findall(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", bundle.caller_source)
     assert len(repacks) == int(repack)
     assert len(bundle.helpers) == 1
     vpto = _compile_native_register_source(bundle.helpers[0].source, directory)
     if not repack:
-        assert vpto.lower().count("pto.vsstb ") == 32 * cols // 64
+        assert vpto.lower().count("pto.vsstb ") == rows * cols // 64
         # Reconstruct every element address from the final stores and compare
         # against the NZ panel mapping, including the untouched padding rows.
         register_ir = python_print(vf)
         stores = re.findall(r"pl\.reg\.store\([^,]+, (\d+),[^\n]+block_stride=(\d+)", register_ir)
-        assert len(stores) == 32 * cols // 64
+        assert len(stores) == rows * cols // 64
         for store, (base, stride) in enumerate(stores):
             assert int(stride) == pitch
             for lane in range(64):
@@ -1310,3 +1332,96 @@ class Bf16CastToCube:
     else:
         assert "blayout=col_major, slayout=row_major" in push and "compact=2" in push
     assert "pto.tmatmul" in pto
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("columns", "route", "mode", "saturation", "second_reader"),
+    [
+        (128, "register-nz", "rint", "off", False),
+        (128, "register-row-plus-one", "rint", "off", False),
+        (96, "register-row-plus-one", "rint", "off", False),
+        (112, "register-row-plus-one", "rint", "off", False),
+        (32, "register-nz", "rint", "off", False),
+        (128, None, "rint", "off", False),
+        (128, "register-nz", "floor", "off", False),
+        (128, "register-nz", "rint", "on", False),
+        (128, "register-nz", "rint", "off", True),
+    ],
+)
+def test_tile_cast_fifo_producer(columns, route, mode, saturation, second_reader, direct_nz_probe):
+    solver, directory = direct_nz_probe
+    side_param = f", side: pl.Out[pl.Tensor[[32,{columns}],pl.BF16]]" if second_reader else ""
+    side_store = "pl.store(y, [0,0], side)" if second_reader else ""
+    program = pl.parse(f"""@pl.program
+class CastFifo:
+    @pl.function(type=pl.FunctionType.InCore)
+    def gemm(self, x: pl.Tensor[[32,{columns}],pl.FP32], w: pl.Tensor[[{columns},32],pl.BF16],
+             out: pl.Out[pl.Tensor[[32,32],pl.FP32]]{side_param}):
+        a = pl.load(x, [0,0], [32,{columns}], target_memory=pl.Mem.Vec)
+        y = pl.cast(a, pl.BF16, mode="{mode}", saturation_mode="{saturation}")
+        {side_store}
+        b = pl.load(w, [0,0], [{columns},32], target_memory=pl.Mem.Mat)
+        m = pl.move(y, pl.Mem.Mat)
+        pl.store(pl.matmul(m,b), [0,0], out)
+""")
+    if second_reader or mode != "rint" or saturation != "off":
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            _lower_fifo_route(program, route, solver, directory)
+        assert "unavailable" in failure.value.stderr
+        return
+    lowered = _lower_fifo_route(program, route, solver, directory)
+    endpoints = [
+        f
+        for f in lowered.functions.values()
+        if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC, pl.FunctionType.VF)
+    ]
+    bundle = codegen.PTOCodegen().generate_bundle(
+        ir.Program(endpoints, "CastFifo", SPAN), emit_tile_addr=True, emit_source_loc=False
+    )
+    caller = bundle.caller_source
+    assert "pto.tmatmul" in caller and "pto.tpop_from_aiv" in caller
+    if route is None:
+        assert not bundle.helpers and "pto.tcvt" in caller and "pto.tmov" in caller
+        return
+    push = next(line for line in caller.splitlines() if "pto.tpush_to_aic" in line)
+    padded = route == "register-row-plus-one"
+    assert ("compact=2" in push) == padded
+    assert "pto.tcvt" not in caller
+    assert not re.search(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", caller)
+    (helper,) = bundle.helpers
+    vpto = _compile_native_register_source(helper.source, directory)
+    assert 'rnd = "R", sat = "NOSAT"' in vpto
+    assert "pto.vsstb" in vpto and "scf.for" in vpto
+    if columns % 64:
+        assert "pto.vgather" in vpto
+
+
+@pytest.mark.ptoas_compile
+def test_unpriced_tile_cast_fifo_fits_without_repack(tmp_path):
+    # The large tile becomes live after the cast. Its overlap with two BF16
+    # buffers would exceed Vec capacity, while one direct NZ destination fits.
+    program = pl.parse("""@pl.program
+class CastPressure:
+    @pl.function(type=pl.FunctionType.InCore)
+    def gemm(self, x: pl.Tensor[[32,128],pl.FP32], w: pl.Tensor[[128,32],pl.BF16],
+             src: pl.Tensor[[128,912],pl.FP16], sink: pl.Out[pl.Tensor[[128,912],pl.FP16]],
+             out: pl.Out[pl.Tensor[[32,32],pl.FP32]]):
+        a = pl.load(x, [0,0], [32,128], target_memory=pl.Mem.Vec)
+        y = pl.cast(a, pl.BF16, mode="rint", saturation_mode="off")
+        held = pl.load(src, [0,0], [128,912], target_memory=pl.Mem.Vec)
+        m = pl.move(y, pl.Mem.Mat)
+        b = pl.load(w, [0,0], [128,32], target_memory=pl.Mem.Mat)
+        pl.store(pl.matmul(m,b), [0,0], out)
+        pl.store(held, [0,0], sink)
+""")
+    assert isinstance(program, ir.Program)
+    ir.compile(
+        program,
+        strategy=OptimizationStrategy.AutoLayout,
+        backend_type=backend.BackendType.Ascend950,
+        output_dir=str(tmp_path),
+    )
+    caller = (tmp_path / "ptoas/gemm.pto").read_text()
+    assert "pto.tpush_to_aic(%cast_dest" in caller
+    assert "pto.tcvt" not in caller

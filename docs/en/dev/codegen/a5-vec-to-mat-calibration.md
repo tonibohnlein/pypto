@@ -84,10 +84,10 @@ On Ascend950, a single full-tile handoff of an FP16 or BF16 row-major Vec source
 
 | Full tile | Direct ND insert | Plain NZ repack and insert | RowPlusOne NZ repack and insert |
 | --------- | ---------------: | -------------------------: | ------------------------------: |
-| One panel, 16–64 rows | 0 | 18.17 + 1.072 × rows | 18.17 + 1.072 × rows |
-| 32, 64 or 128 columns | Ineligible | 0.501 × rows × (columns/16 − 1) | 0 |
+| One 16-column panel | 0 | 18.17 + 1.072 × rows | 18.17 + 1.072 × rows |
+| Two or more 16-column panels | Ineligible | 0.501 × rows × (columns/16 − 1) | 0 |
 
-Rows are multiples of 16, up to 128, and tiles contain at most 8,192 elements. Normal target legality and Vec allocation checks still apply. The measured width effect is a route-level contrast. It does not identify which instruction or bank contributed the cycles.
+The fit uses full tiles with dimensions divisible by 16. The original single-panel sweep covered 16–64 rows. Its multi-panel range covered widths of 32, 64 and 128 columns, up to 128 rows and 8,192 elements. The solver labels costs outside these geometry bounds as extrapolated. Target instruction legality and live Vec allocation sizes determine which alternatives can be emitted. The measured width effect is a route-level contrast. It does not identify which instruction or bank contributed the cycles.
 
 The resumed 950PR campaign at `d1928ba5` (archive SHA-256 `5a77e2c4ce8e348b8d5621c9aefa9cf09e42539c9cddf2fefeba62f319a9dedf`) supplies the fit. In `scores/training-rankings.json`, select fanout one and pool both protocols and dtypes. Fit plain minus direct against an intercept and row count on six one-panel groups. At greater widths, fit plain minus padded through the origin against rows × (panels − 1) on four groups. The one-panel table treats both packed routes alike. Sixteen single-consumer groups from the archived holdout agree on the fastest route. The form of this fit was chosen after the rankings were known.
 
@@ -95,7 +95,7 @@ Shared handoffs outside the measured device groups use separate component prices
 
 ### Physical 950PR repack rankings
 
-For a full-window load into Vec followed by one or four distinct Mat handoffs, the backend uses physical rankings at the measured trip counts. Four handoffs must read the same allocation in the same basic block and account for all its reads. The writer shares one repack and the solver checks its padded footprint through the last consumer. The trip count counts iterations within one kernel dispatch. A loader reuse horizon does not change it.
+For a full-window load into Vec, the solver can compare plain and padded repacking when all readers are distinct Mat handoffs in the source's basic block. Multiple consumers share one copy. The same sharing proof applies to fresh computed Vec tiles. For these groups, the compiler leaves the plain-versus-padded comparison tied unless it has applicable prices. Its lifetime extends through the last reader. Epochs count uses inside the dispatch, independently of external weight reuse. Examples at three measured lengths follow.
 
 | Ordinary source | Protocol | Fanout | Preferred repack at 1 / 16 / 64 epochs |
 | --------------- | -------- | ------ | -------------------------------------- |
@@ -105,13 +105,15 @@ For a full-window load into Vec followed by one or four distinct Mat handoffs, t
 | BF16 64×64 | Both | 1 or 4 | padded / padded / padded |
 | FP16 64×64 | FIFO | 1 or 4 | padded / padded / padded |
 
-These are empirical rankings from the December 5 forced-route archive (SHA-256 `704e0ca1c6f6c64faa9192ebf4b13872805aa0ab14980c9965ac270f891e96c8`). For each finite trip count, take the median per arm in each of eight paired blocks, then the 95% Student-t interval on the log ratios. A winner must clear the same-binary control interval in both directions about parity. The fanout-four FIFO runs include a first-handoff advantage even where the incremental slope is tied. The rejected fanout-one FIFO slope is never interpolated.
+The physical model uses the paired full-route samples from the December 5 archives `40cb83d256e18eb614b38b09a33fdf9eb167558a77db38461f1825c2dc5a9c62` and `704e0ca1c6f6c64faa9192ebf4b13872805aa0ab14980c9965ac270f891e96c8`. For each length (1, 16 and 64), take the median per arm within each accepted block, then average the eight paired plain-minus-padded differences in ns. The uncertainty is the paired 95% t half-width plus the absolute mean and 95% half-width of the same-binary control. Values are rounded to 0.1 ns.
 
-For a straight-line, fully active FP32-to-BF16 register cast followed by a reshape and one mixed-FIFO handoff, the 950PR measurements cover 16, 32, 48 and 64 rows at widths 64 and 128, plus 32×192. Each shape was tested at 1, 16 and 64 epochs. The frozen physical-device fit estimates the time saved by padded repacking over plain repacking in ns as `(epochs - 1) * stores * (0.84525 + 0.14425 * panels)`, with 64 lanes per store and 16 columns per panel. The training same-object band is `328.845 + (epochs - 1) * 7.768` ns. First use ties. The extended sweep at 64×64, 64×128 and 32×192 confirmed the padded route at 16 and 64 epochs. At 32×192 and 64 epochs the fit predicted a 15.58 µs saving across the sequence and the device measured 11.94 µs. The solver uses the direction of the difference.
+For a known loop length, start with the first-handoff difference and accumulate the average incremental difference over epochs 2–16 and 17–64. Longer loops extrapolate the last segment with growing uncertainty. Unknown lengths give a tie. For off-grid fanout or geometry, use the most specific profiles for the same dtype and protocol, prioritizing exact geometry, then exact fanout. Require their directions to agree outside uncertainty before preferring a layout. A single read at one epoch with no matching physical profile uses the single-use geometry estimate. An unresolved comparison exposes both legal repacks, prefers plain on a tie and still allows the capacity solver to choose. These predictions outside the measured points have no independent timing validation.
+
+For a straight-line, fully active FP32-to-BF16 register cast followed by a reshape and one mixed-FIFO handoff, the 950PR measurements cover 16, 32, 48 and 64 rows at widths 64 and 128, plus 32×192. Each shape was tested at 1, 16 and 64 epochs. The frozen physical-device fit estimates the time saved by padded repacking over plain repacking in ns as `(epochs - 1) * stores * (0.84525 + 0.14425 * panels)`, with 64 lanes per store and 16 columns per panel. The training same-object band is `328.845 + (epochs - 1) * 7.768` ns. First use ties. The extended sweep at 64×64, 64×128 and 32×192 confirmed the padded route at 16 and 64 epochs. At 32×192 and 64 epochs the fit predicted a 15.58 µs saving across the sequence and the device measured 11.94 µs. The solver uses the direction of the difference. Other aligned shapes and known positive trip counts use the same fit as an extrapolation. For a symbolic trip count, all four proven routes remain available in stable tie order.
 
 For an exclusive, fully overwritten destination the compiler also offers plain and RowPlusOne NZ register writes. It ranks all four implementations with the frozen physical-device contrasts from `inputs/refit.json` in archive `dc6667dbde9ae914ea76674c5a75ba0c2c1fa72b3579faad92046c11ffd781a4`. Routes within the same-object band of the fastest available estimate use the stable order plain repack, padded repack, direct plain, direct padded. A direct write uses one UB allocation from the producer through the handoff. Its block stride is the row count for plain NZ and the row count plus one for RowPlusOne. The latter reserves an additional 32 bytes per panel.
 
-The device model orders equivalent legal repack configurations, with plain first on a tie. For a measured four-reader group, the solver selects one common repack before checking UB capacity. Capacity repair can switch the whole group to plain NZ if the padded copy does not fit. Both retain their allocation requirements. These local contrasts add no absolute cycles to the global objective. FP8, unmeasured fanouts and dynamic trip counts have no device price from this campaign.
+The device model orders equivalent legal repack configurations, with plain first on a tie. For a shared handoff group, the solver selects one common repack before checking UB capacity. Capacity repair can switch the whole group to plain NZ if the padded copy does not fit. Both retain their allocation requirements. These local contrasts add no absolute cycles to the global objective. FP8, unmeasured fanouts and dynamic trip counts have no device price from this campaign.
 
 ### Writing NZ in the vector producer
 
@@ -136,7 +138,7 @@ cost does not participate in route ranking.
 For a camodel comparison, start with the same BF16 register-cast program
 before AutoLayout. Run `auto_layout_solver force-vec-to-mat` with
 `register-nz`, `plain`, and `row-plus-one`, then run the production suffix
-and PTOAS for each arm. The measured flat-cast FIFO family also accepts `register-row-plus-one`. Compare completed task cycles in both protocols
+and PTOAS for each arm. The proven flat-cast FIFO family also accepts `register-row-plus-one`. Compare completed task cycles in both protocols
 with the same input, cast, Mat destination and Cube reader. Verify the full
 Mat payload and Cube output before using cycles. This comparison ranks the
 complete routes. Separate matched controls are required to fit store,
@@ -169,5 +171,9 @@ PYTHON
 4. For device acceptance, compare masked row sums and the PV output with an independent reference on identical inputs. Record generated-code acceptance, numerical agreement and paired kernel latency separately. A forced route only establishes feasibility.
 
 At the reference pypto-lib revision the unforced compiler emits `TROWSUM` and `TCVT` from the same FP32 tile, followed by `TMOV` into the RowPlusOne buffer and `TPUSH`. This establishes the separate-repack baseline for this kernel.
+
+In DeepSeek MTP prefill, `staged_swa_qk_pv` starts with an ordinary 32×128 FP32-to-BF16 `tile.cast` in RINT mode. A5 AutoLayout offers four implementations at its unsplit FIFO handoff. The two native implementations run TCVT and repack to plain or RowPlusOne NZ. The other two generate a vector function that converts the FP32 values and stores BF16 blocks directly at the selected NZ pitch. The FP32 source remains available to the row sum. Only the converted result must have a single reader. The generated function loops over rows and uses a predicated indexed load for a short final register.
+
+The direct implementation requires full static windows, a dense Vec input, an independently allocated result and the supported register conversion (FP32 to BF16, RINT, saturation off). Alignment and pitch limits come from the NZ handoff and block-strided store. The device fit for an existing register producer omits the cost of replacing TCVT with a VF. Until that contrast is measured, ordinary speed ranking uses the native implementations. Allocation pressure can select a direct write, and the probe can select either direct write for measurement. Compare all four on the same production input, including BF16 rounding, padding and the downstream PV output.
 
 [FP8 vector-to-Cube handoffs](a5-fp8-vec-to-cube-layout-design.md)

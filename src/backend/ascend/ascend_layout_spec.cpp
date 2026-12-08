@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <any>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -243,32 +244,102 @@ std::optional<int64_t> NzMatLoadInstructions(NzMatLoadEncoding encoding, const N
 
 std::optional<VecToMatSingleUseModel::RouteCosts> VecToMatSingleUseModel::Estimate(int64_t rows,
                                                                                    int64_t columns) const {
-  if (rows < 16 || rows > 128 || rows % 16 != 0) return std::nullopt;
+  if (rows <= 0 || columns <= 0 || rows % 16 != 0 || columns % 16 != 0) return std::nullopt;
   // One panel has no inter-panel pitch. Pool the two packed routes at this width.
-  if (columns == 16 && rows <= 64) {
+  if (columns == 16) {
     const double packed = one_panel_setup + one_panel_cycles_per_row * rows;
-    return RouteCosts{0.0, packed, packed};
+    return RouteCosts{0.0, packed, packed, rows > 64};
   }
-  // Multi-panel training and validation used full 32/64/128-column tiles
-  // within one vector width. A shared offset in all route scores cancels.
-  if ((columns != 32 && columns != 64 && columns != 128) || rows * columns > 8192) return std::nullopt;
-  return RouteCosts{std::nullopt, wide_cycles_per_extra_panel_row * rows * (columns / 16 - 1), 0.0};
+  // The sweep bounds describe the evidence for the fit. Instruction and
+  // allocation feasibility are checked separately for each candidate.
+  const bool within_sweep =
+      (columns == 32 || columns == 64 || columns == 128) && rows <= 128 && rows <= 8192 / columns;
+  return RouteCosts{std::nullopt, wide_cycles_per_extra_panel_row * rows * (columns / 16 - 1), 0.0,
+                    !within_sweep};
 }
+
+namespace {
+// Nanoseconds saved by padded versus plain NZ, including the first handoff.
+// The three points are paired full-route timings at 1, 16 and 64 epochs.
+// band includes both the paired half-width and the same-binary control.
+struct OrdinaryProfile {
+  VecToMatProtocol protocol;
+  DataType dtype;
+  int rows, cols;
+  size_t fanout;
+  std::array<double, 3> saving, band;
+
+  RepackRank Predict(int64_t epochs) const {
+    const size_t i = epochs <= 16 ? 0 : 1;
+    const double t = i == 0 ? (epochs - 1) / 15.0 : (epochs - 16) / 48.0;
+    const double delta = saving[i] + t * (saving[i + 1] - saving[i]);
+    // Beyond the final observation both endpoint uncertainties grow.
+    const double uncertainty = std::abs(1.0 - t) * band[i] + t * band[i + 1];
+    if (delta > uncertainty) return RepackRank::Padded;
+    if (delta < -uncertainty) return RepackRank::Plain;
+    return RepackRank::Tie;
+  }
+};
+
+constexpr auto kFifo = VecToMatProtocol::MixedFifo;
+constexpr auto kInsert = VecToMatProtocol::AivInsert;
+constexpr OrdinaryProfile kOrdinaryProfiles[] = {
+    {kFifo, DataType::BF16, 32, 32, 1, {-13.9, 103.0, 405.9}, {78.4, 55.7, 183.4}},
+    {kFifo, DataType::BF16, 32, 32, 4, {14.7, 15.9, 15.6}, {7.9, 6.0, 4.9}},
+    {kFifo, DataType::BF16, 32, 64, 1, {-7.1, 38.4, -69.6}, {110.6, 5.8, 13.9}},
+    {kFifo, DataType::BF16, 32, 64, 4, {52.3, 59.4, 57.0}, {5.4, 25.4, 7.9}},
+    {kFifo, DataType::BF16, 48, 64, 1, {28.3, 245.5, 622.3}, {79.4, 6.1, 6.3}},
+    {kFifo, DataType::BF16, 48, 64, 4, {77.9, 76.5, 78.9}, {6.2, 8.3, 7.9}},
+    {kFifo, DataType::BF16, 64, 128, 1, {266.1, 168.1, -339.7}, {7.2, 5.8, 6.3}},
+    {kFifo, DataType::BF16, 64, 128, 4, {263.4, 226.0, 154.8}, {6.9, 153.1, 471.5}},
+    {kFifo, DataType::BF16, 64, 64, 1, {94.7, 869.6, 3043.6}, {25.3, 6.9, 5.7}},
+    {kFifo, DataType::BF16, 64, 64, 4, {127.1, 116.3, 115.8}, {4.7, 4.0, 6.8}},
+    {kFifo, DataType::FP16, 48, 64, 1, {69.4, 244.9, 622.9}, {30.0, 4.5, 5.5}},
+    {kFifo, DataType::FP16, 64, 64, 1, {92.9, 920.4, 3289.7}, {50.8, 6.8, 5.3}},
+    {kFifo, DataType::FP16, 64, 64, 4, {116.8, 119.3, 114.6}, {4.7, 4.6, 9.7}},
+    {kInsert, DataType::BF16, 32, 32, 1, {1.7, 245.6, 973.6}, {126.9, 9.4, 22.9}},
+    {kInsert, DataType::BF16, 32, 32, 4, {8.8, 244.8, 971.0}, {18.0, 5.1, 4.8}},
+    {kInsert, DataType::BF16, 32, 64, 1, {9.8, 814.9, 3259.8}, {134.4, 5.1, 7.5}},
+    {kInsert, DataType::BF16, 32, 64, 4, {49.4, 820.0, 3264.9}, {5.9, 6.3, 14.2}},
+    {kInsert, DataType::BF16, 48, 64, 1, {51.5, 1309.7, 5237.3}, {58.2, 8.3, 21.8}},
+    {kInsert, DataType::BF16, 48, 64, 4, {80.8, 1308.2, 5232.9}, {4.8, 7.5, 8.8}},
+    {kInsert, DataType::BF16, 64, 128, 1, {267.9, 4221.6, 16912.8}, {6.2, 14.3, 22.9}},
+    {kInsert, DataType::BF16, 64, 128, 4, {272.1, 4231.8, 16909.3}, {8.4, 6.3, 17.9}},
+    {kInsert, DataType::BF16, 64, 64, 1, {102.6, 1754.1, 7019.3}, {10.3, 5.3, 9.2}},
+    {kInsert, DataType::BF16, 64, 64, 4, {111.7, 1756.3, 7019.2}, {7.7, 6.9, 26.7}},
+    {kInsert, DataType::FP16, 48, 64, 1, {41.0, 1308.2, 5235.3}, {71.2, 8.8, 6.1}},
+};
+}  // namespace
 
 std::optional<RepackRank> VecToMatDeviceRanking::Ordinary(VecToMatProtocol protocol, DataType dtype,
                                                           int64_t rows, int64_t cols, size_t fanout,
                                                           int64_t epochs) {
-  // Paired finite-loop measurements, including the first handoff. The
-  // refuted FIFO F=1 slope is never extrapolated to another trip count.
-  if ((epochs != 1 && epochs != 16 && epochs != 64) || (fanout != 1 && fanout != 4) || cols != 64)
+  if (rows <= 0 || rows % 16 || cols <= 16 || cols % 16 || fanout == 0 ||
+      (dtype != DataType::BF16 && dtype != DataType::FP16))
     return std::nullopt;
-  if (rows == 64 &&
-      (dtype == DataType::BF16 || (dtype == DataType::FP16 && protocol == VecToMatProtocol::MixedFifo)))
-    return RepackRank::Padded;
-  if (rows != 32 || dtype != DataType::BF16) return std::nullopt;
-  if (fanout == 1 && epochs == 1) return RepackRank::Tie;
-  if (fanout == 1 && protocol == VecToMatProtocol::MixedFifo && epochs == 64) return RepackRank::Plain;
-  return RepackRank::Padded;
+  if (epochs <= 0) return RepackRank::Tie;
+
+  // Use the most specific physical evidence. For an unmeasured fanout or
+  // geometry require agreement across the available comparison groups.
+  // A tie leaves both legal layouts available for capacity repair.
+  int best_match = -1;
+  RepackRank rank = RepackRank::Tie;
+  for (const auto& p : kOrdinaryProfiles) {
+    if (p.protocol != protocol || p.dtype != dtype) continue;
+    const int match = 2 * (p.rows == rows && p.cols == cols) + (p.fanout == fanout);
+    if (match < best_match) continue;
+    const auto prediction = p.Predict(epochs);
+    if (match > best_match) {
+      best_match = match;
+      rank = prediction;
+    } else if (rank != prediction) {
+      rank = RepackRank::Tie;
+    }
+  }
+  // Without a matching physical first-use comparison, defer to the
+  // single-use geometry estimate. The callers still enumerate both repacks.
+  if (fanout == 1 && epochs == 1 && best_match != 3) return std::nullopt;
+  return rank;
 }
 
 namespace {
@@ -279,11 +350,9 @@ struct RegisterContrasts {
 
 std::optional<RegisterContrasts> EstimateRegisterContrasts(VecToMatProtocol protocol, int64_t rows,
                                                            int64_t cols, int64_t stores, int64_t epochs) {
-  if (protocol != VecToMatProtocol::MixedFifo || (epochs != 1 && epochs != 16 && epochs != 64))
+  if (protocol != VecToMatProtocol::MixedFifo || epochs <= 0 || rows <= 0 || rows % 16 || cols <= 0 ||
+      cols % 64 || stores <= 0 || stores % rows || stores / rows != cols / 64)
     return std::nullopt;
-  const bool measured_shape = ((cols == 64 || cols == 128) && rows >= 16 && rows <= 64 && rows % 16 == 0) ||
-                              (rows == 32 && cols == 192);
-  if (!measured_shape || stores != rows * cols / 64) return std::nullopt;
   // 950PR BF16 mixed FIFO. Frozen full-dispatch contrasts use one first
   // handoff plus epochs - 1 incremental handoffs, each with stores 64-lane writes.
   const double repeats = epochs - 1;

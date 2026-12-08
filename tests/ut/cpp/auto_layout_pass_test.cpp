@@ -1795,7 +1795,10 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
   model.SetBackend(*backend);
   // Exercise the compiler probe without timing data. Unsplit one-panel ND
   // and RowPlusOne NZ must both survive mixed expansion.
-  const auto expected = width == 16 ? al::LayoutSpec::RowMajorFlat() : al::LayoutSpec::FractalNZRowPlusOne();
+  // The 32x32 first-use physical contrast is unresolved; plain NZ wins the tie.
+  const auto expected = width == 16 ? al::LayoutSpec::RowMajorFlat()
+                        : forced    ? al::LayoutSpec::FractalNZRowPlusOne()
+                                    : al::LayoutSpec::FractalNZ();
   if (forced) model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, expected};
   al::LayoutWritebackBindings bindings;
   const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
@@ -1825,7 +1828,8 @@ double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operan
   return selected.TotalCostCycles();
 }
 
-void TestPhysicalFifoRank(int64_t epochs, size_t fanout, bool padded, bool use_fm = false) {
+void TestPhysicalFifoRank(int64_t epochs, size_t fanout, bool padded, bool use_fm = false,
+                          bool computed_source = false) {
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto type =
@@ -1836,8 +1840,13 @@ void TestPhysicalFifoRank(int64_t epochs, size_t fanout, bool padded, bool use_f
   const auto shape = std::make_shared<ir::MakeTuple>(type->shape_, span);
   const auto load = registry.Create("tile.load", {gm, offsets, shape, shape},
                                     {{"target_memory", ir::MemorySpace::Vec}}, span);
-  const auto source = std::make_shared<ir::Var>("source", load->GetType(), span);
+  auto source = std::make_shared<ir::Var>("source", load->GetType(), span);
   std::vector<ir::StmtPtr> body{std::make_shared<ir::AssignStmt>(source, load, span)};
+  if (computed_source) {
+    const auto add = registry.Create("tile.add", {source, source}, span);
+    source = std::make_shared<ir::Var>("sum", add->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(source, add, span));
+  }
   for (size_t i = 0; i < fanout; ++i) {
     const auto move = registry.Create("tile.move", {source}, {{"target_memory", ir::MemorySpace::Mat}}, span);
     const auto target = std::make_shared<ir::Var>("mat" + std::to_string(i), move->GetType(), span);
@@ -1864,25 +1873,26 @@ void TestPhysicalFifoRank(int64_t epochs, size_t fanout, bool padded, bool use_f
   al::LayoutAssignment seed;
   size_t reader = 0;
   for (auto& op : instance.operations) {
-    if (fanout == 4 && op.op_name == "tile.move") {
+    if (fanout > 1 && op.op_name == "tile.move") {
       assert(op.configs.size() == 2);
       if (++reader % 2 == 0) std::reverse(op.configs.begin(), op.configs.end());
     }
     seed.op_configs.emplace(op.op_id, op.configs.front());
   }
   const auto solution = use_fm ? al::SolveGreedyFM(instance) : al::SolveTreewidthDP(instance);
-  if (fanout == 4) {
+  if (fanout > 1) {
     const auto seeded = al::SolveGreedy(instance, seed);
     assert(seeded.WritebackAssignment().op_configs.size() == instance.operations.size());
     assert(seeded.conversions.size() == 1);
-    assert(seeded.conversions.front().target_layout == al::LayoutSpec::FractalNZRowPlusOne());
+    assert(seeded.conversions.front().target_layout ==
+           (padded ? al::LayoutSpec::FractalNZRowPlusOne() : al::LayoutSpec::FractalNZ()));
 
     // UB can hold the 32x64 BF16 source and one equally sized plain copy.
     // The padded destination needs another 32 bytes per column panel.
     auto tight = instance;
     assert(tight.vec_memory_regions.size() == 1);
     tight.vec_memory_regions.front().capacity = 2 * 32 * 64 * sizeof(uint16_t);
-    assert(!al::CheckVecConversionCapacity(tight, seeded.Assignment()).empty());
+    assert(al::CheckVecConversionCapacity(tight, seeded.Assignment()).empty() == !padded);
     const auto repaired = al::SolveGreedy(tight, seed);
     assert(al::CheckVecConversionCapacity(tight, repaired.WritebackAssignment()).empty());
     assert(repaired.conversions.size() == 1);
@@ -1900,7 +1910,7 @@ void TestPhysicalFifoRank(int64_t epochs, size_t fanout, bool padded, bool use_f
     assert(cfg.local_vec_conversions.size() == (fanout == 1 ? 1 : 0));
   }
   assert(handoffs == fanout);
-  assert(solution.conversions.size() == (fanout == 4 ? 1 : 0));
+  assert(solution.conversions.size() == (fanout > 1 ? 1 : 0));
   struct CountRepacks : ir::IRVisitor {
     size_t repacks = 0;
     void VisitExpr_(const ir::CallPtr& call) override {
@@ -2193,11 +2203,23 @@ int main() {
   TestVecToMatRoutes(32, 32, VecToMatFixture::SingleConsumer);
   const auto& costs = *pypto::backend::GetAscend950LayoutSpec().single_use_vec_to_mat;
   assert(!pypto::backend::GetAscend910LayoutSpec().single_use_vec_to_mat);
-  assert(!costs.Estimate(128, 128));
-  assert(!costs.Estimate(32, 144));
+  TestVecToMatRoutes(144, 144, VecToMatFixture::SingleConsumer);
+  const auto large = costs.Estimate(128, 128).value();
+  assert(large.extrapolated_geometry && !large.direct && std::abs(large.plain - 448.896) < 1e-6);
+  assert(costs.Estimate(32, 144)->extrapolated_geometry);
+  assert(costs.Estimate(256, 16)->direct == 0.0);
+  assert(costs.Estimate(256, 16)->extrapolated_geometry);
+  assert(!costs.Estimate(32, 17));
+  assert(!costs.Estimate(0, 32));
   assert(!costs.Estimate(17, 16));
   const auto wide = costs.Estimate(64, 128).value();
-  assert(!wide.direct && wide.padded == 0 && std::abs(wide.plain - 224.448) < 1e-6);
+  assert(!wide.extrapolated_geometry && !wide.direct && wide.padded == 0 &&
+         std::abs(wide.plain - 224.448) < 1e-6);
+  TestPhysicalFifoRank(15, 1, true);
+  TestPhysicalFifoRank(63, 1, false);
+  TestPhysicalFifoRank(15, 2, true, true);
+  TestPhysicalFifoRank(63, 3, false);
+  TestPhysicalFifoRank(15, 3, false, true, true);
   TestPhysicalFifoRank(1, 1, false);
   TestPhysicalFifoRank(16, 1, true);
   TestPhysicalFifoRank(64, 1, false);
@@ -2220,15 +2242,15 @@ int main() {
     assert(Rank::RegisterCast(Protocol::MixedFifo, rows, cols, stores, 16) == Choice::Padded);
     assert(Rank::RegisterCast(Protocol::MixedFifo, rows, cols, stores, 64) == Choice::Padded);
   }
-  assert(!Rank::RegisterCast(Protocol::MixedFifo, 48, 192, 144, 16));
-  assert(!Rank::RegisterCast(Protocol::MixedFifo, 80, 128, 160, 16));
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 48, 192, 144, 16) == Choice::Padded);
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 80, 128, 160, 16) == Choice::Padded);
   assert(!Rank::RegisterCast(Protocol::MixedFifo, 24, 64, 24, 16));
   assert(!Rank::RegisterCast(Protocol::MixedFifo, 32, 64, 31, 16));
-  assert(!Rank::RegisterCast(Protocol::MixedFifo, 32, 64, 32, 32));
+  assert(Rank::RegisterCast(Protocol::MixedFifo, 32, 64, 32, 32) == Choice::Padded);
   assert(!Rank::RegisterCast(Protocol::AivInsert, 48, 128, 96, 16));
-  assert(!Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 2, 16));
-  assert(!Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 1, 6));
-  assert(!Rank::Ordinary(Protocol::AivInsert, DataType::FP16, 64, 64, 1, 16));
+  assert(Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 2, 16) == Choice::Padded);
+  assert(Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 1, 6) == Choice::Tie);
+  assert(Rank::Ordinary(Protocol::AivInsert, DataType::FP16, 64, 64, 1, 16) == Choice::Padded);
   TestFullPanelFifoPadding();
   // A second, local reader is outside the single-handoff ranking. Both
   // spellings retain the same backend adapter and charge the same two moves.

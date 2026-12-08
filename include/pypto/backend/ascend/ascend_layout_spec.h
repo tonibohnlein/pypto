@@ -106,6 +106,7 @@ struct VecToMatSingleUseModel {
     std::optional<double> direct;
     double plain;
     double padded;
+    bool extrapolated_geometry = false;
   };
   [[nodiscard]] std::optional<RouteCosts> Estimate(int64_t rows, int64_t columns) const;
 };
