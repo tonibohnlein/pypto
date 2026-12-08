@@ -81,37 +81,44 @@ class Replay:
     return program
 
 
+def compile_forced(program, dest, solver, route):
+    dest.mkdir(parents=True, exist_ok=False)
+
+    def force(manager, current, **kwargs):
+        count = 0
+        for step in manager.passes:
+            if step.get_name() == "AutoLayout":
+                before, after = dest / "before.msgpack", dest / "selected.msgpack"
+                ir.serialize_to_file(current, str(before))
+                subprocess.run(
+                    [solver, "force-vec-to-mat", before, after, "mixed-fifo", route],
+                    check=True,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                current = ir.deserialize_from_file(str(after))
+                count += 1
+            else:
+                current = step(current)
+        assert count == 1
+        return current
+
+    with patch.object(PassManager, "run_passes", force):
+        ir.compile(
+            program,
+            backend_type=backend.BackendType.Ascend950,
+            execution_mode=ExecutionMode.ONBOARD,
+            strategy=ir.OptimizationStrategy.AutoLayout,
+            output_dir=str(dest),
+            dump_passes=False,
+        )
+
+
 def compile_arms(lib, root, solver):
     program = production_block(lib)
     for route in ROUTES:
         dest = root / route
-        dest.mkdir(parents=True, exist_ok=False)
-
-        def force(manager, current, **kwargs):
-            count = 0
-            for step in manager.passes:
-                if step.get_name() == "AutoLayout":
-                    before, after = dest / "before.msgpack", dest / "selected.msgpack"
-                    ir.serialize_to_file(current, str(before))
-                    subprocess.run(
-                        [solver, "force-vec-to-mat", before, after, "mixed-fifo", route], check=True
-                    )
-                    current = ir.deserialize_from_file(str(after))
-                    count += 1
-                else:
-                    current = step(current)
-            assert count == 1
-            return current
-
-        with patch.object(PassManager, "run_passes", force):
-            ir.compile(
-                program,
-                backend_type=backend.BackendType.Ascend950,
-                execution_mode=ExecutionMode.ONBOARD,
-                strategy=ir.OptimizationStrategy.AutoLayout,
-                output_dir=str(dest),
-                dump_passes=False,
-            )
+        compile_forced(program, dest, solver, route)
         (caller,) = [p for p in (dest / "ptoas").glob("*.pto") if "pto.tpush_to_aic(" in p.read_text()]
         text = caller.read_text()
         (push,) = [line for line in text.splitlines() if "pto.tpush_to_aic(" in line]
@@ -190,24 +197,28 @@ def validate(root, device, seed):
         print(f"{route} passed independent max, sum and PV checks at seed {seed}", flush=True)
 
 
+def child_hashes(directory):
+    arm = ir.CompiledProgram.from_dir(directory, execution_mode=ExecutionMode.ONBOARD)
+    cc = arm.chip_callable
+    children = {}
+    for index in range(cc.child_count):
+        child = cc.child(index)
+        size = child.binary_size
+        if not 0 < size <= child.buffer_size():
+            raise ValueError(f"Empty or invalid child {index} in {directory}")
+        data = ctypes.string_at(child.buffer_ptr() + child.buffer_size() - size, size)
+        children[cc.child_func_id(index)] = hashlib.sha256(data).hexdigest()
+    if children.keys() != {0, 1}:
+        raise ValueError(f"Unexpected AIC/AIV endpoints in {directory}: {children}")
+    return children
+
+
 def audit(root):
     # Building the callable also links each VF on the onboard toolchain; this needs no grant.
     receipts = {}
     for label in (*ROUTES, "repeat"):
         route = ROUTES[0] if label == "repeat" else label
-        arm = ir.CompiledProgram.from_dir(root / route, execution_mode=ExecutionMode.ONBOARD)
-        cc = arm.chip_callable
-        children = {}
-        for index in range(cc.child_count):
-            child = cc.child(index)
-            size = child.binary_size
-            if not 0 < size <= child.buffer_size():
-                raise ValueError(f"Empty or invalid child {index} in {label}")
-            data = ctypes.string_at(child.buffer_ptr() + child.buffer_size() - size, size)
-            children[cc.child_func_id(index)] = hashlib.sha256(data).hexdigest()
-        if children.keys() != {0, 1}:
-            raise ValueError(f"Unexpected AIC/AIV endpoints in {label}: {children}")
-        receipts[label] = children
+        receipts[label] = child_hashes(root / route)
     if receipts["repeat"] != receipts[ROUTES[0]] or len({row[1] for row in receipts.values()}) != 4:
         raise ValueError(f"Vector binary identities failed the four-arm and repeat checks: {receipts}")
     print(json.dumps(receipts), flush=True)
