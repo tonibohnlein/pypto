@@ -135,6 +135,31 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       kwargs.emplace_back(key, std::move(values));
       continue;
     }
+    if (key == kAttrAutosyncRequiredInvocationFacts && !nb::isinstance<Expr>(item.second)) {
+      const auto is_sequence = [](nb::handle value) {
+        return nb::isinstance<nb::list>(value) || nb::isinstance<nb::tuple>(value);
+      };
+      CHECK(is_sequence(item.second)) << key << " requires literal integer fact rows";
+      const auto span = Span::unknown();
+      std::vector<ExprPtr> rows;
+      for (auto row : nb::cast<nb::sequence>(item.second)) {
+        CHECK(is_sequence(row) && nb::len(row) >= 2 && nb::len(row) <= 4)
+            << key << " requires fact rows with two, three, or four integers";
+        std::vector<ExprPtr> values;
+        for (auto item : nb::cast<nb::sequence>(row)) {
+          int64_t value = 0;
+          CHECK(nb::isinstance<nb::int_>(item) && !nb::isinstance<nb::bool_>(item) &&
+                nb::try_cast(item, value))
+              << key << " requires signed 64-bit integer operands";
+          values.push_back(std::make_shared<ConstInt>(value, DataType::INDEX, span));
+        }
+        rows.push_back(std::make_shared<MakeTuple>(std::move(values), span));
+      }
+      CHECK(!rows.empty()) << key << " requires at least one fact";
+      kwargs.emplace_back(key, ExprPtr(std::make_shared<MakeTuple>(std::move(rows), span)));
+      continue;
+    }
+
     // Try to cast to common types
     // NOTE: Check DataType/MemorySpace/PipeType/CoreType/PadValue BEFORE int, and bool BEFORE int
     if (nb::isinstance<DataType>(item.second)) {
@@ -198,6 +223,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       //   - kAttrArgDirections             -> vector<ArgDirection>
       //   - kAttrArgDirectionOverrides     -> vector<int32_t>
       //   - kSimtBlockDimsAttr            -> vector<int32_t> (derived helper metadata)
+      //   - staged synchronization GM, entry GM pairs and Buffer step attributes -> vector<int32_t>
       //   - kAttrManualDepEdges /
       //     kAttrCompilerManualDepEdges /
       //     kAttrArgDirOverrideVars /
@@ -206,7 +232,9 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       // payloads (e.g. ``manual_dep_edges=[1]``) and fail later in codegen
       // instead of raising at parse time.
       auto seq = nb::cast<nb::sequence>(item.second);
-      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr) {
+      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr ||
+          key == kAttrAutosyncRequiredGmIsolation || key == kAttrAutosyncRequiredCachedReads ||
+          key == kAttrGmDisjointPairs || key == kAttrBufferPositiveStepParameters) {
         std::vector<int32_t> idxs;
         for (auto elem : seq) {
           if (nb::isinstance<nb::bool_>(elem) || !nb::isinstance<nb::int_>(elem)) {
@@ -312,7 +340,10 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
                 "Unsupported list element type for key: " + key +
                 ". A list-valued attr under an arbitrary key may hold Var (a reference) or "
                 "ArgDirection. Integer lists are accepted only for the reserved keys '" +
-                std::string(kAttrArgDirectionOverrides) + "' and '" + kSimtBlockDimsAttr + "'.");
+                std::string(kAttrArgDirectionOverrides) + "', '" + kSimtBlockDimsAttr + "', '" +
+                kAttrAutosyncRequiredGmIsolation + "', '" + kAttrAutosyncRequiredCachedReads + "', '" +
+                kAttrGmDisjointPairs + "', and '" +
+                kAttrBufferPositiveStepParameters + "'.");
           }
           dirs.push_back(nb::cast<ArgDirection>(elem));
         }
@@ -824,6 +855,12 @@ void BindIR(nb::module_& m) {
   ccu_registration_type.def_static("get", &GetCcuRegistrationType);
   BindFields<CcuRegistrationType>(ccu_registration_type);
 
+  // Completion tokens identify the source pipeline; the function owns execution.
+  auto sync_token_type_class = nb::class_<SyncTokenType, Type>(
+      ir, "SyncTokenType", "Immutable completion token for an intra-core pipeline prefix.");
+  sync_token_type_class.def(nb::init<PipeType>(), nb::arg("pipe"));
+  BindFields<SyncTokenType>(sync_token_type_class);
+
   // Async-prefetch handle types - singleton markers for the prefetch.* op family.
   // All three are opaque: the workspace backing a context, the in-flight event and
   // the session are runtime-side values with no compile-time payload.
@@ -1049,10 +1086,15 @@ void BindIR(nb::module_& m) {
       nb::arg("op_name"), "Get the operator's explicitly declared IR stage");
   ir.def(
       "get_op_buffer_arg_effect",
-      [](const std::string& op_name, size_t arg_index) {
-        return OpRegistry::GetInstance().GetEntry(op_name).GetBufferArgEffect(arg_index);
+      [](const std::string& op_name, size_t arg_index, nb::object kwargs) {
+        const auto& entry = OpRegistry::GetInstance().GetEntry(op_name);
+        if (kwargs.is_none()) return BufferArgEffect(entry.GetBufferArgEffect(arg_index));
+        auto actual = ConvertKwargsDict(nb::cast<nb::dict>(kwargs));
+        ValidateKwargs(actual, entry.GetOp()->GetAttrs(), op_name);
+        return entry.GetBufferArgEffect(arg_index, actual);
       },
-      nb::arg("op_name"), nb::arg("arg_index"), "Get explicit data and metadata effects of a buffer operand");
+      nb::arg("op_name"), nb::arg("arg_index"), nb::arg("kwargs") = nb::none(),
+      "Get buffer effects; conditional data effects require actual call kwargs, including an empty dict");
   ir.def(
       "get_op_buffer_result_spec",
       [](const std::string& op_name, size_t result_index) {

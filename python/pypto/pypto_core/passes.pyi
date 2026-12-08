@@ -14,7 +14,15 @@ from types import TracebackType
 from typing import Any, overload
 
 from pypto.pypto_core.backend import Backend, BackendType
-from pypto.pypto_core.ir import Function, HardwareLoopProfile, HardwareLoopQualification, Program, Span, Stmt
+from pypto.pypto_core.ir import (
+    ForStmt,
+    Function,
+    HardwareLoopProfile,
+    HardwareLoopQualification,
+    Program,
+    Span,
+    Stmt,
+)
 
 class IRProperty(Enum):
     """Verifiable IR properties."""
@@ -79,6 +87,7 @@ class IRProperty(Enum):
     ClosedTypeSymbols = ...
     RuntimeScopeLifetimeValid = ...
     BackendCapabilitiesValid = ...
+    LogicalSyncValid = ...
 
 class IRPropertySet:
     """A set of IR properties backed by a bitset."""
@@ -321,6 +330,10 @@ class PassContext:
         enable_software_pipeline: bool = False,
         report_hardware_loops: bool = False,
         sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
+        enable_pypto_autosync: bool = False,
+        autosync_disjoint_gm: bool = False,
+        autosync_policy: str = "exact",
+        enable_scalar_gm_dma: bool = False,
     ) -> None:
         """Create a PassContext with instruments and pass configuration (incl. memory planner).
 
@@ -376,6 +389,27 @@ class PassContext:
         """Get the PTOAS synchronization policy (EVENT by default)."""
         ...
 
+    def get_enable_pypto_autosync(self) -> bool:
+        """Whether to try PyPTO synchronization before PTOAS."""
+
+    def get_autosync_disjoint_gm(self) -> bool:
+        """Get the explicit distinct-GM-root disjointness contract."""
+
+    def get_enable_scalar_gm_dma(self) -> bool:
+        """Whether to stage supported scalar GM accesses through DMA.
+
+        Default-off native implementation choice, independent of sync policy.
+        Staging does not establish synchronization or invocation ownership.
+        """
+        ...
+
+    def get_autosync_policy(self) -> str:
+        """Get the logical producer policy: exact or conservative_prefix.
+
+        The default exact policy is unchanged. Selecting conservative_prefix
+        does not enable synchronization or claim downstream ownership. Actual
+        serialized tokens are lowered independently of this producer choice.
+        """
     def get_memory_planner(self) -> MemoryPlanner:
         """Get the memory planner selection for this context."""
         ...
@@ -502,6 +536,7 @@ class TypeCheckErrorType(Enum):
     BUFFER_DESCRIPTOR_MISMATCH = ...
     TENSOR_LAYOUT_MISMATCH = ...
     ASYNC_HANDLE_MISMATCH = ...
+    SYNC_TOKEN_SOURCE_MISMATCH = ...
 
 def unroll_loops() -> Pass:
     """Create a loop unrolling pass that expands ForKind.Unroll loops at compile time."""
@@ -918,6 +953,78 @@ def select_buffer_ir_functions() -> Pass:
     """Select supported whole kernels before Buffer storage legalization."""
     ...
 
+class NativeSyncChild:
+    """Opaque immutable child capability, constructible only by its retained analysis provider."""
+
+    @property
+    def owner(self) -> Function: ...
+    @property
+    def scope(self) -> ForStmt: ...
+
+def prepare_native_sync_children(function: Function, scopes: list[ForStmt]) -> list[NativeSyncChild]:
+    """Prepare native-only children using one whole original placed-function analysis.
+
+    Requires an active PassContext with autosync_disjoint_gm=True and a selected
+    backend target. Original scopes must be distinct and nonoverlapping. The
+    whole function must satisfy the existing exact provider; unsupported roots
+    or child exports raise without changing input or returning partial results.
+    Handles retain immutable mathematics after this call returns. An empty
+    request returns no capabilities and does not analyze or certify the root.
+    The read-only factory is policy-independent; consumption requires
+    conservative_prefix. No detached child analysis or automatic discovery runs.
+    """
+    ...
+
+class EventfulSyncChild:
+    """Immutable local child, retaining original context and compact token recipe."""
+
+    @property
+    def owner(self) -> Function: ...
+    @property
+    def scope(self) -> ForStmt: ...
+    def describe(self) -> dict[str, int]:
+        """Read retained costs without analysis or exports; index nodes are shared per batch."""
+        ...
+
+def prepare_eventful_sync_children(function: Function, scopes: list[ForStmt]) -> list[EventfulSyncChild]:
+    """Analyze each qualified local whole invocation once in its original context.
+
+    The initial family requires closed static internal frames, dominating
+    signal-free descriptors and no free caller/enclosing coordinates. No GM
+    alias premise is inherited by a conservative parent. Requests are atomic.
+    """
+    ...
+
+def insert_sync(
+    *, accepted_children: list[NativeSyncChild] = [], eventful_children: list[EventfulSyncChild] = []
+) -> Pass:
+    """Insert logical tokens after placement using the explicit disjoint-GM contract.
+
+    Unsupported analysis or token exports raise without modifying the input.
+    This standalone stage does not require enable_pypto_autosync.
+    Accepted children require conservative_prefix policy and their exact original
+    owners in the input Program. The pass retains the capabilities by value.
+    """
+
+def optimize_sync() -> Pass:
+    """Verify and simplify logical synchronization (forward wait simplification and dead token elimination)."""
+
+def lower_sync(*, require_whole_module: bool = False) -> Pass:
+    """Lower supported logical token programs to certified physical commands.
+
+    Consumes token definitions and uses, including manually supplied dependencies.
+    Unsupported token control flow or insufficient physical evidence raises.
+    require_whole_module atomically qualifies all local AIC/AIV Buffer domains,
+    including empty/barrier-only plans, and refuses unsupported helper owners.
+    """
+
+def realize_sync(*, require_whole_module: bool = False) -> Pass:
+    """Try whole-kernel physical synchronization; delegate unqualified bodies unchanged.
+
+    require_whole_module refuses the entire request if any local domain lacks
+    operation, resource or invocation-completion evidence. Default is False.
+    """
+
 def lower_tile_to_buffer() -> Pass:
     """Replace planned device Tile storage with explicit Buffer IR.
 
@@ -1234,6 +1341,9 @@ __all__ = [
     "legalize_graph_boundary",
     "materialize_valid_shape_symbols",
     "lower_tile_to_buffer",
+    "realize_sync",
+    "prepare_native_sync_children",
+    "prepare_eventful_sync_children",
     "select_buffer_ir_functions",
     "flatten_call_expr",
     "lower_graph_for_runtime",

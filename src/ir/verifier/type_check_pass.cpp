@@ -38,6 +38,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "pypto/ir/verifier/expression_use_cache.h"
 #include "pypto/ir/verifier/verification_error.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/async_completion.h"
@@ -78,6 +79,8 @@ std::string ErrorTypeToString(ErrorType type) {
       return "ASYNC_HANDLE_MISMATCH";
     case ErrorType::TENSOR_LAYOUT_MISMATCH:
       return "TENSOR_LAYOUT_MISMATCH";
+    case ErrorType::SYNC_TOKEN_SOURCE_MISMATCH:
+      return "SYNC_TOKEN_SOURCE_MISMATCH";
     default:
       return "UNKNOWN";
   }
@@ -133,6 +136,7 @@ class TypeChecker : public IRVisitor {
   std::unordered_map<const Var*, std::vector<ExprPtr>> var_values_;
   std::unordered_set<const Var*> func_params_;
   bool var_values_built_ = false;
+  verifier_detail::ExpressionUseCache expression_uses_;
   /// Memoized ``ClassifyNzDispatchArg`` result per Var.
   std::unordered_map<const Var*, NzDispatchArg> nz_dispatch_args_;
 
@@ -236,6 +240,8 @@ void TypeChecker::VisitStmt_(const ReturnStmtPtr& op) {
 
 void TypeChecker::VisitExpr(const ExprPtr& expr) {
   if (!expr) return;
+  auto use = expression_uses_.Enter(expr);
+  if (!use.inspect()) return;
 
   std::string context = expr->TypeName() + " expression";
   if (auto var = AsVarLike(expr)) {
@@ -774,6 +780,19 @@ void TypeChecker::CheckTypeEquality(const TypePtr& type1, const TypePtr& type2, 
       CheckTypeEquality(tuple1->types_[i], tuple2->types_[i], context,
                         desc1 + " tuple element[" + std::to_string(i) + "]",
                         desc2 + " tuple element[" + std::to_string(i) + "]", span);
+    }
+    return;
+  }
+
+  if (IsA<SyncTokenType>(type1)) {
+    // A phi or loop carry may select different completion points, but all
+    // alternatives must retain the same source pipeline. Matching only
+    // ObjectKind would otherwise silently relabel a completion from another pipe.
+    if (!structural_equal(type1, type2)) {
+      std::ostringstream msg;
+      msg << "SyncToken source-pipeline mismatch in " << context << ": " << desc1 << " type "
+          << PythonPrint(type1) << " != " << desc2 << " type " << PythonPrint(type2);
+      RecordError(typecheck::ErrorType::SYNC_TOKEN_SOURCE_MISMATCH, msg.str(), span);
     }
     return;
   }

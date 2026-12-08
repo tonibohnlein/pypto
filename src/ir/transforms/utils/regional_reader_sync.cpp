@@ -1,0 +1,1058 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "src/ir/transforms/utils/regional_reader_sync.h"
+
+#include <algorithm>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+#include "pypto/backend/common/buffer_sync_contract.h"
+#include "pypto/core/logging.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/verifier/sync.h"
+#include "src/ir/transforms/utils/conservative_sync_dataflow.h"
+#include "src/ir/transforms/utils/reader_sync_placement.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
+#include "src/ir/transforms/utils/sync_loop_trip_proof.h"
+#include "src/ir/transforms/utils/sync_region_boundary.h"
+#include "src/ir/transforms/utils/sync_statement_rewrite.h"
+#include "src/ir/transforms/utils/sync_token_names.h"
+#include "src/ir/transforms/utils/sync_transform_common.h"
+
+namespace pypto::ir::sync {
+namespace {
+
+
+bool IsFormal(const FunctionPtr& owner, const ExprPtr& expression) {
+  return std::find(owner->params_.begin(), owner->params_.end(), expression) != owner->params_.end();
+}
+
+bool IsReadyBoolean(const FunctionPtr& owner, const ExprPtr& expr) {
+  return As<ConstBool>(expr) || IsFormal(owner, expr);
+}
+
+bool ReaderFrameFallsThrough(const StmtPtr& statement) {
+  if (const auto body = As<SeqStmts>(statement)) {
+    return std::all_of(body->stmts_.begin(), body->stmts_.end(), ReaderFrameFallsThrough);
+  }
+  if (const auto branch = As<IfStmt>(statement)) {
+    return ReaderFrameFallsThrough(branch->then_body_->stmts_) &&
+           ReaderFrameFallsThrough(branch->else_body_->stmts_);
+  }
+  if (const auto loop = As<ForStmt>(statement)) {
+    return loop->kind_ == ForKind::Sequential && ReaderFrameFallsThrough(loop->body_->stmts_);
+  }
+  return As<AssignStmt>(statement) || As<EvalStmt>(statement);
+}
+
+const ImportedLocalCut* OriginalImportedCut(const ConservativeSyncSite& site,
+                                               const ImportedLocalSync* imported) {
+  if (!imported) return nullptr;
+  const auto found = imported->calls.find(site.operation.get());
+  return found != imported->calls.end() && found->second.statement == site.cut.get()
+             ? &found->second
+             : nullptr;
+}
+
+bool HasPrimitiveEffects(const ConservativeSyncSite& site, const ImportedLocalSync* imported) {
+  if (imported) {
+    const auto* native = OriginalImportedCut(site, imported);
+    if (!native || native->pipe != site.pipe || native->HasOpaqueProtocol() || native->has_implicit_effects ||
+        native->authored_prefix_delivery || !native->last_borrow_readers.empty() ||
+        native->local_completion != ImportedLocalCut::LocalCompletion::Opaque) return false;
+  }
+  if (!site.buffer_operation) return imported != nullptr;
+  const auto& implementation = site.buffer_operation->Implementation();
+  return implementation.Claims().empty() && implementation.ImplicitEffects().empty();
+}
+
+using Status = RegionalReaderBoundary::Status;
+
+struct RequestedSlot {
+  std::vector<size_t> domains;
+  RegionByteAccess access;
+  std::optional<backend::BufferSyncByteWindow> placed;
+  bool fully_refreshed = true;
+};
+
+std::optional<RequestedSlot> OverwriteSlot(const Function* owner, const ConservativeSyncSite& site,
+                                           const RegionStorageDomains& domains,
+                                           const ImportedLocalSync* imported) {
+  std::optional<RequestedSlot> slot;
+  for (const auto& [space, pipe, write, domain] : site.effects) {
+    if (pipe != site.pipe) return std::nullopt;
+    if (space == MemorySpace::DDR && !write) continue;
+    const auto found = domains.find({space, domain});
+    if (!write || found == domains.end() || !found->second->enclosure ||
+        (slot && slot->access.space != space)) {
+      return std::nullopt;
+    }
+    const auto& bytes = found->second->enclosure;
+    // The conservative fixed point tracks reads by domain. Query the full
+    // domain even for a partial overwrite so that removing its source
+    // prefix cannot erase an unrecorded read elsewhere in that domain.
+    if (!slot) {
+      slot = RequestedSlot{{domain}, {owner, space, bytes, true, RegionBoundaryQuality::Enclosure}, {}};
+    } else {
+      slot->domains.push_back(domain);
+      auto& extent = *slot->access.bytes;
+      extent.begin = std::min(extent.begin, bytes->begin);
+      extent.end = std::max(extent.end, bytes->end);
+    }
+    if (const auto* native = OriginalImportedCut(site, imported)) {
+      slot->fully_refreshed &=
+          std::any_of(native->effects.begin(), native->effects.end(), [&](const auto& effect) {
+            const auto& footprint = effect.footprint;
+            return footprint.space == space && footprint.DefinitelyOverwritesWindow(bytes) &&
+                   footprint.HistoryFiber().kind == IterationFiber::Kind::Wildcard;
+          });
+    } else {
+      slot->fully_refreshed &= std::find(site.refreshed_domains.begin(), site.refreshed_domains.end(),
+                                         std::pair{space, domain}) != site.refreshed_domains.end();
+    }
+  }
+  if (slot) {
+    auto& ids = slot->domains;
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    for (const auto& effect : site.local_crossing_effects) {
+      if (!effect.write || effect.space != slot->access.space) {
+        continue;
+      }
+      if (!effect.possible || effect.slot) {
+        slot->placed.reset();
+        break;
+      }
+      if (!slot->placed) {
+        slot->placed = effect.possible;
+      } else {
+        slot->placed->begin = std::min(slot->placed->begin, effect.possible->begin);
+        slot->placed->end = std::max(slot->placed->end, effect.possible->end);
+      }
+    }
+  }
+  return slot;
+}
+
+// The exporter still implements a single guarded prefix token. Select only a
+// crossing the token can represent. The shared query owns byte and path
+// discovery; this layer proves where the token can actually be recorded.
+struct ReaderCapture {
+  StmtPtr anchor;
+  std::unordered_set<const Stmt*> reads;
+  bool guaranteed = false;
+};
+
+RegionReaderArms ReaderArms(const StmtPtr& taken, const StmtPtr& bypass) {
+  return taken ? (bypass ? RegionReaderArms::Both : RegionReaderArms::Taken) : RegionReaderArms::Bypassed;
+}
+
+RegionalReaderBoundary UnavailableReader(const char* limitation) {
+  RegionalReaderBoundary result;
+  result.limitation = limitation;
+  return result;
+}
+
+class RegionalCaptureSelector {
+ public:
+  RegionalCaptureSelector(const FunctionPtr& owner, const RegionSiteIndex& sites,
+                          const RegionStorageDomains& domains, const std::string& target,
+                          const ImportedLocalSync* imported)
+      : owner_(owner), sites_(sites), domains_(domains), target_(target), imported_(imported) {}
+
+  RegionalReaderBoundary Select(const ForStmtPtr& outer, size_t& budget) const {
+    if (outer->kind_ != ForKind::Sequential) {
+      return {};
+    }
+    const auto& body = outer->body_->stmts_->stmts_;
+    RegionalReaderBoundary fallback;
+    size_t repeat_count = 0;
+    for (size_t i = 0; i < body.size(); ++i) {
+      if (As<ForStmt>(body[i])) {
+        ++repeat_count;
+        continue;
+      }
+      const auto found = repeat_count ? sites_.find(body[i].get()) : sites_.end();
+      if (found == sites_.end()) {
+        continue;
+      }
+      const auto& writer = *found->second;
+      if (writer.pipe == PipeType::S || !HasPrimitiveEffects(writer, imported_)) {
+        continue;
+      }
+      const auto slot = OverwriteSlot(owner_.get(), writer, domains_, imported_);
+      if (!slot || slot->access.space == MemorySpace::DDR) {
+        continue;
+      }
+      for (const auto source : writer.source_pipes) {
+        if (source == writer.pipe || source == PipeType::S) {
+          continue;
+        }
+        if (!budget) {
+          return fallback;
+        }
+        --budget;
+        // A return or other early exit could bypass the consuming wait.
+        if (!ReaderFrameFallsThrough(outer->body_->stmts_)) {
+          return UnavailableReader("reader region can leave before its consuming cut");
+        }
+        auto result = SelectToken(outer, body, i, repeat_count, writer, *slot, source);
+        if (result.status == Status::LastReader) {
+          return result;
+        }
+        if (result.status != Status::Unknown || fallback.limitation.empty()) {
+          fallback = std::move(result);
+        }
+      }
+    }
+    return fallback;
+  }
+
+ private:
+  std::optional<ReaderCapture> Query(const StmtPtr& scope, const RequestedSlot& slot, PipeType source,
+                                     const ForStmt* frame = nullptr,
+                                     std::optional<RegionReadPhase> phase = {}) const {
+    const auto boundary = QueryStructuredRegionBytes(owner_, scope, sites_, domains_, slot.access, target_,
+                                                     imported_, frame, phase);
+    if (boundary.quality == RegionBoundaryQuality::Unknown || boundary.may_execute_opaque) {
+      return std::nullopt;
+    }
+    ReaderCapture result;
+    for (const auto& use : boundary.uses) {
+      const auto site = sites_.find(use.cut.get());
+      if (site == sites_.end() || !HasPrimitiveEffects(*site->second, imported_) ||
+          use.overlap == RegionOverlap::Unknown || use.access.write || use.pipe != source) {
+        return std::nullopt;
+      }
+      result.reads.insert(use.cut.get());
+    }
+    if (!result.reads.empty()) {
+      result.guaranteed = boundary.must_issue_possible_reader & PipeToMask(source);
+      // A join is itself a legal capture only when the token is published
+      // inside an enclosing taken arm. The join can protect alternative reads.
+      result.anchor = As<SeqStmts>(scope) ? nullptr : scope;
+      if (const auto sequence = As<SeqStmts>(scope)) {
+        for (const auto& cut : sequence->stmts_) {
+          const auto part = QueryStructuredRegionBytes(owner_, cut, sites_, domains_, slot.access, target_,
+                                                       imported_, frame, phase);
+          if (!part.uses.empty()) {
+            result.anchor = cut;
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  std::optional<ReaderCapture> ArmCapture(const StmtPtr& arm, const RequestedSlot& slot, PipeType source,
+                                          const ForStmt* frame = nullptr,
+                                          std::optional<RegionReadPhase> phase = {}) const {
+    auto capture = Query(arm, slot, source, frame, phase);
+    if (!capture || (!capture->reads.empty() && (!capture->guaranteed || !capture->anchor))) {
+      return std::nullopt;
+    }
+    return capture;
+  }
+
+  int64_t ReaderPeriod(const ForStmtPtr& loop, const ReaderCapture& capture, MemorySpace space) const {
+    constexpr int64_t kMaximumSlotPeriod = 16;
+    int64_t period = 0;
+    for (const auto cut : capture.reads) {
+      for (const auto& effect : sites_.at(cut)->local_crossing_effects) {
+        if (effect.space != space || !effect.read || !effect.slot || effect.slot->frame != loop.get()) {
+          continue;
+        }
+        const auto modulus = effect.slot->modulus;
+        if (modulus <= 0 || modulus > kMaximumSlotPeriod || (period && period != modulus)) {
+          return 0;
+        }
+        period = modulus;
+      }
+    }
+    return period;
+  }
+
+  std::optional<RegionReadPhase> SelectSlotPhase(const ForStmtPtr& outer, const ForStmtPtr& loop,
+                                                 const IfStmtPtr& branch, const RequestedSlot& overwrite,
+                                                 PipeType source, ReaderCapture& taken,
+                                                 ReaderCapture& bypass) const {
+    const auto period = ReaderPeriod(loop, taken.anchor ? taken : bypass, overwrite.access.space);
+    if (period <= 1 || !overwrite.placed) {
+      return {};
+    }
+    auto slot = overwrite;
+    slot.access.bytes = overwrite.placed;
+    std::optional<RegionReadPhase> active;
+    ReaderCapture active_taken, active_bypass;
+    for (int64_t residue = 0; residue < period; ++residue) {
+      const RegionReadPhase phase{period, residue};
+      auto yes = ArmCapture(branch->then_body_->stmts_, slot, source, loop.get(), phase);
+      auto no = ArmCapture(branch->else_body_->stmts_, slot, source, loop.get(), phase);
+      if (!yes || !no) {
+        return {};
+      }
+      if (yes->reads.empty() && no->reads.empty()) {
+        continue;
+      }
+      if (active || !ProveRegionReaderRepeat(owner_, outer, loop, branch->condition_,
+                                             ReaderArms(yes->anchor, no->anchor), phase)) {
+        return {};
+      }
+      active = phase;
+      active_taken = std::move(*yes);
+      active_bypass = std::move(*no);
+    }
+    if (active) {
+      taken = std::move(active_taken);
+      bypass = std::move(active_bypass);
+    }
+    return active;
+  }
+
+  bool CoversSourceReads(const RequestedSlot& slot, PipeType source, const ReaderCapture& child,
+                         const ReaderCapture& incoming) const {
+    // A swallowed source prefix can also have ordered a different reader
+    // on this storage. Keep the incumbent if that original cut is missing.
+    for (const auto& [cut, site] : sites_) {
+      if (site->pipe != source || child.reads.count(cut) || incoming.reads.count(cut)) {
+        continue;
+      }
+      const auto boundary = QueryConservativeSiteBytes(*site, domains_, slot.access);
+      if (boundary.quality == RegionBoundaryQuality::Unknown || !boundary.outstanding.empty()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  RegionalReaderBoundary SelectToken(const ForStmtPtr& outer, const std::vector<StmtPtr>& body,
+                                     size_t overwrite, size_t repeat_count,
+                                     const ConservativeSyncSite& writer, const RequestedSlot& slot,
+                                     PipeType source) const {
+    ForStmtPtr loop;
+    IfStmtPtr periodic, incoming;
+    ReaderCapture child, alternate, prior;
+    for (size_t i = 0; i < overwrite; ++i) {
+      if (const auto inner = As<ForStmt>(body[i])) {
+        if (repeat_count > 1) {
+          // Preserve the incoming capture across any sibling whose visits
+          // cannot access the selected storage bytes.
+          const auto effects = Query(inner, slot, source);
+          if (!effects) {
+            return UnavailableReader("sibling repeat has unresolved or incompatible storage effects");
+          }
+          if (effects->reads.empty()) continue;
+        }
+        if (loop || !inner->iter_args_.empty() || !inner->return_vars_.empty()) {
+          return {};
+        }
+        loop = inner;
+        for (const auto& cut : loop->body_->stmts_->stmts_) {
+          const auto branch = As<IfStmt>(cut);
+          const auto effects = Query(cut, slot, source);
+          if (!effects) {
+            return UnavailableReader("reader arm or storage overlap is unresolved");
+          }
+          if (effects->reads.empty() && !branch) {
+            continue;
+          }
+          if (!branch || !branch->return_vars_.empty()) {
+            if (!effects->reads.empty()) {
+              return UnavailableReader("reader repeat has no representable capture");
+            }
+            continue;
+          }
+          auto taken = ArmCapture(branch->then_body_->stmts_, slot, source);
+          auto bypass = ArmCapture(branch->else_body_->stmts_, slot, source);
+          if (!taken || !bypass) {
+            return UnavailableReader("reader arm has no guaranteed capture");
+          }
+          const auto proof = ProveRegionReaderRepeat(owner_, outer, loop, branch->condition_,
+                                                     ReaderArms(taken->anchor, bypass->anchor));
+          const bool has_reader = taken->anchor || bypass->anchor;
+          const bool already_selected = child.anchor || alternate.anchor;
+          if (!proof || (!effects->reads.empty() && !has_reader) || (already_selected && has_reader)) {
+            if (!effects->reads.empty()) {
+              return UnavailableReader("reader repeat has no certified activation");
+            }
+            continue;
+          }
+          if (!periodic || has_reader) {
+            periodic = branch;
+            child = std::move(*taken);
+            alternate = std::move(*bypass);
+          }
+        }
+        continue;
+      }
+      const auto effects = Query(body[i], slot, source);
+      if (!effects) {
+        return {};
+      }
+      if (effects->reads.empty()) {
+        continue;
+      }
+      const auto branch = As<IfStmt>(body[i]);
+      if (loop || incoming || !branch || !IsReadyBoolean(owner_, branch->condition_)) {
+        return {};
+      }
+      const auto bypass = Query(branch->else_body_->stmts_, slot, source);
+      auto capture = ArmCapture(branch->then_body_->stmts_, slot, source);
+      if (!bypass || !bypass->reads.empty() || !capture || !capture->guaranteed ||
+          !branch->return_vars_.empty()) {
+        return {};
+      }
+      incoming = branch;
+      prior = std::move(*capture);
+    }
+    if (!periodic) {
+      return {};
+    }
+    auto requested = slot;
+    const auto phase = SelectSlotPhase(outer, loop, periodic, slot, source, child, alternate);
+    if (!phase && !slot.fully_refreshed) {
+      return UnavailableReader("slot phase unavailable for the overwrite's byte interval");
+    }
+    if (phase) {
+      requested.access.bytes = slot.placed;
+    }
+    child.reads.insert(alternate.reads.begin(), alternate.reads.end());
+    if (!CoversSourceReads(requested, source, child, prior)) {
+      return UnavailableReader("overwrite has a reader outside the certified region boundary");
+    }
+    const auto count = As<ConstInt>(loop->stop_);
+    if ((!child.anchor && !alternate.anchor) || (count && count->value_ <= 0)) {
+      RegionalReaderBoundary result;
+      result.status = prior.anchor ? Status::Identity : Status::Absent;
+      return result;
+    }
+    RegionalReaderBoundary result{Status::LastReader,
+                                  outer,
+                                  loop,
+                                  periodic,
+                                  incoming,
+                                  writer.cut,
+                                  child.anchor,
+                                  prior.anchor,
+                                  alternate.anchor,
+                                  slot.access.space,
+                                  slot.domains,
+                                  source,
+                                  writer.pipe,
+                                  {},
+                                  phase,
+                                  {}};
+    if (!phase && slot.placed && slot.access.bytes &&
+        (slot.placed->begin != slot.access.bytes->begin || slot.placed->end != slot.access.bytes->end)) {
+      result.limitation = "slot phase unavailable for the overwrite's byte interval";
+    }
+    return result;
+  }
+
+  const FunctionPtr& owner_;
+  const RegionSiteIndex& sites_;
+  const RegionStorageDomains& domains_;
+  const std::string& target_;
+  const ImportedLocalSync* imported_;
+};
+
+VarPtr MakeToken(SyncTokenNames& names, const TypePtr& type, const Span& span) {
+  return std::make_shared<Var>(names.Next("sync_regional_reader_"), type, span);
+}
+
+ControlFlowBodyPtr AppendArmCapture(const ControlFlowBodyPtr& arm, const StmtPtr& reader, const VarPtr& prior,
+                                    PipeType source, SyncTokenNames& names, const ExprPtr& phase,
+                                    const Span& span) {
+  if (!reader) return arm->WithYieldValues({prior}, span);
+  auto body = arm->stmts_->stmts_;
+  const ReaderCut anchor(reader);
+  const auto cut =
+      std::find_if(body.begin(), body.end(), [&](const auto& item) { return anchor.Matches(item); });
+  if (cut == body.end()) {
+    return nullptr;
+  }
+  const auto record =
+      OpRegistry::GetInstance().Create("sync.record", {}, {{"pipe", static_cast<int>(source)}}, span);
+  const auto recorded = MakeToken(names, prior->GetType(), span);
+  StmtPtr capture = std::make_shared<AssignStmt>(recorded, record, span);
+  auto selected = recorded;
+  if (phase) {
+    selected = MakeToken(names, prior->GetType(), span);
+    auto taken = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{capture},
+                                                   std::vector<ExprPtr>{recorded}, span, span);
+    auto skipped =
+        std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{}, std::vector<ExprPtr>{prior}, span, span);
+    capture = std::make_shared<IfStmt>(phase, taken, skipped, std::vector<VarPtr>{selected}, span);
+  }
+  body.insert(std::next(cut), std::move(capture));
+  return arm->WithStmts(std::move(body))->WithYieldValues({selected}, span);
+}
+
+IfStmtPtr AppendReaderToken(const IfStmtPtr& branch, const StmtPtr& reader, const StmtPtr& alternate,
+                            const VarPtr& prior, PipeType source, SyncTokenNames& names,
+                            const ExprPtr& phase = nullptr) {
+  if (!branch || !branch->return_vars_.empty()) return nullptr;
+  const auto& span = branch->span_;
+  auto taken = AppendArmCapture(branch->then_body_, reader, prior, source, names, phase, span);
+  auto bypass = AppendArmCapture(branch->else_body_, alternate, prior, source, names, phase, span);
+  if (!taken || !bypass) {
+    return nullptr;
+  }
+  auto replacement = MutableCopy(branch);
+  replacement->then_body_ = std::move(taken);
+  replacement->else_body_ = std::move(bypass);
+  replacement->return_vars_ = {MakeToken(names, prior->GetType(), span)};
+  return replacement;
+}
+
+template <typename Replace>
+FunctionPtr RewriteOuter(const FunctionPtr& function, Replace replace) {
+  const auto root = As<SeqStmts>(function->body_);
+  if (!root) {
+    return nullptr;
+  }
+  auto top = root->stmts_;
+  bool replaced = false;
+  for (auto& statement : top) {
+    const auto outer = As<ForStmt>(statement);
+    if (!outer) {
+      continue;
+    }
+    const auto body = outer->body_->stmts_;
+    if (outer->kind_ != ForKind::Sequential) {
+      continue;
+    }
+    auto updated = replace(outer, body->stmts_);
+    if (updated) {
+      CHECK(!replaced) << "Regional reader protocol requires one outer invocation";
+      auto copy = MutableCopy(outer);
+      copy->body_ = outer->body_->WithStmts(std::move(*updated));
+      statement = std::move(copy);
+      replaced = true;
+    }
+  }
+  if (!replaced) {
+    return nullptr;
+  }
+  auto result = MutableCopy(function);
+  result->body_ = std::make_shared<SeqStmts>(std::move(top), root->span_);
+  return result;
+}
+
+CallPtr AssignedCall(const StmtPtr& stmt, const char* name, const VarPtr& result = nullptr) {
+  const auto assign = As<AssignStmt>(stmt);
+  if (!assign || (result && assign->var_ != result)) {
+    return nullptr;
+  }
+  const auto op = As<Call>(assign->value_);
+  return op && IsOp(op, name) ? op : nullptr;
+}
+
+CallPtr WaitCall(const StmtPtr& stmt, const VarPtr& token) {
+  const auto eval = As<EvalStmt>(stmt);
+  const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+  return call && IsOp(call, "sync.wait") && call->args_.size() == 1 && call->args_[0] == token ? call
+                                                                                               : nullptr;
+}
+
+bool HasReadinessPair(const std::vector<StmtPtr>& body, size_t reader, PipeType source,
+                      PipeType destination) {
+  // A direct p->q acquire before each possible selected q read places its
+  // SET(p,q) after the previous p overwrite and forward WAIT in the p FIFO.
+  // The selected q SET follows that acquire, even across skipped visits.
+  for (size_t i = 1; i < reader; ++i) {
+    const auto record = AssignedCall(body[i - 1], "sync.record");
+    if (!record || RequireSyncPipeKwarg(record, "pipe") != destination) {
+      continue;
+    }
+    const auto wait = WaitCall(body[i], As<AssignStmt>(body[i - 1])->var_);
+    if (wait && RequireSyncPipeKwarg(wait, "dst_pipe") == source) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct ParsedCapture {
+  StmtPtr reader;
+  std::optional<RegionReadPhase> phase;
+  bool reuse = false;
+};
+
+std::optional<RegionReadPhase> ParseCapturePhase(const IfStmtPtr& branch, const ForStmtPtr& loop,
+                                                 const VarPtr& prior, PipeType source) {
+  if (!loop || !branch->else_body_->stmts_->stmts_.empty() ||
+      branch->else_body_->yield_values_ != std::vector<ExprPtr>{prior}) {
+    return std::nullopt;
+  }
+  const auto& capture = branch->then_body_->stmts_->stmts_;
+  const auto& values = branch->then_body_->yield_values_;
+  if (capture.size() != 1 || values.size() != 1) return std::nullopt;
+  const auto value = As<Var>(values.front());
+  const auto record = value ? AssignedCall(capture.front(), "sync.record", value) : nullptr;
+  if (!record || RequireSyncPipeKwarg(record, "pipe") != source) {
+    return std::nullopt;
+  }
+  return ReadRegionPhase(loop, branch->condition_);
+}
+
+std::optional<ParsedCapture> StripArmCapture(std::vector<StmtPtr>& body, const std::vector<ExprPtr>& values,
+                                             const ForStmtPtr& loop, const VarPtr& prior, PipeType source,
+                                             PipeType destination) {
+  if (values.size() != 1) return std::nullopt;
+  const auto& value = values.front();
+  if (value == prior) {
+    return ParsedCapture{};
+  }
+  const auto result = As<Var>(value);
+  if (!result) {
+    return std::nullopt;
+  }
+  for (size_t i = 1; i < body.size(); ++i) {
+    const auto record = AssignedCall(body[i], "sync.record", result);
+    const auto branch = As<IfStmt>(body[i]);
+    std::optional<RegionReadPhase> phase;
+    if (record) {
+      if (RequireSyncPipeKwarg(record, "pipe") != source) {
+        return std::nullopt;
+      }
+    } else if (branch && branch->return_vars_ == std::vector<VarPtr>{result}) {
+      phase = ParseCapturePhase(branch, loop, prior, source);
+      if (!phase) {
+        return std::nullopt;
+      }
+    } else {
+      continue;
+    }
+    const auto reader = body[i - 1];
+    if (!As<EvalStmt>(reader) && !As<IfStmt>(reader)) {
+      return std::nullopt;
+    }
+    const bool reuse = HasReadinessPair(body, i - 1, source, destination);
+    body.erase(body.begin() + i);
+    return ParsedCapture{reader, phase, reuse};
+  }
+  return std::nullopt;
+}
+
+struct ParsedArm {
+  IfStmtPtr stripped;
+  ParsedCapture taken, bypass;
+};
+
+std::optional<ParsedArm> StripReaderArm(const IfStmtPtr& branch, const VarPtr& prior, PipeType source,
+                                        PipeType destination, const ForStmtPtr& loop = nullptr) {
+  if (!branch || branch->return_vars_.size() != 1) {
+    return std::nullopt;
+  }
+  auto taken = branch->then_body_->stmts_->stmts_;
+  auto bypass = branch->else_body_->stmts_->stmts_;
+  const auto yes =
+      StripArmCapture(taken, branch->then_body_->yield_values_, loop, prior, source, destination);
+  const auto no =
+      StripArmCapture(bypass, branch->else_body_->yield_values_, loop, prior, source, destination);
+  const auto plain = [](const auto& item) {
+    return As<EvalStmt>(item) || As<AssignStmt>(item) || As<IfStmt>(item);
+  };
+  if (!yes || !no || (!yes->reader && !no->reader) || (!loop && no->reader) ||
+      (yes->reader && no->reader && !(yes->phase == no->phase)) ||
+      !std::all_of(taken.begin(), taken.end(), plain) || !std::all_of(bypass.begin(), bypass.end(), plain)) {
+    return std::nullopt;
+  }
+  auto stripped = MutableCopy(branch);
+  stripped->then_body_ = branch->then_body_->WithStmts(std::move(taken))->WithYieldValues({});
+  stripped->else_body_ = branch->else_body_->WithStmts(std::move(bypass))->WithYieldValues({});
+  stripped->return_vars_.clear();
+  return ParsedArm{stripped, *yes, *no};
+}
+}  // namespace
+
+RegionalReaderBoundary QueryRegionalReaderBoundary(const FunctionPtr& owner,
+                                                   const std::vector<ConservativeSyncSite>& all,
+                                                   const std::vector<ConservativeStorageDomain>& catalog,
+                                                   const std::string& target,
+                                                   const ImportedLocalSync* imported) {
+  if ((owner->func_type_ != FunctionType::AIV && owner->func_type_ != FunctionType::AIC) ||
+      (imported && (imported->owner != owner || imported->terminal_branch))) return {};
+  const auto root = As<SeqStmts>(owner->body_);
+  if (!root) {
+    return {};
+  }
+  RegionSiteIndex sites;
+  for (const auto& site : all) {
+    if (!sites.emplace(site.cut.get(), &site).second) {
+      return {};
+    }
+  }
+  const auto domains = IndexRegionStorageDomains(catalog);
+  const RegionalCaptureSelector selector(owner, sites, domains, target, imported);
+  // Each complete crossing replays the owner inventory. Bound the total
+  // full replays while scanning for qualifying writers in any outer loop.
+  constexpr size_t kMaximumReaderCrossingReplays = 4;
+  size_t requests_remaining = kMaximumReaderCrossingReplays;
+  RegionalReaderBoundary fallback;
+  for (const auto& statement : root->stmts_) {
+    const auto outer = As<ForStmt>(statement);
+    if (!outer) continue;
+    auto result = selector.Select(outer, requests_remaining);
+    if (result.status == Status::LastReader) return result;
+    if (result.status != Status::Unknown || fallback.limitation.empty()) fallback = std::move(result);
+  }
+  return fallback;
+}
+
+FunctionPtr ExportRegionalReaderBoundary(const FunctionPtr& logical, const RegionalReaderBoundary& boundary) {
+  if (boundary.status != RegionalReaderBoundary::Status::LastReader) {
+    return nullptr;
+  }
+  SyncTokenNames names(logical);
+  const ReaderCut incoming_cut(boundary.incoming);
+  auto result = RewriteOuter(
+      logical,
+      [&](const ForStmtPtr& outer, const std::vector<StmtPtr>& body) -> std::optional<std::vector<StmtPtr>> {
+        if (outer->loop_var_ != boundary.parent->loop_var_) {
+          return std::nullopt;
+        }
+        std::vector<StmtPtr> output;
+        bool reached_overwrite = false;
+        const auto& span = boundary.loop->span_;
+        const auto completed = OpRegistry::GetInstance().Create(
+            "sync.completed", {}, {{"pipe", static_cast<int>(boundary.source)}}, span);
+        const auto empty = MakeToken(names, completed->GetType(), span);
+        VarPtr before = empty, result_token;
+        for (const auto& statement : body) {
+          if (const auto branch = As<IfStmt>(statement); branch && incoming_cut.Matches(statement)) {
+            output.push_back(std::make_shared<AssignStmt>(empty, completed, span));
+            const auto incoming =
+                AppendReaderToken(branch, boundary.incoming_read, nullptr, empty, boundary.source, names);
+            if (!incoming) return std::nullopt;
+            before = incoming->return_vars_.front();
+            output.push_back(incoming);
+          } else if (const auto inner = As<ForStmt>(statement);
+                     inner && inner->loop_var_ == boundary.loop->loop_var_) {
+            if (!boundary.incoming) {
+              output.push_back(std::make_shared<AssignStmt>(empty, completed, span));
+            }
+            const auto arg = std::make_shared<IterArg>(names.Next("sync_regional_reader_"), before->GetType(),
+                                                       before, span);
+            auto inner_body = inner->body_->stmts_->stmts_;
+            const ReaderCut anchor(boundary.child);
+            const auto selected = std::find_if(inner_body.begin(), inner_body.end(),
+                                               [&](const auto& item) { return anchor.Matches(item); });
+            if (selected == inner_body.end() || !inner->iter_args_.empty()) return std::nullopt;
+            const auto phase = boundary.phase ? RegionPhaseCondition(inner, *boundary.phase) : nullptr;
+            const auto updated =
+                AppendReaderToken(As<IfStmt>(*selected), boundary.last_read, boundary.alternate_read, arg,
+                                  boundary.source, names, phase);
+            if (!updated) return std::nullopt;
+            *selected = updated;
+            auto carried = MutableCopy(inner);
+            carried->body_ = inner->body_->WithStmts(std::move(inner_body))
+                                 ->WithYieldValues({updated->return_vars_.front()}, span);
+            carried->iter_args_ = {arg};
+            result_token = MakeToken(names, before->GetType(), span);
+            carried->return_vars_ = {result_token};
+            carried->attrs_.emplace_back(kAttrAutosyncRegionalReaderBoundary, true);
+            output.push_back(std::move(carried));
+          } else if (statement == boundary.overwrite && result_token) {
+            reached_overwrite = true;
+            const auto wait = OpRegistry::GetInstance().Create(
+                "sync.wait", {result_token}, {{"dst_pipe", static_cast<int>(boundary.destination)}}, span);
+            output.push_back(std::make_shared<EvalStmt>(wait, span));
+            output.push_back(statement);
+          } else {
+            output.push_back(statement);
+          }
+        }
+        return reached_overwrite ? std::optional(std::move(output)) : std::nullopt;
+      });
+  if (!result) {
+    return nullptr;
+  }
+  auto marked = MutableCopy(result);
+  marked->attrs_.emplace_back(kAttrAutosyncRegionalReaderBoundary, true);
+  CheckLogicalSync(marked);
+  // Public staged lowering and fused realization share the same parser.
+  // Refuse unsupported capture shapes before returning a marked function.
+  (void)ParseRegionalReaderProtocol(marked);
+  return marked;
+}
+
+bool HasRegionalReaderProtocol(const FunctionPtr& function) {
+  return function->GetAttr<bool>(kAttrAutosyncRegionalReaderBoundary);
+}
+
+std::optional<RegionalReaderProtocol> ParseRegionalReaderProtocol(const FunctionPtr& function) {
+  if (!HasRegionalReaderProtocol(function)) {
+    return std::nullopt;
+  }
+  RegionalReaderProtocol protocol{};
+  auto stripped = RewriteOuter(
+      function,
+      [&](const ForStmtPtr& outer, std::vector<StmtPtr> body) -> std::optional<std::vector<StmtPtr>> {
+        const auto marked = std::find_if(body.begin(), body.end(), [](const StmtPtr& statement) {
+          const auto loop = As<ForStmt>(statement);
+          return loop && loop->GetAttr<bool>(kAttrAutosyncRegionalReaderBoundary);
+        });
+        if (marked == body.end()) return std::nullopt;
+        if (!ReaderFrameFallsThrough(outer->body_->stmts_)) return std::nullopt;
+        const auto inner = As<ForStmt>(*marked);
+        if (inner->iter_args_.size() != 1 || inner->return_vars_.size() != 1) return std::nullopt;
+
+        const auto consumer = std::find_if(std::next(marked), body.end(), [&](const auto& item) {
+          return WaitCall(item, inner->return_vars_.front()) != nullptr;
+        });
+        if (consumer == body.end() || std::next(consumer) == body.end() ||
+            !As<EvalStmt>(*std::next(consumer)))
+          return std::nullopt;
+        const auto wait = WaitCall(*consumer, inner->return_vars_.front());
+        const auto initial = As<Var>(inner->iter_args_.front()->initValue_);
+        if (!initial) return std::nullopt;
+
+        const auto defines_if = [](const StmtPtr& statement, const ExprPtr& value) {
+          const auto branch = As<IfStmt>(statement);
+          return branch && branch->return_vars_.size() == 1 && branch->return_vars_.front() == value;
+        };
+        const auto incoming_at =
+            std::find_if(body.begin(), marked, [&](const auto& item) { return defines_if(item, initial); });
+        auto empty = initial;
+        if (incoming_at != marked) {
+          const auto branch = As<IfStmt>(*incoming_at);
+          const auto& values = branch->else_body_->yield_values_;
+          if (values.size() != 1) return std::nullopt;
+          empty = As<Var>(values.front());
+          if (!empty) return std::nullopt;
+        }
+        const auto completed_at = std::find_if(body.begin(), incoming_at, [&](const auto& item) {
+          return AssignedCall(item, "sync.completed", empty) != nullptr;
+        });
+        if (completed_at == incoming_at) return std::nullopt;
+        const auto completed = AssignedCall(*completed_at, "sync.completed", empty);
+        const auto source = RequireSyncPipeKwarg(completed, "pipe");
+        const auto destination = RequireSyncPipeKwarg(wait, "dst_pipe");
+        if (source == destination || source == PipeType::S || destination == PipeType::S) return std::nullopt;
+
+        std::optional<ParsedArm> incoming;
+        ExprPtr incoming_present;
+        if (incoming_at != marked) {
+          const auto branch = As<IfStmt>(*incoming_at);
+          incoming = StripReaderArm(branch, empty, source, destination);
+          if (!incoming || !IsReadyBoolean(function, branch->condition_)) return std::nullopt;
+          incoming_present = branch->condition_;
+          *incoming_at = incoming->stripped;
+        }
+        auto tail = inner->body_->stmts_->stmts_;
+        const auto& values = inner->body_->yield_values_;
+        if (values.size() != 1) return std::nullopt;
+        const auto selected = std::find_if(
+            tail.begin(), tail.end(), [&](const auto& item) { return defines_if(item, values.front()); });
+        if (selected == tail.end()) return std::nullopt;
+        const auto branch = As<IfStmt>(*selected);
+        const auto taken = StripReaderArm(branch, inner->iter_args_.front(), source, destination, inner);
+        if (!taken) return std::nullopt;
+        const auto arms = ReaderArms(taken->taken.reader, taken->bypass.reader);
+        const auto phase = taken->taken.reader ? taken->taken.phase : taken->bypass.phase;
+        const auto activation =
+            ProveRegionReaderRepeat(function, outer, inner, branch->condition_, arms, phase);
+        if (!activation) {
+          return std::nullopt;
+        }
+        *selected = taken->stripped;
+        auto child = MutableCopy(inner);
+        child->body_ = inner->body_->WithStmts(std::move(tail))->WithYieldValues({});
+        child->iter_args_.clear();
+        child->return_vars_.clear();
+        auto& loop_attrs = child->attrs_;
+        loop_attrs.erase(std::remove_if(loop_attrs.begin(), loop_attrs.end(),
+                                        [](const auto& attr) {
+                                          return attr.first == kAttrAutosyncRegionalReaderBoundary;
+                                        }),
+                         loop_attrs.end());
+        *marked = std::move(child);
+        protocol.source = source;
+        protocol.destination = destination;
+        protocol.last_reader_cut = taken->taken.reader;
+        protocol.alternate_reader_cut = taken->bypass.reader;
+        protocol.incoming_reader_cut = incoming ? incoming->taken.reader : nullptr;
+        protocol.overwrite = *std::next(consumer);
+        protocol.last_visit = activation->last_visit;
+        protocol.child_present = activation->present;
+        protocol.incoming_present = incoming_present;
+        protocol.reuse_proved = (!taken->taken.reader || taken->taken.reuse) &&
+                                (!taken->bypass.reader || taken->bypass.reuse) &&
+                                (!incoming || incoming->taken.reuse);
+        body.erase(consumer);
+        body.erase(completed_at);
+        return body;
+      });
+  CHECK(stripped) << "Regional reader tokens do not prove matched conditional capture and replay";
+  auto unmarked = MutableCopy(stripped);
+  auto& attrs = unmarked->attrs_;
+  attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                             [](const auto& attr) { return attr.first == kAttrAutosyncRegionalReaderBoundary; }),
+              attrs.end());
+  CheckLogicalSync(unmarked);
+  protocol.stripped = std::move(unmarked);
+  return protocol;
+}
+
+namespace {
+bool RetainedReaderFrameMustReachYield(const StmtPtr& statement) {
+  if (const auto body = As<SeqStmts>(statement)) {
+    return std::all_of(body->stmts_.begin(), body->stmts_.end(), RetainedReaderFrameMustReachYield);
+  }
+  if (const auto branch = As<IfStmt>(statement)) {
+    return RetainedReaderFrameMustReachYield(branch->then_body_->stmts_) &&
+           RetainedReaderFrameMustReachYield(branch->else_body_->stmts_);
+  }
+  return As<AssignStmt>(statement) || As<EvalStmt>(statement);
+}
+
+}  // namespace
+
+std::vector<std::optional<RetainedReaderCapture>> FindRetainedReaderCaptures(const ForStmtPtr& loop) {
+  if (!loop || !loop->HasAttr(kClosedSyncChildAttr) ||
+      loop->hardware_loop_policy_ != HardwareLoopPolicy::Auto) {
+    return {};
+  }
+  const auto& body = loop->body_->stmts_;
+  const auto& values = loop->body_->yield_values_;
+  if (values.size() != loop->return_vars_.size() || !RetainedReaderFrameMustReachYield(body)) {
+    return {};
+  }
+  std::vector<std::optional<RetainedReaderCapture>> results(loop->return_vars_.size());
+  std::unordered_map<const Var*, std::vector<size_t>> yielded;
+  for (size_t result = 0; result < results.size(); ++result) {
+    if (const auto value = As<Var>(values[result]);
+        value && As<SyncTokenType>(loop->return_vars_[result]->GetType())) {
+      yielded[value.get()].push_back(result);
+    }
+  }
+  for (size_t i = 1; i < body->stmts_.size(); ++i) {
+    const auto record = AssignedCall(body->stmts_[i], "sync.record");
+    if (!record) {
+      continue;
+    }
+    const auto& reader = body->stmts_[i - 1];
+    const auto payload = transform_utils::GetCallFromStmt(reader);
+    const auto matches = yielded.find(As<AssignStmt>(body->stmts_[i])->var_.get());
+    // A direct record on the final iteration is a must definition. Phi
+    // results, incoming iteration values and conditional readers need a
+    // separate activation proof.
+    if (matches != yielded.end() && payload && GetLogicalSyncKind(payload->op_) == LogicalSyncKind::None) {
+      for (const size_t result : matches->second) {
+        results[result] = RetainedReaderCapture{reader, RequireSyncPipeKwarg(record, "pipe")};
+      }
+    }
+  }
+  return results;
+}
+
+bool RetainedReaderAcquires(const ForStmtPtr& loop, const RetainedReaderCapture& capture, PipeType origin,
+                            const CallPtr& last_conflict) {
+  bool after_conflict = !last_conflict;
+  VarPtr recorded;
+  // Both commands must execute on the selected final visit. Track only
+  // direct cuts after the last conflicting origin access.
+  for (const auto& statement : loop->body_->stmts_->stmts_) {
+    if (statement == capture.reader) {
+      break;
+    }
+    if (!after_conflict) {
+      after_conflict = transform_utils::GetCallFromStmt(statement) == last_conflict;
+      continue;
+    }
+    if (const auto record = AssignedCall(statement, "sync.record");
+        record && RequireSyncPipeKwarg(record, "pipe") == origin) {
+      recorded = As<AssignStmt>(statement)->var_;
+    }
+    if (recorded) {
+      if (const auto wait = WaitCall(statement, recorded);
+          wait && RequireSyncPipeKwarg(wait, "dst_pipe") == capture.source) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::optional<RetainedReaderProtocol> ParseRetainedReaderProtocol(const FunctionPtr& function) {
+  if (!function->GetAttr<bool>(kAttrAutosyncRetainedReaderExports)) {
+    return std::nullopt;
+  }
+  const auto root = As<SeqStmts>(function->body_);
+  CHECK(root) << "Retained reader exports require a single-invocation root sequence";
+  auto statements = root->stmts_;
+  std::map<VarPtr, std::pair<ForStmtPtr, size_t>> results;
+  RetainedReaderProtocol protocol;
+  std::vector<std::optional<RetainedReaderCapture>> captures;
+  for (size_t i = 0; i < statements.size(); ++i) {
+    auto& statement = statements[i];
+    if (const auto child = As<ForStmt>(statement); child && child->HasAttr(kClosedSyncChildAttr)) {
+      results.clear();
+      captures = FindRetainedReaderCaptures(child);
+      for (size_t result = 0; result < child->return_vars_.size(); ++result) {
+        results.emplace(child->return_vars_[result], std::make_pair(child, result));
+      }
+      continue;
+    }
+    const auto eval = As<EvalStmt>(statement);
+    if (!eval && !As<AssignStmt>(statement)) {
+      results.clear();
+    }
+    const auto call = eval ? As<Call>(eval->expr_) : nullptr;
+    if (!IsOp(call, "sync.wait") || call->args_.size() != 1) {
+      continue;
+    }
+    const auto match = results.find(As<Var>(call->args_.front()));
+    if (match == results.end()) {
+      continue;
+    }
+    const auto& [loop, result] = match->second;
+    const auto capture = result < captures.size() ? captures[result] : std::nullopt;
+    const auto visits = LiteralIndexLoop::From(loop.get(), std::numeric_limits<int64_t>::max());
+    const auto destination = RequireSyncPipeKwarg(call, "dst_pipe");
+    CHECK_SPAN(capture && visits && capture->source != destination && capture->source != PipeType::S &&
+                   destination != PipeType::S,
+               statement->span_)
+        << "Retained reader result needs an unconditional record in a nonempty loop";
+    const auto& span = statement->span_;
+    auto final_visit =
+        visits->count == 1 ? nullptr : MakeEq(loop->loop_var_, visits->At(visits->count - 1, span), span);
+    // The placeholder owns the precise parent wait cut while ordinary prefix
+    // lowering plans the remaining tokens and child recipes independently.
+    statement = std::make_shared<EvalStmt>(std::make_shared<ConstInt>(0, DataType::INDEX, span), span);
+    protocol.transports.push_back(
+        {loop, capture->reader, statement, {capture->source, destination}, std::move(final_visit)});
+    results.erase(match);
+  }
+  CHECK(!protocol.transports.empty()) << "Retained reader protocol has no matching result use";
+  auto stripped = MutableCopy(function);
+  auto& attrs = stripped->attrs_;
+  attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                             [](const auto& attr) { return attr.first == kAttrAutosyncRetainedReaderExports; }),
+              attrs.end());
+  stripped->body_ = std::make_shared<SeqStmts>(std::move(statements), root->span_);
+  protocol.stripped = std::move(stripped);
+  return protocol;
+}
+
+}  // namespace pypto::ir::sync

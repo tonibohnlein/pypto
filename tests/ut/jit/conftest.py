@@ -57,6 +57,9 @@ def pass_verification_context(monkeypatch, pass_verification_instruments):
             outer.get_enable_buffer_ir(),
             outer.get_enable_software_pipeline(),
             sync_strategy=outer.get_sync_strategy(),
+            enable_pypto_autosync=outer.get_enable_pypto_autosync(),
+            autosync_disjoint_gm=outer.get_autosync_disjoint_gm(),
+            autosync_policy=outer.get_autosync_policy(),
         ):
             return run_passes(self, *args, **kwargs)
 

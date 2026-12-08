@@ -12,9 +12,10 @@ import re
 from typing import Any
 
 import pytest
-from pypto import DataType, ir, passes
+from pypto import DataType, backend, ir, passes
+from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
-from pypto.backend.pto_backend import _run_ptoas
+from pypto.backend.pto_backend import _generate_arg_unpacking, _generate_kernel_wrapper, _run_ptoas
 from pypto.pypto_core import codegen
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
@@ -50,14 +51,14 @@ def _eval(name, *args):
     return ir.EvalStmt(_call(name, list(args)), SPAN)
 
 
-def _program(stmts, params=(), ir_stage=ir.FunctionIRStage.Functional):
+def _program(stmts, params=(), ir_stage=ir.FunctionIRStage.Functional, *, func_type=ir.FunctionType.InCore):
     function = ir.Function(
         "kernel",
         list(params),
         [],
         ir.SeqStmts(stmts, SPAN),
         SPAN,
-        type=ir.FunctionType.InCore,
+        type=func_type,
         ir_stage=ir_stage,
     )
     return ir.Program([function], "Buffers", SPAN)
@@ -65,6 +66,48 @@ def _program(stmts, params=(), ir_stage=ir.FunctionIRStage.Functional):
 
 def _emit(program, flag=True):
     return codegen.PTOCodegen().generate(program, emit_tile_addr=flag, emit_source_loc=False)
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "process_default", "target"),
+    [
+        (BackendType.Ascend910, BackendType.Ascend950, "a2a3"),
+        (BackendType.Ascend950, BackendType.Ascend910, "a5"),
+    ],
+    indirect=["ascend_backend"],
+)
+@pytest.mark.parametrize("stage", [ir.FunctionIRStage.Buffer, ir.FunctionIRStage.Functional])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_authored_pipeline_flags_use_codegen_targets_event_bank(
+    ascend_backend, process_default, target, stage, dynamic
+):
+    def program(event_id):
+        flags = []
+        for name in ("system.set_flag", "system.wait_flag"):
+            attrs = {"src_pipe": ir.PipeType.V, "dst_pipe": ir.PipeType.S}
+            args = [_int(event_id)] if dynamic else []
+            if not dynamic:
+                attrs["event_id"] = event_id
+            flag = ir.Call(ir.get_op(name), args, attrs, None, ir.UnknownType(), SPAN)
+            flags.append(ir.EvalStmt(flag, SPAN))
+        return _program(flags, ir_stage=stage, func_type=ir.FunctionType.AIV)
+
+    assert backend.get_backend_type() == ascend_backend
+    selected = codegen.PTOCodegen()
+    backend.reset_for_testing()
+    backend.set_backend_type(process_default)
+    # ID7 is reserved for automatic V -> S allocation and legal for authored flags.
+    valid = selected.generate(program(7))
+    suffix = "_dyn" if dynamic else '["PIPE_V", "PIPE_S", "EVENT_ID7"]'
+    assert f"pto.set_flag{suffix}" in valid
+    assert f"pto.wait_flag{suffix}" in valid
+    # The A5 buffer-credit bank's higher IDs cannot be used by a pipeline flag.
+    for invalid in (8, 31):
+        with pytest.raises(
+            ValueError, match=f"event_id {invalid} .*pipeline event bank for target '{target}'"
+        ):
+            selected.generate(program(invalid))
+    assert backend.get_backend_type() == process_default
 
 
 def _allocations(text):
@@ -87,6 +130,30 @@ def _compile_native(tmp_path, text, addressed):
 
 def _window(*values):
     return ir.MakeTuple([_int(value) if isinstance(value, int) else value for value in values], SPAN)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("rank", [1, 2])
+def test_point_shaped_fp32_partition_keeps_ordinary_dma_route(ascend_backend, rank):
+    shape = [16, 32] if rank == 2 else [32]
+    tensor_type = ir.TensorType(shape, DataType.FP32)
+    source = ir.Var("source", tensor_type, SPAN)
+    output = ir.Var("output", tensor_type, SPAN)
+    tile, alloc = _alloc("tile", _type(shape=(1, 8), valid=(1, 1)))
+    offset = _window(*([0] * rank))
+    extent = _window(*([1] * rank))
+    program = _program(
+        [
+            alloc,
+            _eval("buffer.load", source, offset, extent, tile),
+            _eval("buffer.store", tile, offset, extent, output),
+        ],
+        [source, (output, ir.ParamDirection.Out)],
+        ir_stage=ir.FunctionIRStage.Buffer,
+        func_type=ir.FunctionType.AIV,
+    )
+    text = _emit(program, flag=False)
+    assert "pto.tload" in text and "pto.tstore" in text
 
 
 @pytest.mark.parametrize("rows", [0, 8, None])
@@ -310,7 +377,7 @@ def test_gm_transfers_reject_reduction_columns(name):
         [allocation, _eval(name, source, _window(0, 0), _window(16, 1), destination)],
         [(tensor, ir.ParamDirection.InOut)],
     )
-    with pytest.raises(ValueError, match="GM transfers do not support reduction column vectors"):
+    with pytest.raises(ValueError, match="column transfers require packed singleton-column GM"):
         _emit(program)
 
 
@@ -318,7 +385,6 @@ def test_gm_transfers_reject_reduction_columns(name):
     "tensor_type,message",
     [
         (ir.TensorType([16, 32], DataType.INT16), "rank-2 FP16/BF16/FP32/INT32"),
-        (ir.TensorType([16, 1], DataType.FP32), "columns > 1"),
         (
             ir.TensorType([16, 32], DataType.FP32, None, ir.TensorView([1, 16], ir.TensorLayout.DN)),
             "ND layout",
@@ -327,7 +393,10 @@ def test_gm_transfers_reject_reduction_columns(name):
             ir.TensorType([16, 32], DataType.FP32, None, ir.TensorView([64, 1], ir.TensorLayout.ND)),
             "packed row-major",
         ),
-        (ir.TensorType([_scalar("rows"), _int(32)], DataType.FP32), "static physical shapes"),
+        (
+            ir.TensorType([_int(32), _scalar("columns", DataType.INT32)], DataType.FP32),
+            "positive static or INDEX tensor extents",
+        ),
     ],
 )
 def test_unsupported_gm_parameter_recipes_fail_before_emission(tensor_type, message):
@@ -335,6 +404,16 @@ def test_unsupported_gm_parameter_recipes_fail_before_emission(tensor_type, mess
     _, allocation = _alloc("buffer")
     with pytest.raises(ValueError, match=message):
         _emit(_program([allocation], [tensor]))
+
+
+def test_packed_singleton_column_gm_parameter_emits(tmp_path):
+    tensor = ir.Var("tensor", ir.TensorType([16, 1], DataType.FP32), SPAN)
+    buffer, allocate = _alloc("column", _type((16, 1), blayout=ir.TileLayout.col_major))
+    text = _emit(
+        _program([allocate, _eval("buffer.load", tensor, _window(0, 0), _window(16, 1), buffer)], [tensor])
+    )
+    assert "pto.tload" in text
+    _compile_native(tmp_path, text, addressed=False)
 
 
 def test_gm_tensor_carries_cannot_enter_legacy_control_flow_emission():
@@ -636,7 +715,7 @@ def test_runtime_for_step_fails_before_emission(dtype, expression):
     loop = ir.ForStmt(
         _scalar("i"), _int(0), _int(16), step, [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
     )
-    with pytest.raises(ValueError, match="requires a provably positive constant for-loop step"):
+    with pytest.raises(ValueError, match="requires a provably positive for-loop step"):
         _emit(_program([loop], [step_param]))
 
 
@@ -646,7 +725,7 @@ def test_nonpositive_for_step_fails_before_emission(step):
     loop = ir.ForStmt(
         _scalar("i"), _int(0), _int(16), step, [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
     )
-    with pytest.raises(ValueError, match="requires a provably positive constant for-loop step"):
+    with pytest.raises(ValueError, match="requires a provably positive for-loop step"):
         _emit(_program([loop]))
 
 
@@ -868,6 +947,71 @@ def test_rank_one_dynamic_valid_operand_uses_native_column_axis(tmp_path):
     _compile_native(tmp_path, text, addressed=False)
 
 
+@pytest.mark.parametrize("load", [True, False], ids=["load", "store"])
+@pytest.mark.parametrize("wrong_axis", [0, 1], ids=["row", "column"])
+def test_runtime_rank_one_transfer_rejects_mismatched_active_extents(load, wrong_axis):
+    extent = _scalar("extent")
+    tensor = ir.Var("tensor", ir.TensorType([64], DataType.FP32), SPAN)
+    tile, allocation = _alloc("vector", _type(shape=(1, 64), valid=(-1, -1)), [_int(1), extent])
+    # A valid native allocation does not prove that later mutations leave its
+    # active rectangle compatible with the one-dimensional GM partition.
+    values = _window(0, extent) if wrong_axis == 0 else _window(1, 64)
+    update = _eval("buffer.set_validshape", tile, values)
+    transfer = (
+        _eval("buffer.load", tensor, _window(0), _window(extent), tile)
+        if load
+        else _eval("buffer.store", tile, _window(0), _window(extent), tensor)
+    )
+    params = [tensor, extent] if load else [(tensor, ir.ParamDirection.Out), extent]
+    program = _program([allocation, update, transfer], params, ir_stage=ir.FunctionIRStage.Buffer)
+    with pytest.raises(ValueError, match=r"Runtime rank-one transfer requires restored valid shape"):
+        _emit(program, flag=False)
+
+
+@pytest.mark.parametrize("subview", [False, True], ids=["allocation", "subview"])
+@pytest.mark.parametrize("matches", [False, True], ids=["mismatch", "match"])
+def test_rank_one_transfer_uses_fixed_row_descriptor_extent(subview, matches):
+    extent = _scalar("extent")
+    requested = extent if matches else _scalar("requested")
+    source = ir.Var("source", ir.TensorType([64], DataType.FP32), SPAN)
+    descriptor = _type(shape=(1, 64), valid=(1, -1))
+    if subview:
+        parent, allocation = _alloc("parent", _type(shape=(1, 64)))
+        tile = ir.Var("vector", descriptor, SPAN)
+        view = _call("buffer.subview", [parent, _window(0, 0), _window(1, extent)], descriptor)
+        definitions = [allocation, ir.AssignStmt(tile, view, SPAN)]
+    else:
+        tile, allocation = _alloc("vector", descriptor, [extent])
+        definitions = [allocation]
+    transfer = _eval("buffer.load", source, _window(0), _window(requested), tile)
+    # The native descriptor keeps its initial column across loop iterations.
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), _int(2), _int(1), [], ir.ControlFlowBody([transfer], [], SPAN), [], SPAN
+    )
+    params = [source, extent] if matches else [source, extent, requested]
+    program = _program([*definitions, loop], params, ir_stage=ir.FunctionIRStage.Buffer)
+    if matches:
+        assert "pto.tload" in _emit(program, flag=False)
+    else:
+        with pytest.raises(ValueError, match=r"Runtime rank-one transfer requires restored valid shape"):
+            _emit(program, flag=False)
+
+
+def test_mutable_rank_one_transfer_rejects_stale_extent_at_loop_backedge():
+    extent, next_extent = _scalar("extent"), _scalar("next_extent")
+    source = ir.Var("source", ir.TensorType([64], DataType.FP32), SPAN)
+    tile, allocation = _alloc("vector", _type(shape=(1, 64), valid=(-1, -1)), [_int(1), extent])
+    transfer = _eval("buffer.load", source, _window(0), _window(extent), tile)
+    update = _eval("buffer.set_validshape", tile, _window(1, next_extent))
+    body = ir.SeqStmts([transfer, update], SPAN)
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), _int(2), _int(1), [], ir.ControlFlowBody(body, [], SPAN), [], SPAN
+    )
+    program = _program([allocation, loop], [source, extent, next_extent], ir_stage=ir.FunctionIRStage.Buffer)
+    with pytest.raises(ValueError, match=r"Runtime rank-one transfer requires restored valid shape"):
+        _emit(program, flag=False)
+
+
 @pytest.mark.parametrize("with_scalar_body", [False, True])
 def test_native_explicit_buffer_stage_handles_empty_and_scalar_only_kernels(tmp_path, with_scalar_body):
     condition = _scalar("condition", DataType.BOOL)
@@ -1001,8 +1145,188 @@ def test_matrix_descriptor_renders_its_space_and_fractal_layout(space, dtype, lo
 
 def test_matrix_descriptor_rejects_types_the_cube_cannot_hold():
     _, allocation = _alloc("operand", _matrix_type(ir.MemorySpace.Acc, (32, 64), DataType.FP16))
-    with pytest.raises(ValueError, match="cube operands or FP32/INT32 accumulators in Acc"):
+    with pytest.raises(ValueError, match="qualified rank-2 cube operand or accumulator geometry in Acc"):
         _emit(_program([allocation], ir_stage=ir.FunctionIRStage.Buffer))
+
+
+@pytest.mark.parametrize("dimension_mode", ["shared", "explicit", "distinct"])
+@pytest.mark.parametrize("spmd", [False, True])
+def test_dynamic_leading_gm_extent_uses_shared_wrapper_abi(tmp_path, dimension_mode, spmd):
+    """Metadata stays symbolic; shared shapes and explicit scalars never duplicate ABI slots."""
+    rows = _scalar("rows")
+    explicit_dimension = dimension_mode == "explicit"
+    other_rows = _scalar("other_rows") if dimension_mode == "distinct" else rows
+    tensor = ir.TensorType([rows, _int(64)], DataType.FP32)
+    source = ir.Var("source", tensor, SPAN)
+    output = ir.Var("output", ir.TensorType([other_rows, _int(64)], DataType.FP32), SPAN)
+    marker = _scalar("marker", DataType.INT32)
+    buffer, allocate = _alloc("tile", address=_int(0))
+    statements: list[ir.Stmt] = [allocate]
+    if spmd:
+        block = _scalar("block")
+        statements.append(ir.AssignStmt(block, _call("buffer.get_block_idx", [], block.type), SPAN))
+    statements.extend(
+        [
+            _eval("buffer.load", source, _window(0, 0), _window(16, 32), buffer),
+            _eval("buffer.store", buffer, _window(0, 0), _window(16, 32), output),
+        ]
+    )
+    # Interleaving scalar and tensor formals must not change PTOParam ordering.
+    params = [marker, source, (output, ir.ParamDirection.Out)]
+    if explicit_dimension:
+        params.insert(0, rows)
+    program = _program(statements, params, ir.FunctionIRStage.Buffer)
+    function = next(iter(program.functions.values()))
+    text = _emit(program)
+    signature = next(line for line in text.splitlines() if "func.func @kernel(" in line)
+    assert signature.count("!pto.ptr<f32>") == 2
+    assert signature.count(": index") == (2 if dimension_mode == "distinct" else 1)
+    assert signature.count(": i32") == (3 if spmd else 1)
+    assert "%__pypto_spmd_block_idx" in signature if spmd else "__pypto_spmd" not in signature
+    # Production wrapper and emitter use the same collector, including explicit
+    # scalar dimensions and first-seen deduplication across tensor parameters.
+    dimensions = codegen.collect_tensor_shape_dyn_vars(function)
+    assert len(dimensions) == (0 if explicit_dimension else 2 if dimension_mode == "distinct" else 1)
+    if dimensions:
+        assert dimensions[0].same_as(rows)
+    if dimension_mode == "distinct":
+        assert dimensions[1].same_as(other_rows)
+    unpacking, names = _generate_arg_unpacking(function)
+    expected = (
+        ["source", "output", "rows", "marker"]
+        if explicit_dimension
+        else ["source", "output", "marker", "rows"]
+    )
+    if dimension_mode == "distinct":
+        expected.append("other_rows")
+    assert names == expected
+    assert unpacking.count("->shapes[0]") == len(dimensions)
+    _compile_native(tmp_path, text, True)
+    wrapper = _generate_kernel_wrapper(function, (tmp_path / "buffers.cpp").read_text())
+    if spmd:
+        expected.extend(["__pypto_spmd_block_idx", "__pypto_spmd_block_num"])
+    assert f"kernel({', '.join(expected)});" in wrapper
+
+
+@pytest.mark.parametrize("kind", ["dynamic_columns", "row_expression", "narrow_rows"])
+def test_unsupported_dynamic_gm_geometry_remains_unavailable(kind):
+    rows = _scalar("rows", DataType.INT32 if kind == "narrow_rows" else DataType.INDEX)
+    shape: list[ir.Expr] = [rows, _int(64)]
+    if kind == "dynamic_columns":
+        shape = [_int(32), rows]
+    elif kind == "row_expression":
+        shape[0] = ir.Mul(rows, _int(2), DataType.INDEX, SPAN)
+    source = ir.Var("source", ir.TensorType(shape, DataType.FP32), SPAN)
+    buffer, allocate = _alloc("tile", address=_int(0))
+    program = _program(
+        [allocate, _eval("buffer.load", source, _window(0, 0), _window(16, 32), buffer)],
+        [source],
+        ir.FunctionIRStage.Buffer,
+    )
+    if kind == "narrow_rows":
+        with pytest.raises(ValueError, match="positive static or INDEX tensor extents"):
+            _emit(program)
+    else:
+        assert "pto.tload" in _emit(program)
+
+
+def test_single_row_non_packed_tensor_view_emits_pto():
+    view = ir.TensorType(
+        [_int(1), _int(64)], DataType.FP32, None, ir.TensorView([_int(128), _int(1)], ir.TensorLayout.ND)
+    )
+    source = ir.Var("source", view, SPAN)
+    out = ir.Var("out", ir.TensorType([_int(1), _int(64)], DataType.FP32), SPAN)
+    buf, allocate = _alloc("tile", _type((1, 64)), address=_int(0))
+    program = _program(
+        [
+            allocate,
+            _eval("buffer.load", source, _window(0, 0), _window(1, 64), buf),
+            _eval("buffer.store", buf, _window(0, 0), _window(1, 64), out),
+        ],
+        [source, (out, ir.ParamDirection.Out)],
+        ir.FunctionIRStage.Buffer,
+    )
+    mlir_text = _emit(program)
+    assert "pto.make_tensor_view" in mlir_text
+    assert "pto.tload" in mlir_text
+
+
+def test_buffer_load_bypass_and_buffer_insert_emit_pto():
+    source = ir.Var("source", ir.TensorType([_int(16), _int(32)], DataType.FP32), SPAN)
+    vec_buf, vec_alloc = _alloc("vec_tile", _type((16, 32)), address=_int(0))
+    acc_type = ir.BufferType(
+        [16, 16],
+        DataType.FP32,
+        ir.MemorySpace.Acc,
+        [16, 16],
+        ir.TileLayout.col_major,
+        ir.TileLayout.row_major,
+        1024,
+    )
+    mat_type = ir.BufferType(
+        [32, 32],
+        DataType.BF16,
+        ir.MemorySpace.Mat,
+        [32, 32],
+        ir.TileLayout.col_major,
+        ir.TileLayout.row_major,
+        512,
+    )
+    acc_buf, acc_alloc = _alloc("acc_tile", acc_type, address=_int(0))
+    mat_buf, mat_alloc = _alloc("mat_tile", mat_type, address=_int(0))
+    load_bypass = ir.EvalStmt(
+        _call("buffer.load", [source, _window(0, 0), _window(16, 32), vec_buf], kwargs={"cache": 1}),
+        SPAN,
+    )
+    insert_stmt = _eval("buffer.insert", acc_buf, _int(16), _int(0), mat_buf)
+    program = _program(
+        [vec_alloc, acc_alloc, mat_alloc, load_bypass, insert_stmt],
+        [source],
+        ir.FunctionIRStage.Buffer,
+    )
+    mlir_text = _emit(program)
+    assert "%__pypto_l2_cache_offset: i64" in mlir_text
+    assert "cache_policy = #pto.load_cache_policy<l2_bypass>" in mlir_text
+    assert "offset = %__pypto_l2_cache_offset : i64" in mlir_text
+    assert "pto.tinsert ins(" in mlir_text
+
+
+@pytest.mark.parametrize(
+    "ascend_backend,func_type",
+    [(BackendType.Ascend950, ir.FunctionType.AIV), (BackendType.Ascend910, ir.FunctionType.AIC)],
+    indirect=["ascend_backend"],
+)
+def test_direct_buffer_vec_insert_rejects_unqualified_target_or_core(ascend_backend, func_type):
+    source_type = ir.BufferType([2, 32], DataType.FP32, ir.MemorySpace.Vec, [2, 27])
+    source, source_alloc = _alloc("source", source_type, address=_int(0))
+    target, target_alloc = _alloc("target", _type((4, 32)), address=_int(256))
+    program = _program(
+        [source_alloc, target_alloc, _eval("buffer.insert", source, _int(1), _int(0), target)],
+        ir_stage=ir.FunctionIRStage.Buffer,
+        func_type=func_type,
+    )
+    with pytest.raises(ValueError, match="Direct Buffer Vec insertion requires the qualified A2/A3 AIV"):
+        _emit(program)
+
+
+@pytest.mark.parametrize("invalid", ["narrow_coordinate", "partial_destination"])
+def test_direct_buffer_vec_insert_rejects_unqualified_geometry(invalid):
+    source_type = ir.BufferType([2, 32], DataType.FP32, ir.MemorySpace.Vec, [2, 27])
+    target_valid = [4, 159] if invalid == "partial_destination" else [4, 160]
+    target_type = ir.BufferType([4, 160], DataType.FP32, ir.MemorySpace.Vec, target_valid)
+    source, source_alloc = _alloc("source", source_type, address=_int(0))
+    target, target_alloc = _alloc("target", target_type, address=_int(256))
+    # 128 elements is block aligned and in bounds. It cannot be represented
+    # by the actual signed i8 instruction operand.
+    column = ir.ConstInt(128, DataType.INT8, SPAN) if invalid == "narrow_coordinate" else _int(128)
+    insert = _eval("buffer.insert", source, _int(0), column, target)
+    program = _program(
+        [source_alloc, target_alloc, insert],
+        ir_stage=ir.FunctionIRStage.Buffer,
+        func_type=ir.FunctionType.AIV,
+    )
+    with pytest.raises(ValueError, match="buffer.insert requires supported static-valid A2/A3 ND Vec"):
+        _emit(program)
 
 
 if __name__ == "__main__":

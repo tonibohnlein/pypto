@@ -188,6 +188,9 @@ class Expr(IRNode):
     def __pow__(self, other: ScalarExprType) -> Expr:
         """Power operator (self ** other). Only works with ScalarType variables."""
 
+    def __hash__(self) -> int:
+        """Python wrapper identity hash, inherited from object by the native binding."""
+
     # Comparison operators (only work with ScalarType)
     def __eq__(self, other: ScalarExprType) -> Expr:  # type: ignore[override]
         """Equality operator (self == other). Only works with ScalarType variables."""
@@ -1149,6 +1152,13 @@ class PrefetchAsyncContextType(Type):
     def get() -> PrefetchAsyncContextType:
         """Get the shared singleton PrefetchAsyncContextType instance."""
         ...
+
+class SyncTokenType(Type):
+    """Immutable pipeline completion fact; waits do not consume it."""
+
+    pipe: Final[PipeType]
+
+    def __init__(self, pipe: PipeType) -> None: ...
 
 class AsyncEventType(Type):
     """Opaque event type shared by asynchronous prefetch and distributed PUT/GET.
@@ -3552,8 +3562,10 @@ class BufferResultSpec:
 def get_op_ir_stage(op_name: str) -> OpIRStage:
     """Get the operator's typed representation stage."""
 
-def get_op_buffer_arg_effect(op_name: str, arg_index: int) -> BufferArgEffect:
-    """Get declared buffer data/metadata effects; fail on missing classification."""
+def get_op_buffer_arg_effect(
+    op_name: str, arg_index: int, kwargs: dict[str, Any] | None = None
+) -> BufferArgEffect:
+    """Get effects; conditional data modes require actual kwargs ({} means no attributes)."""
 
 def get_op_buffer_result_spec(op_name: str, result_index: int = 0) -> BufferResultSpec:
     """Get one buffer result's ownership; zero-result ops declare None_ at index 0."""

@@ -43,6 +43,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/orchestration/orchestration_stmt_codegen.h"
@@ -284,6 +285,288 @@ std::string GenerateMakeTensorExternal(const std::string& var_name, int orch_ind
   return oss.str();
 }
 
+// Check the resolved invocation descriptor before emitting any task, view
+// reshape, or graph-cache lookup. The runtime binds this entry on one chip.
+constexpr const char* kGmDisjointRangeCheck = R"(
+namespace {
+struct PyPtoGmByteRange {
+    uint64_t begin;
+    uint64_t end;
+};
+
+bool pypto_gm_matches_dense_strides(const Tensor& tensor, bool column_major) {
+    uint64_t stride = 1;
+    for (uint32_t i = tensor.ndims; i > 0; --i) {
+        // DN interchanges the two innermost axes, leaving the outer order intact.
+        uint32_t axis = i - 1;
+        if (column_major && i > tensor.ndims - 2) {
+            axis = i == tensor.ndims ? tensor.ndims - 2 : tensor.ndims - 1;
+        }
+        const uint32_t dim = tensor.shapes[axis];
+        // The stride of a singleton axis does not affect any element address.
+        if (tensor.strides[axis] == 0 || (dim > 1 && tensor.strides[axis] != stride) ||
+            dim == 0 || dim > UINT64_MAX / stride) {
+            return false;
+        }
+        stride *= dim;
+    }
+    return true;
+}
+
+template <size_t Rank>
+bool pypto_gm_matches_formal(const Tensor& tensor, DataType dtype, const uint32_t (&shape)[Rank],
+                             bool column_major, const uint32_t (&strides)[Rank]) {
+    if (Rank > MAX_TENSOR_DIMS || tensor.ndims != Rank || tensor.dtype != dtype) {
+        return false;
+    }
+    for (size_t axis = 0; axis < Rank; ++axis) {
+        const uint32_t dim = tensor.shapes[axis];
+        // A zero expected extent denotes a symbolic dimension in the compiled signature.
+        if (dim == 0 || (shape[axis] != 0 && dim != shape[axis])) {
+            return false;
+        }
+    }
+    // Pinned runtime entry tensors have materialized strides. A cached
+    // contiguity flag cannot substitute for them when proving the footprint.
+    if (tensor.is_contiguous && !pypto_gm_matches_dense_strides(tensor, false)) {
+        return false;
+    }
+    if (strides[0] == 0) {
+        return pypto_gm_matches_dense_strides(tensor, column_major);
+    }
+    for (size_t axis = 0; axis < Rank; ++axis) {
+        if (tensor.strides[axis] == 0 || (tensor.shapes[axis] > 1 && tensor.strides[axis] != strides[axis])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pypto_gm_byte_range(const Tensor& tensor, PyPtoGmByteRange& range) {
+    const uint64_t element_bytes = get_element_size(tensor.dtype);
+    if (element_bytes == 0 || tensor.buffer.addr == 0) {
+        return false;
+    }
+    uint64_t extent = 1;
+    // The caller has checked rank, shape, dtype and strides against the formal.
+    for (uint32_t axis = 0; axis < tensor.ndims; ++axis) {
+        // Both factors fit in uint32_t, so their product fits in uint64_t.
+        const uint64_t last = (static_cast<uint64_t>(tensor.shapes[axis]) - 1) * tensor.strides[axis];
+        if (last > UINT64_MAX - extent) {
+            return false;
+        }
+        extent += last;
+    }
+    const uint64_t max_elements = UINT64_MAX / element_bytes;
+    if (extent > max_elements || tensor.start_offset > max_elements - extent) {
+        return false;
+    }
+    const uint64_t end_bytes = (tensor.start_offset + extent) * element_bytes;
+    if (end_bytes > tensor.buffer.size || end_bytes > UINT64_MAX - tensor.buffer.addr) {
+        return false;
+    }
+    range = {tensor.buffer.addr + tensor.start_offset * element_bytes, tensor.buffer.addr + end_bytes};
+    return true;
+}
+
+bool pypto_gm_disjoint(const Tensor& first, const Tensor& second) {
+    // The pair must share a resolved address space on this chip. Unresolved,
+    // mixed, or unknown spaces cannot establish a range comparison.
+    if (first.address_space != second.address_space ||
+        (first.address_space != AddressSpace::DEVICE && first.address_space != AddressSpace::HOST)) {
+        return false;
+    }
+    PyPtoGmByteRange lhs{};
+    PyPtoGmByteRange rhs{};
+    return pypto_gm_byte_range(first, lhs) && pypto_gm_byte_range(second, rhs) &&
+           (lhs.end <= rhs.begin || rhs.end <= lhs.begin);
+}
+}  // namespace
+
+)";
+
+std::optional<std::string> GenerateGmFormalMatch(const TypePtr& type, int tensor_slot,
+                                                 const CodegenBase& codegen) {
+  const auto tensor = As<TensorType>(type);
+  if (!tensor || tensor->shape_.empty() || tensor->dtype_.IsPackedFp4() || tensor->dtype_.GetBit() < 8) {
+    return std::nullopt;
+  }
+  const auto& view = tensor->tensor_view_;
+  const auto layout = view ? view->layout : TensorLayout::ND;
+  const auto& shape = tensor->shape_;
+  const auto dtype = codegen.GetRuntimeDataTypeString(tensor->dtype_);
+  // The resolved runtime Tensor has no layout tag. ND and DN can be identified
+  // by their strides. Blocked and packed carriers need an additional mapping
+  // from the caller shape and units to the compiler's physical footprint.
+  if ((layout != TensorLayout::ND && layout != TensorLayout::DN) ||
+      (layout == TensorLayout::DN && shape.size() < 2) || dtype == "DataType::UNKNOWN") {
+    return std::nullopt;
+  }
+
+  std::ostringstream out;
+  out << "pypto_gm_matches_formal<" << shape.size() << ">(orch_args.tensor(" << tensor_slot << ").ref(), "
+      << dtype << ", {";
+  for (size_t axis = 0; axis < shape.size(); ++axis) {
+    if (axis > 0) out << ", ";
+    if (auto dim = As<ConstInt>(shape[axis]); dim && dim->value_ > 0 && dim->value_ <= UINT32_MAX) {
+      out << dim->value_;
+    } else if (As<Var>(shape[axis])) {
+      out << 0;
+    } else {
+      return std::nullopt;
+    }
+  }
+  out << "}, " << (layout == TensorLayout::DN ? "true" : "false") << ", {";
+  if (view && !view->stride.empty() &&
+      !AreExprVectorsEqual(view->stride,
+                           tensor_view_semantics::BuildLogicalStridesFromLayout(shape, layout))) {
+    if (view->stride.size() != shape.size()) return std::nullopt;
+    for (size_t axis = 0; axis < shape.size(); ++axis) {
+      auto stride = As<ConstInt>(view->stride[axis]);
+      if (!stride || stride->value_ <= 0 || stride->value_ > UINT32_MAX) return std::nullopt;
+      if (axis > 0) out << ", ";
+      out << stride->value_;
+    }
+  } else {
+    out << 0;  // Canonical layout strides are computed from the invocation shape.
+  }
+  out << "})";
+  return out.str();
+}
+
+std::string GenerateGmDynamicChecks(const FunctionPtr& func, const std::vector<int>& tensor_slots,
+                                    const std::set<int32_t>& selected,
+                                    const OrchestrationStmtCodegen& codegen) {
+  struct DimSource {
+    size_t position;
+    size_t axis;
+    size_t rank;
+    bool supported;
+  };
+  // Orchestration and its kernels may read a symbol from different parameters.
+  // Every argument declaring a symbol used in the proof must agree, including
+  // arguments outside the disjoint pair.
+  std::map<std::string, std::vector<DimSource>> tensors;
+  std::map<std::string, DimSource> selected_dims;
+  std::map<std::string, std::optional<std::string>> scalars;
+  int scalar_slot = 0;
+  for (size_t position = 0; position < func->params_.size(); ++position) {
+    const auto& param = func->params_[position];
+    const auto type = param->GetType();
+    if (auto tensor = AsTensorTypeLike(type)) {
+      const auto rank = tensor->shape_.size();
+      for (size_t axis = 0; axis < rank; ++axis) {
+        auto dim = As<Var>(tensor->shape_[axis]);
+        if (!dim) continue;
+        const auto symbol = codegen.GetVarName(dim);
+        // A dynamic blocked NZ dimension can only be the leading extent of
+        // a logical rank-3 argument (see GenerateMakeTensorExternal).
+        const bool nz = IsBlockedNzParam(tensor);
+        const auto& view = tensor->tensor_view_;
+        const bool supported = IsA<TensorType>(type) && (!nz || (axis == 0 && rank == 5)) &&
+                               !(view && IsMxTensorLayout(view->layout));
+        const DimSource source{position, axis, nz ? 3 : rank, supported};
+        tensors[symbol].push_back(source);
+        if (selected.count(static_cast<int32_t>(position)) != 0) selected_dims.try_emplace(symbol, source);
+      }
+    } else if (auto scalar = As<ScalarType>(type)) {
+      std::optional<std::string> binding;
+      if (scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX) {
+        binding = "static_cast<uint64_t>(orch_args.scalar<" + scalar->dtype_.ToCTypeString() + ">(" +
+                  std::to_string(scalar_slot) + "))";
+      }
+      scalars.emplace(codegen.GetVarName(param), std::move(binding));
+      ++scalar_slot;
+    } else if (IsA<CommCtxType>(type)) {
+      scalars.emplace(codegen.GetVarName(param), std::nullopt);
+      ++scalar_slot;
+    }
+  }
+
+  std::ostringstream out;
+  const auto emit_refusal = [&](const std::string& invalid, size_t position) {
+    out << "    if (" << invalid << ") {\n"
+        << "        rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, \"%s\", "
+        << "\"gm_disjoint_pairs: dynamic extent differs from its binding for formal " << position << "\");\n"
+        << "        return;\n    }\n";
+  };
+  for (const auto& [symbol, anchor] : selected_dims) {
+    const auto anchor_slot = tensor_slots[anchor.position];
+    const std::string expected = "orch_args.tensor(" + std::to_string(anchor_slot) + ").ref().shapes[" +
+                                 std::to_string(anchor.axis) + "]";
+    if (const auto scalar = scalars.find(symbol); scalar != scalars.end()) {
+      emit_refusal(scalar->second ? expected + " != " + *scalar->second : "true", anchor.position);
+    }
+    for (const auto& source : tensors.at(symbol)) {
+      if (source.position == anchor.position && source.axis == anchor.axis) continue;
+      if (!source.supported) {
+        emit_refusal("true", source.position);
+        continue;
+      }
+      const std::string slot = std::to_string(tensor_slots[source.position]);
+      const std::string binding = "orch_args.tensor(" + slot + ").ref()";
+      const std::string axis = std::to_string(source.axis);
+      emit_refusal("orch_args.tag(" + slot + ") == TensorArgType::OUTPUT || " + binding + ".ndims != " +
+                       std::to_string(source.rank) + " || " + axis + " >= MAX_TENSOR_DIMS ||\n" + "        " +
+                       expected + " != " + binding + ".shapes[" + axis + "]",
+                   source.position);
+    }
+  }
+  return out.str();
+}
+
+std::string GenerateGmDisjointChecks(const FunctionPtr& func, const std::vector<int>& tensor_slots,
+                                     int tensor_count, size_t scalar_count,
+                                     const OrchestrationStmtCodegen& codegen) {
+  const auto positions = func->GetAttr<std::vector<int32_t>>(kAttrGmDisjointPairs);
+  if (positions.empty()) {
+    return "";
+  }
+  CHECK_SPAN(positions.size() % 2 == 0, func->span_)
+      << kAttrGmDisjointPairs << " requires an integer list of consecutive formal pairs";
+  const auto tensor_slot = [&](int32_t position) {
+    CHECK_SPAN(
+        position >= 0 && static_cast<size_t>(position) < tensor_slots.size() && tensor_slots[position] >= 0,
+        func->span_)
+        << kAttrGmDisjointPairs << " requires tensor formal indices, got " << position;
+    return tensor_slots[position];
+  };
+
+  std::ostringstream out;
+  out << "    if (orch_args.tensor_count() != " << tensor_count
+      << " || orch_args.scalar_count() != " << scalar_count << ") {\n"
+      << "        rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, \"%s\", "
+      << "\"gm_disjoint_pairs: argument counts do not match\");\n"
+      << "        return;\n    }\n";
+  const std::set<int32_t> selected(positions.begin(), positions.end());
+  for (const auto position : selected) {
+    const int slot = tensor_slot(position);
+    const auto match = GenerateGmFormalMatch(func->params_[position]->GetType(), slot, codegen);
+    if (!match) {
+      throw ValueError(std::string(kAttrGmDisjointPairs) + ": unsupported descriptor ABI for formal " +
+                       std::to_string(position) + " (" + func->params_[position]->name_hint_ + ")");
+    }
+    out << "    if (orch_args.tag(" << slot << ") == TensorArgType::OUTPUT ||\n"
+        << "        !" << *match << ") {\n"
+        << "        rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, \"%s\", "
+        << "\"gm_disjoint_pairs: descriptor does not match supported ABI for formal " << position << "\");\n"
+        << "        return;\n    }\n";
+  }
+  out << GenerateGmDynamicChecks(func, tensor_slots, selected, codegen);
+  for (size_t i = 0; i < positions.size(); i += 2) {
+    const auto first = tensor_slot(positions[i]);
+    const auto second = tensor_slot(positions[i + 1]);
+    CHECK_SPAN(first != second, func->span_) << kAttrGmDisjointPairs << " requires distinct tensor formals";
+    out << "    if (!pypto_gm_disjoint(orch_args.tensor(" << first << ").ref(), orch_args.tensor(" << second
+        << ").ref())) {\n"
+        << "        rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, \"%s\", "
+        << "\"gm_disjoint_pairs: cannot prove formals " << positions[i] << " and " << positions[i + 1]
+        << " disjoint\");\n"
+        << "        return;\n    }\n";
+  }
+  return out.str();
+}
+
 class CodegenEffectiveUseCollector : public var_collectors::VarDefUseCollector {
  protected:
   void VisitStmt_(const ReturnStmtPtr&) override {}
@@ -439,6 +722,7 @@ static std::vector<uint64_t> pypto_graph_boundary_layout(const GraphTaskArgs& ar
 )";
   int graph_index = 0;
   for (const auto& graph_func : graph_functions) {
+    registrations->RecordTaskDomain(graph_func);
     CodegenEffectiveUseCollector use_collector;
     use_collector.VisitStmt(graph_func->body_);
 
@@ -549,12 +833,14 @@ static std::vector<uint64_t> pypto_graph_boundary_layout(const GraphTaskArgs& ar
   return oss.str();
 }
 
-OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const ir::FunctionPtr& func) {
+OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const ir::FunctionPtr& func,
+                                          std::shared_ptr<gm_pipe::LayoutEvidence> layout) {
   CHECK(program != nullptr) << "Cannot generate orchestration for null program";
   CHECK(func != nullptr) << "Cannot generate orchestration for null function";
   VerifyOrchestrationCodegenPreconditions(program, func);
 
-  KernelRegistrations registrations;
+  KernelRegistrations registrations(std::move(layout));
+  registrations.RecordTaskDomain(func);
 
   OrchestrationInfoCollector info_collector;
   info_collector.VisitStmt(func->body_);
@@ -571,6 +857,7 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   std::set<std::string> external_tensor_names;
   std::map<std::string, int> param_name_to_orch_index;
   int tensor_param_count = 0;
+  std::vector<int> tensor_slots(func->params_.size(), -1);
   struct ScalarParamInfo {
     std::string emit_name;
     TypePtr type;
@@ -593,7 +880,7 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
     if (auto tensor_type = AsTensorTypeLike(var->GetType())) {
       external_tensor_names.insert("ext_" + auto_name::GetCompatibleBaseName(var->name_hint_));
       param_name_to_orch_index[emit_name] = tensor_param_count;
-      tensor_param_count++;
+      tensor_slots[param_idx] = tensor_param_count++;
       orchestration_signature.emplace_back(ParamDirectionToRuntimeName(func->param_directions_[param_idx]));
       if (As<DistributedTensorType>(var->GetType())) {
         dist_tensor_param_names.push_back(emit_name);
@@ -624,12 +911,13 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   }
 
   int expected_arg_count = tensor_param_count + static_cast<int>(scalar_params.size());
-
   std::ostringstream oss;
 
   OrchestrationStmtCodegen stmt_codegen(program, &registrations, func->params_, std::move(emit_name_map),
                                         std::move(param_name_set), std::move(param_name_to_orch_index),
                                         std::move(dist_param_to_ctx_param));
+  const std::string gm_disjoint_checks =
+      GenerateGmDisjointChecks(func, tensor_slots, tensor_param_count, scalar_params.size(), stmt_codegen);
   // Reserve every external reference before allocating NZ temporaries, even
   // those for parameters later in the signature. Reserve the temporaries before
   // visiting the body too, so body variables share the same naming discipline.
@@ -665,6 +953,9 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   stmt_codegen.VisitStmt(func->body_);
 
   oss << GenerateIncludes(false, stmt_codegen.NeedsVectorInclude(), !graph_functions.empty());
+  if (!gm_disjoint_checks.empty()) {
+    oss << kGmDisjointRangeCheck;
+  }
   // Bridge guards are template definitions, so emit outside the C linkage block.
   // Keep the owned source in generated orchestration, not in a temporary header.
   std::map<std::string, std::string> external_checks;
@@ -698,6 +989,7 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   // ``EmitSelectiveDumpCall``); partial mode selecting exactly those marked
   // tensors is enabled by ``enable_dump_args == 1``.
 
+  oss << gm_disjoint_checks;
   oss << "    // External tensors\n";
   oss << external_tensors.str();
 
@@ -752,8 +1044,12 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
 
   auto ccu_modules = CollectCcuModules(program, registrations.entries);
   auto builtin_sources = CollectBuiltinSources(program, registrations.entries, ccu_modules);
-  return OrchestrationResult{oss.str(), std::move(registrations.entries), std::move(builtin_sources),
-                             std::move(ccu_modules), std::move(orchestration_signature)};
+  return OrchestrationResult{oss.str(),
+                             std::move(registrations.entries),
+                             std::move(builtin_sources),
+                             std::move(ccu_modules),
+                             std::move(orchestration_signature),
+                             std::move(registrations.task_domains)};
 }
 
 }  // namespace codegen

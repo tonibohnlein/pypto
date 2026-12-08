@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <unordered_map>
 
 #include "pypto/core/logging.h"
@@ -48,17 +50,9 @@ struct Entry {
 
   Entry() = default;
 
-  Entry(int64_t c, int64_t b) {
-    if (c < 0) {
-      c = -c;
-      b = -b;
-    }
-    coeff = c;
-    if (coeff != 0) {
-      b = b % coeff;
-      if (b < 0) b += coeff;
-    }
-    base = b;
+  Entry(int64_t c, int64_t b) : coeff(c), base(b) {
+    INTERNAL_CHECK(c >= 0) << "Modular coefficient must be nonnegative";
+    if (c != 0) base = floormod(b, c);
   }
 
   [[nodiscard]] bool is_const() const { return coeff == 0; }
@@ -66,6 +60,14 @@ struct Entry {
 
 /// No useful modular info.
 static Entry Everything() { return {1, 0}; }
+
+static Entry CheckedEntry(uint64_t coeff, __int128 base) {
+  if (coeff > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+      base < std::numeric_limits<int64_t>::min() || base > std::numeric_limits<int64_t>::max()) {
+    return Everything();
+  }
+  return {static_cast<int64_t>(coeff), static_cast<int64_t>(base)};
+}
 
 /// Union of two modular sets: values that could come from either set.
 static Entry Union(const Entry& a, const Entry& b) {
@@ -76,8 +78,10 @@ static Entry Union(const Entry& a, const Entry& b) {
     if (a.base == b.base) return a;
     return Everything();
   }
-  int64_t base0 = a.base % coeff;
-  int64_t base1 = b.base % coeff;
+  // Reduce both representatives to the nonnegative interval before taking
+  // their difference. Opposite-signed remainders may differ by over int64.
+  const auto base0 = floormod(a.base, coeff);
+  const auto base1 = floormod(b.base, coeff);
   if (base0 == base1) {
     return {coeff, base0};
   }
@@ -88,17 +92,27 @@ static Entry Union(const Entry& a, const Entry& b) {
 
 /// Intersection of two modular sets using the Chinese Remainder Theorem.
 static Entry Intersect(const Entry& a, const Entry& b) {
+  const __int128 difference = __int128(b.base) - a.base;
+  if (a.is_const() && b.is_const()) return difference == 0 ? a : Everything();
+  if (a.is_const()) return difference % b.coeff == 0 ? a : Everything();
+  if (b.is_const()) return difference % a.coeff == 0 ? b : Everything();
+
   int64_t x, y;
-  int64_t c1 = a.coeff, b1 = a.base, c2 = b.coeff, b2 = b.base;
-  int64_t gcd = ExtendedEuclidean(c1, c2, &x, &y);
-  int64_t v = b2 - b1;
-  if (gcd != 0 && v % gcd == 0) {
-    x = v / gcd * x;
-    int64_t coeff = c1 / gcd * c2;
-    return {coeff, x * c1 + b1};
+  const auto gcd = ExtendedEuclidean(a.coeff, b.coeff, &x, &y);
+  if (difference % gcd != 0) return Everything();
+  const auto reduced_period = b.coeff / gcd;
+  const __int128 period = __int128(a.coeff) * reduced_period;
+  if (period > std::numeric_limits<int64_t>::max()) {
+    // A wrapped period would exclude solutions. The analyzer can represent
+    // the whole integer set when the intersection cannot fit in an Entry.
+    return Everything();
   }
-  // No solution via CRT — conservatively return everything.
-  return Everything();
+  // Normalize the multiplier before applying it to a.coeff. This bounds the
+  // representative below the checked period even for large Bezout products.
+  __int128 multiplier = (difference / gcd * x) % reduced_period;
+  if (multiplier < 0) multiplier += reduced_period;
+  const auto base = multiplier * a.coeff + a.base;
+  return {static_cast<int64_t>(period), static_cast<int64_t>(base)};
 }
 
 // ============================================================================
@@ -170,10 +184,10 @@ class ModularSetAnalyzer::Impl : public ExprFunctor<Entry> {
         MulWouldOverflow(a.base, b.coeff)) {
       return Everything();
     }
-    int64_t pq = a.coeff * b.coeff;
-    int64_t pm = a.coeff * b.base;
-    int64_t qn = a.base * b.coeff;
-    return {ZeroAwareGCD(pq, ZeroAwareGCD(pm, qn)), a.base * b.base};
+    const auto pq = SafeAbs(a.coeff * b.coeff);
+    const auto pm = SafeAbs(a.coeff * b.base);
+    const auto qn = SafeAbs(a.base * b.coeff);
+    return CheckedEntry(std::gcd(pq, std::gcd(pm, qn)), __int128(a.base) * b.base);
   }
 
   Entry VisitExpr_(const FloorDivPtr& op) override {
@@ -220,7 +234,7 @@ class ModularSetAnalyzer::Impl : public ExprFunctor<Entry> {
   Entry VisitExpr_(const BitAndPtr& op) override {
     // x & (2^k - 1) is equivalent to x % 2^k
     auto b = VisitExpr(op->right_);
-    if (b.is_const() && b.base > 0) {
+    if (b.is_const() && b.base > 0 && b.base < std::numeric_limits<int64_t>::max()) {
       int64_t mask = b.base;
       // Check if mask + 1 is a power of 2
       if ((mask & (mask + 1)) == 0) {
@@ -242,7 +256,7 @@ class ModularSetAnalyzer::Impl : public ExprFunctor<Entry> {
       if (MulWouldOverflow(a.coeff, multiplier) || MulWouldOverflow(a.base, multiplier)) {
         return Everything();
       }
-      return {ZeroAwareGCD(0, a.coeff * multiplier), a.base * multiplier};
+      return {a.coeff * multiplier, a.base * multiplier};
     }
     return Everything();
   }
@@ -260,14 +274,45 @@ class ModularSetAnalyzer::Impl : public ExprFunctor<Entry> {
 
   Entry VisitExpr_(const NegPtr& op) override {
     auto a = VisitExpr(op->operand_);
-    return {a.coeff, -a.base};
+    return CheckedEntry(a.coeff, -__int128(a.base));
   }
 
   Entry VisitExpr_(const AbsPtr& /*op*/) override { return Everything(); }
   Entry VisitExpr_(const NotPtr& /*op*/) override { return Everything(); }
   Entry VisitExpr_(const BitNotPtr& /*op*/) override { return Everything(); }
 
-  Entry VisitExpr_(const CastPtr& op) override { return VisitExpr(op->operand_); }
+  Entry VisitExpr_(const CastPtr& op) override {
+    const auto source = GetScalarDtype(op->operand_);
+    const auto target = GetScalarDtype(op);
+    if ((!source.IsInt() && source != DataType::INDEX) || (!target.IsInt() && target != DataType::INDEX)) {
+      return Everything();
+    }
+    const auto source_bits = source == DataType::INDEX ? 64 : source.GetBit();
+    const auto target_bits = target == DataType::INDEX ? 64 : target.GetBit();
+    if (source_bits <= 0 || source_bits > 64 || target_bits <= 0 || target_bits > 64) {
+      return Everything();
+    }
+    const bool source_signed = source.IsSignedInt() || source == DataType::INDEX;
+    const bool target_signed = target.IsSignedInt() || target == DataType::INDEX;
+    const auto entry = VisitExpr(op->operand_);
+    if (target_bits >= source_bits &&
+        (source_signed == target_signed || (target_signed && target_bits > source_bits))) {
+      return entry;
+    }
+    // A narrowing or sign-changing integer cast can change the value by a
+    // multiple of its destination modulus. Keep only the common congruence.
+    const __int128 modulus = __int128{1} << target_bits;
+    if (entry.is_const()) {
+      __int128 value = entry.base % modulus;
+      if (value < 0) value += modulus;
+      if (target_signed && value >= modulus / 2) value -= modulus;
+      return CheckedEntry(0, value);
+    }
+    const auto coeff = static_cast<uint64_t>(entry.coeff);
+    const auto low_bit = coeff & (uint64_t{0} - coeff);
+    return CheckedEntry(target_bits == 64 ? low_bit : std::gcd(coeff, static_cast<uint64_t>(modulus)),
+                        entry.base);
+  }
 
  private:
   Analyzer* parent_;
@@ -277,26 +322,22 @@ class ModularSetAnalyzer::Impl : public ExprFunctor<Entry> {
   Entry FloorDivByConst(const ExprPtr& lhs, int64_t val) {
     Entry a = VisitExpr(lhs);
     INTERNAL_CHECK_SPAN(val != 0, lhs->span_) << "Internal error: division by zero in FloorDivByConst";
-    if (a.coeff % val == 0) {
-      if (a.base == 0) {
-        return {std::abs(a.coeff / val), 0};
-      }
-      if (a.base > 0 && val > 0) {
-        return {a.coeff / val, a.base / val};
-      }
+    if ((a.base == std::numeric_limits<int64_t>::min() && val == -1) || a.coeff % val != 0) {
+      return Everything();
     }
-    return Everything();
+    return {std::abs(a.coeff / val), floordiv(a.base, val)};
   }
 
   /// Floor mod by a known constant.
   Entry FloorModByConst(const ExprPtr& lhs, int64_t val) {
     Entry a = VisitExpr(lhs);
     INTERNAL_CHECK_SPAN(val != 0, lhs->span_) << "Internal error: modulo by zero in FloorModByConst";
-    int64_t coeff = ZeroAwareGCD(a.coeff, val);
-    if (a.base >= 0) {
-      return {coeff, a.base % coeff};
+    if (a.is_const()) {
+      // The mathematical remainder for -1 is zero even at INT64_MIN.
+      return {0, val == -1 ? 0 : floormod(a.base, val)};
     }
-    return Everything();
+    const uint64_t coeff = std::gcd(static_cast<uint64_t>(a.coeff), SafeAbs(val));
+    return CheckedEntry(coeff, a.base);
   }
 
   /// Update a variable by intersecting with a new entry. Returns recovery function.
@@ -325,7 +366,8 @@ std::function<void()> ModularSetAnalyzer::Impl::EnterConstraint(const ExprPtr& c
       auto var = As<Var>(fmod->left_);
       auto coeff_ci = As<ConstInt>(fmod->right_);
       auto base_ci = As<ConstInt>(eq->right_);
-      if (var && coeff_ci && base_ci) {
+      if (var && coeff_ci && base_ci && coeff_ci->value_ > 0 && base_ci->value_ >= 0 &&
+          base_ci->value_ < coeff_ci->value_) {
         return UpdateByIntersect(var.get(), {coeff_ci->value_, base_ci->value_});
       }
     }

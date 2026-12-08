@@ -176,6 +176,17 @@ def _assemble(mlir, tmp_path, expected_error=None):
     return output.read_text()
 
 
+def test_typed_fifo_epilogue_preserves_tile_emission_with_buffer_selection():
+    program = _program(relu="normal_relu")
+    _, reference = _generate(program)
+    lowered, candidate = _generate(program, buffer_ir=True)
+    for endpoint in ("producer", "consumer"):
+        assert lowered.get_function(endpoint).ir_stage == ir.FunctionIRStage.Functional
+    assert candidate == reference
+    assert candidate.count("#pto.acc_push_epilogue<") == 2
+    assert "relu = normal_relu" in candidate
+
+
 @pytest.mark.parametrize("quant", QUANT_DTYPES)
 @pytest.mark.parametrize("relu", ["no_relu", "normal_relu"])
 @pytest.mark.ptoas_compile

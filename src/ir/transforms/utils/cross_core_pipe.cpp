@@ -15,20 +15,31 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/buffer_elementwise_recipes.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
+#include "pypto/backend/common/buffer_view_semantics.h"
 #include "pypto/core/dtype.h"
+#include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/acc_push_epilogue.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
@@ -38,6 +49,8 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/core_side_ops.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -46,6 +59,104 @@
 namespace pypto {
 namespace ir {
 namespace cross_core_pipe {
+
+bool IsPeerReserveDescriptor(const BufferTypePtr& type) {
+  return type && type->shape_.size() == 1 && type->valid_shape_ == type->shape_ &&
+         type->dtype_ == DataType::UINT8 &&
+         (type->memory_space_ == MemorySpace::Vec || type->memory_space_ == MemorySpace::Mat) &&
+         type->blayout_ == TileLayout::row_major && type->slayout_ == TileLayout::none_box &&
+         type->fractal_ == 1 && type->pad_ == PadValue::null && type->compact_ == CompactMode::null;
+}
+
+BufferTypePtr MakePeerReserveDescriptor(int64_t bytes, MemorySpace space) {
+  return std::make_shared<BufferType>(std::vector<int64_t>{bytes}, DataType::UINT8, space,
+                                      std::vector<int64_t>{bytes}, TileLayout::row_major,
+                                      TileLayout::none_box, 1);
+}
+
+bool IsPeerPipeSetup(const CallPtr& call) {
+  return op_predicates::IsInitializePipe(call) || IsOp(call, "system.reserve_buffer") ||
+         IsOp(call, "system.import_peer_buffer") || IsOp(call, "buffer.peer_reserve") ||
+         IsOp(call, "buffer.peer_reserve_addr");
+}
+
+bool IsHardMixedSyncAll(const CallPtr& call) {
+  return IsOp(call, "system.syncall") && call->args_.empty() && call->attrs_.empty() &&
+         std::all_of(
+             call->kwargs_.begin(), call->kwargs_.end(),
+             [](const auto& option) { return option.first == "mode" || option.first == "core_type"; }) &&
+         call->GetKwarg<std::string>("mode", "hard") == "hard" &&
+         call->GetKwarg<std::string>("core_type", "mix") == "mix";
+}
+
+bool IsFFTSWorkspace(const TensorTypePtr& tensor) {
+  constexpr int64_t kMinFFTSWorkspaceElements = 256;
+  if (!tensor || tensor->dtype_ != DataType::INT64 || tensor->shape_.size() != 1 || tensor->tensor_view_) {
+    return false;
+  }
+  const auto extent = As<ConstInt>(tensor->shape_.front());
+  return extent && extent->value_ >= kMinFFTSWorkspaceElements;
+}
+
+bool IsAuthoredGMProtocolCall(const CallPtr& call) {
+  if (!call || !call->attrs_.empty()) {
+    return false;
+  }
+  if (IsOp(call, "system.set_ffts")) {
+    return call->args_.size() == 1 && call->kwargs_.empty() && As<Var>(call->args_.front()) &&
+           IsFFTSWorkspace(As<TensorType>(call->args_.front()->GetType()));
+  }
+  if (IsOp(call, "system.cacheinvalid") || IsOp(call, "system.fence")) {
+    return call->args_.empty() && call->kwargs_.empty();
+  }
+  const bool set = IsOp(call, "system.sync_set");
+  if ((!set && !IsOp(call, "system.sync_wait")) || call->args_.size() > 1) {
+    return false;
+  }
+  // Inlining can turn an authored compile-time constant into an INDEX
+  // operand. Keep the native spelling and qualify its value at either cut.
+  const auto operand = call->args_.empty() ? nullptr : As<ConstInt>(call->args_.front());
+  if (!call->args_.empty() &&
+      (!operand || GetScalarDtype(operand) != DataType::INDEX || call->HasKwarg("event_id"))) {
+    return false;
+  }
+  const int64_t event_id = operand ? operand->value_ : call->GetKwarg<int>("event_id", -1);
+  const auto pipe = call->GetKwarg<int>("pipe", -1);
+  const auto core = call->GetKwarg<std::string>("core_type", "");
+  const auto mode = call->GetKwarg<int>("ffts_mode", 0);
+  return event_id >= 0 && event_id <= 13 && pipe >= static_cast<int>(PipeType::MTE1) &&
+         pipe <= static_cast<int>(PipeType::ALL) && (core.empty() || core == "aic" || core == "aiv") &&
+         mode >= 0 && mode <= 2 &&
+         std::all_of(call->kwargs_.begin(), call->kwargs_.end(), [set](const auto& option) {
+           return option.first == "pipe" || option.first == "event_id" || option.first == "core_type" ||
+                  (set && option.first == "ffts_mode");
+         });
+}
+
+bool IsBufferPeerTransport(const CallPtr& call) {
+  return IsOp(call, "buffer.peer_push") || IsOp(call, "buffer.peer_pop") || IsOp(call, "buffer.peer_free");
+}
+
+std::pair<ReturnStmtPtr, ReturnStmtPtr> TerminalPeerLaneReturns(const FunctionPtr& function) {
+  if (function->func_type_ != FunctionType::AIV || !function->GetAttr<bool>(kAttrDualAivDispatch)) {
+    return {};
+  }
+  const auto statements = transform_utils::FlattenToStmts(function->body_);
+  const auto branch = statements.empty() ? nullptr : As<IfStmt>(statements.back());
+  if (!branch || !branch->HasElse() || !branch->return_vars_.empty()) {
+    return {};
+  }
+  const auto tail_return = [](const StmtPtr& arm) -> ReturnStmtPtr {
+    const auto body = transform_utils::FlattenToStmts(arm);
+    return body.empty() ? nullptr : As<ReturnStmt>(body.back());
+  };
+  const auto then_return = tail_return(branch->then_body_->stmts_);
+  const auto else_return = tail_return(branch->else_body_->stmts_);
+  if (!then_return || !else_return || then_return->value_ != else_return->value_) {
+    return {};
+  }
+  return {then_return, else_return};
+}
 
 namespace {
 
@@ -64,64 +175,502 @@ class PipeInitializerCollector : public IRVisitor {
   }
 };
 
-struct ConsumerFifo {
-  std::vector<const Var*> pops;
-  size_t next_free = 0;
+struct ConsumerFifoResult {
+  std::map<int, size_t> peak_depth;
+  size_t first_transport;
+  bool unsupported_control = false;
 };
 
-// Inspect the finalized FIFO schedule, not merely the number of live values:
-// the emitted tfree has no tile operand and releases the oldest slot. Nested
-// scopes must preserve their incoming FIFO ownership; otherwise reject the
-// unsupported schedule rather than silently releasing an enclosing tile.
-// Checkpoint/rewind avoids copying live queues at each nesting level: O(N).
-int RequiredConsumerDepth(const std::vector<StmtPtr>& stmts, core_affinity::CoreSide side,
-                          ConsumerFifo& fifo) {
-  int peak = static_cast<int>(fifo.pops.size() - fifo.next_free);
-  auto visit_body = [&](const StmtPtr& body) {
-    const size_t entry_tail = fifo.pops.size();
-    const size_t entry_head = fifo.next_free;
-    const int body_peak = RequiredConsumerDepth(FlattenBody(body), side, fifo);
-    const bool unchanged = fifo.next_free == entry_head && fifo.pops.size() == entry_tail;
-    const bool empty_on_both_sides = entry_head == entry_tail && fifo.next_free == fifo.pops.size();
-    CHECK_SPAN(unchanged || empty_on_both_sides, body->span_)
-        << "Automatic cross-core pipe does not support FIFO ownership escaping a control-flow body; "
-           "place/consume and release each gathered tile within its scope.";
-    fifo.pops.resize(entry_tail);
-    fifo.next_free = entry_head;
-    peak = std::max(peak, body_peak);
+bool IsPeerTransport(const CallPtr& call) {
+  return op_predicates::IsTPush(call) || op_predicates::IsTPop(call) || op_predicates::IsTFree(call);
+}
+
+int IncomingDirection(core_affinity::CoreSide side) {
+  return side == core_affinity::CoreSide::AIC ? core_affinity::kDirMaskV2C : core_affinity::kDirMaskC2V;
+}
+
+struct ReserveDeclaration {
+  VarPtr storage;
+  CallPtr call;
+};
+using ReserveDeclarations = std::unordered_map<const Var*, ReserveDeclaration>;
+
+void RecordReserve(const StmtPtr& stmt, const CallPtr& call, ReserveDeclarations& reserves) {
+  const auto assign = As<AssignStmt>(stmt);
+  if (!assign) {
+    return;
+  }
+  if (IsOp(call, "system.reserve_buffer") || IsOp(call, "buffer.peer_reserve")) {
+    reserves.emplace(assign->var_.get(), ReserveDeclaration{assign->var_, call});
+  } else if (IsOp(call, "buffer.peer_reserve_addr") && call->args_.size() == 1) {
+    const auto reserve = AsVarLike(call->args_[0]);
+    const auto source = reserves.find(reserve.get());
+    if (source != reserves.end() && IsOp(source->second.call, "buffer.peer_reserve")) {
+      const auto declaration = source->second;
+      reserves.emplace(assign->var_.get(), declaration);
+    }
+  }
+}
+
+// Tile TPOP on A2/A3 issues TLOAD on MTE2, with the local slot offset based
+// on SLOT_SIZE even when its payload is shorter (TPush.hpp: Consumer::pop).
+// The incoming operand names a local reserve. A scalar address or imported
+// outbound address does not establish the identity and extent of that reserve.
+std::optional<ConsumerReceiveStorage> BindConsumerStorage(const CallPtr& setup, core_affinity::CoreSide side,
+                                                          const ReserveDeclarations& reserves) {
+  const int mask = setup->GetKwarg<int>("dir_mask", 0);
+  const int both = core_affinity::kDirMaskV2C | core_affinity::kDirMaskC2V;
+  const int slots = setup->GetKwarg<int>("slot_num", GetPtoasImplicitSlotNum(mask));
+  const int local = setup->GetKwarg<int>("local_slot_num", slots);
+  const int64_t stride = setup->GetKwarg<int>("slot_size", 0);
+  if (!(mask & IncomingDirection(side)) || (mask & ~both) || local <= 0 || local > slots || stride <= 0 ||
+      setup->args_.size() != 2) {
+    return std::nullopt;
+  }
+  const bool cube = side == core_affinity::CoreSide::AIC;
+  const auto reserve = AsVarLike(setup->args_[cube ? 1 : 0]);
+  const auto declaration = reserves.find(reserve.get());
+  if (declaration == reserves.end()) {
+    return std::nullopt;
+  }
+  const int64_t size = declaration->second.call->GetKwarg<int>("size", 0);
+  // All operands are widened from i32. The depth-stride product and the
+  // reserve's placed end therefore fit i64 before performing the arithmetic.
+  if (size < local * stride) {
+    return std::nullopt;
+  }
+  const int64_t base = declaration->second.call->GetKwarg<int>("base", kAutoBufferBase);
+  const auto space = cube ? MemorySpace::Mat : MemorySpace::Vec;
+  if (const auto type = As<BufferType>(declaration->second.storage->GetType());
+      type && (type->memory_space_ != space || declaration->second.storage == reserve)) {
+    return std::nullopt;
+  }
+  return ConsumerReceiveStorage{declaration->second.storage,
+                                space,
+                                PipeType::MTE2,
+                                local,
+                                stride,
+                                size,
+                                base >= 0 ? std::optional{base} : std::nullopt};
+}
+
+// Each nested body closes its own borrows without popping an inherited queue
+// entry. Thus it restores the incoming state even for skipped or repeated visits.
+// Independent pipe IDs have independent slots and can release in either order.
+class ConsumerFifo {
+ public:
+  using TransportCuts = std::vector<std::pair<StmtPtr, int>>;
+
+  ConsumerFifo(core_affinity::CoreSide side, bool established_pipe_ids, TransportCuts* cuts = nullptr)
+      : pop_(core_side_ops::TPopOp(side)),
+        free_(core_side_ops::TFreeOp(side)),
+        established_pipe_ids_(established_pipe_ids),
+        cuts_(cuts) {}
+
+  ConsumerFifoResult Run(const std::vector<StmtPtr>& stmts) {
+    result_.first_transport = stmts.size();
+    for (root_index_ = 0; root_index_ < stmts.size(); ++root_index_) Read(stmts[root_index_], 0, false);
+    CHECK(active_.empty()) << "Cross-core FIFO requires a logical tfree for every tpop";
+    return std::move(result_);
+  }
+
+ private:
+  struct Borrow {
+    int id;
+    size_t scope;
   };
-  for (const auto& stmt : stmts) {
-    auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt);
-    auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt);
-    auto call = assign ? std::dynamic_pointer_cast<const Call>(assign->value_)
-                       : (eval ? std::dynamic_pointer_cast<const Call>(eval->expr_) : nullptr);
-    if (call && call->op_) {
-      if (call->op_->name_ == core_side_ops::TPopOp(side)) {
-        INTERNAL_CHECK_SPAN(assign, stmt->span_) << "Internal error: tpop must bind a tile";
-        fifo.pops.push_back(assign->var_.get());
-        peak = std::max(peak, static_cast<int>(fifo.pops.size() - fifo.next_free));
-      } else if (call->op_->name_ == core_side_ops::TFreeOp(side)) {
-        auto tile = call->args_.empty() ? nullptr : AsVarLike(call->args_[0]);
-        CHECK_SPAN(tile && fifo.next_free < fifo.pops.size() && fifo.pops[fifo.next_free] == tile.get(),
+
+  void Scope(const StmtPtr& body, size_t scope, bool parallel) {
+    const auto entry = active_.size();
+    Read(body, scope + 1, parallel);
+    CHECK_SPAN(active_.size() == entry, body->span_)
+        << "Cross-core FIFO cannot prove ownership escaping a control-flow body; "
+           "place/consume and release each gathered tile within its scope.";
+  }
+
+  void Read(const StmtPtr& stmt, size_t scope, bool parallel) {
+    if (const auto call = transform_utils::GetCallFromStmt(stmt)) {
+      if (IsPeerTransport(call)) {
+        result_.first_transport = std::min(result_.first_transport, root_index_);
+        result_.unsupported_control |= parallel;
+        if (cuts_ && !op_predicates::IsTFree(call)) cuts_->emplace_back(stmt, call->GetKwarg<int>("id", 0));
+      }
+      if (op_predicates::IsTPop(call)) {
+        const auto assign = As<AssignStmt>(stmt);
+        CHECK_SPAN(assign && (IsOp(call, pop_) || IsOp(call, "buffer.peer_pop")), stmt->span_)
+            << "Cross-core FIFO requires a tpop result on its consumer core";
+        const int id = established_pipe_ids_ ? call->GetKwarg<int>("id", 0) : 0;
+        CHECK_SPAN(active_.emplace(assign->var_.get(), Borrow{id, scope}).second, stmt->span_)
+            << "Cross-core FIFO has a repeated outstanding tpop result";
+        auto& queue = queues_[id];
+        queue.push_back(assign->var_.get());
+        auto& peak = result_.peak_depth[id];
+        peak = std::max(peak, queue.size());
+      } else if (op_predicates::IsTFree(call)) {
+        const auto tile = call->args_.empty() ? nullptr : AsVarLike(call->args_[0]);
+        const auto borrow = active_.find(tile.get());
+        CHECK_SPAN((IsOp(call, free_) || IsOp(call, "buffer.peer_free")) && borrow != active_.end() &&
+                       borrow->second.scope == scope,
                    stmt->span_)
-            << "Automatic cross-core pipe requires FIFO release order; a retained earlier tile "
+            << "Cross-core FIFO cannot match tfree with an outstanding tpop in the same scope";
+        const int id = borrow->second.id;
+        auto& queue = queues_.at(id);
+        CHECK_SPAN(
+            (!established_pipe_ids_ || call->GetKwarg<int>("id", id) == id) && queue.front() == tile.get(),
+            stmt->span_)
+            << "Cross-core pipe requires FIFO release order within each pipe; a retained earlier tile "
                "must be consumed before a later gathered tile is released.";
-        ++fifo.next_free;
+        queue.pop_front();
+        if (cuts_) cuts_->emplace_back(stmt, id);
+        active_.erase(borrow);
       }
     }
-    if (auto loop = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      visit_body(loop->body_->stmts_);
-    } else if (auto loop = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      visit_body(loop->body_->stmts_);
-    } else if (auto branch = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      visit_body(branch->then_body_->stmts_);
-      if (branch->HasElse()) {
-        visit_body(branch->else_body_->stmts_);
+    if (const auto seq = As<SeqStmts>(stmt)) {
+      for (const auto& child : seq->stmts_) Read(child, scope, parallel);
+    } else if (const auto loop = As<ForStmt>(stmt)) {
+      Scope(loop->body_->stmts_, scope,
+            parallel || loop->kind_ == ForKind::Parallel || loop->kind_ == ForKind::Pipeline);
+    } else if (const auto loop = As<WhileStmt>(stmt)) {
+      Scope(loop->body_->stmts_, scope, parallel);
+    } else if (const auto branch = As<IfStmt>(stmt)) {
+      Scope(branch->then_body_->stmts_, scope, parallel);
+      if (branch->HasElse()) Scope(branch->else_body_->stmts_, scope, parallel);
+    } else if (const auto region = As<ScopeStmt>(stmt)) {
+      Scope(region->body_, scope, true);
+    } else if (const auto region = As<SimtScopeStmt>(stmt)) {
+      Scope(region->body_, scope, true);
+    } else if (As<BreakStmt>(stmt) || As<ContinueStmt>(stmt) || As<InlineStmt>(stmt) ||
+               As<SimtLaunchStmt>(stmt) || (As<ReturnStmt>(stmt) && !active_.empty())) {
+      result_.unsupported_control = true;
+    }
+  }
+
+  std::string pop_;
+  std::string free_;
+  bool established_pipe_ids_;
+  TransportCuts* cuts_;
+  std::unordered_map<const Var*, Borrow> active_;
+  std::unordered_map<int, std::deque<const Var*>> queues_;
+  ConsumerFifoResult result_;
+  size_t root_index_ = 0;
+};
+
+size_t AutomaticConsumerDepth(const std::vector<StmtPtr>& stmts, core_affinity::CoreSide side) {
+  // Automatic setup constructs just one pipe. Size the original aggregate
+  // queue without interpreting handwritten operation IDs as independent pools.
+  const auto fifo = ConsumerFifo(side, false).Run(stmts);
+  return fifo.peak_depth.empty() ? 0 : fifo.peak_depth.at(0);
+}
+
+class PeerCutVerifier : public IRVisitor {
+ public:
+  explicit PeerCutVerifier(const std::unordered_set<const Call*>& initializers)
+      : initializers_(initializers) {}
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    const auto call = transform_utils::GetCallFromStmt(stmt);
+    expected_ = call.get();
+    IRVisitor::VisitStmt(stmt);
+  }
+
+  void VisitExpr(const ExprPtr& expr) override {
+    const auto call = As<Call>(expr);
+    const bool at_cut = expected_ == expr.get();
+    if (at_cut) expected_ = nullptr;
+    CHECK(!call || !As<GlobalVar>(call->op_)) << "Outlined calls do not establish local peer FIFO order";
+    const bool initializes = op_predicates::IsInitializePipe(call);
+    if (IsPeerTransport(call) || initializes) {
+      // Unrolling can share an immutable TPOP expression across assignments.
+      // ConsumerFifo counts every statement occurrence and matches each borrow
+      // using that assignment's result, even when the right-hand side is shared.
+      CHECK_SPAN(at_cut, call->span_) << "Peer FIFO requires a peer operation at a statement cut";
+      if (initializes) {
+        const bool first = seen_initializers_.insert(call.get()).second;
+        CHECK_SPAN(first && initializers_.count(call.get()), call->span_)
+            << "Peer FIFO requires initializers that dominate all transport cuts";
+      }
+    }
+    if (seen_values_.insert(expr.get()).second) IRVisitor::VisitExpr(expr);
+  }
+
+ protected:
+  void VisitVarLike_(const VarPtr&) override {}
+
+ private:
+  const std::unordered_set<const Call*>& initializers_;
+  const Call* expected_ = nullptr;
+  std::unordered_set<const Call*> seen_initializers_;
+  std::unordered_set<const Expr*> seen_values_;
+};
+
+std::optional<Span> FindOverwrittenConsumer(const std::vector<StmtPtr>& stmts, size_t begin, int id,
+                                            const ConsumerReceiveStorage& storage) {
+  std::vector<std::pair<const Var*, int64_t>> prior_slots;
+  std::unordered_set<const Var*> overwritten;
+  std::unordered_map<const Var*, const Var*> aliases;
+  size_t slot = 0;
+  for (size_t i = begin; i < stmts.size(); ++i) {
+    const auto& stmt = stmts[i];
+    const auto call = transform_utils::GetCallFromStmt(stmt);
+    const auto assign = As<AssignStmt>(stmt);
+    // Only an unconditional read with a proven overwritten source is an
+    // error here. Branch, loop and unknown-footprint liveness remain outside
+    // this witness. TFREE does not change the physical receive cursor.
+    if (!assign && !As<EvalStmt>(stmt)) {
+      break;
+    }
+    if (op_predicates::IsTPop(call) && call->GetKwarg<int>("id", 0) == id) {
+      if (!assign) {
+        return std::nullopt;
+      }
+      const auto tile = backend::DescribePeerTransferBuffer(As<TileType>(assign->var_->GetType()));
+      const auto type = tile ? tile->descriptor : nullptr;
+      const bool full_vec = type && type->memory_space_ == MemorySpace::Vec &&
+                            type->dtype_ == DataType::FP32 && type->pad_ == PadValue::null &&
+                            type->valid_shape_ == type->shape_;
+      const auto elements = full_vec && call->GetKwarg<int>("split", 0) == kSplitNone &&
+                                    tile->capacity_bytes <= storage.slot_bytes
+                                ? tile->capacity_bytes / 4
+                                : 0;
+      const auto current = std::pair{assign->var_.get(), elements};
+      if (slot < prior_slots.size()) {
+        const auto& [earlier, earlier_elements] = prior_slots[slot];
+        if (earlier_elements > 0 && earlier_elements <= elements) {
+          overwritten.insert(earlier);
+        }
+        prior_slots[slot] = current;
+      } else {
+        prior_slots.push_back(current);
+      }
+      slot = (slot + 1) % storage.local_slots;
+      continue;
+    }
+    if (assign) {
+      if (const auto source = AsVarLike(assign->value_)) {
+        const auto original = aliases.find(source.get());
+        aliases.emplace(assign->var_.get(), original == aliases.end() ? source.get() : original->second);
+      }
+    }
+    if (overwritten.empty()) {
+      continue;
+    }
+    const auto* op = call ? LookupOpEntry(call->op_) : nullptr;
+    const bool reads_data =
+        op && !op_predicates::IsTFree(call) &&
+        (op->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional ||
+         IsOp(call, "tile.store"));
+    if (!reads_data) {
+      continue;
+    }
+    for (size_t arg = 0; arg < call->args_.size(); ++arg) {
+      const auto value = AsVarLike(call->args_[arg]);
+      const auto original = aliases.find(value.get());
+      const auto* root = original == aliases.end() ? value.get() : original->second;
+      const bool reads_arg = ArgEffectReads(op->GetArgEffect(arg, call->kwargs_));
+      const bool expired = overwritten.count(root) != 0;
+      if (expired && reads_arg) {
+        return stmt->span_;
       }
     }
   }
-  return peak;
+  return std::nullopt;
 }
+
+struct C2VReceiveSite {
+  const Stmt* stmt;
+  int pipe_id;
+  const Stmt* loop;
+  bool unconditional;
+  bool may_write;
+  std::optional<uint64_t> tile_bytes;
+};
+
+// A no-split Vec TPOP with zero valid rows passes nBurst=0 to TLOAD.
+// Restrict the proof to this identified no-data case; a zero column alone
+// is a separate native width/padding case. Both still advance the FIFO.
+bool EmptyReceive(const BufferTypePtr& type) {
+  return type->memory_space_ == MemorySpace::Vec && type->valid_shape_.front() == 0;
+}
+
+class C2VReceiveSites : public IRVisitor {
+ public:
+  void VisitStmt(const StmtPtr& stmt) override {
+    const auto call = transform_utils::GetCallFromStmt(stmt);
+    if (IsOp(call, "system.aiv_initialize_pipe")) {
+      RecordRing(call);
+    } else if (IsOp(call, "tile.tpop_from_aic") || IsOp(call, "buffer.peer_pop")) {
+      RecordPop(stmt, call);
+    } else if (IsOp(call, "system.wait_flag")) {
+      has_explicit_wait = true;
+    } else if (loop_ && (As<BreakStmt>(stmt) || As<ContinueStmt>(stmt) || As<ReturnStmt>(stmt))) {
+      early_exit_loops.insert(loop_);
+    } else {
+      RecordReserve(stmt, call, reserve_declarations);
+    }
+    IRVisitor::VisitStmt(stmt);
+  }
+
+  // Only statement cuts affect transport. Skip the scalar expression DAG.
+  void VisitExpr(const ExprPtr&) override {}
+
+  std::vector<C2VReceiveSite> sites;
+  std::map<int, std::optional<ConsumerReceiveStorage>> rings;
+  std::unordered_set<const Stmt*> early_exit_loops;
+  bool has_explicit_wait = false;
+
+ protected:
+  void VisitStmt_(const ForStmtPtr& loop) override { VisitLoop(loop, loop->body_); }
+  void VisitStmt_(const WhileStmtPtr& loop) override { VisitLoop(loop, loop->body_); }
+  void VisitStmt_(const IfStmtPtr& branch) override {
+    const bool unconditional = unconditional_;
+    unconditional_ = false;
+    IRVisitor::VisitStmt_(branch);
+    unconditional_ = unconditional;
+  }
+
+ private:
+  void VisitLoop(const StmtPtr& loop, const ControlFlowBodyPtr& body) {
+    const auto enclosing = loop_;
+    const bool unconditional = unconditional_;
+    if (!enclosing) {
+      loop_ = loop.get();
+    }
+    unconditional_ = !enclosing;
+    VisitControlFlowBody(body);
+    loop_ = enclosing;
+    unconditional_ = unconditional;
+  }
+
+  void RecordRing(const CallPtr& call) {
+    constexpr auto side = core_affinity::CoreSide::AIV;
+    if (!(call->GetKwarg<int>("dir_mask", 0) & IncomingDirection(side))) {
+      return;
+    }
+    const int id = call->GetKwarg<int>("id", 0);
+    const auto [entry, unique] = rings.emplace(id, BindConsumerStorage(call, side, reserve_declarations));
+    if (!unique) {
+      entry->second.reset();
+    }
+  }
+
+  void RecordPop(const StmtPtr& stmt, const CallPtr& call) {
+    const auto assign = As<AssignStmt>(stmt);
+    if (IsOp(call, "buffer.peer_pop") && assign && call->args_.size() == 2) {
+      const auto type = As<BufferType>(assign->var_->GetType());
+      const auto valid = As<MakeTuple>(call->args_[1]);
+      const auto rows = valid && valid->elements_.size() == 2 ? As<ConstInt>(valid->elements_[0]) : nullptr;
+      sites.push_back({stmt.get(), call->GetKwarg<int>("id", 0), loop_, unconditional_,
+                       !rows || rows->value_ != 0, backend::PhysicalBufferBytes(type)});
+      return;
+    }
+    const auto tile = assign ? As<TileType>(assign->var_->GetType()) : nullptr;
+    if (!tile || tile->memory_space_ != MemorySpace::Vec) {
+      return;
+    }
+    if (const auto buffer = backend::DescribePeerTransferBuffer(tile);
+        buffer && call->GetKwarg<int>("split", kSplitNone) == kSplitNone) {
+      const bool empty = EmptyReceive(buffer->descriptor);
+      sites.push_back({stmt.get(), call->GetKwarg<int>("id", 0), loop_, unconditional_, !empty,
+                       static_cast<uint64_t>(buffer->capacity_bytes)});
+      return;
+    }
+    // Delegated variants outside the native transport contract retain their
+    // conservative fence when placement or payload geometry is unknown.
+    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+    const bool empty = std::any_of(view.valid_shape.begin(), view.valid_shape.end(),
+                                   [](const ExprPtr& dim) { return TryGetNonNegativeConstInt(dim) == 0; });
+    sites.push_back({stmt.get(), call->GetKwarg<int>("id", 0), loop_, unconditional_, !empty,
+                     utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec, nullptr)});
+  }
+
+  ReserveDeclarations reserve_declarations;
+  const Stmt* loop_ = nullptr;
+  bool unconditional_ = false;
+};
+
+bool MayAliasOtherRings(const C2VReceiveSites& receives) {
+  std::map<int64_t, int64_t> address_ranges;
+  std::unordered_set<const Var*> seen_reserves;
+  for (const auto& site : receives.sites) {
+    const auto entry = receives.rings.find(site.pipe_id);
+    if (entry == receives.rings.end() || !entry->second || !entry->second->placed_base) {
+      return true;
+    }
+    const auto& ring = *entry->second;
+    const auto base = *ring.placed_base;
+    if (site.may_write && (!site.tile_bytes || *site.tile_bytes > static_cast<uint64_t>(ring.slot_bytes))) {
+      return true;
+    }
+    if (seen_reserves.insert(ring.reserve.get()).second &&
+        !address_ranges.emplace(base, base + ring.reserve_bytes).second) {
+      return true;
+    }
+  }
+  int64_t end = 0;
+  for (const auto& [base, next_end] : address_ranges) {
+    if (base < end) {
+      return true;
+    }
+    end = next_end;
+  }
+  return false;
+}
+
+struct LocalSlotHistory {
+  int distinct_sites = 0;
+  int first_pipe = 0;
+  int safe_depth = 1;
+  int preceding = 0;
+  const Stmt* uniform_loop = nullptr;
+  size_t period = 0;
+
+  void Include(const C2VReceiveSite& site, int local_slots) {
+    if (!site.may_write) {
+      return;
+    }
+    if (distinct_sites == 0) {
+      first_pipe = site.pipe_id;
+      safe_depth = local_slots;
+      uniform_loop = site.loop;
+    }
+    if (!site.unconditional || site.loop != uniform_loop) {
+      uniform_loop = nullptr;
+    }
+    // Different pipe counters sharing a reserve can start at the same byte.
+    if (site.pipe_id != first_pipe) {
+      safe_depth = 1;
+    }
+    distinct_sites = std::min(2, distinct_sites + 1);
+  }
+
+  void ObservePeriod(const C2VReceiveSite& site) {
+    if (uniform_loop && site.loop == uniform_loop) {
+      if (site.unconditional) {
+        ++period;
+      } else {
+        uniform_loop = nullptr;
+      }
+    }
+  }
+
+  bool NeedsFence(const C2VReceiveSite& site, const std::unordered_set<const Stmt*>& early_exits) const {
+    // In an exact repeated sequence, a slot revisited after local_slots
+    // receives belongs to the original static site iff that distance is an
+    // integer multiple of the sequence's period.
+    const bool stock_covers_period = uniform_loop && period != 0 && !early_exits.count(uniform_loop) &&
+                                     static_cast<size_t>(safe_depth) % period == 0;
+    return site.may_write && distinct_sites > 1 && !stock_covers_period &&
+           (site.loop || preceding >= safe_depth);
+  }
+
+  void Advance(const C2VReceiveSite& site) {
+    if (site.loop) {
+      preceding = safe_depth;
+    } else if (preceding < safe_depth) {
+      ++preceding;
+    }
+  }
+};
 
 }  // namespace
 
@@ -441,6 +990,398 @@ std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer) {
   return ReceiveRing{AsVarLike(initializer->args_[vector ? 0 : 1]).get(), id, depth, bytes};
 }
 
+namespace {
+
+PeerPipeBinding BindNativePipe(const CallPtr& call, core_affinity::CoreSide side,
+                               const std::optional<ConsumerReceiveStorage>& receive) {
+  const int mask = call->GetKwarg<int>("dir_mask", 0);
+  const int depth = call->GetKwarg<int>("slot_num", GetPtoasImplicitSlotNum(mask));
+  const int64_t stride = call->GetKwarg<int>("slot_size", 0);
+  CHECK(mask >= 1 && mask <= 3 && call->args_.size() == 2 && depth > 0 && stride > 0)
+      << "Unqualified tile FIFO direction or ring geometry";
+  CHECK(!call->HasKwarg("c2v_dtype") && !call->HasKwarg("acc_push_epilogue") &&
+        !call->GetKwarg<bool>("pre_relu", false))
+      << "Peer FIFO requires ordinary A2/A3 tile transport";
+  // The pinned TPipe computes its bidirectional GM partition in int and
+  // computes its tile-offset products before widening to a GM address.
+  CHECK(stride * depth <= std::numeric_limits<int32_t>::max())
+      << "Peer FIFO ring exceeds native offset range";
+  CHECK(!(mask & IncomingDirection(side)) || receive)
+      << "Peer FIFO receive ring has no local storage binding";
+  return {call, mask, depth, stride, receive};
+}
+
+PeerTransportSite BindNativeSite(const StmtPtr& stmt, int id, core_affinity::CoreSide side,
+                                 const PeerPipeBinding& pipe) {
+  const auto call = transform_utils::GetCallFromStmt(stmt);
+  const bool push = op_predicates::IsTPush(call);
+  const bool pop = op_predicates::IsTPop(call);
+  const bool buffer_stage = IsBufferPeerTransport(call);
+  CHECK(!push || buffer_stage || IsOp(call, core_side_ops::TPushOp(side)))
+      << "Peer push belongs to the other core";
+  // Buffer lowering forwards the options unchanged. Qualify them against the
+  // receiving operation so admission and standalone effect analysis agree.
+  const char* buffer_op = push ? "buffer.peer_push" : (pop ? "buffer.peer_pop" : "buffer.peer_free");
+  ValidateKwargs(call->kwargs_, OpRegistry::GetInstance().GetOp(buffer_op)->GetAttrs(), buffer_op);
+  CHECK(call->GetKwarg<int>("split", push ? -1 : kSplitNone) == kSplitNone)
+      << "Peer FIFO requires no-split tile transfer";
+  const bool cube = side == core_affinity::CoreSide::AIC;
+  const int direction = (push == cube) ? core_affinity::kDirMaskC2V : core_affinity::kDirMaskV2C;
+  CHECK(pipe.direction_mask & direction) << "Peer FIFO transport direction is disabled on its initializer";
+  const size_t arguments = buffer_stage ? (pop || push ? 2 : 1) : (pop ? 0 : 1);
+  CHECK(call->args_.size() == arguments) << "Peer FIFO transfer has invalid operands";
+  const auto tile = pop ? As<AssignStmt>(stmt)->var_ : AsVarLike(call->args_[0]);
+  const auto space = cube ? (push ? MemorySpace::Acc : MemorySpace::Mat) : MemorySpace::Vec;
+  CHECK(tile) << "Peer FIFO transfer needs a named payload";
+  BufferTypePtr descriptor;
+  if (buffer_stage) {
+    descriptor = As<BufferType>(tile->GetType());
+    if (pop) {
+      CHECK(pipe.receive && call->args_[0] == pipe.receive->reserve)
+          << "Peer pop reserve must match the dominating initializer for its pipe";
+    }
+  } else if (const auto buffer = backend::DescribePeerTransferBuffer(As<TileType>(tile->GetType()))) {
+    descriptor = buffer->descriptor;
+  }
+  const auto bytes = backend::PhysicalBufferBytes(descriptor);
+  CHECK(descriptor && descriptor->memory_space_ == space && descriptor->shape_.size() == 2 && bytes &&
+        *bytes <= static_cast<uint64_t>(pipe.slot_bytes))
+      << "Peer FIFO cannot enclose tile in one slot of the native memory space";
+  bool empty = (pop || push) && EmptyReceive(descriptor);
+  if (buffer_stage && (pop || push)) {
+    const auto valid = As<MakeTuple>(call->args_[1]);
+    CHECK(valid && valid->elements_.size() == 2) << "Peer FIFO requires explicit native valid extents";
+    const auto rows = As<ConstInt>(valid->elements_[0]);
+    const auto cols = As<ConstInt>(valid->elements_[1]);
+    empty = space == MemorySpace::Vec && rows && cols && rows->value_ == 0 && cols->value_ == 0;
+    CHECK(empty ||
+          (rows && cols && rows->value_ == descriptor->shape_[0] && cols->value_ == descriptor->shape_[1]))
+        << "Peer Buffer FIFO requires a full native box or an empty Vec transfer";
+  }
+  const int ready = pipe.direction_mask == 3 && direction == core_affinity::kDirMaskV2C ? 2 : 0;
+  const auto data = push ? (cube ? PipeType::FIX : PipeType::MTE3) : PipeType::MTE2;
+  const auto kind = push ? PeerTransportKind::Push : pop ? PeerTransportKind::Pop : PeerTransportKind::Free;
+  return {stmt,       kind,  id,    tile,     space, data, static_cast<int64_t>(*bytes),
+          descriptor, empty, ready, ready + 1};
+}
+
+ConsumerFifoEvidence InspectConsumerFifo(const FunctionPtr& function, PeerTransportEffects* effects) {
+  if (function->func_type_ != FunctionType::AIC && function->func_type_ != FunctionType::AIV) return {};
+  const auto side =
+      function->func_type_ == FunctionType::AIC ? core_affinity::CoreSide::AIC : core_affinity::CoreSide::AIV;
+  const auto stmts = FlattenBody(function->body_);
+  ConsumerFifoEvidence evidence;
+  try {
+    ConsumerFifo::TransportCuts cuts;
+    const auto fifo = ConsumerFifo(side, true, effects ? &cuts : nullptr).Run(stmts);
+    if (fifo.first_transport == stmts.size()) return {};
+    evidence.has_transport = true;
+    CHECK(!fifo.unsupported_control)
+        << "Concurrent, outlined or early-exit control does not prove local FIFO order";
+    const auto initialize = core_side_ops::InitializePipeOp(side);
+    ReserveDeclarations reserves;
+    std::map<int, std::optional<ConsumerReceiveStorage>> local_storage;
+    std::unordered_set<const Call*> prologue_initializers;
+    for (size_t i = 0; i < fifo.first_transport; ++i) {
+      const auto& stmt = stmts[i];
+      const auto call = transform_utils::GetCallFromStmt(stmt);
+      if (!call) continue;
+      if (IsOp(call, initialize)) {
+        prologue_initializers.insert(call.get());
+        const auto id = call->GetKwarg<int>("id", 0);
+        const auto receive = BindConsumerStorage(call, side, reserves);
+        if (call->GetKwarg<int>("dir_mask", 0) & IncomingDirection(side)) {
+          const bool unique = local_storage.emplace(id, receive).second;
+          CHECK(unique) << "More than one dominating consumer initializer uses the same peer pipe id";
+        }
+        if (effects) {
+          const bool unique = effects->pipes.emplace(id, BindNativePipe(call, side, receive)).second;
+          CHECK(unique && id >= 0) << "Peer FIFO requires a unique nonnegative logical pipe id";
+        }
+      } else {
+        RecordReserve(stmt, call, reserves);
+      }
+    }
+    PeerCutVerifier(prologue_initializers).VisitStmt(function->body_);
+    for (const auto& [id, required] : fifo.peak_depth) {
+      const auto it = local_storage.find(id);
+      CHECK(it != local_storage.end()) << "No dominating consumer initializer for peer pipe id " << id;
+      const auto& storage = it->second;
+      CHECK(storage) << "Invalid consumer slot geometry or missing local reserve for peer pipe id " << id;
+      evidence.capacities.emplace(id, ConsumerPipeCapacity{required, *storage});
+      const bool can_prove_slot_reuse =
+          side == core_affinity::CoreSide::AIV && prologue_initializers.size() == 1;
+      if (effects) {
+        CHECK(required <= static_cast<size_t>(storage->local_slots))
+            << "Peer FIFO outstanding borrows exceed its local slot count";
+      }
+      if (can_prove_slot_reuse) {
+        if (const auto overwritten = FindOverwrittenConsumer(stmts, fifo.first_transport, id, *storage)) {
+          evidence.overwritten_input.emplace(*overwritten);
+        }
+      }
+    }
+    if (effects) {
+      CHECK(!evidence.overwritten_input) << "Peer FIFO has a native read of an overwritten receive slot";
+      for (const auto& [stmt, id] : cuts) {
+        const auto binding = effects->pipes.find(id);
+        CHECK(binding != effects->pipes.end()) << "No dominating initializer for peer pipe id " << id;
+        effects->sites.push_back(BindNativeSite(stmt, id, side, binding->second));
+      }
+    }
+  } catch (const pypto::ValueError& error) {
+    return {true, {}, error.what(), std::nullopt};
+  }
+  return evidence;
+}
+
+}  // namespace
+
+ConsumerFifoEvidence AnalyzeConsumerFifo(const FunctionPtr& function) {
+  return InspectConsumerFifo(function, nullptr);
+}
+
+PeerTransportEffects AnalyzePeerTransportEffects(const FunctionPtr& function,
+                                                 const backend::Backend* selected) {
+  if (!selected && backend::BackendConfig::IsConfigured()) {
+    selected = backend::BackendConfig::GetBackend();
+  }
+  if (!backend::HasA2A3LocalSyncRecipes(selected)) {
+    return {"Native tile FIFO effects require the A2/A3 transport", {}, {}};
+  }
+  PeerTransportEffects effects;
+  const auto fifo = InspectConsumerFifo(function, &effects);
+  if (!fifo.unavailable.empty()) return {fifo.unavailable, {}, {}};
+  if (!fifo.has_transport) return {"No native tile FIFO operations", {}, {}};
+  return effects;
+}
+
+std::string VerifyBufferPeerTransport(const FunctionPtr& function) {
+  PeerTransportEffects effects;
+  return InspectConsumerFifo(function, &effects).unavailable;
+}
+
+namespace {
+
+// Each borrow lives entirely in a linear statement sequence. The enclosing
+// sequence may execute conditionally or repeatedly. Ordinal differences
+// inside a borrow then remain exact, irrespective of its entry slot phase.
+class BorrowReaders : public IRVisitor {
+ public:
+  BorrowReaders(const PeerTransportEffects& effects, const backend::Backend& selected)
+      : pipes_(effects.pipes), target_(selected) {
+    for (const auto& site : effects.sites) {
+      const bool unique = sites_.emplace(site.statement.get(), &site).second;
+      CHECK(unique) << "Shared peer statement has no unique borrow cut";
+    }
+    for (const auto& [id, pipe] : pipes_) {
+      if (!pipe.receive) continue;
+      const auto& ring = *pipe.receive;
+      CHECK(ring.placed_base) << "Local borrow cuts require a placed receive reserve";
+      const auto base = *ring.placed_base;
+      CHECK(reserves_[ring.space].emplace(base, base + ring.reserve_bytes).second)
+          << "Overlapping peer reserves have no independent local cursor";
+    }
+    for (const auto& [space, intervals] : reserves_) {
+      int64_t prior_end = 0;
+      for (const auto& [base, end] : intervals) {
+        CHECK(prior_end <= base) << "Overlapping peer reserves have no independent local cursor";
+        prior_end = end;
+      }
+    }
+  }
+
+  std::vector<PeerBorrowUse> borrows;
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    const auto assign = As<AssignStmt>(stmt);
+    if (const auto it = sites_.find(stmt.get()); it != sites_.end()) {
+      const auto& site = *it->second;
+      if (site.kind == PeerTransportKind::Pop) {
+        auto& ordinal = ordinals_[site.pipe_id];
+        CHECK(!aliases_.count(site.tile.get())) << "Repeated SSA binding for receive borrow";
+        aliases_[site.tile.get()] = borrows.size();
+        birth_.push_back(++ordinal);
+        ++active_;
+        const bool empty = site.empty_payload;
+        borrows.push_back({stmt, site.pipe_id, pipes_.at(site.pipe_id).receive->local_slots, empty, {}});
+        return;
+      }
+      if (site.kind == PeerTransportKind::Free) {
+        closed_.insert(aliases_.at(site.tile.get()));
+        --active_;
+        return;
+      }
+      if (auto use = Lookup(site.tile))
+        Record(*use, stmt, site.data_pipe);
+      else
+        CheckPlacement(site.tile);
+      return;
+    }
+    if (auto call = transform_utils::GetCallFromStmt(stmt)) {
+      for (size_t index = 0; index < call->args_.size(); ++index) {
+        const auto use = Lookup(AsVarLike(call->args_[index]));
+        if (!use) {
+          VisitExpr(call->args_[index]);
+          continue;
+        }
+        const auto entry = LookupOpEntry(call->op_);
+        CHECK(entry) << "Borrow consumed by an unregistered or outlined operation";
+        if (assign && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess &&
+            op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size()) == index) {
+          BindAlias(assign->var_, *use);
+        } else {
+          Record(*use, stmt, ReaderPipe(call, index));
+        }
+      }
+      for (const auto& [key, attribute] : call->attrs_) {
+        ForEachAttrExpr(attribute, [this](const ExprPtr& value) { VisitExpr(value); });
+      }
+      if (assign && !Lookup(assign->var_)) CheckPlacement(assign->var_);
+      return;
+    }
+    if (assign) {
+      if (auto use = Lookup(AsVarLike(assign->value_))) {
+        BindAlias(assign->var_, *use);
+        return;
+      }
+      CheckPlacement(assign->var_);
+      VisitExpr(assign->value_);
+      return;
+    }
+    if (!As<SeqStmts>(stmt)) CHECK(!active_) << "Receive borrow crosses a control-flow boundary";
+    IRVisitor::VisitStmt(stmt);
+  }
+
+  void VisitExpr(const ExprPtr& expr) override {
+    if (const auto var = AsVarLike(expr)) {
+      CHECK(!Lookup(var)) << "Receive borrow escapes through a nested expression or control operand";
+      CheckPlacement(var);
+    }
+    // Scalar expression DAGs cannot contain an accepted borrow directly.
+    // Still inspect their leaves (e.g. an embedded tile.read) once.
+    if (seen_.insert(expr.get()).second) IRVisitor::VisitExpr(expr);
+  }
+
+ private:
+  std::optional<size_t> Lookup(const VarPtr& var) const {
+    auto it = aliases_.find(var.get());
+    return it == aliases_.end() ? std::nullopt : std::optional{it->second};
+  }
+
+  void BindAlias(const VarPtr& alias, size_t use) {
+    const auto type = As<TileType>(alias->GetType());
+    CHECK(!closed_.count(use) && type && !type->memref_)
+        << "Receive view must preserve its live native slot handle";
+    CHECK(aliases_.emplace(alias.get(), use).second) << "Repeated receive view binding";
+  }
+
+  void CheckPlacement(const VarPtr& value) {
+    const auto type = As<TileType>(value->GetType());
+    if (!type || !type->memory_space_ || !reserves_.count(*type->memory_space_)) return;
+    if (!checked_.insert(type.get()).second) return;
+    CHECK(type->memref_) << "Unbound local tile could alias a native receive reserve";
+    const auto& memref = *type->memref_;
+    const auto base = TryGetNonNegativeConstInt(memref->byte_offset_);
+    CHECK(base && memref->size_ > 0 && memref->size_ <= static_cast<uint64_t>(INT64_MAX - *base))
+        << "Local tile has no bounded placed interval for peer alias analysis";
+    const auto& intervals = reserves_.at(*type->memory_space_);
+    const auto next = intervals.lower_bound(*base + static_cast<int64_t>(memref->size_));
+    CHECK(next == intervals.begin() || std::prev(next)->second <= *base)
+        << "Placed local tile overlaps a native receive reserve";
+  }
+
+  PipeType ReaderPipe(const CallPtr& call, size_t index) const {
+    // Only single-pipe implementations whose selected operand is ordinary
+    // read-only data can close a borrow. A workspace or a multi-pipe macro
+    // needs its own completion contract.
+    const auto pipe = target_.TryInferPipe(call);
+    if (IsOp(call, "tile.move") && pipe == PipeType::MTE1 && index == 0) return *pipe;
+    const auto* recipe = backend::FindLogicalBufferElementwiseRecipe(call);
+    if (recipe && pipe == PipeType::V && backend::SupportsLogicalBufferElementwise(*recipe, call)) {
+      const auto read = std::find_if(recipe->inputs.begin(), recipe->inputs.end(), [index](const auto& arg) {
+        return arg.logical_index == index && arg.kind == backend::BufferElementwiseOperandKind::Buffer;
+      });
+      if (read != recipe->inputs.end()) return *pipe;
+    }
+    CHECK(false) << "Receive reader lacks a selected single-pipe read contract: " << call->op_->name_;
+    return PipeType::ALL;
+  }
+
+  void Record(size_t use, const StmtPtr& stmt, PipeType pipe) {
+    auto& borrow = borrows[use];
+    CHECK(!closed_.count(use)) << "Native read after logical release of a receive borrow";
+    CHECK(ordinals_.at(borrow.pipe_id) - birth_[use] < static_cast<size_t>(borrow.reuse_distance))
+        << "Receive slot is overwritten before a named reader";
+    auto& cuts = borrow.readers.try_emplace(pipe, PeerReaderCuts{stmt, stmt}).first->second;
+    cuts.last = stmt;
+  }
+
+  const std::map<int, PeerPipeBinding>& pipes_;
+  const backend::Backend& target_;
+  std::unordered_map<const Stmt*, const PeerTransportSite*> sites_;
+  std::unordered_map<const Var*, size_t> aliases_;
+  std::map<MemorySpace, std::map<int64_t, int64_t>> reserves_;
+  std::unordered_set<const TileType*> checked_;
+  std::unordered_set<const Expr*> seen_;
+  std::unordered_set<size_t> closed_;
+  std::unordered_map<int, size_t> ordinals_;
+  std::vector<size_t> birth_;
+  size_t active_ = 0;
+};
+
+}  // namespace
+
+PeerBorrowUsePlan AnalyzePeerBorrowUses(const FunctionPtr& function, const PeerTransportEffects& effects,
+                                       const backend::Backend* selected) {
+  if (!effects.unavailable.empty()) return {effects.unavailable, {}};
+  try {
+    const auto* target = selected ? selected : backend::BackendConfig::GetBackend();
+    BorrowReaders readers(effects, *target);
+    readers.VisitFunction(function);
+    return {{}, std::move(readers.borrows)};
+  } catch (const pypto::ValueError& error) {
+    return {error.what(), {}};
+  }
+}
+
+std::unordered_set<const Stmt*> FindC2VSlotReuseFences(const FunctionPtr& function) {
+  C2VReceiveSites ir;
+  ir.VisitStmt(function->body_);
+  // Authored physical waits own their pipeline schedule. An all-pipe drain
+  // could block a wait whose signal is issued after the drain.
+  if (ir.has_explicit_wait) {
+    return {};
+  }
+  const bool may_alias_all = MayAliasOtherRings(ir);
+  const auto reserve_for = [&](const C2VReceiveSite& site) {
+    return may_alias_all ? nullptr : ir.rings.at(site.pipe_id)->reserve.get();
+  };
+  std::map<const Var*, LocalSlotHistory> histories;
+  for (const auto& site : ir.sites) {
+    const auto local_slots = may_alias_all ? 1 : ir.rings.at(site.pipe_id)->local_slots;
+    histories[reserve_for(site)].Include(site, local_slots);
+  }
+  for (const auto& site : ir.sites) {
+    histories.at(reserve_for(site)).ObservePeriod(site);
+  }
+
+  // TFREE does not complete a tile read on A2/A3. The local index is the
+  // number of pops modulo depth regardless of the number of outstanding
+  // borrow markers. Count all branches as a conservative upper bound, and
+  // assume a loop can wrap. Stock PTOAS sees the dependence at a recurrent
+  // single static site because its tile descriptor is the same every time.
+  std::unordered_set<const Stmt*> fences;
+  for (const auto& site : ir.sites) {
+    auto& history = histories.at(reserve_for(site));
+    if (history.NeedsFence(site, ir.early_exit_loops)) {
+      fences.insert(site.stmt);
+    }
+    history.Advance(site);
+  }
+  return fences;
+}
+
 AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const std::string& aic_name,
                                            const std::string& aiv_name, const std::vector<StmtPtr>& aic_stmts,
                                            const std::vector<StmtPtr>& aiv_stmts,
@@ -504,17 +1445,14 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
         << effective_slot_num << ")";
   }
   const int local_depth = local_slot_num_override.value_or(effective_slot_num);
-  ConsumerFifo aic_fifo;
-  ConsumerFifo aiv_fifo;
-  const int required_slot_num =
-      std::max(RequiredConsumerDepth(aic_stmts, core_affinity::CoreSide::AIC, aic_fifo),
-               RequiredConsumerDepth(aiv_stmts, core_affinity::CoreSide::AIV, aiv_fifo));
-  CHECK_SPAN(effective_slot_num >= required_slot_num, span)
+  const size_t required_slot_num = std::max(AutomaticConsumerDepth(aic_stmts, core_affinity::CoreSide::AIC),
+                                            AutomaticConsumerDepth(aiv_stmts, core_affinity::CoreSide::AIV));
+  CHECK_SPAN(static_cast<size_t>(effective_slot_num) >= required_slot_num, span)
       << "Automatic cross-core pipe slot_num=" << effective_slot_num << " is insufficient for "
       << required_slot_num
       << " simultaneously retained popped tiles; set cross_core_slot(slot_num=" << required_slot_num
       << ") or place/consume each gathered tile before gathering the next.";
-  CHECK_SPAN(local_depth >= required_slot_num, span)
+  CHECK_SPAN(static_cast<size_t>(local_depth) >= required_slot_num, span)
       << "Automatic cross-core pipe local_slot_num=" << local_depth << " is insufficient for "
       << required_slot_num
       << " simultaneously retained popped tiles; increase local_slot_num or place/consume "

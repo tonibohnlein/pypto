@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_indexed_recipes.h"
+#include "pypto/backend/common/buffer_scalar_recipes.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/buffer_view_semantics.h"
 #include "pypto/core/dtype.h"
@@ -31,6 +33,8 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -117,14 +121,16 @@ void ValidateSlot(const std::vector<ExprPtr>& args, const TypePtr& result_type) 
   }
   // Dynamic range is an execution precondition, not established by the type.
   // Native emission checks the supported selector forms before using the index.
+  // Consumers requiring a proof (including autosync) must qualify it separately.
 }
 
-bool IsPeerReserveDescriptor(const BufferTypePtr& type) {
-  return type && type->shape_.size() == 1 && type->valid_shape_ == type->shape_ &&
-         type->dtype_ == DataType::UINT8 &&
-         (type->memory_space_ == MemorySpace::Vec || type->memory_space_ == MemorySpace::Mat) &&
-         type->blayout_ == TileLayout::row_major && type->slayout_ == TileLayout::none_box &&
-         type->fractal_ == 1 && type->pad_ == PadValue::null && type->compact_ == CompactMode::null;
+void ValidatePeerTile(const ExprPtr& arg) {
+  CHECK(AsVarLike(arg)) << "Peer Buffer transfer requires an SSA handle";
+  const auto type = As<BufferType>(arg->GetType());
+  CHECK(type && type->shape_.size() == 2 &&
+        (type->memory_space_ == MemorySpace::Acc || type->memory_space_ == MemorySpace::Mat ||
+         type->memory_space_ == MemorySpace::Vec))
+      << "Peer Buffer transfer requires a rank-2 Vec, Mat or Acc payload";
 }
 
 void CheckPeerExtents(const BufferTypePtr& type, const MakeTuplePtr& valid, const std::string& name) {
@@ -135,15 +141,6 @@ void CheckPeerExtents(const BufferTypePtr& type, const MakeTuplePtr& valid, cons
     CHECK(type->valid_shape_[axis] < 0 || (constant && constant->value_ == type->valid_shape_[axis]))
         << name << " valid operands must agree with the payload descriptor";
   }
-}
-
-void ValidatePeerTile(const ExprPtr& arg) {
-  CHECK(AsVarLike(arg)) << "Peer Buffer transfer requires an SSA handle";
-  const auto type = As<BufferType>(arg->GetType());
-  CHECK(type && type->shape_.size() == 2 &&
-        (type->memory_space_ == MemorySpace::Acc || type->memory_space_ == MemorySpace::Mat ||
-         type->memory_space_ == MemorySpace::Vec))
-      << "Peer Buffer transfer requires a rank-2 Vec, Mat or Acc payload";
 }
 
 TypePtr DeduceSetValidShape(const std::vector<ExprPtr>& args) {
@@ -198,9 +195,24 @@ TypePtr DeduceBufferTransfer(const std::vector<ExprPtr>& args, bool load) {
   auto tensor = As<TensorType>(args[load ? 0 : 3]->GetType());
   auto buffer = As<BufferType>(args[load ? 3 : 0]->GetType());
   CHECK(tensor && buffer) << name << " requires an ordinary GM TensorType and a BufferType";
+  if (backend::SupportsBufferScalarTransfer(args, load)) {
+    return GetVoidType();
+  }
+  if (tensor->shape_.size() == 1) {
+    CHECK(backend::SupportsBufferVector1DTransfer(args, load))
+        << "Rank-one Buffer transfers require either a qualified INT32/FP32 scalar point transfer or an "
+           "aligned "
+           "rank-1 vector transfer into a [1, C] Vec buffer";
+    return GetVoidType();
+  }
   CHECK(tensor->shape_.size() == 2 && buffer->shape_.size() == 2)
       << name << " requires rank-2 tensor and buffer operands";
   CheckTransferEndpoints(*tensor, *buffer, load, name);
+  const auto tensor_columns = As<ConstInt>(tensor->shape_[1]);
+  if (backend::IsColumnVectorBufferGeometry(buffer) || (tensor_columns && tensor_columns->value_ == 1)) {
+    CHECK(backend::SupportsPackedColumnBufferTransfer(tensor, buffer))
+        << name << " column transfers require packed singleton-column GM and full-valid FP32 columns";
+  }
   auto offsets = As<MakeTuple>(args[1]);
   auto valid = As<MakeTuple>(args[2]);
   CHECK(offsets && offsets->elements_.size() == 2 && valid && valid->elements_.size() == 2)
@@ -230,6 +242,21 @@ TypePtr DeduceBufferTransfer(const std::vector<ExprPtr>& args, bool load) {
   return GetVoidType();
 }
 
+TypePtr DeduceBufferScalarAccess(const std::vector<ExprPtr>& args, bool read) {
+  CHECK(args.size() == (read ? 2 : 3))
+      << "Buffer scalar access requires a buffer, coordinates and an optional stored value";
+  CHECK(args[0] && args[1] && (read || args[2])) << "Buffer scalar operands must not be missing";
+  const auto buffer = As<BufferType>(args[0]->GetType());
+  CHECK(backend::GetBufferScalarPointLayout(buffer, args[1]).has_value())
+      << "Buffer scalar access requires signed coordinates on a dense rank-2 FP32/INT32 Vec "
+         "descriptor within the native uint32 offset domain";
+  if (read) return std::make_shared<ScalarType>(buffer->dtype_);
+  const auto scalar = As<ScalarType>(args[2]->GetType());
+  CHECK(scalar && scalar->dtype_ == buffer->dtype_)
+      << "Buffer scalar write requires the descriptor's exact scalar dtype";
+  return GetVoidType();
+}
+
 }  // namespace
 
 // The immutable physical descriptor is Call::type_, never a duplicate kwarg.
@@ -250,6 +277,7 @@ REGISTER_OP("buffer.alloc")
     .set_buffer_non_memory_arg(0)
     .set_buffer_non_memory_arg(1)
     .set_buffer_result_behavior(BufferResultBehavior::Allocate)
+    .set_buffer_op_role(BufferOpRole::Allocation)
     .f_validate_explicit_type([](const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>&,
                                  const TypePtr& result_type) { ValidateBufferAlloc(args, result_type); });
@@ -265,6 +293,7 @@ REGISTER_OP("buffer.alloc_multi")
     .set_buffer_non_memory_arg(0)
     .set_buffer_non_memory_arg(1)
     .set_buffer_result_behavior(BufferResultBehavior::Allocate)
+    .set_buffer_op_role(BufferOpRole::Allocation)
     .f_validate_explicit_type([](const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>&,
                                  const TypePtr& result) { ValidateMultiAlloc(args, result); });
@@ -280,6 +309,7 @@ REGISTER_OP("buffer.slot")
     .set_buffer_arg_effect(0, BufferAccess::None, BufferAccess::Read)
     .set_buffer_non_memory_arg(1)
     .set_buffer_result_behavior(BufferResultBehavior::Alias, 0)
+    .set_buffer_op_role(BufferOpRole::ViewAlias)
     .f_validate_explicit_type([](const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>&,
                                  const TypePtr& result) { ValidateSlot(args, result); });
@@ -297,6 +327,7 @@ REGISTER_OP("buffer.set_validshape")
     .set_buffer_arg_effect(0, BufferAccess::None, BufferAccess::Write)
     .set_buffer_non_memory_arg(1)
     .set_buffer_result_behavior(BufferResultBehavior::None)
+    .set_buffer_op_role(BufferOpRole::MetadataUpdate)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>&) {
       return DeduceSetValidShape(args);
@@ -316,13 +347,15 @@ REGISTER_OP("buffer.peer_reserve")
     .set_attr<int>("base")
     .set_output_arity(1)
     .set_buffer_result_behavior(BufferResultBehavior::Allocate)
+    .set_buffer_op_role(BufferOpRole::PeerHandle)
     .f_validate_explicit_type([](const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>& kwargs,
                                  const TypePtr& result) {
       const auto type = As<BufferType>(result);
       const auto bytes = GetIntKwarg(kwargs, "size", 0);
-      CHECK(args.empty() && IsPeerReserveDescriptor(type) && bytes == type->shape_[0] &&
-            GetIntKwarg(kwargs, "base", -1) >= -1 && !GetKwargOr<std::string>(kwargs, "name", "").empty())
+      CHECK(args.empty() && cross_core_pipe::IsPeerReserveDescriptor(type) && bytes == type->shape_[0] &&
+            GetIntKwarg(kwargs, "base", cross_core_pipe::kAutoBufferBase) >= -1 &&
+            !GetKwargOr<std::string>(kwargs, "name", "").empty())
           << "buffer.peer_reserve requires a named byte descriptor matching its native reservation";
     });
 
@@ -335,10 +368,11 @@ REGISTER_OP("buffer.peer_reserve_addr")
     .set_output_arity(1)
     .set_buffer_arg_effect(0, BufferAccess::None, BufferAccess::Read)
     .set_buffer_result_behavior(BufferResultBehavior::Value)
+    .set_buffer_op_role(BufferOpRole::PeerHandle)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>&) {
       CHECK(args.size() == 1 && AsVarLike(args[0]) &&
-            IsPeerReserveDescriptor(As<BufferType>(args[0]->GetType())))
+            cross_core_pipe::IsPeerReserveDescriptor(As<BufferType>(args[0]->GetType())))
           << "buffer.peer_reserve_addr requires a peer reserve handle";
       return std::make_shared<ScalarType>(DataType::INT32);
     });
@@ -357,6 +391,7 @@ REGISTER_OP("buffer.peer_pop")
     .set_buffer_arg_effect(0, BufferAccess::Write, BufferAccess::Read)
     .set_buffer_non_memory_arg(1)
     .set_buffer_result_behavior(BufferResultBehavior::Borrow, 0)
+    .set_buffer_op_role(BufferOpRole::PeerHandle)
     .f_validate_explicit_type([](const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>& kwargs,
                                  const TypePtr& result) {
@@ -365,13 +400,17 @@ REGISTER_OP("buffer.peer_pop")
       const auto reserve = As<BufferType>(args[0]->GetType());
       const auto type = As<BufferType>(result);
       const auto valid = As<MakeTuple>(args[1]);
-      CHECK(IsPeerReserveDescriptor(reserve) && type && type->shape_.size() == 2 &&
+      CHECK(cross_core_pipe::IsPeerReserveDescriptor(reserve) && type && type->shape_.size() == 2 &&
             type->memory_space_ == reserve->memory_space_ && valid && valid->elements_.size() == 2 &&
             GetIntKwarg(kwargs, "id", 0) >= 0 && GetIntKwarg(kwargs, "split", 0) == kSplitNone)
           << "buffer.peer_pop requires a no-split receive into the reserve's memory space";
       const auto bytes = backend::PhysicalBufferBytes(type);
       CHECK(bytes && *bytes <= static_cast<uint64_t>(reserve->shape_[0]))
           << "buffer.peer_pop payload must fit its backing reserve";
+      CHECK(type->memory_space_ == MemorySpace::Vec ||
+            backend::SupportsMatrixBufferPadding(type->memory_space_, type->dtype_, type->pad_,
+                                                 type->shape_ == type->valid_shape_))
+          << "buffer.peer_pop requires qualified padding on the full Mat receive descriptor";
       CheckPeerExtents(type, valid, "buffer.peer_pop");
     });
 
@@ -389,6 +428,7 @@ REGISTER_OP("buffer.peer_push")
     .set_buffer_arg_effect(0, BufferAccess::Read, BufferAccess::Read)
     .set_buffer_non_memory_arg(1)
     .set_buffer_result_behavior(BufferResultBehavior::None)
+    .set_buffer_op_role(BufferOpRole::PeerHandle)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       CHECK(args.size() == 2 && args[1] && GetIntKwarg(kwargs, "id", 0) >= 0 &&
@@ -414,6 +454,7 @@ REGISTER_OP("buffer.peer_free")
     .set_output_arity(0)
     .set_buffer_arg_effect(0, BufferAccess::None, BufferAccess::Read)
     .set_buffer_result_behavior(BufferResultBehavior::None)
+    .set_buffer_op_role(BufferOpRole::LifetimeRelease)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       CHECK(args.size() == 1 && GetIntKwarg(kwargs, "id", 0) >= 0 &&
@@ -436,6 +477,7 @@ REGISTER_OP("buffer.load")
     .add_argument("offsets", "Tuple of GM element offsets")
     .add_argument("valid_extents", "Tuple of transfer extents matching current buffer valid metadata")
     .add_argument("dst", "Destination buffer")
+    .set_attr<int>("cache")
     .set_output_arity(0)
     .set_buffer_arg_effect(0, BufferAccess::Read, BufferAccess::Read)
     .set_buffer_non_memory_arg(1)
@@ -443,7 +485,11 @@ REGISTER_OP("buffer.load")
     .set_buffer_arg_effect(3, BufferAccess::Write, BufferAccess::Read)
     .set_buffer_result_behavior(BufferResultBehavior::None)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
-                      const std::vector<std::pair<std::string, std::any>>&) {
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      const int cache = GetIntKwarg(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
+      CHECK(cache == static_cast<int>(CachePolicy::kDefault) ||
+            cache == static_cast<int>(CachePolicy::kBypass))
+          << "buffer.load cache must be CachePolicy.NORMAL or CachePolicy.BYPASS";
       return DeduceBufferTransfer(args, true);
     });
 
@@ -456,15 +502,86 @@ REGISTER_OP("buffer.store")
     .add_argument("offsets", "Tuple of GM element offsets")
     .add_argument("valid_extents", "Tuple of transfer extents matching current buffer valid metadata")
     .add_argument("tensor", "Destination GM tensor")
+    .set_attr<int>("atomic")
     .set_output_arity(0)
     .set_buffer_arg_effect(0, BufferAccess::Read, BufferAccess::Read)
     .set_buffer_non_memory_arg(1)
     .set_buffer_non_memory_arg(2)
-    .set_buffer_arg_effect(3, BufferAccess::Write, BufferAccess::Read)
+    .set_buffer_arg_effect(
+        3,
+        [](const std::vector<std::pair<std::string, std::any>>& kwargs) {
+          const int atomic = GetIntKwarg(kwargs, "atomic", static_cast<int>(AtomicType::kNone));
+          CHECK(atomic == static_cast<int>(AtomicType::kNone) || atomic == static_cast<int>(AtomicType::kAdd))
+              << "buffer.store atomic must be None or Add";
+          return atomic == static_cast<int>(AtomicType::kAdd) ? BufferAccess::ReadWrite : BufferAccess::Write;
+        },
+        BufferAccess::Read)
+    .set_buffer_result_behavior(BufferResultBehavior::None)
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      const auto result = DeduceBufferTransfer(args, false);
+      const auto source = As<BufferType>(args[0]->GetType());
+      const auto destination = As<TensorType>(args[3]->GetType());
+      CHECK(backend::SupportsBufferStoreMode(GetIntKwarg(kwargs, "atomic", 0), source->memory_space_,
+                                             source->dtype_, destination->dtype_))
+          << "buffer.store atomic Add requires FP32 Acc to FP32 GM";
+      return result;
+    });
+
+REGISTER_OP("buffer.gm_read")
+    .set_description("Read one scalar from a packed GM tensor through its base pointer")
+    .set_op_category("BufferOp")
+    .set_ir_stage(OpIRStage::Buffer)
+    .set_internal_only()
+    .add_argument("src", "Source GM tensor")
+    .add_argument("indices", "Signed coordinate tuple")
+    .set_output_arity(1)
+    .set_buffer_arg_effect(0, BufferAccess::Read, BufferAccess::Read)
+    .set_buffer_non_memory_arg(1)
+    .set_buffer_result_behavior(BufferResultBehavior::Value)
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      CHECK(kwargs.empty() && backend::SupportsBufferGMRead(args))
+          << "buffer.gm_read requires packed rank-one or rank-two GM and a signed coordinate tuple";
+      return std::make_shared<ScalarType>(As<TensorType>(args[0]->GetType())->dtype_);
+    });
+
+// These are real synchronous scalar payloads, not descriptor queries. Their
+// operands still require synchronization against asynchronous Vec accesses.
+// The selected native implementation, rather than Value result behavior alone,
+// certifies when a read's original SSA becomes ready for control/address uses.
+REGISTER_OP("buffer.read")
+    .set_description("Read one active element synchronously from local Vec storage")
+    .set_op_category("BufferOp")
+    .set_ir_stage(OpIRStage::Buffer)
+    .set_internal_only()
+    .add_argument("src", "Source local Vec buffer")
+    .add_argument("indices", "Proved in-range row and column inside the static active extent")
+    .set_output_arity(1)
+    .set_buffer_arg_effect(0, BufferAccess::Read, BufferAccess::Read)
+    .set_buffer_non_memory_arg(1)
+    .set_buffer_result_behavior(BufferResultBehavior::Value)
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>&) {
+      return DeduceBufferScalarAccess(args, true);
+    });
+
+REGISTER_OP("buffer.write")
+    .set_description("Write one active element synchronously into local Vec storage")
+    .set_op_category("BufferOp")
+    .set_ir_stage(OpIRStage::Buffer)
+    .set_internal_only()
+    .add_argument("dst", "Destination local Vec buffer")
+    .add_argument("indices", "Proved in-range row and column inside the static active extent")
+    .add_argument("value", "Scalar with the destination element dtype")
+    .set_output_arity(0)
+    .set_buffer_arg_effect(0, BufferAccess::Write, BufferAccess::Read)
+    .set_buffer_non_memory_arg(1)
+    .set_buffer_non_memory_arg(2)
     .set_buffer_result_behavior(BufferResultBehavior::None)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>&) {
-      return DeduceBufferTransfer(args, false);
+      return DeduceBufferScalarAccess(args, false);
     });
 
 // Runtime identity reads are scalar values, not storage handles. They use the
@@ -481,6 +598,7 @@ REGISTER_OP("buffer.store")
         .no_execution_memory_access()
         .set_output_arity(1)
         .set_buffer_result_behavior(BufferResultBehavior::Value)
+        .set_buffer_op_role(BufferOpRole::ReadyScalar)
         .f_deduce_type([name](const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>&) -> TypePtr {
           CHECK(args.empty()) << name << " requires no arguments";
@@ -489,6 +607,45 @@ REGISTER_OP("buffer.store")
   }
   return true;
 }();
+
+REGISTER_OP("buffer.ci")
+    .set_description("Generate a contiguous integer sequence into an explicit destination buffer")
+    .set_op_category("BufferOp")
+    .set_ir_stage(OpIRStage::Buffer)
+    .set_internal_only()
+    .add_argument("start", "Starting INT32 scalar")
+    .add_argument("dst", "Destination single-row INT32 buffer")
+    .set_attr<bool>("descending")
+    .set_output_arity(0)
+    .set_buffer_non_memory_arg(0)
+    .set_buffer_arg_effect(1, BufferAccess::Write, BufferAccess::Read)
+    .set_buffer_result_behavior(BufferResultBehavior::None)
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      backend::ValidateBufferCiOperands(false, args, kwargs);
+      return GetVoidType();
+    });
+
+REGISTER_OP("buffer.ci_workspace")
+    .set_description("Generate a contiguous integer sequence into an explicit buffer using explicit scratch")
+    .set_op_category("BufferOp")
+    .set_ir_stage(OpIRStage::Buffer)
+    .set_internal_only()
+    .add_argument("start", "Starting INT32 scalar")
+    .add_argument("tmp", "Scratch Vec workspace buffer")
+    .add_argument("dst", "Destination single-row INT32 buffer")
+    .set_attr<bool>("descending")
+    .set_output_arity(0)
+    .set_buffer_non_memory_arg(0)
+    .set_buffer_arg_effect(1, BufferAccess::Write, BufferAccess::Read)
+    .set_workspace_arg(1)
+    .set_buffer_arg_effect(2, BufferAccess::Write, BufferAccess::Read)
+    .set_buffer_result_behavior(BufferResultBehavior::None)
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      backend::ValidateBufferCiOperands(true, args, kwargs);
+      return GetVoidType();
+    });
 
 }  // namespace ir
 }  // namespace pypto

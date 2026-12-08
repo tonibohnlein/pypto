@@ -107,8 +107,74 @@ set(PYPTO_SOURCES
     # Core
     src/core/backtrace.cpp
     src/core/error.cpp
+    src/codegen/gm_pipe_layout_evidence.cpp
 
     # IR - Core
+    src/ir/transforms/utils/finite_sync_analysis.cpp
+    src/ir/transforms/utils/finite_vec_activation_guard.cpp
+    src/ir/transforms/utils/finite_vec_token_binding.cpp
+    src/ir/transforms/utils/exact_finite_vec_sync.cpp
+    src/ir/transforms/utils/exact_finite_vec_export.cpp
+    src/ir/transforms/utils/exact_sync_chain.cpp
+    src/ir/transforms/utils/exact_structured_sync_chain.cpp
+    src/ir/transforms/utils/compact_structured_chain.cpp
+    src/ir/transforms/utils/sync_chain_recurrence.cpp
+    src/ir/transforms/utils/compact_sync_analysis.cpp
+    src/ir/transforms/utils/conservative_sync_completion.cpp
+    src/ir/transforms/utils/conservative_sync_dataflow.cpp
+    src/ir/transforms/utils/rotating_sync_analysis.cpp
+    src/ir/transforms/utils/numerical_sync_hierarchy.cpp
+    src/ir/transforms/utils/numerical_sync_phase.cpp
+    src/ir/transforms/utils/numerical_sync_merge.cpp
+    src/ir/transforms/utils/numerical_sync_order.cpp
+    src/ir/transforms/utils/placed_sync_import.cpp
+    src/ir/transforms/utils/invocation_sync_analysis.cpp
+    src/ir/transforms/utils/sync_gm_invocation.cpp
+    src/ir/transforms/utils/sync_task_occurrence.cpp
+    src/ir/transforms/utils/sync_managed_table.cpp
+    src/ir/transforms/utils/peer_local_effects.cpp
+    src/ir/transforms/utils/peer_local_guard_specialization.cpp
+    src/ir/transforms/utils/peer_local_plan.cpp
+    src/ir/transforms/utils/peer_local_work_loop.cpp
+    src/ir/transforms/utils/peer_local_work_completion.cpp
+    src/ir/transforms/utils/regional_sync_handoff.cpp
+    src/ir/transforms/utils/peer_prefix_capture.cpp
+    src/ir/transforms/utils/local_completion_relay.cpp
+    src/ir/transforms/utils/peer_fifo_pair.cpp
+    src/ir/transforms/token_sync.cpp
+    src/ir/transforms/utils/structured_token_sync.cpp
+    src/ir/transforms/utils/sync_boundary_graph.cpp
+    src/ir/transforms/utils/region_sequence.cpp
+    src/ir/transforms/utils/composed_sync_region.cpp
+    src/ir/transforms/utils/sync_resource_contract.cpp
+    src/ir/transforms/utils/region_sequence_export.cpp
+    src/ir/transforms/utils/sync_region_boundary.cpp
+    src/ir/transforms/utils/token_sync_lowering.cpp
+    src/ir/transforms/utils/closed_prefix_sync.cpp
+    src/ir/transforms/utils/rotating_prefix_sync.cpp
+    src/ir/transforms/utils/regional_reader_sync.cpp
+    src/ir/transforms/utils/reader_sync_placement.cpp
+    src/ir/transforms/utils/rotating_prefix_selection.cpp
+    src/ir/transforms/utils/sync_footprint_resolver.cpp
+    src/ir/transforms/utils/sync_region_import.cpp
+    src/ir/transforms/utils/sync_loop_trip_proof.cpp
+    src/ir/transforms/utils/sync_matrix_byte_geometry.cpp
+    src/ir/transforms/utils/conservative_sync_realization.cpp
+    src/ir/transforms/utils/retained_sync_child.cpp
+    src/ir/transforms/utils/retained_recurring_handoff.cpp
+    src/ir/transforms/utils/logical_sync_realization.cpp
+    src/ir/transforms/utils/scoped_logical_sync.cpp
+    src/ir/transforms/utils/scoped_token_families.cpp
+    src/ir/transforms/utils/scoped_token_order.cpp
+    src/ir/transforms/utils/scoped_sync_palette.cpp
+    src/ir/transforms/utils/physical_sync_allocation.cpp
+    src/ir/transforms/utils/physical_sync_plan.cpp
+    src/ir/transforms/utils/physical_loop_return.cpp
+    src/ir/transforms/utils/physical_sync_tape.cpp
+    src/ir/transforms/utils/physical_sync_commands.cpp
+    src/ir/transforms/utils/physical_sync_schedule.cpp
+    src/ir/transforms/utils/physical_sync_materialization.cpp
+    src/ir/transforms/utils/physical_sync_realization.cpp
     src/ir/transforms/utils/hardware_loop_analysis.cpp
     src/ir/builder.cpp
     src/ir/core.cpp
@@ -323,6 +389,9 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/signature_symbols.cpp
     src/ir/transforms/utils/acc_init_builder.cpp
     src/ir/transforms/utils/narrow_loop_carry.cpp
+    src/ir/transforms/utils/buffer_acc_trim_analysis.cpp
+    src/ir/transforms/utils/buffer_active_domain_analysis.cpp
+    src/ir/transforms/utils/buffer_scalar_staging.cpp
     src/ir/transforms/utils/buffer_root_collector.cpp
     src/ir/transforms/utils/core_affinity.cpp
     src/ir/transforms/utils/core_side_ops.cpp
@@ -371,6 +440,7 @@ set(PYPTO_SOURCES
     src/ir/verifier/verify_no_nested_call_pass.cpp
     src/ir/verifier/verify_no_nested_incore.cpp
     src/ir/verifier/verify_reg_scope.cpp
+    src/ir/verifier/verify_sync.cpp
     src/ir/verifier/verify_break_continue_pass.cpp
     src/ir/verifier/verify_inline_functions_eliminated.cpp
     src/ir/verifier/verify_use_after_def.cpp
@@ -472,8 +542,10 @@ set(PYPTO_SOURCES
     src/backend/common/buffer_indexed_recipes.cpp
     src/backend/common/buffer_elementwise_recipes.cpp
     src/backend/common/buffer_axis_recipes.cpp
+    src/backend/common/buffer_scalar_recipes.cpp
     src/backend/common/buffer_transpose_recipe.cpp
     src/backend/common/buffer_view_semantics.cpp
+    src/backend/common/buffer_sync_contract.cpp
     src/backend/ascend/pto_ops_common.cpp
     src/backend/ascend/pto_ops_shared.cpp
     src/backend/ascend/pto_ops_cast.cpp

@@ -43,9 +43,12 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
+#include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
+#include "pypto/ir/transforms/utils/type_metadata.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/verifier/expression_use_cache.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
@@ -81,6 +84,12 @@ class BufferIRVisitor : public IRVisitor {
     CheckAttrs(function->attrs_, "Function attribute");
     if (function->body_) VisitStmt(function->body_);
     if (!pending_.empty()) Error("Peer FIFO borrow is missing its release", function->span_);
+    if (has_peer_transport_ && !malformed_structure_) {
+      const auto issue = cross_core_pipe::VerifyBufferPeerTransport(function);
+      if (!issue.empty()) {
+        Error(issue, function->span_);
+      }
+    }
   }
 
   void VisitStmt(const StmtPtr& stmt) override {
@@ -100,6 +109,8 @@ class BufferIRVisitor : public IRVisitor {
 
   void VisitExpr(const ExprPtr& expr) override {
     if (!expr) return;
+    auto use = expression_uses_.Enter(expr, attribute_context_, statement_call_, statement_assigns_result_);
+    if (!use.inspect()) return;
     CheckType(expr->GetType(), expr->span_);
     if (const auto var = AsVarLike(expr)) {
       const auto window = windows_.find(var.get());
@@ -184,7 +195,7 @@ class BufferIRVisitor : public IRVisitor {
         return;
       }
       reserves_.insert(op->var_.get());
-      const int base = call->GetKwarg<int>("base", -1);
+      const int base = call->GetKwarg<int>("base", cross_core_pipe::kAutoBufferBase);
       allocations_[op->var_.get()] = Allocation{
           base < 0, base < 0 ? nullptr : std::make_shared<ConstInt>(base, DataType::INDEX, op->span_)};
     } else if (IsOp(call, "buffer.peer_reserve_addr") && valid_calls_.count(call.get())) {
@@ -205,7 +216,15 @@ class BufferIRVisitor : public IRVisitor {
       } else if (IsOp(call, "buffer.subview")) {
         RegisterSubviewWindow(op->var_, call, window->second);
       } else {
-        RegisterWindow(op->var_, window->second.root, window->second.offset, &window->second);
+        auto provenance = window->second;
+        const auto type = As<BufferType>(source->GetType());
+        // Equal descriptor byte counts do not make an inherited strided
+        // window contiguous. Retain this fact through subsequent relabels.
+        if (type && type->shape_.size() == 2) {
+          const auto pitch = static_cast<uint64_t>(type->shape_[1]) * type->dtype_.GetByte();
+          provenance.relabelled_strided |= provenance.row_pitch != pitch;
+        }
+        RegisterWindow(op->var_, provenance.root, provenance.offset, &provenance);
       }
     }
     if (As<ScalarType>(op->var_->GetType())) {
@@ -264,7 +283,8 @@ class BufferIRVisitor : public IRVisitor {
       Error("Logical tile operation '" + name + "' remains in buffer IR", op->span_);
     } else if (buffer_stage) {
       const bool produces_result = registry.GetEntry(name).GetOutputArity() != 0;
-      if (statement_call_ != op.get() || statement_assigns_result_ != produces_result) {
+      if (!attribute_context_.empty() || statement_call_ != op.get() ||
+          statement_assigns_result_ != produces_result) {
         Error(
             "Buffer operations with SSA results require a direct AssignStmt; "
             "zero-result buffer operations require a direct EvalStmt",
@@ -275,6 +295,7 @@ class BufferIRVisitor : public IRVisitor {
         // recreating it would hide malformed result types from the verifier.
         registry.ValidateBufferCall(op);
         valid_calls_.insert(op.get());
+        has_peer_transport_ |= cross_core_pipe::IsBufferPeerTransport(op);
         for (size_t i = 0; i < op->args_.size(); ++i) {
           const bool needs_reserve =
               i == 0 && (IsOp(op, "buffer.peer_pop") || IsOp(op, "buffer.peer_reserve_addr"));
@@ -283,6 +304,30 @@ class BufferIRVisitor : public IRVisitor {
           }
         }
         if (const auto* recipe = backend::FindBufferElementwiseRecipe(name)) CheckRecipeWindows(op, *recipe);
+        if (IsOp(op, "buffer.read") || IsOp(op, "buffer.write")) {
+          // The registry checks the native point layout. A narrow row-major
+          // subview retains its parent's pitch even through a later relabel.
+          const auto type = As<BufferType>(op->args_[0]->GetType());
+          const auto window = windows_.find(AsVarLike(op->args_[0]).get());
+          const auto pitch = static_cast<uint64_t>(type->shape_[1]) * (type->dtype_.GetBit() / 8);
+          if (window == windows_.end() || window->second.relabelled_strided ||
+              window->second.row_pitch != pitch) {
+            Error("Scalar Buffer operations require dense physical row pitch", op->span_);
+          }
+        }
+        if (IsOp(op, "buffer.ci") || IsOp(op, "buffer.ci_workspace")) {
+          for (size_t i = 1; i < op->args_.size(); ++i) {
+            const auto window = windows_.find(AsVarLike(op->args_[i]).get());
+            const auto type = As<BufferType>(op->args_[i]->GetType());
+            const auto pitch = static_cast<uint64_t>(type->shape_[1]) * (type->dtype_.GetBit() / 8);
+            if (window == windows_.end() || window->second.row_pitch != pitch) {
+              Error("Sequence Buffer operations require dense physical row pitch", op->span_);
+            }
+          }
+          if (IsOp(op, "buffer.ci_workspace")) {
+            CheckWindowPair(op, op->args_[1], op->args_[2], false);
+          }
+        }
         if (const auto* indexed = backend::FindBufferIndexedRecipe(name)) {
           // Flattened indexing requires dense physical rows. A subview may
           // inherit a wider parent pitch despite its own dense descriptor.
@@ -309,6 +354,7 @@ class BufferIRVisitor : public IRVisitor {
           }
         }
         if (const auto* conversion = backend::FindBufferConversionRecipe(name)) {
+          if (conversion->kind == backend::BufferConversionKind::FillPad) CheckDensePhysicalPitch(op);
           for (const auto& pair : backend::BufferConversionAliasPairs(*conversion)) {
             CheckWindowPair(op, op->args_[pair.first], op->args_[pair.second], pair.exact_allowed);
           }
@@ -319,11 +365,16 @@ class BufferIRVisitor : public IRVisitor {
           if (axis_recipe->axis == 0) {
             // A subview descriptor can hide its parent's wider row pitch.
             // Native column recipes here consume dense allocation geometry.
-            CheckDensePhysicalPitch(op);
+            CheckDensePhysicalPitch(op, IsOp(op, "buffer.col_expand_mul"));
           }
           const auto& destination = op->args_[axis_recipe->InputCount()];
           CheckWindowPair(op, op->args_[0], destination, !axis_recipe->reduction);
-          if (axis_recipe->InputCount() == 2) CheckWindowPair(op, op->args_[1], destination, false);
+          if (axis_recipe->InputCount() >= 2) CheckWindowPair(op, op->args_[1], destination, false);
+          if (axis_recipe->explicit_workspace) {
+            CheckWindowPair(op, op->args_[2], op->args_[0], false);
+            CheckWindowPair(op, op->args_[2], op->args_[1], false);
+            CheckWindowPair(op, op->args_[2], destination, false);
+          }
           if (axis_recipe->HasScratch()) CheckWindowPair(op, op->args_[0], op->args_[1], false);
         }
         if (IsOp(op, "buffer.transpose")) {
@@ -338,7 +389,18 @@ class BufferIRVisitor : public IRVisitor {
                                         view_handles_.count(AsVarLike(op->args_[1]).get()))) {
           CheckWindowPair(op, op->args_[0], op->args_[1], true);
         }
-        if (IsOp(op, "buffer.extract")) CheckWindowPair(op, op->args_[0], op->args_[3], false);
+        if (IsOp(op, "buffer.insert") &&
+            As<BufferType>(op->args_[0]->GetType())->memory_space_ == MemorySpace::Vec) {
+          CheckDenseAlignedWindow(op, op->args_[0], "source");
+          CheckDenseAlignedWindow(op, op->args_[3], "destination");
+        }
+        if (IsOp(op, "buffer.insert") && op->GetKwarg<bool>("pre_relu", false)) {
+          CheckAlignedOperand(op, op->args_[0], "source", backend::kAccReluSourceAlignment);
+          CheckAlignedOperand(op, op->args_[3], "destination", backend::kAccReluDestinationAlignment);
+        }
+        if (IsOp(op, "buffer.extract") || IsOp(op, "buffer.insert")) {
+          CheckWindowPair(op, op->args_[0], op->args_[3], false);
+        }
         if (IsOp(op, "buffer.set_validshape") && view_handles_.count(AsVarLike(op->args_[0]).get())) {
           Error("buffer.set_validshape cannot mutate static view metadata", op->span_);
         }
@@ -585,6 +647,7 @@ class BufferIRVisitor : public IRVisitor {
     uint64_t row_pitch;
     bool known_offset;
     const Var* borrow = nullptr;
+    bool relabelled_strided = false;
   };
 
   std::optional<uint64_t> PhysicalBytes(const BufferTypePtr& type) {
@@ -616,7 +679,8 @@ class BufferIRVisitor : public IRVisitor {
         static_cast<uint64_t>(view->shape_[0] - 1) * pitch + static_cast<uint64_t>(view->shape_[1]) * element,
         pitch,
         true,
-        source_window.borrow};
+        source_window.borrow,
+        source_window.relabelled_strided};
   }
 
   void RegisterWindow(const VarPtr& variable, const Var* root, uint64_t offset,
@@ -630,17 +694,27 @@ class BufferIRVisitor : public IRVisitor {
       // runtime-offset view. Keep its conservative bounds through relabels.
       const bool known_offset = !source_window || source_window->known_offset;
       const auto extent = known_offset ? *bytes : source_window->bytes;
-      windows_[variable.get()] =
-          Window{root, offset, extent, pitch, known_offset, source_window ? source_window->borrow : nullptr};
+      windows_[variable.get()] = Window{root,
+                                        offset,
+                                        extent,
+                                        pitch,
+                                        known_offset,
+                                        source_window ? source_window->borrow : nullptr,
+                                        source_window && source_window->relabelled_strided};
     }
   }
 
-  void CheckDensePhysicalPitch(const CallPtr& call) {
+  void CheckDensePhysicalPitch(const CallPtr& call, bool allow_single_row = false) {
     for (const auto& arg : call->args_) {
-      const auto window = windows_.find(AsVarLike(arg).get());
+      const auto var = AsVarLike(arg);
+      const auto window = windows_.find(var.get());
       const auto type = As<BufferType>(arg->GetType());
       const auto pitch = static_cast<uint64_t>(type->shape_[1]) * type->dtype_.GetByte();
-      if (window == windows_.end() || window->second.row_pitch != pitch) {
+      const bool single_row = allow_single_row && type->shape_[0] == 1 && type->valid_shape_ == type->shape_;
+      if (window == windows_.end() ||
+          (window->second.row_pitch != pitch &&
+           !(single_row && window->second.known_offset && !window->second.relabelled_strided &&
+             HasAlignedWindowBase(window->second, var)))) {
         Error(call->op_->name_ + " requires dense physical row pitch", call->span_);
       }
     }
@@ -711,13 +785,73 @@ class BufferIRVisitor : public IRVisitor {
   }
 
   void CheckRecipeWindows(const CallPtr& call, const backend::BufferElementwiseRecipe& recipe) {
+    if (recipe.types == backend::BufferElementwiseTypePolicy::DenseConcatVec) {
+      for (const auto& arg : call->args_) {
+        const auto type = As<BufferType>(arg->GetType());
+        const auto window = windows_.find(AsVarLike(arg).get());
+        const auto pitch = static_cast<uint64_t>(type->shape_[1]) * type->dtype_.GetByte();
+        if (window == windows_.end() || window->second.relabelled_strided ||
+            window->second.row_pitch != pitch) {
+          Error("buffer.concat requires dense physical row pitch", call->span_);
+          continue;
+        }
+        if (!HasAlignedWindowBase(window->second, AsVarLike(arg))) {
+          Error("buffer.concat requires a proven 32-byte aligned base", call->span_);
+        }
+      }
+    }
     const bool exact_allowed =
         recipe.destination_alias == backend::BufferDestinationAliasPolicy::ExactOrDisjoint;
     for (size_t i = 0; i < recipe.inputs.size(); ++i) {
       if (recipe.inputs[i].kind == backend::BufferElementwiseOperandKind::Buffer) {
         CheckWindowPair(call, call->args_[i], call->args_.back(), exact_allowed);
+      } else if (recipe.inputs[i].kind == backend::BufferElementwiseOperandKind::Workspace) {
+        CheckDenseAlignedWindow(call, call->args_[i], "workspace");
+        CheckWindowPair(call, call->args_[i], call->args_.back(), false);
+        for (size_t j = 0; j < recipe.inputs.size(); ++j) {
+          if (j != i && recipe.inputs[j].kind != backend::BufferElementwiseOperandKind::ElementScalar) {
+            CheckWindowPair(call, call->args_[j], call->args_[i], false);
+          }
+        }
       }
     }
+  }
+
+  void CheckDenseAlignedWindow(const CallPtr& call, const ExprPtr& operand, const char* role) {
+    const auto var = AsVarLike(operand);
+    const auto window = windows_.find(var.get());
+    const auto type = As<BufferType>(operand->GetType());
+    const auto pitch = static_cast<uint64_t>(type->shape_[1]) * type->dtype_.GetByte();
+    // A strided or runtime-offset subview can hide its true geometry. Slot
+    // selectors already have a proved aligned stride from their physical tile.
+    if (window == windows_.end() || window->second.row_pitch != pitch ||
+        (!window->second.known_offset && view_handles_.count(var.get()))) {
+      Error(call->op_->name_ + " " + role + " requires proven dense allocation geometry", call->span_);
+      return;
+    }
+    if (!HasAlignedWindowBase(window->second, var)) {
+      Error(call->op_->name_ + " " + role + " requires a proven 32-byte aligned base", call->span_);
+    }
+  }
+
+  void CheckAlignedOperand(const CallPtr& call, const ExprPtr& operand, const char* role, int64_t alignment) {
+    const auto var = AsVarLike(operand);
+    const auto window = windows_.find(var.get());
+    if (window == windows_.end() || !HasAlignedWindowBase(window->second, var, alignment)) {
+      Error(call->op_->name_ + " " + role + " requires a proven " + std::to_string(alignment) +
+                "-byte aligned base",
+            call->span_);
+    }
+  }
+
+  bool HasAlignedWindowBase(const Window& window, const VarPtr& var, int64_t alignment = 32) const {
+    const auto root = allocations_.find(window.root);
+    if ((!window.known_offset && view_handles_.count(var.get())) || root == allocations_.end() ||
+        window.offset % alignment != 0) {
+      return false;
+    }
+    return root->second.symbolic || (root->second.address && root->second.address->value_ >= 0 &&
+                                     root->second.address->value_ % alignment == 0);
   }
 
   enum TypeFlags : uint8_t { kNone = 0, kTile = 1, kRawStorage = 2, kBuffer = 4 };
@@ -782,35 +916,51 @@ class BufferIRVisitor : public IRVisitor {
     // The base visitor treats windows as leaves. Check shared back-references
     // once, whether reached through tensor metadata or as ordinary expressions.
     auto previous_context = std::exchange(attribute_context_, "WindowBuffer metadata");
-    VisitStorageBase(window->base_);
-    VisitExpr(window->size_);
+    type_metadata::ForEachStorageMetadataExpr(
+        window, [this](const ExprPtr& expression, type_metadata::StorageMetadataField field) {
+          if (field == type_metadata::StorageMetadataField::Base) {
+            VisitStorageBase(expression);
+          } else {
+            VisitExpr(expression);
+          }
+        });
     attribute_context_ = std::move(previous_context);
   }
 
   void CheckTypeMetadata(const TypePtr& type) {
     if (!type || !checked_metadata_types_.insert(type.get()).second) return;
-    // Traverse tuple elements through this memoized entry point: a shared
-    // nested tuple must not repeatedly expand all of its metadata fields.
-    if (auto tuple = As<TupleType>(type)) {
-      for (const auto& element : tuple->types_) CheckTypeMetadata(element);
-      return;
-    }
+    // Preserve the previous geometry coverage while sharing its field list:
+    // bare ShapedType and ArrayType were not inspected by the narrow SSA walk.
+    if (!AsTensorTypeLike(type) && !As<TileType>(type) && !As<TupleType>(type)) return;
     auto previous_context = std::exchange(attribute_context_, "Type metadata");
-    // The utility visits shape/view and MemRef slot expressions, not the GM
-    // MemRef carrier itself. Scalar metadata remains legal; handles must be
-    // ordinary buffer operands, never implicit type-dynamic definitions.
-    var_collectors::VisitTypeExprFields(*this, type);
-    if (auto tensor = AsTensorTypeLike(type); tensor && tensor->memref_ && *tensor->memref_) {
-      const auto& memref = *tensor->memref_;
-      if (checked_gm_memrefs_.insert(memref.get()).second) {
-        VisitStorageBase(memref->base_);
-        VisitExpr(memref->byte_offset_);
-      }
-    }
-    if (auto tensor = As<DistributedTensorType>(type);
-        tensor && tensor->window_buffer_ && *tensor->window_buffer_) {
-      CheckWindowBuffer(*tensor->window_buffer_);
-    }
+    type_metadata::ForEachTypeMetadataChild(
+        type,
+        // Re-enter the memoized boundary for shared nested tuple types.
+        [this](const TypePtr& element) { CheckTypeMetadata(element); },
+        [this](const ExprPtr& expression) { VisitExpr(expression); },
+        [this, &type](const ExprPtr& descriptor) {
+          if (const auto window = As<WindowBuffer>(descriptor)) {
+            CheckWindowBuffer(window);
+            return;
+          }
+          const auto memref = As<MemRef>(descriptor);
+          if (!memref) return;
+          const bool inspect_all_fields = AsTensorTypeLike(type) != nullptr;
+          if (inspect_all_fields && !checked_gm_memrefs_.insert(memref.get()).second) return;
+          type_metadata::ForEachStorageMetadataExpr(
+              descriptor, [this, inspect_all_fields](const ExprPtr& expression,
+                                                     type_metadata::StorageMetadataField field) {
+                // Tensor storage is metadata, not a device-buffer SSA operand.
+                // Tile metadata keeps its old slot-only policy: its logical
+                // representation is already rejected by CheckType.
+                if (!inspect_all_fields && field != type_metadata::StorageMetadataField::SlotIndex) return;
+                if (field == type_metadata::StorageMetadataField::Base) {
+                  VisitStorageBase(expression);
+                } else {
+                  VisitExpr(expression);
+                }
+              });
+        });
     attribute_context_ = std::move(previous_context);
   }
 
@@ -859,10 +1009,12 @@ class BufferIRVisitor : public IRVisitor {
   std::unordered_map<const Expr*, ConstIntPtr> constants_;
   std::unordered_map<const BufferType*, std::optional<uint64_t>> byte_sizes_;
   std::unordered_set<const Call*> valid_calls_;
+  bool has_peer_transport_ = false;
   const Call* statement_call_ = nullptr;
   bool statement_assigns_result_ = false;
   std::string attribute_context_;
   bool malformed_structure_ = false;
+  verifier_detail::ExpressionUseCache expression_uses_;
 };
 
 class BufferIRPropertyVerifierImpl : public PropertyVerifier {
@@ -883,6 +1035,14 @@ class BufferIRPropertyVerifierImpl : public PropertyVerifier {
       }
       BufferIRVisitor visitor(diagnostics, *function);
       visitor.VisitFunction(function);
+      if (!visitor.HasMalformedStructure()) {
+        BufferRuntimeValidAnalysis valid(function);
+        if (const auto& issue = valid.issue()) {
+          diagnostics.emplace_back(DiagnosticSeverity::Error, "BufferIR", 1,
+                                   issue->message + " in function '" + function->name_ + "'",
+                                   issue->call->span_);
+        }
+      }
       // Other verifiers assume intact structural nodes. The diagnostics above
       // already reject missing callees or assignment fields; do not send those
       // malformed functions into verifiers with stronger input assumptions.

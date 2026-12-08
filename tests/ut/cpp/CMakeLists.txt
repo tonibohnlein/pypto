@@ -91,3 +91,60 @@ add_executable(pypto_signature_contract_test signature_contract_test.cpp)
 target_link_libraries(pypto_signature_contract_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_signature_contract_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_signature_contract_test COMMAND pypto_signature_contract_test)
+
+add_executable(pypto_numerical_sync_order_test
+    numerical_sync_order_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/transforms/utils/finite_sync_analysis.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/transforms/utils/numerical_sync_merge.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/transforms/utils/numerical_sync_order.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/backtrace.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/error.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/core.cpp
+)
+target_include_directories(pypto_numerical_sync_order_test PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(pypto_numerical_sync_order_test PRIVATE libbacktrace)
+target_compile_options(pypto_numerical_sync_order_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_numerical_sync_order_test COMMAND pypto_numerical_sync_order_test)
+
+add_executable(pypto_conservative_sync_completion_test
+    conservative_sync_completion_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/transforms/utils/conservative_sync_completion.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/backtrace.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/error.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/core.cpp
+)
+target_include_directories(pypto_conservative_sync_completion_test PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(pypto_conservative_sync_completion_test PRIVATE libbacktrace)
+target_compile_options(pypto_conservative_sync_completion_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_conservative_sync_completion_test COMMAND pypto_conservative_sync_completion_test)
+
+add_executable(pypto_radix_box_guard_test radix_box_guard_test.cpp)
+target_link_libraries(pypto_radix_box_guard_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_radix_box_guard_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_radix_box_guard_test COMMAND pypto_radix_box_guard_test)
+
+add_executable(pypto_refactor_b_test refactor_b_test.cpp)
+target_link_libraries(pypto_refactor_b_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_refactor_b_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_refactor_b_test COMMAND pypto_refactor_b_test)
+
+add_executable(pypto_sync_region_import_test sync_region_import_test.cpp)
+target_link_libraries(pypto_sync_region_import_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_sync_region_import_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_sync_region_import_test COMMAND pypto_sync_region_import_test)
+
+add_executable(pypto_gate4_region_composition_test gate4_region_composition_test.cpp)
+target_link_libraries(pypto_gate4_region_composition_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_gate4_region_composition_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_gate4_region_composition_test COMMAND pypto_gate4_region_composition_test)
+
+add_executable(pypto_gate5_resource_contract_test gate5_resource_contract_test.cpp)
+target_link_libraries(pypto_gate5_resource_contract_test PRIVATE pypto_native_objects)
+target_compile_options(pypto_gate5_resource_contract_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_gate5_resource_contract_test COMMAND pypto_gate5_resource_contract_test)

@@ -71,6 +71,23 @@ def test_incoming_buffers_and_explicit_writes_are_valid(func_type):
     assert _verify(_program(ir.EvalStmt(call, SPAN), [source, destination], func_type=func_type)) == []
 
 
+def test_dynamic_fillpad_requires_proof_of_full_source_columns():
+    source_type = ir.BufferType([16, 32], DataType.FP32, ir.MemorySpace.Vec, [-1, -1])
+    destination_type = ir.BufferType([16, 32], DataType.FP32, ir.MemorySpace.Vec, pad=ir.PadValue.zero)
+    source = _var("source", source_type)
+    destination = _var("destination", destination_type)
+    initial = ir.MakeTuple([_int(5), _int(16)], SPAN)
+    statements: list[ir.Stmt] = [
+        ir.AssignStmt(source, _call("buffer.alloc", [initial], source_type), SPAN),
+        ir.AssignStmt(destination, _allocation(destination_type), SPAN),
+        ir.EvalStmt(_call("buffer.fillpad", [source, destination]), SPAN),
+    ]
+    _assert_error(
+        _program(ir.SeqStmts(statements, SPAN), func_type=ir.FunctionType.AIV),
+        "FillPad requires a positive source row guard and fixed full columns",
+    )
+
+
 def test_explicit_allocation_defines_a_buffer():
     destination = _var("destination")
     allocation = _allocation(destination.type)
@@ -1011,10 +1028,85 @@ def test_reciprocal_rejects_equal_addresses_even_with_distinct_handles():
     _assert_error(_placed_recipe_program("recip", 0, 0), "requires disjoint placed")
 
 
+@pytest.mark.parametrize(
+    ("destination_address", "error"),
+    [(0, "disjoint"), (512, "disjoint"), (1024, "disjoint"), (1536, None), (1537, "aligned base")],
+)
+def test_concat_destination_must_be_aligned_and_disjoint_from_both_inputs(destination_address, error):
+    # Distinct handles do not stop TCONCAT from overwriting subsequent source rows.
+    buffers = [
+        _var(name, ir.BufferType([16, cols], DataType.FP32, ir.MemorySpace.Vec))
+        for name, cols in (("left", 8), ("right", 16), ("destination", 24))
+    ]
+    statements: list[ir.Stmt] = [
+        ir.AssignStmt(value, _call("buffer.alloc", [ir.MakeTuple([], SPAN), _int(address)], value.type), SPAN)
+        for value, address in zip(buffers, [0, 512, destination_address], strict=True)
+    ]
+    statements.append(ir.EvalStmt(_call("buffer.concat", buffers), SPAN))
+    program = _program(ir.SeqStmts(statements, SPAN))
+    if error is not None:
+        _assert_error(program, error)
+    else:
+        assert _verify(program) == []
+
+
+@pytest.mark.parametrize(
+    ("scratch_address", "error"),
+    [
+        (32, "requires disjoint placed"),
+        (2048, None),
+        (2049, "requires a proven 32-byte aligned base"),
+        (8160, "requires disjoint placed"),
+    ],
+)
+def test_rsqrt_workspace_requires_aligned_disjoint_placed_capacity(scratch_address, error):
+    source, destination = _var("source"), _var("destination")
+    scratch = _var("scratch", ir.BufferType([16, 32], DataType.FP32, ir.MemorySpace.Vec, [1, 32]))
+    statements: list[ir.Stmt] = [
+        ir.AssignStmt(
+            value,
+            _call("buffer.alloc", [ir.MakeTuple([], SPAN), _int(address)], value.type),
+            SPAN,
+        )
+        for value, address in [(source, 0), (scratch, scratch_address), (destination, 8192)]
+    ]
+    statements.append(
+        ir.EvalStmt(
+            _call("buffer.rsqrt_workspace", [source, scratch, destination], kwargs={"high_precision": True}),
+            SPAN,
+        )
+    )
+    program = _program(ir.SeqStmts(statements, SPAN))
+    if error is None:
+        assert _verify(program) == []
+    else:
+        _assert_error(program, error)
+
+
 @pytest.mark.parametrize("suffix", ["add", "exp", "recip"])
 @pytest.mark.parametrize("addresses", [(None, None), (0, 2048), (2048, 0)])
 def test_elementwise_recipe_accepts_proven_disjoint_allocations(suffix, addresses):
     assert _verify(_placed_recipe_program(suffix, *addresses)) == []
+
+
+@pytest.mark.parametrize("destination_address", [32, 256], ids=["overlapping", "disjoint"])
+def test_vec_insert_checks_effective_addresses_of_distinct_roots(destination_address):
+    source_type = ir.BufferType([2, 32], DataType.FP32, ir.MemorySpace.Vec, [2, 27])
+    destination_type = ir.BufferType([4, 32], DataType.FP32, ir.MemorySpace.Vec)
+    source = _var("source", source_type)
+    destination = _var("destination", destination_type)
+    body: list[ir.Stmt] = [
+        ir.AssignStmt(
+            buffer, _call("buffer.alloc", [ir.MakeTuple([], SPAN), _int(address)], buffer.type), SPAN
+        )
+        for buffer, address in [(source, 0), (destination, destination_address)]
+    ]
+    body.append(ir.EvalStmt(_call("buffer.insert", [source, _int(0), _int(0), destination]), SPAN))
+    result = _program(ir.SeqStmts(body, SPAN), func_type=ir.FunctionType.AIV)
+    if destination_address == 32:
+        _assert_error(result, "buffer.insert requires disjoint placed source and destination ranges")
+    else:
+        assert _verify(result) == []
 
 
 def test_constant_scalar_address_definition_is_proved_without_mutating_ir():

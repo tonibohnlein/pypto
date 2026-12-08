@@ -12,7 +12,7 @@ Type-safe operator definitions with automatic type deduction, organized into mod
 | **TensorOp** | TensorType | N-D tensor operations with broadcasting | `src/ir/op/tensor_ops/` |
 | **TileOp** | TileType | Hardware-optimized tile operations | `src/ir/op/tile_ops/` |
 | **BufferOp** | BufferType, VoidType | Internal explicit storage and destination writes | `src/ir/op/buffer_ops/` |
-| **SyncOp** | UnknownType (barriers); ScalarType (task / launch queries) | Pipeline barriers, synchronization, TaskId and SPMD launch-shape queries | `src/ir/op/sync_ops/` |
+| **SyncOp** | SyncTokenType, VoidType, ScalarType; legacy UnknownType | Logical completion dependencies, barriers, TaskId and launch queries | `src/ir/op/sync_ops/` |
 | **CrossCoreOp** | UnknownType/TileType | AIC↔AIV cross-core communication | `src/ir/op/sync_ops/cross_core.cpp` |
 | **PrefetchOp** | Opaque handles | Asynchronous GM→L2 cache prefetch | `src/ir/op/prefetch/prefetch_async.cpp` |
 | **DistributedOp** | GM tensors and opaque handles | [Explicit PUT and GET completion](../distributed_ops.md) | `src/ir/op/distributed/` |
@@ -42,6 +42,14 @@ The internal Buffer-stage GM and addition operations have no public DSL wrappers
 
 These use separate data/metadata effects. See [Buffer contracts](02-types.md#buffer-operator-contracts) for shape, dtype, valid-state, and alias requirements.
 
+`buffer.store` keeps the original `atomic` transfer attribute. With no attribute
+or `atomic=0`, the destination data effect is Write; with `atomic=1`, it is
+ReadWrite. Source data and both handles' metadata are read in either case.
+The initial atomic recipe admits A2/A3 FP32 Acc-to-FP32 GM writeback with the
+ordinary dense transfer geometry. Effect inspection must supply the actual
+kwargs, including `{}` for an ordinary call. A call-independent query refuses
+the conditional destination effect rather than assuming an overwrite.
+
 Internal `buffer.get_block_idx`, `buffer.get_block_num`, and
 `buffer.get_subblock_idx` are zero-argument Buffer-stage queries. They return
 an INDEX scalar (`BufferResultBehavior.Value`) with no execution memory access,
@@ -65,7 +73,9 @@ auto dynamic_dim = make_int(kDynamicDim);
 | **TensorType** | N-D | General tensors, function params/returns | DDR (optional MemRef) |
 | **TileType** | N-D | Hardware-optimized tiles in unified buffers | Unified buffer (optional MemRef) |
 | **ScalarType** | 0D | Scalar values | Register |
-| **UnknownType** | N/A | No return value (sync ops) | N/A |
+| **SyncTokenType** | N/A | Immutable pipeline completion facts | N/A |
+| **VoidType** | N/A | Declared absence of an SSA result | N/A |
+| **UnknownType** | N/A | Legacy synchronization result placeholder | N/A |
 
 ## REGISTER_OP Fluent API
 
@@ -647,25 +657,30 @@ See [Tensor and Tile Operators](05-tensor-tile-ops.md) for data-operator APIs,
 
 ## SyncOp: Synchronization Operations
 
+The `sync.*` logical operations use `SyncTokenType` for completion facts,
+`ScalarType(BOOL)` for address-overlap predicates, and `VoidType` for waits and
+VF barriers. Statement-only SyncOps may declare `set_output_arity(0)` even at
+Functional stage; they execute as `EvalStmt`, never as assigned values.
+This exception does not change ordinary Functional data operators' nonzero
+result requirement. See [logical synchronization IR](11-logical-sync.md) for
+the complete contracts. Unlowered logical synchronization cannot be compiled.
+
+The existing `system.*` operations below retain their physical/query contracts:
+
 **Purpose**: Hardware synchronization and barriers, plus the TaskId and SPMD launch-shape queries sharing the `system.` namespace
 **Type**: `UnknownType` (no return, used in `EvalStmt`) for barriers; `ScalarType` for the value-binding query ops (`task_invalid`, `task_is_valid`, `available_cluster_count`, `available_aiv_count`)
 **Location**: `src/ir/op/sync_ops/` — `sync.cpp` (barriers), `task.cpp` (TaskId), `launch.cpp` (launch-shape queries)
 **Python API**: `from pypto.ir.op import system`
 
-The public Python barrier API is `pl.system.barrier(*, pipe, core_type=None)`,
-accepting every `pl.PipeType` member. It constructs the operand-free
-`system.bar_*` operators below — there is no `system.barrier` IR operator and no
-`pipe` IR attr — and the printer renders them back as
-`pl.system.barrier(pipe=...)`. The old `bar_v()` / `bar_m()` / `bar_all()` Python
-APIs have been removed. Barriers consume no event slot, and `ALL` orders all
-pipelines on the current core, not arrivals across cores. A barrier is
-**rejected inside `pl.pipeline`**: having no operand, it gets no def-use edge to
-hold it in place and could be ordered before the transfer it was written to
-follow — the restriction `set_flag` / `wait_flag` already carry.
+The public API `pl.system.barrier(*, pipe, core_type=None)` accepts every `pl.PipeType` member except `S` (native scalar ordering). It constructs the
+operand-free `system.bar_*` operators below; the printer restores `pl.system.barrier(pipe=...)`. There is no `system.barrier` IR operator or `pipe` IR
+attr. The old `bar_v()` / `bar_m()` / `bar_all()` Python APIs have been removed. Barriers consume no event slot; `ALL` orders all pipelines on this
+core, not arrivals across cores. Like explicit flags, barriers are **rejected inside `pl.pipeline`**: the operand-free call has no def-use edge to
+prevent scheduling it before its preceding transfer.
 
 | Operation | Description | Kwargs |
 | --------- | ----------- | ------ |
-| `system.bar_*` | Drain one hardware pipeline (`pto.barrier <PIPE_*>`). One op per `PipeType`: `bar_mte1` MTE1 (L1 → L0A/L0B), `bar_mte2` MTE2 (GM → UB load), `bar_mte3` MTE3 (UB → GM store), `bar_m` Matrix, `bar_v` Vector, `bar_s` Scalar, `bar_fix` Fix (L0C writeback), `bar_all` every pipeline on this core | `core_type` (`"aic"` \| `"aiv"`), optional — pins the barrier to one lane of a mixed kernel; omitted leaves it SHARED, i.e. in both |
+| `system.bar_*` | Drain one hardware pipeline (`pto.barrier <PIPE_*>`). One op per supported pipe: `bar_mte1` MTE1 (L1 → L0A/L0B), `bar_mte2` MTE2 (GM → UB load), `bar_mte3` MTE3 (UB → GM store), `bar_m` Matrix, `bar_v` Vector, `bar_fix` Fix (L0C writeback), `bar_all` every pipeline on this core | `core_type` (`"aic"` \| `"aiv"`), optional — pins the barrier to one lane of a mixed kernel; omitted leaves it SHARED, i.e. in both |
 | `system.fence` | Memory barrier over global memory (lowers to `pto.fence.barrier_all #pto.fence_scope<gm>`) | None |
 | `system.cacheinvalid` | Invalidate the cache line containing a tensor sub-region's base address. Args: `tensor`, `shapes` (N-D), `offsets` (N-D). Every region size — a single element included — lowers to `pto.partition_view` + `pto.cmo.cacheinvalid %payload_view single_cache_line : !pto.partition_tensor_view<...>`; `shapes` does not make it walk every cache line. The no-argument form invalidates all GM. | None |
 | `system.syncall` | Cross-core all-participant barrier (`pto::SYNCALL`). Attr `mode` `"hard"` (FFTS, no operands) or `"soft"` (GM-polling, operands) | `core_type` (`"aiv_only"` \| `"aic_only"` \| `"mix"`), `mode` (`"hard"` \| `"soft"`) |

@@ -15,7 +15,10 @@ namespace pypto::backend {
 
 const AscendBufferIrSpec& GetAscend910BufferIrSpec() {
   static const AscendBufferIrSpec spec{/*supports_selection=*/true,
-                                       /*supports_conversion_and_indexed_ops=*/true};
+                                       /*supports_conversion_and_indexed_ops=*/true,
+                                       /*requires_a2a3_column_broadcast_encoding=*/true,
+                                       /*supports_scalar_access=*/true,
+                                       /*supports_accumulator_row_trim=*/true};
   return spec;
 }
 

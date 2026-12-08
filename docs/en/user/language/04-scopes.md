@@ -362,9 +362,11 @@ while the unrelated load of `b` continues. Source order alone does not imply
 completion order between these pipelines.
 
 Both calls are side-effect statements. The three identifiers must match in a
-pair. Source and destination must be different concrete `pl.PipeType` values;
-`ALL` is not an event endpoint. A literal event ID is 0 through 7. An INDEX
-scalar can select an event ID at runtime, but must evaluate to 0 through 7.
+pair. Source and destination must be different concrete `pl.PipeType` values.
+`ALL` is not an event endpoint. Code generation checks literal IDs against
+the selected target's event bank for that core and pipe direction. A2/A3 and A5
+admit IDs 0 through 7. A runtime INDEX scalar must evaluate to a legal ID in
+the same bank.
 Each flag is consumed by one wait, so loops that reuse a slot must finish its
 previous handshake first. In a mixed InCore function, pass
 `core_type=pl.KernelType.AIC` or `AIV` to keep the call on that kernel;
@@ -392,9 +394,9 @@ back into the parent. Use `pl.tile.extract` to allocate a new result.
 It does not implement a smaller half extract retaining a larger parent's pitch.
 
 For a pipeline barrier, use `pl.system.barrier(*, pipe)`. The required keyword
-accepts any `pl.PipeType` member. A single-pipe barrier orders preceding and
-following work on that pipeline, which is the cheap way to order a buffer reuse
-against an in-flight transfer without spending an event slot. A barrier drains
+accepts any `pl.PipeType` member except `S`. A single-pipe barrier orders preceding and
+following work on that pipeline. It can order same-pipe buffer reuse against an
+in-flight transfer without spending an event slot. A barrier drains
 a *pipe*, not an operation, so pick the pipe your transfer rides: `MTE2` for
 GM → UB/L1 loads, `MTE3` for UB → GM stores (and the A5 UB → L1 route), `MTE1`
 for the L1 → L0A/L0B operand feed, `FIX` for the L0C writeback. `ALL` waits for
@@ -445,10 +447,9 @@ Two distinctions are worth keeping straight:
   core, arrival only*. Neither implies the other, and neither makes GM writes visible —
   that is `fence()` plus cache maintenance.
 
-`PipeType.S` is accepted for completeness but orders nothing in practice: both of
-PTOAS's synchronization allocators treat a scalar-to-scalar pair as already ordered
-on every architecture, so the scalar pipe sequences its own operations. It is
-expressible and reaches the emitted code; it just buys you nothing.
+`PipeType.S` is rejected. Scalar operations are ordered by hardware, and
+[the A2/A3 PipeBarrier contract](https://www.hiascend.com/doc_center/source/zh/canncommercial/850/API/ascendcopapi/atlasascendc_api_07_0271.html)
+states that an explicit scalar-pipeline barrier causes a hardware error.
 
 Barriers are **rejected inside `pl.pipeline`**, exactly as explicit flags are: a barrier
 has no operand, so pipeline scheduling has no dependency edge to hold it in place and

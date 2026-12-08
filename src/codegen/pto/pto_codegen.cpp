@@ -12,16 +12,15 @@
 #include "pypto/codegen/pto/pto_codegen.h"
 
 #include <algorithm>
+#include <any>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <iomanip>
 #include <ios>
 #include <limits>
-#include <locale>
 #include <map>
 #include <memory>
 #include <optional>
@@ -44,7 +43,7 @@
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_preconditions.h"
 #include "pypto/codegen/distributed/comm_layout.h"
-#include "pypto/codegen/gm_pipe_layout.h"
+#include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -59,6 +58,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/storage_size.h"
+#include "pypto/ir/sync.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
@@ -76,10 +76,12 @@
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/tile_buf_signature.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/type_metadata.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "pypto/ir/verifier/sync.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
 
@@ -109,37 +111,6 @@ using ir::WhileStmtPtr;
 namespace transform_utils = ir::transform_utils;
 
 namespace {
-
-// MLIR accepts non-finite FloatAttrs as target-width IEEE bit patterns, not
-// the "nan" / "inf" spellings produced by iostreams. ConstFloat stores a
-// double even for narrower dtypes; preserve its sign and high payload bits.
-std::string FormatFloatConstant(double value, DataType dtype) {
-  std::ostringstream os;
-  os.imbue(std::locale::classic());
-  if (std::isfinite(value)) {
-    os << std::scientific << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
-    return os.str();
-  }
-
-  CHECK(dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16)
-      << "Non-finite floating-point constants require FP32, FP16, or BF16, got " << dtype.ToString();
-  const unsigned fraction_bits = dtype == DataType::FP32 ? 23 : (dtype == DataType::FP16 ? 10 : 7);
-  const unsigned exponent_bits = dtype == DataType::FP16 ? 5 : 8;
-  const unsigned width = 1 + exponent_bits + fraction_bits;
-  uint64_t source_bits;
-  std::memcpy(&source_bits, &value, sizeof(source_bits));
-  const uint64_t source_fraction = source_bits & ((uint64_t{1} << 52) - 1);
-  uint64_t fraction = source_fraction >> (52 - fraction_bits);
-  // A signaling NaN whose entire payload was truncated must remain NaN,
-  // rather than acquiring the all-zero fraction encoding of infinity.
-  if (source_fraction != 0 && fraction == 0) fraction = 1;
-  const uint64_t bits = ((source_bits >> 63) << (width - 1)) |
-                        (((uint64_t{1} << exponent_bits) - 1) << fraction_bits) | fraction;
-  // Supported widths are 16 or 32 bits; setw takes a signed character count.
-  os << "0x" << std::uppercase << std::hex << std::setfill('0') << std::setw(static_cast<int>(width / 4))
-     << bits;
-  return os.str();
-}
 
 // Check Tile view provenance before allocation and phi handles erase it.
 // Each worklist visits an alias edge at most once (O(N log N) with ordered
@@ -1006,15 +977,17 @@ void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const st
 // Generate entry and GenerateFunction
 // ========================================================================
 
-std::string PTOCodegen::Generate(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
+std::string PTOCodegen::Generate(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc,
+                                 std::shared_ptr<const gm_pipe::WorkspaceContext> workspace) {
   separate_vf_ = false;
-  return GenerateImpl(program, emit_tile_addr, emit_source_loc);
+  return GenerateImpl(program, emit_tile_addr, emit_source_loc, std::move(workspace));
 }
 
 PTOCodegenBundle PTOCodegen::GenerateBundle(const ProgramPtr& program, bool emit_tile_addr,
-                                            bool emit_source_loc) {
+                                            bool emit_source_loc,
+                                            std::shared_ptr<const gm_pipe::WorkspaceContext> workspace) {
   separate_vf_ = true;
-  auto caller = GenerateImpl(program, emit_tile_addr, emit_source_loc);
+  auto caller = GenerateImpl(program, emit_tile_addr, emit_source_loc, std::move(workspace));
   return {std::move(caller), vf_helpers_, entry_helpers_};
 }
 
@@ -1029,8 +1002,90 @@ void PTOCodegen::RecordEntryHelperUse(const std::string& symbol) {
   }
 }
 
-std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
+std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc,
+                                     std::shared_ptr<const gm_pipe::WorkspaceContext> workspace) {
   ir::return_lineage::ScopedTraceCache lineage_cache;
+  // Logical completion values have no physical event protocol yet. Check the
+  // entire input before outlining VF helpers or emitting no-result calls so a
+  // pending wait cannot disappear behind a backend boundary.
+  class LogicalSyncCheck : public ir::IRVisitor {
+   public:
+    // Presence is context-independent, unlike token ownership. Shared values
+    // and metadata need only one expansion in this pre-lowering boundary scan.
+    void VisitExpr(const ir::ExprPtr& expression) override {
+      if (!expression || !expressions_.insert(expression.get()).second) return;
+      VisitType(expression->GetType());
+      ir::IRVisitor::VisitExpr(expression);
+    }
+
+    void VisitFunction(const ir::FunctionPtr& function) override {
+      for (const auto& type : function->return_types_) VisitType(type);
+      ir::IRVisitor::VisitFunction(function);
+    }
+
+    void VisitStmt(const ir::StmtPtr& statement) override {
+      if (!statement) return;
+      if (const auto loop = ir::As<ir::ForStmt>(statement)) VisitMetadata(loop->attrs_);
+      if (const auto scope = ir::As<ir::ScopeStmt>(statement)) VisitMetadata(scope->attrs_);
+      ir::IRVisitor::VisitStmt(statement);
+    }
+
+   protected:
+    // The entry above checks every scope, including RuntimeScopeStmt, whose
+    // base visitor does not traverse attributes. Avoid walking other scopes twice.
+    [[nodiscard]] bool ShouldVisitScopeAttr(const std::string&) const override { return false; }
+
+    // VisitType owns geometry traversal; Var uses must not rescan their shapes.
+    void VisitVarLike_(const ir::VarPtr&) override {}
+    void VisitExpr_(const ir::MemRefPtr& descriptor) override { VisitStorage(descriptor); }
+    void VisitExpr_(const ir::WindowBufferPtr& descriptor) override { VisitStorage(descriptor); }
+    void VisitExpr_(const ir::CallPtr& operation) override {
+      CheckNoLogicalSync(operation->op_, operation->span_);
+      ir::IRVisitor::VisitExpr_(operation);
+      VisitMetadata(operation->kwargs_);
+    }
+
+    void VisitExpr_(const ir::SubmitPtr& submit) override {
+      CheckNoLogicalSync(submit->op_, submit->span_);
+      ir::IRVisitor::VisitExpr_(submit);
+      VisitMetadata(submit->kwargs_);
+    }
+
+   private:
+    static void CheckNoLogicalSync(const ir::OpPtr& operation, const ir::Span& span) {
+      CHECK_SPAN(ir::GetLogicalSyncKind(operation) == ir::LogicalSyncKind::None, span)
+          << "Logical synchronization requires LowerSync before PTO code generation; "
+             "completion tokens do not own hardware events";
+    }
+
+    void VisitMetadata(const std::vector<std::pair<std::string, std::any>>& metadata) {
+      for (const auto& [key, value] : metadata) {
+        ir::ForEachAttrExpr(value, [this](const ir::ExprPtr& expression) { VisitExpr(expression); });
+      }
+    }
+
+    void VisitType(const ir::TypePtr& type) {
+      if (!type || !types_.insert(type.get()).second) return;
+      ir::type_metadata::ForEachTypeMetadataChild(
+          type, [this](const ir::TypePtr& element) { VisitType(element); },
+          [this](const ir::ExprPtr& expression) { VisitExpr(expression); },
+          [this](const ir::ExprPtr& descriptor) { VisitExpr(descriptor); });
+    }
+
+    void VisitStorage(const ir::ExprPtr& descriptor) {
+      ir::type_metadata::ForEachStorageMetadataExpr(
+          descriptor, [this](const ir::ExprPtr& expression, ir::type_metadata::StorageMetadataField) {
+            VisitExpr(expression);
+          });
+    }
+
+    std::unordered_set<const ir::Expr*> expressions_;
+    std::unordered_set<const ir::Type*> types_;
+  };
+  LogicalSyncCheck().VisitProgram(program);
+  // A hand-built signature or expression can contain a token without any
+  // defining sync call. Validate these escapes before choosing a backend ABI.
+  for (const auto& [gvar, function] : program->functions_) ir::CheckLogicalSync(function);
   vf_helpers_.clear();
   c2v_release_symbols_.clear();
   vf_program_ = program;
@@ -1085,7 +1140,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   for (const auto& [_, function] : program->functions_) {
     if (function->func_type_ == ir::FunctionType::SIMT) simt_functions_.emplace(function->name_, function);
   }
-  PrepareGMSlotBufferLayout(program);
+  PrepareGMSlotBufferLayout(program, std::move(workspace));
 
   const std::string target_arch =
       backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch;
@@ -1155,69 +1210,32 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   return stream_.str();
 }
 
-void PTOCodegen::PrepareGMSlotBufferLayout(const ProgramPtr& program) {
-  std::map<std::pair<int, int>, int> slot_size_by_pipe;
-  std::map<std::pair<int, int>, int> slot_count_by_pipe;
-
-  std::function<void(const std::vector<StmtPtr>&)> scan_stmts;
-  scan_stmts = [&](const std::vector<StmtPtr>& stmts) {
-    for (const auto& stmt : stmts) {
-      auto call = transform_utils::GetCallFromStmt(stmt);
-      if (ir::op_predicates::IsInitializePipe(call)) {
-        const int pipe_id = call->GetKwarg<int>("id", 0);
-        const int dir_mask = call->GetKwarg<int>("dir_mask", 0);
-        const int slot_size = call->GetKwarg<int>("slot_size", 0);
-        const int slot_num = call->GetKwarg<int>("slot_num", 0);
-        if (dir_mask > 0 && slot_size > 0) {
-          const auto key = std::make_pair(pipe_id, dir_mask);
-          const int slot_count = gm_pipe::EffectiveSlotCount(dir_mask, slot_num);
-          auto [nit, ninserted] = slot_count_by_pipe.emplace(key, slot_count);
-          CHECK(ninserted || nit->second == slot_count)
-              << "initialize_pipe for frontend pipe id " << pipe_id << " and dir_mask " << dir_mask
-              << " uses inconsistent slot counts: " << nit->second << " and " << slot_count;
-          auto [it, inserted] = slot_size_by_pipe.emplace(key, slot_size);
-          CHECK(inserted || it->second == slot_size)
-              << "initialize_pipe for frontend pipe id " << pipe_id << " and dir_mask " << dir_mask
-              << " uses inconsistent slot_size values: " << it->second << " and " << slot_size;
-        }
-      }
-      if (auto for_stmt = As<ir::ForStmt>(stmt)) {
-        scan_stmts(for_stmt->body_->stmts_->stmts_);
-      } else if (auto if_stmt = As<ir::IfStmt>(stmt)) {
-        scan_stmts(if_stmt->then_body_->stmts_->stmts_);
-        if (if_stmt->HasElse()) {
-          scan_stmts(if_stmt->else_body_->stmts_->stmts_);
-        }
-      } else if (auto while_stmt = As<ir::WhileStmt>(stmt)) {
-        scan_stmts(while_stmt->body_->stmts_->stmts_);
-      }
-    }
-  };
-
-  for (const auto& [gvar, func] : program->functions_) {
-    (void)gvar;
-    if (func->body_) {
-      scan_stmts(FlattenBody(func->body_));
-    }
+void PTOCodegen::PrepareGMSlotBufferLayout(const ProgramPtr& program,
+                                           std::shared_ptr<const gm_pipe::WorkspaceContext> workspace) {
+  gm_pipe_layout_evidence_.reset();
+  gm_workspace_context_.reset();
+  const auto* cross_core = backend_->GetExtension<backend::AscendCrossCoreSpec>();
+  if (!cross_core || !cross_core->requires_gm_pipe_buffer) {
+    CHECK(!workspace || workspace->Layout().bytes == 0)
+        << "Selected backend does not consume a GM pipe workspace context";
+    return;
   }
-
-  // Each pipe's region must advance by its FULL footprint — both rings of a bidirectional pipe,
-  // and an explicit slot_num where given — or the next pipe's base lands inside this one. This
-  // has to stay in step with ComputeGMPipeWorkspaceElements, which sizes the whole workspace;
-  // both derive it from gm_pipe_layout.h.
-  int64_t byte_offset = 0;
-  for (const auto& [key, slot_size] : slot_size_by_pipe) {
-    gm_slot_buffer_offsets_[key] = byte_offset;
-    const int dir_mask = key.second;
-    CHECK(gm_pipe::SlotCountForDirMask(dir_mask) > 0)
-        << "initialize_pipe has invalid dir_mask for GM slot buffer: " << dir_mask;
-    auto num_it = slot_count_by_pipe.find(key);
-    const int slot_count = num_it != slot_count_by_pipe.end() ? num_it->second : 0;
-    const int64_t pipe_bytes = gm_pipe::FootprintBytes(dir_mask, slot_count, slot_size);
-    CHECK(byte_offset <= std::numeric_limits<int64_t>::max() - pipe_bytes)
-        << "GM slot buffer offset overflow while assigning frontend pipe id " << key.first;
-    byte_offset += pipe_bytes;
+  if (!workspace) {
+    gm_pipe_layout_evidence_ = std::make_unique<gm_pipe::LayoutEvidence>(program);
+    if (!gm_pipe_layout_evidence_->HasWorkspaceFormal()) {
+      // Preserve the legacy low-level spelling path without a managed GM
+      // pointer. It never consumes offsets or publishes a workspace proof.
+      // Keep the former module-wide numeric consistency/error checks here.
+      const auto layout = gm_pipe_layout_evidence_->WholeProgram();
+      CHECK(layout->error.empty()) << layout->error;
+      return;
+    }
+    workspace = gm_pipe_layout_evidence_->InferCodegenContext();
   }
+  const auto error = workspace->ValidateProgram(program);
+  CHECK(error.empty()) << error;
+  gm_slot_buffer_offsets_ = workspace->Layout().offsets;
+  gm_workspace_context_ = std::move(workspace);
 }
 
 // ========================================================================
@@ -1314,18 +1332,43 @@ void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
   }
 }
 
+void PTOCodegen::PrepareFunctionEmission(const FunctionPtr& func) {
+  fs_.Reset();
+  fs_.current_function = func;
+  if (gm_workspace_context_) {
+    fs_.gm_pipe_workspace_parameter = gm_workspace_context_->WorkspaceParameter(func);
+  }
+  fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
+  const auto* cross_core = backend_->GetExtension<backend::AscendCrossCoreSpec>();
+  const bool has_local_receive_ring =
+      IsAIVFunction() && cross_core && cross_core->supports_local_pipe_depth;
+  if (has_local_receive_ring && !func->GetAttr<bool>(ir::kAttrPyptoAutosync)) {
+    // Skew and pipeline lowering can move or clone pops. Find the conflicting
+    // cuts on the final body shared by stock and delegated AutoSync codegen.
+    fs_.c2v_slot_reuse_fences = ir::cross_core_pipe::FindC2VSlotReuseFences(func);
+  }
+}
+
+bool PTOCodegen::BindGMPipeWorkspace(const VarPtr& parameter) {
+  if (parameter.get() != fs_.gm_pipe_workspace_parameter) {
+    return false;
+  }
+  const auto type = ir::AsTensorTypeLike(parameter->GetType());
+  INTERNAL_CHECK_SPAN(type, parameter->span_) << "GM pipe workspace must be a tensor parameter";
+  RecordGMSlotBufferSSA(GetVarName(parameter), type->dtype_);
+  return true;
+}
+
 void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   if (!simt_functions_.empty() || func->func_type_ == ir::FunctionType::AIC) {
     TileProvenanceChecker().Check(func->body_);
   }
   parameter_backed_tile_bases_.clear();
+  PrepareFunctionEmission(func);
   if (UsesBufferIR(func)) {
     GenerateBufferFunction(func);
     return;
   }
-  fs_.Reset();
-  fs_.current_function = func;
-  fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
   // Resolve MX consumer pairs before emitting the scale writes.
   {
@@ -1741,7 +1784,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   }
   const auto& ffts_workspace_vars = collector.GetFFTSWorkspaceVars();
   fs_.loop_update_emptiness = std::move(collector.valid_shape_update_emptiness);
-  const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/false, ffts_workspace_vars);
+  const auto parameters = PrepareEntryParameters(*func, ffts_workspace_vars, fs_.gm_pipe_workspace_parameter);
   if (abi.uses_sdma_workspace) {
     fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
   }
@@ -1964,8 +2007,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   for (const auto& var : func->params_) {
     if (auto tensor_type = ir::AsTensorTypeLike(var->GetType())) {
       // Skip tensor view for GM slot buffer workspace parameter (raw pointer, no view needed)
-      if (var->name_hint_ == "__gm_pipe_buffer") {
-        RecordGMSlotBufferSSA(GetVarName(var), tensor_type->dtype_);
+      if (BindGMPipeWorkspace(var)) {
         continue;
       }
       if (ffts_workspace_vars.count(var.get()) > 0) continue;
@@ -2335,13 +2377,14 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
   if (func->body_) {
     phi_collector.VisitStmt(func->body_);
     colive_collector.VisitStmt(func->body_);
-    if (emit_tile_addr_ || !colive_collector.bases.empty()) canonical_collector.VisitStmt(func->body_);
+    canonical_collector.VisitStmt(func->body_);
   }
   // PTOAS 0.64/0.65 mis-synchronize co-live prefetch slots even with static
   // trip counts (#1519). Parent subviews keep alias identity without relying
   // on the affected multi-tile startup/drain event calculation.
   if (emit_tile_addr_ && !colive_collector.bases.empty()) use_addressed_slots = true;
-  if (emit_tile_addr_) fs_.unsigned_slot_remainders = std::move(canonical_collector.remainders);
+  fs_.unsigned_slot_remainders = std::move(canonical_collector.remainders);
+  fs_.normalized_slot_indices = std::move(canonical_collector.normalized_indices);
 
   /// One allocation's slots, accumulated over every tile bound to it. `blocker`
   /// is empty while the allocation can still become a region, and otherwise says
@@ -2475,7 +2518,7 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
       const auto space = *tile_type->memory_space_;
       const auto size = ir::utils::StaticPhysicalAllocationBytes(tile_type, space, *backend_);
       const auto alignment = backend_->GetMemAlignment(space);
-      const auto base = FixedMultiBufferBase(memref);
+      const auto base = ir::FixedMultiBufferBase(memref);
       // Start with the flat Vec representation used by the software-pipeline
       // lowering. Packed carriers and matrix padding need a separate stride proof.
       const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile_type);
@@ -2556,8 +2599,8 @@ const PTOCodegen::MultiBufferRegion* PTOCodegen::GetMultiBufferRegion(const ir::
   return it != fs_.multi_buffer_regions.end() ? &it->second : nullptr;
 }
 
-bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::string& tile_buf,
-                                     const ir::Span& span) {
+bool PTOCodegen::TryEmitMultiTileGet(const ir::VarPtr& variable, const ir::TileTypePtr& type,
+                                     const std::string& tile_buf, const ir::Span& span) {
   const auto memref = ir::GetDefinedMemRef(type);
   const MultiBufferRegion* region = GetMultiBufferRegion(memref);
   if (region == nullptr) return false;
@@ -2567,7 +2610,9 @@ bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::str
   INTERNAL_CHECK_SPAN(memref->slot_index_.has_value() && *memref->slot_index_, span)
       << "Internal error: MemRef on multi-buffer region '" << memref->base_->name_hint_
       << "' carries no slot index";
-  ExprPtr slot_index = *memref->slot_index_;
+  const auto normalized = fs_.normalized_slot_indices.find(variable.get());
+  ExprPtr slot_index =
+      normalized == fs_.normalized_slot_indices.end() ? *memref->slot_index_ : normalized->second;
   std::string region_ssa = region->region_ssa;
   // ptoas reads the slot as an `index` SSA and matches its affine form (`iv % N`,
   // `(iv ± c) % N`, a constant) to decide whether two accesses can touch the same
@@ -2583,27 +2628,9 @@ bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::str
     CHECK_SPAN(scalar_type && (scalar_type->dtype_.IsInt() || scalar_type->dtype_ == DataType::INDEX), span)
         << "A slot index must be an integer or index expression, got "
         << (scalar_type ? GetTypeString(scalar_type->dtype_) : std::string("a non-scalar"));
-    if (fs_.unsigned_slot_remainders.count(slot_index.get()) != 0) {
-      auto mod = As<ir::FloorMod>(slot_index);
-      ExprPtr induction = mod->left_;
-      int64_t offset = 0;
-      if (auto add = As<ir::Add>(induction)) {
-        offset = As<ir::ConstInt>(add->right_)->value_;
-        induction = add->left_;
-      }
-      const auto key = std::make_tuple(induction.get(), offset, As<ir::ConstInt>(mod->right_)->value_);
-      auto found = fs_.slot_index_ssa.find(key);
-      if (found != fs_.slot_index_ssa.end()) {
-        slot_ssa = found->second;
-      } else {
-        // The scalar emitter owns operand conversion and the proven unsigned
-        // spelling; keep only slot-expression deduplication here.
-        slot_ssa = GetExprAsCode(slot_index);
-        fs_.slot_index_ssa.emplace(key, slot_ssa);
-      }
-    } else {
-      slot_ssa = GetExprAsCode(slot_index);
-    }
+    // Scalar emission shares qualified canonical slot expressions in their
+    // dominating lexical scopes, for both Tile and Buffer inputs.
+    slot_ssa = GetExprAsCode(slot_index);
     if (scalar_type->dtype_ != DataType::INDEX) {
       std::string idx = NewTemp();
       Emit(idx + " = arith.index_cast " + slot_ssa + " : " + GetTypeString(scalar_type->dtype_) +
@@ -2722,7 +2749,8 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
   // lowering. An unsupported unaddressed declaration has already been rejected
   // by PlanMultiBufferRegions.
   auto paired = fs_.mx_scale_payloads.find(tile_var.get());
-  if (paired == fs_.mx_scale_payloads.end() && TryEmitMultiTileGet(tile_type, tile_buf, tile_var->span_)) {
+  if (paired == fs_.mx_scale_payloads.end() &&
+      TryEmitMultiTileGet(tile_var, tile_type, tile_buf, tile_var->span_)) {
     return;
   }
 
@@ -3350,10 +3378,6 @@ void PTOCodegen::EmitExtraAllocTiles() {
 // ========================================================================
 
 void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
-  // Never reuse a scalar SSA defined inside a sibling/nested control-flow
-  // region. Within each straight-line body all ring accesses share one index.
-  const bool region_boundary = !As<ir::AssignStmt>(stmt) && !As<ir::EvalStmt>(stmt);
-  if (region_boundary) fs_.slot_index_ssa.clear();
   // Defensive: the first-class SplitAivScopeStmt region is consumed and erased
   // by LowerAutoVectorSplit (pass 23), well before codegen. There is no
   // ScopeStmt handler here, so a survivor would be silently unwrapped by the
@@ -3366,6 +3390,12 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   // VisitExpr_(CallPtr)). The statement span is what passes reliably preserve —
   // they frequently rebuild the Call underneath it with a coarser span.
   SpanScope stmt_loc(this, &stmt->span_);
+  if (fs_.c2v_slot_reuse_fences.count(stmt.get())) {
+    // Complete reads of the old peer payload before MTE2 overwrites its slot.
+    // A V-only barrier cannot hold MTE2. A PIPE_ALL barrier uses no event IDs
+    // and keeps PTOAS responsible for its ordinary automatic synchronization.
+    Emit("pto.barrier <PIPE_ALL>");
+  }
   if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {
     const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
     const size_t entry = fs_.shape_position;
@@ -3392,7 +3422,6 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   } else {
     ir::IRVisitor::VisitStmt(stmt);
   }
-  if (region_boundary) fs_.slot_index_ssa.clear();
 }
 
 void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {

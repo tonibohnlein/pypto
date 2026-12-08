@@ -165,6 +165,7 @@ enum class IRProperty : uint64_t {
   ClosedTypeSymbols,          ///< Function signatures only reference symbols supplied by their parameters
   RuntimeScopeLifetimeValid,  ///< Orchestration operands respect runtime tensor scope lifetimes
   BackendCapabilitiesValid,   ///< All IR entities are supported by the selected backend.
+  LogicalSyncValid,           ///< Logical completion schemas, ownership and lexical SSA are valid
   kCount                      ///< Sentinel (must be last)
 };
 
@@ -294,7 +295,7 @@ enum class VerificationLevel {
 /**
  * @brief Get the set of properties automatically verified during compilation
  *
- * Returns {SSAForm, TypeChecked, SimtValid, SimtOutputsMaterialized, SimtSpecialized, RegScopeValid,
+ * Returns {SSAForm, TypeChecked, SimtValid, SimtOutputsMaterialized, SimtSpecialized, RegScopeValid, LogicalSyncValid,
  * HardwareLoopContractValid, InlineFunctionsEliminated, MixedKernelExpanded, AllocatedMemoryAddr,
  * BreakContinueValid, NoRedundantBlocks, InOutUseValid, CallDirectionsResolved, ManualDepsOnSubmitOnly,
  * ReturnParamsExplicit, AivSplitValid, AivSplitLoweredValid, TileMemoryInferred, TileOps2D,
@@ -310,7 +311,7 @@ const IRPropertySet& GetVerifiedProperties();
  *
  * Never declared in per-pass PassProperties. VerificationInstrument checks
  * them before and after every pass; at pipeline start PassPipeline checks only
- * the intersection with GetVerifiedProperties(). Returns {TypeChecked, SimtValid, RegScopeValid,
+ * the intersection with GetVerifiedProperties(). Returns {TypeChecked, SimtValid, RegScopeValid, LogicalSyncValid,
  * HardwareLoopContractValid, BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed,
  * NoNestedInCore, InOutUseValid, PipelineLoopValid, ArrayNotEscaped, ManualDepsOnSubmitOnly,
  * AtomicAddDtypeValid, NoScalarKernelReturn, AssignTypeSymmetry}.
@@ -320,7 +321,7 @@ const IRPropertySet& GetStructuralProperties();
 /**
  * @brief Default property set for explicit verification
  *
- * Returns {SSAForm, TypeChecked, SimtValid, RegScopeValid, HardwareLoopContractValid, NoNestedCalls,
+ * Returns {SSAForm, TypeChecked, SimtValid, RegScopeValid, LogicalSyncValid, HardwareLoopContractValid, NoNestedCalls,
  * BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed, NoNestedInCore, TileTypeCoherence,
  * ArrayNotEscaped, AsyncHandleProvenance, RuntimeScopeLifetimeValid} — the properties checked by
  * run_verifier() when no explicit set is given.

@@ -148,6 +148,19 @@ from a `buffer.alloc` in the same scope; an address is emitted exactly when its
 operand is present, independently of the legacy emission flag. GM transfers
 never create a buffer, infer valid-state updates, or reconstruct a logical Tile.
 
+Uniform slots use `buffer.alloc_multi`/`buffer.slot`, emitting one
+`pto.alloc_multi_tile` plus lexical `pto.multi_tile_get` aliases. One-slot
+families normalize to `pto.alloc_tile`. Static descriptors, native-aligned
+stride and base, and the native 16-slot Vec/Mat/Acc limit are checked before
+emission. Unproved dynamic-base alignment is refused. The shared canonical-slot
+checker preserves `arith.remui` only when the original INDEX arithmetic is
+proved nonnegative and nonoverflowing. Until a qualified PyPTO physical plan
+owns synchronization, distinct selectors for one group anywhere within an
+outermost loop are refused because of the established PTOAS co-live-slot
+limitation. Different sibling nested selectors may therefore be conservatively
+refused. This restriction does not infer either demand infeasibility or a lack
+of physical capacity.
+
 With the default `enable_buffer_ir=True`, the pipeline runs `LowerTileToBuffer`
 for selected whole kernels before entering this direct path. Unsupported kernels
 retain Functional Tile IR; `False` keeps all kernels on that path. See [Buffer contracts](../ir/02-types.md#buffer-operator-contracts)
@@ -388,6 +401,10 @@ PTOAS supports locally allocated, TPOP-derived, and contiguous subview-derived d
 | `system.import_peer_buffer(...)` | `%name = pto.import_reserved_buffer {name = "N", peer_func = @F} -> i32` | Import peer buffer |
 | `system.syncall(core_type=C)` | `pto.syncall() mode = #pto.sync_all_mode<hard>, core_type = #pto.sync_core_type<C>` | Cross-core all-participant barrier (hard/FFTS form) |
 | `system.syncall(mode="soft", core_type=C, gm_workspace=ws, used_cores=N)` | `pto.syncall(%gm_ptr[, %used] : !pto.ptr<i32>[, i32]) mode = #pto.sync_all_mode<soft>, core_type = #pto.sync_core_type<C>` | Current PTO-ISA soft/GM-polling barrier (partial occupancy; at least 64-byte GM workspace; explicit `N=0` derives the count from device launch registers and omits `%used`) |
+
+On A2/A3, an AIV C2V tile receive writes a rotating local slot through MTE2. A vector instruction can still be reading that slot when the next pop is issued, even after a matching `tfree_to_aic`. When distinct pop instructions can reuse the same local storage, codegen conservatively emits `pto.barrier <PIPE_ALL>` before the potentially overwriting pop. This also orders delegated kernels without reserving a hardware event ID. Functions containing explicit local event waits retain their authored schedule. Their author must order slot reuse. PTOAS continues to insert the usual receive-to-reader handoff.
+
+The A2/A3 FIFO analysis counts each pop statement, including clones that share the same expression. It checks that the incoming initializer names a local reserve covering the declared depth and slot stride. AIV receives use Vec storage and AIC receives use Mat storage. The reserve extent bounds the ring allocation. Each pop's write footprint depends on its tile descriptor.
 
 With explicit `c2v_dtype` on an A5 C2V-only initializer, codegen additionally
 emits `nosplit = true` and `acc_push_epilogue`. For `c2v_dtype=pl.BF16,

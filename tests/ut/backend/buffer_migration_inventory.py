@@ -140,6 +140,7 @@ MIGRATION_FAMILIES = (
                 "tile.log",
                 "tile.recip",
                 "tile.div",
+                "tile.rsqrt",
             }
         ),
     ),
@@ -266,7 +267,7 @@ MIGRATION_FAMILIES = (
             # Direct cross-core FIXPIPE currently has a TileIR callback only.
             "tile.tpush_to_aiv_direct",
         ),
-        restricted=frozenset({"tile.move", "tile.cast", "tile.transpose"}),
+        restricted=frozenset({"tile.move", "tile.cast", "tile.transpose", "tile.concat"}),
         a5_only=frozenset({"tile.tpush_to_aiv_direct"}),
     ),
     MigrationFamily(
@@ -363,7 +364,6 @@ MIGRATION_FAMILIES = (
             "system.bar_mte1",
             "system.bar_mte2",
             "system.bar_mte3",
-            "system.bar_s",
             "system.bar_v",
             "system.fence",
             "system.cacheinvalid",

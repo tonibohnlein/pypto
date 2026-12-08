@@ -37,7 +37,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib import import_module
@@ -817,6 +817,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     config: RunConfig | None = None,
     runtime_env: dict[str, str] | None = None,
     host_tensor_indices: tuple[int, ...] | list[int] = (),
+    gm_disjoint_pairs: tuple[int, ...] | list[int] = (),
 ) -> None:
     """Execute *chip_callable* on device via Simpler's unified ``Worker``.
 
@@ -896,7 +897,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             f"L3 execution is not yet exposed at the pypto user-API layer."
         )
 
-    from .runner import _normalize_swimlane_level  # noqa: PLC0415
+    from .runner import _coerced_to_orch_args, _normalize_swimlane_level  # noqa: PLC0415
 
     # Validate the level here too, so both entry points reject an out-of-range
     # request identically instead of letting the CallConfig setter clamp it.
@@ -950,9 +951,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     )
     with _temporary_env(env):
         if active is not None:
-            from .runner import _coerced_to_orch_args  # noqa: PLC0415
-
-            wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
+            wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices, gm_disjoint_pairs)
             active._run_chip(chip_callable, wire_args, cfg)
             return
         # The one-shot path opens its own device context, so it takes the same
@@ -973,9 +972,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             # inside the timed dispatch. No-op without a prebuilt arena.
             worker.init(prewarm_config=cfg)
         try:
-            from .runner import _coerced_to_orch_args  # noqa: PLC0415
-
-            wire_args = _coerced_to_orch_args(orch_args, worker, host_tensor_indices)
+            wire_args = _coerced_to_orch_args(orch_args, worker, host_tensor_indices, gm_disjoint_pairs)
             # Simpler's L2 ABI now dispatches by callable id (see runtime PR #710);
             # register the callable, run it, then close — close() runs finalize()
             # so explicit unregister is unnecessary here.
@@ -1095,6 +1092,7 @@ def _collect_orch_args(
 def build_orch_args_from_inputs(
     inputs_result: list[tuple[str, Any]],
     output_names: set[str],
+    gm_disjoint_pairs: Sequence[int] = (),
 ) -> _OrchArgsTuple:
     """Normalize pre-generated ``(name, value)`` tuples for device dispatch.
 
@@ -1105,10 +1103,18 @@ def build_orch_args_from_inputs(
         inputs_result: List of ``(name, value)`` tuples where each value is
             either a ``torch.Tensor`` or a ``ctypes._SimpleCData`` scalar.
         output_names: Set of tensor names that are outputs.
+        gm_disjoint_pairs: Formal pairs to validate before making contiguous copies.
 
     Returns:
         ``(orch_args, all_tensors, inputs, outputs)``.
     """
+    if gm_disjoint_pairs:
+        from ._gm_disjoint import require_gm_disjoint_arguments  # noqa: PLC0415
+
+        values = [value for _, value in inputs_result]
+        if any(not isinstance(value, (torch.Tensor, ctypes._SimpleCData)) for value in values):
+            raise TypeError("gm_disjoint_pairs requires one supported golden argument per formal")
+        require_gm_disjoint_arguments(values, gm_disjoint_pairs)
     return _collect_orch_args(
         inputs_result,
         lambda name: name in output_names or name.startswith("out"),

@@ -30,6 +30,7 @@
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/buffer_scalar_recipes.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -79,7 +80,38 @@ using pto_ops_detail::EndNonEmptyRegion;
 using pto_ops_detail::GetDimStrings;
 using pto_ops_detail::GetIndexOffsetCodes;
 using pto_ops_detail::GetSizeCodes;
+using pto_ops_detail::GetTransferTensorView;
 using pto_ops_detail::MakePartitionTensorViewType;
+
+std::string pto_ops_detail::GetTransferTensorView(const ir::VarPtr& tensor, const ir::CallPtr& transfer,
+                                                  codegen::PTOCodegen& codegen) {
+  const auto type = AsTensorTypeLike(tensor->GetType());
+  const auto columns = type && type->shape_.size() == 2 ? As<ir::ConstInt>(type->shape_.back()) : nullptr;
+  const auto* target = codegen.GetBackend().GetExtension<AscendTargetSpec>();
+  if (!columns || columns->value_ != 1 || !target || target->toolchain.pto_target_arch != "a2a3") {
+    return codegen.GetOrCreateTensorView(tensor);
+  }
+  const bool buffer_load = ir::IsOp(transfer, "buffer.load");
+  const bool buffer_transfer = buffer_load || ir::IsOp(transfer, "buffer.store");
+  const bool scalar_point = buffer_transfer ? SupportsBufferScalarTransfer(transfer->args_, buffer_load)
+                                            : SupportsLogicalBufferScalarTransfer(transfer);
+  if (!scalar_point) {
+    return codegen.GetOrCreateTensorView(tensor);
+  }
+
+  // The shared singleton-column view is DN for column tiles. A scalar
+  // transfer uses a row-major Vec carrier and needs ND. Point qualification
+  // proves packed strides [1, 1], so the alias keeps the same base, shape,
+  // and in-bounds addresses, including when a column transfer also uses it.
+  const auto& row_extent = type->shape_.front();
+  const auto rows = codegen.EmitCastToIndex(row_extent, codegen.GetExprAsCode(row_extent));
+  const auto one = codegen.GetOrEmitConstant(int64_t{1}, DataType::INDEX);
+  const auto view = codegen.NewNamedTemp(tensor->name_hint_ + "_point_view");
+  codegen.Emit(view + " = pto.make_tensor_view " + codegen.GetTensorBasePtr(tensor) + ", shape = [" + rows +
+               ", " + one + "], strides = [" + one + ", " + one +
+               "] {layout = #pto.layout<nd>} : " + codegen.GetTensorViewTypeString(type.get()));
+  return view;
+}
 
 // Helper function for StoreFP
 static std::string MakeStoreFPCodegenPTO(const std::string& pto_op_name, const CallPtr& op,
@@ -238,8 +270,9 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   std::vector<std::string> partition_dims = GetDimStrings(valid_shape_tuple->elements_);
   std::vector<std::string> offset_codes = GetIndexOffsetCodes(offsets_tuple->elements_, codegen);
   std::vector<std::string> size_codes = GetSizeCodes(valid_shape_tuple->elements_, codegen);
-  std::string tensor_view = codegen.GetOrCreateTensorView(tensor);
   std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  if (ir::tile_view_semantics::HasZeroValidExtent(valid_shape_tuple->elements_)) return "";
+  std::string tensor_view;
   const auto rows =
       shapes_tuple->elements_.size() == 2 ? As<ir::ConstInt>(shapes_tuple->elements_[0]) : nullptr;
   if (pto_layout == "mx_a_nd" && tensor_type->tensor_view_.has_value() && rows && rows->value_ == 1) {
@@ -259,9 +292,10 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
                  shape[0] + ", " + shape[1] + "], strides = [" + strides[0] + ", " + strides[1] +
                  "] {layout = #pto.layout<nd>} : " + tensor_view_type);
     pto_layout = "nd";
+  } else {
+    tensor_view = GetTransferTensorView(tensor, op, codegen);
   }
 
-  if (ir::tile_view_semantics::HasZeroValidExtent(valid_shape_tuple->elements_)) return "";
   const bool guarded = BeginNonEmptyRegion(valid_shape_tuple->elements_, codegen, size_codes);
   std::string partition_type = MakePartitionTensorViewType(partition_dims, dtype_str);
   std::string partition_view = EmitPartitionViewPTO(tensor->name_hint_, tensor_view, tensor_view_type,
@@ -518,7 +552,6 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   }
 
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
-  std::string tensor_view = codegen.GetOrCreateTensorView(output_tensor);
   std::string tile_buf = codegen.GetVarName(tile);
 
   std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
@@ -526,6 +559,7 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
 
   auto result_var = codegen.GetCurrentResultVar();
   if (result_var != nullptr) {
+    const auto tensor_view = codegen.GetOrCreateTensorView(output_tensor);
     codegen.RegisterTensorView(result_var, tensor_view);
     codegen.RegisterVarToMlir(result_var, tensor_view);
     codegen.RegisterBasePtr(result_var, codegen.GetTensorBasePtr(output_tensor));
@@ -544,8 +578,12 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   // straight-line pairing and can stall a later producer. Keep phased stores
   // unconditional, including the backend's existing empty-window restrictions.
   bool guarded = false;
+  if (st_phase == static_cast<int>(ir::STPhase::kUnspecified) &&
+      ir::tile_view_semantics::HasZeroValidExtent(valid_shape)) {
+    return "";
+  }
+  const auto tensor_view = GetTransferTensorView(output_tensor, op, codegen);
   if (st_phase == static_cast<int>(ir::STPhase::kUnspecified)) {
-    if (ir::tile_view_semantics::HasZeroValidExtent(valid_shape)) return "";
     guarded = BeginNonEmptyRegion(valid_shape, codegen);
   }
 
@@ -1014,8 +1052,8 @@ static std::string GetTensorElementOffsetSSA(const ir::MakeTuplePtr& indices, co
   return codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));
 }
 
-static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
-  auto& codegen = AsPto(codegen_base);
+void pto_ops_detail::EmitScalarTensorRead(const CallPtr& op, codegen::PTOCodegen& codegen,
+                                          const std::string& result) {
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
       << "tensor.read requires 2 arguments, but got " << op->args_.size();
 
@@ -1032,22 +1070,14 @@ static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenB
   // pto.store/pto.load need the base !pto.ptr; resolve via the tensor var
   // even after a slice-assign rebound it to a tensor_view (issue #1493).
   std::string src = codegen.GetTensorBasePtr(AsVarLike(op->args_[0]));
-  std::string src_type = codegen.GetExprTypeAnnotation(op->args_[0]);
-  std::string result = codegen.GetCurrentResultTarget();
-
-  if (src_type.empty()) {
-    src_type = "!pto.ptr<" + codegen.GetTypeString(tensor_type_ptr->dtype_) + ">";
-  }
-
+  const auto src_type = "!pto.ptr<" + codegen.GetTypeString(tensor_type_ptr->dtype_) + ">";
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
+  codegen.Emit(result + " = pto.load " + src + "[" + off + "] : " + src_type + ", index -> " + scalar_type);
+}
 
-  std::ostringstream oss;
-  oss << result << " = pto.load " << src << "[" << off << "]";
-  if (!src_type.empty()) {
-    oss << " : " << src_type;
-  }
-  oss << ", index -> " << scalar_type;
-  codegen.Emit(oss.str());
+static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto& codegen = AsPto(codegen_base);
+  pto_ops_detail::EmitScalarTensorRead(op, codegen, codegen.GetCurrentResultTarget());
   return "";
 }
 
@@ -1569,7 +1599,6 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   register_pipe_barrier("system.bar_mte3", "PIPE_MTE3");
   register_pipe_barrier("system.bar_m", "PIPE_M");
   register_pipe_barrier("system.bar_v", "PIPE_V");
-  register_pipe_barrier("system.bar_s", "PIPE_S");
   register_pipe_barrier("system.bar_fix", "PIPE_FIX");
   register_pipe_barrier("system.bar_all", "PIPE_ALL");
 }

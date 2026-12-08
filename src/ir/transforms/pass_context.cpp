@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/utils/hardware_loop_analysis.h"
 #include "pypto/ir/verifier/diagnostic_check_registry.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
+#include "src/ir/transforms/utils/staged_sync_plan.h"
 
 namespace pypto {
 namespace ir {
@@ -309,7 +310,9 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
                          DiagnosticPhase diagnostic_phase, DiagnosticCheckSet disabled_diagnostics,
                          MemoryPlanner memory_planner, bool enable_pypto_l0c_double_buffer,
                          RuntimeKind runtime, bool enable_buffer_ir, bool enable_software_pipeline,
-                         bool report_hardware_loops, AutoSyncStrategy sync_strategy)
+                         bool report_hardware_loops, AutoSyncStrategy sync_strategy,
+                         bool enable_pypto_autosync, bool autosync_disjoint_gm,
+                         std::string autosync_policy, bool enable_scalar_gm_dma)
     : report_hardware_loops_(report_hardware_loops),
       instruments_(std::move(instruments)),
       verification_level_(verification_level),
@@ -321,7 +324,12 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
       enable_buffer_ir_(enable_buffer_ir),
       enable_software_pipeline_(enable_software_pipeline),
       sync_strategy_(sync_strategy),
+      enable_pypto_autosync_(enable_pypto_autosync),
+      autosync_disjoint_gm_(autosync_disjoint_gm),
+      autosync_policy_(std::move(autosync_policy)),
+      enable_scalar_gm_dma_(enable_scalar_gm_dma),
       previous_(nullptr) {
+  CHECK(sync::ParseAutoSyncPolicy(autosync_policy_)) << "autosync_policy must be exact or conservative_prefix";
   CHECK(!enable_software_pipeline_ || memory_planner_ == MemoryPlanner::PyPTO)
       << "enable_software_pipeline requires memory_planner=PYPTO";
   CHECK(!enable_software_pipeline_ || !enable_buffer_ir_)
@@ -333,6 +341,13 @@ VerificationLevel PassContext::GetVerificationLevel() const { return verificatio
 AutoSyncStrategy PassContext::GetSyncStrategy() const { return sync_strategy_; }
 
 MemoryPlanner PassContext::GetMemoryPlanner() const { return memory_planner_; }
+
+bool PassContext::GetEnablePyptoAutoSync() const { return enable_pypto_autosync_; }
+
+bool PassContext::GetAutoSyncDisjointGM() const { return autosync_disjoint_gm_; }
+
+const std::string& PassContext::GetAutoSyncPolicy() const { return autosync_policy_; }
+bool PassContext::GetEnableScalarGMDMA() const { return enable_scalar_gm_dma_; }
 
 RuntimeKind PassContext::GetRuntime() const { return runtime_; }
 

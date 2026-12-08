@@ -94,6 +94,78 @@ def test_cast_does_not_silently_drop_unsupported_modes(kwargs):
         _call("cast", args, kwargs)
 
 
+@pytest.mark.parametrize(
+    "source,destination", [(DataType.BF16, DataType.FP32), (DataType.FP32, DataType.BF16)]
+)
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_bfloat_cast_preserves_mode_and_effects(source, destination, mode):
+    args = [_buffer("source", dtype=source), _buffer("destination", dtype=destination)]
+    call = _call("cast", args, {"mode": mode, "saturation_mode": 0})
+    assert call.kwargs["mode"] == mode
+    assert ir.get_op_buffer_arg_effect(call.op.name, 0).data == ir.BufferAccess.Read
+    assert ir.get_op_buffer_arg_effect(call.op.name, 1).data == ir.BufferAccess.Write
+    ir.assert_structural_equal(call, ir.deserialize(ir.serialize(call)), enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.INT32])
+@pytest.mark.parametrize("mode", [1, 2])
+def test_fp32_to_fp16_and_int32_round_casts_preserve_mode(dtype, mode):
+    call = _call("cast", [_buffer("source"), _buffer("dst", dtype=dtype)], {"mode": mode})
+    assert call.kwargs["mode"] == mode
+
+
+def test_bfloat_extension_does_not_admit_int16_or_invalid_round_casts():
+    with pytest.raises(ValueError, match="requires FP16/FP32, BF16/FP32, or FP/INT32 conversion"):
+        _call("cast", [_buffer("source"), _buffer("dst", dtype=DataType.INT16)], {"mode": 2})
+    for dtype in (DataType.FP16, DataType.BF16):
+        with pytest.raises(ValueError, match="unsupported conversion attributes"):
+            _call("cast", [_buffer("source"), _buffer("dst", dtype=dtype)], {"mode": 3})
+
+
+def test_int32_to_fp32_cast_preserves_rounding_modes_and_rejects_other_modes():
+    args = [_buffer("source", dtype=DataType.INT32), _buffer("dst", dtype=DataType.FP32)]
+    for mode in (0, 1, 2):
+        call = _call("cast", args, {"mode": mode, "saturation_mode": 0})
+        assert call.kwargs["mode"] == mode
+        assert ir.get_op_buffer_arg_effect(call.op.name, 0).data == ir.BufferAccess.Read
+        assert ir.get_op_buffer_arg_effect(call.op.name, 1).data == ir.BufferAccess.Write
+        ir.assert_structural_equal(call, ir.deserialize(ir.serialize(call)), enable_auto_mapping=True)
+    for bad_mode in (3, 4, 5):
+        with pytest.raises(ValueError, match="unsupported conversion attributes"):
+            _call("cast", args, {"mode": bad_mode, "saturation_mode": 0})
+
+
+def test_int32_to_fp16_and_fp_to_int32_cast_contracts():
+    fp16_args = [_buffer("source", dtype=DataType.INT32), _buffer("dst", dtype=DataType.FP16)]
+    for mode in (0, 1):
+        call = _call("cast", fp16_args, {"mode": mode, "saturation_mode": 0})
+        assert call.kwargs["mode"] == mode
+    for bad_mode in (2, 3, 4, 5):
+        with pytest.raises(ValueError, match="unsupported conversion attributes"):
+            _call("cast", fp16_args, {"mode": bad_mode, "saturation_mode": 0})
+    int32_args = [_buffer("source", dtype=DataType.FP32), _buffer("dst", dtype=DataType.INT32)]
+    call = _call("cast", int32_args, {"mode": 0, "saturation_mode": 1})
+    assert call.kwargs["saturation_mode"] == 1
+    with pytest.raises(ValueError, match="unsupported conversion attributes"):
+        _call("cast", int32_args, {"mode": 0, "saturation_mode": 0})
+
+
+@pytest.mark.parametrize("bad", ["shape", "valid", "saturation", "mode"])
+def test_bfloat_cast_preserves_restrictions(bad):
+    args = [_buffer("source"), _buffer("dst", dtype=DataType.BF16)]
+    kwargs = {"mode": 2}
+    if bad == "shape":
+        args[1] = _buffer("dst", shape=(4, 64), dtype=DataType.BF16)
+    elif bad == "valid":
+        args[1] = _buffer("dst", valid=(7, 64), dtype=DataType.BF16)
+    elif bad == "saturation":
+        kwargs["saturation_mode"] = 1
+    else:
+        kwargs["mode"] = 3
+    with pytest.raises(ValueError):
+        _call("cast", args, kwargs)
+
+
 @pytest.mark.parametrize("kind", ["cmp", "cmps"])
 def test_comparison_does_not_admit_integer_ordering(kind):
     args, kwargs = _operands(kind)
@@ -102,8 +174,12 @@ def test_comparison_does_not_admit_integer_ordering(kind):
         _call(kind, args, kwargs)
 
 
-def _program(kind, addresses):
+def _program(kind, addresses, cast_dtype=None):
     args, kwargs = _operands(kind)
+    if cast_dtype is not None:
+        assert kind == "cast"
+        args[-1] = _buffer("dst", dtype=cast_dtype)
+        kwargs["mode"] = 2
     statements = []
     for arg, address in zip(args, addresses):
         if not isinstance(arg.type, ir.BufferType):
@@ -150,6 +226,15 @@ def _verify(kind, addresses):
 )
 def test_conversion_rejects_destructive_storage_overlap(kind, addresses):
     diagnostics = _verify(kind, addresses)
+    assert diagnostics and any("disjoint" in d.message for d in diagnostics)
+
+
+def test_bfloat_cast_rejects_destructive_storage_overlap():
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.BufferIR)
+    diagnostics = passes.PropertyVerifierRegistry.verify(
+        properties, _program("cast", (0, 0), cast_dtype=DataType.BF16)
+    )
     assert diagnostics and any("disjoint" in d.message for d in diagnostics)
 
 

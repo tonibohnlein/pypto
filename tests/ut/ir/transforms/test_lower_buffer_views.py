@@ -295,6 +295,216 @@ def _compile(tmp_path: Path, program: ir.Program, backend: BackendType, addresse
     return text
 
 
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_identity_slice_reuses_the_window_for_stores_and_nested_slices(tmp_path, ascend_backend, planner):
+    @pl.program
+    class IdentityWindow:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, source: pl.Tensor[[16, 8], pl.FP32], output: pl.Out[pl.Tensor[[16, 8], pl.FP32]]
+        ) -> pl.Tensor[[16, 8], pl.FP32]:
+            whole = pl.load(source, [0, 0], [16, 8])
+            window = pl.tile.slice(whole, [8, 8], [1, 0])
+            first = pl.tile.slice(window, [8, 8], [0, 0])
+            alias = pl.tile.slice(first, [8, 8], [0, 0])
+            child = pl.tile.slice(alias, [4, 8], [2, 0])
+            output = pl.store(alias, [0, 0], output)
+            return pl.store(child, [8, 0], output)
+
+    with passes.PassContext([], memory_planner=planner):
+        result = PassManager(OptimizationStrategy.Default).run_passes(IdentityWindow)
+    kernel = result.get_function("kernel")
+    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
+    result = _verify_round_trip(result)
+    # The identity chain contributes no subviews. The child uses the original
+    # window as its parent, preserving the original nonzero base offset.
+    window, child = [
+        stmt
+        for stmt in statements(result)
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == ir.get_op("buffer.subview").name
+    ]
+    store, child_store = _calls(result, "buffer.store")
+    assert isinstance(child.value, ir.Call) and isinstance(window.value, ir.Call)
+    assert child.value.args[0].same_as(window.var)
+    assert store.args[0].same_as(window.var)
+    assert child_store.args[0].same_as(child.var)
+    for offset, row in ((window.value.args[1], 1), (child.value.args[1], 2)):
+        assert isinstance(offset, ir.MakeTuple)
+        assert all(
+            isinstance(value, ir.ConstInt) and value.value == expected
+            for value, expected in zip(offset.elements, [row, 0], strict=True)
+        )
+    assert len(_calls(result, "buffer.alloc")) == 1
+    _compile(tmp_path, result, ascend_backend, planner != passes.MemoryPlanner.PTOAS)
+
+
+def test_identity_slice_preserves_the_window_recipe_for_runtime_validity(tmp_path, ascend_backend):
+    @pl.program
+    class ValidWindowAlias:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            source: pl.Tensor[[16, 8], pl.FP32],
+            cols: pl.Scalar[pl.INDEX],
+            output: pl.Out[pl.Tensor[[16, 8], pl.FP32]],
+        ) -> pl.Tensor[[16, 8], pl.FP32]:
+            whole = pl.load(source, [0, 0], [16, 8])
+            window = pl.tile.slice(whole, [8, 8], [1, 0])
+            alias = pl.tile.slice(window, [8, 8], [0, 0])
+            prefix = pl.tile.set_validshape(alias, 8, cols)
+            output = pl.store(prefix, [0, 0], output)
+            return pl.store(alias, [8, 0], output)
+
+    result = PassManager(OptimizationStrategy.Default).run_passes(ValidWindowAlias)
+    kernel = result.get_function("kernel")
+    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
+    result = _verify_round_trip(result)
+    # The setter creates an independent, guarded subview with the same parent
+    # and row offset. The identity keeps its original full validity.
+    window, prefix = _calls(result, "buffer.subview")
+    assert window.args[0].same_as(prefix.args[0])
+    ir.assert_structural_equal(window.args[1], prefix.args[1])
+    assert list(_buffer_type(window).valid_shape) == [8, 8]
+    assert list(_buffer_type(prefix).valid_shape) == [8, -1]
+    assert not _calls(result, "buffer.set_validshape")
+    _compile(tmp_path, result, ascend_backend, addressed=True)
+
+
+@pytest.mark.parametrize("observation", ["guarded", "unguarded", "full"])
+def test_row_prefix_padding_requires_proven_observable_rows(tmp_path, ascend_backend, observation):
+    condition = "row < rows" if observation != "unguarded" else "row < 16"
+    extra_store = "pl.store(combined, [0, 0], out)" if observation == "full" else ""
+    program = pl.parse_program(f"""
+@pl.program
+class GuardedRows:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], coefficients: pl.Tensor[[16, 8], pl.FP32],
+               rows: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+        full = pl.load(x, [0, 0], [16, 16])
+        pitched = pl.tile.slice(full, [16, 8], [0, 8])
+        prefix = pl.tile.load(coefficients, [0, 0], [16, 8], [rows, 8], target_memory=pl.Mem.Vec)
+        combined = pl.maximum(pl.mul(pitched, prefix), pitched)
+        {extra_store}
+        for row in pl.range(16):
+            if {condition}:
+                selected = pl.tile.slice(combined, [1, 8], [row, 0])
+                coeff = pl.tile.extract(prefix, row, 0, [1, 8], target_memory=pl.Mem.Vec)
+                out = pl.store(selected, [row, 0], out)
+                out = pl.store(coeff, [row, 8], out)
+        return out
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        result = PassManager(OptimizationStrategy.Default).run_passes(program)
+    kernel = result.get_function("kernel")
+    assert kernel is not None
+    if observation != "guarded":
+        assert kernel.ir_stage == ir.FunctionIRStage.Functional
+        return
+
+    assert kernel.ir_stage == ir.FunctionIRStage.Buffer
+    result = _verify_round_trip(result)
+    kernel = result.get_function("kernel")
+    assert kernel is not None
+    # Both the pitched arithmetic and the guarded extract use the materialized
+    # prefix. There is one copy and the GM load remains restricted to live rows.
+    (fill,) = _calls(result, "buffer.fillpad")
+    (extract,) = _calls(result, "buffer.extract")
+    assert extract.args[0].same_as(fill.args[1])
+    assert isinstance(extract.args[3].type, ir.BufferType)
+    assert list(extract.args[3].type.valid_shape) == [1, 8]
+    loads = _calls(result, "buffer.load")
+    assert len(loads) == 2
+    (partial_load,) = [call for call in loads if call.args[3].same_as(fill.args[0])]
+    assert isinstance(partial_load.args[2], ir.MakeTuple)
+    assert partial_load.args[2].elements[0].same_as(kernel.params[2])
+    x = torch.arange(256, dtype=torch.float32).reshape(16, 16)
+    coefficients = torch.arange(128, dtype=torch.float32).remainder(7).reshape(16, 8) - 2
+    namespace = {}
+    exec(torch_codegen(result), namespace)  # noqa: S102
+    for rows in (0, 5, 16):
+        output = torch.full((16, 16), -777.0)
+        expected = output.clone()
+        expected[:rows, :8] = torch.maximum(x[:rows, 8:] * coefficients[:rows], x[:rows, 8:])
+        expected[:rows, 8:] = coefficients[:rows]
+        namespace["kernel"](x, coefficients, rows, output)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    _compile(tmp_path, result, ascend_backend, addressed=True)
+
+
+def test_default_runtime_vec_insert_specializes_prefix_without_overwriting_tail(tmp_path, ascend_backend):
+    @pl.program
+    class RuntimeVecInsert:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(
+            self,
+            source: pl.Tensor[[2, 512], pl.FP32],
+            mode: pl.Scalar[pl.INDEX],
+            output: pl.Out[pl.Tensor[[4, 512], pl.FP32]],
+        ) -> pl.Tensor[[4, 512], pl.FP32]:
+            loaded = pl.load(source, [0, 0], [2, 512])
+            if mode == 0:
+                cols = 0
+            elif mode == 1:
+                cols = 389
+            else:
+                cols = 512
+            prefix = pl.tile.set_validshape(loaded, 2, cols)
+            canvas = pl.tile.full([4, 512], dtype=pl.FP32, value=-777.0)
+            inserted = pl.tile.assemble(canvas, prefix, [1, 0])
+            return pl.store(inserted, [0, 0], output)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        result = PassManager(OptimizationStrategy.Default).run_passes(RuntimeVecInsert)
+    kernel = result.get_function("kernel")
+    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
+    result = _verify_round_trip(result)
+    inserts = _calls(result, "buffer.insert")
+    # The native implementation receives literal active widths. 389 columns
+    # require block copies and a masked tail, and the empty branch has no insert.
+    for call, width in zip(inserts, (389, 512), strict=True):
+        source_type = call.args[0].type
+        assert isinstance(source_type, ir.BufferType) and list(source_type.valid_shape) == [2, width]
+        row, column = call.args[1:3]
+        assert isinstance(row, ir.ConstInt) and row.value == 1
+        assert isinstance(column, ir.ConstInt) and column.value == 0
+    source = torch.arange(1024, dtype=torch.float32).reshape(2, 512)
+    namespace = {}
+    exec(torch_codegen(result), namespace)  # noqa: S102
+    for mode, cols in enumerate((0, 389, 512)):
+        output = torch.zeros((4, 512))
+        expect = torch.full_like(output, -777.0)
+        expect[1:3, :cols] = source[:, :cols]
+        namespace["kernel"](source, mode, output)
+        torch.testing.assert_close(output, expect, rtol=0, atol=0)
+    native = _compile(tmp_path, result, ascend_backend, addressed=True)
+    assert native.count("pto.tinsert ins(") == 2
+
+
+def test_default_vec_insert_requires_proved_finite_runtime_validity():
+    @pl.program
+    class UnprovedVecInsert:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(
+            self,
+            source: pl.Tensor[[2, 16], pl.FP32],
+            cols: pl.Scalar[pl.INDEX],
+            output: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+        ) -> pl.Tensor[[4, 16], pl.FP32]:
+            loaded = pl.load(source, [0, 0], [2, 16])
+            prefix = pl.tile.set_validshape(loaded, 2, cols)
+            canvas = pl.tile.full([4, 16], dtype=pl.FP32, value=-777.0)
+            inserted = pl.tile.assemble(canvas, prefix, [1, 0])
+            return pl.store(inserted, [0, 0], output)
+
+    result = PassManager(OptimizationStrategy.Default).run_passes(UnprovedVecInsert)
+    kernel = result.get_function("kernel")
+    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Functional
+    assert kernel.attrs["buffer_admission_operation"] == "tile.assemble"
+
+
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 def test_slice_and_assemble_become_use_site_windows(

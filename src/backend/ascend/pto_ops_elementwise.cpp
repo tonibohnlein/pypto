@@ -31,6 +31,7 @@
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/cube_operand_types.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/pto_native_ops.h"
@@ -39,6 +40,7 @@
 #include "pypto/codegen/pto/pto_type_utils.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memref.h"
@@ -74,6 +76,7 @@ using pto_ops_detail::GetTileViewTypeAnnotation;
 using pto_ops_detail::HasStaticValidShape;
 using pto_ops_detail::MaterializeSubviewOperandIfNeeded;
 using pto_ops_detail::MutableTileViewShape;
+using pto_ops_detail::NativeTileExtent;
 using pto_ops_detail::RequireStaticValidShapeForPtoas;
 
 /// Operators whose PTOAS lowering walks every operand and the result as one flat
@@ -221,7 +224,31 @@ static bool RequiresRowMajorLayout(std::string_view op_name) {
   return RowMajorOps().count(op_name) > 0;
 }
 
-// Helper function for N-ary operations (unary, binary, ternary, etc.)
+static int64_t NativeTileRowStride(std::string_view type, const ir::Span& span) {
+  // PTO-ISA's Tile::RowStride is Cols for row-major and 1 for col-major.
+  if (type.find(", blayout=col_major,") != std::string_view::npos) {
+    return 1;
+  }
+  return NativeTileExtent(type, ", cols=", span);
+}
+
+static void CheckA2A3ColumnBroadcastEncoding(const CallPtr& op, std::string_view destination,
+                                             std::string_view lhs, std::string_view rhs) {
+  const auto& span = op->span_;
+  const auto type = As<ir::TileType>(op->GetType());
+  INTERNAL_CHECK_SPAN(type, span) << "Internal error: " << op->op_->name_ << " requires a TileType result";
+  const auto rows = NativeTileExtent(destination, ", rows=", span);
+  const auto cols = NativeTileExtent(destination, ", cols=", span);
+  const auto valid_rows = NativeTileExtent(destination, ", v_row=", span);
+  const auto valid_cols = NativeTileExtent(destination, ", v_col=", span);
+  // Native dispatch selects the matrix operand using its live valid shape.
+  // Bound both input strides in case either is selected.
+  const auto max_stride = std::max({cols, NativeTileRowStride(lhs, span), NativeTileRowStride(rhs, span)});
+  const auto* error = A2A3ColumnBroadcastEncodingError(
+      type->dtype_, rows, cols, valid_rows < 0 ? rows : valid_rows, valid_cols, max_stride);
+  CHECK_SPAN(!error, span) << op->op_->name_ << " " << error;
+}
+
 static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t arity, const CallPtr& op,
                                       codegen::CodegenBase& codegen_base,
                                       std::optional<size_t> i32_operand_idx = std::nullopt) {
@@ -257,34 +284,25 @@ static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t ari
       pto_op_name == "pto.tcolexpandexpdif") {
     // Derive a debug hint from the op name (e.g. "pto.tcolexpandmul" -> "colexpandmul").
     const std::string mat_tag = pto_op_name.substr(std::string("pto.t").size());
-    auto lhs_operand = MaterializeSubviewOperandIfNeeded(op->args_[0], codegen, mat_tag + "_mat");
-    auto rhs_operand = MaterializeSubviewOperandIfNeeded(op->args_[1], codegen, mat_tag + "_vec");
-    std::string lhs_orig = codegen.GetExprAsCode(op->args_[0]);
-    std::string rhs_orig = codegen.GetExprAsCode(op->args_[1]);
-    if (lhs_operand != lhs_orig || rhs_operand != rhs_orig) {
-      // Resolve type annotations: use the materialized target type when
-      // the operand was a subview, otherwise use the original annotation.
-      std::string lhs_type = codegen.GetExprTypeAnnotation(op->args_[0]);
-      auto* lhs_mat = codegen.GetSubviewMaterialization(lhs_orig);
-      if (lhs_mat) lhs_type = lhs_mat->materialize_target_type;
-
-      std::string rhs_type = codegen.GetExprTypeAnnotation(op->args_[1]);
-      auto* rhs_mat = codegen.GetSubviewMaterialization(rhs_orig);
-      if (rhs_mat) rhs_type = rhs_mat->materialize_target_type;
-
-      std::ostringstream oss;
-      oss << pto_op_name << " ins(" << lhs_operand << ", " << rhs_operand;
-      if (!lhs_type.empty() && !rhs_type.empty()) {
-        oss << " : " << lhs_type << ", " << rhs_type;
+    const auto materialize = [&](const ExprPtr& arg, const std::string& hint) {
+      const auto original = codegen.GetExprAsCode(arg);
+      const auto operand = MaterializeSubviewOperandIfNeeded(arg, codegen, hint);
+      if (operand != original) {
+        const auto* info = codegen.GetSubviewMaterialization(original);
+        INTERNAL_CHECK_SPAN(info, arg->span_)
+            << "Internal error: missing column broadcast subview materialization";
+        return std::make_pair(operand, info->materialize_target_type);
       }
-      std::string result_target = codegen.GetCurrentResultTarget();
-      std::string result_type = codegen.GetCurrentResultTileBufTypeString();
-      oss << ") outs(" << result_target;
-      if (!result_type.empty()) oss << " : " << result_type;
-      oss << ")";
-      codegen.Emit(oss.str());
-      return "";
+      return std::make_pair(operand, codegen.GetExprTypeAnnotation(arg));
+    };
+    const auto lhs = materialize(op->args_[0], mat_tag + "_mat");
+    const auto rhs = materialize(op->args_[1], mat_tag + "_vec");
+    if (codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch == "a2a3") {
+      CheckA2A3ColumnBroadcastEncoding(op, codegen.GetCurrentResultTileBufTypeString(), lhs.second,
+                                       rhs.second);
     }
+    EmitInsOuts(codegen, pto_op_name, {lhs, rhs});
+    return "";
   }
   codegen.Emit(pto_op_name + " " + GenerateInsOutsClause(op, codegen));
   return "";
@@ -949,6 +967,52 @@ static std::string MakePrintCodegenPTO(const std::string& pto_op_name, const Cal
   return "";
 }
 
+// The three-operand A2/A3 implementation initializes the first 32 bytes
+// of scratch before reading the source, and reuses them throughout division.
+static bool RsqrtWorkspaceMayOverlap(const ir::TileTypePtr& scratch, const ir::TileTypePtr& payload,
+                                     bool addressed, const ir::Span& span) {
+  const auto workspace = scratch->memref_.value_or(nullptr);
+  const auto data = payload->memref_.value_or(nullptr);
+  // Borrowed pipe buffers have no general-pool MemRef. Their native handles
+  // are checked separately from planned allocation ranges.
+  if (!workspace || !data) return false;
+  if (!addressed && workspace->base_ != data->base_) return false;
+  const auto scratch_address = As<ir::ConstInt>(workspace->byte_offset_);
+  const auto data_address = As<ir::ConstInt>(data->byte_offset_);
+  __int128 distance;
+  if (scratch_address && data_address) {
+    distance = static_cast<__int128>(data_address->value_) - scratch_address->value_;
+  } else {
+    // Recover a fixed distance between offsets that use shared runtime
+    // coordinates. In placed mode even distinct roots share one byte domain.
+    ir::arith::Analyzer analyzer;
+    const auto difference =
+        std::make_shared<ir::Sub>(data->byte_offset_, workspace->byte_offset_, DataType::INT64, span);
+    const auto constant = As<ir::ConstInt>(analyzer.Simplify(difference));
+    if (!constant) return true;
+    distance = constant->value_;
+  }
+  constexpr int64_t kScratchBytes = 32;
+  return distance < kScratchBytes && distance > -static_cast<__int128>(data->size_);
+}
+
+static void CheckA2A3RsqrtWorkspace(const CallPtr& op, codegen::PTOCodegen& codegen) {
+  const auto& source = op->args_[0];
+  const auto& scratch = op->args_[1];
+  const auto source_type = As<ir::TileType>(source->GetType());
+  const auto scratch_type = As<ir::TileType>(scratch->GetType());
+  const auto destination_type = codegen.GetCurrentResultTileType();
+  INTERNAL_CHECK_SPAN(source_type && scratch_type && destination_type, op->span_)
+      << "Internal error: tile.rsqrt requires Tile operands and destination";
+  const auto scratch_handle = codegen.GetExprAsCode(scratch);
+  CHECK_SPAN(scratch_handle != codegen.GetExprAsCode(source) &&
+                 scratch_handle != codegen.GetCurrentResultTarget() &&
+                 !RsqrtWorkspaceMayOverlap(scratch_type, source_type, codegen.EmitTileAddr(), op->span_) &&
+                 !RsqrtWorkspaceMayOverlap(scratch_type, destination_type, codegen.EmitTileAddr(), op->span_),
+             op->span_)
+      << "tile.rsqrt on A2/A3 requires scratch disjoint from source and destination";
+}
+
 static std::string MakePreluCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
                                        codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
@@ -1128,7 +1192,7 @@ static const SimpleOpEntry kSimpleOps[] = {
     // Padding operations
     {"tile.fillpad",         "pto.tfillpad",         1},
     // Data movement/layout operations
-    {"tile.concat",          "pto.tconcat",          2},
+    {"tile.concat",          nullptr,               2},
     // tile.move has custom codegen (PTOAS same-handle elision and baked-address validation)
     {"tile.move_fp",         "pto.tmov.fp",          2},
     // tile.transpose has custom codegen (MakeTileTransposeCodegenPTO): pto.ttrans needs
@@ -1339,11 +1403,14 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   // Per ISA, both inputs (when present) and the output must be row_major.
   if (ShouldRegister(exclude_ops, "tile.rsqrt")) {
     backend.RegisterOp("tile.rsqrt")
-        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           size_t arity = op->args_.size();
           INTERNAL_CHECK_SPAN(arity == 1 || arity == 2, op->span_)
               << "tile.rsqrt requires 1 or 2 arguments, but got " << arity;
           auto& pto_codegen = AsPto(codegen);
+          if (arity == 2 && pto_target == AscendPtoTarget::kA2A3) {
+            CheckA2A3RsqrtWorkspace(op, pto_codegen);
+          }
           std::string code = "pto.trsqrt " + GenerateInsOutsClause(op, pto_codegen);
           if (op->GetKwarg<bool>("high_precision", false)) {
             code += " {precisionType = #pto<rsqrt_precision high_precision>}";

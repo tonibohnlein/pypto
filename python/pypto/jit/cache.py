@@ -145,11 +145,18 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     enable_software_pipeline: bool = False,
     allow_reg_spill: bool = True,
     sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
+    enable_pypto_autosync: bool = False,
+    autosync_disjoint_gm: bool = False,
+    autosync_policy: str = "exact",
+    enable_scalar_gm_dma: bool = False,
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
 
     Args:
         source_hash: Hash of captured source dependencies, including folded constants.
+        autosync_policy: Logical producer selected by the active PassContext.
+            Exact and conservative_prefix requests must not share artifacts.
+        enable_scalar_gm_dma: Explicit scalar GM DMA implementation choice.
         param_names: Ordered list of all parameter names (preserves arg order).
         tensor_shapes: Concrete shape per tensor parameter name.
         tensor_dtypes: DataType per tensor parameter name.
@@ -258,6 +265,10 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         ("gather_compare_scratch_version", 2),
         ("enable_software_pipeline", enable_software_pipeline),
         ("allow_reg_spill", allow_reg_spill),
+        ("enable_pypto_autosync", enable_pypto_autosync),
+        ("autosync_disjoint_gm", autosync_disjoint_gm),
+        ("autosync_policy", autosync_policy),
+        ("enable_scalar_gm_dma", enable_scalar_gm_dma),
     )
     return CacheKey(
         source_hash,

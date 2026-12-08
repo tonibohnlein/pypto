@@ -388,6 +388,8 @@ void DistributedCodegen::EmitExternalWindowCapacityCheck(size_t i, const ir::Dis
 }
 
 void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
+  CHECK_SPAN(func->GetAttr<std::vector<int32_t>>(ir::kAttrGmDisjointPairs).empty(), func->span_)
+      << ir::kAttrGmDisjointPairs << " requires a single-chip orchestration boundary with resolved storage";
   window_source_keys_.clear();
   requires_host_domain_ = false;
   task_args_counter_ = 0;

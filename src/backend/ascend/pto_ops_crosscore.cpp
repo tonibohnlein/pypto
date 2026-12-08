@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -30,6 +31,7 @@
 #include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
@@ -53,6 +55,7 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "pypto/sync/resource_catalog.h"
 #include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
@@ -317,7 +320,10 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
   const std::string op_name = std::string("tpush_to_") + target;
 
   const bool aiv_side = std::string_view(target) == "aic";
-  INTERNAL_CHECK_SPAN(op->args_.size() == 1 || (aiv_side && op->args_.size() == 2), op->span_)
+  const bool buffer_push = ir::IsOp(op, "buffer.peer_push");
+  INTERNAL_CHECK_SPAN(
+      buffer_push ? op->args_.size() == 2 : (op->args_.size() == 1 || (aiv_side && op->args_.size() == 2)),
+      op->span_)
       << op_name << " requires a tile and, on AIV only, an optional aiv_subblockid operand";
   auto tile = AsVarLike(op->args_[0]);
   INTERNAL_CHECK_SPAN(tile, op->span_) << op_name << " first argument must be a Var or IterArg";
@@ -355,8 +361,9 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
       ir::cross_core_pipe::GetA5C2VRowTailBoxStride(op->args_[0]->GetType()).has_value();
   const bool restore_valid_shape =
       !split_valid_rows && EmitTpushTransportValidShape(target, op, codegen, tile_buf, tile_type, split);
-  const std::string lane =
-      op->args_.size() == 2 ? EmitAivLaneOperand(op, codegen, op->args_[0]->GetType(), split) : "";
+  const std::string lane = !buffer_push && op->args_.size() == 2
+                               ? EmitAivLaneOperand(op, codegen, op->args_[0]->GetType(), split)
+                               : "";
 
   std::ostringstream oss;
   oss << "pto.tpush_to_" << target << "(" << tile_buf;
@@ -374,13 +381,16 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
 
 // tile.tpop_from_{aic,aiv}: Pop a tile another core pushed. `target` is "aic"
 // (from Cube into Vector) or "aiv" (from Vector into Cube).
-static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
-                                      codegen::CodegenBase& codegen_base) {
+static std::string MakeTpopCodegenPTO(
+    const char* target, const CallPtr& op, codegen::CodegenBase& codegen_base,
+    const std::optional<std::pair<std::string, std::string>>& buffer_valid = std::nullopt) {
   auto& codegen = AsPto(codegen_base);
   const std::string op_name = std::string("tpop_from_") + target;
 
   const bool aiv_side = std::string_view(target) == "aic";
-  INTERNAL_CHECK_SPAN(op->args_.empty() || (aiv_side && op->args_.size() == 1), op->span_)
+  INTERNAL_CHECK_SPAN(
+      buffer_valid ? op->args_.size() == 2 : (op->args_.empty() || (aiv_side && op->args_.size() == 1)),
+      op->span_)
       << op_name << " accepts only an optional AIV-side aiv_subblockid operand";
 
   if (std::string_view(target) == "aic") {
@@ -405,7 +415,8 @@ static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
   std::string result_buf = codegen.GetCurrentResultTarget();
   INTERNAL_CHECK_SPAN(!result_buf.empty(), op->span_) << op_name << " requires assignment target (tile_buf)";
   std::string result_type = codegen.GetCurrentResultTileBufTypeString();
-  auto [logical_row, logical_col] = codegen.GetCurrentResultTpopValidShapeOperands();
+  auto [logical_row, logical_col] =
+      buffer_valid ? *buffer_valid : codegen.GetCurrentResultTpopValidShapeOperands();
 
   // The Cube->Vector producer transports the physical column box, while the
   // a2a3 FIFO pop derives its GM row pitch from runtime validCol (twice
@@ -414,7 +425,8 @@ static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
   // Keep a statically empty pop empty: the dual-AIV no-split replay balances
   // the pipe, and a split lane with zero localized extent must also move nothing.
   auto result_tile_type = codegen.GetCurrentResultTileType();
-  const std::string lane = !op->args_.empty() ? EmitAivLaneOperand(op, codegen, result_tile_type, split) : "";
+  const std::string lane =
+      !buffer_valid && !op->args_.empty() ? EmitAivLaneOperand(op, codegen, result_tile_type, split) : "";
   bool statically_empty = false;
   bool has_static_logical_shape = false;
   if (result_tile_type) {
@@ -750,6 +762,89 @@ static std::string MakeSetFFTSCodegenPTO(const CallPtr& op, codegen::CodegenBase
   return "";
 }
 
+void pto_ops_detail::EmitPeerReserve(const CallPtr& op, codegen::PTOCodegen& codegen) {
+  INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
+      << "reserve_buffer takes no arguments, got " << op->args_.size();
+
+  const auto name = op->GetKwarg<std::string>("name");
+  const int size = op->GetKwarg<int>("size", -1);
+  const int base = op->GetKwarg<int>("base", -1);
+  // Under memory_planner=PtoAS, AllocateMemoryAddr is skipped and ptoas PlanMemory places the
+  // reserved region itself (`auto = true`, base absent — ptoas rejects both being present).
+  const bool auto_alloc = !codegen.EmitTileAddr();
+  CHECK(!name.empty()) << "reserve_buffer requires 'name' attribute";
+  CHECK(size > 0) << "reserve_buffer requires positive 'size' attribute, got " << size;
+  INTERNAL_CHECK_SPAN(auto_alloc || base >= 0, op->span_)
+      << "reserve_buffer requires AllocateMemoryAddr to resolve 'base' before PTO emission, got " << base;
+  CheckSafeIdentifier(name, "reserve_buffer 'name'");
+
+  std::string ssa_name = codegen.GetCurrentResultTarget();
+  if (ssa_name.empty()) {
+    // EvalStmt context — derive SSA name from buffer name hint
+    ssa_name = codegen.NewNamedTemp(name);
+  }
+
+  std::string location;
+  if (codegen.IsAICFunction()) {
+    location = "mat";
+  } else if (codegen.IsAIVFunction()) {
+    location = "vec";
+    if (!auto_alloc) codegen.RecordVecReservation(ssa_name, base, size);
+  } else {
+    location = "undefined";
+  }
+
+  std::ostringstream oss;
+  oss << ssa_name << " = pto.reserve_buffer {name = \"" << name << "\", size = " << size
+      << ", location = #pto.address_space<" << location << ">, auto = " << (auto_alloc ? "true" : "false");
+  if (!auto_alloc) {
+    oss << ", base = " << base;
+  }
+  oss << "} -> i32";
+  codegen.Emit(oss.str());
+}
+
+void pto_ops_detail::EmitBufferPeerTransport(const CallPtr& op, codegen::PTOCodegen& codegen,
+                                             const std::pair<std::string, std::string>& valid) {
+  const char* peer = codegen.IsAICFunction() ? "aiv" : "aic";
+  if (ir::IsOp(op, "buffer.peer_pop")) {
+    MakeTpopCodegenPTO(peer, op, codegen, valid);
+  } else if (ir::IsOp(op, "buffer.peer_push")) {
+    MakeTpushCodegenPTO(peer, op, codegen);
+  } else {
+    INTERNAL_CHECK_SPAN(ir::IsOp(op, "buffer.peer_free"), op->span_) << "Unknown Buffer peer operation";
+    MakeTfreeCodegenPTO(peer, op, codegen);
+  }
+}
+
+static void CheckPipelineEvent(const CallPtr& op, const codegen::PTOCodegen& codegen, ir::PipeType src,
+                               ir::PipeType dst, std::optional<int64_t> id) {
+  using sync::CoreScope;
+  const auto& catalog = codegen.GetBackend().RequireExtension<sync::ResourceCatalog>();
+  const auto check_bank = [&](CoreScope core) {
+    const sync::PoolKey key{sync::ResourceKind::PipelineEvent, core, src, dst};
+    const auto pool = catalog.FindPool(key);
+    CHECK_SPAN(pool, op->span_)
+        << op->op_->name_ << " has no pipeline event bank for the given directions on target '"
+        << catalog.GetTarget() << "'";
+    if (id) {
+      CHECK_SPAN(*id >= 0 && *id < pool->capacity &&
+                     (pool->legal_ids.empty() ||
+                      std::find(pool->legal_ids.begin(), pool->legal_ids.end(), *id) != pool->legal_ids.end()),
+                 op->span_)
+          << op->op_->name_ << " event_id " << *id << " is outside the legal pipeline event bank for target '"
+          << catalog.GetTarget() << "' (" << sync::DescribePoolKey(key) << ")";
+    }
+  };
+  // An untyped device helper can be emitted for either executor.
+  if (!codegen.IsAIVFunction()) {
+    check_bank(CoreScope::AIC);
+  }
+  if (!codegen.IsAICFunction()) {
+    check_bank(CoreScope::AIV);
+  }
+}
+
 // PTOAS 0.79 accepts a PIPE_* attribute syntactically but its EmitC
 // legalization for get_buf/rls_buf consumes an operation endpoint.
 static const char* BufferTokenEndpoint(ir::PipeType pipe) {
@@ -782,20 +877,22 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
   auto emit_flag = [](const ir::CallPtr& op, codegen::CodegenBase& base, const char* instruction) {
     auto& codegen = AsPto(base);
     codegen.RecordExplicitPipeFlag();
-    const int src = op->GetKwarg<int>("src_pipe");
-    const int dst = op->GetKwarg<int>("dst_pipe");
-    const std::string src_name = "PIPE_" + ir::PipeTypeToString(static_cast<ir::PipeType>(src));
-    const std::string dst_name = "PIPE_" + ir::PipeTypeToString(static_cast<ir::PipeType>(dst));
+    const auto src = static_cast<ir::PipeType>(op->GetKwarg<int>("src_pipe", -1));
+    const auto dst = static_cast<ir::PipeType>(op->GetKwarg<int>("dst_pipe", -1));
     if (op->args_.empty()) {
-      codegen.Emit(std::string("pto.") + instruction + "[\"" + src_name + "\", \"" + dst_name +
-                   "\", \"EVENT_ID" + std::to_string(op->GetKwarg<int>("event_id")) + "\"]");
-    } else {
-      INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
-          << "Internal error: flag has multiple event operands";
-      const auto event = EmitIndexOperand(codegen, op->args_[0], "pipeline flag event id");
-      codegen.Emit(std::string("pto.") + instruction + "_dyn [#pto.pipe<" + src_name + ">, #pto.pipe<" +
-                   dst_name + ">, " + event + "]");
+      const auto id = op->GetKwarg<int>("event_id", -1);
+      CheckPipelineEvent(op, codegen, src, dst, id);
+      codegen.Emit(std::string("pto.") + instruction + "[\"PIPE_" + ir::PipeTypeToString(src) +
+                   "\", \"PIPE_" + ir::PipeTypeToString(dst) + "\", \"EVENT_ID" + std::to_string(id) +
+                   "\"]");
+      return std::string("");
     }
+    INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_) << "Internal error: flag has multiple event operands";
+    const auto id = As<ir::ConstInt>(op->args_[0]);
+    CheckPipelineEvent(op, codegen, src, dst, id ? std::make_optional(id->value_) : std::nullopt);
+    const auto event = EmitIndexOperand(codegen, op->args_[0], "pipeline flag event id");
+    codegen.Emit(std::string("pto.") + instruction + "_dyn [#pto.pipe<PIPE_" + ir::PipeTypeToString(src) +
+                 ">, #pto.pipe<PIPE_" + ir::PipeTypeToString(dst) + ">, " + event + "]");
     return std::string("");
   };
   reg("system.set_flag", [emit_flag](const ir::CallPtr& op, codegen::CodegenBase& base) {
@@ -805,36 +902,48 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     return emit_flag(op, base, "wait_flag");
   });
 
-  auto emit_buffer_lock = [pto_target](const ir::CallPtr& op, codegen::CodegenBase& base,
-                                       const char* instruction) {
+  auto check_buffer_credit = [pto_target](const CallPtr& call) -> OpSupportResult {
+    if (pto_target != AscendPtoTarget::kA5) {
+      return {OpSupportStatus::Unsupported, call->op_->name_ + " requires A5 and an AIC or AIV function"};
+    }
+    if (!call->attrs_.empty() || call->args_.size() != 1 || !call->args_.front()) {
+      return {OpSupportStatus::Unsupported, "A buffer credit requires one ID and no internal attributes"};
+    }
+    const auto& entry = ir::OpRegistry::GetInstance().GetEntry(call->op_->name_);
+    try {
+      entry.GetDeduceType()(call->args_, call->kwargs_);
+    } catch (const ValueError& error) {
+      return {OpSupportStatus::Unsupported, error.what()};
+    } catch (const TypeError& error) {
+      return {OpSupportStatus::Unsupported, error.what()};
+    }
+    return {OpSupportStatus::Supported, {}};
+  };
+  auto emit_buffer_credit = [](const CallPtr& op, codegen::CodegenBase& base) {
     auto& codegen = AsPto(base);
-    CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && (codegen.IsAICFunction() || codegen.IsAIVFunction()),
-               op->span_)
-        << op->op_->name_ << " requires A5 and an AIC or AIV function";
-    INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_) << "Buffer lock requires one buffer ID";
-    const auto pipe = static_cast<ir::PipeType>(op->GetKwarg<int>("pipe"));
-    const auto affinity = ir::core_affinity::ClassifyCallAffinity(op);
-    using ir::core_affinity::CoreAffinity;
-    CHECK_SPAN(affinity != CoreAffinity::CUBE || codegen.IsAICFunction(), op->span_)
-        << op->op_->name_ << " on PIPE_" << ir::PipeTypeToString(pipe) << " requires an AIC function";
-    CHECK_SPAN(affinity != CoreAffinity::VECTOR || codegen.IsAIVFunction(), op->span_)
-        << op->op_->name_ << " on PIPE_" << ir::PipeTypeToString(pipe) << " requires an AIV function";
+    const auto core = codegen.IsAICFunction()   ? ir::FunctionType::AIC
+                      : codegen.IsAIVFunction() ? ir::FunctionType::AIV
+                                                : ir::FunctionType::Opaque;
+    std::string refusal;
+    const auto credit = DescribeAuthoredBufferCredit(op, core, codegen.GetBackend(), &refusal);
+    CHECK_SPAN(credit, op->span_) << refusal;
     codegen.RecordManualBufferToken();
-    const std::string endpoint = std::string(" \"") + BufferTokenEndpoint(pipe) + "\", ";
-    if (auto id = As<ir::ConstInt>(op->args_[0])) {
-      codegen.Emit(std::string("pto.") + instruction + endpoint + std::to_string(id->value_) + ", 0");
+    const std::string instruction =
+        credit->action == BufferCreditAction::Acquire ? "pto.get_buf" : "pto.rls_buf";
+    const std::string endpoint = std::string(" \"") + BufferTokenEndpoint(credit->pipe) + "\", ";
+    if (credit->static_id) {
+      codegen.Emit(instruction + endpoint + std::to_string(*credit->static_id) + ", 0");
     } else {
       const auto dynamic_id = EmitIndexOperand(codegen, op->args_[0], "buffer lock ID");
-      codegen.Emit(std::string("pto.") + instruction + "_dyn" + endpoint + dynamic_id + ", 0");
+      codegen.Emit(instruction + "_dyn" + endpoint + dynamic_id + ", 0");
     }
     return std::string("");
   };
-  reg("system.get_buf", [emit_buffer_lock](const ir::CallPtr& op, codegen::CodegenBase& base) {
-    return emit_buffer_lock(op, base, "get_buf");
-  });
-  reg("system.rls_buf", [emit_buffer_lock](const ir::CallPtr& op, codegen::CodegenBase& base) {
-    return emit_buffer_lock(op, base, "rls_buf");
-  });
+  for (const auto* name : {"system.get_buf", "system.rls_buf"}) {
+    if (ShouldRegister(exclude_ops, name)) {
+      backend.RegisterOp(name).f_codegen(emit_buffer_credit).f_check_support(check_buffer_credit);
+    }
+  }
 
   reg("tile.tpush_to_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpushCodegenPTO("aiv", op, codegen);
@@ -912,48 +1021,8 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     return std::string{};
   });
 
-  reg("system.reserve_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
-    auto& codegen = AsPto(codegen_base);
-    INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
-        << "reserve_buffer takes no arguments, got " << op->args_.size();
-
-    const auto name = op->GetKwarg<std::string>("name");
-    const int size = op->GetKwarg<int>("size", -1);
-    const int base = op->GetKwarg<int>("base", -1);
-    // Under memory_planner=PtoAS, AllocateMemoryAddr is skipped and ptoas PlanMemory places the
-    // reserved region itself (`auto = true`, base absent — ptoas rejects both being present).
-    const bool auto_alloc = !codegen.EmitTileAddr();
-    CHECK(!name.empty()) << "reserve_buffer requires 'name' attribute";
-    CHECK(size > 0) << "reserve_buffer requires positive 'size' attribute, got " << size;
-    INTERNAL_CHECK_SPAN(auto_alloc || base >= 0, op->span_)
-        << "reserve_buffer requires AllocateMemoryAddr to resolve 'base' before PTO emission, got " << base;
-    CheckSafeIdentifier(name, "reserve_buffer 'name'");
-
-    std::string ssa_name = codegen.GetCurrentResultTarget();
-    if (ssa_name.empty()) {
-      // EvalStmt context — derive SSA name from buffer name hint
-      ssa_name = codegen.NewNamedTemp(name);
-    }
-
-    std::string location;
-    if (codegen.IsAICFunction()) {
-      location = "mat";
-    } else if (codegen.IsAIVFunction()) {
-      location = "vec";
-      if (!auto_alloc) codegen.RecordVecReservation(ssa_name, base, size);
-    } else {
-      location = "undefined";
-    }
-
-    std::ostringstream oss;
-    oss << ssa_name << " = pto.reserve_buffer {name = \"" << name << "\", size = " << size
-        << ", location = #pto.address_space<" << location << ">, auto = " << (auto_alloc ? "true" : "false");
-    if (!auto_alloc) {
-      oss << ", base = " << base;
-    }
-    oss << "} -> i32";
-    codegen.Emit(oss.str());
-
+  reg("system.reserve_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    pto_ops_detail::EmitPeerReserve(op, AsPto(codegen));
     return std::string("");
   });
 

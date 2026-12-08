@@ -165,22 +165,21 @@ def test_buffer_roundtrip_rejects_lost_stage_and_operands(monkeypatch):
 @pytest.mark.parametrize("planner", _PLANNERS)
 def test_lowering_never_falls_back_to_legacy_codegen_for_an_unimplemented_recipe(planner):
     @pl.program
-    class ReciprocalSquareRoot:
+    class MaskedGather:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            source: pl.Tensor[[16, 32], pl.FP32],
-            output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
-        ) -> pl.Tensor[[16, 32], pl.FP32]:
-            value: pl.Tile[[16, 32], pl.FP32] = pl.load(source, [0, 0], [16, 32])
-            result: pl.Tile[[16, 32], pl.FP32] = pl.rsqrt(value)
-            out: pl.Tensor[[16, 32], pl.FP32] = pl.store(result, [0, 0], output)
-            return out
+            source: pl.Tensor[[1, 32], pl.FP32],
+            output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+        ) -> pl.Tensor[[1, 16], pl.FP32]:
+            value = pl.load(source, [0, 0], [1, 32])
+            selected = pl.tile.gather_mask(value, pl.tile.MaskPattern.P0101)
+            return pl.store(selected, [0, 0], output)
 
     with passes.PassContext([], passes.VerificationLevel.NONE, memory_planner=planner, enable_buffer_ir=True):
         manager = buffer_recipe_pipeline()
-        with pytest.raises(ValueError, match="no conversion recipe for 'tile.rsqrt'"):
-            manager.run(ReciprocalSquareRoot)
+        with pytest.raises(ValueError, match="no conversion recipe for 'tile.gather_mask'"):
+            manager.run(MaskedGather)
 
 
 @pl.program
@@ -616,7 +615,12 @@ def test_buffer_selection_preserves_nondefault_cache_policy(load_hint, store_hin
             return out
 
     if force_buffer:
-        with pytest.raises(ValueError, match="non-default cache requires a Buffer transfer recipe"):
+        diagnostic = (
+            r"tile\.load cache requires DEFAULT or BYPASS policy"
+            if load_hint is not None
+            else "non-default cache requires a Buffer transfer recipe"
+        )
+        with pytest.raises(ValueError, match=diagnostic):
             _lower(passes.MemoryPlanner.PYPTO, program=Hinted)
     else:
         with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
@@ -642,10 +646,13 @@ class MixedRollout:
 
     @pl.function(type=pl.FunctionType.InCore)
     def unsupported(
-        self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[16, 1], pl.FP32]]
-    ) -> pl.Tensor[[16, 1], pl.FP32]:
-        x = pl.load(a, [0, 0], [16, 32])
-        tmp = pl.create_tile([16, 32], pl.FP32)
+        self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[16, 1], pl.FP16]]
+    ) -> pl.Tensor[[16, 1], pl.FP16]:
+        x = pl.cast(pl.load(a, [0, 0], [16, 32]), pl.FP16)
+        tmp = pl.create_tile([16, 32], pl.FP16)
+        # FP32 reduction plus packed-column storage is now supported. Keep a
+        # legal Tile/native half reduction to exercise mixed rollout: Buffer
+        # reduction/column recipes deliberately remain FP32-only.
         return pl.store(pl.row_sum(x, tmp_tile=tmp), [0, 0], out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -654,7 +661,7 @@ class MixedRollout:
         a: pl.Tensor[[16, 32], pl.FP32],
         b: pl.Tensor[[16, 32], pl.FP32],
         scratch: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
-        out: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
+        out: pl.Out[pl.Tensor[[16, 1], pl.FP16]],
     ):
         with pl.manual_scope():
             scratch, first = pl.submit(self.supported, a, b, scratch)
@@ -734,6 +741,76 @@ def test_default_rollout_native_compilation(tmp_path, ascend_backend, planner):
     arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
     level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
     _run_ptoas(str(source), str(output), [f"--pto-level={level}", f"--pto-arch={arch}"])
+    assert output.is_file()
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("compute", ["", "flat = pl.abs(flat)"], ids=["relabel", "abs"])
+def test_default_rank_one_reshape_native(tmp_path, planner, compute):
+    program = pl.parse_program(f"""
+@pl.program
+class RankOneReshape:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, source: pl.Tensor[[8, 8], pl.FP32],
+               output: pl.Out[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
+        matrix = pl.load(source, [0, 0], [8, 8])
+        flat = pl.tile.reshape(matrix, [64])
+        {compute}
+        restored = pl.tile.reshape(flat, [8, 8])
+        return pl.store(restored, [0, 0], output)
+""")
+    with passes.PassContext([], memory_planner=planner):
+        result = PassManager(OptimizationStrategy.Default).run_passes(program)
+    function = result.get_function("kernel")
+    assert function is not None and function.ir_stage == ir.FunctionIRStage.Buffer
+    addressed = planner != passes.MemoryPlanner.PTOAS
+    text = codegen.PTOCodegen().generate(result, emit_tile_addr=addressed)
+    # The native view keeps the vector in one row and shares the matrix bytes.
+    assert "rows=1, cols=64, v_row=1, v_col=64" in text
+    assert text.count("pto.tload") == text.count("pto.tstore") == 1
+    assert ("pto.tabs" in text) == bool(compute)
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    source, output = tmp_path / "rank_one_reshape.pto", tmp_path / "rank_one_reshape.cpp"
+    source.write_text(text)
+    _run_ptoas(
+        str(source), str(output), [f"--pto-level={'level3' if addressed else 'level2'}", "--pto-arch=a2"]
+    )
+    assert output.is_file()
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_default_runtime_rank_one_transfer_native(tmp_path, planner):
+    @pl.program
+    class RuntimeRankOneTransfer:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            source: pl.Tensor[[64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64], pl.FP32]],
+            n: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[64], pl.FP32]:
+            tile = pl.load(source, [0], [64], valid_shape=[n])
+            return pl.store(tile, [0], output)
+
+    with passes.PassContext([], memory_planner=planner):
+        result = PassManager(OptimizationStrategy.Default).run_passes(RuntimeRankOneTransfer)
+    function = result.get_function("kernel")
+    assert function is not None and function.ir_stage == ir.FunctionIRStage.Buffer
+    addressed = planner != passes.MemoryPlanner.PTOAS
+    text = codegen.PTOCodegen().generate(result, emit_tile_addr=addressed)
+    # PTOAS updates both fields together, while the GM partition keeps rank one.
+    assert "rows=1, cols=64, v_row=?, v_col=?" in text
+    assert "pto.set_validshape" in text
+    assert "!pto.partition_tensor_view<?xf32>" in text
+    assert text.count("pto.tload") == text.count("pto.tstore") == 1
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    source, output = tmp_path / "rank_one_transfer.pto", tmp_path / "rank_one_transfer.cpp"
+    source.write_text(text)
+    _run_ptoas(
+        str(source), str(output), [f"--pto-level={'level3' if addressed else 'level2'}", "--pto-arch=a2"]
+    )
     assert output.is_file()
 
 

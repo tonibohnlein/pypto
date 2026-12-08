@@ -84,6 +84,9 @@ const Backend* GetBackendInstance(BackendType type);
  */
 std::string BackendTypeToString(BackendType type);
 
+/// Resolve an explicit PTO target without consulting the active backend.
+[[nodiscard]] const Backend* FindBackendForPtoTarget(const std::string& target);
+
 // Backend op code generation function type
 using BackendCodegenFunc = std::function<std::string(const ir::CallPtr& op, codegen::CodegenBase& codegen)>;
 

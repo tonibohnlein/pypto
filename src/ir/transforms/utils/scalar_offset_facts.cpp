@@ -315,7 +315,7 @@ class OffsetProof {
     auto prove = [&](const ExprPtr& e) { return MultipleOf(e, divisor); };
     // Exact Var deliberately excludes loop-carried IterArgs, whose incoming
     // value says nothing about later iterations.
-    if (auto var = As<Var>(expr)) return ProveBinding(var, true, prove);
+    if (auto var = As<Var>(expr)) return ProveBinding(var, true, prove, divisor);
     auto bin = As<BinaryExpr>(expr);
     if (!bin) return false;
     switch (bin->GetKind()) {
@@ -569,7 +569,7 @@ class OffsetProof {
   }
 
   template <typename Predicate>
-  bool ProveBinding(const VarPtr& var, bool allow_loop_range, Predicate prove) {
+  bool ProveBinding(const VarPtr& var, bool allow_loop_range, Predicate prove, int64_t divisor = 0) {
     if (allow_loop_range && facts_.loop_range) {
       auto range = facts_.loop_range(var);
       if (range.start && range.step && prove(range.start) && prove(range.step)) return true;
@@ -581,6 +581,7 @@ class OffsetProof {
     if (!sources || sources->empty() || !active_params_.insert(var.get()).second) return false;
     const bool proven = std::all_of(sources->begin(), sources->end(), prove);
     active_params_.erase(var.get());
+    if (proven && divisor && facts_.on_parameter_multiple) facts_.on_parameter_multiple(var, divisor);
     return proven;
   }
 

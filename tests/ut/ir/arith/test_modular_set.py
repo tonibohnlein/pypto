@@ -203,6 +203,16 @@ class TestModularSetFloorDivMod:
 
 
 class TestModularSetMinMax:
+    @pytest.mark.parametrize("operation", [ir.Min, ir.Max])
+    def test_alternative_residues_do_not_overflow_the_difference(self, operation):
+        solver = ModularSetAnalyzer()
+        var = make_var("opposite_residues")
+        period = (1 << 63) - 15
+        solver.update(var, ModularSet(period, period - 4))
+        # Both operands can be selected. Their valid residues differ by five
+        # modulo seven, whereas the unchecked signed subtraction can wrap to 35.
+        assert solver(operation(ci(1 - period), var, INT, S)).is_everything()
+
     def test_min(self):
         analyzer.update(x, ModularSet(4, 1))
         analyzer.update(y, ModularSet(4, 1))
@@ -276,6 +286,25 @@ class TestModularSetCast:
         assert m.base == 1
         analyzer.unbind(x)
 
+    def test_cast_widens_an_unproved_non_binary_congruence(self):
+        solver = ModularSetAnalyzer()
+        var = make_var("narrowed")
+        solver.update(var, ModularSet(3, 1))
+        assert solver(ir.Cast(var, DataType.INT32, S)).is_everything()
+
+
+def test_signed_boundary_primitives_widen_unrepresentable_facts():
+    solver = ModularSetAnalyzer()
+    var = make_var("unbounded_factor")
+    minimum = ci(-(1 << 63))
+    maximum = ci((1 << 63) - 1)
+    assert solver(ir.Mul(minimum, var, INT, S)).is_everything()
+    assert solver(ir.Neg(minimum, INT, S)).is_everything()
+    assert solver(ir.BitAnd(var, maximum, INT, S)).is_everything()
+    assert solver(ir.FloorDiv(minimum, ci(-1), INT, S)).is_everything()
+    exact_mod = solver(ir.FloorMod(maximum, minimum, INT, S))
+    assert exact_mod.is_exact() and exact_mod.base == -1
+
 
 # ============================================================================
 # Constraint entry
@@ -283,6 +312,30 @@ class TestModularSetCast:
 
 
 class TestModularSetConstraint:
+    @pytest.mark.parametrize(
+        "first,second,remainder",
+        [(4_000_000_001, 4_000_000_003, 1), (3_000_000_001, 3_000_000_007, 2_000_000_000)],
+    )
+    def test_intersection_bounds_period_and_normalizes_wide_representative(self, first, second, remainder):
+        solver = ModularSetAnalyzer()
+        var = make_var("crt_value")
+        recover_first = solver.enter_constraint(ir.Eq(ir.FloorMod(var, ci(first), INT, S), ci(1), BOOL, S))
+        recover_second = solver.enter_constraint(
+            ir.Eq(ir.FloorMod(var, ci(second), INT, S), ci(remainder), BOOL, S)
+        )
+        result = solver(var)
+        if first * second >= 1 << 63:
+            assert result.is_everything()
+        else:
+            assert result.coeff == first * second
+            assert 0 <= result.base < result.coeff
+            assert result.base % first == 1
+            assert result.base % second == remainder
+        recover_second()
+        assert (solver(var).coeff, solver(var).base) == (first, 1)
+        recover_first()
+        assert solver(var).is_everything()
+
     def test_enter_floormod_constraint(self):
         # Constraint: floormod(x, 4) == 1 → x = 4k + 1
         constraint = ir.Eq(ir.FloorMod(x, ci(4), INT, S), ci(1), BOOL, S)

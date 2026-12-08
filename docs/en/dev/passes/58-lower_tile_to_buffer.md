@@ -23,6 +23,19 @@ valid extents may be static partial rectangles or supported runtime rectangles w
 Elementwise Tile operands and their destination must have matching physical shapes
 and valid extents; matching valid extents alone do not qualify.
 
+Packed ND GM tensors may have a leading `INDEX` shape symbol and a static
+minor extent greater than one. The original runtime extent is preserved; the
+minor extent still determines the row stride. Selection and direct emission
+share this geometry check. Dynamic minor extents, nontrivial leading shape
+expressions and narrower integer shape symbols remain outside this capability.
+
+The direct Buffer emitter uses the existing tensor-shape ABI: tensor pointers,
+explicit scalar arguments, deduplicated implicit shape symbols, then SPMD
+identities. A shape symbol already passed explicitly is not appended again.
+This descriptor support does not prove access bounds or synchronization demands;
+the caller must satisfy the original tensor/window contract, and autosync still
+requires its separate range, access and occurrence proofs.
+
 Stores with an explicit `shapes` operand retain Tile IR. The default Buffer
 store recipe accepts only the three-operand form; selection rejects the explicit
 partition form before storage planning rather than failing during final lowering.
@@ -30,14 +43,47 @@ partition form before storage planning rather than failing during final lowering
 | Operations | Element types |
 | ---------- | ------------- |
 | Ordinary packed ND GM load/store | FP16, BF16, FP32, INT32 |
+| fillpad (zero, full columns, placed A2/A3 Vec) | FP16, BF16, FP32, INT32 |
+| Atomic-add Acc writeback to packed ND GM | FP32 source and destination, A2/A3 |
 | add, mul | FP16, FP32, INT32 |
 | sub, div, maximum, minimum, abs, exp, sqrt, neg, relu, log, recip | FP32 |
+| rsqrt (default precision or high precision with explicit workspace) | FP32 |
 | adds, subs, muls, divs, maximums, minimums, lrelu, full | FP32 |
 | row_max, row_sum, row_min, row_prod | FP32, positive static valid |
 | row_expand_add/sub/mul/div/max/min | FP32, positive static valid, contiguous column carrier |
 | col_sum/max/min/prod | FP32, positive static valid, sequential reduction |
 | col_expand_add/sub/mul/div/max/min | FP32, positive static valid, single-row carrier |
 | transpose | FP32, full-valid dense rank-2 matrices |
+| concat | FP16, BF16, FP32, INT32, full-valid 32-byte-aligned row-major Vec tiles, equal rows, disjoint destination with summed width |
+
+A2/A3 `TCONCAT` uses block copies without numbered flags or implicit workspace.
+Column-broadcast multiply accepts aligned, full-valid, constant-offset one-row windows.
+
+For aligned rank-2 Vec buffers with full valid columns, zero `fillpad` copies
+the active rows into disjoint storage and fills the remaining rows with zeros.
+A runtime-empty input uses a full-destination zero fill. The full-valid result
+keeps its zero pad mode through supported casts and stores. The recipe requires
+placed storage from the PYPTO or DSA_RP planner and accounts for reads within
+the complete source allocation and writes to the complete destination.
+
+Minimum `fillpad` accepts runtime rows and columns proved positive and within capacity.
+For a full FP32 Vec source narrowed by `set_validshape` to a fixed positive row count
+and an unproved signed width, the compiler can defer the setter if the narrowed
+alias feeds only minimum fills. The same kernel checks the original width. A positive
+width copies the prefix up to the physical column capacity and pads the remaining cells.
+A nonpositive width fills the entire destination with the native minimum value, negative
+infinity. The empty path reads no source data and issues no native valid-shape update.
+A matching ceiling-division guard can prove a positive tail width for a signed tile
+ordinal when the original numerator, product and subtraction fit their machine types.
+Tensor addressing still requires its own index bounds.
+An outlined leaf prefers the direct native fill when every caller proves the width's range.
+For a guarded tail whose width depends on that range, selection retains the original capped width and takes its maximum
+with one. This equals the original value on every admitted call and lets standalone Buffer
+verification recover the bounds from the scalar IR. A caller with an unknown range prevents
+this specialization.
+
+For full-column padded row prefixes, row max/sum, row broadcast subtract, exp, Vec copy and BF16/FP32
+cast preserve the active rows. Vec copy uses one aligned vector-pipe burst on disjoint placed buffers, rounding contiguous FP32 column copies to whole blocks.
 
 Scalar parameters use the existing scalar ABI; element operands receive explicit
 conversion during lowering. `full` followed by store also qualifies without a
@@ -47,6 +93,42 @@ Precision attributes retain their existing native policy. GM return aliases must
 resolve to parameters whose types match the declared results, including TensorView
 metadata; kernels with mismatched return views retain Tile IR.
 
+Atomic-add writeback retains the same transfer window and adds a read of that
+GM window to the existing write. The registry resolves the data mode from the
+actual call while metadata and operand classification stay fixed. Selection,
+lowering, native emission and synchronization share the mode qualification;
+ordinary stores remain write-only. Vec atomics, converted destinations,
+non-default phases, cache policies and FIX pre-operations remain unavailable.
+
+This selected native contract is pinned to PTO-ISA
+[`TStore.hpp`](https://github.com/hw-native-sys/pto-isa/blob/5487a6b0e8d9bd3653dbee8d7c874c667ee8db2f/include/pto/npu/a2a3/TStore.hpp)
+and [`tstore_common.hpp`](https://github.com/hw-native-sys/pto-isa/blob/5487a6b0e8d9bd3653dbee8d7c874c667ee8db2f/include/pto/common/arch/memory/tstore_common.hpp).
+The default two-operand Acc implementation enables atomic mode, issues the
+unchanged FIX transfer and restores ordinary mode, using no temporary storage
+or numbered events. The documented
+[atomic configuration ordering](https://asc.gitcode.com/api/SIMD-API/c_api/atomic/key_features.html)
+guarantees configuration before the subsequent transfer; it does not complete
+earlier transfers or synchronize other workers. Required local GM conflicts
+remain dependencies. The caller must initialize the destination and establish
+task-level visibility and inter-worker ordering where required. Host-model
+validation and generated C++ do not establish deterministic floating-point
+reduction across workers or native/device qualification.
+
+With `high_precision` omitted or false, `rsqrt` uses the dense unary recipe
+with a disjoint destination. With `high_precision=True` and an explicit
+workspace, the FP32 recipe emits the three-operand `TRSQRT`. On A2/A3 the
+implementation writes one 32-byte block at the scratch address and reads it
+back for division. The scratch tile can have a partial valid rectangle because
+the instruction takes its data pointer and uses the destination's valid extents
+to control the computation. The scratch storage must cover the block and be
+disjoint from both data operands. [A2/A3 implementation](https://github.com/hw-native-sys/pto-isa/blob/83b1b2b5/include/pto/npu/a2a3/TUnaryOp.hpp#L300).
+
+Runtime-valid descriptors use
+the existing per-use metadata restoration and positive-extent guard; an empty
+valid region does not execute the native unary operation. Host tests cover
+positive numerical inputs, empty/partial/full valid regions, storage aliases,
+and generated C++; they do not establish native accuracy or device behavior.
+
 Stores with an explicit `shapes=` partition also retain Tile IR. The Buffer
 store recipe currently derives its partition from the source valid shape and
 does not carry the separate partition operand, even for rank-2 destinations.
@@ -54,16 +136,68 @@ does not carry the separate partition operand, even for rank-2 destinations.
 The FP32 row recipes accept dense allocation-backed matrices and static positive
 valid extents. Reductions write a column-major `[R,1]` destination whose physical
 rows are a multiple of eight. Broadcast reads that column vector and preserves
-the matrix's physical shape and valid rectangle. Scratch is an explicit,
+the matrix's physical shape and valid rectangle. Reduction scratch is an explicit,
 full-valid FP32 tile covering the source's physical shape. It remains an explicit
 operand during planning; Buffer IR declares its write effect. Reduction source, scratch and destination
 must be disjoint. Broadcast may reuse its matrix exactly, but never its column
 vector. A column vector retains its typed descriptor when storage addresses are
 reused; it is not reinterpreted as a row-major window.
 
-Column vectors are on-chip reduction/broadcast operands only. Kernels that load
-or store them directly to GM remain on Tile IR until a column transfer recipe is
-validated; the ordinary dense transfer recipe does not cover strided columns.
+The selected A2/A3 column-broadcast implementations (`sub`, `div`, `mul`) also
+use an implicit native workspace. The shared backend synchronization contract
+declares read/write access to the conservative Vec byte enclosure
+`[184 KiB, 192 KiB)`. Exact analysis adds this effect to the same physical byte
+domain as placed buffers; it does not invent a disjoint scratch root. Its
+minimum-demand guarantee is relative to this selected enclosing access model.
+Conservative analysis includes the effect in its Vec class, including retained
+child entry and pending-exit summaries. Neither interface claims exact native
+scratch selectors.
+
+Valid native operand placement is a separate premise: a broadcast's own inputs
+and destination must not overlap its implicit workspace. Ordinary A2/A3 planning
+enforces the 184 KiB user-allocation ceiling. Exact import additionally refuses
+explicit operand address hulls whose separation from this workspace is unproved.
+An earlier or later operation may still access the same bytes and must participate
+in inter-operation conflicts. Coarse conservative effects do not prove native
+operand validity or invent disjointness within a compound instruction.
+
+This binding follows pinned PTO-ISA
+[`5487a6b0`'s `TRowExpandBinOp.hpp`](https://github.com/hw-native-sys/pto-isa/blob/5487a6b0e8d9bd3653dbee8d7c874c667ee8db2f/include/pto/npu/a2a3/TRowExpandBinOp.hpp)
+and [`constants.hpp`](https://github.com/hw-native-sys/pto-isa/blob/5487a6b0e8d9bd3653dbee8d7c874c667ee8db2f/include/pto/common/constants.hpp).
+For fewer than 256 active rows, at most 32 broadcast repeats occupy 256 bytes
+each; larger rows use chunks of at most 30 repeats. Internal barriers protect
+each workspace fill before its use, but the final arithmetic may remain pending
+when a later invocation overwrites that workspace. Thus distinct user operands
+alone do not remove inter-call synchronization. Empty numbered-event claims
+do not mean an implementation has no implicit memory effects.
+
+The same pinned-source audit distinguishes other native variants: admitted
+FP16/FP32/BF16 casts do not select integer-narrowing scratch paths, and admitted
+Mat-to-operand extracts do not select the Vec-to-Vec widening scratch path.
+Those exclusions remain explicit admission boundaries. Host checks compare the
+declared enclosure, actual commands and reuse; they do not establish device
+behavior or prove that every enclosed byte is physically accessed.
+
+Full-valid FP32 column vectors `[M,1]` can load/store packed GM `[R,1]` tensors
+through the existing DN-to-DN native transfer. The shared qualifier requires
+`M % 8 == 0`, `M <= 2097151 / 4`, static `R >= M`, and
+`R <= INT32_MAX / 4` to preserve native
+signed-int byte-stride arithmetic. Existing tensor-view emission selects DN
+without changing physical addresses: the only column is contiguous. Loads and
+stores preserve original row offsets and allocation identity; no transpose,
+extra payload, scratch or flags are introduced. A column slice of a wider GM
+tensor, dynamic GM row bounds and partial-valid columns remain unavailable.
+Those cases need a distinct footprint/layout certificate, not descriptor
+reinterpretation by assumption. The 2201 aligned-copy contracts permit
+byte-aligned GM addresses while requiring 32-byte UB addresses and a maximum
+2097151-byte burst; GM row offsets need not be multiples of eight. See the
+[GM-to-UB](https://asc.gitcode.com/api/SIMD-API/c_api/vector_data_move/asc_copy_gm2ub_align/asc_copy_gm2ub_align_arch_2201.html)
+and [UB-to-GM](https://asc.gitcode.com/api/SIMD-API/c_api/vector_data_move/asc_copy_ub2gm_align/asc_copy_ub2gm_align_arch_2201.html)
+contracts (documentation build `166fc2913e15`). The selected pinned pto-isa
+`5487a6b0` DN-to-DN implementations use the corresponding aligned-copy
+intrinsics. Physical UB allocation alignment remains an existing placement
+precondition. Host tests include GM row offset one; device qualification is
+separate.
 
 This supports the complete `row_max -> row_expand_sub -> exp -> row_sum ->
 row_expand_div` softmax chain. Row recipes in kernels with runtime/empty valid
@@ -95,7 +229,11 @@ Buffer codegen performs no allocation or scratch sizing.
 Cast/compare/select chains also qualify with positive static valid extents and
 allocation-backed dense operands. `cast` supports FP16 to FP32 and FP32 to FP16
 with `none`/`rint` rounding and saturation off; both directions require disjoint
-storage on A2/A3. Other dtype pairs, modes, and explicit cast scratch remain Tile.
+storage on A2/A3. BF16 to FP32 and FP32 to BF16 also support `none`/`rint`,
+and additionally `round` (nearest, ties away from zero). Widening BF16 is exact.
+These paths keep saturation off, matching physical/valid shapes and disjoint
+source/destination storage; they require no conversion scratch. Other dtype
+pairs, modes, and explicit cast scratch remain Tile.
 
 `cmp`/`cmps` support FP32 and all six comparison modes. Their UINT8 predicate
 has one bit per value, least-significant bit first: physical columns are
@@ -139,6 +277,9 @@ before lowering; scalar yields assign simultaneously, including swaps in Torch
 numerical debugging. Block and subblock queries use their existing Buffer recipes.
 
 Vec slices with static or runtime offsets, including nested slices, keep their parent's row pitch.
+A full-valid slice with the same shape, zero offsets, and identical view and storage
+aliases its source directly. Subsequent slices and valid-shape setters retain that source's
+window provenance.
 Reshape and reinterpret preserve equal physical bytes and require dense source
 row pitch, including single-row sources. Vec assemble requires a non-window target and matching source/target
 row pitches. An overlapping source is preserved by an explicit copy of its
@@ -228,6 +369,28 @@ an explicit logical result. Valid expressions must match structurally across
 arithmetic operands and result; two `-1` descriptor dimensions alone do not prove
 matching runtime values.
 
+For FP32 row-prefix loads, guarded full-width single-row consumers can qualify
+same-shape binary operations such as multiply and maximum over a dense zero-filled copy. Each
+observed row must be proved nonnegative and below the original valid row count
+at its use. The GM load keeps its original valid extent, and the ordinary Vec
+layout checks still apply to pitched inputs. Unguarded rows, full-result stores,
+and unqualified uses of shared storage fall outside this guarded-row proof.
+
+A full-valid FP32 `add` can consume a right operand with an unspecified
+tail when its prefix comes from a fresh partial load through zero-preserving
+cast, square, row sum, or contiguous reshape operations. The Buffer candidate
+materializes a separate zero-padded operand at the addition and keeps the
+original producer extent and full destination extent. A clipped view of a
+previously defined value does not qualify. Zero padding supports a dense row
+prefix or a column prefix within one FP32 row of at most one vector repeat.
+An empty prefix produces a full tile of zeros without reading the source.
+
+A logical vector of capacity `[C]` uses a physical Vec tile of shape `[1,C]`,
+including when reshape produces the vector. A rank-one GM transfer of `n`
+elements uses the one-dimensional partition `[n]`. Its local tile has active
+extents `[1,n]`. For a runtime length, both native valid fields are mutable,
+and lowering establishes those two values before the transfer.
+
 Each data consumer restores its allocation-backed operands' logical valid
 extents. An old SSA value therefore keeps its original valid rectangle after a
 setter creates another value over the same bytes. There is no cached metadata
@@ -242,8 +405,18 @@ apply `set_validshape` to canonical storage at the use site. Scalar swaps are
 simultaneous, and zero loop iterations preserve the initial scalar state.
 The DSL rejects reassignment of a Tile to a different valid-shape type; conversion
 does not invent a Buffer-valued phi or export a branch-local view. Window Tile
-carries, nested dynamic-valid windows and dynamic-valid relabels/assemble remain
-outside default selection.
+carries, nested dynamic-valid windows and dynamic-valid relabels remain outside
+default selection.
+
+An A2/A3 Vec `assemble` can insert a runtime-valid prefix into a full-valid target
+when both tiles have dense block-aligned rows and disjoint storage. Both offsets
+are literal and the column offset is block aligned. The full source capacity must
+fit at those offsets. For FP16, BF16, and FP32 sources, lowering can specialize up
+to four valid rectangles inferred from scalar SSA branch yields. Each nonempty
+case uses a source view with literal valid extents and emits `TINSERT`. Its block
+copies and masked tail preserve every untouched destination element. Empty cases
+leave the target intact. Unproved extents and the one-element native scalar case
+retain Tile IR.
 
 Native scalar swaps rely on the pinned PTOAS release to preserve parallel-copy
 semantics for loop yields ([PTOAS #1622](https://github.com/hw-native-sys/PTOAS/issues/1622)). Acceptance checks execute the generated kernels: correct
@@ -265,6 +438,11 @@ execute only when both valid extents are positive. Dynamic-valid subviews are
 materialized at their guarded consumers, so the empty path never constructs an
 empty native subview. Constant-empty operations are removed before constructing
 Buffer calls. Views never escape the guard, and no Buffer-valued phi is introduced.
+Lowering and PTO emission reuse dominating integer bounds when they prove the
+actual extents positive. A comparison such as `0 <= start < stop` can prove a
+clipped `stop - start` extent positive when the subtraction fits the scalar
+type and the clipping limit is positive. Metadata writes and payloads keep
+their original order.
 This does not initialize data when valid extents grow. Nonzero runtime extents
 must still fit the physical window, and reads must refer to initialized data.
 
@@ -299,6 +477,26 @@ Custom pipelines can call `passes.lower_tile_to_buffer()` once the same storage,
 SSA, return normalization, and device/orchestration separation invariants hold.
 `NoNestedCalls` is also required: run `FlattenCallExpr` before this boundary.
 The pass produces `BufferIR` and invalidates properties describing Tile storage.
+
+### Authored GM synchronization
+
+A3 FFTS setup, whole-GM cache invalidation and fencing, hard MIX rendezvous,
+and literal cross-core events retain their original call sites in Buffer IR.
+The native FFTS setup uses the INT64 tensor as a scratch pointer.
+
+With conservative PyPTO synchronization enabled, an original mixed Group
+can receive one atomic decision for its two local plans. The authored
+whole-GM cache invalidation, fence, hard MIX and final invalidation form a
+publication boundary for cached scalar reads. Qualification proves fresh FFTS
+scratch at the original launch and checks each raw read against all potentially
+aliased writes in its phase. The planner derives dependencies for the ordinary
+local payloads and leaves the authored cross-core event stream in place.
+
+For ordinary GM transfers in these endpoints, a Group argument gets its own storage domain
+when every reachable launch binds it to a fresh allocation distinct from all other accessed
+arguments. Views retain their allocation origin. The remaining arguments share a conservative
+domain, including external tensors that may alias. The local planner uses these domains when
+deciding which completions a transfer needs.
 
 ## Representation example
 
@@ -413,13 +611,20 @@ Every lowered window carries its valid tuple, so PTOAS types each native
 dimension from it. Constant valid extents must be positive and fit the window.
 Each literal extent requires the same static result dimension, while a dynamic
 result dimension requires a nonconstant extent.
-Zero-valid slice and assemble windows are rejected. PTOAS cannot legalize a
+Rank-reducing slices and zero-valid slice or assemble windows are rejected. PTOAS cannot legalize a
 subview of a byte-root relabel. Full-capacity window parents therefore retain
 typed roots; for other shared addressed storage, a window parent gets an alias
 allocation at its planned address. A source that already is the assembled window was
-written in place and needs no copy. Assembles across memory spaces (the
-fix-pipe Acc to Mat forms) and rank-reducing slices are rejected until their
-recipes exist.
+written in place and needs no copy.
+
+On A2/A3 AIC, `tile.assemble(..., pre_relu=True)` can write FP32 Acc to BF16
+Mat through `buffer.insert`. Both tiles must have fully valid NZ layouts with
+16-by-16 boxes. Offsets must be static, aligned to 16 elements on both axes,
+and in bounds. The transfer applies ReLU to the accumulator before converting to
+BF16 with nearest-even rounding. A partial update writes in place and preserves the rest of the Mat tile.
+A full overwrite at zero offset can write to separate result storage.
+Quantized inserts, empty or dynamically valid source windows, and partial
+updates requiring a preservation copy do not qualify for this recipe.
 
 `BufferIR` proves each window disjoint from the destinations written while it
 is read. A runtime-offset window can only be placed within its whole source
@@ -447,6 +652,19 @@ descriptors, zero-offset subviews give the operands and destination matching
 per-dimension descriptors. Assemble uses the same bridge for its copy source.
 These views preserve storage and use the current explicit valid extents; they
 add no data copies or metadata updates to a window.
+
+Statically qualified casts also use this descriptor bridge. A supported cast
+with positive static valid extents may coexist with runtime-valid operations
+elsewhere in the function. Before each cast, lowering restores the original
+logical operands' valid state and, where a shared allocation handle is dynamic,
+constructs zero-offset static windows for its input and output. Output metadata
+is established before those windows and the cast. No metadata state is cached
+across branches or loop visits. This also preserves old full-valid aliases after
+another alias narrows the allocation. The existing dtype, rounding, geometry
+and disjointness requirements remain in force. Runtime-valid or empty casts,
+casts of sliced windows, and dynamic contexts containing other restricted
+conversion or scratch recipes remain unsupported. Dynamic tail guards only
+establish nonempty execution; they do not replace the input's valid-extent bounds.
 
 ```text
 # loaded = tile.load(x, [0, 0], [16, 64], [16, cols]); doubled = tile.add(loaded, loaded)
@@ -498,7 +716,7 @@ fractal boxes outside the product keep their data, the rest of a partially
 covered box does not. `tile.transpose_view`
 needs no call: storage indexing has already declared the relabelled window.
 Acc stores drain through the fix-pipe with its unscaled conversions only;
-`pre_quant`/`pre_relu`, atomic and phased stores, and cache-policy loads still
+`pre_quant`/`pre_relu`, atomic variants outside the FP32 Acc recipe, phased stores, and cache-policy loads still
 fail explicitly until their transfer recipes exist.
 
 Pipeline-stage membership attributes only constrain storage planning, which the
@@ -588,6 +806,69 @@ low-level conversion diagnoses unsupported forms. The normal pipeline applies th
 
 Binary serialization preserves the explicit representation and function stage.
 The current Python diagnostic printer is not a Buffer DSL parser round trip.
+
+## Uniform explicit slots
+
+The normal pipeline and explicit lowering API accept qualified uniform slot families. It uses
+one `buffer.alloc_multi` and use-site `buffer.slot` aliases, retaining the original
+selection expression rather than allocating each selected slot independently:
+
+```text
+# Planned Tile member: base=B, size=S, slot_count=3,
+# byte_offset=B + (i % 3)*S, slot_index=i % 3
+ring = buffer.alloc_multi((), B) : MultiBuffer[Buffer[[1,32], FP32, Vec], 3]
+for i in range(K):
+    current = buffer.slot(ring, i % 3)
+    buffer.load(input, (i,0), (1,32), current)
+```
+
+Every member must have the same whole-slot descriptor and static valid extents.
+The original allocation capacity must equal count times the descriptor's physical
+bytes, and the existing fixed-slot-base proof must recover one shared base from
+every member. Native alignment must not introduce a different stride. Partial
+write views, mixed descriptors, unresolved offsets and slot loop carries remain
+unavailable. Selections are emitted at their lexical uses, preserving enclosing
+coordinates and branch guards; they are not hoisted above the loop.
+
+Normal whole-kernel selection additionally requires at most 16 slots in
+Vec/Mat/Acc and the existing canonical nonnegative slot-index proof, with one
+selector per family throughout an outermost loop. It checks capacity and the
+unplaced slot geometry before storage rewriting; lowering rechecks final
+placement. Other slot forms retain Tile IR. Native slot emission and autosync
+admission have additional independent contracts; successful Buffer conversion
+does not imply an executable sync plan.
+
+### Canonical slots after scalar simplification
+
+A slot index may simplify from `i % 2` to `i` inside `for i in range(2)`.
+The shared slot qualifier accepts this direct induction variable only in its
+original sequential loop, after resolving a bounded chain of INDEX aliases.
+It requires literal INDEX bounds and step, `0 <= start <= stop <= slot_count`,
+a positive step, and a representable original increment after the last visit.
+Unknown bounds, narrowing casts and an unrelated or out-of-scope variable do
+not acquire this proof.
+
+The resulting canonical `i % slot_count` belongs to that slot destination.
+LowerTileToBuffer and Tile/Buffer code generation consume the same qualified
+expression; native output uses the existing unsigned-remainder path. Other uses
+of `i`, including GM coordinates and selections in different slot-count families,
+are unchanged. This is not a global scalar rewrite. Definition reuse respects
+lexical dominance, so sibling branches and reset loop invocations cannot reuse
+an unavailable selector. No runtime visits are unfolded.
+
+For native compilation, use `--pto-level=level3` when PyPTO has already placed
+buffers and PTO contains explicit addresses. Use `--pto-level=level2` for
+addressless output whose memory placement is delegated to PTOAS. This level
+choice is independent of synchronization ownership; delegated synchronization
+may still be enabled for level-3 input, and explicit owned flags retain their
+existing skip behavior. Do not ask level 2 to place an already addressed plan.
+
+`test_slot_index_normalization.py` covers boundaries, zero visits, aliases,
+width/overflow refusals, distinct slot counts, branch scopes and resets. It also
+checks original GM coordinates through normal Buffer lowering and native C++
+generation. The original small Shenggan source and all command/physical checks
+are retained; its native driver now explicitly selects level 3 for the newly
+reachable addressed output.
 
 ## Tests
 
@@ -690,3 +971,111 @@ scratch a private allocation before storage planning. Workspace operands carry
 no caller-readable result, so no copy is needed. Private `tile.create` scratch
 used only by gather calls retains its allocation. This applies to both Tile
 fallback and Buffer selection and preserves other native window parents.
+
+### Contiguous reduction-vector views
+
+The Buffer selector admits a full-valid FP32 reduction column `[L, 1]` in
+column-major layout and its row-major `[1, L]` reshape when `L` is a positive
+multiple of eight. Both descriptors denote the same contiguous bytes. A shared
+backend predicate qualifies this form for selection and `buffer.reshape`
+validation; it does not equate an ordinary padded row-major `[L, 1]` tile with a
+contiguous column.
+
+The existing storage owner preserves the allocation, byte offset and typed
+views. Fixed-address lowering emits aliases at the same planned address;
+addressless lowering uses the existing `buffer.reshape` / PTO `treshape` path.
+Neither changes payload order or inserts a data movement. Initial admission
+requires complete static valid extents and qualified original pitch/provenance;
+slice windows, dynamic/partial valid extents, dtype changes and overflowing
+physical extents remain outside this added capability.
+
+`test_contiguous_vector_views.py` checks both directions, rejected descriptors,
+and a reduction/view/elementwise/inverse-view/broadcast pipeline through all
+three planners, with independent host values, modeled access checks and PTOAS
+C++ generation. These checks qualify the declared contiguous storage model;
+they do not establish native device correctness or add unsupported broadcast
+operation recipes.
+
+### Native integer fields on A2/A3
+
+Binary column broadcasts select their native loop from the destination tile descriptor.
+In normal mode, one vector instruction repeats across the active rows. Its repeat count
+fits in 8 bits, and moving between rows requires each matrix row stride to fit in
+255 blocks of 32 bytes. A destination with multiple physical rows and a partial or
+runtime valid-column template uses count mode, which advances the row pointers explicitly.
+For example, a full-valid static FP32 `[2,2048]` Buffer destination needs a stride of
+256 blocks. Buffer selection can keep this kernel in Functional IR, where the emitted
+destination has runtime validity and uses count mode.
+
+Both Functional and Buffer code generation check the row and column starts passed to
+`TEXTRACT`. Each must fit in an unsigned 16-bit field. For a dynamic start, the full
+window's in-bounds contract can establish the limit. For example, a 32-column window
+in a 65,552-column source can start at most at 65,520. A 16-column window in the same
+source can start at 65,536 and requires additional evidence about its start.
+Vec-to-Vec extracts also pass the destination’s active row and column counts through
+unsigned 16-bit fields. The same width limit applies to those counts.
+
+### Runtime rows in column broadcast
+
+The FP32 `col_expand_mul` recipe additionally accepts runtime active rows while
+retaining a fixed positive full-column extent and a full-valid `[1,N]` carrier.
+Physical shape, stride, alias restrictions and native repeat/stride bounds remain
+part of the same shared recipe. Runtime `0 <= rows <= physical_rows` is the
+existing valid-metadata input precondition; a storage enclosure does not prove
+program memory validity. Runtime or zero reduction columns are not admitted.
+
+Lowering restores each operand's current logical valid metadata, sets the output
+state and guards the native call with `rows > 0`. A zero-row broadcast updates
+metadata without issuing that native operation; unrelated active payloads, such
+as the carrier load, retain their original control. Numerical facts concern atomic
+integer SSA values and constants under their original comparisons; unchecked
+arithmetic substitutions do not establish bounds or positivity. Rows are
+compared as actual SSA expressions, not as equal `-1` descriptor fields. The shared
+`BufferRuntimeValidAnalysis` checks matching source/output rows, full matrix
+columns, the carrier's `[1,N]` state and positive-row control at the use site.
+It runs in Buffer verification, which codegen also consumes, so an explicit
+Buffer call does not bypass those obligations. Unknown metadata after joins or
+backedges is unavailable until re-established. The initial proof owns ordinary
+`buffer.alloc` metadata; aliases, slots and borrowed metadata require separate
+ownership evidence. No private branch-history state is introduced.
+
+The state scan uses indexed handle facts and constant-time epoch invalidation
+at control boundaries, rather than rescanning all handles. It never unfolds
+iteration counts; expression equality and guard proof work is charged separately
+to the existing arithmetic analyzer. The selected native `5487a6b0`
+`TColExpandBinaryCountMode` sets a column-count mask, loops active rows and
+restores the vector mask. Like the existing NormalMode, it uses explicit inputs
+and output without hidden scratch or numbered events. This newly qualified
+variant remains A2/A3-only. A5 and other native implementations require their
+own qualification.
+
+Exact dynamic-storage selectors remain unavailable. The explicit conservative
+policy can use its sound full-allocation/memory-space effects and existing
+closed prefix protocol. Its order-coverage guarantee does not become a
+minimum-demand claim. Host tests independently interpret runtime metadata and
+active physical rectangles, check output sentinels, token/flag order, matching
+and causal reuse; device qualification is separate.
+
+### Matched runtime reductions, valid-axis maps and casts
+
+The same metadata evidence also qualifies FP32 row sum/max and column-carrier
+row expansion with runtime rows and fixed positive full columns. Native use
+requires actual matching source/output rows and a matching `[rows,1]` carrier;
+a full carrier is not silently narrowed to a partial matrix. Native encoding
+bounds and declared reduction/row-expansion scratch effects remain explicit.
+
+Whole-capacity contiguous FP32 column `[M,1]` and row `[1,M]` interpretations
+preserve original valid prefixes `[r,1]` and `[1,r]` using separately owned native
+metadata objects at the same proved placed address. Each data use restores its
+own logical state. Dynamic addressless interpretations, dynamic column DMA
+variants and unqualified dynamic-column elementwise operations remain unavailable.
+Use a qualified row-major axis interpretation for the supported arithmetic.
+
+Direct BF16/FP32 runtime-row casts reuse the shared physical geometry and
+use-site metadata service: physical `[M,C]` shapes match, full positive columns
+are divisible by sixteen and satisfy native stride/offset fields, and actual
+valid rows agree under a positive guard. Existing rounding, saturation and
+source/destination disjointness rules are unchanged. A2/A3 source qualification
+is separate from native/device execution. See the
+[runtime-axis qualification](../ir/41-general-autosync-runtime-axis.md) and its
+receipt for bounds, independent checks and remaining mixed-valid-domain refusals.

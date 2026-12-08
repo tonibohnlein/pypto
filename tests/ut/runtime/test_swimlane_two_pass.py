@@ -63,6 +63,34 @@ def test_kernel_mode_blocks_program_before_capture_or_worker(tmp_path, monkeypat
     worker.return_value.init.assert_not_called()
 
 
+def test_dfx_rejects_overlapping_views_before_capture(tmp_path, monkeypatch, device_runner):
+    config = {"gm_disjoint_pairs": (0, 1)}
+    monkeypatch.setattr(device_runner, "_compile_and_assemble", lambda *_: (object(), "runtime", config))
+    capture = MagicMock()
+    monkeypatch.setattr(_runner, "_build_args_spec", capture)
+    storage = torch.zeros(16)
+    with pytest.raises(ValueError, match="overlapping byte ranges"):
+        _runner._execute_compiled(
+            tmp_path,
+            [storage[::2], storage[2::2]],
+            platform="a2a3",
+            device_id=0,
+            dfx=DfxOptions(enable_chip_swimlane=True),
+        )
+    capture.assert_not_called()
+
+
+def test_golden_validates_original_storage_before_normalization(device_runner):
+    storage = torch.zeros(16)
+    original = [("x", storage[:8:2]), ("out", storage[6:14:2])]
+    with pytest.raises(ValueError, match="overlapping byte ranges"):
+        device_runner.build_orch_args_from_inputs(original, {"out"}, (0, 1))
+    args, *_ = device_runner.build_orch_args_from_inputs(
+        [("x", storage[:8:2]), ("out", storage[8::2])], {"out"}, (0, 1)
+    )
+    assert all(arg.is_contiguous() for arg in args)
+
+
 def _drive(dfx: DfxOptions, platform: str) -> tuple[list[DfxOptions], int]:
     """Run the helper with stubs that record each in-process pass and capture.
 

@@ -127,6 +127,15 @@ PTO codegen 和 wrapper 共享 `collect_tensor_shape_dyn_vars`，确定最后一
 存在时才发射地址，不受旧发射标志影响。GM 传输不创建 buffer、不推导
 valid 状态更新，也不重建逻辑 Tile。
 
+统一槽位通过 `buffer.alloc_multi`/`buffer.slot` 发射为一条
+`pto.alloc_multi_tile` 和位于词法使用点的 `pto.multi_tile_get` 别名。单槽位族
+规范化为 `pto.alloc_tile`。发射前检查静态描述符、原生对齐的步长和基地址，以及
+Vec/Mat/Acc 至多 16 个槽位的原生限制；动态基地址的对齐没有证明则拒绝。
+共享的规范槽位检查器仅在原始 INDEX 算术非负且不溢出已证明时保留
+`arith.remui`。在经过认证的 PyPTO 物理计划取得同步所有权前，同一最外层
+循环内对一个组使用不同选择器会因既有 PTOAS 共活槽位限制而拒绝；这也可能
+保守拒绝兄弟嵌套循环中的不同选择器。该限制不代表需求不可实现或物理容量不足。
+
 默认 `enable_buffer_ir=True` 时，流水线仅对选中完整 kernel 执行 `LowerTileToBuffer`。
 未支持 kernel 保持 Functional Tile IR；`False` 对所有 kernel 使用 Tile 路径。
 描述符、方向、动态窗口和 ABI 限制见 [Buffer 契约](../ir/02-types.md#buffer-算子契约)。
@@ -364,6 +373,10 @@ PTOAS 支持本地分配、TPOP 派生及连续 Subview 派生的描述符
 | `system.import_peer_buffer(...)` | `%name = pto.import_reserved_buffer {name = "N", peer_func = @F} -> i32` | 导入对等缓冲区 |
 | `system.syncall(core_type=C)` | `pto.syncall() mode = #pto.sync_all_mode<hard>, core_type = #pto.sync_core_type<C>` | 跨核全员屏障（hard/FFTS 形态） |
 | `system.syncall(mode="soft", core_type=C, gm_workspace=ws, used_cores=N)` | `pto.syncall(%gm_ptr[, %used] : !pto.ptr<i32>[, i32]) mode = #pto.sync_all_mode<soft>, core_type = #pto.sync_core_type<C>` | 当前 PTO-ISA 的 soft/GM 轮询屏障（部分占用即可；GM workspace 至少 64 字节；显式 `N=0` 时从设备启动寄存器推导并省略 `%used`） |
+
+在 A2/A3 上，AIV 的 C2V tile 接收通过 MTE2 写入循环复用的本地槽位。即使已经执行相应的 `tfree_to_aic`，下一次 pop 发出时，向量指令仍可能在读取该槽位。当不同的 pop 指令可能复用同一块本地存储时，代码生成器会在可能覆盖旧数据的 pop 前保守地插入 `pto.barrier <PIPE_ALL>`。该屏障也适用于由 PTOAS 负责同步的内核，无需占用硬件事件 ID。含显式本地事件等待的函数保留原有调度，由编写者保证槽位复用的顺序。PTOAS 继续插入从接收到读取所需的常规同步。
+
+A2/A3 的 FIFO 分析逐条统计 pop 语句，包括共享同一表达式的克隆语句。分析检查接收方向的初始化操作是否引用本地预留缓冲区，以及该缓冲区是否覆盖声明的深度和槽位步长。AIV 接收使用 Vec，AIC 接收使用 Mat。预留范围是环形缓冲区的分配边界，每次 pop 的写入范围取决于其 tile 描述符。
 
 A5 C2V 单向管道显式提供 `c2v_dtype` 时，代码生成还会输出 `nosplit = true` 和
 `acc_push_epilogue`。例如，`c2v_dtype=pl.BF16, pre_relu=True` 对应：

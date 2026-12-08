@@ -333,7 +333,7 @@ def test_program_validates_nz_against_lowered_signature(tmp_path, pre_lowered, m
             # execution. Static logical ranks may differ when storage agrees.
             with (
                 patch("pypto.runtime.runner._execute_compiled") as execute,
-                patch.object(type(program), "_host_tensor_indices", return_value=()),
+                patch.object(type(program), "_read_runtime_config", return_value={}),
                 patch("pypto.runtime.runner._coerced_to_orch_args", return_value="args"),
             ):
                 for shape in [(64, 128), (1, 64, 128)]:
@@ -413,7 +413,7 @@ def test_program_validates_nz_without_torch_dtype_mapping(tmp_path, monkeypatch,
         arg = DeviceTensor(0x1000, (32, 64), carrier_dtype)
         with (
             patch("pypto.runtime.runner._execute_compiled") as execute,
-            patch.object(type(program), "_host_tensor_indices", return_value=()),
+            patch.object(type(program), "_read_runtime_config", return_value={}),
             patch("pypto.runtime.runner._coerced_to_orch_args", return_value="args"),
         ):
             assert program(arg) is None

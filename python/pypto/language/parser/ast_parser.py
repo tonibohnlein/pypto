@@ -13,7 +13,11 @@ import ast
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn, cast
 
-from pypto._function_attrs import AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR
+from pypto._function_attrs import (
+    AUTO_SCOPE_ATTR,
+    AUTOSYNC_REQUIRED_INVOCATION_FACTS_ATTR,
+    EXTERNAL_SOURCE_ATTR,
+)
 from pypto.ir import IRBuilder
 from pypto.ir import op as ir_op
 from pypto.ir.printer import python_print
@@ -347,6 +351,7 @@ class ASTParser:
         self.function.shape_dim_aliases = {}
         self.function.shadowed_capture_bindings.clear()
         func_span = self.span_tracker.get_span(func_def)
+        stage, body_stmts = self._consume_dump_stage(func_def.body)
 
         # Enter function scope
         self.scope_manager.enter_scope("function")
@@ -376,6 +381,7 @@ class ASTParser:
             role=func_role,
             attrs=func_attrs,
             requires_runtime_binding=requires_runtime_binding,
+            ir_stage=stage,
         ) as f:
             # Vars already read by an earlier parameter's type annotation, by id().
             # A scalar parameter shadowing one of these arrives too late to bind it.
@@ -435,7 +441,7 @@ class ASTParser:
                 # Consumed before the body-shape dispatch below so that a
                 # signature-only external kernel carrying other attrs still counts
                 # as having an empty body.
-                body_stmts = self._consume_func_attr_prologue(func_def.body, func_name)
+                body_stmts = self._consume_func_attr_prologue(body_stmts, func_name)
 
                 # Parse function body. HOST SubWorkers carry pure-Python source
                 # via ``inline_body`` and are not parsed as DSL.
@@ -470,6 +476,22 @@ class ASTParser:
         self.scope_manager.exit_scope()
 
         return f.get_result()
+
+    def _consume_dump_stage(self, body: list[ast.stmt]) -> tuple[ir.FunctionIRStage, list[ast.stmt]]:
+        """Restore the recorded stage after an optional leading docstring."""
+        index = 1 if body and is_docstring_stmt(body[0]) else 0
+        if index >= len(body):
+            return ir.FunctionIRStage.Functional, body
+        stmt = body[index]
+        if not isinstance(stmt, ast.Expr) or not _is_dump_call(stmt.value, "buffer_ir"):
+            return ir.FunctionIRStage.Functional, body
+        marker = stmt.value
+        if marker.args or marker.keywords:
+            raise ParserSyntaxError(
+                "_dump.buffer_ir takes no arguments", span=self.span_tracker.get_span(marker)
+            )
+        # Keep the docstring for the parser's normal source-comment tracking.
+        return ir.FunctionIRStage.Buffer, body[:index] + body[index + 1 :]
 
     def _consume_func_attr_prologue(self, body: list[ast.stmt], func_name: str) -> list[ast.stmt]:
         """Merge leading ``pl.func_attr({...})`` directives, return the rest of the body.
@@ -603,6 +625,13 @@ class ASTParser:
             if split_mode == ir.SplitMode.NONE:
                 return OMIT_ATTR
             return split_mode.value
+        if key == AUTOSYNC_REQUIRED_INVOCATION_FACTS_ATTR:
+            try:
+                return ast.literal_eval(value_node)
+            except (TypeError, ValueError) as exc:
+                raise ParserSyntaxError(
+                    f"'{key}' requires literal integer fact rows", span=self.span_tracker.get_span(value_node)
+                ) from exc
         return self.attrs.parse_attr_value(f"pl.{FUNC_ATTR_DIRECTIVE}", key, value_node)
 
     def parse_statement(self, stmt: ast.stmt) -> None:

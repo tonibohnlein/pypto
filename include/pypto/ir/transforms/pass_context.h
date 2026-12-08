@@ -310,6 +310,11 @@ class PassContext {
    * @param enable_software_pipeline Lower eligible pipeline loops to rotating
    *        slots with explicit prefetch (default: false). Requires PyPTO memory
    *        planning and the tile IR pipeline.
+   * @param enable_scalar_gm_dma Explicit default-off AIV/A2A3 INT32/FP32 point DMA legalization;
+   *        does not imply synchronization ownership or native scalar visibility.
+   * @param autosync_policy Logical synchronization producer: "exact" (default)
+   *        or the explicitly conservative "conservative_prefix" construction.
+   *        This does not enable automatic synchronization or claim ownership.
    */
   explicit PassContext(std::vector<PassInstrumentPtr> instruments,
                        VerificationLevel verification_level = VerificationLevel::Basic,
@@ -319,7 +324,9 @@ class PassContext {
                        bool enable_pypto_l0c_double_buffer = false, RuntimeKind runtime = kDefaultRuntimeKind,
                        bool enable_buffer_ir = true, bool enable_software_pipeline = false,
                        bool report_hardware_loops = false,
-                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event);
+                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event,
+                       bool enable_pypto_autosync = false, bool autosync_disjoint_gm = false,
+                       std::string autosync_policy = "exact", bool enable_scalar_gm_dma = false);
 
   /**
    * @brief Push this context onto the thread-local stack
@@ -376,6 +383,15 @@ class PassContext {
    * @brief Get the memory planner selection for this context
    */
   [[nodiscard]] MemoryPlanner GetMemoryPlanner() const;
+
+  /// Try whole-kernel PyPTO synchronization before downstream PTOAS.
+  [[nodiscard]] bool GetEnablePyptoAutoSync() const;
+  /// Explicit caller contract: distinct GM roots denote disjoint allocations.
+  [[nodiscard]] bool GetAutoSyncDisjointGM() const;
+  /// Explicit logical producer policy; actual-token lowering is independent.
+  [[nodiscard]] const std::string& GetAutoSyncPolicy() const;
+  /// Explicit scalar GM implementation choice; does not grant sync ownership.
+  [[nodiscard]] bool GetEnableScalarGMDMA() const;
 
   /**
    * @brief Return the legacy flag; it does not override the planner's dbC policy.
@@ -439,6 +455,10 @@ class PassContext {
   bool enable_buffer_ir_;
   bool enable_software_pipeline_;
   AutoSyncStrategy sync_strategy_;
+  bool enable_pypto_autosync_;
+  bool autosync_disjoint_gm_;
+  std::string autosync_policy_;
+  bool enable_scalar_gm_dma_;
   PassContext* previous_;
 
   static thread_local PassContext* current_;

@@ -72,6 +72,19 @@ struct BufferArgEffect {
 /// may overlap. Alias and Borrow reference storage named by an ordinary operand.
 enum class BufferResultBehavior : uint8_t { None, Allocate, Alias, Borrow, Value };
 
+/// Explicit semantic role of a Buffer-stage operator. Non-payload ops must
+/// never be inferred from BufferAccess::None alone: for example, peer_free
+/// releases a borrowed lifetime while set_validshape mutates active metadata.
+enum class BufferOpRole : uint8_t {
+  Payload,          ///< Executes a hardware payload (DMA, vector, cube, or scalar memory access).
+  Allocation,       ///< Declares a local storage root (buffer.alloc, buffer.alloc_multi).
+  ViewAlias,        ///< Zero-copy handle alias (buffer.subview, buffer.reshape, buffer.slot).
+  MetadataUpdate,   ///< Mutates runtime valid-extent metadata on a handle (buffer.set_validshape).
+  LifetimeRelease,  ///< Ends lexical lifetime of a borrowed/peer buffer (buffer.peer_free).
+  ReadyScalar,      ///< Synchronous ABI scalar query with no memory access (buffer.get_block_idx, ...).
+  PeerHandle,       ///< Authored cross-core peer handle/protocol op (peer_reserve/addr/pop/push).
+};
+
 struct BufferResultSpec {
   BufferResultBehavior behavior;
   std::optional<size_t> alias_arg;
@@ -1009,9 +1022,11 @@ class OpRegistryEntry {
   /// SIMT operations may declare zero results: they access borrowed storage,
   /// while updated functional values are defined by SimtLaunchStmt.
   inline OpRegistryEntry& set_output_arity(size_t arity) {
-    CHECK(arity >= 1 || ir_stage_ == OpIRStage::Buffer || op_category_ == "SimtOp")
+    CHECK(arity >= 1 || ir_stage_ == OpIRStage::Buffer ||
+          (op_category_ == "SimtOp" || op_category_ == "SyncOp"))
         << "Operator '" << name_ << "' declared output arity " << arity
-        << "; functional operators produce at least one value. Select Buffer stage or SimtOp category before "
+        << "; functional operators produce at least one value. Select Buffer stage or SimtOp/SyncOp category "
+           "before "
            "declaring zero";
     output_arity_ = arity;
     output_arity_declared_ = true;
@@ -1019,7 +1034,8 @@ class OpRegistryEntry {
   }
 
   inline OpRegistryEntry& set_ir_stage(OpIRStage stage) {
-    CHECK(stage == OpIRStage::Buffer || output_arity_ > 0 || op_category_ == "SimtOp")
+    CHECK(stage == OpIRStage::Buffer || output_arity_ > 0 ||
+          (op_category_ == "SimtOp" || op_category_ == "SyncOp"))
         << "Operator '" << name_ << "' cannot give a zero-result operator Functional stage";
     ir_stage_ = stage;
     return *this;
@@ -1030,6 +1046,12 @@ class OpRegistryEntry {
   /// Classify both data and metadata explicitly, including a view that only
   /// reads metadata or an allocation address that names no buffer at all.
   OpRegistryEntry& set_buffer_arg_effect(size_t arg_index, BufferAccess data, BufferAccess metadata);
+  using BufferDataEffectResolver =
+      std::function<BufferAccess(const std::vector<std::pair<std::string, std::any>>&)>;
+  /// Only data mode varies with the call. Metadata and memory classification
+  /// remain registration-owned; a missing call cannot resolve this effect.
+  OpRegistryEntry& set_buffer_arg_effect(size_t arg_index, BufferDataEffectResolver data,
+                                         BufferAccess metadata);
   OpRegistryEntry& set_buffer_non_memory_arg(size_t arg_index);
 
   /// Declare one result's storage behavior. The shorthand names result zero;
@@ -1040,14 +1062,19 @@ class OpRegistryEntry {
   }
   OpRegistryEntry& set_buffer_result_behavior(size_t result_index, BufferResultBehavior behavior,
                                               std::optional<size_t> alias_arg = std::nullopt);
+  OpRegistryEntry& set_buffer_op_role(BufferOpRole role);
 
   [[nodiscard]] const BufferArgEffect& GetBufferArgEffect(size_t arg_index) const;
+  [[nodiscard]] BufferArgEffect GetBufferArgEffect(
+      size_t arg_index, const std::vector<std::pair<std::string, std::any>>& kwargs) const;
   [[nodiscard]] const BufferResultSpec& GetBufferResultSpec(size_t result_index = 0) const;
+  [[nodiscard]] BufferOpRole GetBufferOpRole() const;
 
   /// Validate registrations separately from call types. Both are public so
   /// tools can inspect a contract without mutating the global registry.
   void ValidateIRStage() const;
-  void ValidateCall(const std::vector<ExprPtr>& args, const TypePtr& result_type, const Span& span) const;
+  void ValidateCall(const std::vector<ExprPtr>& args, const TypePtr& result_type, const Span& span,
+                    const std::vector<std::pair<std::string, std::any>>& kwargs) const;
 
   /// Opaque queue state shared by submissions on the issuing core.
   OpRegistryEntry& set_mutable_session_arg(size_t arg_index) {
@@ -1261,7 +1288,9 @@ class OpRegistryEntry {
   OpIRStage ir_stage_{OpIRStage::Functional};
   bool output_arity_declared_{false};
   std::map<size_t, BufferArgEffect> buffer_arg_effects_;
+  std::map<size_t, BufferDataEffectResolver> buffer_data_effect_resolvers_;
   std::map<size_t, BufferResultSpec> buffer_results_;
+  BufferOpRole buffer_op_role_ = BufferOpRole::Payload;
   std::map<size_t, size_t> tuple_result_aliases_;  ///< Tuple result index to aliased tensor operand
   std::optional<size_t> mutable_session_arg_;      ///< Opaque state updated by an async submission
   std::set<size_t> workspace_args_;                ///< Args written as scratch rather than as results

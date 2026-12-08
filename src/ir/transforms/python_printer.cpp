@@ -208,7 +208,6 @@ void IRPythonPrinter::VisitFunction(const FunctionPtr& func) {
     }
   };
 
-  // Buffer dumps are diagnostic: the DSL parser does not construct this stage.
   if (func->ir_stage_ != FunctionIRStage::Functional) {
     stream_ << GetIndent() << "# ir_stage: " << FunctionIRStageToString(func->ir_stage_) << "\n";
   }
@@ -309,6 +308,10 @@ void IRPythonPrinter::VisitFunction(const FunctionPtr& func) {
 
   // Print body - convert yield to return in function context
   IncreaseIndent();
+
+  if (func->ir_stage_ == FunctionIRStage::Buffer) {
+    stream_ << GetIndent() << prefix_ << "._dump.buffer_ir()\n";
+  }
 
   // ``pl.func_attr({...})`` prologue: every attr that is not decorator-only.
   // Emitted before the body statements so it reparses as a prologue. Skipped

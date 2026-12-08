@@ -10,6 +10,7 @@
 """Emit executable PyTorch code from PyPTO IR for debugging and numerical verification."""
 
 import keyword
+import math
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -202,6 +203,17 @@ def _copy_region_attrs(src, dst):
     if full_shape is not None:
         dst._pypto_full_shape = tuple(int(s) for s in full_shape)
     return dst
+
+
+def _pad_row_major(tile, pad_width):
+    # Underscore-prefixed so _unique_name() (which strips leading/trailing
+    # underscores from every IR-sourced hint) can never generate a variable
+    # name that collides with this one -- unlike a bare `torch.nn.functional
+    # .pad(...)` call, which a result legitimately named `torch` would shadow
+    # in the *caller's* scope. Referencing `torch` here resolves through this
+    # function's own module scope regardless of what the caller named its
+    # locals (issue #3319).
+    return torch.nn.functional.pad(tile, (0, pad_width))
 
 
 # pto-isa TileSplitAxis codes carried by the cross-core ``split`` attr:
@@ -644,6 +656,9 @@ def _coerce_shape(shape):
 def _pad_scalar(tensor, pad_mode):
     if pad_mode == "zero":
         return 0
+    if tensor.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        # PTO-ISA's minimum and maximum pad patterns encode IEEE infinities.
+        return float("-inf") if pad_mode == "min" else float("inf")
     if tensor.dtype.is_floating_point:
         finfo = torch.finfo(tensor.dtype)
         return finfo.min if pad_mode == "min" else finfo.max
@@ -825,8 +840,24 @@ def _buffer_write(buffer, data):
 def _buffer_active(buffer):
     return _buffer_read(buffer, buffer._pypto_valid_shape)
 
+def _buffer_peer_send(buffer, valid):
+    payload = _buffer_read(buffer, valid)
+    payload._pypto_full_shape = tuple(buffer.shape)
+    return _buffer_set_valid(payload, valid)
+
+def _buffer_peer_receive(payload, buffer, valid):
+    # Reference queues already snapshot the sent data. Materialize its local
+    # descriptor for ordinary Buffer operations, including boxed Mat storage.
+    _buffer_write(buffer, _buffer_read(payload, valid))
+    return _buffer_set_valid(buffer, valid)
+
 def _buffer_copy(source, destination):
     _buffer_write(destination, _buffer_active(source))
+
+def _buffer_fillpad(source, destination, pad_mode):
+    live = _buffer_active(source).clone()
+    destination.fill_(_pad_scalar(destination, pad_mode))
+    _buffer_write(destination, live)
 
 def _buffer_gather(source, indices, destination):
     index = _buffer_active(indices).to(torch.int64)
@@ -876,6 +907,17 @@ def _buffer_extract(source, row, column, destination):
     rows, cols = destination._pypto_valid_shape
     data = _buffer_active(source)[int(row):int(row) + rows, int(column):int(column) + cols]
     _buffer_write(destination, data)
+
+def _buffer_insert(source, row, column, destination, pre_relu=False):
+    data = _buffer_active(source)
+    if pre_relu:
+        data = torch.relu(data)
+    r0, c0 = int(row), int(column)
+    rows, cols = data.shape
+    if isinstance(destination, _MatrixBuffer):
+        destination.storage[destination.indices[r0:r0 + rows, c0:c0 + cols]] = data.to(destination.dtype)
+    else:
+        destination[r0:r0 + rows, c0:c0 + cols].copy_(data.to(destination.dtype))
 
 def _hf32_round(value, mode):
     # HF32 keeps FP32's exponent and ten fraction bits. Drop thirteen fraction
@@ -927,11 +969,17 @@ def _buffer_matmul(lhs, rhs, destination, accumulate, tf32_mode=None):
 
 def _buffer_load(tensor, offsets, valid, destination):
     data = _tile_load(tensor, offsets, valid)
+    # A rank-one GM transfer uses the columns of a single local Buffer row.
+    if tensor.ndim == 1:
+        data = data.unsqueeze(0)
     _buffer_write(destination, data)
 
-def _buffer_store(source, offsets, valid, tensor):
-    data = _buffer_read(source, valid)
-    _tile_store(data, offsets, tensor)
+def _buffer_store(source, offsets, valid, tensor, atomic=0):
+    if tensor.ndim == 1:
+        data = _buffer_read(source, (1, *valid)).squeeze(0)
+    else:
+        data = _buffer_read(source, valid)
+    _tile_store(data, offsets, tensor, atomic=atomic)
 
 def _buffer_subview(source, offsets, shape, valid):
     slices = tuple(slice(int(o), int(o) + s) for o, s in zip(offsets, shape))
@@ -1003,6 +1051,29 @@ def _fillpad(tensor, pad_mode="zero"):
     valid_slices = tuple(slice(0, s) for s in valid_shape)
     padded[valid_slices] = tensor[valid_slices]
     return padded
+
+def _cast_tensor(tensor, dtype, mode=0):
+    if tensor.is_floating_point() and not dtype.is_floating_point:
+        if mode == 1:
+            return torch.round(tensor).to(dtype)
+        if mode == 2:
+            # Adding 0.5 before truncation can shift an already integral value
+            # or round a fraction below the halfway point up to it.
+            integral = torch.trunc(tensor)
+            step = (tensor - integral).abs() >= 0.5
+            return (integral + torch.sign(tensor) * step).to(dtype)
+        if mode == 3:
+            return torch.floor(tensor).to(dtype)
+        if mode == 4:
+            return torch.ceil(tensor).to(dtype)
+    return tensor.to(dtype)
+
+def _tile_ci(start, shape, descending=False, dtype=torch.int32):
+    shape_t = tuple(int(s) for s in shape)
+    cols = shape_t[-1]
+    step = -1 if descending else 1
+    seq = int(start) + torch.arange(cols, dtype=torch.int64) * step
+    return seq.to(dtype).reshape(shape_t)
 
 def _write_and_return(container, index, value):
     container[index] = value
@@ -1148,7 +1219,8 @@ def _torch_buffer_dtype(dtype: DataType) -> str:
 def _handle_cast(a: list[str], kw: dict[str, Any]) -> str:
     dt = kw.get("target_type")
     dtype_str = _torch_dtype(dt) if isinstance(dt, DataType) else "torch.float32"
-    return f"{a[0]}.to({dtype_str})"
+    mode = int(kw.get("mode", 0))
+    return f"_cast_tensor({a[0]}, {dtype_str}, {mode})"
 
 
 def _kw_dtype(kw: dict[str, Any]) -> str:
@@ -1327,6 +1399,8 @@ _CROSS_CORE_SPLIT_OPS = {
     _ir.get_op("tile.tpush_to_aic").name,
     _ir.get_op("tile.tpop_from_aic").name,
     _ir.get_op("tile.tpop_from_aiv").name,
+    _ir.get_op("buffer.peer_push").name,
+    _ir.get_op("buffer.peer_pop").name,
 }
 
 
@@ -1466,9 +1540,31 @@ def _build_group_meta(program: _ir.Program) -> dict[str, dict[str, Any]]:
 # Build the dispatch table
 _OP_MAP: dict[str, OpHandler] = {}
 
+# tile.row_sum/row_max/row_min/row_prod's torch method, keyed by IR op name.
+# out_layout=row_major needs the *IR* dtype's byte width to compute its pad
+# width, which visit_call's special case below reads directly off the
+# declared TileType shape; see _register_reductions for the col_major (no
+# padding needed) form these also cover.
+_ROW_REDUCTION_METHODS = {
+    _ir.get_op("tile.row_sum").name: "sum",
+    _ir.get_op("tile.row_max").name: "amax",
+    _ir.get_op("tile.row_min").name: "amin",
+    _ir.get_op("tile.row_prod").name: "prod",
+}
+
 
 def _register_reductions(m: dict[str, OpHandler], prefix: str) -> None:
-    """Register row/col reduction handlers (tile forms may carry an ignored tmp_tile)."""
+    """Register row/col reduction handlers (tile forms may carry an ignored tmp_tile).
+
+    A row-major tile.row_* result's out_layout=row_major case is intercepted
+    earlier, in visit_call, because padding its shape correctly needs the
+    call's IR dtype -- not the Torch carrier dtype these string-only handlers
+    see, which can be wider for a dtype torch has no native match for (e.g.
+    UINT16 upcasts to torch.int32, a 4-byte carrier, even though the IR
+    dtype's own 2-byte width is what out_layout=row_major pads against).
+    These handlers therefore only ever run for the unpadded, default
+    col_major case.
+    """
     m[f"{prefix}.row_sum"] = lambda a, _kw: f"{a[0]}.sum(dim=-1, keepdim=True)"
     m[f"{prefix}.row_max"] = lambda a, _kw: f"{a[0]}.amax(dim=-1, keepdim=True)"
     m[f"{prefix}.row_min"] = lambda a, _kw: f"{a[0]}.amin(dim=-1, keepdim=True)"
@@ -1601,6 +1697,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tensor.full"] = _handle_full
     m["tensor.slice"] = _handle_slice
     m["tensor.read"] = lambda a, _kw: f"{a[0]}[{a[1]}]"
+    m["buffer.gm_read"] = m["tensor.read"]
     m["tensor.write"] = lambda a, _kw: f"_write_and_return({a[0]}, {a[1]}, {a[2]})"
 
     # --- Tile-only ops ---
@@ -1617,6 +1714,9 @@ def _register_ops() -> None:  # noqa: PLR0915
     )
     m["tile.read"] = lambda a, _kw: f"{a[0]}[{a[1]}]"
     m["tile.write"] = lambda a, _kw: f"_write_and_return({a[0]}, {a[1]}, {a[2]})"
+    m["tile.ci"] = lambda a, kw: (
+        f"_tile_ci({a[0]}, {a[1]}, {bool(kw.get('descending', False))!r}, {_kw_dtype(kw)})"
+    )
     m["tile.get_block_idx"] = lambda _a, _kw: "0"
 
     # Tile-only ops not covered by the shared tensor/tile loop above.
@@ -1654,10 +1754,17 @@ def _register_ops() -> None:  # noqa: PLR0915
 
     # --- Default Buffer rollout: explicit destination writes ---
     m["buffer.load"] = lambda a, _kw: f"_buffer_load({', '.join(a)})"
-    m["buffer.store"] = lambda a, _kw: f"_buffer_store({', '.join(a)})"
+    m["buffer.store"] = lambda a, kw: f"_buffer_store({', '.join(a)}, atomic={int(kw.get('atomic', 0))})"
+    # Scalar access is Vec-only. Indexing returns a view in Torch, so a read
+    # needs a snapshot that survives later writes to the same storage.
+    m["buffer.read"] = lambda a, _kw: f"_buffer_active({a[0]})[{a[1]}].clone()"
+    m["buffer.write"] = lambda a, _kw: f"_write_and_return(_buffer_active({a[0]}), {a[1]}, {a[2]})"
     m["buffer.set_validshape"] = lambda a, _kw: f"_buffer_set_valid({a[0]}, {a[1]})"
     m["buffer.copy"] = lambda a, _kw: f"_buffer_copy({', '.join(a)})"
     m["buffer.extract"] = lambda a, _kw: f"_buffer_extract({', '.join(a)})"
+    m["buffer.insert"] = lambda a, kw: (
+        f"_buffer_insert({', '.join(a)}{', pre_relu=True' if kw.get('pre_relu') else ''})"
+    )
     m["buffer.matmul"] = lambda a, kw: f"_buffer_matmul({', '.join(a)}, False, {kw.get('tf32_mode')!r})"
     m["buffer.matmul_acc"] = lambda a, kw: f"_buffer_matmul({', '.join(a)}, True, {kw.get('tf32_mode')!r})"
     # Evaluate all inputs before copy_ so exact source/destination aliases remain safe.
@@ -1671,10 +1778,12 @@ def _register_ops() -> None:  # noqa: PLR0915
         "abs",
         "exp",
         "sqrt",
+        "rsqrt",
         "neg",
         "relu",
         "log",
         "recip",
+        "concat",
     ):
         handler = m[f"tile.{suffix}"]
         m[f"buffer.{suffix}"] = lambda a, kw, fn=handler: (
@@ -1686,13 +1795,26 @@ def _register_ops() -> None:  # noqa: PLR0915
             f"_buffer_active({a[-1]}).copy_("
             f"{fn([f'_buffer_active({a[0]})', f'torch.as_tensor({a[1]}, dtype={a[0]}.dtype)'], kw)})"
         )
+    m["buffer.rsqrt_workspace"] = lambda a, _kw: (
+        f"_buffer_active({a[2]}).copy_(torch.rsqrt(_buffer_active({a[0]})))"
+    )
+    m["buffer.ci"] = lambda a, kw: (
+        f"_buffer_write({a[1]}, "
+        f"_tile_ci({a[0]}, {a[1]}.shape, {bool(kw.get('descending', False))!r}, {a[1]}.dtype))"
+    )
+    m["buffer.ci_workspace"] = lambda a, kw: (
+        f"_buffer_write({a[2]}, "
+        f"_tile_ci({a[0]}, {a[2]}.shape, {bool(kw.get('descending', False))!r}, {a[2]}.dtype))"
+    )
     m["buffer.full"] = lambda a, _kw: f"_buffer_active({a[1]}).fill_({a[0]})"
     m["buffer.gather_compare"] = lambda a, kw: (
         f"_buffer_gather_compare({a[0]}, {a[1]}, {a[4]}, {a[5]}, {kw['cmp_mode']}, {kw.get('offset', 0)})"
     )
     m["buffer.gather"] = lambda a, _kw: f"_buffer_gather({a[0]}, {a[1]}, {a[3]})"
     m["buffer.scatter"] = lambda a, _kw: f"_buffer_scatter({a[0]}, {a[1]}, {a[2]})"
-    m["buffer.cast"] = lambda a, _kw: f"_buffer_write({a[1]}, _buffer_active({a[0]}).to({a[1]}.dtype))"
+    m["buffer.cast"] = lambda a, kw: (
+        f"_buffer_write({a[1]}, _cast_tensor(_buffer_active({a[0]}), {a[1]}.dtype, {int(kw.get('mode', 0))}))"
+    )
     m["buffer.cmp"] = lambda a, kw: (
         "_buffer_pack_predicate("
         f"{_handle_cmp([f'_buffer_active({a[0]})', f'_buffer_active({a[1]})'], kw)}, {a[2]})"
@@ -1732,8 +1854,10 @@ def _register_ops() -> None:  # noqa: PLR0915
         ("row_expand_div", "/"),
     ):
         m[f"buffer.{suffix}"] = lambda a, _kw, op=operation: (
-            f"_buffer_write({a[2]}, _buffer_active({a[0]}) {op} _buffer_active({a[1]}))"
+            f"_buffer_write({a[-1]}, _buffer_active({a[0]}) {op} _buffer_active({a[1]}))"
         )
+        if suffix.startswith("row_expand_"):
+            m[f"buffer.{suffix}_workspace"] = m[f"buffer.{suffix}"]
 
     for suffix, operation in (
         ("row_expand_max", "maximum"),
@@ -1742,8 +1866,10 @@ def _register_ops() -> None:  # noqa: PLR0915
         ("col_expand_min", "minimum"),
     ):
         m[f"buffer.{suffix}"] = lambda a, _kw, op=operation: (
-            f"_buffer_write({a[2]}, torch.{op}(_buffer_active({a[0]}), _buffer_active({a[1]})))"
+            f"_buffer_write({a[-1]}, torch.{op}(_buffer_active({a[0]}), _buffer_active({a[1]})))"
         )
+        if suffix.startswith("row_expand_"):
+            m[f"buffer.{suffix}_workspace"] = m[f"buffer.{suffix}"]
     m["buffer.transpose"] = lambda a, _kw: (f"_buffer_write({a[2]}, _buffer_active({a[0]}).transpose(0, 1))")
 
     m["buffer.get_block_idx"] = lambda _a, _kw: "0"
@@ -1777,7 +1903,6 @@ def _register_ops() -> None:  # noqa: PLR0915
         "system.bar_mte2",
         "system.bar_mte3",
         "system.bar_fix",
-        "system.bar_s",
         "system.bar_all",
         "system.fence",
         "system.cacheinvalid",
@@ -1899,6 +2024,7 @@ class TorchCodegen(_ir.IRVisitor):
             self._backend = _backend.get_backend_instance(backend_type)
             spec = _backend.get_ascend_cross_core_spec(self._backend)
             self._hardware_c2v_split = spec is not None and spec.splits_cube_to_vector_transport_in_hardware
+        self._function_type = _ir.FunctionType.InCore
 
     # -- helpers --
 
@@ -2041,6 +2167,7 @@ class TorchCodegen(_ir.IRVisitor):
                 self._emit(f"{name} = {param_name}.shape[{axis}]")
 
     def visit_function(self, func: _ir.Function) -> None:
+        self._function_type = func.func_type
         for param in func.params:
             _validate_reference_type(param.type)
         for result_type in func.return_types:
@@ -2093,7 +2220,8 @@ class TorchCodegen(_ir.IRVisitor):
         self._expr_result = str(op.value)
 
     def visit_const_float(self, op: _ir.ConstFloat) -> None:
-        self._expr_result = repr(op.value)
+        literal = repr(op.value)
+        self._expr_result = literal if math.isfinite(op.value) else f"float({literal!r})"
 
     def visit_const_bool(self, op: _ir.ConstBool) -> None:
         self._expr_result = "True" if op.value else "False"
@@ -2126,11 +2254,13 @@ class TorchCodegen(_ir.IRVisitor):
         elif isinstance(op, _ir.Abs):
             self._expr_result = f"abs({operand})"
         elif isinstance(op, _ir.Cast):
-            self._expr_result = (
-                f"torch.as_tensor({operand}).to({_torch_dtype(op.dtype)})"
-                if hasattr(op, "dtype")
-                else f"int({operand})"
-            )
+            result_type = op.type
+            assert isinstance(result_type, _ir.ScalarType)
+            cast_dtype = result_type.dtype
+            if cast_dtype in (DataType.FP16, DataType.BF16, DataType.FP32):
+                self._expr_result = f"float(torch.as_tensor({operand}).to({_torch_dtype(cast_dtype)}).item())"
+            else:
+                self._expr_result = f"int({operand})"
         else:
             self._expr_result = operand
 
@@ -2174,6 +2304,35 @@ class TorchCodegen(_ir.IRVisitor):
             f"{descriptor.slayout == _ir.TileLayout.row_major}, {descriptor.fractal}"
         )
 
+    def _visit_buffer_peer_call(self, op: _ir.Call, args: list[str], kwargs: dict[str, Any]) -> bool:
+        op_name = op.op.name
+        cube = self._function_type == _ir.FunctionType.AIC
+        if op_name == _ir.get_op("buffer.peer_push").name:
+            handler = _handle_tpush_to_aiv if cube else _handle_tpush_to_aic
+            self._expr_result = handler([f"_buffer_peer_send({args[0]}, {args[1]})"], kwargs)
+        elif op_name == _ir.get_op("buffer.peer_pop").name:
+            handler = _handle_tpop_from_aiv if cube else _handle_tpop_from_aic
+            descriptor = self._buffer_descriptor(op)
+            if cube:
+                buffer = (
+                    f"_matrix_alloc({{}}, {descriptor.memory_space.value}, None, "
+                    f"{self._matrix_descriptor_args(descriptor)})"
+                )
+            else:
+                buffer = (
+                    f"torch.empty({tuple(descriptor.shape)!r}, dtype={_torch_buffer_dtype(descriptor.dtype)})"
+                )
+            self._expr_result = f"_buffer_peer_receive({handler([], kwargs)}, {buffer}, {args[1]})"
+        elif op_name in (
+            _ir.get_op("buffer.peer_reserve").name,
+            _ir.get_op("buffer.peer_reserve_addr").name,
+            _ir.get_op("buffer.peer_free").name,
+        ):
+            self._expr_result = "None"
+        else:
+            return False
+        return True
+
     def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str]) -> bool:
         op_name = op.op.name
         if op_name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
@@ -2216,6 +2375,11 @@ class TorchCodegen(_ir.IRVisitor):
                 self._expr_result = (
                     f"_matrix_reshape({arg_strs[0]}, {self._matrix_descriptor_args(descriptor)})"
                 )
+        elif op_name == _ir.get_op("buffer.fillpad").name:
+            descriptor = op.args[1].type
+            assert isinstance(descriptor, _ir.BufferType)
+            mode = "min" if descriptor.pad == _ir.PadValue.min else "zero"
+            self._expr_result = f"_buffer_fillpad({arg_strs[0]}, {arg_strs[1]}, {mode!r})"
         else:
             return False
         return True
@@ -2241,7 +2405,7 @@ class TorchCodegen(_ir.IRVisitor):
         arg_strs = [self._visit_expr_str(a) for a in op.args]
         kw = _reference_call_kwargs(op, arg_strs, self._a5_fixpipe)
 
-        if self._visit_buffer_call(op, arg_strs):
+        if self._visit_buffer_call(op, arg_strs) or self._visit_buffer_peer_call(op, arg_strs, kw):
             return
         if op_name == _ir.get_op("tensor.view").name:
             if len(arg_strs) >= 4:
@@ -2262,6 +2426,28 @@ class TorchCodegen(_ir.IRVisitor):
         elif op_name == _ir.get_op("tile.tpush_to_aiv").name:
             valid_shape = self._tpush_valid_shape(op.args[0].type, kw)
             self._expr_result = _handle_tpush_to_aiv(arg_strs, kw, valid_shape=valid_shape)
+        elif op_name in _ROW_REDUCTION_METHODS and kw.get("out_layout") == _ir.TileLayout.row_major:
+            # DeduceTileRowReductionType's pad width comes from the call's IR
+            # dtype, which can disagree with the Torch carrier dtype a plain
+            # string handler would derive it from at runtime (e.g. UINT16
+            # upcasts to torch.int32, a 4-byte carrier, even though the IR
+            # dtype's own 2-byte width is what was actually padded against).
+            # Read the already-correct pad width straight off the declared
+            # TileType shape instead of recomputing it (issue #3319).
+            result_type = op.type
+            assert isinstance(result_type, _ir.TileType), (
+                f"{op_name}: out_layout=row_major expects a TileType result, got {type(result_type).__name__}"
+            )
+            pad_cols = result_type.shape[-1]
+            assert isinstance(pad_cols, _ir.ConstInt), (
+                f"{op_name}: out_layout=row_major requires a static padded shape, got {pad_cols}"
+            )
+            method = _ROW_REDUCTION_METHODS[op_name]
+            base = f"{arg_strs[0]}.{method}(dim=-1, keepdim=True)"
+            # _pad_row_major, not a bare torch.nn.functional.pad(...): a
+            # result legitimately named `torch` would otherwise shadow the
+            # module in *this* generated statement's own scope.
+            self._expr_result = f"_pad_row_major({base}, {pad_cols.value - 1})"
         elif handler is not None:
             self._expr_result = handler(arg_strs, kw)
         elif isinstance(op.op, _ir.GlobalVar):

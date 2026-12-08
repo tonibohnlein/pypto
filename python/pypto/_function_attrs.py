@@ -23,6 +23,41 @@ other.
 # Immutable whole-kernel selection, retained through storage and lowering (bool).
 BUFFER_IR_SELECTED_ATTR = "buffer_ir_selected"
 
+# Pairs of disjoint external GM tensor positions on an orchestration entry.
+GM_DISJOINT_PAIRS_ATTR = "gm_disjoint_pairs"
+
+# Whole-kernel physical synchronization owned by RealizeSync (bool).
+PYPTO_AUTOSYNC_ATTR = "pypto_autosync"
+
+# Explicit atomic module ownership; codegen still checks every emitted domain.
+AUTOSYNC_WHOLE_MODULE_ATTR = "autosync_whole_module"
+
+# Whole-kernel delegation reason recorded by RealizeSync (str).
+AUTOSYNC_FALLBACK_REASON_ATTR = "autosync_fallback_reason"
+
+# Caller bounds, alignment, and row coverage retained by staged InsertSync.
+AUTOSYNC_REQUIRED_INVOCATION_FACTS_ATTR = "autosync_required_dma_offset_facts"
+AUTOSYNC_REQUIRED_GM_ISOLATION_ATTR = "autosync_required_isolated_gm_formals"
+AUTOSYNC_REQUIRED_CACHED_READS_ATTR = "autosync_required_readonly_gm_formals"
+AUTOSYNC_LOGICAL_EXTERNAL_PROJECTION_ATTR = "autosync_logical_external_projection"
+AUTOSYNC_REGIONAL_READER_BOUNDARY_ATTR = "autosync_regional_reader_boundary"
+AUTOSYNC_RETAINED_READER_EXPORTS_ATTR = "autosync_retained_reader_exports"
+
+# Selector refusal and producer diagnostics; never authorize synchronization.
+BUFFER_ADMISSION_VERSION_ATTR = "buffer_admission_version"
+BUFFER_ADMISSION_PROPERTY_ATTR = "buffer_admission_property"
+BUFFER_ADMISSION_STAGE_ATTR = "buffer_admission_stage"
+BUFFER_ADMISSION_OPERATION_ATTR = "buffer_admission_operation"
+BUFFER_ADMISSION_LOCATION_ATTR = "buffer_admission_location"
+AUTOSYNC_ANALYSIS_POLICY_ATTR = "autosync_analysis_policy"
+AUTOSYNC_REGION_PROVIDERS_ATTR = "autosync_region_providers"
+AUTOSYNC_ACCESS_PRECISION_ATTR = "autosync_access_precision"
+AUTOSYNC_REALIZATION_ORDER_ATTR = "autosync_realization_order"
+AUTOSYNC_RECOVERY_ATTR = "autosync_recovery"
+AUTOSYNC_CHILD_ATTEMPT_COUNT_ATTR = "autosync_child_attempt_count"
+AUTOSYNC_RETAINED_CHILD_COUNT_ATTR = "autosync_retained_child_count"
+AUTOSYNC_CHILD_REFUSALS_ATTR = "autosync_child_refusals"
+
 # AIV kernel running on BOTH vector sub-lanes of a mixed kernel (bool).
 DUAL_AIV_DISPATCH_ATTR = "dual_aiv_dispatch"
 
@@ -70,7 +105,28 @@ REQUIRE_CONTIGUOUS_OPERANDS_ATTR = "require_contiguous_operands"
 AUTO_SCOPE_ATTR = "auto_scope"
 
 __all__ = [
+    "AUTOSYNC_WHOLE_MODULE_ATTR",
+    "AUTOSYNC_ACCESS_PRECISION_ATTR",
+    "AUTOSYNC_ANALYSIS_POLICY_ATTR",
+    "AUTOSYNC_CHILD_ATTEMPT_COUNT_ATTR",
+    "AUTOSYNC_CHILD_REFUSALS_ATTR",
+    "AUTOSYNC_LOGICAL_EXTERNAL_PROJECTION_ATTR",
+    "AUTOSYNC_REALIZATION_ORDER_ATTR",
+    "AUTOSYNC_RECOVERY_ATTR",
+    "AUTOSYNC_REGION_PROVIDERS_ATTR",
+    "AUTOSYNC_REGIONAL_READER_BOUNDARY_ATTR",
+    "AUTOSYNC_REQUIRED_CACHED_READS_ATTR",
+    "AUTOSYNC_REQUIRED_GM_ISOLATION_ATTR",
+    "AUTOSYNC_REQUIRED_INVOCATION_FACTS_ATTR",
+    "AUTOSYNC_RETAINED_CHILD_COUNT_ATTR",
+    "AUTOSYNC_RETAINED_READER_EXPORTS_ATTR",
+    "BUFFER_ADMISSION_LOCATION_ATTR",
+    "BUFFER_ADMISSION_OPERATION_ATTR",
+    "BUFFER_ADMISSION_PROPERTY_ATTR",
+    "BUFFER_ADMISSION_STAGE_ATTR",
+    "BUFFER_ADMISSION_VERSION_ATTR",
     "AUTO_SCOPE_ATTR",
+    "AUTOSYNC_FALLBACK_REASON_ATTR",
     "BUFFER_IR_SELECTED_ATTR",
     "BUILTIN_TEMPLATE_DIR_ATTR",
     "BUILTIN_TEMPLATE_VARS_ATTR",
@@ -81,6 +137,8 @@ __all__ = [
     "EXTERNAL_RETURN_PARAMS_ATTR",
     "EXTERNAL_RUNTIME_ATTR",
     "EXTERNAL_SOURCE_ATTR",
+    "GM_DISJOINT_PAIRS_ATTR",
+    "PYPTO_AUTOSYNC_ATTR",
     "REQUIRE_CONTIGUOUS_OPERANDS_ATTR",
     "SPLIT_AIV_ATTR",
 ]

@@ -451,10 +451,72 @@ inline ParamDirection StringToParamDirection(const std::string& str) {
  */
 inline constexpr const char* kAttrSpmdUnwrapped = "spmd_unwrapped";
 
+// Written only after RealizeSync qualifies the entire kernel. Backend consumes
+// this durable bool to report which complete plans already contain literal flags.
+// PTOAS remains enabled and skips those functions by its explicit-sync contract.
+// Retained through printing/parsing; not permission to skip analysis of new IR.
+inline constexpr const char* kAttrPyptoAutosync = "pypto_autosync";
+// Explicit atomic module request accepted by LowerSync/RealizeSync. Backend
+// still inventories every emitted peer/helper before suppressing PTOAS insertion.
+// Default flag-bearing ownership does not set this stronger transport marker.
+inline constexpr const char* kAttrAutosyncWholeModule = "autosync_whole_module";
+// RealizeSync records admission/refusal details without modifying the original
+// payload body. Backend publishes them in report/autosync.json; preserved in IR.
+inline constexpr const char* kAttrAutosyncFallbackReason = "autosync_fallback_reason";
+
+// External entry ABI: each consecutive pair of zero-based formal positions
+// (vector<int32_t>) denotes two disjoint plain GM tensor allocations. Retained
+// through cloning and serialization. Transforms preserve the external parameter
+// order. Sync uses the pairs only at that entry, after mapping every caller's
+// actuals to origins.
+inline constexpr const char* kAttrGmDisjointPairs = "gm_disjoint_pairs";
+
+// Staged InsertSync records premises that LowerSync must re-establish from
+// the current callers. INDEX constant rows (ExprPtr) encode DMA alignment,
+// scalar/launch bounds and GM row coverage. Keep the existing saved-plan key.
+inline constexpr const char* kAttrAutosyncRequiredInvocationFacts = "autosync_required_dma_offset_facts";
+// The other two premises record GM formal positions as vector<int32_t>.
+inline constexpr const char* kAttrAutosyncRequiredGmIsolation = "autosync_required_isolated_gm_formals";
+inline constexpr const char* kAttrAutosyncRequiredCachedReads = "autosync_required_readonly_gm_formals";
+// Staged external geometry policy. LowerSync consumes and removes this key
+// after rechecking the invocation premises above.
+inline constexpr const char* kAttrAutosyncLogicalExternalProjection = "autosync_logical_external_projection";
+// Versioned staged transport envelope stamped by InsertSync and validated/stripped by LowerSync.
+inline constexpr const char* kAttrAutosyncStagedSchemaVersion = "autosync_staged_schema_version";
+inline constexpr const char* kAttrAutosyncStagedTarget = "autosync_staged_target";
+inline constexpr const char* kAttrAutosyncStagedResources = "autosync_staged_resources";
+inline constexpr int kAutosyncStagedSchemaVersionCurrent = 1;
+
+// Logical token-encoding selectors. The reader binders rederive the original
+// captures and waits before allocation. The same keys mark the owning loops.
+inline constexpr const char* kAttrAutosyncRegionalReaderBoundary = "autosync_regional_reader_boundary";
+inline constexpr const char* kAttrAutosyncRetainedReaderExports = "autosync_retained_reader_exports";
+
 // Immutable whole-kernel selection written by SelectBufferIRFunctions before
 // storage legalization. Read by storage passes, verifiers and final lowering;
 // retained through serialization. Absence denotes a low-level pass pipeline.
 inline constexpr const char* kAttrBufferIrSelected = "buffer_ir_selected";
+// Formal positions (vector<int>) proved positive at selection. Buffer
+// verifiers and codegen use them to qualify dynamic device loop steps.
+inline constexpr const char* kAttrBufferPositiveStepParameters = "buffer_positive_step_parameters";
+// Versioned first unmet admission obligation. Present only for selector refusals;
+// absent on accepted or low-level pipelines. Source location is explanatory,
+// never a capability identity. Plain attributes survive normal cloning/msgpack.
+inline constexpr const char* kAttrBufferAdmissionVersion = "buffer_admission_version";
+inline constexpr const char* kAttrBufferAdmissionProperty = "buffer_admission_property";
+inline constexpr const char* kAttrBufferAdmissionStage = "buffer_admission_stage";
+inline constexpr const char* kAttrBufferAdmissionOperation = "buffer_admission_operation";
+inline constexpr const char* kAttrBufferAdmissionLocation = "buffer_admission_location";
+// Reports describe the selected construction; these attributes never authorize
+// lowering or substitute for rechecking the actual token program.
+inline constexpr const char* kAttrAutosyncAnalysisPolicy = "autosync_analysis_policy";
+inline constexpr const char* kAttrAutosyncRegionProviders = "autosync_region_providers";
+inline constexpr const char* kAttrAutosyncAccessPrecision = "autosync_access_precision";
+inline constexpr const char* kAttrAutosyncRealizationOrder = "autosync_realization_order";
+inline constexpr const char* kAttrAutosyncRecovery = "autosync_recovery";
+inline constexpr const char* kAttrAutosyncChildAttemptCount = "autosync_child_attempt_count";
+inline constexpr const char* kAttrAutosyncRetainedChildCount = "autosync_retained_child_count";
+inline constexpr const char* kAttrAutosyncChildRefusals = "autosync_child_refusals";
 
 /**
  * @brief Reserved Function attr key marking an AIV kernel that runs on BOTH

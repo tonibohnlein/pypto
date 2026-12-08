@@ -184,10 +184,16 @@ def test_pipeline_flags_static_and_dynamic_ir():
     assert wait_call.kwargs["core_type"] == "aiv"
 
 
-@pytest.mark.parametrize("event_id", [-1, 8, True])
+@pytest.mark.parametrize("event_id", [-1, True])
 def test_pipeline_flag_rejects_invalid_static_event(event_id):
     with pytest.raises((TypeError, ValueError)):
         system_ops.set_flag(ir.PipeType.MTE2, ir.PipeType.V, event_id)
+
+
+def test_pipeline_flag_ir_does_not_choose_target_event_bank():
+    call = system_ops.set_flag(ir.PipeType.MTE2, ir.PipeType.V, 8)
+    assert call.kwargs["event_id"] == 8
+    assert ir.deserialize(ir.serialize(call)).kwargs["event_id"] == 8
 
 
 def test_pipeline_flag_rejects_invalid_ir():

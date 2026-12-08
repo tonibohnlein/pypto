@@ -75,7 +75,7 @@ def _build_argspec_orch_args(args_spec: list[dict[str, Any]]) -> list[Any]:
     return coerced
 
 
-def _build_golden_orch_args(golden_path: Path) -> list[Any]:
+def _build_golden_orch_args(golden_path: Path, gm_disjoint_pairs: tuple[int, ...] = ()) -> list[Any]:
     """Regenerate ordered args from ``golden.py``'s ``generate_inputs``."""
     from .device_runner import build_orch_args_from_inputs  # noqa: PLC0415
     from .runner import _load_golden_module  # noqa: PLC0415
@@ -84,7 +84,7 @@ def _build_golden_orch_args(golden_path: Path) -> list[Any]:
 
     result = golden_module.generate_inputs({"name": "Default"})
     output_names = set(getattr(golden_module, "__outputs__", []))
-    orch_args, _, _, _ = build_orch_args_from_inputs(result, output_names)
+    orch_args, _, _, _ = build_orch_args_from_inputs(result, output_names, gm_disjoint_pairs)
     return orch_args
 
 
@@ -121,7 +121,9 @@ def main(argv: list[str]) -> int:
     enable_sdma = bool(runtime_config.get("enable_sdma", False))
 
     if spec["mode"] == "golden":
-        orch_args = _build_golden_orch_args(Path(spec["golden_path"]))
+        orch_args = _build_golden_orch_args(
+            Path(spec["golden_path"]), runtime_config.get("gm_disjoint_pairs", ())
+        )
     elif spec["mode"] == "argspec":
         orch_args = _build_argspec_orch_args(spec["args"])
     else:
@@ -154,6 +156,7 @@ def main(argv: list[str]) -> int:
         aicpu_thread_num=aicpu_thread_num,
         enable_sdma=enable_sdma,
         host_tensor_indices=runtime_config.get("host_tensor_indices", ()),
+        gm_disjoint_pairs=runtime_config.get("gm_disjoint_pairs", ()),
         output_prefix=str(dfx_dir),
         enable_dep_gen=True,
         config=config,

@@ -27,6 +27,7 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/codegen/codegen_base.h"
+#include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -179,13 +180,14 @@ class PTOCodegen : public CodegenBase {
    *        carries no filename. When false, emit no locations at all.
    * @return MLIR code as string
    */
-  std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                       bool emit_source_loc = true);
+  std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true, bool emit_source_loc = true,
+                       std::shared_ptr<const gm_pipe::WorkspaceContext> workspace = nullptr);
 
   /// Separate explicit RegScopes into A5/AIV no-Bridge helpers for execution.
   /// Generate() retains the combined typed-VMI diagnostic representation.
   PTOCodegenBundle GenerateBundle(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                                  bool emit_source_loc = true);
+                                  bool emit_source_loc = true,
+                                  std::shared_ptr<const gm_pipe::WorkspaceContext> workspace = nullptr);
 
   // CodegenBase interface (unified API for operator codegen callbacks)
   [[nodiscard]] std::string GetCurrentResultTarget() const override;
@@ -968,7 +970,8 @@ class PTOCodegen : public CodegenBase {
   /// Separate membership index preserves first-use order without linear scans.
   std::set<std::pair<std::string, std::string>> entry_helper_uses_;
   void RecordEntryHelperUse(const std::string& symbol);
-  std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc);
+  std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc,
+                           std::shared_ptr<const gm_pipe::WorkspaceContext> workspace);
   // Retained for the generation call: owns original Vars used as alias keys.
   ir::ProgramPtr vf_program_;
   ir::ProgramPtr scalar_offset_program_;
@@ -1044,6 +1047,8 @@ class PTOCodegen : public CodegenBase {
                                                                     size_t position) const;
   void ValidateFixpipeWritebackShapes() const;
   void ValidateFixpipeInsertShapes() const;
+  void PrepareFunctionEmission(const ir::FunctionPtr& func);
+  bool BindGMPipeWorkspace(const ir::VarPtr& parameter);
 
   // Experimental direct emission for explicitly constructed Buffer IR. This
   // path never enters Tile/MemRef allocation or handle discovery.
@@ -1059,7 +1064,8 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Collect deterministic GM slot buffer byte offsets for frontend pipe ids in a module.
    */
-  void PrepareGMSlotBufferLayout(const ir::ProgramPtr& program);
+  void PrepareGMSlotBufferLayout(const ir::ProgramPtr& program,
+                                 std::shared_ptr<const gm_pipe::WorkspaceContext> workspace);
 
   /// Emit the external declaration implemented by the generated kernel wrapper.
   void EmitDeferredCompletionAdapterDeclaration();
@@ -1223,7 +1229,8 @@ class PTOCodegen : public CodegenBase {
    *         that keep ordinary alloc_tile lowering. Unsupported declarations
    *         under the PTOAS planner have already raised in PlanMultiBufferRegions.
    */
-  bool TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::string& tile_buf, const ir::Span& span);
+  bool TryEmitMultiTileGet(const ir::VarPtr& variable, const ir::TileTypePtr& type,
+                           const std::string& tile_buf, const ir::Span& span);
 
   /// Existing operand whose region slot is also the in-place compute result.
   [[nodiscard]] ir::VarPtr FindMultiTileInputAlias(const ir::AssignStmtPtr& stmt) const;
@@ -1246,6 +1253,8 @@ class PTOCodegen : public CodegenBase {
   /// Per-function mutable state that is reset at the start of each GenerateFunction call.
   struct FunctionState {
     bool buffer_ir = false;
+    const ir::Var* gm_pipe_workspace_parameter = nullptr;
+    std::unordered_set<const ir::Stmt*> c2v_slot_reuse_fences;
     /// Lowered slot producers require shared alias identity even through split APIs.
     bool has_software_pipeline_slots = false;
     std::ostringstream constants_section;
@@ -1362,8 +1371,11 @@ class PTOCodegen : public CodegenBase {
     std::vector<const ir::Var*> multi_buffer_region_order;
     /// Slot remainders proven to have nonnegative operands in canonical loops.
     std::set<const ir::Expr*> unsigned_slot_remainders;
-    /// Canonical (induction, offset, count) remainders in one statement region.
-    std::map<std::tuple<const ir::Expr*, int64_t, int64_t>, std::string> slot_index_ssa;
+    /// Checked normalization for individual slot destinations, never raw IVs.
+    std::map<const ir::Var*, ir::ExprPtr> normalized_slot_indices;
+    /// Canonical slot remainders with their defining lexical scope. Active
+    /// ancestor scopes dominate the current use; exited siblings never do.
+    std::map<std::tuple<const ir::Expr*, int64_t, int64_t>, std::pair<std::string, size_t>> slot_index_ssa;
 
     int temp_counter = 0;
     std::set<std::string> used_ssa_names;
@@ -1404,6 +1416,7 @@ class PTOCodegen : public CodegenBase {
     size_t next_tile_alloc_scope = 0;
 
     ir::FunctionPtr current_function;
+    std::unordered_set<const ir::Call*> nonempty_buffer_transfers;
     ir::VarPtr current_result_var;
     std::string current_result_buf;
     std::shared_ptr<const ir::TileType> current_result_tile_type;
@@ -1460,6 +1473,8 @@ class PTOCodegen : public CodegenBase {
 
     void Reset() {
       buffer_ir = false;
+      gm_pipe_workspace_parameter = nullptr;
+      c2v_slot_reuse_fences.clear();
       has_software_pipeline_slots = false;
       constants_section.str("");
       constants_section.clear();
@@ -1522,11 +1537,13 @@ class PTOCodegen : public CodegenBase {
       multi_buffer_regions.clear();
       multi_buffer_region_order.clear();
       unsigned_slot_remainders.clear();
+      normalized_slot_indices.clear();
       slot_index_ssa.clear();
 
       tuple_element_index.clear();
       tuple_result_aliases.clear();
       current_function.reset();
+      nonempty_buffer_transfers.clear();
       current_result_var.reset();
       current_result_buf.clear();
       current_result_tile_type = nullptr;
@@ -1559,6 +1576,8 @@ class PTOCodegen : public CodegenBase {
   std::ostringstream stream_;
   int indent_level_ = 0;
   std::map<std::pair<int, int>, int64_t> gm_slot_buffer_offsets_;
+  std::unique_ptr<gm_pipe::LayoutEvidence> gm_pipe_layout_evidence_;
+  std::shared_ptr<const gm_pipe::WorkspaceContext> gm_workspace_context_;
 
   /// True when the module needs the wrapper-defined counter-completion adapter.
   bool needs_deferred_completion_adapter_ = false;

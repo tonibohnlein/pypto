@@ -32,6 +32,8 @@ std::string DataTypeToMLIR(DataType dtype);
 
 /// Whether the ordinary GM column shape selects PTOAS's implicit DN descriptor.
 bool UsesImplicitColumnTensorLayout(const ir::TensorType& tensor);
+/// Format an IEEE scalar constant, preserving target-width bit patterns for infinities and NaNs.
+std::string FormatFloatConstant(double value, DataType dtype);
 
 /// Emit an opt-in per-matmul HF32 attribute, rejecting unsupported targets.
 std::string FormatMatmulTf32Attr(const ir::CallPtr& call, bool supports_tf32);

@@ -211,7 +211,7 @@ class RunConfig:
             (``True`` -> ``CONCISE``, ``False`` -> ``NONE``). ``EXPLICIT`` resolves
             implicit tile layouts and distributed window buffers in the dump.
         allow_reg_spill: Allow A5 RegScope VF helpers to use spill storage. Defaults to True.
-        dump_ptoas_passes: If ``True``, dump full-module intermediate IR after
+        dump_ptoas_passes: If ``True``, dump pass-target intermediate IR after
             every ptoas pass under
             ``<output_dir>/ptoas_passes/<codegen-unit>/``. Has no effect when
             ptoas is unavailable and compilation stops at raw ``.pto`` output.
@@ -1200,6 +1200,7 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     coerced: "list[torch.Tensor | DeviceTensor | _SimpleCData[Any]]",
     worker: Any,
     host_tensor_indices: tuple[int, ...] | list[int] = (),
+    gm_disjoint_pairs: tuple[int, ...] | list[int] = (),
 ) -> Any:
     """Pack coerced values into address-free simpler ``TaskArgs``.
 
@@ -1212,6 +1213,10 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     Used by both :func:`_execute_compiled` and the extraction path on
     :class:`pypto.ir.CompiledProgram` (``_build_orch_args``).
     """
+    from ._gm_disjoint import require_gm_disjoint_arguments  # noqa: PLC0415
+
+    require_gm_disjoint_arguments(coerced, gm_disjoint_pairs, worker)
+
     from .task_interface import (  # noqa: PLC0415
         TaskArgs,
         scalar_to_uint64,
@@ -1377,18 +1382,17 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
             land under ``<work_dir>/dfx_outputs/`` and the matching
             post-run converter is invoked.
     """
+    from ._artifact_sources import read_kernel_config  # noqa: PLC0415
     from .device_runner import (  # noqa: PLC0415
         _execute_on_device,
         build_orch_args_from_inputs,
         validate_golden,
     )
 
-    host_tensor_indices: list[int] = []
-    if runtime_name in ("host_build_graph", "percounter"):
-        from ._artifact_sources import read_kernel_config  # noqa: PLC0415
-
-        kernel_config = read_kernel_config(work_dir / "kernel_config.py")
-        host_tensor_indices = kernel_config.RUNTIME_CONFIG.get("host_tensor_indices", ())
+    config_path = work_dir / "kernel_config.py"
+    runtime_config = (
+        getattr(read_kernel_config(config_path), "RUNTIME_CONFIG", {}) if config_path.is_file() else {}
+    )
 
     # Load golden.py to get generate_inputs and compute_golden
     golden_module = _load_golden_module(golden_path)
@@ -1398,7 +1402,9 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
     result = golden_module.generate_inputs(params)
 
     output_names = set(getattr(golden_module, "__outputs__", []))
-    orch_args, _all_tensors, inputs, outputs = build_orch_args_from_inputs(result, output_names)
+    orch_args, _all_tensors, inputs, outputs = build_orch_args_from_inputs(
+        result, output_names, runtime_config.get("gm_disjoint_pairs", ())
+    )
 
     # Load pre-computed golden from data/out/ if available
     out_dir = golden_path.parent / "data" / "out"
@@ -1422,7 +1428,8 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
             runtime_name,
             device_id,
             enable_sdma=enable_sdma,
-            host_tensor_indices=host_tensor_indices,
+            host_tensor_indices=runtime_config.get("host_tensor_indices", ()),
+            gm_disjoint_pairs=runtime_config.get("gm_disjoint_pairs", ()),
             output_prefix=str(dfx_dir) if dfx_dir is not None else None,
             enable_chip_swimlane=pass_dfx.enable_chip_swimlane,
             enable_dump_args=pass_dfx.enable_dump_args,
@@ -1843,6 +1850,7 @@ def _execute_compiled(  # noqa: PLR0913
             aicpu_thread_num=effective_aicpu_thread_num,
             enable_sdma=enable_sdma,
             host_tensor_indices=runtime_config.get("host_tensor_indices", ()),
+            gm_disjoint_pairs=runtime_config.get("gm_disjoint_pairs", ()),
             output_prefix=str(dfx_dir) if dfx_dir is not None else None,
             enable_chip_swimlane=pass_dfx.enable_chip_swimlane,
             enable_dump_args=pass_dfx.enable_dump_args,
@@ -1853,6 +1861,20 @@ def _execute_compiled(  # noqa: PLR0913
         )
 
     def _capture_deps() -> None:
+        # Capture serializes each argument separately and loses shared storage.
+        pairs = runtime_config.get("gm_disjoint_pairs", ())
+        if pairs:
+            from ._gm_disjoint import require_gm_disjoint_arguments  # noqa: PLC0415
+            from .worker import ChipWorker  # noqa: PLC0415
+
+            active = ChipWorker.current(
+                level=level,
+                platform=platform,
+                device_id=device_id,
+                runtime=runtime_name,
+                require_sdma=enable_sdma,
+            )
+            require_gm_disjoint_arguments(args, pairs, active._impl if active is not None else None)
         # Compiled-program path: live args may be device-resident and cannot
         # cross the process boundary, so the child rebuilds zero tensors of the
         # recorded shapes plus the exact scalars (graph is structural).

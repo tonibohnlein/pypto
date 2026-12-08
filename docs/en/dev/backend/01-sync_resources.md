@@ -57,12 +57,27 @@ The built-in rules follow the PTOAS resource model:
 | -------- | -------------- | ----------- |
 | Pipeline event, per core and directed pipe pair | 8 | 8 |
 | Intra-block signal, logical base IDs | 16 | 16 |
-| Buffer credit | 0 | 32 |
+| Buffer credit, per AIC or AIV executor | 0 | 32 |
+
+For authored A5 `get_buf` and `rls_buf`, the pipe identifies where the
+command executes. Pipes on the same endpoint share the credit ID bank.
+For MTE2 the enclosing AIC or AIV function supplies the endpoint. A literal
+names one credit; a dynamic INDEX may use any legal ID in that bank. A credit
+operation preserves its place in the command stream and supplies no general
+pipeline-completion guarantee. [Authored token semantics](../../api/system.md)
+
+The Ascend 950 lock API specifies synchronization among asynchronous channels within an AI Core. The mixed-unit emission test also shows that both endpoints can encode the same runtime ID operand. Neither observation measures contention between a running AIC and AIV with the same ID. The catalog describes authored commands at each endpoint. Allocating credits across endpoints would require a hardware namespace guarantee or a target test that distinguishes independent banks from a shared bank. [CANN lock API](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/C-API/sync/asc_lock.md) · [Mixed-unit emission test](../../../../tests/ut/backend/test_ptoas_mixed_options.py)
 
 On A5, the physical `base + 16` companion does not create an independently
 allocatable signal base. A zero capacity records an unavailable resource family.
 For `V -> S` and `S -> V`, ID 7 is compiler-reserved but remains hardware-legal
 for an explicitly authored flag.
+
+PTO emission checks literal `set_flag` and `wait_flag` IDs in the selected
+backend's pipeline event bank, including literals folded into dynamic operands.
+Automatic binding also excludes compiler-reserved IDs and the selected native
+macro's claims. Local AutoSync ownership requires a separate qualification of
+native effects and completion, currently available for A2/A3.
 
 ```python
 from pypto.pypto_core import ir, sync

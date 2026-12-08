@@ -26,14 +26,27 @@ Multiple explicit pipes:
   2. Vector → Cube (V2C): Vector pushes another tile on pipe id 1
 """
 
+import json
 import re
+from dataclasses import dataclass
+from pathlib import Path
+from textwrap import indent
 
 import pypto.language as pl
 import pytest
-from pypto import backend, codegen, ir, passes
+import torch
+from pypto import backend, codegen, ir, passes, testing
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _build_group_mapping
+from pypto.debug import torch_codegen
 from pypto.runtime import RunConfig
+
+from tests.ut.codegen.peer_native_order_oracle import NativeReceiveReplay
+
+_BUFFER_PEER_POP = ir.get_op("buffer.peer_pop").name
+_BUFFER_PEER_FREE = ir.get_op("buffer.peer_free").name
+_BUFFER_ADD = ir.get_op("buffer.add").name
 
 
 def _extract_func_section(mlir_code: str, func_name: str) -> str:
@@ -45,6 +58,1113 @@ def _extract_func_section(mlir_code: str, func_name: str) -> str:
     if next_start == -1:
         return mlir_code[start:]
     return mlir_code[start:next_start]
+
+
+def _paired_consumer(
+    local_depth: int,
+    *,
+    read_after_wrap: bool = True,
+    free_before_wrap: bool = False,
+    intervening_read: bool = False,
+    authored_waits: bool = False,
+) -> ir.Program:
+    first_read = "combined = pl.add(first, first)"
+    first_free = "pl.tfree_to_aic(first)"
+    early = "" if read_after_wrap else first_read
+    prior = "first" if read_after_wrap else "combined"
+    intervening = "doubled = pl.add(second, second)" if intervening_read else ""
+    second_arg = "doubled" if intervening_read else "second"
+    free_early = first_free if free_before_wrap else ""
+    free_late = "" if free_before_wrap else first_free
+
+    def sync(src: str, dst: str, event: int) -> str:
+        args = f"pl.PipeType.{src}, pl.PipeType.{dst}, {event}"
+        return f"pl.system.set_flag({args})\npl.system.wait_flag({args})" if authored_waits else ""
+
+    return _paired_receive_program(
+        local_depth,
+        """
+values = pl.load(x, [0, 0], [16, 16])
+other = pl.load(x, [16, 0], [16, 16])
+first = pl.matmul(values, values)
+second = pl.matmul(other, other)
+pl.tpush_to_aiv(first, split=0)
+pl.tpush_to_aiv(second, split=0)
+""",
+        f"""
+first: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+{sync("MTE2", "V", 0)}
+{early}
+{free_early}
+{sync("V", "MTE2", 0)}
+second: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+{sync("MTE2", "V", 1)}
+{intervening}
+combined = pl.add({prior}, {second_arg})
+{free_late}
+pl.tfree_to_aic(second)
+{sync("V", "MTE3", 0)}
+return pl.store(combined, [0, 0], out)
+""",
+    )
+
+
+def _paired_receive_program(
+    local_depth: int,
+    producer: str,
+    consumer: str,
+    *,
+    slot_bytes: int = 1024,
+    ring_depth: int = 2,
+    kernel_names: tuple[str, str] = ("cube", "vector"),
+    second_pipe: bool = False,
+) -> ir.Program:
+    cube, vector = kernel_names
+    second_sender = second_receiver = ""
+    if second_pipe:
+        second_sender = f"""
+        peer_two = pl.import_peer_buffer(name="peer_c2v_two", peer_func={vector!r})
+        pl.aic_initialize_pipe(peer_two, pl.const(0, pl.INT32), dir_mask=1, slot_size={slot_bytes},
+                               slot_num={ring_depth}, local_slot_num={local_depth}, id=1)"""
+        second_receiver = f"""
+        fifo_two = pl.reserve_buffer(name="peer_c2v_two", size={slot_bytes * local_depth}, base=8192)
+        pl.aiv_initialize_pipe(fifo_two, pl.const(0, pl.INT32), dir_mask=1, slot_size={slot_bytes},
+                               slot_num={ring_depth}, local_slot_num={local_depth}, id=1)"""
+    return pl.parse_program(f"""
+@pl.program
+class PairedConsumer:
+    @pl.function(type=pl.FunctionType.AIC)
+    def {cube}(self, x: pl.Tensor[[32, 16], pl.FP16]):
+        peer = pl.import_peer_buffer(name="peer_c2v", peer_func={vector!r})
+        pl.aic_initialize_pipe(peer, pl.const(0, pl.INT32), dir_mask=1, slot_size={slot_bytes},
+                               slot_num={ring_depth}, local_slot_num={local_depth}){second_sender}
+{indent(producer.strip(), "        ")}
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def {vector}(self, out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+        fifo = pl.reserve_buffer(name="peer_c2v", size={slot_bytes * local_depth}, base=4096)
+        pl.aiv_initialize_pipe(fifo, pl.const(0, pl.INT32), dir_mask=1, slot_size={slot_bytes},
+                               slot_num={ring_depth}, local_slot_num={local_depth}){second_receiver}
+{indent(consumer.strip(), "        ")}
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(self, x: pl.Tensor[[32, 16], pl.FP16],
+               out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+        self.{cube}(x)
+        return self.{vector}(out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[32, 16], pl.FP16],
+             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+        return self.paired(x, out)
+""")
+
+
+@dataclass(frozen=True)
+class _PeerWorkLoop:
+    items: int
+    stride: str = "workers"
+    guarded_until: int | None = None
+
+
+def _mat_receive_epilogue(
+    width,
+    dtype,
+    ring_depth,
+    *,
+    sends=4,
+    loop=None,
+    two_readers=False,
+    work: _PeerWorkLoop | None = None,
+    region_boundaries=(),
+    pad=None,
+):
+    """Each new pop overwrites the Mat slot read two transfers earlier."""
+    stride = 16 * width * 4
+
+    def visit_ops(visit, row):
+        rhs = f"right{visit}" if two_readers else "right"
+        extra = [f"{rhs} = pl.move(r{visit}, target_memory=pl.Mem.Right)"] if two_readers else []
+        return "\n".join(
+            [
+                f"r{visit}: pl.Tile[[16, {width}], pl.{dtype}, pl.Mem.Mat{pad_view}]"
+                " = pl.tpop_from_aiv(split=0)",
+                f"l{visit} = pl.move(r{visit}, target_memory=pl.Mem.Left)",
+                *extra,
+                f"pl.tfree_to_aiv(r{visit})",
+                f"product{visit} = pl.matmul(l{visit}, {rhs})",
+                f"out = pl.store(product{visit}, [{row}, 0], out)",
+            ]
+        )
+
+    pad_view = f", pl.TileView(pad=pl.PadValue.{pad})" if pad else ""
+    if loop is None:
+        pops = [visit_ops(i, 16 * i) for i in range(4)]
+    else:
+        trips, per_trip = loop
+        body = "\n".join(visit_ops(i, 16 * i) for i in range(per_trip))
+        pops = [f"for i in pl.range({trips}):\n" + indent(body, "    ")]
+        pops.extend(visit_ops(f"tail{i}", 16 * (i + 2)) for i in range(2))
+        sends = trips * per_trip + 2
+
+    def work_loop(statements, prefix, suffix):
+        body = "\n".join(statements)
+        if work is None:
+            return body
+        if work.guarded_until is not None:
+            body = f"if work < {work.guarded_until}:\n" + indent(body, "    ")
+        return "\n".join(
+            [
+                *prefix,
+                "core = pl.tile.get_block_idx()",
+                "workers = pl.tile.get_block_num()",
+                f"for work in pl.range(core, {work.items}, {work.stride}):",
+                indent(body, "    "),
+                *suffix,
+            ]
+        )
+
+    push = "pl.tpush_to_aic(data, split=0)"
+    # The suffix overwrites the first prefix slot even when this core has no work.
+    receiver = work_loop(pops, [visit_ops("prefix0", 0), visit_ops("prefix1", 16)], [visit_ops("suffix", 32)])
+    sender = work_loop([push] * sends, [push, push], [push])
+    receiver = "\n".join([receiver, *(f"{boundary}\n{receiver}" for boundary in region_boundaries)])
+    sender = "\n".join([sender, *(f"{boundary}\n{sender}" for boundary in region_boundaries)])
+
+    return pl.parse_program(f"""
+@pl.program
+class MatReceiver:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, rhs: pl.Tensor[[{width}, 16], pl.{dtype}],
+             out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
+        fifo = pl.reserve_buffer(name="inbox", size={2 * stride}, base=0)
+        pl.aic_initialize_pipe(pl.const(0, pl.INT32), fifo, dir_mask=2, slot_size={stride},
+                               slot_num={ring_depth}, local_slot_num=2)
+        matrix = pl.load(rhs, [0, 0], [{width}, 16], target_memory=pl.Mem.Mat)
+        right = pl.move(matrix, target_memory=pl.Mem.Right)
+{indent(receiver, "        ")}
+        return out
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, x: pl.Tensor[[16, {width}], pl.{dtype}]):
+        peer = pl.import_peer_buffer(name="inbox", peer_func="cube")
+        pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size={stride},
+                               slot_num={ring_depth}, local_slot_num=2)
+        data = pl.load(x, [0, 0], [16, {width}], target_memory=pl.Mem.Vec)
+{indent(sender, "        ")}
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(self, rhs: pl.Tensor[[{width}, 16], pl.{dtype}], x: pl.Tensor[[16, {width}], pl.{dtype}],
+               out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
+        self.vector(x)
+        return self.cube(rhs, out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, rhs: pl.Tensor[[{width}, 16], pl.{dtype}], x: pl.Tensor[[16, {width}], pl.{dtype}],
+             out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
+        return self.paired(rhs, x, out)
+""")
+
+
+def _check_mat_receive_schedule(body):
+    replay = NativeReceiveReplay(body)
+    assert len(replay.pops) == 4 and all(replay.readers)
+    missing, _, unsafe_reuse = replay.compare()
+    assert not missing, f"receive slot reused or read without local completion: {missing}"
+    assert not unsafe_reuse, f"physical event reused before consumption: {unsafe_reuse}"
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "mat_geometry",
+    [None, (16, "FP16", 4, None), (128, "BF16", 2, None), (128, "BF16", 2, "min")],
+    ids=["vec-receiver", "mat-slot-epilogue", "prefill-mat-slot-geometry", "prefill-minimum-pad-tag"],
+)
+def test_complete_group_owns_both_native_endpoints(tmp_path, mat_geometry):
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    program = (
+        _mat_receive_epilogue(*mat_geometry[:3], pad=mat_geometry[3]) if mat_geometry else _paired_consumer(2)
+    )
+    stages = []
+
+    def capture(transform, current):
+        if transform.get_name() == "LowerTileToBuffer":
+            stages.extend(current.get_function(name).ir_stage for name in ("cube", "vector"))
+
+    with passes.PassContext(
+        [passes.CallbackInstrument(after_pass=capture)],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=True,
+    ):
+        ir.compile(program, **cfg.compile_kwargs())
+    assert stages == [ir.FunctionIRStage.Buffer, ir.FunctionIRStage.Buffer]
+    info = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
+    assert info["owned"] and not info["ptoas_insert_sync"], info
+    assert "--enable-insert-sync=false" in info["compile_flags"]
+    assert {d["function"] for d in info["domains"] if d["owned"]} == {"cube", "vector"}
+    if mat_geometry:
+        native = (tmp_path / "ptoas" / "paired.cpp").read_text().split("AICORE void cube(", 1)[1]
+        cube = native.split("AICORE void ", 1)[0]
+        _check_mat_receive_schedule(cube)
+        if mat_geometry[3] == "min":
+            receives = [line for line in cube.splitlines() if "TPOP<" in line]
+            assert all("TileType::Mat, bfloat16_t, 16, 128" in line for line in receives)
+            assert all("PadValue::Min" in line for line in receives)
+            assert re.search(r"Tile<TileType::Left, bfloat16_t, 16, 128,[^>]*PadValue::Min", cube)
+        without_releases = re.sub(r"^.*(?:set|wait)_flag\(PIPE_MTE1, PIPE_MTE2,.*$", "", cube, flags=re.M)
+        with pytest.raises(AssertionError, match="receive slot reused"):
+            _check_mat_receive_schedule(without_releases)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("dtype,pad", [("BF16", "max"), ("FP16", "min")])
+def test_unqualified_matrix_pad_keeps_functional_unit(dtype, pad):
+    program = _mat_receive_epilogue(128, dtype, 2, pad=pad)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        lowered = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    for name in ("cube", "vector"):
+        endpoint = lowered.get_function(name)
+        assert endpoint is not None and endpoint.ir_stage == ir.FunctionIRStage.Functional
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "operation,options,diagnostic",
+    [
+        ("tile.tpush_to_aiv", {}, ""),
+        ("tile.tpush_to_aiv", {"lane_stride": 16}, "lane_stride"),
+        ("tile.tpop_from_aic", {"lane_stride": 16}, "lane_stride"),
+        (
+            "system.aic_initialize_pipe",
+            {"acc_push_epilogue": {"layout": "nz2nd", "quant": "no_convert", "relu": "normal_relu"}},
+            "ordinary A2/A3",
+        ),
+        ("tile.tpush_to_aiv", {"pre_quant": 0.5}, "pre_quant"),
+        ("tile.tpush_to_aiv", {"pre_relu": True}, "pre_relu"),
+    ],
+)
+def test_fifo_options_at_buffer_selection(operation, options, diagnostic):
+    class WithOptions(ir.IRMutator):
+        def visit_call(self, op):
+            if op.op.name == ir.get_op(operation).name:
+                return ir.Call(op.op, op.args, dict(op.kwargs) | options, op.type, op.span)
+            return super().visit_call(op)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        program = _paired_consumer(2)
+        for transform in manager.passes[: manager.get_pass_names().index("SelectBufferIRFunctions")]:
+            program = transform(program)
+        if "lane_stride" in options:
+            # Standalone lowering must also diagnose a selection made stale by
+            # a later IR rewrite, including on the receiving endpoint.
+            selected = passes.select_buffer_ir_functions()(program)
+            with pytest.raises(ValueError, match="LowerTileToBuffer: .*lane_stride"):
+                passes.lower_tile_to_buffer()(WithOptions().visit_program(selected))
+        program = WithOptions().visit_program(program)
+        owner = "vector" if operation == "tile.tpop_from_aic" else "cube"
+        effects = _peer_transport_effects(program, owner)
+        if diagnostic:
+            assert diagnostic in effects["unavailable"] and not effects["sites"]
+        else:
+            assert not effects["unavailable"] and effects["sites"]
+
+        if "pre_quant" in options or "pre_relu" in options:
+            # Explicit IR calls bypass the DSL builder. The error must name the
+            # original operation while selection still has the Tile program.
+            with pytest.raises(
+                ValueError, match=rf"Unknown kwarg '{diagnostic}' for operator 'tile\.tpush_to_aiv'"
+            ):
+                passes.select_buffer_ir_functions()(program)
+            return
+        lowered = passes.lower_tile_to_buffer()(passes.select_buffer_ir_functions()(program))
+        for name in ("cube", "vector"):
+            endpoint = lowered.get_function(name)
+            if diagnostic:
+                assert endpoint.ir_stage == ir.FunctionIRStage.Functional
+                ir.assert_structural_equal(endpoint.body, program.get_function(name).body)
+            else:
+                assert endpoint.ir_stage == ir.FunctionIRStage.Buffer
+                assert not _peer_transport_effects(lowered, name)["unavailable"]
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_buffer_selection_checks_every_device_member_of_peer_emission_unit():
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        boundary = manager.get_pass_names().index("SelectBufferIRFunctions")
+        program = _paired_consumer(2)
+        for transform in manager.passes[:boundary]:
+            program = transform(program)
+        selector = passes.select_buffer_ir_functions()
+        original = selector(program)
+        for name in ("cube", "vector"):
+            endpoint = original.get_function(name)
+            assert endpoint is not None and endpoint.attrs["buffer_ir_selected"]
+
+        group = program.get_function("paired")
+        assert group is not None and isinstance(group.body, ir.SeqStmts)
+        span = group.span
+        extra = ir.Function("extra", [], [], ir.ReturnStmt([], span), span, ir.FunctionType.AIV)
+        call = ir.EvalStmt(ir.Call(ir.GlobalVar("extra"), [], ir.VoidType(), span), span)
+        group_body = group.body.stmts
+        assert isinstance(group_body[-1], ir.ReturnStmt)
+        updated = ir.Function(
+            group.name,
+            list(zip(group.params, group.param_directions, strict=True)),
+            group.return_types,
+            ir.SeqStmts([*group_body[:-1], call, group_body[-1]], span),
+            span,
+            ir.FunctionType.Group,
+            attrs=group.attrs,
+        )
+        functions = [updated if fn.name == group.name else fn for fn in program.functions.values()]
+        program = ir.Program([*functions, extra], program.name, program.span)
+        groups, _ = _build_group_mapping(program)
+        assert {fn.name for fn in groups[group.name]} == {"cube", "vector", "extra"}
+        selected = selector(program)
+
+    extra = selected.get_function("extra")
+    assert extra is not None and extra.attrs["buffer_admission_property"] == "load_or_fill_and_store"
+    for name in ("cube", "vector"):
+        endpoint = selected.get_function(name)
+        assert endpoint is not None
+        refusal = endpoint.attrs["buffer_admission_property"]
+        assert refusal == "delegated_peer_compilation_unit"
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+def test_single_core_autosync_preserves_an_unbalanced_authored_protocol(tmp_path):
+    # Compile only. The extra authored send makes the communication protocol
+    # unbalanced. All four local Mat receives still require valid slot ordering.
+    snapshots = []
+
+    def capture(transform, program):
+        if transform.get_name() == "RealizeSync":
+            snapshots.append(program)
+
+    program = _mat_receive_epilogue(128, "BF16", 2, sends=5)
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    with passes.PassContext(
+        [passes.CallbackInstrument(before_pass=capture, after_pass=capture)],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=False,
+    ):
+        ir.compile(program, **cfg.compile_kwargs())
+    before, after = snapshots
+    assert "stream counts" in testing.inspect_peer_fifo_protocols(before)["paired"]
+
+    class Payloads(ir.IRVisitor):
+        def __init__(self):
+            super().__init__()
+            self.original_calls = []
+
+        def visit_call(self, op):
+            if not (
+                op.op.name.startswith("system.bar_")
+                or op.op.name in {ir.get_op("system.set_flag").name, ir.get_op("system.wait_flag").name}
+            ):
+                self.original_calls.append(op)
+            super().visit_call(op)
+
+    for name in ("cube", "vector"):
+        old, new = Payloads(), Payloads()
+        old.visit_function(before.get_function(name))
+        new.visit_function(after.get_function(name))
+        assert old.original_calls and new.original_calls == old.original_calls
+
+    manifest = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
+    assert manifest["owned"] and not manifest["ptoas_insert_sync"]
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    cube = native.split("AICORE void cube(", 1)[1].split("AICORE void ", 1)[0]
+    _check_mat_receive_schedule(cube)
+    # Both active and empty Vec lanes keep the five original sends.
+    assert native.count("TPUSH<") == 10
+    assert cube.count("TPOP<") == 4
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("count", [3, 9])
+def test_peer_event_pressure_is_atomic(tmp_path, count):
+    # Distinct live values force a fresh MTE2 -> V completion per receive.
+    # Their GM stores come later, so no reverse service permits early ID reuse.
+    producer = "\n".join(
+        ["a = pl.load(x, [0, 0], [16, 16])", "m = pl.matmul(a, a)"] + ["pl.tpush_to_aiv(m, split=0)"] * count
+    )
+    receiver = []
+    for i in range(count):
+        receiver.extend(
+            [
+                f"v{i}: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)",
+                f"t{i} = pl.add(v{i}, v{i})",
+                f"pl.tfree_to_aic(v{i})",
+            ]
+        )
+    receiver.append("s0 = t0")
+    receiver.extend(f"s{i} = pl.add(s{i - 1}, t{i})" for i in range(1, count))
+    receiver.append(f"return pl.store(s{count - 1}, [0, 0], out)")
+    program = _paired_receive_program(16, producer, "\n".join(receiver), ring_depth=16)
+    stages = []
+
+    def capture(transform, current):
+        if transform.get_name() == "LowerTileToBuffer":
+            stages.extend(current.get_function(name).ir_stage for name in ("cube", "vector"))
+
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    with passes.PassContext(
+        [passes.CallbackInstrument(after_pass=capture)],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=True,
+    ):
+        ir.compile(program, **cfg.compile_kwargs())
+    assert stages == [ir.FunctionIRStage.Buffer, ir.FunctionIRStage.Buffer]
+    info = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
+    assert info["owned"] == (count == 3)
+    assert {d["owned"] for d in info["domains"]} == {count == 3}
+    if count == 9:
+        reasons = json.loads((tmp_path / "report" / "autosync.json").read_text())["kernels"]
+        per_core = {k["function"]: k["reason"] for k in reasons}
+        assert per_core["cube"].startswith("local plan verified; shared PTOAS invocation")
+        assert per_core["vector"].startswith("local planning for vector")
+        assert all("required_at_least=9 eligible=8" in reason for reason in per_core.values())
+        source = (tmp_path / "ptoas" / "paired.pto").read_text()
+        assert "pto.set_flag" not in source and "pto.wait_flag" not in source
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("free_before_wrap", [False, True], ids=["retained", "freed-with-gap"])
+def test_explicit_peer_rejects_native_read_after_slot_wrap(tmp_path: Path, free_before_wrap: bool):
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    with pytest.raises(ValueError, match="Native peer pop overwrites a consumer slot"):
+        prog = _paired_consumer(1, free_before_wrap=free_before_wrap, intervening_read=free_before_wrap)
+        ir.compile(prog, **cfg.compile_kwargs())
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("enable_autosync", [False, True], ids=["stock", "conservative-prefix"])
+@pytest.mark.parametrize(
+    "depth,read_after_wrap,free_before_wrap",
+    [(2, True, False), (2, False, False), (1, False, False), (1, False, True)],
+    ids=["two-slot-late", "two-slot-early", "one-slot-retained", "one-slot-freed"],
+)
+def test_explicit_peer_orders_physical_slot_reuse(
+    tmp_path: Path, depth: int, read_after_wrap: bool, free_before_wrap: bool, enable_autosync: bool
+):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        enable_pypto_autosync=enable_autosync,
+        autosync_policy="conservative_prefix",
+    ):
+        prog = _paired_consumer(depth, read_after_wrap=read_after_wrap, free_before_wrap=free_before_wrap)
+        ir.compile(prog, **cfg.compile_kwargs())
+    kernels = list((tmp_path / "kernels").rglob("*.cpp"))
+    assert len(kernels) == 2
+    body = (tmp_path / "kernels" / "aiv" / "vector.cpp").read_text()
+    # Each output includes both peer definitions. The AIV definition retains
+    # two pop/free epochs in both the active and zero-valid handshake lanes.
+    assert body.count("TPUSH<") == 2
+    assert body.count("TPOP<") == 4
+    assert body.count("TFREE<") == 4
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    first_pop, second_pop, replay_first, _ = (match.start() for match in re.finditer(r"\bTPOP<", native))
+    between_pops = native[first_pop:second_pop]
+    barrier = "pipe_barrier(PIPE_ALL);"
+    owned = enable_autosync and (depth > 1 or free_before_wrap)
+    if depth == 1 and owned:
+        read_suffix = between_pops.split("TADD(", 1)[1]
+        release = re.search(r"set_flag\(PIPE_V, PIPE_MTE2, (EVENT_ID\d+)\);", read_suffix)
+        assert release
+        assert f"wait_flag(PIPE_V, PIPE_MTE2, {release[1]});" in read_suffix[release.end() :]
+        assert barrier not in between_pops
+    elif depth == 1:
+        assert between_pops.index("TADD(") < between_pops.index(barrier)
+    else:
+        assert barrier not in between_pops
+    if not owned:
+        assert barrier not in native[replay_first:]
+    else:
+        # Each local return drains its own lane, including the handshake lane.
+        assert barrier not in native[replay_first : native.index("TPOP<", replay_first + 1)]
+    assert "wait_flag(PIPE_MTE2, PIPE_V," in native[second_pop:replay_first]
+    ownership = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
+    assert ownership["ptoas_insert_sync"] == (not owned)
+    assert {domain["owned"] for domain in ownership["domains"]} == {owned}
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+def test_explicit_peer_preserves_authored_handoff(tmp_path: Path):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    prog = _paired_consumer(1, read_after_wrap=False, authored_waits=True)
+    ir.compile(prog, **cfg.compile_kwargs())
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    first_pop, second_pop, *_ = (match.start() for match in re.finditer(r"\bTPOP<", native))
+    between_pops = native[first_pop:second_pop]
+    assert "pipe_barrier(PIPE_ALL);" not in between_pops
+    assert between_pops.index("TADD(") < between_pops.index("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);")
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "authored_waits", [False, True], ids=["buffer-delegated", "functional-unit-fallback"]
+)
+def test_delegated_peer_unit_uses_shared_workspace_and_reuse_fence(tmp_path, authored_waits):
+    # The next pop wraps to the slot still being read by the first add.
+    program = _paired_consumer(1, read_after_wrap=False, free_before_wrap=True, authored_waits=authored_waits)
+    lowered = []
+
+    def capture(transform, current):
+        if transform.get_name() == "LowerTileToBuffer":
+            lowered.append(current)
+
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    with passes.PassContext(
+        [passes.CallbackInstrument(after_pass=capture)],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_buffer_ir=True,
+        enable_pypto_autosync=False,
+    ):
+        ir.compile(program, **cfg.compile_kwargs())
+    expected = ir.FunctionIRStage.Functional if authored_waits else ir.FunctionIRStage.Buffer
+    assert {lowered[0].get_function(name).ir_stage for name in ("cube", "vector")} == {expected}
+    manifest = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
+    assert manifest["ptoas_insert_sync"] and {domain["owned"] for domain in manifest["domains"]} == {False}
+    emitted = (tmp_path / "ptoas" / "paired.pto").read_text()
+    for name in ("cube", "vector"):
+        body = _extract_func_section(emitted, name)
+        workspace = re.search(r"gm_slot_buffer = (%arg\d+) : !pto.ptr<f32>", body)
+        assert workspace and f"pto.make_tensor_view {workspace[1]}" not in body
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    pops = [match.start() for match in re.finditer(r"\bTPOP<", native)]
+    assert len(pops) == 4 and native.count("TFREE<") == 4 and native.count("TPUSH<") == 2
+    cut = native[pops[0] : pops[1]]
+    fence = "wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);" if authored_waits else "pipe_barrier(PIPE_ALL);"
+    assert cut.index("TADD(") < cut.index(fence)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+def test_delegated_buffer_peers_bind_each_pipe_workspace(tmp_path):
+    program = _paired_receive_program(
+        1,
+        """
+tile = pl.load(x, [0, 0], [16, 16])
+packet = pl.matmul(tile, tile)
+pl.tpush_to_aiv(packet, split=0)
+pl.tpush_to_aiv(packet, split=0, id=1)
+""",
+        """
+first: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+left = pl.add(first, first)
+pl.tfree_to_aic(first)
+second: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0, id=1)
+total = pl.add(left, second)
+pl.tfree_to_aic(second, id=1)
+return pl.store(total, [0, 0], out)
+""",
+        second_pipe=True,
+    )
+    lowered = []
+
+    def capture(transform, current):
+        if transform.get_name() == "LowerTileToBuffer":
+            lowered.append(current)
+
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    with passes.PassContext(
+        [passes.CallbackInstrument(after_pass=capture)],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_buffer_ir=True,
+        enable_pypto_autosync=False,
+    ):
+        ir.compile(program, **cfg.compile_kwargs())
+    emitted = (tmp_path / "ptoas" / "paired.pto").read_text()
+    for name in ("cube", "vector"):
+        assert lowered[0].get_function(name).ir_stage == ir.FunctionIRStage.Buffer
+        body = _extract_func_section(emitted, name)
+        root = re.search(r"gm_slot_buffer = (%arg\d+) : !pto.ptr<f32>", body)
+        offset = re.search(r"(%\w+) = arith.constant 512 : index", body)
+        assert root and offset
+        shifted = re.search(rf"(%\w+) = pto.addptr {root[1]}[^\n]*{offset[1]}", body)
+        assert shifted and f"gm_slot_buffer = {shifted[1]} : !pto.ptr<f32>" in body
+        assert f"pto.make_tensor_view {root[1]}" not in body
+    manifest = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
+    assert manifest["ptoas_insert_sync"] and {domain["owned"] for domain in manifest["domains"]} == {False}
+
+    class CorruptBorrow(ir.IRMutator):
+        def __init__(self, mode):
+            super().__init__()
+            self.mode = mode
+            self.first = None
+            self.reserve = None
+            self.released = False
+
+        def visit_call(self, op):
+            if op.op.name == _BUFFER_PEER_POP:
+                reserve = op.args[0]
+                assert isinstance(reserve, ir.Var)
+                if self.reserve is None:
+                    self.reserve = reserve
+                elif self.mode == "swap" and self.reserve.name_hint != reserve.name_hint:
+                    args = [self.reserve, *op.args[1:]]
+                    return ir.Call(op.op, args, dict(op.kwargs), dict(op.attrs), op.type, op.span)
+            if op.op.name == _BUFFER_PEER_FREE and self.first is None:
+                self.first = op.args[0]
+                self.released = True
+            if op.op.name == _BUFFER_ADD and self.released and self.mode == "released":
+                self.released = False
+                assert self.first is not None
+                args = [self.first, op.args[1], op.args[2]]
+                return ir.Call(op.op, args, dict(op.kwargs), dict(op.attrs), op.type, op.span)
+            return super().visit_call(op)
+
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.BufferIR)
+    for mode, error in [
+        ("swap", "reserve must match the dominating initializer"),
+        ("released", "borrow is used after release"),
+    ]:
+        corrupt = CorruptBorrow(mode).visit_program(lowered[0])
+        diagnostics = passes.PropertyVerifierRegistry.verify(properties, corrupt)
+        messages = [diagnostic.message for diagnostic in diagnostics]
+        assert any(error in message for message in messages), (mode, messages)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+def test_two_slot_receive_keeps_other_reader_unordered(tmp_path):
+    stages = []
+
+    def capture(transform, current):
+        if transform.get_name() == "LowerTileToBuffer":
+            stages.extend(current.get_function(name).ir_stage for name in ("cube", "vector"))
+
+    program = _paired_receive_program(
+        2,
+        """
+value = pl.load(x, [0, 0], [16, 16])
+packet = pl.matmul(value, value)
+pl.tpush_to_aiv(packet, split=0)
+pl.tpush_to_aiv(packet, split=0)
+pl.tpush_to_aiv(packet, split=0)
+""",
+        """
+first: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+slot0_reader = pl.add(first, first)
+pl.tfree_to_aic(first)
+second: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+slot1_independent_reader = pl.add(second, second)
+pl.tfree_to_aic(second)
+slot0_overwrite: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+third_reader = pl.add(slot0_overwrite, slot0_overwrite)
+pl.tfree_to_aic(slot0_overwrite)
+return pl.store(pl.add(pl.add(slot0_reader, slot1_independent_reader), third_reader), [0, 0], out)
+""",
+        slot_bytes=2048,
+        ring_depth=4,
+    )
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    with passes.PassContext(
+        [passes.CallbackInstrument(after_pass=capture)],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        autosync_disjoint_gm=True,
+    ):
+        ir.compile(program, **cfg.compile_kwargs())
+    manifest = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
+    assert manifest["owned"] and not manifest["ptoas_insert_sync"]
+    assert stages == [ir.FunctionIRStage.Buffer, ir.FunctionIRStage.Buffer]
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    active = native.split("AICORE void vector(", 1)[1].split("} else {", 1)[0]
+
+    def replay_body(body):
+        return NativeReceiveReplay(body, whole_vec_body=True)
+
+    replay = replay_body(active)
+    assert replay.geometry is not None
+    assert replay.geometry[:3] == (2048, 4, 2)
+    assert len(replay.pops) == 3 and all(replay.readers)
+    missing, extra, premature_reuse = replay.compare()
+    assert not missing and not premature_reuse, (missing, premature_reuse)
+    native_extra = sorted(extra)
+    independent = ("read_1_0", "pop_2")
+    assert independent not in extra, sorted(extra)
+    pops = list(re.finditer(r"^ +TPOP<", active, flags=re.M))
+    before_wrap = pops[2].start()
+    drained = active[:before_wrap] + "pipe_barrier(PIPE_ALL);\n" + active[before_wrap:]
+    missing, extra, premature_reuse = replay_body(drained).compare()
+    assert not missing and not premature_reuse and independent in extra, sorted(extra)
+    (tmp_path / "native-order.json").write_text(
+        json.dumps(
+            {
+                "occurrences": {"read_1_0": "slot1_independent_reader", "pop_2": "slot0_overwrite"},
+                "native_extra_completion_to_start_pairs": native_extra,
+                "full_drain_extra_completion_to_start_pairs": sorted(extra),
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    missing_handoff = re.sub(r"^ *[a-z]+_flag\(PIPE_V, PIPE_MTE2, .*\n", "", active, flags=re.M)
+    assert ("read_0_0", "pop_2") in replay_body(missing_handoff).compare()[0]
+    without_store_ready = re.sub(r"^ *[a-z]+_flag\(PIPE_V, PIPE_MTE3, .*\n", "", active, flags=re.M)
+    assert ("ordinary_1", "store") in replay_body(without_store_ready).compare()[0]
+    missing_wait, removed = re.subn(r"^ *wait_flag\(PIPE_V, PIPE_MTE2, .*\n", "", active, count=1, flags=re.M)
+    assert removed == 1
+    with pytest.raises(AssertionError, match="unconsumed"):
+        replay_body(missing_wait)
+    renumbered = re.sub(r"EVENT_ID(\d+)", lambda m: f"EVENT_ID{(int(m[1]) + 3) % 8}", active)
+    assert replay_body(renumbered).compare() == replay.compare()
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_buffer_peer_subview_and_reference_execution():
+    program = _paired_receive_program(
+        2,
+        """
+value = pl.load(x, [0, 0], [16, 16])
+packet = pl.matmul(value, value)
+pl.tpush_to_aiv(packet, split=0)
+""",
+        """
+received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+lower_rows = pl.slice(received, [8, 16], [8, 0])
+result = pl.add(lower_rows, lower_rows)
+pl.tfree_to_aic(received)
+return pl.store(result, [8, 0], out)
+""",
+        kernel_names=("paired_aic", "paired_aiv"),
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        lowered = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    for name in ("paired_aic", "paired_aiv"):
+        endpoint = lowered.get_function(name)
+        assert endpoint is not None and endpoint.ir_stage == ir.FunctionIRStage.Buffer
+    namespace = {}
+    exec(torch_codegen(lowered), namespace)  # noqa: S102
+    x = torch.cat((torch.eye(16, dtype=torch.float16), torch.zeros((16, 16), dtype=torch.float16)))
+    output = namespace["main"](x, torch.full((16, 16), -1.0))
+    expected = torch.cat((torch.full((8, 16), -1.0), 2 * torch.eye(16)[8:]))
+    torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("depth", [1, 2])
+def test_explicit_peer_slot_stride_is_independent_of_tile_extent(tmp_path: Path, depth: int):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    prog = _paired_receive_program(
+        depth,
+        """
+values = pl.load(x, [0, 0], [16, 16])
+wide = pl.load(x, [0, 0], [32, 16])
+first = pl.matmul(wide, values)
+second = pl.matmul(values, values)
+pl.tpush_to_aiv(first, split=0)
+pl.tpush_to_aiv(second, split=0)
+""",
+        """
+first: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+doubled = pl.add(first, first)
+prefix = pl.slice(doubled, [16, 16], [0, 0])
+out = pl.store(prefix, [0, 0], out)
+second: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+out = pl.store(second, [0, 0], out)
+pl.tfree_to_aic(first)
+pl.tfree_to_aic(second)
+return out
+""",
+        slot_bytes=2048,
+    )
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    ir.compile(prog, **cfg.compile_kwargs())
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    first_pop, second_pop, *_ = list(re.finditer(r"\bTPOP<.*", native))
+    assert "Vec, float, 32, 16," in first_pop[0]
+    assert "Vec, float, 16, 16," in second_pop[0]
+    # The shorter receive overwrites the prior payload's prefix in one slot.
+    # A second slot starts at the declared byte stride, even for unequal tiles.
+    between_pops = native[first_pop.end() : second_pop.start()]
+    assert ("pipe_barrier(PIPE_ALL);" in between_pops) == (depth == 1)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "depth,two_sites", [(1, False), (1, True), (2, True)], ids=["same-site", "distinct-sites", "two-slot"]
+)
+def test_explicit_peer_loop_orders_slot_reuse(tmp_path: Path, depth: int, two_sites: bool):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    work = """
+tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+doubled = pl.add(tile, tile)
+pl.tfree_to_aic(tile)
+out = pl.store(doubled, [0, 0], out)
+""".strip()
+    receive = [work]
+    if two_sites:
+        receive.append(work.replace("tile", "other").replace("doubled", "second_doubled"))
+    producer = [
+        "values = pl.load(x, [0, 0], [16, 16])",
+        "first = pl.matmul(values, values)",
+        "for _ in pl.range(4):",
+        indent("\n".join(["pl.tpush_to_aiv(first, split=0)"] * len(receive)), "    "),
+    ]
+    consumer = ["for _ in pl.range(4):", indent("\n".join(receive), "    "), "return out"]
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    prog = _paired_receive_program(depth, "\n".join(producer), "\n".join(consumer))
+    ir.compile(prog, **cfg.compile_kwargs())
+
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    loop_start = native.rfind("for (", 0, native.index("TPOP<"))
+    first_pop = native.index("TPOP<")
+    read = native.index("TADD(", first_pop)
+    if two_sites and depth == 1:
+        second_pop = native.index("TPOP<", first_pop + 1)
+        # Both different receive sites target the single slot, including on
+        # the next iteration's backedge.
+        assert "pipe_barrier(PIPE_ALL);" in native[loop_start:first_pop]
+        assert "pipe_barrier(PIPE_ALL);" in native[read:second_pop]
+    else:
+        assert "pipe_barrier(PIPE_ALL);" not in native[loop_start:]
+        before_pop = native[loop_start:first_pop]
+        wait = re.search(r"wait_flag\(PIPE_V, PIPE_MTE2, (EVENT_ID\d+)\);", before_pop)
+        assert wait is not None
+        release = native[read : native.index("TFREE<", read)]
+        assert f"set_flag(PIPE_V, PIPE_MTE2, {wait[1]});" in release
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_peer_fifo_counts_independent_ids_and_refuses_early_exit():
+    def original(early_exit: bool) -> ir.Program:
+        exit_early = "if index == 0:\n                continue" if early_exit else ""
+        return pl.parse_program(f"""
+@pl.program
+class IndependentFifos:
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self):
+        a = pl.reserve_buffer(name="a", size=1024, base=4096)
+        b = pl.reserve_buffer(name="b", size=1024, base=8192)
+        pl.aiv_initialize_pipe(a, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=1, id=0)
+        pl.aiv_initialize_pipe(b, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=1, id=1)
+        for index in pl.range(4096):
+            first: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0, id=0)
+            second: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0, id=1)
+            {exit_early}
+            pl.tfree_to_aic(second, id=1)
+            pl.tfree_to_aic(first, id=0)
+""")
+
+    for early_exit in (False, True):
+        source = original(early_exit)
+        with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+            result = passes.realize_sync()(source)
+        before, after = source.get_function("vector"), result.get_function("vector")
+        assert before is not None and after is not None
+        assert not after.attrs["pypto_autosync"]
+        why = after.attrs["autosync_fallback_reason"]
+        if early_exit:
+            assert "early-exit control does not prove local FIFO order" in why
+        else:
+            for pipe_id, base in enumerate((4096, 8192)):
+                assert (
+                    f"pipe id {pipe_id} has peak marker depth 1, declared local capacity 1, "
+                    f"1024-byte slot stride in Vec via MTE2, reserve bytes [{base}, {base + 1024})"
+                ) in why
+        ir.assert_structural_equal(before.body, after.body)
+
+
+def _peer_transport_effects(program: ir.Program, name: str):
+    function = program.get_function(name)
+    assert function is not None, name
+    return testing.analyze_peer_transport_effects(function)
+
+
+class _SharePopExpression(ir.IRMutator):
+    pop = None
+
+    def visit_call(self, op):
+        if op.op.name != ir.get_op("tile.tpop_from_aiv").name:
+            return super().visit_call(op)
+        if self.pop is None:
+            self.pop = op
+        return self.pop
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_peer_fifo_counts_each_statement_with_a_shared_pop_expression():
+    source = pl.parse_program("""
+@pl.program
+class RepeatedPopExpression:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self):
+        fifo = pl.reserve_buffer(name="fifo", size=1024, base=0)
+        pl.aic_initialize_pipe(pl.const(0, pl.INT32), fifo, dir_mask=2, slot_size=512, slot_num=2)
+        first: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
+        second: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
+        pl.tfree_to_aiv(first)
+        pl.tfree_to_aiv(second)
+""")
+
+    # A loop unroller can reuse a nullary TPOP expression while allocating a
+    # distinct SSA result for each cloned statement. Both borrows are live here.
+    source = _SharePopExpression().visit_program(source)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        result = passes.realize_sync()(source)
+    cube = result.get_function("cube")
+    assert cube is not None
+    assert not cube.attrs["pypto_autosync"]
+    why = cube.attrs["autosync_fallback_reason"]
+    assert (
+        "pipe id 0 has peak marker depth 2, declared local capacity 2, "
+        "512-byte slot stride in Mat via MTE2, reserve bytes [0, 1024)"
+    ) in why
+    sites = _peer_transport_effects(source, "cube")["sites"]
+    assert [site[0] for site in sites] == ["pop", "pop", "free", "free"]
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("split,slot_bytes", [(0, 1024), (1, 1024), (0, 128)])
+def test_native_peer_transport_effects(split: int, slot_bytes: int):
+    source = pl.parse_program(f"""
+@pl.program
+class Exchange:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, acc: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc]):
+        mat = pl.reserve_buffer(name="mat", size=2048, base=8192)
+        peer = pl.import_peer_buffer(name="vec", peer_func="vector")
+        pl.aic_initialize_pipe(peer, mat, dir_mask=3, slot_size={slot_bytes},
+                               slot_num=6, local_slot_num=2, id=7)
+        pl.tpush_to_aiv(acc, split={split}, id=7)
+        x: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split={split}, id=7)
+        pl.tfree_to_aiv(x, id=7)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, source: pl.Tile[[16, 16], pl.FP16, pl.Mem.Vec]):
+        vec = pl.reserve_buffer(name="vec", size=2048, base=4096)
+        peer = pl.import_peer_buffer(name="mat", peer_func="cube")
+        pl.aiv_initialize_pipe(vec, peer, dir_mask=3, slot_size={slot_bytes},
+                               slot_num=6, local_slot_num=2, id=7)
+        x: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split={split}, id=7)
+        pl.tfree_to_aic(x, id=7)
+        pl.tpush_to_aic(source, split={split}, id=7)
+""")
+    cube, vector = (_peer_transport_effects(source, s) for s in ("cube", "vector"))
+    if split or slot_bytes < 1024:
+        for side in (cube, vector):
+            assert side["unavailable"] and not side["sites"] and not side["pipes"]
+        return
+    assert cube["unavailable"] == vector["unavailable"] == ""
+    assert cube["pipes"] == vector["pipes"] == {7: (3, 6, 1024, 3, 2)}
+    # Relative group flags depend on direction, even with a nonzero logical
+    # pipe id. A free marker names the same borrowed storage as its pop.
+    assert cube["sites"] == [
+        ("push", 7, "Acc", "FIX", 1024, 0, 1),
+        ("pop", 7, "Mat", "MTE2", 512, 2, 3),
+        ("free", 7, "Mat", "MTE2", 512, 2, 3),
+    ]
+    assert vector["sites"] == [
+        ("pop", 7, "Vec", "MTE2", 1024, 0, 1),
+        ("free", 7, "Vec", "MTE2", 1024, 0, 1),
+        ("push", 7, "Vec", "MTE3", 512, 2, 3),
+    ]
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("early_free,output_base", [(False, 2048), (True, 2048), (False, 128)])
+def test_native_receive_borrow_reader_cuts(early_free: bool, output_base: int):
+    release = "pl.tfree_to_aic(received)"
+    source = pl.parse_program(f"""
+@pl.program
+class ReadBorrow:
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self):
+        reserve = pl.reserve_buffer(name="ring", size=2048, base=0)
+        pl.aiv_initialize_pipe(reserve, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
+        allocation: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
+        for i in pl.range(8):
+            received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+            alias: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.set_validshape(received, 16, 16)
+            first: pl.Tile[[16, 16], pl.FP32, pl.MemRef(allocation, {output_base}, 1024), pl.Mem.Vec] = (
+                pl.mul(alias, 2.0)
+            )
+            {release if early_free else ""}
+            last: pl.Tile[[16, 16], pl.FP32, pl.MemRef(allocation, {output_base}, 1024), pl.Mem.Vec] = (
+                pl.mul(alias, 3.0)
+            )
+            {"" if early_free else release}
+""")
+    evidence = _peer_transport_effects(source, "vector")
+    assert evidence["unavailable"] == ""
+    if early_free:
+        assert "after logical release" in evidence["borrow_unavailable"]
+    elif output_base < 2048:
+        assert "overlaps a native receive reserve" in evidence["borrow_unavailable"]
+    else:
+        assert evidence["borrow_unavailable"] == ""
+        [(pipe_id, distance, empty, readers)] = evidence["borrows"]
+        assert (pipe_id, distance, empty) == (0, 2, False)
+        assert list(readers) == ["V"]
+        assert [cut.var.name_hint for cut in readers["V"]] == ["first", "last"]
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_native_receive_matrix_move_and_empty_vector_lane():
+    source = pl.parse_program("""
+@pl.program
+class PeerUses:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self):
+        ring = pl.reserve_buffer(name="mat", size=8192, base=0)
+        pl.aic_initialize_pipe(pl.const(0, pl.INT32), ring, dir_mask=2, slot_size=4096, slot_num=2)
+        for i in pl.range(8):
+            mat: pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
+            left: pl.Tile[[16, 128], pl.BF16, pl.Mem.Left] = pl.move(mat, target_memory=pl.Mem.Left)
+            pl.tfree_to_aiv(mat)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def shadow(self):
+        ring = pl.reserve_buffer(name="vec", size=16384, base=0)
+        pl.aiv_initialize_pipe(ring, pl.const(0, pl.INT32), dir_mask=1, slot_size=8192, slot_num=2)
+        for i in pl.range(8):
+            empty: pl.Tile[[16, 128], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[0, 0])] = (
+                pl.tpop_from_aic(split=0)
+            )
+            pl.tfree_to_aic(empty)
+""")
+    cube = _peer_transport_effects(source, "cube")
+    shadow = _peer_transport_effects(source, "shadow")
+    assert cube["borrow_unavailable"] == shadow["borrow_unavailable"] == ""
+    [(pipe_id, distance, empty, readers)] = cube["borrows"]
+    assert (pipe_id, distance, empty) == (0, 2, False)
+    assert list(readers) == ["MTE1"]
+    assert [cut.var.name_hint for cut in readers["MTE1"]] == ["left", "left"]
+    assert shadow["borrows"] == [(0, 2, True, {})]
+    assert [site[0] for site in shadow["sites"]] == ["pop", "free"]
 
 
 # ============================================================================

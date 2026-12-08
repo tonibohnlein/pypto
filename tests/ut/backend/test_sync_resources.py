@@ -64,6 +64,23 @@ def test_target_lookup_uses_owning_backend(
         assert backend.get_backend_type() == configured_backend
 
 
+def test_buffer_credit_banks_follow_the_executing_endpoint(catalog: sync.ResourceCatalog) -> None:
+    kind = sync.ResourceKind.BufferCredit
+    keys = []
+    for core, pipes in (
+        (sync.CoreScope.AIC, (ir.PipeType.MTE2, ir.PipeType.MTE1, ir.PipeType.M, ir.PipeType.FIX)),
+        (sync.CoreScope.AIV, (ir.PipeType.MTE2, ir.PipeType.V, ir.PipeType.MTE3)),
+    ):
+        key = sync.PoolKey(kind=kind, core=core, replica=2)
+        for pipe in pipes:
+            bank = catalog.find_pool(sync.PoolKey(kind=kind, core=core, src=pipe, replica=2))
+            assert bank is not None and bank.key == key
+            assert bank.capacity == (32 if catalog.target == "a5" else 0)
+        keys.append(key)
+    assert keys[0] != keys[1]
+    assert catalog.find_pool(sync.PoolKey(kind=kind, core=sync.CoreScope.CoreGroup)) is None
+
+
 def test_backend_catalogs_are_distinct() -> None:
     """Each backend owns a stable catalog instead of sharing mutable target facts."""
     h910 = backend.get_backend_instance(backend.BackendType.Ascend910)
@@ -192,7 +209,10 @@ def test_buffer_credit_canonicalization_preserves_executor(catalog: sync.Resourc
     assert result is not None
     assert result.key == sync.PoolKey(kind=sync.ResourceKind.BufferCredit, replica=2)
     query.core = sync.CoreScope.AIC
-    assert catalog.find_pool(query) is None
+    cube = catalog.find_pool(query)
+    assert cube is not None
+    assert cube.key == sync.PoolKey(kind=sync.ResourceKind.BufferCredit, core=sync.CoreScope.AIC, replica=2)
+    assert cube.key != result.key
 
 
 def test_queries_return_owned_snapshots(catalog: sync.ResourceCatalog) -> None:

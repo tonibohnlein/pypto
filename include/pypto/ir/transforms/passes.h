@@ -24,6 +24,10 @@
 
 namespace pypto {
 namespace ir {
+namespace sync {
+class NativeSyncChild;
+class EventfulSyncChild;
+}  // namespace sync
 
 /**
  * @brief Internal base class for pass implementations
@@ -321,6 +325,39 @@ Pass MaterializeValidShapeSymbols();
  * automatic verification is disabled, and verifies BufferIR after conversion.
  */
 Pass LowerTileToBuffer();
+
+/// Export native-only child capabilities from one whole original placed function.
+/// Uses the active context's explicit disjoint-GM premise and selected target.
+/// Requests must be distinct, nonoverlapping original loop scopes. All exports
+/// succeed together or raise without changing input; an empty request exports
+/// no evidence and skips analysis. Each handle retains the immutable root result.
+std::vector<std::shared_ptr<const sync::NativeSyncChild>> PrepareNativeSyncChildren(
+    const FunctionPtr& function, const std::vector<ForStmtPtr>& scopes);
+
+/// Explicit original-context regional request. Local static children are analyzed
+/// once independently of surrounding control, retaining their original bindings.
+std::vector<std::shared_ptr<const sync::EventfulSyncChild>> PrepareEventfulSyncChildren(
+    const FunctionPtr& function, const std::vector<ForStmtPtr>& scopes);
+
+/// Insert logical completion tokens for qualified placed Buffer demands.
+/// Strict standalone stage: unsupported exports raise without modifying input.
+/// Accepted child evidence is immutable and bound to original functions in the
+/// supplied program. It is consumed only under the explicit conservative policy.
+Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accepted_children = {},
+                std::vector<std::shared_ptr<const sync::EventfulSyncChild>> eventful_children = {});
+
+/// Verify and simplify logical synchronization (forward wait simplification and dead token elimination).
+Pass OptimizeSync();
+
+/// Lower the supported logical token subset using certified physical resources.
+/// This consumes token semantics, not a recomputed minimum-demand inventory.
+/// require_whole_module atomically qualifies every emitted local domain, including
+/// token-free/native-only plans; unsupported helper or external owners refuse.
+Pass LowerSync(bool require_whole_module = false);
+
+/// Opt-in whole-kernel physical synchronization; qualification refusals delegate to PTOAS.
+/// require_whole_module instead refuses the entire request on any unqualified domain.
+Pass RealizeSync(bool require_whole_module = false);
 
 /// Select whole kernels for the default Buffer rollout before storage legalization.
 Pass SelectBufferIRFunctions();

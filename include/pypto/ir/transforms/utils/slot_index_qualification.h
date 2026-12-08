@@ -15,8 +15,10 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
+#include <utility>
 
 #include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/expr.h"
@@ -32,46 +34,19 @@
 
 namespace pypto::ir {
 
-// InitMemRef derives offset = slot_index * slot_size; AllocateMemoryAddr adds
-// the allocation base. Recover only that exact representation, rejecting views
-// and extra offsets rather than silently moving a slot onto different bytes.
-inline std::optional<int64_t> FixedMultiBufferBase(const MemRefPtr& memref) {
-  if (!memref->slot_index_ || !*memref->slot_index_ || memref->size_ == 0 ||
-      memref->size_ > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return std::nullopt;
-  }
-  const auto& index = *memref->slot_index_;
-  const auto stride = static_cast<int64_t>(memref->size_);
-  if (auto constant = As<ConstInt>(index)) {
-    auto address = As<ConstInt>(memref->byte_offset_);
-    if (!address || constant->value_ < 0 || constant->value_ > std::numeric_limits<int64_t>::max() / stride) {
-      return std::nullopt;
-    }
-    const int64_t relative = constant->value_ * stride;
-    if (address->value_ < relative) return std::nullopt;
-    return address->value_ - relative;
-  }
-  auto matches_slot_offset = [&](const ExprPtr& expr) {
-    auto product = As<Mul>(expr);
-    if (!product) return false;
-    auto factor = As<ConstInt>(product->right_);
-    return factor && factor->value_ == stride && AreExprsEqual(product->left_, index);
-  };
-  if (matches_slot_offset(memref->byte_offset_)) return 0;
-  auto address = As<Add>(memref->byte_offset_);
-  if (!address) return std::nullopt;
-  auto base = As<ConstInt>(address->left_);
-  if (!base || base->value_ < 0 || !matches_slot_offset(address->right_)) return std::nullopt;
-  return base->value_;
-}
-
 // PTOAS recognizes remui(iv + nonnegative_constant, slot_count). Restrict the
 // unsigned spelling to slot metadata whose loop bounds prove that equivalence;
 // ordinary FloorMod expressions retain their existing lowering.
 class CanonicalSlotCollector : public IRVisitor {
  public:
   std::set<const Expr*> remainders;
+  // Only the destination of this qualified slot use is normalized. The original
+  // IV may also be a payload coordinate or select another slot-count family.
+  // These owned expressions keep synthetic remainder identities alive.
+  std::map<const Var*, ExprPtr> normalized_indices;
   std::set<const Var*> unsupported_bases;
+  // Original first failing assignment, retained only for admission diagnostics.
+  StmtPtr first_unsupported;
   std::set<const Var*> verified_bases;
 
   void VisitStmt_(const ForStmtPtr& op) override {
@@ -93,29 +68,30 @@ class CanonicalSlotCollector : public IRVisitor {
       const auto memref = GetDefinedMemRef(tile);
       if (memref->slot_index_.has_value()) {
         if (verified_depth_) verified_bases.insert(memref->base_.get());
-        CheckIndex(memref->base_.get(), *memref->slot_index_, memref->slot_count_);
+        if (!QualifyIndex(*memref->slot_index_, memref->slot_count_, op->var_)) {
+          unsupported_bases.insert(memref->base_.get());
+          if (!first_unsupported) {
+            first_unsupported = op;
+          }
+        }
       }
     }
     if (auto call = As<Call>(op->value_); IsOp(call, "buffer.slot") && call->args_.size() == 2) {
       const auto group = AsVarLike(call->args_[0]);
       const auto multi = As<MultiBufferType>(call->args_[0]->GetType());
       if (group && multi) {
-        CheckIndex(group.get(), call->args_[1], static_cast<uint64_t>(multi->slot_count_));
+        if (!QualifyIndex(call->args_[1], static_cast<uint64_t>(multi->slot_count_), op->var_)) {
+          unsupported_bases.insert(group.get());
+          if (!first_unsupported) {
+            first_unsupported = op;
+          }
+        }
       }
     }
     IRVisitor::VisitStmt_(op);
   }
 
  private:
-  void CheckIndex(const Var* base, ExprPtr index, uint64_t count) {
-    if (AsVarLike(index)) index = ResolveScalarAlias(index);
-    if (!IsCanonical(index, count)) {
-      unsupported_bases.insert(base);
-    } else if (As<FloorMod>(index)) {
-      remainders.insert(index.get());
-    }
-  }
-
   static bool IsIndex(const ExprPtr& expr) {
     const auto scalar = expr ? As<ScalarType>(expr->GetType()) : nullptr;
     return scalar && scalar->dtype_ == DataType::INDEX;
@@ -135,6 +111,43 @@ class CanonicalSlotCollector : public IRVisitor {
     return IsIndex(expr) ? expr : nullptr;
   }
 
+  bool QualifyIndex(const ExprPtr& original, uint64_t count, const VarPtr& result) {
+    auto index = AsVarLike(original) ? ResolveScalarAlias(original) : original;
+    if (IsCanonical(index, count)) {
+      if (As<FloorMod>(index)) remainders.insert(index.get());
+      return true;
+    }
+    const auto induction = AsVarLike(index);
+    const auto found = loops_.find(induction.get());
+    if (!IsIndex(index) || found == loops_.end() || count == 0 ||
+        count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    const auto& loop = found->second;
+    if (loop->kind_ != ForKind::Sequential || !IsIndex(loop->start_) || !IsIndex(loop->stop_) ||
+        !IsIndex(loop->step_)) {
+      return false;
+    }
+    const auto start = As<ConstInt>(loop->start_);
+    if (!As<ConstInt>(loop->stop_) && !loop->HasAttr(kSoftwarePipelineSlotsAttr)) return false;
+    const auto stop_max = analyzer_.const_int_bound(loop->stop_).max_value;
+    const auto step = As<ConstInt>(loop->step_);
+    if (!start || !step || start->value_ < 0 || start->value_ > stop_max ||
+        static_cast<uint64_t>(stop_max) > count || step->value_ <= 0) {
+      return false;
+    }
+    // Every executed IV is <= stop-1. Qualify the original post-final increment
+    // too; the new remainder must not conceal an overflowing source loop.
+    if (start->value_ < stop_max && step->value_ > std::numeric_limits<int64_t>::max() - (stop_max - 1)) {
+      return false;
+    }
+    auto divisor = std::make_shared<ConstInt>(static_cast<int64_t>(count), DataType::INDEX, original->span_);
+    auto normalized = std::make_shared<FloorMod>(induction, divisor, DataType::INDEX, original->span_);
+    const auto entry = normalized_indices.emplace(result.get(), std::move(normalized)).first;
+    remainders.insert(entry->second.get());
+    return true;
+  }
+
   bool IsCanonical(const ExprPtr& index, uint64_t count) {
     if (auto constant = As<ConstInt>(index)) {
       return constant->value_ >= 0 && static_cast<uint64_t>(constant->value_) < count;
@@ -142,23 +155,17 @@ class CanonicalSlotCollector : public IRVisitor {
     auto mod = As<FloorMod>(index);
     // An INDEX result can still hide narrowing in an operand or alias. Only
     // an entirely INDEX affine chain supports the unsigned slot proof.
-    if (!IsIndex(index)) return false;
-    ExprPtr induction = index;
+    if (!mod || !IsIndex(mod) || !IsIndex(mod->right_)) return false;
+    auto divisor = As<ConstInt>(mod->right_);
+    if (!divisor || divisor->value_ <= 0 || static_cast<uint64_t>(divisor->value_) != count) return false;
+    ExprPtr induction = ResolveScalarAlias(mod->left_);
+    if (!induction) return false;
     int64_t offset = 0;
-    if (mod) {
-      auto divisor = As<ConstInt>(mod->right_);
-      if (!divisor || !IsIndex(divisor) || divisor->value_ <= 0 ||
-          static_cast<uint64_t>(divisor->value_) != count) {
-        return false;
-      }
-      induction = ResolveScalarAlias(mod->left_);
-      if (!induction) return false;
-      if (auto add = As<Add>(induction)) {
-        auto constant = As<ConstInt>(add->right_);
-        if (!constant || !IsIndex(constant) || constant->value_ < 0) return false;
-        induction = ResolveScalarAlias(add->left_);
-        offset = constant->value_;
-      }
+    if (auto add = As<Add>(induction)) {
+      auto constant = As<ConstInt>(add->right_);
+      if (!constant || !IsIndex(constant) || constant->value_ < 0) return false;
+      induction = ResolveScalarAlias(add->left_);
+      offset = constant->value_;
     }
     auto found = loops_.find(AsVarLike(induction).get());
     if (found == loops_.end()) return false;
@@ -167,9 +174,6 @@ class CanonicalSlotCollector : public IRVisitor {
     if (!As<ConstInt>(loop->stop_) && !loop->HasAttr(kSoftwarePipelineSlotsAttr)) return false;
     auto start = As<ConstInt>(loop->start_);
     const auto stop_bound = analyzer_.const_int_bound(loop->stop_);
-    if (!mod && (stop_bound.max_value < 0 || static_cast<uint64_t>(stop_bound.max_value) > count)) {
-      return false;
-    }
     auto step = As<ConstInt>(loop->step_);
     return start && step && start->value_ >= 0 && step->value_ > 0 &&
            (offset == 0 || stop_bound.max_value <= std::numeric_limits<int64_t>::max() - offset);

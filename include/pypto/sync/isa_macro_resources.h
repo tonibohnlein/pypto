@@ -52,6 +52,10 @@ struct IsaResourceClaim {
   IsaResourceLifetime lifetime{IsaResourceLifetime::Invocation};
   std::string owner;  ///< Role identifying a shared owner; the caller supplies its actual identity.
   std::vector<IsaSyncMode> modes{IsaSyncMode::Manual, IsaSyncMode::Auto, IsaSyncMode::FlagTest};
+  /// Optional implementation-variant tag (empty = applies to all variants of the macro).
+  /// A backend variant selector may exclude a claim only when it selects an audited
+  /// mutually exclusive variant; an empty or unrecognized variant retains the claim.
+  std::string variant;
 };
 
 /// Nonempty signal rule set for one public ISA macro on one target. Missing lookup means no
@@ -60,6 +64,10 @@ struct IsaMacroResources {
   std::string name;  ///< Qualified ISA name, e.g. pto::TGATHER versus pto::comm::TGATHER.
   std::string target;
   std::vector<IsaResourceClaim> claims;
+  /// Audited variant IDs for this macro whose implementations are mutually exclusive with all
+  /// variant-tagged claims above and use no hidden signal resources. Any variant ID not listed
+  /// here and not matching a tagged claim retains all claims conservatively (fail closed).
+  std::vector<std::string> signal_free_variants;
 };
 
 }  // namespace pypto::sync

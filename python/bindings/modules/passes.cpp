@@ -13,6 +13,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/function.h>    // NOLINT(misc-include-cleaner) -- registers std::function casters
+#include <nanobind/stl/map.h>         // NOLINT(misc-include-cleaner) -- registers std::map casters
 #include <nanobind/stl/shared_ptr.h>  // NOLINT(misc-include-cleaner) -- registers shared_ptr casters
 #include <nanobind/stl/string.h>      // NOLINT(misc-include-cleaner) -- registers std::string casters
 #include <nanobind/stl/vector.h>      // NOLINT(misc-include-cleaner) -- registers std::vector casters
@@ -34,6 +35,7 @@
 #include "pypto/ir/verifier/property_verifier_registry.h"
 #include "pypto/ir/verifier/verification_error.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/retained_sync_child.h"
 
 namespace nb = nanobind;
 
@@ -188,7 +190,8 @@ void BindPass(nb::module_& m) {
       .value("RuntimeScopeLifetimeValid", IRProperty::RuntimeScopeLifetimeValid,
              "Tensor uses respect materialized runtime scope lifetimes")
       .value("BackendCapabilitiesValid", IRProperty::BackendCapabilitiesValid,
-             "IR is supported by the selected backend");
+             "IR is supported by the selected backend")
+      .value("LogicalSyncValid", IRProperty::LogicalSyncValid, "Logical completion ownership and schemas");
 
   // Bind IRPropertySet
   auto ir_property_set = nb::class_<IRPropertySet>(passes, "IRPropertySet", "A set of IR properties");
@@ -412,7 +415,8 @@ void BindPass(nb::module_& m) {
                           "verification and the diagnostic channel (warnings + performance\n"
                           "hints) for PassPipeline.")
       .def(nb::init<std::vector<PassInstrumentPtr>, VerificationLevel, DiagnosticPhase, DiagnosticCheckSet,
-                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, AutoSyncStrategy>(),
+                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, AutoSyncStrategy, bool, bool,
+                    std::string, bool>(),
            nb::arg("instruments"), nb::arg("verification_level") = VerificationLevel::Basic,
            nb::arg("diagnostic_phase") = DiagnosticPhase::PrePipeline,
            nb::arg("disabled_diagnostics") = DiagnosticCheckSet{DiagnosticCheck::UnusedControlFlowResult},
@@ -420,6 +424,8 @@ void BindPass(nb::module_& m) {
            nb::arg("enable_pypto_l0c_double_buffer") = false, nb::arg("runtime") = kDefaultRuntimeKind,
            nb::arg("enable_buffer_ir") = true, nb::arg("enable_software_pipeline") = false,
            nb::arg("report_hardware_loops") = false, nb::arg("sync_strategy") = AutoSyncStrategy::Event,
+           nb::arg("enable_pypto_autosync") = false, nb::arg("autosync_disjoint_gm") = false,
+           nb::arg("autosync_policy") = "exact", nb::arg("enable_scalar_gm_dma") = false,
            "Create a PassContext with instruments, verification level, diagnostic phase gate, "
            "optional disabled diagnostic checks, memory planner selection, the stored legacy "
            "L0C double-buffer compatibility flag, the target Simpler runtime ABI, and default-on "
@@ -449,6 +455,14 @@ void BindPass(nb::module_& m) {
       .def("try_get_backend", &PassContext::TryGetBackend, nb::rv_policy::reference,
            "Get the configured backend, or None if no target has been selected")
       .def("get_sync_strategy", &PassContext::GetSyncStrategy, "Get the PTOAS synchronization policy")
+      .def("get_enable_pypto_autosync", &PassContext::GetEnablePyptoAutoSync,
+           "Whether to try PyPTO synchronization before PTOAS")
+      .def("get_autosync_disjoint_gm", &PassContext::GetAutoSyncDisjointGM,
+           "Get explicit disjoint GM contract")
+      .def("get_enable_scalar_gm_dma", &PassContext::GetEnableScalarGMDMA,
+           "Get the explicit scalar GM DMA implementation choice")
+      .def("get_autosync_policy", &PassContext::GetAutoSyncPolicy,
+           "Get the explicit exact or conservative_prefix logical producer policy")
       .def("get_memory_planner", &PassContext::GetMemoryPlanner,
            "Get the memory planner selection for this context")
       .def("get_enable_pypto_l0c_double_buffer", &PassContext::GetEnablePyptoL0cDoubleBuffer,
@@ -568,7 +582,9 @@ void BindPass(nb::module_& m) {
       .value("TENSOR_LAYOUT_MISMATCH", typecheck::ErrorType::TENSOR_LAYOUT_MISMATCH,
              "Call argument layout differs from the callee parameter's")
       .value("ASYNC_HANDLE_MISMATCH", typecheck::ErrorType::ASYNC_HANDLE_MISMATCH,
-             "A communication event or session has the wrong producer");
+             "A communication event or session has the wrong producer")
+      .value("SYNC_TOKEN_SOURCE_MISMATCH", typecheck::ErrorType::SYNC_TOKEN_SOURCE_MISMATCH,
+             "Completion token source pipeline differs");
 
   // Bind NestedCallErrorType enum
   nb::enum_<nested_call::ErrorType>(passes, "NestedCallErrorType", "Nested call verification error types")
@@ -785,6 +801,33 @@ void BindPass(nb::module_& m) {
              "the caller's actual extent at every call/submit site.");
   passes.def("select_buffer_ir_functions", &pass::SelectBufferIRFunctions,
              "Select whole kernels for Buffer IR before storage legalization.");
+  nb::class_<ir::sync::NativeSyncChild>(passes, "NativeSyncChild")
+      .def_prop_ro("owner", &ir::sync::NativeSyncChild::Owner)
+      .def_prop_ro("scope", &ir::sync::NativeSyncChild::Scope);
+  passes.def("prepare_native_sync_children", &pass::PrepareNativeSyncChildren, nb::arg("function"),
+             nb::arg("scopes"),
+             "Export native-only children from one whole original placed function. Requires an active "
+             "PassContext with an explicit disjoint-GM contract; no detached analysis or partial exports.");
+  nb::class_<ir::sync::EventfulSyncChild>(passes, "EventfulSyncChild")
+      .def_prop_ro("owner", &ir::sync::EventfulSyncChild::Owner)
+      .def_prop_ro("scope", &ir::sync::EventfulSyncChild::Scope)
+      .def("describe", &ir::sync::EventfulSyncChild::Describe,
+           "Read retained construction costs; shared_index_source_nodes is shared once per batch.");
+  passes.def("prepare_eventful_sync_children", &pass::PrepareEventfulSyncChildren, nb::arg("function"),
+             nb::arg("scopes"),
+             "Prepare qualified local whole-child plans in their original lexical context.");
+  passes.def(
+      "insert_sync", &pass::InsertSync, nb::kw_only(),
+      nb::arg("accepted_children") = std::vector<std::shared_ptr<const ir::sync::NativeSyncChild>>{},
+      nb::arg("eventful_children") = std::vector<std::shared_ptr<const ir::sync::EventfulSyncChild>>{},
+      "Insert logical synchronization; accepted immutable children require conservative_prefix policy.");
+  passes.def("optimize_sync", &pass::OptimizeSync,
+             "Verify and simplify logical synchronization (forward wait simplification and dead token "
+             "elimination).");
+  passes.def("lower_sync", &pass::LowerSync, nb::kw_only(), nb::arg("require_whole_module") = false,
+             "Lower supported logical tokens using certified directional event resources.");
+  passes.def("realize_sync", &pass::RealizeSync, nb::kw_only(), nb::arg("require_whole_module") = false,
+             "Realize qualified placed demands as physical synchronization");
   passes.def("lower_tile_to_buffer", &pass::LowerTileToBuffer,
              "Replace planned device Tile storage with explicit Buffer IR.\n\n"
              "Runs last, after storage legalization, address placement and signature materialization.\n"
