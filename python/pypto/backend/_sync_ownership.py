@@ -17,6 +17,7 @@ and fresh synchronization qualification.
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, cast
 
@@ -87,8 +88,54 @@ def read_sync_ownership(pto_path: Path, source: str) -> bool:
     return validate_sync_ownership(source, cast(dict[str, Any], manifest))
 
 
+def validate_owned_target(source: str, flags: list[str]) -> None:
+    """Bind A5 ownership to the first module header and its actual CLI target."""
+    # Skip only leading comments and whitespace, never scan later functions or
+    # comments for an attribute that could mask a different module target.
+    prefix = re.sub(r"\A(?:\s|//[^\n]*(?:\n|$))*", "", source)
+    header = re.match(r"module\s+attributes\s*\{([^{}]*)\}", prefix, re.DOTALL)
+    attributes = re.sub(r"//[^\n]*|/\*.*?\*/", "", header.group(1), flags=re.DOTALL) if header else ""
+    archs = re.findall(r'\bpto\.target_arch\s*=\s*"([^"]+)"', attributes)
+    backends = re.findall(r'\bpto\.backend\s*=\s*"([^"]+)"', attributes)
+    cli_archs = [flag.split("=", 1)[1] for flag in flags if flag.startswith("--pto-arch=")]
+    cli_backends = [flag.split("=", 1)[1] for flag in flags if flag.startswith("--pto-backend=")]
+    if "a5" in archs or "a5" in cli_archs:
+        if (
+            archs != ["a5"]
+            or cli_archs != ["a5"]
+            or backends not in ([], ["emitc"])
+            or cli_backends != ["emitc"]
+        ):
+            raise ValueError("Owned A5 PTO module and compiler target must both select A5 EmitC")
+
+
+def validate_a5_owned_domains(source: str, flags: list[str], manifest: dict[str, Any]) -> None:
+    """Require the A5 pilot's one manifest domain to name its one emitted AIV."""
+    if "--pto-arch=a5" not in flags:
+        return
+    # Generated function headers occupy one line. Refuse other forms rather
+    # than inferring an inventory from partial or ambiguous textual IR.
+    uncommented = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.DOTALL)
+    headers = re.findall(r"(?m)^[ \t]*func\.func\b([^\n]*)", uncommented)
+    if len(headers) != 1:
+        raise ValueError("Owned A5 PTO requires exactly one emitted AIV function")
+    header = headers[0]
+    name = re.match(r"\s+@([\w.$-]+)\s*\(", header)
+    vector = re.search(r"\bpto\.kernel_kind\s*=\s*#pto\.kernel_kind<vector>", header)
+    domains = manifest.get("domains")
+    if (
+        not name
+        or not vector
+        or not header.rstrip().endswith("{")
+        or not isinstance(domains, list)
+        or len(domains) != 1
+        or domains[0] != {"function": name.group(1), "owned": True}
+    ):
+        raise ValueError("Owned A5 manifest must match its sole emitted AIV function")
+
+
 def owned_rebuild_flags(pto_path: Path, source: str) -> list[str] | None:
-    """Restore the bounded A2/A3 owned-unit options, or require a fresh compile.
+    """Restore the bounded owned-unit options, or require a fresh compile.
 
     A manifest is data, not a source of arbitrary subprocess arguments. Refuse
     options outside the qualified local target/placement interface rather than
@@ -101,13 +148,25 @@ def owned_rebuild_flags(pto_path: Path, source: str) -> list[str] | None:
     if not isinstance(raw_flags, list):
         raise ValueError("Owned PTO rebuild requires recorded compiler options; recompile original IR")
     flags = cast(list[object], raw_flags)
-    allowed = {"--enable-insert-sync=false", "--pto-level=level3", "--pto-arch=a2", "--pto-arch=a3"}
+    allowed = {
+        "--enable-insert-sync=false",
+        "--pto-level=level3",
+        "--pto-arch=a2",
+        "--pto-arch=a3",
+        "--pto-arch=a5",
+        "--pto-backend=emitc",
+    }
     if (
-        len(flags) != 3
+        len(flags) != (4 if "--pto-arch=a5" in flags else 3)
         or any(not isinstance(flag, str) or flag not in allowed for flag in flags)
+        or len(set(flags)) != len(flags)
         or "--enable-insert-sync=false" not in flags
         or "--pto-level=level3" not in flags
-        or sum(flag in ("--pto-arch=a2", "--pto-arch=a3") for flag in flags) != 1
+        or sum(flag in ("--pto-arch=a2", "--pto-arch=a3", "--pto-arch=a5") for flag in flags) != 1
+        or ("--pto-backend=emitc" in flags) != ("--pto-arch=a5" in flags)
     ):
         raise ValueError("Owned PTO rebuild has unsupported compiler options; recompile original IR")
-    return cast(list[str], flags)
+    validated_flags = cast(list[str], flags)
+    validate_owned_target(source, validated_flags)
+    validate_a5_owned_domains(source, validated_flags, manifest)
+    return validated_flags

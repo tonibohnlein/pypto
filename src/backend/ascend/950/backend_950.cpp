@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
@@ -33,6 +34,7 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_registry.h"
 #include "pypto/backend/common/backend_type.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/capability.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
@@ -56,6 +58,8 @@ Backend950::Backend950() : Backend(Create950SoC()) {
   RegisterExtension(&GetAscend950L0Spec());
   RegisterExtension(&GetAscend950CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend950SyncResourceCatalog());
+  RegisterExtension(&GetAscend950DmaLocalSyncExecutionContract());
+  RegisterExtension(&GetAscend950DmaBufferIrSpec());
   RegisterExtension(&GetAscend950SimtSpec());
   RegisterExtension(&GetAscend950RegSpec());
   RegisterExtension(&GetAscend950UrmaSpec());

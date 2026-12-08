@@ -776,6 +776,7 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
     }
 
     const int64_t slot_count = multi ? multi->slot_count_ : 1;
+    if (slot_count <= 0) return;
     const int64_t slot_bytes = *slot_bytes_opt;
     if (multi && slot_count > 1) {
       // A placement-only query can use the current placement policy without

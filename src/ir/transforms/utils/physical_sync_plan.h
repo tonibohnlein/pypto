@@ -64,9 +64,12 @@ class SyncPlacementPalette {
 // emit that command at its original cut without choosing a lane or a guard.
 std::optional<replay::Step> ReadPhysicalSyncStep(
     const ExprPtr& expression, FunctionType core, const backend::LocalSyncExecutionContract& execution);
-CallPtr PhysicalSyncCommandCall(const replay::Step& command, FunctionType core, const Span& span);
+CallPtr PhysicalSyncFlagCall(const replay::Step& command, FunctionType core, const Span& span);
+CallPtr PhysicalSyncCommandCall(const replay::Step& command, FunctionType core, const Span& span,
+                                const backend::LocalSyncExecutionContract& execution);
 StmtPtr MaterializeSyncPlacementScript(const std::vector<replay::Step>& commands, FunctionType core,
-                                       const Span& span);
+                                       const Span& span,
+                                       const backend::LocalSyncExecutionContract& execution);
 
 // Providers select a fixed or visit-dependent script against an original
 // statement. This common walk preserves every unedited payload and control cut.
@@ -82,8 +85,7 @@ using PhysicalSyncCutScripts = std::map<const Stmt*, std::vector<replay::Step>>;
 
 class FixedSyncCutMaterializer : public PhysicalSyncCutMaterializer {
  public:
-  FixedSyncCutMaterializer(const PhysicalSyncCutScripts& scripts, FunctionType core)
-      : scripts_(scripts), core_(core) {}
+  FixedSyncCutMaterializer(const PhysicalSyncCutScripts& scripts, const PhysicalSyncResources& resources);
 
  protected:
   StmtPtr PlacementAt(const StmtPtr& original) override;
@@ -91,6 +93,9 @@ class FixedSyncCutMaterializer : public PhysicalSyncCutMaterializer {
  private:
   const PhysicalSyncCutScripts& scripts_;
   FunctionType core_;
+
+ protected:
+  const backend::LocalSyncExecutionContract& execution_;
 };
 
 // Validate literal local flags and pipeline barriers against the owning

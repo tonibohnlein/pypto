@@ -601,3 +601,6 @@ def test_retained_rotating_window_exports_original_reader_visit(slots):
         assert len(readers) == 1
         assert readers[0]["visits_outer_first"][0][1] == visits[-1]
         assert readers[0]["byte_range"] == (128 * slot + 8, 128 * slot + 24)
+    # A single-slot witness cannot describe bytes on both sides of the cut.
+    crossing = _query(function, scope, 120, write=True, length=16)["exact"]
+    assert crossing["quality"] == "unknown"

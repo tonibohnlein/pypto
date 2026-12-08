@@ -41,6 +41,8 @@ struct AuthoredBufferCredit {
     std::string* refusal = nullptr);
 
 [[nodiscard]] const LocalSyncExecutionContract& GetAscend910LocalSyncExecutionContract();
+// Unregistered until A5 ownership admission and replay are independently qualified.
+[[nodiscard]] const LocalSyncExecutionContract& GetAscend950DmaLocalSyncExecutionContract();
 
 [[nodiscard]] sync::ResourceCatalog MakeAscendSyncResourceCatalog(std::string target,
                                                                   uint32_t buffer_credit_count);

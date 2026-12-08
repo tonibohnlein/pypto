@@ -175,7 +175,7 @@ class Nominate {
       return *imported->pipe == source && !imported->HasOpaqueProtocol();
     }
     const auto call = transform_utils::GetCallFromStmt(statement);
-    const auto barrier = RequireLocalSyncBarrier(source, core_);
+    const auto barrier = backend::RequireLocalSyncBarrierOp(target_, core_, source);
     return (call && barrier && IsOp(call, barrier)) || IsPeerWait(statement) || Metadata(statement);
   }
 

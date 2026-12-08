@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
@@ -637,6 +638,7 @@ class AssignedCommandLowering {
   AssignedCommandLowering(const AssignedRegionSchedule& schedule, size_t case_index,
                           PhysicalSyncRealization& work, const SchedulePhase* phase = nullptr)
       : input_(*schedule.cases[case_index].input),
+        execution_(backend::RequireLocalSyncExecutionContract(input_.hardware_target)),
         schedule_(schedule),
         case_(case_index),
         result_(work),
@@ -662,6 +664,7 @@ class AssignedCommandLowering {
 
  private:
   const CompactSyncInput& input_;
+  const backend::LocalSyncExecutionContract& execution_;
   const AssignedRegionSchedule& schedule_;
   size_t case_;
   PhysicalSyncRealization& result_;
@@ -872,7 +875,7 @@ class AssignedCommandLowering {
 
     ControlForest commands;
     const auto literal = [&](replay::StepKind kind, int id = 0) {
-      return PhysicalSyncCommandCall({kind, range.direction, id}, input_.owner->func_type_, span);
+      return PhysicalSyncCommandCall({kind, range.direction, id}, input_.owner->func_type_, span, execution_);
     };
     if (src == dst) {
       commands.push_back(ControlCommand(literal(replay::StepKind::Barrier), span, result_));

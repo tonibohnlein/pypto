@@ -2590,6 +2590,16 @@ class Program:
             lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
         function = lowered.get_function("kernel")
         assert function.attrs["buffer_ir_selected"]
+        if layout == "nc1hwc0":
+            function = ir.Function(
+                function.name,
+                list(zip(function.params, function.param_directions, strict=True)),
+                function.return_types,
+                function.body,
+                function.span,
+                function.func_type,
+                ir_stage=ir.FunctionIRStage.Buffer,
+            )
         namespace: dict[str, Any] = {}
         exec(torch_codegen(function, backend_type=backend.BackendType.Ascend910), namespace)  # noqa: S102
         a = (torch.arange(32 * 32).reshape(32, 32) % 7 - 3).to(dtype)

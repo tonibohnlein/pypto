@@ -114,7 +114,7 @@ std::vector<int32_t> ReaderPlacementIds(const ReaderSyncPlacement& placement);
 // Both alternatives check the rebound frame and the wait-to-next-set
 // witness in the remaining physical code before inserting literal scripts.
 FunctionPtr MaterializeReaderSyncPlacement(const FunctionPtr& physical, const ReaderSyncPlacement& placement,
-                                           PhysicalSyncRealization& receipt);
+                                           const std::string& target, PhysicalSyncRealization& receipt);
 
 }  // namespace pypto::ir::sync
 

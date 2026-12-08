@@ -16,6 +16,7 @@ with a non-None sentinel so the availability guard passes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -140,6 +141,38 @@ def test_owned_rebuild_validates_before_timestamp_shortcut(
         rebuild_kernel_cpp_from_pto(work_dir)
 
 
+@pytest.mark.parametrize("digest_present", [True, False])
+def test_owned_output_checked_before_first_replay(tmp_path: Path, monkeypatch, digest_present: bool) -> None:
+    work_dir = _setup_build_output(tmp_path, {"foo": [("aiv", "foo")]})
+    pto = work_dir / "ptoas/foo.pto"
+    source = OWNED_PTO_MARKER + "module {}\n"
+    pto.write_text(source)
+    manifest = make_sync_ownership(source, [("foo", True)], [])
+    flags = ["--enable-insert-sync=false", "--pto-level=level3", "--pto-arch=a2"]
+    manifest["compile_flags"] = flags
+    pto.with_suffix(".sync.json").write_text(json.dumps(manifest))
+    receipt = {
+        "requested_flags": flags,
+        "source_sha256": manifest["source_sha256"],
+        "domains": [{"function": "foo", "owner": "pypto"}],
+        "ownership_inventory": manifest["domains"],
+        "helper_inventory": manifest["helpers"],
+    }
+    if digest_present:
+        receipt["output_sha256"] = hashlib.sha256(b"// original output\n").hexdigest()
+    pto.with_suffix(".receipt.json").write_text(json.dumps(receipt))
+    output = pto.with_suffix(".cpp")
+    output.write_bytes(b"// original output\n")
+    if digest_present:
+        assert not pto_rebuild._receipt_changed(pto, source, flags)
+        output.write_bytes(b"// unexpected output\n")
+    later = time.time() + 30
+    os.utime(output, (later, later))
+    monkeypatch.setattr(pto_rebuild, "_ptoas_binary", lambda: "/fake/ptoas")
+    monkeypatch.setattr(pto_rebuild, "_run_ptoas", _fake_run_ptoas_for_funcs(["foo"]))
+    assert rebuild_kernel_cpp_from_pto(work_dir) == ["kernels/aiv/foo.cpp"]
+
+
 def test_owned_sidecar_change_invalidates_output(tmp_path: Path, monkeypatch) -> None:
     work_dir = _setup_build_output(tmp_path, {"foo": [("aiv", "foo")]})
     pto = work_dir / "ptoas/foo.pto"
@@ -177,6 +210,35 @@ def test_owned_target_change_is_rejected_against_compiler_receipt(tmp_path: Path
         rebuild_kernel_cpp_from_pto(work_dir)
 
 
+@pytest.mark.parametrize("damage", ["target", "inventory", "removed_ownership"])
+def test_direct_owned_replay_checks_receipt_before_invocation(tmp_path: Path, monkeypatch, damage: str) -> None:
+    pto = tmp_path / "foo.pto"
+    source = OWNED_PTO_MARKER + "module {}\n"
+    pto.write_text(source)
+    manifest = make_sync_ownership(source, [("foo", True)], [])
+    flags = ["--enable-insert-sync=false", "--pto-level=level3", "--pto-arch=a2"]
+    manifest["compile_flags"] = flags.copy()
+    receipt = {
+        "requested_flags": flags.copy(),
+        "source_sha256": manifest["source_sha256"],
+        "ownership_inventory": manifest["domains"],
+        "helper_inventory": [],
+        "domains": [{"function": "foo", "owner": "pypto"}],
+    }
+    if damage == "target":
+        manifest["compile_flags"][-1] = "--pto-arch=a3"
+    elif damage == "inventory":
+        receipt["domains"][0]["owner"] = "ptoas"
+    else:
+        pto.write_text("module {}\n")
+    if damage != "removed_ownership":
+        pto.with_suffix(".sync.json").write_text(json.dumps(manifest))
+    pto.with_suffix(".receipt.json").write_text(json.dumps(receipt))
+    monkeypatch.setattr(pto_rebuild, "_check_ptoas_version", lambda *_: pytest.fail("must reject first"))
+    with pytest.raises(ValueError, match="compiler receipt|ownership manifest"):
+        pto_rebuild._run_ptoas("/fake/ptoas", pto, tmp_path / "foo.cpp")
+
+
 def test_owned_receipt_rejects_removed_marker_and_manifest(tmp_path: Path, monkeypatch) -> None:
     work_dir = _setup_build_output(tmp_path, {"foo": [("aiv", "foo")]})
     pto = work_dir / "ptoas/foo.pto"
@@ -199,7 +261,7 @@ def test_owned_receipt_rejects_removed_marker_and_manifest(tmp_path: Path, monke
         rebuild_kernel_cpp_from_pto(work_dir)
 
 
-@pytest.mark.parametrize("damage", ["source", "missing_sidecar", "altered_owner"])
+@pytest.mark.parametrize("damage", ["source", "missing_sidecar", "altered_owner", "receipt_owner", "output"])
 def test_delegated_receipt_checks_before_fresh_output(tmp_path: Path, monkeypatch, damage: str) -> None:
     work_dir = _setup_build_output(tmp_path, {"foo": [("aiv", "foo")]})
     pto = work_dir / "ptoas/foo.pto"
@@ -213,7 +275,8 @@ def test_delegated_receipt_checks_before_fresh_output(tmp_path: Path, monkeypatc
             {
                 "source_sha256": manifest["source_sha256"],
                 "requested_flags": flags,
-                "domains": [{"function": "foo", "owner": "ptoas"}],
+                "output_sha256": hashlib.sha256(b"// original output\n").hexdigest(),
+                "domains": [{"function": "foo", "owner": "pypto" if damage == "receipt_owner" else "ptoas"}],
                 "ownership_inventory": manifest["domains"],
                 "helper_inventory": [],
                 "selected_routes": manifest["selected_routes"],
@@ -227,12 +290,12 @@ def test_delegated_receipt_checks_before_fresh_output(tmp_path: Path, monkeypatc
     if damage != "missing_sidecar":
         pto.with_suffix(".sync.json").write_text(json.dumps(manifest))
     output = pto.with_suffix(".cpp")
-    output.write_text("// fresh timestamp\n")
+    output.write_text("// tampered\n" if damage == "output" else "// original output\n")
     later = time.time() + 30
     os.utime(output, (later, later))
     monkeypatch.setattr(pto_rebuild, "_ptoas_binary", lambda: "/fake/ptoas")
     monkeypatch.setattr(pto_rebuild, "_run_ptoas", _fake_run_ptoas_for_funcs(["foo"]))
-    if damage == "source":
+    if damage in {"source", "output"}:
         assert rebuild_kernel_cpp_from_pto(work_dir) == ["kernels/aiv/foo.cpp"]
     else:
         with pytest.raises(ValueError, match="ownership|Ownership"):

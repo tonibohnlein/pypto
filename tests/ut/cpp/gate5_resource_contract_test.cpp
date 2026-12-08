@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/910/backend_910.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -325,7 +326,8 @@ void TestMaterializedBackedgeNeedsCausalConsumption() {
   const SyncDirection ack{PipeType::MTE3, PipeType::V};
   const auto accepts = [&](const std::vector<replay::Step>& commands,
                            const SyncNativeReservations& reservations = {}) {
-    const auto body = MaterializeSyncPlacementScript(commands, FunctionType::AIV, kSpan);
+    const auto body = MaterializeSyncPlacementScript(
+        commands, FunctionType::AIV, kSpan, pypto::backend::RequireLocalSyncExecutionContract("a2a3"));
     const auto loop = MakeFor("outer", Idx(0), Idx(3), Idx(1), {body});
     const auto owner = MakeAivFunc("backedge", {}, {loop}, {});
     return SyncResourceContract::VerifyPlacement(owner, owner, {"a2a3", FunctionType::AIV, reservations},

@@ -59,11 +59,13 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/backend/common/blocked_store_support.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
 
 namespace {
@@ -235,7 +237,7 @@ void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910)
   const auto* reg = backend.GetExtension<b::AscendRegSpec>();
   const auto* urma = backend.GetExtension<b::AscendUrmaSpec>();
   const auto* mx = backend.GetExtension<b::AscendMxSpec>();
-  assert((buffer != nullptr) == is_910);
+  assert(buffer == (is_910 ? &b::GetAscend910BufferIrSpec() : &b::GetAscend950DmaBufferIrSpec()));
   assert((pipeline != nullptr) == is_910);
   assert((simt != nullptr) == !is_910);
   assert((reg != nullptr) == !is_910);
@@ -483,8 +485,7 @@ void TestLocalSyncExecutionContract() {
 
   assert(a5.GetExtension<pypto::sync::ResourceCatalog>());
   assert(!b::HasA2A3LocalSyncRecipes(&a5));
-  assert(ExpectValueError([&] { b::RequireLocalSyncExecutionContract(a5); }).find("'a5'") !=
-         std::string::npos);
+  assert(&b::RequireLocalSyncExecutionContract(a5) == &b::GetAscend950DmaLocalSyncExecutionContract());
 
   // A compatible bank inventory and even the same wire identity cannot
   // supply the selected backend's execution guarantees or native effects.
@@ -508,6 +509,106 @@ void TestLocalSyncExecutionContract() {
   const auto other_barrier = Call("system.bar_m", {}, {{"core_type", std::string("aiv")}},
                                   std::make_shared<ir::VoidType>());
   assert(pypto::ir::sync::ReadPhysicalSyncStep(other_barrier, FunctionType::AIV, alternate));
+  const auto command = *pypto::ir::sync::ReadPhysicalSyncStep(other_barrier, FunctionType::AIV, alternate);
+  const auto emitted =
+      pypto::ir::sync::PhysicalSyncCommandCall(command, FunctionType::AIV, ir::Span::unknown(), alternate);
+  assert(ir::IsOp(emitted, "system.bar_m"));
+  assert(pypto::ir::sync::ReadPhysicalSyncStep(emitted, FunctionType::AIV, alternate));
+}
+
+void TestBlockedStoreAdmission() {
+  const auto& backend = b::Backend910::Instance();
+  ir::BlockedStoreDescriptor store{};
+  store.layout = ir::BlockedStoreLayout::NC1HWC0;
+  store.source_rows = store.source_columns = 32;
+  auto accepts = [&](ir::FunctionType core) {
+    return b::SupportsBlockedAccStore(&backend, core, store, DataType::INT32, DataType::FP16, true);
+  };
+  assert(accepts(ir::FunctionType::AIC));
+  assert(!accepts(ir::FunctionType::AIV));
+  store.source_rows = backend.GetMemSize(ir::MemorySpace::Acc) / (32 * sizeof(int32_t)) + 1;
+  assert(!accepts(ir::FunctionType::AIC));
+}
+
+void TestA5DmaContract() {
+  using ir::FunctionType;
+  using ir::MemorySpace;
+  using ir::PipeType;
+  const auto& contract = b::GetAscend950DmaLocalSyncExecutionContract();
+  assert(!contract.scalar_prefix_serialized);
+  assert(contract.native_recipes == b::LocalSyncNativeRecipes::Ascend950Dma);
+  assert(contract.is_local_pipe(FunctionType::AIV, PipeType::MTE2));
+  assert(contract.is_local_pipe(FunctionType::AIV, PipeType::MTE3));
+  assert(!contract.is_local_pipe(FunctionType::AIV, PipeType::V));
+  assert(!contract.is_local_pipe(FunctionType::AIC, PipeType::MTE2));
+  assert(std::string(contract.local_barrier_op(FunctionType::AIV, PipeType::MTE3)) == "system.bar_mte3");
+  TestBackend target;
+  target.RegisterExtension(&contract);
+  const auto span = ir::Span::unknown();
+  auto scalar = [&](int64_t n) -> ir::ExprPtr {
+    return std::make_shared<ir::ConstInt>(n, DataType::INDEX, span);
+  };
+  auto tuple = [&](int64_t a, int64_t c) -> ir::ExprPtr {
+    return std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{scalar(a), scalar(c)}, span);
+  };
+  const auto tensor_type =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 32}, DataType::FP32, std::nullopt);
+  const auto buffer_type =
+      std::make_shared<ir::BufferType>(std::vector<int64_t>{32, 32}, DataType::FP32, MemorySpace::Vec);
+  const auto tensor = std::make_shared<ir::Var>("gm", tensor_type, span);
+  const auto buffer = std::make_shared<ir::Var>("ub", buffer_type, span);
+  const auto offsets = tuple(0, 0);
+  const auto extents = tuple(32, 32);
+  const auto load = Call("buffer.load", {tensor, offsets, extents, buffer}, {}, ir::GetVoidType());
+  const auto store = Call("buffer.store", {buffer, offsets, extents, tensor}, {}, ir::GetVoidType());
+  for (const auto& op : {load, store}) {
+    const auto impl = b::SelectBufferSyncImplementation(op, FunctionType::AIV, target);
+    assert(impl.SignalFreeCertified());
+    assert(impl.Pipe() == (op == load ? PipeType::MTE2 : PipeType::MTE3));
+    assert(impl.ResolveClaims().kind == b::IsaClaimResolutionKind::SignalFree);
+    assert(ExpectValueError([&] {
+             b::SelectBufferSyncImplementation(op, FunctionType::AIC, target);
+           }).find("A5 synchronization") != std::string::npos);
+  }
+  const auto partial = Call("buffer.load", {tensor, offsets, tuple(16, 32), buffer}, {}, ir::GetVoidType());
+  assert(!b::SelectBufferNativeVariant(partial, FunctionType::AIV, target).sync_qualified);
+  const auto out_of_bounds =
+      Call("buffer.load", {tensor, tuple(1, 0), extents, buffer}, {}, ir::GetVoidType());
+  assert(!b::SelectBufferNativeVariant(out_of_bounds, FunctionType::AIV, target).sync_qualified);
+  const auto huge_type = std::make_shared<ir::TensorType>(std::vector<int64_t>{32, int64_t{1} << 32},
+                                                          DataType::FP32, std::nullopt);
+  const auto huge = std::make_shared<ir::Var>("huge", huge_type, span);
+  const auto huge_pitch = Call("buffer.load", {huge, offsets, extents, buffer}, {}, ir::GetVoidType());
+  assert(!b::SelectBufferNativeVariant(huge_pitch, FunctionType::AIV, target).sync_qualified);
+  const auto odd_pitch_type =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 33}, DataType::FP32, std::nullopt);
+  const auto odd_pitch = std::make_shared<ir::Var>("odd_pitch", odd_pitch_type, span);
+  const auto odd = Call("buffer.load", {odd_pitch, offsets, extents, buffer}, {}, ir::GetVoidType());
+  assert(!b::SelectBufferNativeVariant(odd, FunctionType::AIV, target).sync_qualified);
+  const auto wider_type =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 40}, DataType::FP32, std::nullopt);
+  const auto wider = std::make_shared<ir::Var>("wider", wider_type, span);
+  const auto adjacent = Call("buffer.load", {wider, tuple(0, 1), extents, buffer}, {}, ir::GetVoidType());
+  assert(!b::SelectBufferNativeVariant(adjacent, FunctionType::AIV, target).sync_qualified);
+  const auto aligned = Call("buffer.load", {wider, tuple(0, 8), extents, buffer}, {}, ir::GetVoidType());
+  assert(b::SelectBufferNativeVariant(aligned, FunctionType::AIV, target).sync_qualified);
+  const auto odd_store = Call("buffer.store", {buffer, offsets, extents, odd_pitch}, {}, ir::GetVoidType());
+  const auto adjacent_store =
+      Call("buffer.store", {buffer, tuple(0, 1), extents, wider}, {}, ir::GetVoidType());
+  const auto aligned_store =
+      Call("buffer.store", {buffer, tuple(0, 8), extents, wider}, {}, ir::GetVoidType());
+  assert(!b::SelectBufferNativeVariant(odd_store, FunctionType::AIV, target).sync_qualified);
+  assert(!b::SelectBufferNativeVariant(adjacent_store, FunctionType::AIV, target).sync_qualified);
+  assert(b::SelectBufferNativeVariant(aligned_store, FunctionType::AIV, target).sync_qualified);
+  const auto arithmetic = Call("buffer.add", {buffer, buffer, buffer}, {}, ir::GetVoidType());
+  assert(!b::SelectBufferNativeVariant(arithmetic, FunctionType::AIV, target).sync_qualified);
+  const auto empty = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{}, span);
+  const auto alloc = Call("buffer.alloc", {empty, scalar(0)}, {}, buffer_type);
+  assert(b::QualifyBufferSyncNonPayload(alloc, target).has_value());
+  const auto overflowing_alloc = Call("buffer.alloc", {empty, scalar(65536)}, {}, buffer_type);
+  assert(ExpectValueError([&] {
+           b::QualifyBufferSyncNonPayload(overflowing_alloc, target);
+         }).find("placed full-valid") != std::string::npos);
 }
 
 void TestSelectedRowBroadcastScratch() {
@@ -637,6 +738,8 @@ int main() {
     TestBuiltInBackends();
     TestExtensionRegistration();
     TestLocalSyncExecutionContract();
+    TestBlockedStoreAdmission();
+    TestA5DmaContract();
     TestSelectedRowBroadcastScratch();
     TestAuthoredBufferCredits();
     using pypto::backend::Backend910;

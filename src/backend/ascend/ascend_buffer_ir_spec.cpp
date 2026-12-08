@@ -22,4 +22,9 @@ const AscendBufferIrSpec& GetAscend910BufferIrSpec() {
   return spec;
 }
 
+const AscendBufferIrSpec& GetAscend950DmaBufferIrSpec() {
+  static const AscendBufferIrSpec spec{/*supports_selection=*/true};
+  return spec;
+}
+
 }  // namespace pypto::backend

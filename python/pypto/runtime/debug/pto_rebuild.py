@@ -37,12 +37,12 @@ import subprocess
 from pathlib import Path
 
 from pypto._environment import env_flag_disabled
-from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
+from pypto.backend._ptoas_buffer_sync import literal_event_flag_functions, resolve_buffer_id_flags
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER, get_ptoas_timeout
 from pypto.backend._ptoas_locate import check_ptoas_version as _check_ptoas_version
 from pypto.backend._ptoas_locate import find_ptoas_binary as _ptoas_binary
 from pypto.backend._ptoas_preprocess import preprocess_ptoas_output as _preprocess_ptoas_body
-from pypto.backend._ptoas_receipt import compiler_evidence
+from pypto.backend._ptoas_receipt import compiler_evidence, domain_owner
 from pypto.backend._sync_ownership import owned_rebuild_flags, source_sha256
 from pypto.backend._sync_strategy import read_sync_metadata
 
@@ -95,12 +95,14 @@ def _ptoas_flags(pto_content: str) -> list[str]:
 
 def _run_ptoas(ptoas_bin: str, pto_path: Path, out_cpp: Path) -> None:
     """Invoke the ``ptoas`` binary on *pto_path*, writing to *out_cpp*."""
-    version = _check_ptoas_version(ptoas_bin)
-    timeout = get_ptoas_timeout()
     pto_content = pto_path.read_text(encoding="utf-8")
     flags = owned_rebuild_flags(pto_path, pto_content)
+    _validate_owned_receipt(pto_path, flags)
+    _receipt_changed(pto_path, pto_content, flags)
     if flags is None:
         flags = read_sync_metadata(pto_path, _ptoas_flags(pto_content))
+    version = _check_ptoas_version(ptoas_bin)
+    timeout = get_ptoas_timeout()
     requested_flags = flags
     evidence: dict = {}
     flags = resolve_buffer_id_flags(ptoas_bin, pto_path, flags, evidence)
@@ -160,63 +162,104 @@ def _validate_owned_receipt(pto_path: Path, flags: list[str] | None) -> None:
         raise ValueError(f"Ownership differs from compiler receipt {receipt_path}; recompile original IR")
 
 
-def _delegated_receipt_changed(pto_path: Path, source: str, flags: list[str] | None) -> bool:
-    """Validate the last build receipt and detect edited delegated input."""
+def _validate_delegated_domains(pto_path: Path, source: str, receipt: dict) -> None:
     receipt_path = pto_path.with_suffix(".receipt.json")
-    if flags is not None or not receipt_path.is_file():
+    domains = receipt["domains"]
+    requested = receipt["requested_flags"]
+    sidecar = pto_path.with_suffix(".sync.json")
+    if not sidecar.is_file():
+        raise ValueError(f"Missing synchronization ownership manifest {sidecar}; recompile original IR")
+    manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid synchronization ownership manifest {sidecar}")
+    manifest_domains = manifest.get("domains")
+    helpers = manifest.get("helpers")
+    if not isinstance(manifest_domains, list) or not isinstance(helpers, list):
+        raise ValueError(f"Invalid synchronization ownership inventory {sidecar}")
+    literal = receipt.get("literal_event_functions")
+    if source_sha256(source) == receipt.get("source_sha256"):
+        literal = literal_event_flag_functions(source)
+    elif literal is None:
+        # Older receipts kept this evidence in the per-function proof.
+        literal = {
+            row["function"]
+            for row in domains
+            if isinstance(row, dict) and row.get("proof") == "qualified IR route and emitted literal SET/WAIT"
+        }
+    routes = manifest.get("selected_routes", {})
+    manual = receipt.get("manual_tokens", {})
+    if (
+        not isinstance(routes, dict)
+        or not isinstance(manual, dict)
+        or not isinstance(literal, (set, list))
+        or not all(isinstance(row, dict) and isinstance(row.get("function"), str) for row in manifest_domains)
+    ):
+        raise ValueError(f"Invalid ownership evidence in {receipt_path}")
+    expected = []
+    for row in manifest_domains:
+        name = row["function"]
+        owner, _ = domain_owner(
+            False, bool(manual.get(name)), routes.get(name, "unqualified"), name in literal, requested
+        )
+        expected.append((name, owner))
+    expected.extend((name, "unknown") for name in helpers)
+    actual = [(row.get("function"), row.get("owner")) if isinstance(row, dict) else None for row in domains]
+    if (
+        manifest.get("owned") is not False
+        or manifest.get("source_sha256") != receipt.get("source_sha256")
+        or manifest_domains != receipt.get("ownership_inventory")
+        or helpers != receipt.get("helper_inventory")
+        or manifest.get("selected_routes", {}) != receipt.get("selected_routes", {})
+        or expected != actual
+    ):
+        raise ValueError(f"Ownership differs from compiler receipt {receipt_path}; recompile original IR")
+
+
+def _receipt_changed(pto_path: Path, source: str, flags: list[str] | None) -> bool:
+    """Verify ownership before trusting either an original or a replayed output."""
+    receipt_path = pto_path.with_suffix(".receipt.json")
+    if not receipt_path.is_file():
         return False
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     if not isinstance(receipt, dict) or not isinstance(receipt.get("domains"), list):
         raise ValueError(f"Invalid compiler receipt {receipt_path}")
     domains = receipt["domains"]
-    if domains:
-        sidecar = pto_path.with_suffix(".sync.json")
-        if not sidecar.is_file():
-            raise ValueError(f"Missing synchronization ownership manifest {sidecar}; recompile original IR")
-        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict):
-            raise ValueError(f"Invalid synchronization ownership manifest {sidecar}")
-        manifest_domains = manifest.get("domains")
-        helpers = manifest.get("helpers")
-        if not isinstance(manifest_domains, list) or not isinstance(helpers, list):
-            raise ValueError(f"Invalid synchronization ownership inventory {sidecar}")
-        expected = [
-            row.get("function") if isinstance(row, dict) else None for row in manifest_domains
-        ] + helpers
-        actual = [row.get("function") if isinstance(row, dict) else None for row in domains]
-        if (
-            manifest.get("owned") is not False
-            or manifest.get("source_sha256") != receipt.get("source_sha256")
-            or manifest_domains != receipt.get("ownership_inventory")
-            or helpers != receipt.get("helper_inventory")
-            or manifest.get("selected_routes", {}) != receipt.get("selected_routes", {})
-            or expected != actual
-        ):
-            raise ValueError(f"Ownership differs from compiler receipt {receipt_path}; recompile original IR")
-    metadata = pto_path.with_suffix(".json")
-    if not metadata.is_file():
-        raise ValueError(f"Missing compiler metadata {metadata}; recompile original IR")
     requested = receipt.get("requested_flags")
     if not isinstance(requested, list):
         raise ValueError(f"Invalid compiler receipt {receipt_path}: missing requested flags")
+    current_digest = source_sha256(source)
+    if flags is None and (domains or "ownership_inventory" in receipt):
+        _validate_delegated_domains(pto_path, source, receipt)
     semantic = [
         flag for flag in requested if not isinstance(flag, str) or not flag.startswith("--mlir-print-ir-")
     ]
-    current_flags = read_sync_metadata(pto_path, _ptoas_flags(source))
-    current_digest = source_sha256(source)
+    if flags is None:
+        if "--enable-insert-sync=false" in requested:
+            raise ValueError(
+                f"Owned compiler receipt {receipt_path} requires original ownership; recompile original IR"
+            )
+        if not pto_path.with_suffix(".json").is_file():
+            raise ValueError(
+                f"Missing compiler metadata {pto_path.with_suffix('.json')}; recompile original IR"
+            )
+        current_flags = read_sync_metadata(pto_path, _ptoas_flags(source))
+    else:
+        current_flags = flags
     replay_path = pto_path.with_suffix(".replay.json")
+    evidence = receipt
+    expected_flags = semantic
     if replay_path.is_file():
-        replay = json.loads(replay_path.read_text(encoding="utf-8"))
-        if isinstance(replay, dict) and replay.get("source_sha256") == current_digest:
-            output = pto_path.with_suffix(".cpp")
-            if (
-                replay.get("requested_flags") == current_flags
-                and output.is_file()
-                and replay.get("output_sha256") == hashlib.sha256(output.read_bytes()).hexdigest()
-            ):
-                return False
-        return True
-    return current_digest != receipt.get("source_sha256") or current_flags != semantic
+        evidence = json.loads(replay_path.read_text(encoding="utf-8"))
+        if not isinstance(evidence, dict):
+            raise ValueError(f"Invalid replay receipt {replay_path}")
+        expected_flags = evidence.get("requested_flags")
+    output = pto_path.with_suffix(".cpp")
+    return (
+        evidence.get("source_sha256") != current_digest
+        or expected_flags != current_flags
+        or not output.is_file()
+        or evidence.get("output_sha256") != hashlib.sha256(output.read_bytes()).hexdigest()
+    )
 
 
 def _extract_func_names(ptoas_cpp: str) -> list[str]:
@@ -289,7 +332,7 @@ def _rebuild_one_dir(scan_dir: Path, rel_root: Path, ptoas_bin: str) -> list[str
         # turn an owned unit into an unchecked timestamp cache hit.
         owned_flags = owned_rebuild_flags(pto_path, pto_content)
         _validate_owned_receipt(pto_path, owned_flags)
-        receipt_changed = _delegated_receipt_changed(pto_path, pto_content, owned_flags)
+        receipt_changed = _receipt_changed(pto_path, pto_content, owned_flags)
         ownership_path = pto_path.with_suffix(".sync.json")
         if ownership_path.exists():
             source_mtime = max(source_mtime, ownership_path.stat().st_mtime)

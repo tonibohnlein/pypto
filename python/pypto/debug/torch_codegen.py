@@ -2220,7 +2220,9 @@ class TorchCodegen(_ir.IRVisitor):
         self._function_type = func.func_type
         allocations = _BufferAllocationSizes()
         allocations.visit_stmt(func.body)
-        allow_blocked_store = bool(func.attrs.get("buffer_ir_selected", False))
+        allow_blocked_store = func.ir_stage == _ir.FunctionIRStage.Buffer or bool(
+            func.attrs.get("buffer_ir_selected", False)
+        )
         for param in func.params:
             is_store_destination = any(param.same_as(dst) for dst in allocations.blocked_store_destinations)
             _validate_reference_type(param.type, allow_blocked_store and is_store_destination)

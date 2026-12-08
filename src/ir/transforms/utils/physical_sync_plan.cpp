@@ -163,14 +163,22 @@ std::optional<replay::Step> ReadPhysicalSyncStep(const ExprPtr& expression, Func
   return std::nullopt;
 }
 
-CallPtr PhysicalSyncCommandCall(const replay::Step& command, FunctionType core, const Span& span) {
+CallPtr PhysicalSyncCommandCall(const replay::Step& command, FunctionType core, const Span& span,
+                                const backend::LocalSyncExecutionContract& execution) {
+  if (command.kind != replay::StepKind::Barrier) return PhysicalSyncFlagCall(command, core, span);
+  const auto pipe = command.direction.first;
+  CHECK(pipe == command.direction.second && execution.is_local_pipe && execution.is_local_pipe(core, pipe) &&
+        execution.local_barrier_op)
+      << "Physical barrier requires a qualified local pipe";
+  const auto operation = execution.local_barrier_op(core, pipe);
+  CHECK(operation) << "Physical barrier requires a qualified completion operation";
+  return OpRegistry::GetInstance().Create(
+      operation, {}, {{"core_type", std::string(core == FunctionType::AIC ? "aic" : "aiv")}}, span);
+}
+
+CallPtr PhysicalSyncFlagCall(const replay::Step& command, FunctionType core, const Span& span) {
   const auto name = std::string(core == FunctionType::AIC ? "aic" : "aiv");
   auto& registry = OpRegistry::GetInstance();
-  if (command.kind == replay::StepKind::Barrier) {
-    const auto operation = RequireLocalSyncBarrier(command.direction.first, core);
-    INTERNAL_CHECK(operation) << "Physical synchronization barrier requires a non-native completion pipe";
-    return registry.Create(operation, {}, {{"core_type", name}}, span);
-  }
   INTERNAL_CHECK(command.kind == replay::StepKind::Set || command.kind == replay::StepKind::Wait)
       << "Physical synchronization script requires literal commands";
   return registry.Create(command.kind == replay::StepKind::Set ? "system.set_flag" : "system.wait_flag", {},
@@ -182,11 +190,13 @@ CallPtr PhysicalSyncCommandCall(const replay::Step& command, FunctionType core, 
 }
 
 StmtPtr MaterializeSyncPlacementScript(const std::vector<replay::Step>& commands, FunctionType core,
-                                       const Span& span) {
+                                       const Span& span,
+                                       const backend::LocalSyncExecutionContract& execution) {
   std::vector<StmtPtr> script;
   script.reserve(commands.size());
   for (const auto& command : commands) {
-    script.push_back(std::make_shared<EvalStmt>(PhysicalSyncCommandCall(command, core, span), span));
+    script.push_back(
+        std::make_shared<EvalStmt>(PhysicalSyncCommandCall(command, core, span, execution), span));
   }
   return SeqStmts::Flatten(std::move(script), span);
 }
@@ -198,10 +208,17 @@ StmtPtr PhysicalSyncCutMaterializer::VisitStmt(const StmtPtr& original) {
   return SyncStatementMutator::VisitStmt(original);
 }
 
+FixedSyncCutMaterializer::FixedSyncCutMaterializer(const PhysicalSyncCutScripts& scripts,
+                                                   const PhysicalSyncResources& resources)
+    : scripts_(scripts),
+      core_(resources.core),
+      execution_(backend::RequireLocalSyncExecutionContract(resources.target)) {}
+
 StmtPtr FixedSyncCutMaterializer::PlacementAt(const StmtPtr& original) {
   const auto cut = scripts_.find(original.get());
-  return cut == scripts_.end() ? nullptr
-                               : MaterializeSyncPlacementScript(cut->second, core_, original->span_);
+  return cut == scripts_.end()
+             ? nullptr
+             : MaterializeSyncPlacementScript(cut->second, core_, original->span_, execution_);
 }
 
 bool VerifySyncPlacementResources(const FunctionPtr& original, const FunctionPtr& candidate,

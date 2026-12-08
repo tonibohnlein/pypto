@@ -55,7 +55,7 @@ class Commands {
   std::optional<Step> Read(const CallPtr& call) const { return ReadPhysicalSyncStep(call, core_, execution_); }
 
   StmtPtr Issue(Step step, const Span& span) const {
-    return std::make_shared<EvalStmt>(PhysicalSyncCommandCall(step, core_, span), span);
+    return std::make_shared<EvalStmt>(PhysicalSyncCommandCall(step, core_, span, execution_), span);
   }
 
  private:

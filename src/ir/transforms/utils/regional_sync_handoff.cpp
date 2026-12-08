@@ -1870,7 +1870,7 @@ bool ExtendRetainedRecurringHandoff(PhysicalSyncRealization& result, const std::
       const auto& at = anchor->statement->span_;
       const Step step{publish ? StepKind::Set : StepKind::Wait, direction, bank.id};
       auto guarded = MakeResultlessIf(anchor->condition,
-                                      std::make_shared<EvalStmt>(PhysicalSyncCommandCall(step, core, at), at),
+                                      std::make_shared<EvalStmt>(PhysicalSyncFlagCall(step, core, at), at),
                                       std::nullopt, at);
       flags.push_back({std::move(*anchor), parent_active, step, std::move(guarded)});
     }

@@ -89,7 +89,7 @@ void Remember(PrefixEnds& ends, const Effect& effect) {
 void AppendSeam(std::vector<StmtPtr>& stmts, const std::vector<SyncDirection>& commands,
                 const PeerWorkSeamIds& ids, FunctionType core, const Span& span) {
   const auto append = [&](replay::StepKind kind, SyncDirection direction, int id) {
-    const auto command = PhysicalSyncCommandCall({kind, direction, id}, core, span);
+    const auto command = PhysicalSyncFlagCall({kind, direction, id}, core, span);
     stmts.push_back(std::make_shared<EvalStmt>(command, span));
   };
   for (const auto& direction : commands) {

@@ -23,6 +23,7 @@ struct AscendBufferIrSpec {
 };
 
 [[nodiscard]] const AscendBufferIrSpec& GetAscend910BufferIrSpec();
+[[nodiscard]] const AscendBufferIrSpec& GetAscend950DmaBufferIrSpec();
 
 }  // namespace pypto::backend
 

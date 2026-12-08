@@ -9,13 +9,14 @@
 
 """The NZ insert and cube read must refer to the same reserved L1 storage."""
 
+import json
 import re
 
 import pypto
 import pypto.language as pl
 import pytest
 from pypto import ir
-from pypto.backend import BackendType
+from pypto.backend import BackendType, pto_backend
 from pypto.backend.driver import PartialCodegenError
 from pypto.pypto_core import passes
 
@@ -90,6 +91,27 @@ def test_partial_insert_shares_cube_reservation(tmp_path, planner, mat_dtype):
     ]
     assert "pto.tstore" not in vec
     assert "pto.tmatmul" in cube
+
+
+def test_shared_l1_mixed_unit_keeps_both_endpoints_with_ptoas(tmp_path):
+    if pto_backend._find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not installed")
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=True):
+        ir.compile(
+            _tile_update().specialize(),
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+        )
+    (receipt_path,) = (tmp_path / "ptoas").glob("*.receipt.json")
+    receipt = json.loads(receipt_path.read_text())
+    assert {row["function"]: row["owner"] for row in receipt["domains"]} == {
+        "resident_aic": "ptoas",
+        "resident_aiv": "ptoas",
+    }
+    assert "--enable-insert-sync" in receipt["effective_flags"]
+    native = (receipt_path.parent / "resident.cpp").read_text()
+    assert "set_intra_block" in native and "wait_intra_block" in native
 
 
 @pytest.mark.parametrize("mat_dtype", [pl.BF16, pl.FP32])
