@@ -3259,7 +3259,6 @@ class TestTileAssembleCodegen:
         before_insert="",
         loop_update="",
         after_insert="",
-        loop=False,
         storage=None,
     ):
         """Explicit storage isolates instruction selection from memory planning."""
@@ -3271,8 +3270,9 @@ class TestTileAssembleCodegen:
         element_bytes = getattr(pl, dtype).get_byte()
         source_rows = 17 if source_layout == "RowPlusOne" else 16
         source_bytes = source_rows * source_cols * element_bytes
+        target_bytes = 128 * target_cols * element_bytes
         target_type = (
-            f'pl.Tile[[128, {target_cols}], pl.{dtype}, pl.MemRef("l1", 0, {128 * target_cols * element_bytes}), '
+            f'pl.Tile[[128, {target_cols}], pl.{dtype}, pl.MemRef("l1", 0, {target_bytes}), '
             f"pl.Mem.Mat, pl.TileView({layout})]"
         )
         result_type = target_type.replace('"l1"', f'"{result_base}"')
@@ -3293,7 +3293,7 @@ class TestTileAssembleCodegen:
             )
             target = result
         body = before_insert + "\n".join(writes) + "\n" + after_insert
-        if loop or loop_update:
+        if loop_update:
             body = "        for i in pl.range(2):\n" + textwrap.indent(body + loop_update, "    ")
         return pl.parse_program(
             "@pl.program\n"

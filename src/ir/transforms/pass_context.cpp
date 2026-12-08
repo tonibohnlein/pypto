@@ -309,7 +309,8 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
                          DiagnosticPhase diagnostic_phase, DiagnosticCheckSet disabled_diagnostics,
                          MemoryPlanner memory_planner, bool enable_pypto_l0c_double_buffer,
                          RuntimeKind runtime, bool enable_buffer_ir, bool enable_software_pipeline,
-                         bool report_hardware_loops, AutoSyncStrategy sync_strategy, const backend::Backend* backend)
+                         bool report_hardware_loops, AutoSyncStrategy sync_strategy,
+                         const backend::Backend* backend)
     : report_hardware_loops_(report_hardware_loops),
       instruments_(std::move(instruments)),
       verification_level_(verification_level),

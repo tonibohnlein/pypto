@@ -204,7 +204,7 @@ void TestCostModelHardwareEquations() {
   Require(nd && nz_plan && nz_plan->cycles < nd->cycles,
           "Contiguous NZ2NZ load should be cheaper than ND2NZ");
 
-  // Acc -> NZ store is supported on a2a3 FP32 16-aligned, rejected on a5.
+  // Both backends support aligned FP32 Acc-to-NZ stores within the 12-bit column field.
   auto acc_tile = MakeValue("acc", "mm", MemorySpace::Acc, false, false, {al::LayoutSpec::FractalAccNZ()});
   acc_tile.shape = {64, 64};
   acc_tile.dtype = DataType::FP32;
@@ -212,7 +212,7 @@ void TestCostModelHardwareEquations() {
   gm_out.shape = {64, 64};
   gm_out.dtype = DataType::FP32;
   Require(a2a3.SupportsAccNzStore(acc_tile, gm_out), "a2a3 must support FP32 64x64 Acc->NZ store");
-  Require(!a5.SupportsAccNzStore(acc_tile, gm_out), "a5 must reject Acc->NZ store");
+  Require(a5.SupportsAccNzStore(acc_tile, gm_out), "a5 must support FP32 64x64 Acc->NZ store");
   auto wide_destination = gm_out;
   wide_destination.shape = {16, 8192};
   auto column_tile = acc_tile;
@@ -220,7 +220,8 @@ void TestCostModelHardwareEquations() {
   Require(a2a3.SupportsAccNzStore(column_tile, wide_destination),
           "a legal full-row window can write a wider NZ destination");
   column_tile.shape.back() = 4096;
-  Require(!a2a3.SupportsAccNzStore(column_tile, wide_destination),
+  Require(!a2a3.SupportsAccNzStore(column_tile, wide_destination) &&
+              !a5.SupportsAccNzStore(column_tile, wide_destination),
           "the emitted Acc tile must fit the store instruction column field");
 
   auto edge_acc = acc_tile;

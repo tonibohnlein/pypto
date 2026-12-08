@@ -2042,10 +2042,11 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       const auto cols = shape.size() == 2 ? As<ir::ConstInt>(shape.back()) : nullptr;
       CHECK_SPAN(backend::IsValidA5NZInsertWindow(shape, source.column_block), source.span)
           << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update reaching the "
-             "insert to be a compile-time multiple of " << source.column_block
-          << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
+             "insert to be a compile-time multiple of "
+          << source.column_block << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
       CHECK_SPAN(!source.max_cols || ir::tile_view_semantics::HasZeroValidExtent(shape) ||
-                     (cols && cols->value_ <= *source.max_cols), source.span)
+                     (cols && cols->value_ <= *source.max_cols),
+                 source.span)
           << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to fit the Mat "
              "window";
     }
@@ -2999,7 +3000,7 @@ bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
 }
 
 void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
-                                               int64_t column_block, std::optional<int64_t> max_cols) {
+                                                int64_t column_block, std::optional<int64_t> max_cols) {
   fs_.nz_insert_sources.push_back({ssa_name, max_cols, column_block, span, fs_.shape_position});
 }
 

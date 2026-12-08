@@ -381,7 +381,8 @@ void BindPass(nb::module_& m) {
                           "verification and the diagnostic channel (warnings + performance\n"
                           "hints) for PassPipeline.")
       .def(nb::init<std::vector<PassInstrumentPtr>, VerificationLevel, DiagnosticPhase, DiagnosticCheckSet,
-                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, AutoSyncStrategy, const backend::Backend*>(),
+                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, AutoSyncStrategy,
+                    const backend::Backend*>(),
            nb::arg("instruments"), nb::arg("verification_level") = VerificationLevel::Basic,
            nb::arg("diagnostic_phase") = DiagnosticPhase::PrePipeline,
            nb::arg("disabled_diagnostics") = DiagnosticCheckSet{DiagnosticCheck::UnusedControlFlowResult},
@@ -389,8 +390,7 @@ void BindPass(nb::module_& m) {
            nb::arg("enable_pypto_l0c_double_buffer") = false, nb::arg("runtime") = kDefaultRuntimeKind,
            nb::arg("enable_buffer_ir") = true, nb::arg("enable_software_pipeline") = false,
            nb::arg("report_hardware_loops") = false, nb::arg("sync_strategy") = AutoSyncStrategy::Event,
-           nb::kw_only(), nb::arg("_backend").none() = nb::none(),
-           nb::keep_alive<1, 13>(),
+           nb::kw_only(), nb::arg("_backend").none() = nb::none(), nb::keep_alive<1, 13>(),
            "Create a PassContext with instruments, verification level, diagnostic phase gate, "
            "optional disabled diagnostic checks, memory planner selection, the stored legacy "
            "L0C double-buffer compatibility flag, the target Simpler runtime ABI, and default-on "

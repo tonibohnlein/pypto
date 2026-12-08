@@ -612,8 +612,7 @@ class BlockNzMutator : public IRMutator {
 /// Block one function: params, return types, body. Returns the input unchanged
 /// when the function carries no NZ tensor.
 FunctionPtr TransformFunction(const FunctionPtr& func, const scalar_offset_facts::ScalarOffsetFacts& facts,
-                              const backend::Backend* target,
-                              backend::NzMatLoadEncoding mat_load_encoding) {
+                              const backend::Backend* target, backend::NzMatLoadEncoding mat_load_encoding) {
   const bool legacy_blocked = func->GetAttr<bool>(kAttrNzTensorViewsBlocked, false);
   NzTypeRewriter types(legacy_blocked);
   bool params_changed = false;

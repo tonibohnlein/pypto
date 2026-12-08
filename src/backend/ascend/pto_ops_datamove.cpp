@@ -2146,7 +2146,8 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
           auto& codegen = AsPto(codegen_base);
           if (op->HasAttr(kVecToMatRepackAttr)) {
             auto source = As<ir::TileType>(op->args_[0]->GetType());
-            INTERNAL_CHECK_SPAN(source, op->span_) << "Internal error: Vec-to-Mat repack requires a tile source";
+            INTERNAL_CHECK_SPAN(source, op->span_)
+                << "Internal error: Vec-to-Mat repack requires a tile source";
             codegen.RequireFullHandoffSource(codegen.GetExprAsCode(op->args_[0]), *source, op->span_,
                                              /*synthesized_repack=*/true);
           }

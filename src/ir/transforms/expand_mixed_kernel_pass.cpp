@@ -129,11 +129,15 @@ class NativeVecToMatTransferValidator : public IRVisitor {
       if (source && target && source->GetMemorySpace() == MemorySpace::Vec &&
           target->GetMemorySpace() == MemorySpace::Mat) {
         const bool nz_insert = insert && cross_core_ &&
-                               cross_core_->RequiresAIVNZMatInsert(source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
-        const bool layout_handoff = layout_ && insert && backend::IsNativeVecToMatHandoff(*layout_, *source, *target);
-        CHECK_SPAN(!source->dtype_.IsPackedFp4() && (!(nz_insert || layout_handoff) || call->HasAttr(resident_mat::kReservation)),
+                               cross_core_->RequiresAIVNZMatInsert(
+                                   source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
+        const bool layout_handoff =
+            layout_ && insert && backend::IsNativeVecToMatHandoff(*layout_, *source, *target);
+        CHECK_SPAN(!source->dtype_.IsPackedFp4() &&
+                       (!(nz_insert || layout_handoff) || call->HasAttr(resident_mat::kReservation)),
                    call->span_)
-            << ((nz_insert || layout_handoff) ? "A5 " + DataTypeToString(source->dtype_) + " NZ" : "Packed FP4")
+            << ((nz_insert || layout_handoff) ? "A5 " + DataTypeToString(source->dtype_) + " NZ"
+                                              : "Packed FP4")
             << " Vec-to-Mat transfer in a generic InCore function is unsupported "
                "by mixed-core expansion; use an explicit FunctionType.AIV function to keep both tile "
                "handles on the vector core";
@@ -625,15 +629,19 @@ void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
 
     // Recurse into compound statements
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      CollectCVBoundaryMoves(for_stmt->body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout, definitions);
+      CollectCVBoundaryMoves(for_stmt->body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout,
+                             definitions);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      CollectCVBoundaryMoves(if_stmt->then_body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout, definitions);
+      CollectCVBoundaryMoves(if_stmt->then_body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout,
+                             definitions);
       const auto& else_body = if_stmt->else_body_;
       if (!else_body->IsEmpty()) {
-        CollectCVBoundaryMoves(else_body->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout, definitions);
+        CollectCVBoundaryMoves(else_body->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout,
+                               definitions);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      CollectCVBoundaryMoves(while_stmt->body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout, definitions);
+      CollectCVBoundaryMoves(while_stmt->body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout,
+                             definitions);
     }
   }
 }

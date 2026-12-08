@@ -589,7 +589,8 @@ class PTOCodegen : public CodegenBase {
     bool requires_full_width;
   };
   void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
-                                      int64_t column_block = 16, std::optional<int64_t> max_cols = std::nullopt);
+                                      int64_t column_block = 16,
+                                      std::optional<int64_t> max_cols = std::nullopt);
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);

@@ -322,7 +322,8 @@ class PassContext {
                        bool enable_pypto_l0c_double_buffer = false, RuntimeKind runtime = kDefaultRuntimeKind,
                        bool enable_buffer_ir = true, bool enable_software_pipeline = false,
                        bool report_hardware_loops = false,
-                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event, const backend::Backend* backend = nullptr);
+                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event,
+                       const backend::Backend* backend = nullptr);
 
   /**
    * @brief Push this context onto the thread-local stack

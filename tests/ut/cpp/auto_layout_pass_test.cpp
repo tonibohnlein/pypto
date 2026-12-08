@@ -54,7 +54,7 @@ void TestContextBoundLayoutBackend() {
   assert(!BackendConfig::IsConfigured());
   ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
                           ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, true, false, false,
-                          target);
+                          ir::AutoSyncStrategy::Event, target);
   const auto program =
       std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{}, "bound_target", ir::Span::unknown());
   al::LayoutWritebackBindings bindings;
@@ -1745,7 +1745,7 @@ void TestMixedVecToMatRoute(int64_t width, bool forced = true) {
 
   ir::PassContext context({}, ir::VerificationLevel::Basic, ir::DiagnosticPhase::PrePipeline, {},
                           ir::MemoryPlanner::PyPTO, false, ir::kDefaultRuntimeKind, true, false, false,
-                          backend);
+                          ir::AutoSyncStrategy::Event, backend);
   context.EnterContext();
   const auto baseline = inspect(program);
   al::LayoutCostModel model;
