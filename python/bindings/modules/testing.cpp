@@ -18,12 +18,12 @@
  */
 
 #include <nanobind/nanobind.h>
-#include <nanobind/stl/optional.h>
-#include <nanobind/stl/pair.h>
+#include <nanobind/stl/optional.h>    // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/pair.h>        // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/shared_ptr.h>  // NOLINT(misc-include-cleaner) -- registers shared_ptr casters
 #include <nanobind/stl/string.h>      // NOLINT(misc-include-cleaner) -- registers std::string casters
-#include <nanobind/stl/tuple.h>
-#include <nanobind/stl/vector.h>
+#include <nanobind/stl/tuple.h>       // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/vector.h>      // IWYU pragma: keep (nanobind type caster)
 
 #include <any>
 #include <cassert>
@@ -49,6 +49,7 @@
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
+#include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/type.h"
 
 namespace nb = nanobind;
@@ -452,6 +453,23 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
   }
   result["gm_dependencies"] = ReuseWitnesses(explanation.gm_dependencies);
   result["accumulator_handoffs"] = ReuseWitnesses(explanation.accumulator_handoffs);
+  result["index_dependency_status"] = explanation.index_dependency_status;
+  nb::list index_dependencies;
+  for (const auto& dependency : explanation.index_dependencies) {
+    nb::dict item;
+    item["writer_access"] = dependency.writer_access;
+    item["source_read_access"] = dependency.source_read_access;
+    item["consumer_interval"] = dependency.consumer_interval;
+    item["consumer_statement"] = dependency.consumer_statement;
+    item["consumer_expression"] = dependency.consumer_expression;
+    item["consumer_operand"] = 1;
+    item["cast_container_statement"] = dependency.cast_container_statement;
+    item["cast_container_expression"] = dependency.cast_container_expression;
+    item["scope"] = dependency.scope;
+    item["payload_freshness"] = dependency.payload_freshness;
+    index_dependencies.append(std::move(item));
+  }
+  result["index_dependencies"] = std::move(index_dependencies);
   result["directional_proofs"] = ReuseDirections(explanation.directional_proofs);
   return result;
 }

@@ -207,6 +207,18 @@ class DsaFrontierComparison(TypedDict):
     implementation: str
     equal: bool
 
+class DsaIndexDependency(TypedDict):
+    writer_access: int
+    source_read_access: int
+    consumer_interval: int
+    consumer_statement: int
+    consumer_expression: int
+    consumer_operand: Literal[1]
+    cast_container_statement: int | None
+    cast_container_expression: int | None
+    scope: str
+    payload_freshness: Literal["not_proved"]
+
 class DsaPairExplanation(TypedDict):
     target: str
     buffer_ir_selected: bool
@@ -226,11 +238,18 @@ class DsaPairExplanation(TypedDict):
     directional_proofs: list[DsaDirectionExplanation]
     gm_dependencies: list[DsaHandoffWitness]
     accumulator_handoffs: list[DsaHandoffWitness]
+    index_dependency_status: str
+    index_dependencies: list[DsaIndexDependency]
 
 def explain_dsa_reuse_penalties(
     function: Function, first_interval: int, second_interval: int, reference_enumeration: bool = False
 ) -> DsaPairExplanation:
     """Explain one pair of pre-allocation interval IDs without running placement.
+
+    ``index_dependencies`` reports a bounded SSA path from a tile writer through
+    a scalar ``tile.read`` and optional casts to another tile read's index.
+    Its scope is conditional on execution and does not prove payload freshness.
+    A no-match status applies only to this supported form.
 
     ``old_access`` and ``new_access`` index ``accesses``. ``legacy_directions`` shows
     the original frontier decisions. ``explicit_store_directions`` includes the added store

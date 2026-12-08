@@ -65,6 +65,7 @@
 #include "pypto/ir/type_inference.h"
 #include "reuse_access_facts.h"
 #include "reuse_guarded_transfer.h"
+#include "reuse_index_dependency.h"
 #include "reuse_issue_dependency.h"
 
 namespace pypto {
@@ -917,6 +918,13 @@ struct RecordedOperation {
   std::optional<AccumulatorMode> accumulator_mode;
 };
 
+struct IndexReadSite {
+  size_t interval;
+  CallPtr call;
+  VarPtr result;
+  AccessEndpoint endpoint;
+};
+
 struct CountedLoop {
   const ForStmt* statement;
   std::optional<uint64_t> trip_count;
@@ -1036,6 +1044,9 @@ class AccessCollector : public IRVisitor {
         track_issue_dependencies_(recorder && recorder->pair &&
                                   plan.intervals[recorder->pair->first].memory_space == MemorySpace::Acc &&
                                   plan.intervals[recorder->pair->second].memory_space == MemorySpace::Acc),
+        track_index_dependencies_(recorder && recorder->pair &&
+                                  plan.intervals[recorder->pair->first].memory_space == MemorySpace::Vec &&
+                                  plan.intervals[recorder->pair->second].memory_space == MemorySpace::Vec),
         buffer_ir_selected_(buffer_ir_selected),
         use_directional_policy_(
             !buffer_ir_selected && backend->GetExtension<backend::AscendTargetSpec>() &&
@@ -1044,7 +1055,7 @@ class AccessCollector : public IRVisitor {
         summaries_(plan.intervals.size()) {
     if (TracksDirection()) {
       for (const auto& param : params) {
-        if (track_issue_dependencies_) parameters_.insert(param.get());
+        if (track_issue_dependencies_ || track_index_dependencies_) parameters_.insert(param.get());
         const auto scalar = As<ScalarType>(param->GetType());
         if (scalar && scalar->dtype_ == DataType::BOOL) boolean_parameters_.push_back(param.get());
         if (scalar) scalar_parameters_.insert(param.get());
@@ -1086,6 +1097,19 @@ class AccessCollector : public IRVisitor {
   bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
   bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
   bool IsParameter(const Var* var) const { return parameters_.count(var) != 0; }
+  bool IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const {
+    return std::any_of(endpoint.loop_stack.begin(), endpoint.loop_stack.end(), [&](size_t id) {
+      const auto found = loops_.find(id);
+      return found != loops_.end() && found->second.statement && found->second.trip_count &&
+             found->second.statement->loop_var_.get() == var;
+    });
+  }
+  const std::vector<IndexReadSite>& IndexReadSites() const { return index_read_sites_; }
+  bool IndexReadSitesOverflow() const { return index_read_sites_.size() > kIndexReadSiteLimit; }
+  std::optional<size_t> DefinitionOrder(const Var* var) const {
+    const auto found = definition_orders_.find(var);
+    return found == definition_orders_.end() ? std::nullopt : std::optional{found->second};
+  }
   std::optional<size_t> DefinitionNode(const Var* var) const {
     const auto found = definition_nodes_.find(var);
     return found == definition_nodes_.end() ? std::nullopt : std::optional{found->second};
@@ -1112,14 +1136,16 @@ class AccessCollector : public IRVisitor {
     if (found == definition_scopes_.end()) return false;
     const auto& [branches, loops] = found->second;
     if (!branches.empty() || loops.size() > issue.loop_stack.size() ||
-        !std::equal(loops.begin(), loops.end(), issue.loop_stack.begin()))
+        !std::equal(loops.begin(), loops.end(), issue.loop_stack.begin())) {
       return true;
+    }
     for (size_t id : loops) {
       const auto loop = loops_.find(id);
       if (loop == loops_.end() || !loop->second.statement ||
           loop->second.statement->kind_ != ForKind::Sequential || !loop->second.trip_count ||
-          *loop->second.trip_count == 0)
+          *loop->second.trip_count == 0) {
         return true;
+      }
     }
     return false;
   }
@@ -1214,6 +1240,7 @@ class AccessCollector : public IRVisitor {
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (TracksDirection()) definition_nodes_.emplace(op->var_.get(), node_stack_.back());
+    if (track_index_dependencies_) definition_orders_.emplace(op->var_.get(), global_order_);
     if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
       definition_scopes_.emplace(op->var_.get(), std::make_pair(branch_path_, loop_stack_));
     }
@@ -1711,8 +1738,9 @@ class AccessCollector : public IRVisitor {
     const auto lhs = StaticOperandDescriptor(left, MemorySpace::Left);
     const auto rhs = StaticOperandDescriptor(right, MemorySpace::Right);
     const auto dst = StaticOperandDescriptor(result, MemorySpace::Acc);
-    if (!lhs || !rhs || !dst || StaticOperandDescriptor(operand.value, MemorySpace::Acc) != dst)
+    if (!lhs || !rhs || !dst || StaticOperandDescriptor(operand.value, MemorySpace::Acc) != dst) {
       return std::nullopt;
+    }
     const auto acc = As<TileType>(result->GetType());
     const auto source = As<TileType>(operand.value->GetType());
     if (source->dtype_ != acc->dtype_ ||
@@ -2093,14 +2121,14 @@ class AccessCollector : public IRVisitor {
       const bool write = operands == &writes;
       for (const auto& operand : *operands) {
         auto endpoint = MakeEndpoint(write ? AccessKind::Write : AccessKind::Read, route);
-        const auto fact = MakeOccurrence(operand, endpoint, call, result, "unclassified_access", PipeType::V,
-                                         {}, proof.ForOperand(operand, write));
+        const auto role = proof.ForOperand(operand, write);
+        const auto fact =
+            MakeOccurrence(operand, endpoint, call, result, "unclassified_access", PipeType::V, {}, role);
         endpoint.SetSite(fact.site);
         endpoint.record =
             RecordOperand(operand, endpoint, call, result, call->span_, call->op_->name_.c_str(),
                           "unclassified_access", route, PipeType::V, fact);
         if (!eligible) continue;
-        const auto& role = *fact.vector_role;
         if (!role.descriptor() && !role.whole()) {
           unresolved.insert(operand.interval);
           continue;
@@ -2385,7 +2413,6 @@ class AccessCollector : public IRVisitor {
     const bool descriptor = vector_fact && vector_fact->descriptor();
     const bool full_vector_role = vector_fact && vector_fact->whole();
     const auto allocation_bytes = plan_.intervals[fact.interval].size;
-    const auto& whole_bytes = fact.whole_bytes;
     const auto& store_access = fact.store;
     if (!record_access) {
       RecordDirectional(operand, std::move(endpoint), call, pipe, fact, metadata || descriptor);
@@ -2482,8 +2509,8 @@ class AccessCollector : public IRVisitor {
       } else {
         record.footprint = full_vector_role ? "exact" : bounded ? "upper_bound" : "unknown";
         if (full_vector_role || bounded) {
-          record.byte_offset = full_vector_role ? whole_bytes->begin : 0;
-          record.byte_size = full_vector_role ? whole_bytes->end - whole_bytes->begin : allocation_bytes;
+          record.byte_offset = 0;
+          record.byte_size = allocation_bytes;
         }
       }
       record.first_write_coverage = write ? (full_vector_role ? "proved" : "unknown") : "not_applicable";
@@ -2595,6 +2622,13 @@ class AccessCollector : public IRVisitor {
         const size_t result_index = output == result ? 0 : result_indices.at(output.get());
         writes.push_back({*interval, output, "result", result_index});
       }
+    }
+    if (track_index_dependencies_ && IsOp(call, "tile.read") && result && call->args_.size() == 2 &&
+        !reads.empty() && reads.front().index == 0 && index_read_sites_.size() <= kIndexReadSiteLimit) {
+      auto endpoint = MakeEndpoint(AccessKind::Read, std::nullopt);
+      endpoint.operand_position = OperandPosition::Argument;
+      endpoint.operand_index = 0;
+      index_read_sites_.push_back({reads.front().interval, call, result, std::move(endpoint)});
     }
     if (track_issue_dependencies_ &&
         std::any_of(call->args_.begin(), call->args_.end(),
@@ -2740,7 +2774,8 @@ class AccessCollector : public IRVisitor {
   TupleResultElements tuple_results_;
   const backend::Backend* backend_;
   AccessRecorder* recorder_;
-  bool track_issue_dependencies_;
+  bool track_issue_dependencies_ = false;
+  bool track_index_dependencies_ = false;
   bool buffer_ir_selected_;
   bool use_directional_policy_;
   StmtPtr body_;
@@ -2762,6 +2797,9 @@ class AccessCollector : public IRVisitor {
   std::unordered_map<const Var*, std::pair<std::vector<BranchChoice>, std::vector<size_t>>>
       definition_scopes_;
   static constexpr size_t kDiagnosticWriteLimit = 256;
+  static constexpr size_t kIndexReadSiteLimit = 64;
+  std::vector<IndexReadSite> index_read_sites_;
+  std::unordered_map<const Var*, size_t> definition_orders_;
   std::vector<std::pair<size_t, size_t>> diagnostic_writes_;
   std::unordered_set<size_t> parameter_intervals_;
   std::unordered_map<const Var*, size_t> definition_nodes_;
@@ -4257,9 +4295,11 @@ void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPl
   const auto& read_range = accesses[*terminal].physical_footprint;
   const auto& write_range = mad.physical_footprint;
   if (mode != "initialize" || mad.effect != "write" || !read_range || !write_range ||
-      !IsOp(store.call, "tile.store") || !read_range->must || !write_range->must) {
+      !IsOp(store.call, "tile.store") || !read_range->must) {
     return;
   }
+  if (!write_range->must) return;
+  const auto& write_bytes = *write_range->must;
 
   const DirectionalAccess old{store.endpoint, PipeType::FIX, std::nullopt};
   const DirectionalAccess next{operations[write].endpoint, PipeType::M, std::nullopt};
@@ -4272,8 +4312,8 @@ void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPl
   witness.local_intersection = "proved_at_equal_bases";
   witness.old_byte_offset = read_range->must->offset;
   witness.old_byte_size = read_range->must->width;
-  witness.new_byte_offset = write_range->must->offset;
-  witness.new_byte_size = write_range->must->width;
+  witness.new_byte_offset = write_bytes.offset;
+  witness.new_byte_size = write_bytes.width;
   witness.completion = StoreReadCompletion(old, next, collector, false).reason;
 
   struct IssueContext {
@@ -4379,12 +4419,11 @@ void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPl
   };
   if (!issue.reaches_store_result && !issue.blocker && !issue.post_store_load &&
       !issue.unfinished_pre_store_load && exact(*read_range) && exact(*write_range) &&
-      write_range->must->offset == 0 && write_range->must->width == plan.intervals[following].size &&
+      write_bytes.offset == 0 && write_bytes.width == plan.intervals[following].size &&
       witness.completion == "potentially_outstanding") {
     const auto& old_bytes = *read_range->must;
-    const auto& new_bytes = *write_range->must;
     witness.shadow_windows.push_back({{old_bytes.offset, old_bytes.offset + old_bytes.width},
-                                      {new_bytes.offset, new_bytes.offset + new_bytes.width}});
+                                      {write_bytes.offset, write_bytes.offset + write_bytes.width}});
   }
   recorder.explanation.accumulator_handoffs.push_back(std::move(witness));
 }
@@ -4574,6 +4613,142 @@ ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_ca
   return direction;
 }
 
+// Explain a bounded SSA path from the later root's writer through a scalar
+// tile.read into a different tile.read's index. This does not establish that
+// aliases have not overwritten the producer's storage, nor any FIX/DMA wait.
+void RecordIndexDependency(size_t incoming, const AccessCollector& collector, PairRecorder& recorder) {
+  auto& report = recorder.explanation;
+  report.index_dependency_status = "no_matching_tile_read_index";
+  if (collector.IndexReadSitesOverflow()) {
+    report.index_dependency_status = "read_site_limit";
+    return;
+  }
+  if (collector.ExceedsDirectionalControlDepth()) {
+    report.index_dependency_status = "control_depth_limit";
+    return;
+  }
+  if (recorder.inventory.operations.size() > 256) {
+    report.index_dependency_status = "pair_access_limit";
+    return;
+  }
+  const auto& reads = collector.IndexReadSites();
+  const auto& operations = recorder.inventory.operations;
+  const auto& accesses = recorder.inventory.accesses;
+  size_t remaining = 4096;
+  for (const auto& source : reads) {
+    if (remaining == 0) {
+      report.index_dependency_status = "index_trace_budget";
+      return;
+    }
+    --remaining;
+    if (source.interval != incoming) continue;
+    const VarPtr payload = AsVarLike(source.call->args_[0]);
+    const auto producer = payload ? As<Call>(collector.Definitions().DefinitionOf(payload)) : nullptr;
+    std::optional<size_t> writer_index;
+    std::optional<size_t> read_index;
+    for (size_t i = 0; i < operations.size(); ++i) {
+      if (remaining == 0) {
+        report.index_dependency_status = "index_trace_budget";
+        return;
+      }
+      --remaining;
+      if (accesses[i].interval != incoming) continue;
+      if (operations[i].call == producer && operations[i].result == payload &&
+          operations[i].endpoint.access_kind == AccessKind::Write &&
+          operations[i].endpoint.operand_position == OperandPosition::Result) {
+        writer_index = i;
+      }
+      if (operations[i].call == source.call && operations[i].endpoint.node == source.endpoint.node &&
+          operations[i].endpoint.global_order == source.endpoint.global_order &&
+          operations[i].endpoint.access_kind == AccessKind::Read) {
+        read_index = i;
+      }
+    }
+    if (!writer_index || !read_index) {
+      report.index_dependency_status = "unknown_writer_or_read";
+      continue;
+    }
+    const auto& writer = operations[*writer_index].endpoint;
+    for (const auto& consumer : reads) {
+      if (remaining == 0) {
+        report.index_dependency_status = "index_trace_budget";
+        return;
+      }
+      --remaining;
+      if (consumer.interval == incoming || consumer.endpoint.node <= source.endpoint.node ||
+          consumer.endpoint.global_order <= source.endpoint.global_order) {
+        continue;
+      }
+      struct TraceContext {
+        const AccessCollector& collector;
+        const AccessEndpoint& endpoint;
+        [[nodiscard]] ExprPtr Definition(const VarPtr& value) const {
+          return collector.Definitions().DefinitionOf(value);
+        }
+        std::optional<std::pair<size_t, size_t>> SiteOf(const Var* var) const {
+          const auto node = collector.DefinitionNode(var);
+          const auto order = collector.DefinitionOrder(var);
+          return node && order ? std::optional{std::make_pair(*node, *order)} : std::nullopt;
+        }
+        bool IsParameter(const Var* var) const { return collector.IsParameter(var); }
+        bool IsLoopInduction(const Var* var) const { return collector.IsLoopInduction(var, endpoint); }
+      } context{collector, consumer.endpoint};
+      reuse_access::IndexTrace trace;
+      trace.budget = std::min<size_t>(remaining, 128);
+      const size_t initial_budget = trace.budget;
+      const auto path = trace.Visit(consumer.call->args_[1], source.result.get(), context,
+                                    consumer.endpoint.node, consumer.endpoint.global_order);
+      remaining -= initial_budget - trace.budget;
+      if (trace.exhausted) {
+        report.index_dependency_status = "index_trace_budget";
+        return;
+      }
+      if (path == reuse_access::IndexTraceResult::Unknown) {
+        report.index_dependency_status = "unknown_index_expression";
+        continue;
+      }
+      if (path != reuse_access::IndexTraceResult::Found) continue;
+      // A direct SSA use is not an execution witness across different arms,
+      // unrelated loops or a carried generation. A producer outside a loop is
+      // valid for its first visit only when every intervening loop is nonempty.
+      bool scope = writer.node < source.endpoint.node && writer.global_order < source.endpoint.global_order &&
+                   source.endpoint.branch_path == consumer.endpoint.branch_path &&
+                   source.endpoint.loop_stack == consumer.endpoint.loop_stack &&
+                   writer.loop_stack.size() <= source.endpoint.loop_stack.size() &&
+                   std::equal(writer.loop_stack.begin(), writer.loop_stack.end(),
+                              source.endpoint.loop_stack.begin()) &&
+                   std::includes(source.endpoint.branch_path.begin(), source.endpoint.branch_path.end(),
+                                 writer.branch_path.begin(), writer.branch_path.end());
+      for (size_t i = 0; scope && i < source.endpoint.loop_stack.size(); ++i) {
+        const auto found = collector.Loops().find(source.endpoint.loop_stack[i]);
+        scope = found != collector.Loops().end() && found->second.statement &&
+                found->second.statement->kind_ == ForKind::Sequential && found->second.trip_count &&
+                *found->second.trip_count > 0;
+      }
+      if (!scope) {
+        report.index_dependency_status = "unknown_scope_or_generation";
+        continue;
+      }
+      ReuseIndexDependency dependency{*writer_index,
+                                      *read_index,
+                                      consumer.interval,
+                                      consumer.endpoint.node,
+                                      consumer.endpoint.global_order,
+                                      std::nullopt,
+                                      std::nullopt,
+                                      "same_iteration_if_executed",
+                                      "not_proved"};
+      if (trace.cast_site) {
+        dependency.cast_container_statement = trace.cast_site->first;
+        dependency.cast_container_expression = trace.cast_site->second;
+      }
+      report.index_dependencies.push_back(std::move(dependency));
+      report.index_dependency_status = "proved_ssa_index_path";
+      return;
+    }
+  }
+}
+
 void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& collector,
                           const FrontierModels& models, const OrderIndex* extended_order,
                           const OrderIndex* operand_role_order, PairRecorder& recorder) {
@@ -4605,6 +4780,10 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
   }
 
   const auto ordered = LifetimeOrder(plan, requested);
+  if (plan.intervals[ordered.first].memory_space == MemorySpace::Vec &&
+      plan.intervals[ordered.second].memory_space == MemorySpace::Vec) {
+    RecordIndexDependency(ordered.second, collector, recorder);
+  }
   if (explanation.pair_gate != "eligible") return;
   RecordAccumulatorHandoff(ordered.first, ordered.second, plan, collector, recorder);
   const auto describe = [&](const std::vector<AllocationFrontier>& views, const OrderIndex& order,

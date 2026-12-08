@@ -198,6 +198,20 @@ struct ReuseFrontierComparison {
   bool equal;
 };
 
+// A scalar read of the incoming tile is used in another tile read's index.
+// This establishes SSA provenance only, not freshness of aliased payload bytes.
+struct ReuseIndexDependency {
+  size_t writer_access;
+  size_t source_read_access;
+  size_t consumer_interval;
+  size_t consumer_statement;
+  size_t consumer_expression;
+  std::optional<size_t> cast_container_statement;
+  std::optional<size_t> cast_container_expression;
+  std::string scope;
+  std::string payload_freshness = "not_proved";
+};
+
 struct ReusePairExplanation {
   std::string target;
   bool buffer_ir_selected;
@@ -218,6 +232,8 @@ struct ReusePairExplanation {
   std::vector<ReuseHandoffWitness> gm_dependencies;
   // Forward FIX-to-MAD evidence at hypothetical equal bases. Diagnostic only.
   std::vector<ReuseHandoffWitness> accumulator_handoffs;
+  std::string index_dependency_status = "not_evaluated";
+  std::vector<ReuseIndexDependency> index_dependencies;
 };
 
 [[nodiscard]] ReusePairExplanation ExplainReusePenalties(

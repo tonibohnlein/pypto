@@ -44,8 +44,9 @@ GuardedTransferState ComposeGuarded(GuardedTransferState left, const GuardedTran
                        return std::any_of(right.terminal.begin(), right.terminal.end(), [&](size_t index) {
                          const auto& next = accesses[index];
                          if (key(old) == key(next) &&
-                             order.ChainIndexOf(old.node) <= order.ChainIndexOf(next.node))
+                             order.ChainIndexOf(old.node) <= order.ChainIndexOf(next.node)) {
                            return true;
+                         }
                          return ordered(order, old, next) && covers(next, old);
                        });
                      }),

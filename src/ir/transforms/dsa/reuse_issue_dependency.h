@@ -9,6 +9,7 @@
 
 #include <any>
 #include <cstddef>
+#include <memory>
 #include <unordered_set>
 #include <vector>
 
@@ -16,6 +17,7 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -115,8 +117,9 @@ struct IssueDependency {
       // The current worker ID is a source scalar, not a GM load or a claim
       // that two different iterations execute on the same worker.
       if (IsOp(call, "tile.get_block_idx") && call->args_.empty() && call->kwargs_.empty() &&
-          As<ScalarType>(call->GetType()))
+          As<ScalarType>(call->GetType())) {
         return;
+      }
       const bool load = IsOp(call, "tile.load");
       const bool transparent = IsOp(call, "tile.move") || IsOp(call, "tile.extract") ||
                                IsOp(call, "tile.slice") || IsOp(call, "tile.reshape") ||
