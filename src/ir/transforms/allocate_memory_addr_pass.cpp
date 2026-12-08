@@ -53,7 +53,6 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
-#include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memory_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -596,19 +595,10 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
-  std::unordered_map<MemorySpace, uint64_t> pool_caps;
   const backend::Backend* active_backend =
       backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
-  if (active_backend != nullptr) {
-    for (const LifetimeInterval& lifetime : allocation_plan.intervals) {
-      if (pool_caps.count(lifetime.memory_space) != 0) continue;
-      const uint64_t capacity = active_backend->GetMemSize(lifetime.memory_space);
-      if (capacity > 0) pool_caps[lifetime.memory_space] = capacity;
-    }
-  }
-
   const dsa_adapter::PreparedProblem prepared = dsa_adapter::BuildProblem(
-      func, allocation_plan, policy, reserve_resolution.reserved_end_by_space, pool_caps, active_backend);
+      func, allocation_plan, policy, reserve_resolution.reserved_end_by_space, active_backend);
   if (prepared.strict_problem.buffers.empty()) return {};
 
   // Reject capacity failures that are provable without searching before they

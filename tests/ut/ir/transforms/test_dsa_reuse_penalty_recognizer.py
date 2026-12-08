@@ -2158,5 +2158,316 @@ def test_dsa_rp_unit_edges_and_placement_are_deterministic():
             assert not _overlap(ranges[prior], ranges[later])
 
 
+def _loop_placement_program(
+    bounds: str = "0, 2",
+    *,
+    view: str = "pl.tile.set_validshape(ids, 4, 6)",
+    before_loop: str = "",
+    after_first_store: str = "",
+    loop_kind: str = "range",
+    extra_after_fills: str = "",
+) -> ir.Program:
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dense: pl.Out[pl.Tensor[[64, 16], pl.FP32]], indices: pl.Out[pl.Tensor[[64, 6], pl.INT32]],
+         weights: pl.Out[pl.Tensor[[64, 6], pl.FP32]], step: pl.Scalar[pl.INDEX], pred: pl.Scalar[pl.BOOL]):
+    {before_loop}
+    for i in pl.{loop_kind}({bounds}):
+        row = i * 4
+        zeros = pl.tile.full([4, 16], dtype=pl.FP32, value=0.0)
+        _zeros = pl.store(zeros, [row, 0], dense)
+        {after_first_store}
+        ids = pl.tile.full([4, 8], dtype=pl.INT32, value=0)
+        ids_view = {view}
+        _ids = pl.store(ids_view, [row, 0], indices)
+        values = pl.tile.full([4, 8], dtype=pl.FP32, value=0.0)
+        values_view = pl.tile.set_validshape(values, 4, 6)
+        _values = pl.store(values_view, [row, 0], weights)
+        {extra_after_fills}
+""")
+    assert isinstance(function, ir.Function)
+    return ir.Program([function], "main", function.span)
+
+
+def _loop_placement_input(program: ir.Program):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        initialized = passes.materialize_semantic_aliases()(passes.init_mem_ref()(program))
+    function = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+    ids = {record["name"]: index for index, record in enumerate(intervals)}
+    return initialized, function, ids
+
+
+def _bytes_in_spans(spans: list[tuple[int, int]] | None) -> set[int]:
+    assert spans is not None
+    return {byte for begin, end in spans for byte in range(begin, end)}
+
+
+@pytest.mark.parametrize("bases", [(0, 0, 0), (0, 0, 32), (0, 0, 128), (0, 256, 384)])
+def test_dsa_loop_placement_matches_per_byte_first_overwrite(ascend_backend, bases):
+    _, function, ids = _loop_placement_input(_loop_placement_program())
+    roots = [ids[name] for name in ("zeros", "ids", "values")]
+    report = testing.explain_dsa_loop_placement(function, dict(zip(roots, bases, strict=True)))
+    assert report["validation"] == "valid" and report["complete"]
+    assert report["peak_vec_bytes"] == max(
+        base + size for base, size in zip(bases, (256, 128, 128), strict=True)
+    )
+    assert report["loop"] is not None and report["loop"]["carried_status"] == "proved_same_worker_successor"
+    assert len(report["local_data_flow"]) == 3
+
+    # Independently assign each physical byte to the first later writer over
+    # two iterations. Repeat for the guaranteed lanes and the allocation envelope.
+    writes = [set(range(base, base + size)) for base, size in zip(bases, (256, 128, 128), strict=True)]
+    reads = [writes[0], *[{base + byte for byte in _fp32_bytes(8, range(4), range(6))} for base in bases[1:]]]
+    expected = {}
+    for old, (must, may) in enumerate(zip(reads, writes, strict=True)):
+        candidates = [("forward", new) for new in range(old + 1, len(roots))]
+        candidates += [("carried", new) for new in range(len(roots))]
+        for field, read in (("must", must), ("may", may)):
+            first = {}
+            for byte in read:
+                for phase, new in candidates:
+                    if byte in writes[new]:
+                        first.setdefault((phase, new), set()).add(byte)
+                        break
+            for phase, new in candidates:
+                expected[(old, phase, new, f"first_{field}")] = first.get((phase, new), set())
+                expected[(old, phase, new, f"raw_{field}")] = read & writes[new]
+    seen = set()
+    for witness in report["witnesses"]:
+        access = report["accesses"][witness["store_access"]]
+        writer = report["accesses"][witness["write_access"]]
+        key = (roots.index(access["interval"]), witness["phase"], roots.index(writer["interval"]))
+        seen.add(key)
+        for field in ("raw_must", "raw_may", "first_must", "first_may"):
+            assert _bytes_in_spans(witness[field]) == expected[(*key, field)]
+        if witness["first_overwrite"] == "excluded":
+            assert witness["completion"] == "potentially_outstanding"
+    assert seen == {key[:3] for key in expected}
+
+
+@pytest.mark.parametrize(
+    ("bounds", "status", "phases"),
+    [
+        ("0, 0", "zero_trip", set()),
+        ("0, 1", "single_trip", {"forward"}),
+        ("0, 2", "proved_same_worker_successor", {"forward", "carried"}),
+        ("worker, 16, step", "conditional_same_worker_successor", {"forward", "carried"}),
+    ],
+)
+def test_dsa_loop_placement_conditions_on_a_same_worker_successor(ascend_backend, bounds, status, phases):
+    _, function, ids = _loop_placement_input(
+        _loop_placement_program(bounds, before_loop="worker = pl.tile.get_block_idx()")
+    )
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid" and report["complete"]
+    assert report["loop"] is not None and report["loop"]["carried_status"] == status
+    assert {item["phase"] for item in report["witnesses"]} == phases
+    if bounds == "worker, 16, step":
+        assert report["loop"]["trip_count"] is None
+        assert "step > 0" in report["loop"]["carried_condition"]
+        assert "uint64(stop) - uint64(i)" in report["loop"]["carried_condition"]
+
+
+def test_dsa_loop_placement_cannot_assume_parallel_iterations_share_a_worker(ascend_backend):
+    _, function, ids = _loop_placement_input(_loop_placement_program(loop_kind="parallel"))
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert not report["complete"] and report["reason"] == "unknown_loop_scope"
+    assert not report["witnesses"]
+
+
+def test_dsa_loop_placement_leaves_iteration_dependent_views_unresolved(ascend_backend):
+    _, function, ids = _loop_placement_input(
+        _loop_placement_program(view="pl.tile.set_validshape(ids, 4, i + 4)")
+    )
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid" and not report["complete"]
+    (store,) = [
+        index
+        for index, access in enumerate(report["accesses"])
+        if access["interval"] == ids["ids"] and access["op"] == "tile.store"
+    ]
+    assert report["accesses"][store]["translated_may"] is None
+    from_store = [w for w in report["witnesses"] if w["store_access"] == store]
+    assert from_store and all(w["overlap"] == "unresolved" and w["phase"] == "forward" for w in from_store)
+
+
+@pytest.mark.parametrize(
+    ("lane", "first_bytes"),
+    [("0", set(range(4, 128))), ("i", None)],
+)
+def test_dsa_loop_placement_preserves_partial_and_possible_same_root_interposition(
+    ascend_backend, lane, first_bytes
+):
+    _, function, ids = _loop_placement_input(
+        _loop_placement_program(after_first_store=f"pl.tile.write(zeros, [{lane}, 0], 1.0)")
+    )
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid"
+    (handoff,) = [
+        w
+        for w in report["witnesses"]
+        if w["phase"] == "forward"
+        and report["accesses"][w["store_access"]]["interval"] == ids["zeros"]
+        and report["accesses"][w["write_access"]]["interval"] == ids["ids"]
+    ]
+    assert _bytes_in_spans(handoff["raw_must"]) == set(range(128))
+    if first_bytes is None:
+        assert not report["complete"]
+        assert handoff["first_must"] == [] and _bytes_in_spans(handoff["first_may"]) == set(range(128))
+    else:
+        assert _bytes_in_spans(handoff["first_must"]) == _bytes_in_spans(handoff["first_may"]) == first_bytes
+    assert handoff["completion"] == "potentially_outstanding"
+
+
+@pytest.mark.parametrize(
+    ("fence", "completion"),
+    [
+        ("pl.system.barrier(pipe=pl.PipeType.ALL)", "proved_all_pipe_fence"),
+        ("if pred:\n            pl.system.barrier(pipe=pl.PipeType.ALL)", "unknown_fence_guard"),
+        ("pl.system.fence()", "unmodelled_sync"),
+    ],
+)
+def test_dsa_loop_placement_keeps_completion_separate_from_first_overwrite(ascend_backend, fence, completion):
+    _, function, ids = _loop_placement_input(_loop_placement_program(after_first_store=fence))
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid"
+    assert report["complete"] is (completion == "proved_all_pipe_fence")
+    (handoff,) = [
+        w
+        for w in report["witnesses"]
+        if w["phase"] == "forward"
+        and report["accesses"][w["store_access"]]["interval"] == ids["zeros"]
+        and report["accesses"][w["write_access"]]["interval"] == ids["ids"]
+    ]
+    assert handoff["completion"] == completion
+    assert _bytes_in_spans(handoff["first_must"]) == set(range(128))
+
+
+@pytest.mark.parametrize(
+    ("offset", "message"),
+    [(0, "reserved range"), (257, "violates alignment"), (2**32, "exceeds pool capacity")],
+)
+def test_dsa_loop_placement_uses_allocator_reserve_alignment_and_capacity(ascend_backend, offset, message):
+    initialized, function, ids = _loop_placement_input(
+        _loop_placement_program(before_loop='_buf = pl.reserve_buffer(name="reserved", size=256)')
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        addresses = _tile_ranges(passes.allocate_memory_addr()(initialized))
+    native_bases = {index: addresses[name][0] for name, index in ids.items()}
+    native = testing.explain_dsa_loop_placement(function, native_bases)
+    assert native["validation"] == "valid"
+    assert native["peak_vec_bytes"] == max(sum(addresses[name]) for name in ids)
+    invalid = testing.explain_dsa_loop_placement(function, {**native_bases, ids["zeros"]: offset})
+    assert invalid["validation"] == "invalid" and not invalid["witnesses"]
+    assert any(message in error for error in invalid["validation_errors"])
+
+
+def test_dsa_loop_placement_rejects_incomplete_unknown_and_conflicting_offsets(ascend_backend):
+    _, function, ids = _loop_placement_input(
+        _loop_placement_program(extra_after_fills="_live = pl.add(zeros, zeros)")
+    )
+    bases = dict.fromkeys(ids.values(), 0)
+    for offsets, message in [
+        ({}, "has no offset"),
+        ({**bases, 999: 0}, "unknown interval"),
+        ({**bases, ids["zeros"]: -1}, "nonnegative integers"),
+        (bases, "hard-conflicting buffers"),
+    ]:
+        report = testing.explain_dsa_loop_placement(function, offsets)
+        assert report["validation"] == "invalid" and not report["witnesses"]
+        assert any(message in error for error in report["validation_errors"])
+
+
+def test_dsa_loop_placement_caps_mapping_before_conversion(ascend_backend):
+    _, function, _ = _loop_placement_input(_loop_placement_program())
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(range(33), 0))
+    assert not report["complete"] and report["reason"] == "vec_root_limit"
+    assert report["validation"] == "not_evaluated"
+
+
+def _many_loop_accesses(roots: int, rows: int, *, repeats: int = 1) -> ir.Program:
+    body = []
+    for index in range(roots):
+        body.append(f"tile_{index} = pl.tile.full([{rows}, 8], dtype=pl.FP32, value=0.0)")
+        if rows != 1:
+            body.append(f"view_{index} = pl.tile.set_validshape(tile_{index}, {rows}, 6)")
+        value = f"tile_{index}" if rows == 1 else f"view_{index}"
+        body.extend(f"pl.store({value}, [0, 0], dst)" for _ in range(repeats))
+    statements = "\n        ".join(body)
+    cols = 8 if rows == 1 else 6
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[{rows}, {cols}], pl.FP32]]):
+    for i in pl.range(2):
+        {statements}
+""")
+    assert isinstance(function, ir.Function)
+    return ir.Program([function], "main", function.span)
+
+
+@pytest.mark.parametrize(
+    ("roots", "rows", "repeats", "reason", "validation"),
+    [
+        (33, 1, 1, "vec_root_limit", "not_evaluated"),
+        (1, 1, 64, "loop_access_limit", "not_evaluated"),
+        (2, 33, 1, "spans_per_access_limit", "valid"),
+        (16, 1, 1, "witness_limit", "valid"),
+        (10, 32, 1, "segment_comparison_limit", "valid"),
+    ],
+)
+def test_dsa_loop_placement_reports_budget_exhaustion(
+    ascend_backend, roots, rows, repeats, reason, validation
+):
+    _, function, ids = _loop_placement_input(_many_loop_accesses(roots, rows, repeats=repeats))
+    # Pass at most 32 bases so the root-limit case exercises IR preflight.
+    offsets = {index: 0 for index in list(ids.values())[:32]}
+    report = testing.explain_dsa_loop_placement(function, offsets)
+    assert report["validation"] == validation
+    assert not report["complete"] and report["reason"] == reason
+    if reason == "witness_limit":
+        assert len(report["witnesses"]) == 256
+    elif reason == "spans_per_access_limit":
+        (store, _) = [access for access in report["accesses"] if access["op"] == "tile.store"]
+        assert store["translated_must"] is None and store["translated_may"] == [(0, rows * 32)]
+
+
+def test_dsa_loop_placement_rejects_staggered_in_place_alias(ascend_backend):
+    # The add admits exact base reuse, but a staggered overwrite could corrupt
+    # bytes its own operands still need. The loop roots are irrelevant
+    # to this strict placement check.
+    prelude = (
+        "prior = pl.tile.full([4, 16], dtype=pl.FP32, value=1.0)\n"
+        "    doubled = pl.add(prior, prior)\n"
+        "    pl.store(doubled, [0, 0], dense)"
+    )
+    _, function, ids = _loop_placement_input(_loop_placement_program(before_loop=prelude))
+    plan = testing.get_dsa_allocation_plan(function)
+    assert ("prior", "doubled") in plan["same_base_or_disjoint"]
+    report = testing.explain_dsa_loop_placement(
+        function, {**dict.fromkeys(ids.values(), 0), ids["doubled"]: 32}
+    )
+    assert report["validation"] == "invalid"
+    assert any("different base addresses" in error for error in report["validation_errors"])
+
+
+def test_dsa_loop_placement_does_not_qualify_writes_around_unmodelled_effects(ascend_backend):
+    # This nested call is outside the statement-level access inventory.
+    program = _loop_placement_program(after_first_store="_scalar = pl.tile.read(zeros, [0, 0]) + 1.0")
+    _, function, ids = _loop_placement_input(program)
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid"
+    assert report["reason"] == "unmodelled_loop_effect" and not report["complete"]
+    assert not report["witnesses"]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_dsa_loop_placement_requires_a2a3_tile_lowering(ascend_backend):
+    _, function, ids = _loop_placement_input(_loop_placement_program())
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["reason"] == "unsupported_lowering" and not report["complete"]
+    assert not report["witnesses"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

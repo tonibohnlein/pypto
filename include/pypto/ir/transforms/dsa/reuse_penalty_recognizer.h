@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -198,6 +199,64 @@ struct ReusePairExplanation {
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
     size_t first_interval, size_t second_interval,
     ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep);
+
+/// Testing-only limits on a query against a supplied pre-allocation placement.
+inline constexpr size_t kLoopPlacementRootLimit = 32;
+
+/// Disjoint, sorted absolute byte spans in the Vec arena. Missing means unknown.
+using LoopByteSpans = std::optional<std::vector<std::pair<uint64_t, uint64_t>>>;
+
+struct LoopPlacementAccess {
+  ReuseOperandAccess operand;
+  uint64_t root_base;
+  LoopByteSpans translated_must;
+  LoopByteSpans translated_may;
+};
+
+struct LoopPlacementWitness {
+  size_t store_access;
+  size_t write_access;
+  std::string phase;
+  std::string execution_condition;
+  std::string overlap;
+  LoopByteSpans raw_must;
+  LoopByteSpans raw_may;
+  LoopByteSpans first_must;
+  LoopByteSpans first_may;
+  std::string first_overwrite;
+  std::string completion;
+  std::string reason;
+};
+
+struct LoopPlacementLoop {
+  size_t id;
+  std::string span;
+  std::string induction;
+  std::string start;
+  std::string stop;
+  std::string step;
+  std::optional<uint64_t> trip_count;
+  std::string forward_condition;
+  std::string carried_condition;
+  std::string carried_status;
+};
+
+struct LoopPlacementExplanation {
+  std::string validation = "not_evaluated";
+  std::vector<std::string> validation_errors;
+  std::optional<uint64_t> peak_vec_bytes;
+  bool complete = false;
+  std::string reason;
+  std::optional<LoopPlacementLoop> loop;
+  std::vector<LoopPlacementAccess> accesses;
+  std::vector<LoopPlacementWitness> witnesses;
+  /// Forward fill-to-store SSA evidence, indexed into accesses.
+  std::vector<std::pair<size_t, size_t>> local_data_flow;
+};
+
+[[nodiscard]] LoopPlacementExplanation ExplainLoopPlacement(const FunctionPtr& func,
+                                                            const std::map<size_t, uint64_t>& offsets,
+                                                            const backend::Backend& backend);
 
 }  // namespace dsa_adapter
 }  // namespace ir

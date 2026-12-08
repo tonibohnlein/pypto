@@ -158,6 +158,28 @@ store 和密集字面值填充的字节界限。每个集合由相对于分配�
 `copy_ubuf_to_gm_align_b32`。burst 描述符规定必须读取的有效元素，填充字节是否会被物理读取仍未知。
 [固定版本的 burst 描述符](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/common/arch/memory/tstore_common.hpp#L365-L395)、[固定版本的 A2/A3 实现](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/npu/a2a3/TStore.hpp#L18-L30)。
 
+`testing.explain_dsa_loop_placement(function, offsets)` 用放置前的 interval ID 指定 Vec
+绝对基址，并使用分配 pass 构建的严格 DSA 问题验证这些基址，包含当前后端的容量、对齐、
+保留前缀及硬别名约束。`peak_vec_bytes` 包含保留前缀。诊断支持 A2/A3 Tile IR，函数只能
+在 Vec 池分配，并且只能有一个包含直线局部访问的顶层顺序循环。函数可以接收 GM 张量参数。
+
+见证用 `accesses` 中的索引标识 store 读取及后续写入。两个操作数的 `translated_must` 和
+`translated_may` 都使用 Vec 绝对字节坐标。`raw_must` 和 `raw_may` 分别是相应界限的交集。
+`first_must` 排除先前写入可能触及的字节，`first_may` 排除先前写入必定触及的字节。
+同一写入可能是某些字节的首次写入，而其余字节已被别的写入覆盖。异步读取的完成情况独立判定。
+全流水线 barrier 必须在所覆盖的每条路径上、两个端点之间执行，才能证明读取完成。
+`local_data_flow` 用访问索引对记录从填充到 store 的 SSA 数据依赖。
+
+正向见证要求当前 worker 存在可达迭代。循环携带见证还要求步长为正、在循环中不变，且后继迭代
+小于终止值。对于满足 `i < stop` 的有符号边界，`uint64(step) < uint64(stop) - uint64(i)`
+将正步长与精确距离比较，避免有符号加法溢出。零次迭代没有见证，一次迭代仅有正向见证。
+运行时边界下，只有视图不变性和访问效果已确认时才给出条件化见证。此诊断的范围是物理复用，
+事件分配和等待数量由其他分析确定。
+
+无法证明相关事实或达到预算时，报告将 `complete` 设为 false。预算为 32 个 Vec 根、64 次循环
+操作数访问、每次访问 32 个区间、256 个见证以及 4,096 次区间操作。相邻的密集行合并成一个区间。
+未知上界与已知空界限含义不同。
+
 `directional_proofs` 分别验证旧访问与新写入涉及的字节。分析以访问边界拆分相对于分配基址的
 常量区间。只有在执行到达后一访问、它覆盖对应字节且有完成证据时，才能由它覆盖前一访问。
 初始写入检查包含每条建模路径上对候选字节的首次访问，也包含绕过候选写入的路径。后续的部分

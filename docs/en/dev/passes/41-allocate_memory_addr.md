@@ -202,6 +202,38 @@ and six elements, the read lower bound is `[0,24)`, `[32,56)`, `[64,88)` and
 The burst descriptor specifies the required lanes and leaves physical reads
 of padding unresolved. [Pinned burst descriptor](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/common/arch/memory/tstore_common.hpp#L365-L395), [pinned A2/A3 implementation](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/npu/a2a3/TStore.hpp#L18-L30).
 
+`testing.explain_dsa_loop_placement(function, offsets)` checks absolute Vec
+bases keyed by the original pre-allocation interval IDs. It uses the strict
+DSA problem from the allocation pass, including active backend capacity,
+alignment, reserved prefixes and hard alias constraints. `peak_vec_bytes`
+includes the reserved prefix. The diagnostic supports A2/A3 Tile IR with Vec
+as the only allocated pool and one top-level sequential loop with straight-line
+local accesses. GM tensor arguments are allowed.
+
+Witnesses index the store read and the later write in `accesses`. Both
+operands' `translated_must` and `translated_may` use absolute Vec byte
+coordinates. `raw_must` and `raw_may` give the intersections of those bounds.
+`first_must` removes bytes an earlier write may touch, while `first_may`
+removes bytes an earlier write must touch. A write that is first for some
+bytes may be preceded by a different write to other bytes. Completion of
+an asynchronous read is separate. An all-pipe barrier can prove completion
+when it executes between the endpoints on every covered path.
+`local_data_flow` records fill-to-store SSA dependencies as access index pairs.
+
+A forward witness requires a reachable iteration on the worker. A carried
+witness also requires a positive invariant step and a successor below the
+stop. For signed bounds with `i < stop`, the check
+`uint64(step) < uint64(stop) - uint64(i)` compares the positive step to the
+exact distance without overflowing signed addition. Zero trips produce no
+witnesses, and one trip produces only forward witnesses. Runtime bounds
+produce conditional witnesses for established invariant views and effects.
+Event assignment and wait counts are outside the diagnostic's scope.
+
+The report sets `complete` to false when a proof is unavailable or a budget
+is reached. Limits are 32 Vec roots, 64 loop operand accesses, 32 spans per
+access, 256 witnesses, and 4,096 segment operations. Adjacent dense rows
+combine into one span. A missing upper bound is distinct from an empty bound.
+
 `directional_proofs` qualifies the bytes of the outgoing access and incoming
 write independently. It partitions constant root-relative spans at access
 boundaries. A later access can cover an earlier one only on an execution that

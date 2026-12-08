@@ -228,6 +228,58 @@ def explain_dsa_reuse_penalties(
     bounds. A missing bound is unknown. A bound with zero rows is empty.
     """
 
+class DsaLoopPlacementAccess(DsaOperandAccess):
+    root_base: int
+    translated_must: list[tuple[int, int]] | None
+    translated_may: list[tuple[int, int]] | None
+
+class DsaLoopPlacementWitness(TypedDict):
+    store_access: int
+    write_access: int
+    phase: Literal["forward", "carried"]
+    execution_condition: str
+    overlap: Literal["guaranteed", "possible", "disjoint", "unresolved"]
+    raw_must: list[tuple[int, int]] | None
+    raw_may: list[tuple[int, int]] | None
+    first_must: list[tuple[int, int]] | None
+    first_may: list[tuple[int, int]] | None
+    first_overwrite: Literal["guaranteed", "possible", "disjoint", "excluded", "unresolved"]
+    completion: str
+    reason: str
+
+class DsaLoopPlacementLoop(TypedDict):
+    id: int
+    span: str
+    induction: str
+    start: str
+    stop: str
+    step: str
+    trip_count: int | None
+    forward_condition: str
+    carried_condition: str
+    carried_status: str
+
+class DsaLoopPlacementExplanation(TypedDict):
+    validation: Literal["valid", "invalid", "not_evaluated"]
+    validation_errors: list[str]
+    peak_vec_bytes: int | None
+    complete: bool
+    reason: str
+    loop: DsaLoopPlacementLoop | None
+    accesses: list[DsaLoopPlacementAccess]
+    witnesses: list[DsaLoopPlacementWitness]
+    local_data_flow: list[tuple[int, int]]
+
+def explain_dsa_loop_placement(function: Function, offsets: dict[int, int]) -> DsaLoopPlacementExplanation:
+    """Validate absolute bases keyed by pre-allocation DSA interval ID and explain store reuse.
+
+    Witnesses index ``accesses`` and carry their execution condition. All spans
+    are half-open. ``None`` represents an unknown bound, while ``[]`` is empty.
+    ``complete`` is false if any required proof is incomplete or hits a budget.
+    The analysis concerns physical reuse. ``local_data_flow`` separately records
+    pairs of fill and store access indices with SSA value dependence.
+    """
+
 def try_infer_pipe(call: Call) -> int | None:
     """Return the exact backend pipe for a Call, or None."""
 

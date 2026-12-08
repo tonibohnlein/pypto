@@ -19,6 +19,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>  // NOLINT(misc-include-cleaner) -- registers shared_ptr casters
 #include <nanobind/stl/string.h>      // NOLINT(misc-include-cleaner) -- registers std::string casters
 #include <nanobind/stl/tuple.h>
@@ -27,6 +28,8 @@
 #include <any>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -361,6 +364,41 @@ nb::object ReusePhysicalFootprintForTesting(
   return result;
 }
 
+nb::dict ReuseOperandForTesting(const ir::dsa_adapter::ReuseOperandAccess& access) {
+  nb::dict item;
+  item["interval"] = access.interval;
+  item["statement"] = access.statement;
+  item["span"] = access.span.to_string();
+  item["op"] = access.op;
+  item["position"] = access.position;
+  item["index"] = access.index;
+  item["view"] = access.view;
+  item["base"] = access.base;
+  item["effect"] = access.effect;
+  item["operand_role"] = access.operand_role;
+  item["legacy_reason"] = access.legacy_reason;
+  item["issue_pipe"] = access.issue_pipe;
+  item["resource"] = access.resource;
+  item["footprint"] = access.footprint;
+  item["byte_offset"] = access.byte_offset;
+  item["byte_size"] = access.byte_size;
+  item["memref_byte_offset"] = access.memref_byte_offset;
+  item["memref_byte_size"] = access.memref_byte_size;
+  item["first_write_coverage"] = access.first_write_coverage;
+  item["dtype"] = access.dtype;
+  item["shape"] = access.shape;
+  item["valid_shape"] = access.valid_shape;
+  nb::list branches;
+  for (const auto& [id, alternative] : access.branches) branches.append(nb::make_tuple(id, alternative));
+  item["branches"] = std::move(branches);
+  item["loops"] = access.loops;
+  item["store_proof"] = access.store_proof;
+  item["row_pitch_bytes"] = access.row_pitch_bytes;
+  item["partition_shape"] = access.partition_shape;
+  item["physical_footprint"] = ReusePhysicalFootprintForTesting(access.physical_footprint);
+  return item;
+}
+
 nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t first_interval,
                                             size_t second_interval, bool reference_enumeration) {
   const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
@@ -369,38 +407,7 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
       ReuseEnumerationForTesting(reference_enumeration));
   nb::list accesses;
   for (const auto& access : explanation.accesses) {
-    nb::dict item;
-    item["interval"] = access.interval;
-    item["statement"] = access.statement;
-    item["span"] = access.span.to_string();
-    item["op"] = access.op;
-    item["position"] = access.position;
-    item["index"] = access.index;
-    item["view"] = access.view;
-    item["base"] = access.base;
-    item["effect"] = access.effect;
-    item["operand_role"] = access.operand_role;
-    item["legacy_reason"] = access.legacy_reason;
-    item["issue_pipe"] = access.issue_pipe;
-    item["resource"] = access.resource;
-    item["footprint"] = access.footprint;
-    item["byte_offset"] = access.byte_offset;
-    item["byte_size"] = access.byte_size;
-    item["memref_byte_offset"] = access.memref_byte_offset;
-    item["memref_byte_size"] = access.memref_byte_size;
-    item["first_write_coverage"] = access.first_write_coverage;
-    item["dtype"] = access.dtype;
-    item["shape"] = access.shape;
-    item["valid_shape"] = access.valid_shape;
-    nb::list branches;
-    for (const auto& [id, alternative] : access.branches) branches.append(nb::make_tuple(id, alternative));
-    item["branches"] = std::move(branches);
-    item["loops"] = access.loops;
-    item["store_proof"] = access.store_proof;
-    item["row_pitch_bytes"] = access.row_pitch_bytes;
-    item["partition_shape"] = access.partition_shape;
-    item["physical_footprint"] = ReusePhysicalFootprintForTesting(access.physical_footprint);
-    accesses.append(std::move(item));
+    accesses.append(ReuseOperandForTesting(access));
   }
   nb::dict result;
   result["target"] = explanation.target;
@@ -421,6 +428,82 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
   }
   result["gm_dependencies"] = ReuseWitnesses(explanation.gm_dependencies);
   result["directional_proofs"] = ReuseDirections(explanation.directional_proofs);
+  return result;
+}
+
+nb::dict LoopPlacementForTesting(const ir::FunctionPtr& func, const nb::dict& supplied_offsets) {
+  ir::dsa_adapter::LoopPlacementExplanation explanation;
+  if (supplied_offsets.size() > ir::dsa_adapter::kLoopPlacementRootLimit) {
+    explanation.reason = "vec_root_limit";
+  } else {
+    std::map<size_t, uint64_t> offsets;
+    for (const auto& [key, value] : supplied_offsets) {
+      size_t id;
+      uint64_t offset;
+      if (!nb::try_cast(key, id, false) || !nb::try_cast(value, offset, false)) {
+        explanation.validation = "invalid";
+        explanation.reason = "invalid_placement_input";
+        explanation.validation_errors.emplace_back(
+            "interval IDs and byte bases must be nonnegative integers");
+        break;
+      }
+      offsets.emplace(id, offset);
+    }
+    if (explanation.reason.empty()) {
+      explanation =
+          ir::dsa_adapter::ExplainLoopPlacement(func, offsets, *backend::BackendConfig::GetBackend());
+    }
+  }
+  nb::dict result;
+  result["validation"] = explanation.validation;
+  result["validation_errors"] = explanation.validation_errors;
+  result["peak_vec_bytes"] = explanation.peak_vec_bytes;
+  result["complete"] = explanation.complete;
+  result["reason"] = explanation.reason;
+  result["loop"] = nb::none();
+  if (explanation.loop) {
+    const auto& loop = *explanation.loop;
+    nb::dict item;
+    item["id"] = loop.id;
+    item["span"] = loop.span;
+    item["induction"] = loop.induction;
+    item["start"] = loop.start;
+    item["stop"] = loop.stop;
+    item["step"] = loop.step;
+    item["trip_count"] = loop.trip_count;
+    item["forward_condition"] = loop.forward_condition;
+    item["carried_condition"] = loop.carried_condition;
+    item["carried_status"] = loop.carried_status;
+    result["loop"] = std::move(item);
+  }
+  nb::list accesses;
+  for (const auto& access : explanation.accesses) {
+    nb::dict item = ReuseOperandForTesting(access.operand);
+    item["root_base"] = access.root_base;
+    item["translated_must"] = access.translated_must;
+    item["translated_may"] = access.translated_may;
+    accesses.append(std::move(item));
+  }
+  nb::list witnesses;
+  for (const auto& witness : explanation.witnesses) {
+    nb::dict item;
+    item["store_access"] = witness.store_access;
+    item["write_access"] = witness.write_access;
+    item["phase"] = witness.phase;
+    item["execution_condition"] = witness.execution_condition;
+    item["overlap"] = witness.overlap;
+    item["raw_must"] = witness.raw_must;
+    item["raw_may"] = witness.raw_may;
+    item["first_must"] = witness.first_must;
+    item["first_may"] = witness.first_may;
+    item["first_overwrite"] = witness.first_overwrite;
+    item["completion"] = witness.completion;
+    item["reason"] = witness.reason;
+    witnesses.append(std::move(item));
+  }
+  result["accesses"] = std::move(accesses);
+  result["witnesses"] = std::move(witnesses);
+  result["local_data_flow"] = explanation.local_data_flow;
   return result;
 }
 
@@ -617,6 +700,9 @@ void BindTesting(nb::module_& m) {
       "explain_dsa_reuse_penalties", &ExplainDsaReusePenaltiesForTesting, nb::arg("function"),
       nb::arg("first_interval"), nb::arg("second_interval"), nb::arg("reference_enumeration") = false,
       "Explain one pair using the same pre-allocation recognizer and interval IDs as the allocation plan.");
+
+  testing.def("explain_dsa_loop_placement", &LoopPlacementForTesting, nb::arg("function"), nb::arg("offsets"),
+              "Validate strict Vec bases and explain potential store overwrites over one loop boundary.");
 
   testing.def("get_dsa_allocation_plan", &GetDsaAllocationPlanForTesting, nb::arg("function"),
               "Return DSA allocation lifetimes, hard separations, and in-place relations");

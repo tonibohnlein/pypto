@@ -71,8 +71,8 @@ dsa::Interval ConvertLifetime(const LifetimeInterval& lifetime, bool allow_read_
 PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allocation_plan,
                              const MemoryAllocatorPolicy& policy,
                              const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space,
-                             const std::unordered_map<MemorySpace, uint64_t>& pool_caps,
-                             const backend::Backend* backend) {
+                             const backend::Backend* backend,
+                             const std::vector<RecognizedReusePenalty>* collected_penalties) {
   INTERNAL_CHECK(func != nullptr) << "DSA-RP cannot analyze a null function";
 
   PreparedProblem prepared;
@@ -118,9 +118,8 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   }
 
   for (auto& [space, pool] : pools) {
-    const auto configured = pool_caps.find(space);
-    pool.capacity = configured != pool_caps.end() && configured->second > 0 ? configured->second
-                                                                            : fallback_capacity[space];
+    const uint64_t capacity = backend ? backend->GetMemSize(space) : 0;
+    pool.capacity = capacity > 0 ? capacity : fallback_capacity[space];
     prepared.strict_problem.pools.push_back(std::move(pool));
   }
 
@@ -181,11 +180,15 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   // normalized, and interval -> buffer is injective, so distinct interval
   // pairs cannot collide into one buffer pair. Accumulating them through a map
   // would merge nothing and re-derive an order we were handed.
-  const std::vector<RecognizedReusePenalty> recognized =
-      backend != nullptr ? RecognizeReusePenalties(func, allocation_plan, *backend)
-                         : std::vector<RecognizedReusePenalty>{};
-  prepared.strict_problem.reuse_penalties.reserve(recognized.size());
-  for (const RecognizedReusePenalty& penalty : recognized) {
+  // A testing caller that already collected the full inventory can reuse its
+  // production edges without repeating the access and ordering traversal.
+  std::vector<RecognizedReusePenalty> recognized;
+  if (!collected_penalties) {
+    if (backend) recognized = RecognizeReusePenalties(func, allocation_plan, *backend);
+    collected_penalties = &recognized;
+  }
+  prepared.strict_problem.reuse_penalties.reserve(collected_penalties->size());
+  for (const RecognizedReusePenalty& penalty : *collected_penalties) {
     INTERNAL_CHECK(penalty.first_interval < buffer_by_interval.size() &&
                    penalty.second_interval < buffer_by_interval.size())
         << "DSA-RP recognizer returned an out-of-range interval";
