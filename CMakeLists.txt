@@ -145,6 +145,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/structured_token_sync.cpp
     src/ir/transforms/utils/sync_boundary_graph.cpp
     src/ir/transforms/utils/region_sequence.cpp
+    src/ir/transforms/utils/a5_resident_sync.cpp
     src/ir/transforms/utils/composed_sync_region.cpp
     src/ir/transforms/utils/sync_resource_contract.cpp
     src/ir/transforms/utils/region_sequence_export.cpp

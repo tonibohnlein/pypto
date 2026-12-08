@@ -38,6 +38,7 @@
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/backend/ascend/a5_nz_insert.h"
 
 namespace pypto {
 namespace ir {
@@ -372,6 +373,28 @@ REGISTER_OP("buffer.peer_reserve")
             GetIntKwarg(kwargs, "base", cross_core_pipe::kAutoBufferBase) >= -1 &&
             !GetKwargOr<std::string>(kwargs, "name", "").empty())
           << "buffer.peer_reserve requires a named byte descriptor matching its native reservation";
+    });
+
+// An addressed storage declaration on either endpoint. The SSA address must
+// come from that endpoint's reserve/import. Binding never initializes Mat.
+REGISTER_OP("buffer.bind_reserved_mat")
+    .set_description("Bind an NZ Mat descriptor to an existing group-local L1 address")
+    .set_op_category("BufferOp")
+    .set_ir_stage(OpIRStage::Buffer)
+    .set_internal_only()
+    .add_argument("address", "Native i32 reserve or import address")
+    .set_output_arity(1)
+    .set_buffer_non_memory_arg(0)
+    .set_buffer_result_behavior(BufferResultBehavior::Borrow, 0)
+    .set_buffer_op_role(BufferOpRole::PeerHandle)
+    .f_validate_explicit_type([](const std::vector<ExprPtr>& args,
+                                 const std::vector<std::pair<std::string, std::any>>&,
+                                 const TypePtr& result) {
+      const auto mat = As<BufferType>(result);
+      CHECK(args.size() == 1 && AsVarLike(args[0]) && As<ScalarType>(args[0]->GetType()) &&
+            As<ScalarType>(args[0]->GetType())->dtype_ == DataType::INT32 &&
+            backend::IsA5NZInsertDescriptor(mat, MemorySpace::Mat) && mat->shape_ == mat->valid_shape_)
+          << "Shared L1 binding requires a reserve address and a full NZ Mat descriptor";
     });
 
 REGISTER_OP("buffer.peer_reserve_addr")

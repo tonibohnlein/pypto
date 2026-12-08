@@ -96,11 +96,19 @@ Backend950 已注册资源目录。基于目标证据定义首批端点所需的
 
 将 `tile.bind_reserved_mat` 建模为 AIC 预留区的视图。由所选 AIV MTE3 插入实现计算可能更新的字节，并保留标准 NZ 和支持的 RowPlusOne 布局的面板跨度。分别分析端点的局部需求，保留原有跨核交接。仅在目标契约保证时从交接引入局部完成事实。[常驻 Mat 展开](../../../../src/ir/transforms/expand_mixed_kernel/resident_mat.cpp) · [测试](../../../../tests/st/runtime/cross_core/test_resident_mat.py)
 
-分别验证 AIC 上的三处 `bar_all`。入口处找出在授予首个写者权限前必须完成的 Mat 访问。两个写者之间确认哪个本地流水线必须先观察第一次完成应答，才能授予第二个写者权限。出口处找出首个 AIC 消费者及下一轮的存储复用。保留 ready/done 协议，每次只缩小或删除一处本地屏障；对重叠和不相交的写入以及无关 AIC 工作，比较必要和额外的完成到发射关系。
+保留三处 AIC `bar_all` 的原有位置：首次授权前、两个写者之间，以及第二次应答后。Tile 和 Buffer 路径必须保留两个 ready/done 握手的流水线、事件编号、顺序和循环位置。缩小本地屏障需单独验证完成关系；跨核协议优化留待后续。
 
 **验收**覆盖 BF16、FP32、非零偏移、空窗、重叠及不相交窗口和消费结果的 AIC matmul。检查窗外哨兵和各端点的完成到发射关系。以反例验证绑定本身不能证明完成。不支持的组合继续使用现有所有权路径。跨核协议合成和分布式调度单独立项。
 
 阶段 6 要求 AIC 与 AIV 的相关局部操作均已通过验证，并能通过 Buffer 降低传递 reserve/import/bind 的别名。仅完成阶段 5 的单端点试点不足以满足条件。重复更新时检查 AIC 之前的读取和初始化先于两个 AIV 写者，每个子块均保留就绪和完成握手，AIC 消费者及下一次复用均在两个确认后执行。基址和基址加 16 的块内信号与局部 Buffer-ID 信用是不同资源。覆盖子块写入相交和不相交的情况。 增加无需分配的 Mat 视图及原地 Vec→Mat 插入的准入与 Buffer 降低规则。与现有 Tile 路径比较前，先验证两个端点的实际所有权。
+
+### 阶段 6 主机验证结果
+
+启用 A5 Buffer IR 地址分配、EVENT 和 `conservative_prefix` 时，PyPTO 可同时接管共享 Mat 更新的两个端点。绑定沿用 reserve/import 返回的地址。局部规划器按 NZ 列面板计算 MTE3 更新范围和源跨度，并检查两个 AIV 子块的坐标。对直线代码和已知次数的有界循环，规划器使用有限存储分析计算局部依赖，并回放实际 SET/WAIT。三个 AIC 协议屏障和两组握手保留在原位置。替换任一 Tile 端点前，准入检查会同时验证两个候选端点。动态无界更新、输入输出重叠的缩窄转换以及未验证的舍入模式均走原有 Tile/PTOAS 路径。直接 Buffer 代码生成和局部规划都会检查最后一次 256 字节向量读取是否超出 UB 容量。[规划器](../../../../src/ir/transforms/utils/a5_resident_sync.cpp) · [编译测试](../../../../tests/ut/codegen/test_resident_mat_codegen.py)
+
+单次 FP32 更新的 AIC 发出三对局部标志、三个协议屏障及一个退出屏障，AIV 发出四对局部标志及一个退出屏障。两个端点均无同步条件分支。对两个 AIV 子块的原生命令进行主机回放，Tile/PTOAS 与 PyPTO 分别产生 69 和 71 对完成到发射关系。额外的两对关系分别保证每个 AIV 的类型转换先于布局转换。该数据仅衡量显式命令顺序。
+
+BF16 用例在两次循环中分别更新两个不相交的行窗口，列偏移非零，每次更新后执行 AIC matmul。PTOAS 0.80 强制回放生成了字节相同的 C++。字节跨度测试覆盖未修改区域的哨兵、相交和空窗口，以及 RowPlusOne 源跨度。设备测试的两个用例均已完成主机编译，A5 数值验证待执行。设备命令为 `pytest -q tests/st/runtime/cross_core/test_resident_mat.py::test_owned_resident_mat --platform=a5`。两种 GM 策略下，40 层 Qwen 的 A2/A3 所有权和 C++ 与阶段 5 相同。持久化和 swizzled-tail GEMM 的 PTO 和 C++ 也与各自基线相同。[面板测试](../../../../tests/ut/cpp/backend_extension_test.cpp) · [设备测试](../../../../tests/st/runtime/cross_core/test_resident_mat.py)
 
 ## 综合验证与发布决策
 

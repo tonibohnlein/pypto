@@ -51,6 +51,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/expression_use_cache.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/backend/ascend/a5_nz_insert.h"
 
 namespace pypto {
 namespace ir {
@@ -174,6 +175,26 @@ class BufferIRVisitor : public IRVisitor {
       allocations_[op->var_.get()] = Allocation{
           call->args_.size() == 1, call->args_.size() == 2 ? ConstantAddress(call->args_[1]) : nullptr};
       if (As<BufferType>(op->var_->GetType())) RegisterWindow(op->var_, op->var_.get(), 0);
+    } else if (IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer")) {
+      resident_addresses_.emplace(op->var_.get(), call);
+    } else if (IsOp(call, "buffer.bind_reserved_mat") && valid_calls_.count(call.get())) {
+      const auto address = resident_addresses_.find(AsVarLike(call->args_[0]).get());
+      const auto bytes = PhysicalBytes(As<BufferType>(call->GetType()));
+      if (address == resident_addresses_.end() || !bytes) {
+        Error("Shared Mat binding requires a dominating reserve or import address", call->span_);
+      } else {
+        const auto reserve = address->second;
+        const auto local = IsOp(reserve, "system.reserve_buffer");
+        const auto base = reserve->GetKwarg<int>("base", -1);
+        const auto size = reserve->GetKwarg<int>("size", 0);
+        if (local && (base < 0 || base % 32 != 0 || size <= 0 || *bytes > static_cast<uint64_t>(size))) {
+          Error("Shared Mat descriptor exceeds its aligned placed reservation", call->span_);
+        } else {
+          allocations_[address->first] = Allocation{
+              !local, local ? std::make_shared<ConstInt>(base, DataType::INT64, call->span_) : nullptr};
+          RegisterWindow(op->var_, address->first, 0);
+        }
+      }
     } else if (IsOp(call, "buffer.slot") && valid_calls_.count(call.get())) {
       const auto group = AsVarLike(call->args_[0]);
       const auto multi = As<MultiBufferType>(call->args_[0]->GetType());
@@ -391,14 +412,22 @@ class BufferIRVisitor : public IRVisitor {
           CheckWindowPair(op, op->args_[0], op->args_[2], false);
           CheckWindowPair(op, op->args_[1], op->args_[2], false);
         }
-        if (IsOp(op, "buffer.copy") && (view_handles_.count(AsVarLike(op->args_[0]).get()) ||
-                                        view_handles_.count(AsVarLike(op->args_[1]).get()))) {
+        if (IsOp(op, "buffer.copy") && backend::IsA5NDToNZ(As<BufferType>(op->args_[0]->GetType()),
+                                                           As<BufferType>(op->args_[1]->GetType()))) {
+          CheckWindowPair(op, op->args_[0], op->args_[1], false);
+        } else if (IsOp(op, "buffer.copy") && (view_handles_.count(AsVarLike(op->args_[0]).get()) ||
+                                               view_handles_.count(AsVarLike(op->args_[1]).get()))) {
           CheckWindowPair(op, op->args_[0], op->args_[1], true);
         }
         if (IsOp(op, "buffer.insert") &&
             As<BufferType>(op->args_[0]->GetType())->memory_space_ == MemorySpace::Vec) {
-          CheckDenseAlignedWindow(op, op->args_[0], "source");
-          CheckDenseAlignedWindow(op, op->args_[3], "destination");
+          if (As<BufferType>(op->args_[3]->GetType())->memory_space_ == MemorySpace::Mat) {
+            CheckAlignedOperand(op, op->args_[0], "source", 32);
+            CheckAlignedOperand(op, op->args_[3], "destination", 32);
+          } else {
+            CheckDenseAlignedWindow(op, op->args_[0], "source");
+            CheckDenseAlignedWindow(op, op->args_[3], "destination");
+          }
         }
         if (IsOp(op, "buffer.insert") && op->GetKwarg<bool>("pre_relu", false)) {
           CheckAlignedOperand(op, op->args_[0], "source", backend::kAccReluSourceAlignment);
@@ -655,6 +684,8 @@ class BufferIRVisitor : public IRVisitor {
     const Var* borrow = nullptr;
     bool relabelled_strided = false;
   };
+
+  std::unordered_map<const Var*, CallPtr> resident_addresses_;
 
   std::optional<uint64_t> PhysicalBytes(const BufferTypePtr& type) {
     const auto [entry, inserted] = byte_sizes_.try_emplace(type.get(), std::nullopt);

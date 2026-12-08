@@ -68,9 +68,11 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/backend/ascend/a5_nz_insert.h"
 #include "src/backend/ascend/pto_ops_internal.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
+#include "src/ir/transforms/utils/a5_resident_sync.h"
 #include "src/ir/transforms/utils/sync_footprint_resolver.h"
 
 namespace pypto {
@@ -93,6 +95,11 @@ ir::ConstFloatPtr NonFiniteFullTileSplat(const ir::CallPtr& call) {
 // packing is inferred. Vec descriptors are dense row-major or FP32 reduction
 // column vectors; Mat/Left/Right/Acc
 // descriptors carry their resolved fractal layout and must be whole boxes.
+bool NeedsDynamicZeroExtents(const ir::BufferTypePtr& type) {
+  return backend::IsEmptyPaddedVec(type) || (backend::IsA5NZInsertDescriptor(type, ir::MemorySpace::Vec) &&
+                                             (type->valid_shape_[0] == 0 || type->valid_shape_[1] == 0));
+}
+
 std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span,
                              std::optional<DataType> bitcast_dtype = std::nullopt) {
   CHECK_SPAN(type->shape_.size() == 1 || type->shape_.size() == 2, span)
@@ -107,7 +114,7 @@ std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span
                span)
         << "Direct Buffer IR codegen requires qualified rank-2 cube operand or accumulator geometry in "
         << ir::MemorySpaceToString(space);
-  } else if (!backend::IsColumnVectorBufferGeometry(type)) {
+  } else if (!backend::IsColumnVectorBufferGeometry(type) && !backend::IsA5NZInsertDescriptor(type, space)) {
     CHECK_SPAN(space == ir::MemorySpace::Vec &&
                    (backend::IsDenseBufferTransferDtype(type->dtype_) || type->dtype_ == DataType::UINT8 ||
                     type->dtype_ == DataType::INT16 || type->dtype_ == DataType::UINT32) &&
@@ -125,7 +132,7 @@ std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span
   const bool vector = type->shape_.size() == 1;
   const int64_t rows = vector ? 1 : type->shape_[0];
   const int64_t cols = type->shape_.back();
-  const bool empty_padded = backend::IsEmptyPaddedVec(type);
+  const bool empty_padded = NeedsDynamicZeroExtents(type);
   const int64_t valid_rows = empty_padded ? -1 : (vector ? 1 : type->valid_shape_[0]);
   const int64_t valid_cols = empty_padded ? -1 : type->valid_shape_.back();
   TileTypeComponents components;
@@ -192,11 +199,20 @@ void CheckBufferTensorParameter(const ir::TensorTypePtr& tensor, const ir::Span&
   }
 }
 
+bool IsResidentVectorConversion(const ir::CallPtr& call) {
+  if (ir::IsOp(call, "buffer.cast")) return true;
+  return ir::IsOp(call, "buffer.copy") && call->args_.size() == 2 && call->args_[0] && call->args_[1] &&
+         backend::IsA5NDToNZ(As<ir::BufferType>(call->args_[0]->GetType()),
+                             As<ir::BufferType>(call->args_[1]->GetType()));
+}
+
 class BufferFunctionDetector : public ir::IRVisitor {
  public:
   bool found = false;
   bool has_scalar_points = false;
   bool has_blocked_stores = false;
+  bool has_resident_bind = false;
+  bool has_vector_conversion = false;
 
   void VisitFunction(const ir::FunctionPtr& function) override {
     for (const auto& type : function->return_types_) VisitType(type);
@@ -237,6 +253,8 @@ class BufferFunctionDetector : public ir::IRVisitor {
       // diagnoses them instead of falling through the legacy Tile emitter.
       found |= name.rfind("buffer.", 0) == 0 ||
                (registry.IsRegistered(name) && registry.GetEntry(name).GetIRStage() == ir::OpIRStage::Buffer);
+      has_resident_bind |= ir::IsOp(call, "buffer.bind_reserved_mat");
+      has_vector_conversion |= IsResidentVectorConversion(call);
       has_scalar_points |= ir::IsOp(call, "buffer.read") || ir::IsOp(call, "buffer.write");
       if (ir::IsOp(call, "buffer.store") && call->args_.size() == 4 && call->args_[3]) {
         const auto tensor = As<ir::TensorType>(call->args_[3]->GetType());
@@ -285,11 +303,12 @@ class BufferEmissionPreflight : public ir::IRVisitor {
  public:
   bool has_slots = false;
   explicit BufferEmissionPreflight(ir::FunctionPtr function, bool conversion_supported,
-                                   const backend::Backend* backend)
+                                   const backend::Backend* backend, const ir::ProgramPtr& program)
       : function_(std::move(function)),
         lane_returns_(ir::cross_core_pipe::TerminalPeerLaneReturns(function_)),
         conversion_supported_(conversion_supported),
-        backend_(backend) {
+        backend_(backend),
+        program_(program) {
     step_proof_.BindCallerParameters(
         function_, function_->GetAttr<std::vector<int>>(ir::kAttrBufferPositiveStepParameters, {}));
     for (size_t i = 0; i < function_->params_.size(); ++i) {
@@ -387,6 +406,11 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   void CheckDescriptor(const ir::BufferTypePtr& type, const ir::Span& span) const {
     CHECK_SPAN(conversion_supported_ || type->pad_ != ir::PadValue::min, span)
         << "Direct Buffer minimum padding requires A2/A3";
+    if (type->memory_space_ == ir::MemorySpace::Vec &&
+        backend::IsA5NZInsertDescriptor(type, ir::MemorySpace::Vec)) {
+      const auto* spec = backend_->GetExtension<backend::AscendCrossCoreSpec>();
+      CHECK_SPAN(spec && spec->SupportsAIVNZMatInsert(type->dtype_), span) << "NZ Vec storage requires A5";
+    }
     BufferTypeString(type, span);
   }
 
@@ -454,6 +478,59 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   }
 
  protected:
+  ir::ProgramPtr program_;
+  ir::sync::ResidentCoordinates resident_coords_;
+  std::map<const ir::Var*, ir::CallPtr> reserve_addresses_;
+
+  void VisitStmt_(const ir::AssignStmtPtr& stmt) override {
+    if (!conversion_supported_ && As<ir::ScalarType>(stmt->var_->GetType()) &&
+        function_->func_type_ == ir::FunctionType::AIV)
+      resident_coords_.Define(stmt);
+    const auto call = As<ir::Call>(stmt->value_);
+    if (ir::IsOp(call, "system.reserve_buffer") || ir::IsOp(call, "system.import_peer_buffer"))
+      reserve_addresses_.emplace(stmt->var_.get(), call);
+    if (ir::IsOp(call, "buffer.bind_reserved_mat")) {
+      const auto found = reserve_addresses_.find(ir::AsVarLike(call->args_.at(0)).get());
+      CHECK_SPAN(found != reserve_addresses_.end(), stmt->span_) << "Unbound shared Mat address";
+      const auto descriptor = ir::As<ir::BufferType>(call->GetType());
+      const auto bytes = backend::PhysicalBufferBytes(descriptor);
+      auto reservation = found->second;
+      const bool imported = ir::IsOp(reservation, "system.import_peer_buffer");
+      CHECK_SPAN(function_->func_type_ == (imported ? ir::FunctionType::AIV : ir::FunctionType::AIC),
+                 stmt->span_)
+          << "Invalid endpoint for a shared Mat binding";
+      if (imported) {
+        const auto owner =
+            program_ ? program_->GetFunction(reservation->GetKwarg<std::string>("peer_func", "")) : nullptr;
+        const auto name = reservation->GetKwarg<std::string>("name", "");
+        CHECK_SPAN(owner && owner->func_type_ == ir::FunctionType::AIC && !name.empty(), stmt->span_)
+            << "Unknown owner of shared Mat reservation";
+        ir::VarPtr address;
+        bool matches = false;
+        for (const auto& op : ir::transform_utils::FlattenToStmts(owner->body_)) {
+          const auto decl = ir::As<ir::AssignStmt>(op);
+          const auto init = decl ? ir::As<ir::Call>(decl->value_) : nullptr;
+          if (ir::IsOp(init, "system.reserve_buffer") && init->GetKwarg<std::string>("name", "") == name) {
+            CHECK_SPAN(!address, stmt->span_) << "Ambiguous shared Mat reservation";
+            address = decl->var_;
+            reservation = init;
+          } else if (address && ir::IsOp(init, "buffer.bind_reserved_mat") && init->args_.size() == 1 &&
+                     ir::AsVarLike(init->args_[0]) == address) {
+            matches |= ir::structural_equal(descriptor, init->GetType());
+          }
+        }
+        CHECK_SPAN(matches, stmt->span_) << "Imported shared Mat descriptor differs from its owner";
+      }
+      const int base = reservation->GetKwarg<int>("base", -1), size = reservation->GetKwarg<int>("size", 0);
+      CHECK_SPAN(bytes && size > 0 && *bytes == static_cast<uint64_t>(size) && base >= 0 &&
+                     backend_->GetMemAlignment(ir::MemorySpace::Mat) &&
+                     base % backend_->GetMemAlignment(ir::MemorySpace::Mat) == 0 &&
+                     uint64_t(base) + size <= backend_->GetMemSize(ir::MemorySpace::Mat),
+                 stmt->span_)
+          << "Shared Mat descriptor exceeds its placed reservation";
+    }
+    IRVisitor::VisitStmt_(stmt);
+  }
   void VisitBinaryExpr_(const ir::BinaryExprPtr& expr) override {
     CheckSignedArithmetic(expr);
     CheckSignedArithmetic(expr->left_);
@@ -482,6 +559,14 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   }
 
   void VisitExpr_(const ir::CallPtr& call) override {
+    const auto* shared_mat = backend_->GetExtension<backend::AscendCrossCoreSpec>();
+    if (shared_mat && shared_mat->SupportsAIVNZMatInsert(DataType::BF16) &&
+        (ir::IsOp(call, "system.reserve_buffer") || ir::IsOp(call, "system.import_peer_buffer") ||
+         ir::IsOp(call, "system.set_intra_block") || ir::IsOp(call, "system.wait_intra_block") ||
+         ir::IsOp(call, "buffer.bind_reserved_mat"))) {
+      IRVisitor::VisitExpr_(call);
+      return;
+    }
     if (ir::cross_core_pipe::IsAuthoredGMProtocolCall(call)) {
       CHECK_SPAN(conversion_supported_, call->span_) << "Direct Buffer GM protocol requires A2/A3";
       if (ir::IsOp(call, "system.set_ffts")) {
@@ -518,11 +603,20 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       IRVisitor::VisitExpr_(call);
       return;
     }
+    const bool resident_vector = !conversion_supported_ && IsResidentVectorConversion(call);
+    const auto resident_variant =
+        resident_vector ? backend::SelectA5ResidentNativeVariant(call, function_->func_type_, *backend_)
+                        : backend::BufferNativeVariant{};
+    CHECK_SPAN(!resident_vector || resident_variant.sync_qualified, call->span_)
+        << (ir::IsOp(call, "buffer.cast")
+                ? "This Buffer cast variant currently supports A2/A3 only"
+                : "Direct A5 layout conversion requires a qualified native variant");
     if (backend::FindBufferConversionRecipe(call->op_->name_) ||
         backend::FindBufferIndexedRecipe(call->op_->name_) || ir::IsOp(call, "buffer.ci") ||
         ir::IsOp(call, "buffer.ci_workspace")) {
-      CHECK_SPAN(conversion_supported_, call->span_) << "Direct Buffer cast/compare/select, sequence and "
-                                                        "indexed operations currently supports A2/A3 only";
+      CHECK_SPAN(conversion_supported_ || resident_vector, call->span_)
+          << "Direct Buffer cast/compare/select, sequence and "
+             "indexed operations currently supports A2/A3 only";
     }
     if (const auto* axis = backend::FindBufferAxisRecipe(call->op_->name_); axis) {
       CHECK_SPAN(!axis->explicit_workspace ||
@@ -557,22 +651,43 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     }
     if (ir::IsOp(call, "buffer.insert") &&
         As<ir::BufferType>(call->args_[0]->GetType())->memory_space_ == ir::MemorySpace::Vec) {
-      CHECK_SPAN(conversion_supported_ && function_->func_type_ == ir::FunctionType::AIV, call->span_)
-          << "Direct Buffer Vec insertion requires the qualified A2/A3 AIV implementation";
+      const auto destination = As<ir::BufferType>(call->args_[3]->GetType());
+      const auto* spec = backend_->GetExtension<backend::AscendCrossCoreSpec>();
+      const bool supported = destination->memory_space_ == ir::MemorySpace::Mat
+                                 ? spec && spec->SupportsAIVNZMatInsert(destination->dtype_) &&
+                                       backend::A5NZInsertOperands(resident_coords_.AtLane(call, 0)) &&
+                                       backend::A5NZInsertOperands(resident_coords_.AtLane(call, 1))
+                                 : conversion_supported_;
+      CHECK_SPAN(supported && function_->func_type_ == ir::FunctionType::AIV, call->span_)
+          << (destination->memory_space_ == ir::MemorySpace::Mat
+                  ? "Direct Buffer Vec to Mat insertion requires a qualified A5 AIV window"
+                  : "Direct Buffer Vec insertion requires the qualified A2/A3 AIV implementation");
     }
     if (ir::IsOp(call, "buffer.insert") && call->GetKwarg<bool>("pre_relu", false)) {
       CHECK_SPAN(backend::HasA2A3LocalSyncRecipes(backend_) && function_->func_type_ == ir::FunctionType::AIC,
                  call->span_)
           << "Direct Buffer FIXPIPE pre_relu insertion requires A2/A3 AIC execution";
     }
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      if (!backend::IsA5NZInsertDescriptor(As<ir::BufferType>(call->args_[i]->GetType()),
+                                           ir::MemorySpace::Vec))
+        continue;
+      CHECK_SPAN((ir::IsOp(call, "buffer.insert") && i == 0 &&
+                  backend::IsA5NZInsertDescriptor(As<ir::BufferType>(call->args_[3]->GetType()),
+                                                  ir::MemorySpace::Mat)) ||
+                     (ir::IsOp(call, "buffer.copy") && i == 1 &&
+                      backend::IsA5NDToNZ(As<ir::BufferType>(call->args_[0]->GetType()),
+                                          As<ir::BufferType>(call->args_[1]->GetType()))),
+                 call->span_)
+          << "Unsupported use of NZ Vec storage";
+    }
     const auto role = ir::OpRegistry::GetInstance().GetEntry(call->op_->name_).GetBufferOpRole();
     const bool direct_non_payload =
         role == ir::BufferOpRole::Allocation || role == ir::BufferOpRole::ViewAlias ||
         role == ir::BufferOpRole::MetadataUpdate || role == ir::BufferOpRole::ReadyScalar;
-    const auto selected_variant =
-        role == ir::BufferOpRole::Payload
-            ? backend::SelectBufferNativeVariant(call, function_->func_type_, backend_)
-            : backend::BufferNativeVariant{};
+    auto selected_variant = resident_variant;
+    if (!resident_vector && role == ir::BufferOpRole::Payload)
+      selected_variant = backend::SelectBufferNativeVariant(call, function_->func_type_, backend_);
     const bool direct_payload =
         role == ir::BufferOpRole::Payload && selected_variant.native_op != nullptr &&
         !ir::IsOp(call, "buffer.gm_read") && !ir::IsOp(call, "buffer.read") &&
@@ -592,7 +707,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
           (void)ir::sync::WidenVecReadWindowForGranularity(
               *view, *view->byte_hull, contract.read_granularity_bytes,
               backend_->GetMemSize(ir::MemorySpace::Vec));
-        } else if (!workspace_footprints_->Roots().empty()) {
+        } else if (resident_vector || !workspace_footprints_->Roots().empty()) {
           CHECK_SPAN(false, call->span_)
               << "Placed native vector read with " << contract.read_granularity_bytes
               << "-byte repeat granularity requires a proved UB address";
@@ -712,9 +827,13 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   if (func->ir_stage_ != ir::FunctionIRStage::Buffer) {
     BufferFunctionDetector detector;
     detector.VisitFunction(func);
-    if (detector.has_scalar_points || detector.has_blocked_stores) {
-      // Legacy unmarked scalar/blocked bodies still need lexical and storage proofs.
-      // Mark only the verifier's copy so other legacy paths are unchanged.
+    const auto* cross_core = backend_->GetExtension<backend::AscendCrossCoreSpec>();
+    const bool resident_conversion =
+        detector.has_vector_conversion && cross_core && cross_core->SupportsAIVNZMatInsert(DataType::BF16);
+    if (detector.has_scalar_points || detector.has_blocked_stores || detector.has_resident_bind ||
+        resident_conversion) {
+      // Unmarked bodies using these recipes need the same lexical and storage
+      // checks, including disjoint input and output for layout conversions.
       auto explicit_buffer = std::make_shared<ir::Function>(*func);
       explicit_buffer->ir_stage_ = ir::FunctionIRStage::Buffer;
       verified = explicit_buffer;
@@ -734,7 +853,8 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
            "the device buffer-parameter ABI is not yet implemented";
   }
   const auto* spec = backend_->GetExtension<backend::AscendBufferIrSpec>();
-  BufferEmissionPreflight preflight(func, spec && spec->supports_conversion_and_indexed_ops, backend_);
+  BufferEmissionPreflight preflight(func, spec && spec->supports_conversion_and_indexed_ops, backend_,
+                                    scalar_offset_program_ ? scalar_offset_program_ : vf_program_);
   const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
@@ -878,6 +998,15 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
       backend::pto_ops_detail::EmitBufferPeerTransport(call, *this, valid);
     }
     fs_.current_result_buf.clear();
+  } else if (ir::IsOp(call, "buffer.bind_reserved_mat")) {
+    const auto type = As<ir::BufferType>(result->GetType());
+    const auto name = NewNamedTemp(result->name_hint_);
+    const auto descriptor = BufferTypeString(type, call->span_);
+    const auto address = NewTemp();
+    Emit(address + " = arith.extui " + GetExprAsCode(call->args_[0]) + " : i32 to i64");
+    Emit(name + " = pto.alloc_tile addr = " + address + " : " + descriptor);
+    BindVarToMlir(result, name);
+    RegisterTileBufType(name, descriptor);
   } else if (ir::IsOp(call, "buffer.peer_reserve_addr")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Buffer reserve address requires an SSA result";
     BindVarToMlir(result, GetExprAsCode(call->args_[0]));
@@ -1000,14 +1129,14 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     std::vector<std::string> dimensions(2);
     size_t dynamic = 0;
     const size_t first_native_axis = 2 - type->shape_.size();
-    const bool empty_padded = backend::IsEmptyPaddedVec(type);
+    const bool empty_padded = NeedsDynamicZeroExtents(type);
     for (size_t axis = 0; axis < type->valid_shape_.size(); ++axis) {
       if (type->valid_shape_[axis] == -1) {
         dimensions[first_native_axis + axis] = EmitArithOperand(valid->elements_[dynamic++], "index");
       } else if (empty_padded) {
         // PTO-ISA has no static-zero valid-extent overload. Initialize the
         // native dynamic descriptor from the immutable logical zero.
-        dimensions[first_native_axis + axis] = GetOrEmitConstant(int64_t{0}, DataType::INDEX);
+        dimensions[first_native_axis + axis] = GetOrEmitConstant(type->valid_shape_[axis], DataType::INDEX);
       }
     }
     const std::string address = call->args_.size() == 2 ? EmitArithOperand(call->args_[1], "i64") : "";
@@ -1214,6 +1343,11 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
           }
         }
       }
+      if (ir::IsOp(call, "buffer.insert") &&
+          backend::IsA5NZInsertDescriptor(As<ir::BufferType>(call->args_[0]->GetType()),
+                                          ir::MemorySpace::Vec) &&
+          NeedsDynamicZeroExtents(As<ir::BufferType>(call->args_[0]->GetType())))
+        return true;
       const std::string row = EmitArithOperand(call->args_[1], "index");
       const std::string col = EmitArithOperand(call->args_[2], "index");
       const auto attributes = ir::IsOp(call, "buffer.insert") && call->GetKwarg<bool>("pre_relu", false)

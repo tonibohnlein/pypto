@@ -9,10 +9,17 @@
 
 """Update a BF16 or FP32 matrix in L1 on AIV and consume it directly on AIC."""
 
+import json
+from dataclasses import replace
+from pathlib import Path
+
 import pypto.language as pl
 import pytest
 import torch
 from harness import st
+from pypto import passes
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode
 from pypto.runtime.tensor_spec import ScalarSpec
 
 
@@ -171,3 +178,48 @@ def _bf16_window_case():
 )
 def test_aiv_updates_resident_mat(case_run):
     case_run.assert_passed()
+
+
+@pytest.mark.platforms("a5")
+@pytest.mark.parametrize("bf16", [False, True])
+def test_owned_resident_mat(test_config, tmp_path, bf16):
+    kernel = read_bf16_window_each_iteration if bf16 else update_resident_mat
+    config = replace(
+        test_config,
+        backend_type=BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        save_kernels_dir=str(tmp_path),
+        sync_strategy=None,
+        memory_planner=None,
+    )
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        sync_strategy=passes.AutoSyncStrategy.EVENT,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+    ):
+        compiled = kernel.compile(config=config)
+    (receipt_path,) = (Path(compiled.output_dir) / "ptoas").glob("*.receipt.json")
+    receipt = json.loads(receipt_path.read_text())
+    assert [row["owner"] for row in receipt["domains"]] == ["pypto", "pypto"]
+    assert "--enable-insert-sync=false" in receipt["effective_flags"]
+    if config.codegen_only:
+        return
+
+    base, patches, weight = _resident_inputs(48, 64 if bf16 else 32)
+    if bf16:
+        base, patches, weight = base.bfloat16(), patches[:, :16].contiguous(), weight.bfloat16()
+    for tag in range(3):
+        tagged = patches + tag
+        snapshots = []
+        for chunk in tagged.split(32):
+            expected = base.float().clone()
+            begin = 16 if bf16 else 0
+            expected[16:, begin : begin + chunk.shape[1]] = chunk.float()
+            snapshots.append(expected @ weight.float())
+        expected = torch.cat(snapshots)
+        out = torch.full_like(expected, -999)
+        compiled(base, tagged, weight, out, config=config)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)

@@ -38,6 +38,7 @@
 #include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/backend/ascend/a5_nz_insert.h"
 #include "src/backend/common/blocked_store_support.h"
 
 namespace pypto::backend {
@@ -158,8 +159,76 @@ bool SupportsBlockedAccStore(const Backend* backend, ir::FunctionType core,
   return l0 && store.source_columns <= l0->acc_to_nz_gm_store_max_cols;
 }
 
-BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
-                                              const Backend* selected, const std::string& target) {
+// Bounded, full-boxed A5 resident Mat instructions. The caller separately
+// qualifies actual placed addresses, native read tails and the reserve binding.
+static std::optional<ir::PipeType> ResidentPayloadPipe(const ir::CallPtr& call, ir::FunctionType core,
+                                                       const Backend& selected) {
+  using namespace ir;
+  const auto* spec = selected.GetExtension<AscendCrossCoreSpec>();
+  if (!spec || !spec->SupportsAIVNZMatInsert(DataType::FP32) || !call->attrs_.empty()) return std::nullopt;
+  const auto buf = [&](size_t i) { return As<BufferType>(call->args_.at(i)->GetType()); };
+  const bool vector = core == FunctionType::AIV;
+  const bool cast = IsOp(call, "buffer.cast");
+  if (!cast && !call->kwargs_.empty()) return std::nullopt;
+  if (cast && (call->GetKwarg<int>("mode", -1) != 2 || call->GetKwarg<int>("saturation_mode", 0) != 0))
+    return std::nullopt;
+  for (const auto& arg : call->args_) {
+    const auto b = As<BufferType>(arg->GetType());
+    if (!b) continue;
+    if (b->shape_.size() != 2 || b->shape_[0] > 256 || b->shape_[1] > 256 || b->shape_[0] % 16 ||
+        b->shape_[1] % 16 || !spec->SupportsAIVNZMatInsert(b->dtype_) || b->pad_ != PadValue::null ||
+        (b->shape_ != b->valid_shape_ && !IsOp(call, "buffer.insert")))
+      return std::nullopt;
+    if (b->memory_space_ == MemorySpace::Vec) {
+      if (!IsAlignedDenseVecBufferGeometry(b) && !IsA5NZInsertDescriptor(b, MemorySpace::Vec))
+        return std::nullopt;
+    } else {
+      const bool right = b->memory_space_ == MemorySpace::Right;
+      if (b->compact_ != CompactMode::null ||
+          b->fractal_ != (b->memory_space_ == MemorySpace::Acc ? 1024u : 512u) ||
+          b->blayout_ != (right ? TileLayout::row_major : TileLayout::col_major) ||
+          b->slayout_ != (right ? TileLayout::col_major : TileLayout::row_major))
+        return std::nullopt;
+    }
+  }
+  if (IsOp(call, "buffer.insert") && vector && A5NZInsertOperands(call)) return PipeType::MTE3;
+  if (cast && vector && IsAlignedDenseVecBufferGeometry(buf(0)) && IsAlignedDenseVecBufferGeometry(buf(1)) &&
+      buf(0)->dtype_ != buf(1)->dtype_)
+    return PipeType::V;
+  if (IsOp(call, "buffer.copy")) {
+    if (vector && IsA5NDToNZ(buf(0), buf(1))) return PipeType::V;
+    if (!vector && buf(0)->memory_space_ == MemorySpace::Mat &&
+        (buf(1)->memory_space_ == MemorySpace::Left || buf(1)->memory_space_ == MemorySpace::Right))
+      return PipeType::MTE1;
+  }
+  if (!vector && IsOp(call, "buffer.matmul")) return PipeType::M;
+  const bool load = IsOp(call, "buffer.load");
+  if (!load && !IsOp(call, "buffer.store")) return std::nullopt;
+  const auto local = buf(load ? 3 : 0);
+  const auto tensor = As<TensorType>(call->args_[load ? 0 : 3]->GetType());
+  const auto offsets = As<MakeTuple>(call->args_[1]), extents = As<MakeTuple>(call->args_[2]);
+  if (!tensor || tensor->tensor_view_ || tensor->shape_.size() != 2 || tensor->dtype_ != local->dtype_ ||
+      !offsets || !extents || offsets->elements_.size() != 2 || extents->elements_.size() != 2)
+    return std::nullopt;
+  for (size_t axis = 0; axis < 2; ++axis) {
+    const auto dim = As<ConstInt>(tensor->shape_[axis]), off = As<ConstInt>(offsets->elements_[axis]);
+    const auto size = As<ConstInt>(extents->elements_[axis]);
+    if (!dim || !off || !size || dim->value_ <= 0 || dim->value_ > 256 || off->value_ < 0 ||
+        size->value_ != local->shape_[axis] || off->value_ > dim->value_ - size->value_ ||
+        (axis && (off->value_ % 16 || dim->value_ % 16)))
+      return std::nullopt;
+  }
+  if (load && ((vector && IsAlignedDenseVecBufferGeometry(local)) ||
+               (!vector && local->memory_space_ == MemorySpace::Mat)))
+    return PipeType::MTE2;
+  if (!load && !vector && local->memory_space_ == MemorySpace::Acc && local->dtype_ == DataType::FP32)
+    return PipeType::FIX;
+  return std::nullopt;
+}
+
+static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
+                                               const Backend* selected, const std::string& target,
+                                               bool resident) {
   const auto* execution = selected ? selected->GetExtension<LocalSyncExecutionContract>() : nullptr;
   const bool a2a3 = execution && execution->native_recipes == LocalSyncNativeRecipes::AscendA2A3;
   const bool a5_dma = execution && execution->native_recipes == LocalSyncNativeRecipes::Ascend950Dma;
@@ -192,7 +261,8 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
     reject("Payload pipe is unavailable on the owning synchronization core");
     return variant;
   }
-  if (a5_dma) {
+  const auto resident_pipe = resident && a5_dma ? ResidentPayloadPipe(call, core, *selected) : std::nullopt;
+  if (a5_dma && !resident_pipe) {
     const bool load = IsOp(call, "buffer.load");
     const bool store = IsOp(call, "buffer.store");
     const auto local = (load || store) && call->args_.size() == 4
@@ -317,7 +387,7 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
         destination->memory_space_ == MemorySpace::Vec) {
       variant.pipe = PipeType::V;
       if (!extract) {
-        if (!(a2a3 && core == FunctionType::AIV && SupportsA2A3VecCopyDescriptor(source))) {
+        if (!resident_pipe && !(a2a3 && core == FunctionType::AIV && SupportsA2A3VecCopyDescriptor(source))) {
           reject("Vec copy needs full static dense A2/A3 AIV block-burst geometry or a qualified "
                  "minimum-padded row prefix or contiguous FP32 column");
         }
@@ -341,8 +411,8 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
     const auto source = As<BufferType>(call->args_[0]->GetType());
     const auto destination = As<BufferType>(call->args_[3]->GetType());
     if (source && source->memory_space_ == MemorySpace::Vec) {
-      if (!(core == FunctionType::AIV && a2a3 &&
-            SupportsA2A3VecInsert(source, destination, call->args_[1], call->args_[2]))) {
+      if (!resident_pipe && !(core == FunctionType::AIV && a2a3 &&
+                              SupportsA2A3VecInsert(source, destination, call->args_[1], call->args_[2]))) {
         reject("Vec insertion requires qualified A2/A3 AIV ND geometry");
       }
       variant.pipe = PipeType::V;
@@ -422,7 +492,8 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
     if (source && target_type &&
         ((source->dtype_ == DataType::BF16 && target_type->dtype_ == DataType::FP32) ||
          (source->dtype_ == DataType::FP32 && target_type->dtype_ == DataType::BF16))) {
-      if (!a2a3) reject("Direct BF16/FP32 conversion requires a qualified native implementation");
+      if (!a2a3 && !resident_pipe)
+        reject("Direct BF16/FP32 conversion requires a qualified native implementation");
       if (IsAlignedDenseVecBufferGeometry(source, source->pad_) &&
           IsAlignedDenseVecBufferGeometry(target_type, target_type->pad_)) {
         variant.vec_first_element = VecFirstElement::NonEmptyOperands;
@@ -581,7 +652,15 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
       if (is_cmp && contract.may_read && buf->dtype_ == DataType::FP32) {
         contract.read_granularity_bytes = 256;
       }
+      // The A5 ND-to-NZ copy reads a full VL at the end of the row.
+      // Enclose the same read for the resident TCVT implementation.
+      if (resident_pipe == PipeType::V && contract.may_read) contract.read_granularity_bytes = 256;
     }
+  }
+  if (resident_pipe) {
+    variant.pipe = *resident_pipe;
+    variant.variant_id = IsOp(call, "buffer.insert") ? "aiv_nz_mat_insert" : "a5_resident_full_box";
+    variant.signal_free_certified = true;
   }
   const bool vector = core == FunctionType::AIV;
   const bool qualified_scalar =
@@ -591,6 +670,16 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
     reject("Payload pipe is unavailable on the owning synchronization core");
   }
   return variant;
+}
+
+BufferNativeVariant SelectA5ResidentNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
+                                                  const Backend& selected) {
+  return SelectNativeVariant(call, core, &selected, selected.GetTypeName(), true);
+}
+
+BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
+                                              const Backend* selected, const std::string& target) {
+  return SelectNativeVariant(call, core, selected, target, false);
 }
 
 BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::FunctionType core,

@@ -81,6 +81,9 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
+#include "pypto/ir/verifier/verifier.h"
+#include "src/backend/ascend/a5_nz_insert.h"
+#include "src/ir/transforms/utils/a5_resident_sync.h"
 #include "src/ir/transforms/utils/sync_control_flow.h"
 
 namespace pypto {
@@ -109,6 +112,18 @@ void CheckDenseVecTile(const TileTypePtr& tile, const TileView& view, const Span
 BufferTypePtr DenseDescriptor(const TileTypePtr& tile, const Span& span) {
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
   const bool column = backend::IsColumnVectorBufferTile(tile, view);
+  if (!column && view.slayout != TileLayout::none_box) {
+    const auto shape = StaticExtents(tile->shape_, span);
+    const auto valid = StaticExtents(view.valid_shape.empty() ? tile->shape_ : view.valid_shape, span);
+    auto nz = std::make_shared<BufferType>(shape, tile->dtype_, MemorySpace::Vec, valid, view.blayout,
+                                           view.slayout, view.fractal, view.pad, view.compact);
+    const auto offset = As<ConstInt>(view.start_offset);
+    CHECK_SPAN(backend::IsA5NZInsertDescriptor(nz, MemorySpace::Vec) && view.stride.empty() &&
+                   (!view.start_offset || (offset && offset->value_ == 0)),
+               span)
+        << "Unqualified NZ Vec storage geometry";
+    return nz;
+  }
   if (!column) CheckDenseVecTile(tile, view, span);
   const auto view_offset = As<ConstInt>(view.start_offset);
   CHECK_SPAN(!view.start_offset || (view_offset && view_offset->value_ == 0), span)
@@ -255,6 +270,7 @@ class StorageIndex : public IRVisitor {
   // Tiles that are use-site windows of another handle (slices, relabels and
   // aliases). Their storage is the source's; lowering defines them in place.
   std::unordered_set<const TileType*> windows;
+  std::unordered_set<const Var*> resident_views;
 
  protected:
   void VisitStmt_(const AssignStmtPtr& assign) override {
@@ -266,6 +282,12 @@ class StorageIndex : public IRVisitor {
       IndexProductView(call, assign->var_);
     }
     const auto call = As<Call>(assign->value_);
+    if (IsOp(call, "tile.bind_reserved_mat") ||
+        ((IsOp(call, "tile.gather_row") || IsOp(call, "tile.assemble")) &&
+         resident_views.count(AsVarLike(call->args_[0]).get()))) {
+      resident_views.insert(assign->var_.get());
+      windows.insert(As<TileType>(assign->var_->GetType()).get());
+    }
     const bool identity_slice = IsIdentityTileSlice(assign);
     if (identity_slice) {
       // Record the ultimate source in lexical definition order. An identity
@@ -389,9 +411,11 @@ class StorageIndex : public IRVisitor {
           << "LowerTileToBuffer: full-capacity storage members disagree on the allocation origin";
       origin = address;
     }
-    const bool has_column = std::any_of(
-        storage.members.begin(), storage.members.end(),
-        [](const auto& member) { return backend::IsColumnVectorBufferGeometry(member.descriptor); });
+    const bool has_typed_vec_layout =
+        std::any_of(storage.members.begin(), storage.members.end(), [](const auto& member) {
+          return backend::IsColumnVectorBufferGeometry(member.descriptor) ||
+                 backend::IsA5NZInsertDescriptor(member.descriptor, MemorySpace::Vec);
+        });
     const bool has_pad = std::any_of(storage.members.begin(), storage.members.end(), [](const auto& member) {
       return backend::IsFullPaddedVec(member.descriptor) || backend::IsEmptyPaddedVec(member.descriptor) ||
              backend::IsMinimumPaddedVecRowGeometry(member.descriptor);
@@ -401,7 +425,7 @@ class StorageIndex : public IRVisitor {
                      [&](const auto& member) { return gather_workspaces_.count(member.tile.get()) != 0; });
     // Aliases and reuse can give scratch different descriptors over one allocation.
     // The native mask prefix must view the workspace directly, never a reshape.
-    if (backend::IsMatrixBufferSpace(*memory_space) || has_column || has_pad ||
+    if (backend::IsMatrixBufferSpace(*memory_space) || has_typed_vec_layout || has_pad ||
         gather_workspace != storage.members.end()) {
       // Addressless typed storage allocates its first member and reshapes other
       // interpretations. A backing tile may precede its workspace reshape, so
@@ -1176,6 +1200,49 @@ class TileToBufferMutator : public IRMutator {
   }
 
   StmtPtr LowerDefinition(const CallPtr& call, const VarPtr& result) {
+    if (!storage_.resident_views.empty()) {
+      if (IsOp(call, "tile.bind_reserved_mat")) {
+        const auto type = StorageDescriptor(As<TileType>(result->GetType()), result->span_);
+        auto handle = std::make_shared<Var>(result->name_hint_, type, result->span_);
+        const auto binding = OpRegistry::GetInstance().CreateInternal(
+            "buffer.bind_reserved_mat", {VisitExpr(call->args_[0])}, {}, type, call->span_);
+        peer_borrows_.emplace(result.get(), handle);
+        return std::make_shared<AssignStmt>(handle, binding, call->span_);
+      }
+      if (IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer") ||
+          IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block") ||
+          IsOp(call, "system.bar_all")) {
+        return result ? StmtPtr(std::make_shared<AssignStmt>(result, call, call->span_))
+                      : StmtPtr(std::make_shared<EvalStmt>(call, call->span_));
+      }
+      if (result && storage_.resident_views.count(result.get())) {
+        const auto mat = Handle(call->args_[0]);
+        peer_borrows_.emplace(result.get(), mat);
+        if (IsOp(call, "tile.gather_row")) {
+          CHECK(call->args_.size() == 6 && call->kwargs_.empty()) << "Unknown resident initialization";
+          const auto offsets = As<MakeTuple>(call->args_[2]);
+          const auto shape = Valid(result);
+          CHECK(offsets && offsets->elements_.size() == 2 &&
+                std::all_of(offsets->elements_.begin(), offsets->elements_.end(),
+                            [](const auto& e) {
+                              const auto v = As<ConstInt>(e);
+                              return v && !v->value_;
+                            }) &&
+                structural_equal(shape, call->args_[4]) && structural_equal(shape, call->args_[5]))
+              << "Resident initialization requires a full Mat transfer";
+          return Operation("buffer.load", {VisitExpr(call->args_[1]), VisitExpr(call->args_[3]), shape, mat},
+                           call->span_);
+        }
+        CHECK(IsOp(call, "tile.assemble") && call->args_.size() == 3 && call->kwargs_.empty())
+            << "Unknown resident Mat definition";
+        const auto offsets = As<MakeTuple>(call->args_[2]);
+        CHECK(offsets && offsets->elements_.size() == 2) << "Resident update requires two coordinates";
+        return Operation(
+            "buffer.insert",
+            {Handle(call->args_[1]), VisitExpr(offsets->elements_[0]), VisitExpr(offsets->elements_[1]), mat},
+            call->span_);
+      }
+    }
     if (cross_core_pipe::IsHardMixedSyncAll(call) || cross_core_pipe::IsAuthoredGMProtocolCall(call)) {
       CHECK_SPAN(!result, call->span_) << "An authored protocol marker has no result";
       return std::make_shared<EvalStmt>(call, call->span_);
@@ -2159,6 +2226,44 @@ class TileToBufferMutator : public IRMutator {
   std::unordered_map<const Var*, ExprPtr> tensor_aliases_;
 };
 
+// Inspect the already split program: the named import and its owner's placed
+// reservation exist together only at this stage.
+class ResidentBody : public IRVisitor {
+ public:
+  std::vector<std::string> reserves, imports;
+  std::string peer;
+  CallPtr bind;
+  bool supported = true;
+
+ protected:
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "system.reserve_buffer"))
+      reserves.push_back(call->GetKwarg<std::string>("name", ""));
+    else if (IsOp(call, "system.import_peer_buffer")) {
+      imports.push_back(call->GetKwarg<std::string>("name", ""));
+      peer = call->GetKwarg<std::string>("peer_func", "");
+    } else if (IsOp(call, "tile.bind_reserved_mat")) {
+      supported &= !bind;
+      bind = call;
+    } else {
+      static const std::set<std::string> supported_ops{"tile.alloc",
+                                                       "tile.get_subblock_idx",
+                                                       "tile.load",
+                                                       "tile.cast",
+                                                       "tile.assemble",
+                                                       "tile.move",
+                                                       "tile.matmul",
+                                                       "tile.store",
+                                                       "tile.gather_row",
+                                                       "system.bar_all",
+                                                       "system.set_intra_block",
+                                                       "system.wait_intra_block"};
+      supported &= !As<GlobalVar>(call->op_) && supported_ops.count(call->op_->name_);
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+};
+
 ProgramPtr TransformProgram(const ProgramPtr& program) {
   const auto* context = PassContext::Current();
   auto& verifiers = PropertyVerifierRegistry::GetInstance();
@@ -2166,22 +2271,20 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
   for (const auto& [global, function] : program->functions_) {
     if (IsInCoreType(function->func_type_) && IsBufferIRSelected(function)) selected.push_back(function);
   }
-  if (selected.empty()) return program;
-  verifiers.VerifyOrThrow({IRProperty::NoNestedCalls},
-                          std::make_shared<Program>(selected, program->name_, program->span_));
-  verifiers.VerifyOrThrow({IRProperty::TileStorageLegalized}, program);
-  if (!context || context->GetMemoryPlanner() != MemoryPlanner::PtoAS) {
-    verifiers.VerifyOrThrow({IRProperty::TileStorageAllocated}, program);
-  }
-  std::vector<FunctionPtr> functions;
-  functions.reserve(program->functions_.size());
-  std::optional<sync::SyncInvocationEvidence> invocation;
-  for (const auto& [global, function] : program->functions_) {
-    if (!IsInCoreType(function->func_type_) || function->ir_stage_ == FunctionIRStage::Buffer ||
-        !IsBufferIRSelected(function)) {
-      functions.push_back(function);
-      continue;
+  bool storage_checked = false;
+  const auto check_inputs = [&](const std::vector<FunctionPtr>& endpoints) {
+    verifiers.VerifyOrThrow({IRProperty::NoNestedCalls},
+                            std::make_shared<Program>(endpoints, program->name_, program->span_));
+    if (storage_checked) return;
+    verifiers.VerifyOrThrow({IRProperty::TileStorageLegalized}, program);
+    if (!context || context->GetMemoryPlanner() != MemoryPlanner::PtoAS) {
+      verifiers.VerifyOrThrow({IRProperty::TileStorageAllocated}, program);
     }
+    storage_checked = true;
+  };
+  if (!selected.empty()) check_inputs(selected);
+  std::optional<sync::SyncInvocationEvidence> invocation;
+  const auto lower = [&](const FunctionPtr& function) -> FunctionPtr {
     for (const auto& param : function->params_) {
       CHECK_SPAN(!As<TileType>(param->GetType()), param->span_)
           << "LowerTileToBuffer: device Tile parameters require the Buffer helper ABI recipe";
@@ -2214,7 +2317,89 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
     lowered->body_ = mutator.VisitStmt(function->body_);
     lowered->ir_stage_ = FunctionIRStage::Buffer;
     // Guard bodies are newly constructed and are not revisited by the mutator.
-    functions.push_back(ElideDominatedValidityGuards(NormalizeStmtStructure(lowered)));
+    return ElideDominatedValidityGuards(NormalizeStmtStructure(lowered));
+  };
+  std::map<std::string, FunctionPtr> resident;
+  const auto* target = context ? context->TryGetBackend() : nullptr;
+  const auto* spec = target ? target->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
+  if (spec && spec->SupportsAIVNZMatInsert(DataType::BF16) && context->GetEnableBufferIR() &&
+      context->GetEnablePyptoAutoSync() && context->GetAutoSyncPolicy() == "conservative_prefix" &&
+      context->GetSyncStrategy() == AutoSyncStrategy::Event &&
+      context->GetMemoryPlanner() != MemoryPlanner::PtoAS) {
+    for (const auto& [cube_fn, vec_fn] : sync::ResidentGroupEndpoints(program)) {
+      ResidentBody cube, vec;
+      cube.VisitStmt(cube_fn->body_);
+      vec.VisitStmt(vec_fn->body_);
+      if (!cube.supported || !vec.supported || !cube.imports.empty() || !vec.reserves.empty() ||
+          cube.reserves.size() != 1 || vec.imports.size() != 1 ||
+          cube.reserves.front() != vec.imports.front() || vec.peer != cube_fn->name_ || !cube.bind ||
+          !vec.bind || !structural_equal(cube.bind->GetType(), vec.bind->GetType()))
+        continue;
+      try {
+        check_inputs({cube_fn, vec_fn});
+        const auto aic = lower(cube_fn);
+        const auto aiv = lower(vec_fn);
+        std::vector<Diagnostic> diagnostics;
+        CreateBufferIRPropertyVerifier()->Verify(
+            std::make_shared<Program>(std::vector<FunctionPtr>{aic, aiv}, program->name_, program->span_),
+            diagnostics);
+        for (const auto& diagnostic : diagnostics) {
+          CHECK(diagnostic.severity != DiagnosticSeverity::Error) << diagnostic.message;
+        }
+        // Keep an unrepresentable dynamic window on its original Tile path.
+        class Windows : public IRVisitor {
+          void VisitStmt_(const AssignStmtPtr& stmt) override {
+            coordinates_.Define(stmt);
+            IRVisitor::VisitStmt_(stmt);
+          }
+          void VisitExpr_(const CallPtr& call) override {
+            if (IsOp(call, "buffer.insert")) {
+              for (int lane : {0, 1})
+                CHECK(backend::A5NZInsertOperands(coordinates_.AtLane(call, lane)))
+                    << "Unproved shared Mat coordinates";
+            }
+            IRVisitor::VisitExpr_(call);
+          }
+          sync::ResidentCoordinates coordinates_;
+        } windows;
+        windows.VisitFunction(aiv);
+        // Admission is transactional. Unsupported native variants, reservations
+        // or event plans must delegate the original Tile pair while it still exists.
+        sync::PlanA5ResidentPair(aic, aiv, *target);
+        resident.emplace(aic->name_, aic);
+        resident.emplace(aiv->name_, aiv);
+      } catch (const pypto::ValueError& error) {
+        LOG_DEBUG << "Shared L1 Buffer admission: " << error.what();
+        // Keep both original Tile endpoints if either placed recipe cannot be represented.
+      }
+    }
+  }
+  if (selected.empty() && resident.empty()) return program;
+  std::vector<FunctionPtr> functions;
+  functions.reserve(program->functions_.size());
+  for (const auto& [global, function] : program->functions_) {
+    if (const auto found = resident.find(function->name_); found != resident.end()) {
+      auto admitted = std::make_shared<Function>(*found->second);
+      auto& attrs = admitted->attrs_;
+      attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                                 [](const auto& attr) {
+                                   return attr.first == kAttrBufferIrSelected ||
+                                          attr.first == kAttrBufferAdmissionProperty ||
+                                          attr.first == kAttrBufferAdmissionLocation ||
+                                          attr.first == kAttrBufferAdmissionStage ||
+                                          attr.first == kAttrBufferAdmissionOperation;
+                                 }),
+                  attrs.end());
+      attrs.emplace_back(kAttrBufferIrSelected, true);
+      functions.push_back(admitted);
+      continue;
+    }
+    if (!IsInCoreType(function->func_type_) || function->ir_stage_ == FunctionIRStage::Buffer ||
+        !IsBufferIRSelected(function)) {
+      functions.push_back(function);
+      continue;
+    }
+    functions.push_back(lower(function));
   }
   auto result = std::make_shared<Program>(functions, program->name_, program->span_);
   verifiers.VerifyOrThrow({IRProperty::BufferIR}, result);

@@ -171,7 +171,7 @@ const LocalSyncExecutionContract& GetAscend910LocalSyncExecutionContract() {
 const LocalSyncExecutionContract& GetAscend950DmaLocalSyncExecutionContract() {
   // CANN 9.1 Basic Architecture specifies source-prefix completion and
   // consuming waits on 950. PTO-ISA a5/TSync.hpp admits MTE2/MTE3/ALL
-  // barriers; no vector, scalar payload or cross-core recipe is implied.
+  // barriers. Other endpoint-local pipes use directional event handoffs.
   static const LocalSyncExecutionContract contract{
       false,
       "system.bar_all",
@@ -180,18 +180,21 @@ const LocalSyncExecutionContract& GetAscend950DmaLocalSyncExecutionContract() {
       false,
       false,
       [](ir::FunctionType core, ir::PipeType pipe) {
-        return core == ir::FunctionType::AIV && (pipe == ir::PipeType::MTE2 || pipe == ir::PipeType::MTE3);
+        if (core == ir::FunctionType::AIV)
+          return pipe == ir::PipeType::MTE2 || pipe == ir::PipeType::V || pipe == ir::PipeType::MTE3;
+        return core == ir::FunctionType::AIC && (pipe == ir::PipeType::MTE1 || pipe == ir::PipeType::MTE2 ||
+                                                 pipe == ir::PipeType::M || pipe == ir::PipeType::FIX);
       },
       LocalSyncNativeRecipes::Ascend950Dma,
       [](ir::FunctionType core, ir::PipeType pipe) -> const char* {
-        CHECK(core == ir::FunctionType::AIV) << "A5 DMA synchronization requires AIV";
+        if (core != ir::FunctionType::AIV && core != ir::FunctionType::AIC) return nullptr;
         switch (pipe) {
           case ir::PipeType::MTE2:
             return "system.bar_mte2";
           case ir::PipeType::MTE3:
-            return "system.bar_mte3";
+            return core == ir::FunctionType::AIV ? "system.bar_mte3" : nullptr;
           default:
-            CHECK(false) << "A5 DMA synchronization has no barrier for this pipe";
+            return nullptr;
         }
         return nullptr;
       },

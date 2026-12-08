@@ -1309,6 +1309,45 @@ def test_direct_buffer_vec_insert_rejects_unqualified_target_or_core(ascend_back
         _emit(program)
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("op", ["buffer.copy", "buffer.cast"])
+@pytest.mark.parametrize("stage", [ir.FunctionIRStage.Functional, ir.FunctionIRStage.Buffer])
+@pytest.mark.parametrize("placement", ["overlap", "short_tail", "full_tail"])
+def test_a5_vector_conversion_checks_placed_windows(ascend_backend, op, stage, placement):
+    # BF16[16,16] occupies 512 bytes. The final 32-byte row starts a 256-byte VF read.
+    capacity = backend.get_backend_instance(ascend_backend).get_mem_size(ir.MemorySpace.Vec)
+    src_type = ir.BufferType([16, 16], DataType.BF16, ir.MemorySpace.Vec)
+    if op == "buffer.copy":
+        dst_type = ir.BufferType(
+            [16, 16],
+            DataType.BF16,
+            ir.MemorySpace.Vec,
+            [16, 16],
+            ir.TileLayout.col_major,
+            ir.TileLayout.row_major,
+            512,
+        )
+    else:
+        dst_type = _type((16, 16))
+    src_base = {"overlap": 0, "short_tail": capacity - 512, "full_tail": capacity - 512 - 224}[placement]
+    src, src_alloc = _alloc("src", src_type, address=_int(src_base))
+    dst, dst_alloc = _alloc("dst", dst_type, address=_int(0))
+    operation = _call(op, [src, dst], kwargs={"mode": 2} if op == "buffer.cast" else {})
+    program = _program(
+        [src_alloc, dst_alloc, ir.EvalStmt(operation, SPAN)],
+        ir_stage=stage,
+        func_type=ir.FunctionType.AIV,
+    )
+    if placement == "overlap":
+        with pytest.raises(ValueError, match="disjoint placed source and destination"):
+            _emit(program)
+    elif placement == "full_tail":
+        assert ("pto.tmov" if op == "buffer.copy" else "pto.tcvt") in _emit(program)
+    else:
+        with pytest.raises(ValueError, match="exceeds UB backing storage capacity"):
+            _emit(program)
+
+
 @pytest.mark.parametrize("invalid", ["narrow_coordinate", "partial_destination"])
 def test_direct_buffer_vec_insert_rejects_unqualified_geometry(invalid):
     source_type = ir.BufferType([2, 32], DataType.FP32, ir.MemorySpace.Vec, [2, 27])

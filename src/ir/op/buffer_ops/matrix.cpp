@@ -28,6 +28,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/backend/ascend/a5_nz_insert.h"
 
 namespace pypto {
 namespace ir {
@@ -160,6 +161,14 @@ TypePtr DeduceBufferInsert(const std::vector<ExprPtr>& args,
   const auto vec_source = As<BufferType>(args[0]->GetType());
   if (vec_source && vec_source->memory_space_ == MemorySpace::Vec) {
     const auto destination = As<BufferType>(args[3]->GetType());
+    if (destination && destination->memory_space_ == MemorySpace::Mat) {
+      const auto row = As<ConstInt>(args[1]);
+      const auto col = As<ConstInt>(args[2]);
+      CHECK(As<ScalarType>(args[1]->GetType()) && col &&
+            backend::DescribeA5NZInsert(vec_source, destination, row ? row->value_ : 0, col->value_))
+          << "Vec to Mat insert requires an in-bounds native NZ panel window";
+      return GetVoidType();
+    }
     CHECK(backend::SupportsA2A3VecInsert(vec_source, destination, args[1], args[2]))
         << "buffer.insert requires supported static-valid A2/A3 ND Vec insertion geometry";
     return GetVoidType();
