@@ -263,6 +263,10 @@ class PassManager:
         # Otherwise, the pass list could retain legacy planning passes while
         # execution requests a different allocation route. AutoTile also uses
         # the active planner to retain automatic dbC only for PTOAS.
+        self._construction_autosync = ctx.get_enable_pypto_autosync() if ctx else False
+        self._construction_sync_contract = ctx.get_autosync_disjoint_gm() if ctx else False
+        self._construction_sync_policy = ctx.get_autosync_policy() if ctx else "exact"
+        self._construction_scalar_gm_dma = ctx.get_enable_scalar_gm_dma() if ctx else False
         self._construction_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
         if backend is None and ctx is not None:
@@ -287,6 +291,8 @@ class PassManager:
                 self._construction_planner, self._construction_buffer_ir, analyze_auto_scopes_for_deps
             ),
         )
+        if self._construction_autosync:
+            self._pipeline.add_pass(passes.realize_sync())
 
     @property
     def passes(self) -> tuple[passes.Pass, ...]:
@@ -310,6 +316,17 @@ class PassManager:
         IR mode also fixes which storage verifiers are present and must match.
         """
         ctx = passes.PassContext.current()
+        run_autosync = ctx.get_enable_pypto_autosync() if ctx else False
+        run_contract = ctx.get_autosync_disjoint_gm() if ctx else False
+        run_policy = ctx.get_autosync_policy() if ctx else "exact"
+        if (ctx.get_enable_scalar_gm_dma() if ctx else False) != self._construction_scalar_gm_dma:
+            raise RuntimeError("PassManager scalar GM implementation changed after construction")
+        if (run_autosync, run_contract, run_policy) != (
+            self._construction_autosync,
+            self._construction_sync_contract,
+            self._construction_sync_policy,
+        ):
+            raise RuntimeError("PassManager autosync contract changed after construction")
         run_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         run_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
         if run_buffer_ir != self._construction_buffer_ir:
@@ -474,6 +491,10 @@ class PassManager:
             buffer_ir,
             software_pipeline,
             sync_strategy=sync,
+            enable_pypto_autosync=ctx.get_enable_pypto_autosync() if ctx else False,
+            autosync_disjoint_gm=ctx.get_autosync_disjoint_gm() if ctx else False,
+            autosync_policy=ctx.get_autosync_policy() if ctx else "exact",
+            enable_scalar_gm_dma=ctx.get_enable_scalar_gm_dma() if ctx else False,
         ):
             try:
                 return self._pipeline.run(input_ir)
@@ -532,6 +553,10 @@ class PassManager:
             buffer_ir,
             software_pipeline,
             sync_strategy=sync,
+            enable_pypto_autosync=ctx.get_enable_pypto_autosync() if ctx else False,
+            autosync_disjoint_gm=ctx.get_autosync_disjoint_gm() if ctx else False,
+            autosync_policy=ctx.get_autosync_policy() if ctx else "exact",
+            enable_scalar_gm_dma=ctx.get_enable_scalar_gm_dma() if ctx else False,
         ):
             try:
                 return self._pipeline.run(input_ir)

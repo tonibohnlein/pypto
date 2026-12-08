@@ -156,6 +156,7 @@ _TYPE_KIND_NAMES: dict[type, str] = {
     ir.ScalarType: "Scalar",
     ir.ArrayType: "Array",
     ir.RegType: "Reg",
+    ir.SyncTokenType: "SyncToken",
 }
 
 
@@ -526,7 +527,7 @@ class TypeResolver:
         Returns:
             Type name string if recognized, None otherwise
         """
-        valid = ("Tensor", "Tile", "Scalar", "Array", "Reg", "Tuple", "DistributedTensor")
+        valid = ("Tensor", "Tile", "Scalar", "Array", "Reg", "SyncToken", "Tuple", "DistributedTensor")
         if isinstance(node, ast.Attribute) and node.attr in valid:
             return node.attr
         if isinstance(node, ast.Name) and node.id in valid:
@@ -649,6 +650,9 @@ class TypeResolver:
         if type_name == "Scalar":
             dtype = self.resolve_dtype(slice_value)
             return ir.ScalarType(dtype)
+
+        if type_name == "SyncToken":
+            return self._resolve_sync_token_type(slice_value)
 
         if type_name == "Reg":
             if not isinstance(slice_value, ast.Tuple) or len(slice_value.elts) not in (2, 3):
@@ -1182,6 +1186,24 @@ class TypeResolver:
         base_var = self._intern_base_ptr(name, span, skip_scope_lookup=True)
         return ir.MemRef(base_var, 0, 0, span, is_pinned=True, slots=slots, slot=slot)
 
+    def _resolve_sync_token_type(self, node: ast.expr) -> ir.SyncTokenType:
+        """Resolve the static source-pipeline identity of a completion token."""
+        if isinstance(node, ast.Tuple):
+            raise ParserTypeError("SyncToken requires one PipeType argument", span=self._get_span(node))
+        pipe_node = node
+        # Resolve canonical printer syntax independently of a captured pl alias.
+        owner = pipe_node.value if isinstance(pipe_node, ast.Attribute) else None
+        is_pipe = (isinstance(owner, ast.Name) and owner.id == "PipeType") or (
+            isinstance(owner, ast.Attribute) and owner.attr == "PipeType"
+        )
+        if isinstance(pipe_node, ast.Attribute) and is_pipe and hasattr(ir.PipeType, pipe_node.attr):
+            pipe = getattr(ir.PipeType, pipe_node.attr)
+        else:
+            success, pipe = self.expr_evaluator.try_eval_expr(pipe_node)
+            if not success or not isinstance(pipe, ir.PipeType):
+                raise ParserTypeError("SyncToken pipe must be a PipeType", span=self._get_span(pipe_node))
+        return ir.SyncTokenType(pipe)
+
     def _resolve_tuple_type(self, subscript_node: ast.Subscript) -> list[ir.Type]:
         """Resolve tuple[T1, T2, ...] return type annotation.
 
@@ -1220,6 +1242,12 @@ class TypeResolver:
         """
         func = call_node.func
         type_name = self._get_type_name(func)
+        if (
+            isinstance(func, ast.Attribute)
+            and ast.unparse(func.value) == "pypto.ir"
+            and func.attr in ("BufferType", "MultiBufferType", "VoidType")
+        ):
+            return self._resolve_placed_dump_type(call_node, func.attr)
 
         resolvers = {
             "Tensor": self._resolve_tensor_type,
@@ -1236,6 +1264,45 @@ class TypeResolver:
             span=self._get_span(call_node),
             hint="Use pl.Tensor[[shape], dtype], pl.Tile[[shape], dtype], or pl.Scalar[dtype]",
         )
+
+    def _resolve_placed_dump_type(self, call_node: ast.Call, type_name: str) -> ir.Type:
+        """Restore a placed descriptor using only its printed literal operands."""
+        enum_types = {
+            "pypto.ir.DataType": DataType,
+            "pypto.ir.MemorySpace": ir.MemorySpace,
+            "pypto.ir.TileLayout": ir.TileLayout,
+            "pypto.ir.PadValue": ir.PadValue,
+            "pypto.ir.CompactMode": ir.CompactMode,
+        }
+
+        def literal(node: ast.expr) -> Any:
+            if isinstance(node, ast.Attribute) and (kind := enum_types.get(ast.unparse(node.value))):
+                value = getattr(kind, node.attr, None)
+                if isinstance(value, kind):
+                    return value
+            return ast.literal_eval(node)
+
+        span = self._get_span(call_node)
+        try:
+            if type_name == "VoidType" and not call_node.args and not call_node.keywords:
+                return ir.VoidType()
+            if type_name == "MultiBufferType" and len(call_node.args) == 2 and not call_node.keywords:
+                element = self.resolve_type(call_node.args[0])
+                slots = literal(call_node.args[1])
+                if isinstance(element, ir.BufferType) and type(slots) is int:
+                    return ir.MultiBufferType(element, slots)
+            if type_name == "BufferType" and len(call_node.args) == 3:
+                allowed = {"valid_shape", "blayout", "slayout", "fractal", "pad", "compact"}
+                kwargs: dict[str, Any] = {}
+                for keyword in call_node.keywords:
+                    if keyword.arg is None or keyword.arg not in allowed or keyword.arg in kwargs:
+                        raise ValueError("invalid BufferType keyword")
+                    kwargs[keyword.arg] = literal(keyword.value)
+                shape, dtype, space = [literal(arg) for arg in call_node.args]
+                return ir.BufferType(shape, dtype, space, **kwargs)
+        except (TypeError, ValueError) as exc:
+            raise ParserTypeError(f"Invalid printed {type_name}: {exc}", span=span) from exc
+        raise ParserTypeError(f"Invalid printed {type_name}", span=span)
 
     def _resolve_tensor_type(self, call_node: ast.Call) -> ir.TensorType:
         """Resolve pl.Tensor((shape), dtype) annotation (legacy)."""
@@ -1890,6 +1957,15 @@ class TypeResolver:
                 span=span,
                 hint=f"Change annotation to: {ir.python_print_type(inferred_type)}",
             )
+
+        if isinstance(annotation_type, ir.SyncTokenType) and isinstance(inferred_type, ir.SyncTokenType):
+            if annotation_type.pipe != inferred_type.pipe:
+                raise ParserTypeError(
+                    f"SyncToken annotation for '{var_name}' disagrees with the source pipeline",
+                    span=span,
+                    hint=f"Change annotation to: {ir.python_print_type(inferred_type)}",
+                )
+            return
 
         if isinstance(annotation_type, ir.TupleType) and isinstance(inferred_type, ir.TupleType):
             if len(annotation_type.types) != len(inferred_type.types):

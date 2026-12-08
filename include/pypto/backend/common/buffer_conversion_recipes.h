@@ -22,7 +22,7 @@
 
 namespace pypto::backend {
 
-enum class BufferConversionKind { Cast, Compare, CompareScalar, Select, SelectScalar };
+enum class BufferConversionKind { Cast, Compare, CompareScalar, Select, SelectScalar, FillPad };
 
 /// Conversion recipes carry heterogeneous buffers and packed predicates. Each
 /// instruction writes its last operand; scratch is a separate writable input.
@@ -46,6 +46,7 @@ const std::vector<BufferConversionRecipe>& GetBufferConversionRecipes();
 const BufferConversionRecipe* FindLogicalBufferConversionRecipe(const std::string& name);
 const BufferConversionRecipe* FindBufferConversionRecipe(const std::string& name);
 bool SupportsLogicalBufferConversion(const BufferConversionRecipe& recipe, const ir::CallPtr& call);
+bool SupportsZeroFillPadColumnPrefix(const ir::BufferTypePtr& type);
 void ValidateBufferConversionOperands(const BufferConversionRecipe& recipe,
                                       const std::vector<ir::ExprPtr>& args,
                                       const std::vector<std::pair<std::string, std::any>>& kwargs);

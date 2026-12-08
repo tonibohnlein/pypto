@@ -333,7 +333,7 @@ class TestExecuteOnDeviceReuse:
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
 
         chip_callable = MagicMock(name="chip_callable")
-        orch_args = [MagicMock(name="host_tensor")]
+        orch_args = [MagicMock(name="source"), MagicMock(name="destination")]
         wire_args = MagicMock(name="TaskArgs")
 
         with ChipWorker(config=RunConfig(platform="a2a3sim")):
@@ -352,11 +352,12 @@ class TestExecuteOnDeviceReuse:
                     platform="a2a3sim",
                     runtime_name="tensormap_and_ringbuffer",
                     device_id=0,
+                    gm_disjoint_pairs=(0, 1),
                 )
 
             # Reuse path: the active ChipWorker's run was invoked, no new init/close.
             assert fake_simpler_worker.run.call_count == 1
-            pack.assert_called_once_with(orch_args, fake_simpler_worker, ())
+            pack.assert_called_once_with(orch_args, fake_simpler_worker, (), (0, 1))
             assert fake_simpler_worker.run.call_args.args[1] is wire_args
             assert fake_simpler_worker.init.call_count == 0
             assert fake_simpler_worker.close.call_count == 0
@@ -365,7 +366,7 @@ class TestExecuteOnDeviceReuse:
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
 
         chip_callable = MagicMock(name="chip_callable")
-        orch_args = [MagicMock(name="host_tensor")]
+        orch_args = [MagicMock(name="source"), MagicMock(name="destination")]
         wire_args = MagicMock(name="TaskArgs")
 
         # No `with` block — _execute_on_device must construct its own ChipWorker
@@ -384,6 +385,7 @@ class TestExecuteOnDeviceReuse:
                 platform="a2a3sim",
                 runtime_name="host_build_graph",
                 device_id=0,
+                gm_disjoint_pairs=(0, 1),
             )
         worker_cls.assert_called_once_with(
             level=2,
@@ -394,7 +396,7 @@ class TestExecuteOnDeviceReuse:
         )
         assert one_shot.init.call_count == 1
         assert one_shot.run.call_count == 1
-        pack.assert_called_once_with(orch_args, one_shot, ())
+        pack.assert_called_once_with(orch_args, one_shot, (), (0, 1))
         assert one_shot.run.call_args.args[1] is wire_args
         assert one_shot.close.call_count == 1
 

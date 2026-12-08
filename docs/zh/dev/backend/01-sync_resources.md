@@ -51,10 +51,19 @@ replica 是调用方提供的独立实例标识；查询同一个 replica 为零
 | ---- | ---------- | ------- |
 | 流水线事件，按核心与有向流水线对划分 | 8 | 8 |
 | 块内信号，逻辑基 ID | 16 | 16 |
-| 缓冲区信用（buffer credit） | 0 | 32 |
+| 缓冲区信用（每个 AIC 或 AIV 执行端点） | 0 | 32 |
+
+对于 A5 的手写 `get_buf` 和 `rls_buf`，流水线指定指令的执行位置。同一执行端点的各条流水线共享信用 ID 池。MTE2 的归属由所在的 AIC 或 AIV 函数决定。常量操作数指定单个 ID；动态 INDEX 可能使用该池中任一合法 ID。编译器保留这些操作在指令流中的位置，不能将单次获取或释放视为流水线完成的通用证明。[手写令牌语义](../../api/system.md)
+
+Ascend 950 的锁 API 将其作用域描述为 AI Core 内的异步通道。混合编译单元的代码生成测试也表明，AIC 和 AIV 可以编码同一个运行时 ID 操作数。这些证据尚不能确定两个端点同时使用同一 ID 时是否会产生竞争。当前资源目录按执行端点描述手写指令。若要跨端点分配信用 ID，需要硬件对命名空间的明确保证，或能区分独立池与共享池的目标机实验。[CANN 锁 API](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/C-API/sync/asc_lock.md) · [混合编译单元代码生成测试](../../../../tests/ut/backend/test_ptoas_mixed_options.py)
+
 
 A5 的物理 `base + 16` 配对信号不会增加可独立分配的信号基 ID。容量为零表示该资源种类不可用。
 `V -> S` 和 `S -> V` 的 ID 7 是编译器预留值，但对显式编写的 flag 仍然属于合法硬件 ID。
+
+PTO 代码生成在所选后端的流水线事件池中校验 `set_flag` 和 `wait_flag` 的常量 ID，
+包括动态操作数经折叠得到的常量。自动绑定还会排除编译器预留的 ID 和所选原生宏占用的 ID。
+本地 AutoSync 接管同步还需要单独验证原生操作的效果及完成语义，目前仅 A2/A3 具备此验证。
 
 ```python
 from pypto.pypto_core import ir, sync

@@ -365,14 +365,14 @@ def test_hf32_rounding_boundaries(mode):
 
 
 def test_tensor_cast():
-    """tensor.cast should emit .to(dtype)."""
+    """tensor.cast passes its requested dtype and rounding mode."""
     a = _tensor_var("a", [64])
     out = _tensor_var("out", [64])
     call = _op_call("tensor.cast", [a], {"target_type": DataType.FP16, "mode": 0})
     assign = ir.AssignStmt(out, call, _span())
     func = _simple_function("f", [a], assign)
     code = torch_codegen(func)
-    assert ".to(torch.float16)" in code
+    assert "out = _cast_tensor(a, torch.float16, 0)" in code
 
 
 def test_nested_call_arg_preserves_call_codegen():
@@ -387,8 +387,8 @@ def test_nested_call_arg_preserves_call_codegen():
     func = _simple_function("f", [hidden_states], assign)
     code = torch_codegen(func)
 
-    assert "_tensor_slice(hidden_states, (0, 0), (16, 512)).to(torch.float32)" in code
-    assert "(0, 0).to(torch.float32)" not in code
+    assert "out = _cast_tensor(_tensor_slice(hidden_states, (0, 0), (16, 512)), torch.float32, 2)" in code
+    assert "_cast_tensor((0, 0), torch.float32, 2)" not in code
 
 
 def test_tensor_row_reduction():
@@ -400,6 +400,122 @@ def test_tensor_row_reduction():
     func = _simple_function("f", [a], assign)
     code = torch_codegen(func)
     assert ".sum(dim=-1, keepdim=True)" in code
+
+
+def test_tile_row_sum_row_major_pads_to_declared_shape_and_executes():
+    """tile.row_sum(out_layout=row_major) pads the generated expr to [rows, pad_cols] (issue #3319).
+
+    DeduceTileRowReductionType declares [rows, pad_cols] for out_layout=row_major;
+    without padding, the generated plain `.sum(dim=-1, keepdim=True)` would only
+    produce [rows, 1] and fail the TileType shape check.
+    """
+    a = _tile_var("a", [4, 48])
+    tmp = _tile_var("tmp", [4, 48])
+    out = _tile_var("out", [4, 8])
+    call = _op_call("tile.row_sum", [a, tmp], {"out_layout": ir.TileLayout.row_major})
+    body = ir.SeqStmts(
+        [ir.AssignStmt(out, call, _span()), ir.ReturnStmt([out], _span())],
+        _span(),
+    )
+    func = _simple_function("f", [a, tmp], body, [out.type])
+    code = torch_codegen(func)
+    assert "torch.nn.functional.pad(" in code
+
+    ns: dict = {}
+    exec(code, ns)  # noqa: S102
+    value = torch.randn(4, 48)
+    scratch = torch.zeros(4, 48)
+    result = ns["f"](value, scratch)
+    assert tuple(result.shape) == (4, 8)
+    torch.testing.assert_close(result[:, 0:1], value.sum(dim=-1, keepdim=True))
+
+
+def test_tile_row_max_row_major_survives_result_named_max():
+    """A result literally named ``max`` must not shadow the builtin used to pad it.
+
+    `_unique_name()` is free to pick any valid identifier, including one that
+    shadows a builtin -- `max = pl.tile.row_max(...)` is legal PyPTO source.
+    A bare `max(...)` call in the generated padding expression would then
+    resolve to the just-assigned local (a Tensor), not the builtin, and
+    raise instead of padding.
+    """
+    a = _tile_var("a", [4, 48])
+    tmp = _tile_var("tmp", [4, 48])
+    out = _tile_var("max", [4, 8])
+    call = _op_call("tile.row_max", [a, tmp], {"out_layout": ir.TileLayout.row_major})
+    body = ir.SeqStmts(
+        [ir.AssignStmt(out, call, _span()), ir.ReturnStmt([out], _span())],
+        _span(),
+    )
+    func = _simple_function("f", [a, tmp], body, [out.type])
+    code = torch_codegen(func)
+
+    ns: dict = {}
+    exec(code, ns)  # noqa: S102
+    value = torch.randn(4, 48)
+    scratch = torch.zeros(4, 48)
+    result = ns["f"](value, scratch)
+    assert tuple(result.shape) == (4, 8)
+    torch.testing.assert_close(result[:, 0:1], value.amax(dim=-1, keepdim=True))
+
+
+def test_tile_row_sum_row_major_survives_result_named_torch():
+    """A result literally named ``torch`` must not shadow the torch module.
+
+    `_unique_name()` only avoids Python keywords, not the `torch` import --
+    `torch = pl.tile.row_sum(...)` is legal PyPTO source. A bare
+    `torch.nn.functional.pad(...)` call in the generated padding expression
+    would then resolve `torch` to the just-assigned local (a Tensor) rather
+    than the module, in the very statement assigning it, and raise
+    UnboundLocalError instead of padding.
+    """
+    a = _tile_var("a", [4, 48])
+    tmp = _tile_var("tmp", [4, 48])
+    out = _tile_var("torch", [4, 8])
+    call = _op_call("tile.row_sum", [a, tmp], {"out_layout": ir.TileLayout.row_major})
+    body = ir.SeqStmts(
+        [ir.AssignStmt(out, call, _span()), ir.ReturnStmt([out], _span())],
+        _span(),
+    )
+    func = _simple_function("f", [a, tmp], body, [out.type])
+    code = torch_codegen(func)
+
+    ns: dict = {}
+    exec(code, ns)  # noqa: S102
+    value = torch.randn(4, 48)
+    scratch = torch.zeros(4, 48)
+    result = ns["f"](value, scratch)
+    assert tuple(result.shape) == (4, 8)
+    torch.testing.assert_close(result[:, 0:1], value.sum(dim=-1, keepdim=True))
+
+
+def test_tile_row_max_row_major_pads_by_ir_dtype_not_torch_carrier():
+    """Pad width comes from the IR dtype, not the (possibly wider) Torch carrier.
+
+    UINT16's IR element width is 2 bytes, so out_layout=row_major pads to 16
+    columns (32 / 2). Torch has no uint16, so _DTYPE_MAP upcasts it to
+    torch.int32 -- a 4-byte carrier. Deriving the pad width from that carrier
+    at runtime (``element_size()``) would wrongly compute 8 columns instead
+    of the 16 DeduceTileRowReductionType actually declared (issue #3319).
+    """
+    a = _tile_var("a", [4, 48], DataType.UINT16)
+    tmp = _tile_var("tmp", [4, 48], DataType.UINT16)
+    call = _op_call("tile.row_max", [a, tmp], {"out_layout": ir.TileLayout.row_major})
+    out = ir.Var("out", call.type, _span())
+    body = ir.SeqStmts(
+        [ir.AssignStmt(out, call, _span()), ir.ReturnStmt([out], _span())],
+        _span(),
+    )
+    func = _simple_function("f", [a, tmp], body, [out.type])
+    code = torch_codegen(func)
+
+    ns: dict = {}
+    exec(code, ns)  # noqa: S102
+    value = torch.randint(0, 100, (4, 48), dtype=torch.int32)
+    scratch = torch.zeros(4, 48, dtype=torch.int32)
+    result = ns["f"](value, scratch)
+    assert tuple(result.shape) == (4, 16)
+    torch.testing.assert_close(result[:, 0:1], value.amax(dim=-1, keepdim=True))
 
 
 # ---------------------------------------------------------------------------
@@ -2263,15 +2379,16 @@ def test_tensor_slice_out_of_bounds_is_padded():
     assert torch.allclose(out[32:, :], torch.zeros(32, 64))
 
 
-def test_tensor_fillpad_min_uses_valid_shape():
-    """tensor.fillpad should apply pad_value outside valid_shape metadata."""
+@pytest.mark.parametrize("mode", [ir.PadValue.min, ir.PadValue.max])
+def test_tensor_fillpad_extrema_use_valid_shape(mode):
+    """FP32 padding uses the native infinity bit patterns outside the valid rectangle."""
     src = _tensor_var("src", [8, 64], DataType.FP32)
     result = _tensor_var("result", [8, 64], DataType.FP32)
     shapes = _make_tuple(_int(8), _int(64))
     offsets = _make_tuple(_int(0), _int(0))
     valid_shape = _make_tuple(_int(8), _int(32))
     sliced = _op_call("tensor.slice", [src, shapes, offsets, valid_shape])
-    padded = _op_call("tensor.fillpad", [sliced], {"pad_value": ir.PadValue.min})
+    padded = _op_call("tensor.fillpad", [sliced], {"pad_value": mode})
     assign = ir.AssignStmt(result, padded, _span())
     ret = ir.ReturnStmt([result], _span())
     body = ir.SeqStmts([assign, ret], _span())
@@ -2284,7 +2401,8 @@ def test_tensor_fillpad_min_uses_valid_shape():
     out = ns["f"](x)
     assert out.shape == (8, 64)
     assert torch.allclose(out[:, :32], x[:, :32])
-    assert torch.all(out[:, 32:] == torch.finfo(torch.float32).min)
+    expected = -torch.inf if mode == ir.PadValue.min else torch.inf
+    assert torch.all(out[:, 32:] == expected)
 
 
 # ---------------------------------------------------------------------------

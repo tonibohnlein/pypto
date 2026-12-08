@@ -448,7 +448,9 @@ def test_direct_push_rejects_fifo_controls(kwargs):
         ir.op.tile.tpush_to_aiv(acc, split=1, dst=dst, **kwargs)
 
 
-@pytest.mark.parametrize("kwargs", [{"offset": [0, 0]}, {"st_phase": pl.STPhase.Final}])
+@pytest.mark.parametrize(
+    "kwargs", [{"offset": [0, 0]}, {"st_phase": pl.STPhase.Final}, {"pre_quant": 0.5}, {"pre_relu": True}]
+)
 def test_fifo_push_rejects_direct_controls_without_dst(kwargs):
     span = ir.Span.unknown()
     acc = ir.Var("acc", ir.TileType([64, 64], pl.FP32, memory_space=pl.Mem.Acc), span)

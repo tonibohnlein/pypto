@@ -1,0 +1,32 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#ifndef SRC_IR_TRANSFORMS_UTILS_NUMERICAL_SYNC_HIERARCHY_H_
+#define SRC_IR_TRANSFORMS_UTILS_NUMERICAL_SYNC_HIERARCHY_H_
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "src/ir/transforms/utils/compact_sync_builder.h"
+namespace pypto::ir::sync {
+// Construct once on a fresh result: original-access directory for selectors
+// across enclosing frames. Does not rebuild mathematics or mutate source facts.
+void IndexSyncStorageAccesses(CompactSyncBuilder& result);
+CompactSyncBuilder AnalyzeInvariantSyncLeaves(CompactSyncInput input);
+CompactSyncBuilder AnalyzeNumericalSync(CompactSyncInput input, const std::string& order);
+bool NumericalReferenceBefore(const CompactSyncView& result, const Occurrence& a, const Occurrence& b);
+bool NumericalPrecedes(const CompactSyncView& result, const Occurrence& a, bool sc, const Occurrence& b,
+                       bool tc);
+Occurrence DecodeNumericalOccurrence(const CompactSyncView& result, __int128 ordinal);
+std::optional<std::vector<Crossing>> ExportNumericalCrossings(const CompactSyncView& result);
+std::shared_ptr<const ScopedSyncDemands> ExportNumericalScopedDemands(const CompactSyncView& result);
+}  // namespace pypto::ir::sync
+#endif  // SRC_IR_TRANSFORMS_UTILS_NUMERICAL_SYNC_HIERARCHY_H_

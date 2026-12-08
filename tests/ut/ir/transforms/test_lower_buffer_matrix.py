@@ -17,7 +17,7 @@ import pypto.language as pl
 import pytest
 import torch
 from buffer_pipeline_utils import buffer_recipe_pipeline
-from pypto import DataType, ir, passes
+from pypto import DataType, ir, passes, testing
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
@@ -26,6 +26,8 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import codegen
 
 from .buffer_test_utils import statements
+from .test_conservative_sync_storage import _compile_matrix_fixture, _replay_matrix_commands
+from .test_slot_sync_import import matrix_insert_fixture
 
 _PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS)
 _BACKENDS = [BackendType.Ascend910, BackendType.Ascend950]
@@ -468,7 +470,7 @@ class _PlannedMatrixKernel:
         self.body.append(ir.AssignStmt(var, created, _SPAN))
         return var
 
-    def program(self) -> ir.Program:
+    def program(self, core=ir.FunctionType.InCore) -> ir.Program:
         body = [*self.body, ir.ReturnStmt([self.output], _SPAN)]
         function = ir.Function(
             "kernel",
@@ -476,7 +478,7 @@ class _PlannedMatrixKernel:
             [self.output.type],
             ir.SeqStmts(body, _SPAN),
             _SPAN,
-            type=ir.FunctionType.InCore,
+            type=core,
         )
         return ir.Program([function], "PlannedMatrix", _SPAN)
 
@@ -583,10 +585,15 @@ def test_explicit_matrix_lowering_rejects_phases_it_cannot_preserve(phase, accum
     if phase == pl.AccPhase.Unspecified:
         lowered = _lower_planned(kernel.program(), passes.MemoryPlanner.PTOAS)
         expected = "buffer.matmul_acc" if accumulate else "buffer.matmul"
-        assert _call_names(lowered)[ir.get_op(expected).name] == 1
-        if tf32_mode is not None:
-            assert f'tf32_mode="{tf32_mode}"' in ir.python_print(lowered)
-        assert "acc_phase" not in ir.python_print(lowered)
+        (product_call,) = [
+            stmt.expr
+            for stmt in statements(lowered)
+            if isinstance(stmt, ir.EvalStmt)
+            and isinstance(stmt.expr, ir.Call)
+            and stmt.expr.op.name == expected
+        ]
+        assert product_call.kwargs.get("tf32_mode") == tf32_mode
+        assert "acc_phase" not in product_call.kwargs
     else:
         with pytest.raises(ValueError, match="nondefault acc_phase is not supported by BufferIR"):
             _lower_planned(kernel.program(), passes.MemoryPlanner.PTOAS)
@@ -742,6 +749,205 @@ class MatrixSwap:
             original = transform(original)
     kernel = original.get_function("kernel")
     assert kernel is not None and kernel.attrs["buffer_ir_selected"] is False
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("split_k", [False, True])
+def test_acc_to_mat_assemble_lowers_inserts_executes_and_owns_autosync(planner, split_k):
+    # Chained-matmul pattern: Acc (FP32) assembled into on-chip Mat (BF16) then consumed by matmul.
+    if split_k:
+        source = """
+@pl.program
+class ChainedSplitK:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, a: pl.Tensor[[16, 64], pl.BF16], b: pl.Tensor[[64, 32], pl.BF16],
+               c: pl.Tensor[[32, 16], pl.BF16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+               ) -> pl.Tensor[[16, 16], pl.FP32]:
+        acc_mat = pl.tile.create([16, 32], pl.BF16, target_memory=pl.MemorySpace.Mat)
+        for n0 in pl.range(0, 32, 16):
+            tile_acc = pl.tile.create([16, 16], pl.FP32, target_memory=pl.MemorySpace.Acc)
+            for k0 in pl.range(0, 64, 32):
+                la = pl.load(a, [0, k0], [16, 32], target_memory=pl.MemorySpace.Mat)
+                rb = pl.load(b, [k0, n0], [32, 16], target_memory=pl.MemorySpace.Mat)
+                tile_acc = pl.matmul_acc(tile_acc, la, rb, init_cond=(k0 == 0))
+            acc_mat = pl.tile.assemble(acc_mat, tile_acc, [0, n0])
+        c_mat = pl.load(c, [0, 0], [32, 16], target_memory=pl.MemorySpace.Mat)
+        out_acc = pl.matmul(acc_mat, c_mat)
+        return pl.store(out_acc, [0, 0], out)
+"""
+    else:
+        source = """
+@pl.program
+class ChainedFullK:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, a: pl.Tensor[[16, 64], pl.BF16], b: pl.Tensor[[64, 32], pl.BF16],
+               c: pl.Tensor[[32, 16], pl.BF16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+               ) -> pl.Tensor[[16, 16], pl.FP32]:
+        la = pl.load(a, [0, 0], [16, 64], target_memory=pl.MemorySpace.Mat)
+        rb = pl.load(b, [0, 0], [64, 32], target_memory=pl.MemorySpace.Mat)
+        ab_acc = pl.matmul(la, rb)
+        acc_mat = pl.tile.create([16, 32], pl.BF16, target_memory=pl.MemorySpace.Mat)
+        acc_mat = pl.tile.assemble(acc_mat, ab_acc, [0, 0])
+        c_mat = pl.load(c, [0, 0], [32, 16], target_memory=pl.MemorySpace.Mat)
+        out_acc = pl.matmul(acc_mat, c_mat)
+        return pl.store(out_acc, [0, 0], out)
+"""
+    program = pl.parse_program(source)
+    lowered = _lower(program, planner)
+    kernel = lowered.get_function("kernel")
+    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
+    assert "buffer.insert" in str(lowered)
+    mlir_text = codegen.PTOCodegen().generate(lowered, emit_tile_addr=True)
+    assert "pto.tinsert ins(" in mlir_text
+
+    namespace = {}
+    exec(torch_codegen(lowered), namespace)  # noqa: S102
+    a = _matrix_data(16, 64, torch.bfloat16)
+    b = _matrix_data(64, 32, torch.bfloat16, 5)
+    c = _matrix_data(32, 16, torch.bfloat16, 3)
+    output = torch.full((16, 16), -777.0)
+    namespace["kernel"](a, b, c, output)
+    expected = ((a.float() @ b.float()).bfloat16().float()) @ c.float()
+    torch.testing.assert_close(output, expected, rtol=1e-2, atol=1e-2)
+
+    with passes.PassContext(
+        [],
+        memory_planner=planner,
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+    ):
+        synced = PassManager(OptimizationStrategy.Default).run_passes(program)
+    synced_fn = synced.get_function("kernel")
+    assert synced_fn is not None
+    assert synced_fn.attrs.get("buffer_ir_selected") is True
+    assert synced_fn.attrs.get("pypto_autosync") is True
+    buf_props = passes.IRPropertySet()
+    buf_props.insert(passes.IRProperty.BufferIR)
+    assert passes.PropertyVerifierRegistry.verify(buf_props, synced) == []
+    assert "pto.tinsert ins(" in codegen.PTOCodegen().generate(synced, emit_tile_addr=True)
+
+
+def _relu_matrix_insert(column, columns, *, valid_rows=None, dtype="BF16"):
+    source = "acc" if valid_rows is None else "active"
+    valid = "" if valid_rows is None else f"active = pl.tile.set_validshape(acc, {valid_rows}, 16)"
+    return pl.parse_program(f"""
+@pl.program
+class InsertRelu:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, a: pl.Tensor[[16, 16], pl.{dtype}], b: pl.Tensor[[16, 16], pl.{dtype}],
+               base: pl.Tensor[[16, {columns}], pl.{dtype}], probe: pl.Tensor[[{columns}, 16], pl.{dtype}],
+               out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+        la = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        rb = pl.load(b, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        acc = pl.matmul(la, rb)
+        dst = pl.load(base, [0, 0], [16, {columns}], target_memory=pl.Mem.Mat)
+        {valid}
+        result = pl.tile.assemble(dst, {source}, [0, {column}], pre_relu=True)
+        rhs = pl.load(probe, [0, 0], [{columns}, 16], target_memory=pl.Mem.Mat)
+        product = pl.matmul(result, rhs)
+        return pl.store(product, [0, 0], out)
+""")
+
+
+@pytest.mark.parametrize(("column", "columns"), [(0, 16), (16, 32)])
+def test_fixpipe_relu_insert_preserves_other_fractals(tmp_path, column, columns):
+    original, exact = _compile_matrix_fixture(
+        _relu_matrix_insert(column, columns), disjoint_gm=True, policy="exact"
+    )
+    with passes.PassContext([], autosync_disjoint_gm=True):
+        logical = testing.insert_conservative_prefixes(original)
+        conservative = testing.lower_sync_schedule(logical, eligible_ids=list(range(8)))["function"]
+    for physical in (exact, conservative):
+        calls, _ = _replay_matrix_commands(original, physical)
+        [(op, _, pipe, reads, writes)] = [entry for entry in calls if entry[0].op.name == "buffer.insert"]
+        assert op.kwargs.get("pre_relu") is True and pipe == ir.PipeType.FIX
+        assert len(reads) == len(writes) == 16 * 16
+        program = ir.Program([physical], "InsertRelu", physical.span)
+        pto = codegen.PTOCodegen().generate(program, emit_tile_addr=True, emit_source_loc=False)
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        source, cpp = tmp_path / "relu.pto", tmp_path / "relu.cpp"
+        source.write_text(pto)
+        _run_ptoas(
+            str(source), str(cpp), ["--pto-arch=a2", "--pto-level=level3", "--enable-insert-sync=false"]
+        )
+        assert re.search(r"TINSERT<[^;]*Relu", cpp.read_text())
+
+    namespace = {}
+    exec(torch_codegen(ir.Program([original], "InsertRelu", original.span)), namespace)  # noqa: S102
+    eye = torch.eye(16, dtype=torch.bfloat16)
+    a = eye.clone()
+    a[0, 1] = 1 / 256
+    b = _matrix_data(16, 16, torch.bfloat16)
+    # Midpoints above consecutive BF16 values exercise opposite round-to-even outcomes.
+    b[0, :3] = torch.tensor([1, 1 + 1 / 128, -1], dtype=b.dtype)
+    b[1, :3] = 1
+    base = torch.full((16, columns), -3.0, dtype=torch.bfloat16)
+    # The repeated identity exposes the inserted fractal and every preserved column.
+    probe = eye.repeat(columns // 16, 1)
+    out = torch.full((16, 16), -999.0)
+    namespace["kernel"](a, b, base, probe, out)
+    expected = base.float().clone()
+    activated = (a.float() @ b.float()).relu().bfloat16().float()
+    assert activated[0, :3].tolist() == [1, 1 + 2 / 128, 0]
+    expected[:, column : column + 16] = activated
+    torch.testing.assert_close(out, expected @ probe.float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("column", "dtype", "valid_rows"), [(1, "BF16", None), (16, "FP16", None), (0, "BF16", 0)]
+)
+def test_fixpipe_relu_insert_refuses_unqualified_geometry(column, dtype, valid_rows):
+    original = _relu_matrix_insert(column, 32, dtype=dtype, valid_rows=valid_rows)
+    with passes.PassContext([], enable_buffer_ir=True, memory_planner=passes.MemoryPlanner.PYPTO):
+        manager = PassManager(OptimizationStrategy.Default)
+        boundary = manager.get_pass_names().index("SelectBufferIRFunctions")
+        for transform in manager.passes[: boundary + 1]:
+            original = transform(original)
+    assert original.get_function("kernel").attrs["buffer_ir_selected"] is False
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_fixpipe_relu_buffer_form_requires_a_qualified_target(ascend_backend):
+    with passes.PassContext([], enable_buffer_ir=True, memory_planner=passes.MemoryPlanner.PYPTO):
+        program = PassManager(OptimizationStrategy.Default).run_passes(_relu_matrix_insert(0, 16))
+    assert program.get_function("kernel").attrs["buffer_ir_selected"] is False
+
+
+@pytest.mark.parametrize("columns", [16, 32])
+def test_fixpipe_relu_distinct_result_requires_a_complete_overwrite(columns):
+    kernel = _PlannedMatrixKernel()
+    acc, mat = ir.MemorySpace.Acc, ir.MemorySpace.Mat
+    src = kernel.tile("acc", kernel.allocation("acc_base", acc, 1024), 0, (16, 16), DataType.FP32, acc)
+    backing = kernel.allocation("mat_base", mat, 2048)
+    target = kernel.tile("target", backing, 0, (16, columns), DataType.BF16, mat)
+    destination = ir.Var(
+        "result",
+        ir.TileType([16, columns], DataType.BF16, ir.MemRef(backing, 1024, columns * 32, _SPAN), None, mat),
+        _SPAN,
+    )
+    position = ir.MakeTuple([_index(0), _index(0)], _SPAN)
+    insert = ir.Call(
+        ir.get_op("tile.assemble"), [target, src, position], {"pre_relu": True}, destination.type, _SPAN
+    )
+    kernel.body.append(ir.AssignStmt(destination, insert, _SPAN))
+    program = kernel.program(ir.FunctionType.AIC)
+    if columns == 32:
+        with pytest.raises(ValueError, match="partial.*in place"):
+            _lower_planned(program, passes.MemoryPlanner.PYPTO)
+    else:
+        lowered = _lower_planned(program, passes.MemoryPlanner.PYPTO)
+        assert _call_names(lowered)["buffer.insert"] == 1
+        assert _call_names(lowered)["buffer.copy"] == 0
+
+
+def test_fixpipe_relu_codegen_rejects_misaligned_placed_mat():
+    function, _, _, _ = matrix_insert_fixture(pre_relu=True, mat_address=16386)
+    with pytest.raises(ValueError, match="aligned"):
+        codegen.PTOCodegen().generate(
+            ir.Program([function], "MisalignedRelu", function.span), emit_tile_addr=True
+        )
 
 
 if __name__ == "__main__":

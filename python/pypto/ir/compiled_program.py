@@ -587,17 +587,46 @@ class _RuntimeFacade:
         assert self._runtime_name is not None
         return self._runtime_name
 
-    def _host_tensor_indices(self) -> tuple[int, ...] | list[int]:
-        """Read argument transfers without compiling binaries or opening a worker."""
+    def _coerce_and_pack_orch_args(
+        self, args: tuple["CallArg", ...], worker: Any | None, *, caller_name: str
+    ) -> "tuple[Any, list[torch.Tensor | DeviceTensor | ctypes._SimpleCData[Any]], bool]":
+        param_infos, output_indices, return_types = self._get_metadata()
+        coerced, return_style = _coerce_args(
+            args,
+            param_infos,
+            output_indices,
+            return_types,
+            caller_name=caller_name,
+            lowered_param_infos=self._lowered_param_infos,
+        )
+        if worker is None:
+            raise TypeError(
+                "_build_orch_args requires the simpler Worker that will own and dispatch these TaskArgs"
+            )
+        from pypto.runtime.runner import (  # noqa: PLC0415 -- lazy import from outside the overlay scope; its precision lives there
+            _coerced_to_orch_args,
+        )
+
+        runtime_config = self._read_runtime_config()
+        orch_args = _coerced_to_orch_args(
+            coerced,
+            worker,
+            runtime_config.get("host_tensor_indices", ()),
+            runtime_config.get("gm_disjoint_pairs", ()),
+        )
+        return orch_args, coerced, return_style
+
+    def _read_runtime_config(self) -> dict[str, Any]:
+        """Read argument transfers and contracts without compiling binaries."""
         if self._runtime_config is not None:
-            return self._runtime_config.get("host_tensor_indices", ())
+            return self._runtime_config
         from pypto.runtime._artifact_sources import read_kernel_config  # noqa: PLC0415
 
         config_path = self._output_dir / "kernel_config.py"
         if not config_path.exists():
-            return ()
+            return {}
         config = read_kernel_config(config_path)
-        return getattr(config, "RUNTIME_CONFIG", {}).get("host_tensor_indices", ())
+        return getattr(config, "RUNTIME_CONFIG", {})
 
     @property
     def runtime_config(self) -> dict[str, Any]:
@@ -993,25 +1022,7 @@ class CompiledProgram(_RuntimeFacade):
                 f"Multi-orch program has {len(self._sub_chip_dirs)} orchestrations "
                 f"{sorted(self._sub_chip_dirs)}; use compiled[<name>]._build_orch_args(...)."
             )
-        param_infos, output_indices, return_types = self._get_metadata()
-        coerced, return_style = _coerce_args(
-            args,
-            param_infos,
-            output_indices,
-            return_types,
-            caller_name="CompiledProgram",
-            lowered_param_infos=self._lowered_param_infos,
-        )
-        if worker is None:
-            raise TypeError(
-                "_build_orch_args requires the simpler Worker that will own and dispatch these TaskArgs"
-            )
-        from pypto.runtime.runner import (  # noqa: PLC0415 -- lazy import from outside the overlay scope; its precision lives there
-            _coerced_to_orch_args,
-        )
-
-        orch_args = _coerced_to_orch_args(coerced, worker, self._host_tensor_indices())
-        return orch_args, coerced, return_style
+        return self._coerce_and_pack_orch_args(args, worker, caller_name="CompiledProgram")
 
     def _build_call_config(
         self,
@@ -1249,25 +1260,7 @@ class _SubChipCallable(_RuntimeFacade):
         *args: "CallArg",
         worker: Any | None = None,
     ) -> "tuple[Any, list[torch.Tensor | DeviceTensor | ctypes._SimpleCData[Any]], bool]":
-        param_infos, output_indices, return_types = self._get_metadata()
-        coerced, return_style = _coerce_args(
-            args,
-            param_infos,
-            output_indices,
-            return_types,
-            caller_name=f"orchestration {self._name!r}",
-            lowered_param_infos=self._lowered_param_infos,
-        )
-        if worker is None:
-            raise TypeError(
-                "_build_orch_args requires the simpler Worker that will own and dispatch these TaskArgs"
-            )
-        from pypto.runtime.runner import (  # noqa: PLC0415 -- lazy import from outside the overlay scope; its precision lives there
-            _coerced_to_orch_args,
-        )
-
-        orch_args = _coerced_to_orch_args(coerced, worker, self._host_tensor_indices())
-        return orch_args, coerced, return_style
+        return self._coerce_and_pack_orch_args(args, worker, caller_name=f"orchestration {self._name!r}")
 
     def _build_call_config(
         self,

@@ -1219,6 +1219,10 @@ class JITFunction:
             # The ordinary in-memory source hash recursively reads all includes.
             sdk_roots = identified_sdk_roots()
             persistent_digest = persistent_source()
+
+        from pypto.pypto_core import passes as sync_passes  # noqa: PLC0415
+
+        sync_context = sync_passes.PassContext.current()
         key = make_cache_key(
             source_hash=_request_source_hash(
                 persistent_digest or self._get_source_hash(),
@@ -1247,6 +1251,10 @@ class JITFunction:
             runtime=runtime,
             allow_reg_spill=compile_kwargs["allow_reg_spill"],
             sync_strategy=sync_strategy,
+            enable_pypto_autosync=sync_context.get_enable_pypto_autosync() if sync_context else False,
+            autosync_disjoint_gm=sync_context.get_autosync_disjoint_gm() if sync_context else False,
+            autosync_policy=sync_context.get_autosync_policy() if sync_context else "exact",
+            enable_scalar_gm_dma=sync_context.get_enable_scalar_gm_dma() if sync_context else False,
         )
 
         if _contract is not None:

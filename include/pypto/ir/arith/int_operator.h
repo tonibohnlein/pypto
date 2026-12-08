@@ -63,36 +63,37 @@ inline int64_t floormod(int64_t x, int64_t y) {
 /// Extended Euclidean algorithm: solve a*x + b*y = gcd(a, b).
 /// Returns gcd (always non-negative), sets *px and *py.
 inline int64_t ExtendedEuclidean(int64_t a, int64_t b, int64_t* px, int64_t* py) {
-  int64_t s = 0, old_s = 1;
+  __int128 s = 0, old_s = 1;
   // Work on non-negative magnitudes. SafeAbs handles INT64_MIN.
   uint64_t r = SafeAbs(b);
   uint64_t old_r = SafeAbs(a);
   while (r != 0) {
     uint64_t q = old_r / r;
     uint64_t tmp_r = old_r - q * r;
-    int64_t tmp_s = old_s - static_cast<int64_t>(q) * s;
+    __int128 tmp_s = old_s - __int128(q) * s;
     old_r = r;
     r = tmp_r;
     old_s = s;
     s = tmp_s;
   }
-  *px = a >= 0 ? old_s : -old_s;
   INTERNAL_CHECK(old_r <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
       << "ExtendedEuclidean: GCD exceeds INT64_MAX";
   int64_t gcd = static_cast<int64_t>(old_r);
-  if (b != 0) {
-    *py = (gcd - (*px) * a) / b;
-  } else {
-    *py = 1;
-  }
+  const __int128 x = a >= 0 ? old_s : -old_s;
+  const __int128 y = b != 0 ? (__int128(gcd) - x * a) / b : 1;
+  INTERNAL_CHECK(x >= std::numeric_limits<int64_t>::min() && x <= std::numeric_limits<int64_t>::max() &&
+                 y >= std::numeric_limits<int64_t>::min() && y <= std::numeric_limits<int64_t>::max())
+      << "ExtendedEuclidean: Bezout coefficient exceeds int64";
+  *px = static_cast<int64_t>(x);
+  *py = static_cast<int64_t>(y);
   return gcd;
 }
 
 /// GCD that treats 0 as +infinity (identity element for GCD).
 /// Always returns a non-negative value. Safe for INT64_MIN inputs
 /// (the result is always <= max(|a|, |b|); the only case where it
-/// exceeds INT64_MAX is gcd(INT64_MIN, 0) = 2^63, which cannot be
-/// represented as int64_t and triggers INTERNAL_CHECK).
+/// exceeds INT64_MAX occurs when the nonzero arguments all have
+/// magnitude 2^63, which triggers INTERNAL_CHECK).
 inline int64_t ZeroAwareGCD(int64_t a, int64_t b) {
   uint64_t ua = SafeAbs(a);
   uint64_t ub = SafeAbs(b);
@@ -106,6 +107,8 @@ inline int64_t ZeroAwareGCD(int64_t a, int64_t b) {
     ua = ua % ub;
     std::swap(ua, ub);
   }
+  INTERNAL_CHECK(ub <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+      << "GCD result exceeds INT64_MAX";
   return static_cast<int64_t>(ub);
 }
 
@@ -115,8 +118,10 @@ inline int64_t LeastCommonMultiple(int64_t a, int64_t b) {
   if (a == 0 || b == 0) return 0;
   int64_t x, y;
   int64_t g = ExtendedEuclidean(a, b, &x, &y);
-  int64_t lcm = (a / g) * b;
-  return lcm < 0 ? -lcm : lcm;
+  const __int128 signed_lcm = __int128(a / g) * b;
+  const __int128 lcm = signed_lcm < 0 ? -signed_lcm : signed_lcm;
+  INTERNAL_CHECK(lcm <= std::numeric_limits<int64_t>::max()) << "LCM result exceeds INT64_MAX";
+  return static_cast<int64_t>(lcm);
 }
 
 }  // namespace arith

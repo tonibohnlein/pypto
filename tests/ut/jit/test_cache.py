@@ -182,6 +182,10 @@ class TestMakeCacheKey:
             ("gather_compare_scratch_version", 2),
             ("enable_software_pipeline", False),
             ("allow_reg_spill", True),
+            ("enable_pypto_autosync", False),
+            ("autosync_disjoint_gm", False),
+            ("autosync_policy", "exact"),
+            ("enable_scalar_gm_dma", False),
         )
 
     def test_tensor_shape_in_key(self):
@@ -745,6 +749,16 @@ class TestGlobalDependencies:
 
         monkeypatch.setattr(importlib.import_module("pypto.ir.compile"), "compile", compile_program)
         return programs
+
+    def test_autosync_owner_invalidates_memory_cache(self, compile_programs):
+        kernel = pl.jit(_global_slice)
+        baseline = kernel.compile()
+        with passes.PassContext([], enable_pypto_autosync=True, autosync_disjoint_gm=True):
+            manual = kernel.compile()
+            assert kernel.compile() is manual
+        assert manual is not baseline
+        assert kernel.compile() is baseline
+        assert len(compile_programs) == 2
 
     def test_global_change_invalidates_memory_cache(self, compile_programs, monkeypatch):
         kernel = pl.jit(_global_slice)
@@ -1623,6 +1637,15 @@ def test_cached_call_sites_keep_source_order_and_original_submissions(monkeypatc
     assert ast.unparse(calls[3]) == "pl.spmd_submit(first, x)"
     calls.clear()
     assert len(_call_binding._dep_call_nodes(func, "first")) == 4
+
+
+def test_scalar_gm_implementation_participates_in_cache_identity():
+    arguments: dict[str, Any] = dict(
+        source_hash="scalar", param_names=[], tensor_shapes={}, tensor_dtypes={}, dynamic_dims=set()
+    )
+    assert make_cache_key(**arguments, enable_scalar_gm_dma=False) != make_cache_key(
+        **arguments, enable_scalar_gm_dma=True
+    )
 
 
 if __name__ == "__main__":

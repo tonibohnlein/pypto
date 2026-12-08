@@ -14,9 +14,11 @@
 
 #include <map>
 #include <optional>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/program.h"
@@ -69,6 +71,10 @@ struct OrchestrationResult {
   /// ChipCallable signature so read-only IN tensors skip the D2H copy-back and
   /// pure-OUT tensors take the on-device memset fast path.
   std::vector<std::string> orchestration_signature;
+  /// Actual entry/fragment/wrapper domains lowered by this emission. This is
+  /// task-control ownership only: it certifies neither AICore payload completion
+  /// nor visibility, physical event resources, or an external kernel's protocol.
+  std::map<std::string, ir::FunctionType> task_domains;
 };
 
 /**
@@ -91,7 +97,8 @@ struct OrchestrationResult {
  * @throws ValueError if referenced functions are missing from the program
  */
 OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const ir::FunctionPtr& func,
-                                          std::optional<ir::RuntimeKind> runtime = std::nullopt);
+                                          std::optional<ir::RuntimeKind> runtime = std::nullopt,
+                                          std::shared_ptr<gm_pipe::LayoutEvidence> layout = nullptr);
 
 /**
  * @brief Infer the core type of a function from operand MemorySpace

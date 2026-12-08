@@ -44,6 +44,9 @@ struct ScalarOffsetFacts {
   // When true, FloorMod with a positive constant divisor proves non-negativity
   // even when the dividend's sign is unknown.
   bool allow_unproven_floor_mod_dividend = false;
+  // Reports divisibility established from all call sites of a formal. A
+  // consumer persisting a successful proof can recheck these prerequisites.
+  std::function<void(const VarPtr&, int64_t)> on_parameter_multiple;
 };
 
 class ScalarOffsetFactStore {

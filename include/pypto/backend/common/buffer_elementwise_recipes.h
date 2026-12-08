@@ -12,8 +12,10 @@
 #ifndef PYPTO_BACKEND_COMMON_BUFFER_ELEMENTWISE_RECIPES_H_
 #define PYPTO_BACKEND_COMMON_BUFFER_ELEMENTWISE_RECIPES_H_
 
+#include <any>
 #include <cstddef>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pypto/ir/expr.h"
@@ -22,10 +24,10 @@ namespace pypto {
 namespace backend {
 
 /// Native precision attributes are selected by the recipe, never by lowering text.
-enum class BufferPrecisionKind { None, Div, Log, Recip };
-enum class BufferElementwiseTypePolicy { MatchingVec, DenseFP32 };
+enum class BufferPrecisionKind { None, Div, Log, Recip, Rsqrt };
+enum class BufferElementwiseTypePolicy { MatchingVec, DenseFP32, DenseFillVec, DenseConcatVec };
 enum class BufferDestinationAliasPolicy { ExactOrDisjoint, Disjoint };
-enum class BufferElementwiseOperandKind { Buffer, ElementScalar };
+enum class BufferElementwiseOperandKind { Buffer, ElementScalar, Workspace };
 
 /// Select a logical operand and state its already-resolved Buffer-stage type.
 struct BufferElementwiseInput {
@@ -44,11 +46,13 @@ struct BufferElementwiseRecipe {
   BufferPrecisionKind precision = BufferPrecisionKind::None;
   BufferElementwiseTypePolicy types = BufferElementwiseTypePolicy::DenseFP32;
   BufferDestinationAliasPolicy destination_alias = BufferDestinationAliasPolicy::ExactOrDisjoint;
-  bool default_enabled = false;  ///< Accepted forms may use the default whole-kernel path.
+  bool default_enabled = false;   ///< Accepted forms may use the default whole-kernel path.
+  bool signal_free_a2a3 = false;  ///< Positive audit: A2/A3 native implementation uses no hidden events.
 };
 
 const std::vector<BufferElementwiseRecipe>& GetBufferElementwiseRecipes();
 const BufferElementwiseRecipe* FindLogicalBufferElementwiseRecipe(const std::string& name);
+const BufferElementwiseRecipe* FindLogicalBufferElementwiseRecipe(const ir::CallPtr& call);
 const BufferElementwiseRecipe* FindBufferElementwiseRecipe(const std::string& name);
 
 /// Sorted snapshot of actual logical names; physical forms remain recipe-limited.
@@ -56,6 +60,11 @@ std::vector<std::string> GetBufferElementwiseRecipeNames();
 
 /// Non-throwing logical form check before storage planning.
 bool SupportsLogicalBufferElementwise(const BufferElementwiseRecipe& recipe, const ir::CallPtr& call);
+
+/// Additional selected-variant restrictions shared by logical admission and
+/// explicit Buffer validation. The registry still owns the typed kwargs schema.
+bool SupportsBufferElementwiseAttributes(const BufferElementwiseRecipe& recipe,
+                                         const std::vector<std::pair<std::string, std::any>>& kwargs);
 
 /// Validate the real explicit operands; does not create or mutate logical Tile IR.
 void ValidateBufferElementwiseOperands(const BufferElementwiseRecipe& recipe,

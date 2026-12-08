@@ -21,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -2242,6 +2243,39 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     std::string result_type = codegen.GetCurrentResultTileBufTypeStringFromTileType();
 
     auto existing_type = codegen.GetSSATileBufType(result_target);
+    const bool needs_new_buffer = !result_type.empty() && existing_type != result_type;
+
+    if (codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch == "a2a3") {
+      const auto source_tile = As<ir::TileType>(op->args_[source_index]->GetType());
+      const auto result_tile = As<ir::TileType>(op->GetType());
+      INTERNAL_CHECK_SPAN(
+          source_tile && source_tile->shape_.size() == 2 && result_tile && result_tile->shape_.size() == 2,
+          op->span_)
+          << "Internal error: tile.extract requires a rank-two source tile and result";
+      const auto check_coordinate = [&](size_t dim, std::string_view axis) {
+        const auto source_extent = As<ir::ConstInt>(source_tile->shape_[dim]);
+        const auto window_extent = As<ir::ConstInt>(result_tile->shape_[dim]);
+        pto_ops_detail::CheckA2A3ExtractCoordinate(op->args_[source_index + dim + 1], axis,
+                                                   source_extent ? source_extent->value_ : 0,
+                                                   window_extent ? window_extent->value_ : 0);
+      };
+      check_coordinate(0, "row");
+      check_coordinate(1, "column");
+      const auto destination = codegen.GetCurrentResultTileType();
+      if (source_tile->GetMemorySpace() == ir::MemorySpace::Vec && destination &&
+          destination->GetMemorySpace() == ir::MemorySpace::Vec) {
+        // Unaddressed destinations may share an already initialized handle.
+        // The fresh fallback also omits explicit valid operands. Only rely on
+        // logical validity for ordinary addressed per-variable allocations.
+        if (!codegen.EmitTileAddr() || needs_new_buffer) {
+          pto_ops_detail::CheckA2A3VecExtractValidShape(needs_new_buffer ? result_type : existing_type,
+                                                        op->span_);
+        } else {
+          pto_ops_detail::CheckA2A3VecExtractValidShape(destination, op->span_, source_tile);
+        }
+      }
+    }
+
     if (explicit_destination) {
       const auto dst_tile = ir::As<ir::TileType>(op->args_[0]->GetType());
       INTERNAL_CHECK_SPAN(dst_tile, op->span_) << "tile.extract_into destination must be a TileType";
@@ -2271,7 +2305,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
             result_target == codegen.GetExprAsCode(op->args_[0]) && existing_type == result_type, op->span_)
             << "tile.extract_into must write the bound scale destination handle";
       }
-    } else if (!result_type.empty() && existing_type != result_type) {
+    } else if (needs_new_buffer) {
       result_target = codegen.AllocNewTileBuf(result_type, "extract_buf");
       codegen.SetCurrentResultBuf(result_target);
     }

@@ -78,6 +78,7 @@ struct PTOCodegen::FunctionState {
     std::unordered_set<const ir::Expr*> truncating_floor_div_mod;
     /// Slot remainders proven to have nonnegative operands in canonical loops.
     std::set<const ir::Expr*> unsigned_slot_remainders;
+    std::unordered_set<const ir::Call*> nonempty_buffer_transfers;
 
     void Reset() {
       buffer_ir = false;
@@ -95,6 +96,7 @@ struct PTOCodegen::FunctionState {
       yield_buffer.clear();
       truncating_floor_div_mod.clear();
       unsigned_slot_remainders.clear();
+      nonempty_buffer_transfers.clear();
     }
   };
 
@@ -315,13 +317,15 @@ struct PTOCodegen::FunctionState {
     /// The same regions in discovery order — the map is keyed by pointer, which
     /// is not a stable order to emit declarations in.
     std::vector<const ir::Var*> multi_buffer_region_order;
-    /// Canonical (induction, offset, count) remainders in one statement region.
-    std::map<std::tuple<const ir::Expr*, int64_t, int64_t>, std::string> slot_index_ssa;
+    std::map<const ir::Var*, ir::ExprPtr> normalized_slot_indices;
+    /// Reuse a slot selector only within its defining scope or a descendant.
+    std::map<std::tuple<const ir::Expr*, int64_t, int64_t>, std::pair<std::string, size_t>> slot_index_ssa;
 
     void Reset() {
       multi_buffer_regions.clear();
       multi_buffer_region_order.clear();
       slot_index_ssa.clear();
+      normalized_slot_indices.clear();
     }
   };
 
@@ -341,6 +345,8 @@ struct PTOCodegen::FunctionState {
     std::map<int, C2VBuffer> c2v_buffers;
     std::set<std::string> vf_received_tiles;
     std::string gm_slot_buffer_ssa;
+    const ir::Var* gm_pipe_workspace_parameter = nullptr;
+    std::unordered_set<const ir::Stmt*> c2v_slot_reuse_fences;
     DataType gm_slot_buffer_dtype = DataType::FP32;
     std::map<std::pair<int, int>, std::string> gm_slot_buffer_region_by_pipe;
     std::map<int, DataType> c2v_payload_dtypes;
@@ -352,6 +358,8 @@ struct PTOCodegen::FunctionState {
       c2v_buffers.clear();
       vf_received_tiles.clear();
       gm_slot_buffer_ssa.clear();
+      gm_pipe_workspace_parameter = nullptr;
+      c2v_slot_reuse_fences.clear();
       gm_slot_buffer_dtype = DataType::FP32;
       gm_slot_buffer_region_by_pipe.clear();
       c2v_payload_dtypes.clear();

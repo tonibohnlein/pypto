@@ -39,10 +39,15 @@ namespace pypto::ir {
               backend::ValidateBufferAxisOperands(recipe, args);
               return GetVoidType();
             });
-    if (recipe.InputCount() == 2) {
+    if (recipe.InputCount() >= 2) {
       entry.add_argument("auxiliary", recipe.HasScratch() ? "Full-valid workspace" : "Broadcast vector")
           .set_buffer_arg_effect(1, recipe.HasScratch() ? BufferAccess::Write : BufferAccess::Read,
                                  BufferAccess::Read);
+    }
+    if (recipe.explicit_workspace) {
+      entry.add_argument("workspace", "Full-valid native broadcast workspace")
+          .set_buffer_arg_effect(2, BufferAccess::ReadWrite, BufferAccess::Read)
+          .set_workspace_arg(2);
     }
     entry.add_argument("destination", "Explicit destination")
         .set_buffer_arg_effect(recipe.InputCount(), BufferAccess::Write, BufferAccess::Read);

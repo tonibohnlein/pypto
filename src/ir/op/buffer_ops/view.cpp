@@ -38,6 +38,7 @@ REGISTER_OP("buffer.subview")
     .set_buffer_non_memory_arg(1)
     .set_buffer_non_memory_arg(2)
     .set_buffer_result_behavior(BufferResultBehavior::Alias, 0)
+    .set_buffer_op_role(BufferOpRole::ViewAlias)
     .f_validate_explicit_type([](const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>&,
                                  const TypePtr& result) {
@@ -55,6 +56,7 @@ REGISTER_OP("buffer.reshape")
     .set_output_arity(1)
     .set_buffer_arg_effect(0, BufferAccess::None, BufferAccess::Read)
     .set_buffer_result_behavior(BufferResultBehavior::Alias, 0)
+    .set_buffer_op_role(BufferOpRole::ViewAlias)
     .f_validate_explicit_type([](const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>&,
                                  const TypePtr& result) {

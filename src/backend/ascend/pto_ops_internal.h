@@ -23,6 +23,7 @@
  */
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -91,11 +92,19 @@ void ValidateFixpipeBuffer(const ir::CallPtr& op, const ir::TileTypePtr& tile, c
 ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
                                          codegen::PTOCodegen& codegen);
 void CheckSafeIdentifier(const std::string& value, const std::string& attr_name);
+void EmitPeerReserve(const ir::CallPtr& op, codegen::PTOCodegen& codegen);
+void EmitScalarTensorRead(const ir::CallPtr& op, codegen::PTOCodegen& codegen, const std::string& result);
+void EmitBufferPeerTransport(const ir::CallPtr& op, codegen::PTOCodegen& codegen,
+                             const std::pair<std::string, std::string>& valid = {});
 std::string MakePartitionTensorViewType(const std::vector<std::string>& dims, const std::string& dtype_str);
 std::vector<std::string> GetIndexOffsetCodes(const std::vector<ir::ExprPtr>& exprs,
                                              codegen::PTOCodegen& codegen);
 std::vector<std::string> GetDimStrings(const std::vector<ir::ExprPtr>& exprs);
 std::vector<std::string> GetSizeCodes(const std::vector<ir::ExprPtr>& exprs, codegen::PTOCodegen& codegen);
+// For a qualified singleton-column scalar DMA, use a packed ND alias of the
+// original GM view. Other transfers use the shared tensor view.
+std::string GetTransferTensorView(const ir::VarPtr& tensor, const ir::CallPtr& transfer,
+                                  codegen::PTOCodegen& codegen);
 // Open a guard for dimensions not statically known positive. Callers must
 // eliminate statically empty regions first and bind shared tensor views outside
 // the region. Close it after the memory operation when the return value is true.
@@ -129,6 +138,18 @@ std::string GenerateInsOutsClause(const ir::CallPtr& op, codegen::PTOCodegen& co
 bool HasStaticValidShape(const std::shared_ptr<const ir::TileType>& tile_type);
 void RequireStaticValidShapeForPtoas(const std::shared_ptr<const ir::TileType>& tile_type,
                                      std::string_view op_name, std::string_view role, const ir::Span& span);
+/// Check the A2/A3 native TEXTRACT coordinate width. A nonzero source/window
+/// pair supplies the existing hard in-bounds precondition for dynamic offsets.
+void CheckA2A3ExtractCoordinate(const ir::ExprPtr& offset, std::string_view axis, int64_t source_extent = 0,
+                                int64_t window_extent = 0);
+/// Native A2/A3 Vec-to-Vec extraction also narrows active destination extents.
+void CheckA2A3VecExtractValidExtent(std::optional<int64_t> extent, int64_t dynamic_upper_bound,
+                                    std::string_view axis, const ir::Span& span);
+/// Read a shape field from the canonical native descriptor. Dynamic fields return -1.
+int64_t NativeTileExtent(std::string_view type, std::string_view field, const ir::Span& span);
+void CheckA2A3VecExtractValidShape(std::string_view native_type, const ir::Span& span);
+void CheckA2A3VecExtractValidShape(const ir::TileTypePtr& destination, const ir::Span& span,
+                                   const ir::TileTypePtr& source = nullptr);
 std::string GetTileViewTypeAnnotation(const ir::ExprPtr& expr, codegen::PTOCodegen& codegen);
 /// Explicit validity for a mutable reshape alias. Both fields name emitted
 /// index SSA operands in physical tile coordinates (including FP4 packing).

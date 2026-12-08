@@ -25,6 +25,7 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/codegen/codegen_base.h"
+#include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -181,13 +182,14 @@ class PTOCodegen : public CodegenBase {
    *        carries no filename. When false, emit no locations at all.
    * @return MLIR code as string
    */
-  std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                       bool emit_source_loc = true);
+  std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true, bool emit_source_loc = true,
+                       std::shared_ptr<const gm_pipe::WorkspaceContext> workspace = nullptr);
 
   /// Return all PTO modules. Diagnostics keep VF/SIMT regions in the combined
   /// listing, without requiring the executable helper ABI or physical Tile addresses.
   PTOCodegenBundle GenerateBundle(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                                  bool emit_source_loc = true, bool diagnostic_only = false);
+                                  bool emit_source_loc = true, bool diagnostic_only = false,
+                                  std::shared_ptr<const gm_pipe::WorkspaceContext> workspace = nullptr);
 
   // CodegenBase interface (unified API for operator codegen callbacks)
   [[nodiscard]] std::string GetCurrentResultTarget() const override;
@@ -946,7 +948,8 @@ class PTOCodegen : public CodegenBase {
   void VisitStmt_(const ir::SimtLaunchStmtPtr& op) override;
 
   std::map<std::string, std::string> scalar_access_declarations_;
-  std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc);
+  std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc,
+                           std::shared_ptr<const gm_pipe::WorkspaceContext> workspace);
   ir::ProgramPtr scalar_offset_program_;
   std::shared_ptr<ir::scalar_offset_facts::ScalarOffsetFactStore> scalar_offset_facts_;
 
@@ -1010,6 +1013,8 @@ class PTOCodegen : public CodegenBase {
                                                                     bool* has_undefined_path = nullptr) const;
   void ValidateFixpipeWritebackShapes() const;
   void ValidateFixpipeInsertShapes() const;
+  void PrepareFunctionEmission(const ir::FunctionPtr& func);
+  bool BindGMPipeWorkspace(const ir::VarPtr& parameter);
 
   // Experimental direct emission for explicitly constructed Buffer IR. This
   // path never enters Tile/MemRef allocation or handle discovery.
@@ -1025,7 +1030,8 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Collect deterministic GM slot buffer byte offsets for frontend pipe ids in a module.
    */
-  void PrepareGMSlotBufferLayout(const ir::ProgramPtr& program);
+  void PrepareGMSlotBufferLayout(const ir::ProgramPtr& program,
+                                 std::shared_ptr<const gm_pipe::WorkspaceContext> workspace);
 
   /// Emit the external declaration implemented by the generated kernel wrapper.
   void EmitDeferredCompletionAdapterDeclaration();
@@ -1138,7 +1144,8 @@ class PTOCodegen : public CodegenBase {
    *         that keep ordinary alloc_tile lowering. Unsupported declarations
    *         under the PTOAS planner have already raised in PlanMultiBufferRegions.
    */
-  bool TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::string& tile_buf, const ir::Span& span);
+  bool TryEmitMultiTileGet(const ir::VarPtr& variable, const ir::TileTypePtr& type,
+                           const std::string& tile_buf, const ir::Span& span);
 
   /// Existing operand whose region slot is also the in-place compute result.
   [[nodiscard]] ir::VarPtr FindMultiTileInputAlias(const ir::AssignStmtPtr& stmt) const;
@@ -1170,6 +1177,8 @@ class PTOCodegen : public CodegenBase {
   std::ostringstream stream_;
   int indent_level_ = 0;
   std::map<std::pair<int, int>, int64_t> gm_slot_buffer_offsets_;
+  std::unique_ptr<gm_pipe::LayoutEvidence> gm_pipe_layout_evidence_;
+  std::shared_ptr<const gm_pipe::WorkspaceContext> gm_workspace_context_;
 
   /// True when the module needs the wrapper-defined counter-completion adapter.
   bool needs_deferred_completion_adapter_ = false;

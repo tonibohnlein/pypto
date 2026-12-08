@@ -12,7 +12,7 @@
 from typing import Any
 
 import pytest
-from pypto import DataType, ir, passes
+from pypto import DataType, backend, ir, passes, testing
 from pypto.pypto_core import ir as _ir
 
 _SPAN = ir.Span.unknown()
@@ -79,12 +79,80 @@ def test_row_recipes_do_not_admit_unverified_dtypes(suffix, dtype):
 
 
 @pytest.mark.parametrize("suffix", _RECIPES)
-@pytest.mark.parametrize("valid", [[-1, -1], [0, 64], [16, 0]])
-def test_row_recipes_reject_dynamic_and_empty_reduction_domains(suffix, valid):
+@pytest.mark.parametrize("valid", [[0, 64], [16, 0]])
+def test_row_recipes_reject_empty_static_reduction_domains(suffix, valid):
     arguments = _args(suffix)
     arguments[0] = _buffer("src", valid_shape=valid)
     with pytest.raises(ValueError, match="nonempty static valid"):
         _call(suffix, arguments)
+
+
+@pytest.mark.parametrize("suffix", _RECIPES)
+def test_runtime_row_descriptor_construction_does_not_prove_metadata(suffix):
+    arguments = _args(suffix)
+    arguments[0] = _buffer("src", valid_shape=[-1, -1])
+    call = _call(suffix, arguments)
+    assert isinstance(call.type, ir.VoidType)
+    statement = ir.EvalStmt(call, _SPAN)
+    ir.assert_structural_equal(statement, ir.deserialize(ir.serialize(statement)), enable_auto_mapping=True)
+
+
+def _verify_runtime_rows(suffix, kind):
+    # All native metadata comes from actual dominating allocations. Matching
+    # -1 descriptor fields alone say nothing about the rows at this use.
+    first, second = [ir.Var(name, ir.ScalarType(DataType.INDEX), _SPAN) for name in ("rows", "other_rows")]
+    arguments = _args(suffix)
+    reduction = suffix in _REDUCTIONS
+    dynamic = (0, 2) if reduction or suffix == "col_expand_mul" else (0, 1, 2)
+    for i in dynamic:
+        original = arguments[i].type
+        assert isinstance(original, ir.BufferType)
+        arguments[i] = _buffer(
+            f"runtime_{i}",
+            shape=list(original.shape),
+            blayout=original.blayout,
+            valid_shape=[-1, -1],
+        )
+    allocations = []
+    for i, argument in enumerate(arguments):
+        descriptor = argument.type
+        assert isinstance(descriptor, ir.BufferType)
+        rows = second if kind == "mismatch" and i == 2 else first
+        extents = [rows, ir.ConstInt(descriptor.shape[1], DataType.INDEX, _SPAN)] if i in dynamic else []
+        allocation = _ir._create_internal_op_call(
+            "buffer.alloc",
+            [ir.MakeTuple(extents, _SPAN), ir.ConstInt(i * 8192, DataType.INDEX, _SPAN)],
+            {},
+            descriptor,
+            _SPAN,
+        )
+        allocations.append(ir.AssignStmt(argument, allocation, _SPAN))
+    native: ir.Stmt = ir.EvalStmt(_call(suffix, arguments), _SPAN)
+    if kind != "unguarded":
+        guard = ir.Gt(first, ir.ConstInt(0, DataType.INDEX, _SPAN), DataType.BOOL, _SPAN)
+        native = ir.IfStmt(guard, native, None, [], _SPAN)
+    function = ir.Function(
+        "runtime_rows",
+        [first, second],
+        [],
+        ir.SeqStmts([*allocations, native, ir.ReturnStmt([], _SPAN)], _SPAN),
+        _SPAN,
+        type=ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.BufferIR)
+    return passes.PropertyVerifierRegistry.verify(properties, ir.Program([function], "RuntimeRows", _SPAN))
+
+
+@pytest.mark.parametrize("suffix", _RECIPES)
+@pytest.mark.parametrize(
+    "kind,reason", [("mismatch", "matching runtime rows"), ("unguarded", "positive-row guard")]
+)
+def test_runtime_row_calls_retain_function_level_metadata_obligations(suffix, kind, reason):
+    assert _verify_runtime_rows(suffix, "matched") == []
+    diagnostics = _verify_runtime_rows(suffix, kind)
+    assert diagnostics and any(reason in diagnostic.message for diagnostic in diagnostics)
 
 
 @pytest.mark.parametrize("suffix", _REDUCTIONS)
@@ -101,7 +169,8 @@ def test_row_recipe_requires_matching_row_geometry(suffix):
     arguments = _args(suffix)
     column_index = 2 if suffix in _REDUCTIONS else 1
     arguments[column_index] = _buffer("column", column=True, valid_shape=[15, 1])
-    with pytest.raises(ValueError, match="preserve physical and valid rows"):
+    error = "row-major" if suffix == "col_expand_mul" else "preserve physical and valid rows"
+    with pytest.raises(ValueError, match=error):
         _call(suffix, arguments)
 
 
@@ -180,6 +249,31 @@ _COLUMN_BROADCASTS = tuple(f"col_expand_{op}" for op in ("add", "sub", "mul", "d
 _COLUMN_RECIPES = (*_COLUMN_REDUCTIONS, *_COLUMN_BROADCASTS)
 
 
+@pytest.mark.parametrize(
+    "ascend_backend", [backend.BackendType.Ascend910, backend.BackendType.Ascend950], indirect=True
+)
+@pytest.mark.parametrize(
+    "rows,cols,field",
+    [
+        pytest.param(256, 8, "repeat count", id="repeat-256"),
+        pytest.param(257, 8, "repeat count", id="repeat-257"),
+        pytest.param(2, 2048, "repeat stride", id="stride-256-blocks"),
+    ],
+)
+def test_explicit_column_broadcast_rejects_native_overflow(ascend_backend, rows: int, cols: int, field: str):
+    """Only the selected A2/A3 native encoding checks its uint8 normal-mode fields."""
+    arguments = [
+        _buffer("src", shape=[rows, cols]),
+        _buffer("row", shape=[1, cols]),
+        _buffer("dst", shape=[rows, cols]),
+    ]
+    call = _call("col_expand_mul", arguments)
+    selected = backend.get_backend_instance(backend.BackendType.Ascend910).get_handler().get_pto_target_arch()
+    with pytest.raises(ValueError, match=rf"A2/A3.*native {field}"):
+        testing.describe_buffer_sync_operation(call, ir.FunctionType.AIV, target=selected)
+    assert backend.get_backend_type() == ascend_backend
+
+
 @pytest.mark.parametrize("suffix", _COLUMN_RECIPES)
 def test_column_effects_and_roundtrip(suffix):
     arguments = _args(suffix)
@@ -207,6 +301,8 @@ def test_column_effects_and_roundtrip(suffix):
     ],
 )
 def test_column_contract_rejects_unverified_matrix(suffix, changes, diagnostic):
+    if suffix == "col_expand_mul" and changes.get("valid_shape") == [-1, -1]:
+        pytest.skip("col_expand_mul admits runtime dynamic valid_shape=[-1, -1]")
     arguments = _args(suffix)
     arguments[0] = _buffer("src", **changes)
     with pytest.raises(ValueError, match=diagnostic):

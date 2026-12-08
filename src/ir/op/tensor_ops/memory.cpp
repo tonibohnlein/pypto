@@ -940,6 +940,10 @@ REGISTER_OP("tensor.write")
     .set_arg_effect(0, ArgEffect::Write)
     .set_write_channel(WriteChannel::Scalar)
     .set_attr<int>("cache")
+    // The chaining result names the exact destination storage, not merely
+    // its logical lineage. Reuse only an already established input MemRef;
+    // this declaration does not allocate a distributed runtime window.
+    .set_output_reuses_input(0)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTensorWriteType(args, kwargs);

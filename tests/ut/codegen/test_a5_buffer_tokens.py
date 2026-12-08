@@ -9,9 +9,12 @@
 
 """A5 mode-0 hardware buffer tokens on the Cube and Vector pipelines."""
 
+import re
+
 import pypto.language as pl
 import pytest
 from pypto import backend, codegen, ir, passes
+from pypto._function_attrs import PYPTO_AUTOSYNC_ATTR
 from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -47,6 +50,39 @@ def test_buffer_tokens_emit_exact_matrix_and_fix_calls(tmp_path):
         assert "rls_buf(PIPE_M, 14, 0)" in cpp
         assert "get_buf(PIPE_FIX," in cpp
         assert "rls_buf(PIPE_FIX," in cpp
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_autosync_preserves_credit_occurrences_next_to_flags(ascend_backend, tmp_path):
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, slot: pl.Scalar[pl.INDEX]):
+            pl.system.get_buf(0, pipe=pl.PipeType.V)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+            pl.system.rls_buf(0, pipe=pl.PipeType.V)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+            pl.system.get_buf(slot, pipe=pl.PipeType.V)
+            pl.system.rls_buf(slot, pipe=pl.PipeType.V)
+            pl.system.get_buf(slot, pipe=pl.PipeType.V)
+            pl.system.rls_buf(slot, pipe=pl.PipeType.V)
+
+    with passes.PassContext([], enable_pypto_autosync=True):
+        lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Prog)
+    function = lowered.get_function("kernel")
+    assert not function.attrs.get(PYPTO_AUTOSYNC_ATTR, False)
+    mlir = codegen.PTOCodegen().generate(ir.Program([function], "Kernel", lowered.span))
+    expected = [
+        "get_buf", "set_flag", "rls_buf", "wait_flag",
+        "get_buf_dyn", "rls_buf_dyn", "get_buf_dyn", "rls_buf_dyn",
+    ]
+    assert re.findall(r"pto\.(get_buf(?:_dyn)?|rls_buf(?:_dyn)?|set_flag|wait_flag)\b", mlir) == expected
+    if find_ptoas_binary() is not None:
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        kernel = cpp.split("AICORE void kernel(", 1)[1]
+        assert re.findall(r"\b(get_buf|rls_buf|set_flag|wait_flag)\(", kernel) == [
+            op.removesuffix("_dyn") for op in expected
+        ]
 
 
 def _token_program(core, pipe):

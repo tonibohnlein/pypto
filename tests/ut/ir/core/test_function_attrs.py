@@ -12,6 +12,7 @@
 import pypto.language as pl
 import pypto.pypto_core as pc
 import pytest
+from pypto.language.diagnostics import ParserSyntaxError
 from pypto.pypto_core import ir
 
 
@@ -19,6 +20,29 @@ def _make_nop_body() -> ir.Stmt:
     """Create a minimal function body (pass statement)."""
     span = ir.Span.unknown()
     return ir.EvalStmt(ir.ConstInt(0, pc.DataType.INT64, span), span)
+
+
+@pytest.mark.parametrize(
+    "facts,message",
+    [
+        ("[[0, True]]", "signed 64-bit integer operands"),
+        ("[[0, 9223372036854775808]]", "signed 64-bit integer operands"),
+        ("[[0, 0, 1, 2, 3]]", "two, three, or four integers"),
+        ("[[0, 1 + 1]]", "literal integer fact rows"),
+    ],
+)
+def test_invalid_staged_invocation_facts_fail_text_parsing(facts, message):
+    source = f"""
+@pl.program
+class Staged:
+    @pl.function(type=pl.FunctionType.AIV)
+    def leaf(self):
+        pl._dump.buffer_ir()
+        pl.func_attr({{"autosync_required_dma_offset_facts": {facts}}})
+        return
+"""
+    with pytest.raises(ParserSyntaxError, match=message):
+        pl.parse_program(source)
 
 
 class TestFunctionAttrsBinding:

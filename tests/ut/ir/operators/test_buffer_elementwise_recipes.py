@@ -46,12 +46,34 @@ def _call(suffix, args, **kwargs):
 
 def test_reported_recipes_are_the_actual_sorted_independent_snapshot():
     expected = sorted(
-        ir.get_op(f"tile.{suffix}").name for suffix in [*[s for s, _ in _RECIPES], *_SCALAR_RECIPES]
+        ir.get_op(f"tile.{suffix}").name
+        for suffix in [*[s for s, _ in _RECIPES], *_SCALAR_RECIPES, "concat", "rsqrt"]
     )
     names = backend.get_buffer_elementwise_recipe_names()
     assert names == expected
     names.clear()
     assert backend.get_buffer_elementwise_recipe_names() == expected
+
+
+def test_concat_requires_full_blocks_and_an_exact_column_sum():
+    left = _buffer("left", shape=[16, 8])
+    right = _buffer("right", shape=[16, 16])
+    out = _buffer("out", shape=[16, 24])
+    call = _call("concat", [left, right, out])
+    assert isinstance(call.type, ir.VoidType)
+    for operand, effect in enumerate([ir.BufferAccess.Read, ir.BufferAccess.Read, ir.BufferAccess.Write]):
+        assert ir.get_op_buffer_arg_effect(call.op.name, operand).data == effect
+    for invalid in (
+        _buffer("misaligned", shape=[16, 7]),
+        _buffer("partial", shape=[16, 8], valid_shape=[8, 8]),
+        _buffer("dynamic", shape=[16, 8], valid_shape=[-1, 8]),
+        _buffer("short", shape=[8, 8]),
+        _buffer("wrong_type", shape=[16, 8], dtype=DataType.INT32),
+    ):
+        with pytest.raises(ValueError, match="full-valid block-aligned dense Vec"):
+            _call("concat", [invalid, right, out])
+    with pytest.raises(ValueError, match="destination columns equal to the sum"):
+        _call("concat", [left, right, _buffer("wide", shape=[16, 32])])
 
 
 @pytest.mark.parametrize("suffix,input_count", _RECIPES)
@@ -208,6 +230,24 @@ def test_scalar_recipes_have_typed_non_memory_operands(suffix):
 def test_transfer_types_do_not_implicitly_enable_arithmetic(suffix, dtype):
     with pytest.raises(ValueError, match="FP16/FP32/INT32 arithmetic"):
         _call(suffix, [_buffer(f"arg_{i}", dtype=dtype) for i in range(3)])
+
+
+@pytest.mark.parametrize("suffix", ["add", "mul"])
+@pytest.mark.parametrize("padded_operand", [0, 1, 2])
+def test_full_materialized_pad_preserves_native_elementwise_geometry(suffix, padded_operand):
+    args = [
+        _buffer(f"arg_{i}", pad=ir.PadValue.zero if i == padded_operand else ir.PadValue.null)
+        for i in range(3)
+    ]
+    assert isinstance(_call(suffix, args).type, ir.VoidType)
+
+
+@pytest.mark.parametrize("suffix", ["add", "mul"])
+@pytest.mark.parametrize("valid_shape", [[7, 32], [-1, 32]])
+def test_materialized_pad_does_not_qualify_partial_active_geometry(suffix, valid_shape):
+    args = [_buffer(f"arg_{i}", valid_shape=valid_shape, pad=ir.PadValue.zero) for i in range(3)]
+    with pytest.raises(ValueError, match="identical physical descriptors"):
+        _call(suffix, args)
 
 
 if __name__ == "__main__":

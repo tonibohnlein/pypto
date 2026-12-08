@@ -26,17 +26,21 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
 #include "pypto/backend/common/buffer_indexed_recipes.h"
+#include "pypto/backend/common/buffer_scalar_recipes.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/buffer_transpose_recipe.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/buffer_view_semantics.h"
 #include "pypto/backend/common/gather_compare_scratch.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -57,10 +61,16 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/transforms/utils/buffer_acc_trim_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_indexed_analysis.h"
+#include "pypto/ir/transforms/utils/buffer_insert_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
+#include "pypto/ir/transforms/utils/buffer_minimum_fillpad_analysis.h"
+#include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/buffer_valid_analysis.h"
+#include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
@@ -70,6 +80,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
+#include "src/ir/transforms/utils/sync_control_flow.h"
 
 namespace pypto {
 namespace ir {
@@ -86,23 +97,12 @@ std::vector<int64_t> StaticExtents(const std::vector<ExprPtr>& extents, const Sp
   return result;
 }
 
-// Valid extents of a Vec descriptor. A runtime extent makes both dimensions
-// dynamic: the native metadata update always writes both. The lane-1 [0, 0]
-// sentinel means "no data on this lane", not a static empty window, so it is a
-// runtime value too.
-std::vector<int64_t> DescriptorValid(const std::vector<ExprPtr>& valid, const std::vector<int64_t>& shape) {
-  std::vector<int64_t> result;
-  for (const auto& extent : valid) {
-    auto constant = As<ConstInt>(extent);
-    if (!constant || constant->value_ == 0) return std::vector<int64_t>(shape.size(), -1);
-    result.push_back(constant->value_);
-  }
-  return result;
-}
-
 void CheckDenseVecTile(const TileTypePtr& tile, const TileView& view, const Span& span) {
-  CHECK_SPAN(backend::IsDenseVecBufferTile(tile, view), span)
-      << "LowerTileToBuffer: this recipe requires dense rank-2 Vec tiles with a supported storage dtype";
+  CHECK_SPAN(backend::IsDenseVecBufferTile(tile, view) || backend::IsFullPaddedVec(tile, view) ||
+                 backend::IsEmptyPaddedVec(tile, view) || backend::IsMinimumPaddedVecRowPrefix(tile, view),
+             span)
+      << "LowerTileToBuffer: this recipe requires dense rank-1 or rank-2 Vec tiles with a supported "
+         "storage dtype";
 }
 
 BufferTypePtr DenseDescriptor(const TileTypePtr& tile, const Span& span) {
@@ -112,18 +112,28 @@ BufferTypePtr DenseDescriptor(const TileTypePtr& tile, const Span& span) {
   const auto view_offset = As<ConstInt>(view.start_offset);
   CHECK_SPAN(!view.start_offset || (view_offset && view_offset->value_ == 0), span)
       << "LowerTileToBuffer: nonzero tile view offsets require an explicit Buffer view recipe";
-  const auto shape = StaticExtents(tile->shape_, span);
+  auto raw_shape = StaticExtents(tile->shape_, span);
   if (!view.stride.empty()) {
     const auto strides = StaticExtents(view.stride, span);
-    const std::vector<int64_t> expected =
-        column ? std::vector<int64_t>{1, shape[0]} : std::vector<int64_t>{shape[1], 1};
-    CHECK_SPAN(strides == expected, span)
-        << "LowerTileToBuffer: strided tiles require an explicit Buffer view recipe";
+    if (tile->shape_.size() == 1) {
+      CHECK_SPAN(strides == std::vector<int64_t>{1}, span)
+          << "LowerTileToBuffer: strided tiles require an explicit Buffer view recipe";
+    } else {
+      const std::vector<int64_t> expected =
+          column ? std::vector<int64_t>{1, raw_shape[0]} : std::vector<int64_t>{raw_shape[1], 1};
+      CHECK_SPAN(strides == expected, span)
+          << "LowerTileToBuffer: strided tiles require an explicit Buffer view recipe";
+    }
   }
-  const auto valid = DescriptorValid(view.valid_shape.empty() ? tile->shape_ : view.valid_shape, shape);
-  CHECK_SPAN(!column || (valid[0] > 0 && valid[1] == 1), span)
-      << "LowerTileToBuffer: column vectors require positive static valid extents";
-  return std::make_shared<BufferType>(shape, tile->dtype_, MemorySpace::Vec, valid, view.blayout);
+  const auto shape = backend::NormalizeBufferTileExtents(std::move(raw_shape), int64_t{1});
+  const auto& logical_valid = view.valid_shape.empty() ? tile->shape_ : view.valid_shape;
+  const auto fixed_column = logical_valid.size() == 2 ? As<ConstInt>(logical_valid[1]) : nullptr;
+  CHECK_SPAN(!column || (fixed_column && fixed_column->value_ == 1), span)
+      << "LowerTileToBuffer: contiguous column vectors require a fixed valid column of one";
+  auto valid = backend::IsEmptyPaddedVec(tile, view) ? std::vector<int64_t>{0, 0}
+                                                     : backend::MutableBufferValidShape(logical_valid);
+  return std::make_shared<BufferType>(shape, tile->dtype_, MemorySpace::Vec, std::move(valid), view.blayout,
+                                      view.slayout, view.fractal, view.pad, view.compact);
 }
 
 // A use-site window of another handle. Its row pitch and offset belong to the
@@ -132,42 +142,53 @@ BufferTypePtr DenseDescriptor(const TileTypePtr& tile, const Span& span) {
 // dynamic on its own, as the subview's explicit valid clause types it.
 BufferTypePtr WindowDescriptor(const TileTypePtr& tile, const Span& span) {
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-  CheckDenseVecTile(tile, view, span);
-  const auto shape = StaticExtents(tile->shape_, span);
+  const bool column = backend::IsColumnVectorBufferTile(tile, view);
+  if (!column) CheckDenseVecTile(tile, view, span);
+  const auto shape = backend::NormalizeBufferTileExtents(StaticExtents(tile->shape_, span), int64_t{1});
   std::vector<int64_t> valid;
   for (const auto& extent : view.valid_shape.empty() ? tile->shape_ : view.valid_shape) {
     auto constant = As<ConstInt>(extent);
     valid.push_back(constant && constant->value_ != 0 ? constant->value_ : -1);
   }
-  return std::make_shared<BufferType>(shape, tile->dtype_, MemorySpace::Vec, valid);
+  return std::make_shared<BufferType>(shape, tile->dtype_, MemorySpace::Vec,
+                                      backend::NormalizeBufferTileExtents(std::move(valid), int64_t{1}),
+                                      view.blayout, view.slayout, view.fractal, view.pad, view.compact);
 }
 
 bool HasDynamicValid(const BufferTypePtr& type) {
   return std::any_of(type->valid_shape_.begin(), type->valid_shape_.end(), [](int64_t v) { return v < 0; });
 }
 
-// A cube-space tile keeps its resolved fractal layout. Its physical extents
-// are already whole boxes, so the descriptor is exact without a byte view.
-BufferTypePtr MatrixDescriptor(const TileTypePtr& tile, MemorySpace space, const Span& span) {
+// A cube-space tile keeps its resolved physical fractal layout and full boxes.
+// Only a qualified store alias may vary its independently owned valid metadata.
+BufferTypePtr MatrixDescriptor(const TileTypePtr& tile, MemorySpace space, const Span& span,
+                               const BufferAccTrimAnalysis* acc_trims) {
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  const bool full_valid = view.valid_shape.empty() ||
+                          tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, tile->shape_);
   CHECK_SPAN(tile->shape_.size() == 2 && backend::IsMatrixBufferDtype(space, tile->dtype_) &&
-                 view.pad == PadValue::null && view.stride.empty(),
+                 backend::SupportsMatrixBufferPadding(space, tile->dtype_, view.pad, full_valid) &&
+                 view.stride.empty(),
              span)
       << "LowerTileToBuffer: " << MemorySpaceToString(space)
-      << " recipes require unpadded rank-2 FP16/BF16/FP32/INT8 cube operands or FP32/INT32 accumulators, got "
+      << " recipes require qualified rank-2 cube operand or accumulator padding and dtype, got "
       << tile->dtype_.ToString() << " rank " << tile->shape_.size();
   const auto view_offset = As<ConstInt>(view.start_offset);
   CHECK_SPAN(!view.start_offset || (view_offset && view_offset->value_ == 0), span)
       << "LowerTileToBuffer: nonzero tile view offsets require an explicit Buffer view recipe";
   const auto shape = StaticExtents(tile->shape_, span);
-  const auto valid = StaticExtents(view.valid_shape.empty() ? tile->shape_ : view.valid_shape, span);
+  const auto& original_valid = view.valid_shape.empty() ? tile->shape_ : view.valid_shape;
+  const auto valid = acc_trims && acc_trims->Qualifies(tile)
+                         ? backend::MutableBufferValidShape(original_valid)
+                         : StaticExtents(original_valid, span);
   return std::make_shared<BufferType>(shape, tile->dtype_, space, valid, view.blayout, view.slayout,
                                       view.fractal, view.pad, view.compact);
 }
 
-BufferTypePtr StorageDescriptor(const TileTypePtr& tile, const Span& span) {
+BufferTypePtr StorageDescriptor(const TileTypePtr& tile, const Span& span,
+                                const BufferAccTrimAnalysis* acc_trims = nullptr) {
   const auto space = tile->GetMemorySpace();
-  if (space && backend::IsMatrixBufferSpace(*space)) return MatrixDescriptor(tile, *space, span);
+  if (space && backend::IsMatrixBufferSpace(*space)) return MatrixDescriptor(tile, *space, span, acc_trims);
   return DenseDescriptor(tile, span);
 }
 
@@ -188,7 +209,8 @@ struct BufferStorage {
 
 class StorageIndex : public IRVisitor {
  public:
-  explicit StorageIndex(bool addressed) : addressed_(addressed) {}
+  explicit StorageIndex(bool addressed, const BufferAccTrimAnalysis& acc_trims)
+      : addressed_(addressed), acc_trims_(acc_trims) {}
 
   void VisitExpr(const ExprPtr& expr) override {
     if (!expr) return;
@@ -196,7 +218,8 @@ class StorageIndex : public IRVisitor {
     // Call retains its logical deduced type and is not an allocation identity.
     auto variable = AsVarLike(expr);
     if (auto tile = variable ? As<TileType>(variable->GetType()) : nullptr;
-        tile && !windows.count(tile.get()) && types_.insert(tile.get()).second) {
+        tile && !identity_sources_.count(variable.get()) && !windows.count(tile.get()) &&
+        types_.insert(tile.get()).second) {
       auto memory = GetDefinedMemRef(tile);
       CHECK_SPAN(memory && memory->base_ && !memory->is_pinned_, expr->span_)
           << "LowerTileToBuffer: tile storage must be planned";
@@ -204,7 +227,7 @@ class StorageIndex : public IRVisitor {
       CHECK_SPAN(memory->slot_index_ || (offset && offset->value_ >= 0), expr->span_)
           << "LowerTileToBuffer: expected a static nonnegative storage window address";
       roots[memory->base_.get()].members.push_back(
-          {tile, memory, StorageDescriptor(tile, expr->span_), expr->span_});
+          {tile, memory, StorageDescriptor(tile, expr->span_, &acc_trims_), expr->span_});
     }
     IRVisitor::VisitExpr(expr);
   }
@@ -213,6 +236,11 @@ class StorageIndex : public IRVisitor {
   // The resulting aliases are ordinary SSA definitions, not an IR side table.
   void Finalize() {
     for (auto& [base, storage] : roots) FinalizeRoot(base, storage);
+  }
+
+  ExprPtr IdentitySource(const ExprPtr& value) const {
+    const auto source = identity_sources_.find(AsVarLike(value).get());
+    return source == identity_sources_.end() ? value : source->second;
   }
 
   std::unordered_map<const Var*, BufferStorage> roots;
@@ -236,16 +264,22 @@ class StorageIndex : public IRVisitor {
     if (auto call = As<Call>(assign->value_); call && IsOp(call, "tile.matmul_acc")) {
       IndexProductView(call, assign->var_);
     }
-    if (IsWindowDefinition(assign->value_)) {
+    const auto call = As<Call>(assign->value_);
+    const bool identity_slice = IsIdentityTileSlice(assign);
+    if (identity_slice) {
+      // Record the ultimate source in lexical definition order. An identity
+      // has no allocation or subview of its own, even when its parent does.
+      identity_sources_.emplace(assign->var_.get(), IdentitySource(call->args_[0]));
+    }
+    if (IsWindowDefinition(identity_slice ? call->args_[0] : assign->value_)) {
       if (auto tile = As<TileType>(assign->var_->GetType())) windows.insert(tile.get());
     }
-    if (auto call = As<Call>(assign->value_);
-        call && (IsOp(call, "tile.slice") || IsOp(call, "tile.assemble"))) {
-      const auto& source = IsOp(call, "tile.slice") ? call->args_[0] : ExprPtr(assign->var_);
+    if ((!identity_slice && IsOp(call, "tile.slice")) || IsOp(call, "tile.assemble")) {
+      const auto source = IsOp(call, "tile.slice") ? IdentitySource(call->args_[0]) : ExprPtr(assign->var_);
       if (auto tile = As<TileType>(source->GetType())) window_sources_.insert(tile.get());
     }
-    if (const auto call = As<Call>(assign->value_); IsOp(call, "tile.gather_compare")) {
-      if (const auto scratch = As<TileType>(call->args_[2]->GetType())) {
+    if (IsOp(call, "tile.gather_compare")) {
+      if (const auto scratch = As<TileType>(IdentitySource(call->args_[2])->GetType())) {
         gather_workspaces_.insert(scratch.get());
       }
     }
@@ -257,9 +291,7 @@ class StorageIndex : public IRVisitor {
   bool IsWindowDefinition(const ExprPtr& value) const {
     auto source = AsVarLike(value);
     if (auto call = As<Call>(value)) {
-      if (IsOp(call, "tile.slice") || op_predicates::IsTPop(call)) {
-        return true;
-      }
+      if (IsOp(call, "tile.slice") || op_predicates::IsTPop(call)) return true;
       if (!IsOp(call, "tile.reshape") && !IsOp(call, "tile.reinterpret_view") &&
           !IsOp(call, "tile.set_validshape")) {
         return false;
@@ -297,9 +329,13 @@ class StorageIndex : public IRVisitor {
   // Initializers are visited once at their lexical binding. Body references
   // must not expand the initializer chains of enclosing loops.
   void VisitExpr_(const IterArgPtr& argument) override { VisitVarLike_(argument); }
-  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+  void VisitStmt_(const ForStmtPtr& loop) override {
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitLoopStmt_(loop);
+    IRVisitor::VisitStmt_(loop);
+  }
+  void VisitStmt_(const WhileStmtPtr& loop) override {
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    IRVisitor::VisitStmt_(loop);
   }
 
  private:
@@ -352,15 +388,19 @@ class StorageIndex : public IRVisitor {
           << "LowerTileToBuffer: full-capacity storage members disagree on the allocation origin";
       origin = address;
     }
-    const bool has_column =
-        std::any_of(storage.members.begin(), storage.members.end(),
-                    [](const auto& member) { return backend::IsColumnVectorBuffer(member.descriptor); });
+    const bool has_column = std::any_of(
+        storage.members.begin(), storage.members.end(),
+        [](const auto& member) { return backend::IsColumnVectorBufferGeometry(member.descriptor); });
+    const bool has_pad = std::any_of(storage.members.begin(), storage.members.end(), [](const auto& member) {
+      return backend::IsFullPaddedVec(member.descriptor) || backend::IsEmptyPaddedVec(member.descriptor) ||
+             backend::IsMinimumPaddedVecRowGeometry(member.descriptor);
+    });
     const auto gather_workspace =
         std::find_if(storage.members.begin(), storage.members.end(),
                      [&](const auto& member) { return gather_workspaces_.count(member.tile.get()) != 0; });
     // Aliases and reuse can give scratch different descriptors over one allocation.
     // The native mask prefix must view the workspace directly, never a reshape.
-    if (backend::IsMatrixBufferSpace(*memory_space) || has_column ||
+    if (backend::IsMatrixBufferSpace(*memory_space) || has_column || has_pad ||
         gather_workspace != storage.members.end()) {
       // Addressless typed storage allocates its first member and reshapes other
       // interpretations. A backing tile may precede its workspace reshape, so
@@ -528,6 +568,43 @@ class StorageIndex : public IRVisitor {
     }
   }
 
+  bool MaterializeFixedSlots(const Var* base, BufferStorage& storage, const BufferTypePtr& descriptor,
+                             uint64_t count, const Span& span) {
+    if (!addressed_ || !backend::IsMatrixBufferSpace(descriptor->memory_space_)) {
+      return false;
+    }
+    std::map<int64_t, VarPtr> handles_by_index;
+    for (const auto& member : storage.members) {
+      const auto index = As<ConstInt>(*member.memory->slot_index_);
+      if (!index) {
+        return false;
+      }
+      CHECK_SPAN(index->value_ >= 0 && static_cast<uint64_t>(index->value_) < count, member.span)
+          << "LowerTileToBuffer: literal slot is outside its planned allocation";
+      handles_by_index.try_emplace(index->value_, nullptr);
+    }
+    if (handles_by_index.size() < 2) {
+      return false;
+    }
+    // Distinct fixed-address native tiles preserve the planned slot
+    // addresses. This avoids sending co-live pto.multi_tile_get operations
+    // through the unsupported automatic insertion route (PTOAS #1519).
+    for (const auto& member : storage.members) {
+      const auto index = As<ConstInt>(*member.memory->slot_index_)->value_;
+      auto& handle = handles_by_index.at(index);
+      if (!handle) {
+        handle = std::make_shared<Var>(base->name_hint_ + "_slot_" + std::to_string(index), descriptor, span);
+        auto allocation = OpRegistry::GetInstance().CreateInternal(
+            "buffer.alloc",
+            {std::make_shared<MakeTuple>(std::vector<ExprPtr>{}, span), member.memory->byte_offset_}, {},
+            descriptor, span);
+        storage.definitions.push_back(std::make_shared<AssignStmt>(handle, allocation, span));
+      }
+      handles.emplace(member.tile.get(), handle);
+    }
+    return true;
+  }
+
   // Keep the allocation and its selectors explicit. A containing reservation
   // alone does not prove slot stride: compare each member's resolved address
   // against exactly base + index * physical-slot-bytes.
@@ -543,37 +620,42 @@ class StorageIndex : public IRVisitor {
         << "LowerTileToBuffer: uniform slots must exactly fill their planned allocation";
     CHECK_SPAN(!HasDynamicValid(descriptor), span)
         << "LowerTileToBuffer: slot metadata must have static valid extents";
-    const auto origin = FixedMultiBufferBase(first.memory);
-    CHECK_SPAN(origin && (addressed_ || *origin == 0), first.span)
-        << "LowerTileToBuffer: slot offset must equal allocation base plus index times slot stride";
-    const int64_t base_address = *origin;
-    auto multi = std::make_shared<MultiBufferType>(descriptor, static_cast<int64_t>(count));
-    storage.handle = std::make_shared<Var>(base->name_hint_ + "_slots", multi, span);
+    std::optional<int64_t> origin;
     for (const auto& member : storage.members) {
-      const auto index = member.memory->slot_index_.value_or(nullptr);
-      CHECK_SPAN(member.tile && index && member.memory->slot_count_ == count &&
+      CHECK_SPAN(member.tile && member.memory->slot_index_ && member.memory->slot_count_ == count &&
                      member.memory->size_ == *bytes && structural_equal(member.descriptor, descriptor) &&
                      !window_sources_.count(member.tile.get()) &&
                      !gather_workspaces_.count(member.tile.get()),
                  member.span)
           << "LowerTileToBuffer: slots require identical whole-slot descriptors without partial write views "
              "or gather workspaces";
-      CHECK_SPAN(FixedMultiBufferBase(member.memory) == origin, member.span)
+      const auto member_origin = FixedMultiBufferBase(member.memory);
+      CHECK_SPAN(
+          member_origin && (!origin || *origin == *member_origin) && (addressed_ || *member_origin == 0),
+          member.span)
           << "LowerTileToBuffer: slot offset must equal allocation base plus index times slot stride";
-      slots.emplace(member.tile.get(), SlotSelection{storage.handle, index});
+      origin = member_origin;
     }
     const auto* context = PassContext::Current();
     const auto* target = context ? context->GetBackend() : backend::GetBackend();
     const auto alignment = target->GetMemAlignment(descriptor->memory_space_);
     CHECK_SPAN(count == 1 || (alignment > 0 && *bytes % alignment == 0 &&
-                              static_cast<uint64_t>(base_address) % alignment == 0),
+                              static_cast<uint64_t>(*origin) % alignment == 0),
                span)
         << "LowerTileToBuffer: uniform slots require native-aligned stride and allocation base";
+    if (MaterializeFixedSlots(base, storage, descriptor, count, span)) {
+      return;
+    }
+    auto multi = std::make_shared<MultiBufferType>(descriptor, static_cast<int64_t>(count));
+    storage.handle = std::make_shared<Var>(base->name_hint_ + "_slots", multi, span);
     std::vector<ExprPtr> args{std::make_shared<MakeTuple>(std::vector<ExprPtr>{}, span)};
-    if (addressed_) args.push_back(std::make_shared<ConstInt>(base_address, DataType::INDEX, span));
+    if (addressed_) args.push_back(std::make_shared<ConstInt>(*origin, DataType::INDEX, span));
     storage.definitions.push_back(std::make_shared<AssignStmt>(
         storage.handle, OpRegistry::GetInstance().CreateInternal("buffer.alloc_multi", args, {}, multi, span),
         span));
+    for (const auto& member : storage.members) {
+      slots.emplace(member.tile.get(), SlotSelection{storage.handle, *member.memory->slot_index_});
+    }
   }
 
   // Every descriptor field except the root's shared memory space.
@@ -625,10 +707,20 @@ class StorageIndex : public IRVisitor {
       const auto& [key, descriptor] = member_keys[i];
       auto [entry, inserted] = handles_by_window.emplace(key, nullptr);
       if (inserted) {
-        CHECK_SPAN(!HasDynamicValid(descriptor), storage.members[i].span)
-            << "LowerTileToBuffer: typed storage windows require static valid extents";
+        CHECK_SPAN(!HasDynamicValid(descriptor) || addressed_, storage.members[i].span)
+            << "LowerTileToBuffer: runtime-valid typed aliases require proved placed addresses; "
+               "addressless metadata reinterprets remain unavailable";
         if (addressed_ || !root) {
-          std::vector<ExprPtr> args{std::make_shared<MakeTuple>(std::vector<ExprPtr>{}, span)};
+          // Placed aliases have independent native metadata objects at the
+          // same certified byte address. Per-use setters restore each logical
+          // axis map; no metadata mutation is inherited through a pointer alias.
+          std::vector<ExprPtr> initial_valid;
+          for (size_t axis = 0; axis < descriptor->valid_shape_.size(); ++axis) {
+            if (descriptor->valid_shape_[axis] < 0)
+              initial_valid.push_back(
+                  std::make_shared<ConstInt>(descriptor->shape_[axis], DataType::INDEX, span));
+          }
+          std::vector<ExprPtr> args{std::make_shared<MakeTuple>(initial_valid, span)};
           if (addressed_) {
             args.push_back(
                 std::make_shared<ConstInt>(static_cast<int64_t>(std::get<0>(key)), DataType::INDEX, span));
@@ -662,9 +754,11 @@ class StorageIndex : public IRVisitor {
   }
 
   bool addressed_;
+  const BufferAccTrimAnalysis& acc_trims_;
   // Tiles that windows are cut from. PTOAS cannot legalize a subview of a
   // byte-root relabel, so in addressed storage they get their own allocation.
   std::unordered_set<const TileType*> window_sources_;
+  std::unordered_map<const Var*, ExprPtr> identity_sources_;
   std::unordered_set<const TileType*> gather_workspaces_;
   std::unordered_set<const TileType*> types_;
   std::unordered_map<const Var*, CallPtr> declarations_;
@@ -707,10 +801,15 @@ class LocalAccumulatorIndex : public IRVisitor {
   }
 
   void VisitExpr_(const IterArgPtr& argument) override { VisitVarLike_(argument); }
-  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+  void VisitStmt_(const ForStmtPtr& loop) override {
     regions_.insert(loop->body_->stmts_.get());
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitLoopStmt_(loop);
+    IRVisitor::VisitStmt_(loop);
+  }
+  void VisitStmt_(const WhileStmtPtr& loop) override {
+    regions_.insert(loop->body_->stmts_.get());
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    IRVisitor::VisitStmt_(loop);
   }
   void VisitStmt_(const IfStmtPtr& branch) override {
     regions_.insert(branch->then_body_->stmts_.get());
@@ -732,12 +831,22 @@ class LocalAccumulatorIndex : public IRVisitor {
 class TileToBufferMutator : public IRMutator {
  public:
   TileToBufferMutator(const StorageIndex& storage, bool guarded_valid,
-                      const LocalAccumulatorIndex* local_accumulators, const StmtPtr& body)
-      : storage_(storage),
+                      const LocalAccumulatorIndex* local_accumulators, const FunctionPtr& function,
+                      const cross_core_pipe::PeerTransportEffects& transport,
+                      const BufferAccTrimAnalysis& local_acc_trims, const backend::Backend* target)
+      : target_(target),
+        storage_(storage),
         guarded_valid_(guarded_valid),
+        function_(function),
+        core_(function->func_type_),
+        transport_(transport),
+        local_acc_trims_(local_acc_trims),
         local_accumulators_(local_accumulators),
-        indexed_(body),
-        tuples_(body) {}
+        inserts_(function->body_),
+        indexed_(function->body_),
+        tuples_(function->body_) {
+    canonical_slots_.VisitStmt(function->body_);
+  }
 
   StmtPtr VisitStmt(const StmtPtr& stmt) override {
     auto previous_slots = std::move(slot_handles_);
@@ -803,27 +912,28 @@ class TileToBufferMutator : public IRMutator {
     // names for those same planned storage windows.
     if (tuples_.IsProjection(assign)) return Empty(assign->span_);
     if (auto call = As<Call>(assign->value_)) {
+      if (storage_.IdentitySource(assign->var_) != assign->var_) return Empty(assign->span_);
       return LowerDefinition(call, assign->var_);
     }
     if (As<TileType>(assign->var_->GetType())) {
-      auto source = AsVarLike(assign->value_);
+      auto source = AsVarLike(storage_.IdentitySource(assign->value_));
       if (source) {
-        if (auto borrow = peer_borrows_.find(source.get()); borrow != peer_borrows_.end()) {
+        if (const auto borrow = peer_borrows_.find(source.get()); borrow != peer_borrows_.end()) {
           peer_borrows_.emplace(assign->var_.get(), borrow->second);
           return Empty(assign->span_);
         }
-        const auto recipe = window_recipes_.find(source.get());
+        const auto recipe = window_recipes_.find(As<TileType>(source->GetType()).get());
         if (recipe != window_recipes_.end()) {
-          window_recipes_[assign->var_.get()] = recipe->second;
+          window_recipes_[As<TileType>(assign->var_->GetType()).get()] = recipe->second;
         }
-        const auto deferred = deferred_windows_.find(source.get());
+        const auto deferred = deferred_windows_.find(As<TileType>(source->GetType()).get());
         if (deferred != deferred_windows_.end()) {
-          deferred_windows_[assign->var_.get()] = deferred->second;
+          deferred_windows_[As<TileType>(assign->var_->GetType()).get()] = deferred->second;
           return Empty(assign->span_);
         }
-        const auto window = window_handles_.find(source.get());
+        const auto window = window_handles_.find(As<TileType>(source->GetType()).get());
         if (window != window_handles_.end()) {
-          window_handles_[assign->var_.get()] = window->second;
+          window_handles_[As<TileType>(assign->var_->GetType()).get()] = window->second;
           return Empty(assign->span_);
         }
       }
@@ -897,6 +1007,9 @@ class TileToBufferMutator : public IRMutator {
     return std::make_shared<ControlFlowBody>(stmts, std::move(values), yield->span_, yield->yield_span_);
   }
 
+  StmtPtr VisitStmt_(const ForStmtPtr& loop) override { return LowerLoop(loop); }
+  StmtPtr VisitStmt_(const WhileStmtPtr& loop) override { return LowerLoop(loop); }
+
  private:
   struct YieldContext {
     explicit YieldContext(const std::vector<VarPtr>& results)
@@ -913,19 +1026,15 @@ class TileToBufferMutator : public IRMutator {
     return lowered;
   }
 
-  StmtPtr VisitLoopStmt_(const LoopStmtPtr& loop) override {
+  template <typename LoopPtr>
+  StmtPtr LowerLoop(const LoopPtr& loop) {
     INTERNAL_CHECK_SPAN(loop->iter_args_.size() == loop->return_vars_.size(), loop->span_)
         << "Internal error: device loop carry/result arity mismatch";
-    const auto for_stmt = As<ForStmt>(loop);
-    auto lowered_for = for_stmt ? std::make_shared<ForStmt>(*for_stmt) : nullptr;
-    auto lowered_while = for_stmt ? nullptr : std::make_shared<WhileStmt>(*As<WhileStmt>(loop));
-    std::shared_ptr<LoopStmt> lowered = lowered_for;
-    if (lowered_for) {
-      lowered_for->start_ = VisitExpr(for_stmt->start_);
-      lowered_for->stop_ = VisitExpr(for_stmt->stop_);
-      lowered_for->step_ = VisitExpr(for_stmt->step_);
-    } else {
-      lowered = lowered_while;
+    auto lowered = std::make_shared<std::remove_const_t<typename LoopPtr::element_type>>(*loop);
+    if constexpr (std::is_same_v<LoopPtr, ForStmtPtr>) {
+      lowered->start_ = VisitExpr(loop->start_);
+      lowered->stop_ = VisitExpr(loop->stop_);
+      lowered->step_ = VisitExpr(loop->step_);
     }
     lowered->iter_args_.clear();
     lowered->return_vars_.clear();
@@ -959,10 +1068,10 @@ class TileToBufferMutator : public IRMutator {
         lowered->return_vars_.push_back(result);
       }
     }
-    if (lowered_for) {
-      lowered_for->attrs_ = MutateScopeAttrs(for_stmt->attrs_).first;
+    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) {
+      lowered->condition_ = VisitExpr(loop->condition_);
     } else {
-      lowered_while->condition_ = VisitExpr(lowered_while->condition_);
+      lowered->attrs_ = MutateScopeAttrs(loop->attrs_).first;
     }
     YieldContext context(loop->return_vars_);
     lowered->body_ = LowerRegion(loop->body_, context);
@@ -980,18 +1089,23 @@ class TileToBufferMutator : public IRMutator {
 
   static StmtPtr Empty(const Span& span) { return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span); }
 
-  VarPtr Handle(const ExprPtr& value) {
-    if (const auto it = peer_borrows_.find(AsVarLike(value).get()); it != peer_borrows_.end()) {
-      return it->second;
-    }
+  VarPtr Handle(const ExprPtr& operand) {
+    // Resolve at use so deferred windows are emitted within the consumer's
+    // guard and peer borrows retain the handle of their original pop.
+    const auto value = storage_.IdentitySource(operand);
     auto tile = As<TileType>(value->GetType());
     INTERNAL_CHECK_SPAN(tile, value->span_) << "Internal error: Buffer conversion expected a Tile operand";
+    if (const auto borrow = peer_borrows_.find(AsVarLike(value).get()); borrow != peer_borrows_.end()) {
+      return borrow->second;
+    }
     if (auto slot = storage_.slots.find(tile.get()); slot != storage_.slots.end()) {
       const auto& selection = slot->second;
       // Selection is rebuilt at its actual use, where original loop coordinates
       // are in scope. Only this statement's aliases share the handle; it cannot
       // escape a branch, loop visit, or counter reset.
-      auto index = VisitExpr(selection.index);
+      const auto normalized = canonical_slots_.normalized_indices.find(AsVarLike(value).get());
+      auto index = VisitExpr(normalized == canonical_slots_.normalized_indices.end() ? selection.index
+                                                                                     : normalized->second);
       const auto key = std::make_pair(selection.group.get(), structural_hash(index));
       auto& candidates = slot_handles_[key];
       for (const auto& [existing, handle] : candidates) {
@@ -1007,17 +1121,17 @@ class TileToBufferMutator : public IRMutator {
       candidates.emplace_back(index, handle);
       return handle;
     }
-    if (auto deferred = deferred_windows_.find(AsVarLike(value).get()); deferred != deferred_windows_.end()) {
-      auto found = use_windows_.find(AsVarLike(value).get());
+    if (auto deferred = deferred_windows_.find(tile.get()); deferred != deferred_windows_.end()) {
+      auto found = use_windows_.find(tile.get());
       if (found != use_windows_.end()) return found->second;
       const auto& [call, result] = deferred->second;
       auto handle =
           DefineWindow(result->name_hint_, Handle(call->args_[0]), Offsets(call->args_[2]),
                        WindowDescriptor(tile, call->span_), Valid(result), use_definitions_, call->span_);
-      use_windows_.emplace(AsVarLike(value).get(), handle);
+      use_windows_.emplace(tile.get(), handle);
       return handle;
     }
-    if (auto window = window_handles_.find(AsVarLike(value).get()); window != window_handles_.end()) {
+    if (auto window = window_handles_.find(tile.get()); window != window_handles_.end()) {
       return window->second;
     }
     auto found = storage_.handles.find(tile.get());
@@ -1040,53 +1154,14 @@ class TileToBufferMutator : public IRMutator {
         extents.push_back(VisitExpr(extent));
       }
     }
-    return std::make_shared<MakeTuple>(std::move(extents), tile->span_);
+    const ExprPtr one = std::make_shared<ConstInt>(1, DataType::INDEX, tile->span_);
+    return std::make_shared<MakeTuple>(backend::NormalizeBufferTileExtents(std::move(extents), one),
+                                       tile->span_);
   }
 
-  StmtPtr LowerDefinition(const CallPtr& call, const VarPtr& result) {
-    // Preserve authored flags and remap their scalar operands. PTOAS inserts intra-core synchronization.
-    if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
-      return std::make_shared<EvalStmt>(IRMutator::VisitExpr_(call), call->span_);
-    }
-    if (cross_core_pipe::IsNativePeerSetup(call) || op_predicates::IsTPop(call) ||
-        op_predicates::IsTFree(call) || op_predicates::IsTPush(call)) {
-      return LowerPeerDefinition(call, result);
-    }
-    if (!guarded_valid_) return WithValidState(call, result, LowerCall(call, result));
-    const auto result_type = result ? As<TileType>(result->GetType()) : nullptr;
-    if (result && IsOp(call, "tile.slice")) {
-      window_recipes_[result.get()] = call;
-      if (NeedsRuntimeBufferValid(result_type)) {
-        // Keep scalar operands, never a handle that could escape its guard.
-        deferred_windows_[result.get()] = {call, result};
-        return Empty(call->span_);
-      }
-    }
-    if (result && IsOp(call, "tile.set_validshape") && storage_.windows.count(result_type.get())) {
-      const auto recipe = window_recipes_.find(AsVarLike(call->args_[0]).get());
-      CHECK_SPAN(recipe != window_recipes_.end(), call->span_)
-          << "LowerTileToBuffer: window setter requires an unrelabelled slice source";
-      // Rebuild from the original parent and offsets, not from the narrowed
-      // view. Widening valid metadata must not accumulate its offset twice.
-      const auto original_slice = recipe->second;
-      window_recipes_[result.get()] = original_slice;
-      if (!NeedsRuntimeBufferValid(result_type)) {
-        // Static windows must also dominate slice, relabel and assemble uses.
-        return LowerCall(original_slice, result);
-      }
-      deferred_windows_[result.get()] = {original_slice, result};
-      return Empty(call->span_);
-    }
-    const bool store = IsOp(call, "tile.store");
-    const bool data_operation = store || IsOp(call, "tile.load") || IsOp(call, "tile.move") ||
-                                backend::FindLogicalBufferElementwiseRecipe(call->op_->name_);
-    if (!data_operation || (!store && !result)) {
-      return WithValidState(call, result, LowerCall(call, result));
-    }
-
-    // Restore metadata at every data use, including statically valid old aliases
-    // sharing a dynamic allocation. There is deliberately no cross-region cache:
-    // a branch or loop may have left that allocation in a different state.
+  // Metadata state belongs to the shared allocation; every data use restores
+  // its original logical alias before building an independent static window.
+  std::vector<StmtPtr> RestoreDataOperands(const CallPtr& call) {
     std::vector<StmtPtr> states;
     for (const auto& arg : call->args_) {
       const auto tile = As<TileType>(arg->GetType());
@@ -1096,6 +1171,94 @@ class TileToBufferMutator : public IRMutator {
         states.push_back(Operation("buffer.set_validshape", {handle, Valid(arg)}, call->span_));
       }
     }
+    return states;
+  }
+
+  StmtPtr LowerDefinition(const CallPtr& call, const VarPtr& result) {
+    if (cross_core_pipe::IsHardMixedSyncAll(call) || cross_core_pipe::IsAuthoredGMProtocolCall(call)) {
+      CHECK_SPAN(!result, call->span_) << "An authored protocol marker has no result";
+      return std::make_shared<EvalStmt>(call, call->span_);
+    }
+    if (cross_core_pipe::IsPeerPipeSetup(call) || op_predicates::IsTPush(call) ||
+        op_predicates::IsTPop(call) || op_predicates::IsTFree(call)) {
+      return LowerPeerDefinition(call, result);
+    }
+    if (IsOp(call, "tile.read") || IsOp(call, "tile.write")) {
+      auto states = RestoreDataOperands(call);
+      use_windows_.clear();
+      use_definitions_.clear();
+      auto body = LowerCall(call, result);
+      states.insert(states.end(), use_definitions_.begin(), use_definitions_.end());
+      states.push_back(std::move(body));
+      return SeqStmts::Flatten(states, call->span_);
+    }
+    if (!guarded_valid_) return WithValidState(call, result, LowerCall(call, result));
+    if (result && core_ == FunctionType::AIV &&
+        (IsOp(call, "tile.set_validshape") || IsOp(call, "tile.fillpad"))) {
+      if (!minimum_fills_) {
+        minimum_fills_.emplace(function_->body_);
+      }
+      if (IsOp(call, "tile.set_validshape") && minimum_fills_->DefersSetter(result)) {
+        return Empty(call->span_);
+      }
+      if (minimum_fills_->Handles(call)) {
+        if (!logical_validity_) {
+          logical_validity_.emplace(function_);
+        }
+        if (!logical_validity_->ProvesLogicalMinimumFillPad(call)) {
+          return LowerGuardedMinimumFillPad(call, result);
+        }
+      }
+    }
+    if (result && core_ == FunctionType::AIV && IsOp(call, "tile.assemble")) {
+      const auto cases = inserts_.Cases(call);
+      if (!cases.empty()) return LowerVecInsert(call, result, cases);
+    }
+    const auto result_type = result ? As<TileType>(result->GetType()) : nullptr;
+    if (result && IsOp(call, "tile.slice")) {
+      window_recipes_[result_type.get()] = call;
+      if (NeedsRuntimeBufferValid(result_type)) {
+        // Keep scalar operands, never a handle that could escape its guard.
+        deferred_windows_[result_type.get()] = {call, result};
+        return Empty(call->span_);
+      }
+    }
+    if (result && IsOp(call, "tile.set_validshape") && storage_.windows.count(result_type.get())) {
+      const auto source_type = As<TileType>(storage_.IdentitySource(call->args_[0])->GetType());
+      const auto recipe = window_recipes_.find(source_type.get());
+      CHECK_SPAN(recipe != window_recipes_.end(), call->span_)
+          << "LowerTileToBuffer: window setter requires an unrelabelled slice source";
+      // Rebuild from the original parent and offsets, not from the narrowed
+      // view. Widening valid metadata must not accumulate its offset twice.
+      const auto original_slice = recipe->second;
+      window_recipes_[result_type.get()] = original_slice;
+      if (!NeedsRuntimeBufferValid(result_type)) {
+        // Static windows must also dominate slice, relabel and assemble uses.
+        return LowerCall(original_slice, result);
+      }
+      deferred_windows_[result_type.get()] = {original_slice, result};
+      return Empty(call->span_);
+    }
+    const bool store = IsOp(call, "tile.store");
+    const auto* conversion = backend::FindLogicalBufferConversionRecipe(call->op_->name_);
+    const bool guarded_conversion = conversion &&
+                                    (conversion->kind == backend::BufferConversionKind::Cast ||
+                                     conversion->kind == backend::BufferConversionKind::FillPad) &&
+                                    backend::SupportsLogicalBufferConversion(*conversion, call);
+    const auto* axis_recipe = backend::FindLogicalBufferAxisRecipe(call->op_->name_);
+    const bool guarded_axis_op =
+        axis_recipe && backend::SupportsLogicalBufferAxis(*axis_recipe, call, target_);
+    const bool data_operation = guarded_axis_op || store || IsOp(call, "tile.load") ||
+                                IsOp(call, "tile.move") || HasFullStaticVecExtract(call) ||
+                                backend::FindLogicalBufferElementwiseRecipe(call) || guarded_conversion;
+    if (!data_operation || (!store && !result)) {
+      return WithValidState(call, result, LowerCall(call, result));
+    }
+
+    // Restore metadata at every data use, including statically valid old aliases
+    // sharing a dynamic allocation. There is deliberately no cross-region cache:
+    // a branch or loop may have left that allocation in a different state.
+    auto states = RestoreDataOperands(call);
     ExprPtr value = store ? call->args_[0] : ExprPtr(result);
     const auto valid = Valid(value);
     ExprPtr condition;
@@ -1108,6 +1271,14 @@ class TileToBufferMutator : public IRMutator {
         condition = condition ? MakeAnd(condition, positive, call->span_) : positive;
       }
     }
+    const auto caller_trim = store ? CallerQualifiedAccTrim(call->args_[0]) : nullptr;
+    if (caller_trim) {
+      const auto& rows = valid->elements_.front();
+      auto capacity =
+          std::make_shared<ConstInt>(caller_trim->shape_.front(), GetScalarDtype(rows), call->span_);
+      auto in_capacity = MakeLe(rows, capacity, call->span_);
+      condition = condition ? MakeAnd(condition, in_capacity, call->span_) : in_capacity;
+    }
     if (store && result) tensor_aliases_[result.get()] = VisitExpr(call->args_[2]);
     StmtPtr body = Empty(call->span_);
     if (!empty) {
@@ -1117,6 +1288,14 @@ class TileToBufferMutator : public IRMutator {
       if (!use_definitions_.empty()) {
         use_definitions_.push_back(body);
         body = std::make_shared<SeqStmts>(use_definitions_, call->span_);
+      }
+      if (caller_trim) {
+        // This bound is already true at all qualified calls. Keep the
+        // standalone Buffer body verifiable after it leaves the call graph,
+        // and restore the dynamic descriptor only on the admitted store path.
+        states.push_back(std::move(body));
+        body = SeqStmts::Flatten(states, call->span_);
+        states.clear();
       }
       if (condition) {
         body = std::make_shared<IfStmt>(condition,
@@ -1132,11 +1311,49 @@ class TileToBufferMutator : public IRMutator {
     return std::make_shared<SeqStmts>(states, call->span_);
   }
 
+  BufferTypePtr CallerQualifiedAccTrim(const ExprPtr& tile) {
+    const auto type = As<TileType>(tile->GetType());
+    if (core_ != FunctionType::AIC || !type || type->GetMemorySpace() != MemorySpace::Acc ||
+        !NeedsRuntimeBufferValid(type) || local_acc_trims_.Qualifies(type))
+      return nullptr;
+    const auto descriptor = As<BufferType>(Handle(tile)->GetType());
+    return backend::IsBufferAccRowTrimDescriptor(descriptor) ? descriptor : nullptr;
+  }
+
+  StmtPtr LowerGuardedMinimumFillPad(const CallPtr& call, const VarPtr& result) {
+    const auto& span = call->span_;
+    const auto source = Handle(call->args_[0]);
+    const auto destination = Handle(result);
+    const auto valid = Valid(call->args_[0]);
+    const auto& width = valid->elements_[1];
+    const auto dtype = GetScalarDtype(width);
+    const auto type = As<BufferType>(source->GetType());
+    const auto zero = std::make_shared<ConstInt>(0, dtype, span);
+    const auto one = std::make_shared<ConstInt>(1, dtype, span);
+    const auto capacity = std::make_shared<ConstInt>(type->shape_[1], dtype, span);
+    const auto bounded = std::make_shared<Var>("fillpad_width", width->GetType(), span);
+    const auto positive = MakeGt(width, zero, span);
+    // The branch uses the original width. The lower clamp is redundant in
+    // the positive arm and independently proves the native capacity contract.
+    const auto clamp = MakeMax(MakeMin(width, capacity, span), one, span);
+    const auto extents =
+        std::make_shared<MakeTuple>(std::vector<ExprPtr>{valid->elements_[0], bounded}, span);
+    const auto nonempty = SeqStmts::Flatten({std::make_shared<AssignStmt>(bounded, clamp, span),
+                                             Operation("buffer.set_validshape", {source, extents}, span),
+                                             Operation("buffer.fillpad", {source, destination}, span)},
+                                            span);
+    const auto minimum =
+        std::make_shared<ConstFloat>(-std::numeric_limits<float>::infinity(), DataType::FP32, span);
+    const auto empty = Operation("buffer.full", {minimum, destination}, span);
+    return MakeResultlessIf(positive, nonempty, empty, span);
+  }
+
   // A definition of a dynamic handle first states the valid extents it
   // produces. Windows carry theirs in their own buffer.subview instead.
   StmtPtr WithValidState(const CallPtr& call, const VarPtr& result, const StmtPtr& lowered) {
-    if (!result || !As<TileType>(result->GetType()) || window_handles_.count(result.get()) ||
-        IsOp(call, "tile.alloc") || IsOp(call, "tile.set_validshape") || IsOp(call, "tile.reshape") ||
+    if (!result || !As<TileType>(result->GetType()) ||
+        window_handles_.count(As<TileType>(result->GetType()).get()) || IsOp(call, "tile.alloc") ||
+        IsOp(call, "tile.set_validshape") || IsOp(call, "tile.reshape") ||
         IsOp(call, "tile.reinterpret_view") || IsOp(call, "tile.transpose_view")) {
       return lowered;
     }
@@ -1188,6 +1405,56 @@ class TileToBufferMutator : public IRMutator {
                         Valid(tile), out, tile->span_);
   }
 
+  StmtPtr LowerVecInsert(const CallPtr& call, const VarPtr& result,
+                         const std::vector<BufferInsertAnalysis::ExtentPair>& cases) {
+    const auto& span = call->span_;
+    std::vector<StmtPtr> out;
+    const auto destination = WindowHandle(result, out);
+    if (Handle(call->args_[0]) != Handle(result)) {
+      const auto target = WindowHandle(call->args_[0], out);
+      out.push_back(Operation("buffer.copy", {target, destination}, span));
+    }
+    const auto source = Handle(call->args_[1]);
+    const auto offsets = Offsets(call->args_[2]);
+    const auto valid = Valid(call->args_[1]);
+    const auto source_type = As<BufferType>(source->GetType());
+    StmtPtr remaining;
+    for (auto entry = cases.rbegin(); entry != cases.rend(); ++entry) {
+      const auto& extents = *entry;
+      if (extents[0] == 0 || extents[1] == 0) {
+        remaining = Empty(span);
+        continue;
+      }
+      std::vector<StmtPtr> body;
+      std::vector<ExprPtr> literals;
+      ExprPtr guard;
+      for (size_t axis = 0; axis < extents.size(); ++axis) {
+        const auto active = valid->elements_[axis];
+        auto constant = std::make_shared<ConstInt>(extents[axis], GetScalarDtype(active), span);
+        literals.push_back(constant);
+        if (remaining && !As<ConstInt>(active)) {
+          const auto equal = MakeEq(active, constant, span);
+          guard = guard ? MakeAnd(guard, equal, span) : equal;
+        }
+      }
+      // The native source's template valid fields must be static. The subview
+      // aliases the full physical pitch while specializing only the prefix.
+      const auto type =
+          std::make_shared<BufferType>(source_type->shape_, source_type->dtype_, source_type->memory_space_,
+                                       std::vector<int64_t>(extents.begin(), extents.end()));
+      const auto active_source =
+          DefineWindow(source->name_hint_ + "_insert_source", source, ZeroOffsets(span), type,
+                       std::make_shared<MakeTuple>(std::move(literals), span), body, span);
+      body.push_back(Operation(
+          "buffer.insert", {active_source, offsets->elements_[0], offsets->elements_[1], destination}, span));
+      StmtPtr block = SeqStmts::Flatten(std::move(body), span);
+      // Every possible extent appears once. The last arm needs no comparison.
+      remaining = guard ? MakeResultlessIf(guard, block, remaining, span) : block;
+    }
+    out.push_back(std::move(remaining));
+    return SeqStmts::Flatten(std::move(out), span);
+  }
+
   StmtPtr Operation(const std::string& name, const std::vector<ExprPtr>& args, const Span& span,
                     const std::vector<std::pair<std::string, std::any>>& kwargs = {}) const {
     return std::make_shared<EvalStmt>(OpRegistry::GetInstance().CreateInternal(name, args, kwargs, span),
@@ -1196,12 +1463,8 @@ class TileToBufferMutator : public IRMutator {
 
   StmtPtr LowerPeerDefinition(const CallPtr& call, const VarPtr& result) {
     if (IsOp(call, "system.reserve_buffer")) {
-      CHECK_SPAN(result, call->span_) << "LowerTileToBuffer: reserve_buffer must bind its address";
-      const auto space = MemorySpace::Vec;
-      const auto bytes = call->GetKwarg<int>("size");
-      const auto type = std::make_shared<BufferType>(std::vector<int64_t>{bytes}, DataType::UINT8, space,
-                                                     std::vector<int64_t>{bytes}, TileLayout::row_major,
-                                                     TileLayout::none_box, 1);
+      const auto space = core_ == FunctionType::AIC ? MemorySpace::Mat : MemorySpace::Vec;
+      const auto type = cross_core_pipe::MakePeerReserveDescriptor(call->GetKwarg<int>("size"), space);
       const auto reserve = std::make_shared<Var>(result->name_hint_, type, result->span_);
       peer_reserves_.emplace(result.get(), reserve);
       const auto& registry = OpRegistry::GetInstance();
@@ -1212,22 +1475,15 @@ class TileToBufferMutator : public IRMutator {
                                call->span_);
     }
     if (IsOp(call, "system.import_peer_buffer") || op_predicates::IsInitializePipe(call)) {
-      if (const auto ring = cross_core_pipe::GetReceiveRing(call)) {
-        const auto reserve = peer_reserves_.find(ring->address);
-        CHECK_SPAN(reserve != peer_reserves_.end(), call->span_)
-            << "Buffer FIFO receive initializer lost its reserve";
-        receive_reserves_.emplace(ring->pipe_id, reserve->second);
-      }
       // The address above has the same i32 identity at the authored ABI cut.
       return result ? StmtPtr(std::make_shared<AssignStmt>(result, call, call->span_))
                     : StmtPtr(std::make_shared<EvalStmt>(call, call->span_));
     }
+    CHECK_SPAN(transport_.unavailable.empty(), call->span_)
+        << "LowerTileToBuffer: " << transport_.unavailable;
     if (op_predicates::IsTPop(call)) {
-      CHECK_SPAN(result, call->span_) << "LowerTileToBuffer: FIFO pop must bind its borrowed tile";
-      const auto pipe = receive_reserves_.find(call->GetKwarg<int>("id", 0));
-      CHECK_SPAN(pipe != receive_reserves_.end(), call->span_)
-          << "Buffer FIFO pop requires a dominating local receive ring";
-      const auto& reserve = pipe->second;
+      const auto& pipe = transport_.pipes.at(call->GetKwarg<int>("id", 0));
+      const auto& reserve = peer_reserves_.at(pipe.receive->reserve.get());
       const auto type = StorageDescriptor(As<TileType>(result->GetType()), result->span_);
       const auto borrowed = std::make_shared<Var>(result->name_hint_, type, result->span_);
       peer_borrows_.emplace(result.get(), borrowed);
@@ -1239,7 +1495,10 @@ class TileToBufferMutator : public IRMutator {
     if (op_predicates::IsTFree(call)) {
       return Operation("buffer.peer_free", {payload}, call->span_, call->kwargs_);
     }
-    return Operation("buffer.peer_push", {payload, Valid(call->args_[0])}, call->span_, call->kwargs_);
+    auto statements = RestoreDataOperands(call);
+    statements.push_back(
+        Operation("buffer.peer_push", {payload, Valid(call->args_[0])}, call->span_, call->kwargs_));
+    return SeqStmts::Flatten(std::move(statements), call->span_);
   }
 
   StmtPtr LowerCall(const CallPtr& call, const VarPtr& result) {
@@ -1253,6 +1512,51 @@ class TileToBufferMutator : public IRMutator {
     CHECK_SPAN(StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr).empty(),
                call->span_)
         << "LowerTileToBuffer: device-call attributes require an explicit conversion contract";
+    if (IsOp(call, "tensor.read")) {
+      CHECK_SPAN(result && (core_ == FunctionType::AIC || core_ == FunctionType::AIV) &&
+                     backend::SupportsBufferGMRead(call->args_),
+                 call->span_)
+          << "LowerTileToBuffer: GM scalar read needs a qualified packed A2/A3 pointer";
+      auto value = OpRegistry::GetInstance().CreateInternal(
+          "buffer.gm_read", {VisitExpr(call->args_[0]), VisitExpr(call->args_[1])}, {}, call->span_);
+      return std::make_shared<AssignStmt>(result, value, call->span_);
+    }
+    if (IsOp(call, "tile.read") || IsOp(call, "tile.write")) {
+      const auto* spec = target_ ? target_->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
+      CHECK_SPAN(core_ == FunctionType::AIV && spec && spec->supports_scalar_access &&
+                     backend::SupportsLogicalBufferScalar(call),
+                 call->span_)
+          << "LowerTileToBuffer: scalar access needs a qualified A2/A3 AIV Vec point";
+      const bool read = IsOp(call, "tile.read");
+      CHECK_SPAN(!read || result, call->span_)
+          << "LowerTileToBuffer: scalar reads require an original SSA result";
+      CHECK_SPAN(read || !result || backend::LogicalScalarWriteSharesStorage(call, result->GetType()),
+                 call->span_)
+          << "LowerTileToBuffer: scalar write result must name its destination's exact storage window";
+      std::vector<StmtPtr> out;
+      auto source = WindowHandle(call->args_[0], out);
+      auto indices = VisitExpr(call->args_[1]);
+      if (read) {
+        auto value =
+            OpRegistry::GetInstance().CreateInternal("buffer.read", {source, indices}, {}, call->span_);
+        // Keep the actual scalar definition. Later control consumes this value,
+        // not a metadata query or a synthetic invocation parameter.
+        out.push_back(std::make_shared<AssignStmt>(result, value, call->span_));
+      } else {
+        out.push_back(Operation("buffer.write", {source, indices, VisitExpr(call->args_[2])}, call->span_));
+      }
+      return SeqStmts::Flatten(out, call->span_);
+    }
+    if (IsOp(call, "tile.ci")) {
+      CHECK_SPAN(result && backend::SupportsLogicalBufferCi(call), call->span_)
+          << "LowerTileToBuffer: unsupported tile.ci operands";
+      const bool has_ws = call->args_.size() == 3;
+      std::vector<ExprPtr> args{VisitExpr(call->args_[0])};
+      if (has_ws) args.push_back(Handle(call->args_[2]));
+      args.push_back(Handle(result));
+      return Operation(has_ws ? "buffer.ci_workspace" : "buffer.ci", args, call->span_,
+                       {{"descending", call->GetKwarg<bool>("descending", false)}});
+    }
     if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
       CHECK_SPAN(result && backend::SupportsLogicalBufferIndexed(*indexed, call), call->span_)
           << "LowerTileToBuffer: unsupported indexed operands";
@@ -1310,8 +1614,55 @@ class TileToBufferMutator : public IRMutator {
     }
     if (const auto* conversion = backend::FindLogicalBufferConversionRecipe(call->op_->name_)) {
       CHECK_SPAN(result && backend::SupportsLogicalBufferConversion(*conversion, call), call->span_)
-          << "LowerTileToBuffer: unsupported cast, comparison or selection operands";
+          << "LowerTileToBuffer: unsupported cast, comparison, selection or fillpad operands";
+      if (conversion->kind == backend::BufferConversionKind::FillPad) {
+        const auto source = Handle(call->args_[0]);
+        const auto destination = Handle(result);
+        if (call->GetKwarg<PadValue>("pad_value", PadValue::zero) == PadValue::min) {
+          // Unproved signed column prefixes are handled before restoring
+          // metadata in LowerDefinition. The direct native call requires
+          // positive, bounded rows and columns.
+          return Operation(conversion->buffer_op, {source, destination}, call->span_);
+        }
+        const auto valid = Valid(call->args_[0]);
+        const auto type = As<BufferType>(source->GetType());
+        ExprPtr positive_prefix;
+        bool empty = false;
+        for (size_t axis = 0; axis < valid->elements_.size(); ++axis) {
+          const auto& extent = valid->elements_[axis];
+          if (const auto literal = As<ConstInt>(extent)) {
+            empty |= literal->value_ <= 0;
+            continue;
+          }
+          const auto dtype = GetScalarDtype(extent);
+          auto positive = MakeGt(extent, std::make_shared<ConstInt>(0, dtype, call->span_));
+          if (axis == 1) {
+            const auto capacity = std::make_shared<ConstInt>(type->shape_[axis], dtype, call->span_);
+            positive = MakeAnd(positive, MakeLe(extent, capacity, call->span_));
+          }
+          positive_prefix = positive_prefix ? MakeAnd(positive_prefix, positive, call->span_) : positive;
+        }
+        // TFillPad must consume a nonempty source. An empty source still
+        // materializes all destination lanes without reading the source.
+        if (!empty && !positive_prefix)
+          return Operation(conversion->buffer_op, {source, destination}, call->span_);
+        const auto dtype = As<BufferType>(destination->GetType())->dtype_;
+        const ExprPtr zero = dtype.IsSignedInt()
+                                 ? ExprPtr(std::make_shared<ConstInt>(0, dtype, call->span_))
+                                 : ExprPtr(std::make_shared<ConstFloat>(0.0, dtype, call->span_));
+        const auto empty_result = Operation("buffer.full", {zero, destination}, call->span_);
+        if (empty) return empty_result;
+        const auto fill_copy = Operation(conversion->buffer_op, {source, destination}, call->span_);
+        return MakeResultlessIf(positive_prefix, fill_copy, empty_result, call->span_);
+      }
       std::vector<ExprPtr> args;
+      std::vector<StmtPtr> out;
+      // An old static alias may share a dynamically valid allocation handle.
+      // Keep the cast's qualified static descriptor at this use; LowerDefinition
+      // restores source and destination metadata before these windows execute.
+      const bool static_cast_recipe = conversion->kind == backend::BufferConversionKind::Cast &&
+                                      !NeedsRuntimeBufferValid(call->args_[0]->GetType()) &&
+                                      !NeedsRuntimeBufferValid(result->GetType());
       for (size_t i = 0; i < call->args_.size(); ++i) {
         if (static_cast<int>(i) == conversion->scalar_index) {
           auto scalar = VisitExpr(call->args_[i]);
@@ -1322,17 +1673,19 @@ class TileToBufferMutator : public IRMutator {
                              ? scalar
                              : MakeCast(scalar, DataType::FP32, call->span_));
         } else {
-          args.push_back(Handle(call->args_[i]));
+          args.push_back(static_cast_recipe ? WindowHandle(call->args_[i], out) : Handle(call->args_[i]));
         }
       }
-      args.push_back(Handle(result));
+      args.push_back(static_cast_recipe ? WindowHandle(result, out) : Handle(result));
       auto kwargs = call->kwargs_;
       if (conversion->kind == backend::BufferConversionKind::Cast) {
         // Destination dtype is already in its descriptor. Resolve saturation
-        // here so PTOAS defaults cannot change a logical float conversion.
-        kwargs = {{"mode", call->GetKwarg<int>("mode", 0)}, {"saturation_mode", 0}};
+        // here so PTOAS defaults cannot change a logical conversion.
+        kwargs = {{"mode", call->GetKwarg<int>("mode", 0)},
+                  {"saturation_mode", GetEmittedSaturationMode(call)}};
       }
-      return Operation(conversion->buffer_op, args, call->span_, kwargs);
+      out.push_back(Operation(conversion->buffer_op, args, call->span_, kwargs));
+      return std::make_shared<SeqStmts>(std::move(out), call->span_);
     }
     if (IsOp(call, "tile.transpose")) {
       CHECK_SPAN(result && backend::SupportsLogicalBufferTranspose(call), call->span_)
@@ -1341,12 +1694,26 @@ class TileToBufferMutator : public IRMutator {
                        call->span_);
     }
     if (const auto* axis_recipe = backend::FindLogicalBufferAxisRecipe(call->op_->name_)) {
-      CHECK_SPAN(result && backend::SupportsLogicalBufferAxis(*axis_recipe, call), call->span_)
+      CHECK_SPAN(result && backend::SupportsLogicalBufferAxis(*axis_recipe, call, target_), call->span_)
           << "LowerTileToBuffer: axis recipes require supported static FP32 operands";
-      std::vector<ExprPtr> arguments;
-      for (const auto& arg : call->args_) arguments.push_back(Handle(arg));
-      arguments.push_back(Handle(result));
-      return Operation(axis_recipe->buffer_op, arguments, call->span_);
+      std::vector<StmtPtr> out;
+      std::vector<ExprPtr> args;
+      std::vector<ExprPtr> values(call->args_.begin(), call->args_.end());
+      values.push_back(result);
+      for (const auto& value : values) {
+        const auto tile = As<TileType>(value->GetType());
+        // A runtime alias can promote a row-major allocation's descriptor even
+        // though this use still has proved static valid extents. Preserve those
+        // extents in an independent descriptor, exactly as for static casts.
+        // Column carriers already have independent typed-root descriptors;
+        // subviews cannot reinterpret their column-major physical layout.
+        const bool static_matrix =
+            !NeedsRuntimeBufferValid(tile) &&
+            backend::IsDenseVecBufferTile(tile, tile_view_semantics::GetEffectiveTileView(*tile));
+        args.push_back(static_matrix ? WindowHandle(value, out) : Handle(value));
+      }
+      out.push_back(Operation(axis_recipe->buffer_op, args, call->span_));
+      return std::make_shared<SeqStmts>(std::move(out), call->span_);
     }
     for (const auto& [logical, physical] : {std::pair{"tile.get_block_idx", "buffer.get_block_idx"},
                                             std::pair{"tile.get_block_num", "buffer.get_block_num"},
@@ -1388,7 +1755,7 @@ class TileToBufferMutator : public IRMutator {
                  call->span_)
           << "LowerTileToBuffer: rank-reducing tile.slice requires a Buffer view recipe";
       std::vector<StmtPtr> out;
-      window_handles_[result.get()] =
+      window_handles_[tile.get()] =
           DefineWindow(result->name_hint_, Handle(call->args_[0]), Offsets(call->args_[2]),
                        WindowDescriptor(tile, call->span_), Valid(result), out, call->span_);
       return std::make_shared<SeqStmts>(out, call->span_);
@@ -1403,7 +1770,7 @@ class TileToBufferMutator : public IRMutator {
           << "LowerTileToBuffer: relabelling a window with runtime valid extents requires a Buffer view "
              "recipe";
       auto handle = std::make_shared<Var>(result->name_hint_, descriptor, call->span_);
-      window_handles_[result.get()] = handle;
+      window_handles_[tile.get()] = handle;
       return std::make_shared<AssignStmt>(
           handle,
           OpRegistry::GetInstance().CreateInternal("buffer.reshape", {Handle(call->args_[0])}, {}, descriptor,
@@ -1415,9 +1782,12 @@ class TileToBufferMutator : public IRMutator {
       // indexed static alias; a runtime result updates the shared handle.
       INTERNAL_CHECK_SPAN(result && call->args_.size() == 3, call->span_)
           << "Internal error: tile.set_validshape requires a tile, two extents and a result";
+      // The qualified alias has no metadata consumers beyond default stores,
+      // where lowering restores it under a locally checkable capacity guard.
+      if (CallerQualifiedAccTrim(result)) return Empty(call->span_);
       const auto handle = Handle(result);
       if (!HasDynamicValid(As<BufferType>(handle->GetType()))) return Empty(call->span_);
-      CHECK_SPAN(!window_handles_.count(result.get()), call->span_)
+      CHECK_SPAN(!window_handles_.count(As<TileType>(result->GetType()).get()), call->span_)
           << "LowerTileToBuffer: tile.set_validshape cannot change a window's static view metadata";
       return Operation("buffer.set_validshape",
                        {handle, std::make_shared<MakeTuple>(std::vector<ExprPtr>{VisitExpr(call->args_[1]),
@@ -1428,13 +1798,39 @@ class TileToBufferMutator : public IRMutator {
     if (IsOp(call, "tile.assemble")) {
       INTERNAL_CHECK_SPAN(result && (call->args_.size() == 3 || call->args_.size() == 4), call->span_)
           << "Internal error: tile.assemble requires a target, a source, offsets and a result";
+      if (call->GetKwarg<bool>("pre_relu", false)) {
+        const auto coverage = backend::ClassifyA2A3AccReluAssemble(call);
+        CHECK_SPAN(core_ == FunctionType::AIC && backend::HasA2A3LocalSyncRecipes(target_) && coverage,
+                   call->span_)
+            << "LowerTileToBuffer: pre_relu assembly requires unscaled A2/A3 FP32 Acc to BF16 Mat "
+               "with full-valid NZ operands and static aligned offsets";
+        const auto destination = Handle(result);
+        // A partial update preserves all surrounding values in the existing
+        // Mat tile. A full write does not need a Mat-to-Mat preservation copy.
+        CHECK_SPAN(coverage == backend::MatrixInsertCoverage::Full || Handle(call->args_[0]) == destination,
+                   call->span_)
+            << "LowerTileToBuffer: partial Acc -> Mat tile.assemble with pre_relu requires the target "
+               "Mat buffer to be reused in place";
+        const auto offsets = Offsets(call->args_[2]);
+        return Operation("buffer.insert",
+                         {Handle(call->args_[1]), offsets->elements_[0], offsets->elements_[1], destination},
+                         call->span_, {{"pre_relu", true}});
+      }
       CHECK_SPAN(!GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call) &&
-                     !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
-                     !GetKwargOr<bool>(call->kwargs_, "pre_relu", false),
+                     !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant"),
                  call->span_)
-          << "LowerTileToBuffer: fix-pipe pre_quant/pre_relu assembles require a Buffer transfer recipe";
+          << "LowerTileToBuffer: FIXPIPE pre_quant assembles require a Buffer transfer recipe";
       const auto source_tile = As<TileType>(call->args_[1]->GetType());
       const auto result_space = As<TileType>(result->GetType())->GetMemorySpace();
+      if (source_tile->GetMemorySpace() == MemorySpace::Acc && result_space == MemorySpace::Mat) {
+        const auto destination = Handle(result);
+        INTERNAL_CHECK_SPAN(Handle(call->args_[0]) == destination, call->span_)
+            << "LowerTileToBuffer: Acc -> Mat tile.assemble must write in place into its target Mat buffer";
+        const auto offsets = Offsets(call->args_[2]);
+        return Operation("buffer.insert",
+                         {Handle(call->args_[1]), offsets->elements_[0], offsets->elements_[1], destination},
+                         call->span_);
+      }
       CHECK_SPAN(source_tile->GetMemorySpace() == MemorySpace::Vec && result_space == MemorySpace::Vec,
                  call->span_)
           << "LowerTileToBuffer: tile.assemble into "
@@ -1483,12 +1879,15 @@ class TileToBufferMutator : public IRMutator {
       const auto source_memory = GetDefinedMemRef(source);
       const auto destination_memory = GetDefinedMemRef(destination);
       const auto descriptor = As<BufferType>(Handle(result)->GetType());
+      INTERNAL_CHECK_SPAN(expected, call->span_) << "Internal error: tile relabel must produce a TileType";
+      const auto view = tile_view_semantics::GetEffectiveTileView(*expected);
+      const auto& expected_valid = view.valid_shape.empty() ? expected->shape_ : view.valid_shape;
+      const auto expected_shape =
+          backend::NormalizeBufferTileExtents(StaticExtents(expected->shape_, call->span_), int64_t{1});
       INTERNAL_CHECK_SPAN(
-          expected && expected->dtype_ == descriptor->dtype_ &&
-              StaticExtents(expected->shape_, call->span_) == descriptor->shape_ &&
+          expected->dtype_ == descriptor->dtype_ && expected_shape == descriptor->shape_ &&
               (HasDynamicValid(descriptor) ||
-               DescriptorValid(tile_view_semantics::GetEffectiveTileView(*expected).valid_shape,
-                               descriptor->shape_) == descriptor->valid_shape_) &&
+               backend::MutableBufferValidShape(expected_valid) == descriptor->valid_shape_) &&
               source_memory->base_ == destination_memory->base_ &&
               structural_equal(source_memory->byte_offset_, destination_memory->byte_offset_),
           call->span_)
@@ -1500,39 +1899,71 @@ class TileToBufferMutator : public IRMutator {
     if (IsOp(call, "tile.load")) {
       INTERNAL_CHECK_SPAN(result && call->args_.size() >= 3, call->span_)
           << "Internal error: malformed tile.load";
-      CHECK_SPAN(GetIntKwarg(call->kwargs_, "cache", 0) == 0, call->span_)
-          << "LowerTileToBuffer: non-default cache requires a Buffer transfer recipe";
+      const int cache = GetIntKwarg(call->kwargs_, "cache", static_cast<int>(CachePolicy::kDefault));
+      CHECK_SPAN(
+          cache == static_cast<int>(CachePolicy::kDefault) || cache == static_cast<int>(CachePolicy::kBypass),
+          call->span_)
+          << "LowerTileToBuffer: tile.load cache requires DEFAULT or BYPASS policy";
+      const bool scalar_point = backend::SupportsLogicalBufferScalarTransfer(call);
+      const bool vector_1d = backend::SupportsLogicalVector1DBufferTransfer(call);
+      ExprPtr valid = Valid(result);
+      if (scalar_point) {
+        valid = VisitExpr(call->args_[3]);
+      } else if (vector_1d) {
+        valid = std::make_shared<MakeTuple>(std::vector<ExprPtr>{Valid(result)->elements_[1]}, call->span_);
+      }
       return Operation("buffer.load",
-                       {VisitExpr(call->args_[0]), VisitExpr(call->args_[1]), Valid(result), Handle(result)},
-                       call->span_);
+                       {VisitExpr(call->args_[0]), VisitExpr(call->args_[1]), valid, Handle(result)},
+                       call->span_,
+                       cache == static_cast<int>(CachePolicy::kDefault)
+                           ? std::vector<std::pair<std::string, std::any>>{}
+                           : std::vector<std::pair<std::string, std::any>>{{"cache", cache}});
     }
     if (IsOp(call, "tile.store")) {
       CHECK_SPAN(GetIntKwarg(call->kwargs_, "cache", 0) == 0, call->span_)
           << "LowerTileToBuffer: non-default cache requires a Buffer transfer recipe";
-      INTERNAL_CHECK_SPAN(call->args_.size() == 3, call->span_)
-          << "Internal error: dense rank-2 tile.store requires three operands";
-      CHECK_SPAN(
-          GetIntKwarg(call->kwargs_, "atomic", 0) == 0 && GetIntKwarg(call->kwargs_, "st_phase", 0) == 0,
-          call->span_)
-          << "LowerTileToBuffer: atomic and phased stores require a Buffer transfer recipe";
+      INTERNAL_CHECK_SPAN(call->args_.size() == 3 || call->args_.size() == 4, call->span_)
+          << "Internal error: dense rank-2 tile.store requires three or four operands";
+      const auto store_source = As<TileType>(call->args_[0]->GetType());
+      const auto store_destination = As<TensorType>(call->args_[2]->GetType());
+      const int atomic = GetIntKwarg(call->kwargs_, "atomic", 0);
+      CHECK_SPAN(store_source && store_destination &&
+                     backend::SupportsBufferStoreMode(atomic, store_source->GetMemorySpace(),
+                                                      store_source->dtype_, store_destination->dtype_),
+                 call->span_)
+          << "LowerTileToBuffer: atomic Add requires FP32 Acc to FP32 GM";
+      CHECK_SPAN(GetIntKwarg(call->kwargs_, "st_phase", 0) == 0, call->span_)
+          << "LowerTileToBuffer: phased stores require a Buffer transfer recipe";
       CHECK_SPAN(!GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
                      !GetKwargOr<bool>(call->kwargs_, "pre_relu", false),
                  call->span_)
           << "LowerTileToBuffer: fix-pipe pre_quant/pre_relu stores require a Buffer transfer recipe";
       auto output = VisitExpr(call->args_[2]);
       if (result) tensor_aliases_[result.get()] = output;
-      return Operation("buffer.store",
-                       {Handle(call->args_[0]), VisitExpr(call->args_[1]), Valid(call->args_[0]), output},
-                       call->span_);
+      auto valid = Valid(call->args_[0]);
+      if (backend::SupportsLogicalBufferScalarTransfer(call)) {
+        // Keep the original GM rank and one-element extent. The separate
+        // carrier descriptor remains rank two with physical capacity [1,8].
+        valid = backend::MakeBufferScalarGMExtent(*store_destination, call->span_);
+      } else if (backend::SupportsLogicalVector1DBufferTransfer(call)) {
+        valid = std::make_shared<MakeTuple>(std::vector<ExprPtr>{valid->elements_[1]}, call->span_);
+      }
+      return Operation("buffer.store", {Handle(call->args_[0]), VisitExpr(call->args_[1]), valid, output},
+                       call->span_,
+                       atomic == 0 ? std::vector<std::pair<std::string, std::any>>{}
+                                   : std::vector<std::pair<std::string, std::any>>{{"atomic", atomic}});
     }
-    if (const auto* recipe = As<GlobalVar>(call->op_)
-                                 ? nullptr
-                                 : backend::FindLogicalBufferElementwiseRecipe(call->op_->name_)) {
+    if (const auto* recipe =
+            As<GlobalVar>(call->op_) ? nullptr : backend::FindLogicalBufferElementwiseRecipe(call)) {
       INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: Tile elementwise recipe has no result";
       const auto& entry = OpRegistry::GetInstance().GetEntry(call->op_->name_);
-      INTERNAL_CHECK_SPAN(call->args_.size() == entry.GetArgumentCount(), call->span_)
-          << "Internal error: malformed Tile elementwise recipe operand count";
       ValidateKwargs(call->kwargs_, entry.GetOp()->GetAttrs(), call->op_->name_);
+      // The registry documents optional operands as well as required ones.
+      // Validate the original call with its registered schema, then qualify the
+      // selected fixed recipe, including its explicit workspace when present.
+      (void)entry.GetDeduceType()(call->args_, call->kwargs_);
+      CHECK_SPAN(backend::SupportsLogicalBufferElementwise(*recipe, call), call->span_)
+          << "LowerTileToBuffer: unsupported elementwise recipe operands or native attributes";
       auto destination = Handle(result);
       const auto dtype = As<BufferType>(destination->GetType())->dtype_;
       bool needs_windows = false;
@@ -1551,6 +1982,8 @@ class TileToBufferMutator : public IRMutator {
         const auto& source = call->args_[input.logical_index];
         if (input.kind == backend::BufferElementwiseOperandKind::Buffer) {
           args.push_back(needs_windows ? WindowHandle(source, out) : Handle(source));
+        } else if (input.kind == backend::BufferElementwiseOperandKind::Workspace) {
+          args.push_back(Handle(source));
         } else {
           // Scalar representation belongs to the lowering contract. The emitter
           // consumes the resulting type and never repairs element operands.
@@ -1603,11 +2036,16 @@ class TileToBufferMutator : public IRMutator {
               As<TileType>(call->args_[0]->GetType())->dtype_ == As<TileType>(result->GetType())->dtype_,
           call->span_)
           << "LowerTileToBuffer: tile.extract FIXPIPE conversion requires TileIR";
-      // The static window shape already selected the destination descriptor.
-      return Operation(
-          "buffer.extract",
-          {Handle(call->args_[0]), VisitExpr(call->args_[1]), VisitExpr(call->args_[2]), Handle(result)},
-          call->span_);
+      std::vector<StmtPtr> definitions;
+      const bool static_vec = HasFullStaticVecExtract(call);
+      // A static Vec extract may reuse a handle whose metadata is mutable.
+      // LowerDefinition has restored that state before these views execute.
+      const auto source = static_vec ? WindowHandle(call->args_[0], definitions) : Handle(call->args_[0]);
+      const auto destination = static_vec ? WindowHandle(result, definitions) : Handle(result);
+      definitions.push_back(Operation(
+          "buffer.extract", {source, VisitExpr(call->args_[1]), VisitExpr(call->args_[2]), destination},
+          call->span_));
+      return SeqStmts::Flatten(definitions, call->span_);
     }
     std::vector<std::pair<std::string, std::any>> matrix_kwargs;
     if (IsOp(call, "tile.matmul") || IsOp(call, "tile.matmul_acc")) {
@@ -1680,22 +2118,30 @@ class TileToBufferMutator : public IRMutator {
     return Empty(call->span_);
   }
 
+  const backend::Backend* target_;
+  const StorageIndex& storage_;
+  CanonicalSlotCollector canonical_slots_;
+  bool guarded_valid_;
+  const FunctionPtr& function_;
+  FunctionType core_;
+  const cross_core_pipe::PeerTransportEffects& transport_;
+  const BufferAccTrimAnalysis& local_acc_trims_;
   std::unordered_map<const Var*, VarPtr> peer_reserves_;
   std::unordered_map<const Var*, VarPtr> peer_borrows_;
-  std::map<int, VarPtr> receive_reserves_;
-  const StorageIndex& storage_;
-  bool guarded_valid_;
-  std::unordered_map<const Var*, CallPtr> window_recipes_;
-  std::unordered_map<const Var*, std::pair<CallPtr, VarPtr>> deferred_windows_;
+  std::unordered_map<const TileType*, CallPtr> window_recipes_;
+  std::unordered_map<const TileType*, std::pair<CallPtr, VarPtr>> deferred_windows_;
   std::map<std::pair<const Var*, uint64_t>, std::vector<std::pair<ExprPtr, VarPtr>>> slot_handles_;
   std::vector<StmtPtr> slot_definitions_;
-  std::unordered_map<const Var*, VarPtr> use_windows_;
+  std::unordered_map<const TileType*, VarPtr> use_windows_;
   std::vector<StmtPtr> use_definitions_;
   const LocalAccumulatorIndex* local_accumulators_;
+  BufferInsertAnalysis inserts_;
   BufferIndexedAnalysis indexed_;
   BufferTupleResults tuples_;
+  std::optional<BufferMinimumFillPadAnalysis> minimum_fills_;
+  std::optional<BufferRuntimeValidAnalysis> logical_validity_;
   std::unordered_map<const Stmt*, std::vector<StmtPtr>> local_definitions_;
-  std::unordered_map<const Var*, VarPtr> window_handles_;
+  std::unordered_map<const TileType*, VarPtr> window_handles_;
   std::unordered_map<const Var*, std::pair<VarPtr, MakeTuplePtr>> window_origins_;
   YieldContext* yield_context_ = nullptr;
   // Input SSA uses distinct identities for branch-local definitions. Retaining
@@ -1719,6 +2165,7 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
   }
   std::vector<FunctionPtr> functions;
   functions.reserve(program->functions_.size());
+  std::optional<sync::SyncInvocationEvidence> invocation;
   for (const auto& [global, function] : program->functions_) {
     if (!IsInCoreType(function->func_type_) || function->ir_stage_ == FunctionIRStage::Buffer ||
         !IsBufferIRSelected(function)) {
@@ -1730,7 +2177,17 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
           << "LowerTileToBuffer: device Tile parameters require the Buffer helper ABI recipe";
     }
     const bool addressed = GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS;
-    StorageIndex storage(addressed);
+    const BufferAccTrimAnalysis local_acc_trims(function, addressed);
+    std::optional<BufferAccTrimAnalysis> caller_acc_trims;
+    if (local_acc_trims.NeedsCallerBounds()) {
+      if (!invocation) invocation.emplace(sync::CollectSyncInvocationEvidence(program));
+      if (const auto bounds = invocation->parameters.find(function->name_);
+          bounds != invocation->parameters.end()) {
+        caller_acc_trims.emplace(function, addressed, bounds->second);
+      }
+    }
+    const auto& acc_trims = caller_acc_trims ? *caller_acc_trims : local_acc_trims;
+    StorageIndex storage(addressed, acc_trims);
     storage.VisitStmt(function->body_);
     storage.Finalize();
     std::optional<LocalAccumulatorIndex> local_accumulators;
@@ -1738,13 +2195,16 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
       local_accumulators.emplace(function->body_);
       local_accumulators->VisitStmt(function->body_);
     }
+    const auto* target = backend::BackendConfig::IsConfigured() ? PassContext::CurrentBackend() : nullptr;
+    const auto transport = cross_core_pipe::AnalyzePeerTransportEffects(function, target);
     TileToBufferMutator mutator(storage, function->GetAttr<bool>(kAttrBufferIrSelected, false),
-                                local_accumulators ? &*local_accumulators : nullptr, function->body_);
+                                local_accumulators ? &*local_accumulators : nullptr, function, transport,
+                                local_acc_trims, target);
     auto lowered = std::make_shared<Function>(*function);
     lowered->body_ = mutator.VisitStmt(function->body_);
     lowered->ir_stage_ = FunctionIRStage::Buffer;
     // Guard bodies are newly constructed and are not revisited by the mutator.
-    functions.push_back(NormalizeStmtStructure(lowered));
+    functions.push_back(ElideDominatedValidityGuards(NormalizeStmtStructure(lowered)));
   }
   auto result = std::make_shared<Program>(functions, program->name_, program->span_);
   verifiers.VerifyOrThrow({IRProperty::BufferIR}, result);
@@ -1752,6 +2212,27 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
 }
 
 }  // namespace
+
+FunctionPtr ElideDominatedValidityGuards(const FunctionPtr& function) {
+  const BufferRuntimeValidAnalysis validity(function, /*collect_guards=*/true);
+  if (validity.issue() || !validity.HasElidableGuards()) return function;
+  class Elider : public IRMutator {
+   public:
+    explicit Elider(const BufferRuntimeValidAnalysis& validity) : validity_(validity) {}
+
+   protected:
+    StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
+      if (!validity_.Elides(branch)) return IRMutator::VisitStmt_(branch);
+      CHECK(branch->return_vars_.empty()) << "Eliding a validity guard must preserve all region results";
+      return VisitStmt(branch->then_body_->stmts_);
+    }
+
+   private:
+    const BufferRuntimeValidAnalysis& validity_;
+  } elider(validity);
+  auto rewritten = elider.VisitFunction(function);
+  return rewritten == function ? function : NormalizeStmtStructure(rewritten);
+}
 
 namespace pass {
 

@@ -35,12 +35,14 @@
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_reg_spec.h"
 #include "pypto/backend/ascend/ascend_simt_spec.h"
+#include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/ascend/ccu_collective_support.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_registry.h"
 #include "pypto/backend/common/backend_type.h"
+#include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/capability.h"
 #include "pypto/backend/common/hardware_loop_capability.h"
 #include "pypto/backend/common/lowering_options.h"
@@ -419,6 +421,80 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
   }
 }
 
+void TestAuthoredBufferCredits() {
+  using ir::FunctionType;
+  using ir::PipeType;
+  using pypto::sync::CoreScope;
+  const auto& a5 = b::Backend950::Instance();
+  const auto& a2a3 = b::Backend910::Instance();
+  const auto slot = std::make_shared<ir::Var>("slot", std::make_shared<ir::ScalarType>(DataType::INDEX),
+                                              ir::Span::unknown());
+  const auto credit = [&](const char* op, PipeType pipe, const ir::ExprPtr& id) {
+    return Call(op, {id}, {{"pipe", static_cast<int>(pipe)}});
+  };
+  for (auto core : {FunctionType::AIC, FunctionType::AIV}) {
+    const auto pool_core = core == FunctionType::AIC ? CoreScope::AIC : CoreScope::AIV;
+    for (auto pipe : {PipeType::M, PipeType::FIX, PipeType::MTE1, PipeType::MTE2, PipeType::V, PipeType::MTE3,
+                      PipeType::S}) {
+      const bool supported =
+          pipe == PipeType::MTE2 ||
+          (core == FunctionType::AIC ? pipe == PipeType::M || pipe == PipeType::FIX || pipe == PipeType::MTE1
+                                     : pipe == PipeType::V || pipe == PipeType::MTE3);
+      for (int id : {0, 31}) {
+        const auto literal = std::make_shared<ir::ConstInt>(id, DataType::INDEX, ir::Span::unknown());
+        const auto acquire = credit("system.get_buf", pipe, literal);
+        const auto release = credit("system.rls_buf", pipe, slot);
+        const auto get = b::DescribeAuthoredBufferCredit(acquire, core, a5);
+        const auto put = b::DescribeAuthoredBufferCredit(release, core, a5);
+        assert(get.has_value() == supported && put.has_value() == supported);
+        assert(!b::DescribeAuthoredBufferCredit(acquire, core, a2a3));
+        if (!supported) continue;
+        const pypto::sync::PoolKey bank{pypto::sync::ResourceKind::BufferCredit, pool_core};
+        assert(get->pool == bank && put->pool == bank && get->pipe == pipe && put->pipe == pipe);
+        assert(get->action == b::BufferCreditAction::Acquire && get->static_id == id);
+        assert(put->action == b::BufferCreditAction::Release && !put->static_id);
+      }
+    }
+  }
+  const auto mte2 = credit("system.get_buf", PipeType::MTE2, slot);
+  assert(!b::DescribeAuthoredBufferCredit(mte2, FunctionType::InCore, a5));
+  TestBackend other;
+  other.RegisterExtension(a5.GetExtension<pypto::sync::ResourceCatalog>());
+  assert(!b::DescribeAuthoredBufferCredit(mte2, FunctionType::AIC, other));
+  for (int id : {-1, 32}) {
+    const auto operand = std::make_shared<ir::ConstInt>(id, DataType::INDEX, ir::Span::unknown());
+    assert(!b::DescribeAuthoredBufferCredit(credit("system.get_buf", PipeType::MTE2, operand),
+                                            FunctionType::AIC, a5));
+  }
+}
+
+void TestLocalSyncExecutionContract() {
+  namespace b = pypto::backend;
+  using pypto::ir::FunctionType;
+  using pypto::ir::PipeType;
+  const auto& a2a3 = b::Backend910::Instance();
+  const auto& a5 = b::Backend950::Instance();
+  const auto& execution = b::RequireLocalSyncExecutionContract(a2a3);
+  assert(&execution == &b::RequireLocalSyncExecutionContract("a2a3"));
+  assert(execution.is_local_pipe(FunctionType::AIC, PipeType::FIX));
+  assert(!execution.is_local_pipe(FunctionType::AIV, PipeType::FIX));
+  assert(b::HasA2A3LocalSyncRecipes(&a2a3));
+
+  assert(a5.GetExtension<pypto::sync::ResourceCatalog>());
+  assert(!b::HasA2A3LocalSyncRecipes(&a5));
+  assert(ExpectValueError([&] { b::RequireLocalSyncExecutionContract(a5); }).find("'a5'") !=
+         std::string::npos);
+
+  // A compatible bank inventory and even the same wire identity cannot
+  // supply the selected backend's execution guarantees or native effects.
+  TestBackend other;
+  other.RegisterExtension(a2a3.GetExtension<pypto::sync::ResourceCatalog>());
+  assert(!b::HasA2A3LocalSyncRecipes(&other));
+  assert(ExpectValueError([&] { b::RequireLocalSyncExecutionContract(other); }).find("completion") !=
+         std::string::npos);
+  assert(&b::RequireLocalSyncExecutionContract(a2a3) == &execution);
+}
+
 void TestBuiltInBackends() {
   namespace b = pypto::backend;
   const auto& backends = b::GetBuiltInBackends();
@@ -500,6 +576,8 @@ int main() {
   try {
     TestBuiltInBackends();
     TestExtensionRegistration();
+    TestLocalSyncExecutionContract();
+    TestAuthoredBufferCredits();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;
     using pypto::backend::GetAscend910TargetSpec;

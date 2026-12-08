@@ -60,18 +60,20 @@ bool IsOneOf(std::string_view name, std::initializer_list<std::string_view> name
 void AddFixedPair(IsaMacroResources& entry, PipeType src, PipeType dst,
                   std::vector<IsaSyncMode> modes = {IsaSyncMode::Manual, IsaSyncMode::Auto,
                                                     IsaSyncMode::FlagTest},
-                  CoreScope core = CoreScope::AIV) {
+                  CoreScope core = CoreScope::AIV, std::string variant = {}) {
   auto claim = IsaFixedEvent(src, dst, {0}, core);
   claim.modes = std::move(modes);
+  claim.variant = std::move(variant);
   entry.claims.push_back(std::move(claim));
 }
 
 /// Scalar accesses to vector storage require both ordered domains, which have independent ID banks.
 void AddFixedVectorScalar(IsaMacroResources& entry,
                           std::vector<IsaSyncMode> modes = {IsaSyncMode::Manual, IsaSyncMode::Auto,
-                                                            IsaSyncMode::FlagTest}) {
-  AddFixedPair(entry, PipeType::V, PipeType::S, modes);
-  AddFixedPair(entry, PipeType::S, PipeType::V, std::move(modes));
+                                                            IsaSyncMode::FlagTest},
+                          std::string variant = {}) {
+  AddFixedPair(entry, PipeType::V, PipeType::S, modes, CoreScope::AIV, variant);
+  AddFixedPair(entry, PipeType::S, PipeType::V, std::move(modes), CoreScope::AIV, std::move(variant));
 }
 
 /// Helper-based scalar transitions disappear in Auto and use compiler tokens in FlagTest.
@@ -116,7 +118,8 @@ void AddA5GatherEvents(IsaMacroResources& entry) {
 void AddNpuEvents(IsaMacroResources& entry, std::string_view name, bool a5) {
   // FP aliases and TMOV do not call the scalar Vec-to-Vec helpers in their included TEXTRACT headers.
   if (IsOneOf(name, {"TEXTRACT", "TINSERT"})) {
-    AddFixedVectorScalar(entry);
+    AddFixedVectorScalar(entry, {IsaSyncMode::Manual, IsaSyncMode::Auto, IsaSyncMode::FlagTest}, "aiv_vec");
+    entry.signal_free_variants.push_back(name == "TEXTRACT" ? "aic_mat_extract" : "aic_acc_to_mat_fix");
   }
   if (name == "MGATHER") {
     if (a5) {
@@ -148,14 +151,19 @@ void AddNpuEvents(IsaMacroResources& entry, std::string_view name, bool a5) {
   }
 
   // These A2/A3 paths retain explicit ID0 even when automatic synchronization is enabled.
-  if (IsOneOf(name,
-              {"TDEQUANT", "TROWEXPAND", "TROWMAX", "TROWMIN", "TROWSUM", "TROWARGMAX", "TROWARGMIN"})) {
+  if (IsOneOf(name, {"TROWMAX", "TROWMIN", "TROWSUM"})) {
+    AddFixedVectorScalar(entry, {IsaSyncMode::Manual, IsaSyncMode::Auto, IsaSyncMode::FlagTest},
+                         "aiv_int_row_reduce");
+    entry.signal_free_variants.push_back("aiv_fp32_row_reduce");
+  } else if (IsOneOf(name, {"TDEQUANT", "TROWEXPAND", "TROWARGMAX", "TROWARGMIN"})) {
     AddFixedVectorScalar(entry);
   }
   if (name == "TCONCAT") {
-    AddFixedVectorScalar(entry);
-    AddFixedPair(entry, PipeType::MTE2, PipeType::S);
-    AddFixedPair(entry, PipeType::S, PipeType::MTE3);
+    const std::vector<IsaSyncMode> all_modes{IsaSyncMode::Manual, IsaSyncMode::Auto, IsaSyncMode::FlagTest};
+    AddFixedVectorScalar(entry, all_modes, "aiv_scalar_tail");
+    AddFixedPair(entry, PipeType::MTE2, PipeType::S, all_modes, CoreScope::AIV, "aiv_scalar_tail");
+    AddFixedPair(entry, PipeType::S, PipeType::MTE3, all_modes, CoreScope::AIV, "aiv_scalar_tail");
+    entry.signal_free_variants.push_back("aiv_full_blocks");
   }
   if (name == "TCMPS") {
     AddIsaHelperEvent(entry, PipeType::V, PipeType::S);
@@ -172,8 +180,11 @@ void AddNpuEvents(IsaMacroResources& entry, std::string_view name, bool a5) {
 
   // TFILLPAD and TTRANS deliberately substitute explicit ID0 for a helper suppressed in Auto mode.
   if (IsOneOf(name, {"TFILLPAD", "TFILLPAD_INPLACE", "TFILLPAD_EXPAND"})) {
+    const size_t before = entry.claims.size();
     AddIsaHelperEvent(entry, PipeType::V, PipeType::S);
-    AddFixedPair(entry, PipeType::V, PipeType::S, {IsaSyncMode::Auto});
+    for (size_t i = before; i < entry.claims.size(); ++i) entry.claims[i].variant = "aiv_byte_fillpad";
+    AddFixedPair(entry, PipeType::V, PipeType::S, {IsaSyncMode::Auto}, CoreScope::AIV, "aiv_byte_fillpad");
+    entry.signal_free_variants.push_back("aiv_non_byte_fillpad");
   }
   if (name == "TTRANS") {
     AddFixedVectorScalar(entry, {IsaSyncMode::Auto});
