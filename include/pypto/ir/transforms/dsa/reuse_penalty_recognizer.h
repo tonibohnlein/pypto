@@ -201,6 +201,8 @@ struct ReusePairExplanation {
   /// Direct store-to-load SSA dependencies can be established on a partial
   /// window even when it has no whole-allocation frontier witness.
   std::vector<ReuseHandoffWitness> gm_dependencies;
+  // Forward FIX-to-MAD evidence at hypothetical equal bases. Diagnostic only.
+  std::vector<ReuseHandoffWitness> accumulator_handoffs;
 };
 
 [[nodiscard]] ReusePairExplanation ExplainReusePenalties(

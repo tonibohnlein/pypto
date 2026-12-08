@@ -213,6 +213,7 @@ class DsaPairExplanation(TypedDict):
     operand_role_direction: DsaDirectionExplanation | None
     directional_proofs: list[DsaDirectionExplanation]
     gm_dependencies: list[DsaHandoffWitness]
+    accumulator_handoffs: list[DsaHandoffWitness]
 
 def explain_dsa_reuse_penalties(
     function: Function, first_interval: int, second_interval: int, reference_enumeration: bool = False
@@ -229,7 +230,9 @@ def explain_dsa_reuse_penalties(
     Footprints are relative to the corresponding allocation base. Indexed
     ordering and a GM value dependency do not establish async completion.
     The optional ``physical_footprint`` holds diagnostic store-read, fill-write or accumulator-write
-    bounds. A missing bound is unknown. A bound with zero rows is empty.
+    bounds. ``accumulator_handoffs`` pairs a terminal boxed FIX read with an initializing
+    MAD and reports completion evidence separately from hypothetical equal-base overlap.
+    A missing bound is unknown. A bound with zero rows is empty.
     """
 
 class DsaLoopPlacementAccess(DsaOperandAccess):

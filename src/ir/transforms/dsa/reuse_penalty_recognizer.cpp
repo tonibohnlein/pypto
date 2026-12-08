@@ -665,6 +665,23 @@ bool FitsRectangle(StaticRectangle shape, StaticRectangle offset, StaticRectangl
   return true;
 }
 
+// A full-height prefix of complete NZ box columns is contiguous. Callers
+// supply the extents of the instruction that touches the bytes, independently
+// of the reservation size. Partial boxes need a different padding contract.
+std::optional<ReuseByteRows> BoxedAccumulatorPrefix(const TileType& tile, StaticRectangle touched,
+                                                    uint64_t capacity) {
+  const auto geometry = tile_view_semantics::GetAccumulatorTileGeometry(tile);
+  const auto [rows, cols] = touched;
+  const auto shape = GetStaticRectangle(tile.shape_);
+  if (!geometry || !shape || !FitsRectangle(touched, {0, 0}, *shape) || rows != geometry->col_stride ||
+      cols % geometry->box.cols != 0 || rows > 4095 || cols > 4095) {
+    return std::nullopt;
+  }
+  const auto bytes = static_cast<uint64_t>(rows * cols) * tile.dtype_.GetByte();
+  if (bytes > capacity) return std::nullopt;
+  return ReuseByteRows{0, 1, 0, bytes};
+}
+
 bool IsOrdinaryVecFootprintLayout(const TileTypePtr& tile) {
   if (!tile || !tile->memref_ || tile->memory_space_ != MemorySpace::Vec || tile->shape_.size() != 2) {
     return false;
@@ -1616,6 +1633,41 @@ class AccessCollector : public IRVisitor {
                : "conservative_storage_envelope";
   }
 
+  std::optional<StaticRectangle> StaticOperandDescriptor(const VarPtr& value, MemorySpace space) const {
+    const auto type = value ? As<TileType>(value->GetType()) : nullptr;
+    if (!type || !type->memref_ || type->memory_space_ != space || Views().IsWindow(value)) {
+      return std::nullopt;
+    }
+    const auto mem = GetDefinedMemRef(type);
+    const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+    const auto shape = GetStaticRectangle(type->shape_);
+    const auto valid = GetStaticRectangle(view.valid_shape);
+    if (!shape || !valid || !FitsRectangle(*valid, {0, 0}, *shape) || mem->slot_count_ != 1 ||
+        mem->slot_index_ || ConstantValue(mem->byte_offset_) != 0 || !view.stride.empty() ||
+        view.start_offset || view.compact != CompactMode::null ||
+        !Views().AllowsStaticValidity(mem->base_.get(), *valid, false)) {
+      return std::nullopt;
+    }
+    return valid;
+  }
+
+  std::optional<ReuseByteRows> AccStoreReadBytes(const Operand& operand, const CallPtr& call,
+                                                 const TileTypePtr& tile) const {
+    const auto valid = StaticOperandDescriptor(operand.value, MemorySpace::Acc);
+    // A2/A3 TStoreAccNz2nd programs m/n from the source valid extents and
+    // source stride from the physical height. Limit this to the ordinary
+    // unquantized full-shape ND store whose partition agrees with that view.
+    if ((tile->dtype_ != DataType::FP32 && tile->dtype_ != DataType::INT32) || !valid ||
+        valid != GetStaticRectangle(tile->shape_) || call->args_.size() != 3 ||
+        !IsOrdinaryStoreControl(call) || GetIntKwarg(call->kwargs_, "atomic", 0) != 0 ||
+        CheckStorePartition(call, tile, valid)) {
+      return std::nullopt;
+    }
+    return BoxedAccumulatorPrefix(
+        *tile, *valid,
+        std::min<uint64_t>(GetDefinedMemRef(tile)->size_, plan_.intervals[operand.interval].size));
+  }
+
   // A2/A3 TMATMUL uses Left.ValidRow and Right.ValidCol. In ordinary boxed
   // Acc storage, complete block columns are contiguous when MAD covers all
   // physical rows. An INT32 allocation may reserve more rows than MAD writes.
@@ -1631,23 +1683,6 @@ class AccessCollector : public IRVisitor {
     // Use the result handle, as PTO codegen does for both forms of MAD. Each
     // operand must have an independently known descriptor. Windows, slots and
     // conflicting descriptor updates need their actual lowering semantics.
-    const auto descriptor = [&](const VarPtr& value, MemorySpace space) -> std::optional<StaticRectangle> {
-      const auto type = value ? As<TileType>(value->GetType()) : nullptr;
-      if (!type || !type->memref_ || type->memory_space_ != space || Views().IsWindow(value)) {
-        return std::nullopt;
-      }
-      const auto mem = GetDefinedMemRef(type);
-      const auto view = tile_view_semantics::GetEffectiveTileView(*type);
-      const auto shape = GetStaticRectangle(type->shape_);
-      const auto valid = GetStaticRectangle(view.valid_shape);
-      if (!shape || !valid || !FitsRectangle(*valid, {0, 0}, *shape) || mem->slot_count_ != 1 ||
-          mem->slot_index_ || ConstantValue(mem->byte_offset_) != 0 || !view.stride.empty() ||
-          view.start_offset || view.compact != CompactMode::null ||
-          !Views().AllowsStaticValidity(mem->base_.get(), *valid, false)) {
-        return std::nullopt;
-      }
-      return valid;
-    };
     const auto left = AsVarLike(call->args_[lhs_index]);
     const auto right = AsVarLike(call->args_[lhs_index + 1]);
     const auto materialized = [&](const VarPtr& value) {
@@ -1662,10 +1697,11 @@ class AccessCollector : public IRVisitor {
              IsOp(definition, "tile.move");
     };
     if (!materialized(left) || !materialized(right)) return std::nullopt;
-    const auto lhs = descriptor(left, MemorySpace::Left);
-    const auto rhs = descriptor(right, MemorySpace::Right);
-    const auto dst = descriptor(result, MemorySpace::Acc);
-    if (!lhs || !rhs || !dst || descriptor(operand.value, MemorySpace::Acc) != dst) return std::nullopt;
+    const auto lhs = StaticOperandDescriptor(left, MemorySpace::Left);
+    const auto rhs = StaticOperandDescriptor(right, MemorySpace::Right);
+    const auto dst = StaticOperandDescriptor(result, MemorySpace::Acc);
+    if (!lhs || !rhs || !dst || StaticOperandDescriptor(operand.value, MemorySpace::Acc) != dst)
+      return std::nullopt;
     const auto acc = As<TileType>(result->GetType());
     const auto source = As<TileType>(operand.value->GetType());
     if (source->dtype_ != acc->dtype_ ||
@@ -1673,15 +1709,12 @@ class AccessCollector : public IRVisitor {
         !tile_view_semantics::GetAccumulatorTileGeometry(*source)) {
       return std::nullopt;
     }
-    const auto geometry = tile_view_semantics::GetAccumulatorTileGeometry(*acc);
     const auto m = (*lhs)[0];
     const auto k = (*lhs)[1];
     const auto n = (*rhs)[1];
     // Restrict the proof to complete boxes. Partial-box writes (including
     // the hardware m==1 promotion) and their padding are not proved here.
-    if (!geometry || m != geometry->col_stride || m % geometry->box.rows != 0 ||
-        n % geometry->box.cols != 0 || (*rhs)[0] != k || (*dst)[0] != m || n > (*dst)[1] || m > 4095 ||
-        n > 4095 || k > 4095) {
+    if ((*rhs)[0] != k || (*dst)[0] != m || n > (*dst)[1] || k > 4095) {
       return std::nullopt;
     }
     const auto input_dtype = As<TileType>(left->GetType())->dtype_;
@@ -1691,16 +1724,24 @@ class AccessCollector : public IRVisitor {
            acc->dtype_ == DataType::FP32))) {
       return std::nullopt;
     }
-    const auto bytes = static_cast<uint64_t>(m * n) * acc->dtype_.GetByte();
-    if (bytes > GetDefinedMemRef(acc)->size_ || bytes > plan_.intervals[operand.interval].size) {
-      return std::nullopt;
-    }
-    return ReuseByteRows{0, 1, 0, bytes};
+    return BoxedAccumulatorPrefix(
+        *acc, {m, n},
+        std::min<uint64_t>(GetDefinedMemRef(acc)->size_, plan_.intervals[operand.interval].size));
   }
 
   std::optional<ReusePhysicalFootprint> DescribePhysicalFootprint(
       const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call, const TileTypePtr& tile,
       std::optional<PipeType> pipe, bool exact) const {
+    if (endpoint.memory_space == MemorySpace::Acc && operand.index == 0 &&
+        endpoint.access_kind == AccessKind::Read && pipe == PipeType::FIX && IsOp(call, "tile.store")) {
+      const auto* spec = backend_->GetExtension<backend::AscendTargetSpec>();
+      if (!buffer_ir_selected_ && spec && spec->toolchain.pto_target_arch == "a2a3") {
+        if (const auto bytes = AccStoreReadBytes(operand, call, tile)) {
+          return ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_boxed_fix_read"};
+        }
+      }
+      return std::nullopt;
+    }
     if (endpoint.memory_space != MemorySpace::Vec || operand.index != 0) return std::nullopt;
     const bool store = endpoint.access_kind == AccessKind::Read && IsOp(call, "tile.store");
     const bool fill = endpoint.access_kind == AccessKind::Write && IsOp(call, "tile.full");
@@ -2435,7 +2476,7 @@ class AccessCollector : public IRVisitor {
       if (!exceeds_directional_control_depth_ && all_pipe_fences_.size() <= kDirectionalAccessLimit) {
         all_pipe_fences_.push_back(MakeEndpoint(AccessKind::Read, std::nullopt));
       }
-    } else if (use_directional_policy_ && IsManualSync(call)) {
+    } else if (TracksDirection() && IsManualSync(call)) {
       unmodelled_sync_ = true;
     }
 
@@ -3902,6 +3943,90 @@ ReuseHandoffWitness DescribeWitness(const PairRecorder& recorder, const OrderInd
   return witness;
 }
 
+struct ReadCompletion {
+  const char* reason;
+  bool uncertain;
+};
+
+// Both accumulator and Vec stores read asynchronously. Evaluate the actual
+// issuing pipes and intervening fences independently of the bytes they touch.
+ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                                   const AccessCollector& collector, bool carried) {
+  const HandoffScenario scenario{};
+  if (const auto* reason = CoversCompletion(old, next, collector, scenario.before, scenario.after, carried)) {
+    return {reason, false};
+  }
+  if (collector.HasUnmodelledSync()) return {"unmodelled_sync", true};
+  if (collector.AllPipeFences().size() > kDirectionalAccessLimit) return {"fence_analysis_limit", true};
+  if (HasUnresolvedFence(old, next, scenario, carried, collector)) return {"unknown_fence_guard", true};
+  return {"potentially_outstanding", false};
+}
+
+// Explain a forward handoff from a terminal FIX store to the first MAD of a
+// distinct Acc lifetime. Equal-base intersection is hypothetical. A release
+// fence can settle completion even when the byte ranges intersect.
+void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPlan& plan,
+                              const AccessCollector& collector, PairRecorder& recorder) {
+  if (plan.intervals[prior].memory_space != MemorySpace::Acc ||
+      plan.intervals[following].memory_space != MemorySpace::Acc || collector.HasEarlyExit() ||
+      collector.ExceedsDirectionalControlDepth() || IsExternalRoot(plan, prior, collector) ||
+      IsExternalRoot(plan, following, collector)) {
+    return;
+  }
+
+  const auto& accesses = recorder.inventory.accesses;
+  const auto& operations = recorder.inventory.operations;
+  std::optional<size_t> terminal;
+  std::optional<size_t> initial;
+  for (size_t i = 0; i < accesses.size(); ++i) {
+    const auto& access = accesses[i];
+    if (access.effect == "metadata") continue;
+    if (access.interval == prior) {
+      terminal = i;
+    } else if (!initial) {
+      initial = i;
+    }
+  }
+  if (!terminal || !initial) return;
+  const auto& store = operations[*terminal];
+  const auto& first = operations[*initial];
+  // A conditional accumulator update carries a read and a write for operand
+  // zero. Only its proved initializing generation can discard the old value.
+  size_t write = *initial;
+  if (accesses[write].effect == "read" && first.accumulator_mode) ++write;
+  if (write >= accesses.size() || accesses[write].interval != following ||
+      operations[write].call != first.call || operations[write].endpoint.node != first.endpoint.node ||
+      !first.endpoint.branch_path.empty() || !store.endpoint.branch_path.empty() ||
+      !store.endpoint.loop_stack.empty() || store.endpoint.node >= first.endpoint.node) {
+    return;
+  }
+  const auto& mad = accesses[write];
+  const auto& mode =
+      first.endpoint.loop_stack.empty() ? mad.accumulator_mode : mad.accumulator_first_generation;
+  const auto& read_range = accesses[*terminal].physical_footprint;
+  const auto& write_range = mad.physical_footprint;
+  if (mode != "initialize" || mad.effect != "write" || !read_range || !write_range ||
+      !IsOp(store.call, "tile.store") || !read_range->must || !write_range->must) {
+    return;
+  }
+
+  const DirectionalAccess old{store.endpoint, PipeType::FIX, std::nullopt};
+  const DirectionalAccess next{operations[write].endpoint, PipeType::M, std::nullopt};
+  auto witness =
+      DescribeWitness(recorder, collector.Order(), old.endpoint, next.endpoint, false, nullptr, std::nullopt);
+  witness.reason = "boxed_accumulator_handoff";
+  witness.last_access = "terminal_fix_read";
+  witness.first_definition = "initializing_mad_on_first_iteration";
+  witness.execution_path = "proved_forward";
+  witness.local_intersection = "proved_at_equal_bases";
+  witness.old_byte_offset = read_range->must->offset;
+  witness.old_byte_size = read_range->must->width;
+  witness.new_byte_offset = write_range->must->offset;
+  witness.new_byte_size = write_range->must->width;
+  witness.completion = StoreReadCompletion(old, next, collector, false).reason;
+  recorder.explanation.accumulator_handoffs.push_back(std::move(witness));
+}
+
 ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t new_interval, bool carried,
                                                   const AllocationPlan& plan,
                                                   const AccessCollector& collector,
@@ -4119,6 +4244,7 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
 
   const auto ordered = LifetimeOrder(plan, requested);
   if (explanation.pair_gate != "eligible") return;
+  RecordAccumulatorHandoff(ordered.first, ordered.second, plan, collector, recorder);
   const auto describe = [&](const std::vector<AllocationFrontier>& views, const OrderIndex& order,
                             HandoffRule rule) {
     return std::vector<ReuseDirectionExplanation>{
@@ -4402,26 +4528,6 @@ LoopPlacementLoop DescribeLoop(size_t id, const CountedLoop& facts, const Access
   return result;
 }
 
-const char* LoopCompletion(const RecordedOperation& store, const RecordedOperation& write, bool carried,
-                           const AccessCollector& collector, bool& uncertain) {
-  DirectionalAccess old{store.endpoint, PipeType::MTE3, std::nullopt};
-  DirectionalAccess next{write.endpoint, std::nullopt, std::nullopt};
-  const HandoffScenario scenario{};
-  if (const char* completion =
-          CoversCompletion(old, next, collector, scenario.before, scenario.after, carried)) {
-    return completion;
-  }
-  if (collector.HasUnmodelledSync()) {
-    uncertain = true;
-    return "unmodelled_sync";
-  }
-  if (HasUnresolvedFence(old, next, scenario, carried, collector)) {
-    uncertain = true;
-    return "unknown_fence_guard";
-  }
-  return "potentially_outstanding";
-}
-
 void MarkIncomplete(LoopPlacementExplanation& report, const char* reason) {
   report.complete = false;
   if (report.reason.empty()) report.reason = reason;
@@ -4551,11 +4657,14 @@ bool RecordOverwrites(size_t store, const std::vector<size_t>& writes, const Acc
         const std::string_view overlap = ClassifyOverlap(raw_must, raw_may);
         const std::string_view first = ClassifyOverlap(first_must, first_may);
         const bool interposed = first == "disjoint" && overlap != "disjoint";
-        bool uncertain = read.operand.issue_pipe != "MTE3" && overlap != "disjoint";
-        const char* completion = overlap == "disjoint" ? "not_applicable"
-                                 : uncertain
-                                     ? "unknown_issuing_pipe"
-                                     : LoopCompletion(source, destination, carried, collector, uncertain);
+        const DirectionalAccess old{source.endpoint, PipeType::MTE3, std::nullopt};
+        const DirectionalAccess next{destination.endpoint, std::nullopt, std::nullopt};
+        const auto release = overlap == "disjoint" ? ReadCompletion{"not_applicable", false}
+                             : read.operand.issue_pipe != "MTE3"
+                                 ? ReadCompletion{"unknown_issuing_pipe", true}
+                                 : StoreReadCompletion(old, next, collector, carried);
+        const auto* completion = release.reason;
+        const bool uncertain = release.uncertain;
         const char* reason = interposed ? "earlier_definite_overwrite" : "";
         if (uncertain) MarkIncomplete(report, completion);
         if (overlap == "unresolved" || first == "unresolved") {

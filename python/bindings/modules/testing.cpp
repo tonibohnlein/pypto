@@ -431,6 +431,7 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
     result["operand_role_direction"] = nb::none();
   }
   result["gm_dependencies"] = ReuseWitnesses(explanation.gm_dependencies);
+  result["accumulator_handoffs"] = ReuseWitnesses(explanation.accumulator_handoffs);
   result["directional_proofs"] = ReuseDirections(explanation.directional_proofs);
   return result;
 }

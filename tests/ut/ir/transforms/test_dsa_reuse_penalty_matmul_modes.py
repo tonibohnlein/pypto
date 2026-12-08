@@ -23,13 +23,16 @@ def _explain_pair(function: ir.Function, first: str, second: str, *, reference: 
     )
 
 
-def _matmul_function(partial: bool, body: str, *, counted: bool) -> ir.Function:
+def _matmul_function(partial: bool, body: str, *, counted: bool, drain_prior: bool = False) -> ir.Function:
     partial_view = "left_partial = pl.tile.set_validshape(left, 8, 16)" if partial else ""
     arguments = (
         "predicate: pl.Scalar[pl.BOOL], n: pl.Scalar[pl.INDEX]"
         if counted
         else "predicate: pl.Scalar[pl.BOOL]"
     )
+    if drain_prior:
+        arguments += ", out: pl.Tensor[[16, 16], pl.FP32]"
+    store = "drained = pl.tile.store(prior, [0, 0], out)" if drain_prior else ""
     parsed = pl.parse(f"""\
 @pl.function(type=pl.FunctionType.InCore)
 def main({arguments}):
@@ -43,6 +46,7 @@ def main({arguments}):
         [16, 16], pl.BF16, target_memory=pl.Mem.Right)
     {partial_view}
     prior: pl.Tile[[16, 16], pl.FP32, pl.MemRef(old_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul(left, right)
+    {store}
     seed: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.create(
         [16, 16], pl.FP32, target_memory=pl.Mem.Acc)
 {body}
@@ -216,7 +220,16 @@ def main(out: pl.Tensor[[16, 32], pl.FP32]):
     drained = pl.tile.store(updated, [0, 0], out)
 """)
     assert isinstance(function, ir.Function)
-    accesses = _accumulator_accesses(_explain_pair(function, "seed", "left"))
+    proof = _explain_pair(function, "seed", "left")
+    store = next(access for access in proof["accesses"] if access["op"] == "tile.store")
+    if ascend_backend == BackendType.Ascend910:
+        # The last MAD only covered the first box column. FIX still reads both.
+        read = store["physical_footprint"]
+        assert read is not None and read["must"] is not None
+        assert read["must"]["width"] == 2048
+    else:
+        assert store["physical_footprint"] is None
+    accesses = _accumulator_accesses(proof)
     write = next(access for access in accesses if access["effect"] == "write")
     assert write["first_write_coverage"] == "unknown"
     footprint = write["physical_footprint"]
@@ -248,6 +261,45 @@ def main():
     assert bounds is not None
     assert bounds["must"] == bounds["may"] == {"offset": 0, "rows": 1, "pitch": 0, "width": rows * 32 * 4}
     assert write["first_write_coverage"] == ("proved" if rows == 32 else "unknown")
+
+
+@pytest.mark.parametrize(
+    ("stop", "condition", "fence", "expected"),
+    [
+        ("2", "k == 0", "", "potentially_outstanding"),
+        ("2", "k == 0", "pl.system.barrier(pipe=pl.PipeType.ALL)", "proved_all_pipe_fence"),
+        (
+            "2",
+            "k == 0",
+            "if predicate:\n        pl.system.barrier(pipe=pl.PipeType.ALL)",
+            "unknown_fence_guard",
+        ),
+        ("2", "k == 0", "pl.system.fence()", "unmodelled_sync"),
+        ("2", "k == 1", "", None),
+        ("0", "k == 0", "", None),
+        ("n", "k == 0", "", None),
+    ],
+)
+def test_acc_handoff_needs_initialization_and_tracks_fix_completion(
+    ascend_backend, stop, condition, fence, expected
+):
+    body = f"""    {fence}
+    for k in pl.range({stop}):
+        updated: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul_acc(
+            seed, left, right, init_cond=({condition}))"""
+    function = _matmul_function(False, body, counted=True, drain_prior=True)
+    proof = _explain_pair(function, "prior", "seed")
+    witnesses = proof["accumulator_handoffs"]
+    assert witnesses == _explain_pair(function, "seed", "prior", reference=True)["accumulator_handoffs"]
+    if expected is None:
+        assert not witnesses
+        return
+    (handoff,) = witnesses
+    assert handoff["completion"] == expected
+    assert (handoff["old_byte_offset"], handoff["old_byte_size"]) == (0, 1024)
+    assert (handoff["new_byte_offset"], handoff["new_byte_size"]) == (0, 1024)
+    assert proof["accesses"][handoff["old_access"]]["op"] == "tile.store"
+    assert proof["accesses"][handoff["new_access"]]["effect"] == "write"
 
 
 if __name__ == "__main__":
