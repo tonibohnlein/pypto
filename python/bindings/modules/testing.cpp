@@ -427,6 +427,15 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
   result["accesses"] = std::move(accesses);
   result["legacy_directions"] = ReuseDirections(explanation.legacy_directions);
   result["explicit_store_directions"] = ReuseDirections(explanation.explicit_store_directions);
+  nb::list frontier_comparisons;
+  for (const auto& comparison : explanation.explicit_frontier_comparisons) {
+    nb::dict entry;
+    entry["interval"] = comparison.interval;
+    entry["implementation"] = comparison.implementation;
+    entry["equal"] = comparison.equal;
+    frontier_comparisons.append(std::move(entry));
+  }
+  result["explicit_frontier_comparisons"] = std::move(frontier_comparisons);
   if (explanation.operand_role_direction) {
     result["operand_role_direction"] = ReuseDirection(*explanation.operand_role_direction);
   } else {

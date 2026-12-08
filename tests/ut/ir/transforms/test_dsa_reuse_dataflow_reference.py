@@ -359,5 +359,100 @@ def main(dst: pl.Tensor[[4, 8], pl.FP32]):
     assert {site[-1] for site in sites} == {"read", "write"}
 
 
+@pytest.mark.parametrize(
+    ("mode", "implementation"),
+    [
+        ("straight", "composed"),
+        ("guarded", "composed"),
+        ("arms", "composed"),
+        ("loop", "loop"),
+        ("budget", "access_limit"),
+    ],
+)
+def test_explicit_store_projected_frontier_engine(ascend_backend, mode, implementation):
+    store = (
+        "updated{index}: pl.Tensor[[1, 2, 1, 512], pl.FP32] = pl._dump.call("
+        '"tile.store", [prior, [0, 0, 0, 0], dst, [1, 2, 1, 512]], '
+        'pl.Tensor[[1, 2, 1, 512], pl.FP32], kwargs={{"atomic": 0}})'
+    )
+    if mode == "guarded":
+        body = "    if predicate:\n        " + store.format(index=0)
+    elif mode == "arms":
+        body = ("    if predicate:\n        " + store.format(index=0)
+                + "\n    else:\n        " + store.format(index=1))
+    elif mode == "loop":
+        body = "    for i in pl.range(2):\n        " + store.format(index=0)
+    else:
+        count = 33 if mode == "budget" else 1
+        body = "\n".join("    " + store.format(index=i) for i in range(count))
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    src: pl.Tensor[[2, 512], pl.FP32], dst: pl.Tensor[[1, 2, 1, 512], pl.FP32],
+    out: pl.Tensor[[2, 512], pl.FP32], other: pl.Tensor[[2, 512], pl.FP32],
+    predicate: pl.Scalar[pl.BOOL],
+):
+    prior = pl.load(src, [0, 0], [2, 512], target_memory=pl.Mem.Vec)
+    saved = pl.store(prior, [0, 0], out)
+{body}
+    following = pl.load(other, [0, 0], [2, 512], target_memory=pl.Mem.Vec)
+    _stored = pl.store(following, [0, 0], out)
+""")
+    assert isinstance(function, ir.Function)
+    initialized = passes.init_mem_ref()(ir.Program([function], "main", function.span))
+    lowered = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(lowered)["intervals"]
+    ids = {entry["name"]: index for index, entry in enumerate(intervals)}
+    report = testing.explain_dsa_reuse_penalties(lowered, ids["prior"], ids["following"])
+    comparison = next(c for c in report["explicit_frontier_comparisons"] if c["interval"] == ids["prior"])
+    assert comparison["implementation"] == implementation and comparison["equal"]
+    assert report["production_edges"] == testing.recognize_dsa_reuse_penalties(
+        lowered, reference_enumeration=True
+    )
+    if mode in {"guarded", "arms"}:
+        # This frozen projection retains the unconditional store when no
+        # individual guarded endpoint covers it, even across complementary arms.
+        witnesses = report["explicit_store_directions"][0]["witnesses"]
+        old = [report["accesses"][w["old_access"]] for w in witnesses]
+        stores = [access for access in old if access["op"] == "tile.store"]
+        assert any(not access["branches"] for access in stores)
+        assert any(access["branches"] for access in stores)
+        if mode == "arms":
+            assert {tuple(access["branches"]) for access in stores if access["branches"]} == {
+                ((0, False),), ((0, True),)
+            }
+
+
+def test_descriptor_only_role_resolution_preserves_other_accesses(ascend_backend):
+    program = pl.parse_program("""\
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, inp: pl.Tensor[[8, 8], pl.FP32], values: pl.Tensor[[1, 8], pl.FP32],
+             scratch: pl.Tensor[[8, 8], pl.FP32], output: pl.Out[pl.Tensor[[8, 8], pl.FP32]]
+    ) -> pl.Tensor[[8, 8], pl.FP32]:
+        descriptor = pl.load(inp, [0, 0], [8, 8], target_memory=pl.Mem.Vec)
+        source = pl.load(values, [0, 0], [1, 8], target_memory=pl.Mem.Vec)
+        expanded = pl.tile.col_expand(descriptor, source)
+        _saved = pl.store(descriptor, [0, 0], scratch)
+        following = pl.tile.full([8, 8], dtype=pl.FP32, value=1.0)
+        return pl.store(following, [0, 0], output)
+""")
+    initialized = passes.init_mem_ref()(program)
+    lowered = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(lowered)["intervals"]
+    ids = {entry["name"]: index for index, entry in enumerate(intervals)}
+    report = testing.explain_dsa_reuse_penalties(lowered, ids["descriptor"], ids["following"])
+    assert report["edge_origin"] == "operand_roles"
+    assert report["operand_role_direction"] is not None
+    assert report["operand_role_direction"]["reason"] == "candidate"
+    (descriptor,) = [
+        access
+        for access in report["accesses"]
+        if access["op"] == "tile.col_expand" and access["interval"] == ids["descriptor"]
+    ]
+    assert descriptor["operand_role"] == "shape_descriptor"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

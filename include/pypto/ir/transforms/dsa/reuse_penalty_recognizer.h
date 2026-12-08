@@ -187,6 +187,12 @@ struct ReuseDirectionExplanation {
   bool witnesses_truncated = false;
 };
 
+struct ReuseFrontierComparison {
+  size_t interval;
+  std::string implementation;
+  bool equal;
+};
+
 struct ReusePairExplanation {
   std::string target;
   bool buffer_ir_selected;
@@ -199,6 +205,7 @@ struct ReusePairExplanation {
   std::vector<ReuseOperandAccess> accesses;
   std::vector<ReuseDirectionExplanation> legacy_directions;
   std::vector<ReuseDirectionExplanation> explicit_store_directions;
+  std::vector<ReuseFrontierComparison> explicit_frontier_comparisons;
   std::optional<ReuseDirectionExplanation> operand_role_direction;
   std::vector<ReuseDirectionExplanation> directional_proofs;
   /// Direct store-to-load SSA dependencies can be established on a partial

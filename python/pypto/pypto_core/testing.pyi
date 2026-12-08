@@ -198,6 +198,11 @@ class DsaDirectionExplanation(TypedDict):
     witnesses: list[DsaHandoffWitness]
     witnesses_truncated: bool
 
+class DsaFrontierComparison(TypedDict):
+    interval: int
+    implementation: str
+    equal: bool
+
 class DsaPairExplanation(TypedDict):
     target: str
     buffer_ir_selected: bool
@@ -212,6 +217,7 @@ class DsaPairExplanation(TypedDict):
     accesses: list[DsaOperandAccess]
     legacy_directions: list[DsaDirectionExplanation]
     explicit_store_directions: list[DsaDirectionExplanation]
+    explicit_frontier_comparisons: list[DsaFrontierComparison]
     operand_role_direction: DsaDirectionExplanation | None
     directional_proofs: list[DsaDirectionExplanation]
     gm_dependencies: list[DsaHandoffWitness]
