@@ -250,6 +250,14 @@ nb::list ReusePenaltyEdges(const ir::dsa_adapter::AllocationPlan& plan,
     edge["first_name"] = plan.intervals[penalty.first_interval].variable->name_hint_;
     edge["second_name"] = plan.intervals[penalty.second_interval].variable->name_hint_;
     edge["cost"] = penalty.cost;
+    if (!penalty.windows.empty()) {
+      nb::list windows;
+      for (const auto& window : penalty.windows) {
+        windows.append(
+            nb::make_tuple(window.first.begin, window.first.end, window.second.begin, window.second.end));
+      }
+      edge["windows"] = std::move(windows);
+    }
     result.append(std::move(edge));
   }
   return result;
@@ -281,6 +289,14 @@ nb::list ReuseWitnesses(const std::vector<ir::dsa_adapter::ReuseHandoffWitness>&
     item["completion"] = witness.completion;
     item["gm_base"] = witness.gm_base;
     item["explicit_store_rule"] = witness.explicit_store_rule;
+    item["execution_path"] = witness.execution_path;
+    item["first_definition"] = witness.first_definition;
+    item["last_access"] = witness.last_access;
+    item["directional_policy"] = witness.directional_policy;
+    item["old_byte_offset"] = witness.old_byte_offset;
+    item["old_byte_size"] = witness.old_byte_size;
+    item["new_byte_offset"] = witness.new_byte_offset;
+    item["new_byte_size"] = witness.new_byte_size;
     records.append(std::move(item));
   }
   return records;
@@ -382,6 +398,7 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
     result["operand_role_direction"] = nb::none();
   }
   result["gm_dependencies"] = ReuseWitnesses(explanation.gm_dependencies);
+  result["directional_proofs"] = ReuseDirections(explanation.directional_proofs);
   return result;
 }
 

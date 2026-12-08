@@ -199,7 +199,12 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
         prepared.strict_problem.buffers[pair.second].pool) {
       continue;
     }
-    prepared.strict_problem.reuse_penalties.push_back({pair.first, pair.second, penalty.cost});
+    auto windows = penalty.windows;
+    if (pair.first != *first_buffer) {
+      for (auto& window : windows) std::swap(window.first, window.second);
+    }
+    prepared.strict_problem.reuse_penalties.push_back(
+        {pair.first, pair.second, penalty.cost, std::move(windows)});
   }
 
   return prepared;

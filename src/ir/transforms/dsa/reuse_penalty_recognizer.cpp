@@ -19,6 +19,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -30,8 +31,10 @@
 
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -39,11 +42,14 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -124,6 +130,8 @@ enum class AccessResource : uint8_t {
 constexpr size_t kResourceCount = static_cast<size_t>(AccessResource::ScalarAccess) + 1;
 constexpr size_t kNoAccessRecord = std::numeric_limits<size_t>::max();
 constexpr int64_t kVecBlockBytes = 32;
+constexpr size_t kDirectionalAccessLimit = 32;
+constexpr size_t kDirectionalControlDepthLimit = 16;
 
 size_t ResourceIndex(AccessResource resource) { return static_cast<size_t>(resource); }
 
@@ -172,6 +180,23 @@ struct AccessEndpoint {
   bool proved_explicit_store = false;
   bool proved_whole_load = false;
   bool exact_operand_role_access = false;
+};
+
+struct ByteSpan {
+  uint64_t begin;
+  uint64_t end;
+
+  [[nodiscard]] bool Contains(ByteSpan other) const { return begin <= other.begin && other.end <= end; }
+  [[nodiscard]] bool Overlaps(ByteSpan other) const { return begin < other.end && other.begin < end; }
+};
+
+/// An unknown effect can both observe and retain data until completion.
+struct DirectionalAccess {
+  AccessEndpoint endpoint;
+  std::optional<PipeType> pipe;
+  std::optional<ByteSpan> bytes;
+  bool pure_write = false;
+  bool initial_only = false;
 };
 
 struct AllocationAccessSummary {
@@ -262,7 +287,7 @@ class OrderIndex {
 
   /// Insert newly proved nodes into the same abstract resource chains.
   /// Existing edges are retained and become redundant where a node is inserted.
-  OrderIndex WithAdditionalAccesses(const std::map<size_t, AccessResource>& additions) const {
+  [[nodiscard]] OrderIndex WithAdditionalAccesses(const std::map<size_t, AccessResource>& additions) const {
     OrderIndex augmented = *this;
     std::array<std::optional<size_t>, kResourceCount> last{};
     std::array<uint64_t, kResourceCount> next{};
@@ -275,7 +300,7 @@ class OrderIndex {
       const size_t resource = augmented.chain_[node];
       if (resource == kNoChain) continue;
       augmented.chain_index_[node] = next[resource]++;
-      if (last[resource]) augmented.AddEdge(*last[resource], node);
+      if (const auto prior = last[resource]) augmented.AddEdge(*prior, node);
       last[resource] = node;
     }
     augmented.Finalize();
@@ -320,6 +345,8 @@ MemoryClass ClassifyMemory(MemorySpace space) {
       return MemoryClass::L0;
     case MemorySpace::ScalarLocal:
       return MemoryClass::Scalar;
+    case MemorySpace::Scaling:
+      break;
   }
   throw pypto::ValueError("Unknown memory space in DSA route classifier");
 }
@@ -496,14 +523,15 @@ std::optional<AccessRoute> ClassifyOperationRoute(const CallPtr& call, const std
 
 bool ControlPathsCompatible(const AccessEndpoint& first, const AccessEndpoint& second,
                             std::optional<size_t> crossed_loop_depth) {
-  for (const BranchChoice& first_choice : first.branch_path) {
-    for (const BranchChoice& second_choice : second.branch_path) {
-      if (first_choice.id != second_choice.id || first_choice.alternative == second_choice.alternative) {
-        continue;
-      }
-      // Branches inside a crossed loop may choose different arms in different
-      // iterations. Branches outside that loop remain mutually exclusive.
-      if (!crossed_loop_depth || first_choice.loop_depth < *crossed_loop_depth) return false;
+  // Enclosing branches are recorded in increasing lexical ID order.
+  auto second_choice = second.branch_path.begin();
+  for (const auto& choice : first.branch_path) {
+    while (second_choice != second.branch_path.end() && second_choice->id < choice.id) ++second_choice;
+    if (second_choice == second.branch_path.end()) break;
+    // Only branches within a crossed loop may choose different arms.
+    if (second_choice->id == choice.id && second_choice->alternative != choice.alternative &&
+        (!crossed_loop_depth || choice.loop_depth < *crossed_loop_depth)) {
+      return false;
     }
   }
   return true;
@@ -611,7 +639,7 @@ bool IsExactOrdinaryDma(const CallPtr& call, const TileTypePtr& tile, AccessKind
 }
 
 bool IsExactVectorFill(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
-                       std::optional<PipeType> pipe) {
+                       std::optional<PipeType> pipe, bool allow_bf16 = false) {
   if (!tile || kind != AccessKind::Write || pipe != PipeType::V || !IsOp(call, "tile.full") ||
       call->args_.size() != 2) {
     return false;
@@ -619,13 +647,27 @@ bool IsExactVectorFill(const CallPtr& call, const TileTypePtr& tile, AccessKind 
   // A2/A3 TEXPANDS writes the complete valid rectangle of these native
   // types. The caller still has to establish that it fills the allocation.
   if (tile->dtype_ != DataType::FP16 && tile->dtype_ != DataType::FP32 && tile->dtype_ != DataType::INT16 &&
-      tile->dtype_ != DataType::INT32) {
+      tile->dtype_ != DataType::INT32 && !(allow_bf16 && tile->dtype_ == DataType::BF16)) {
     return false;
   }
   const auto shape = As<MakeTuple>(call->args_[0]);
   return shape && AreExprVectorsEqual(shape->elements_, tile->shape_) &&
          (As<ConstInt>(call->args_[1]) || As<ConstFloat>(call->args_[1])) &&
          call->GetKwarg<DataType>("dtype", DataType{}) == tile->dtype_;
+}
+
+bool IsDenseScalarElementwise(const CallPtr& call) {
+  if (!IsOp(call, "tile.adds") && !IsOp(call, "tile.muls")) return false;
+  if (call->args_.size() != 2 || !call->kwargs_.empty()) return false;
+  const auto input = As<TileType>(call->args_[0]->GetType());
+  const auto scalar = As<ScalarType>(call->args_[1]->GetType());
+  const auto output = As<TileType>(call->GetType());
+  // The A2/A3 Tile emitter lowers these FP32 signatures to one TADDS/TMULS
+  // with matching source and destination geometry and no scratch operand.
+  return input && scalar && output && input->dtype_ == DataType::FP32 && scalar->dtype_ == input->dtype_ &&
+         output->dtype_ == input->dtype_ && AreExprVectorsEqual(input->shape_, output->shape_) &&
+         AreExprVectorsEqual(GetValidShape(input), input->shape_) &&
+         AreExprVectorsEqual(GetValidShape(output), output->shape_);
 }
 
 /// Prove that one view covers a complete allocation in ordinary row-major
@@ -664,9 +706,7 @@ class TransferViewAnalysis : public BufferViewAnalysis {
 
  protected:
   void VisitStmt_(const AssignStmtPtr& assign) override {
-    if (As<TileType>(assign->var_->GetType()) || AsTensorTypeLike(assign->var_->GetType())) {
-      definitions_.emplace(assign->var_.get(), assign->value_);
-    }
+    definitions_.emplace(assign->var_.get(), assign->value_);
     BufferViewAnalysis::VisitStmt_(assign);
   }
 
@@ -679,6 +719,24 @@ struct RecordedOperation {
   VarPtr result;
   AccessEndpoint endpoint;
 };
+
+struct CountedLoop {
+  const ForStmt* statement;
+  std::optional<uint64_t> trip_count;
+};
+
+std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
+  if (loop->kind_ != ForKind::Sequential) return std::nullopt;
+  if (AreExprsEqual(loop->start_, loop->stop_)) return 0;
+  const auto start = ConstantValue(loop->start_);
+  const auto stop = ConstantValue(loop->stop_);
+  const auto step = ConstantValue(loop->step_);
+  if (!start || !stop || !step || *step <= 0) return std::nullopt;
+  if (*start >= *stop) return 0;
+  // The signed distance can exceed INT64_MAX even for valid bounds.
+  const uint64_t distance = static_cast<uint64_t>(*stop) - static_cast<uint64_t>(*start);
+  return 1 + (distance - 1) / static_cast<uint64_t>(*step);
+}
 
 std::pair<CallPtr, VarPtr> GetStatementCall(const Stmt* statement) {
   if (!statement) return {};
@@ -698,8 +756,8 @@ struct PairRecorder {
   ReusePairExplanation& explanation;
   std::vector<RecordedOperation> operations;
 
-  bool Includes(size_t interval) const { return interval == first || interval == second; }
-  bool Matches(size_t lhs, size_t rhs) const { return lhs == first && rhs == second; }
+  [[nodiscard]] bool Includes(size_t interval) const { return interval == first || interval == second; }
+  [[nodiscard]] bool Matches(size_t lhs, size_t rhs) const { return lhs == first && rhs == second; }
 };
 
 class TupleResultCollector : public IRVisitor {
@@ -724,18 +782,32 @@ class AccessCollector : public IRVisitor {
  public:
   AccessCollector(const AllocationPlan& plan, std::unordered_map<const Var*, size_t> interval_by_base,
                   TupleResultElements tuple_results, const backend::Backend* backend, PairRecorder* recorder,
-                  bool buffer_ir_selected)
+                  bool buffer_ir_selected, const std::vector<VarPtr>& params)
       : plan_(plan),
         interval_by_base_(std::move(interval_by_base)),
         tuple_results_(std::move(tuple_results)),
         backend_(backend),
         recorder_(recorder),
         buffer_ir_selected_(buffer_ir_selected),
-        summaries_(plan.intervals.size()) {}
+        use_directional_policy_(
+            !buffer_ir_selected && backend->GetExtension<backend::AscendTargetSpec>() &&
+            std::any_of(plan.intervals.begin(), plan.intervals.end(),
+                        [](const auto& interval) { return interval.memory_space == MemorySpace::Vec; })),
+        summaries_(plan.intervals.size()) {
+    if (TracksDirection()) {
+      for (const auto& param : params) {
+        const auto scalar = As<ScalarType>(param->GetType());
+        if (scalar && scalar->dtype_ == DataType::BOOL) boolean_parameters_.push_back(param.get());
+        if (scalar) scalar_parameters_.insert(param.get());
+        if (const auto interval = FindInterval(param)) parameter_intervals_.insert(*interval);
+      }
+    }
+  }
 
   void Collect(const StmtPtr& body) {
     body_ = body;
     VisitRegion(body);
+    if (TracksDirection()) Views();
     order_.Finalize();
   }
 
@@ -745,6 +817,55 @@ class AccessCollector : public IRVisitor {
   const std::map<size_t, std::vector<AccessEndpoint>>& ProvedStores() const { return proved_stores_; }
   const std::map<size_t, AccessResource>& OperandRoleNodes() const { return operand_role_nodes_; }
   const std::map<size_t, OperandRoleUpdate>& OperandRoleUpdates() const { return operand_role_updates_; }
+  const std::vector<DirectionalAccess>& DirectionalAccesses(size_t interval) const {
+    static const std::vector<DirectionalAccess> empty;
+    const auto found = directional_accesses_.find(interval);
+    return found == directional_accesses_.end() ? empty : found->second;
+  }
+  const std::map<size_t, CountedLoop>& Loops() const { return loops_; }
+  const std::map<size_t, ExprPtr>& Guards() const { return guards_; }
+  const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
+  const TransferViewAnalysis& Definitions() const { return Views(); }
+  const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
+  bool HasEarlyExit() const { return has_early_exit_; }
+  bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
+  bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
+  const char* DirectionalPolicyBlocker() const {
+    if (!use_directional_policy_) return "unsupported_lowering";
+    if (exceeds_directional_control_depth_) return "control_depth_limit";
+    if (unmodelled_sync_) return "unmodelled_sync";
+    if (has_early_exit_) return "unknown_early_exit";
+    if (has_repeating_loop_) return "potentially_repeating_loop";
+    if (all_pipe_fences_.size() > kDirectionalAccessLimit) return "fence_analysis_limit";
+    return nullptr;
+  }
+
+  bool OperandsPredateStore(const CallPtr& call, const AccessEndpoint& store,
+                            const AccessEndpoint& writer) const {
+    const bool definitions_predate =
+        std::all_of(call->args_.begin(), call->args_.end(), [&](const ExprPtr& value) {
+          if (As<ConstInt>(value) || As<ConstFloat>(value)) return true;
+          const auto variable = AsVarLike(value);
+          if (!variable) return false;
+          if (scalar_parameters_.count(variable.get())) return true;
+          const auto it = definition_nodes_.find(variable.get());
+          // Lexical SSA definitions precede their dominating uses. A definition
+          // before the store cannot consume its GM result or data read after it.
+          return it != definition_nodes_.end() && it->second < store.node;
+        });
+    if (!definitions_predate) return false;
+    const auto interval = FindInterval(AsVarLike(call->args_[0]));
+    if (!interval) return false;
+    const auto& source_accesses = DirectionalAccesses(*interval);
+    if (source_accesses.empty() || source_accesses.size() > kDirectionalAccessLimit) return false;
+    // Destination-passing writes can mutate the tile used by an earlier SSA
+    // value. Inspect the physical root, including its other aliases.
+    return std::none_of(source_accesses.begin(), source_accesses.end(), [&](const auto& access) {
+      return store.node < access.endpoint.node && access.endpoint.node < writer.node &&
+             (!access.bytes || access.endpoint.access_kind == AccessKind::Write) &&
+             ControlPathsCompatible(access.endpoint, writer, std::nullopt);
+    });
+  }
 
   bool IsExactOperandRoleEndpoint(const AccessEndpoint& access, size_t interval) const {
     if (access.exact_operand_role_access) return true;
@@ -766,7 +887,7 @@ class AccessCollector : public IRVisitor {
     return result && call && IsOp(call, "tile.load") &&
            IsExactOrdinaryDma(call, As<TileType>(result->GetType()), AccessKind::Write,
                               backend_->TryInferPipe(call)) &&
-           IsWholeDenseVecView(result, bytes, *views_) && HasBlockAlignedRows(result);
+           IsWholeDenseVecView(result, bytes, Views()) && HasBlockAlignedRows(result);
   }
 
   const char* SharedGmBlocker(const AccessEndpoint& store, const AccessEndpoint& load) const {
@@ -798,6 +919,7 @@ class AccessCollector : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& op) override { VisitSequence(op); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
+    if (TracksDirection()) definition_nodes_.emplace(op->var_.get(), node_stack_.back());
     RecordValue(op->value_, op->var_);
     ++global_order_;
   }
@@ -808,15 +930,21 @@ class AccessCollector : public IRVisitor {
   }
 
   void VisitStmt_(const ReturnStmtPtr& op) override {
+    if (TracksDirection() && (!loop_stack_.empty() || !branch_path_.empty())) has_early_exit_ = true;
     for (const ExprPtr& value : op->value_) {
       RecordValue(value, nullptr);
       ++global_order_;
     }
   }
 
+  void VisitStmt_(const BreakStmtPtr&) override { has_early_exit_ = true; }
+  void VisitStmt_(const ContinueStmtPtr&) override { has_early_exit_ = true; }
+
   void VisitStmt_(const IfStmtPtr& op) override {
     const size_t branch_id = next_control_id_++;
+    if (TracksDirection()) guards_.emplace(branch_id, op->condition_);
     branch_path_.push_back({branch_id, false, loop_stack_.size()});
+    CheckDirectionalControlDepth();
     VisitControlFlowBody(op->then_body_);
     branch_path_.pop_back();
     if (op->HasElse()) {
@@ -826,11 +954,30 @@ class AccessCollector : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override { VisitLoop(op->body_); }
+  void VisitStmt_(const ForStmtPtr& op) override {
+    if (TracksDirection()) {
+      const auto count = GetTripCount(op);
+      loops_.emplace(next_control_id_, CountedLoop{op.get(), count});
+      has_repeating_loop_ |= !count || *count > 1;
+    }
+    VisitLoop(op->body_);
+  }
 
-  void VisitStmt_(const WhileStmtPtr& op) override { VisitLoop(op->body_); }
+  void VisitStmt_(const WhileStmtPtr& op) override {
+    if (TracksDirection()) {
+      loops_.emplace(next_control_id_, CountedLoop{nullptr, std::nullopt});
+      has_repeating_loop_ = true;
+    }
+    VisitLoop(op->body_);
+  }
 
  private:
+  bool TracksDirection() const { return recorder_ || use_directional_policy_; }
+  void CheckDirectionalControlDepth() {
+    exceeds_directional_control_depth_ |=
+        branch_path_.size() + loop_stack_.size() > kDirectionalControlDepthLimit;
+  }
+
   struct CompoundFrame {
     size_t entry = 0;
     std::vector<size_t> children;
@@ -839,6 +986,7 @@ class AccessCollector : public IRVisitor {
   void VisitLoop(const ControlFlowBodyPtr& body) {
     const size_t loop_id = next_control_id_++;
     loop_stack_.push_back(loop_id);
+    CheckDirectionalControlDepth();
     VisitControlFlowBody(body);
     loop_stack_.pop_back();
   }
@@ -995,7 +1143,7 @@ class AccessCollector : public IRVisitor {
     return IsFullyValidTile(As<TileType>(call->args_[0]->GetType()));
   }
 
-  const TransferViewAnalysis& Views() {
+  const TransferViewAnalysis& Views() const {
     if (!views_) views_.emplace(body_);
     return *views_;
   }
@@ -1010,7 +1158,7 @@ class AccessCollector : public IRVisitor {
       }
       root = value.get();
       aliases.push_back(value);
-      const auto definition = views_->DefinitionOf(value);
+      const auto definition = Views().DefinitionOf(value);
       const auto call = As<Call>(definition);
       if (call && call->args_.size() >= 3 && IsOp(call, "tile.store")) {
         value = AsVarLike(call->args_[2]);
@@ -1026,7 +1174,7 @@ class AccessCollector : public IRVisitor {
   }
 
   bool HasBlockAlignedRows(const VarPtr& value) const {
-    const auto pitch = views_->Get(value).row_bytes;
+    const auto pitch = Views().Get(value).row_bytes;
     return pitch && *pitch % kVecBlockBytes == 0;
   }
 
@@ -1076,11 +1224,138 @@ class AccessCollector : public IRVisitor {
   }
 
   bool HasExactVectorFootprint(const CallPtr& call, const VarPtr& value, AccessKind kind,
-                               std::optional<PipeType> pipe, size_t interval) const {
+                               std::optional<PipeType> pipe, size_t interval, bool allow_bf16 = false) const {
     const auto tile = value ? As<TileType>(value->GetType()) : nullptr;
     return (IsExactOrdinaryDma(call, tile, kind, pipe) ||
-            (UsesDenseVectorOperandContract() && IsExactVectorFill(call, tile, kind, pipe))) &&
-           IsWholeDenseVecView(value, plan_.intervals[interval].size, *views_) && HasBlockAlignedRows(value);
+            (UsesDenseVectorOperandContract() && IsExactVectorFill(call, tile, kind, pipe, allow_bf16))) &&
+           IsWholeDenseVecView(value, plan_.intervals[interval].size, Views()) && HasBlockAlignedRows(value);
+  }
+
+  bool HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
+                                          AccessKind kind, std::optional<PipeType> pipe) {
+    if (pipe != PipeType::V || !UsesDenseVectorOperandContract() || !IsDenseScalarElementwise(call) ||
+        !result || operand.index != 0) {
+      return false;
+    }
+    const auto source = AsVarLike(call->args_[0]);
+    const auto source_interval = FindInterval(source);
+    const auto dest_interval = FindInterval(result);
+    if (!source_interval || !dest_interval || *source_interval == *dest_interval ||
+        operand.value != (kind == AccessKind::Read ? source : result)) {
+      return false;
+    }
+    for (const auto& value : {source, result}) {
+      const auto reference = GetDefinedMemRef(As<TileType>(value->GetType()));
+      if (reference->slot_count_ != 1 || reference->slot_index_) return false;
+    }
+    return IsWholeDenseVecView(source, plan_.intervals[*source_interval].size, Views()) &&
+           HasBlockAlignedRows(source) &&
+           IsWholeDenseVecView(result, plan_.intervals[*dest_interval].size, Views()) &&
+           HasBlockAlignedRows(result);
+  }
+
+  std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) {
+    const auto view = Views().Get(value);
+    const auto tile = As<TileType>(value->GetType());
+    const uint64_t bytes = plan_.intervals[interval].size;
+    if (!view.window || !view.root || !view.offsets || !view.row_bytes || *view.row_bytes <= 0 ||
+        !SameAllocation(value, view.root) || !IsWholeDenseVecView(view.root, bytes, Views()) ||
+        tile->shape_.size() != 2 || !IsFullyValidTile(tile)) {
+      return std::nullopt;
+    }
+    const auto layout = tile_view_semantics::GetEffectiveTileView(*tile);
+    const auto root = As<TileType>(view.root->GetType());
+    const auto rows = ConstantValue(tile->shape_[0]);
+    const auto cols = ConstantValue(tile->shape_[1]);
+    const auto root_rows = ConstantValue(root->shape_[0]);
+    const auto root_cols = ConstantValue(root->shape_[1]);
+    const auto [row, col] = *view.offsets;
+    if (tile->dtype_ != root->dtype_ || layout.blayout != TileLayout::row_major ||
+        layout.slayout != TileLayout::none_box || layout.pad != PadValue::null ||
+        layout.compact != CompactMode::null ||
+        (layout.start_offset && ConstantValue(layout.start_offset) != 0) || !layout.stride.empty() || !rows ||
+        !cols || !root_rows || !root_cols || *rows <= 0 || *cols <= 0 || row > *root_rows ||
+        *rows > *root_rows - row || col > *root_cols || *cols > *root_cols - col ||
+        (*rows > 1 && *cols != *root_cols)) {
+      return std::nullopt;
+    }
+    // The bounds above and the root's checked physical size bound the products.
+    const uint64_t row_bytes = *view.row_bytes;
+    const uint64_t width = static_cast<uint64_t>(*cols) * tile->dtype_.GetByte();
+    const uint64_t offset = static_cast<uint64_t>(row) * row_bytes + col * tile->dtype_.GetByte();
+    const uint64_t size = static_cast<uint64_t>(*rows) * width;
+    const auto reference = GetDefinedMemRef(tile);
+    const auto stored_offset = ConstantValue(reference->byte_offset_);
+    // A logical slice can carry the allocation MemRef unchanged. If the
+    // MemRef already carries the slice offset, use the root-relative value once.
+    if (offset > bytes || size > bytes - offset || offset % kVecBlockBytes != 0 ||
+        width % kVecBlockBytes != 0 || !stored_offset || *stored_offset < 0 ||
+        (*stored_offset != 0 && static_cast<uint64_t>(*stored_offset) != offset) ||
+        reference->slot_count_ != 1 || reference->slot_index_) {
+      return std::nullopt;
+    }
+    return ByteSpan{offset, offset + size};
+  }
+
+  std::optional<ByteSpan> ScalarLane(const CallPtr& call, const Operand& operand) {
+    if (buffer_ir_selected_ || !call || !backend_->GetExtension<backend::AscendTargetSpec>() ||
+        operand.index != 0 || (!IsOp(call, "tile.read") && !IsOp(call, "tile.write")) ||
+        call->args_.size() != (IsOp(call, "tile.read") ? 2U : 3U) ||
+        !IsWholeDenseVecView(operand.value, plan_.intervals[operand.interval].size, Views())) {
+      return std::nullopt;
+    }
+    const auto indices = As<MakeTuple>(call->args_[1]);
+    if (!indices || indices->elements_.size() != 2) return std::nullopt;
+    const auto tile = As<TileType>(operand.value->GetType());
+    const auto row = ConstantValue(indices->elements_[0]);
+    const auto col = ConstantValue(indices->elements_[1]);
+    const auto rows = ConstantValue(tile->shape_[0]);
+    const auto cols = ConstantValue(tile->shape_[1]);
+    if (!row || !col || !rows || !cols || *row < 0 || *row >= *rows || *col < 0 || *col >= *cols) {
+      return std::nullopt;
+    }
+    const uint64_t width = tile->dtype_.GetByte();
+    const uint64_t offset = (static_cast<uint64_t>(*row) * *cols + *col) * width;
+    return ByteSpan{offset, offset + width};
+  }
+
+  void RecordDirectional(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
+                         std::optional<PipeType> pipe, bool exact, bool metadata) {
+    const auto& interval = plan_.intervals[operand.interval];
+    if (exceeds_directional_control_depth_ || metadata || interval.memory_space != MemorySpace::Vec) return;
+    auto& accesses = directional_accesses_[operand.interval];
+    // Keep one extra entry to report overflow and disable the analysis for the root.
+    if (accesses.size() > kDirectionalAccessLimit) return;
+    const auto tile = As<TileType>(operand.value->GetType());
+    const auto reference = GetDefinedMemRef(tile);
+    endpoint.memory_space = MemorySpace::Vec;
+    std::optional<ByteSpan> bytes;
+    bool initial_only = false;
+    if (reference->slot_count_ == 1 && !reference->slot_index_) {
+      if (exact) {
+        bytes = ByteSpan{0, interval.size};
+      } else if (!buffer_ir_selected_ && IsExactOrdinaryDma(call, tile, endpoint.access_kind, pipe)) {
+        bytes = ContiguousSlice(operand.value, operand.interval);
+      } else if (const auto lane = ScalarLane(call, operand)) {
+        if (IsOp(call, "tile.write") && endpoint.access_kind == AccessKind::Read) {
+          // tsetval only accesses one physical lane. Its returned value still
+          // imports the incoming contents of every other lane.
+          initial_only = true;
+          if (lane->begin > 0) accesses.push_back({endpoint, pipe, ByteSpan{0, lane->begin}, false, true});
+          if (lane->end < interval.size) {
+            bytes = ByteSpan{lane->end, interval.size};
+          } else {
+            return;
+          }
+        } else {
+          bytes = lane;
+        }
+      }
+    }
+    const bool pure_write = bytes && endpoint.access_kind == AccessKind::Write && call &&
+                            ((!call->args_.empty() && AsVarLike(call->args_[0]) != operand.value) ||
+                             (IsOp(call, "tile.write") && operand.index == 0));
+    accesses.push_back({std::move(endpoint), pipe, bytes, pure_write, initial_only});
   }
 
   std::optional<VectorOperandProof> ProveVectorOperandRoles(const CallPtr& call, const VarPtr& result,
@@ -1220,8 +1495,8 @@ class AccessCollector : public IRVisitor {
       // Each link has the same allocation base, so the requested byte count
       // is fixed for a value. Cache the walk even if it reaches a bad view.
       inspected.push_back(value.get());
-      if (!IsWholeDenseVecView(value, bytes, *views_)) break;
-      const auto definition = views_->DefinitionOf(value);
+      if (!IsWholeDenseVecView(value, bytes, Views())) break;
+      const auto definition = Views().DefinitionOf(value);
       if (!definition) break;
       VarPtr parent = AsVarLike(definition);
       if (!parent) {
@@ -1390,12 +1665,40 @@ class AccessCollector : public IRVisitor {
                        std::optional<AccessRoute> route, std::optional<PipeType> pipe,
                        const char* store_proof = "not_evaluated",
                        const VectorOperandProof* vector_proof = nullptr) {
-    if (!recorder_ || !recorder_->Includes(operand.interval)) return kNoAccessRecord;
-    const auto tile = As<TileType>(operand.value->GetType());
-    const auto range = GetAccessRange(operand.value, operand.interval);
+    const bool record_access = recorder_ && recorder_->Includes(operand.interval);
+    if (!record_access &&
+        (!use_directional_policy_ || plan_.intervals[operand.interval].memory_space != MemorySpace::Vec)) {
+      return kNoAccessRecord;
+    }
     const bool metadata = std::string_view(reason) == "metadata_only";
     const bool supported = std::string_view(reason) == "classified";
     const bool write = endpoint.access_kind == AccessKind::Write;
+    const bool proved_store =
+        operand.index == 0 && !write && std::string_view(store_proof) == "proved_whole_contiguous_nd_store";
+    // Legacy support classifies whole-root accesses. Exact contiguous bytes
+    // require the stronger dense-view proof and a known transfer contract.
+    bool exact = proved_store;
+    if (!exact && supported &&
+        (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
+      Views();
+      exact = HasExactVectorFootprint(call, operand.value, endpoint.access_kind, pipe, operand.interval,
+                                      /*allow_bf16=*/true);
+    }
+    if (!exact && supported) {
+      exact = HasExactScalarElementwiseFootprint(call, operand, result, endpoint.access_kind, pipe);
+    }
+    const bool descriptor = vector_proof && !write && operand.index != vector_proof->payload_index;
+    const bool full_vector_role =
+        vector_proof &&
+        (write ? vector_proof->whole_result : vector_proof->payload_coverage == PayloadCoverage::Whole);
+    if (!record_access) {
+      RecordDirectional(operand, std::move(endpoint), call, pipe, exact || full_vector_role,
+                        metadata || descriptor);
+      return kNoAccessRecord;
+    }
+
+    const auto tile = As<TileType>(operand.value->GetType());
+    const auto range = GetAccessRange(operand.value, operand.interval);
     const auto allocation_bytes = plan_.intervals[operand.interval].size;
     endpoint.memory_space = plan_.intervals[operand.interval].memory_space;
     endpoint.byte_offset = range.offset;
@@ -1420,25 +1723,18 @@ class AccessCollector : public IRVisitor {
     record.row_pitch_bytes = Views().Get(operand.value).row_bytes;
     record.memref_byte_size = GetDefinedMemRef(tile)->size_;
     if (range.known) record.memref_byte_offset = range.offset;
-    bool proved_store = false;
     if (std::string_view(reason) == "unclassified_access" && call && IsOp(call, "tile.store") &&
         call->args_.size() == 4 && operand.index == 0 && !write) {
       if (const auto partition = As<MakeTuple>(call->args_[3])) {
         record.partition_shape = ShapeEvidence(partition->elements_);
       }
       record.store_proof = store_proof;
-      proved_store = record.store_proof == "proved_whole_contiguous_nd_store";
       if (proved_store) {
         proved_stores_.at(operand.interval).back().record = record_index;
         record.effect = "read";
       }
     }
 
-    // Legacy support classifies whole-root accesses. Exact contiguous bytes
-    // require the stronger dense-view proof and a known transfer contract.
-    const bool exact =
-        proved_store || (supported && HasExactVectorFootprint(call, operand.value, endpoint.access_kind, pipe,
-                                                              operand.interval));
     record.footprint = metadata ? "none" : exact ? "exact" : supported ? "upper_bound" : "unknown";
     if (exact || supported) {
       record.byte_offset = 0;
@@ -1446,9 +1742,6 @@ class AccessCollector : public IRVisitor {
     }
     record.first_write_coverage = !write || metadata ? "not_applicable" : exact ? "proved" : "unknown";
     if (vector_proof) {
-      const bool descriptor = !write && operand.index != vector_proof->payload_index;
-      const bool full =
-          write ? vector_proof->whole_result : vector_proof->payload_coverage == PayloadCoverage::Whole;
       const bool bounded = !write && vector_proof->payload_coverage == PayloadCoverage::Bounded;
       record.operand_role = descriptor ? "shape_descriptor" : write ? "result" : "payload";
       record.effect = descriptor ? "metadata" : write ? "write" : "read";
@@ -1457,17 +1750,19 @@ class AccessCollector : public IRVisitor {
         record.resource = "none";
         record.footprint = "none";
       } else {
-        record.footprint = full ? "exact" : bounded ? "upper_bound" : "unknown";
-        if (full || bounded) {
+        record.footprint = full_vector_role ? "exact" : bounded ? "upper_bound" : "unknown";
+        if (full_vector_role || bounded) {
           record.byte_offset = 0;
           record.byte_size = allocation_bytes;
         }
       }
-      record.first_write_coverage = write ? (full ? "proved" : "unknown") : "not_applicable";
+      record.first_write_coverage = write ? (full_vector_role ? "proved" : "unknown") : "not_applicable";
     }
-    for (const auto& branch : endpoint.branch_path)
+    for (const auto& branch : endpoint.branch_path) {
       record.branches.emplace_back(branch.id, branch.alternative);
+    }
     record.loops = endpoint.loop_stack;
+    RecordDirectional(operand, endpoint, call, pipe, exact || full_vector_role, metadata || descriptor);
     recorder_->operations.push_back({call, result, std::move(endpoint)});
     recorder_->explanation.accesses.push_back(std::move(record));
     return record_index;
@@ -1492,7 +1787,7 @@ class AccessCollector : public IRVisitor {
         const auto interval = FindInterval(var);
         if (!interval) continue;
         touched.insert(*interval);
-        if (recorder_ && recorder_->Includes(*interval)) {
+        if (TracksDirection()) {
           RecordOperand({*interval, var, position, index}, MakeEndpoint(AccessKind::Read, std::nullopt),
                         nullptr, nullptr, submit->span_, submit->op_->name_.c_str(), "opaque_submit",
                         std::nullopt, std::nullopt);
@@ -1506,6 +1801,21 @@ class AccessCollector : public IRVisitor {
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
+    if (TracksDirection() && !buffer_ir_selected_ && IsOp(call, "system.bar_all") && call->args_.empty() &&
+        call->kwargs_.empty()) {
+      // Keep one overflow sentinel so diagnostics can distinguish too many fences.
+      if (!exceeds_directional_control_depth_ && all_pipe_fences_.size() <= kDirectionalAccessLimit) {
+        all_pipe_fences_.push_back(MakeEndpoint(AccessKind::Read, std::nullopt));
+      }
+    } else if (use_directional_policy_ &&
+               (core_affinity::IsPipeBarrier(call) || core_affinity::IsBufferToken(call) ||
+                IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
+                IsOp(call, "system.fence") || IsOp(call, "system.sync_src") ||
+                IsOp(call, "system.sync_dst") || IsOp(call, "system.syncall") ||
+                IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
+                IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block"))) {
+      unmodelled_sync_ = true;
+    }
 
     const std::vector<VarPtr> results = ResolveCallResults(result);
     const bool whole_assemble = IsProvablyWholeAssemble(call, results);
@@ -1539,11 +1849,10 @@ class AccessCollector : public IRVisitor {
     const auto record = [&](const char* reason, std::optional<AccessRoute> route = std::nullopt,
                             std::optional<PipeType> pipe = std::nullopt,
                             const char* store_proof = "not_evaluated") {
-      if (!recorder_) return;
+      if (!TracksDirection()) return;
       for (const auto* operands : {&reads, &writes}) {
         const auto kind = operands == &reads ? AccessKind::Read : AccessKind::Write;
         for (const auto& operand : *operands) {
-          if (!recorder_->Includes(operand.interval)) continue;
           RecordOperand(operand, MakeEndpoint(kind, route), call, result, call->span_,
                         call->op_->name_.c_str(), reason, route, pipe, store_proof);
         }
@@ -1557,7 +1866,7 @@ class AccessCollector : public IRVisitor {
       const bool explicit_store =
           IsOp(call, "tile.store") && call->args_.size() == 4 && !reads.empty() && reads.front().index == 0;
       const bool vector_form = IsOp(call, "tile.col_expand") || IsOp(call, "tile.gather_mask");
-      if (explicit_store || recorder_ || vector_form) {
+      if (explicit_store || TracksDirection() || vector_form) {
         const auto route = ClassifyOperationRoute(call, results);
         const auto pipe = backend_->TryInferPipe(call);
         const char* proof = "not_evaluated";
@@ -1591,7 +1900,7 @@ class AccessCollector : public IRVisitor {
 
     const std::optional<AccessRoute> route = ClassifyOperationRoute(call, results);
     if (!route.has_value()) {
-      if (recorder_) record("unknown_resource", route, backend_->TryInferPipe(call));
+      if (TracksDirection()) record("unknown_resource", route, backend_->TryInferPipe(call));
       Poison(reads, writes);
       return;
     }
@@ -1639,8 +1948,9 @@ class AccessCollector : public IRVisitor {
   const backend::Backend* backend_;
   PairRecorder* recorder_;
   bool buffer_ir_selected_;
+  bool use_directional_policy_;
   StmtPtr body_;
-  std::optional<TransferViewAnalysis> views_;
+  mutable std::optional<TransferViewAnalysis> views_;
   std::unordered_map<const Var*, bool> dense_vec_provenance_;
   mutable std::unordered_map<const Var*, const Var*> gm_roots_;
   std::map<size_t, AccessResource> proved_store_nodes_;
@@ -1648,6 +1958,20 @@ class AccessCollector : public IRVisitor {
   std::map<size_t, AccessResource> operand_role_nodes_;
   std::map<size_t, OperandRoleUpdate> operand_role_updates_;
   std::vector<AllocationAccessSummary> summaries_;
+  std::map<size_t, std::vector<DirectionalAccess>> directional_accesses_;
+  std::map<size_t, CountedLoop> loops_;
+  std::map<size_t, ExprPtr> guards_;
+  std::vector<AccessEndpoint> all_pipe_fences_;
+  std::vector<const Var*> boolean_parameters_;
+  std::unordered_set<const Var*> scalar_parameters_;
+  std::unordered_set<size_t> parameter_intervals_;
+  std::unordered_map<const Var*, size_t> definition_nodes_;
+  bool has_early_exit_ = false;
+  bool exceeds_directional_control_depth_ = false;
+  // Moving one root can alter reuse with other roots in the same function.
+  // In a repeating loop that includes carried hazards beyond this pair.
+  bool has_repeating_loop_ = false;
+  bool unmodelled_sync_ = false;
   OrderIndex order_;
   /// Node a later dependant observes in place of a statement: its own node,
   /// or its exit node when it has a body.
@@ -1864,10 +2188,20 @@ AllocationFrontier BuildOperandRoleFrontier(const AccessCollector& collector, co
 }
 
 struct FrontierModels {
+  struct DirectionalRoles {
+    std::vector<const DirectionalAccess*> stores;
+    std::vector<const DirectionalAccess*> initial_writes;
+  };
+
   std::vector<AllocationFrontier> legacy;
   std::vector<AllocationFrontier> explicit_store;
   std::vector<AllocationFrontier> operand_roles;
+  std::vector<DirectionalRoles> directional;
 };
+
+std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
+    const AccessCollector& collector, const FrontierModels::DirectionalRoles& old,
+    const FrontierModels::DirectionalRoles& next, size_t old_interval, uint64_t old_bytes, bool swap_windows);
 
 // ---------------------------------------------------------------------------
 // Pair promotion
@@ -2040,8 +2374,9 @@ class PairPromoter {
 
     // Each additional proof uses its own augmented order. An inserted
     // resource-chain node cannot remove or reprice an established relation.
-    const auto& [legacy, explicit_store, operand_roles] = models_;
+    const auto& [legacy, explicit_store, operand_roles, directional] = models_;
     const char* origin = nullptr;
+    std::vector<dsa::PairedReuseWindow> windows;
     if (RequiresHandoff(legacy[earlier], legacy[later], false) ||
         RequiresHandoff(legacy[later], legacy[earlier], true)) {
       origin = "legacy";
@@ -2051,11 +2386,17 @@ class PairPromoter {
     } else if (!operand_roles.empty() && OperandRoleLifetimesPermitReuse(plan_, earlier, later) &&
                RequiresOperandRoleHandoff(operand_roles[earlier], operand_roles[later])) {
       origin = "operand_roles";
+    } else if (!directional.empty() && OperandRoleLifetimesPermitReuse(plan_, earlier, later)) {
+      auto bounds = DirectionalPenalty(collector_, directional[earlier], directional[later], earlier,
+                                       plan_.intervals[earlier].size, earlier != pair.first);
+      if (!bounds) return;
+      windows = std::move(*bounds);
+      origin = windows.empty() ? "directional_whole" : "directional_windows";
     } else {
       return;
     }
     if (recording) recorder_->explanation.edge_origin = origin;
-    penalties->push_back({pair.first, pair.second, 1});
+    penalties->push_back({pair.first, pair.second, 1, std::move(windows)});
   }
 
  private:
@@ -2094,6 +2435,14 @@ void VisitIndexedResources(const FrontierModels& models, size_t interval, bool t
       if (!std::exchange(visited[resource], true)) visit(resource);
     }
   }
+  if (!models.directional.empty()) {
+    const auto& role = models.directional[interval];
+    const size_t resource =
+        ResourceIndex(terminal ? AccessResource::OutboundDma : AccessResource::VectorCompute);
+    if (!(terminal ? role.stores : role.initial_writes).empty() && !std::exchange(visited[resource], true)) {
+      visit(resource);
+    }
+  }
 }
 
 /// Output-sensitive enumeration. Allocations are swept in lifetime order and
@@ -2111,7 +2460,9 @@ std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& 
   for (size_t index = 0; index < models.legacy.size(); ++index) {
     if (!models.legacy[index].complete &&
         (models.explicit_store.empty() || !models.explicit_store[index].complete) &&
-        (models.operand_roles.empty() || !models.operand_roles[index].complete)) {
+        (models.operand_roles.empty() || !models.operand_roles[index].complete) &&
+        (models.directional.empty() ||
+         (models.directional[index].stores.empty() && models.directional[index].initial_writes.empty()))) {
       continue;
     }
     active_by_space[plan.intervals[index].memory_space].push_back(index);
@@ -2225,11 +2576,525 @@ const char* DescribeStoreReload(const RecordedOperation& old, const RecordedOper
 
 bool CoversControlPath(const AccessEndpoint& dominating, const AccessEndpoint& guarded) {
   return dominating.loop_stack == guarded.loop_stack &&
-         std::all_of(dominating.branch_path.begin(), dominating.branch_path.end(),
-                     [&](const BranchChoice& branch) {
-                       return std::find(guarded.branch_path.begin(), guarded.branch_path.end(), branch) !=
-                              guarded.branch_path.end();
-                     });
+         std::includes(guarded.branch_path.begin(), guarded.branch_path.end(), dominating.branch_path.begin(),
+                       dominating.branch_path.end());
+}
+
+// Qualify a handoff using concrete choices for a bounded set of Boolean
+// parameters and constant induction values. A forward witness in one
+// unguarded counted-loop body is conditional on entering that body. A reverse
+// witness needs an actual next iteration.
+struct ExecutionChoice {
+  std::vector<std::pair<const Var*, bool>> booleans;
+  const Var* induction = nullptr;
+  std::optional<int64_t> index;
+};
+
+constexpr size_t kGuardExpressionLimit = 24;
+constexpr size_t kBooleanParameterLimit = 4;
+constexpr uint64_t kLoopIterationLimit = 8;
+
+std::optional<int64_t> EvaluateGuard(const ExprPtr& expression, const ExecutionChoice& choice,
+                                     const AccessCollector& collector, size_t& budget) {
+  if (!expression || budget == 0) return std::nullopt;
+  --budget;
+  if (const auto constant = As<ConstInt>(expression)) return constant->value_;
+  if (const auto constant = As<ConstBool>(expression)) return constant->value_;
+  if (const auto var = AsVarLike(expression)) {
+    if (var.get() == choice.induction) return choice.index;
+    for (const auto& [parameter, value] : choice.booleans) {
+      if (var.get() == parameter) return value;
+    }
+    return EvaluateGuard(collector.Definitions().DefinitionOf(var), choice, collector, budget);
+  }
+  if (const auto logical_not = As<Not>(expression)) {
+    const auto value = EvaluateGuard(logical_not->operand_, choice, collector, budget);
+    if (value) return !*value;
+    return std::nullopt;
+  }
+  const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expression);
+  if (!binary) return std::nullopt;
+  const auto lhs = EvaluateGuard(binary->left_, choice, collector, budget);
+  const auto rhs = EvaluateGuard(binary->right_, choice, collector, budget);
+  if (!lhs || !rhs) return std::nullopt;
+  switch (expression->GetKind()) {
+    case ObjectKind::Eq:
+      return *lhs == *rhs;
+    case ObjectKind::Ne:
+      return *lhs != *rhs;
+    case ObjectKind::Lt:
+      return *lhs < *rhs;
+    case ObjectKind::Le:
+      return *lhs <= *rhs;
+    case ObjectKind::Gt:
+      return *lhs > *rhs;
+    case ObjectKind::Ge:
+      return *lhs >= *rhs;
+    case ObjectKind::And:
+      return *lhs && *rhs;
+    case ObjectKind::Or:
+      return *lhs || *rhs;
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<bool> Executes(const AccessEndpoint& access, const ExecutionChoice& choice,
+                             const AccessCollector& collector) {
+  bool unknown = false;
+  for (const auto& branch : access.branch_path) {
+    size_t budget = kGuardExpressionLimit;
+    const auto value = EvaluateGuard(collector.Guards().at(branch.id), choice, collector, budget);
+    if (!value) {
+      unknown = true;
+    } else if (static_cast<bool>(*value) == branch.alternative) {
+      return false;
+    }
+  }
+  if (unknown) return std::nullopt;
+  return true;
+}
+
+/// Follow expressions for index, scalar and predicate dependencies. Treat
+/// call results as versioned values, including the initial and yielded
+/// versions of IterArgs. Reaching a definition does not prove pipe completion.
+bool UsesValue(const ExprPtr& expression, const Var* source, const AccessCollector& collector,
+               const CountedLoop* carried, size_t& budget) {
+  if (!expression || budget == 0) return false;
+  --budget;
+  if (const auto ref = AsVarLike(expression); ref && ref.get() == source) return true;
+  if (const auto arg = As<IterArg>(expression)) {
+    // Same-iteration SSA flow through the incoming carry depends on the
+    // iteration number. Its initializer can only identify the first iteration.
+    if (!carried) return false;
+    if (!carried->statement) return false;
+    const auto& args = carried->statement->iter_args_;
+    const auto it = std::find(args.begin(), args.end(), arg);
+    if (it == args.end()) return false;
+    const size_t index = static_cast<size_t>(it - args.begin());
+    const auto& yielded = carried->statement->body_->yield_values_;
+    return index < yielded.size() && UsesValue(yielded[index], source, collector, nullptr, budget);
+  }
+  if (const auto ref = AsVarLike(expression)) {
+    return UsesValue(collector.Definitions().DefinitionOf(ref), source, collector, carried, budget);
+  }
+  if (const auto call = As<Call>(expression)) {
+    // Only byte-order-preserving identity views can preserve the direct
+    // provenance of a local payload. An arbitrary call is a different result.
+    if (!call->args_.empty() &&
+        (IsOp(call, "tile.reshape") || IsOp(call, "tile.slice") || IsOp(call, "tile.reinterpret_view") ||
+         IsOp(call, "tile.set_validshape") || IsOp(call, "tensor.view") || IsOp(call, "tensor.reshape"))) {
+      return UsesValue(call->args_[0], source, collector, carried, budget);
+    }
+    return false;
+  }
+  // Scalar expressions and index tuples can contain nontrivial chains of
+  // arithmetic definitions. Walk their immediate operands, preserving the
+  // same work budget across fan-out.
+  if (const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expression)) {
+    return UsesValue(binary->left_, source, collector, carried, budget) ||
+           UsesValue(binary->right_, source, collector, carried, budget);
+  }
+  if (const auto unary = std::dynamic_pointer_cast<const UnaryExpr>(expression)) {
+    return UsesValue(unary->operand_, source, collector, carried, budget);
+  }
+  if (const auto tuple = As<MakeTuple>(expression)) {
+    for (const auto& item : tuple->elements_) {
+      if (budget == 0) break;
+      if (UsesValue(item, source, collector, carried, budget)) return true;
+    }
+  }
+  return false;
+}
+
+const char* DirectionalValueDependency(const AccessEndpoint& old, const AccessEndpoint& next,
+                                       const AccessCollector& collector, const CountedLoop* carried) {
+  const auto [old_call, result] = GetStatementCall(old.statement);
+  const auto [next_call, next_result] = GetStatementCall(next.statement);
+  if (!old_call || !result || !next_call) return "unknown_value_dependency";
+  if (!carried) {
+    const auto* raw = DescribeStoreReload({old_call, result, old}, {next_call, next_result, next});
+    if (std::string_view(raw) == "proved_same_gm_raw" ||
+        std::string_view(raw) == "proved_ssa_unknown_gm_window") {
+      return raw;
+    }
+  }
+  if (IsOp(next_call, "tile.load") && next_call->args_.size() >= 2) {
+    size_t budget = kGuardExpressionLimit;
+    if (UsesValue(next_call->args_[1], result.get(), collector, carried, budget)) return "proved_index_ssa";
+    budget = kGuardExpressionLimit;
+    if (UsesValue(next_call->args_[0], result.get(), collector, carried, budget)) {
+      return carried ? "proved_yielded_ssa_unknown_gm_window" : "proved_view_ssa_unknown_gm_window";
+    }
+  }
+  for (const auto& branch : next.branch_path) {
+    size_t budget = kGuardExpressionLimit;
+    if (UsesValue(collector.Guards().at(branch.id), result.get(), collector, carried, budget)) {
+      return "proved_predicate_ssa";
+    }
+  }
+  return "unknown_value_dependency";
+}
+
+const char* CoversCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                             const AccessCollector& collector, const ExecutionChoice& before,
+                             const ExecutionChoice& after, bool carried) {
+  if (old.pipe && old.pipe == next.pipe) return "proved_same_pipe";
+  const auto& fences = collector.AllPipeFences();
+  if (fences.size() > kDirectionalAccessLimit) return nullptr;
+  for (const auto& fence : fences) {
+    if (fence.loop_stack != old.endpoint.loop_stack) continue;
+    const bool follows_old = old.endpoint.node < fence.node;
+    const bool precedes_next = fence.node < next.endpoint.node;
+    if ((!carried && follows_old && precedes_next && Executes(fence, before, collector) == true) ||
+        (carried && ((follows_old && Executes(fence, before, collector) == true) ||
+                     (precedes_next && Executes(fence, after, collector) == true)))) {
+      return "proved_all_pipe_fence";
+    }
+  }
+  return nullptr;
+}
+
+bool ConsumesLocalWrite(const DirectionalAccess& old, const DirectionalAccess& next,
+                        const AccessCollector& collector) {
+  if (old.endpoint.access_kind != AccessKind::Write || next.endpoint.access_kind != AccessKind::Read) {
+    return false;
+  }
+  const auto [old_call, result] = GetStatementCall(old.endpoint.statement);
+  const auto next_call = GetStatementCall(next.endpoint.statement).first;
+  if (!old_call || !result || !next_call || next_call->args_.empty()) return false;
+  // The current exact read contracts use the first operand, or the second
+  // operand for col_expand. That SSA payload establishes a read-after-write.
+  const size_t payload = IsOp(next_call, "tile.col_expand") ? 1 : 0;
+  if (payload >= next_call->args_.size()) return false;
+  size_t budget = kGuardExpressionLimit;
+  return UsesValue(next_call->args_[payload], result.get(), collector, nullptr, budget);
+}
+
+std::vector<ByteSpan> SubtractBytes(const std::vector<ByteSpan>& ranges, ByteSpan covered) {
+  std::vector<ByteSpan> uncovered;
+  for (const auto& span : ranges) {
+    if (!span.Overlaps(covered)) {
+      uncovered.push_back(span);
+    } else {
+      if (span.begin < covered.begin) uncovered.push_back({span.begin, covered.begin});
+      if (covered.end < span.end) uncovered.push_back({covered.end, span.end});
+    }
+  }
+  return uncovered;
+}
+
+std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
+                                     const std::vector<DirectionalAccess>& accesses,
+                                     const ExecutionChoice& choice, const AccessCollector& collector,
+                                     bool initial, const char** reason) {
+  if (!anchor.bytes || (initial && !anchor.pure_write)) {
+    *reason = initial ? "unknown_first_write_coverage" : "unknown_last_access_coverage";
+    return {};
+  }
+  std::vector<ByteSpan> remaining{*anchor.bytes};
+  bool concurrent_later_access = false;
+  for (const auto& other : accesses) {
+    if (&other == &anchor || (!initial && other.initial_only) ||
+        (other.bytes && !anchor.bytes->Overlaps(*other.bytes))) {
+      continue;
+    }
+    if (initial ? other.endpoint.node > anchor.endpoint.node : other.endpoint.node <= anchor.endpoint.node) {
+      continue;
+    }
+    if (!ControlPathsCompatible(anchor.endpoint, other.endpoint, std::nullopt)) continue;
+    if (other.endpoint.loop_stack != anchor.endpoint.loop_stack) {
+      *reason = "unknown_other_iteration_access";
+      return {};
+    }
+    const auto active = Executes(other.endpoint, choice, collector);
+    if (active == false) continue;
+    if (!other.bytes || !active) {
+      *reason = initial ? "unknown_prior_access" : "unknown_later_access";
+      return {};
+    }
+    if (!initial && !CoversCompletion(anchor, other, collector, choice, choice, false) &&
+        !ConsumesLocalWrite(anchor, other, collector)) {
+      concurrent_later_access = true;
+      continue;
+    }
+    // Subtract only bytes covered by the other access on this execution.
+    // Endpoints come from at most 32 accesses, with no per-byte work.
+    remaining = SubtractBytes(remaining, *other.bytes);
+    if (remaining.empty()) {
+      *reason = initial ? "prior_access_touches_bytes" : "later_completion_covers_bytes";
+      return {};
+    }
+  }
+  *reason = initial                   ? "proved_first_definition"
+            : concurrent_later_access ? "possibly_outstanding_terminal"
+                                      : "proved_last_access";
+  return remaining;
+}
+
+struct HandoffScenario {
+  ExecutionChoice before;
+  ExecutionChoice after;
+};
+
+std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, const DirectionalAccess& next,
+                                              bool carried, const AccessCollector& collector,
+                                              const CountedLoop** crossed, const char** reason,
+                                              bool include_bypass = false) {
+  *reason = "unknown_loop_scope";
+  const auto& loops = old.endpoint.loop_stack;
+  if (loops != next.endpoint.loop_stack || (carried && loops.size() != 1)) return {};
+  if (collector.HasEarlyExit()) {
+    *reason = "unknown_early_exit";
+    return {};
+  }
+  if (!carried && !ControlPathsCompatible(old.endpoint, next.endpoint, std::nullopt)) {
+    *reason = "mutually_exclusive";
+    return {};
+  }
+  for (const auto id : loops) {
+    const auto& loop = collector.Loops().at(id);
+    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential) return {};
+    if (loop.trip_count == 0) {
+      *reason = "zero_trip";
+      return {};
+    }
+  }
+  const CountedLoop* loop = loops.size() == 1 ? &collector.Loops().at(loops.front()) : nullptr;
+  const auto count = loop ? loop->trip_count : std::nullopt;
+  if (carried) {
+    *crossed = loop;
+    if (!count) {
+      *reason = "unknown_trip_count";
+      return {};
+    }
+    if (*count < 2) {
+      *reason = "single_trip";
+      return {};
+    }
+  }
+  std::vector<std::pair<std::optional<int64_t>, std::optional<int64_t>>> iterations;
+  if (loop && count && *count <= kLoopIterationLimit) {
+    const auto step = ConstantValue(loop->statement->step_);
+    const auto start = ConstantValue(loop->statement->start_);
+    if (!step || !start) return {};
+    int64_t current = *start;
+    for (uint64_t iteration = 0; iteration < *count; ++iteration) {
+      if (!carried) iterations.emplace_back(current, current);
+      if (iteration + 1 == *count) break;
+      // A successor still below the signed loop stop is representable.
+      const int64_t following = current + *step;
+      if (carried) iterations.emplace_back(current, following);
+      current = following;
+    }
+  } else {
+    // Without enumerated IV values, an independent or unconditional guard
+    // can still witness a handoff if the loop executes. An IV-dependent guard
+    // remains unknown. The reverse case above requires two actual trips.
+    iterations.emplace_back(std::nullopt, std::nullopt);
+  }
+
+  const auto& parameters = collector.BooleanParameters();
+  if (parameters.size() > kBooleanParameterLimit) {
+    *reason = "guard_analysis_limit";
+    return {};
+  }
+  std::vector<HandoffScenario> scenarios;
+  bool unknown_guard = false;
+  const auto* induction = loop ? loop->statement->loop_var_.get() : nullptr;
+  for (const auto& [before, after] : iterations) {
+    for (size_t assignment = 0; assignment < (size_t{1} << parameters.size()); ++assignment) {
+      HandoffScenario scenario{{{}, induction, before}, {{}, induction, after}};
+      for (size_t i = 0; i < parameters.size(); ++i) {
+        scenario.before.booleans.emplace_back(parameters[i], (assignment & (size_t{1} << i)) != 0);
+      }
+      scenario.after.booleans = scenario.before.booleans;
+      if (include_bypass) {
+        scenarios.push_back(std::move(scenario));
+        continue;
+      }
+      const auto old_executes = Executes(old.endpoint, scenario.before, collector);
+      const auto new_executes = Executes(next.endpoint, scenario.after, collector);
+      if (old_executes == false || new_executes == false) continue;
+      if (!old_executes || !new_executes) {
+        unknown_guard = true;
+      } else {
+        scenarios.push_back(std::move(scenario));
+      }
+    }
+  }
+  if (scenarios.empty()) {
+    *reason = unknown_guard ? "unknown_predicate" : "incompatible_predicates";
+  } else {
+    *reason = carried                    ? "proved_next_iteration"
+              : !loops.empty() && !count ? "same_iteration_if_entered"
+                                         : "proved_same_iteration";
+  }
+  return scenarios;
+}
+
+const char* CheckFirstDefinitions(std::vector<ByteSpan> undefined,
+                                  const std::vector<DirectionalAccess>& accesses,
+                                  const AccessEndpoint& context, const ExecutionChoice& choice,
+                                  const AccessCollector& collector) {
+  for (const auto& access : accesses) {
+    if (undefined.empty()) return nullptr;
+    if (access.bytes && std::none_of(undefined.begin(), undefined.end(),
+                                     [&](ByteSpan span) { return span.Overlaps(*access.bytes); })) {
+      continue;
+    }
+    if (access.endpoint.loop_stack != context.loop_stack) return "unknown_other_iteration_access";
+    const auto active = Executes(access.endpoint, choice, collector);
+    if (active == false) continue;
+    if (!active || !access.bytes) return "unknown_first_use_on_incoming_path";
+    if (!access.pure_write) return "read_before_first_write";
+    undefined = SubtractBytes(undefined, *access.bytes);
+  }
+  // An execution that never touches these bytes need not initialize them.
+  return nullptr;
+}
+
+std::vector<ByteSpan> UniversallyFirstBytes(const DirectionalAccess& next,
+                                            const std::vector<DirectionalAccess>& accesses,
+                                            const AccessCollector& collector, const char** reason) {
+  const CountedLoop* unused = nullptr;
+  // Use only the writer's guard. An old access's guard must not hide an
+  // incoming path on which the write is preceded by a read or another write.
+  const auto scenarios = HandoffScenarios(next, next, false, collector, &unused, reason, true);
+  if (scenarios.empty() || !next.bytes) return {};
+  std::vector<ByteSpan> common{*next.bytes};
+  for (const auto& scenario : scenarios) {
+    const auto active = Executes(next.endpoint, scenario.after, collector);
+    if (active == false) continue;
+    if (!active) {
+      *reason = "unknown_initial_predicate";
+      return {};
+    }
+    const auto first = QualifiedBytes(next, accesses, scenario.after, collector, true, reason);
+    std::vector<ByteSpan> intersection;
+    for (const auto& a : common) {
+      for (const auto& b : first) {
+        if (a.Overlaps(b)) intersection.push_back({std::max(a.begin, b.begin), std::min(a.end, b.end)});
+      }
+    }
+    if (intersection.empty()) return {};
+    common = std::move(intersection);
+  }
+  for (const auto& scenario : scenarios) {
+    if (const char* blocker =
+            CheckFirstDefinitions(common, accesses, next.endpoint, scenario.after, collector)) {
+      *reason = blocker;
+      return {};
+    }
+  }
+  *reason = "proved_first_definition";
+  return common;
+}
+
+bool IsExternalRoot(const AllocationPlan& plan, size_t interval, const AccessCollector& collector) {
+  if (collector.IsParameterInterval(interval)) return true;
+  const auto value = plan.intervals[interval].variable;
+  if (!collector.Definitions().DefinitionOf(value)) return true;
+  const auto base = GetDefinedMemRef(As<TileType>(value->GetType()))->base_.get();
+  return plan.declared_allocation_sizes.count(base) != 0;
+}
+
+FrontierModels::DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interval,
+                                                       const AccessCollector& collector) {
+  FrontierModels::DirectionalRoles roles;
+  const auto& accesses = collector.DirectionalAccesses(interval);
+  if (accesses.empty() || accesses.size() > kDirectionalAccessLimit ||
+      IsExternalRoot(plan, interval, collector)) {
+    return roles;
+  }
+  const ByteSpan whole{0, plan.intervals[interval].size};
+  const bool old_is_complete = std::all_of(accesses.begin(), accesses.end(), [](const auto& access) {
+    return access.bytes.has_value() && access.pipe.has_value();
+  });
+  for (const auto& access : accesses) {
+    if (!access.bytes || !whole.Contains(*access.bytes)) continue;
+    const auto call = GetStatementCall(access.endpoint.statement).first;
+    if (old_is_complete && access.pipe == PipeType::MTE3 && access.endpoint.access_kind == AccessKind::Read &&
+        IsOp(call, "tile.store")) {
+      roles.stores.push_back(&access);
+    }
+    if (access.pure_write && access.pipe == PipeType::V &&
+        (IsOp(call, "tile.full") || IsOp(call, "tile.muls"))) {
+      const char* reason = nullptr;
+      const auto initial = UniversallyFirstBytes(access, accesses, collector, &reason);
+      if (initial.size() == 1 && initial.front().Contains(whole)) roles.initial_writes.push_back(&access);
+    }
+  }
+  return roles;
+}
+
+bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
+                        const HandoffScenario& scenario, bool carried, const AccessCollector& collector) {
+  for (const auto& fence : collector.AllPipeFences()) {
+    const bool follows_old = old.endpoint.node < fence.node;
+    const bool precedes_next = fence.node < next.endpoint.node;
+    if (carried ? !follows_old && !precedes_next : !follows_old || !precedes_next) continue;
+    // An intervening barrier in a different loop may also complete the old
+    // local access. Nested-loop fencing needs a separate execution model.
+    if (fence.loop_stack != old.endpoint.loop_stack) return true;
+    if ((follows_old && !Executes(fence, scenario.before, collector)) ||
+        (precedes_next && !Executes(fence, scenario.after, collector))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
+    const AccessCollector& collector, const FrontierModels::DirectionalRoles& old,
+    const FrontierModels::DirectionalRoles& next, size_t old_interval, uint64_t old_bytes,
+    bool swap_windows) {
+  // A fill has no GM, index or value dependency on the store. A multiply
+  // needs both its operands from before the store for the same guarantee.
+  constexpr size_t kEndpointPairLimit = 16;
+  if (old.stores.size() * next.initial_writes.size() > kEndpointPairLimit) return std::nullopt;
+  std::set<std::array<uint64_t, 4>> window_keys;
+  bool exceeded = false;
+  const auto& accesses = collector.DirectionalAccesses(old_interval);
+  for (const auto* store : old.stores) {
+    for (const auto* write : next.initial_writes) {
+      if (!write->bytes || store->endpoint.node >= write->endpoint.node) continue;
+      const ByteSpan new_span = *write->bytes;
+      const auto writer = GetStatementCall(write->endpoint.statement).first;
+      if (IsOp(writer, "tile.muls") &&
+          !collector.OperandsPredateStore(writer, store->endpoint, write->endpoint)) {
+        continue;
+      }
+      const CountedLoop* crossed = nullptr;
+      const char* reason = nullptr;
+      for (const auto& scenario : HandoffScenarios(*store, *write, false, collector, &crossed, &reason)) {
+        if (CoversCompletion(*store, *write, collector, scenario.before, scenario.after, false) ||
+            HasUnresolvedFence(*store, *write, scenario, false, collector)) {
+          continue;
+        }
+        const auto terminal = QualifiedBytes(*store, accesses, scenario.before, collector, false, &reason);
+        if (terminal.size() != 1) continue;
+        const auto& old_span = terminal.front();
+        if (old_span.Contains({0, old_bytes})) return std::vector<dsa::PairedReuseWindow>{};
+
+        // The allocation pair is the unit of cost. Equivalent paths and
+        // aliased views provide alternative windows for that same charge.
+        const auto first = swap_windows ? new_span : old_span;
+        const auto second = swap_windows ? old_span : new_span;
+        if (!exceeded) {
+          window_keys.insert({first.begin, first.end, second.begin, second.end});
+          exceeded = window_keys.size() > kDirectionalAccessLimit;
+        }
+      }
+    }
+  }
+  if (exceeded || window_keys.empty()) return std::nullopt;
+  std::vector<dsa::PairedReuseWindow> windows;
+  windows.reserve(window_keys.size());
+  for (const auto& key : window_keys) {
+    windows.push_back({{key[0], key[1]}, {key[2], key[3]}});
+  }
+  return windows;
 }
 
 ReuseHandoffWitness DescribeWitness(const PairRecorder& recorder, const OrderIndex& order,
@@ -2264,6 +3129,110 @@ ReuseHandoffWitness DescribeWitness(const PairRecorder& recorder, const OrderInd
   witness.completion =
       !loop_carried && !CoversControlPath(next, old) ? "unknown_bypass_path" : "unknown_async_release";
   return witness;
+}
+
+ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t new_interval, bool carried,
+                                                  const AllocationPlan& plan,
+                                                  const AccessCollector& collector,
+                                                  const PairRecorder& recorder) {
+  ReuseDirectionExplanation result{old_interval, new_interval, carried, "no_exact_handoff", {}};
+  if (collector.ExceedsDirectionalControlDepth()) {
+    result.reason = "control_depth_limit";
+    return result;
+  }
+  const auto& old_accesses = collector.DirectionalAccesses(old_interval);
+  const auto& new_accesses = collector.DirectionalAccesses(new_interval);
+  if (old_accesses.size() > kDirectionalAccessLimit || new_accesses.size() > kDirectionalAccessLimit) {
+    result.reason = "access_analysis_limit";
+    return result;
+  }
+  if (old_accesses.empty() || new_accesses.empty()) return result;
+  if (IsExternalRoot(plan, old_interval, collector) || IsExternalRoot(plan, new_interval, collector)) {
+    result.reason = "external_or_declared_root";
+    return result;
+  }
+  constexpr size_t kWitnessLimit = 256;
+  for (const auto& old : old_accesses) {
+    if (!old.bytes || old.initial_only) continue;
+    for (const auto& next : new_accesses) {
+      if (!next.bytes || !next.pure_write || old.endpoint.node == next.endpoint.node ||
+          (old.endpoint.node > next.endpoint.node) != carried) {
+        continue;
+      }
+      const CountedLoop* crossed = nullptr;
+      const char* execution = nullptr;
+      const auto scenarios = HandoffScenarios(old, next, carried, collector, &crossed, &execution);
+      const auto crossed_id = crossed ? std::optional<size_t>(old.endpoint.loop_stack.back()) : std::nullopt;
+      auto witness = DescribeWitness(recorder, collector.Order(), old.endpoint, next.endpoint, carried,
+                                     "unqualified", crossed_id);
+      witness.execution_path = execution;
+      witness.value_dependency = DirectionalValueDependency(old.endpoint, next.endpoint, collector, crossed);
+      const auto writer = GetStatementCall(next.endpoint.statement).first;
+      if (const char* blocker = collector.DirectionalPolicyBlocker()) {
+        witness.directional_policy = blocker;
+      } else if (IsOp(writer, "tile.muls") &&
+                 !collector.OperandsPredateStore(writer, old.endpoint, next.endpoint)) {
+        witness.directional_policy = "unproved_pre_store_operand_version";
+      }
+      witness.completion = "not_evaluated";
+      witness.local_intersection =
+          old.bytes->Overlaps(*next.bytes) ? "proved_at_equal_bases" : "disjoint_at_equal_bases";
+      witness.old_byte_offset = old.bytes->begin;
+      witness.old_byte_size = old.bytes->end - old.bytes->begin;
+      witness.new_byte_offset = next.bytes->begin;
+      witness.new_byte_size = next.bytes->end - next.bytes->begin;
+      if (scenarios.empty()) witness.reason = execution;
+      const char* first_definition = "not_evaluated";
+      const auto initial = scenarios.empty()
+                               ? std::vector<ByteSpan>{}
+                               : UniversallyFirstBytes(next, new_accesses, collector, &first_definition);
+      for (const auto& scenario : scenarios) {
+        const char* last_access = nullptr;
+        const auto terminal =
+            QualifiedBytes(old, old_accesses, scenario.before, collector, false, &last_access);
+        witness.last_access = last_access;
+        witness.first_definition = first_definition;
+        if (terminal.empty() || initial.empty()) {
+          witness.reason = terminal.empty() ? last_access : first_definition;
+          continue;
+        }
+        if (const char* completion =
+                CoversCompletion(old, next, collector, scenario.before, scenario.after, carried)) {
+          witness.completion = completion;
+          witness.reason = "ordered_completion";
+          continue;
+        }
+        witness.completion = "unknown_async_release";
+        if (!collector.DirectionalPolicyBlocker() &&
+            HasUnresolvedFence(old, next, scenario, carried, collector)) {
+          witness.directional_policy = "unresolved_fence";
+        }
+        if (terminal.size() != 1 || initial.size() != 1) {
+          witness.reason = "multiple_exact_segments";
+          continue;
+        }
+        witness.old_byte_offset = terminal.front().begin;
+        witness.old_byte_size = terminal.front().end - terminal.front().begin;
+        witness.new_byte_offset = initial.front().begin;
+        witness.new_byte_size = initial.front().end - initial.front().begin;
+        witness.local_intersection =
+            terminal.front().Overlaps(initial.front()) ? "proved_at_equal_bases" : "disjoint_at_equal_bases";
+        witness.reason = "candidate";
+        result.reason = "candidate";
+        break;
+      }
+      if (result.witnesses.size() == kWitnessLimit) {
+        result.witnesses_truncated = true;
+        if (witness.reason == "candidate") {
+          result.witnesses.back() = std::move(witness);
+          return result;
+        }
+      } else {
+        result.witnesses.push_back(std::move(witness));
+      }
+    }
+  }
+  return result;
 }
 
 void RecordGmDependencies(PairRecorder& recorder, const OrderIndex& order) {
@@ -2387,6 +3356,9 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
                          recorder, order, collector, rule)};
   };
   explanation.legacy_directions = describe(models.legacy, collector.Order(), HandoffRule::Legacy);
+  explanation.directional_proofs = {
+      ExplainDirectionalProof(ordered.first, ordered.second, false, plan, collector, recorder),
+      ExplainDirectionalProof(ordered.second, ordered.first, true, plan, collector, recorder)};
   explanation.explicit_store_directions =
       extended_order ? describe(models.explicit_store, *extended_order, HandoffRule::ExplicitStore)
                      : describe(models.legacy, collector.Order(), HandoffRule::ExplicitStore);
@@ -2418,7 +3390,8 @@ std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const All
   TupleResultCollector tuple_result_collector;
   tuple_result_collector.VisitStmt(func->body_);
   AccessCollector collector(allocation_plan, std::move(interval_by_base), tuple_result_collector.Elements(),
-                            &backend, recorder, func->GetAttr<bool>(kAttrBufferIrSelected, false));
+                            &backend, recorder, func->GetAttr<bool>(kAttrBufferIrSelected, false),
+                            func->params_);
   collector.Collect(func->body_);
 
   FrontierModels models;
@@ -2443,6 +3416,12 @@ std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const All
     for (size_t index = 0; index < interval_count; ++index) {
       models.operand_roles.push_back(
           BuildOperandRoleFrontier(collector, *operand_role_order, allocation_plan, index));
+    }
+  }
+  if (!collector.DirectionalPolicyBlocker()) {
+    models.directional.reserve(interval_count);
+    for (size_t index = 0; index < interval_count; ++index) {
+      models.directional.push_back(BuildDirectionalRoles(allocation_plan, index, collector));
     }
   }
 

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -360,6 +361,94 @@ void TestIndependentValidationRejectsCorruption() {
           "independent validation must reject misalignment");
 }
 
+void TestPairedWindowsFollowTheirBuffers() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 64, {}}};
+  problem.buffers = {{3, 32, 4, 0, {2, 4}}, {9, 32, 4, 0, {0, 2}}};
+  problem.reuse_penalties = {{9, 3, 1, {{{0, 4}, {16, 20}}}}};
+  // Brute force every feasible pair of aligned placements, independently
+  // translating both stored windows. The roots overlap at all three sample
+  // placements (0,0), (16,0), (20,0), but only the middle one is charged.
+  for (uint64_t old_base = 0; old_base <= 32; old_base += 4) {
+    for (uint64_t next_base = 0; next_base <= 32; next_base += 4) {
+      const uint64_t wanted = old_base < next_base + 20 && next_base + 16 < old_base + 4;
+      const dsa::DsaSolution solution{{{9, old_base}, {3, next_base}}};
+      Require(dsa::EvaluateObjective(problem, solution).reuse_cost == wanted,
+              "window geometry must agree with independent translation");
+    }
+  }
+}
+
+void TestAlignedWindowBoundaryCanAvoidCostInsideAnotherBuffer() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 40, {{0, 8}}}};
+  problem.buffers = {{11, 32, 4, 0, {0, 1}}, {3, 16, 4, 0, {1, 2}}};
+  problem.reuse_penalties = {{11, 3, 1, {{{0, 7}, {0, 4}}}}};
+  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
+  const auto& solution = RequireSolution(result, "paired windows fit next to the reserved address range");
+  Require(dsa::ValidateSolution(problem, solution).empty(), "placement must respect the reservation");
+  Require(OffsetOf(solution, 11) == 8 && OffsetOf(solution, 3) == 16 && result.objective.reuse_cost == 0,
+          "solver must align the window exit at 15 rather than use the full root end at 40");
+  Require(result.objective.total_peak == 40 && result.objective.max_peak == 40,
+          "cost avoidance inside the larger allocation must preserve its peak");
+}
+
+void TestWindowAlternativesChargeOnceAndAvoidCounterOverflow() {
+  const uint64_t max = std::numeric_limits<uint64_t>::max();
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 40, {{0, 8}}}};
+  problem.buffers = {{11, 32, 4, 0, {0, 1}}, {3, 16, 4, 0, {1, 2}}};
+  problem.reuse_penalties = {{11, 3, max, {{{0, 4}, {0, 4}}, {{0, 4}, {0, 4}}, {{16, 20}, {0, 4}}}}};
+  Require(dsa::ValidateProblem(problem).empty(), "one group may have the maximum representable weight");
+  for (uint64_t position = 8; position <= 24; position += 4) {
+    const dsa::DsaSolution sample{{{11, 8}, {3, position}}};
+    Require(
+        dsa::EvaluateObjective(problem, sample).reuse_cost == ((position == 8 || position == 24) ? max : 0),
+        "a repeated view activates one charge and disjoint activation domains have a zero-cost gap");
+  }
+  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(result.objective.reuse_cost == 0 &&
+              OffsetOf(RequireSolution(result, "maximum-weight group must preserve feasible placements"),
+                       3) == 12,
+          "scanning two domains of one large group must not overflow");
+}
+
+void TestWindowValidationAndRelaxationPreserveGeometry() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 64, {}}};
+  problem.buffers = {{0, 32, 4, 0, {0, 1}}, {1, 32, 4, 0, {1, 2}}, {2, 32, 4, 0, {2, 3}}};
+  problem.separations = {{0, 1}, {1, 2}};
+  problem.reuse_penalties = {{1, 0, 4, {{{16, 20}, {0, 4}}}}, {0, 1, 2}};
+  const auto relaxed = dsa::RelaxSeparationsToPenalties(problem, {{1, 2}, {1, 0}, {0, 1}}, 1);
+  Require(relaxed.separations.empty() && relaxed.reuse_penalties.size() == 3 &&
+              dsa::ValidateProblem(relaxed).empty(),
+          "relaxing the same pair and an unrelated pair preserves the window group and combines only whole "
+          "records");
+  Require(dsa::EvaluateObjective(relaxed, {{{0, 0}, {1, 0}, {2, 0}}}).reuse_cost == 4,
+          "both pipeline penalties and the original whole record activate without window overlap");
+  Require(dsa::EvaluateObjective(relaxed, {{{0, 16}, {1, 0}, {2, 0}}}).reuse_cost == 8,
+          "shifting one root additionally activates its preserved, independently oriented window group");
+
+  problem.reuse_penalties.front().windows.front().first = {1, 33};
+  Require(!dsa::ValidateProblem(problem).empty(), "a window cannot extend beyond its allocation");
+  problem.reuse_penalties.front().windows.front().first = {4, 4};
+  Require(!dsa::ValidateProblem(problem).empty(), "an empty half-open window is invalid");
+}
+
+void TestWindowTranslationAtMaximumAddress() {
+  const auto max = std::numeric_limits<uint64_t>::max();
+  dsa::DsaProblem problem;
+  problem.pools = {{0, max, {{0, max - 63}}}};
+  problem.buffers = {{0, 63, 1, 0, {0, 1}}, {1, 32, 16, 0, {1, 2}}};
+  problem.reuse_penalties = {{0, 1, 1, {{{0, 63}, {0, 1}}}}};
+  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
+  const auto& solution = RequireSolution(result, "the aligned candidate past UINT64_MAX is discarded");
+  Require(OffsetOf(solution, 0) == max - 63 && OffsetOf(solution, 1) == max - 63,
+          "the shared near-maximum base still fits");
+  Require(result.objective.reuse_cost == 1 && result.objective.max_peak == max,
+          "a valid translated endpoint at UINT64_MAX must not be lost to overflow");
+}
+
 }  // namespace
 
 int main() {
@@ -379,6 +468,11 @@ int main() {
     TestRelaxedPairCanRemainInactive();
     TestPipelineRelaxationIgnoresLifetimeConflict();
     TestIndependentValidationRejectsCorruption();
+    TestPairedWindowsFollowTheirBuffers();
+    TestAlignedWindowBoundaryCanAvoidCostInsideAnotherBuffer();
+    TestWindowAlternativesChargeOnceAndAvoidCounterOverflow();
+    TestWindowValidationAndRelaxationPreserveGeometry();
+    TestWindowTranslationAtMaximumAddress();
   } catch (const std::exception& error) {
     std::cerr << "DSA-RP solver test failed: " << error.what() << '\n';
     return 1;

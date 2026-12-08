@@ -32,10 +32,11 @@ namespace {
 
 // The explicit DSA-RP input can contain Theta(B^2) lifetime conflicts and
 // penalty relations for B buffers. BuildSearchSpace materializes that graph in
-// O(B^2 + E) time. The fixed number of canonical placement orders processes
-// O(B) candidate boundaries for each buffer. Hard/geometric feasibility can
-// scan O(B) neighbors per candidate, giving O(B^3) worst-case constructive
-// time and O(B^2) space. This documented exception belongs to the default
+// O(B^2 + E) time. A canonical placement order considers O(B) ordinary
+// boundaries per buffer plus a constant number per incident paired window.
+// Hard/geometric feasibility can scan O(B) neighbors per candidate.
+// See the solver header for the bound including grouped window sorting.
+// This documented exception belongs to the default
 // DSA-RP planner and is bounded to one InCore function. The feasibility-only
 // exact fallback can otherwise be exponential, so it has an explicit fixed
 // candidate budget; there is no implicit unbounded search over IR nodes.
@@ -50,18 +51,36 @@ struct SearchNode {
   Interval lifetime;
 };
 
+struct SoftNeighbor {
+  size_t other;
+  uint64_t weight;
+  const std::vector<PairedReuseWindow>* windows = nullptr;
+  bool current_is_first = false;
+};
+
+struct PairWeights {
+  uint64_t total = 0;
+  uint64_t whole = 0;
+};
+
 struct SearchSpace {
   std::vector<SearchNode> nodes;
   std::unordered_map<BufferId, size_t> node_by_buffer;
   std::vector<std::set<size_t>> hard_neighbors;
   std::vector<std::set<size_t>> same_base_or_disjoint_neighbors;
-  std::map<NodePair, uint64_t> soft_weights;
-  std::vector<std::vector<std::pair<size_t, uint64_t>>> soft_neighbors;
+  std::map<NodePair, PairWeights> soft_weights;
+  std::vector<std::vector<SoftNeighbor>> soft_neighbors;
 };
 
 struct WeightedBoundary {
   uint64_t position = 0;
   uint64_t weight = 0;
+};
+
+struct SoftBoundaries {
+  std::vector<WeightedBoundary> starts;
+  std::vector<WeightedBoundary> ends;
+  std::vector<uint64_t> candidate_breakpoints;
 };
 
 [[nodiscard]] bool AddOverflows(uint64_t first, uint64_t second) noexcept {
@@ -88,6 +107,25 @@ struct WeightedBoundary {
     return false;
   }
   return first_offset < second_offset + second_size && second_offset < first_offset + first_size;
+}
+
+[[nodiscard]] bool ValidWindow(AddressRange window, uint64_t size) {
+  return window.begin < window.end && window.end <= size;
+}
+
+/// Integer bases x for which x + moving intersects fixed_base + fixed. Compute
+/// the half-open domain directly so high offsets never require signed math or
+/// adding the moving window to a candidate that has not passed capacity checks.
+[[nodiscard]] std::optional<AddressRange> OverlappingBases(AddressRange moving, AddressRange fixed,
+                                                           uint64_t fixed_base) {
+  if (moving.begin >= moving.end || fixed.begin >= fixed.end || AddOverflows(fixed_base, fixed.end)) {
+    return std::nullopt;
+  }
+  const uint64_t fixed_begin = fixed_base + fixed.begin;
+  const uint64_t fixed_end = fixed_base + fixed.end;
+  if (fixed_end <= moving.begin) return std::nullopt;
+  const uint64_t begin = fixed_begin >= moving.end ? fixed_begin - moving.end + 1 : 0;
+  return AddressRange{begin, fixed_end - moving.begin};
 }
 
 [[nodiscard]] NodePair CanonicalPair(size_t first, size_t second) noexcept {
@@ -157,11 +195,19 @@ struct WeightedBoundary {
     const size_t second = search.node_by_buffer.at(penalty.second);
     if (penalty.weight == 0 || search.hard_neighbors[first].count(second) != 0) continue;
     const NodePair pair = CanonicalPair(first, second);
-    search.soft_weights[pair] = SaturatingAdd(search.soft_weights[pair], penalty.weight);
+    auto& weights = search.soft_weights[pair];
+    weights.total = SaturatingAdd(weights.total, penalty.weight);
+    if (penalty.windows.empty()) {
+      weights.whole = SaturatingAdd(weights.whole, penalty.weight);
+    } else {
+      search.soft_neighbors[first].push_back({second, penalty.weight, &penalty.windows, true});
+      search.soft_neighbors[second].push_back({first, penalty.weight, &penalty.windows, false});
+    }
   }
-  for (const auto& [pair, weight] : search.soft_weights) {
-    search.soft_neighbors[pair.first].emplace_back(pair.second, weight);
-    search.soft_neighbors[pair.second].emplace_back(pair.first, weight);
+  for (const auto& [pair, weights] : search.soft_weights) {
+    if (weights.whole == 0) continue;
+    search.soft_neighbors[pair.first].push_back({pair.second, weights.whole});
+    search.soft_neighbors[pair.second].push_back({pair.first, weights.whole});
   }
   return search;
 }
@@ -193,9 +239,9 @@ struct WeightedBoundary {
   orders.push_back(nodes);
 
   std::vector<uint64_t> incident_weight(nodes.size(), 0);
-  for (const auto& [pair, weight] : search.soft_weights) {
-    incident_weight[pair.first] = SaturatingAdd(incident_weight[pair.first], weight);
-    incident_weight[pair.second] = SaturatingAdd(incident_weight[pair.second], weight);
+  for (const auto& [pair, weights] : search.soft_weights) {
+    incident_weight[pair.first] = SaturatingAdd(incident_weight[pair.first], weights.total);
+    incident_weight[pair.second] = SaturatingAdd(incident_weight[pair.second], weights.total);
   }
   std::sort(nodes.begin(), nodes.end(), [&](size_t first, size_t second) {
     return std::make_tuple(std::numeric_limits<uint64_t>::max() - incident_weight[first],
@@ -258,30 +304,59 @@ struct WeightedBoundary {
   return merged;
 }
 
-[[nodiscard]] std::pair<std::vector<WeightedBoundary>, std::vector<WeightedBoundary>> BuildSoftBoundaries(
-    const SearchSpace& search, const std::vector<bool>& placed, const std::vector<uint64_t>& offsets,
-    size_t current) {
-  std::vector<WeightedBoundary> starts;
-  std::vector<WeightedBoundary> ends;
-  starts.reserve(search.soft_neighbors[current].size());
-  ends.reserve(search.soft_neighbors[current].size());
-  for (const auto& [other, weight] : search.soft_neighbors[current]) {
+[[nodiscard]] SoftBoundaries BuildSoftBoundaries(const SearchSpace& search, const std::vector<bool>& placed,
+                                                 const std::vector<uint64_t>& offsets, size_t current,
+                                                 bool build_score = true) {
+  SoftBoundaries boundaries;
+  if (build_score) {
+    boundaries.starts.reserve(search.soft_neighbors[current].size());
+    boundaries.ends.reserve(search.soft_neighbors[current].size());
+  }
+  const auto add_score = [&](AddressRange domain, uint64_t weight) {
+    if (!build_score) return;
+    boundaries.starts.push_back({domain.begin, weight});
+    boundaries.ends.push_back({domain.end, weight});
+  };
+  for (const auto& neighbor : search.soft_neighbors[current]) {
+    const size_t other = neighbor.other;
     if (!placed[other]) continue;
-    if (AddOverflows(offsets[other], search.nodes[other].size)) continue;
-    starts.push_back({offsets[other], weight});
-    ends.push_back({offsets[other] + search.nodes[other].size, weight});
+    if (!neighbor.windows) {
+      const auto domain =
+          OverlappingBases({0, search.nodes[current].size}, {0, search.nodes[other].size}, offsets[other]);
+      if (!domain) continue;
+      add_score(*domain, neighbor.weight);
+      // The legacy nonnegative whole-root score cannot improve on entry.
+      // Preserve its original candidate set, including the aligned end.
+      boundaries.candidate_breakpoints.push_back(domain->end);
+      continue;
+    }
+    std::vector<AddressRange> domains;
+    domains.reserve(neighbor.windows->size());
+    for (const auto& window : *neighbor.windows) {
+      const auto moving = neighbor.current_is_first ? window.first : window.second;
+      const auto fixed = neighbor.current_is_first ? window.second : window.first;
+      if (const auto domain = OverlappingBases(moving, fixed, offsets[other])) domains.push_back(*domain);
+    }
+    // Alternatives for one charged event can overlap or touch in current-base
+    // space. Their union charges the weight once at a candidate.
+    for (const auto& domain : MergeBlockingRanges(std::move(domains))) {
+      add_score(domain, neighbor.weight);
+      boundaries.candidate_breakpoints.push_back(domain.begin);
+      boundaries.candidate_breakpoints.push_back(domain.end);
+    }
   }
   const auto by_position = [](const WeightedBoundary& first, const WeightedBoundary& second) {
     return std::tie(first.position, first.weight) < std::tie(second.position, second.weight);
   };
-  std::sort(starts.begin(), starts.end(), by_position);
-  std::sort(ends.begin(), ends.end(), by_position);
-  return {std::move(starts), std::move(ends)};
+  std::sort(boundaries.starts.begin(), boundaries.starts.end(), by_position);
+  std::sort(boundaries.ends.begin(), boundaries.ends.end(), by_position);
+  return boundaries;
 }
 
 [[nodiscard]] std::set<uint64_t> CandidateOffsets(const DsaProblem& problem, const SearchSpace& search,
                                                   const std::vector<bool>& placed,
-                                                  const std::vector<uint64_t>& offsets, size_t current) {
+                                                  const std::vector<uint64_t>& offsets, size_t current,
+                                                  const std::vector<uint64_t>& soft_breakpoints) {
   const SearchNode& node = search.nodes[current];
   std::set<uint64_t> candidates{0};
   for (const Pool& pool : problem.pools) {
@@ -304,13 +379,7 @@ struct WeightedBoundary {
       candidates.insert(offsets[other] + search.nodes[other].size);
     }
   }
-  for (const auto& [other, weight] : search.soft_neighbors[current]) {
-    static_cast<void>(weight);
-    if (placed[other] && search.nodes[other].pool == node.pool &&
-        !AddOverflows(offsets[other], search.nodes[other].size)) {
-      candidates.insert(offsets[other] + search.nodes[other].size);
-    }
-  }
+  candidates.insert(soft_breakpoints.begin(), soft_breakpoints.end());
 
   std::set<uint64_t> aligned;
   for (uint64_t candidate : candidates) {
@@ -359,8 +428,10 @@ struct WeightedBoundary {
     const Pool* pool = pools.at(node.pool);
     const std::vector<AddressRange> blocked =
         MergeBlockingRanges(BlockingRanges(problem, search, placed, offsets, current));
+    const auto soft = BuildSoftBoundaries(search, placed, offsets, current, /*build_score=*/false);
     std::optional<uint64_t> selected;
-    for (uint64_t offset : CandidateOffsets(problem, search, placed, offsets, current)) {
+    for (uint64_t offset :
+         CandidateOffsets(problem, search, placed, offsets, current, soft.candidate_breakpoints)) {
       if (AddOverflows(offset, node.size) || offset + node.size > pool->capacity) continue;
       const uint64_t end = offset + node.size;
       const bool hard_conflict = std::any_of(
@@ -386,18 +457,18 @@ struct WeightedBoundary {
   const auto pools = PoolsById(problem);
 
   for (size_t current : order) {
-    const std::set<uint64_t> candidates = CandidateOffsets(problem, search, placed, offsets, current);
+    const auto soft = BuildSoftBoundaries(search, placed, offsets, current);
+    const std::set<uint64_t> candidates =
+        CandidateOffsets(problem, search, placed, offsets, current, soft.candidate_breakpoints);
     const std::vector<AddressRange> blocked =
         MergeBlockingRanges(BlockingRanges(problem, search, placed, offsets, current));
-    const auto [soft_starts, soft_ends] = BuildSoftBoundaries(search, placed, offsets, current);
     const SearchNode& node = search.nodes[current];
     const Pool* pool = pools.at(node.pool);
 
     size_t blocked_index = 0;
     size_t start_index = 0;
     size_t end_index = 0;
-    uint64_t started_weight = 0;
-    uint64_t ended_weight = 0;
+    uint64_t active_weight = 0;
     std::optional<std::tuple<uint64_t, uint64_t>> best;
     for (uint64_t offset : candidates) {
       ++(*evaluated);
@@ -410,16 +481,24 @@ struct WeightedBoundary {
       if (blocked_index < blocked.size() && blocked[blocked_index].begin < candidate_end) continue;
       if (!RespectsSameBaseOrDisjoint(search, placed, offsets, current, offset)) continue;
 
-      while (start_index < soft_starts.size() && soft_starts[start_index].position < candidate_end) {
-        started_weight += soft_starts[start_index].weight;
-        ++start_index;
+      while (start_index < soft.starts.size() || end_index < soft.ends.size()) {
+        const bool end_next = end_index < soft.ends.size() &&
+                              (start_index == soft.starts.size() ||
+                               soft.ends[end_index].position <= soft.starts[start_index].position);
+        const auto& boundary = end_next ? soft.ends[end_index] : soft.starts[start_index];
+        if (boundary.position > offset) break;
+        // End before start at a shared boundary. Each event's merged domains
+        // are disjoint, so active weight is bounded by the validated sum of
+        // record weights even when a group re-enters at a later offset.
+        if (end_next) {
+          active_weight -= boundary.weight;
+          ++end_index;
+        } else {
+          active_weight += boundary.weight;
+          ++start_index;
+        }
       }
-      while (end_index < soft_ends.size() && soft_ends[end_index].position <= offset) {
-        ended_weight += soft_ends[end_index].weight;
-        ++end_index;
-      }
-      if (started_weight < ended_weight) return std::nullopt;
-      const auto score = std::make_tuple(started_weight - ended_weight, offset);
+      const auto score = std::make_tuple(active_weight, offset);
       if (!best || score < *best) best = score;
     }
     if (!best) return std::nullopt;
@@ -591,6 +670,14 @@ std::vector<std::string> ValidateProblem(const DsaProblem& problem) {
         first->second->lifetime.Overlaps(second->second->lifetime)) {
       errors.emplace_back("reuse penalty endpoints must have lifetime-compatible buffers");
     }
+    if (first != buffers.end() && second != buffers.end()) {
+      for (const auto& window : penalty.windows) {
+        if (!ValidWindow(window.first, first->second->size) ||
+            !ValidWindow(window.second, second->second->size)) {
+          errors.emplace_back("reuse penalty window is empty or outside its allocation");
+        }
+      }
+    }
     if (AddOverflows(total_penalty_weight, penalty.weight)) {
       errors.emplace_back("total reuse-penalty weight exceeds uint64");
     } else {
@@ -709,7 +796,19 @@ ObjectiveValue EvaluateObjective(const DsaProblem& problem, const DsaSolution& s
         first->pool != second->pool || first->lifetime.Overlaps(second->lifetime)) {
       continue;
     }
-    if (RangesOverlap(*first_offset, first->size, *second_offset, second->size)) {
+    if (AddOverflows(*first_offset, first->size) || AddOverflows(*second_offset, second->size)) continue;
+    const auto overlaps = [&](AddressRange moving, AddressRange fixed) {
+      const auto domain = OverlappingBases(moving, fixed, *second_offset);
+      return domain && domain->begin <= *first_offset && *first_offset < domain->end;
+    };
+    const bool active =
+        penalty.windows.empty()
+            ? overlaps({0, first->size}, {0, second->size})
+            : std::any_of(penalty.windows.begin(), penalty.windows.end(), [&](const auto& window) {
+                return ValidWindow(window.first, first->size) && ValidWindow(window.second, second->size) &&
+                       overlaps(window.first, window.second);
+              });
+    if (active) {
       objective.reuse_cost = SaturatingAdd(objective.reuse_cost, penalty.weight);
     }
   }
@@ -732,9 +831,14 @@ DsaProblem RelaxSeparationsToPenalties(const DsaProblem& problem, const std::vec
       relaxed.separations.end());
 
   std::map<std::pair<BufferId, BufferId>, uint64_t> weights;
-  for (const ReusePenalty& penalty : relaxed.reuse_penalties) {
-    const auto pair = CanonicalBufferPair(penalty.first, penalty.second);
-    weights[pair] = SaturatingAdd(weights[pair], penalty.weight);
+  std::vector<ReusePenalty> windows;
+  for (ReusePenalty& penalty : relaxed.reuse_penalties) {
+    if (penalty.windows.empty()) {
+      const auto pair = CanonicalBufferPair(penalty.first, penalty.second);
+      weights[pair] = SaturatingAdd(weights[pair], penalty.weight);
+    } else {
+      windows.push_back(std::move(penalty));
+    }
   }
   for (const auto& pair : selected) {
     const auto first = buffers.find(pair.first);
@@ -754,6 +858,7 @@ DsaProblem RelaxSeparationsToPenalties(const DsaProblem& problem, const std::vec
       relaxed.reuse_penalties.push_back({pair.first, pair.second, combined_weight});
     }
   }
+  for (auto& penalty : windows) relaxed.reuse_penalties.push_back(std::move(penalty));
   return relaxed;
 }
 
