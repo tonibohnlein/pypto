@@ -135,6 +135,14 @@ struct ReuseOperandAccess {
   std::optional<uint64_t> memref_byte_offset;
   uint64_t memref_byte_size = 0;
   std::string first_write_coverage;
+  // Logical MAD mode only; it does not prove physical accumulator coverage.
+  std::optional<std::string> accumulator_mode;
+  // Modes over the first and remaining loop iterations, or unknown when the
+  // operation can be skipped or its generation cannot be resolved.
+  std::optional<std::string> accumulator_first_generation;
+  std::optional<std::string> accumulator_later_generations;
+  // Remote source ownership is independent of destination visibility.
+  std::optional<std::string> local_source_completion;
   std::string dtype;
   std::vector<std::optional<int64_t>> shape;
   std::vector<std::optional<int64_t>> valid_shape;

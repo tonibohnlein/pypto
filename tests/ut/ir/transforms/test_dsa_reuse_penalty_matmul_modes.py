@@ -1,0 +1,187 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Diagnostic MAD modes do not establish whole-accumulator coverage."""
+
+import pypto.language as pl
+import pytest
+from pypto import ir, testing
+
+
+def _explain_pair(function: ir.Function, first: str, second: str, *, reference: bool = False):
+    intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+    ids = {item["name"]: index for index, item in enumerate(intervals)}
+    return testing.explain_dsa_reuse_penalties(
+        function, ids[first], ids[second], reference_enumeration=reference
+    )
+
+
+def _matmul_function(partial: bool, body: str, *, counted: bool) -> ir.Function:
+    partial_view = "left_partial = pl.tile.set_validshape(left, 8, 16)" if partial else ""
+    arguments = (
+        "predicate: pl.Scalar[pl.BOOL], n: pl.Scalar[pl.INDEX]"
+        if counted
+        else "predicate: pl.Scalar[pl.BOOL]"
+    )
+    parsed = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.InCore)
+def main({arguments}):
+    left_mem: pl.Ptr = pl.tile.alloc(pl.Mem.Left, 512)
+    right_mem: pl.Ptr = pl.tile.alloc(pl.Mem.Right, 512)
+    old_mem: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 1024)
+    new_mem: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 1024)
+    left: pl.Tile[[16, 16], pl.BF16, pl.MemRef(left_mem, 0, 512), pl.Mem.Left] = pl.tile.create(
+        [16, 16], pl.BF16, target_memory=pl.Mem.Left)
+    right: pl.Tile[[16, 16], pl.BF16, pl.MemRef(right_mem, 0, 512), pl.Mem.Right] = pl.tile.create(
+        [16, 16], pl.BF16, target_memory=pl.Mem.Right)
+    {partial_view}
+    prior: pl.Tile[[16, 16], pl.FP32, pl.MemRef(old_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul(left, right)
+    seed: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.create(
+        [16, 16], pl.FP32, target_memory=pl.Mem.Acc)
+{body}
+""")
+    assert isinstance(parsed, ir.Function)
+    return parsed
+
+
+def _accumulator_accesses(proof):
+    return [
+        access
+        for access in proof["accesses"]
+        if access["op"] == "tile.matmul_acc" and access["position"] == "argument" and access["index"] == 0
+    ]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("", "accumulate"),
+        (", init_cond=False", "accumulate"),
+        (", init_cond=True", "initialize"),
+        (", init_cond=predicate", "conditional"),
+    ],
+)
+@pytest.mark.parametrize("partial", [False, True])
+def test_matmul_acc_mode_is_independent_of_coverage(ascend_backend, condition, expected, partial):
+    # A shortened lhs valid shape computes only part of the accumulator. Even
+    # initialization of that product cannot establish a whole-root first write.
+    lhs_operand = "left_partial" if partial else "left"
+    body = (
+        "    updated: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = "
+        f"pl.tile.matmul_acc(seed, {lhs_operand}, right{condition})"
+    )
+    before = _matmul_function(partial, body, counted=False)
+    proof = _explain_pair(before, "prior", "seed")
+    reference = _explain_pair(before, "prior", "seed", reference=True)
+    assert proof["production_edges"] == reference["production_edges"]
+    init = [access for access in proof["accesses"] if access["op"] == "tile.matmul"]
+    assert any(access["accumulator_mode"] == "initialize" for access in init)
+    updates = _accumulator_accesses(proof)
+    assert updates and {access["accumulator_mode"] for access in updates} == {expected}
+    writes = [access for access in updates if access["effect"] == "write"]
+    assert writes and all(access["first_write_coverage"] == "unknown" for access in writes)
+    assert all(access["footprint"] != "exact" for access in writes)
+
+
+@pytest.mark.parametrize(
+    ("stop", "init", "guarded", "expected_first", "expected_later"),
+    [
+        ("4", "k == 0", False, "initialize", "accumulate"),
+        ("4", "k == 2", False, "accumulate", "mixed"),
+        ("1", "k == 0", False, "initialize", "none"),
+        ("0", "k == 0", False, "none", "none"),
+        ("n", "k == 0", False, "unknown", "unknown"),
+        ("4", "predicate", False, "unknown", "unknown"),
+        ("4", "k == 0", True, "unknown", "unknown"),
+    ],
+)
+@pytest.mark.parametrize("partial", [False, True])
+def test_matmul_acc_counted_generation_modes(
+    ascend_backend, stop, init, guarded, expected_first, expected_later, partial
+):
+    # The Boolean guard can skip any generation, so even a known init
+    # predicate alone cannot prove which operation actually executes there.
+    lhs = "left_partial" if partial else "left"
+    call = f"updated = pl.tile.matmul_acc(seed, {lhs}, right, init_cond=({init}))"
+    statement = f"        if predicate:\n            {call}" if guarded else f"        {call}"
+    body = f"    for k in pl.range({stop}):\n{statement}"
+    before = _matmul_function(partial, body, counted=True)
+    proof = _explain_pair(before, "prior", "seed")
+    updates = _accumulator_accesses(proof)
+    assert updates
+    assert {access["accumulator_first_generation"] for access in updates} == {expected_first}
+    assert {access["accumulator_later_generations"] for access in updates} == {expected_later}
+    writes = [access for access in updates if access["effect"] == "write"]
+    assert writes and all(access["first_write_coverage"] == "unknown" for access in writes)
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner", "init", "guarded", "first", "later"),
+    [
+        ("0, 4096, 1024", "0, 512, 256", "k0 == 0 and ko == 0", False, "initialize", "accumulate"),
+        ("0, 4096, 1024", "0, 512, 256", "k0 == 0 and ko + 128 == 0", False, "accumulate", "accumulate"),
+        ("1, 3", "2, 4", "k0 == 1 and ko == 2", False, "initialize", "accumulate"),
+        ("9223372036854775805, 9223372036854775807", "0, 1", "k0 + 3 > 0", False, "unknown", "unknown"),
+        ("0, 3", "0, 3", "k0 == 0 and ko == 0", False, "unknown", "unknown"),
+        ("0, n", "0, 2", "k0 == 0 and ko == 0", False, "unknown", "unknown"),
+        ("0, 2", "0, 2", "k0 == 0 and ko == 0", True, "unknown", "unknown"),
+    ],
+)
+@pytest.mark.parametrize("partial", [False, True])
+def test_matmul_acc_nested_counted_generations(
+    ascend_backend, outer, inner, init, guarded, first, later, partial
+):
+    # The lexical first tuple initializes only when both induction tests hold.
+    # A partial product still supplies no whole-allocation coverage proof.
+    lhs = "left_partial" if partial else "left"
+    call = f"updated = pl.tile.matmul_acc(seed, {lhs}, right, init_cond=({init}))"
+    statement = f"            if predicate:\n                {call}" if guarded else f"            {call}"
+    body = f"    for k0 in pl.range({outer}):\n        for ko in pl.range({inner}):\n{statement}"
+    before = _matmul_function(partial, body, counted=True)
+    proof = _explain_pair(before, "prior", "seed")
+    updates = _accumulator_accesses(proof)
+    assert updates
+    assert {access["accumulator_first_generation"] for access in updates} == {first}
+    assert {access["accumulator_later_generations"] for access in updates} == {later}
+    writes = [access for access in updates if access["effect"] == "write"]
+    assert writes and all(access["first_write_coverage"] == "unknown" for access in writes)
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+def test_guarded_handoff_distinguishes_correlated_predicates(ascend_backend, correlated):
+    # Separate tests of p and !p cannot coexecute, while p and !q can. The
+    # predicates are in different branches, so branch IDs alone cannot tell.
+    second_guard = "predicate" if correlated else "other"
+    before = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(scratch: pl.Tensor[[8, 32], pl.FP32], predicate: pl.Scalar[pl.BOOL], other: pl.Scalar[pl.BOOL]):
+    old: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
+    new: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
+    prior: pl.Tile[[8, 32], pl.FP32, pl.MemRef(old, 0, 1024), pl.Mem.Vec] = pl.tile.full(
+        [8, 32], dtype=pl.FP32, value=0.0)
+    if predicate:
+        _stored = pl.store(prior, [0, 0], scratch)
+    if not {second_guard}:
+        following: pl.Tile[[8, 32], pl.FP32, pl.MemRef(new, 0, 1024), pl.Mem.Vec] = pl.tile.full(
+            [8, 32], dtype=pl.FP32, value=1.0)
+""")
+    assert isinstance(before, ir.Function)
+    proof = _explain_pair(before, "prior", "following")
+    accesses = proof["accesses"]
+    witness = next(
+        item
+        for item in proof["directional_proofs"][0]["witnesses"]
+        if accesses[item["old_access"]]["op"] == "tile.store"
+        and accesses[item["new_access"]]["op"] == "tile.full"
+    )
+    assert witness["execution_path"] == ("incompatible_predicates" if correlated else "proved_same_iteration")
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

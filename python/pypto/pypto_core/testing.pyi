@@ -154,6 +154,10 @@ class DsaOperandAccess(TypedDict):
     memref_byte_offset: int | None
     memref_byte_size: int
     first_write_coverage: str
+    accumulator_mode: Literal["initialize", "accumulate", "conditional"] | None
+    accumulator_first_generation: Literal["initialize", "accumulate", "unknown", "none"] | None
+    local_source_completion: Literal["unknown_remote_release"] | None
+    accumulator_later_generations: Literal["initialize", "accumulate", "mixed", "unknown", "none"] | None
     dtype: str
     shape: list[int | None]
     valid_shape: list[int | None]

@@ -10,6 +10,7 @@
 from typing import TYPE_CHECKING
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, codegen, ir, passes, testing
 from pypto.backend import BackendType
@@ -17,6 +18,12 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 if TYPE_CHECKING:
     from pypto.pypto_core.testing import DsaByteRows, DsaOperandAccess, DsaPairExplanation
+
+
+def _parse_function(source: str) -> ir.Function:
+    function = pl.parse(source)
+    assert isinstance(function, ir.Function)
+    return function
 
 
 def _plan_with_dsa_rp(program, *, enable_buffer_ir=True):
@@ -910,6 +917,42 @@ def test_dsa_rp_keeps_logically_ordered_cross_pipe_handoff():
     assert explanation["accesses"][witness["new_access"]]["issue_pipe"] == "MTE2"
 
 
+def test_dsa_rp_remote_store_source_release_remains_unknown(ascend_backend):
+    # A separate local GM store/reload orders that GM value, but says nothing
+    # about completion of the remote transfer's on-chip source operand.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            src: pl.Tensor[[16, 16], pl.FP32],
+            other: pl.Tensor[[16, 16], pl.FP32],
+            scratch: pl.Tensor[[16, 16], pl.FP32],
+            remote: pld.DistributedTensor[[16, 16], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+            output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            prior = pl.load(src, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            pld.tile.remote_store(prior, target=remote, peer=peer, offsets=[0, 0])
+            independent = pl.load(other, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            updated = pl.store(independent, [0, 0], scratch)
+            next_value = pl.load(updated, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            return pl.store(next_value, [0, 0], output)
+
+    explanation, (old, new) = _explain_pair(Before, "prior", "next_value")
+    (remote_access,) = [
+        access
+        for access in explanation["accesses"]
+        if access["op"] == "pld.tile.remote_store" and access["interval"] == old
+    ]
+    assert remote_access["local_source_completion"] == "unknown_remote_release"
+    assert remote_access["footprint"] == "unknown"
+    assert all(
+        {edge["first_interval"], edge["second_interval"]} != {old, new}
+        for edge in explanation["production_edges"]
+    )
+
+
 @pytest.mark.parametrize(
     ("store_shape", "atomic", "dtype", "pitched", "expected"),
     [
@@ -1161,7 +1204,7 @@ def test_dsa_rp_exact_muls_requires_pre_store_inputs_and_acyclic_execution(ascen
     if mode == "repeat":
         body = ["for i in pl.range(2):", *["    " + line for line in body]]
     body_text = "\n".join("    " + line for line in body)
-    before = pl.parse(f"""\
+    before = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(
     src: pl.Tensor[[8, 8], pl.FP32],
@@ -1201,7 +1244,7 @@ def main(
     result = pl.tile.full([8, 32], dtype=pl.FP32, value=2.0)
     return pl.store(result, [0, 0], output)
 """
-    function = pl.parse(text)
+    function = _parse_function(text)
     program = ir.Program([function], "main", function.span)
     proof, _ = _explain_pair(program, "first", "second")
     witness = _directional_witness(proof, 1, "tile.store", "tile.full")
@@ -1238,7 +1281,7 @@ def main(
     partial = pl.tile.set_validshape(following, 8, 6)
     _followed = pl.store(partial, [0, 0], dst)
 """
-    function = pl.parse(text)
+    function = _parse_function(text)
     proof, _ = _explain_pair(ir.Program([function], "main", function.span), "prior", "following")
     witness = _directional_witness(proof, 0, "tile.store", "tile.full")
     assert witness["completion"] == ("proved_all_pipe_fence" if mode == "all" else "unknown_async_release")
@@ -1267,7 +1310,7 @@ def test_dsa_rp_directional_control_depth_limit(ascend_backend, depth):
             "_followed = pl.store(partial, [0, 0], dst)",
         )
     )
-    function = pl.parse(f"""\
+    function = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(
     scratch: pl.Tensor[[8, 32], pl.FP32], dst: pl.Tensor[[8, 6], pl.INT32], predicate: pl.Scalar[pl.BOOL],
@@ -1322,7 +1365,7 @@ def main(scratch: pl.Tensor[[8, 32], pl.FP32], predicate: pl.Scalar[pl.BOOL]):
 @pytest.mark.parametrize("yield_lane", [False, True])
 def test_dsa_rp_distinguishes_yielded_index_from_iter_arg_initializer(ascend_backend, yield_lane):
     yielded = "lane" if yield_lane else "initial"
-    before = pl.parse(f"""\
+    before = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(src: pl.Tensor[[16, 8], pl.INT32], initial: pl.Scalar[pl.INT32]):
     for i, (row,) in pl.range(3, 5, init_values=(initial,)):
@@ -1355,7 +1398,7 @@ def test_dsa_rp_does_not_assume_dynamic_control_feasibility(ascend_backend, earl
         following = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
 """
     )
-    before = pl.parse(f"""\
+    before = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(dst: pl.Tensor[[4, 8], pl.FP32], limit: pl.Scalar[pl.INDEX]):
     for i in pl.range(3, 5):
@@ -1369,7 +1412,7 @@ def main(dst: pl.Tensor[[4, 8], pl.FP32], limit: pl.Scalar[pl.INDEX]):
 
 
 def test_dsa_rp_keeps_predicated_mad_initialization_unproved(ascend_backend):
-    before = pl.parse("""\
+    before = _parse_function("""\
 @pl.function(type=pl.FunctionType.AIC)
 def main(
     lhs: pl.Tile[[16, 16], pl.BF16, pl.Mem.Left],
@@ -1402,7 +1445,7 @@ def test_dsa_rp_places_with_root_relative_store_window(ascend_backend, row):
     view = (
         "pl.tile.set_validshape(prior, 4, 8)" if row is None else f"pl.tile.slice(prior, [1, 16], [{row}, 0])"
     )
-    function = pl.parse(f"""\
+    function = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(
     first: pl.Out[pl.Tensor[{first_shape}, pl.FP32]],
@@ -1426,7 +1469,7 @@ def main(
     assert proof["edge_origin"] == "directional_windows"
     (edge,) = proof["production_edges"]
     assert (edge["first_interval"], edge["second_interval"], edge["cost"]) == (*ids, 1)
-    assert edge["windows"] == [(64 * row, 64 * (row + 1), 0, 32)]
+    assert edge.get("windows") == [(64 * row, 64 * (row + 1), 0, 32)]
     placed = _tile_ranges(_run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True))
     old = placed["prior__ssa_v0"]
     following = placed["following__ssa_v0"]

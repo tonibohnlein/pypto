@@ -165,6 +165,22 @@ ordinary Vec store that hands off to a separate full-tile fill. The added
 proofs preserve the previous penalty edges, hard separations, and lifetime
 constraints.
 
+Ascend lowers `pld.tile.remote_store` to a `pto.tstore` into a partition of
+the peer's memory. The access report records `unknown_remote_release` in
+`local_source_completion` because the recognizer lacks an event proving when
+the transfer releases its local source tile. Ordering a separate GM transfer
+only establishes a dependency for that transfer.
+
+For a fresh MAD or the accumulator operand of `tile.matmul_acc`, the pair
+explanation reports whether the instruction initializes or accumulates.
+In up to two statically counted sequential loops it reports the first lexical
+iteration tuple separately from the later tuples, within a total budget of
+eight tuples. For example, `init_cond=(k == 0)` initializes on the first
+iteration of `range(4)` and accumulates on the remaining three. Dynamic bounds,
+skipped or unresolved execution, and a larger iteration space remain unknown.
+A partial tile can initialize its product while other bytes
+of the allocation remain live, so this evidence cannot establish a whole-root write.
+
 `testing.explain_dsa_reuse_penalties` reports one interval pair before placement.
 It includes the production edges, which rule emitted the requested edge,
 operand roles and footprints, and any proved GM value dependence. For the

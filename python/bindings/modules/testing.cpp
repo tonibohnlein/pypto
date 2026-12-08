@@ -385,6 +385,10 @@ nb::dict ReuseOperandForTesting(const ir::dsa_adapter::ReuseOperandAccess& acces
   item["memref_byte_offset"] = access.memref_byte_offset;
   item["memref_byte_size"] = access.memref_byte_size;
   item["first_write_coverage"] = access.first_write_coverage;
+  item["accumulator_mode"] = access.accumulator_mode;
+  item["accumulator_first_generation"] = access.accumulator_first_generation;
+  item["accumulator_later_generations"] = access.accumulator_later_generations;
+  item["local_source_completion"] = access.local_source_completion;
   item["dtype"] = access.dtype;
   item["shape"] = access.shape;
   item["valid_shape"] = access.valid_shape;
