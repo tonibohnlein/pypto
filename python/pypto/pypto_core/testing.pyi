@@ -178,6 +178,10 @@ class DsaHandoffWitness(TypedDict):
     local_intersection: str
     indexed_order: str
     value_dependency: str
+    gm_alias: str
+    shadow_windows: list[tuple[int, int, int, int]]
+    issue_blocking_node: int | None
+    issue_blocking_interval: int | None
     completion: str
     gm_base: str
     explicit_store_rule: str

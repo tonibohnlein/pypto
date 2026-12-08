@@ -302,5 +302,123 @@ def test_acc_handoff_needs_initialization_and_tracks_fix_completion(
     assert proof["accesses"][handoff["new_access"]]["effect"] == "write"
 
 
+def _issue_dependency_function(mode: str) -> ir.Function:
+    # Materialize both inputs by real GM loads and L1-to-L0 moves. A barrier
+    # before FIX closes the pre-FIX GM reads without completing FIX itself.
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)" if mode != "unfenced" else ""
+    after = ""
+    lhs = "left"
+    if mode in {"post_load", "store_result", "alias_write"}:
+        base = "drained_view" if mode == "store_result" else "lhs"
+        view = (
+            "    drained_view = pl.reinterpret_view(drained, pl.BF16, shape=[16, 32])\n"
+            if mode == "store_result"
+            else ""
+        )
+        after = f"""\
+{view}    late_mat: pl.Tile[[16, 16], pl.BF16, pl.MemRef(mat_a, 0, 512), pl.Mem.Mat] = pl.load(
+        {base}, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+    late_left: pl.Tile[[16, 16], pl.BF16, pl.MemRef(left_mem, 0, 512), pl.Mem.Left] = pl.tile.move(
+        late_mat, target_memory=pl.Mem.Left)
+"""
+        lhs = "left" if mode == "alias_write" else "late_left"
+    if mode in {"block_index", "opaque_index"}:
+        intrinsic = "get_block_idx" if mode == "block_index" else "get_block_num"
+        after = f"""\
+    worker = pl.tile.{intrinsic}()
+    zero = worker - worker
+    late_left: pl.Tile[[16, 16], pl.BF16, pl.MemRef(left_mem, 0, 512), pl.Mem.Left] = pl.tile.extract(
+        a, zero, 0, [16, 16], target_memory=pl.Mem.Left)
+"""
+        lhs = "late_left"
+    if mode == "budget":
+        previous = "n - n"
+        lines = []
+        for index in range(260):
+            name = f"index_{index}"
+            lines.append(f"    {name} = {previous} + 0")
+            previous = name
+        lines.append(
+            "    late_left: pl.Tile[[16, 16], pl.BF16, pl.MemRef(left_mem, 0, 512), pl.Mem.Left] = "
+            f"pl.tile.extract(a, {previous}, 0, [16, 16], target_memory=pl.Mem.Left)"
+        )
+        after = "\n".join(lines)
+        lhs = "late_left"
+    parsed = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.InCore)
+def main(lhs: pl.Tensor[[16, 16], pl.BF16], rhs: pl.Tensor[[16, 16], pl.BF16],
+         out: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INDEX]):
+    mat_a: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 512)
+    mat_b: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 512)
+    left_mem: pl.Ptr = pl.tile.alloc(pl.Mem.Left, 512)
+    right_mem: pl.Ptr = pl.tile.alloc(pl.Mem.Right, 512)
+    old_mem: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 1024)
+    new_mem: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 1024)
+    a: pl.Tile[[16, 16], pl.BF16, pl.MemRef(mat_a, 0, 512), pl.Mem.Mat] = pl.load(
+        lhs, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+    b: pl.Tile[[16, 16], pl.BF16, pl.MemRef(mat_b, 0, 512), pl.Mem.Mat] = pl.load(
+        rhs, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+    left: pl.Tile[[16, 16], pl.BF16, pl.MemRef(left_mem, 0, 512), pl.Mem.Left] = pl.tile.move(
+        a, target_memory=pl.Mem.Left)
+    right: pl.Tile[[16, 16], pl.BF16, pl.MemRef(right_mem, 0, 512), pl.Mem.Right] = pl.tile.move(
+        b, target_memory=pl.Mem.Right)
+    prior: pl.Tile[[16, 16], pl.FP32, pl.MemRef(old_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul(left, right)
+    {fence}
+    drained = pl.store(prior, [0, 0], out)
+{after}
+    seed: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.create(
+        [16, 16], pl.FP32, target_memory=pl.Mem.Acc)
+    for k in pl.range(1):
+        updated: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul_acc(
+            seed, {lhs}, right, init_cond=(k == 0))
+""")
+    assert isinstance(parsed, ir.Function)
+    return parsed
+
+
+@pytest.mark.parametrize(
+    ("mode", "dependency", "alias", "has_window"),
+    [
+        ("fenced", "proved_no_store_result_ssa_path", "not_applicable", True),
+        ("unfenced", "proved_no_store_result_ssa_path", "unknown_gm_alias", False),
+        ("post_load", "proved_no_store_result_ssa_path", "unknown_gm_alias", False),
+        ("store_result", "proved_store_result_ssa_path", "unknown_gm_alias", False),
+        ("alias_write", "unknown_intervening_write", "unknown_not_examined", False),
+        ("budget", "unknown_issue_budget", "unknown_not_examined", False),
+        ("block_index", "proved_no_store_result_ssa_path", "not_applicable", True),
+        ("opaque_index", "unknown_opaque_producer", "unknown_not_examined", False),
+    ],
+)
+def test_acc_issue_dependency_and_shadow_window(ascend_backend, mode, dependency, alias, has_window):
+    function = _issue_dependency_function(mode)
+    proof = _explain_pair(function, "prior", "seed")
+    (witness,) = proof["accumulator_handoffs"]
+    assert witness["value_dependency"] == dependency
+    assert witness["gm_alias"] == alias
+    assert bool(witness["shadow_windows"]) == has_window
+    if has_window:
+        assert witness["shadow_windows"] == [(0, 1024, 0, 1024)]
+    assert witness["completion"] == "potentially_outstanding"
+
+
+def test_acc_issue_uninitialized_input_is_unknown(ascend_backend):
+    body = """    for k in pl.range(1):
+        updated: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul_acc(
+            seed, left, right, init_cond=(k == 0))"""
+    function = _matmul_function(False, body, counted=True, drain_prior=True)
+    (witness,) = _explain_pair(function, "prior", "seed")["accumulator_handoffs"]
+    assert witness["value_dependency"] == "unknown_uninitialized_input"
+    assert witness["gm_alias"] == "unknown_not_examined"
+    assert not witness["shadow_windows"]
+
+
+def test_acc_issue_partial_mad_has_no_shadow_window(ascend_backend):
+    body = """    for k in pl.range(1):
+        updated: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul_acc(
+            seed, left_partial, right, init_cond=(k == 0))"""
+    function = _matmul_function(True, body, counted=True, drain_prior=True)
+    assert not _explain_pair(function, "prior", "seed")["accumulator_handoffs"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

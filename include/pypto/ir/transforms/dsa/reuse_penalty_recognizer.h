@@ -176,6 +176,11 @@ struct ReuseHandoffWitness {
   std::optional<uint64_t> old_byte_size;
   std::optional<uint64_t> new_byte_offset;
   std::optional<uint64_t> new_byte_size;
+  // GM aliasing is separate from SSA dependence and asynchronous completion.
+  std::string gm_alias = "not_evaluated";
+  std::vector<dsa::PairedReuseWindow> shadow_windows;
+  std::optional<size_t> issue_blocking_node;
+  std::optional<size_t> issue_blocking_interval;
 };
 
 struct ReuseDirectionExplanation {

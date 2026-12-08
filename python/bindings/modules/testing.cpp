@@ -289,6 +289,15 @@ nb::list ReuseWitnesses(const std::vector<ir::dsa_adapter::ReuseHandoffWitness>&
     item["local_intersection"] = witness.local_intersection;
     item["indexed_order"] = witness.indexed_order;
     item["value_dependency"] = witness.value_dependency;
+    item["gm_alias"] = witness.gm_alias;
+    nb::list shadow_windows;
+    for (const auto& window : witness.shadow_windows) {
+      shadow_windows.append(
+          nb::make_tuple(window.first.begin, window.first.end, window.second.begin, window.second.end));
+    }
+    item["shadow_windows"] = std::move(shadow_windows);
+    item["issue_blocking_node"] = witness.issue_blocking_node;
+    item["issue_blocking_interval"] = witness.issue_blocking_interval;
     item["completion"] = witness.completion;
     item["gm_base"] = witness.gm_base;
     item["explicit_store_rule"] = witness.explicit_store_rule;
