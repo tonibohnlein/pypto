@@ -235,8 +235,8 @@ void TestPlacementCommandSites() {
   const auto owner = MakeAicFn("sites", {}, {}, {});
   const auto direction = SyncDirection{PipeType::MTE2, PipeType::V};
   const PhysicalSyncResources resources{"a2a3", core, {{direction, {1}}}};
-  const auto set = PhysicalSyncCommandCall({replay::StepKind::Set, direction, 0}, core, kSpan);
-  const auto wait = PhysicalSyncCommandCall({replay::StepKind::Wait, direction, 0}, core, kSpan);
+  const auto set = PhysicalSyncFlagCall({replay::StepKind::Set, direction, 0}, core, kSpan);
+  const auto wait = PhysicalSyncFlagCall({replay::StepKind::Wait, direction, 0}, core, kSpan);
   const auto eval = [](const CallPtr& call) { return std::make_shared<EvalStmt>(call, kSpan); };
   const auto verify = [&](std::vector<StmtPtr> statements) {
     return VerifySyncPlacementResources(owner, MakeAicFn("sites", {}, {}, std::move(statements)), resources);
@@ -247,7 +247,7 @@ void TestPlacementCommandSites() {
   };
   const auto taken = std::make_shared<ConstBool>(true, kSpan);
   assert(verify({branch(taken, {eval(set), eval(wait)})}));
-  const auto reserved = PhysicalSyncCommandCall({replay::StepKind::Wait, direction, 1}, core, kSpan);
+  const auto reserved = PhysicalSyncFlagCall({replay::StepKind::Wait, direction, 1}, core, kSpan);
   assert(!verify({branch(taken, {eval(reserved)})}));
 
   // Model a malformed producer that uses a physical command as a value. The

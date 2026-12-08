@@ -76,3 +76,17 @@ def compiler_evidence(launcher: str, version: str) -> dict[str, Any]:
             "LD_AUDIT": os.environ.get("LD_AUDIT"),
         },
     }
+
+
+def domain_owner(
+    whole_owned: bool, has_manual_tokens: bool, route: str, has_literal_event: bool, flags: list[str]
+) -> tuple[str, str]:
+    if whole_owned:
+        return "pypto", "complete module ownership manifest"
+    if has_manual_tokens:
+        return "manual", "ptoas canonical IR tokens"
+    if route == "pypto":
+        if has_literal_event and "--enable-insert-sync" in flags:
+            return "pypto", "qualified IR route and emitted literal SET/WAIT"
+        return "unknown", "pypto plan with module-level PTOAS insertion enabled"
+    return "ptoas", "module-level insertion requested"

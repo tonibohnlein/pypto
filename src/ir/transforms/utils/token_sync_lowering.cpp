@@ -299,7 +299,7 @@ class FiniteLowering {
     }
     result_.set_sites = result_.wait_sites = result_.reserved_lanes = plan.handoffs.size();
     result_.barrier_sites = plan.barriers.size();
-    result_.function = FixedSyncCutMaterializer(scripts, plan.resources.core).VisitFunction(function_);
+    result_.function = FixedSyncCutMaterializer(scripts, plan.resources).VisitFunction(function_);
     return std::move(result_);
   }
 

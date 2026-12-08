@@ -1715,7 +1715,7 @@ std::shared_ptr<const SyncRegionResourceSummary> SummarizeClosedPrefixResources(
 class EmitClosedPrefixPlan : public FixedSyncCutMaterializer {
  public:
   explicit EmitClosedPrefixPlan(const ClosedPrefixPlan& plan)
-      : FixedSyncCutMaterializer(plan.commands, plan.resources.core), plan_(plan) {}
+      : FixedSyncCutMaterializer(plan.commands, plan.resources), plan_(plan) {}
 
  protected:
   StmtPtr VisitStmt_(const IfStmtPtr& original) override {
@@ -1727,7 +1727,7 @@ class EmitClosedPrefixPlan : public FixedSyncCutMaterializer {
     commands.reserve(arm->second.size());
     for (const auto& site : arm->second) {
       auto call = PhysicalSyncCommandCall(plan_.commands.at(site.cut).at(site.slot), plan_.resources.core,
-                                          site.cut->span_);
+                                          site.cut->span_, execution_);
       commands.push_back(std::make_shared<EvalStmt>(std::move(call), site.cut->span_));
     }
     return std::make_shared<SeqStmts>(std::move(commands), original->span_);
@@ -1739,9 +1739,11 @@ class EmitClosedPrefixPlan : public FixedSyncCutMaterializer {
 
 class Emit : public SyncStatementMutator {
  public:
-  Emit(const Assignment& assignment, FunctionType core, const std::map<const ForStmt*, StmtPtr>& children,
-       const SyncControlRangeProver* handoff_prover, bool collect_forward_commands)
+  Emit(const Assignment& assignment, FunctionType core, const backend::LocalSyncExecutionContract& execution,
+       const std::map<const ForStmt*, StmtPtr>& children, const SyncControlRangeProver* handoff_prover,
+       bool collect_forward_commands)
       : assignment_(assignment),
+        execution_(execution),
         core_(core),
         children_(children),
         handoff_prover_(handoff_prover),
@@ -1835,7 +1837,8 @@ class Emit : public SyncStatementMutator {
     if (!command) {
       return SyncStatementMutator::VisitStmt(statement);
     }
-    auto materialized = MaterializeSyncPlacementScript(AssignedSyncScript(*command), core_, statement->span_);
+    auto materialized =
+        MaterializeSyncPlacementScript(AssignedSyncScript(*command), core_, statement->span_, execution_);
     switch (command->kind) {
       case CommandKind::SetWaitAck: {
         const auto& commands = As<SeqStmts>(materialized)->stmts_;
@@ -1860,6 +1863,7 @@ class Emit : public SyncStatementMutator {
 
  private:
   const Assignment& assignment_;
+  const backend::LocalSyncExecutionContract& execution_;
   FunctionType core_;
   const std::map<const ForStmt*, StmtPtr>& children_;
   const SyncControlRangeProver* handoff_prover_;
@@ -2771,8 +2775,8 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
 
   // Retained recipes and rotating streams still use their own qualified
   // cut/guard construction. Do not publish an incomplete parent overlay.
-  Emit emit(assignment, function->func_type_, children, reduce_handoffs ? &prover : nullptr,
-            reconsider_acknowledgments);
+  Emit emit(assignment, function->func_type_, backend::RequireLocalSyncExecutionContract(target), children,
+            reduce_handoffs ? &prover : nullptr, reconsider_acknowledgments);
   result.function = emit.Rewrite(function);
   if (carried) {
     auto selected = EmitClosedRotatingPrefixes(result.function, *carried);
@@ -2783,7 +2787,7 @@ std::optional<PhysicalSyncRealization> TryLowerClosedPrefixSyncImpl(
     result.allocation_attempts = std::move(rotating_banks.attempts);
   }
   const auto materialize_readers = [&] {
-    result.function = MaterializeReaderSyncPlacement(result.function, *reader_placement, result);
+    result.function = MaterializeReaderSyncPlacement(result.function, *reader_placement, target, result);
     result.reserved_lanes += boundary_resources.reserved_lanes;
     auto& attempts = boundary_resources.allocation_attempts;
     result.allocation_attempts.insert(result.allocation_attempts.end(),

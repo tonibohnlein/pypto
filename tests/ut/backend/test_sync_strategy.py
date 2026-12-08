@@ -9,6 +9,7 @@
 
 """Synchronization policy, cache isolation and persisted PTO replay contracts."""
 
+import hashlib
 import json
 import os
 import re
@@ -118,6 +119,7 @@ func.func @automatic() {
     )
     pto = tmp_path / "ptoas/mixed.pto"
     receipt = json.loads(pto.with_suffix(".receipt.json").read_text())
+    assert receipt["output_sha256"] == hashlib.sha256(pto.with_suffix(".cpp").read_bytes()).hexdigest()
     assert receipt["effective_flags"] == calls[0][4:]
     assert receipt["requested_strategy"] == "bufid"
     assert receipt["manual_tokens"]["manual"] == ["get_buf", "rls_buf"]
@@ -444,6 +446,159 @@ def test_direct_backend_codegen_inherits_context_policy(tmp_path, monkeypatch):
     assert seen and all(flags[0] == "--enable-bufid_sync" for flags in seen)
 
 
+@pytest.mark.parametrize(
+    ("autosync", "strategy", "owner"),
+    [
+        (True, passes.AutoSyncStrategy.EVENT, "pypto"),
+        (False, passes.AutoSyncStrategy.EVENT, "ptoas"),
+        (True, passes.AutoSyncStrategy.BUFID, "ptoas"),
+    ],
+)
+def test_a5_copy_owner_and_replay(tmp_path, monkeypatch, autosync, strategy, owner):
+    if pto_backend._find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not installed")
+    monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
+    monkeypatch.setenv("PYPTO_CODEGEN_MAX_WORKERS", "1")
+
+    @pl.jit
+    def copy(x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            tile = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+            pl.store(tile, [0, 0], out)
+        return out
+
+    config = RunConfig(backend_type=BackendType.Ascend950, codegen_only=True, cache_config=CacheConfig())
+    with passes.PassContext(
+        [], sync_strategy=strategy, enable_buffer_ir=True, enable_pypto_autosync=autosync
+    ):
+        compiled = copy.compile(config=config)
+        assert copy.compile(config=config) is compiled
+    # Exercise the public replayer on an independent copy of the cached artifact.
+    root = tmp_path / "replay"
+    shutil.copytree(compiled.output_dir, root)
+    (pto,) = (root / "ptoas").glob("*.pto")
+    receipt = json.loads(pto.with_suffix(".receipt.json").read_text())
+    (domain,) = receipt["domains"]
+    assert domain["owner"] == owner
+    assert receipt["requested_strategy"] == strategy.name.lower()
+    assert ("--enable-insert-sync=false" in receipt["effective_flags"]) == (owner == "pypto")
+    cpp = pto.with_suffix(".cpp")
+    native = cpp.read_bytes()
+    if owner == "pypto":
+        manifest = json.loads(pto.with_suffix(".sync.json").read_text())
+        assert manifest["owned"] and manifest["helpers"] == []
+        (route,) = json.loads((root / "report" / "autosync.json").read_text())["kernels"]
+        assert route["function"] == domain["function"]
+        assert route["autosync_access_precision"] == "exact_local_demands"
+        assert route["autosync_analysis_policy"] == "exact geometry"
+        body = native.decode().split(f"void {domain['function']}(", 1)[1]
+        # Check the original load/store data dependence and the literal consuming event.
+        steps = re.findall(
+            r"\b(TLOAD|TSTORE)\(|(set_flag|wait_flag)\(PIPE_MTE2, PIPE_MTE3, (EVENT_ID\d+)\)", body
+        )
+        assert "--pto-backend=emitc" in receipt["effective_flags"]
+        assert re.findall(r"\b(set_flag|wait_flag|pipe_barrier)\(", body) == [
+            "set_flag",
+            "wait_flag",
+            "pipe_barrier",
+        ]
+        assert body.index("pipe_barrier(PIPE_ALL)") > body.index("TSTORE(")
+        assert len(steps) == 4
+        assert steps == [
+            ("TLOAD", "", ""),
+            ("", "set_flag", steps[1][2]),
+            ("", "wait_flag", steps[1][2]),
+            ("TSTORE", "", ""),
+        ]
+    cpp.unlink()
+    assert pto_rebuild.rebuild_kernel_cpp_from_pto(root)
+    assert cpp.read_bytes() == native
+    replay = json.loads(pto.with_suffix(".replay.json").read_text())
+    assert replay["effective_flags"] == receipt["effective_flags"]
+    if owner == "pypto":
+        original = pto.read_bytes()
+        pto.write_bytes(original + b"// edited\n")
+        with pytest.raises(ValueError, match="edited"):
+            pto_rebuild.rebuild_kernel_cpp_from_pto(root)
+        pto.write_bytes(original)
+        sidecar = pto.with_suffix(".sync.json")
+        previous = sidecar.read_text()
+        for key, value in (
+            ("helpers", ["unqualified_helper"]),
+            ("compile_flags", ["--enable-insert-sync=false", "--pto-level=level3", "--pto-arch=a2"]),
+        ):
+            altered = json.loads(previous)
+            altered[key] = value
+            sidecar.write_text(json.dumps(altered))
+            with pytest.raises(ValueError):
+                pto_rebuild.rebuild_kernel_cpp_from_pto(root)
+        sidecar.write_text(previous)
+
+
+def test_a5_dma_ownership_is_local_to_each_standalone_unit(tmp_path):
+    if pto_backend._find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not installed")
+
+    @pl.program
+    class Transfers:
+        @pl.function(type=pl.FunctionType.AIV)
+        def copy(self, src: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+            tile = pl.tile.load(src, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+            pl.tile.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def guarded(
+            self,
+            src: pl.Tensor[[32, 32], pl.FP32],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+            take: pl.Scalar[pl.INDEX],
+        ):
+            if take > 0:
+                tile = pl.tile.load(src, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+                pl.tile.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def repeated(
+            self,
+            src: pl.Tensor[[32, 32], pl.FP32],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+            trips: pl.Scalar[pl.INDEX],
+        ):
+            for _ in pl.range(trips):
+                tile = pl.tile.load(src, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+                pl.tile.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def reload(self, src: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+            first = pl.tile.load(src, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+            pl.tile.store(first, [0, 0], out)
+            second = pl.tile.load(src, [16, 0], [16, 32], target_memory=pl.Mem.Vec)
+            pl.tile.store(second, [16, 0], out)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def odd_pitch(self, src: pl.Tensor[[32, 33], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+            tile = pl.tile.load(src, [0, 1], [32, 32], target_memory=pl.Mem.Vec)
+            pl.tile.store(tile, [0, 0], out)
+
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=True):
+        ir.compile(Transfers, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, dump_passes=False)
+    reports = json.loads((tmp_path / "report" / "autosync.json").read_text())
+    rows = {row["function"]: row for row in reports["kernels"]}
+    for name in ("guarded", "repeated", "reload", "odd_pitch", "copy"):
+        receipt = json.loads((tmp_path / "ptoas" / f"{name}.receipt.json").read_text())
+        (domain,) = receipt["domains"]
+        if name == "copy":
+            assert domain["owner"] == "pypto"
+            assert "--enable-insert-sync=false" in receipt["effective_flags"]
+        else:
+            assert domain["owner"] == "ptoas"
+            assert "--enable-insert-sync" in receipt["effective_flags"]
+            if name == "odd_pitch":
+                assert rows[name]["reason"]
+            else:
+                assert "a5_dma_control_or_gm_visibility" in rows[name]["reason"]
+
+
 @pytest.mark.parametrize("strategy", list(passes.AutoSyncStrategy.__members__.values()))
 def test_a5_policy_with_real_ptoas(tmp_path, strategy):
     """Exercise DSL lowering, PTO emission and the real compiler when available."""
@@ -475,8 +630,9 @@ def test_a5_policy_with_real_ptoas(tmp_path, strategy):
         assert cpp.read_bytes() == before
 
 
+@pytest.mark.parametrize("strategy", list(passes.AutoSyncStrategy.__members__.values()))
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_bufid_policy_preserves_manual_aic_handoff(tmp_path, dynamic):
+def test_policy_preserves_manual_aic_handoff(tmp_path, dynamic, strategy):
     if pto_backend._find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
 
@@ -509,11 +665,13 @@ def test_bufid_policy_preserves_manual_aic_handoff(tmp_path, dynamic):
 
     # A dynamic ID may have the same runtime value as the allocator's ID 0.
     # The compiler must emit exactly the author's two handoffs in either case.
-    with passes.PassContext([], sync_strategy=passes.AutoSyncStrategy.BUFID):
+    with passes.PassContext([], sync_strategy=strategy, enable_buffer_ir=True, enable_pypto_autosync=True):
         ir.compile(
             ManualHandoff, backend_type=BackendType.Ascend950, dump_passes=False, output_dir=str(tmp_path)
         )
     (compiled_unit,) = (tmp_path / "ptoas").glob("*.cpp")
+    receipt = json.loads(compiled_unit.with_suffix(".receipt.json").read_text())
+    assert all(row["owner"] != "pypto" for row in receipt["domains"])
     cpp = compiled_unit.read_text()
     calls = re.findall(r"(get_buf|rls_buf)\((PIPE_\w+), (\w+), 0\)", cpp)
     assert [(op, pipe) for op, pipe, _ in calls] == [

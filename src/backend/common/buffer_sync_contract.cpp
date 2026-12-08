@@ -36,9 +36,17 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
+#include "pypto/ir/type_inference.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/backend/common/blocked_store_support.h"
 
 namespace pypto::backend {
+
+// Initial A5 DMA qualification is deliberately limited to the first 64 KiB
+// and equally small dense GM tensors. This is a conservative pilot boundary,
+// not a statement of hardware capacity or of the maximum instruction fields.
+constexpr int64_t kA5DmaPilotBytes = 64 * 1024;
+constexpr int64_t kFp32Bytes = 4;
 
 static_assert(!std::is_default_constructible_v<BufferSyncImplementation>);
 static_assert(!std::is_default_constructible_v<BufferSyncOperation>);
@@ -101,26 +109,21 @@ bool IsA2A3LocalSyncPipe(ir::FunctionType core, ir::PipeType pipe) {
 const char* A2A3LocalSyncBarrierOp(ir::FunctionType core, ir::PipeType pipe) {
   using ir::FunctionType;
   using ir::PipeType;
-  const bool vector = core == FunctionType::AIV;
+  CHECK(IsA2A3LocalSyncPipe(core, pipe)) << "Invalid local sync pipe or endpoint";
   switch (pipe) {
     case PipeType::S:
       return nullptr;
     case PipeType::MTE2:
       return "system.bar_mte2";
     case PipeType::MTE3:
-      CHECK(vector) << "MTE3 completion is unavailable on this synchronization core";
       return "system.bar_mte3";
     case PipeType::V:
-      CHECK(vector) << "Vector completion is unavailable on this synchronization core";
       return "system.bar_v";
     case PipeType::MTE1:
-      CHECK(!vector) << "MTE1 completion is unavailable on this synchronization core";
       return "system.bar_mte1";
     case PipeType::M:
-      CHECK(!vector) << "Cube completion is unavailable on this synchronization core";
       return "system.bar_m";
     case PipeType::FIX:
-      CHECK(!vector) << "FIX completion is unavailable on this synchronization core";
       return "system.bar_fix";
     default:
       CHECK(false) << "Unavailable current-prefix completion pipe";
@@ -130,14 +133,36 @@ const char* A2A3LocalSyncBarrierOp(ir::FunctionType core, ir::PipeType pipe) {
 
 const char* RequireLocalSyncBarrierOp(const std::string& target, ir::FunctionType core, ir::PipeType pipe) {
   const auto& contract = RequireLocalSyncExecutionContract(target);
+  CHECK(contract.is_local_pipe && contract.is_local_pipe(core, pipe))
+      << "Invalid local sync pipe or endpoint";
   CHECK(contract.local_barrier_op) << "Target '" << target << "' has no local barrier contract";
   return contract.local_barrier_op(core, pipe);
+}
+
+bool SupportsBlockedAccStore(const Backend* backend, ir::FunctionType core,
+                             const ir::BlockedStoreDescriptor& store, DataType source, DataType destination,
+                             bool scaled) {
+  if (!HasA2A3LocalSyncRecipes(backend) || core != ir::FunctionType::AIC ||
+      __int128(store.source_rows) * store.source_columns * source.GetByte() >
+          backend->GetMemSize(ir::MemorySpace::Acc))
+    return false;
+  if (scaled) {
+    const auto* fixpipe = backend->GetExtension<AscendFixpipeSpec>();
+    return store.layout == ir::BlockedStoreLayout::NC1HWC0 && source == DataType::INT32 &&
+           destination == DataType::FP16 && fixpipe &&
+           fixpipe->SupportsFixpipePreQuant(source, destination, FixpipeDest::kGm, false);
+  }
+  if (!ir::CubeWritebackSupportsDataType(source, destination)) return false;
+  if (store.layout != ir::BlockedStoreLayout::NZ) return true;
+  const auto* l0 = backend->GetExtension<AscendL0Spec>();
+  return l0 && store.source_columns <= l0->acc_to_nz_gm_store_max_cols;
 }
 
 BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
                                               const Backend* selected, const std::string& target) {
   const auto* execution = selected ? selected->GetExtension<LocalSyncExecutionContract>() : nullptr;
   const bool a2a3 = execution && execution->native_recipes == LocalSyncNativeRecipes::AscendA2A3;
+  const bool a5_dma = execution && execution->native_recipes == LocalSyncNativeRecipes::Ascend950Dma;
   using ir::As;
   using ir::BufferType;
   using ir::FunctionType;
@@ -167,6 +192,55 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
     reject("Payload pipe is unavailable on the owning synchronization core");
     return variant;
   }
+  if (a5_dma) {
+    const bool load = IsOp(call, "buffer.load");
+    const bool store = IsOp(call, "buffer.store");
+    const auto local = (load || store) && call->args_.size() == 4
+                           ? As<BufferType>(call->args_[load ? 3 : 0]->GetType())
+                           : nullptr;
+    const auto global = (load || store) && call->args_.size() == 4
+                            ? As<ir::TensorType>(call->args_[load ? 0 : 3]->GetType())
+                            : nullptr;
+    const bool static_global =
+        global && global->shape_.size() == 2 &&
+        std::all_of(global->shape_.begin(), global->shape_.end(), [](const ir::ExprPtr& extent) {
+          const auto value = ir::As<ir::ConstInt>(extent);
+          return value && value->value_ > 0;
+        });
+    bool static_window = false;
+    if (local && local->shape_.size() == 2 && static_global) {
+      const auto offsets = As<ir::MakeTuple>(call->args_[1]);
+      const auto extents = As<ir::MakeTuple>(call->args_[2]);
+      static_window = offsets && extents && offsets->elements_.size() == 2 && extents->elements_.size() == 2;
+      for (size_t axis = 0; static_window && axis < 2; ++axis) {
+        const auto offset = As<ir::ConstInt>(offsets->elements_[axis]);
+        const auto extent = As<ir::ConstInt>(extents->elements_[axis]);
+        const auto limit = As<ir::ConstInt>(global->shape_[axis]);
+        static_window = offset && extent && offset->value_ >= 0 && extent->value_ == local->shape_[axis] &&
+                        extent->value_ > 0 && extent->value_ <= limit->value_ &&
+                        offset->value_ <= limit->value_ - extent->value_;
+      }
+      if (static_window) {
+        const auto columns = As<ir::ConstInt>(global->shape_[1])->value_;
+        const auto column_offset = As<ir::ConstInt>(offsets->elements_[1])->value_;
+        constexpr int64_t kFp32ElementsPerBlock = 32 / kFp32Bytes;
+        static_window = columns % kFp32ElementsPerBlock == 0 && column_offset % kFp32ElementsPerBlock == 0;
+      }
+    }
+    // Keep the initial native encoding within a small, fully static window;
+    // larger transfers need independent instruction-field qualification.
+    const bool bounded =
+        static_global && local && local->shape_.size() == 2 &&
+        __int128(As<ir::ConstInt>(global->shape_[0])->value_) * As<ir::ConstInt>(global->shape_[1])->value_ <=
+            kA5DmaPilotBytes / kFp32Bytes &&
+        __int128(local->shape_[0]) * local->shape_[1] <= kA5DmaPilotBytes / kFp32Bytes;
+    if (!(core == FunctionType::AIV && local && static_global && static_window && bounded &&
+          !global->tensor_view_ && global->dtype_ == DataType::FP32 && local->dtype_ == DataType::FP32 &&
+          IsAlignedDenseVecBufferGeometry(local) && local->shape_ == local->valid_shape_ &&
+          call->kwargs_.empty() && call->attrs_.empty())) {
+      reject("A5 synchronization supports only static full-valid FP32 AIV Vec DMA");
+    }
+  }
   if (IsOp(call, "buffer.gm_read")) {
     if (!a2a3) reject("Blocking GM scalar access is qualified only for A2/A3, got '" + target + "'");
     variant.pipe = PipeType::S;
@@ -195,7 +269,10 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
       variant.variant_id = load ? "aiv_vec_1d_load" : "aiv_vec_1d_store";
       variant.signal_free_certified = a2a3;
     } else {
-      variant.signal_free_certified = a2a3;
+      variant.signal_free_certified = a2a3 || (a5_dma && variant.sync_qualified);
+      if (a5_dma && variant.sync_qualified) {
+        variant.variant_id = load ? "aiv_fp32_dma_load" : "aiv_fp32_dma_store";
+      }
     }
     const auto local = As<BufferType>(call->args_[load ? 3 : 0]->GetType());
     if (!(local && (local->memory_space_ == MemorySpace::Vec ||
@@ -209,20 +286,9 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
     if (!load && gm_tensor && gm_tensor->shape_.size() == 5) {
       const auto descriptor = ir::DescribeBlockedStore(local, gm_tensor, As<ir::MakeTuple>(call->args_[1]),
                                                        As<ir::MakeTuple>(call->args_[2]));
-      const auto* fixpipe = selected ? selected->GetExtension<AscendFixpipeSpec>() : nullptr;
-      const auto* l0 = selected ? selected->GetExtension<AscendL0Spec>() : nullptr;
-      const auto scale = ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
-      const bool scale_supported = !scale || (fixpipe && local &&
-                                              fixpipe->SupportsFixpipePreQuant(
-                                                  local->dtype_, gm_tensor->dtype_, FixpipeDest::kGm, false));
-      const bool capacity =
-          descriptor && selected && local &&
-          __int128(descriptor->source_rows) * descriptor->source_columns * local->dtype_.GetByte() <=
-              selected->GetMemSize(MemorySpace::Acc);
-      if (!(a2a3 && core == FunctionType::AIC && descriptor && scale_supported && capacity &&
-            (!scale || descriptor->layout == ir::BlockedStoreLayout::NC1HWC0) &&
-            (descriptor->layout != ir::BlockedStoreLayout::NZ ||
-             (l0 && descriptor->source_columns <= l0->acc_to_nz_gm_store_max_cols)))) {
+      const bool scaled = ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value();
+      if (!descriptor ||
+          !SupportsBlockedAccStore(selected, core, *descriptor, local->dtype_, gm_tensor->dtype_, scaled)) {
         reject("Blocked Acc store requires a qualified A2/A3 FIXPIPE geometry and conversion");
       }
       variant.variant_id = descriptor && descriptor->layout == ir::BlockedStoreLayout::NZ
@@ -230,7 +296,7 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
                                : "aic_acc_nc1hwc0_store";
       variant.signal_free_certified = a2a3;
     }
-    if (a2a3 && local->memory_space_ == MemorySpace::Vec) {
+    if ((a2a3 || a5_dma) && local->memory_space_ == MemorySpace::Vec) {
       variant.vec_first_element = VecFirstElement::NonEmptyTransfer;
     }
     if (!load && call->GetKwarg<int>("atomic", 0) != 0) {
@@ -561,7 +627,8 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
                                                         const Backend& selected) {
   const auto& execution = RequireLocalSyncExecutionContract(selected);
-  CHECK(execution.native_recipes == LocalSyncNativeRecipes::AscendA2A3)
+  CHECK(execution.native_recipes == LocalSyncNativeRecipes::AscendA2A3 ||
+        execution.native_recipes == LocalSyncNativeRecipes::Ascend950Dma)
       << "Backend has no qualified Buffer synchronization instruction recipe";
   return BufferSyncImplementation::Select(call, core, &selected, selected.GetTypeName());
 }
@@ -713,9 +780,22 @@ std::optional<BufferSyncOperation> BufferSyncOperation::NonPayload(const ir::Cal
       role != BufferOpRole::MetadataUpdate && role != BufferOpRole::ReadyScalar) {
     return std::nullopt;
   }
-  CHECK(RequireLocalSyncExecutionContract(target).native_recipes == LocalSyncNativeRecipes::AscendA2A3)
+  const auto recipes = RequireLocalSyncExecutionContract(target).native_recipes;
+  CHECK(recipes == LocalSyncNativeRecipes::AscendA2A3 ||
+        (recipes == LocalSyncNativeRecipes::Ascend950Dma && ir::IsOp(call, "buffer.alloc")))
       << "Backend has no qualified Buffer synchronization descriptor recipe";
   registry.ValidateBufferCall(call);
+  if (recipes == LocalSyncNativeRecipes::Ascend950Dma) {
+    const auto buffer = ir::As<ir::BufferType>(call->GetType());
+    const auto valid = ir::As<ir::MakeTuple>(call->args_[0]);
+    const auto address = call->args_.size() == 2 ? ir::As<ir::ConstInt>(call->args_[1]) : nullptr;
+    CHECK(buffer && buffer->dtype_ == DataType::FP32 && IsAlignedDenseVecBufferGeometry(buffer) &&
+          buffer->shape_ == buffer->valid_shape_ && valid && valid->elements_.empty() && address &&
+          address->value_ >= 0 && address->value_ % 32 == 0 &&
+          __int128(address->value_) + __int128(buffer->shape_[0]) * buffer->shape_[1] * kFp32Bytes <=
+              kA5DmaPilotBytes)
+        << "A5 DMA requires a placed full-valid FP32 Vec descriptor";
+  }
   CHECK(call->kwargs_.empty() && call->attrs_.empty())
       << "Descriptor/scalar synchronization contract requires the existing attribute-free native recipe";
   std::vector<ir::BufferArgEffect> effects;
@@ -742,7 +822,8 @@ IsaClaimResolution ResolveIsaMacroClaims(const Backend& backend, const std::stri
                                          const std::string& variant_id, bool signal_free_certified,
                                          ir::FunctionType core) {
   const auto& execution = RequireLocalSyncExecutionContract(backend);
-  CHECK(execution.native_recipes == LocalSyncNativeRecipes::AscendA2A3)
+  CHECK(execution.native_recipes == LocalSyncNativeRecipes::AscendA2A3 ||
+        execution.native_recipes == LocalSyncNativeRecipes::Ascend950Dma)
       << "Native resource claims require a qualified instruction recipe";
   const auto declaration = backend.FindIsaMacroResources(macro);
   if (!declaration) {

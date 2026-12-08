@@ -274,6 +274,7 @@ struct ReaderLanes {
 };
 
 FunctionPtr MaterializeRegionalReader(const FunctionPtr& physical, const RegionalReaderPlacement& placement,
+                                      const backend::LocalSyncExecutionContract& execution,
                                       PhysicalSyncRealization& result) {
   const auto& protocol = placement.protocol;
   if (protocol.reuse_proved) {
@@ -321,8 +322,9 @@ FunctionPtr MaterializeRegionalReader(const FunctionPtr& physical, const Regiona
   replacements.push_back({ReaderCut(protocol.overwrite), active, std::move(consume), true});
   class Apply final : public PhysicalSyncCutMaterializer {
    public:
-    Apply(const std::vector<CommandAtCut>& replacements, FunctionType core)
-        : replacements_(replacements), core_(core) {}
+    Apply(const std::vector<CommandAtCut>& replacements, FunctionType core,
+          const backend::LocalSyncExecutionContract& execution)
+        : replacements_(replacements), core_(core), execution_(execution) {}
     std::set<const Stmt*> visited;
 
    protected:
@@ -335,7 +337,7 @@ FunctionPtr MaterializeRegionalReader(const FunctionPtr& physical, const Regiona
       CHECK(visited.insert(found->cut.original.get()).second)
           << "Regional reader physical plan duplicates an original cut";
       const auto& span = stmt->span_;
-      auto commands = MaterializeSyncPlacementScript(found->script, core_, span);
+      auto commands = MaterializeSyncPlacementScript(found->script, core_, span, execution_);
       auto guarded = MakeResultlessIf(found->guard, commands, std::nullopt, span);
       auto payload = SyncStatementMutator::VisitStmt(stmt);
       return SeqStmts::Flatten(
@@ -346,7 +348,8 @@ FunctionPtr MaterializeRegionalReader(const FunctionPtr& physical, const Regiona
    private:
     const std::vector<CommandAtCut>& replacements_;
     FunctionType core_;
-  } apply(replacements, core);
+    const backend::LocalSyncExecutionContract& execution_;
+  } apply(replacements, core, execution);
   auto emitted = apply.VisitFunction(physical);
   CHECK(apply.visited.size() == replacements.size())
       << "Regional reader physical plan changed an original command cut";
@@ -432,9 +435,11 @@ FunctionPtr MaterializeRetainedReader(const FunctionPtr& physical, const Retaine
     waits.emplace(transport.transport.wait.get(), &transport);
   }
   const auto flag = [&](const BoundReaderTransport& bound, bool set, const Span& span) {
-    return MaterializeSyncPlacementScript(
-        {{set ? replay::StepKind::Set : replay::StepKind::Wait, bound.transport.direction, bound.id}},
-        physical->func_type_, span);
+    return std::make_shared<EvalStmt>(
+        PhysicalSyncFlagCall(
+            {set ? replay::StepKind::Set : replay::StepKind::Wait, bound.transport.direction, bound.id},
+            physical->func_type_, span),
+        span);
   };
   auto statements = root->stmts_;
   std::map<std::pair<SyncDirection, int>, size_t> consumed;
@@ -619,10 +624,11 @@ std::vector<int32_t> ReaderPlacementIds(const ReaderSyncPlacement& placement) {
 }
 
 FunctionPtr MaterializeReaderSyncPlacement(const FunctionPtr& physical, const ReaderSyncPlacement& placement,
-                                           PhysicalSyncRealization& receipt) {
+                                           const std::string& target, PhysicalSyncRealization& receipt) {
   CheckReaderBanks(physical, placement);
   if (const auto regional = std::get_if<RegionalReaderPlacement>(&placement)) {
-    return MaterializeRegionalReader(physical, *regional, receipt);
+    return MaterializeRegionalReader(physical, *regional, backend::RequireLocalSyncExecutionContract(target),
+                                     receipt);
   }
   return MaterializeRetainedReader(physical, std::get<RetainedReaderPlacement>(placement), receipt);
 }

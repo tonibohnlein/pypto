@@ -27,6 +27,7 @@ enum class BufferAdmissionProperty {
   Disabled,
   Backend,
   Target,
+  A5DmaControl,
   ParameterABI,
   ReturnABI,
   TypeLayout,
@@ -64,6 +65,8 @@ inline const char* BufferAdmissionPropertyName(BufferAdmissionProperty property)
       return "configured_backend";
     case BufferAdmissionProperty::Target:
       return "target_architecture";
+    case BufferAdmissionProperty::A5DmaControl:
+      return "a5_dma_control_or_gm_visibility";
     case BufferAdmissionProperty::ParameterABI:
       return "parameter_abi";
     case BufferAdmissionProperty::ReturnABI:

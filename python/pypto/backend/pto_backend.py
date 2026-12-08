@@ -74,11 +74,13 @@ from pypto.backend._ptoas_locate import PTOAS_RELEASES_URL as _PTOAS_RELEASES_UR
 from pypto.backend._ptoas_locate import check_ptoas_version as _check_ptoas_version
 from pypto.backend._ptoas_locate import find_ptoas_binary as _find_ptoas_binary
 from pypto.backend._ptoas_preprocess import preprocess_ptoas_output as _preprocess_ptoas_output
-from pypto.backend._ptoas_receipt import compiler_evidence
+from pypto.backend._ptoas_receipt import compiler_evidence, domain_owner
 from pypto.backend._sync_ownership import (
     OWNED_PTO_MARKER,
     make_sync_ownership,
     source_sha256,
+    validate_a5_owned_domains,
+    validate_owned_target,
     validate_sync_ownership,
 )
 from pypto.compile_profiling import CompileProfiler, StageRecord
@@ -2055,9 +2057,13 @@ def _get_ptoas_flags(
             extra = ["--pto-arch=a2"]
         elif extra in (["--pto-arch", "a3"], ["--pto-arch=a3"]):
             extra = ["--pto-arch=a3"]
+        elif extra in (["--pto-arch", "a5"], ["--pto-arch=a5"]):
+            if sync_strategy != _passes.AutoSyncStrategy.EVENT:
+                raise ValueError("A5 synchronization ownership requires EVENT")
+            extra = ["--pto-arch=a5", "--pto-backend=emitc"]
         else:
             raise ValueError(
-                "Whole-module synchronization ownership requires qualified A2/A3 compiler options"
+                "Whole-module synchronization ownership requires a qualified compiler target"
             )
     flags.extend(extra)
     if not sync_owned:
@@ -2157,20 +2163,12 @@ def _write_compiler_receipt(
         manual = invocation.get("manual_tokens", {})
         routes = sync_ownership.get("selected_routes", {})
         event_functions = literal_event_flag_functions(pto_code)
+        invocation["literal_event_functions"] = sorted(event_functions)
         for domain in sync_ownership["domains"]:
             name = domain["function"]
             tokens = manual.get(name)
             route = routes.get(name, "unqualified")
-            if sync_owned:
-                owner, proof = "pypto", "complete module ownership manifest"
-            elif tokens:
-                owner, proof = "manual", "ptoas canonical IR tokens"
-            elif route == "pypto" and name in event_functions and "--enable-insert-sync" in flags:
-                owner, proof = "pypto", "qualified IR route and emitted literal SET/WAIT"
-            elif route == "pypto":
-                owner, proof = "unknown", "pypto plan with module-level PTOAS insertion enabled"
-            else:
-                owner, proof = "ptoas", "module-level insertion requested"
+            owner, proof = domain_owner(sync_owned, bool(tokens), route, name in event_functions, flags)
             invocation["domains"].append(
                 {"function": name, "owner": owner, "proof": proof, "selected_route": route}
             )
@@ -2198,7 +2196,9 @@ def _compile_pto_module(
         f.write(pto_code)
     sync_owned = sync_ownership is not None and validate_sync_ownership(pto_code, sync_ownership)
     if sync_owned and sync_ownership is not None:
-        sync_ownership["compile_flags"] = _get_ptoas_flags(memory_planner, sync_owned=True)
+        sync_ownership["compile_flags"] = _get_ptoas_flags(
+            memory_planner, sync_strategy=sync_strategy, sync_owned=True
+        )
     if sync_ownership is not None:
         with open(os.path.join(ptoas_dir, f"{unit_name}.sync.json"), "w") as f:
             f.write(json.dumps(sync_ownership, indent=2) + "\n")
@@ -2212,6 +2212,9 @@ def _compile_pto_module(
     if PTOAS_BUFFER_ID_SYNC_MARKER in pto_code.splitlines():
         sync_strategy = _passes.AutoSyncStrategy.BUFID
     flags = _get_ptoas_flags(memory_planner, sync_strategy=sync_strategy, sync_owned=sync_owned)
+    if sync_owned:
+        validate_owned_target(pto_code, flags)
+        validate_a5_owned_domains(pto_code, flags, sync_ownership)
     if not sync_owned:
         write_sync_metadata(Path(pto_path), sync_strategy, flags)
     else:
@@ -2231,6 +2234,7 @@ def _compile_pto_module(
     invocation = _run_ptoas(pto_path, compiled_path, ptoas_flags=flags)
     Path(pto_path).with_suffix(".replay.json").unlink(missing_ok=True)
     if isinstance(invocation, dict):
+        invocation["output_sha256"] = hashlib.sha256(Path(compiled_path).read_bytes()).hexdigest()
         _write_compiler_receipt(
             invocation,
             receipt_path,
@@ -2576,7 +2580,11 @@ def _emit_unit(
                 pto_code = OWNED_PTO_MARKER + pto_code
                 sync_ownership["source_sha256"] = source_sha256(pto_code)
             # Preserve only semantic options when the generated module is rebuilt.
-            sync_ownership["compile_flags"] = _get_ptoas_flags(memory_planner, sync_owned=True)
+            sync_ownership["compile_flags"] = _get_ptoas_flags(
+                memory_planner, sync_strategy=sync_strategy, sync_owned=True
+            )
+            validate_owned_target(pto_code, sync_ownership["compile_flags"])
+            validate_a5_owned_domains(pto_code, sync_ownership["compile_flags"], sync_ownership)
         manifest = json.dumps(sync_ownership, indent=2) + "\n"
         local_files[f"ptoas/{unit.name}.sync.json"] = manifest
         if skip_ptoas:

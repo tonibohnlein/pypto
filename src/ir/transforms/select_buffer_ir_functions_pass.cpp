@@ -77,6 +77,8 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/backend/common/blocked_store_support.h"
+#include "src/ir/transforms/a5_dma_pilot.h"
 #include "src/ir/transforms/buffer_ir_admission.h"
 
 namespace pypto {
@@ -714,15 +716,10 @@ class BufferKernelSupport : public IRVisitor {
       const auto store_source = As<TileType>(call->args_[0]->GetType());
       const auto store_destination = As<TensorType>(call->args_[2]->GetType());
       const auto pre_quant = GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
-      const bool blocked_scale = blocked && blocked->layout == BlockedStoreLayout::NC1HWC0 &&
-                                 store_source->dtype_ == DataType::INT32 &&
-                                 store_destination->dtype_ == DataType::FP16 && pre_quant.has_value();
       if (blocked) {
-        admission.Require(
-            backend::HasA2A3LocalSyncRecipes(target_) &&
-                (blocked_scale || (!pre_quant && CubeWritebackSupportsDataType(store_source->dtype_,
-                                                                               store_destination->dtype_))),
-            BufferAdmissionProperty::TransferTypes);
+        admission.Require(backend::SupportsBlockedAccStore(target_, core_, *blocked, store_source->dtype_,
+                                                           store_destination->dtype_, pre_quant.has_value()),
+                          BufferAdmissionProperty::TransferTypes);
       }
       const bool store_mode = store_source && store_destination &&
                               backend::SupportsBufferStoreMode(
@@ -731,7 +728,8 @@ class BufferKernelSupport : public IRVisitor {
       admission.Require(store_mode, BufferAdmissionProperty::AtomicStore);
       // Preserve the original conjunction's short-circuiting of kwarg checks.
       admission.Require(store_mode && (!blocked || GetIntKwarg(call->kwargs_, "atomic", 0) == 0) &&
-                            GetIntKwarg(call->kwargs_, "st_phase", 0) == 0 && (!pre_quant || blocked_scale) &&
+                            GetIntKwarg(call->kwargs_, "st_phase", 0) == 0 &&
+                            (!pre_quant || blocked.has_value()) &&
                             !GetKwargOr<bool>(call->kwargs_, "pre_relu", false) &&
                             GetIntKwarg(call->kwargs_, "cache", 0) == 0,
                         BufferAdmissionProperty::TransferOptions);
@@ -1531,6 +1529,17 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& original, bool device_helper
       context ? context->TryGetBackend()
               : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
   const auto* spec = target ? target->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
+  const auto* execution = target ? target->GetExtension<backend::LocalSyncExecutionContract>() : nullptr;
+  const bool a5 = execution && execution->native_recipes == backend::LocalSyncNativeRecipes::Ascend950Dma;
+  A5DmaPilot pilot(/*buffer=*/false);
+  if (a5) {
+    pilot.VisitStmt(original->body_);
+  }
+  const bool a5_eligible =
+      !a5 ||
+      (context && context->GetEnablePyptoAutoSync() &&
+       context->GetSyncStrategy() == AutoSyncStrategy::Event && original->func_type_ == FunctionType::AIV &&
+       !device_helper && pilot.supported && pilot.sources.size() == 1 && pilot.destinations.size() == 1);
   auto function = original;
   if (!device_helper && (!context || context->GetEnableBufferIR()) && spec && spec->supports_selection) {
     // Value-definedness and observable-use evidence qualify an explicit Tile
@@ -1561,6 +1570,8 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& original, bool device_helper
   BufferKernelSupport support(function, acc_trims, positive_formals, target);
   auto function_context = support.admission.At(function.get());
   support.admission.Require(!device_helper, BufferAdmissionProperty::DeviceHelper);
+  support.admission.Require(!a5 || pilot.control_supported, BufferAdmissionProperty::A5DmaControl);
+  support.admission.Require(a5_eligible, BufferAdmissionProperty::Target);
   support.admission.Require(!context || context->GetEnableBufferIR(), BufferAdmissionProperty::Disabled);
   support.admission.Require(target != nullptr, BufferAdmissionProperty::Backend);
   if (support.admission.supported()) {

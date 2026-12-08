@@ -248,7 +248,7 @@ std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr
 std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr& call,
                                                                const Backend& selected);
 
-enum class LocalSyncNativeRecipes { None, AscendA2A3 };
+enum class LocalSyncNativeRecipes { None, AscendA2A3, Ascend950Dma };
 
 struct LocalSyncExecutionContract {
   bool scalar_prefix_serialized;

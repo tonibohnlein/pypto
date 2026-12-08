@@ -9,7 +9,9 @@
 
 """A5 device goldens for automatic synchronization and buffer reuse."""
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -72,6 +74,49 @@ def test_tagged_loop_reuse_on_a5(test_config, tmp_path, strategy, planner):
             atol=0,
             msg=f"stale tile data: strategy={strategy.name}, planner={planner.name}, dispatch={tag}",
         )
+
+
+@pl.jit
+def local_copy(
+    a: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
+) -> pl.Tensor[[32, 32], pl.FP32]:
+    with pl.at(level=pl.Level.CORE_GROUP):
+        tile = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        pl.store(tile, [0, 0], out)
+    return out
+
+
+@pytest.mark.platforms("a5")
+def test_pypto_owned_dma_copy_on_a5(test_config, tmp_path):
+    """Execute the same standalone AIV artifact whose EVENT ownership was checked."""
+    config = replace(
+        test_config,
+        backend_type=BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        save_kernels_dir=str(tmp_path),
+        sync_strategy=None,
+        memory_planner=None,
+    )
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        sync_strategy=passes.AutoSyncStrategy.EVENT,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+    ):
+        compiled = local_copy.compile(config=config)
+    (pto,) = (Path(compiled.output_dir) / "ptoas").glob("*.pto")
+    receipt = json.loads(pto.with_suffix(".receipt.json").read_text())
+    assert [row["owner"] for row in receipt["domains"]] == ["pypto"]
+    assert "--enable-insert-sync=false" in receipt["effective_flags"]
+    if config.codegen_only:
+        return
+
+    for tag in range(4):
+        a = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32) + tag * 65536
+        out = torch.full_like(a, -777)
+        compiled(a, out, config=config)
+        torch.testing.assert_close(out, a, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -1191,6 +1191,7 @@ class Emit final : public PhysicalSyncCutMaterializer {
         placements_(placements),
         drains_(drains),
         target_(target),
+        execution_(backend::RequireLocalSyncExecutionContract(target)),
         names_(owner),
         policy_(policy),
         growth_(policy) {}
@@ -1317,6 +1318,7 @@ class Emit final : public PhysicalSyncCutMaterializer {
   const PlacementMap& placements_;
   const FiniteVariants& drains_;
   const std::string& target_;
+  const backend::LocalSyncExecutionContract& execution_;
   SyncTokenNames names_;
   const SyncSchedulePolicy& policy_;
   physical::LoopPhaseBudget growth_;
@@ -1412,7 +1414,7 @@ class Emit final : public PhysicalSyncCutMaterializer {
       auto& script = scripts.emplace_back();
       script.visits = activations;
       for (const auto& step : steps) {
-        script.commands.push_back(PhysicalSyncCommandCall(step, FunctionType::AIV, span));
+        script.commands.push_back(PhysicalSyncCommandCall(step, FunctionType::AIV, span, execution_));
         switch (step.kind) {
           case CommandKind::Set:
             ++result.set_sites;

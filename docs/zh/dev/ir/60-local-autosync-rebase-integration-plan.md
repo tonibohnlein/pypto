@@ -82,9 +82,21 @@ Backend950 已注册资源目录。基于目标证据定义首批端点所需的
 
 以一个完整、独立且不含辅助函数的 A5 EmitC EVENT 单元进行从 DSL 到原生代码的所有权试点，覆盖 Backend950 的 Buffer IR 选择、局部变体资格、目标感知的分配和清单回放。在独立的 PyPTO 信用分配器通过验证前，自动 BUFID 由 PTOAS 管理，手动信用保持已声明的所有权。分别检查逐函数与整单元发布，一个端点通过不能授权对混合单元中的其他端点或辅助函数禁用插入。在首个真正由 PyPTO 管理的 A5 单元上重复冷编译、缓存命中和强制重建，篡改目标、PTO 字节或清单时要求拒绝。[选择](../../../../src/ir/transforms/select_buffer_ir_functions_pass.cpp) · [自管编译参数](../../../../python/pypto/backend/pto_backend.py)
 
+### 实验性主机验证
+
+启用 PyPTO AutoSync 和 Buffer IR 后，Backend950 可负责独立、无辅助函数的 AIV EVENT 编译单元。试点支持将稠密 FP32 数据从 GM 搬入 UB 再写回 GM，要求先读取后写入，且各自只有一个存储根。原生指令资格检查覆盖完整有效形状、32 字节对齐的 UB 地址、相对张量基址的 GM 行跨度及列偏移，以及 64 KiB 的试点范围。分支、循环和写后再读还需要动态访问与 GM 可见性证明。自动 BUFID 仍由 PTOAS 分配。独立编译的共享 L1 混合核保留两个端点的握手。
+
+32×32 的 DSL 拷贝通过现有精确几何分析。在生成的入口函数内，`TLOAD` 后是一对使用相同 ID 的 MTE2→MTE3 SET/WAIT，随后是 `TSTORE` 和结尾的 `PIPE_ALL` 屏障。这段直线代码不执行同步条件判断。两个负载操作之间仅有一条必需的完成至发射关系，由上述事件对实现。该单元使用 PTOAS 0.80 及 `--enable-insert-sync=false --pto-level=level3 --pto-arch=a5 --pto-backend=emitc`。重放测试删除 C++ 后从 PTO 重新生成，逐字节比对。另以同一 DSL 验证关闭 AutoSync 和使用自动 BUFID 时的下游归属。A5 指令参考测试也采用相同的搬运握手。[A5 DMA 参考核](https://github.com/hw-native-sys/pto-isa/blob/1216c55831fcc4ed2f096e4ca582ff75a633fbb6/tests/npu/a5/src/st/testcase/tload/tload_kernel.cpp#L172) · [所有权及重放测试](../../../../tests/ut/backend/test_sync_strategy.py)
+
+40 层 A2/A3 Qwen 在两种 GM 策略下的 66 个叶函数均与基线所有权和 C++ 字节一致。A5 上的数值验证待执行。设备上运行 `pytest -q tests/st/runtime/test_auto_sync_strategy.py::test_pypto_owned_dma_copy_on_a5 --platform=a5` 可检查四次带标记的调度结果是否逐位一致。[设备测试](../../../../tests/st/runtime/test_auto_sync_strategy.py)
+
+四个 A2/A3 Vec 测试预期有效形状更新、旋转视图、非连续 reshape 和带行跨度的 GM 参数会交给下游处理。在独立构建的阶段 5 前提交 `c25a28f4b` 上，四个测试均在相同的所有权断言处失败。各条已接受路径是否证明所需依赖关系仍须单独审查。[Vec 对照测试](../../../../tests/ut/ir/transforms/test_vec_sync_analysis.py)
+
 ## 阶段 6 — 验证 A5 共享 L1 Mat
 
 将 `tile.bind_reserved_mat` 建模为 AIC 预留区的视图。由所选 AIV MTE3 插入实现计算可能更新的字节，并保留标准 NZ 和支持的 RowPlusOne 布局的面板跨度。分别分析端点的局部需求，保留原有跨核交接。仅在目标契约保证时从交接引入局部完成事实。[常驻 Mat 展开](../../../../src/ir/transforms/expand_mixed_kernel/resident_mat.cpp) · [测试](../../../../tests/st/runtime/cross_core/test_resident_mat.py)
+
+分别验证 AIC 上的三处 `bar_all`。入口处找出在授予首个写者权限前必须完成的 Mat 访问。两个写者之间确认哪个本地流水线必须先观察第一次完成应答，才能授予第二个写者权限。出口处找出首个 AIC 消费者及下一轮的存储复用。保留 ready/done 协议，每次只缩小或删除一处本地屏障；对重叠和不相交的写入以及无关 AIC 工作，比较必要和额外的完成到发射关系。
 
 **验收**覆盖 BF16、FP32、非零偏移、空窗、重叠及不相交窗口和消费结果的 AIC matmul。检查窗外哨兵和各端点的完成到发射关系。以反例验证绑定本身不能证明完成。不支持的组合继续使用现有所有权路径。跨核协议合成和分布式调度单独立项。
 

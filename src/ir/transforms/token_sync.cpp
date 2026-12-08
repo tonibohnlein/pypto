@@ -32,6 +32,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
@@ -49,6 +50,7 @@
 #include "src/ir/transforms/utils/placed_native_workspace.h"
 #include "src/ir/transforms/utils/region_sequence.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
+#include "src/ir/transforms/a5_dma_pilot.h"
 #include "src/ir/transforms/utils/sync_resource_contract.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/staged_sync_plan.h"
@@ -256,6 +258,24 @@ bool IsOwnedLeaf(const FunctionPtr& function) {
          !function->requires_runtime_binding_ && !function->HasAttr(kAttrExternalSource) &&
          !function->HasAttr(kAttrBuiltinTemplateDir);
 }
+// Device calls and group members are emitted with another local domain.
+class A5NonStandaloneMembers : public IRVisitor {
+ public:
+  std::set<std::string> names;
+ protected:
+  void VisitExpr_(const CallPtr& call) override {
+    if (const auto global = As<GlobalVar>(call->op_)) {
+      names.insert(global->name_);
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+  void VisitExpr_(const SubmitPtr& submit) override {
+    if (const auto global = As<GlobalVar>(submit->op_)) {
+      names.insert(global->name_);
+    }
+    IRVisitor::VisitExpr_(submit);
+  }
+};
 // Explicit whole-module requests are atomic and deliberately narrower than
 // per-leaf delegation. Orchestration/group wrappers are not local PTO bodies;
 // unknown, external and per-thread helper domains require their own owner.
@@ -672,11 +692,25 @@ class OrdinarySyncDriver {
                                             folded_launch_count));
   }
 
+  static bool HasExactLocalCompactDemands(const OrdinarySyncAttempt& attempt) {
+    const auto exact = [](const sync::CompactSyncView& view) {
+      return sync::CompactLocalRegionPrecision(view) == sync::RegionBoundaryQuality::Exact;
+    };
+    if (const auto* compact = std::get_if<sync::CompactSyncResult>(&attempt.mathematics)) {
+      return exact(*compact);
+    }
+    const auto* invocation = std::get_if<sync::SyncInvocationAnalysis>(&attempt.mathematics);
+    return invocation && !invocation->cases.empty() &&
+           std::all_of(invocation->cases.begin(), invocation->cases.end(),
+                       [&](const auto& item) { return exact(*item.mathematics); });
+  }
+
   bool TryExact(const FunctionPtr& owner, sync::SyncExternalPolicy policy, bool folded_launch,
                 bool terminal = false, const sync::SyncRegionImport* shared_import = nullptr) {
     const bool geometry = policy == sync::SyncExternalPolicy::Geometry;
-    auto& attempt = Begin(terminal ? "exact terminal GM projection"
-                                   : geometry ? "exact geometry" : "exact read-only projection");
+    auto& attempt = Begin(terminal   ? "exact terminal GM projection"
+                          : geometry ? "exact geometry"
+                                     : "exact read-only projection");
     const sync::SyncGmSeparation gm{false, gm_partition_.IsolatedFormals()};
     try {
       if (terminal) {
@@ -692,14 +726,7 @@ class OrdinarySyncDriver {
         attempt.mathematics = sync::AnalyzeCompactSync(std::move(input));
       }
       if (exact_region_) {
-        const auto has_exact_local = [](const sync::CompactSyncView& view) {
-          return sync::CompactLocalRegionPrecision(view) == sync::RegionBoundaryQuality::Exact;
-        };
-        const auto* cases = std::get_if<sync::SyncInvocationAnalysis>(&attempt.mathematics);
-        CHECK(cases ? std::all_of(cases->cases.begin(), cases->cases.end(),
-                                  [&](const auto& one) { return has_exact_local(*one.mathematics); })
-                    : has_exact_local(std::get<sync::CompactSyncResult>(attempt.mathematics)))
-            << "Compact region lacks exact local access geometry";
+        CHECK(HasExactLocalCompactDemands(attempt)) << "Compact region lacks exact local access geometry";
       }
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
@@ -910,6 +937,20 @@ class OrdinarySyncDriver {
       Refuse(attempt, error);
       return false;
     }
+    if (backend::RequireLocalSyncExecutionContract(*context_.GetBackend()).native_recipes ==
+        backend::LocalSyncNativeRecipes::Ascend950Dma) {
+      auto reported = std::make_shared<Function>(*report_.function);
+      if (!reported->HasAttr(kAttrAutosyncAnalysisPolicy)) {
+        reported->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, attempt.candidate);
+      }
+      if (!reported->HasAttr(kAttrAutosyncAccessPrecision)) {
+        reported->attrs_.emplace_back(
+            kAttrAutosyncAccessPrecision,
+            std::string(HasExactLocalCompactDemands(attempt) ? "exact_local_demands"
+                                                             : "qualified_storage_enclosures"));
+      }
+      report_.function = reported;
+    }
     attempt.stage = OrdinarySyncStage::Ready;
     return true;
   }
@@ -1031,6 +1072,9 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
         auto* context = PassContext::Current();
         CHECK(context) << "InsertSync requires an active pass context";
         const auto& target = LocalSyncTarget(*context->GetBackend());
+        CHECK(backend::RequireLocalSyncExecutionContract(*context->GetBackend()).native_recipes !=
+              backend::LocalSyncNativeRecipes::Ascend950Dma)
+            << "A5 DMA pilot does not support staged synchronization";
         const bool prefix =
             sync::ParseAutoSyncPolicy(context->GetAutoSyncPolicy()) == sync::AutoSyncPolicy::ConservativePrefix;
         CHECK(prefix || (accepted_children.empty() && eventful_children.empty()))
@@ -1166,6 +1210,12 @@ Pass LowerSync(bool require_whole_module) {
         for (const auto& [global, function] : program->functions_) CheckLogicalSync(function);
         auto* context = PassContext::Current();
         CHECK(context) << "LowerSync requires a target PassContext";
+        const auto* staged_backend = context->TryGetBackend();
+        const auto* staged_execution = staged_backend
+            ? staged_backend->GetExtension<backend::LocalSyncExecutionContract>() : nullptr;
+        CHECK(!staged_execution || staged_execution->native_recipes !=
+              backend::LocalSyncNativeRecipes::Ascend950Dma)
+            << "A5 DMA pilot does not support staged synchronization";
         const auto policy = sync::ParseAutoSyncPolicy(context->GetAutoSyncPolicy());
         bool needs_occurrences = require_whole_module || context->GetAutoSyncDisjointGM();
         for (const auto& [global, function] : program->functions_) {
@@ -1307,6 +1357,35 @@ Pass LowerSync(bool require_whole_module) {
 }
 
 namespace {
+// Every A5 ownership route consumes the same native payload and descriptor
+// qualification before planning; compact imports must not bypass it.
+class A5NativeQualification : public IRVisitor {
+ public:
+  explicit A5NativeQualification(const backend::Backend& selected) : selected_(selected) {}
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& assign) override {
+    const auto call = As<Call>(assign->value_);
+    if (call && IsOp(call, "buffer.alloc")) {
+      CHECK(structural_equal(assign->var_->GetType(), call->GetType()))
+          << "A5 DMA allocation result and assigned buffer types must match";
+    }
+    IRVisitor::VisitStmt_(assign);
+  }
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "buffer.alloc")) {
+      CHECK(backend::QualifyBufferSyncNonPayload(call, selected_))
+          << "A5 DMA allocation has no qualified native descriptor";
+    } else if (IsOp(call, "buffer.load") || IsOp(call, "buffer.store")) {
+      backend::DescribeBufferSyncOperation(call, FunctionType::AIV, selected_);
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  const backend::Backend& selected_;
+};
+
 std::string PlacedBufferFallback(const FunctionPtr& function, const PassContext* ctx) {
   std::string reason = "PyPTO synchronization requires physically placed Buffer IR";
   if (function->HasAttr(kAttrBufferAdmissionProperty)) {
@@ -1345,11 +1424,11 @@ std::string PlacedBufferFallback(const FunctionPtr& function, const PassContext*
 }  // namespace
 
 Pass RealizeSync(bool require_whole_module) {
-  auto transform = [require_whole_module](const FunctionPtr& function,
-                                          const sync::SyncParameterBounds& bounds,
-                                          const std::optional<std::pair<int64_t, int64_t>>& block_bounds,
-                                          std::optional<int64_t> block_count, sync::InvocationGmEvidence& gm,
-                                          const sync::SyncGmRowCoverage* row_coverage) -> FunctionPtr {
+  auto transform = [require_whole_module](
+                       const FunctionPtr& function, const sync::SyncParameterBounds& bounds,
+                       const std::optional<std::pair<int64_t, int64_t>>& block_bounds,
+                       std::optional<int64_t> block_count, sync::InvocationGmEvidence& gm,
+                       const sync::SyncGmRowCoverage* row_coverage, bool a5_standalone) -> FunctionPtr {
     if (!IsInCoreType(function->func_type_)) return function;
     // These functions do not enter PTO code generation; their external owner
     // remains responsible for synchronization. Do not claim PTOAS delegation.
@@ -1372,9 +1451,30 @@ Pass RealizeSync(bool require_whole_module) {
           function, false,
           "Unsupported physical target '" + name + "': local native effects and completion are unavailable");
     }
+    const auto& execution = backend::RequireLocalSyncExecutionContract(*selected);
+    const bool a5 = execution.native_recipes == backend::LocalSyncNativeRecipes::Ascend950Dma;
+    if (a5) {
+      A5DmaPilot body(/*buffer=*/true);
+      body.VisitStmt(function->body_);
+      if (!a5_standalone || function->func_type_ != FunctionType::AIV ||
+          ctx->GetSyncStrategy() != AutoSyncStrategy::Event || !body.supported || !body.control_supported ||
+          body.sources.size() != 1 || body.destinations.size() != 1) {
+        return sync::SyncOutcome(function, false,
+            "A5 DMA ownership requires standalone AIV EVENT with straight-line load-before-store GM access");
+      }
+      try {
+        A5NativeQualification qualification(*selected);
+        qualification.VisitStmt(function->body_);
+      } catch (const pypto::ValueError& error) {
+        return sync::SyncOutcome(function, false, error.what());
+      }
+    }
     const OrdinarySyncEvidence facts{bounds, block_bounds, block_count, gm, row_coverage};
     auto plan = OrdinarySyncDriver(*ctx, facts, true, require_whole_module, std::nullopt).Run(function);
     INTERNAL_CHECK(plan.function);
+    if (a5 && plan.function && plan.function->GetAttr<bool>(kAttrPyptoAutosync)) {
+      return MarkCompleteSyncUnit(plan.function);
+    }
     return plan.function;
   };
   // Range evidence belongs to this closed program's call sites, not mutable
@@ -1409,12 +1509,23 @@ Pass RealizeSync(bool require_whole_module) {
           invocation_gm.emplace(program, evidence, backend);
         }
         auto& gm = *invocation_gm;
+        A5NonStandaloneMembers nonstandalone;
+        const auto* execution = backend ? backend->GetExtension<backend::LocalSyncExecutionContract>() : nullptr;
+        if (execution && execution->native_recipes == backend::LocalSyncNativeRecipes::Ascend950Dma) {
+          for (const auto& [global, function] : program->functions_) {
+            if (IsInCoreType(function->func_type_) || function->func_type_ == FunctionType::Group) {
+              nonstandalone.VisitStmt(function->body_);
+            }
+          }
+        }
         auto functions = program->functions_;
         std::set<std::string> paired;
         const auto* resources = backend ? backend->GetExtension<::pypto::sync::ResourceCatalog>() : nullptr;
         if (context && context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
             context->GetMemoryPlanner() != MemoryPlanner::PtoAS && resources &&
-            backend->GetExtension<backend::LocalSyncExecutionContract>()) {
+            backend->GetExtension<backend::LocalSyncExecutionContract>() &&
+            backend::RequireLocalSyncExecutionContract(*backend).native_recipes !=
+                backend::LocalSyncNativeRecipes::Ascend950Dma) {
           const auto plan_exact = [&](const FunctionPtr& local, const sync::AuthoredGroupLaunch& launch,
                                       const sync::GmAliasPartition& local_gm,
                                       const sync::SyncNativeReservations& reserved) -> sync::ExactPeerRegionPlan {
@@ -1448,7 +1559,8 @@ Pass RealizeSync(bool require_whole_module) {
           function = transform(
               function, evidence.parameters[global->name_],
               block == evidence.block_indices.end() ? std::nullopt : std::make_optional(block->second),
-              FixedLaunchCount(evidence, global->name_), gm, GmRowCoverage(evidence, global->name_));
+              FixedLaunchCount(evidence, global->name_), gm, GmRowCoverage(evidence, global->name_),
+              nonstandalone.names.count(global->name_) == 0);
         }
         auto result = std::make_shared<Program>(functions, program->name_, program->span_);
         return require_whole_module ? PublishWholeModuleOutcome(result) : result;

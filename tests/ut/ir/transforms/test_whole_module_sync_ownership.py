@@ -297,7 +297,7 @@ def test_owned_unit_rejects_unqualified_native_target_options(tmp_path, monkeypa
     monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: ["--pto-arch", "a5"])
     result = pto_backend._emit_unit(unit(empty_function()), str(tmp_path), True)
     assert isinstance(result.error, ValueError)
-    assert "qualified A2/A3" in str(result.error)
+    assert "A5 PTO module and compiler target" in str(result.error)
     assert not result.files
 
 
@@ -350,3 +350,47 @@ def test_owned_marker_cannot_be_rebuilt_as_an_unowned_artifact(tmp_path):
     pto.with_suffix(".sync.json").write_text(json.dumps(make_sync_ownership(source, [("owned", False)], [])))
     with pytest.raises(ValueError, match="complete synchronization ownership"):
         owned_rebuild_flags(pto, source)
+
+
+@pytest.mark.parametrize("domains", [[("empty", True), ("peer", True)], [("renamed", True)]])
+def test_a5_raw_and_replay_refuse_wrong_owned_domains(tmp_path, monkeypatch, domains):
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: ["--pto-arch", "a5"])
+    source = (
+        'module attributes {pto.target_arch = "a5"} {\n'
+        "  func.func @empty() attributes {pto.kernel_kind = #pto.kernel_kind<vector>} {\n"
+        "    return\n  }\n}\n"
+    )
+    raw = pto_backend._emit_unit(unit(empty_function(), source, domains=domains), str(tmp_path), True)
+    assert isinstance(raw.error, ValueError)
+    assert "A5" in str(raw.error)
+    assert not raw.files
+
+    source = OWNED_PTO_MARKER + source
+    path = tmp_path / "owned.pto"
+    path.write_text(source)
+    manifest = make_sync_ownership(source, domains, [])
+    manifest["compile_flags"] = [
+        "--enable-insert-sync=false",
+        "--pto-level=level3",
+        "--pto-arch=a5",
+        "--pto-backend=emitc",
+    ]
+    path.with_suffix(".sync.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="A5"):
+        owned_rebuild_flags(path, source)
+
+
+def test_a5_owned_domain_matches_single_vector_entry(tmp_path, monkeypatch):
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: ["--pto-arch", "a5"])
+    source = (
+        'module attributes {pto.target_arch = "a5"} {\n'
+        "  func.func @empty() attributes {pto.kernel_kind = #pto.kernel_kind<vector>} {\n"
+        "    return\n  }\n}\n"
+    )
+    raw = pto_backend._emit_unit(unit(empty_function(), source), str(tmp_path), True)
+    assert raw.error is None
+    path = tmp_path / "owned.pto"
+    source = raw.files["kernels/aiv/empty.pto"]
+    path.write_text(source)
+    path.with_suffix(".sync.json").write_text(raw.files["kernels/aiv/empty.sync.json"])
+    assert "--pto-arch=a5" in owned_rebuild_flags(path, source)

@@ -694,7 +694,7 @@ def _rotating_store_sequence(slots, trips, start=1, step=5, *, carried=False):
 
 @pytest.mark.parametrize(
     ("slots", "trips", "step", "carried"),
-    [(2, 5, 5, True), (3, 7, 5, True), (3, 1025, 5, False), (6, 7, 2, False)],
+    [(2, 5, 5, True), (3, 7, 5, True), (3, 1025, 5, False), (6, 7, 2, False), (5, 3, 1, False)],
 )
 def test_regional_sequence_projects_rotating_producer(slots, trips, step, carried):
     program = _rotating_store_sequence(slots, trips, step=step, carried=carried)

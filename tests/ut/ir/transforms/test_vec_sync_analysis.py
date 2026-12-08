@@ -248,7 +248,7 @@ def test_explicit_a2a3_plan_preserves_native_claims_with_a5_process_default():
     baseline = testing.analyze_placed_sync(original, True, "a2a3").realize_physical("a2a3")
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
-    selected = backend.get_backend_instance(BackendType.Ascend910).get_handler().get_pto_target_arch()
+    selected = "a2a3"
     physical = testing.analyze_placed_sync(original, True, selected).realize_physical(selected)
     assert set(physical["native_reserved_ids"]) == {
         (ir.PipeType.V, ir.PipeType.S, 0),
@@ -270,9 +270,12 @@ def test_backend_switch_rechecks_local_ownership_and_restored_plan(tmp_path):
     backend.set_backend_type(BackendType.Ascend950)
     refused = apply_hybrid([original])[original.name]
     assert not refused.attrs[PYPTO_AUTOSYNC_ATTR]
-    assert "Unsupported physical target 'a5'" in refused.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+    assert "A5 DMA ownership requires" in refused.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
     ir.assert_structural_equal(refused.body, original.body)
-    with passes.PassContext([]), pytest.raises(ValueError, match="Unsupported physical target 'a5'"):
+    with (
+        passes.PassContext([]),
+        pytest.raises(ValueError, match="A5 DMA pilot does not support staged synchronization"),
+    ):
         passes.lower_sync()(restored)
 
     backend.reset_for_testing()
@@ -285,9 +288,9 @@ def test_backend_switch_rechecks_local_ownership_and_restored_plan(tmp_path):
 def test_explicit_a5_native_plan_refuses_with_a2a3_process_default():
     original = vec_fixture(operation="buffer.recip")
     logical = testing.analyze_placed_sync(original, True).realize()["function"]
-    selected = backend.get_backend_instance(BackendType.Ascend950).get_handler().get_pto_target_arch()
+    selected = "a5"
     with pytest.raises(
-        ValueError, match="Unsupported physical target 'a5'.*local native effects and completion"
+        ValueError, match="A5 synchronization supports only static full-valid FP32 AIV Vec DMA"
     ):
         testing.lower_sync_schedule(logical, target=selected)
     assert backend.get_backend_type() == BackendType.Ascend910
@@ -295,7 +298,7 @@ def test_explicit_a5_native_plan_refuses_with_a2a3_process_default():
 
 @pytest.mark.parametrize("name", ["tile_add_64", "tile_mul_64"])
 def test_original_vec_examples_use_production_pass(name):
-    path = Path(__file__).resolve().parents[4] / "examples/beginner/02_elementwise.py"
+    path = Path(__file__).resolve().parents[4] / "examples/basics/02_elementwise.py"
     spec = importlib.util.spec_from_file_location("sync_vec_examples", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

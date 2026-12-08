@@ -22,6 +22,7 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
+#include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
@@ -164,6 +165,37 @@ const LocalSyncExecutionContract& GetAscend910LocalSyncExecutionContract() {
                                                    LocalSyncNativeRecipes::AscendA2A3,
                                                    A2A3LocalSyncBarrierOp,
                                                    /*row_broadcast_scratch=*/{184 * 1024, 192 * 1024}};
+  return contract;
+}
+
+const LocalSyncExecutionContract& GetAscend950DmaLocalSyncExecutionContract() {
+  // CANN 9.1 Basic Architecture specifies source-prefix completion and
+  // consuming waits on 950. PTO-ISA a5/TSync.hpp admits MTE2/MTE3/ALL
+  // barriers; no vector, scalar payload or cross-core recipe is implied.
+  static const LocalSyncExecutionContract contract{
+      false,
+      "system.bar_all",
+      true,
+      true,
+      false,
+      false,
+      [](ir::FunctionType core, ir::PipeType pipe) {
+        return core == ir::FunctionType::AIV && (pipe == ir::PipeType::MTE2 || pipe == ir::PipeType::MTE3);
+      },
+      LocalSyncNativeRecipes::Ascend950Dma,
+      [](ir::FunctionType core, ir::PipeType pipe) -> const char* {
+        CHECK(core == ir::FunctionType::AIV) << "A5 DMA synchronization requires AIV";
+        switch (pipe) {
+          case ir::PipeType::MTE2:
+            return "system.bar_mte2";
+          case ir::PipeType::MTE3:
+            return "system.bar_mte3";
+          default:
+            CHECK(false) << "A5 DMA synchronization has no barrier for this pipe";
+        }
+        return nullptr;
+      },
+      {0, 0}};
   return contract;
 }
 
