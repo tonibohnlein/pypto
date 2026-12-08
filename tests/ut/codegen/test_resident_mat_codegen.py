@@ -15,13 +15,14 @@ import re
 import pypto
 import pypto.language as pl
 import pytest
-from pypto import ir
+from pypto import backend, ir
 from pypto.backend import BackendType, pto_backend
 from pypto.backend.driver import PartialCodegenError
 from pypto.pypto_core import passes
+from pypto.runtime.debug import pto_rebuild
 
 
-def _tile_update(target_memory=None, mat_dtype=pl.FP32):
+def _tile_update(target_memory=None, mat_dtype=pl.FP32, mode="round"):
     patch_dtype = pl.FP32 if mat_dtype == pl.BF16 else pl.BF16
 
     @pl.jit
@@ -34,7 +35,7 @@ def _tile_update(target_memory=None, mat_dtype=pl.FP32):
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="resident"):
             mat = pl.load(base, [0, 0], [32, 32], target_memory=target_memory)
             for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
-                src = pl.cast(pl.load(patch, [0, 0], [16, 32]), mat_dtype)
+                src = pl.cast(pl.load(patch, [0, 0], [16, 32]), mat_dtype, mode=mode)
                 mat = pl.assemble(mat, src, [16, 0])
             rhs = pl.load(weight, [0, 0], [32, 32])
             out = pl.store(pl.matmul(mat, rhs), [0, 0], out)
@@ -215,3 +216,170 @@ def test_shared_update_cannot_overwrite_another_loops_seed(tmp_path):
 
     with pytest.raises(ValueError, match="exclusive use of the overwritten SSA value"):
         _compile(tmp_path, passes.MemoryPlanner.PYPTO, update)
+
+
+@pl.jit
+def _bf16_patch(
+    base: pl.Tensor[[48, 64], pl.BF16],
+    patch: pl.Tensor[[64, 16], pl.BF16],
+    weight: pl.Tensor[[64, 64], pl.BF16],
+    out: pl.Out[pl.Tensor[[96, 64], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="bf16_patch"):
+        mat = pl.slice(base, [48, 64], [0, 0])
+        for step, (carry,) in pl.range(2, init_values=(mat,)):
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                row = lane * 16
+                window = pl.slice(patch, [16, 16], [step * 32 + row, 0])
+                carry = pl.assemble(carry, window, [16 + row, 16])
+            snapshot = pl.matmul(carry, weight, out_dtype=pl.FP32)
+            out = pl.assemble(out, snapshot, [step * 48, 0])
+            _updated = pl.yield_(carry)
+    return out
+
+
+@pl.jit
+def _repeated_patch(
+    base: pl.Tensor[[48, 32], pl.FP32],
+    patch: pl.Tensor[[16, 32], pl.BF16],
+    weight: pl.Tensor[[32, 32], pl.FP32],
+    out: pl.Out[pl.Tensor[[48, 32], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="repeated_patch"):
+        mat = pl.slice(base, [48, 32], [0, 0])
+        for _, (carry,) in pl.range(2, init_values=(mat,)):
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                carry = pl.assemble(carry, pl.cast(patch, pl.FP32), [16, 0])
+            updated = pl.yield_(carry)
+        out[:, :] = pl.matmul(updated, weight, out_dtype=pl.FP32)
+    return out
+
+
+@pytest.mark.parametrize(
+    "fixture,owned,updates",
+    [
+        (_tile_update(), True, 1),
+        (_tile_update(mode="rint"), False, 1),
+        (_bf16_patch, True, 1),
+        (_two_updates, True, 2),
+        (_repeated_patch, True, 1),
+        (_tile_update(mat_dtype=pl.BF16), False, 1),
+        (_loop_updates, False, 1),
+    ],
+)
+def test_resident_event_protocol_and_local_ownership(tmp_path, fixture, owned, updates):
+    if pto_backend._find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not installed")
+    with passes.PassContext(
+        [], enable_buffer_ir=True, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+    ):
+        ir.compile(
+            fixture.specialize(),
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+        )
+    (receipt_file,) = (tmp_path / "ptoas").glob("*.receipt.json")
+    receipt = json.loads(receipt_file.read_text())
+    text = next(tmp_path.rglob("*.pto")).read_text()
+    prefix = receipt_file.name.removesuffix(".receipt.json")
+    cube, vector = text.split("func.func @" + prefix + "_aiv", 1)
+    assert {row["function"]: row["owner"] for row in receipt["domains"]} == {
+        prefix + suffix: "pypto" if owned else "ptoas" for suffix in ("_aic", "_aiv")
+    }
+    assert ("--enable-insert-sync=false" if owned else "--enable-insert-sync") in receipt["effective_flags"]
+    cube_protocol = re.findall(r"pto\.(barrier\s+<PIPE_ALL>|(?:set|wait)_intra_block <PIPE_MTE1>, \d+)", cube)
+    # Keep the three fences around the two handshakes at each update.
+    vec_protocol = re.findall(
+        r"pto\.(wait_intra_block <PIPE_MTE3>, \d+|tinsert\b|set_intra_block <PIPE_MTE3>, \d+)", vector
+    )
+    assert len(vec_protocol) == 3 * updates
+    for j in range(updates):
+        wait, insert, ack = vec_protocol[3 * j : 3 * j + 3]
+        assert insert == "tinsert"
+        ready, done = int(wait.split(", ")[1]), int(ack.split(", ")[1])
+        assert cube_protocol[7 * j : 7 * j + 7] == [
+            "barrier <PIPE_ALL>",
+            f"set_intra_block <PIPE_MTE1>, {ready}",
+            f"wait_intra_block <PIPE_MTE1>, {done}",
+            "barrier <PIPE_ALL>",
+            f"set_intra_block <PIPE_MTE1>, {ready + 16}",
+            f"wait_intra_block <PIPE_MTE1>, {done + 16}",
+            "barrier <PIPE_ALL>",
+        ]
+    assert cube.index("pto.reserve_buffer") < cube.index("pto.tmatmul")
+    assert vector.index("pto.import_reserved_buffer") < vector.index("pto.tinsert")
+    if fixture in (_repeated_patch, _bf16_patch):
+        for endpoint in (cube, vector):
+            assert (
+                endpoint.index("scf.for")
+                < endpoint.index("intra_block")
+                < endpoint.index("\n  }", endpoint.index("scf.for"))
+            )
+    if owned:
+        cpp = receipt_file.parent / (prefix + ".cpp")
+        native = cpp.read_text()
+        report = json.loads((tmp_path / "report" / "autosync.json").read_text())
+        assert {row["autosync_access_precision"] for row in report["kernels"]} == {"enclosure"}
+        assert "TINSERT(" in native and "TMATMUL(" in native
+        assert "set_flag(PIPE_V, PIPE_MTE3," in native and "wait_flag(PIPE_M, PIPE_FIX," in native
+        vec_native = native.split(f"void {prefix}_aiv(", 1)[1]
+        assert (
+            re.findall(r"\b(wait_intra_block|TINSERT|set_intra_block)\(", vec_native)
+            == ["wait_intra_block", "TINSERT", "set_intra_block"] * updates
+        )
+        if fixture is _bf16_patch:
+            cpp.unlink()
+            assert pto_rebuild.rebuild_kernel_cpp_from_pto(tmp_path)
+            assert cpp.read_text() == native
+
+
+@pytest.mark.parametrize("removed", ["system.bar_all", "buffer.load"])
+def test_bind_cannot_supply_initialization_or_completion(tmp_path, removed):
+    binding = ir.get_op_buffer_result_spec("buffer.bind_reserved_mat")
+    assert binding.behavior == ir.BufferResultBehavior.Borrow and binding.alias_arg == 0
+    with passes.PassContext(
+        [], enable_buffer_ir=True, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+    ):
+        ir.compile(
+            _tile_update().specialize(),
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=True,
+            skip_ptoas=True,
+        )
+    dumped = next((tmp_path / "passes_dump").glob("*_after_LowerTileToBuffer.msgpack"))
+    before = ir.deserialize_from_file(str(dumped))
+    cube = before.get_function("resident_aic")
+    index = next(
+        i
+        for i, s in enumerate(cube.body.stmts)
+        if isinstance(s, ir.EvalStmt) and isinstance(s.expr, ir.Call) and s.expr.op.name == removed
+    )
+    statements = list(cube.body.stmts)
+    del statements[index]
+    damaged = ir.Function(
+        cube.name,
+        list(zip(cube.params, cube.param_directions, strict=True)),
+        cube.return_types,
+        ir.SeqStmts(statements, cube.span),
+        cube.span,
+        cube.func_type,
+        cube.level,
+        cube.role,
+        attrs=cube.attrs,
+        ir_stage=cube.ir_stage,
+    )
+    changed = ir.Program(
+        [damaged if fn.name == cube.name else fn for fn in before.functions.values()],
+        before.name,
+        before.span,
+    )
+    with passes.PassContext(
+        [], enable_buffer_ir=True, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+    ):
+        backend.set_backend_type(BackendType.Ascend950)
+        for source, expected in ((before, True), (changed, False)):
+            result = passes.realize_sync(require_whole_module=False)(source)
+            for suffix in ("aic", "aiv"):
+                assert bool(result.get_function(f"resident_{suffix}").attrs.get("pypto_autosync")) == expected

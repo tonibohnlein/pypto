@@ -119,6 +119,7 @@ void AddNpuEvents(IsaMacroResources& entry, std::string_view name, bool a5) {
   // FP aliases and TMOV do not call the scalar Vec-to-Vec helpers in their included TEXTRACT headers.
   if (IsOneOf(name, {"TEXTRACT", "TINSERT"})) {
     AddFixedVectorScalar(entry, {IsaSyncMode::Manual, IsaSyncMode::Auto, IsaSyncMode::FlagTest}, "aiv_vec");
+    if (a5 && name == "TINSERT") entry.signal_free_variants.push_back("aiv_nz_mat_insert");
     entry.signal_free_variants.push_back(name == "TEXTRACT" ? "aic_mat_extract" : "aic_acc_to_mat_fix");
   }
   if (name == "MGATHER") {

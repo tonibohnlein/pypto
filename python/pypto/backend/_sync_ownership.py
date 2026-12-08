@@ -110,13 +110,43 @@ def validate_owned_target(source: str, flags: list[str]) -> None:
 
 
 def validate_a5_owned_domains(source: str, flags: list[str], manifest: dict[str, Any]) -> None:
-    """Require the A5 pilot's one manifest domain to name its one emitted AIV."""
+    """Check the standalone AIV or paired resident-Mat unit against its emitted functions."""
     if "--pto-arch=a5" not in flags:
         return
     # Generated function headers occupy one line. Refuse other forms rather
     # than inferring an inventory from partial or ambiguous textual IR.
     uncommented = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.DOTALL)
-    headers = re.findall(r"(?m)^[ \t]*func\.func\b([^\n]*)", uncommented)
+    matches = list(re.finditer(r"(?m)^[ \t]*func\.func\b([^\n]*)", uncommented))
+    headers = [match[1] for match in matches]
+    if len(headers) == 2:
+        names = []
+        for header, kind in zip(headers, ("cube", "vector"), strict=True):
+            name = re.match(r"\s+@([\w.$-]+)\s*\(", header)
+            if (
+                not name
+                or not header.rstrip().endswith("{")
+                or not re.search(rf"\bpto\.kernel_kind\s*=\s*#pto\.kernel_kind<{kind}>", header)
+            ):
+                raise ValueError("Owned A5 mixed unit requires one cube and its vector endpoint")
+            names.append(name.group(1))
+        domains = manifest.get("domains")
+        cube, vector = uncommented[: matches[1].start()], uncommented[matches[1].start() :]
+        reserves = re.findall(r'pto\.reserve_buffer\s*\{name = "([^"]+)"', cube)
+        imports = re.findall(
+            r'pto\.import_reserved_buffer\s*\{name = "([^"]+)", peer_func = @([\w.$-]+)', vector
+        )
+        if (
+            "pto.reserve_buffer" in vector
+            or "pto.import_reserved_buffer" in cube
+            or names[0] == names[1]
+            or len(reserves) != 1
+            or imports != [(reserves[0], names[0])]
+            or not isinstance(domains, list)
+            or len(domains) != 2
+            or any({"function": n, "owned": True} not in domains for n in names)
+        ):
+            raise ValueError("Owned A5 manifest must cover both endpoints of the same resident reservation")
+        return
     if len(headers) != 1:
         raise ValueError("Owned A5 PTO requires exactly one emitted AIV function")
     header = headers[0]

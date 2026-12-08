@@ -41,6 +41,8 @@
 #include "pypto/ir/transforms/utils/simplify.h"
 #include "pypto/ir/verifier/sync.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/ir/transforms/a5_dma_pilot.h"
+#include "src/ir/transforms/utils/a5_resident_sync.h"
 #include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/conservative_sync_dataflow.h"
 #include "src/ir/transforms/utils/ordinary_sync.h"
@@ -50,14 +52,13 @@
 #include "src/ir/transforms/utils/placed_native_workspace.h"
 #include "src/ir/transforms/utils/region_sequence.h"
 #include "src/ir/transforms/utils/rotating_prefix_sync.h"
-#include "src/ir/transforms/a5_dma_pilot.h"
-#include "src/ir/transforms/utils/sync_resource_contract.h"
 #include "src/ir/transforms/utils/scoped_logical_sync.h"
 #include "src/ir/transforms/utils/staged_sync_plan.h"
 #include "src/ir/transforms/utils/sync_gm_invocation.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
 #include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/sync_region_import.h"
+#include "src/ir/transforms/utils/sync_resource_contract.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
@@ -1521,6 +1522,21 @@ Pass RealizeSync(bool require_whole_module) {
         auto functions = program->functions_;
         std::set<std::string> paired;
         const auto* resources = backend ? backend->GetExtension<::pypto::sync::ResourceCatalog>() : nullptr;
+        if (context && execution &&
+            execution->native_recipes == backend::LocalSyncNativeRecipes::Ascend950Dma &&
+            context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
+            context->GetSyncStrategy() == AutoSyncStrategy::Event &&
+            sync::ParseAutoSyncPolicy(context->GetAutoSyncPolicy()) ==
+                sync::AutoSyncPolicy::ConservativePrefix) {
+          for (const auto& [name, plan] : sync::PlanA5ResidentUnits(program, *backend)) {
+            auto result = MutableCopy(plan);
+            result->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string("conservative_prefix"));
+            result->attrs_.emplace_back(kAttrAutosyncAccessPrecision, std::string("enclosure"));
+            functions.at(program->GetGlobalVar(name)) =
+                MarkCompleteSyncUnit(sync::SyncOutcome(result, true, ""));
+            paired.insert(name);
+          }
+        }
         if (context && context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
             context->GetMemoryPlanner() != MemoryPlanner::PtoAS && resources &&
             backend->GetExtension<backend::LocalSyncExecutionContract>() &&

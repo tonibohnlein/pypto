@@ -401,8 +401,16 @@ BufferType::BufferType(std::vector<int64_t> shape, DataType dtype, MemorySpace m
   CHECK(fractal_ > 0) << "BufferType fractal size in bytes must be positive";
   CHECK(pad_ == PadValue::null || pad_ == PadValue::zero || pad_ == PadValue::max || pad_ == PadValue::min)
       << "BufferType pad must be null, zero, max, or min";
-  CHECK(compact_ == CompactMode::null || compact_ == CompactMode::normal)
-      << "BufferType compact mode must be null or normal";
+  if (compact_ == CompactMode::row_plus_one) {
+    CHECK(memory_space_ == MemorySpace::Vec && (dtype_ == DataType::BF16 || dtype_ == DataType::FP32) &&
+          blayout_ == TileLayout::col_major && slayout_ == TileLayout::row_major && fractal_ == 512 &&
+          pad_ == PadValue::null && shape_.size() == 2 && valid_shape_ == shape_ && shape_[0] % 16 == 0 &&
+          shape_[1] % (32 / dtype_.GetByte()) == 0)
+        << "RowPlusOne Buffer requires full-valid BF16/FP32 NZ Vec storage";
+  } else {
+    CHECK(compact_ == CompactMode::null || compact_ == CompactMode::normal)
+        << "BufferType compact mode must be null or normal";
+  }
 }
 
 MultiBufferType::MultiBufferType(BufferTypePtr element_type, int64_t slot_count)

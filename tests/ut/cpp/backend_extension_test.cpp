@@ -65,6 +65,7 @@
 #include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/backend/ascend/a5_nz_insert.h"
 #include "src/backend/common/blocked_store_support.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
 
@@ -530,6 +531,50 @@ void TestBlockedStoreAdmission() {
   assert(!accepts(ir::FunctionType::AIC));
 }
 
+void TestResidentInsertWindows() {
+  using namespace ir;
+  for (const auto dtype : {DataType::BF16, DataType::FP32}) {
+    for (const auto compact : {CompactMode::null, CompactMode::row_plus_one}) {
+      auto type = [&](MemorySpace space, int rows, int cols, int valid_rows) {
+        return std::make_shared<BufferType>(std::vector<int64_t>{rows, cols}, dtype, space,
+                                            std::vector<int64_t>{valid_rows, cols}, TileLayout::col_major,
+                                            TileLayout::row_major, 512, PadValue::null,
+                                            space == MemorySpace::Vec ? compact : CompactMode::null);
+      };
+      const auto src = type(MemorySpace::Vec, 16, 32, 16), dst = type(MemorySpace::Mat, 64, 64, 64);
+      const int c0 = 32 / dtype.GetByte();
+      std::vector<int> expected(64 * 64, -1), actual(expected);
+      const int pitch = 16 + (compact == CompactMode::row_plus_one);
+      std::vector<int> source(pitch * 32, -2);
+      for (const auto [row, col] : {std::pair{16, c0}, std::pair{32, c0}, std::pair{24, 2 * c0}}) {
+        const auto window = b::DescribeA5NZInsert(src, dst, row, col);
+        assert(window);
+        for (int i = 0; i < 16; ++i) {
+          for (int j = 0; j < 32; ++j) {
+            const int value = (row * 64 + col) * 512 + i * 32 + j;
+            source[(j / c0 * pitch + i) * c0 + j % c0] = value;
+            const int y = j + col;
+            expected[(y / c0 * 64 + row + i) * c0 + y % c0] = value;
+          }
+        }
+        for (int k = 0; k < window->panels; ++k) {
+          std::copy_n(source.begin() + k * window->source_pitch / dtype.GetByte(),
+                      window->bytes_per_panel / dtype.GetByte(),
+                      actual.begin() +
+                          (window->destination_offset + k * window->destination_pitch) / dtype.GetByte());
+        }
+        assert(expected == actual);
+      }
+      assert(!b::DescribeA5NZInsert(src, dst, 0, 1));
+      assert(!b::DescribeA5NZInsert(src, dst, 49, 0));
+      if (compact == CompactMode::null) {
+        const auto empty = b::DescribeA5NZInsert(type(MemorySpace::Vec, 16, 32, 0), dst, 0, 0);
+        assert(empty && empty->panels == 0);
+      }
+    }
+  }
+}
+
 void TestA5DmaContract() {
   using ir::FunctionType;
   using ir::MemorySpace;
@@ -539,8 +584,9 @@ void TestA5DmaContract() {
   assert(contract.native_recipes == b::LocalSyncNativeRecipes::Ascend950Dma);
   assert(contract.is_local_pipe(FunctionType::AIV, PipeType::MTE2));
   assert(contract.is_local_pipe(FunctionType::AIV, PipeType::MTE3));
-  assert(!contract.is_local_pipe(FunctionType::AIV, PipeType::V));
-  assert(!contract.is_local_pipe(FunctionType::AIC, PipeType::MTE2));
+  assert(contract.is_local_pipe(FunctionType::AIV, PipeType::V));
+  assert(!contract.local_barrier_op(FunctionType::AIV, PipeType::V));
+  assert(contract.is_local_pipe(FunctionType::AIC, PipeType::MTE2));
   assert(std::string(contract.local_barrier_op(FunctionType::AIV, PipeType::MTE3)) == "system.bar_mte3");
   TestBackend target;
   target.RegisterExtension(&contract);
@@ -740,6 +786,7 @@ int main() {
     TestLocalSyncExecutionContract();
     TestBlockedStoreAdmission();
     TestA5DmaContract();
+    TestResidentInsertWindows();
     TestSelectedRowBroadcastScratch();
     TestAuthoredBufferCredits();
     using pypto::backend::Backend910;

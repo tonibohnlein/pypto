@@ -49,7 +49,12 @@ std::optional<uint64_t> PhysicalBufferBytes(const ir::BufferTypePtr& type) {
     return std::nullopt;
   }
   uint64_t bytes = type->dtype_.GetBit() / 8;
-  for (const auto extent : type->shape_) {
+  for (size_t axis = 0; axis < type->shape_.size(); ++axis) {
+    int64_t extent = type->shape_[axis];
+    if (axis == 0 && type->compact_ == ir::CompactMode::row_plus_one) {
+      if (extent == std::numeric_limits<int64_t>::max()) return std::nullopt;
+      ++extent;
+    }
     if (extent <= 0 || static_cast<uint64_t>(extent) > std::numeric_limits<uint64_t>::max() / bytes) {
       return std::nullopt;
     }

@@ -276,7 +276,11 @@ void OpRegistryEntry::ValidateIRStage() const {
     CHECK(aliases == result.alias_arg.has_value())
         << "Buffer operator '" << name_ << "' must name a source argument exactly for Alias/Borrow results";
     if (result.alias_arg.has_value()) {
-      CHECK(*result.alias_arg < GetArgumentCount() && !buffer_arg_effects_.at(*result.alias_arg).non_memory)
+      // A peer may lend storage through a native reserve/import address.
+      const bool peer_borrow =
+          result.behavior == BufferResultBehavior::Borrow && GetBufferOpRole() == BufferOpRole::PeerHandle;
+      CHECK(*result.alias_arg < GetArgumentCount() &&
+            (peer_borrow || !buffer_arg_effects_.at(*result.alias_arg).non_memory))
           << "Buffer operator '" << name_ << "' result " << i << " has no memory source argument";
     }
   }
@@ -350,7 +354,15 @@ void OpRegistryEntry::ValidateCall(const std::vector<ExprPtr>& args, const TypeP
         << "Buffer operator '" << name_ << "' storage result " << i << " must be a buffer handle";
     if (result.alias_arg.has_value()) {
       const size_t source = *result.alias_arg;
-      CHECK(source < args.size() && IsBufferHandle(args[source]->GetType()))
+      CHECK(source < args.size()) << "Missing storage source for " << name_;
+      const auto source_type = args[source]->GetType();
+      const auto scalar = As<ScalarType>(source_type);
+      const auto mat = As<BufferType>(type);
+      const bool peer_address =
+          result.behavior == BufferResultBehavior::Borrow && GetBufferOpRole() == BufferOpRole::PeerHandle &&
+          buffer_arg_effects_.at(source).non_memory && scalar && scalar->dtype_ == DataType::INT32 && mat &&
+          mat->memory_space_ == MemorySpace::Mat;
+      CHECK(IsBufferHandle(source_type) || peer_address)
           << "Buffer operator '" << name_ << "' result " << i << " must alias an actual buffer operand";
     }
   }

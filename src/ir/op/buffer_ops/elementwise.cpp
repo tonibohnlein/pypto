@@ -23,6 +23,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/type.h"
+#include "src/backend/ascend/a5_nz_insert.h"
 
 namespace pypto {
 namespace ir {
@@ -45,7 +46,7 @@ TypePtr DeduceBufferCopy(const std::vector<ExprPtr>& args) {
   const auto& source = buffers[0];
   const auto& destination = buffers[1];
   if (source->memory_space_ == MemorySpace::Vec && destination->memory_space_ == MemorySpace::Vec) {
-    CHECK(structural_equal(source, destination))
+    CHECK(structural_equal(source, destination) || backend::IsA5NDToNZ(source, destination))
         << "buffer.copy requires identical physical descriptors, including valid shape, layout and padding";
     return GetVoidType();
   }
