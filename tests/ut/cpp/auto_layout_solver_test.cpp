@@ -258,8 +258,16 @@ void TestCostModelHardwareEquations() {
   RequireNear(a2a3.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::NZ()), acc_tile.ByteSize() / *nz_rate,
               1e-9, "A2/A3 prices NZ stores at the backend rate");
   Require(!pypto::backend::GetAscend950L0Spec().cost_model.bw_drain_nz, "A5 has no NZ drain calibration");
-  RequireNear(a5.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::NZ()), acc_tile.ByteSize() / 122.0, 1e-9,
-              "A5 retains its historical NZ estimate");
+  for (const auto& tile : {acc_tile, narrow, edge_acc}) {
+    auto dst = gm_out;
+    dst.shape = tile.shape;
+    RequireNear(a5.EstimateStoreCost(tile, dst, al::LayoutSpec::NZ()),
+                a5.EstimateStoreCost(tile, dst, al::LayoutSpec::ND()), 1e-9,
+                "uncalibrated A5 NZ stores inherit the full ND drain curve");
+  }
+  a5.fixpipe_acc_to_nz_bytes_per_cycle = 64.0;
+  RequireNear(a5.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::NZ()), 343.4 + 64 * 4.59, 1e-9,
+              "A5 NZ override preserves the row floor");
   a2a3.fixpipe_acc_to_nz_bytes_per_cycle = 64.0;
   RequireNear(a2a3.EstimateStoreCost(acc_tile, gm_out, al::LayoutSpec::NZ()), acc_tile.ByteSize() / 64.0,
               1e-9, "explicit NZ store rate overrides backend calibration");

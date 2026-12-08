@@ -66,7 +66,7 @@ void TestContextBoundLayoutBackend() {
   assert(bindings.backend == target);
 }
 
-void TestAccNzStoreWidth(int64_t columns, bool expect_nz) {
+void TestAccNzStoreWindow(int64_t columns, int64_t column_offset, bool expect_nz) {
   const auto span = ir::Span::unknown();
   const auto source_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, columns}, DataType::FP32,
                                                           std::nullopt, std::nullopt, ir::MemorySpace::Acc);
@@ -75,7 +75,7 @@ void TestAccNzStoreWidth(int64_t columns, bool expect_nz) {
   const auto source = std::make_shared<ir::Var>("acc", source_type, span);
   const auto output = std::make_shared<ir::Var>("out", output_type, span);
   const auto offsets = std::make_shared<ir::MakeTuple>(
-      std::vector<ir::ExprPtr>{ir::MakeIndexConst(0, span), ir::MakeIndexConst(4096, span)}, span);
+      std::vector<ir::ExprPtr>{ir::MakeIndexConst(0, span), ir::MakeIndexConst(column_offset, span)}, span);
   const auto store = ir::OpRegistry::GetInstance().Create("tile.store", {source, offsets, output}, {}, span);
   const auto kernel = std::make_shared<ir::Function>(
       "kernel", std::vector<ir::VarPtr>{source, output},
@@ -2180,8 +2180,9 @@ int main() {
   pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend910);
   // The GM parent is wider than either source tile. Only the emitted tile's
   // column count is limited by the hardware's 12-bit FIXPIPE width field.
-  TestAccNzStoreWidth(4080, true);
-  TestAccNzStoreWidth(4096, false);
+  TestAccNzStoreWindow(4080, 4096, true);
+  TestAccNzStoreWindow(4096, 4096, false);
+  TestAccNzStoreWindow(64, 8128, true);
   TestTransitiveParameterAlignment(true, false);
   TestTransitiveParameterAlignment(false, false);
   TestTransitiveParameterAlignment(true, true);

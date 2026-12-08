@@ -419,10 +419,6 @@ bool LayoutCostModel::SupportsAccNzStoreColumns(int64_t columns) const {
   return columns > 0 && (!acc_nz_store_max_columns_ || columns <= *acc_nz_store_max_columns_);
 }
 
-bool LayoutCostModel::SupportsAccNzStoreColumns(int64_t columns) const {
-  return columns > 0 && columns <= backend::GetAscend910L0Spec().acc_to_nz_gm_store_max_cols;
-}
-
 bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const {
   if (dst_node.shape.size() != 2 && dst_node.shape.size() != 3) {
     return false;
@@ -671,11 +667,11 @@ double LayoutCostModel::EstimateStoreCost(const ValueNode& src_node, const Value
     return EstimateVecGmTransferCost(*this, src_node, dst_node, dst_layout, mte3_vec_bytes_per_cycle,
                                      mte3_vec_strided_bytes_per_cycle);
   }
-  const double nz_bw =
-      l0_costs_.bw_drain_nz.value_or(backend::AscendL0CostModel::kInitialNzDrainBytesPerCycle);
-  const double bw = dst_layout == LayoutSpec::NZ()
-                        ? fixpipe_acc_to_nz_bytes_per_cycle.value_or(nz_bw)
-                        : fixpipe_acc_to_nd_bytes_per_cycle.value_or(l0_costs_.bw_drain);
+  const bool nz = dst_layout == LayoutSpec::NZ();
+  // Without a target-specific NZ measurement, use the complete target ND drain curve.
+  const double nd_bw = fixpipe_acc_to_nd_bytes_per_cycle.value_or(l0_costs_.bw_drain);
+  const double bw =
+      nz ? fixpipe_acc_to_nz_bytes_per_cycle.value_or(l0_costs_.bw_drain_nz.value_or(nd_bw)) : nd_bw;
   const int64_t m_rows = src_node.shape.size() >= 2 ? src_node.shape[src_node.shape.size() - 2] : 1;
   const int64_t n_cols = !src_node.shape.empty() ? src_node.shape.back() : 1;
   const int bpe_c = std::max(1, DTypeByteWidth(src_node.dtype));
@@ -685,11 +681,14 @@ double LayoutCostModel::EstimateStoreCost(const ValueNode& src_node, const Value
   while ((odd_n1 & 1) == 0) {
     odd_n1 >>= 1;
   }
-  const double odd_penalty = static_cast<double>(m_rows) *
-                             fixpipe_odd_n1_penalty_cycles.value_or(l0_costs_.drain_penalty_cycles) *
+  const double edge_rate = nz && SupportsAccNzStore(src_node, dst_node)
+                               ? l0_costs_.drain_penalty_cycles_nz.value_or(l0_costs_.drain_penalty_cycles)
+                               : l0_costs_.drain_penalty_cycles;
+  const double odd_penalty = static_cast<double>(m_rows) * fixpipe_odd_n1_penalty_cycles.value_or(edge_rate) *
                              static_cast<double>(odd_n1 - 1);
+  const bool use_nd_curve = dst_layout == LayoutSpec::ND() || (nz && !l0_costs_.bw_drain_nz);
   const bool drain_overhead = layout_spec_->models_acc_to_nd_drain_overhead &&
-                              src_node.memory_space == MemorySpace::Acc && dst_layout == LayoutSpec::ND();
+                              src_node.memory_space == MemorySpace::Acc && use_nd_curve;
   const double row_floor = drain_overhead ? static_cast<double>(m_rows) * l0_costs_.drain_row_cycles : 0.0;
   return fixpipe_drain_fixed_cycles.value_or(drain_overhead ? l0_costs_.drain_fixed_cycles : 0.0) +
          std::max(total_bytes / bw, row_floor) + odd_penalty;
