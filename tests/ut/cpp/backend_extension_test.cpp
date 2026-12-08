@@ -64,6 +64,7 @@
 #include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/ir/transforms/utils/physical_sync_plan.h"
 
 namespace {
 
@@ -493,6 +494,65 @@ void TestLocalSyncExecutionContract() {
   assert(ExpectValueError([&] { b::RequireLocalSyncExecutionContract(other); }).find("completion") !=
          std::string::npos);
   assert(&b::RequireLocalSyncExecutionContract(a2a3) == &execution);
+
+  // Step decoding must use the passed target contract, not the built-in
+  // A2/A3 barrier table. These synthetic names are deliberately different.
+  auto alternate = execution;
+  alternate.local_barrier_op = +[](FunctionType, PipeType pipe) -> const char* {
+    return pipe == PipeType::V ? "system.bar_m" : nullptr;
+  };
+  const auto barrier = Call("system.bar_v", {}, {{"core_type", std::string("aiv")}},
+                            std::make_shared<ir::VoidType>());
+  assert(pypto::ir::sync::ReadPhysicalSyncStep(barrier, FunctionType::AIV, execution));
+  assert(!pypto::ir::sync::ReadPhysicalSyncStep(barrier, FunctionType::AIV, alternate));
+  const auto other_barrier = Call("system.bar_m", {}, {{"core_type", std::string("aiv")}},
+                                  std::make_shared<ir::VoidType>());
+  assert(pypto::ir::sync::ReadPhysicalSyncStep(other_barrier, FunctionType::AIV, alternate));
+}
+
+void TestSelectedRowBroadcastScratch() {
+  using ir::FunctionType;
+  using ir::MemorySpace;
+  using ir::TileLayout;
+  auto wide_contract = b::RequireLocalSyncExecutionContract(b::Backend910::Instance());
+  auto narrow_contract = wide_contract;
+  wide_contract.row_broadcast_scratch = {1024, 9216};
+  narrow_contract.row_broadcast_scratch = {640, 8832};
+  TestBackend wide, narrow;
+  wide.RegisterExtension(&wide_contract);
+  narrow.RegisterExtension(&narrow_contract);
+
+  const auto span = ir::Span::unknown();
+  auto var = [&](const char* name, std::vector<int64_t> shape, TileLayout layout) {
+    auto type = std::make_shared<ir::BufferType>(std::move(shape), DataType::FP32, MemorySpace::Vec,
+                                                 std::vector<int64_t>{}, layout);
+    return std::make_shared<ir::Var>(name, type, span);
+  };
+  const auto matrix = var("matrix", {8, 8}, TileLayout::row_major);
+  const auto column = var("column", {8, 1}, TileLayout::col_major);
+  const auto workspace = var("workspace", {1, 64}, TileLayout::row_major);
+  const auto operation = Call("buffer.row_expand_mul_workspace", {matrix, column, workspace, matrix}, {},
+                              std::make_shared<ir::VoidType>());
+  const auto wide_op = b::DescribeBufferSyncOperation(operation, FunctionType::AIV, wide);
+  const auto narrow_op = b::DescribeBufferSyncOperation(operation, FunctionType::AIV, narrow);
+  const auto window = [&](const ir::ExprPtr& arg) -> std::optional<b::BufferSyncByteWindow> {
+    if (arg == matrix) return b::BufferSyncByteWindow{0, 256};
+    if (arg == column) return b::BufferSyncByteWindow{256, 288};
+    if (arg == workspace) return b::BufferSyncByteWindow{512, 768};
+    return std::nullopt;
+  };
+  // The identical workspace is below one backend's reservation but crosses
+  // the other's. Resolving the built-in A2/A3 contract here would accept both.
+  b::RequireBufferSyncWorkspaceSeparation(wide_op, window);
+  assert(ExpectValueError([&] { b::RequireBufferSyncWorkspaceSeparation(narrow_op, window); })
+             .find("placed ordinary Vec window") != std::string::npos);
+
+  const auto implicit = Call("buffer.row_expand_mul", {matrix, column, matrix}, {},
+                             std::make_shared<ir::VoidType>());
+  const auto wide_implicit = b::DescribeBufferSyncOperation(implicit, FunctionType::AIV, wide);
+  const auto narrow_implicit = b::DescribeBufferSyncOperation(implicit, FunctionType::AIV, narrow);
+  assert(wide_implicit.Implementation().ImplicitEffects().at(0).begin == 1024);
+  assert(narrow_implicit.Implementation().ImplicitEffects().at(0).begin == 640);
 }
 
 void TestBuiltInBackends() {
@@ -577,6 +637,7 @@ int main() {
     TestBuiltInBackends();
     TestExtensionRegistration();
     TestLocalSyncExecutionContract();
+    TestSelectedRowBroadcastScratch();
     TestAuthoredBufferCredits();
     using pypto::backend::Backend910;
     using pypto::backend::Backend950;

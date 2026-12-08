@@ -1336,5 +1336,48 @@ def test_equal_conservative_ranges_do_not_prove_exact_aliasing():
     _assert_error(_program(ir.SeqStmts(statements, SPAN), [row]), "partially overlapping")
 
 
+def _blocked_store_program(channel, *, active_rows=32, mutate=False, load=False):
+    """Use a rank-five NZ GM window with an independently shaped Acc source."""
+    view = ir.TensorView(layout=ir.TensorLayout.NZ, c0=8)
+    tensor = _var("gm", ir.TensorType([1, 4, 2, 16, 8], DataType.FP32, None, view))
+    acc_type = ir.BufferType(
+        [32, 16], DataType.FP32, ir.MemorySpace.Acc, [active_rows, 16],
+        ir.TileLayout.col_major, ir.TileLayout.row_major, 1024,
+    )
+    acc = _var("acc", acc_type)
+    index = _int(channel) if isinstance(channel, int) else channel
+    offsets = ir.MakeTuple([_int(0), index, _int(0), _int(0), _int(0)], SPAN)
+    extents = ir.MakeTuple([_int(1), _int(2), _int(2), _int(16), _int(8)], SPAN)
+    statements = [ir.AssignStmt(acc, _allocation(acc_type), SPAN)]
+    if mutate:
+        statements.append(
+            ir.EvalStmt(_call("buffer.set_validshape", [acc, ir.MakeTuple([_int(16), _int(16)], SPAN)]), SPAN)
+        )
+    args = [tensor, offsets, extents, acc] if load else [acc, offsets, extents, tensor]
+    statements.extend([ir.EvalStmt(_call("buffer.load" if load else "buffer.store", args), SPAN),
+                       ir.ReturnStmt([], SPAN)])
+    params = [(tensor, ir.ParamDirection.InOut)]
+    if isinstance(channel, ir.Var):
+        params.append(channel)
+    function = ir.Function("blocked", params, [], ir.SeqStmts(statements, SPAN), SPAN,
+                           type=ir.FunctionType.AIC, ir_stage=ir.FunctionIRStage.Buffer)
+    return ir.Program([function], "BlockedStore", SPAN)
+
+
+def test_blocked_store_rejects_partial_or_mutated_acc_valid_shape():
+    _assert_error(_blocked_store_program(0, active_rows=16), "qualified static blocked")
+    _assert_error(_blocked_store_program(0, mutate=True), "cannot change static valid dimension")
+
+
+def test_blocked_store_rejects_unknown_and_out_of_bounds_channel():
+    channel = _var("channel", ir.ScalarType(DataType.INDEX))
+    _assert_error(_blocked_store_program(channel), "proven in-bounds offsets")
+    _assert_error(_blocked_store_program(3), "qualified static blocked")
+
+
+def test_rank_five_buffer_load_is_not_admitted():
+    _assert_error(_blocked_store_program(0, load=True), "requires rank-2 tensor and buffer")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

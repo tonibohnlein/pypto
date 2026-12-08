@@ -294,11 +294,7 @@ def test_owned_unit_manifest_controls_compiler_and_raw_artifact(tmp_path, monkey
 
 
 def test_owned_unit_rejects_unqualified_native_target_options(tmp_path, monkeypatch):
-    class OtherTarget:
-        def get_extra_ptoas_flags(self):
-            return ["--pto-arch", "a5"]
-
-    monkeypatch.setattr(pto_backend._backend_core, "get_handler", lambda: OtherTarget())
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: ["--pto-arch", "a5"])
     result = pto_backend._emit_unit(unit(empty_function()), str(tmp_path), True)
     assert isinstance(result.error, ValueError)
     assert "qualified A2/A3" in str(result.error)

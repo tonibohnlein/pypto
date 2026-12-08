@@ -155,7 +155,7 @@ std::optional<replay::Step> ReadPhysicalSyncStep(const ExprPtr& expression, Func
   for (size_t p = 0; p < kPipeCount; ++p) {
     const auto pipe = static_cast<PipeType>(p);
     if (!execution.is_local_pipe(core, pipe)) continue;
-    const auto barrier = RequireLocalSyncBarrier(pipe, core);
+    const auto barrier = execution.local_barrier_op ? execution.local_barrier_op(core, pipe) : nullptr;
     if (barrier && IsOp(call, barrier)) {
       return replay::Step{replay::StepKind::Barrier, {pipe, pipe}};
     }
@@ -231,7 +231,8 @@ bool VerifySyncPlacementResources(const FunctionPtr& original, const FunctionPtr
       if (call->kwargs_.size() != 1) return false;
       const auto available_barrier = [&](PipeType pipe) {
         if (!execution.is_local_pipe(resources.core, pipe)) return false;
-        const auto operation = RequireLocalSyncBarrier(pipe, resources.core);
+        const auto operation =
+            execution.local_barrier_op ? execution.local_barrier_op(resources.core, pipe) : nullptr;
         return operation && IsOp(call, operation);
       };
       bool available = execution.terminal_completion_op && IsOp(call, execution.terminal_completion_op);

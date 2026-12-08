@@ -20,9 +20,9 @@ from pypto.runtime import RunConfig
 
 ROOT = Path(__file__).resolve().parents[4]
 CASES = {
-    "matmul_64": ("examples/beginner/05_matmul.py", (64, 64, 64)),
-    "matmul_acc_64": ("examples/intermediate/04_matmul_acc.py", (64, 64, 64)),
-    "ddr_split_k": ("examples/advanced/02_auto_tile_matmul.py", (256, 128, 256)),
+    "matmul_64": ("examples/basics/05_matmul.py", (64, 64, 64)),
+    "matmul_acc_64": ("examples/kernels/04_matmul_acc.py", (64, 64, 64)),
+    "ddr_split_k": ("examples/kernels/08_auto_tile_matmul.py", (256, 128, 256)),
 }
 
 

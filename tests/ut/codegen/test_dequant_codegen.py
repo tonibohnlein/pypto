@@ -337,3 +337,46 @@ def test_dequant_loop_carried_coefficients(origin, tmp_path):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize(("rows", "valid_rows", "supported"), [(2, 1, True), (1, 1, False)])
+def test_dequant_a5_narrow_row_backing_boundary(rows, valid_rows, supported):
+    """A masked 32-byte row still needs 64 source lanes in its allocation."""
+    span = ir.Span.unknown()
+    source = ir.Var("src", ir.TileType([rows, 32], pl.INT8, tile_view=ir.TileView([valid_rows, 23])), span)
+    param_type = ir.TileType([valid_rows, 1], pl.FP32)
+    call = ir.op.tile.dequant(source, ir.Var("scale", param_type, span), ir.Var("offset", param_type, span))
+    result = get_backend_instance(BackendType.Ascend950).check_op_support(call)
+    assert result.supported == supported
+    if not supported:
+        assert "source storage to cover every 64-element vector" in result.reason
+
+
+@pytest.mark.ptoas_compile
+def test_dequant_a5_narrow_offset_view_assembles(tmp_path):
+    """The last 64-lane load fits the two-row selected source window."""
+
+    @pl.jit.incore
+    def kernel(
+        src: pl.Tensor[[3, 32], pl.INT8],
+        scale: pl.Tensor[[1, 1], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
+    ) -> pl.Tensor[[1, 32], pl.FP32]:
+        backing = pl.tile.load(src, [0, 0], [3, 32])
+        values = pl.tile.slice(backing, [2, 32], [1, 0], valid_shape=[1, 32])
+        coeff = pl.tile.load(scale, [0, 0], [1, 8], valid_shape=[1, 1])
+        return pl.tile.store(pl.tile.dequant(values, coeff, coeff), [0, 0], out)
+
+    compiled = kernel.compile(
+        config=RunConfig(backend_type=BackendType.Ascend950, save_kernels_dir=str(tmp_path))
+    )
+    mlir = "\n".join(path.read_text() for path in Path(compiled.output_dir).rglob("*.pto"))
+    assert "pto.tdequant ins(" in mlir
+
+
+def test_dequant_narrow_selected_window_cannot_exceed_backing():
+    """The selected physical spare row must itself fit the parent allocation."""
+    span = ir.Span.unknown()
+    backing = ir.Var("backing", ir.TileType([3, 32], pl.INT8), span)
+    with pytest.raises(ValueError, match="no clamping mechanism"):
+        ir.op.tile.slice(backing, [2, 32], [2, 0], valid_shape=[1, 32])

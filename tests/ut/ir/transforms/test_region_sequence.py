@@ -637,5 +637,138 @@ def test_staged_sequence_refuses_to_bind_a_token_fanout_as_closed_prefix():
             passes.lower_sync()(edited)
 
 
+def _rotating_store_sequence(slots, trips, start=1, step=5, *, carried=False):
+    """The epilogue reads the last selected slot through a separately placed handle."""
+    owner = sequence_store_fixture().get_function("worker")
+    span = owner.span
+    old_loop, guard, terminal = owner.body.stmts[-3:]
+    tile_type = ir.BufferType([1, 32], ir.DataType.FP32, ir.MemorySpace.Vec)
+    ring_type = ir.MultiBufferType(tile_type, slots)
+    ring = ir.Var("ring", ring_type, span)
+    tile = ir.Var("tile", tile_type, span)
+    iv = old_loop.loop_var
+
+    def integer(n):
+        return ir.ConstInt(n, ir.DataType.INDEX, span)
+
+    group = ir.AssignStmt(
+        ring,
+        ir.Call(ir.get_op("buffer.alloc_multi"), [ir.MakeTuple([], span), integer(0)], ring_type, span),
+        span,
+    )
+    slot = ir.FloorMod(iv, integer(slots), ir.DataType.INDEX, span)
+    select = ir.AssignStmt(tile, ir.Call(ir.get_op("buffer.slot"), [ring, slot], tile_type, span), span)
+    fill = old_loop.body.stmts.stmts[0].expr
+    write = ir.EvalStmt(ir.Call(fill.op, [fill.args[0], tile], fill.type, span), span)
+    body = [select, write]
+    extra = []
+    if carried:
+        state, alloc_state = placed_tile("state", tile_type, 128 * slots, span)
+        extra = [alloc_state]
+
+        def update(src, dst):
+            call = ir.Call(ir.get_op("buffer.adds"), [src, fill.args[0], dst], fill.type, span)
+            return ir.EvalStmt(call, span)
+
+        body = [select, update(tile, state), update(state, tile)]
+    loop = ir.ForStmt(
+        iv,
+        integer(start),
+        integer(start + trips * step),
+        integer(step),
+        [],
+        ir.ControlFlowBody(body, [], span),
+        [],
+        span,
+    )
+    last_slot = (start + (trips - 1) * step) % slots
+    publish = guard.then_body.stmts.stmts[0].expr
+    observer, allocation = placed_tile("observer", publish.args[0].type, 128 * last_slot + 32, span)
+    store = ir.EvalStmt(ir.Call(publish.op, [observer, *publish.args[1:]], publish.type, span), span)
+    guard = ir.IfStmt(
+        guard.condition, ir.ControlFlowBody([store], [], span), ir.ControlFlowBody(span), [], span
+    )
+    function = clone(owner, body=ir.SeqStmts([group, allocation, *extra, loop, guard, terminal], span))
+    return ir.Program([function], "RotatingStoreSequence", span)
+
+
+@pytest.mark.parametrize(
+    ("slots", "trips", "step", "carried"),
+    [(2, 5, 5, True), (3, 7, 5, True), (3, 1025, 5, False), (6, 7, 2, False)],
+)
+def test_regional_sequence_projects_rotating_producer(slots, trips, step, carried):
+    program = _rotating_store_sequence(slots, trips, step=step, carried=carried)
+    owner = program.get_function("worker")
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker", bind_physical=True)
+    attempt = next(row for row in audit["attempts"] if row["candidate"] == "regional sequence")
+    assert attempt["stage"] == "ready", audit["attempts"]
+    math = attempt["mathematics"]
+    assert math["providers"] == ("compact", "finite_vec")
+    assert math["partition_cells"] <= slots + 3
+    assert sorted(case["finite_occurrences"] for case in math["cases"]) == [0, 1]
+    for case in math["cases"]:
+        for cell in case["cells"]:
+            space, begin, end = cell["interval"]
+            if space == ir.MemorySpace.Vec:
+                # Check the concrete original IV and physical bytes independently of the selector proof.
+                if begin == slots * 128:
+                    visits = [2 * k for k in range(trips)]
+                else:
+                    visits = [
+                        (2 * k + 1 if carried else k)
+                        for k in range(trips)
+                        if (1 + step * k) % slots == begin // 128
+                    ]
+                assert end <= (1 + begin // 128) * 128
+                assert (cell["first_writer"], cell["last_writer"]) == (visits[0], visits[-1])
+    if trips <= 65:
+        for enabled in (0, 1):
+            source, _ = _execute(owner, enabled)
+            actual, order = _execute(audit["function"], enabled)
+            assert actual.payloads == source.payloads
+            reference = _required_order(source)
+            vertices = [v for v in source.vertices if v[0] == "payload"]
+            for pair in product(vertices, repeat=2):
+                # A same-pipe barrier on a nonadjacent WAW can order intervening
+                # fills. Check the entire graph on the adjacent RAW recurrence,
+                # and every relation involving the tail on the sparse WAW case.
+                if carried or any(vertex[1] == trips for vertex in pair):
+                    assert (pair in order) == (pair in reference), pair
+                else:
+                    assert pair not in reference or pair in order
+
+
+def test_rotating_partition_budget_refuses_large_orbit():
+    program = _rotating_store_sequence(257, 1025)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        audit = testing.audit_ordinary_sync(program, "worker")
+    attempt = next(row for row in audit["attempts"] if row["candidate"] == "regional sequence")
+    assert attempt["stage"] == "analysis"
+    assert "budget" in attempt["reason"]
+
+
+def test_rotating_sequence_refuses_a_slot_without_an_in_range_proof():
+    original = _rotating_store_sequence(3, 7)
+    worker = original.get_function("worker")
+    unbounded = worker.params[1]
+
+    class UnknownSlot(ir.IRMutator):
+        def visit_assign_stmt(self, stmt):
+            call = stmt.value
+            if isinstance(call, ir.Call) and call.op.name == opname("buffer.slot"):
+                selected = ir.Call(call.op, [call.args[0], unbounded], call.type, call.span)
+                return ir.AssignStmt(stmt.var, selected, stmt.span)
+            return super().visit_assign_stmt(stmt)
+
+    owner = UnknownSlot().visit_function(worker)
+    module = ir.Program([owner], original.name, original.span)
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+        report = testing.audit_ordinary_sync(module, "worker")
+    attempt = next(row for row in report["attempts"] if row["candidate"] == "regional sequence")
+    assert attempt["stage"] == "analysis"
+    assert "no established caller range" in attempt["reason"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

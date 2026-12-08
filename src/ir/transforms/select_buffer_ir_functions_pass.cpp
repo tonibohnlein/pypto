@@ -56,6 +56,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_acc_trim_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_active_domain_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_indexed_analysis.h"
@@ -252,6 +253,20 @@ class BufferKernelSupport : public IRVisitor {
       }
     } else if (auto tensor = As<TensorType>(type)) {
       if (backend::IsBufferScalarGMSource(tensor)) return;
+      if (tensor->shape_.size() == 5 && tensor->tensor_view_ &&
+          (tensor->tensor_view_->layout == TensorLayout::NC1HWC0 ||
+           tensor->tensor_view_->layout == TensorLayout::NZ)) {
+        const auto& view = *tensor->tensor_view_;
+        admission.Require(view.pad == PadValue::null &&
+                              (view.valid_shape.empty() || SameShape(view.valid_shape, tensor->shape_)) &&
+                              std::all_of(tensor->shape_.begin(), tensor->shape_.end(),
+                                          [](const auto& dim) {
+                                            const auto value = As<ConstInt>(dim);
+                                            return value && value->value_ > 0;
+                                          }),
+                          BufferAdmissionProperty::TypeLayout);
+        return;
+      }
       admission.Require(
           backend::IsBufferTensorShape(tensor->shape_) &&
               (backend::IsDenseBufferTransferDtype(tensor->dtype_) || tensor->dtype_ == DataType::INT8),
@@ -649,6 +664,9 @@ class BufferKernelSupport : public IRVisitor {
                         BufferAdmissionProperty::PeerTransport);
     } else if (IsOp(call, "tile.load")) {
       has_load = true;
+      const auto source_tensor = As<TensorType>(call->args_[0]->GetType());
+      admission.Require(source_tensor && source_tensor->shape_.size() <= 2,
+                        BufferAdmissionProperty::TransferTypes);
       const auto tile = As<TileType>(call->GetType());
       admission.Require(!tile || tile_view_semantics::GetEffectiveTileView(*tile).pad == PadValue::null,
                         BufferAdmissionProperty::TransferOptions);
@@ -664,11 +682,30 @@ class BufferKernelSupport : public IRVisitor {
           BufferAdmissionProperty::OperationRecipe);
     } else if (IsOp(call, "tile.store")) {
       has_store = true;
+      const auto source = As<TileType>(call->args_[0]->GetType());
+      const auto destination = As<TensorType>(call->args_[2]->GetType());
+      const auto blocked = call->args_.size() == 4 && destination && destination->shape_.size() == 5
+                               ? DescribeBlockedStore(source, destination, As<MakeTuple>(call->args_[1]),
+                                                      As<MakeTuple>(call->args_[3]))
+                               : std::nullopt;
+      if (blocked) {
+        // Only a proof from the original enclosing loop/SSA definitions may
+        // admit a symbolic C1 window. Construct this index once and only for
+        // functions that actually contain a blocked store.
+        if (!blocked_facts_) {
+          const auto program = std::make_shared<Program>(std::vector<FunctionPtr>{function_},
+                                                         "BlockedStoreAdmission", function_->span_);
+          blocked_facts_ = std::make_unique<scalar_offset_facts::ScalarOffsetFactStore>(program);
+        }
+        admission.Require(BlockedStoreOffsetsInBounds(*blocked, blocked_facts_->Facts()),
+                          BufferAdmissionProperty::TransferOptions);
+      }
       // The Buffer store recipe uses the three-operand form; accept an explicit
       // rank-2 partition tuple matching the source tile's physical shape.
-      admission.Require(IsSupportedBufferStoreCall(call), BufferAdmissionProperty::OperationRecipe);
+      admission.Require(blocked.has_value() || IsSupportedBufferStoreCall(call),
+                        BufferAdmissionProperty::OperationRecipe);
       CheckTransferParameter(call, 2, false);
-      CheckTransferTypes(call, false);
+      if (!blocked) CheckTransferTypes(call, false);
       if (const auto destination = As<TensorType>(call->args_[2]->GetType());
           destination && destination->shape_.size() == 1)
         admission.Require(backend::SupportsLogicalBufferScalarTransfer(call) ||
@@ -676,14 +713,25 @@ class BufferKernelSupport : public IRVisitor {
                           BufferAdmissionProperty::TransferTypes);
       const auto store_source = As<TileType>(call->args_[0]->GetType());
       const auto store_destination = As<TensorType>(call->args_[2]->GetType());
+      const auto pre_quant = GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
+      const bool blocked_scale = blocked && blocked->layout == BlockedStoreLayout::NC1HWC0 &&
+                                 store_source->dtype_ == DataType::INT32 &&
+                                 store_destination->dtype_ == DataType::FP16 && pre_quant.has_value();
+      if (blocked) {
+        admission.Require(
+            backend::HasA2A3LocalSyncRecipes(target_) &&
+                (blocked_scale || (!pre_quant && CubeWritebackSupportsDataType(store_source->dtype_,
+                                                                               store_destination->dtype_))),
+            BufferAdmissionProperty::TransferTypes);
+      }
       const bool store_mode = store_source && store_destination &&
                               backend::SupportsBufferStoreMode(
                                   GetIntKwarg(call->kwargs_, "atomic", 0), store_source->GetMemorySpace(),
                                   store_source->dtype_, store_destination->dtype_);
       admission.Require(store_mode, BufferAdmissionProperty::AtomicStore);
       // Preserve the original conjunction's short-circuiting of kwarg checks.
-      admission.Require(store_mode && GetIntKwarg(call->kwargs_, "st_phase", 0) == 0 &&
-                            !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
+      admission.Require(store_mode && (!blocked || GetIntKwarg(call->kwargs_, "atomic", 0) == 0) &&
+                            GetIntKwarg(call->kwargs_, "st_phase", 0) == 0 && (!pre_quant || blocked_scale) &&
                             !GetKwargOr<bool>(call->kwargs_, "pre_relu", false) &&
                             GetIntKwarg(call->kwargs_, "cache", 0) == 0,
                         BufferAdmissionProperty::TransferOptions);
@@ -1269,11 +1317,16 @@ class BufferKernelSupport : public IRVisitor {
 
   static bool IsSupportedBufferStoreCall(const CallPtr& call) {
     if (!call || !IsOp(call, "tile.store")) return false;
-    if (call->args_.size() == 3) return true;
+    if (call->args_.size() == 3) {
+      const auto tensor = As<TensorType>(call->args_[2]->GetType());
+      return tensor && tensor->shape_.size() <= 2;
+    }
     if (call->args_.size() != 4) return false;
     const auto source = As<TileType>(call->args_[0]->GetType());
     const auto tensor = As<TensorType>(call->args_[2]->GetType());
     const auto partition = As<MakeTuple>(call->args_[3]);
+    if (tensor && tensor->shape_.size() == 5)
+      return DescribeBlockedStore(source, tensor, As<MakeTuple>(call->args_[1]), partition).has_value();
     return source && tensor && tensor->shape_.size() == 2 && partition &&
            SameShape(partition->elements_, source->shape_);
   }
@@ -1318,6 +1371,7 @@ class BufferKernelSupport : public IRVisitor {
   StmtPtr body_;
   std::pair<ReturnStmtPtr, ReturnStmtPtr> lane_returns_;
   std::optional<std::map<VarPtr, TypePtr>> accumulator_plan_;
+  std::unique_ptr<scalar_offset_facts::ScalarOffsetFactStore> blocked_facts_;
 
   VarPtr StableAlias(const ExprPtr& value) {
     const auto var = AsVarLike(value);

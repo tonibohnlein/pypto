@@ -36,6 +36,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_acc_trim_analysis.h"
 
 namespace pypto::ir {
@@ -595,6 +596,15 @@ class BufferRuntimeValidAnalysis : public IRVisitor {
       }
       const auto& local = call->args_[load ? 3 : 0];
       const auto type = As<BufferType>(local->GetType());
+      const auto tensor = As<TensorType>(call->args_[load ? 0 : 3]->GetType());
+      if (!load && tensor && tensor->shape_.size() == 5) {
+        const auto descriptor = DescribeBlockedStore(type, tensor, As<MakeTuple>(call->args_[1]), extents);
+        const auto active = Extents(local);
+        if (!descriptor || !active || !Equal((*active)[0], Constant(descriptor->source_rows, call->span_)) ||
+            !Equal((*active)[1], Constant(descriptor->source_columns, call->span_))) {
+          Refuse(call, "Blocked Acc store requires its full current two-dimensional valid shape");
+        }
+      }
       if (collect_nonempty_operands_ && type && type->memory_space_ == MemorySpace::Vec && extents &&
           extents->elements_.size() == 2) {
         const auto active = Extents(local);

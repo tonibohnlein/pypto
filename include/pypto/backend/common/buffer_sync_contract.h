@@ -100,6 +100,9 @@ struct BufferNativeVariant {
   VecFirstElement vec_first_element = VecFirstElement::Unavailable;
   std::vector<BufferOperandSyncContract> operand_contracts;
   std::vector<BufferSyncImplicitEffect> implicit_effects;
+  // Captured from the selected backend when the row-broadcast implementation
+  // is qualified. Explicit workspace placement must use this same contract.
+  std::optional<BufferSyncByteWindow> row_broadcast_scratch;
 };
 
 // Factory-owned variant evidence. Resource lookup cannot rebind a selection to

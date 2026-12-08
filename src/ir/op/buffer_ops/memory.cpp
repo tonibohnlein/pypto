@@ -33,6 +33,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/type.h"
@@ -188,13 +189,27 @@ void CheckTransferEndpoints(const TensorType& tensor, const BufferType& buffer, 
   }
 }
 
-TypePtr DeduceBufferTransfer(const std::vector<ExprPtr>& args, bool load) {
+TypePtr DeduceBufferTransfer(const std::vector<ExprPtr>& args, bool load, bool scaled = false) {
   const std::string name = load ? "buffer.load" : "buffer.store";
   CHECK(args.size() == 4) << name << " requires tensor/buffer, offsets, valid extents, and destination";
   for (const auto& arg : args) CHECK(arg) << name << " operands must not be null";
   auto tensor = As<TensorType>(args[load ? 0 : 3]->GetType());
   auto buffer = As<BufferType>(args[load ? 3 : 0]->GetType());
   CHECK(tensor && buffer) << name << " requires an ordinary GM TensorType and a BufferType";
+  if (!load && tensor->shape_.size() == 5) {
+    const auto descriptor =
+        DescribeBlockedStore(buffer, tensor, As<MakeTuple>(args[1]), As<MakeTuple>(args[2]));
+    CHECK(descriptor) << "buffer.store requires a qualified static blocked Acc-to-GM window";
+    if (scaled) {
+      CHECK(descriptor->layout == BlockedStoreLayout::NC1HWC0 && buffer->dtype_ == DataType::INT32 &&
+            tensor->dtype_ == DataType::FP16)
+          << "buffer.store scalar pre_quant requires the qualified INT32-to-FP16 NC1HWC0 writeback";
+    } else {
+      CheckTransferEndpoints(*tensor, *buffer, false, name);
+    }
+    return GetVoidType();
+  }
+  CHECK(!scaled) << "buffer.store scalar pre_quant requires a qualified blocked writeback";
   if (backend::SupportsBufferScalarTransfer(args, load)) {
     return GetVoidType();
   }
@@ -503,6 +518,7 @@ REGISTER_OP("buffer.store")
     .add_argument("valid_extents", "Tuple of transfer extents matching current buffer valid metadata")
     .add_argument("tensor", "Destination GM tensor")
     .set_attr<int>("atomic")
+    .set_attr<double>("pre_quant")
     .set_output_arity(0)
     .set_buffer_arg_effect(0, BufferAccess::Read, BufferAccess::Read)
     .set_buffer_non_memory_arg(1)
@@ -519,9 +535,12 @@ REGISTER_OP("buffer.store")
     .set_buffer_result_behavior(BufferResultBehavior::None)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      const auto result = DeduceBufferTransfer(args, false);
+      const auto result =
+          DeduceBufferTransfer(args, false, GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value());
       const auto source = As<BufferType>(args[0]->GetType());
       const auto destination = As<TensorType>(args[3]->GetType());
+      CHECK(destination->shape_.size() != 5 || GetIntKwarg(kwargs, "atomic", 0) == 0)
+          << "Blocked buffer.store does not support atomic writeback";
       CHECK(backend::SupportsBufferStoreMode(GetIntKwarg(kwargs, "atomic", 0), source->memory_space_,
                                              source->dtype_, destination->dtype_))
           << "buffer.store atomic Add requires FP32 Acc to FP32 GM";

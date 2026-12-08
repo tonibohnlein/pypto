@@ -64,7 +64,7 @@ from pypto._function_attrs import (
 from pypto._target import runtime_implementation_name
 from pypto.backend import driver
 from pypto.backend._host_tensor_args import host_tensor_indices as _host_tensor_indices
-from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
+from pypto.backend._ptoas_buffer_sync import literal_event_flag_functions, resolve_buffer_id_flags
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
 from pypto.backend._ptoas_config import PTOAS_TIMEOUT_ENV as _PTOAS_TIMEOUT_ENV
 from pypto.backend._ptoas_config import get_ptoas_timeout as _get_ptoas_timeout
@@ -74,6 +74,7 @@ from pypto.backend._ptoas_locate import PTOAS_RELEASES_URL as _PTOAS_RELEASES_UR
 from pypto.backend._ptoas_locate import check_ptoas_version as _check_ptoas_version
 from pypto.backend._ptoas_locate import find_ptoas_binary as _find_ptoas_binary
 from pypto.backend._ptoas_preprocess import preprocess_ptoas_output as _preprocess_ptoas_output
+from pypto.backend._ptoas_receipt import compiler_evidence
 from pypto.backend._sync_ownership import (
     OWNED_PTO_MARKER,
     make_sync_ownership,
@@ -97,6 +98,7 @@ from ._sync_strategy import (
 PartialCodegenError = driver.PartialCodegenError
 
 logger = logging.getLogger(__name__)
+
 
 _EMIT_SOURCE_LOC_ENV = "PYPTO_EMIT_PTO_LOC"
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
@@ -226,7 +228,7 @@ def _run_ptoas(
     pto_path: str,
     output_path: str,
     ptoas_flags: list[str] | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Run the ptoas tool to compile a .pto file to C++.
 
     Locates ptoas via the PTOAS_ROOT env var, probing ``$PTOAS_ROOT/ptoas``
@@ -262,9 +264,10 @@ def _run_ptoas(
 
     timeout = _get_ptoas_timeout()
     cmd = [ptoas_bin, pto_path, "-o", output_path]
+    evidence: dict[str, Any] = {}
     try:
         if ptoas_flags:
-            cmd.extend(resolve_buffer_id_flags(ptoas_bin, pto_path, ptoas_flags))
+            cmd.extend(resolve_buffer_id_flags(ptoas_bin, pto_path, ptoas_flags, evidence))
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -281,6 +284,7 @@ def _run_ptoas(
         status = f"signal {-result.returncode}" if result.returncode < 0 else f"exit code {result.returncode}"
         detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic output"
         raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}\nAssembler: {version}")
+    return {"launcher": ptoas_bin, "reported_version": version, "effective_flags": cmd[4:], **evidence}
 
 
 _KERNEL_HEADER = """\
@@ -2128,6 +2132,53 @@ def _render_builtin_kernel_sources(sources: list[_codegen_core.BuiltinSourceSpec
     return rendered
 
 
+def _write_compiler_receipt(
+    invocation: dict[str, Any],
+    receipt_path: Path,
+    pto_code: str,
+    flags: list[str],
+    memory_planner: _passes.MemoryPlanner,
+    requested_strategy: _passes.AutoSyncStrategy,
+    sync_strategy: _passes.AutoSyncStrategy,
+    sync_ownership: dict[str, Any] | None,
+    sync_owned: bool,
+) -> None:
+    invocation.update(compiler_evidence(invocation["launcher"], invocation["reported_version"]))
+    invocation["requested_strategy"] = requested_strategy.name.lower()
+    invocation["resolved_strategy"] = sync_strategy.name.lower()
+    invocation["requested_flags"] = flags
+    invocation["source_sha256"] = source_sha256(pto_code)
+    invocation["placement"] = memory_planner.name.lower()
+    invocation["domains"] = []
+    if sync_ownership is not None:
+        invocation["ownership_inventory"] = sync_ownership["domains"]
+        invocation["helper_inventory"] = sync_ownership["helpers"]
+        invocation["selected_routes"] = sync_ownership.get("selected_routes", {})
+        manual = invocation.get("manual_tokens", {})
+        routes = sync_ownership.get("selected_routes", {})
+        event_functions = literal_event_flag_functions(pto_code)
+        for domain in sync_ownership["domains"]:
+            name = domain["function"]
+            tokens = manual.get(name)
+            route = routes.get(name, "unqualified")
+            if sync_owned:
+                owner, proof = "pypto", "complete module ownership manifest"
+            elif tokens:
+                owner, proof = "manual", "ptoas canonical IR tokens"
+            elif route == "pypto" and name in event_functions and "--enable-insert-sync" in flags:
+                owner, proof = "pypto", "qualified IR route and emitted literal SET/WAIT"
+            elif route == "pypto":
+                owner, proof = "unknown", "pypto plan with module-level PTOAS insertion enabled"
+            else:
+                owner, proof = "ptoas", "module-level insertion requested"
+            invocation["domains"].append(
+                {"function": name, "owner": owner, "proof": proof, "selected_route": route}
+            )
+        for name in sync_ownership["helpers"]:
+            invocation["domains"].append({"function": name, "owner": "unknown", "proof": "helper"})
+    receipt_path.write_text(json.dumps(invocation, indent=2) + "\n", encoding="utf-8")
+
+
 def _compile_pto_module(
     pto_code: str,
     unit_name: str,
@@ -2142,6 +2193,7 @@ def _compile_pto_module(
     os.makedirs(ptoas_dir, exist_ok=True)
 
     pto_path = os.path.join(ptoas_dir, f"{unit_name}.pto")
+    requested_strategy = sync_strategy
     with open(pto_path, "w") as f:
         f.write(pto_code)
     sync_owned = sync_ownership is not None and validate_sync_ownership(pto_code, sync_ownership)
@@ -2162,6 +2214,8 @@ def _compile_pto_module(
     flags = _get_ptoas_flags(memory_planner, sync_strategy=sync_strategy, sync_owned=sync_owned)
     if not sync_owned:
         write_sync_metadata(Path(pto_path), sync_strategy, flags)
+    else:
+        Path(pto_path).with_suffix(".json").unlink(missing_ok=True)
     # PTOCodegen stamps the top-level module attribute from structured IR.
     # Do not scan operation spellings: comments and source locations can contain
     # vecscope too. VPTO emits a host-linkable fat object, never C++ source.
@@ -2172,7 +2226,22 @@ def _compile_pto_module(
         flags = _get_ptoas_flags(
             memory_planner, passes_dump_dir, sync_strategy=sync_strategy, sync_owned=sync_owned
         )
-    _run_ptoas(pto_path, compiled_path, ptoas_flags=flags)
+    receipt_path = Path(pto_path).with_suffix(".receipt.json")
+    receipt_path.unlink(missing_ok=True)
+    invocation = _run_ptoas(pto_path, compiled_path, ptoas_flags=flags)
+    Path(pto_path).with_suffix(".replay.json").unlink(missing_ok=True)
+    if isinstance(invocation, dict):
+        _write_compiler_receipt(
+            invocation,
+            receipt_path,
+            pto_code,
+            flags,
+            memory_planner,
+            requested_strategy,
+            sync_strategy,
+            sync_ownership,
+            sync_owned,
+        )
 
     if is_vpto:
         # Binary output is persisted directly; the text-file API returns a marker.
@@ -2398,6 +2467,7 @@ class _CodegenUnit:
     # Actual generated subprogram, including peer functions and SIMT helpers;
     # entry ownership alone cannot authorize skipping another body's insertion.
     sync_domains: list[tuple[str, bool]] = field(default_factory=lambda: list[tuple[str, bool]]())
+    sync_routes: dict[str, str] = field(default_factory=dict)
     sync_whole_requested: bool = False
 
 
@@ -2496,6 +2566,7 @@ def _emit_unit(
         sync_ownership = make_sync_ownership(
             pto_code, unit.sync_domains, [helper.symbol for helper in unit.helpers]
         )
+        sync_ownership["selected_routes"] = unit.sync_routes
         if unit.sync_whole_requested and not sync_ownership["owned"]:
             raise ValueError(
                 "Explicit whole-module synchronization ownership lacks a qualified peer/helper domain"
@@ -2549,6 +2620,9 @@ def _emit_unit(
                 sync_strategy=sync_strategy,
                 sync_ownership=sync_ownership,
             )
+        receipt_path = Path(output_dir) / "ptoas" / f"{unit.name}.receipt.json"
+        if not skip_ptoas and receipt_path.is_file():
+            local_files[f"ptoas/{unit.name}.receipt.json"] = receipt_path.read_text(encoding="utf-8")
         ptoas_record.end = time.perf_counter()
         return _EmitResult(name=unit.name, files=local_files, ptoas_record=ptoas_record)
     except Exception as e:
@@ -3292,6 +3366,14 @@ def _sync_domain_inventory(program: _ir_core.Program) -> list[tuple[str, bool]]:
     ]
 
 
+def _sync_route_inventory(program: _ir_core.Program) -> dict[str, str]:
+    """Keep IR route selection distinct from whole-unit ownership proof."""
+    return {
+        function.name: ("pypto" if dict(function.attrs).get(PYPTO_AUTOSYNC_ATTR) is True else "unqualified")
+        for function in program.functions.values()
+    }
+
+
 def _generate_single_chip(
     transformed_program: _ir_core.Program,
     output_dir: str,
@@ -3426,6 +3508,7 @@ def _generate_single_chip(
                     ),
                     allow_reg_spill=allow_reg_spill,
                     sync_domains=_sync_domain_inventory(grouped_program),
+                    sync_routes=_sync_route_inventory(grouped_program),
                     sync_whole_requested=any(
                         dict(f.attrs).get(AUTOSYNC_WHOLE_MODULE_ATTR) is True
                         for f in grouped_program.functions.values()
@@ -3485,6 +3568,7 @@ def _generate_single_chip(
                     else frozenset(),
                     allow_reg_spill=allow_reg_spill,
                     sync_domains=_sync_domain_inventory(single_program),
+                    sync_routes=_sync_route_inventory(single_program),
                     sync_whole_requested=any(
                         dict(f.attrs).get(AUTOSYNC_WHOLE_MODULE_ATTR) is True
                         for f in single_program.functions.values()

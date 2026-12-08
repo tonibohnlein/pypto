@@ -32,6 +32,17 @@ def _optimize(program):
     return PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
 
 
+def _assert_quant_program_not_owned(program):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=True, autosync_disjoint_gm=True):
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+    target = next(function for function in optimized.functions.values() if ir.is_incore_type(function.func_type))
+    assert target.attrs.get("buffer_ir_selected") is False, dict(target.attrs)
+    assert target.attrs.get("pypto_autosync") is False, dict(target.attrs)
+    assert "autosync_fallback_reason" in target.attrs, dict(target.attrs)
+
+
 def _generate_mlir(program, planner=passes.MemoryPlanner.PYPTO):
     with passes.PassContext([], memory_planner=planner):
         optimized = _optimize(program)
@@ -572,3 +583,116 @@ class TestQuantMxCodegen:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize(
+    ("axis", "src_shape", "valid_shape", "max_size", "scale_size", "error"),
+    [
+        (0, [64, 96], [64, 64], 192, 192, None),
+        (0, [64, 96], [64, 64], 191, 192, "max scratch capacity"),
+        (1, [32, 64], [32, 64], 64, 128, None),
+        (1, [32, 64], [32, 64], 64, 127, "scaling scratch capacity"),
+        (1, [32, 64], [32, 64], 63, 128, "max scratch capacity"),
+    ],
+)
+def test_raw_workspace_capacity_boundaries(axis, src_shape, valid_shape, max_size, scale_size, error):
+    """Capacity uses source pitch on axis 0 and doubled FP32 scaling on axis 1."""
+    span = ir.Span.unknown()
+    src = ir.Var("src", ir.TileType(src_shape, pl.FP32, tile_view=ir.TileView(valid_shape)), span)
+    maximum = ir.Var("max", ir.TileType([1, max_size], pl.FP32), span)
+    scaling = ir.Var("scale", ir.TileType([1, scale_size], pl.FP32), span)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            ir.op.tile.tquant_mx_raw(src, maximum, scaling, group_axis=axis)
+    else:
+        assert isinstance(ir.op.tile.tquant_mx_raw(src, maximum, scaling, group_axis=axis).type, ir.TupleType)
+
+
+def test_raw_selected_workspace_cannot_exceed_backing():
+    """A scratch view cannot advertise capacity beyond its parent tile."""
+    span = ir.Span.unknown()
+    backing = ir.Var("workspace", ir.TileType([1, 128], pl.FP32), span)
+    selected = ir.op.tile.slice(backing, [1, 64], [0, 64])
+    src = ir.Var("src", ir.TileType([32, 64], pl.FP32), span)
+    maximum = ir.Var("max", ir.TileType([1, 64], pl.FP32), span)
+    with pytest.raises(ValueError, match="scaling scratch capacity"):
+        ir.op.tile.tquant_mx_raw(src, maximum, selected, group_axis=1)
+    with pytest.raises(ValueError, match="no clamping mechanism"):
+        ir.op.tile.slice(backing, [1, 128], [0, 64])
+
+
+@pytest.mark.ptoas_compile
+def test_quant_mx_workspace_observer_native_control(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, src: pl.Tensor[[32, 64], pl.FP32], out: pl.Tensor[[32, 64], pl.INT8]):
+            values = pl.tile.load(src, [0, 0], [32, 64])
+            maximum = pl.tile.create([1, 64], pl.FP32)
+            backing = pl.tile.full([1, 192], pl.FP32, 1.0)
+            scaling = pl.tile.slice(backing, [1, 128], [0, 32])
+            quant, _ = pl.tile.quant_mx_raw(values, maximum, scaling, group_axis=1)
+            observed = pl.tile.read(backing, [0, 159])
+            pl.tile.write(quant, [0, 0], pl.cast(observed, pl.INT8))
+            pl.tile.store(quant, [0, 0], out)
+
+    _assert_quant_program_not_owned(Program)
+    mlir = _generate_mlir(Program)
+    backing_begin, backing_end = _allocation_range(mlir, "backing__ssa_v0")
+    scaling_begin, scaling_end = _allocation_range(mlir, "scaling__ssa_v0")
+    assert scaling_begin == backing_begin + 32 * 4
+    assert scaling_end <= backing_end
+    may_write = set(range(scaling_begin, scaling_end))
+    observer = set(range(backing_begin + 159 * 4, backing_begin + 160 * 4))
+    neighbor = set(range(backing_begin + 160 * 4, backing_begin + 161 * 4))
+    assert observer <= may_write and not (neighbor & may_write)
+    assert "pto.tgetval ins(%backing__ssa_v0, %c159_index" in mlir
+    operation = next(line for line in mlir.splitlines() if "pto.tquant.mx" in line)
+    assert "grpAxis = #pto<mx_group_axis axis1>" in operation
+    assert "rows=1, cols=128, v_row=1, v_col=64" in operation
+    assert "TQUANT<1, pto::MxQuantAlg::OcpMxFp8E4M3>" in _assemble_a5(mlir, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_dequant_padded_read_native_control(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            src: pl.Tensor[[3, 32], pl.INT8],
+            scale: pl.Tensor[[1, 1], pl.FP32],
+            offset: pl.Tensor[[1, 1], pl.FP32],
+            out: pl.Tensor[[1, 32], pl.FP32],
+        ):
+            backing = pl.tile.load(src, [0, 0], [3, 32])
+            pl.tile.write(backing, [2, 0], pl.cast(7, pl.INT8))
+            values = pl.tile.slice(backing, [2, 32], [1, 0], valid_shape=[1, 32])
+            coeff = pl.tile.load(scale, [0, 0], [1, 8], valid_shape=[1, 1])
+            offset_coeff = pl.tile.load(offset, [0, 0], [1, 8], valid_shape=[1, 1])
+            neighbor = pl.tile.full([1, 32], pl.INT8, 4)
+            result = pl.tile.dequant(values, coeff, offset_coeff)
+            pl.tile.write(result, [0, 0], pl.cast(pl.tile.read(neighbor, [0, 0]), pl.FP32))
+            pl.tile.store(result, [0, 0], out)
+
+    _assert_quant_program_not_owned(Program)
+    mlir = _generate_mlir(Program)
+    backing_begin, backing_end = _allocation_range(mlir, "backing__ssa_v0")
+    source_begin, source_end = _allocation_range(mlir, "values__ssa_v0")
+    neighbor_begin, neighbor_end = _allocation_range(mlir, "neighbor__ssa_v0")
+    coeff_begin, _ = _allocation_range(mlir, "coeff__ssa_v0")
+    offset_begin, _ = _allocation_range(mlir, "offset_coeff__ssa_v0")
+    assert source_begin == backing_begin + 32
+    assert source_end <= backing_end
+    physical_read = set(range(source_begin, source_begin + 64))
+    logical_row = set(range(source_begin, source_begin + 32))
+    writer = {backing_begin + 64}
+    neighbor = set(range(neighbor_begin, neighbor_end))
+    assert writer <= physical_read - logical_row
+    assert not physical_read & neighbor
+    coefficient_reads = set(range(coeff_begin, coeff_begin + 4)) | set(range(offset_begin, offset_begin + 4))
+    assert not physical_read & coefficient_reads
+    assert coeff_begin != offset_begin
+    assert "pto.tsetval ins(%c64_index, %c7_i8" in mlir
+    assert "pto.tdequant ins(%slice_view" in mlir
+    assert "TDEQUANT" in _assemble_a5(mlir, tmp_path)

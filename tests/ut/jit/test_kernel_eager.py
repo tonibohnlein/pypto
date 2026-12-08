@@ -619,7 +619,11 @@ def test_persistent_program_restores_each_sync_policy(
     for name, options in configs.items():
         compiled = copy_kernel.compile(*args, config=options)
         directories[name] = compiled._artifact_runtime.handle.directory
-        sidecars = list((directories[name] / "ptoas").glob("*.json"))
+        sidecars = [
+            path
+            for path in (directories[name] / "ptoas").glob("*.json")
+            if not path.name.endswith((".sync.json", ".receipt.json", ".replay.json"))
+        ]
         assert sidecars and all(json.loads(path.read_text())["sync_strategy"] == name for path in sidecars)
     assert directories["event"] != directories["bufid"]
 

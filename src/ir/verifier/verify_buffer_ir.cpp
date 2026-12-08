@@ -42,6 +42,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
@@ -65,6 +66,7 @@ class BufferIRVisitor : public IRVisitor {
       : diagnostics_(diagnostics), function_(function) {}
 
   [[nodiscard]] bool HasMalformedStructure() const { return malformed_structure_; }
+  [[nodiscard]] bool HasBlockedStore() const { return has_blocked_store_; }
 
   void VisitFunction(const FunctionPtr& function) override {
     for (const auto& type : function->return_types_) {
@@ -282,6 +284,10 @@ class BufferIRVisitor : public IRVisitor {
     if (name.rfind("tile.", 0) == 0 || name.rfind("pld.tile.", 0) == 0) {
       Error("Logical tile operation '" + name + "' remains in buffer IR", op->span_);
     } else if (buffer_stage) {
+      if (IsOp(op, "buffer.store") && op->args_.size() == 4 && op->args_[3]) {
+        const auto tensor = As<TensorType>(op->args_[3]->GetType());
+        has_blocked_store_ |= tensor && tensor->shape_.size() == 5;
+      }
       const bool produces_result = registry.GetEntry(name).GetOutputArity() != 0;
       if (!attribute_context_.empty() || statement_call_ != op.get() ||
           statement_assigns_result_ != produces_result) {
@@ -1014,7 +1020,36 @@ class BufferIRVisitor : public IRVisitor {
   bool statement_assigns_result_ = false;
   std::string attribute_context_;
   bool malformed_structure_ = false;
+  bool has_blocked_store_ = false;
   verifier_detail::ExpressionUseCache expression_uses_;
+};
+
+class BlockedStoreBoundsVerifier : public IRVisitor {
+ public:
+  BlockedStoreBoundsVerifier(std::vector<Diagnostic>& diagnostics,
+                             scalar_offset_facts::ScalarOffsetFacts facts)
+      : diagnostics_(diagnostics), facts_(std::move(facts)) {}
+
+ protected:
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "buffer.store") && call->args_.size() == 4 && call->args_[0] && call->args_[3]) {
+      const auto tensor = As<TensorType>(call->args_[3]->GetType());
+      if (tensor && tensor->shape_.size() == 5) {
+        const auto descriptor =
+            DescribeBlockedStore(As<BufferType>(call->args_[0]->GetType()), tensor,
+                                 As<MakeTuple>(call->args_[1]), As<MakeTuple>(call->args_[2]));
+        if (!descriptor || !BlockedStoreOffsetsInBounds(*descriptor, facts_)) {
+          diagnostics_.emplace_back(DiagnosticSeverity::Error, "BufferIR", 1,
+                                    "Blocked Buffer store requires proven in-bounds offsets", call->span_);
+        }
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  std::vector<Diagnostic>& diagnostics_;
+  scalar_offset_facts::ScalarOffsetFacts facts_;
 };
 
 class BufferIRPropertyVerifierImpl : public PropertyVerifier {
@@ -1024,6 +1059,7 @@ class BufferIRPropertyVerifierImpl : public PropertyVerifier {
   void Verify(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) override {
     if (!program) return;
     std::vector<FunctionPtr> functions;
+    std::vector<FunctionPtr> blocked_functions;
     bool selected_pipeline = false;
     bool malformed = false;
     for (const auto& [global_var, function] : program->functions_) {
@@ -1047,9 +1083,17 @@ class BufferIRPropertyVerifierImpl : public PropertyVerifier {
       // already reject missing callees or assignment fields; do not send those
       // malformed functions into verifiers with stronger input assumptions.
       malformed |= visitor.HasMalformedStructure();
-      if (!visitor.HasMalformedStructure()) functions.push_back(function);
+      if (!visitor.HasMalformedStructure()) {
+        functions.push_back(function);
+        if (visitor.HasBlockedStore()) blocked_functions.push_back(function);
+      }
     }
     if (functions.empty()) return;
+    if (!malformed && !blocked_functions.empty()) {
+      scalar_offset_facts::ScalarOffsetFactStore fact_store(program);
+      BlockedStoreBoundsVerifier bounds(diagnostics, fact_store.Facts());
+      for (const auto& function : blocked_functions) bounds.VisitFunction(function);
+    }
     // Low-level representation checks remain scoped to device functions. In a
     // selected pipeline, unchanged Tile kernels and orchestration still share
     // SSA, lexical scope, call signatures and Submit dependencies with Buffer.

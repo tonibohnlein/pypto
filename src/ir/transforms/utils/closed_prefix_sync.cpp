@@ -650,9 +650,16 @@ struct AssignedCommand {
 };
 
 // Discovery has matched this wait to an earlier record in the same control scope.
-bool NeedsLocalBarrier(FunctionType core, PipeType pipe, bool scalar_serial) {
-  CHECK(pipe != PipeType::S || scalar_serial) << "Scalar current-prefix completion lacks native order evidence";
-  return RequireLocalSyncBarrier(pipe, core) != nullptr;
+bool NeedsLocalBarrier(FunctionType core, PipeType pipe, const backend::LocalSyncExecutionContract& contract) {
+  CHECK(contract.is_local_pipe && contract.is_local_pipe(core, pipe))
+      << "Current-prefix completion requires a legal target pipe";
+  if (pipe == PipeType::S) {
+    CHECK(contract.scalar_prefix_serialized) << "Scalar current-prefix completion lacks native order evidence";
+    return false;
+  }
+  CHECK(contract.local_barrier_op && contract.local_barrier_op(core, pipe))
+      << "Selected target has no qualified current-prefix barrier for the requested pipe";
+  return true;
 }
 
 enum class ChainBanks { Unproven, PerTransaction, SharedByDirection };
@@ -1344,7 +1351,7 @@ class Assignment {
       }
     }
     for (const auto& local : discovered.local) {
-      const bool barrier = NeedsLocalBarrier(owner->func_type_, local.pipe, native.scalar_prefix_serialized);
+      const bool barrier = NeedsLocalBarrier(owner->func_type_, local.pipe, native);
       CHECK(commands_.emplace(local.cuts[0].get(), AssignedCommand{CommandKind::Erase, {}, -1}).second)
           << "Local completion reuses an original static cut";
       CHECK(
@@ -1607,7 +1614,7 @@ void VerifyClosedPrefixPlan(const FunctionPtr& original, const ClosedPrefixPlan&
   for (const auto& local : discovered.local) {
     CHECK(commands_at(local.cuts[0]).empty()) << "Closed-prefix local record unexpectedly emits a command";
     const auto& wait = commands_at(local.cuts[1]);
-    const bool barrier = NeedsLocalBarrier(original->func_type_, local.pipe, contract.scalar_prefix_serialized);
+    const bool barrier = NeedsLocalBarrier(original->func_type_, local.pipe, contract);
     CHECK((!barrier && wait.empty()) ||
           (barrier && wait.size() == 1 && wait.front().kind == StepKind::Barrier &&
            wait.front().direction == SyncDirection(local.pipe, local.pipe) && wait.front().id == 0))

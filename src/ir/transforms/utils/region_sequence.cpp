@@ -104,12 +104,9 @@ GmEffects AddCompactPartition(Cuts& cuts, const CompactBody& body) {
         effects.writes |= a.write;
         continue;
       }
-      CHECK(a.physical_interval && s.address >= 0 && s.slot_count == 1 && a.physical_interval->first >= 0 &&
-            a.physical_interval->second >= a.physical_interval->first &&
-            a.physical_interval->second <= std::numeric_limits<int64_t>::max() - s.address)
-          << "Compact access has no fixed physical interval for the common partition";
-      AddWindow(cuts, s.space, s.address + a.physical_interval->first,
-                s.address + a.physical_interval->second);
+      for (const auto& window : ProjectCompactAccessWindows(s, a, body.segment, kMaxPartitionCuts / 2)) {
+        AddWindow(cuts, s.space, window.begin, window.end);
+      }
     }
   }
   return effects;

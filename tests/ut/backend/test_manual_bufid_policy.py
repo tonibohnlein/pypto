@@ -12,13 +12,17 @@
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from pypto import passes
+from pypto._identity import ToolchainIdentity, digest_record
 from pypto.backend import BackendType, _ptoas_buffer_sync, pto_backend
+from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
+from pypto.jit.artifact_cache import ArtifactStore, BuildDisposition
 from pypto.runtime.debug import pto_rebuild
 
 _DYNAMIC = """  func.func @manual(%slot: index) {
@@ -99,6 +103,64 @@ def test_fixed_compiler_preserves_mixed_dynamic_and_automatic_functions(tmp_path
         ),
     )
     assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", pto, flags) == flags
+
+
+def test_external_declaration_attributes_do_not_count_as_automatic_function(tmp_path, monkeypatch):
+    flags = [_BUFID, *_A5_FLAGS]
+    pto = tmp_path / "unit.pto"
+    pto.write_text(_STATIC)
+    canonical = _canonical_module(
+        '  func.func private @external() attributes {sym_visibility = "private"}\n' + _STATIC
+    )
+    monkeypatch.setattr(_ptoas_buffer_sync, "_emit_ir", lambda *_: canonical)
+    assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", pto, flags) == _A5_FLAGS
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_real_manual_bufid_receipt_survives_artifact_hit_and_replay(tmp_path, ascend_backend, dynamic):
+    binary = pto_backend._find_ptoas_binary()
+    if binary is None:
+        pytest.skip("PTOAS is not installed")
+    source = _ptoas_buffer_sync._DYNAMIC_PROBE
+    if not dynamic:
+        source = source.replace("_buf_dyn", "_buf").replace(", %id, 0", ", 17, 0")
+    original = pto_backend._compile_pto_module(
+        source,
+        "unit",
+        str(tmp_path / "compiled"),
+        passes.MemoryPlanner.PTOAS,
+        sync_strategy=passes.AutoSyncStrategy.BUFID,
+    )
+    pto_dir = tmp_path / "compiled/ptoas"
+    receipt = json.loads((pto_dir / "unit.receipt.json").read_text())
+    assert _BUFID not in receipt["effective_flags"]
+    token_suffix = "_dyn" if dynamic else ""
+    assert receipt["manual_tokens"]["probe"] == [f"get_buf{token_suffix}", f"rls_buf{token_suffix}"]
+
+    identity = ToolchainIdentity(
+        *(digest_record(name) for name in ("pypto", "runtime", "isa", "ptoas", "cxx"))
+    )
+    key = ArtifactKey(identity, digest_record(source), digest_record("manual-bufid"))
+    spec = ArtifactSpec(ArtifactState.GENERATED, BuildKind.SINGLE_CHIP, ("ptoas/unit.receipt.json",))
+    store = ArtifactStore(tmp_path / "cache", private_root=tmp_path / "private")
+
+    def publish(directory):
+        shutil.copytree(pto_dir, directory / "ptoas")
+        return directory / "ptoas/unit.pto"
+
+    assert store.get_or_build(key, spec, publish).disposition == BuildDisposition.PUBLISHED
+    hit = store.get_or_build(key, spec, lambda _: pytest.fail("cache hit must not compile"))
+    assert hit.disposition == BuildDisposition.HIT
+    assert json.loads((hit.handle.directory / "ptoas/unit.receipt.json").read_text()) == receipt
+    replay_dir = tmp_path / "replay"
+    shutil.copytree(hit.handle.directory / "ptoas", replay_dir)
+    pto_rebuild._run_ptoas(binary, replay_dir / "unit.pto", replay_dir / "replayed.cpp")
+    replay = json.loads((replay_dir / "unit.replay.json").read_text())
+    assert replay["effective_flags"] == receipt["effective_flags"]
+    assert replay["manual_tokens"] == receipt["manual_tokens"]
+    assert (replay_dir / "replayed.cpp").read_text() == original
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)

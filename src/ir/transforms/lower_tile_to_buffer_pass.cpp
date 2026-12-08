@@ -61,6 +61,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_acc_trim_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_indexed_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_insert_analysis.h"
@@ -1926,6 +1927,11 @@ class TileToBufferMutator : public IRMutator {
           << "Internal error: dense rank-2 tile.store requires three or four operands";
       const auto store_source = As<TileType>(call->args_[0]->GetType());
       const auto store_destination = As<TensorType>(call->args_[2]->GetType());
+      const auto blocked =
+          call->args_.size() == 4 && store_destination && store_destination->shape_.size() == 5
+              ? DescribeBlockedStore(store_source, store_destination, As<MakeTuple>(call->args_[1]),
+                                     As<MakeTuple>(call->args_[3]))
+              : std::nullopt;
       const int atomic = GetIntKwarg(call->kwargs_, "atomic", 0);
       CHECK_SPAN(store_source && store_destination &&
                      backend::SupportsBufferStoreMode(atomic, store_source->GetMemorySpace(),
@@ -1934,24 +1940,28 @@ class TileToBufferMutator : public IRMutator {
           << "LowerTileToBuffer: atomic Add requires FP32 Acc to FP32 GM";
       CHECK_SPAN(GetIntKwarg(call->kwargs_, "st_phase", 0) == 0, call->span_)
           << "LowerTileToBuffer: phased stores require a Buffer transfer recipe";
-      CHECK_SPAN(!GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
+      CHECK_SPAN((!GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") || blocked) &&
                      !GetKwargOr<bool>(call->kwargs_, "pre_relu", false),
                  call->span_)
           << "LowerTileToBuffer: fix-pipe pre_quant/pre_relu stores require a Buffer transfer recipe";
       auto output = VisitExpr(call->args_[2]);
       if (result) tensor_aliases_[result.get()] = output;
       auto valid = Valid(call->args_[0]);
-      if (backend::SupportsLogicalBufferScalarTransfer(call)) {
+      if (blocked) {
+        valid = As<MakeTuple>(VisitExpr(call->args_[3]));
+      } else if (backend::SupportsLogicalBufferScalarTransfer(call)) {
         // Keep the original GM rank and one-element extent. The separate
         // carrier descriptor remains rank two with physical capacity [1,8].
         valid = backend::MakeBufferScalarGMExtent(*store_destination, call->span_);
       } else if (backend::SupportsLogicalVector1DBufferTransfer(call)) {
         valid = std::make_shared<MakeTuple>(std::vector<ExprPtr>{valid->elements_[1]}, call->span_);
       }
+      std::vector<std::pair<std::string, std::any>> attributes;
+      if (atomic) attributes.emplace_back("atomic", atomic);
+      if (const auto scale = GetOptionalDoubleKwarg(call->kwargs_, "pre_quant"))
+        attributes.emplace_back("pre_quant", *scale);
       return Operation("buffer.store", {Handle(call->args_[0]), VisitExpr(call->args_[1]), valid, output},
-                       call->span_,
-                       atomic == 0 ? std::vector<std::pair<std::string, std::any>>{}
-                                   : std::vector<std::pair<std::string, std::any>>{{"atomic", atomic}});
+                       call->span_, attributes);
     }
     if (const auto* recipe =
             As<GlobalVar>(call->op_) ? nullptr : backend::FindLogicalBufferElementwiseRecipe(call)) {

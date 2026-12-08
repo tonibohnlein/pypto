@@ -1392,7 +1392,8 @@ std::optional<bool> VerifyGuardedSyncTape(const ScopedSyncProtocol& protocol,
         return false;
       }
       if (step.kind == replay::StepKind::Barrier) {
-        if (from != to || step.id != 0 || !RequireLocalSyncBarrier(from, resources.core)) return false;
+        if (from != to || step.id != 0 || !execution.local_barrier_op ||
+            !execution.local_barrier_op(resources.core, from)) return false;
       } else {
         if (from == to || step.id < 0) return false;
         auto found = eligible.find(step.direction);

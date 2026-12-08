@@ -55,10 +55,13 @@ def _torch_dtype(dt: DataType) -> str:
     return _DTYPE_MAP.get(str(dt), "torch.float32")
 
 
-def _validate_reference_type(typ: _ir.Type) -> None:
+def _validate_reference_type(typ: _ir.Type, allow_blocked_store: bool = False) -> None:
     if (
         isinstance(typ, _ir.TensorType)
         and typ.tensor_view is not None
+        and not (
+            allow_blocked_store and typ.tensor_view.layout == _ir.TensorLayout.NC1HWC0 and len(typ.shape) == 5
+        )
         and typ.tensor_view.layout
         in (
             _ir.TensorLayout.NCHW,
@@ -86,6 +89,17 @@ def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) 
         if view is not None and view.layout == _ir.TensorLayout.NZ:
             kw["_nz"] = True
             kw["_nz_c0"] = view.c0
+    elif op_name == _ir.get_op("buffer.store").name:
+        src, dst = args[0].type, args[3].type
+        view = getattr(dst, "tensor_view", None)
+        if (
+            view is not None
+            and view.layout in (_ir.TensorLayout.NZ, _ir.TensorLayout.NC1HWC0)
+            and len(dst.shape) == 5
+        ):
+            kw["_blocked"] = True
+        if a5_fixpipe and isinstance(src, _ir.BufferType) and src.memory_space == _ir.MemorySpace.Acc:
+            kw["_a5_acc_dtype"] = _torch_dtype(src.dtype)
     elif op_name == _ir.get_op("tile.store").name:
         src, dst = args[0].type, args[2].type
         if (
@@ -123,6 +137,10 @@ def _validate_reference_call(op: _ir.Call, backend: _backend.Backend | None) -> 
     op_name = op.op.name
     args = op.args
     _validate_reference_type(op.type)
+    for index, arg in enumerate(args):
+        _validate_reference_type(
+            arg.type, allow_blocked_store=op_name == _ir.get_op("buffer.store").name and index == 3
+        )
     is_extract = op_name == _ir.get_op("tile.extract").name
     if len(args) == 5 and is_extract and isinstance(args[4].type, _ir.ScalarType):
         if args[4].type.dtype != DataType.FP32:
@@ -723,7 +741,7 @@ def _fixpipe_word_multiplier(words, width, dtype):
     return bits.to(torch.int32).view(torch.float32)
 
 def _tile_store(tile, offsets, output_tensor, atomic=0, scale=None, relu=False, partition=None, nz=False,
-                a5_acc_dtype=None, packed_scale=None, dma_copy=False, nz_c0=None):
+                a5_acc_dtype=None, packed_scale=None, dma_copy=False, nz_c0=None, blocked_partition=None):
     offsets_t = _coerce_shape(offsets)
     valid_shape = getattr(tile, "_pypto_valid_shape", tuple(tile.shape))
     value = _buffer_read(tile, valid_shape)
@@ -750,6 +768,9 @@ def _tile_store(tile, offsets, output_tensor, atomic=0, scale=None, relu=False, 
             value = value.clamp(-limit, limit)
         value = value.to(dtype)
     target = output_tensor
+    if blocked_partition is not None:
+        extent = _coerce_shape(blocked_partition)
+        value = value.reshape(extent[2], extent[3], extent[1], extent[4]).permute(2, 0, 1, 3)
     if nz:
         c0 = nz_c0 or 32 // target.element_size()
         rows, cols = value.shape
@@ -974,12 +995,20 @@ def _buffer_load(tensor, offsets, valid, destination):
         data = data.unsqueeze(0)
     _buffer_write(destination, data)
 
-def _buffer_store(source, offsets, valid, tensor, atomic=0):
+def _buffer_store(source, offsets, valid, tensor, atomic=0, blocked=False, scale=None, a5_acc_dtype=None):
+    if blocked:
+        extent = _coerce_shape(valid)
+        if len(extent) != 5 or extent[0] != 1:
+            raise ValueError("torch_codegen requires a single rank-5 blocked writeback")
+        data = _buffer_read(source, (extent[2] * extent[3], extent[1] * extent[4]))
+        _tile_store(data, offsets, tensor, atomic=atomic, blocked_partition=extent,
+                    scale=scale, a5_acc_dtype=a5_acc_dtype)
+        return
     if tensor.ndim == 1:
         data = _buffer_read(source, (1, *valid)).squeeze(0)
     else:
         data = _buffer_read(source, valid)
-    _tile_store(data, offsets, tensor, atomic=atomic)
+    _tile_store(data, offsets, tensor, atomic=atomic, scale=scale, a5_acc_dtype=a5_acc_dtype)
 
 def _buffer_subview(source, offsets, shape, valid):
     slices = tuple(slice(int(o), int(o) + s) for o, s in zip(offsets, shape))
@@ -1259,6 +1288,17 @@ def _handle_tile_store(a: list[str], kw: dict[str, Any]) -> str:
     if "_a5_acc_dtype" in kw and (scale is not None or "_packed_scale" in kw):
         options += f", a5_acc_dtype={kw['_a5_acc_dtype']}"
     return f"_tile_store({a[0]}, {a[1]}, {a[2]}, atomic={atomic}{options})"
+
+
+def _handle_buffer_store(a: list[str], kw: dict[str, Any]) -> str:
+    options = f", atomic={int(kw.get('atomic', 0))}"
+    if kw.get("_blocked"):
+        options += ", blocked=True"
+    if "pre_quant" in kw:
+        options += f", scale=float({str(kw['pre_quant'])!r})"
+        if "_a5_acc_dtype" in kw:
+            options += f", a5_acc_dtype={kw['_a5_acc_dtype']}"
+    return f"_buffer_store({', '.join(a)}{options})"
 
 
 def _handle_create(a: list[str], kw: dict[str, Any]) -> str:
@@ -1754,7 +1794,7 @@ def _register_ops() -> None:  # noqa: PLR0915
 
     # --- Default Buffer rollout: explicit destination writes ---
     m["buffer.load"] = lambda a, _kw: f"_buffer_load({', '.join(a)})"
-    m["buffer.store"] = lambda a, kw: f"_buffer_store({', '.join(a)}, atomic={int(kw.get('atomic', 0))})"
+    m["buffer.store"] = _handle_buffer_store
     # Scalar access is Vec-only. Indexing returns a view in Torch, so a read
     # needs a snapshot that survives later writes to the same storage.
     m["buffer.read"] = lambda a, _kw: f"_buffer_active({a[0]})[{a[1]}].clone()"
@@ -1963,12 +2003,22 @@ class _BufferAllocationSizes(_ir.IRVisitor):
         super().__init__()
         self.sizes: dict[int, int] = {}
         self.has_buffer = False
+        self.blocked_store_destinations: list[_ir.Var] = []
 
     def visit_iter_arg(self, op: _ir.IterArg) -> None:
         pass
 
     def visit_call(self, op: _ir.Call) -> None:
         descriptor = op.type
+        if op.op.name == _ir.get_op("buffer.store").name and len(op.args) == 4:
+            destination = op.args[3]
+            view = getattr(destination.type, "tensor_view", None)
+            if (
+                isinstance(destination, _ir.Var)
+                and view is not None
+                and view.layout == _ir.TensorLayout.NC1HWC0
+            ):
+                self.blocked_store_destinations.append(destination)
         if op.op.name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
             slots = 1
             if isinstance(descriptor, _ir.MultiBufferType):
@@ -2168,10 +2218,16 @@ class TorchCodegen(_ir.IRVisitor):
 
     def visit_function(self, func: _ir.Function) -> None:
         self._function_type = func.func_type
+        allocations = _BufferAllocationSizes()
+        allocations.visit_stmt(func.body)
+        allow_blocked_store = bool(func.attrs.get("buffer_ir_selected", False))
         for param in func.params:
-            _validate_reference_type(param.type)
+            is_store_destination = any(param.same_as(dst) for dst in allocations.blocked_store_destinations)
+            _validate_reference_type(param.type, allow_blocked_store and is_store_destination)
         for result_type in func.return_types:
-            _validate_reference_type(result_type)
+            _validate_reference_type(
+                result_type, allow_blocked_store and bool(allocations.blocked_store_destinations)
+            )
         # Keep names function-local. IR may reuse object ids across functions;
         # sharing maps at program scope can emit stale names.
         self._var_names_by_id = {}
@@ -2189,8 +2245,6 @@ class TorchCodegen(_ir.IRVisitor):
                 # so only check dtype — not shape — for all function params.
                 self._emit_shape_dtype_check(self._name_of(p), p.type, shape=False)
         self._emit_dyn_dim_symbols(func)
-        allocations = _BufferAllocationSizes()
-        allocations.visit_stmt(func.body)
         self._buffer_pools_name = self._unique_name("buffer_storage")
         if allocations.has_buffer:
             self._emit(

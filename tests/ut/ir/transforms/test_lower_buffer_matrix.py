@@ -23,6 +23,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.debug import torch_codegen
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.language.diagnostics import InvalidOperationError
 from pypto.pypto_core import codegen
 
 from .buffer_test_utils import statements
@@ -948,6 +949,74 @@ def test_fixpipe_relu_codegen_rejects_misaligned_placed_mat():
         codegen.PTOCodegen().generate(
             ir.Program([function], "MisalignedRelu", function.span), emit_tile_addr=True
         )
+
+
+def _blocked_fixpipe_case(c0_offset=0, c0_size=16):
+    return pl.parse_program(f"""
+@pl.program
+class Store:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 32], pl.INT8], b: pl.Tensor[[32, 32], pl.INT8],
+               out: pl.InOut[pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, pl.NC1HWC0]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        return pl.tile.store(acc, [0, 1, 1, 0, {c0_offset}], out,
+                             shapes=[1, 2, 2, 16, {c0_size}], pre_quant=0.5)
+""")
+
+
+def test_scaled_acc_to_blocked_offset_store_reaches_owned_native_code(tmp_path):
+    program = _blocked_fixpipe_case()
+    for buffer in (False, True):
+        with passes.PassContext(
+            [],
+            memory_planner=passes.MemoryPlanner.PYPTO,
+            enable_buffer_ir=buffer,
+            enable_pypto_autosync=buffer,
+            autosync_policy="conservative_prefix",
+        ):
+            placed = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        restored = ir.deserialize(ir.serialize(placed))
+        ir.assert_structural_equal(placed, restored, enable_auto_mapping=True)
+        worker = restored.get_function("kernel")
+        if buffer:
+            assert worker.attrs["buffer_ir_selected"] and worker.attrs["pypto_autosync"], worker.attrs
+            writes = [
+                stmt.expr
+                for stmt in statements(restored)
+                if isinstance(stmt, ir.EvalStmt)
+                and isinstance(stmt.expr, ir.Call)
+                and stmt.expr.op.name == ir.get_op("buffer.store").name
+            ]
+            assert len(writes) == 1
+            store = writes[0]
+            assert [e.value for e in store.args[1].elements] == [0, 1, 1, 0, 0]
+            assert [e.value for e in store.args[2].elements] == [1, 2, 2, 16, 16]
+            assert tuple(store.args[0].type.shape) == (32, 32)
+            props = passes.IRPropertySet()
+            props.insert(passes.IRProperty.BufferIR)
+            assert passes.PropertyVerifierRegistry.verify(props, restored) == []
+        text = codegen.PTOCodegen().generate(restored, emit_tile_addr=True, emit_source_loc=False)
+        assert "arith.constant 1056964608 : i64" in text  # float32 bits for 0.5
+        native_store = next(line for line in text.splitlines() if "pto.tstore " in line)
+        assert "!pto.partition_tensor_view<1x2x2x16x16xf16>" in native_store
+        if find_ptoas_binary() is not None:
+            pto = tmp_path / f"blocked-{buffer}.pto"
+            pto.write_text(text)
+            cpp = pto.with_suffix(".cpp")
+            _run_ptoas(
+                str(pto),
+                str(cpp),
+                ["--pto-arch=a2", "--pto-level=level3", f"--enable-insert-sync={str(not buffer).lower()}"],
+            )
+            native = next(line for line in cpp.read_text().splitlines() if "TSTORE<" in line)
+            assert "Layout::NC1HWC0" in native and "int32_t" in native and "half" in native
+
+
+def test_blocked_offset_store_requires_a_complete_channel_block():
+    with pytest.raises(InvalidOperationError, match="complete channel blocks"):
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_blocked_fixpipe_case(1, 15))
 
 
 if __name__ == "__main__":

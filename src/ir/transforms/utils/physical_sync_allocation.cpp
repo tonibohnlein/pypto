@@ -533,7 +533,7 @@ class Allocator {
       const bool retained_mte2 = dst == PipeType::MTE2 && order_.retained_mte2_barrier;
       CHECK(execution_.is_local_pipe(input_.owner->func_type_, dst) &&
             (dst == PipeType::M || dst == PipeType::V || order_.allow_transfer_barriers || retained_mte2) &&
-            RequireLocalSyncBarrier(dst, input_.owner->func_type_))
+            execution_.local_barrier_op && execution_.local_barrier_op(input_.owner->func_type_, dst))
           << "Unavailable same-pipe barrier mechanism";
       if (retained_mte2) {
         CHECK(order_.retained_mte2_barrier(f))
