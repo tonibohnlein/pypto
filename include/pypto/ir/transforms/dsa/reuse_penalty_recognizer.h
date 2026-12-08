@@ -101,7 +101,7 @@ struct ReuseByteRows {
 };
 
 /// Diagnostic bounds hold when the operand executes. Missing bounds are unknown.
-/// For a store they describe reads, and for a fill they describe writes.
+/// For a store they describe reads, and for a fill or a supported accumulator MAD they describe writes.
 struct ReusePhysicalFootprint {
   std::optional<ReuseByteRows> logical_valid_rows;
   std::optional<ReuseByteRows> must;

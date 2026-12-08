@@ -12,6 +12,7 @@
 import pypto.language as pl
 import pytest
 from pypto import ir, testing
+from pypto.backend import BackendType
 
 
 def _explain_pair(function: ir.Function, first: str, second: str, *, reference: bool = False):
@@ -85,8 +86,17 @@ def test_matmul_acc_mode_is_independent_of_coverage(ascend_backend, condition, e
     updates = _accumulator_accesses(proof)
     assert updates and {access["accumulator_mode"] for access in updates} == {expected}
     writes = [access for access in updates if access["effect"] == "write"]
-    assert writes and all(access["first_write_coverage"] == "unknown" for access in writes)
-    assert all(access["footprint"] != "exact" for access in writes)
+    expected_coverage = "proved" if expected == "initialize" and not partial else "unknown"
+    assert writes and all(access["first_write_coverage"] == expected_coverage for access in writes)
+    for access in writes:
+        footprint = access["physical_footprint"]
+        if partial:
+            assert footprint is None
+        else:
+            assert footprint is not None
+            assert (
+                footprint["must"] == footprint["may"] == {"offset": 0, "rows": 1, "pitch": 0, "width": 1024}
+            )
 
 
 @pytest.mark.parametrize(
@@ -181,6 +191,63 @@ def main(scratch: pl.Tensor[[8, 32], pl.FP32], predicate: pl.Scalar[pl.BOOL], ot
         and accesses[item["new_access"]]["op"] == "tile.full"
     )
     assert witness["execution_path"] == ("incompatible_predicates" if correlated else "proved_same_iteration")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+def test_partial_box_column_write_preserves_live_suffix(ascend_backend):
+    # The seed defines both 1 KiB block columns. The second product has a
+    # narrower Right.ValidCol. A subsequent full-width store still needs the
+    # original second column of boxes, even though init_cond is true.
+    function = pl.parse("""\
+@pl.function(type=pl.FunctionType.InCore)
+def main(out: pl.Tensor[[16, 32], pl.FP32]):
+    a: pl.Ptr = pl.tile.alloc(pl.Mem.Left, 512)
+    b: pl.Ptr = pl.tile.alloc(pl.Mem.Right, 1024)
+    c: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 2048)
+    left: pl.Tile[[16, 16], pl.BF16, pl.MemRef(a, 0, 512), pl.Mem.Left] = pl.tile.create(
+        [16, 16], pl.BF16, target_memory=pl.Mem.Left)
+    right: pl.Tile[[16, 32], pl.BF16, pl.MemRef(b, 0, 1024), pl.Mem.Right] = pl.tile.create(
+        [16, 32], pl.BF16, target_memory=pl.Mem.Right)
+    seed: pl.Tile[[16, 32], pl.FP32, pl.MemRef(c, 0, 2048), pl.Mem.Acc] = pl.tile.matmul(left, right)
+    narrow: pl.Tile[[16, 32], pl.BF16, pl.MemRef(b, 0, 1024), pl.Mem.Right,
+                    pl.TileView(valid_shape=[16, 16])] = pl.tile.set_validshape(right, 16, 16)
+    updated: pl.Tile[[16, 32], pl.FP32, pl.MemRef(c, 0, 2048), pl.Mem.Acc] = pl.tile.matmul_acc(
+        seed, left, narrow, init_cond=True)
+    drained = pl.tile.store(updated, [0, 0], out)
+""")
+    assert isinstance(function, ir.Function)
+    accesses = _accumulator_accesses(_explain_pair(function, "seed", "left"))
+    write = next(access for access in accesses if access["effect"] == "write")
+    assert write["first_write_coverage"] == "unknown"
+    footprint = write["physical_footprint"]
+    if ascend_backend == BackendType.Ascend910:
+        assert footprint is not None
+        assert footprint["must"] == footprint["may"] == {"offset": 0, "rows": 1, "pitch": 0, "width": 1024}
+    else:
+        assert footprint is None
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+def test_int8_mad_compares_written_bytes_to_reserved_bytes(ascend_backend, rows):
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.InCore)
+def main():
+    a: pl.Ptr = pl.tile.alloc(pl.Mem.Left, {rows * 32})
+    b: pl.Ptr = pl.tile.alloc(pl.Mem.Right, 1024)
+    c: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 4096)
+    left: pl.Tile[[{rows}, 32], pl.INT8, pl.MemRef(a, 0, {rows * 32}), pl.Mem.Left] = pl.tile.create(
+        [{rows}, 32], pl.INT8, target_memory=pl.Mem.Left)
+    right: pl.Tile[[32, 32], pl.INT8, pl.MemRef(b, 0, 1024), pl.Mem.Right] = pl.tile.create(
+        [32, 32], pl.INT8, target_memory=pl.Mem.Right)
+    acc: pl.Tile[[{rows}, 32], pl.INT32, pl.MemRef(c, 0, 4096), pl.Mem.Acc] = pl.tile.matmul(left, right)
+""")
+    assert isinstance(function, ir.Function)
+    proof = _explain_pair(function, "acc", "left")
+    write = next(access for access in proof["accesses"] if access["accumulator_mode"] == "initialize")
+    bounds = write["physical_footprint"]
+    assert bounds is not None
+    assert bounds["must"] == bounds["may"] == {"offset": 0, "rows": 1, "pitch": 0, "width": rows * 32 * 4}
+    assert write["first_write_coverage"] == ("proved" if rows == 32 else "unknown")
 
 
 if __name__ == "__main__":

@@ -189,15 +189,23 @@ asynchronous completion is reported separately from GM dependence and indexed
 order.
 
 An operand's optional `physical_footprint` gives testing-only byte bounds for
-ordinary A2/A3 Tile-path Vec-to-ND stores and dense literal fills. Each reported
+ordinary A2/A3 Tile-path Vec-to-ND stores, dense literal fills and boxed accumulator MADs. Each reported
 set has an allocation-relative `offset`, a row count `rows`, and a `pitch` and
 `width` in bytes. Row `i` covers `[offset + i * pitch, offset + i * pitch + width)`.
 `logical_valid_rows` describes the valid element lanes. When the access executes,
 `must` is a lower bound and `may` is an upper bound on physical bytes read by a
-store or written by a fill. `None` means the bound is unknown. Zero rows means an
+store or written by a fill or MAD. `None` means the bound is unknown. Zero rows means an
 empty set, as with a statically empty ordinary store that Tile lowering elides.
 A dense whole-allocation fill gives equal write bounds. `tile.set_validshape`
 remains a metadata-only access.
+
+For a supported MAD, the Left operand gives the valid row count and the Right operand gives
+the valid column count. When the MAD writes all physical rows and a whole number of 16-column
+boxes, these boxes occupy a contiguous prefix of the ordinary A2/A3 accumulator. For example,
+a 16 × 256 INT32 product writes 16 KiB even if the allocator reserves 32 KiB. The write bounds
+apply to both initialization and accumulation. Only a proved initialization covering the entire
+reservation establishes whole-allocation first-write coverage. Partial boxes and unresolved
+descriptors have unknown physical bounds.
 
 The ordinary store emits `pto.partition_view` and `pto.tstore`. The diagnostic
 requires a rank-two ND destination, static source extents, a verified local

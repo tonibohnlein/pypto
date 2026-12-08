@@ -228,7 +228,7 @@ def explain_dsa_reuse_penalties(
     ``edge_origin`` identifies which rule emitted the requested pair's edge.
     Footprints are relative to the corresponding allocation base. Indexed
     ordering and a GM value dependency do not establish async completion.
-    The optional ``physical_footprint`` holds diagnostic store-read or fill-write
+    The optional ``physical_footprint`` holds diagnostic store-read, fill-write or accumulator-write
     bounds. A missing bound is unknown. A bound with zero rows is empty.
     """
 

@@ -1616,6 +1616,88 @@ class AccessCollector : public IRVisitor {
                : "conservative_storage_envelope";
   }
 
+  // A2/A3 TMATMUL uses Left.ValidRow and Right.ValidCol. In ordinary boxed
+  // Acc storage, complete block columns are contiguous when MAD covers all
+  // physical rows. An INT32 allocation may reserve more rows than MAD writes.
+  std::optional<ReuseByteRows> MadWriteBytes(const Operand& operand, const CallPtr& call,
+                                             const VarPtr& result) const {
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
+        !SameAllocation(operand.value, result)) {
+      return std::nullopt;
+    }
+    const size_t lhs_index = IsOp(call, "tile.matmul") ? 0 : 1;
+    if (call->args_.size() < lhs_index + 2) return std::nullopt;
+    // Use the result handle, as PTO codegen does for both forms of MAD. Each
+    // operand must have an independently known descriptor. Windows, slots and
+    // conflicting descriptor updates need their actual lowering semantics.
+    const auto descriptor = [&](const VarPtr& value, MemorySpace space) -> std::optional<StaticRectangle> {
+      const auto type = value ? As<TileType>(value->GetType()) : nullptr;
+      if (!type || !type->memref_ || type->memory_space_ != space || Views().IsWindow(value)) {
+        return std::nullopt;
+      }
+      const auto mem = GetDefinedMemRef(type);
+      const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+      const auto shape = GetStaticRectangle(type->shape_);
+      const auto valid = GetStaticRectangle(view.valid_shape);
+      if (!shape || !valid || !FitsRectangle(*valid, {0, 0}, *shape) || mem->slot_count_ != 1 ||
+          mem->slot_index_ || ConstantValue(mem->byte_offset_) != 0 || !view.stride.empty() ||
+          view.start_offset || view.compact != CompactMode::null ||
+          !Views().AllowsStaticValidity(mem->base_.get(), *valid, false)) {
+        return std::nullopt;
+      }
+      return valid;
+    };
+    const auto left = AsVarLike(call->args_[lhs_index]);
+    const auto right = AsVarLike(call->args_[lhs_index + 1]);
+    const auto materialized = [&](const VarPtr& value) {
+      if (!value) return false;
+      auto definition = As<Call>(Views().DefinitionOf(value));
+      if (IsOp(definition, "tile.set_validshape") && !definition->args_.empty()) {
+        const auto parent = AsVarLike(definition->args_[0]);
+        if (!SameAllocation(parent, value)) return false;
+        definition = As<Call>(Views().DefinitionOf(parent));
+      }
+      return IsOp(definition, "tile.create") || IsOp(definition, "tile.extract") ||
+             IsOp(definition, "tile.move");
+    };
+    if (!materialized(left) || !materialized(right)) return std::nullopt;
+    const auto lhs = descriptor(left, MemorySpace::Left);
+    const auto rhs = descriptor(right, MemorySpace::Right);
+    const auto dst = descriptor(result, MemorySpace::Acc);
+    if (!lhs || !rhs || !dst || descriptor(operand.value, MemorySpace::Acc) != dst) return std::nullopt;
+    const auto acc = As<TileType>(result->GetType());
+    const auto source = As<TileType>(operand.value->GetType());
+    if (source->dtype_ != acc->dtype_ ||
+        GetStaticRectangle(source->shape_) != GetStaticRectangle(acc->shape_) ||
+        !tile_view_semantics::GetAccumulatorTileGeometry(*source)) {
+      return std::nullopt;
+    }
+    const auto geometry = tile_view_semantics::GetAccumulatorTileGeometry(*acc);
+    const auto m = (*lhs)[0];
+    const auto k = (*lhs)[1];
+    const auto n = (*rhs)[1];
+    // Restrict the proof to complete boxes. Partial-box writes (including
+    // the hardware m==1 promotion) and their padding are not proved here.
+    if (!geometry || m != geometry->col_stride || m % geometry->box.rows != 0 ||
+        n % geometry->box.cols != 0 || (*rhs)[0] != k || (*dst)[0] != m || n > (*dst)[1] || m > 4095 ||
+        n > 4095 || k > 4095) {
+      return std::nullopt;
+    }
+    const auto input_dtype = As<TileType>(left->GetType())->dtype_;
+    if (input_dtype != As<TileType>(right->GetType())->dtype_ ||
+        !((input_dtype == DataType::INT8 && acc->dtype_ == DataType::INT32) ||
+          ((input_dtype == DataType::BF16 || input_dtype == DataType::FP16) &&
+           acc->dtype_ == DataType::FP32))) {
+      return std::nullopt;
+    }
+    const auto bytes = static_cast<uint64_t>(m * n) * acc->dtype_.GetByte();
+    if (bytes > GetDefinedMemRef(acc)->size_ || bytes > plan_.intervals[operand.interval].size) {
+      return std::nullopt;
+    }
+    return ReuseByteRows{0, 1, 0, bytes};
+  }
+
   std::optional<ReusePhysicalFootprint> DescribePhysicalFootprint(
       const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call, const TileTypePtr& tile,
       std::optional<PipeType> pipe, bool exact) const {
@@ -2264,6 +2346,15 @@ class AccessCollector : public IRVisitor {
     }
     if (!metadata && !descriptor) {
       record.physical_footprint = DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
+      if (write && accumulator_mode && pipe == PipeType::M) {
+        if (const auto bytes = MadWriteBytes(operand, call, result)) {
+          record.physical_footprint =
+              ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_boxed_mad_write"};
+          if (*accumulator_mode == AccumulatorMode::Initialize && bytes->width == allocation_bytes) {
+            record.first_write_coverage = "proved";
+          }
+        }
+      }
       if (recorder_->loop && pipe && IsOp(call, "tile.write") &&
           std::string_view(operand.position) == "argument") {
         const auto lane = ScalarLane(call, operand);
