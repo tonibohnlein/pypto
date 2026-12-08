@@ -23,6 +23,8 @@ python -B tests/benchmarks/a5_vec_to_mat/sweep.py \
 
 ## 编译器生成路径验证
 
+在 A5 上，未拆分的 Vec 到 Cube FIFO 将 tile 传入 NZ 格式的 Mat 槽位。直接写到 Left 或 Right 的 move 还包含一次从 Mat 到该操作数的传输。AutoLayout 与混合内核展开使用同一槽位布局，两种写法均只对这次传输计费一次。有效范围覆盖整个单面板且底层分配满足行距与对齐要求时，Vec 可直接提供 FIFO 数据；其他读者仍使用原分配。路径排序沿用已测量的形状、生产者和使用次数范围。
+
 计时采集使用手工固定的 PTO-ISA 实现。独立的编译器见证脚本 `compiler_witness.py` 使用候选 Python 扩展、PTOAS 和同一 checkout 的 `auto_layout_solver` 构建目标。将 `CAMPAIGN_BUILD` 设置为磁盘构建目录，并依据模拟器主机设置 `BUILD_WORKERS`。
 
 ```bash

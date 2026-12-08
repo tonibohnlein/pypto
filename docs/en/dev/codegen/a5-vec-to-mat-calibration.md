@@ -23,6 +23,8 @@ The collector checks that the launcher resolves the simulator runtime before sta
 
 ## Verify compiler-generated routes
 
+On A5 an unsplit Vec-to-Cube FIFO carries a tile into an NZ Mat slot. A move written directly to Left or Right also includes a Mat-to-operand transfer. AutoLayout resolves the same slot as mixed-kernel lowering and charges the operand transfer once in either spelling. A full, dense single-panel Vec tile can supply the FIFO directly when its backing allocation has the required pitch and alignment. Other readers of that tile still read the original allocation. Route ranking uses the existing measured domains for shape, producer, and use count.
+
 The sweep times hand-forced PTO-ISA entry points. The companion witness runs the candidate's actual generated route with PTOAS v0.79 or newer. With the candidate's Python build dependencies installed, build its extension and native solver from the same checkout. Set `CAMPAIGN_BUILD` to a disk-backed build directory, `BUILD_WORKERS` to the worker count selected for the simulator host, and `WITNESS_OUTPUT` to a fresh parent path. Use the Python interpreter and PTOAS path for this build.
 
 ```bash

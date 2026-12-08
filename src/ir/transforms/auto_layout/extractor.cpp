@@ -31,8 +31,10 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -40,7 +42,6 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
-#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
@@ -66,6 +67,7 @@
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
 #include "src/ir/transforms/utils/nz_mat_load_window.h"
+#include "src/ir/transforms/utils/packed_fifo_sources.h"
 
 namespace pypto {
 namespace ir {
@@ -2215,16 +2217,17 @@ class VecToMatPlacementConstraints : public IRVisitor {
         const auto dst = insert ? AsVarLike(call->args_[0]) : assign->var_;
         const auto target = dst ? As<TileType>(dst->GetType()) : nullptr;
         const auto source = As<TileType>(src->GetType());
-        if (!target || !source || !backend::IsNativeVecToMatHandoff(spec_, *source, *target) ||
-            !tile_view_semantics::ShapeExprListsEquivalent(source->shape_, target->shape_) ||
-            !tile_view_semantics::ShapeExprListsEquivalent(
-                target->shape_, tile_view_semantics::GetEffectiveTileView(*target).valid_shape))
-          continue;
+        const auto offsets = insert ? As<MakeTuple>(call->args_[2]) : nullptr;
         if (insert) {
-          const auto offsets = As<MakeTuple>(call->args_[2]);
           if (!offsets || offsets->elements_.size() != 2 || !IsConstValue(offsets->elements_[0], 0) ||
               !IsConstValue(offsets->elements_[1], 0))
             continue;
+        }
+        const auto boundary = backend::ResolveVecToMatBoundary(spec_, source, target, offsets);
+        if (!boundary || !tile_view_semantics::ShapeExprListsEquivalent(source->shape_, target->shape_) ||
+            !tile_view_semantics::ShapeExprListsEquivalent(
+                target->shape_, tile_view_semantics::GetEffectiveTileView(*boundary->slot).valid_shape)) {
+          continue;
         }
         // A mixed kernel and an explicit AIV kernel lower different handoff protocols.
         if (insert == explicit_insert_) it->second.insert(dst.get());
@@ -2305,10 +2308,10 @@ class PostInferInstanceExtractor {
       can_plan_aiv_insert_ = model_.PlansVecToMat(Protocol::AivInsert) &&
                              func->func_type_ == FunctionType::AIV && !constraints.uses_manual_flags;
       const auto split = func->GetSplitMode();
-      can_plan_mixed_fifo_ = model_.PlansVecToMat(Protocol::MixedFifo) &&
-                             func->func_type_ == FunctionType::InCore && !constraints.uses_manual_flags &&
-                             !constraints.uses_explicit_split_or_pipe &&
-                             (!split || *split == SplitMode::None);
+      can_plan_mixed_fifo_ =
+          model_.PlansVecToMat(Protocol::MixedFifo) && func->func_type_ == FunctionType::InCore &&
+          !constraints.uses_manual_flags && !constraints.uses_explicit_split_or_pipe &&
+          !func->GetAttr<bool>(kAttrSplitAiv, false) && (!split || *split == SplitMode::None);
     }
     for (size_t i = 0; i < func->params_.size(); ++i) {
       RegisterGmVar(func->params_[i], true, i);
@@ -3349,9 +3352,11 @@ class PostInferInstanceExtractor {
                           const MakeTuplePtr& offsets = nullptr) {
     if (offsets ? !can_plan_aiv_insert_ : !can_plan_mixed_fifo_) return false;
     const auto source = As<TileType>(source_var->GetType());
-    const auto target = As<TileType>(call->GetType());
+    const auto destination = As<TileType>(call->GetType());
     const auto* spec = backend_->GetExtension<backend::AscendLayoutSpec>();
-    if (!source || !target || !backend::IsNativeVecToMatHandoff(*spec, *source, *target)) return false;
+    const auto boundary = backend::ResolveVecToMatBoundary(*spec, source, destination, offsets);
+    if (!boundary) return false;
+    const auto& target = boundary->slot;
     auto& value = instance_.values.at(op.inputs[source_slot]);
     const auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
     const auto target_view = tile_view_semantics::GetEffectiveTileView(*target);
@@ -3372,15 +3377,10 @@ class PostInferInstanceExtractor {
     // row stride, which generic Vec view conversions deliberately exclude.
     if (register_plan) value.has_dense_vec_span = true;
 
-    const auto classify = [&](const TileType& tile) {
-      return offsets ? backend::ClassifyVecToMatHandoff(*spec, tile, *target, *offsets)
-                     : backend::ClassifyVecToMatFifoHandoff(*spec, tile, *target);
-    };
     using Route = backend::VecToMatHandoff;
-    const auto incumbent = classify(*source);
+    const auto incumbent = boundary->Classify(*source);
     if (incumbent == Route::Unsupported) return false;
-    const auto protocol =
-        offsets ? backend::VecToMatProtocol::AivInsert : backend::VecToMatProtocol::MixedFifo;
+    const auto protocol = boundary->Protocol();
     const auto window = offsets ? StaticShape(offsets->elements_).value() : std::vector<int64_t>{0, 0};
     const auto* costs = model_.FindVecToMatInsertCosts(protocol, value, output, window[0], window[1]);
     const auto& force = model_.vec_to_mat_force;
@@ -3466,8 +3466,32 @@ class PostInferInstanceExtractor {
         !force && !whole_route &&
         ((uses_plain_repack && (!model_.FindVecToMatRepackCost(value, plain) || !insert_cost(plain))) ||
          (!uses_plain_repack && !insert_cost(value.current_layout)));
+    ValueNode slot;
+    slot.shape = output.shape;
+    slot.dtype = output.dtype;
+    slot.memory_space = MemorySpace::Mat;
+    const double post_move_cycles = destination->memory_space_ == MemorySpace::Mat
+                                        ? 0.0
+                                        : model_.EstimateMoveCost(slot, output, plain, output.current_layout);
     if (incumbent_unpriced && !register_plan) {
-      return false;
+      if (offsets) return false;
+      // Keep the existing backend FIFO adapter. Outside the measured domain,
+      // use the same generic move estimate as an explicit Vec -> Mat route;
+      // the final Cube operand is a separate transfer in either spelling.
+      vec_storage_inputs_[op.op_id].insert(source_slot);
+      if (uses_plain_repack) {
+        // Mixed expansion allocates a plain NZ Vec tile immediately before
+        // this push. It overlaps the source and is dead after the push.
+        implicit_vec_scratch_.emplace_back(vec_position_ + 1, value.PhysicalVecByteSize(plain));
+      }
+      const double to_mat = model_.EstimateMoveCost(value, slot, value.current_layout, plain);
+      op.configs.push_back(OperatorConfig{op.op_id,
+                                          op.op_name,
+                                          {value.current_layout},
+                                          output.current_layout,
+                                          to_mat + post_move_cycles,
+                                          "Vec-to-Mat backend FIFO (unpriced)"});
+      return true;
     }
     auto append = [&](const LayoutSpec& execution, double route_cost, bool direct_register = false) {
       std::vector<LayoutSpec> inputs;
@@ -3478,7 +3502,7 @@ class PostInferInstanceExtractor {
           op.op_name,
           std::move(inputs),
           output.current_layout,
-          route_cost,
+          route_cost + post_move_cycles,
           direct_register ? "Vec-to-Mat direct NZ register producer" : "Vec-to-Mat " + execution.ShortName()};
       config.vec_to_mat_source = source_slot;
       config.vec_to_mat_register_producer = direct_register;
@@ -3544,9 +3568,7 @@ class PostInferInstanceExtractor {
       return true;
     }
     const double ordinary_store_cost = register_costs ? register_costs->first : 0.0;
-    const bool direct_nd =
-        incumbent == Route::DirectND && (offsets || HasPackedFifoSource(source_var, *source));
-    if (direct_nd || incumbent == Route::DirectNZ) {
+    if (boundary->CanTransferWithoutRepack(incumbent, packed_fifo_sources_.Contains(source_var))) {
       if (const auto cost = insert_cost(value.current_layout)) {
         append(value.current_layout, ordinary_store_cost + *cost);
       }
@@ -3561,7 +3583,7 @@ class PostInferInstanceExtractor {
         view.slayout = layout.slayout;
         view.compact = layout.compact;
         const TileType repacked(source->shape_, source->dtype_, std::nullopt, view, MemorySpace::Vec);
-        if (classify(repacked) != Route::DirectNZ) continue;
+        if (boundary->Classify(repacked) != Route::DirectNZ) continue;
         value.allows_vec_to_mat_repack = true;
         if (!model_.SupportsVecTileConversion(value, value.current_layout, layout)) continue;
         const auto cost = insert_cost(layout);
@@ -4212,33 +4234,8 @@ class PostInferInstanceExtractor {
     implicit_vec_scratch_.emplace_back(position, static_cast<int64_t>(std::min(bytes, capacity)));
   }
 
-  bool HasPackedFifoSource(const VarPtr& var, const TileType& tile) const {
-    if (tile.memref_ && *tile.memref_) {
-      const auto address = As<ConstInt>((*tile.memref_)->byte_offset_);
-      if (!address || address->value_ < 0 || address->value_ % 32 != 0) return false;
-    }
-    return packed_fifo_sources_.count(var.get()) != 0;
-  }
-
-  void RecordPackedFifoSource(const AssignStmtPtr& assign) {
-    if (!can_plan_mixed_fifo_) return;
-    const auto tile = As<TileType>(assign->var_->GetType());
-    if (!tile || tile->GetMemorySpace() != MemorySpace::Vec) return;
-
-    // Match mixed expansion's producer proof. An ordinary SSA alias of a
-    // fresh allocation retains its packing. A view or an unknown producer
-    // can disguise a larger parent pitch behind a one-panel logical shape.
-    if (auto var = AsVarLike(assign->value_)) {
-      if (packed_fifo_sources_.count(var.get())) packed_fifo_sources_.insert(assign->var_.get());
-    } else if (auto call = As<Call>(assign->value_);
-               call && OpRegistry::GetInstance().IsRegistered(call->op_->name_) &&
-               !op_predicates::IsTPop(call) && !op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
-      packed_fifo_sources_.insert(assign->var_.get());
-    }
-  }
-
   void WalkAssignStmt(const AssignStmtPtr& op) {
-    RecordPackedFifoSource(op);
+    if (can_plan_mixed_fifo_) packed_fifo_sources_.Record(op);
     if (As<ScalarType>(op->var_->GetType())) {
       scalar_defs_[op->var_.get()] = op->value_;
     }
@@ -4652,7 +4649,7 @@ class PostInferInstanceExtractor {
   LayoutWritebackBindings* bindings_ = nullptr;
   bool can_plan_aiv_insert_ = false;
   bool can_plan_mixed_fifo_ = false;
-  std::unordered_set<const Var*> packed_fifo_sources_;
+  PackedFifoSources packed_fifo_sources_;
   size_t vec_execution_domain_ = 0;
   size_t next_vec_execution_domain_ = 0;
   std::unordered_map<std::string, size_t> vec_definition_domains_;

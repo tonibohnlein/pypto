@@ -24,7 +24,10 @@
 #include <string>
 #include <utility>
 
+#include "pypto/backend/ascend/ascend_layout_spec.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
@@ -63,8 +66,9 @@ class CheckForcedHandoffs : public ir::IRVisitor {
     if (ir::IsOp(call, insert_ ? "tile.assemble" : "tile.move")) {
       const auto source = ir::As<ir::TileType>(call->args_.at(insert_ ? 1 : 0)->GetType());
       const auto target = ir::As<ir::TileType>(call->GetType());
-      if (source && source->GetMemorySpace() == ir::MemorySpace::Vec && target &&
-          target->GetMemorySpace() == ir::MemorySpace::Mat) {
+      const auto offsets = insert_ ? ir::As<ir::MakeTuple>(call->args_.at(2)) : nullptr;
+      if ((!insert_ || offsets) && pypto::backend::ResolveVecToMatBoundary(
+                                       pypto::backend::GetAscend950LayoutSpec(), source, target, offsets)) {
         ++count_;
         const bool marked = call->GetAttr<bool>(pypto::backend::kVecToMatSourceSelectedAttr);
         if (before_writeback_ && marked) {

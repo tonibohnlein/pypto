@@ -20,12 +20,13 @@
 #include <unordered_set>
 #include <utility>
 
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
-#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 
 namespace pypto::ir::auto_layout {
@@ -180,7 +181,7 @@ CallPtr StmtCall(const StmtPtr& stmt) {
 TileTypePtr PlainNzDestination(const VarPtr& source, const VarPtr& param, const CallPtr& handoff,
                                bool explicit_insert, const backend::AscendLayoutSpec& target) {
   auto src = As<TileType>(source->GetType());
-  auto dst = As<TileType>(handoff->GetType());
+  const auto dst = As<TileType>(handoff->GetType());
   if (!src || !dst || src->dtype_ != DataType::BF16 || src->memref_ || src->shape_.size() != 2)
     return nullptr;
   const auto formal = As<TileType>(param->GetType());
@@ -189,13 +190,11 @@ TileTypePtr PlainNzDestination(const VarPtr& source, const VarPtr& param, const 
     return nullptr;
   auto offsets = explicit_insert ? As<MakeTuple>(handoff->args_[2]) : nullptr;
   if (explicit_insert && !offsets) return nullptr;
-  auto route = [&](const TileType& tile) {
-    return offsets ? backend::ClassifyVecToMatHandoff(target, tile, *dst, *offsets)
-                   : backend::ClassifyVecToMatFifoHandoff(target, tile, *dst);
-  };
-  if (route(*src) != backend::VecToMatHandoff::RepackNZ ||
-      route(*formal) != backend::VecToMatHandoff::RepackNZ || formal->memref_)
+  const auto boundary = backend::ResolveVecToMatBoundary(target, src, dst, offsets);
+  if (!boundary || boundary->Classify(*src) != backend::VecToMatHandoff::RepackNZ ||
+      boundary->Classify(*formal) != backend::VecToMatHandoff::RepackNZ || formal->memref_) {
     return nullptr;
+  }
   auto view = tile_view_semantics::GetEffectiveTileView(*src);
   if (!tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, src->shape_)) return nullptr;
   view.stride.clear();
@@ -205,7 +204,7 @@ TileTypePtr PlainNzDestination(const VarPtr& source, const VarPtr& param, const 
   const auto boxed =
       std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
   const auto rows = As<ConstInt>(src->shape_[0])->value_;
-  if (rows > INT16_MAX || route(*boxed) != backend::VecToMatHandoff::DirectNZ) return nullptr;
+  if (rows > INT16_MAX || boundary->Classify(*boxed) != backend::VecToMatHandoff::DirectNZ) return nullptr;
   return boxed;
 }
 
@@ -329,9 +328,9 @@ class FlatCastHandoffs : public IRVisitor {
       panel_view.compact = CompactMode::row_plus_one;
       const auto padded = std::make_shared<TileType>(boxed->shape_, boxed->dtype_, std::nullopt, panel_view,
                                                      MemorySpace::Vec);
-      const auto mat = As<TileType>(handoff->GetType());
-      if (backend::ClassifyVecToMatFifoHandoff(target_, *padded, *mat) != backend::VecToMatHandoff::DirectNZ)
-        continue;
+      const auto boundary =
+          backend::ResolveVecToMatBoundary(target_, padded, As<TileType>(handoff->GetType()));
+      if (!boundary || boundary->Classify(*padded) != backend::VecToMatHandoff::DirectNZ) continue;
       plans_.emplace(
           handoff.get(),
           std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{

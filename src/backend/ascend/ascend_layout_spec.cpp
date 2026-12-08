@@ -20,7 +20,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -54,8 +56,10 @@ bool IsNativeVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& s
           source_view.compact == ir::CompactMode::row_plus_one);
 }
 
-VecToMatHandoff ClassifyVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
-                                        const ir::TileType& target, const ir::MakeTuple& offsets) {
+namespace {
+VecToMatHandoff ClassifyInsertWindow(const AscendLayoutSpec& spec, const ir::TileType& source,
+                                     const ir::TileType& target, const ir::MakeTuple& offsets,
+                                     bool full_fifo) {
   using ir::As;
   using ir::ConstInt;
   using ir::tile_view_semantics::GetEffectiveTileView;
@@ -72,8 +76,12 @@ VecToMatHandoff ClassifyVecToMatHandoff(const AscendLayoutSpec& spec, const ir::
 
   const auto src_view = GetEffectiveTileView(source);
   const auto dst_view = GetEffectiveTileView(target);
-  if (src_view.valid_shape.size() != 2 || src_view.pad != ir::PadValue::null ||
-      dst_view.pad != ir::PadValue::null || dst_view.compact != ir::CompactMode::null) {
+  // A full one-panel flat FIFO copies every lane. PadValue describes
+  // access outside the valid window; it cannot change any transferred byte.
+  const bool full_flat_panel = full_fifo && src_view.slayout == ir::TileLayout::none_box &&
+                               ir::IsConstValue(source.shape_[1], kPanelCols);
+  if (src_view.valid_shape.size() != 2 || dst_view.compact != ir::CompactMode::null ||
+      (!full_flat_panel && (src_view.pad != ir::PadValue::null || dst_view.pad != ir::PadValue::null))) {
     return unsupported;
   }
 
@@ -134,6 +142,13 @@ VecToMatHandoff ClassifyVecToMatHandoff(const AscendLayoutSpec& spec, const ir::
   return rows % kPanelRows == 0 ? VecToMatHandoff::RepackNZ : unsupported;
 }
 
+}  // namespace
+
+VecToMatHandoff ClassifyVecToMatHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
+                                        const ir::TileType& target, const ir::MakeTuple& offsets) {
+  return ClassifyInsertWindow(spec, source, target, offsets, false);
+}
+
 VecToMatHandoff ClassifyVecToMatFifoHandoff(const AscendLayoutSpec& spec, const ir::TileType& source,
                                             const ir::TileType& target) {
   using ir::tile_view_semantics::GetEffectiveTileView;
@@ -146,7 +161,31 @@ VecToMatHandoff ClassifyVecToMatFifoHandoff(const AscendLayoutSpec& spec, const 
   }
   auto zero = std::make_shared<ir::ConstInt>(0, DataType::INDEX, ir::Span::unknown());
   ir::MakeTuple offsets({zero, zero}, ir::Span::unknown());
-  return ClassifyVecToMatHandoff(spec, source, target, offsets);
+  return ClassifyInsertWindow(spec, source, target, offsets, true);
+}
+
+VecToMatHandoff VecToMatBoundary::Classify(const ir::TileType& source) const {
+  return offsets ? ClassifyVecToMatHandoff(spec, source, *slot, *offsets)
+                 : ClassifyVecToMatFifoHandoff(spec, source, *slot);
+}
+
+std::optional<VecToMatBoundary> ResolveVecToMatBoundary(const AscendLayoutSpec& spec,
+                                                        const ir::TileTypePtr& source,
+                                                        const ir::TileTypePtr& destination,
+                                                        const ir::MakeTuplePtr& offsets) {
+  if (!spec.supports_vec_to_mat_handoff || !source || !destination ||
+      source->memory_space_ != ir::MemorySpace::Vec) {
+    return std::nullopt;
+  }
+  auto slot = destination;
+  if (!offsets && (destination->memory_space_ == ir::MemorySpace::Left ||
+                   destination->memory_space_ == ir::MemorySpace::Right)) {
+    auto view = MatFifoView(ir::tile_view_semantics::GetEffectiveTileView(*destination));
+    slot = std::make_shared<ir::TileType>(destination->shape_, destination->dtype_, std::nullopt, view,
+                                          ir::MemorySpace::Mat);
+  }
+  if (!IsNativeVecToMatHandoff(spec, *source, *slot)) return std::nullopt;
+  return VecToMatBoundary{spec, slot, offsets};
 }
 
 bool IsNativeVecToMatHandoff(const Backend& target, const ir::TileType& source,

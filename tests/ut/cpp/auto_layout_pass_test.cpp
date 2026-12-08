@@ -25,8 +25,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_layout_spec.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memref.h"
@@ -1675,7 +1678,39 @@ void TestAuthoredFp8RowPlusOnePressure() {
   assert(!instance.vec_memory_regions.empty());
 }
 
-void TestMixedVecToMatRoute(int64_t width, bool forced = true) {
+// A pad value is immaterial only when every lane in a single flat FIFO panel is valid.
+void TestFullPanelFifoPadding() {
+  namespace backend = pypto::backend;
+  const auto tile = [](ir::MemorySpace space, int64_t valid_rows) {
+    ir::TileView view;
+    view.valid_shape = {ir::MakeIndexConst(valid_rows), ir::MakeIndexConst(16)};
+    view.pad = ir::PadValue::min;
+    if (space == ir::MemorySpace::Mat) view = backend::MatFifoView(view);
+    return std::make_shared<ir::TileType>(std::vector<int64_t>{16, 16}, DataType::BF16, std::nullopt, view,
+                                          space);
+  };
+  const auto src = tile(ir::MemorySpace::Vec, 16);
+  const auto left = tile(ir::MemorySpace::Left, 16);
+  const auto fifo = backend::ResolveVecToMatBoundary(backend::GetAscend950LayoutSpec(), src, left);
+  assert(fifo && fifo->Classify(*src) == backend::VecToMatHandoff::DirectND);
+  assert(fifo->CanTransferWithoutRepack(fifo->Classify(*src), true));
+  assert(!fifo->CanTransferWithoutRepack(fifo->Classify(*src), false));
+  assert(fifo->Classify(*tile(ir::MemorySpace::Vec, 8)) == backend::VecToMatHandoff::Unsupported);
+  assert(!backend::ResolveVecToMatBoundary(backend::GetAscend910LayoutSpec(), src, left));
+  const auto zero = ir::MakeIndexConst(0);
+  const auto offsets =
+      std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, ir::Span::unknown());
+  const auto insert = backend::ResolveVecToMatBoundary(backend::GetAscend950LayoutSpec(), src,
+                                                       tile(ir::MemorySpace::Mat, 16), offsets);
+  assert(insert && insert->Classify(*src) == backend::VecToMatHandoff::Unsupported);
+  assert(!backend::ResolveVecToMatBoundary(backend::GetAscend950LayoutSpec(), src, left, offsets));
+}
+
+enum class FifoSourceUse { SingleReader, SharedFlat, SharedNZ };
+
+double TestMixedVecToMatRoute(int64_t width, bool forced, ir::MemorySpace operand, bool explicit_mat,
+                              FifoSourceUse use = FifoSourceUse::SingleReader) {
+  const bool local_reader = use != FifoSourceUse::SingleReader;
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto* backend = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
@@ -1683,9 +1718,12 @@ void TestMixedVecToMatRoute(int64_t width, bool forced = true) {
     auto type = std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, cols}, dtype, std::nullopt);
     return std::make_shared<ir::Var>(name, type, span);
   };
+  const bool left = operand == ir::MemorySpace::Left;
   const auto a = tensor("a", 32, width, DataType::BF16);
   const auto b = tensor("b", width, 32, DataType::BF16);
-  const auto out = tensor("out", 32, 32, DataType::FP32);
+  const auto side = tensor("side", 32, width, DataType::BF16);
+  const auto dim = left ? 32 : width;
+  const auto out = tensor("out", dim, dim, DataType::FP32);
   auto zero = ir::MakeIndexConst(0, span);
   const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
   std::vector<ir::StmtPtr> body;
@@ -1703,16 +1741,21 @@ void TestMixedVecToMatRoute(int64_t width, bool forced = true) {
     return registry.Create("tile.move", {tile}, {{"target_memory", space}}, span);
   };
   auto a_vec = bind("a_vec", load(a, ir::MemorySpace::Vec));
-  auto a_mat = bind("a_mat", move(a_vec, ir::MemorySpace::Mat));
-  auto a_left = bind("a_left", move(a_mat, ir::MemorySpace::Left));
+  if (use == FifoSourceUse::SharedNZ) {
+    a_vec = bind("boxed", pypto::backend::BuildVecToMatRepack(a_vec, ir::CompactMode::null, span));
+  }
+  if (local_reader) bind("side_store", registry.Create("tile.store", {a_vec, offsets, side}, span));
+  auto a_source = explicit_mat ? bind("a_mat", move(a_vec, ir::MemorySpace::Mat)) : a_vec;
+  auto a_operand = bind("a_operand", move(a_source, operand));
   auto b_mat = bind("b_mat", load(b, ir::MemorySpace::Mat));
-  auto b_right = bind("b_right", move(b_mat, ir::MemorySpace::Right));
-  auto acc = bind("acc", registry.Create("tile.matmul", {a_left, b_right}, span));
+  auto b_operand = bind("b_operand", move(b_mat, left ? ir::MemorySpace::Right : ir::MemorySpace::Left));
+  auto acc = bind("acc", registry.Create("tile.matmul",
+                                         {left ? a_operand : b_operand, left ? b_operand : a_operand}, span));
   auto stored = bind("stored", registry.Create("tile.store", {acc, offsets, out}, span));
   body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, span));
   const auto kernel = std::make_shared<ir::Function>(
-      "mixed", std::vector<ir::VarPtr>{a, b, out},
-      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In,
+      "mixed", std::vector<ir::VarPtr>{a, b, out, side},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In, ir::ParamDirection::Out,
                                       ir::ParamDirection::Out},
       std::vector<ir::TypePtr>{out->GetType()}, std::make_shared<ir::SeqStmts>(std::move(body), span), span,
       ir::FunctionType::InCore);
@@ -1756,17 +1799,30 @@ void TestMixedVecToMatRoute(int64_t width, bool forced = true) {
   if (forced) model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, expected};
   al::LayoutWritebackBindings bindings;
   const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  if (local_reader) {
+    // The unmarked backend push first repacks a flat source. A direct push
+    // and an already-boxed source both use only the source allocation.
+    const auto& region = instance.vec_memory_regions.at(0);
+    const auto& name = bindings.sites.begin()->second.value_names.at(a_vec.get());
+    const auto at_push = region.last_uses.at(name);
+    const auto tile_bytes = instance.values.at(name).ByteSize();
+    const bool backend_repacks = !forced && use == FifoSourceUse::SharedFlat;
+    assert(region.original_bytes.at(at_push) == (backend_repacks ? 2 * tile_bytes : tile_bytes));
+    assert(region.original_bytes.at(at_push + 1) == 0);
+  }
   const auto selected = al::SolveTreewidthDP(instance);
   const auto rewritten =
       al::detail::ApplySolvedLayout(instance, std::move(bindings), selected.WritebackAssignment());
   const auto planned = inspect(rewritten);
   context.ExitContext();
-  assert(planned.push->HasAttr(pypto::backend::kVecToMatFifoHandoffAttr));
+  const bool ranked = forced || !local_reader;
+  assert(planned.push->HasAttr(pypto::backend::kVecToMatFifoHandoffAttr) == ranked);
   const auto source = ir::As<ir::TileType>(planned.push->args_[0]->GetType());
-  assert(al::EffectiveTileLayout(source) == expected);
+  assert(al::EffectiveTileLayout(source) == (ranked ? expected : al::LayoutSpec::FractalNZ()));
   const auto pop_type = ir::As<ir::TileType>(planned.pop->GetType());
   assert(al::EffectiveTileLayout(pop_type) == al::LayoutSpec::FractalNZ());
   assert(planned.slot_sizes == baseline.slot_sizes);
+  return selected.TotalCostCycles();
 }
 
 void TestPhysicalFifoRank(int64_t epochs, size_t fanout, bool padded, bool use_fm = false) {
@@ -2173,10 +2229,28 @@ int main() {
   assert(!Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 2, 16));
   assert(!Rank::Ordinary(Protocol::MixedFifo, DataType::BF16, 32, 64, 1, 6));
   assert(!Rank::Ordinary(Protocol::AivInsert, DataType::FP16, 64, 64, 1, 16));
-  TestMixedVecToMatRoute(16, false);
-  TestMixedVecToMatRoute(32, false);
-  TestMixedVecToMatRoute(16);
-  TestMixedVecToMatRoute(32);
+  TestFullPanelFifoPadding();
+  // A second, local reader is outside the single-handoff ranking. Both
+  // spellings retain the same backend adapter and charge the same two moves.
+  for (const bool forced : {false, true}) {
+    const auto explicit_cost =
+        TestMixedVecToMatRoute(16, forced, ir::MemorySpace::Left, true, FifoSourceUse::SharedFlat);
+    const auto implicit_cost =
+        TestMixedVecToMatRoute(16, forced, ir::MemorySpace::Left, false, FifoSourceUse::SharedFlat);
+    assert(std::abs(explicit_cost - implicit_cost) < 1e-9);
+  }
+  for (const bool explicit_mat : {false, true}) {
+    TestMixedVecToMatRoute(16, false, ir::MemorySpace::Left, explicit_mat, FifoSourceUse::SharedNZ);
+  }
+  for (const auto operand : {ir::MemorySpace::Left, ir::MemorySpace::Right}) {
+    for (const auto width : {16, 32}) {
+      for (const bool forced : {false, true}) {
+        const auto explicit_cost = TestMixedVecToMatRoute(width, forced, operand, true);
+        const auto implicit_cost = TestMixedVecToMatRoute(width, forced, operand, false);
+        assert(std::abs(explicit_cost - implicit_cost) < 1e-9);
+      }
+    }
+  }
   pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend910);
   // The GM parent is wider than either source tile. Only the emitted tile's
   // column count is limited by the hardware's 12-bit FIXPIPE width field.

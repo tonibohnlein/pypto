@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -79,19 +80,22 @@ int GetAscendC2VConsumerRingSlotCount(const AscendCrossCoreSpec& spec, int slot_
   return spec.c2v_consumer_ring_uses_transport_slots ? slot_num : local_slot_num;
 }
 
+ir::TileView MatFifoView(ir::TileView view) {
+  view.blayout = ir::TileLayout::col_major;
+  view.slayout = ir::TileLayout::row_major;
+  return view;
+}
+
 ir::TileView BuildAscendCrossCoreTransferView(const AscendCrossCoreSpec& /*spec*/, ir::MemorySpace dest_ms,
                                               const ir::TileView& original_view) {
   // Both transports use NZ at the Mat boundary and preserve the requested Vec view.
-  ir::TileView result = original_view;
   switch (dest_ms) {
     case ir::MemorySpace::Left:
     case ir::MemorySpace::Right:
     case ir::MemorySpace::Mat:
       // A2/A3 GM->Mat loads require NZ. A5 V2C inserts Vec tiles into the Mat FIFO with
       // TINSERT_IMPL<TInsertMode::NZ>; Mat->Right converts to ZN later on the AIC.
-      result.blayout = ir::TileLayout::col_major;
-      result.slayout = ir::TileLayout::row_major;
-      return result;
+      return MatFifoView(original_view);
     case ir::MemorySpace::Vec:
       // A2/A3 GM-backed C2V pops materialize through an ND GlobalTensor. PTO-ISA Vec loads
       // require matching ND/DN/NZ layouts, so an NZ bridge would generate an invalid load.
