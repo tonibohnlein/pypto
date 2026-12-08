@@ -137,6 +137,27 @@ A5 使用不同的原生访问形式，因此不采用这些证明。
 如果操作数规则找到正向交接见证，报告也会包含该见证。局部访问的异步完成状态与
 GM 依赖和索引中的执行顺序分别报告。
 
+操作数的可选字段 `physical_footprint` 仅供测试使用，给出 A2/A3 Tile 路径上普通 Vec 到 ND
+store 和密集字面值填充的字节界限。每个集合由相对于分配基址的 `offset`、行数 `rows`、以字节为
+单位的行距 `pitch` 和行宽 `width` 表示。第 `i` 行覆盖
+`[offset + i * pitch, offset + i * pitch + width)`。`logical_valid_rows` 描述有效元素所在的字节。
+当访问执行时，`must` 和 `may` 分别是 store 实际读取或填充实际写入的物理字节下界和上界。
+`None` 表示界限未知。零行表示空集，例如 Tile 降低阶段省略的静态空普通 store。
+已证明覆盖整块分配的密集填充具有相同的写入上下界。`tile.set_validshape` 仍然只访问元数据。
+
+普通 store 降低为 `pto.partition_view` 和 `pto.tstore`。分析要求二维 ND 目的张量、静态源范围、
+已验证的本地分配和对齐的源几何。分析使用继承的物理行距组合嵌套子视图的偏移，并验证切片尺寸和
+显式指定的有效范围是否与推导结果一致。InitMemRef 可能根据中间视图的逻辑宽度标注嵌套切片，
+而原生子视图保留物理行距。遇到符号化或
+相互冲突的有效范围更新、不明确的存储归属、不支持的布局或目标，以及描述符限制时，
+`reason` 会说明无法给出界限的原因。诊断以紧凑形式表示各行，无需展开，并独立于放置规则使用的字节区间。
+
+对于物理行宽为八个元素、有效行宽为六个元素的四行 FP32 或 INT32 Tile，读取下界为
+`[0,24)`、`[32,56)`、`[64,88)` 和 `[96,120)`。读取上界覆盖经验证的 128 字节分配。
+`TStoreUb2gmNd2nd` 描述四次 24 字节的 burst，UB 间隔以 32 字节块计数。A2/A3 将传输降低为
+`copy_ubuf_to_gm_align_b32`。burst 描述符规定必须读取的有效元素，填充字节是否会被物理读取仍未知。
+[固定版本的 burst 描述符](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/common/arch/memory/tstore_common.hpp#L365-L395)、[固定版本的 A2/A3 实现](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/npu/a2a3/TStore.hpp#L18-L30)。
+
 `directional_proofs` 分别验证旧访问与新写入涉及的字节。分析以访问边界拆分相对于分配基址的
 常量区间。只有在执行到达后一访问、它覆盖对应字节且有完成证据时，才能由它覆盖前一访问。
 初始写入检查包含每条建模路径上对候选字节的首次访问，也包含绕过候选写入的路径。后续的部分

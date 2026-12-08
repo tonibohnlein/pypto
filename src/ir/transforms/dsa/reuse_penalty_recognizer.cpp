@@ -565,6 +565,43 @@ std::vector<std::optional<int64_t>> ShapeEvidence(const std::vector<ExprPtr>& sh
   return result;
 }
 
+using StaticRectangle = std::array<int64_t, 2>;
+
+std::optional<StaticRectangle> GetStaticRectangle(const std::vector<ExprPtr>& shape) {
+  if (shape.size() != 2) return std::nullopt;
+  const auto rows = ConstantValue(shape[0]);
+  const auto cols = ConstantValue(shape[1]);
+  if (!rows || !cols) return std::nullopt;
+  return StaticRectangle{*rows, *cols};
+}
+
+bool FitsRectangle(StaticRectangle shape, StaticRectangle offset, StaticRectangle parent) {
+  for (size_t axis = 0; axis < shape.size(); ++axis) {
+    if (shape[axis] <= 0 || offset[axis] < 0 || offset[axis] > parent[axis] ||
+        shape[axis] > parent[axis] - offset[axis]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsOrdinaryVecFootprintLayout(const TileTypePtr& tile) {
+  if (!tile || !tile->memref_ || tile->memory_space_ != MemorySpace::Vec || tile->shape_.size() != 2) {
+    return false;
+  }
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
+         view.pad == PadValue::null && view.compact == CompactMode::null && view.stride.empty() &&
+         (!view.start_offset || ConstantValue(view.start_offset) == 0);
+}
+
+bool IsA2A3VecStoreDtype(DataType dtype) {
+  return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
+         dtype == DataType::INT8 || dtype == DataType::UINT8 || dtype == DataType::INT16 ||
+         dtype == DataType::UINT16 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
+         dtype == DataType::INT64 || dtype == DataType::UINT64;
+}
+
 bool IsOrdinaryNdTensor(const TensorTypePtr& tensor) {
   if (!tensor) return false;
   // Materialized ND strides can have a symbolic leading extent, but every
@@ -697,21 +734,50 @@ bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const B
 
 class TransferViewAnalysis : public BufferViewAnalysis {
  public:
-  explicit TransferViewAnalysis(const StmtPtr& body) { VisitStmt(body); }
+  explicit TransferViewAnalysis(const StmtPtr& body, bool collect_footprints)
+      : collect_footprints_(collect_footprints) {
+    VisitStmt(body);
+  }
 
   ExprPtr DefinitionOf(const VarPtr& value) const {
     const auto it = definitions_.find(value.get());
     return it == definitions_.end() ? nullptr : it->second;
   }
 
+  bool AllowsStaticValidity(const Var* base, StaticRectangle valid, bool is_window) const {
+    const auto it = valid_shape_updates_.find(base);
+    return it == valid_shape_updates_.end() || (!is_window && it->second == valid);
+  }
+
  protected:
   void VisitStmt_(const AssignStmtPtr& assign) override {
     definitions_.emplace(assign->var_.get(), assign->value_);
+    if (collect_footprints_) RecordValidShapeUpdate(assign->value_);
     BufferViewAnalysis::VisitStmt_(assign);
   }
 
+  void VisitStmt_(const EvalStmtPtr& eval) override {
+    if (collect_footprints_) RecordValidShapeUpdate(eval->expr_);
+    IRVisitor::VisitStmt_(eval);
+  }
+
  private:
+  void RecordValidShapeUpdate(const ExprPtr& expression) {
+    const auto call = As<Call>(expression);
+    if (!IsOp(call, "tile.set_validshape") || call->args_.size() != 3) return;
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    if (!tile || !tile->memref_) return;
+    const Var* base = GetDefinedMemRef(tile)->base_.get();
+    const auto valid = GetStaticRectangle({call->args_[1], call->args_[2]});
+    const auto [it, inserted] = valid_shape_updates_.try_emplace(base, valid);
+    if (!inserted && it->second != valid) it->second = std::nullopt;
+  }
+
+  bool collect_footprints_;
   std::unordered_map<const Var*, ExprPtr> definitions_;
+  // A Tile relabel mutates the native descriptor shared by its SSA aliases.
+  // Conflicting or symbolic updates make its static validity unprovable here.
+  std::unordered_map<const Var*, std::optional<StaticRectangle>> valid_shape_updates_;
 };
 
 struct RecordedOperation {
@@ -1144,8 +1210,240 @@ class AccessCollector : public IRVisitor {
   }
 
   const TransferViewAnalysis& Views() const {
-    if (!views_) views_.emplace(body_);
+    if (!views_) views_.emplace(body_, recorder_ != nullptr);
     return *views_;
+  }
+
+  const char* CheckStoreViewChain(const Operand& operand, const VarPtr& root, uint64_t root_origin,
+                                  StaticRectangle root_shape, uint64_t pitch, uint64_t element_bytes) const {
+    constexpr size_t kViewDepthLimit = 16;
+    const uint64_t allocation = plan_.intervals[operand.interval].size;
+    VarPtr value = operand.value;
+    for (size_t depth = 0; value != root; ++depth) {
+      if (depth == kViewDepthLimit) return "view_depth_limit";
+      const auto definition = Views().DefinitionOf(value);
+      const auto call = As<Call>(definition);
+      const bool slice = IsOp(call, "tile.slice");
+      const bool relabel = IsOp(call, "tile.set_validshape");
+      VarPtr parent = AsVarLike(definition);
+      if ((slice || relabel) && !call->args_.empty()) parent = AsVarLike(call->args_[0]);
+      if (!SameAllocation(value, parent)) return "unproved_view_provenance";
+
+      const auto type = As<TileType>(value->GetType());
+      const auto parent_type = As<TileType>(parent->GetType());
+      if (!IsOrdinaryVecFootprintLayout(type) || !IsOrdinaryVecFootprintLayout(parent_type) ||
+          type->dtype_ != parent_type->dtype_) {
+        return "unsupported_tile_layout";
+      }
+      const auto memory = GetDefinedMemRef(type);
+      const auto parent_memory = GetDefinedMemRef(parent_type);
+      const auto stored = ConstantValue(memory->byte_offset_);
+      const auto parent_stored = ConstantValue(parent_memory->byte_offset_);
+      if (memory->slot_count_ != 1 || memory->slot_index_ || !stored || *stored < 0 || !parent_stored ||
+          *parent_stored < 0 || static_cast<uint64_t>(*parent_stored) > allocation ||
+          static_cast<uint64_t>(*stored) > allocation || memory->size_ > allocation - *stored) {
+        return "unproved_memref_bounds";
+      }
+
+      const auto shape = GetStaticRectangle(type->shape_);
+      const auto parent_shape = GetStaticRectangle(parent_type->shape_);
+      if (slice) {
+        if (call->args_.size() != 3 && call->args_.size() != 4) return "unsupported_subview_signature";
+        const auto shape_tuple = As<MakeTuple>(call->args_[1]);
+        const auto offset_tuple = As<MakeTuple>(call->args_[2]);
+        const auto offsets = offset_tuple ? GetStaticRectangle(offset_tuple->elements_) : std::nullopt;
+        const auto native_offsets = Views().Get(value).offsets;
+        if (!shape || !parent_shape || !offsets || !native_offsets) return "non_static_slice";
+        if (!shape_tuple || GetStaticRectangle(shape_tuple->elements_) != shape) {
+          return "inconsistent_subview_shape";
+        }
+        if (!FitsRectangle(*parent_shape, {0, 0}, root_shape) ||
+            !FitsRectangle(*shape, *offsets, *parent_shape) ||
+            !FitsRectangle(*shape, *native_offsets, root_shape)) {
+          return "slice_out_of_bounds";
+        }
+
+        // An explicit validity tuple is passed directly to pto.subview. For
+        // the implicit form prove the whole window valid, so differing parent
+        // descriptor conventions cannot change the native valid extents.
+        const auto valid_tuple = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : nullptr;
+        if (call->args_.size() == 4 && !valid_tuple) return "unsupported_subview_signature";
+        const auto requested = valid_tuple && !valid_tuple->elements_.empty()
+                                   ? GetStaticRectangle(valid_tuple->elements_)
+                                   : shape;
+        const auto valid = GetStaticRectangle(GetValidShape(type));
+        const auto parent_valid = GetStaticRectangle(GetValidShape(parent_type));
+        if (!valid || !parent_valid || valid != requested || !FitsRectangle(*valid, {0, 0}, *shape) ||
+            !FitsRectangle(*parent_valid, {0, 0}, *parent_shape) ||
+            !FitsRectangle(*valid, *offsets, *parent_valid)) {
+          return "unproved_subview_validity";
+        }
+
+        // InitMemRef can annotate a nested slice using each parent's logical
+        // width. The Tile emitter consumes the subview itself, whose native
+        // address uses the inherited physical pitch at every step.
+        const uint64_t native =
+            root_origin + (*native_offsets)[0] * pitch + (*native_offsets)[1] * element_bytes;
+        const uint64_t delta = ((*offsets)[0] * (*parent_shape)[1] + (*offsets)[1]) * element_bytes;
+        if (*stored != *parent_stored && static_cast<uint64_t>(*stored) != native &&
+            (delta > allocation - *parent_stored ||
+             static_cast<uint64_t>(*stored) != *parent_stored + delta)) {
+          return "inconsistent_memref_offset";
+        }
+      } else if ((relabel && Views().IsWindow(parent)) || shape != parent_shape || stored != parent_stored) {
+        return "unproved_view_provenance";
+      } else if (!relabel && !AreExprVectorsEqual(GetValidShape(type), GetValidShape(parent_type))) {
+        return "ambiguous_validshape_update";
+      }
+      value = std::move(parent);
+    }
+    return nullptr;
+  }
+
+  static const char* CheckStorePartition(const CallPtr& call, const TileTypePtr& tile,
+                                         const std::optional<StaticRectangle>& valid) {
+    const auto destination = AsTensorTypeLike(call->args_[2]->GetType());
+    const auto offsets = As<MakeTuple>(call->args_[1]);
+    if (!AsVarLike(call->args_[2]) || !IsOrdinaryNdTensor(destination) ||
+        destination->dtype_ != tile->dtype_ || destination->shape_.size() != 2 || !offsets ||
+        offsets->elements_.size() != 2) {
+      return "unsupported_nd_partition";
+    }
+    const auto gm = GetStaticRectangle(destination->shape_);
+    if (!gm) return "non_static_gm_shape";
+    // The Tile emitter maps a singleton trailing GM dimension to DN.
+    if ((*gm)[1] == 1) return "unsupported_nd_partition";
+    if ((*gm)[0] <= 0 || (*gm)[1] <= 0) return "partition_out_of_bounds";
+    if (!valid) return nullptr;
+    if (!FitsRectangle(*valid, {0, 0}, *gm)) return "partition_out_of_bounds";
+    const uint64_t element_bytes = tile->dtype_.GetByte();
+    if (static_cast<uint64_t>((*gm)[1]) > std::numeric_limits<int32_t>::max() / element_bytes) {
+      return "store_descriptor_limit";
+    }
+    for (size_t axis = 0; axis < valid->size(); ++axis) {
+      const auto offset = ConstantValue(offsets->elements_[axis]);
+      if (offset && (*offset < 0 || *offset > (*gm)[axis] - (*valid)[axis])) return "partition_out_of_bounds";
+    }
+    return nullptr;
+  }
+
+  const char* DescribeStoreFootprint(const Operand& operand, const CallPtr& call, const TileTypePtr& tile,
+                                     std::optional<PipeType> pipe, ReusePhysicalFootprint& result) const {
+    if (call->args_.size() != 3 || pipe != PipeType::MTE3 || !IsOrdinaryStoreControl(call) ||
+        GetIntKwarg(call->kwargs_, "atomic", 0) != 0) {
+      return "unsupported_store_signature";
+    }
+    if (!IsOrdinaryVecFootprintLayout(tile)) return "unsupported_tile_layout";
+    if (!IsA2A3VecStoreDtype(tile->dtype_)) return "unsupported_store_dtype";
+    const auto valid_shape = tile_view_semantics::GetEffectiveTileView(*tile).valid_shape;
+    // The Tile emitter elides this ordinary store before creating its partition.
+    if (valid_shape.size() == 2 && tile_view_semantics::HasZeroValidExtent(valid_shape)) {
+      if (const char* reason = CheckStorePartition(call, tile, std::nullopt)) return reason;
+      result.logical_valid_rows = result.must = result.may = ReuseByteRows{};
+      return "statically_elided_store";
+    }
+    const auto valid = GetStaticRectangle(valid_shape);
+    const auto shape = GetStaticRectangle(tile->shape_);
+    if (!valid || !shape) return "non_static_tile_extents";
+    if (!FitsRectangle(*valid, {0, 0}, *shape)) return "invalid_tile_extents";
+    // TStoreUb2gmNd2nd uses the penultimate GM dimension as the burst count.
+    if ((*valid)[0] >= 4096) return "store_descriptor_limit";
+
+    const auto view = Views().Get(operand.value);
+    if (!view.root || !view.offsets || !view.row_bytes || !SameAllocation(operand.value, view.root)) {
+      return "unproved_view_provenance";
+    }
+    const auto root_type = As<TileType>(view.root->GetType());
+    if (!IsOrdinaryVecFootprintLayout(root_type) || root_type->dtype_ != tile->dtype_) {
+      return "unsupported_tile_layout";
+    }
+    const auto definition = As<Call>(Views().DefinitionOf(view.root));
+    if (!IsOp(definition, "tile.full") && !IsOp(definition, "tile.load") &&
+        !IsOp(definition, "tile.create")) {
+      return "unproved_storage_owner";
+    }
+    const auto memory = GetDefinedMemRef(root_type);
+    const auto root_origin = ConstantValue(memory->byte_offset_);
+    const uint64_t allocation = plan_.intervals[operand.interval].size;
+    const uint64_t capacity = backend_->GetMemSize(MemorySpace::Vec);
+    if (!root_origin || *root_origin < 0 || memory->slot_count_ != 1 || memory->slot_index_ ||
+        static_cast<uint64_t>(*root_origin) > allocation || memory->size_ > allocation - *root_origin ||
+        allocation > capacity) {
+      return "unproved_memref_bounds";
+    }
+    const auto root_shape = GetStaticRectangle(root_type->shape_);
+    if (!root_shape || !FitsRectangle(*shape, *view.offsets, *root_shape)) return "slice_out_of_bounds";
+    const uint64_t pitch = *view.row_bytes;
+    const uint64_t element_bytes = tile->dtype_.GetByte();
+    if (pitch == 0 || pitch % element_bytes != 0 ||
+        pitch / element_bytes != static_cast<uint64_t>((*root_shape)[1]) ||
+        static_cast<uint64_t>((*root_shape)[0]) > memory->size_ / pitch) {
+      return "unproved_storage_bounds";
+    }
+    // The root geometry bounds all products below by the checked Vec capacity.
+    if (const char* reason =
+            CheckStoreViewChain(operand, view.root, *root_origin, *root_shape, pitch, element_bytes)) {
+      return reason;
+    }
+    if (!Views().AllowsStaticValidity(memory->base_.get(), *valid, view.window)) {
+      return "ambiguous_validshape_update";
+    }
+    const auto [row, col] = *view.offsets;
+    const uint64_t offset = *root_origin + row * pitch + col * element_bytes;
+    const uint64_t width = (*valid)[1] * element_bytes;
+    const uint64_t rows = (*valid)[0];
+    result.logical_valid_rows = ReuseByteRows{offset, rows, pitch, width};
+    if (const char* reason = CheckStorePartition(call, tile, valid)) return reason;
+
+    // PTO-ISA 01439aa7 TStoreUb2gmNd2nd passes a byte burst length and a UB
+    // gap in whole 32-byte blocks to the A2/A3 aligned-copy instruction. For
+    // an aligned origin and pitch the programmed UB stride is the inherited
+    // pitch. The valid bytes are required; the descriptors leave any padding
+    // reads unresolved. The aligned burst must also fit in the owning row.
+    const uint64_t rounded_width = (width + kVecBlockBytes - 1) / kVecBlockBytes * kVecBlockBytes;
+    if (pitch % kVecBlockBytes != 0 || offset % kVecBlockBytes != 0) return "unaligned_store_geometry";
+    if (rounded_width > pitch - col * element_bytes) return "unproved_storage_bounds";
+    result.must = result.logical_valid_rows;
+    result.may = ReuseByteRows{static_cast<uint64_t>(*root_origin), 1, 0, (*root_shape)[0] * pitch};
+    return offset == static_cast<uint64_t>(*root_origin) && rows == static_cast<uint64_t>((*root_shape)[0]) &&
+                   width == pitch
+               ? "proved_dense_store"
+               : "conservative_storage_envelope";
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribePhysicalFootprint(
+      const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call, const TileTypePtr& tile,
+      std::optional<PipeType> pipe, bool exact) const {
+    if (endpoint.memory_space != MemorySpace::Vec || operand.index != 0) return std::nullopt;
+    const bool store = endpoint.access_kind == AccessKind::Read && IsOp(call, "tile.store");
+    const bool fill = endpoint.access_kind == AccessKind::Write && IsOp(call, "tile.full");
+    if (!store && !fill) return std::nullopt;
+    ReusePhysicalFootprint result;
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    if (buffer_ir_selected_) {
+      result.reason = "buffer_ir_selected";
+    } else if (!target || target->toolchain.pto_target_arch != "a2a3") {
+      result.reason = "unsupported_target";
+    } else if (endpoint.branch_path.size() + endpoint.loop_stack.size() > kDirectionalControlDepthLimit) {
+      result.reason = "control_depth_limit";
+    } else if (store) {
+      result.reason = DescribeStoreFootprint(operand, call, tile, pipe, result);
+    } else {
+      result.reason = "unproved_dense_fill";
+      const auto memory = GetDefinedMemRef(tile);
+      if (!exact || memory->slot_count_ != 1 || memory->slot_index_ || memory->size_ == 0 ||
+          memory->size_ > backend_->GetMemSize(MemorySpace::Vec)) {
+        return result;
+      }
+      const auto shape = GetStaticRectangle(tile->shape_);
+      const auto row_bytes = Views().Get(operand.value).row_bytes;
+      if (!shape || !row_bytes) return result;
+      const auto pitch = static_cast<uint64_t>(*row_bytes);
+      result.logical_valid_rows = result.must = result.may =
+          ReuseByteRows{0, static_cast<uint64_t>((*shape)[0]), pitch, pitch};
+      result.reason = "proved_dense_fill";
+    }
+    return result;
   }
 
   const Var* GmRoot(VarPtr value) const {
@@ -1741,6 +2039,9 @@ class AccessCollector : public IRVisitor {
       record.byte_size = allocation_bytes;
     }
     record.first_write_coverage = !write || metadata ? "not_applicable" : exact ? "proved" : "unknown";
+    if (!metadata && !descriptor) {
+      record.physical_footprint = DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
+    }
     if (vector_proof) {
       const bool bounded = !write && vector_proof->payload_coverage == PayloadCoverage::Bounded;
       record.operand_role = descriptor ? "shape_descriptor" : write ? "result" : "payload";

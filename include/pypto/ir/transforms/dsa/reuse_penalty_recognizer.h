@@ -90,6 +90,24 @@ enum class ReuseEnumeration : uint8_t {
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
     ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep);
 
+/// `rows` half-open ranges starting at `offset + row * pitch`, each of `width`
+/// bytes. The empty set has no rows. Offsets are relative to the allocation base.
+struct ReuseByteRows {
+  uint64_t offset = 0;
+  uint64_t rows = 0;
+  uint64_t pitch = 0;
+  uint64_t width = 0;
+};
+
+/// Diagnostic bounds hold when the operand executes. Missing bounds are unknown.
+/// For a store they describe reads, and for a fill they describe writes.
+struct ReusePhysicalFootprint {
+  std::optional<ReuseByteRows> logical_valid_rows;
+  std::optional<ReuseByteRows> must;
+  std::optional<ReuseByteRows> may;
+  std::string reason;
+};
+
 /// Diagnostic records are scoped to one pre-allocation function and one pair.
 /// Byte offsets are relative to the allocation base. An upper bound is not a
 /// proof that every byte in that range is accessed.
@@ -124,6 +142,7 @@ struct ReuseOperandAccess {
   std::string store_proof = "not_evaluated";
   std::optional<int64_t> row_pitch_bytes;
   std::vector<std::optional<int64_t>> partition_shape;
+  std::optional<ReusePhysicalFootprint> physical_footprint;
 };
 
 struct ReuseHandoffWitness {

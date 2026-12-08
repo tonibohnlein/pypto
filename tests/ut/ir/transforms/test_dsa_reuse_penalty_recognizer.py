@@ -7,11 +7,16 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+from typing import TYPE_CHECKING
+
 import pypto.language as pl
 import pytest
-from pypto import DataType, ir, passes, testing
+from pypto import DataType, codegen, ir, passes, testing
 from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+
+if TYPE_CHECKING:
+    from pypto.pypto_core.testing import DsaByteRows, DsaOperandAccess, DsaPairExplanation
 
 
 def _plan_with_dsa_rp(program, *, enable_buffer_ir=True):
@@ -944,6 +949,9 @@ class Before:
     assert explanation["pair_gate"] == "eligible"
     (store,) = [a for a in explanation["accesses"] if a["op"] == "tile.store" and a["interval"] == old]
     assert (store["position"], store["index"], store["view"]) == ("argument", 0, store_source)
+    physical = store["physical_footprint"]
+    assert physical is not None and physical["reason"] == "unsupported_store_signature"
+    assert physical["must"] is None and physical["may"] is None
     if pitched:
         assert (store["shape"], store["row_pitch_bytes"]) == ([2, 64], 256)
     assert store["store_proof"] == expected
@@ -1066,8 +1074,12 @@ def test_dsa_rp_explains_partial_store_reload(ascend_backend, enable_buffer_ir):
             result = pl.store(next_value, [0, 0], output)
             return result
 
-    explanation, _ = _explain_pair(Before, "prior", "next_value", enable_buffer_ir=enable_buffer_ir)
+    explanation, (old, _) = _explain_pair(Before, "prior", "next_value", enable_buffer_ir=enable_buffer_ir)
     assert explanation["buffer_ir_selected"] == enable_buffer_ir
+    physical = _store_access(explanation, old)["physical_footprint"]
+    assert physical is not None
+    assert physical["reason"] == ("buffer_ir_selected" if enable_buffer_ir else "non_static_tile_extents")
+    assert physical["must"] is None and physical["may"] is None
     assert explanation["production_edges"] == []
     (witness,) = explanation["gm_dependencies"]
     assert witness["value_dependency"] == "proved_same_gm_raw"
@@ -1421,6 +1433,238 @@ def main(
     assert _overlap(old, following)
     assert not _overlap((old[0] + 64 * row, 64), following)
     assert (old, following) == ((0, 256), (64 if row == 0 else 0, 32))
+
+
+def _reported_bytes(rows: "DsaByteRows") -> set[int]:
+    # The oracle expands only the small shapes in these tests.
+    assert rows["rows"] <= 8 and rows["width"] <= 1024
+    return {
+        byte
+        for row in range(rows["rows"])
+        for byte in range(
+            rows["offset"] + row * rows["pitch"], rows["offset"] + row * rows["pitch"] + rows["width"]
+        )
+    }
+
+
+def _fp32_bytes(columns: int, rows: range, valid_columns: range) -> set[int]:
+    return {4 * (row * columns + col) + byte for row in rows for col in valid_columns for byte in range(4)}
+
+
+def _pitched_store_program(
+    view: str, *, physical_shape: str = "[4, 8]", output_shape: str = "[4, 8]", source_annotation: str = ""
+) -> ir.Program:
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(first: pl.Out[pl.Tensor[{output_shape}, pl.FP32]],
+         second: pl.Out[pl.Tensor[[4, 8], pl.FP32]], columns: pl.Scalar[pl.INDEX]):
+    prior{source_annotation} = pl.tile.full({physical_shape}, dtype=pl.FP32, value=1.0)
+    {view}
+    stored = pl.store(view, [0, 0], first)
+    following = pl.tile.full([4, 8], dtype=pl.FP32, value=2.0)
+    return stored, pl.store(following, [0, 0], second)
+""")
+    assert isinstance(function, ir.Function)
+    return ir.Program([function], "main", function.span)
+
+
+def _store_access(trace: "DsaPairExplanation", interval: int) -> "DsaOperandAccess":
+    (record,) = [
+        access
+        for access in trace["accesses"]
+        if access["op"] == ir.get_op("tile.store").name and access["interval"] == interval
+    ]
+    return record
+
+
+@pytest.mark.parametrize("valid_columns", [6, 8])
+def test_dsa_rp_store_footprint_distinguishes_logical_bytes_and_padding(ascend_backend, valid_columns):
+    view = "view = prior" if valid_columns == 8 else "view = pl.tile.set_validshape(prior, 4, 6)"
+    program = _pitched_store_program(view, output_shape=f"[4, {valid_columns}]")
+    trace, (old, new) = _explain_pair(program, "prior", "following")
+    store = _store_access(trace, old)
+    footprint = store["physical_footprint"]
+    assert footprint is not None
+    logical, must, may = footprint["logical_valid_rows"], footprint["must"], footprint["may"]
+    assert logical is not None and must is not None and may is not None
+    expected = _fp32_bytes(8, range(4), range(valid_columns))
+    assert _reported_bytes(logical) == _reported_bytes(must) == expected
+    assert _reported_bytes(may) == _fp32_bytes(8, range(4), range(8))
+
+    (fill,) = [
+        access
+        for access in trace["accesses"]
+        if access["op"] == ir.get_op("tile.full").name and access["interval"] == new
+    ]
+    fill_bounds = fill["physical_footprint"]
+    assert fill_bounds is not None and fill_bounds["reason"] == "proved_dense_fill"
+    assert fill_bounds["must"] == fill_bounds["may"]
+    assert fill_bounds["must"] is not None
+    assert _reported_bytes(fill_bounds["must"]) == _fp32_bytes(8, range(4), range(8))
+
+    if valid_columns == 6:
+        assert footprint["reason"] == "conservative_storage_envelope"
+        assert logical == {"offset": 0, "rows": 4, "pitch": 32, "width": 24}
+        padding = _fp32_bytes(8, range(4), range(6, 8))
+        assert _reported_bytes(must).isdisjoint(padding)
+        assert _reported_bytes(may) & padding == padding
+        endpoint_contact = {byte + 128 for byte in _reported_bytes(fill_bounds["must"])}
+        assert _reported_bytes(may).isdisjoint(endpoint_contact)
+        relabels = [
+            access for access in trace["accesses"] if access["op"] == ir.get_op("tile.set_validshape").name
+        ]
+        assert relabels and all(access["effect"] == "metadata" for access in relabels)
+        assert all(access["physical_footprint"] is None for access in relabels)
+        assert store["footprint"] == "unknown"
+    else:
+        assert footprint["reason"] == "proved_dense_store"
+
+
+def test_dsa_rp_nested_store_footprint_uses_native_pitch_once(ascend_backend):
+    program = _pitched_store_program(
+        "mid = pl.tile.slice(prior, [5, 24], [1, 8])\n    view = pl.tile.slice(mid, [2, 8], [2, 8])",
+        physical_shape="[8, 32]",
+        output_shape="[2, 8]",
+    )
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    store = _store_access(trace, old)
+    footprint = store["physical_footprint"]
+    assert footprint is not None
+    assert store["memref_byte_offset"] == 384  # Auxiliary annotation uses the intermediate width of 24.
+    assert footprint["logical_valid_rows"] == footprint["must"]
+    assert footprint["must"] is not None
+    assert footprint["must"] == {"offset": 448, "rows": 2, "pitch": 128, "width": 32}
+    assert footprint["may"] is not None
+    assert _reported_bytes(footprint["must"]) == _fp32_bytes(32, range(3, 5), range(16, 24))
+    assert _reported_bytes(footprint["may"]) == _fp32_bytes(32, range(8), range(32))
+
+
+@pytest.mark.parametrize(
+    ("argument", "reason"),
+    [
+        (None, "conservative_storage_envelope"),
+        (1, "inconsistent_subview_shape"),
+        (3, "unproved_subview_validity"),
+    ],
+)
+def test_dsa_rp_store_footprint_checks_explicit_subview_operands(
+    ascend_backend, argument: int | None, reason: str
+):
+    program = _pitched_store_program(
+        "view = pl.tile.slice(prior, [2, 8], [1, 8], valid_shape=[2, 6])",
+        physical_shape="[4, 16]",
+        output_shape="[2, 6]",
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = passes.init_mem_ref()(program)
+        program = passes.materialize_semantic_aliases()(program)
+
+    if argument is not None:
+        # Keep the original types and MemRefs while changing the operands the
+        # native emitter actually consumes.
+        class ChangeSubviewOperand(ir.IRMutator):
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> ir.Stmt:
+                call = op.value
+                if not isinstance(call, ir.Call) or call.op.name != ir.get_op("tile.slice").name:
+                    return super().visit_assign_stmt(op)
+                args = list(call.args)
+                args[argument] = ir.MakeTuple(
+                    [ir.ConstInt(2, DataType.INDEX, op.span), ir.ConstInt(4, DataType.INDEX, op.span)],
+                    op.span,
+                )
+                return ir.AssignStmt(op.var, ir.Call(call.op, args, call.type, call.span), op.span)
+
+        program = ChangeSubviewOperand().visit_program(program)
+    function = program.get_function("main")
+    assert function is not None
+    trace, (old, _) = _explain_function_pair(function, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == reason
+    if argument is None:
+        assert footprint["must"] is not None
+        assert _reported_bytes(footprint["must"]) == _fp32_bytes(16, range(1, 3), range(8, 14))
+    else:
+        assert footprint["logical_valid_rows"] is None
+        assert footprint["must"] is None and footprint["may"] is None
+
+
+def test_dsa_rp_store_footprint_reports_static_elision(ascend_backend):
+    program = _pitched_store_program("view = pl.tile.set_validshape(prior, 4, 0)")
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "statically_elided_store"
+    logical, must, may = footprint["logical_valid_rows"], footprint["must"], footprint["may"]
+    assert logical is not None and must is not None and may is not None
+    assert _reported_bytes(logical) == _reported_bytes(must) == _reported_bytes(may) == set()
+
+    allocated = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True)
+    pto = codegen.PTOCodegen().generate(allocated)
+    assert pto.count("pto.tstore ") == 1
+
+
+@pytest.mark.parametrize(
+    ("view", "physical_shape", "output_shape", "reason"),
+    [
+        ("view = pl.tile.set_validshape(prior, 4, columns)", "[4, 8]", "[4, 8]", "non_static_tile_extents"),
+        (
+            "_narrow = pl.tile.set_validshape(prior, 4, 6)\n    view = prior",
+            "[4, 8]",
+            "[4, 8]",
+            "ambiguous_validshape_update",
+        ),
+        ("view = prior", "[4096, 8]", "[4096, 8]", "store_descriptor_limit"),
+        ("view = prior", "[4, 8]", "[4, 1073741824]", "store_descriptor_limit"),
+    ],
+)
+def test_dsa_rp_store_footprint_records_unknown_bounds(
+    ascend_backend, view, physical_shape, output_shape, reason
+):
+    program = _pitched_store_program(view, physical_shape=physical_shape, output_shape=output_shape)
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == reason
+    assert footprint["must"] is None and footprint["may"] is None
+
+
+def test_dsa_rp_store_footprint_caps_slice_provenance(ascend_backend):
+    prior = "prior"
+    slices = []
+    for depth in range(17):
+        view = "view" if depth == 16 else f"slice_{depth}"
+        slices.append(f"{view} = pl.tile.slice({prior}, [4, 8], [0, 0])")
+        prior = view
+    program = _pitched_store_program("\n    ".join(slices))
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "view_depth_limit"
+    assert footprint["must"] is None and footprint["may"] is None
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_dsa_rp_store_footprint_rejects_boxed_layout(ascend_backend, empty):
+    program = _pitched_store_program(
+        "view = pl.tile.set_validshape(prior, 16, 0)" if empty else "view = prior",
+        physical_shape="[16, 16]",
+        output_shape="[16, 16]",
+        source_annotation=(
+            ": pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec, "
+            "pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)]"
+        ),
+    )
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "unsupported_tile_layout"
+    assert footprint["must"] is None and footprint["may"] is None
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_dsa_rp_store_footprint_uses_a2a3_tile_contract(ascend_backend):
+    program = _pitched_store_program("view = prior")
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    assert not trace["buffer_ir_selected"]
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "unsupported_target"
+    assert footprint["must"] is None and footprint["may"] is None
 
 
 def _assert_operand_role_handoff(handoff, ids, old_op, new_op, expected):

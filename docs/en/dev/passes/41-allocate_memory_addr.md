@@ -172,6 +172,36 @@ operand-role rule it also includes the forward witness when available. Local
 asynchronous completion is reported separately from GM dependence and indexed
 order.
 
+An operand's optional `physical_footprint` gives testing-only byte bounds for
+ordinary A2/A3 Tile-path Vec-to-ND stores and dense literal fills. Each reported
+set has an allocation-relative `offset`, a row count `rows`, and a `pitch` and
+`width` in bytes. Row `i` covers `[offset + i * pitch, offset + i * pitch + width)`.
+`logical_valid_rows` describes the valid element lanes. When the access executes,
+`must` is a lower bound and `may` is an upper bound on physical bytes read by a
+store or written by a fill. `None` means the bound is unknown. Zero rows means an
+empty set, as with a statically empty ordinary store that Tile lowering elides.
+A dense whole-allocation fill gives equal write bounds. `tile.set_validshape`
+remains a metadata-only access.
+
+The ordinary store emits `pto.partition_view` and `pto.tstore`. The diagnostic
+requires a rank-two ND destination, static source extents, a verified local
+allocation and aligned source geometry. It composes nested subview offsets
+using the inherited physical pitch and checks that the slice size and any
+explicit valid extents agree with the inferred result. InitMemRef may annotate
+a nested slice using the intermediate logical width, while the native subview
+retains the physical pitch. Symbolic or conflicting validity updates, ambiguous storage,
+unsupported layouts, targets and descriptor limits produce a `reason` when
+a bound is unavailable. The diagnostic stores compact rows without expanding
+them and keeps the byte spans used by the placement rules separate.
+
+For a four-row FP32 or INT32 tile whose physical and valid widths are eight
+and six elements, the read lower bound is `[0,24)`, `[32,56)`, `[64,88)` and
+`[96,120)`. The read upper bound covers the proven 128-byte allocation.
+`TStoreUb2gmNd2nd` specifies four 24-byte bursts with the UB gap encoded in
+32-byte blocks. A2/A3 lowers the transfer to `copy_ubuf_to_gm_align_b32`.
+The burst descriptor specifies the required lanes and leaves physical reads
+of padding unresolved. [Pinned burst descriptor](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/common/arch/memory/tstore_common.hpp#L365-L395), [pinned A2/A3 implementation](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/npu/a2a3/TStore.hpp#L18-L30).
+
 `directional_proofs` qualifies the bytes of the outgoing access and incoming
 write independently. It partitions constant root-relative spans at access
 boundaries. A later access can cover an earlier one only on an execution that

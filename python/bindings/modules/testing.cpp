@@ -340,6 +340,27 @@ nb::list AllocationSeparationReasons(const std::vector<ir::dsa_adapter::Allocati
   return reasons;
 }
 
+nb::object ReuseByteRowsForTesting(const std::optional<ir::dsa_adapter::ReuseByteRows>& rows) {
+  if (!rows) return nb::none();
+  nb::dict result;
+  result["offset"] = rows->offset;
+  result["rows"] = rows->rows;
+  result["pitch"] = rows->pitch;
+  result["width"] = rows->width;
+  return result;
+}
+
+nb::object ReusePhysicalFootprintForTesting(
+    const std::optional<ir::dsa_adapter::ReusePhysicalFootprint>& footprint) {
+  if (!footprint) return nb::none();
+  nb::dict result;
+  result["logical_valid_rows"] = ReuseByteRowsForTesting(footprint->logical_valid_rows);
+  result["must"] = ReuseByteRowsForTesting(footprint->must);
+  result["may"] = ReuseByteRowsForTesting(footprint->may);
+  result["reason"] = footprint->reason;
+  return result;
+}
+
 nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t first_interval,
                                             size_t second_interval, bool reference_enumeration) {
   const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
@@ -378,6 +399,7 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
     item["store_proof"] = access.store_proof;
     item["row_pitch_bytes"] = access.row_pitch_bytes;
     item["partition_shape"] = access.partition_shape;
+    item["physical_footprint"] = ReusePhysicalFootprintForTesting(access.physical_footprint);
     accesses.append(std::move(item));
   }
   nb::dict result;

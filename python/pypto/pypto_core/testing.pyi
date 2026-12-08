@@ -118,6 +118,22 @@ def recognize_dsa_reuse_penalties(
             tests use this to pin one strategy against the other.
     """
 
+class DsaByteRows(TypedDict):
+    """Half-open byte rows relative to the allocation base."""
+
+    offset: int
+    rows: int
+    pitch: int
+    width: int
+
+class DsaPhysicalFootprint(TypedDict):
+    """Logical rows and physical read or write bounds when an operand executes."""
+
+    logical_valid_rows: DsaByteRows | None
+    must: DsaByteRows | None
+    may: DsaByteRows | None
+    reason: str
+
 class DsaOperandAccess(TypedDict):
     interval: int
     statement: int
@@ -146,6 +162,7 @@ class DsaOperandAccess(TypedDict):
     store_proof: str
     row_pitch_bytes: int | None
     partition_shape: list[int | None]
+    physical_footprint: DsaPhysicalFootprint | None
 
 class DsaHandoffWitness(TypedDict):
     old_access: int
@@ -207,6 +224,8 @@ def explain_dsa_reuse_penalties(
     ``edge_origin`` identifies which rule emitted the requested pair's edge.
     Footprints are relative to the corresponding allocation base. Indexed
     ordering and a GM value dependency do not establish async completion.
+    The optional ``physical_footprint`` holds diagnostic store-read or fill-write
+    bounds. A missing bound is unknown. A bound with zero rows is empty.
     """
 
 def try_infer_pipe(call: Call) -> int | None:
