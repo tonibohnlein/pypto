@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
@@ -33,6 +35,7 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/sync/resource_catalog.h"
 
 namespace pypto::backend {
@@ -203,6 +206,30 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
     variant.pipe = load                                       ? PipeType::MTE2
                    : local->memory_space_ == MemorySpace::Vec ? PipeType::MTE3
                                                               : PipeType::FIX;
+    if (!load && gm_tensor && gm_tensor->shape_.size() == 5) {
+      const auto descriptor = ir::DescribeBlockedStore(local, gm_tensor, As<ir::MakeTuple>(call->args_[1]),
+                                                       As<ir::MakeTuple>(call->args_[2]));
+      const auto* fixpipe = selected ? selected->GetExtension<AscendFixpipeSpec>() : nullptr;
+      const auto* l0 = selected ? selected->GetExtension<AscendL0Spec>() : nullptr;
+      const auto scale = ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
+      const bool scale_supported = !scale || (fixpipe && local &&
+                                              fixpipe->SupportsFixpipePreQuant(
+                                                  local->dtype_, gm_tensor->dtype_, FixpipeDest::kGm, false));
+      const bool capacity =
+          descriptor && selected && local &&
+          __int128(descriptor->source_rows) * descriptor->source_columns * local->dtype_.GetByte() <=
+              selected->GetMemSize(MemorySpace::Acc);
+      if (!(a2a3 && core == FunctionType::AIC && descriptor && scale_supported && capacity &&
+            (!scale || descriptor->layout == ir::BlockedStoreLayout::NC1HWC0) &&
+            (descriptor->layout != ir::BlockedStoreLayout::NZ ||
+             (l0 && descriptor->source_columns <= l0->acc_to_nz_gm_store_max_cols)))) {
+        reject("Blocked Acc store requires a qualified A2/A3 FIXPIPE geometry and conversion");
+      }
+      variant.variant_id = descriptor && descriptor->layout == ir::BlockedStoreLayout::NZ
+                               ? "aic_acc_nz_store"
+                               : "aic_acc_nc1hwc0_store";
+      variant.signal_free_certified = a2a3;
+    }
     if (a2a3 && local->memory_space_ == MemorySpace::Vec) {
       variant.vec_first_element = VecFirstElement::NonEmptyTransfer;
     }
@@ -425,13 +452,16 @@ BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::Funct
     } else {
       variant.variant_id = axis->explicit_workspace ? "aiv_row_broadcast_explicit" : "aiv_row_broadcast_implicit";
       variant.vec_first_element = VecFirstElement::NonEmptyOperands;
+      const auto scratch_window = execution->row_broadcast_scratch;
+      CHECK(scratch_window.begin >= 0 && scratch_window.end > scratch_window.begin)
+          << "Backend target has no qualified row-broadcast scratch window";
+      variant.row_broadcast_scratch = scratch_window;
       if (!axis->explicit_workspace) {
-        const auto scratch_window = execution->row_broadcast_scratch;
-        CHECK(scratch_window.begin >= 0 && scratch_window.end > scratch_window.begin)
-            << "Backend target has no qualified row-broadcast scratch window";
         const auto bytes = A2A3RowBroadcastWorkspaceBytes(As<BufferType>(call->args_[1]->GetType()),
                                                           As<BufferType>(call->args_.back()->GetType()),
                                                           /*explicit_workspace=*/false);
+        CHECK(bytes >= 0 && bytes <= scratch_window.end - scratch_window.begin)
+            << "Row-broadcast native workspace exceeds the selected backend reservation";
         const int64_t effect_end = bytes ? scratch_window.begin + bytes : scratch_window.end;
         variant.implicit_effects.push_back({MemorySpace::Vec, scratch_window.begin, effect_end,
                                             ir::BufferAccess::ReadWrite,
@@ -580,8 +610,9 @@ void RequireBufferSyncWorkspaceSeparation(
   const auto& call = operation.Operation();
   const auto* axis = FindBufferAxisRecipe(call->op_->name_);
   if (axis && axis->explicit_workspace) {
-    const auto scratch_limit =
-        RequireLocalSyncExecutionContract("a2a3").row_broadcast_scratch.begin;
+    const auto& reservation = operation.Implementation().Variant().row_broadcast_scratch;
+    CHECK_SPAN(reservation, call->span_) << "Selected row broadcast has no qualified scratch reservation";
+    const auto scratch_limit = reservation->begin;
     const auto scratch = window(call->args_[2]);
     const auto bytes = A2A3RowBroadcastWorkspaceBytes(ir::As<ir::BufferType>(call->args_[1]->GetType()),
                                                       ir::As<ir::BufferType>(call->args_.back()->GetType()),

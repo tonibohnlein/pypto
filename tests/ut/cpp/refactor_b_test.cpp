@@ -1245,6 +1245,49 @@ void TestB2StridedVecAndMatStorageClasses() {
   assert(MatrixBoxFootprint::MayOverlap(box_b, box_c, roots));
 }
 
+// Compare the selected NC1HWC0 store to a physical byte oracle. In the
+// first transfer each of two channel blocks has a full untouched spatial row.
+void TestBlockedGmStoreRuns() {
+  const auto tensor = std::make_shared<TensorType>(
+      std::vector<int64_t>{1, 4, 3, 16, 16}, DataType::FP16, std::nullopt,
+      TensorView(std::vector<int64_t>{3072, 768, 256, 16, 1}, TensorLayout::NC1HWC0));
+  const auto gm = MakeVar("gm", tensor);
+  const auto alias = MakeVar("unknown_alias", tensor);
+  auto acc = [](const char* name, int rows) {
+    const std::vector<int64_t> shape{rows, 32};
+    return MakeVar(name, std::make_shared<BufferType>(shape, DataType::INT32, MemorySpace::Acc, shape,
+                                                      TileLayout::col_major, TileLayout::row_major, 1024));
+  };
+  const auto wide = acc("wide", 32), narrow = acc("narrow", 16);
+  auto make_store = [&](const VarPtr& src, const VarPtr& dst, int channel, int row, int height) {
+    return std::make_shared<Call>(
+        OpRegistry::GetInstance().GetOp("buffer.store"),
+        std::vector<ExprPtr>{src, ConstTup({0, channel, row, 0, 0}), ConstTup({1, 2, height, 16, 16}), dst},
+        std::vector<std::pair<std::string, std::any>>{{"pre_quant", 0.5}}, std::make_shared<VoidType>(),
+        kSpan);
+  };
+  std::vector<CallPtr> calls{make_store(wide, gm, 1, 1, 2), make_store(narrow, gm, 1, 0, 1),
+                             make_store(narrow, gm, 2, 2, 1), make_store(narrow, alias, 1, 0, 1)};
+  std::vector<StmtPtr> body{AllocBuf(wide, 0, wide->GetType()), AllocBuf(narrow, 4096, narrow->GetType())};
+  for (const auto& call : calls) body.push_back(std::make_shared<EvalStmt>(call, kSpan));
+  const auto fn = MakeAicFn("blocked_gm", {gm, alias}, {ParamDirection::InOut, ParamDirection::InOut}, body);
+  const SyncFootprintResolver resolver(fn, nullptr, false, "a2a3");
+  std::vector<GmTransferFootprint> footprints;
+  for (size_t i = 0; i < calls.size(); ++i) {
+    const auto result = resolver.ResolveOperand(body[2 + i].get(), calls[i], 3, BufferAccess::Write,
+                                                MemorySpace::DDR, false, false);
+    assert(result.gm_transfer && !result.writes_full_view);
+    footprints.push_back(*result.gm_transfer);
+  }
+  // FP16: first two channel/spatial runs occupy [2048,3072) and [3584,4608).
+  // The second store fills [1536,2048) and [3072,3584), the third touches [4096,4608).
+  assert(footprints[0].rows.begin == 1 && footprints[0].rows.end == 3);
+  assert(footprints[0].columns.begin == 512 && footprints[0].columns.end == 1536);
+  assert(!footprints[0].MayOverlap(footprints[1]));
+  assert(footprints[0].MayOverlap(footprints[2]));
+  assert(footprints[0].MayOverlap(footprints[3]));
+}
+
 void TestMatrixAtomProjectionBudget() {
   const auto nz = [](int64_t rows, int64_t columns) {
     return MatType(rows, columns, DataType::FP16, TileLayout::col_major, TileLayout::row_major);
@@ -2761,6 +2804,7 @@ int main() {
   pypto::ir::sync::TestB1PositiveTripCompletionAndRelay();
   pypto::ir::sync::TestB2StridedVecAndMatStorageClasses();
   pypto::ir::sync::TestMatrixAtomProjectionBudget();
+  pypto::ir::sync::TestBlockedGmStoreRuns();
   pypto::ir::sync::TestB3IterationFiberRefinement();
   pypto::ir::sync::TestIndependentSlotAndSubtileFrames();
   pypto::ir::sync::TestMatrixInsertOverwriteCoverage();

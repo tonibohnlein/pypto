@@ -18,6 +18,8 @@ import torch
 from pypto import DataType, backend, ir
 from pypto.debug import torch_codegen
 from pypto.debug.torch_codegen import TorchCodegen
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.pypto_core import passes
 
 torch_codegen_module = importlib.import_module("pypto.debug.torch_codegen")
 
@@ -2543,6 +2545,107 @@ def test_var_semantic_key_distinguishes_spans():
     b = ir.Var("x", type_, ir.Span("f.py", 9, 1, 9, 2))
 
     assert TorchCodegen._var_semantic_key(a) != TorchCodegen._var_semantic_key(b)
+
+
+@pytest.mark.parametrize("layout", ["nc1hwc0", "nz"])
+def test_buffer_blocked_fixpipe_reference_writes_payload_and_preserves_gaps(layout):
+    if layout == "nc1hwc0":
+        source = '''
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 32], pl.INT8], b: pl.Tensor[[32, 32], pl.INT8],
+               out: pl.InOut[pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, pl.NC1HWC0]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        return pl.tile.store(acc, [0, 1, 1, 0, 0], out,
+                             shapes=[1, 2, 2, 16, 16], pre_quant=0.5)
+'''
+        output_shape = (1, 4, 3, 16, 16)
+        dtype = torch.int8
+        result_dtype = torch.float16
+    else:
+        source = '''
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 32], pl.FP16], b: pl.Tensor[[32, 32], pl.FP16],
+               out: pl.InOut[pl.Tensor[[32, 64], pl.FP32, pl.NZ]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        return pl.tile.store(pl.tile.matmul(lhs, rhs), [0, 16], out)
+'''
+        output_shape = (1, 8, 2, 16, 8)
+        dtype = torch.float16
+        result_dtype = torch.float32
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend910)
+    try:
+        program = pl.parse_program(source)
+        if layout == "nc1hwc0":
+            with pytest.raises(ValueError, match="does not implement convolution-layout writeback"):
+                torch_codegen(program.get_function("kernel"))
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+            lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        function = lowered.get_function("kernel")
+        assert function.attrs["buffer_ir_selected"]
+        namespace: dict[str, Any] = {}
+        exec(torch_codegen(function, backend_type=backend.BackendType.Ascend910), namespace)  # noqa: S102
+        a = (torch.arange(32 * 32).reshape(32, 32) % 7 - 3).to(dtype)
+        b = (torch.arange(32 * 32).reshape(32, 32) % 5 - 2).to(dtype)
+        product = a.float() @ b.float()
+        output = torch.full(output_shape, -91, dtype=result_dtype)
+        expected = output.clone()
+        if layout == "nc1hwc0":
+            expected[0, 1:3, 1:3] = (product * 0.5).half().reshape(2, 16, 2, 16).permute(2, 0, 1, 3)
+        else:
+            expected[0, 2:6] = product.reshape(2, 16, 4, 8).permute(2, 0, 1, 3)
+        namespace["kernel"](a, b, output)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    finally:
+        backend.reset_for_testing()
+
+
+@pytest.mark.parametrize("spatial", ["narrow", "offset"])
+def test_buffer_nc1hwc0_writeback_uses_spatial_extents(spatial):
+    if spatial == "narrow":
+        parent, offsets, window = [1, 4, 5, 8, 16], [0, 1, 1, 0, 0], [1, 2, 4, 8, 16]
+    else:
+        parent, offsets, window = [1, 4, 2, 64, 16], [0, 1, 1, 16, 0], [1, 2, 1, 32, 16]
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 32], pl.INT8], b: pl.Tensor[[32, 32], pl.INT8],
+               out: pl.InOut[pl.Tensor[{parent}, pl.FP16, pl.NC1HWC0]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        return pl.tile.store(acc, {offsets}, out, shapes={window}, pre_quant=0.5)
+""")
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend910)
+    try:
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+            lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        function = lowered.get_function("kernel")
+        assert function.attrs["buffer_ir_selected"]
+        namespace: dict[str, Any] = {}
+        exec(torch_codegen(function, backend_type=backend.BackendType.Ascend910), namespace)  # noqa: S102
+        a = (torch.arange(1024).reshape(32, 32) % 7 - 3).to(torch.int8)
+        b = (torch.arange(1024).reshape(32, 32) % 5 - 2).to(torch.int8)
+        product = (a.float() @ b.float() * 0.5).half()
+        output = torch.full(parent, -91, dtype=torch.float16)
+        expected = output.clone()
+        for row in range(32):
+            for col in range(32):
+                expected[0, 1 + col // 16, offsets[2] + row // window[3],
+                         offsets[3] + row % window[3], col % 16] = product[row, col]
+        namespace["kernel"](a, b, output)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    finally:
+        backend.reset_for_testing()
 
 
 if __name__ == "__main__":

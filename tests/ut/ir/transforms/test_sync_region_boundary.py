@@ -582,3 +582,22 @@ def test_compact_and_finite_answer_the_same_placed_selectors_and_event_queries()
                     assert _keys(result[field]) == set(expected)
                     for port in result[field]:
                         assert port["operation"].same_as(expected[port["pipe"], port["write"]])
+
+
+@pytest.mark.parametrize("slots", [2, 3])
+def test_retained_rotating_window_exports_original_reader_visit(slots):
+    trips, start, step = 11, 1, 5
+    # Load and store on the same slot provide an eventful child, with its last
+    # reader exposed separately for each physical slot after repeated wraps.
+    function = rotating_fixture(
+        trips, [(slots, 1)], [("load", 0, 0), ("store", 0, 0)], start=start, step=step
+    )
+    scope = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.ForStmt))
+    for slot in range(slots):
+        visits = [i for i in range(trips) if (start + step * i) % slots == slot]
+        answer = _query(function, scope, 128 * slot + 8, write=True, length=16)["exact"]
+        assert answer["quality"] == "exact"
+        readers = [port for port in answer["outstanding"] if not port["write"]]
+        assert len(readers) == 1
+        assert readers[0]["visits_outer_first"][0][1] == visits[-1]
+        assert readers[0]["byte_range"] == (128 * slot + 8, 128 * slot + 24)

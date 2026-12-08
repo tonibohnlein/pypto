@@ -49,13 +49,32 @@ def _emit_ir(binary: str, source: str, flags: list[str]) -> str:
     return result.stdout
 
 
-def _function_tokens(canonical_ir: str) -> list[set[str]]:
-    """Collect manual tokens and check FIFO release ordering in each BUFID function."""
+def _function_sections(canonical_ir: str) -> list[tuple[str | None, str]]:
     sections = re.split(r"(?m)^[ \t]*func\.func\b([^\n]*)\n", canonical_ir)
-    owners: list[set[str]] = []
+    functions = []
     for header, body in zip(sections[1::2], sections[2::2]):
         if not header.rstrip().endswith("{"):
             continue
+        name = re.search(r"@([\w.$-]+)\s*\(", header)
+        functions.append((name.group(1) if name else None, body))
+    return functions
+
+
+def literal_event_flag_functions(source: str) -> set[str]:
+    """Identify emitted functions containing both literal EVENT operations."""
+    return {
+        name
+        for name, body in _function_sections(source)
+        if name is not None
+        and re.search(r"(?m)^\s*pto\.set_flag(?=\[|\s)", body)
+        and re.search(r"(?m)^\s*pto\.wait_flag(?=\[|\s)", body)
+    }
+
+
+def _function_token_records(canonical_ir: str) -> list[tuple[str | None, set[str]]]:
+    """Collect manual tokens and check FIFO release ordering in each BUFID function."""
+    owners: list[tuple[str | None, set[str]]] = []
+    for name, body in _function_sections(canonical_ir):
         tokens = set(re.findall(r"(?m)^[ \t]*pto\.((?:get|rls)_buf(?:_dyn)?)(?=\[|\s)", body))
         # The VF release adapter needs PTOAS to order outstanding stores before TFREE.
         # A manual caller owns its IDs even if another function still runs the allocator.
@@ -65,11 +84,17 @@ def _function_tokens(canonical_ir: str) -> list[set[str]]:
                 "sync_strategy=passes.AutoSyncStrategy.EVENT and ptoas_buffer_id_sync=False on both peers "
                 "so PTOAS can order the FIFO release"
             )
-        owners.append(tokens)
+        owners.append((name, tokens))
     return owners
 
 
-def resolve_buffer_id_flags(binary: str, path: str | Path, flags: list[str]) -> list[str]:
+def _function_tokens(canonical_ir: str) -> list[set[str]]:
+    return [tokens for _, tokens in _function_token_records(canonical_ir)]
+
+
+def resolve_buffer_id_flags(
+    binary: str, path: str | Path, flags: list[str], evidence: dict | None = None
+) -> list[str]:
     """Resolve a module-wide BUFID request against its current function bodies."""
     if _BUFID not in flags:
         return flags
@@ -84,7 +109,12 @@ def resolve_buffer_id_flags(binary: str, path: str | Path, flags: list[str]) -> 
     # out of the user-requested pass dumps.
     inspect_flags = [flag for flag in manual_flags if not flag.startswith("--mlir-print-ir-")]
     canonical = _emit_ir(binary, source, inspect_flags)
-    owners = _function_tokens(canonical)
+    records = _function_token_records(canonical)
+    owners = [tokens for _, tokens in records]
+    if evidence is not None:
+        if all(name is not None for name, _ in records):
+            evidence["manual_tokens"] = {name: sorted(tokens) for name, tokens in records}
+            evidence["manual_token_proof"] = "ptoas canonical IR"
     if not any(owners):
         return flags
     # Removing the flag also removes the assembler's A5 target check. Resolve

@@ -48,6 +48,13 @@ struct RegionByteAccess {
   const void* gm_partition = nullptr;
 };
 
+// Project a qualified access's within-slot interval onto every physical slot
+// that its original frame can visit. The result is bounded by slot geometry,
+// never by the enclosing loop's trip count. Refuse unproved or excessive
+// selectors rather than treating their effects as absent.
+std::vector<backend::BufferSyncByteWindow> ProjectCompactAccessWindows(
+    const SyncStorage& storage, const SyncAccess& access, const SyncSegment& segment, size_t max_windows);
+
 inline RegionOverlap CompareRegionBytes(const RegionByteAccess& a, const RegionByteAccess& b) {
   const auto malformed = [](const auto& range) {
     return range && (range->begin < 0 || range->end < range->begin);

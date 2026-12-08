@@ -58,6 +58,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
@@ -146,6 +147,19 @@ void CheckBufferTensorParameter(const ir::TensorTypePtr& tensor, const ir::Span&
   if (backend::IsBufferScalarGMSource(tensor) || ir::cross_core_pipe::IsFFTSWorkspace(tensor)) {
     return;
   }
+  if (tensor->shape_.size() == 5 && tensor->tensor_view_ &&
+      (tensor->tensor_view_->layout == ir::TensorLayout::NC1HWC0 ||
+       tensor->tensor_view_->layout == ir::TensorLayout::NZ)) {
+    CHECK_SPAN(tensor->tensor_view_->pad == ir::PadValue::null &&
+                   std::all_of(tensor->shape_.begin(), tensor->shape_.end(),
+                               [](const auto& dim) {
+                                 const auto value = As<ir::ConstInt>(dim);
+                                 return value && value->value_ > 0;
+                               }),
+               span)
+        << "Blocked Buffer GM parameters require static positive unpadded dimensions";
+    return;
+  }
   CHECK_SPAN((tensor->shape_.size() == 1 || tensor->shape_.size() == 2) &&
                  (backend::IsDenseBufferTransferDtype(tensor->dtype_) ||
                   backend::IsCubeOperandDtype(tensor->dtype_)),
@@ -184,6 +198,7 @@ class BufferFunctionDetector : public ir::IRVisitor {
  public:
   bool found = false;
   bool has_scalar_points = false;
+  bool has_blocked_stores = false;
 
   void VisitFunction(const ir::FunctionPtr& function) override {
     for (const auto& type : function->return_types_) VisitType(type);
@@ -225,6 +240,10 @@ class BufferFunctionDetector : public ir::IRVisitor {
       found |= name.rfind("buffer.", 0) == 0 ||
                (registry.IsRegistered(name) && registry.GetEntry(name).GetIRStage() == ir::OpIRStage::Buffer);
       has_scalar_points |= ir::IsOp(call, "buffer.read") || ir::IsOp(call, "buffer.write");
+      if (ir::IsOp(call, "buffer.store") && call->args_.size() == 4 && call->args_[3]) {
+        const auto tensor = As<ir::TensorType>(call->args_[3]->GetType());
+        has_blocked_stores |= tensor && tensor->shape_.size() == 5;
+      }
     }
     IRVisitor::VisitExpr_(call);
   }
@@ -694,8 +713,8 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   if (func->ir_stage_ != ir::FunctionIRStage::Buffer) {
     BufferFunctionDetector detector;
     detector.VisitFunction(func);
-    if (detector.has_scalar_points) {
-      // Legacy unmarked scalar bodies still need lexical and storage proofs.
+    if (detector.has_scalar_points || detector.has_blocked_stores) {
+      // Legacy unmarked scalar/blocked bodies still need lexical and storage proofs.
       // Mark only the verifier's copy so other legacy paths are unchanged.
       auto explicit_buffer = std::make_shared<ir::Function>(*func);
       explicit_buffer->ir_stage_ = ir::FunctionIRStage::Buffer;
@@ -1059,6 +1078,16 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
         extent_values.push_back(EmitArithOperand(extent, "index"));
       }
       const auto type = As<ir::TensorType>(tensor->GetType());
+      const auto blocked =
+          !load && type->shape_.size() == 5
+              ? ir::DescribeBlockedStore(As<ir::BufferType>(buffer->GetType()), type, offsets, extents)
+              : std::nullopt;
+      if (!load && type->shape_.size() == 5) {
+        CHECK_SPAN(blocked && selected_variant.sync_qualified &&
+                       ir::BlockedStoreOffsetsInBounds(*blocked, GetScalarOffsetFacts()),
+                   call->span_)
+            << "Blocked Buffer store requires qualified target, geometry and in-bounds offsets";
+      }
       const std::string partition_type = backend::pto_ops_detail::MakePartitionTensorViewType(
           backend::pto_ops_detail::GetDimStrings(extents->elements_), GetTypeString(type->dtype_));
       const auto tensor_view = backend::pto_ops_detail::GetTransferTensorView(tensor, call, *this);
@@ -1068,7 +1097,13 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
       const std::string partition = backend::pto_ops_detail::EmitPartitionViewPTO(
           tensor->name_hint_, tensor_view, GetTensorViewTypeString(type.get()), partition_type, offset_values,
           extent_values, *this);
-      const std::string buffer_operand = GetExprAsCode(buffer) + " : " + GetExprTypeAnnotation(buffer);
+      std::string buffer_operand = GetExprAsCode(buffer) + " : " + GetExprTypeAnnotation(buffer);
+      if (blocked) {
+        if (const auto scale = ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant")) {
+          buffer_operand +=
+              ", " + backend::pto_ops_detail::EmitFixpipeScalarWord(*this, type->dtype_, scale) + " : i64";
+        }
+      }
       const std::string tensor_operand = partition + " : " + partition_type;
       std::string attributes;
       if (load && static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)) == ir::CachePolicy::kBypass) {

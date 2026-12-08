@@ -12,17 +12,25 @@
 import json
 import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pypto.language as pl
 import pytest
-from pypto import ir, passes
-from pypto.backend import BackendType, pto_backend
+from pypto import CacheConfig, cache_stats, ir, passes
+from pypto._identity import ToolchainIdentity, digest_record
+from pypto.backend import BackendType, _ptoas_buffer_sync, pto_backend
+from pypto.backend._ptoas_receipt import compiler_evidence
+from pypto.backend._sync_ownership import make_sync_ownership
 from pypto.backend._sync_strategy import read_sync_metadata, write_sync_metadata
 from pypto.compile_profiling import StageRecord
 from pypto.ir.compile import _run_pass_pipeline
+from pypto.jit import _toolchain
+from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
+from pypto.jit.artifact_cache import ArtifactStore, BuildDisposition
 from pypto.jit.cache import make_cache_key
 from pypto.jit.decorator import _resolve_compile_request, _resolve_sync_strategy
 from pypto.runtime import CompileOptions, ExecutionMode, RunConfig
@@ -60,6 +68,193 @@ def test_default_flags_remain_event(monkeypatch):
         "--pto-arch",
         "a3",
     ]
+
+
+def test_fresh_compilation_clears_stale_replay_receipt(tmp_path, monkeypatch):
+    ptoas_dir = tmp_path / "ptoas"
+    ptoas_dir.mkdir()
+    replay = ptoas_dir / "unit.replay.json"
+    replay.write_text('{"source_sha256": "old"}')
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: ["--pto-arch", "a3"])
+
+    def compile_pto(_source, output, **_kwargs):
+        Path(output).write_text("AICORE void unit() {}")
+
+    monkeypatch.setattr(pto_backend, "_run_ptoas", compile_pto)
+    pto_backend._compile_pto_module("module {}", "unit", str(tmp_path))
+    assert not replay.exists()
+
+
+def test_mixed_manual_receipt_records_invocation_and_replay(tmp_path, monkeypatch):
+    launcher = tmp_path / "mock-ptoas"
+    launcher.write_text("launcher")
+    source = 'module {\n  pto.get_buf "TLOAD", 0, 0\n}\n'
+    canonical = """module attributes {pto.target_arch = "a5", pto.backend = "emitc"} {
+func.func @manual() {
+  pto.get_buf "TLOAD", 0, 0
+  pto.rls_buf "TLOAD", 0, 0
+}
+func.func @automatic() {
+  return
+}
+}
+"""
+    monkeypatch.setattr(pto_backend, "_find_ptoas_binary", lambda: str(launcher))
+    monkeypatch.setattr(pto_backend, "_check_ptoas_version", lambda _: "0.80")
+    monkeypatch.setattr(pto_rebuild, "_check_ptoas_version", lambda _: "0.80")
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: ["--pto-arch", "a5"])
+    monkeypatch.setattr(_ptoas_buffer_sync, "_emit_ir", lambda *_: canonical)
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        Path(command[3]).write_text("AICORE void manual() {}\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(pto_backend.subprocess, "run", run)
+    manifest = make_sync_ownership(source, [("manual", False), ("automatic", False)], [])
+    pto_backend._compile_pto_module(
+        source, "mixed", str(tmp_path), sync_strategy=passes.AutoSyncStrategy.BUFID, sync_ownership=manifest
+    )
+    pto = tmp_path / "ptoas/mixed.pto"
+    receipt = json.loads(pto.with_suffix(".receipt.json").read_text())
+    assert receipt["effective_flags"] == calls[0][4:]
+    assert receipt["requested_strategy"] == "bufid"
+    assert receipt["manual_tokens"]["manual"] == ["get_buf", "rls_buf"]
+    assert [(row["function"], row["owner"]) for row in receipt["domains"]] == [
+        ("manual", "manual"),
+        ("automatic", "ptoas"),
+    ]
+    identity = ToolchainIdentity(
+        *(digest_record(name) for name in ("pypto", "runtime", "isa", "ptoas", "cxx"))
+    )
+    key = ArtifactKey(identity, digest_record(source), digest_record("bufid"))
+    spec = ArtifactSpec(ArtifactState.GENERATED, BuildKind.SINGLE_CHIP, ("ptoas/mixed.receipt.json",))
+    store = ArtifactStore(tmp_path / "cache", private_root=tmp_path / "private")
+
+    def publish(directory):
+        shutil.copytree(pto.parent, directory / "ptoas")
+        return directory / "ptoas/mixed.pto"
+
+    first = store.get_or_build(key, spec, publish)
+    assert first.disposition == BuildDisposition.PUBLISHED
+    hit = store.get_or_build(key, spec, lambda _: pytest.fail("cache hit must not invoke compiler"))
+    assert hit.disposition == BuildDisposition.HIT
+    assert json.loads((hit.handle.directory / "ptoas/mixed.receipt.json").read_text()) == receipt
+    replay_dir = tmp_path / "replay"
+    shutil.copytree(hit.handle.directory / "ptoas", replay_dir)
+    replay_pto = replay_dir / "mixed.pto"
+    pto_rebuild._run_ptoas(str(launcher), replay_pto, tmp_path / "replayed.cpp")
+    replay = json.loads(replay_pto.with_suffix(".replay.json").read_text())
+    assert replay["effective_flags"] == receipt["effective_flags"] == calls[1][4:]
+    assert replay["manual_tokens"] == receipt["manual_tokens"]
+
+
+def test_receipt_requires_qualified_route_and_literal_event_pair(tmp_path, monkeypatch):
+    launcher = tmp_path / "mock-ptoas"
+    launcher.write_text("launcher")
+    source = """module {
+func.func @flagged() attributes {pto.kernel_kind = "aiv"} {
+  pto.set_flag["PIPE_MTE2", "PIPE_V", "EVENT_ID0"]
+  pto.wait_flag["PIPE_MTE2", "PIPE_V", "EVENT_ID0"]
+  return
+}
+func.func @barrier() {
+  pto.barrier["PIPE_V"]
+  return
+}
+func.func @empty() {
+  return
+}
+func.func @delegated() {
+  return
+}
+}
+"""
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: ["--pto-arch", "a3"])
+
+    def run(_source, target, ptoas_flags):
+        Path(target).write_text("AICORE void flagged() {}")
+        return {"launcher": str(launcher), "reported_version": "0.80", "effective_flags": ptoas_flags}
+
+    monkeypatch.setattr(pto_backend, "_run_ptoas", run)
+    manifest = make_sync_ownership(
+        source, [(name, False) for name in ("flagged", "barrier", "empty", "delegated")], []
+    )
+    manifest["selected_routes"] = {name: "pypto" for name in ("flagged", "barrier", "empty")}
+    pto_backend._compile_pto_module(source, "mixed", str(tmp_path), sync_ownership=manifest)
+    receipt = json.loads((tmp_path / "ptoas/mixed.receipt.json").read_text())
+    rows = {row["function"]: row for row in receipt["domains"]}
+    assert rows["flagged"]["owner"] == "pypto"
+    assert rows["barrier"]["owner"] == rows["empty"]["owner"] == "unknown"
+    assert rows["delegated"]["owner"] == "ptoas"
+
+
+def test_compiler_receipt_rechecks_wheel_selection_and_native_identity(tmp_path, monkeypatch):
+    launcher = tmp_path / "launcher"
+    launcher.write_text("wrapper")
+    packages = [tmp_path / "one/ptoas", tmp_path / "two/ptoas"]
+    for package in packages:
+        library = package / "mlir/_mlir_libs/libPTOASCompiler.so"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"first native compiler")
+    selected = [packages[0]]
+    monkeypatch.setattr(_toolchain, "_console_interpreter", lambda _: launcher)
+    monkeypatch.setattr(_toolchain, "_run", lambda *_: repr({"ptoas": str(selected[0] / "__init__.py")}))
+    first = compiler_evidence(str(launcher), "0.80")
+    (packages[0] / "mlir/_mlir_libs/libPTOASCompiler.so").write_bytes(b"updated native compiler")
+    second = compiler_evidence(str(launcher), "0.80")
+    assert first["underlying_compiler"]["identity"] != second["underlying_compiler"]["identity"]
+    selected[0] = packages[1]
+    third = compiler_evidence(str(launcher), "0.80")
+    assert third["underlying_compiler"]["path"] != second["underlying_compiler"]["path"]
+
+
+@pytest.mark.parametrize(
+    ("backend", "strategy", "autosync"),
+    [
+        (BackendType.Ascend910, passes.AutoSyncStrategy.EVENT, False),
+        (BackendType.Ascend910, passes.AutoSyncStrategy.EVENT, True),
+        (BackendType.Ascend950, passes.AutoSyncStrategy.EVENT, False),
+        (BackendType.Ascend950, passes.AutoSyncStrategy.BUFID, False),
+    ],
+)
+def test_real_jit_object_hit_and_pto_replay(tmp_path, monkeypatch, backend, strategy, autosync):
+    binary = pto_backend._find_ptoas_binary()
+    if binary is None:
+        pytest.skip("PTOAS is not installed")
+    monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
+    monkeypatch.setenv("PYPTO_CODEGEN_MAX_WORKERS", "1")
+
+    @pl.jit
+    def kernel(x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            a = pl.load(x, [0, 0], [32, 32])
+            pl.store(pl.add(a, 1.0), [0, 0], out)
+        return out
+
+    config = RunConfig(backend_type=backend, dump_passes=False, codegen_only=True, cache_config=CacheConfig())
+    before = cache_stats()
+    with passes.PassContext(
+        [], sync_strategy=strategy, enable_pypto_autosync=autosync, autosync_disjoint_gm=autosync
+    ):
+        built = kernel.compile(config=config)
+        hit = kernel.compile(config=config)
+    after = cache_stats()
+    assert hit is built
+    assert after.generation_builds - before.generation_builds == 1
+    assert after.object_hits - before.object_hits == 1
+    pto_files = list((Path(built.output_dir) / "ptoas").glob("*.pto"))
+    assert pto_files
+    for pto in pto_files:
+        receipt = json.loads(pto.with_suffix(".receipt.json").read_text())
+        assert receipt["requested_strategy"] == strategy.name.lower()
+        fresh = pto.with_suffix(".cpp").read_text()
+        replayed = tmp_path / f"{pto.stem}.cpp"
+        pto_rebuild._run_ptoas(binary, pto, replayed)
+        replay = json.loads(pto.with_suffix(".replay.json").read_text())
+        assert replay["effective_flags"] == receipt["effective_flags"]
+        assert replayed.read_text() == fresh
 
 
 @pytest.mark.parametrize(

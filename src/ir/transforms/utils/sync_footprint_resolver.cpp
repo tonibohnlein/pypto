@@ -37,6 +37,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -69,6 +70,31 @@ bool PeriodicIntervalsMayOverlap(int64_t a, int64_t a_width, int64_t b, int64_t 
   return delta < a_width || __int128(delta) + b_width > period;
 }
 
+// For a blocked destination the common coordinate system of two stores is
+// (physical channel block, byte within that block). Keeping both axes avoids
+// treating the pitch gap between two written runs as a write.
+std::optional<GmTransferFootprint> BlockedGmFootprint(const BlockedStoreDescriptor& store,
+                                                      const ExprPtr& descriptor, const Stmt* cut,
+                                                      const SyncControlRangeProver& prover) {
+  const auto channel = prover.LookupAtCut(cut, store.gm.channel_start);
+  const auto batch = As<ConstInt>(store.offsets[0]);
+  if (!batch || !channel || channel->lo < 0 || channel->hi < channel->lo ||
+      channel->hi > store.shape[1] - store.gm.run_count)
+    return std::nullopt;
+  const __int128 base = __int128(batch->value_) * store.shape[1];
+  const __int128 end = base + channel->hi + store.gm.run_count;
+  if (base < 0 || end > std::numeric_limits<int64_t>::max()) return std::nullopt;
+  const auto first = static_cast<int64_t>(base + channel->lo);
+  // Symbolic starts use a dense may-range; a proven fixed start has no uncertainty.
+  const auto fixed = channel->lo == channel->hi;
+  const GmTransferFootprint::Axis blocks{first, static_cast<int64_t>(end), store.gm.run_count, fixed ? 0 : 1,
+                                         fixed ? first : 0};
+  const auto offset = store.gm.within_block_start_bytes;
+  const auto width = store.gm.run_width_bytes;
+  const GmTransferFootprint::Axis bytes{offset, offset + width, width, 0, offset};
+  return GmTransferFootprint{descriptor, blocks, bytes, std::nullopt};
+}
+
 std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, size_t arg_idx,
                                                           const SyncResolvedView* view, const Stmt* cut,
                                                           const SyncControlRangeProver& prover,
@@ -81,6 +107,11 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
   const auto tensor = As<TensorType>(view->gm_descriptor->GetType());
   const auto buffer = As<BufferType>(call->args_[load ? 3 : 0]->GetType());
   const auto extents = As<MakeTuple>(call->args_[2]);
+  if (!load && tensor && tensor->shape_.size() == 5 && full_static_local) {
+    const auto store = DescribeBlockedStore(buffer, tensor, As<MakeTuple>(call->args_[1]), extents);
+    if (!store) return std::nullopt;
+    return BlockedGmFootprint(*store, view->gm_descriptor, cut, prover);
+  }
   const bool acc_store = full_static_local && backend::IsA2A3FullRowAccStore(call);
   const bool dense_vec = backend::IsAlignedDenseVecBufferGeometry(buffer) &&
                          (buffer->shape_ == buffer->valid_shape_ ||

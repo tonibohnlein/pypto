@@ -421,14 +421,9 @@ void CollectCompactRegionAccesses(const EventfulSyncChild& child, std::vector<Re
         }
         continue;
       }
-      CHECK(a.physical_interval && s.address >= 0 && s.slot_count == 1 && a.physical_interval->first >= 0 &&
-            a.physical_interval->second >= a.physical_interval->first &&
-            a.physical_interval->second <= std::numeric_limits<int64_t>::max() - s.address)
-          << "Compact access has no fixed physical interval for composed partition";
-      out.push_back({owner, s.space,
-                     backend::BufferSyncByteWindow{s.address + a.physical_interval->first,
-                                                   s.address + a.physical_interval->second},
-                     a.write, RegionBoundaryQuality::Exact});
+      for (const auto& window : ProjectCompactAccessWindows(s, a, seg, kMaxComposedPartitionCuts / 2)) {
+        out.push_back({owner, s.space, window, a.write, RegionBoundaryQuality::Exact});
+      }
     }
   }
 }
@@ -489,6 +484,7 @@ std::shared_ptr<const RegionBytePartition> BuildRegionBytePartition(
   partition->owner = owner;
 
   std::map<MemorySpace, std::set<int64_t>> cuts;
+  std::map<MemorySpace, std::map<int64_t, int64_t>> coverage;
   std::set<std::pair<const void*, size_t>> ddr_domains;
   for (const auto& acc : accesses) {
     if (acc.space == MemorySpace::DDR) {
@@ -501,11 +497,18 @@ std::shared_ptr<const RegionBytePartition> BuildRegionBytePartition(
     auto& pts = cuts[acc.space];
     pts.insert(acc.bytes->begin);
     pts.insert(acc.bytes->end);
+    ++coverage[acc.space][acc.bytes->begin];
+    --coverage[acc.space][acc.bytes->end];
     CHECK(pts.size() <= kMaxComposedPartitionCuts) << "Composed region byte partition exceeds cut budget";
   }
 
   for (const auto& [space, pts] : cuts) {
+    int64_t active = 0;
     for (auto it = pts.begin(); it != pts.end() && std::next(it) != pts.end(); ++it) {
+      active += coverage.at(space).at(*it);
+      // Cuts alone also describe holes between participants. Such holes have
+      // no effects and can span slot boundaries, so they are not cells.
+      if (!active) continue;
       partition->cells.push_back(
           {owner, space, backend::BufferSyncByteWindow{*it, *std::next(it)}, true,
            RegionBoundaryQuality::Exact});
@@ -568,6 +571,29 @@ std::shared_ptr<const ComposedSyncRegion> MakeCompactSyncRegion(
   CHECK(ddr_conflict_free || !compact_has_ddr || PartitionHasDdrCell(*partition))
       << "Composed compact region accesses GM/DDR without a DDR cell in its shared partition";
 
+  // A cell covered by another participant can straddle unused slots of this
+  // child. Refuse to decode such a cell only if this child can actually touch
+  // it; the shared projection proves the absence without unfolding visits.
+  std::vector<RegionByteAccess> compact_accesses;
+  CollectCompactRegionAccesses(*child, compact_accesses, /*include_ddr=*/false);
+  std::map<MemorySpace, std::vector<backend::BufferSyncByteWindow>> coverage;
+  for (const auto& access : compact_accesses) {
+    if (access.bytes && access.bytes->begin < access.bytes->end) coverage[access.space].push_back(*access.bytes);
+  }
+  for (auto& entry : coverage) {
+    auto& windows = entry.second;
+    std::sort(windows.begin(), windows.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+    size_t merged = 0;
+    for (const auto& window : windows) {
+      if (merged && window.begin <= windows[merged - 1].end) {
+        windows[merged - 1].end = std::max(windows[merged - 1].end, window.end);
+      } else {
+        windows[merged++] = window;
+      }
+    }
+    windows.resize(merged);
+  }
+
   for (size_t c = 0; c < partition->cells.size(); ++c) {
     const auto& cell = partition->cells[c];
     if (cell.space == MemorySpace::DDR) {
@@ -594,6 +620,13 @@ std::shared_ptr<const ComposedSyncRegion> MakeCompactSyncRegion(
       }
       continue;
     }
+
+    const auto found = coverage.find(cell.space);
+    if (found == coverage.end() || !cell.bytes) continue;
+    const auto& windows = found->second;
+    const auto candidate = std::lower_bound(windows.begin(), windows.end(), cell.bytes->begin,
+                                            [](const auto& window, int64_t begin) { return window.end <= begin; });
+    if (candidate == windows.end() || candidate->begin >= cell.bytes->end) continue;
 
     const auto facts = QueryExactRegionBytes(
         *child, {owner.get(), cell.space, cell.bytes, true}, {PipeType::ALL, 0});

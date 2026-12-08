@@ -170,6 +170,10 @@
       "category": "tool_resolution",
       "reason": "Selects build identifiers or the legacy content inventory; policies use distinct persistent identities."
     },
+    "PYPTO_PTOAS_NATIVE_BUILD_ID": {
+      "category": "nonsemantic",
+      "reason": "Optional deployment-supplied compiler identity recorded for diagnostics; does not affect cache identity."
+    },
     "PYPTO_CACHE_READONLY": {
       "category": "nonsemantic",
       "reason": "Persistent storage write policy, captured per request."

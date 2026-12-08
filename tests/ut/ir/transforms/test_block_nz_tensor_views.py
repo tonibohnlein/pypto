@@ -2514,7 +2514,8 @@ def test_codegen_rejects_a_store_split_into_partial_parent_rows_after_blocking()
     smaller source, but the NZ parent still has all 64 rows. Only the final
     emission check can catch this new unsupported destination stride.
     """
-    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+    # This mutation targets Tile IR after NZ blocking. Buffer has its own transfer verifier.
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_acc_nz_store_program())
 
     class SplitStoreRows(ir.IRMutator):
@@ -3298,7 +3299,8 @@ def test_codegen_rejects_out_of_bounds_dynamic_column_after_blocking():
             stored = pl.tile.store(acc, [0, column], out)
             return stored
 
-    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+    # This mutation targets Tile IR after NZ blocking. Buffer has its own transfer verifier.
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
 
     class ShiftColumn(ir.IRMutator):
@@ -3770,6 +3772,71 @@ def test_rejects_a_dynamic_leading_extent_when_folding(dynamic_axis):
 
     with pytest.raises(ValueError, match=f"axis {dynamic_axis} is dynamic"):
         passes.block_nz_tensor_views()(Before)
+
+
+@pytest.mark.parametrize(("rows", "cols"), [(32, 64), (96, 528)])
+@pytest.mark.parametrize("layout", [pl.ND, pl.NZ], ids=["nd", "nz"])
+@pytest.mark.usefixtures("ascend_backend")
+def test_autosync_preserves_placed_fixpipe_grid(rows, cols, layout, tmp_path):
+    source = _wide_acc_nz_program(rows=rows, cols=cols, layout=layout)
+    expected_widths = [64] if cols == 64 else [256, 256, 16]
+    snapshots = []
+    for autosync in (False, True):
+        with passes.PassContext(
+            [],
+            memory_planner=passes.MemoryPlanner.PYPTO,
+            enable_buffer_ir=True,
+            enable_pypto_autosync=autosync,
+            autosync_policy="conservative_prefix",
+        ):
+            placed = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(source)
+        function = placed.get_function("main")
+        buffer = function.attrs["buffer_ir_selected"]
+        assert buffer, function.attrs
+        if autosync:
+            assert function.attrs["pypto_autosync"] == buffer
+        writes = []
+        for stmt in _walk(function.body):
+            expr = stmt.value if isinstance(stmt, ir.AssignStmt) else getattr(stmt, "expr", None)
+            if (
+                not isinstance(expr, ir.Call)
+                or expr.op.name != ir.get_op("buffer.store" if buffer else "tile.store").name
+            ):
+                continue
+            offsets = _values(_elements(expr.args[1]))
+            sizes = _values(_elements(expr.args[2 if buffer else 3]))
+            acc_shape = list(expr.args[0].type.shape) if buffer else _shape_values(expr.args[0])
+            assert acc_shape[0] == rows
+            writes.append((offsets, sizes, acc_shape))
+        assert [shape[1] for _, _, shape in writes] == expected_widths
+        covered = bytearray(rows * cols)
+        for offsets, sizes, (m, n) in writes:
+            if layout == pl.ND:
+                r, c = offsets
+                assert sizes == [m, n]
+                starts = [(r + i) * cols + c for i in range(m)]
+                length = n
+            else:
+                assert offsets[0] == offsets[2] == offsets[3] == offsets[4] == 0
+                assert sizes == [1, n // 8, m // 16, 16, 8]
+                starts = [(offsets[1] + j) * rows * 8 for j in range(n // 8)]
+                length = m * 8
+            for begin in starts:
+                assert len(covered[begin : begin + length]) == length
+                assert not any(covered[begin : begin + length])
+                covered[begin : begin + length] = bytes([1]) * length
+        assert all(covered)
+        snapshots.append(writes)
+    assert snapshots[0] == snapshots[1]
+    if find_ptoas_binary() is not None:
+        pto, cpp = tmp_path / "grid.pto", tmp_path / "grid.cpp"
+        pto.write_text(codegen.PTOCodegen().generate(placed, emit_tile_addr=True, emit_source_loc=False))
+        pto_backend._run_ptoas(
+            str(pto),
+            str(cpp),
+            ["--pto-level=level3", "--pto-arch=a2", f"--enable-insert-sync={str(not buffer).lower()}"],
+        )
+        assert "TSTORE(" in cpp.read_text()
 
 
 if __name__ == "__main__":

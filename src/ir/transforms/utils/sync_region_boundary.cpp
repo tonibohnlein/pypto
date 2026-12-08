@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -40,6 +41,56 @@
 #include "src/ir/transforms/utils/sync_transform_common.h"
 
 namespace pypto::ir::sync {
+
+std::vector<backend::BufferSyncByteWindow> ProjectCompactAccessWindows(
+    const SyncStorage& storage, const SyncAccess& access, const SyncSegment& segment, size_t max_windows) {
+  CHECK(segment.count >= 0) << "Compact segment has a negative visit count";
+  if (!segment.count) return {};
+  const int64_t stride = storage.slot_count == 1 ? storage.bytes : storage.slot_bytes;
+  CHECK(storage.HasPhysicalBoundary() && storage.address >= 0 && storage.slot_count > 0 && stride > 0 &&
+        __int128(stride) * storage.slot_count == storage.bytes && access.exact_footprint &&
+        access.physical_interval && access.physical_interval->first >= 0 &&
+        access.physical_interval->first <= access.physical_interval->second &&
+        access.physical_interval->second <= stride && access.slot_first >= 0 &&
+        access.slot_first < storage.slot_count)
+      << "Compact access has no qualified physical slot interval";
+  CHECK(__int128(storage.address) + storage.bytes <= std::numeric_limits<int64_t>::max())
+      << "Compact physical slot reservation exceeds the address range";
+
+  int64_t count = 1;
+  if (access.slot_step) {
+    CHECK(access.slot_coordinate_frame) << "Moving slot selector has no original visit frame";
+    bool found = false;
+    for (const auto& frame : segment.nested_frames) {
+      if (frame.loop == access.slot_coordinate_frame) {
+        count = frame.count;
+        found = true;
+        break;
+      }
+    }
+    if (!found && segment.original_loop == access.slot_coordinate_frame) {
+      count = segment.count;
+      found = true;
+    }
+    CHECK(found && count >= 0) << "Slot selector frame is outside the compact occurrence";
+  }
+  const int64_t modulus = storage.slot_count;
+  const auto residue = static_cast<int64_t>((__int128(access.slot_step) % modulus + modulus) % modulus);
+  const int64_t period = modulus / std::gcd(residue, modulus);
+  const int64_t visits = std::min(count, period);
+  CHECK(static_cast<uint64_t>(visits) <= max_windows)
+      << "Regional common byte partition exceeds slot window budget";
+  std::vector<backend::BufferSyncByteWindow> windows;
+  windows.reserve(static_cast<size_t>(visits));
+  for (int64_t visit = 0; visit < visits; ++visit) {
+    const auto slot = static_cast<int64_t>((__int128(access.slot_first) + __int128(visit) * residue) % modulus);
+    const auto base = __int128(storage.address) + __int128(slot) * stride;
+    windows.push_back({static_cast<int64_t>(base + access.physical_interval->first),
+                       static_cast<int64_t>(base + access.physical_interval->second)});
+  }
+  return windows;
+}
+
 namespace {
 struct BytePort {
   RegionByteFact fact;
@@ -409,6 +460,21 @@ bool HasStaticByteBasis(const SyncStorage& storage) {
          !storage.row_extent_parameter && !storage.invocation_translation;
 }
 
+// A canonical Vec-byte domain may span other allocations even when all of
+// its actual accesses are elsewhere. Only a qualified, invariant interval
+// can prove that a particular access misses the requested physical window.
+bool MayTouchPlacedWindow(const SyncStorage& storage, const SyncAccess& access, const ByteWindow& window) {
+  if (storage.slot_count != 1 || storage.address < 0 || storage.bytes <= 0 || !access.exact_footprint ||
+      !access.physical_interval || access.slot_first != 0 || access.slot_step != 0 ||
+      access.physical_interval->first < 0 || access.physical_interval->second < access.physical_interval->first ||
+      access.physical_interval->second > storage.bytes) {
+    return true;
+  }
+  const auto begin = __int128(storage.address) + access.physical_interval->first;
+  const auto end = __int128(storage.address) + access.physical_interval->second;
+  return begin < window.end && window.begin < end;
+}
+
 std::optional<BytePosition> DecodePlacedByte(const SyncStorage& location, size_t index, int64_t byte) {
   const auto offset = byte - location.address;
   const auto stride = location.slot_count == 1 ? location.bytes : location.slot_bytes;
@@ -446,7 +512,7 @@ bool HasUniformInterval(const CompactSyncState& state, const SyncStorage& storag
                         const BytePosition& last) {
   if (first.slot != last.slot) return false;
   if (first.row == last.row && first.column == last.column) return true;
-  if (first.slot || storage.slot_count != 1 || state.input.region_tree) return false;
+  if (state.input.region_tree) return false;
   auto row_begin = first.row, row_end = last.row + 1;
   auto column_begin = first.column, column_end = last.column + 1;
   if (!storage.byte_coordinates && storage.layout->blayout_ == TileLayout::col_major) {
@@ -478,7 +544,8 @@ bool HasUniformInterval(const CompactSyncState& state, const SyncStorage& storag
   return true;
 }
 
-std::optional<StorageBoundary> InvariantPoint(const SyncSegment& segment, const BytePosition& point) {
+std::optional<StorageBoundary> InvariantPoint(const SyncSegment& segment, const SyncStorage& storage,
+                                              const BytePosition& point) {
   StorageBoundary boundary;
   for (size_t i = 0; i < segment.sites.size(); ++i) {
     const auto& site = segment.sites[i];
@@ -488,6 +555,11 @@ std::optional<StorageBoundary> InvariantPoint(const SyncSegment& segment, const 
       if (access.external || access.row_step || access.column_step || access.after_first) {
         return std::nullopt;
       }
+      // A fixed selector still belongs to one physical slot, even when the
+      // allocation contains several. Never attribute its effects to siblings.
+      if (access.slot_step || access.slot_first < 0 || access.slot_first >= storage.slot_count)
+        return std::nullopt;
+      if (access.slot_first != point.slot) continue;
       if (point.row >= access.row && point.column >= access.column && point.row - access.row < access.rows &&
           point.column - access.column < access.columns) {
         write |= access.write;
@@ -519,8 +591,7 @@ std::optional<PointBoundary> OriginalPoint(const CompactSyncState& state, const 
         rebase(local.last_readers[pipe]);
       }
     } else {
-      if (point.slot || state.input.storage[point.storage].slot_count != 1) return std::nullopt;
-      const auto selected = InvariantPoint(state.input.segments[r], point);
+      const auto selected = InvariantPoint(state.input.segments[r], state.input.storage[point.storage], point);
       if (!selected) return std::nullopt;
       const auto lift = [&](const auto& site, int64_t visit) -> std::optional<Occurrence> {
         return site ? std::make_optional(Occurrence{r, visit, *site}) : std::nullopt;
@@ -751,6 +822,23 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
       state.input.unavailable_storage_spaces.count(incoming.space)) {
     return {};
   }
+  // The storage importer can represent disjoint ordinary Vec handles by one
+  // byte domain whose hull covers an independent rotating allocation. Build
+  // a per-domain possible-access index in one traversal; a missing interval
+  // remains possible and therefore cannot discharge an alias ambiguity.
+  std::vector<bool> may_access(state.input.storage.size(), false);
+  for (const auto& segment : state.input.segments) {
+    if (!segment.count) continue;
+    for (const auto& site : segment.sites) {
+      for (const auto& access : site.accesses) {
+        const auto& storage = state.input.storage.at(access.storage);
+        if (storage.space == incoming.space && !may_access[access.storage] &&
+            MayTouchPlacedWindow(storage, access, *incoming.bytes)) {
+          may_access[access.storage] = true;
+        }
+      }
+    }
+  }
   std::optional<size_t> storage_index;
   for (size_t i = 0; i < state.input.storage.size(); ++i) {
     const auto& storage = state.input.storage[i];
@@ -759,6 +847,7 @@ RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const R
     if (!HasStaticByteBasis(storage)) return {};
     const auto end = __int128(storage.address) + storage.bytes;
     if (incoming.bytes->end <= storage.address || end <= address) continue;
+    if (!may_access[i]) continue;
     // Different overlapping descriptions have no shared cell clock.
     if (storage_index || address < storage.address || incoming.bytes->end > end) return {};
     storage_index = i;
