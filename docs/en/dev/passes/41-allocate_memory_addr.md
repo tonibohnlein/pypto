@@ -172,6 +172,54 @@ operand-role rule it also includes the forward witness when available. Local
 asynchronous completion is reported separately from GM dependence and indexed
 order.
 
+`directional_proofs` qualifies the bytes of the outgoing access and incoming
+write independently. It partitions constant root-relative spans at access
+boundaries. A later access can cover an earlier one only on an execution that
+reaches it, for bytes it touches, and with evidence of completion. The incoming
+proof checks the first access to the candidate bytes on each modeled path,
+including paths that bypass the proposed writer. A later partial or unclassified
+use can leave the incoming proof intact while blocking a later handoff from
+that root. A scalar lane write defines its lane and inherits the other lanes
+from its input.
+
+Directional qualification supports up to 16 enclosing branches and loops combined. At greater nesting depths it reports `control_depth_limit` and uses the existing placement rules.
+
+The bounded analysis models Boolean input guards and constant induction values.
+An unconditional forward handoff in a counted loop can be conditional on
+entering the body. A backedge requires two feasible consecutive iterations.
+Unknown control flow, unsupported access effects and analysis limits produce
+explicit unresolved facts. A matching all-pipe barrier can prove completion on
+paths that reach it. SSA flow through an index, predicate or yielded value and
+same-window GM RAW appear as separate evidence. The diagnostic derives these
+facts from Tile IR before placement.
+
+On the A2/A3 Tile path, the directional proof can add one ordinary
+whole-buffer preference from an exact terminal MTE3 store to the first V write
+of a dense tile filled with a literal or a dense FP32 scalar multiply. Both
+spans must cover their allocations.
+The source root must have classified exact accesses with known issue pipes.
+Successful first-write coverage allows later partial uses of the destination.
+A multiply's input values must be defined before the store, with the tile
+storage unmodified until the multiply. Distinct GM parameters do not establish
+this independence.
+An all-pipe barrier that completes the store on the candidate path, unmodeled
+manual synchronization, declared or external roots, and hard separations
+exclude the additional preference. Functions with a potentially repeating loop
+retain their previous placement policy because relocating one allocation can
+also change loop-carried reuse with other allocations. Directional loop
+witnesses remain available in the diagnostic. Existing store-to-load
+preferences retain their GM alias checks.
+
+The same rule emits a paired byte-window preference for an ordinary store
+from a static, block-aligned contiguous Vec slice. The incoming write still
+covers its allocation. The two half-open windows are relative to their own
+allocation bases. At equal bases an old slice at `[64,96)` and a new write at
+`[0,32)` incur zero cost. Moving the new base by 64 bytes makes the physical
+windows overlap. Alternatives for an allocation pair charge a single unit
+if any overlap. Duplicate views cannot multiply that cost. An existing
+whole-buffer preference already covers that pair. Pitched rows, runtime
+offsets and unsupported ownership remain unresolved.
+
 Ordering comes from a chain-cover reachability index rather than per-statement
 transitive predecessor sets. Each abstract resource is one completion-ordered
 issue chain, so adding that chain order to the statement dependency edges makes
@@ -198,8 +246,11 @@ per-allocation completion frontiers are pairwise over one entry per
 takes `O(B^3)` worst-case time and `O(B^2)` space: each buffer can try `O(B)`
 offsets, and the first-fit hard-range or same-base-or-disjoint feasibility
 checks can scan `O(B)` neighbors per offset. The soft-cost boundary sweep
-does not eliminate these feasibility scans. This is a conservative algorithmic
-bound, not a measured compile-time multiplier. If every constructive order
+does not eliminate these feasibility scans. With `W` paired windows in an
+unrestricted solver input, each constructive order spends up to
+`O(W (B + log(B + W)))` additional time and `O(W)` space on window boundaries
+and their candidates. The production recognizer bounds alternatives per
+allocation pair. If every constructive order
 fails, a feasibility-only exact fallback explores aligned placements up to a
 fixed 100,000-candidate work budget. This is a documented exception to the
 general pass-complexity policy for the opt-in `DSA_RP` planner; it is
@@ -208,7 +259,11 @@ otherwise exponential fallback explicitly. The explicit legacy `PYPTO`
 planner retains its sequential allocation path.
 
 Canonical greedy tries offset zero, reserved-range ends, and aligned tops of
-already placed hard or soft neighbors. For each buffer it chooses the candidate
+already placed hard or whole-buffer soft neighbors. For a given placed neighbor,
+each paired window defines an interval of candidate bases that incur its cost.
+The solver adds alignment-adjusted starts and ends of the union of those intervals
+for each preference. The boundary sweep and the final objective use the same
+half-open intersection rule. For each buffer the solver chooses the candidate
 with the lowest incremental penalty, then the lowest address. It evaluates
 several deterministic orders and retains a feasible penalty-blind first-fit
 placement as an incumbent. Every selected placement is checked by an

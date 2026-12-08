@@ -35,10 +35,11 @@ namespace dsa {
  * compatible buffers occupy overlapping byte ranges.
  *
  * For R configured orders, the constructive search runs in
- * O(R * n^3) in the worst case: each buffer considers O(n) canonical boundary
- * offsets, and first-fit hard-range checks and same-base-or-disjoint checks
- * can each scan O(n) neighbors per candidate. Soft-overlap scoring uses a
- * boundary sweep, but does not remove those feasibility scans. The
+ * O(R * (n^3 + W * (n + log(n + W)))) in the worst case for W paired windows:
+ * each buffer considers O(n) ordinary boundary offsets and a constant number
+ * per incident window. First-fit hard-range and same-base-or-disjoint checks
+ * can scan O(n) neighbors per candidate. Soft-overlap scoring uses a boundary
+ * sweep, but does not remove those feasibility scans. The
  * input hard/soft relation graph can itself contain O(n^2) edges. This is a
  * storage-allocation algorithm over tens to low hundreds of buffers, not a
  * nested traversal over PyPTO IR. If every constructive order fails, a
@@ -95,10 +96,19 @@ struct SameBaseOrDisjoint {
   BufferId second = 0;
 };
 
+/// One pair of half-open byte ranges in the two allocation coordinate systems.
+struct PairedReuseWindow {
+  AddressRange first;
+  AddressRange second;
+};
+
 struct ReusePenalty {
   BufferId first = 0;
   BufferId second = 0;
   uint64_t weight = 0;
+  /// Empty uses both whole allocations. Otherwise this record charges its
+  /// weight once if any of the paired windows overlaps after translation.
+  std::vector<PairedReuseWindow> windows{};
 };
 
 struct DsaProblem {
@@ -163,8 +173,9 @@ struct CanonicalGreedyOptions {
 /**
  * @brief Deterministic canonical greedy solver for the PyPTO DSA-RP model.
  *
- * For each buffer, the solver tests offset zero, every reserved-range end, and
- * the aligned tops of placed hard or soft neighbors. It rejects candidates
+ * For each buffer, the solver tests offset zero, every reserved-range end, the
+ * aligned tops of placed hard or whole-buffer soft neighbors, and the aligned
+ * endpoints of translated window-overlap domains. It rejects candidates
  * that violate hard constraints or capacity, then chooses the minimum
  * incremental reuse cost and lowest offset. It evaluates size-, birth-, and
  * incident-weight orders plus deterministic seeded restarts.

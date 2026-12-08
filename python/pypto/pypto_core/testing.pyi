@@ -41,7 +41,11 @@ def validate_op_type_registration(
 def validate_buffer_call(call: Call) -> None:
     """Validate a stored Buffer call without changing its arguments or result type."""
 
-class DsaReusePenaltyEdge(TypedDict):
+class _DsaWindowPenalty(TypedDict, total=False):
+    # (first_begin, first_end, second_begin, second_end), in bytes.
+    windows: list[tuple[int, int, int, int]]
+
+class DsaReusePenaltyEdge(_DsaWindowPenalty):
     """One internal pre-solver DSA-RP recognizer result."""
 
     first_interval: int
@@ -154,6 +158,14 @@ class DsaHandoffWitness(TypedDict):
     completion: str
     gm_base: str
     explicit_store_rule: str
+    execution_path: str
+    first_definition: str
+    last_access: str
+    directional_policy: str
+    old_byte_offset: int | None
+    old_byte_size: int | None
+    new_byte_offset: int | None
+    new_byte_size: int | None
 
 class DsaDirectionExplanation(TypedDict):
     old_interval: int
@@ -169,13 +181,16 @@ class DsaPairExplanation(TypedDict):
     visited_by_enumerator: bool
     enumeration_reason: str
     pair_gate: str
-    edge_origin: Literal["none", "legacy", "explicit_nd_store", "operand_roles"]
+    edge_origin: Literal[
+        "none", "legacy", "explicit_nd_store", "operand_roles", "directional_whole", "directional_windows"
+    ]
     separations: list[str]
     production_edges: list[DsaReusePenaltyEdge]
     accesses: list[DsaOperandAccess]
     legacy_directions: list[DsaDirectionExplanation]
     explicit_store_directions: list[DsaDirectionExplanation]
     operand_role_direction: DsaDirectionExplanation | None
+    directional_proofs: list[DsaDirectionExplanation]
     gm_dependencies: list[DsaHandoffWitness]
 
 def explain_dsa_reuse_penalties(
@@ -187,6 +202,8 @@ def explain_dsa_reuse_penalties(
     the original frontier decisions. ``explicit_store_directions`` includes the added store
     evidence and each witness's eligibility under the explicit store rule.
     The operand-role direction shows the forward handoff from proved Tile operand roles.
+    The directional proofs describe scope, first definition and terminal ownership
+    of exact byte segments, including reverse loop handoffs when feasible.
     ``edge_origin`` identifies which rule emitted the requested pair's edge.
     Footprints are relative to the corresponding allocation base. Indexed
     ordering and a GM value dependency do not establish async completion.

@@ -16,10 +16,13 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pypto/ir/function.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 
 namespace pypto {
 namespace backend {
@@ -38,6 +41,8 @@ struct RecognizedReusePenalty {
   size_t first_interval;
   size_t second_interval;
   uint64_t cost;
+  /// Alternatives in first/second interval order. Empty denotes whole roots.
+  std::vector<dsa::PairedReuseWindow> windows{};
 };
 
 /**
@@ -60,7 +65,7 @@ enum class ReuseEnumeration : uint8_t {
  * the maximal accesses of the earlier allocation and the complete minimal
  * initial-write frontier of the later one, then promotes a pair when some
  * maximal access and some first write use two different abstract resources.
- * A pair is eligible only when both allocations have a complete, classified,
+ * The original rule accepts pairs when both allocations have a complete, classified,
  * full-allocation access set and a verified initial write. Same-resource,
  * partial-view, structurally ambiguous, and uncertain handoffs remain
  * unpenalized, as do correctness and pipeline-intent separations.
@@ -75,7 +80,11 @@ enum class ReuseEnumeration : uint8_t {
  * forward handoff to an exact ordinary Vec load when their GM storage is not
  * known to be shared. A2/A3 also admits exact forward Vec/DMA handoffs
  * exposed by the operand roles of unary column broadcast and fixed-mask row
- * gather. These additional rules retain previously recognized relations.
+ * gather. In functions without potentially repeating loops or unmodeled sync,
+ * a terminal MTE3 store of a whole Vec allocation or an exact contiguous slice
+ * can price reuse with a whole literal fill or an independent dense FP32 scalar
+ * multiply. A slice preference applies only where the translated bytes overlap.
+ * These rules retain previously recognized relations.
  */
 [[nodiscard]] std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
@@ -85,8 +94,8 @@ enum class ReuseEnumeration : uint8_t {
 /// Byte offsets are relative to the allocation base. An upper bound is not a
 /// proof that every byte in that range is accessed.
 struct ReuseOperandAccess {
-  ReuseOperandAccess(size_t interval, size_t statement, const Span& span)
-      : interval(interval), statement(statement), span(span) {}
+  ReuseOperandAccess(size_t interval, size_t statement, Span span)
+      : interval(interval), statement(statement), span(std::move(span)) {}
 
   size_t interval;
   size_t statement;
@@ -128,6 +137,14 @@ struct ReuseHandoffWitness {
   std::string completion;
   std::string gm_base;
   std::string explicit_store_rule;
+  std::string execution_path = "not_evaluated";
+  std::string first_definition = "not_evaluated";
+  std::string last_access = "not_evaluated";
+  std::string directional_policy = "not_evaluated";
+  std::optional<uint64_t> old_byte_offset;
+  std::optional<uint64_t> old_byte_size;
+  std::optional<uint64_t> new_byte_offset;
+  std::optional<uint64_t> new_byte_size;
 };
 
 struct ReuseDirectionExplanation {
@@ -152,6 +169,7 @@ struct ReusePairExplanation {
   std::vector<ReuseDirectionExplanation> legacy_directions;
   std::vector<ReuseDirectionExplanation> explicit_store_directions;
   std::optional<ReuseDirectionExplanation> operand_role_direction;
+  std::vector<ReuseDirectionExplanation> directional_proofs;
   /// Direct store-to-load SSA dependencies can be established on a partial
   /// window even when it has no whole-allocation frontier witness.
   std::vector<ReuseHandoffWitness> gm_dependencies;

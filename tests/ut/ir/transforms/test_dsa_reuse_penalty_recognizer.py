@@ -65,6 +65,7 @@ def _explain_function_pair(function, first, second):
     assert indexed["legacy_directions"] == reference["legacy_directions"]
     assert indexed["explicit_store_directions"] == reference["explicit_store_directions"]
     assert indexed["operand_role_direction"] == reference["operand_role_direction"]
+    assert indexed["directional_proofs"] == reference["directional_proofs"]
     assert indexed["edge_origin"] == reference["edge_origin"]
     return indexed, ids
 
@@ -1075,6 +1076,351 @@ def test_dsa_rp_explains_partial_store_reload(ascend_backend, enable_buffer_ir):
     assert reload["valid_shape"] == [None, 32]
     assert reload["footprint"] == "upper_bound"
     assert reload["first_write_coverage"] == "unknown"
+
+
+def _directional_witness(explanation, direction, old_op, new_op):
+    accesses = explanation["accesses"]
+    return next(
+        witness
+        for witness in explanation["directional_proofs"][direction]["witnesses"]
+        if (accesses[witness["old_access"]]["op"], accesses[witness["new_access"]]["op"]) == (old_op, new_op)
+    )
+
+
+def test_dsa_rp_separates_first_write_from_later_partial_use(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            first: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            second: pl.Out[pl.Tensor[[8, 6], pl.INT32]],
+        ) -> tuple[pl.Tensor[[8, 32], pl.FP32], pl.Tensor[[8, 6], pl.INT32]]:
+            prior = pl.tile.full([8, 32], dtype=pl.FP32, value=0.0)
+            stored = pl.store(prior, [0, 0], first)
+            following = pl.tile.full([8, 8], dtype=pl.INT32, value=0)
+            partial = pl.tile.set_validshape(following, 8, 6)
+            return stored, pl.store(partial, [0, 0], second)
+
+    function = next(
+        iter(
+            _run_default_dsa_rp_to_allocation(
+                Before, enable_buffer_ir=False, allocate=False
+            ).functions.values()
+        )
+    )
+    proof, ids = _explain_function_pair(function, "prior__ssa_v0", "following__ssa_v0")
+    witness = _directional_witness(proof, 0, "tile.store", "tile.full")
+    assert witness["reason"] == "candidate"
+    assert witness["first_definition"] == "proved_first_definition"
+    assert witness["last_access"] == "proved_last_access"
+    assert (witness["old_byte_offset"], witness["old_byte_size"]) == (0, 1024)
+    assert (witness["new_byte_offset"], witness["new_byte_size"]) == (0, 256)
+    assert proof["edge_origin"] == "directional_whole"
+    assert [
+        (edge["first_interval"], edge["second_interval"], edge["cost"]) for edge in proof["production_edges"]
+    ] == [(*ids, 1)]
+    placed = _tile_ranges(_run_default_dsa_rp_to_allocation(Before, enable_buffer_ir=False, allocate=True))
+    assert not _overlap(placed["prior__ssa_v0"], placed["following__ssa_v0"])
+
+
+@pytest.mark.parametrize("mode", ["independent", "reload", "mutation", "repeat"])
+def test_dsa_rp_exact_muls_requires_pre_store_inputs_and_acyclic_execution(ascend_backend, mode):
+    seed = "seed = pl.load(src, [0, 0], [8, 8], target_memory=pl.Mem.Vec)"
+    old = [
+        "prior = pl.tile.full([8, 8], dtype=pl.FP32, value=0.0)",
+        "stored = pl.store(prior, [0, 0], first)",
+    ]
+    body = [*old, seed.replace("load(src,", "load(stored,")] if mode == "reload" else [seed, *old]
+    if mode == "mutation":
+        body.extend(
+            [
+                "value = pl.tensor.read(stored, [0, 0])",
+                "pl.tile.write(seed, [0, 0], value)",
+            ]
+        )
+    body.extend(
+        [
+            "following = pl.tile.muls(seed, 2.0)",
+            "partial = pl.tile.set_validshape(following, 8, 6)",
+            "_final = pl.store(partial, [0, 0], second)",
+        ]
+    )
+    if mode == "repeat":
+        body = ["for i in pl.range(2):", *["    " + line for line in body]]
+    body_text = "\n".join("    " + line for line in body)
+    before = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    src: pl.Tensor[[8, 8], pl.FP32],
+    first: pl.Tensor[[8, 8], pl.FP32],
+    second: pl.Tensor[[8, 6], pl.FP32],
+):
+{body_text}
+""")
+    proof, _ = _explain_pair(ir.Program([before], "main", before.span), "prior", "following")
+    witness = _directional_witness(proof, 0, "tile.store", "tile.muls")
+    assert witness["reason"] == "candidate"
+    assert (witness["old_byte_size"], witness["new_byte_size"]) == (256, 256)
+    assert (proof["edge_origin"] == "directional_whole") == (mode == "independent")
+
+
+@pytest.mark.parametrize(
+    ("bounds", "execution"),
+    [
+        ("3, 3", "zero_trip"),
+        ("n, n", "zero_trip"),
+        ("3, 4", "single_trip"),
+        ("3, 5", "proved_next_iteration"),
+    ],
+)
+def test_dsa_rp_proves_reverse_loop_execution(ascend_backend, bounds, execution):
+    text = f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    scratch: pl.Tensor[[8, 32], pl.FP32],
+    output: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+    n: pl.Scalar[pl.INDEX],
+):
+    for i in pl.range({bounds}):
+        first = pl.tile.full([8, 32], dtype=pl.FP32, value=0.0)
+        second = pl.tile.full([8, 32], dtype=pl.FP32, value=1.0)
+        _stored = pl.store(second, [0, 0], scratch)
+    result = pl.tile.full([8, 32], dtype=pl.FP32, value=2.0)
+    return pl.store(result, [0, 0], output)
+"""
+    function = pl.parse(text)
+    program = ir.Program([function], "main", function.span)
+    proof, _ = _explain_pair(program, "first", "second")
+    witness = _directional_witness(proof, 1, "tile.store", "tile.full")
+    assert witness["execution_path"] == execution
+    assert (witness["reason"] == "candidate") == (execution == "proved_next_iteration")
+
+
+@pytest.mark.parametrize(
+    "mode", ["all", "optional", "unknown_guard", "unmodeled", "sync_set", "sync_wait", "overflow"]
+)
+def test_dsa_rp_proves_completion_only_when_fence_executes(ascend_backend, mode):
+    barrier = "    pl.system.barrier(pipe=pl.PipeType.ALL)"
+    fence = {
+        "all": barrier,
+        "optional": "    if predicate:\n    " + barrier,
+        "unknown_guard": "    if n > 0:\n    " + barrier,
+        "unmodeled": "    pl.system.fence()",
+        "sync_set": "    pl.system.sync_set(4, pipe=pl.PipeType.MTE3, ffts_mode=2)",
+        "sync_wait": "    pl.system.sync_wait(4, pipe=pl.PipeType.MTE3)",
+        "overflow": "\n".join([barrier] * 33),
+    }[mode]
+    text = f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    scratch: pl.Tensor[[8, 32], pl.FP32],
+    dst: pl.Tensor[[8, 6], pl.INT32],
+    predicate: pl.Scalar[pl.BOOL],
+    n: pl.Scalar[pl.INDEX],
+):
+    prior = pl.tile.full([8, 32], dtype=pl.FP32, value=0.0)
+    _stored = pl.store(prior, [0, 0], scratch)
+{fence}
+    following = pl.tile.full([8, 8], dtype=pl.INT32, value=0)
+    partial = pl.tile.set_validshape(following, 8, 6)
+    _followed = pl.store(partial, [0, 0], dst)
+"""
+    function = pl.parse(text)
+    proof, _ = _explain_pair(ir.Program([function], "main", function.span), "prior", "following")
+    witness = _directional_witness(proof, 0, "tile.store", "tile.full")
+    assert witness["completion"] == ("proved_all_pipe_fence" if mode == "all" else "unknown_async_release")
+    assert witness["reason"] == ("ordered_completion" if mode == "all" else "candidate")
+    assert (proof["edge_origin"] == "directional_whole") == (mode == "optional")
+    if mode in {"unmodeled", "sync_set", "sync_wait"}:
+        assert witness["directional_policy"] == "unmodelled_sync"
+
+    if mode == "unknown_guard":
+        assert witness["directional_policy"] == "unresolved_fence"
+    if mode == "overflow":
+        assert witness["directional_policy"] == "fence_analysis_limit"
+
+
+@pytest.mark.parametrize("depth", [16, 17])
+def test_dsa_rp_directional_control_depth_limit(ascend_backend, depth):
+    # Repeating one boolean keeps the predicate space fixed while increasing lexical depth.
+    branches = "\n".join("    " * level + "if predicate:" for level in range(1, depth + 1))
+    body = "\n".join(
+        "    " * (depth + 1) + line
+        for line in (
+            "prior = pl.tile.full([8, 32], dtype=pl.FP32, value=0.0)",
+            "_stored = pl.store(prior, [0, 0], scratch)",
+            "following = pl.tile.full([8, 8], dtype=pl.INT32, value=0)",
+            "partial = pl.tile.set_validshape(following, 8, 6)",
+            "_followed = pl.store(partial, [0, 0], dst)",
+        )
+    )
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    scratch: pl.Tensor[[8, 32], pl.FP32], dst: pl.Tensor[[8, 6], pl.INT32], predicate: pl.Scalar[pl.BOOL],
+):
+{branches}
+{body}
+""")
+    proof, _ = _explain_pair(ir.Program([function], "main", function.span), "prior", "following")
+    if depth == 16:
+        assert proof["edge_origin"] == "directional_whole"
+    else:
+        assert proof["edge_origin"] == "none"
+        assert all(item["reason"] == "control_depth_limit" for item in proof["directional_proofs"])
+
+
+@pytest.mark.parametrize("guarded_writer", [False, True])
+def test_dsa_rp_first_definition_checks_path_without_old_access(ascend_backend, guarded_writer):
+    # Both following values share a root. On !predicate the root can be read
+    # before the proposed full writer or bypass that writer entirely.
+    writer = (
+        "    following: pl.Tile[[8, 32], pl.FP32, pl.MemRef(new, pl.const(0, pl.INDEX), 1024), pl.Mem.Vec]"
+        " = pl.tile.full([8, 32], dtype=pl.FP32, value=1.0)"
+    )
+    if guarded_writer:
+        writer = "    if predicate:\n    " + writer
+    before = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(scratch: pl.Tensor[[8, 32], pl.FP32], predicate: pl.Scalar[pl.BOOL]):
+    old: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
+    new: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
+    prior: pl.Tile[
+        [8, 32], pl.FP32, pl.MemRef(old, pl.const(0, pl.INDEX), 1024), pl.Mem.Vec
+    ] = pl.tile.full([8, 32], dtype=pl.FP32, value=0.0)
+    if predicate:
+        _old_store = pl.store(prior, [0, 0], scratch)
+    following_create: pl.Tile[
+        [8, 32], pl.FP32, pl.MemRef(new, pl.const(0, pl.INDEX), 1024), pl.Mem.Vec
+    ] = pl.tile.create([8, 32], pl.FP32, target_memory=pl.Mem.Vec)
+    if not predicate:
+        _premature_store = pl.store(following_create, [0, 0], scratch)
+{writer}
+""")
+    proof, _ = _explain_function_pair(before, "prior", "following_create")
+    witness = _directional_witness(proof, 0, "tile.store", "tile.full")
+    assert witness["execution_path"] == "proved_same_iteration"
+    assert witness["first_definition"] == (
+        "read_before_first_write" if guarded_writer else "prior_access_touches_bytes"
+    )
+    assert proof["directional_proofs"][0]["reason"] == "no_exact_handoff"
+
+
+@pytest.mark.parametrize("yield_lane", [False, True])
+def test_dsa_rp_distinguishes_yielded_index_from_iter_arg_initializer(ascend_backend, yield_lane):
+    yielded = "lane" if yield_lane else "initial"
+    before = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(src: pl.Tensor[[16, 8], pl.INT32], initial: pl.Scalar[pl.INT32]):
+    for i, (row,) in pl.range(3, 5, init_values=(initial,)):
+        first = pl.load(src, [row, 0], [4, 8], target_memory=pl.Mem.Vec)
+        second = pl.tile.full([4, 8], dtype=pl.INT32, value=1)
+        lane = pl.tile.read(second, [0, 3])
+        row_out = pl.yield_({yielded})
+""")
+    proof, _ = _explain_pair(ir.Program([before], "main", before.span), "first", "second")
+    witness = _directional_witness(proof, 1, "tile.read", "tile.load")
+    assert witness["execution_path"] == "proved_next_iteration"
+    assert (witness["old_byte_offset"], witness["old_byte_size"]) == (12, 4)
+    assert witness["value_dependency"] == ("proved_index_ssa" if yield_lane else "unknown_value_dependency")
+    assert witness["completion"] == "unknown_async_release"
+
+
+@pytest.mark.parametrize("early_exit", [False, True])
+def test_dsa_rp_does_not_assume_dynamic_control_feasibility(ascend_backend, early_exit):
+    body = (
+        """\
+        if i < limit:
+            break
+        _stored = pl.store(prior, [0, 0], dst)
+        following = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
+"""
+        if early_exit
+        else """\
+        if i < limit:
+            _stored = pl.store(prior, [0, 0], dst)
+        following = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
+"""
+    )
+    before = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Tensor[[4, 8], pl.FP32], limit: pl.Scalar[pl.INDEX]):
+    for i in pl.range(3, 5):
+        prior = pl.tile.full([4, 8], dtype=pl.FP32, value=0.0)
+{body}
+""")
+    proof, _ = _explain_pair(ir.Program([before], "main", before.span), "prior", "following")
+    witness = _directional_witness(proof, 0, "tile.store", "tile.full")
+    assert witness["execution_path"] == ("unknown_early_exit" if early_exit else "unknown_predicate")
+    assert proof["directional_proofs"][0]["reason"] == "no_exact_handoff"
+
+
+def test_dsa_rp_keeps_predicated_mad_initialization_unproved(ascend_backend):
+    before = pl.parse("""\
+@pl.function(type=pl.FunctionType.AIC)
+def main(
+    lhs: pl.Tile[[16, 16], pl.BF16, pl.Mem.Left],
+    rhs: pl.Tile[[16, 16], pl.BF16, pl.Mem.Right],
+    dst: pl.Tensor[[16, 16], pl.FP32],
+    k: pl.Scalar[pl.INDEX],
+):
+    prior = pl.tile.create([16, 16], pl.FP32, target_memory=pl.Mem.Acc)
+    updated = pl.tile.matmul_acc(prior, lhs, rhs, init_cond=(k == 3))
+    _stored = pl.store(updated, [0, 0], dst)
+    following = pl.matmul(lhs, rhs)
+    return pl.store(following, [0, 0], dst)
+""")
+    proof, _ = _explain_pair(ir.Program([before], "main", before.span), "prior", "following")
+    writes = [
+        access
+        for access in proof["accesses"]
+        if access["op"] == "tile.matmul_acc" and access["effect"] == "write"
+    ]
+    assert writes and all(access["first_write_coverage"] == "unknown" for access in writes)
+    assert proof["directional_proofs"][0]["reason"] == "no_exact_handoff"
+
+
+@pytest.mark.parametrize("row", [0, 2, None])
+def test_dsa_rp_places_with_root_relative_store_window(ascend_backend, row):
+    # The same old allocation can leave either a prefix or suffix available.
+    # Four rows of eight lanes retain the pitch of the 16-lane root, yielding
+    # four disjoint segments outside the current single-window proof.
+    first_shape = "[4, 8]" if row is None else "[1, 16]"
+    view = (
+        "pl.tile.set_validshape(prior, 4, 8)" if row is None else f"pl.tile.slice(prior, [1, 16], [{row}, 0])"
+    )
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    first: pl.Out[pl.Tensor[{first_shape}, pl.FP32]],
+    second: pl.Out[pl.Tensor[[1, 8], pl.FP32]],
+) -> tuple[pl.Tensor[{first_shape}, pl.FP32], pl.Tensor[[1, 8], pl.FP32]]:
+    prior = pl.tile.full([4, 16], dtype=pl.FP32, value=0.0)
+    view = {view}
+    stored = pl.store(view, [0, 0], first)
+    following = pl.tile.full([1, 8], dtype=pl.FP32, value=1.0)
+    return stored, pl.store(following, [0, 0], second)
+""")
+    program = ir.Program([function], "main", function.span)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    proof, ids = _explain_function_pair(
+        next(iter(before.functions.values())), "prior__ssa_v0", "following__ssa_v0"
+    )
+    if row is None:
+        assert proof["edge_origin"] == "none"
+        assert proof["production_edges"] == []
+        return
+    assert proof["edge_origin"] == "directional_windows"
+    (edge,) = proof["production_edges"]
+    assert (edge["first_interval"], edge["second_interval"], edge["cost"]) == (*ids, 1)
+    assert edge["windows"] == [(64 * row, 64 * (row + 1), 0, 32)]
+    placed = _tile_ranges(_run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True))
+    old = placed["prior__ssa_v0"]
+    following = placed["following__ssa_v0"]
+    assert _overlap(old, following)
+    assert not _overlap((old[0] + 64 * row, 64), following)
+    assert (old, following) == ((0, 256), (64 if row == 0 else 0, 32))
 
 
 def _assert_operand_role_handoff(handoff, ids, old_op, new_op, expected):
