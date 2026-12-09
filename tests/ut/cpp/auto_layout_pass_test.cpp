@@ -23,6 +23,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
@@ -41,8 +42,10 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/auto_layout/nz_register_producer.h"
 
 namespace ir = pypto::ir;
 namespace al = ir::auto_layout;
@@ -2252,6 +2255,230 @@ void TestNativeTileRecipeRoutes() {
   }
 }
 
+enum class SplitFifoIntervening {
+  IndependentScalarAndTile,
+  ReadFlatAlias,
+  ReadAlloc,
+  ControlFlowBoundary,
+  SyncEffectBoundary,
+};
+
+void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
+  using Memory = ir::MemorySpace;
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto* backend = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
+  const auto& spec = backend->RequireExtension<pypto::backend::AscendLayoutSpec>();
+  const auto index = [&](int64_t value) { return ir::MakeIndexConst(value, span); };
+  const auto tuple = [&](std::vector<ir::ExprPtr> elems) {
+    return std::make_shared<ir::MakeTuple>(std::move(elems), span);
+  };
+
+  const auto flat_type = std::make_shared<ir::TileType>(std::vector<int64_t>{1024}, DataType::BF16,
+                                                        std::nullopt, std::nullopt, Memory::Vec);
+  const auto alloc_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, 64}, DataType::BF16,
+                                                         std::nullopt, std::nullopt, Memory::Vec);
+  const auto slot_type = std::make_shared<ir::TileType>(std::vector<int64_t>{32, 64}, DataType::BF16,
+                                                        std::nullopt, std::nullopt, Memory::Mat);
+  const auto seed_type = std::make_shared<ir::TileType>(std::vector<int64_t>{64}, DataType::FP32,
+                                                        std::nullopt, std::nullopt, Memory::Vec);
+
+  const auto formal = std::make_shared<ir::Var>("dst", flat_type, span);
+  const auto vf_seed = std::make_shared<ir::Var>("vf_seed", seed_type, span);
+  const auto row = std::make_shared<ir::Var>("row", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+  const auto chunk =
+      std::make_shared<ir::Var>("chunk", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+  const auto mask_call = registry.Create("reg.full_mask", {}, {{"lanes", 64}}, span);
+  const auto mask = std::make_shared<ir::Var>("mask", mask_call->GetType(), span);
+  const auto reg_load = registry.Create("reg.load", {vf_seed, index(0)}, {{"lanes", 64}}, span);
+  const auto loaded = std::make_shared<ir::Var>("loaded", reg_load->GetType(), span);
+  const auto reg_cast =
+      registry.Create("reg.convert", {loaded},
+                      {{"dtype", DataType::BF16}, {"rounding", std::string("R")}, {"saturate", false}}, span);
+  const auto converted = std::make_shared<ir::Var>("converted", reg_cast->GetType(), span);
+  const auto offset = std::make_shared<ir::Add>(
+      std::make_shared<ir::Mul>(row, index(64), DataType::INDEX, span),
+      std::make_shared<ir::Mul>(chunk, index(64), DataType::INDEX, span), DataType::INDEX, span);
+  const auto reg_store = registry.Create("reg.store", {formal, offset, converted, mask}, span);
+  const auto stored = std::make_shared<ir::Var>("stored", reg_store->GetType(), span);
+  const auto inner_loop = std::make_shared<ir::ForStmt>(
+      chunk, index(0), index(1), index(1), std::vector<ir::IterArgPtr>{},
+      std::make_shared<ir::ControlFlowBody>(
+          std::make_shared<ir::SeqStmts>(
+              std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(stored, reg_store, span)}, span),
+          std::vector<ir::ExprPtr>{}, span),
+      std::vector<ir::VarPtr>{}, span, ir::ForKind::Sequential,
+      std::vector<std::pair<std::string, std::any>>{}, std::vector<std::string>{},
+      ir::HardwareLoopPolicy::Require);
+  const auto outer_loop = std::make_shared<ir::ForStmt>(
+      row, index(0), index(16), index(1), std::vector<ir::IterArgPtr>{},
+      std::make_shared<ir::ControlFlowBody>(
+          std::make_shared<ir::SeqStmts>(std::vector<ir::StmtPtr>{inner_loop}, span),
+          std::vector<ir::ExprPtr>{}, span),
+      std::vector<ir::VarPtr>{}, span, ir::ForKind::Sequential,
+      std::vector<std::pair<std::string, std::any>>{}, std::vector<std::string>{},
+      ir::HardwareLoopPolicy::Require);
+  const auto vf = std::make_shared<ir::Function>(
+      "split_vf", std::vector<ir::VarPtr>{formal, vf_seed},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::InOut, ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{},
+      std::make_shared<ir::RegScopeStmt>(
+          "split_producer",
+          std::make_shared<ir::SeqStmts>(
+              std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(mask, mask_call, span),
+                                       std::make_shared<ir::AssignStmt>(loaded, reg_load, span),
+                                       std::make_shared<ir::AssignStmt>(converted, reg_cast, span),
+                                       outer_loop},
+              span),
+          span),
+      span, ir::FunctionType::VF);
+
+  const auto zero_i32 = std::make_shared<ir::ConstInt>(0, DataType::INT32, span);
+  const auto reserve_call = registry.Create(
+      "system.reserve_buffer", {}, {{"name", std::string("v2c_buf")}, {"size", 8192}, {"base", 0}}, span);
+  const auto reserved = std::make_shared<ir::Var>("v2c_buf", reserve_call->GetType(), span);
+  const auto aic_init = registry.Create("system.aic_initialize_pipe", {zero_i32, reserved},
+                                        {{"dir_mask", ir::core_affinity::kDirMaskV2C},
+                                         {"slot_size", 4096},
+                                         {"slot_num", 2},
+                                         {"local_slot_num", 1},
+                                         {"id", 0}},
+                                        span);
+  const auto raw_pop =
+      registry.Create("tile.tpop_from_aiv", {}, {{"split", ir::kSplitUpDown}, {"id", 0}}, span);
+  const auto typed_pop = std::make_shared<ir::Call>(raw_pop->op_, raw_pop->args_, raw_pop->kwargs_,
+                                                    raw_pop->attrs_, slot_type, span);
+  const auto popped = std::make_shared<ir::Var>("popped", slot_type, span);
+  const auto aic_free =
+      registry.Create("system.tfree_to_aiv", {popped}, {{"split", ir::kSplitUpDown}, {"id", 0}}, span);
+  const auto cube = std::make_shared<ir::Function>(
+      "cube", std::vector<ir::VarPtr>{}, std::vector<ir::ParamDirection>{}, std::vector<ir::TypePtr>{},
+      std::make_shared<ir::SeqStmts>(
+          std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(reserved, reserve_call, span),
+                                   std::make_shared<ir::EvalStmt>(aic_init, span),
+                                   std::make_shared<ir::AssignStmt>(popped, typed_pop, span),
+                                   std::make_shared<ir::EvalStmt>(aic_free, span)},
+          span),
+      span, ir::FunctionType::AIC);
+
+  const auto import_call =
+      registry.Create("system.import_peer_buffer", {},
+                      {{"name", std::string("v2c_buf")}, {"peer_func", std::string("cube")}}, span);
+  const auto imported = std::make_shared<ir::Var>("v2c_peer", import_call->GetType(), span);
+  const auto aiv_init = registry.Create("system.aiv_initialize_pipe", {zero_i32, imported},
+                                        {{"dir_mask", ir::core_affinity::kDirMaskV2C},
+                                         {"slot_size", 4096},
+                                         {"slot_num", 2},
+                                         {"local_slot_num", 1},
+                                         {"id", 0}},
+                                        span);
+  const auto seed = std::make_shared<ir::Var>("seed", seed_type, span);
+  const auto cond = std::make_shared<ir::Var>("cond", std::make_shared<ir::ScalarType>(DataType::BOOL), span);
+  const auto idx_in =
+      std::make_shared<ir::Var>("idx_in", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+  const auto create_call = registry.Create("tile.create", {tuple({index(16), index(64)})},
+                                           {{"dtype", DataType::BF16}, {"target_memory", Memory::Vec}}, span);
+  const auto alloc = std::make_shared<ir::Var>("alloc", alloc_type, span);
+  const auto reshape_call = registry.Create("tile.reshape", {alloc, tuple({index(1024)})}, span);
+  const auto flat = std::make_shared<ir::Var>("flat", flat_type, span);
+  const auto vf_call = std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>("split_vf"),
+                                                  std::vector<ir::ExprPtr>{flat, seed}, span);
+  const auto push_call =
+      registry.Create("tile.tpush_to_aic", {alloc}, {{"split", ir::kSplitUpDown}, {"id", 0}}, span);
+
+  std::vector<ir::StmtPtr> aiv_stmts{
+      std::make_shared<ir::AssignStmt>(imported, import_call, span),
+      std::make_shared<ir::EvalStmt>(aiv_init, span),
+      std::make_shared<ir::AssignStmt>(alloc, create_call, span),
+      std::make_shared<ir::AssignStmt>(flat, reshape_call, span),
+      std::make_shared<ir::EvalStmt>(vf_call, span),
+  };
+  switch (kind) {
+    case SplitFifoIntervening::IndependentScalarAndTile: {
+      const auto scalar_next =
+          std::make_shared<ir::Var>("idx_next", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+      const auto other_create =
+          registry.Create("tile.create", {tuple({index(16), index(64)})},
+                          {{"dtype", DataType::BF16}, {"target_memory", Memory::Vec}}, span);
+      const auto other_var = std::make_shared<ir::Var>("unrelated", alloc_type, span);
+      aiv_stmts.push_back(
+          std::make_shared<ir::AssignStmt>(scalar_next, ir::MakeAdd(idx_in, index(1), span), span));
+      aiv_stmts.push_back(std::make_shared<ir::AssignStmt>(other_var, other_create, span));
+      break;
+    }
+    case SplitFifoIntervening::ReadFlatAlias: {
+      const auto peek_call = registry.Create("tile.read", {flat, tuple({index(0)})}, span);
+      const auto peek = std::make_shared<ir::Var>("peek", peek_call->GetType(), span);
+      aiv_stmts.push_back(std::make_shared<ir::AssignStmt>(peek, peek_call, span));
+      break;
+    }
+    case SplitFifoIntervening::ReadAlloc: {
+      const auto peek_call = registry.Create("tile.read", {alloc, tuple({index(0), index(0)})}, span);
+      const auto peek = std::make_shared<ir::Var>("peek", peek_call->GetType(), span);
+      aiv_stmts.push_back(std::make_shared<ir::AssignStmt>(peek, peek_call, span));
+      break;
+    }
+    case SplitFifoIntervening::ControlFlowBoundary: {
+      const auto empty_body = std::make_shared<ir::ControlFlowBody>(
+          std::make_shared<ir::SeqStmts>(std::vector<ir::StmtPtr>{}, span), std::vector<ir::ExprPtr>{}, span);
+      aiv_stmts.push_back(
+          std::make_shared<ir::IfStmt>(cond, empty_body, empty_body, std::vector<ir::VarPtr>{}, span));
+      break;
+    }
+    case SplitFifoIntervening::SyncEffectBoundary: {
+      const auto bar = registry.Create("system.bar_v", {}, {{"core_type", std::string("aiv")}}, span);
+      aiv_stmts.push_back(std::make_shared<ir::EvalStmt>(bar, span));
+      break;
+    }
+  }
+  aiv_stmts.push_back(std::make_shared<ir::EvalStmt>(push_call, span));
+
+  const auto aiv = std::make_shared<ir::Function>(
+      "vec", std::vector<ir::VarPtr>{seed, cond, idx_in},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In, ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(std::move(aiv_stmts), span), span,
+      ir::FunctionType::AIV, std::nullopt, std::nullopt,
+      std::vector<std::pair<std::string, std::any>>{{ir::kAttrDualAivDispatch, true}});
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{aiv, cube, vf}, "split_fifo_test", span);
+
+  const auto plans = al::FindNzRegisterProducers(program, spec);
+  const bool expect_found = kind == SplitFifoIntervening::IndependentScalarAndTile;
+  assert(plans.size() == (expect_found ? 1U : 0U));
+
+  al::LayoutCostModel model;
+  model.SetBackend(*backend);
+  if (expect_found) {
+    const auto& plan = *plans.begin()->second;
+    assert(std::holds_alternative<al::DenseStoreVfRecipe>(plan.recipe));
+    assert(std::holds_alternative<al::SplitFifoEndpoint>(plan.endpoint));
+    model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, al::LayoutSpec::FractalNZ(), true};
+  }
+  al::LayoutWritebackBindings bindings;
+  const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  assert(bindings.nz_register_producers.size() == (expect_found ? 1U : 0U));
+  if (expect_found) {
+    const auto solution = al::SolveAutoLayout(instance);
+    const auto assignment = solution.WritebackAssignment();
+    const auto& cfg = assignment.op_configs.at(bindings.nz_register_producers.begin()->first);
+    assert(cfg.vec_to_mat_register_producer);
+    const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
+    const auto pushed_src = ir::As<ir::TileType>(
+        ir::As<ir::Call>(
+            ir::As<ir::EvalStmt>(ir::As<ir::SeqStmts>(rewritten->GetFunction("vec")->body_)->stmts_.back())
+                ->expr_)
+            ->args_[0]
+            ->GetType());
+    assert(al::EffectiveTileLayout(pushed_src) == al::LayoutSpec::FractalNZ());
+    const auto vf_param = ir::As<ir::TileType>(rewritten->GetFunction("split_vf")->params_[0]->GetType());
+    assert(al::EffectiveTileLayout(vf_param) == al::LayoutSpec::FractalNZ());
+  } else {
+    for (const auto& op : instance.operations) {
+      for (const auto& cfg : op.configs) assert(!cfg.vec_to_mat_register_producer);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2261,6 +2488,11 @@ int main() {
   TestNzRegisterProducerScoring(2.0, true, true);
   TestNzRegisterProducerScoring(0.5, false, false, true);
   TestNativeTileRecipeRoutes();
+  TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::IndependentScalarAndTile);
+  TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::ReadFlatAlias);
+  TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::ReadAlloc);
+  TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::ControlFlowBoundary);
+  TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::SyncEffectBoundary);
   TestFp8MxLeftMoveLayouts();
   TestGmMxScaleViewRetainsFlatBacking();
   TestVecToMatRoutes(16, 16, VecToMatFixture::Unpriced);

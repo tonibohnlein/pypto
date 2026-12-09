@@ -538,6 +538,49 @@ class DenseRegisterStores : public IRVisitor {
   std::unordered_map<int, VarPtr> masks_;
 };
 
+class StmtIndependenceCheck : public IRVisitor {
+ public:
+  explicit StmtIndependenceCheck(const ProgramPtr& program) : program_(program) {}
+  std::unordered_set<const Var*> vars;
+  bool unsafe_effect = false;
+
+ protected:
+  void VisitVarLike_(const VarPtr& var) override { vars.insert(var.get()); }
+  void VisitStmt_(const AssignStmtPtr& stmt) override {
+    vars.insert(stmt->var_.get());
+    VisitExpr(stmt->value_);
+  }
+  void VisitStmt_(const EvalStmtPtr& stmt) override { VisitExpr(stmt->expr_); }
+  void VisitExpr_(const CallPtr& call) override {
+    if (As<GlobalVar>(call->op_)) {
+      const auto callee = ResolveVFCall(call, program_);
+      if (!callee || callee->func_type_ != FunctionType::VF) {
+        unsafe_effect = true;
+      }
+      IRVisitor::VisitExpr_(call);
+      return;
+    }
+    const auto& registry = OpRegistry::GetInstance();
+    if (!registry.IsRegistered(call->op_->name_)) {
+      unsafe_effect = true;
+      IRVisitor::VisitExpr_(call);
+      return;
+    }
+    const auto& entry = registry.GetEntry(call->op_->name_);
+    const auto& category = entry.GetOpCategory();
+    const bool local_category = category == "TileOp" || category == "TensorOp" || category == "RegOp" ||
+                                category == "ArrayOp" || category == "BufferOp";
+    if (!local_category || entry.GetCrossCoreRole().has_value() ||
+        call->op_->name_.rfind("system.", 0) == 0) {
+      unsafe_effect = true;
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  const ProgramPtr& program_;
+};
+
 class SplitProducerHandoffs : public IRVisitor {
  public:
   SplitProducerHandoffs(const ProgramPtr& program, const backend::AscendLayoutSpec& spec,
@@ -545,40 +588,91 @@ class SplitProducerHandoffs : public IRVisitor {
       : program_(program), spec_(spec), slots_(slots), refs_(refs), plans_(plans) {}
 
  private:
+  struct Candidate {
+    VarPtr alloc;
+    VarPtr flat;
+    FunctionPtr vf;
+    TileTypePtr plain;
+    TileTypePtr padded;
+    std::map<int64_t, double> stores;
+    DenseRegisterStore store;
+  };
+
   void VisitStmt_(const SeqStmtsPtr& seq) override {
     std::unordered_map<const Var*, CallPtr> defs;
-    CallPtr previous;
+    std::unordered_map<const Var*, Candidate> candidates;
     for (const auto& stmt : seq->stmts_) {
+      // Stop carrying definitions at control-flow or compound scope boundaries.
+      if (!As<AssignStmt>(stmt) && !As<EvalStmt>(stmt)) {
+        candidates.clear();
+        continue;
+      }
       const auto call = StmtCall(stmt);
       const auto slot = slots_.find(call.get());
-      if (slot != slots_.end() && previous) {
-        const auto vf = ResolveVFCall(previous, program_);
-        if (vf && vf->return_types_.empty() && refs_.callees.at(vf->name_) == 1) {
-          Inspect(call, slot->second, previous, vf, defs);
+      if (slot != slots_.end()) {
+        const auto alloc = call && !call->args_.empty() ? AsVarLike(call->args_.front()) : nullptr;
+        if (alloc) {
+          if (const auto it = candidates.find(alloc.get()); it != candidates.end()) {
+            const auto& cand = it->second;
+            if (backend::AcceptsSplitFifoSource(spec_, *cand.plain, *slot->second) &&
+                backend::AcceptsSplitFifoSource(spec_, *cand.padded, *slot->second)) {
+              plans_.emplace(call.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
+                                             cand.alloc, cand.plain, cand.padded, cand.stores, true,
+                                             DenseStoreVfRecipe{cand.vf, cand.flat, cand.store},
+                                             SplitFifoEndpoint{slot->second}}));
+            }
+          }
+        }
+        candidates.clear();
+        continue;
+      }
+      if (!candidates.empty()) {
+        StmtIndependenceCheck check(program_);
+        check.VisitStmt(stmt);
+        if (check.unsafe_effect) {
+          candidates.clear();
+        } else {
+          for (auto it = candidates.begin(); it != candidates.end();) {
+            if (check.vars.count(it->first) || check.vars.count(it->second.flat.get())) {
+              it = candidates.erase(it);
+            } else {
+              ++it;
+            }
+          }
         }
       }
       if (auto assigned = As<AssignStmt>(stmt); assigned && call) {
         defs.emplace(assigned->var_.get(), call);
       }
-      previous = As<EvalStmt>(stmt) ? call : nullptr;
+      if (As<EvalStmt>(stmt) && call) {
+        const auto vf = ResolveVFCall(call, program_);
+        if (vf && vf->return_types_.empty() && refs_.callees.at(vf->name_) == 1) {
+          IndexCandidates(call, vf, defs, candidates);
+        }
+      }
     }
     IRVisitor::VisitStmt_(seq);
   }
-  void Inspect(const CallPtr& push, const TileTypePtr& slot, const CallPtr& caller, const FunctionPtr& vf,
-               const std::unordered_map<const Var*, CallPtr>& defs) {
-    const auto alloc = AsVarLike(push->args_.front());
-    const auto def = defs.find(alloc.get());
-    if (def == defs.end() || !IsOp(def->second, "tile.create") || refs_.reads.at(alloc.get()) != 2) return;
-    const auto src = As<TileType>(alloc->GetType());
-    if (src->memref_ || src->GetMemorySpace() != MemorySpace::Vec) return;
-    const auto rows = As<ConstInt>(src->shape_[0])->value_, cols = As<ConstInt>(src->shape_[1])->value_;
-    if (rows >= INT16_MAX || caller->args_.size() != vf->params_.size()) return;
+  void IndexCandidates(const CallPtr& caller, const FunctionPtr& vf,
+                       const std::unordered_map<const Var*, CallPtr>& defs,
+                       std::unordered_map<const Var*, Candidate>& candidates) {
+    if (caller->args_.size() != vf->params_.size()) return;
     for (size_t i = 0; i < caller->args_.size(); ++i) {
       const auto flat = AsVarLike(caller->args_[i]);
       const auto reshape = defs.find(flat.get());
-      if (reshape == defs.end() || !IsOp(reshape->second, "tile.reshape") ||
-          reshape->second->args_[0] != alloc || refs_.reads.at(flat.get()) != 1)
+      if (reshape == defs.end() || !IsOp(reshape->second, "tile.reshape") || reshape->second->args_.empty())
         continue;
+      const auto alloc = AsVarLike(reshape->second->args_[0]);
+      const auto def = defs.find(alloc.get());
+      if (def == defs.end() || !IsOp(def->second, "tile.create") || refs_.reads.at(alloc.get()) != 2 ||
+          refs_.reads.at(flat.get()) != 1)
+        continue;
+      const auto src = As<TileType>(alloc->GetType());
+      if (!src || src->memref_ || src->GetMemorySpace() != MemorySpace::Vec || src->shape_.size() != 2 ||
+          !As<ConstInt>(src->shape_[0]) || !As<ConstInt>(src->shape_[1]))
+        continue;
+      const auto rows = As<ConstInt>(src->shape_[0])->value_, cols = As<ConstInt>(src->shape_[1])->value_;
+      if (rows >= INT16_MAX) continue;
       const auto& formal = vf->params_[i];
       const auto ft = As<TileType>(formal->GetType());
       if (!ft || ft->dtype_ != src->dtype_ || ft->shape_.size() != 1 ||
@@ -618,20 +712,16 @@ class SplitProducerHandoffs : public IRVisitor {
       view.compact = CompactMode::row_plus_one;
       auto padded =
           std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
-      if (!backend::AcceptsSplitFifoSource(spec_, *plain, *slot) ||
-          !backend::AcceptsSplitFifoSource(spec_, *padded, *slot))
-        return;
       DenseRegisterStore store{formal,       stores.store, stores.stored, stores.row,
                                stores.chunk, stores.mask,  stores.lanes};
-      plans_.emplace(push.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
-                                     alloc,
-                                     plain,
-                                     padded,
-                                     {{stores.lanes, static_cast<double>(rows * (cols / stores.lanes))}},
-                                     true,
-                                     DenseStoreVfRecipe{vf, flat, std::move(store)},
-                                     SplitFifoEndpoint{slot}}));
-      return;
+      candidates.emplace(alloc.get(),
+                         Candidate{alloc,
+                                   flat,
+                                   vf,
+                                   std::move(plain),
+                                   std::move(padded),
+                                   {{stores.lanes, static_cast<double>(rows * (cols / stores.lanes))}},
+                                   std::move(store)});
     }
   }
   const ProgramPtr& program_;
