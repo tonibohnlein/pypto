@@ -3197,9 +3197,13 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
     bool changed = false;
     for (const auto& [index, _] : original_conflicts.operation_configs) {
       const auto& op = instance.operations[index];
-      const auto alternative =
-          std::find_if(op.configs.begin(), op.configs.end(),
-                       [](const OperatorConfig& cfg) { return cfg.vec_to_mat_unpriced_fallback; });
+      const auto alternative = std::find_if(op.configs.begin(), op.configs.end(), [&](const auto& cfg) {
+        if (!cfg.vec_to_mat_unpriced_fallback) return false;
+        const auto slot = cfg.vec_to_mat_source.value();
+        // The direct writer replaces the producer of this value. A copy
+        // converting its selected output to the requested layout cannot feed it.
+        return fallback.value_layouts.at(op.inputs.at(slot)) == cfg.input_layouts.at(slot);
+      });
       if (alternative == op.configs.end()) continue;
       fallback.op_configs.at(op.op_id) = *alternative;
       changed = true;

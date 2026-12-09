@@ -32,6 +32,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "src/ir/transforms/utils/packed_fifo_sources.h"
+#include "src/ir/transforms/utils/split_fifo_slots.h"
 
 namespace pypto::ir::auto_layout {
 namespace {
@@ -103,10 +104,21 @@ class Retype : public IRMutator {
   void Bind(const VarPtr& var) {
     var_remap_[var.get()] = std::make_shared<Var>(var->name_hint_, type_, var->span_);
   }
+  VarPtr implicit_mask;
+  int64_t full_mask_lanes = 0;
   // Physical NZ offsets of stores, including stores through earlier results.
   std::unordered_map<const Call*, ExprPtr> calls;
 
  protected:
+  StmtPtr VisitStmt_(const RegScopeStmtPtr& scope) override {
+    auto outer_mask = std::exchange(mask_binding_, nullptr);
+    auto changed = As<RegScopeStmt>(IRMutator::VisitStmt_(scope));
+    auto bind = std::exchange(mask_binding_, std::move(outer_mask));
+    if (!bind) return changed;
+    auto result = MutableCopy(changed);
+    result->body_ = SeqStmts::Flatten({bind, changed->body_}, scope->span_);
+    return result;
+  }
   ExprPtr VisitExpr_(const CallPtr& call) override {
     auto changed = As<Call>(IRMutator::VisitExpr_(call));
     const auto it = calls.find(call.get());
@@ -114,6 +126,15 @@ class Retype : public IRMutator {
     auto args = changed->args_;
     auto kwargs = changed->kwargs_;
     args[1] = VisitExpr(it->second);
+    if (args.size() == 3 && full_mask_lanes) {
+      if (!implicit_mask && !mask_binding_) {
+        auto mask = OpRegistry::GetInstance().Create(
+            "reg.full_mask", {}, {{"lanes", static_cast<int>(full_mask_lanes)}}, call->span_);
+        auto var = std::make_shared<Var>("nz_full_mask", mask->GetType(), call->span_);
+        mask_binding_ = std::make_shared<AssignStmt>(var, mask, call->span_);
+      }
+      args.push_back(implicit_mask ? implicit_mask : mask_binding_->var_);
+    }
     kwargs.erase(std::remove_if(kwargs.begin(), kwargs.end(),
                                 [](const auto& kv) { return kv.first == "block_stride"; }),
                  kwargs.end());
@@ -125,6 +146,7 @@ class Retype : public IRMutator {
  private:
   TileTypePtr type_;
   int64_t pitch_;
+  AssignStmtPtr mask_binding_;
 };
 
 class StorePlan : public IRVisitor {
@@ -313,6 +335,7 @@ std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(const VarPtr& res
                                                                const CallPtr& move, const References& refs,
                                                                const PackedFifoSources& fresh,
                                                                const backend::AscendLayoutSpec& target) {
+  if (!IsOp(producer, "tile.cast") && !IsOp(producer, "tile.col_expand_mul")) return nullptr;
   const auto boxed = PlainNzDestination(result, result, move, false, target);
   if (!boxed) return nullptr;
   const auto rows = As<ConstInt>(boxed->shape_[0])->value_;
@@ -371,14 +394,14 @@ class TileProducerHandoffs : public IRVisitor {
       const auto reshaped = AsVarLike(handoff->args_[0]);
       const auto view = definition(reshaped);
       if (!reshaped || refs_.reads.at(reshaped.get()) != 1) continue;
-      if (IsOp(view, "tile.cast") || IsOp(view, "tile.col_expand_mul")) {
-        // A plain SSA alias could hide a valid-shape update on its original descriptor.
-        if (!std::all_of(view->args_.begin(), view->args_.end(),
-                         [&](const auto& arg) { return definition(AsVarLike(arg)) != nullptr; }))
-          continue;
-        if (auto plan = TileProducerPlan(reshaped, view, handoff, refs_, fresh, target_))
+      // The producer lowering owns eligibility for its native operation. Only
+      // pass direct SSA inputs; an alias could hide a descriptor mutation.
+      if (view && std::all_of(view->args_.begin(), view->args_.end(),
+                              [&](const auto& arg) { return definition(AsVarLike(arg)) != nullptr; })) {
+        if (auto plan = TileProducerPlan(reshaped, view, handoff, refs_, fresh, target_)) {
           plans_.emplace(handoff.get(), std::move(plan));
-        continue;
+          continue;
+        }
       }
       if (!IsOp(view, "tile.reshape") || view->args_.empty()) continue;
       const auto returned = AsVarLike(view->args_[0]);
@@ -430,6 +453,191 @@ class TileProducerHandoffs : public IRVisitor {
 
   const ProgramPtr& program_;
   const backend::AscendLayoutSpec& target_;
+  const References& refs_;
+  NzRegisterProducerPlans& plans_;
+};
+
+// A dense row/chunk loop writes every element once. Arithmetic producing each register
+// is independent of the output layout; only its destination and addressing change.
+class DenseRegisterStores : public IRVisitor {
+ public:
+  DenseRegisterStores(VarPtr dst, int64_t rows, int64_t cols)
+      : dst_(std::move(dst)), rows_(rows), cols_(cols) {}
+  CallPtr store;
+  VarPtr stored, mask, row, chunk;
+  int lanes = 0;
+  bool unsupported = false;
+
+ protected:
+  void VisitStmt_(const RegScopeStmtPtr& scope) override {
+    masks_.clear();
+    IRVisitor::VisitStmt_(scope);
+    masks_.clear();
+  }
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    if (loop->GetHardwareLoopPolicy() != HardwareLoopPolicy::Require || !IsConstValue(loop->start_, 0) ||
+        !IsConstValue(loop->step_, 1) || !As<ConstInt>(loop->stop_) || stack_.size() >= 2 ||
+        !loop->iter_args_.empty()) {
+      unsupported = true;
+      return;
+    }
+    stack_.push_back(loop);
+    IRVisitor::VisitStmt_(loop);
+    stack_.pop_back();
+  }
+  void VisitStmt_(const IfStmtPtr&) override { unsupported = true; }
+  void VisitStmt_(const WhileStmtPtr&) override { unsupported = true; }
+  void VisitStmt_(const BreakStmtPtr&) override { unsupported = true; }
+  void VisitStmt_(const ContinueStmtPtr&) override { unsupported = true; }
+  void VisitStmt_(const ReturnStmtPtr&) override {
+    if (!stack_.empty()) unsupported = true;
+  }
+  void VisitStmt_(const AssignStmtPtr& stmt) override {
+    const auto call = As<Call>(stmt->value_);
+    if (stack_.empty() && IsOp(call, "reg.full_mask")) masks_[call->GetKwarg<int>("lanes", 0)] = stmt->var_;
+    if (!IsOp(call, "reg.store") || call->args_[0] != dst_) return;
+    const auto reg = As<RegType>(call->args_[2]->GetType());
+    if (store || !reg || stack_.size() != 2 || call->GetKwarg<int>("block_stride", 1) != 1) {
+      unsupported = true;
+      return;
+    }
+    lanes = reg->GetLanes();
+    if (lanes <= 0 || lanes % 16 || cols_ % lanes || !IsConstValue(stack_[0]->stop_, rows_) ||
+        !IsConstValue(stack_[1]->stop_, cols_ / lanes) ||
+        reg->GetDType() != As<TileType>(dst_->GetType())->dtype_) {
+      unsupported = true;
+      return;
+    }
+    row = stack_[0]->loop_var_;
+    chunk = stack_[1]->loop_var_;
+    const auto add = As<Add>(call->args_[1]);
+    const auto a = add ? As<Mul>(add->left_) : nullptr;
+    const auto b = add ? As<Mul>(add->right_) : nullptr;
+    if (!a || !b || a->left_ != row || b->left_ != chunk || !IsConstValue(a->right_, cols_) ||
+        !IsConstValue(b->right_, lanes)) {
+      unsupported = true;
+      return;
+    }
+    mask = masks_[lanes];
+    if (call->args_.size() != 3 && (call->args_.size() != 4 || !mask || call->args_[3] != mask)) {
+      unsupported = true;
+      return;
+    }
+    store = call;
+    stored = stmt->var_;
+  }
+
+ private:
+  VarPtr dst_;
+  int64_t rows_, cols_;
+  std::vector<ForStmtPtr> stack_;
+  std::unordered_map<int, VarPtr> masks_;
+};
+
+class SplitProducerHandoffs : public IRVisitor {
+ public:
+  SplitProducerHandoffs(const ProgramPtr& program, const backend::AscendLayoutSpec& spec,
+                        const SplitFifoSlots& slots, const References& refs, NzRegisterProducerPlans& plans)
+      : program_(program), spec_(spec), slots_(slots), refs_(refs), plans_(plans) {}
+
+ private:
+  void VisitStmt_(const SeqStmtsPtr& seq) override {
+    std::unordered_map<const Var*, CallPtr> defs;
+    CallPtr previous;
+    for (const auto& stmt : seq->stmts_) {
+      const auto call = StmtCall(stmt);
+      const auto slot = slots_.find(call.get());
+      if (slot != slots_.end() && previous) {
+        const auto vf = ResolveVFCall(previous, program_);
+        if (vf && vf->return_types_.empty() && refs_.callees.at(vf->name_) == 1) {
+          Inspect(call, slot->second, previous, vf, defs);
+        }
+      }
+      if (auto assigned = As<AssignStmt>(stmt); assigned && call) {
+        defs.emplace(assigned->var_.get(), call);
+      }
+      previous = As<EvalStmt>(stmt) ? call : nullptr;
+    }
+    IRVisitor::VisitStmt_(seq);
+  }
+  void Inspect(const CallPtr& push, const TileTypePtr& slot, const CallPtr& caller, const FunctionPtr& vf,
+               const std::unordered_map<const Var*, CallPtr>& defs) {
+    const auto alloc = AsVarLike(push->args_.front());
+    const auto def = defs.find(alloc.get());
+    if (def == defs.end() || !IsOp(def->second, "tile.create") || refs_.reads.at(alloc.get()) != 2) return;
+    const auto src = As<TileType>(alloc->GetType());
+    if (src->memref_ || src->GetMemorySpace() != MemorySpace::Vec) return;
+    const auto rows = As<ConstInt>(src->shape_[0])->value_, cols = As<ConstInt>(src->shape_[1])->value_;
+    if (rows >= INT16_MAX || caller->args_.size() != vf->params_.size()) return;
+    for (size_t i = 0; i < caller->args_.size(); ++i) {
+      const auto flat = AsVarLike(caller->args_[i]);
+      const auto reshape = defs.find(flat.get());
+      if (reshape == defs.end() || !IsOp(reshape->second, "tile.reshape") ||
+          reshape->second->args_[0] != alloc || refs_.reads.at(flat.get()) != 1)
+        continue;
+      const auto& formal = vf->params_[i];
+      const auto ft = As<TileType>(formal->GetType());
+      if (!ft || ft->dtype_ != src->dtype_ || ft->shape_.size() != 1 ||
+          !IsConstValue(ft->shape_[0], rows * cols) || !refs_.reads.count(formal.get()) ||
+          refs_.reads.at(formal.get()) != 1)
+        continue;
+      const auto flat_type = As<TileType>(flat->GetType());
+      const auto contiguous_flat = [&](const TileTypePtr& type) {
+        if (!type || type->memref_ || type->dtype_ != src->dtype_ ||
+            type->GetMemorySpace() != MemorySpace::Vec || type->shape_.size() != 1 ||
+            !IsConstValue(type->shape_[0], rows * cols))
+          return false;
+        const auto v = tile_view_semantics::GetEffectiveTileView(*type);
+        return v.blayout == TileLayout::row_major && v.slayout == TileLayout::none_box &&
+               v.compact == CompactMode::null && v.pad == PadValue::null &&
+               (!v.start_offset || IsConstValue(v.start_offset, 0)) &&
+               (v.stride.empty() || (v.stride.size() == 1 && IsConstValue(v.stride[0], 1))) &&
+               tile_view_semantics::ShapeExprListsEquivalent(v.valid_shape, type->shape_);
+      };
+      if (!contiguous_flat(ft) || !contiguous_flat(flat_type)) continue;
+      DenseRegisterStores stores(formal, rows, cols);
+      stores.VisitStmt(vf->body_);
+      if (stores.unsupported || !stores.store || refs_.reads.count(stores.stored.get())) continue;
+      auto view = tile_view_semantics::GetEffectiveTileView(*src);
+      if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
+          view.compact != CompactMode::null || view.pad != PadValue::null ||
+          (view.start_offset && !IsConstValue(view.start_offset, 0)) ||
+          (!view.stride.empty() && (view.stride.size() != 2 || !IsConstValue(view.stride[0], cols) ||
+                                    !IsConstValue(view.stride[1], 1))) ||
+          !tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, src->shape_))
+        continue;
+      view.stride.clear();
+      view.blayout = TileLayout::col_major;
+      view.slayout = TileLayout::row_major;
+      view.fractal = 512;
+      auto plain = std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
+      view.compact = CompactMode::row_plus_one;
+      auto padded =
+          std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
+      if (!backend::AcceptsSplitFifoSource(spec_, *plain, *slot) ||
+          !backend::AcceptsSplitFifoSource(spec_, *padded, *slot))
+        return;
+      DenseRegisterStore recipe{formal,       stores.store, stores.stored, stores.row,
+                                stores.chunk, stores.mask,  stores.lanes};
+      plans_.emplace(push.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
+                                     alloc,
+                                     plain,
+                                     vf,
+                                     {{stores.lanes, static_cast<double>(rows * (cols / stores.lanes))}},
+                                     true,
+                                     nullptr,
+                                     nullptr,
+                                     padded,
+                                     nullptr,
+                                     slot,
+                                     flat,
+                                     std::move(recipe)}));
+      return;
+    }
+  }
+  const ProgramPtr& program_;
+  const backend::AscendLayoutSpec& spec_;
+  const SplitFifoSlots& slots_;
   const References& refs_;
   NzRegisterProducerPlans& plans_;
 };
@@ -518,6 +726,22 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
 }
 
 FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded) {
+  if (plan.dense_store) {
+    const auto& shape = *plan.dense_store;
+    const auto& type = padded ? plan.padded_type : plan.nz_type;
+    const int64_t pitch = As<ConstInt>(type->shape_[0])->value_ + static_cast<int>(padded);
+    const auto span = shape.call->span_;
+    Retype rewrite(type, pitch);
+    rewrite.Bind(shape.formal);
+    rewrite.Bind(shape.result);
+    rewrite.implicit_mask = shape.mask;
+    rewrite.full_mask_lanes = shape.lanes;
+    rewrite.calls.emplace(
+        shape.call.get(),
+        MakeAdd(MakeMul(shape.row, MakeIndexConst(16, span), span),
+                MakeMul(shape.chunk, MakeIndexConst(shape.lanes * pitch, span), span), span));
+    return rewrite.VisitFunction(plan.nz_producer);
+  }
   if (!plan.returned) return plan.nz_producer;
   const auto& type = padded ? plan.padded_type : plan.nz_type;
   const auto pitch = As<ConstInt>(type->shape_[0])->value_ + static_cast<int>(padded);
@@ -543,9 +767,12 @@ NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
                                                 const backend::AscendLayoutSpec& target) {
   NzRegisterProducerPlans result;
   if (!target.supports_vec_to_mat_handoff) return result;
+  const auto slots = FindSplitFifoSlots(program);
   References refs;
   for (const auto& [_, func] : program->functions_) refs.VisitStmt(func->body_);
   for (const auto& [_, func] : program->functions_) {
+    if (!slots.empty() && func->func_type_ == FunctionType::AIV)
+      SplitProducerHandoffs(program, target, slots, refs, result).VisitStmt(func->body_);
     const bool explicit_insert = func->func_type_ == FunctionType::AIV;
     if (!explicit_insert && (func->func_type_ != FunctionType::InCore ||
                              func->GetSplitMode().value_or(SplitMode::None) != SplitMode::None))

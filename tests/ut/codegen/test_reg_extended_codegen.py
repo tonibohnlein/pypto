@@ -1548,3 +1548,82 @@ def check():
         value = pl.reg.load(src, lanes=128)
         res = pl.reg.store(dst, {offset}, value, block_stride={pitch})
 """)
+
+
+@pytest.mark.parametrize(
+    ("rows", "columns", "route", "defect"),
+    [
+        (16, 128, "register-nz", ""),
+        (16, 128, "register-row-plus-one", "implicit_mask"),
+        (32, 256, "register-row-plus-one", ""),
+        (16, 128, "plain", ""),
+        (16, 128, "row-plus-one", ""),
+        (16, 128, "register-nz", "short_write"),
+        (16, 128, "register-nz", "incompatible_pop"),
+        (16, 128, "register-nz", "other_reader"),
+        (16, 128, "register-nz", "short_reservation"),
+    ],
+)
+def test_authored_split_fifo_register_producer(rows, columns, route, defect, direct_nz_probe):
+    solver, directory = direct_nz_probe
+    n = rows * columns
+    payload = 4 * n
+    chunks = columns // 64 - int(defect == "short_write")
+    reserve_bytes = payload - int(defect == "short_reservation")
+    pop_rows = rows if defect == "incompatible_pop" else 2 * rows
+    extra = "use = pl.tile.add(result, result)" if defect == "other_reader" else ""
+    mask_decl = "" if defect == "implicit_mask" else "full = pl.reg.full_mask(lanes=64)"
+    mask_arg = "" if defect == "implicit_mask" else ", full"
+    program = pl.parse(f"""@pl.program
+class SplitProducer:
+    @pl.function(type=pl.FunctionType.VF)
+    def generate(self, out: pl.InOut[pl.Tile[[{n}], pl.BF16, pl.Mem.Vec]]):
+        with pl.reg_scope():
+            {mask_decl}
+            value = pl.reg.broadcast(1, lanes=64, dtype=pl.BF16)
+            for row in pl.hardware_loop({rows}):
+                for chunk in pl.hardware_loop({chunks}):
+                    stored = pl.reg.store(out, row * {columns} + chunk * 64, value{mask_arg})
+
+    @pl.function(type=pl.FunctionType.AIC)
+    def consume(self):
+        slot = pl.system.reserve_buffer(name="kv", size={reserve_bytes}, base=-1)
+        pl.system.aic_initialize_pipe(pl.const(0,pl.INT32), slot, dir_mask=2,
+                                      slot_size={payload}, slot_num=1, id=1)
+        joined: pl.Tile[[{pop_rows},{columns}],pl.BF16,pl.Mem.Mat] = pl.tile.tpop_from_aiv(split=1,id=1)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def produce(self):
+        pl.func_attr({{"dual_aiv_dispatch": True, "split_aiv": True}})
+        peer = pl.system.import_peer_buffer(name="kv",peer_func="consume")
+        pl.system.aiv_initialize_pipe(pl.const(0,pl.INT32), peer, dir_mask=2,
+                                      slot_size={payload}, slot_num=1, id=1)
+        result = pl.tile.create([{rows},{columns}],dtype=pl.BF16,target_memory=pl.Mem.Vec)
+        flat = pl.tile.reshape(result,[{n}])
+        self.generate(flat)
+        pl.tile.tpush_to_aic(result,split=1,id=1)
+        {extra}
+""")
+    source = directory / "split.msgpack"
+    target = directory / "selected.msgpack"
+    ir.serialize_to_file(program, str(source))
+    run = subprocess.run(
+        [str(solver), "force-vec-to-mat", str(source), str(target), "mixed-fifo", route],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if defect and defect != "implicit_mask":
+        assert run.returncode != 0 and "no Vec-to-Mat handoff" in run.stderr
+        return
+    assert run.returncode == 0, run.stderr
+    rewritten = python_print(ir.deserialize_from_file(str(target)), format=False)
+    direct = route.startswith("register")
+    assert ("block_stride=" in rewritten) == direct
+    if direct:
+        assert f"block_stride={rows + int(route.endswith('row-plus-one'))}" in rewritten
+    if defect == "implicit_mask":
+        assert rewritten.count("reg.full_mask(") == 1
+        assert rewritten.index("reg.full_mask(") < rewritten.index("for row")
+    assert "split=1" in rewritten and "id=1" in rewritten

@@ -1178,6 +1178,38 @@ void TestDirectRegisterPaddingLifetime() {
           "Capacity repair must select a feasible direct register route");
 }
 
+void TestDirectFallbackRequiresMatchingProducerLayout() {
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto col = al::LayoutSpec::ColMajorFlat();
+  const auto nz = al::LayoutSpec::FractalNZ();
+  al::LayoutProblemInstance instance;
+  instance.cost_model.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
+  auto value = MakeValue("cast", "producer", MemorySpace::Vec, false, false, {row, col});
+  value.allows_vec_to_mat_repack = true;
+  instance.AddValue(value);
+  instance.AddValue(MakeValue("slot", "push", MemorySpace::Mat, false, false, {nz}));
+  auto push = MakeOp("push", {"cast"}, "slot", {{{row}, nz, 1}, {{row}, nz, 0}}, 1, "tile.move");
+  for (auto& cfg : push.configs) cfg.vec_to_mat_source = 0;
+  push.configs.front().local_vec_conversions.emplace_back(0, al::LayoutSpec::FractalNZRowPlusOne());
+  push.configs.back().vec_to_mat_unpriced_fallback = true;
+  push.configs.back().vec_to_mat_register_producer = true;
+  al::VecMemoryRegion region{};
+  region.operation_positions = {0, 2};
+  region.copy_positions.emplace("cast", 1);
+  // The 512-byte flat copy fits at the handoff. A separate padded repack needs 544 bytes.
+  region.original_bytes = {512, 512, 1536};
+  region.capacity = 2048;
+  instance.vec_memory_regions.push_back(region);
+  for (const auto& produced : {col, row}) {
+    instance.operations = {MakeOp("producer", {}, "cast", {{{}, produced, 1}}, 1, "tile.cast"), push};
+    const auto result = al::SolveAutoLayout(instance);
+    const auto& selected = result.Assignment().op_configs.at("push");
+    Require(result.writeback_issues.empty() == (produced == row) &&
+                selected.vec_to_mat_register_producer == (produced == row),
+            "A use-side flat conversion cannot satisfy a direct writer's producer contract");
+  }
+}
+
 void TestCapacityRepairOfExplicitTranspose() {
   const auto row = al::LayoutSpec::RowMajorFlat();
   const auto col = al::LayoutSpec::ColMajorFlat();
@@ -1922,6 +1954,7 @@ int main() {
     TestFMRestartsAtLateFanout();
     TestFMPolishesRetainedPrefix();
     TestDirectRegisterPaddingLifetime();
+    TestDirectFallbackRequiresMatchingProducerLayout();
     TestCapacityRepairOfExplicitTranspose();
     TestVecToMatFanoutAndPhysicalFootprint();
     TestUphillFanoutMovesAndRollsBackAtomically();

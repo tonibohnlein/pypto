@@ -22,6 +22,7 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
@@ -37,6 +38,7 @@
 #include "pypto/ir/transforms/auto_layout/solver.h"
 #include "pypto/ir/transforms/auto_layout/writer.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "src/ir/transforms/auto_layout/nz_register_producer.h"
 
 namespace al = pypto::ir::auto_layout;
 
@@ -51,19 +53,39 @@ class CheckForcedHandoffs : public ir::IRVisitor {
       : insert_(protocol == VecToMatProtocol::AivInsert), source_layout_(source_layout) {}
 
   void Check(const ir::ProgramPtr& program, bool before_writeback = false) {
+    count_ = 0;
+    observed_split_sites_ = 0;
     before_writeback_ = before_writeback;
+    if (!insert_ && before_writeback_) {
+      const auto plans = al::FindNzRegisterProducers(program, pypto::backend::GetAscend950LayoutSpec());
+      for (const auto& [call, plan] : plans)
+        if (plan->joined_slot) split_sites_.insert(call);
+    }
     for (const auto& [_, function] : program->functions_) {
-      if (function->func_type_ == (insert_ ? ir::FunctionType::AIV : ir::FunctionType::InCore)) {
+      authored_only_ = !insert_ && function->func_type_ == ir::FunctionType::AIV;
+      if (authored_only_ ||
+          function->func_type_ == (insert_ ? ir::FunctionType::AIV : ir::FunctionType::InCore)) {
         VisitStmt(function->body_);
       }
     }
+    if (!before_writeback_ && observed_split_sites_ != split_sites_.size())
+      throw pypto::ValueError("A forced authored FIFO site was lost during writeback");
     if (count_ == 0)
       throw pypto::ValueError("Input contains no Vec-to-Mat handoff for the requested protocol");
   }
 
  private:
   void VisitExpr_(const ir::CallPtr& call) override {
-    if (ir::IsOp(call, insert_ ? "tile.assemble" : "tile.move")) {
+    if (!insert_ && ir::IsOp(call, "tile.tpush_to_aic") &&
+        (before_writeback_ ? split_sites_.count(call.get()) != 0
+                           : call->GetAttr<bool>(pypto::backend::kVecToMatSourceSelectedAttr))) {
+      ++count_;
+      ++observed_split_sites_;
+      if (!before_writeback_ &&
+          al::EffectiveTileLayout(ir::As<ir::TileType>(call->args_[0]->GetType())) != source_layout_)
+        throw pypto::ValueError("Forced layout did not reach the authored FIFO");
+    }
+    if (!authored_only_ && ir::IsOp(call, insert_ ? "tile.assemble" : "tile.move")) {
       const auto source = ir::As<ir::TileType>(call->args_.at(insert_ ? 1 : 0)->GetType());
       const auto target = ir::As<ir::TileType>(call->GetType());
       const auto offsets = insert_ ? ir::As<ir::MakeTuple>(call->args_.at(2)) : nullptr;
@@ -82,6 +104,9 @@ class CheckForcedHandoffs : public ir::IRVisitor {
     IRVisitor::VisitExpr_(call);
   }
 
+  std::unordered_set<const ir::Call*> split_sites_;
+  size_t observed_split_sites_ = 0;
+  bool authored_only_ = false;
   bool insert_;
   bool before_writeback_ = false;
   al::LayoutSpec source_layout_;
@@ -115,7 +140,8 @@ int ForceVecToMat(int argc, char** argv) {
     const auto program =
         std::dynamic_pointer_cast<const ir::Program>(ir::serialization::DeserializeFromFile(argv[2]));
     if (!program) throw pypto::ValueError("Expected serialized Program");
-    CheckForcedHandoffs(protocol, layout).Check(program, /*before_writeback=*/true);
+    CheckForcedHandoffs checks(protocol, layout);
+    checks.Check(program, /*before_writeback=*/true);
     pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend950);
     al::LayoutCostModel model;
     model.vec_to_mat_force = {protocol, layout, route == "register-nz" || route == "register-row-plus-one"};
@@ -124,7 +150,7 @@ int ForceVecToMat(int argc, char** argv) {
     const auto result = al::SolveAutoLayout(instance);
     const auto rewritten =
         al::detail::ApplySolvedLayout(instance, std::move(bindings), result.WritebackAssignment());
-    CheckForcedHandoffs(protocol, layout).Check(rewritten);
+    checks.Check(rewritten);
     ir::serialization::SerializeToFile(rewritten, argv[3]);
     return 0;
   } catch (const std::exception& error) {

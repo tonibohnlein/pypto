@@ -24,6 +24,10 @@ namespace pypto::backend {
 /// operands are populated by a separate move from this NZ Mat slot.
 [[nodiscard]] ir::TileView MatFifoView(ir::TileView view);
 
+/// True when both halves of an even up/down FIFO accept this NZ source pitch.
+[[nodiscard]] bool AcceptsSplitFifoSource(const AscendLayoutSpec& spec, const ir::TileType& source,
+                                          const ir::TileType& joined);
+
 /// An A5 transfer ends in Mat. The caller retains the final operand type
 /// for any subsequent Mat-to-Left/Right move. Producer alternatives can
 /// query the same destination and offsets before a cost is attached.

@@ -71,6 +71,7 @@
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
 #include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 #include "src/ir/transforms/utils/packed_fifo_sources.h"
+#include "src/ir/transforms/utils/split_fifo_slots.h"
 
 namespace pypto {
 namespace ir {
@@ -3248,6 +3249,79 @@ bool FunctionCallsFunction(const FunctionPtr& func, const std::string& callee_na
 }
 
 }  // namespace
+
+SplitFifoSlots FindSplitFifoSlots(const ProgramPtr& program) {
+  struct Endpoint {
+    PipeFunctionFacts facts;
+    PipeFunctionIndex pipes;
+  };
+  std::unordered_map<std::string, Endpoint> endpoints;
+  for (const auto& [_, f] : program->functions_) {
+    if (f->func_type_ != FunctionType::AIC && f->func_type_ != FunctionType::AIV) continue;
+    PipeFunctionFactsCollector collector(f);
+    collector.VisitStmt(f->body_);
+    auto facts = collector.Take();
+    auto pipes = BuildPipeFunctionIndex(facts);
+    endpoints.emplace(f->name_, Endpoint{std::move(facts), std::move(pipes)});
+  }
+  SplitFifoSlots slots;
+  for (const auto& [_, ep] : endpoints) {
+    if (ep.facts.function->func_type_ != FunctionType::AIV ||
+        !ep.facts.function->GetAttr<bool>(kAttrDualAivDispatch, false))
+      continue;
+    for (const auto& [id, pushes] : ep.pipes.v2c_pushes) {
+      const auto init = ep.pipes.v2c_initializes.find(id);
+      if (init == ep.pipes.v2c_initializes.end() || init->second.size() != 1) continue;
+      const auto& send = init->second.front();
+      auto buffer = [](const Endpoint& owner, const CallPtr& init) -> CallPtr {
+        if (init->args_.size() != 2) return nullptr;
+        const auto it = owner.facts.definitions.find(AsVarLike(init->args_[1]).get());
+        return it == owner.facts.definitions.end() ? nullptr : it->second;
+      };
+      const auto imported = buffer(ep, send);
+      if (!IsOp(imported, "system.import_peer_buffer")) continue;
+      const auto peer = endpoints.find(imported->GetKwarg<std::string>("peer_func"));
+      if (peer == endpoints.end() || peer->second.facts.function->func_type_ != FunctionType::AIC) continue;
+      const auto& remote = peer->second;
+      const auto recv = remote.pipes.v2c_initializes.find(id);
+      const auto pops = remote.pipes.v2c_pops.find(id);
+      if (recv == remote.pipes.v2c_initializes.end() || recv->second.size() != 1 ||
+          pops == remote.pipes.v2c_pops.end() || pops->second.empty())
+        continue;
+      const auto& receive = recv->second.front();
+      const auto reserved = buffer(remote, receive);
+      if (!IsOp(reserved, "system.reserve_buffer") ||
+          reserved->GetKwarg<std::string>("name") != imported->GetKwarg<std::string>("name"))
+        continue;
+      const int bytes = send->GetKwarg<int>("slot_size", 0);
+      const int count = send->GetKwarg<int>("slot_num", 0);
+      if (bytes <= 0 || count <= 0 || bytes != receive->GetKwarg<int>("slot_size", 0) ||
+          count != receive->GetKwarg<int>("slot_num", 0) ||
+          static_cast<int64_t>(count) * bytes > reserved->GetKwarg<int>("size", 0))
+        continue;
+      const auto& slot = pops->second.front().type;
+      if (slot->shape_.size() != 2 || slot->GetMemorySpace() != MemorySpace::Mat ||
+          !std::all_of(pops->second.begin(), pops->second.end(), [&](const auto& pop) {
+            return pop.call->template GetKwarg<int>("split", -1) == kSplitUpDown &&
+                   SameMxTypeContract(*slot, *pop.type);
+          }))
+        continue;
+      for (const auto& push : pushes) {
+        if (push->args_.size() != 1 || push->GetKwarg<int>("split", -1) != kSplitUpDown) continue;
+        const auto src = As<TileType>(push->args_[0]->GetType());
+        if (!src || src->shape_.size() != 2 || src->dtype_ != slot->dtype_ || src->dtype_.GetBit() != 16)
+          continue;
+        const auto r = As<ConstInt>(src->shape_[0]), c = As<ConstInt>(src->shape_[1]);
+        if (!r || !c || r->value_ <= 0 || r->value_ > INT16_MAX || c->value_ <= 0 ||
+            c->value_ > bytes / 4 / r->value_ || bytes != 4 * r->value_ * c->value_ ||
+            !IsConstValue(slot->shape_[0], 2 * r->value_) || !IsConstValue(slot->shape_[1], c->value_))
+          continue;
+        slots.emplace(push.get(), slot);
+      }
+    }
+  }
+  return slots;
+}
 
 namespace pass {
 

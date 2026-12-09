@@ -188,7 +188,8 @@ struct OperatorConfig {
   // For a direct padded write, the allocation grows from its definition
   // through the sole handoff. The start is an event in the Vec memory region.
   std::optional<size_t> register_padding_begin = std::nullopt;
-  // Available only during capacity recovery. Its cost is unknown.
+  // Unpriced direct writes can replace a single-use, local repack during
+  // capacity recovery. A shared conversion requires a group decision instead.
   bool vec_to_mat_unpriced_fallback = false;
 
   // Portion of op_cost_cycles paid on each invocation even on an L2 reread.

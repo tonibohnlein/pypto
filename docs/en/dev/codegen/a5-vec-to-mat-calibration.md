@@ -180,4 +180,10 @@ A full-window `tile.col_expand_mul` can also produce the FIFO payload directly. 
 
 A single 16-column panel can use the flat FIFO transfer as well as either direct producer. Eligibility follows the target transfer contract and the 32-byte register-store addressing. The shapes used to fit the timing model impose no upper size limit on the producer rewrite.
 
+### Authored row-split FIFO
+
+An authored AIV push can expose producer alternatives when both pipe initializers, the peer reservation and every matching AIC pop establish the same joined NZ Mat slot. Each Vec lane supplies half its rows. A full row/chunk register-store loop into a private flat view can write plain or RowPlusOne NZ directly. The compiler checks the loop coverage, both destination windows and the lifetime of the lane allocation. The separate native repacks remain available. Split direct writes have no device timing price yet and are available for forced measurement or Vec-capacity recovery.
+
+In the DeepSeek V4.1 drafter, two 32×512 BF16 lanes supply one 64×512 KV tile for QK and PV. Direct writes remove the decoder repack at both nonempty publication sites. The empty paths and the probability FIFO retain their own implementations.
+
 [FP8 vector-to-Cube handoffs](a5-fp8-vec-to-cube-layout-design.md)

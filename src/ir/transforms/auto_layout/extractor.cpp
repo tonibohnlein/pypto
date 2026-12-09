@@ -2338,6 +2338,22 @@ class PostInferInstanceExtractor {
     vec_memory_.first_operation = begin;
     WalkStmt(func->body_);
     FinalizeMutableVecConfigs(begin);
+    if (!forced_tile_producers_.empty()) {
+      for (size_t i = begin; i < instance_.operations.size(); ++i) {
+        auto& op = instance_.operations[i];
+        if (!forced_tile_producers_.count(op.output)) continue;
+        // A synthesized VF replaces the producer itself. A later conversion
+        // of its result cannot implement this recipe.
+        auto& configs = op.configs;
+        configs.erase(std::remove_if(configs.begin(), configs.end(),
+                                     [](const OperatorConfig& cfg) {
+                                       return cfg.output_layout != LayoutSpec::RowMajorFlat();
+                                     }),
+                      configs.end());
+        CHECK_SPAN(!configs.empty(), func->span_)
+            << "Forced direct tile producer requires a row-major output at " << op.op_id;
+      }
+    }
     if (backend_) {
       vec_memory_.capacity = backend_->GetMemSize(MemorySpace::Vec);
       uint64_t reserved_bytes = 0;
@@ -3565,7 +3581,10 @@ class PostInferInstanceExtractor {
             cfg.register_padding_begin = register_allocation_positions_.at(source_var.get());
         }
         if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
-        if (force_register) return !op.configs.empty();
+        if (force_register) {
+          forced_tile_producers_.insert(value.name);
+          return !op.configs.empty();
+        }
       }
       // Keep the native producer plus repack as the priced alternatives.
       register_plan.reset();
@@ -4107,6 +4126,74 @@ class PostInferInstanceExtractor {
     return *shape != source.shape;
   }
 
+  bool ExtractSplitFifo(const CallPtr& push) {
+    if (!IsOp(push, "tile.tpush_to_aic") || !register_producers_ ||
+        !model_.PlansVecToMat(backend::VecToMatProtocol::MixedFifo))
+      return false;
+    const auto it = register_producers_->find(push.get());
+    if (it == register_producers_->end() || !it->second->joined_slot) return false;
+    const auto& plan = *it->second;
+    const auto* input = LookupTileValue(plan.allocation.get());
+    if (!input || !register_allocation_positions_.count(plan.allocation.get())) return false;
+    const auto id = MakeOpId("push", "split_fifo");
+    ValueNode output;
+    output.name = FreshValueName(id + "_slot");
+    output.shape = *StaticShape(plan.joined_slot->shape_);
+    output.memory_space = MemorySpace::Mat;
+    output.dtype = input->dtype;
+    output.current_layout = LayoutSpec::FractalNZ();
+    output.admissible_layouts = {output.current_layout};
+    output.producer_op_id = id;
+    OperationNode op{id,
+                     push->op_->name_,
+                     {input->name},
+                     output.name,
+                     InvocationCount(model_.expected_uses, loop_multiplier_),
+                     {}};
+    const auto& force = model_.vec_to_mat_force;
+    auto& backing = instance_.values.at(input->name);
+    backing.allows_vec_to_mat_repack = true;
+    // Both lanes issue a transfer. A full lane has half the joined slot's payload.
+    // Keep the native repack as incumbent until split producer timings are available.
+    auto lane = output;
+    lane.shape = input->shape;
+    const double transfer =
+        model_.EstimateMoveCost(*input, lane, LayoutSpec::FractalNZ(), output.current_layout);
+    for (const bool direct : {false, true}) {
+      for (const auto& layout : {LayoutSpec::FractalNZ(), LayoutSpec::FractalNZRowPlusOne()}) {
+        if (force && (force->register_producer != direct || force->source != layout)) continue;
+        OperatorConfig cfg{
+            id,
+            op.op_name,
+            {input->current_layout},
+            output.current_layout,
+            transfer,
+            direct ? "Vec-to-Mat split FIFO direct register producer" : "Vec-to-Mat split FIFO repack"};
+        cfg.vec_to_mat_source = 0;
+        cfg.vec_to_mat_register_producer = direct;
+        if (direct) {
+          cfg.vec_to_mat_unpriced_fallback = !force;
+          if (layout.compact == CompactMode::row_plus_one)
+            cfg.register_padding_begin = register_allocation_positions_.at(plan.allocation.get());
+        } else {
+          cfg.local_vec_conversions.emplace_back(0, layout);
+          // A separate repack reads and writes the lane payload. An unknown
+          // component price must not turn a legal native route into a penalty.
+          cfg.op_cost_cycles +=
+              model_.FindVecToMatRepackCost(*input, layout)
+                  .value_or(2.0 * input->ByteSize() / model_.onchip_relayout_bytes_per_cycle);
+        }
+        op.configs.push_back(std::move(cfg));
+      }
+    }
+    CHECK_SPAN(!op.configs.empty(), push->span_) << "Requested split FIFO producer layout is unavailable";
+    standalone_handoffs_.emplace(push.get(), id);
+    if (bindings_) bindings_->nz_register_producers.emplace(id, it->second);
+    instance_.AddValue(std::move(output));
+    AddOperation(std::move(op));
+    return true;
+  }
+
   bool ExtractVecToMatInsert(const CallPtr& call, const VarPtr& result = nullptr) {
     if (!can_plan_aiv_insert_ || !IsOp(call, "tile.assemble") || call->args_.size() != 3) return false;
     auto target = AsVarLike(call->args_[0]);
@@ -4295,9 +4382,9 @@ class PostInferInstanceExtractor {
       scalar_defs_[op->var_.get()] = op->value_;
     }
     if (auto rhs = As<Call>(op->value_)) {
-      if (register_producers_ && !register_producers_->empty() &&
-          (IsOp(rhs, "tile.create") || IsOp(rhs, "tile.full") || IsOp(rhs, "tile.cast") ||
-           IsOp(rhs, "tile.col_expand_mul")))
+      if (const auto tt = As<TileType>(op->var_->GetType()); register_producers_ &&
+                                                             !register_producers_->empty() && tt &&
+                                                             tt->GetMemorySpace() == MemorySpace::Vec)
         register_allocation_positions_.emplace(op->var_.get(), vec_position_ + 1);
       RecordImplicitVecScratch(rhs, vec_position_ + 1);
       RecordVecAccesses(rhs);
@@ -4395,7 +4482,7 @@ class PostInferInstanceExtractor {
       RecordVecAccesses(call);
       if (IsOp(call, "tile.store"))
         ExtractStore(call);
-      else
+      else if (!ExtractSplitFifo(call))
         ExtractVecToMatInsert(call);
     }
     if (vec_position_ == previous) RecordOtherVecUse(expr, ++vec_position_);
@@ -4695,6 +4782,7 @@ class PostInferInstanceExtractor {
   std::vector<std::pair<ExprPtr, size_t>> vec_projected_reads_;
   std::unordered_set<const Var*> inline_vec_sources_;
   std::unordered_map<std::string, std::unordered_set<size_t>> vec_storage_inputs_;
+  std::unordered_set<std::string> forced_tile_producers_;
   VecMemoryRegion vec_memory_{};
   std::unordered_map<const Var*, size_t> tile_reads_;
   std::unordered_map<const Var*, OrdinaryHandoffs> ordinary_handoffs_;

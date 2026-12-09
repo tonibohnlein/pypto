@@ -484,7 +484,11 @@ class LayoutAssignmentWriter : public IRMutator {
       const auto& plan = *it->second;
       const auto& type = config.register_padding_begin ? plan.padded_type : plan.nz_type;
       nz_register_allocations_.emplace(plan.allocation.get(), type);
-      if (plan.tile_producer) continue;
+      if (plan.flat_argument) nz_register_allocations_.emplace(plan.flat_argument.get(), type);
+      if (plan.tile_producer) {
+        nz_tile_producers_.insert(plan.tile_producer.get());
+        continue;
+      }
       const auto helper = MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
       nz_register_helpers_.emplace(helper->name_, helper);
       if (plan.returned) {
@@ -1068,8 +1072,7 @@ class LayoutAssignmentWriter : public IRMutator {
         allocation != nz_register_allocations_.end()) {
       const auto& type = allocation->second;
       ExprPtr value;
-      if (IsOp(rhs, "tile.cast") || IsOp(rhs, "tile.col_expand_mul"))
-        return RewriteDirectTileProducer(op, rhs, type);
+      if (nz_tile_producers_.count(rhs.get())) return RewriteDirectTileProducer(op, rhs, type);
       if (IsOp(rhs, "tile.reshape")) {
         // The VF now returns the final 2-D tile. Forward it to the FIFO
         // without emitting a second tile descriptor at the same address.
@@ -1929,7 +1932,7 @@ class LayoutAssignmentWriter : public IRMutator {
             dst == site.value_names.end() || dst->second != modeled_dst) {
           return nullptr;
         }
-      } else if (name == kOpTileAssemble && !output) {
+      } else if ((name == kOpTileAssemble || IsOp(call, "tile.tpush_to_aic")) && !output) {
         const auto it = site.standalone_handoffs.find(call.get());
         if (it == site.standalone_handoffs.end() || it->second != op.op_id) return nullptr;
       } else if (output) {
@@ -2167,12 +2170,14 @@ class LayoutAssignmentWriter : public IRMutator {
         }
         return;
       } else if (auto es = As<EvalStmt>(stmt)) {
-        if (auto c = As<Call>(es->expr_); IsOp(c, kOpTileStore) || IsOp(c, kOpTileAssemble)) {
+        if (auto c = As<Call>(es->expr_);
+            IsOp(c, kOpTileStore) || IsOp(c, kOpTileAssemble) || IsOp(c, "tile.tpush_to_aic")) {
           handle_call(stmt, c, nullptr);
         }
       } else if (auto rs = As<ReturnStmt>(stmt)) {
         for (size_t i = 0; i < rs->value_.size(); ++i) {
-          if (auto c = As<Call>(rs->value_[i]); IsOp(c, kOpTileStore) || IsOp(c, kOpTileAssemble)) {
+          if (auto c = As<Call>(rs->value_[i]);
+              IsOp(c, kOpTileStore) || IsOp(c, kOpTileAssemble) || IsOp(c, "tile.tpush_to_aic")) {
             handle_call(stmt, c, nullptr, i);
           }
         }
@@ -2937,6 +2942,8 @@ class LayoutAssignmentWriter : public IRMutator {
     const auto span = op->span_;
     std::vector<StmtPtr> setup;
     const auto& cfg = assign_op_cfg_.at(op->var_.get());
+    INTERNAL_CHECK_SPAN(cfg.output_layout == LayoutSpec::RowMajorFlat(), span)
+        << "Direct NZ tile producer requires a row-major producer assignment";
     const std::string stem = IsOp(rhs, "tile.cast") ? "cast" : "col_expand_mul";
     std::vector<ExprPtr> args;
     std::vector<VarPtr> params;
@@ -3048,6 +3055,7 @@ class LayoutAssignmentWriter : public IRMutator {
   std::unordered_map<const Var*, VarPtr> local_var_remap_;
   std::unordered_map<std::string, std::vector<TypePtr>> func_return_types_;
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> wrapper_returns_;
+  std::unordered_set<const Call*> nz_tile_producers_;
   std::unordered_map<const Var*, TileTypePtr> nz_register_allocations_;
   std::unordered_map<std::string, FunctionPtr> nz_register_helpers_;
   std::unordered_set<std::string> function_names_;

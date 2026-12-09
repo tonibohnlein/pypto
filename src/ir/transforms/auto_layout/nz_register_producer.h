@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -23,6 +24,16 @@
 #include "pypto/ir/program.h"
 
 namespace pypto::ir::auto_layout {
+// One rectangular hardware-loop nest covering the entire private destination.
+struct DenseRegisterStore {
+  VarPtr formal;
+  CallPtr call;
+  VarPtr result;
+  VarPtr row;
+  VarPtr chunk;
+  VarPtr mask;
+  int64_t lanes;
+};
 struct NzRegisterProducerPlan {
   VarPtr allocation;
   TileTypePtr nz_type;
@@ -36,6 +47,10 @@ struct NzRegisterProducerPlan {
   TileTypePtr padded_type = nullptr;
   // A native tile producer is replaced by a vector helper only for a selected direct route.
   CallPtr tile_producer = nullptr;
+  // An authored push joins two lanes in this checked slot. Its VF writes a flat alias.
+  TileTypePtr joined_slot = nullptr;
+  VarPtr flat_argument = nullptr;
+  std::optional<DenseRegisterStore> dense_store = std::nullopt;
 };
 
 /// Materialize only the producer selected by the solver.

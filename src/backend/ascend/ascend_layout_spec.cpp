@@ -165,6 +165,29 @@ VecToMatHandoff ClassifyVecToMatFifoHandoff(const AscendLayoutSpec& spec, const 
   return ClassifyInsertWindow(spec, source, target, offsets, true);
 }
 
+bool AcceptsSplitFifoSource(const AscendLayoutSpec& spec, const ir::TileType& source,
+                            const ir::TileType& joined) {
+  using ir::tile_view_semantics::GetEffectiveTileView;
+  using ir::tile_view_semantics::ShapeExprListsEquivalent;
+  if (source.shape_.size() != 2 || joined.shape_.size() != 2 ||
+      !ShapeExprListsEquivalent(GetEffectiveTileView(source).valid_shape, source.shape_) ||
+      !ShapeExprListsEquivalent(GetEffectiveTileView(joined).valid_shape, joined.shape_))
+    return false;
+  const auto rows = ir::As<ir::ConstInt>(source.shape_[0]);
+  const auto cols = ir::As<ir::ConstInt>(source.shape_[1]);
+  if (!rows || rows->value_ <= 0 || rows->value_ > UINT16_MAX / 2 || !cols ||
+      !ir::IsConstValue(joined.shape_[0], 2 * rows->value_) ||
+      !ir::IsConstValue(joined.shape_[1], cols->value_))
+    return false;
+  for (const int64_t row : {int64_t{0}, rows->value_}) {
+    ir::MakeTuple offsets(
+        {ir::MakeIndexConst(row, ir::Span::unknown()), ir::MakeIndexConst(0, ir::Span::unknown())},
+        ir::Span::unknown());
+    if (ClassifyVecToMatHandoff(spec, source, joined, offsets) != VecToMatHandoff::DirectNZ) return false;
+  }
+  return true;
+}
+
 VecToMatHandoff VecToMatBoundary::Classify(const ir::TileType& source) const {
   return offsets ? ClassifyVecToMatHandoff(spec, source, *slot, *offsets)
                  : ClassifyVecToMatFifoHandoff(spec, source, *slot);

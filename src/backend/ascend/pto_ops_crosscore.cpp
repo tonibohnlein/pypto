@@ -30,6 +30,7 @@
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/codegen/codegen_base.h"
@@ -344,6 +345,22 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
 
   std::string tile_buf = codegen.GetExprAsCode(op->args_[0]);
   std::string tile_type = codegen.GetExprTypeAnnotation(op->args_[0]);
+  if (op->HasAttr(kVecToMatSourceSelectedAttr) && split == ir::kSplitUpDown && aiv_side) {
+    const auto source = GetTpushTileType(op->args_[0]);
+    const auto rows =
+        source && source->shape_.size() == 2 ? ir::As<ir::ConstInt>(source->shape_[0]) : nullptr;
+    INTERNAL_CHECK_SPAN(codegen.IsDualAivDispatchFunction() && op->args_.size() == 1 && rows &&
+                            rows->value_ > 0 && rows->value_ <= UINT16_MAX / 2,
+                        op->span_)
+        << "Selected split FIFO requires two full AIV lane windows";
+    ir::TileType joined({ir::MakeIndexConst(2 * rows->value_, op->span_), source->shape_[1]}, source->dtype_,
+                        std::nullopt, std::nullopt, ir::MemorySpace::Mat);
+    INTERNAL_CHECK_SPAN(
+        AcceptsSplitFifoSource(codegen.GetBackend().RequireExtension<AscendLayoutSpec>(), *source, joined),
+        op->span_)
+        << "Selected source cannot populate both halves of the Mat slot";
+    codegen.RequireFullHandoffSource(tile_buf, *source, op->span_, /*synthesized_repack=*/false);
+  }
   if (op->HasAttr(kVecToMatFifoHandoffAttr)) {
     // The no-split TPUSH instantiates a Mat slot using the physical producer
     // shape. Re-check it after SplitVectorKernel, before emitting the push.
