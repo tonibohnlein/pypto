@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -90,15 +91,30 @@ struct Binding {
   static Binding Task(Wait fact) { return {fact, {}, nullptr, {}}; }
 };
 
+struct ParallelSlotWrite {
+  bool may_write = false;
+  bool must_write = false;
+  Wait value = Wait::None;
+
+  bool operator==(const ParallelSlotWrite& rhs) const {
+    return std::tie(may_write, must_write, value) == std::tie(rhs.may_write, rhs.must_write, rhs.value);
+  }
+};
+
 struct State {
   bool watched = false;
   std::map<const Var*, Binding> bindings;
   std::map<const Var*, std::vector<Wait>> arrays;
   std::optional<std::vector<Binding>> yields;
+  std::optional<std::map<const Var*, std::vector<ParallelSlotWrite>>> parallel_writes;
+  std::set<const Var*> parallel_arrays_read;
+  bool parallel_sink_reached = false;
 
   bool operator==(const State& rhs) const {
-    return std::tie(watched, bindings, arrays, yields) ==
-           std::tie(rhs.watched, rhs.bindings, rhs.arrays, rhs.yields);
+    return std::tie(watched, bindings, arrays, yields, parallel_writes, parallel_arrays_read,
+                    parallel_sink_reached) ==
+           std::tie(rhs.watched, rhs.bindings, rhs.arrays, rhs.yields, rhs.parallel_writes,
+                    rhs.parallel_arrays_read, rhs.parallel_sink_reached);
   }
 };
 using States = std::vector<State>;
@@ -149,7 +165,10 @@ class OccurrenceProof {
   const TaskOccurrenceQuery& query_;
   size_t& work_;
   std::string failure_;
-  bool in_parallel_collection_ = false;
+  size_t parallel_depth_ = 0;
+  bool parallel_writes_blocked_ = false;
+  std::set<const Var*> parallel_outer_arrays_;
+  std::set<const Var*> untracked_arrays_;
   bool scalar_task_ids_ = false;
 
   static bool IsEffectCut(const Stmt* stmt) {
@@ -160,20 +179,22 @@ class OccurrenceProof {
   bool Spend(size_t depth);
   bool CanEvaluateYield(const ExprPtr& expr, size_t depth);
   void Add(States& states, State state);
-  Binding Resolve(const ExprPtr& expr, const State& state, size_t depth = 0);
-  Binding ArrayRead(const CallPtr& call, const State& state, size_t depth);
+  Binding Resolve(const ExprPtr& expr, State& state, size_t depth = 0);
+  Binding ArrayRead(const CallPtr& call, State& state, size_t depth);
   Binding ArrayWrite(const VarPtr& lhs, const CallPtr& call, State& state);
-  Wait Dependency(const ExprPtr& expr, const State& state);
-  Wait Dependencies(const ExprPtr& expr, const State& state);
+  Wait Dependency(const ExprPtr& expr, State& state);
+  Wait Dependencies(const ExprPtr& expr, State& state);
+  void ClobberTrackedArrays(State& state);
   void Bind(const VarPtr& lhs, const ExprPtr& rhs, State& state, const TaskOccurrenceSite* site,
             Wait incoming, bool watching);
   States Step(const StmtPtr& stmt, const VarPtr& lhs, const ExprPtr& rhs, State state);
   States Walk(const ControlFlowBodyPtr& body, States states, size_t depth);
   States Walk(const StmtPtr& stmt, States states, size_t depth);
   States WalkOne(const StmtPtr& stmt, State state, size_t depth);
-  States Branch(const IfStmtPtr& branch, const State& entry, size_t depth);
+  States Branch(const IfStmtPtr& branch, State entry, size_t depth);
   States Repeat(const ControlFlowBodyPtr& body, const std::vector<IterArgPtr>& args,
                 const std::vector<VarPtr>& results, const ForStmtPtr& loop, const State& entry, size_t depth);
+  States ParallelRepeat(const ForStmtPtr& loop, const State& entry, size_t depth);
   void CheckSink(Wait incoming, const TaskOccurrenceSite* site);
 };
 
@@ -200,7 +221,7 @@ void OccurrenceProof::Add(States& states, State state) {
   states.push_back(std::move(state));
 }
 
-Binding OccurrenceProof::ArrayRead(const CallPtr& call, const State& state, size_t depth) {
+Binding OccurrenceProof::ArrayRead(const CallPtr& call, State& state, size_t depth) {
   const auto array = Resolve(call->args_[0], state, depth + 1).array;
   const auto index = Resolve(call->args_[1], state, depth + 1).integer;
   const auto slots = state.arrays.find(array);
@@ -208,7 +229,11 @@ Binding OccurrenceProof::ArrayRead(const CallPtr& call, const State& state, size
       static_cast<uint64_t>(*index) >= slots->second.size()) {
     return {};
   }
-  return Binding::Task(slots->second[static_cast<size_t>(*index)]);
+  const auto value = slots->second[static_cast<size_t>(*index)];
+  if (state.parallel_writes && value != Wait::None && state.parallel_writes->count(array)) {
+    state.parallel_arrays_read.insert(array);
+  }
+  return Binding::Task(value);
 }
 
 static std::optional<int64_t> EvaluateBinary(const BinaryExprPtr& expr, int64_t lhs, int64_t rhs) {
@@ -246,7 +271,7 @@ static std::optional<int64_t> EvaluateBinary(const BinaryExprPtr& expr, int64_t 
   return std::nullopt;
 }
 
-Binding OccurrenceProof::Resolve(const ExprPtr& expr, const State& state, size_t depth) {
+Binding OccurrenceProof::Resolve(const ExprPtr& expr, State& state, size_t depth) {
   if (!expr || !Spend(depth)) {
     return {};
   }
@@ -295,6 +320,19 @@ Binding OccurrenceProof::Resolve(const ExprPtr& expr, const State& state, size_t
   return {};
 }
 
+void OccurrenceProof::ClobberTrackedArrays(State& state) {
+  for (auto& [array, cells] : state.arrays) {
+    std::fill(cells.begin(), cells.end(), Wait::None);
+  }
+  if (state.parallel_writes) {
+    for (auto& [array, writes] : *state.parallel_writes) {
+      for (auto& cell : writes) {
+        cell = {true, false, Wait::None};
+      }
+    }
+  }
+}
+
 Binding OccurrenceProof::ArrayWrite(const VarPtr& lhs, const CallPtr& call, State& state) {
   if (scalar_task_ids_) return {};
   if (IsOp(call, "array.create") && lhs) {
@@ -313,44 +351,73 @@ Binding OccurrenceProof::ArrayWrite(const VarPtr& lhs, const CallPtr& call, Stat
       value.array_wait_registered = true;
       return value;
     }
+    if (size && *size > kMaxArraySlots) {
+      untracked_arrays_.insert(lhs.get());
+      Binding value;
+      value.array = lhs.get();
+      return value;
+    }
   }
   if (!IsOp(call, "array.update_element") || call->args_.size() != 3) {
     return {};
   }
-  if (in_parallel_collection_) {
+  const auto value = Resolve(call->args_[0], state);
+  const auto arg_var = AsVarLike(call->args_[0]);
+  const bool is_untracked =
+      (value.array && untracked_arrays_.count(value.array)) || (arg_var && untracked_arrays_.count(arg_var.get()));
+  const bool is_outer_in_parallel =
+      parallel_depth_ > 0 && !is_untracked && (!value.array || parallel_outer_arrays_.count(value.array));
+  if (is_outer_in_parallel && (!state.parallel_writes || parallel_writes_blocked_)) {
     failure_ = "unsupported parallel task-ID array update";
     return {};
   }
-  const auto value = Resolve(call->args_[0], state);
+  if (is_untracked) {
+    return value;
+  }
   const auto index = Resolve(call->args_[1], state).integer;
   const auto stored = Resolve(call->args_[2], state).wait;
   const auto slots = state.arrays.find(value.array);
   if (slots == state.arrays.end()) {
     // An unqualified alias can overwrite any of the tracked arrays.
-    for (auto& [array, cells] : state.arrays) {
-      std::fill(cells.begin(), cells.end(), Wait::None);
-    }
+    ClobberTrackedArrays(state);
   } else if (index && *index >= 0 && static_cast<uint64_t>(*index) < slots->second.size()) {
-    slots->second[static_cast<size_t>(*index)] = stored;
+    const auto pos = static_cast<size_t>(*index);
+    slots->second[pos] = stored;
+    if (state.parallel_writes) {
+      if (const auto tracked = state.parallel_writes->find(value.array); tracked != state.parallel_writes->end()) {
+        tracked->second[pos] = {true, true, stored};
+      }
+    }
   } else {
     // Unknown index may replace any cell. Retain only the common evidence.
     for (auto& cell : slots->second) {
       cell = std::min(cell, stored);
     }
+    if (state.parallel_writes) {
+      if (const auto tracked = state.parallel_writes->find(value.array); tracked != state.parallel_writes->end()) {
+        for (auto& cell : tracked->second) {
+          cell = {true, false, Wait::None};
+        }
+      }
+    }
   }
   return value;
 }
 
-Wait OccurrenceProof::Dependency(const ExprPtr& expr, const State& state) {
+Wait OccurrenceProof::Dependency(const ExprPtr& expr, State& state) {
   const auto value = Resolve(expr, state);
   const auto slots = state.arrays.find(value.array);
   if (value.array_wait_registered && slots != state.arrays.end() && !slots->second.empty()) {
-    return *std::max_element(slots->second.begin(), slots->second.end());
+    const auto best = *std::max_element(slots->second.begin(), slots->second.end());
+    if (state.parallel_writes && best != Wait::None && state.parallel_writes->count(value.array)) {
+      state.parallel_arrays_read.insert(value.array);
+    }
+    return best;
   }
   return value.wait;
 }
 
-Wait OccurrenceProof::Dependencies(const ExprPtr& expr, const State& state) {
+Wait OccurrenceProof::Dependencies(const ExprPtr& expr, State& state) {
   Wait incoming = Wait::None;
   if (!query_.runtime_wait_edges) {
     return incoming;
@@ -426,6 +493,9 @@ States OccurrenceProof::Step(const StmtPtr& stmt, const VarPtr& lhs, const ExprP
   const auto found = tasks_.find(stmt.get());
   const auto* task = found != tasks_.end() ? &found->second : nullptr;
   auto incoming = task ? Dependencies(rhs, state) : Wait::None;
+  if (stmt.get() == query_.sink && state.parallel_writes) {
+    state.parallel_sink_reached = true;
+  }
   if (state.watched && stmt.get() == query_.sink) {
     if (query_.automatic_predecessor) {
       // TensorMap is an alternate edge only for a proved identical tracked
@@ -441,18 +511,14 @@ States OccurrenceProof::Step(const StmtPtr& stmt, const VarPtr& lhs, const ExprP
     for (auto& [var, value] : state.bindings) {
       value = {};
     }
-    for (auto& [array, cells] : state.arrays) {
-      std::fill(cells.begin(), cells.end(), Wait::None);
-    }
+    ClobberTrackedArrays(state);
   } else if (!task && rhs) {
     const auto call = transform_utils::AsCallOrSubmitView(rhs);
     size_t type_budget = kMaxBindingNodes;
     if (call && !IsOp(call, "array.get_element") && !IsOp(call, "array.update_element") &&
         std::any_of(call->args_.begin(), call->args_.end(),
                     [&](const auto& arg) { return MayContainTaskArray(arg->GetType(), type_budget); })) {
-      for (auto& [array, cells] : state.arrays) {
-        std::fill(cells.begin(), cells.end(), Wait::None);
-      }
+      ClobberTrackedArrays(state);
     }
   }
   States next;
@@ -520,7 +586,7 @@ static void ExitScope(State& state, const State& entry, bool preserve_backing_al
   }
 }
 
-States OccurrenceProof::Branch(const IfStmtPtr& branch, const State& entry, size_t depth) {
+States OccurrenceProof::Branch(const IfStmtPtr& branch, State entry, size_t depth) {
   const auto condition = Resolve(branch->condition_, entry).integer;
   States joined;
   const auto arm = [&](const ControlFlowBodyPtr& body) {
@@ -566,9 +632,10 @@ States OccurrenceProof::Repeat(const ControlFlowBodyPtr& body, const std::vector
                                const std::vector<VarPtr>& results, const ForStmtPtr& loop, const State& entry,
                                size_t depth) {
   const std::vector<VarPtr> carries(args.begin(), args.end());
+  State first = entry;
   std::vector<Binding> init;
   for (const auto& arg : args) {
-    auto value = Resolve(arg->initValue_, entry);
+    auto value = Resolve(arg->initValue_, first);
     if (value.array && !value.array_wait_registered) {
       // The emitter can copy from this raw array name into a different
       // loop carry when no array binding is registered in the current scope.
@@ -577,7 +644,6 @@ States OccurrenceProof::Repeat(const ControlFlowBodyPtr& body, const std::vector
     init.push_back(std::move(value));
   }
   const auto trip = SmallTripPlan(loop);
-  State first = entry;
   BindValues(first, carries, init);
   States heads{std::move(first)}, completed, seen;
   int64_t visit = 0;
@@ -648,6 +714,212 @@ States OccurrenceProof::Repeat(const ControlFlowBodyPtr& body, const std::vector
   return completed;
 }
 
+States OccurrenceProof::ParallelRepeat(const ForStmtPtr& loop, const State& entry, size_t depth) {
+  const auto trip = SmallTripPlan(loop);
+  if (!trip.exact || parallel_depth_ > 0 || !loop->iter_args_.empty()) {
+    const auto saved_depth = parallel_depth_;
+    const bool saved_blocked = parallel_writes_blocked_;
+    const auto saved_outer = parallel_outer_arrays_;
+    ++parallel_depth_;
+    parallel_writes_blocked_ = true;
+    for (const auto& [array, cells] : entry.arrays) {
+      parallel_outer_arrays_.insert(array);
+    }
+    auto exits = Repeat(loop->body_, loop->iter_args_, loop->return_vars_, loop, entry, depth);
+    parallel_depth_ = saved_depth;
+    parallel_writes_blocked_ = saved_blocked;
+    parallel_outer_arrays_ = saved_outer;
+    return exits;
+  }
+  if (trip.trips == 0) {
+    State end = entry;
+    std::vector<Binding> values(loop->return_vars_.size());
+    BindValues(end, loop->return_vars_, values);
+    return {std::move(end)};
+  }
+
+  State base = entry;
+  base.parallel_writes.emplace();
+  for (const auto& [array, cells] : entry.arrays) {
+    (*base.parallel_writes)[array] = std::vector<ParallelSlotWrite>(cells.size());
+  }
+  base.parallel_arrays_read.clear();
+  base.parallel_sink_reached = false;
+
+  const auto count = static_cast<size_t>(trip.trips);
+  std::vector<States> unwatched(count), watched(count);
+  const auto saved_depth = parallel_depth_;
+  const auto saved_outer = parallel_outer_arrays_;
+  ++parallel_depth_;
+  for (const auto& [array, cells] : entry.arrays) {
+    parallel_outer_arrays_.insert(array);
+  }
+  for (size_t k = 0; k < count; ++k) {
+    if (!Spend(depth)) {
+      parallel_depth_ = saved_depth;
+      parallel_outer_arrays_ = saved_outer;
+      return {};
+    }
+    State iter_entry = base;
+    iter_entry.bindings[loop->loop_var_.get()].integer = trip.start + static_cast<int64_t>(k) * trip.step;
+    auto exits = Walk(loop->body_, {std::move(iter_entry)}, depth + 1);
+    if (!failure_.empty()) {
+      parallel_depth_ = saved_depth;
+      parallel_outer_arrays_ = saved_outer;
+      return {};
+    }
+    for (auto& exit : exits) {
+      if (exit.watched) {
+        watched[k].push_back(std::move(exit));
+      } else {
+        unwatched[k].push_back(std::move(exit));
+      }
+    }
+  }
+  parallel_depth_ = saved_depth;
+  parallel_outer_arrays_ = saved_outer;
+
+  struct IterSummary {
+    std::map<const Var*, std::vector<ParallelSlotWrite>> writes;
+    std::set<const Var*> arrays_read;
+    bool sink_reached = false;
+  };
+  const auto summarize = [&](const States& exits) {
+    IterSummary summary;
+    for (const auto& [array, cells] : entry.arrays) {
+      summary.writes[array] = std::vector<ParallelSlotWrite>(cells.size());
+    }
+    if (exits.empty()) {
+      return summary;
+    }
+    for (const auto& [array, cells] : entry.arrays) {
+      auto& out = summary.writes[array];
+      for (size_t s = 0; s < cells.size(); ++s) {
+        bool any_may = false;
+        bool all_must = true;
+        Wait min_val = Wait::BeforePickup;
+        for (const auto& exit : exits) {
+          const auto& cell = exit.parallel_writes->at(array)[s];
+          any_may |= cell.may_write;
+          if (!cell.must_write) {
+            all_must = false;
+          } else {
+            min_val = std::min(min_val, cell.value);
+          }
+        }
+        out[s] = {any_may, all_must, all_must ? min_val : Wait::None};
+      }
+    }
+    for (const auto& exit : exits) {
+      summary.arrays_read.insert(exit.parallel_arrays_read.begin(), exit.parallel_arrays_read.end());
+      summary.sink_reached |= exit.parallel_sink_reached;
+    }
+    return summary;
+  };
+
+  const auto finalize_state = [&](State state) {
+    state.parallel_writes.reset();
+    state.parallel_arrays_read.clear();
+    state.parallel_sink_reached = false;
+    ExitScope(state, entry);
+    std::vector<Binding> values(loop->return_vars_.size());
+    BindValues(state, loop->return_vars_, values);
+    return state;
+  };
+
+  std::vector<IterSummary> watched_sum(count), unwatched_sum(count);
+  for (size_t k = 0; k < count; ++k) {
+    watched_sum[k] = summarize(watched[k]);
+    unwatched_sum[k] = summarize(unwatched[k]);
+  }
+
+  // Reject cross-iteration read-write races on tracked task-ID arrays.
+  const auto has_any_write = [&](const IterSummary& summary, const Var* array) {
+    const auto it = summary.writes.find(array);
+    if (it == summary.writes.end()) return false;
+    return std::any_of(it->second.begin(), it->second.end(), [](const auto& w) { return w.may_write; });
+  };
+  for (size_t k = 0; k < count; ++k) {
+    std::set<const Var*> read_by_k = watched_sum[k].arrays_read;
+    read_by_k.insert(unwatched_sum[k].arrays_read.begin(), unwatched_sum[k].arrays_read.end());
+    for (const Var* array : read_by_k) {
+      for (size_t other = 0; other < count; ++other) {
+        if (other != k && (has_any_write(watched_sum[other], array) || has_any_write(unwatched_sum[other], array))) {
+          failure_ = "unsupported parallel task-ID array update";
+          return {};
+        }
+      }
+    }
+  }
+
+  States completed;
+  if (entry.watched) {
+    State out = entry;
+    for (const auto& [array, cells] : entry.arrays) {
+      for (size_t s = 0; s < cells.size(); ++s) {
+        size_t writer_count = 0;
+        bool all_writers_must = true;
+        Wait min_written = Wait::BeforePickup;
+        for (size_t k = 0; k < count; ++k) {
+          if (watched[k].empty()) continue;
+          const auto& w = watched_sum[k].writes.at(array)[s];
+          if (!w.may_write) continue;
+          ++writer_count;
+          if (!w.must_write) {
+            all_writers_must = false;
+            min_written = Wait::None;
+          } else {
+            min_written = std::min(min_written, w.value);
+          }
+        }
+        if (writer_count == 0) {
+          out.arrays[array][s] = cells[s];
+        } else if (all_writers_must) {
+          out.arrays[array][s] = min_written;
+        } else {
+          out.arrays[array][s] = std::min(cells[s], min_written);
+        }
+      }
+    }
+    Add(completed, finalize_state(std::move(out)));
+    return completed;
+  }
+
+  // Entry is unwatched: either no iteration watches source, or one iteration k* watches it.
+  Add(completed, finalize_state(entry));
+  for (size_t k_star = 0; k_star < count; ++k_star) {
+    if (watched[k_star].empty()) continue;
+    for (size_t other = 0; other < count; ++other) {
+      if (other != k_star && unwatched_sum[other].sink_reached) {
+        const auto found = tasks_.find(query_.sink);
+        CheckSink(Wait::None, found != tasks_.end() ? &found->second : nullptr);
+        return {};
+      }
+    }
+    State out = entry;
+    out.watched = true;
+    for (const auto& [array, cells] : entry.arrays) {
+      for (size_t s = 0; s < cells.size(); ++s) {
+        bool other_writes = false;
+        for (size_t other = 0; other < count; ++other) {
+          if (other != k_star && unwatched_sum[other].writes.at(array)[s].may_write) {
+            other_writes = true;
+            break;
+          }
+        }
+        const auto& w = watched_sum[k_star].writes.at(array)[s];
+        if (!other_writes && w.must_write) {
+          out.arrays[array][s] = w.value;
+        } else {
+          out.arrays[array][s] = Wait::None;
+        }
+      }
+    }
+    Add(completed, finalize_state(std::move(out)));
+  }
+  return completed;
+}
+
 States OccurrenceProof::WalkOne(const StmtPtr& stmt, State state, size_t depth) {
   if (const auto assign = As<AssignStmt>(stmt)) {
     return Step(stmt, assign->var_, assign->value_, std::move(state));
@@ -656,7 +928,7 @@ States OccurrenceProof::WalkOne(const StmtPtr& stmt, State state, size_t depth) 
     return Step(stmt, nullptr, eval->expr_, std::move(state));
   }
   if (const auto branch = As<IfStmt>(stmt)) {
-    return Branch(branch, state, depth);
+    return Branch(branch, std::move(state), depth);
   }
   if (const auto loop = As<ForStmt>(stmt)) {
     const bool parallel = loop->kind_ == ForKind::Parallel;
@@ -670,12 +942,9 @@ States OccurrenceProof::WalkOne(const StmtPtr& stmt, State state, size_t depth) 
           return {};
         }
       }
+      return ParallelRepeat(loop, state, depth);
     }
-    const bool enclosing_parallel = in_parallel_collection_;
-    in_parallel_collection_ |= parallel;
-    auto exits = Repeat(loop->body_, loop->iter_args_, loop->return_vars_, loop, state, depth);
-    in_parallel_collection_ = enclosing_parallel;
-    return exits;
+    return Repeat(loop->body_, loop->iter_args_, loop->return_vars_, loop, state, depth);
   }
   if (const auto scope = As<RuntimeScopeStmt>(stmt)) {
     auto states = Walk(scope->body_, {state}, depth + 1);
