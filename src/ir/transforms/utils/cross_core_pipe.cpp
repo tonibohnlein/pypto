@@ -209,6 +209,13 @@ void RecordReserve(const StmtPtr& stmt, const CallPtr& call, ReserveDeclarations
       const auto declaration = source->second;
       reserves.emplace(assign->var_.get(), declaration);
     }
+  } else if (!call && As<ScalarType>(assign->var_->GetType())) {
+    if (const auto alias = AsVarLike(assign->value_)) {
+      if (const auto source = reserves.find(alias.get()); source != reserves.end()) {
+        const auto declaration = source->second;
+        reserves.emplace(assign->var_.get(), declaration);
+      }
+    }
   }
 }
 
@@ -1085,8 +1092,7 @@ ConsumerFifoEvidence InspectConsumerFifo(const FunctionPtr& function, PeerTransp
     for (size_t i = 0; i < fifo.first_transport; ++i) {
       const auto& stmt = stmts[i];
       const auto call = transform_utils::GetCallFromStmt(stmt);
-      if (!call) continue;
-      if (IsOp(call, initialize)) {
+      if (call && IsOp(call, initialize)) {
         prologue_initializers.insert(call.get());
         const auto id = call->GetKwarg<int>("id", 0);
         const auto receive = BindConsumerStorage(call, side, reserves);
