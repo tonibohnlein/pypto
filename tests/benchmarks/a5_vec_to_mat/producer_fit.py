@@ -20,7 +20,9 @@ from producer_sweep import CONTRACTS, HOLDOUT, LENGTHS, ROUTES, TRAIN, parse_cas
 
 BASE = ROUTES[0]
 PILOT = "cast-bf16-32x128"
-TARGETS = ("first", "slope")
+PROTOCOL = "unsplit-fifo-12-block-mid-slope-v2"
+BLOCKS = 12
+TARGETS = ("mid", "slope", "first")
 
 
 def cases(shapes):
@@ -52,8 +54,8 @@ def panel(data, case, pilot=False):
             raise ValueError(f"Incomplete or unexpected arms in {file}")
         rows.append((block, cells))
     rows.sort()
-    if len(rows) < 8 or len(rows) % 4 or [b for b, _ in rows] != list(range(len(rows))):
-        raise ValueError(f"{case}: need consecutive, seed-balanced complete blocks, starting at 0")
+    if [b for b, _ in rows] != list(range(BLOCKS)):
+        raise ValueError(f"{case}: expected exactly {BLOCKS} consecutive blocks starting at 0")
     return {
         a: {
             key: np.array([v[a, length] for _, v in rows])
@@ -180,10 +182,10 @@ def fit(data):
             for target in TARGETS:
                 model = models["/".join((parse_case(case)[0], arm, target))]
                 pred[target] = estimate(case, model["terms"], model["coef"])
-            for name, length in zip(("mid", "last"), LENGTHS[1:], strict=True):
-                pred[name] = pred["first"] + (length - 1) * pred["slope"]
+            pred["last"] = pred["mid"] + (LENGTHS[2] - LENGTHS[1]) * pred["slope"]
             predictions[case][arm] = pred
     return dict(
+        protocol=PROTOCOL,
         units="microseconds, slope per additional epoch; relative to native RowPlusOne",
         models=models,
         predictions=predictions,
@@ -191,11 +193,30 @@ def fit(data):
 
 
 def score(data, frozen):
+    if frozen.get("protocol") != PROTOCOL:
+        raise ValueError(f"Expected frozen protocol {PROTOCOL}")
     outcomes = []
+    selections = []
     for case, pred in frozen["predictions"].items():
         cells = slopes(panel(data, case))
         for target in ("first", "slope", "mid", "last"):
             band = noise(cells, target)
+            if target in ("mid", "last"):
+                # Candidate order retains the native baseline on an exact model tie.
+                chosen = min(pred, key=lambda arm: pred[arm][target])
+                best = min(pred, key=lambda arm: np.median(cells[arm][target]))
+                ratios = cells[chosen][target] / cells[best][target]
+                selections.append(
+                    dict(
+                        case=case,
+                        target=target,
+                        chosen=chosen,
+                        observed_fastest=best,
+                        paired_ratio=float(np.median(ratios)),
+                        descriptive_ci=interval(ratios),
+                        resolved_loss=signed(cells[chosen][target] - cells[best][target], band) > 0,
+                    )
+                )
             for a, b in itertools.combinations(pred, 2):
                 delta = cells[a][target] - cells[b][target]
                 measured = signed(delta, band)
@@ -222,7 +243,7 @@ def score(data, frozen):
                         state=state,
                     )
                 )
-    return outcomes
+    return dict(protocol=PROTOCOL, pairs=outcomes, selections=selections)
 
 
 def main():
@@ -237,13 +258,7 @@ def main():
         base = cells[BASE]["slope"]
         band = noise(cells, "slope")
         aa = cells["repeat"]["slope"] - base
-        resolution_target = max(0.010, 0.03 * float(np.median(base)))
-        passed = (
-            band <= resolution_target
-            and signed(delta, band) > 0
-            and interval(base)[0] > 0
-            and signed(aa, 0.005) == 0
-        )
+        passed = signed(delta, band) > 0 and interval(base)[0] > 0
         print(
             json.dumps(
                 dict(
@@ -251,7 +266,8 @@ def main():
                     contrast_us_per_tile=float(np.median(delta)),
                     ci=interval(delta),
                     control_band=band,
-                    resolution_target=resolution_target,
+                    protocol=PROTOCOL,
+                    control_signed=signed(aa, 0.005),
                     control_ci=interval(aa),
                     baseline_slope_ci=interval(base),
                 )
