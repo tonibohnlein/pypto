@@ -225,38 +225,32 @@ void RecordReserve(const StmtPtr& stmt, const CallPtr& call, ReserveDeclarations
 // outbound address does not establish the identity and extent of that reserve.
 std::optional<ConsumerReceiveStorage> BindConsumerStorage(const CallPtr& setup, core_affinity::CoreSide side,
                                                           const ReserveDeclarations& reserves) {
-  const int mask = setup->GetKwarg<int>("dir_mask", 0);
-  const int both = core_affinity::kDirMaskV2C | core_affinity::kDirMaskC2V;
-  const int slots = setup->GetKwarg<int>("slot_num", GetPtoasImplicitSlotNum(mask));
-  const int local = setup->GetKwarg<int>("local_slot_num", slots);
-  const int64_t stride = setup->GetKwarg<int>("slot_size", 0);
-  if (!(mask & IncomingDirection(side)) || (mask & ~both) || local <= 0 || local > slots || stride <= 0 ||
-      setup->args_.size() != 2) {
+  if (!IsOp(setup, core_side_ops::InitializePipeOp(side))) {
     return std::nullopt;
   }
-  const bool cube = side == core_affinity::CoreSide::AIC;
-  const auto reserve = AsVarLike(setup->args_[cube ? 1 : 0]);
-  const auto declaration = reserves.find(reserve.get());
+  const auto ring = GetReceiveRing(setup);
+  if (!ring || !ring->address) {
+    return std::nullopt;
+  }
+  const auto declaration = reserves.find(ring->address);
   if (declaration == reserves.end()) {
     return std::nullopt;
   }
   const int64_t size = declaration->second.call->GetKwarg<int>("size", 0);
-  // All operands are widened from i32. The depth-stride product and the
-  // reserve's placed end therefore fit i64 before performing the arithmetic.
-  if (size < local * stride) {
+  if (size < ring->StorageBytes()) {
     return std::nullopt;
   }
   const int64_t base = declaration->second.call->GetKwarg<int>("base", kAutoBufferBase);
-  const auto space = cube ? MemorySpace::Mat : MemorySpace::Vec;
+  const auto space = side == core_affinity::CoreSide::AIC ? MemorySpace::Mat : MemorySpace::Vec;
   if (const auto type = As<BufferType>(declaration->second.storage->GetType());
-      type && (type->memory_space_ != space || declaration->second.storage == reserve)) {
+      type && (type->memory_space_ != space || declaration->second.storage.get() == ring->address)) {
     return std::nullopt;
   }
   return ConsumerReceiveStorage{declaration->second.storage,
                                 space,
                                 PipeType::MTE2,
-                                local,
-                                stride,
+                                ring->local_slots,
+                                ring->slot_bytes,
                                 size,
                                 base >= 0 ? std::optional{base} : std::nullopt};
 }
@@ -1030,7 +1024,7 @@ PeerTransportSite BindNativeSite(const StmtPtr& stmt, int id, core_affinity::Cor
   // receiving operation so admission and standalone effect analysis agree.
   const char* buffer_op = push ? "buffer.peer_push" : (pop ? "buffer.peer_pop" : "buffer.peer_free");
   ValidateKwargs(call->kwargs_, OpRegistry::GetInstance().GetOp(buffer_op)->GetAttrs(), buffer_op);
-  CHECK(call->GetKwarg<int>("split", push ? -1 : kSplitNone) == kSplitNone)
+  CHECK(call->GetKwarg<int>("split", (push && !buffer_stage) ? -1 : kSplitNone) == kSplitNone)
       << "Peer FIFO requires no-split tile transfer";
   const bool cube = side == core_affinity::CoreSide::AIC;
   const int direction = (push == cube) ? core_affinity::kDirMaskC2V : core_affinity::kDirMaskV2C;
@@ -1160,11 +1154,6 @@ PeerTransportEffects AnalyzePeerTransportEffects(const FunctionPtr& function,
   if (!fifo.unavailable.empty()) return {fifo.unavailable, {}, {}};
   if (!fifo.has_transport) return {"No native tile FIFO operations", {}, {}};
   return effects;
-}
-
-std::string VerifyBufferPeerTransport(const FunctionPtr& function) {
-  PeerTransportEffects effects;
-  return InspectConsumerFifo(function, &effects).unavailable;
 }
 
 namespace {

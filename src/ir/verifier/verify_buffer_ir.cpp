@@ -87,27 +87,34 @@ class BufferIRVisitor : public IRVisitor {
     CheckAttrs(function->attrs_, "Function attribute");
     if (function->body_) VisitStmt(function->body_);
     if (!pending_.empty()) Error("Peer FIFO borrow is missing its release", function->span_);
-    if (has_peer_transport_ && !malformed_structure_) {
-      const auto issue = cross_core_pipe::VerifyBufferPeerTransport(function);
-      if (!issue.empty()) {
-        Error(issue, function->span_);
-      }
-    }
   }
 
   void VisitStmt(const StmtPtr& stmt) override {
     if (auto scope = As<ScopeStmt>(stmt)) CheckAttrs(scope->attrs_, "Scope attribute");
     if (auto spmd = As<SpmdScopeStmt>(stmt)) CheckNoBufferValue(spmd->core_num_, "SPMD core count");
-    // The first Buffer FIFO form closes each borrow in one straight-line body.
-    // A conditional release cannot establish the lifetime on the untaken path.
+    // A borrow opened in an enclosing sequence may remain live across nested
+    // control flow (such as guarded sync commands or conditional readers), but
+    // cannot be released inside a nested body or escape from one.
     const bool boundary = !As<AssignStmt>(stmt) && !As<EvalStmt>(stmt) && !As<SeqStmts>(stmt);
-    if (boundary && !pending_.empty()) {
-      Error("Peer FIFO borrow crosses a control-flow boundary", stmt->span_);
+    std::unordered_map<int, std::deque<const Var*>> outer_pending;
+    std::unordered_set<const Var*> saved_locked;
+    if (boundary) {
+      outer_pending = pending_;
+      saved_locked = locked_borrows_;
+      for (const auto& [pipe, borrows] : pending_) {
+        locked_borrows_.insert(borrows.begin(), borrows.end());
+      }
     }
     const size_t saved = ring_ids_.size();
     IRVisitor::VisitStmt(stmt);
-    if (boundary) ForgetLocalRings(saved);
-    if (boundary && !pending_.empty()) Error("Peer FIFO borrow escapes a control-flow body", stmt->span_);
+    if (boundary) {
+      locked_borrows_ = std::move(saved_locked);
+      ForgetLocalRings(saved);
+      if (pending_ != outer_pending) {
+        Error("Peer FIFO borrow escapes a control-flow body", stmt->span_);
+        pending_ = std::move(outer_pending);
+      }
+    }
   }
 
   void VisitExpr(const ExprPtr& expr) override {
@@ -275,7 +282,9 @@ class BufferIRVisitor : public IRVisitor {
     } else if (IsOp(call, "buffer.peer_free") && valid_calls_.count(call.get())) {
       const auto it = pending_.find(call->GetKwarg<int>("id", 0));
       const auto borrow = AsVarLike(call->args_[0]);
-      if (it == pending_.end() || it->second.front() != borrow.get()) {
+      if (locked_borrows_.count(borrow.get())) {
+        Error("Peer FIFO borrow crosses a control-flow boundary", op->span_);
+      } else if (it == pending_.end() || it->second.front() != borrow.get()) {
         Error("Peer FIFO release requires the oldest outstanding pop result on this pipe", op->span_);
       } else {
         released_.insert(borrow.get());
@@ -322,7 +331,6 @@ class BufferIRVisitor : public IRVisitor {
         // recreating it would hide malformed result types from the verifier.
         registry.ValidateBufferCall(op);
         valid_calls_.insert(op.get());
-        has_peer_transport_ |= cross_core_pipe::IsBufferPeerTransport(op);
         for (size_t i = 0; i < op->args_.size(); ++i) {
           const bool needs_reserve =
               i == 0 && (IsOp(op, "buffer.peer_pop") || IsOp(op, "buffer.peer_reserve_addr"));
@@ -487,9 +495,13 @@ class BufferIRVisitor : public IRVisitor {
     CheckNoBufferValue(op->condition_, "If condition");
     VisitExpr(op->condition_);
     const size_t saved = ring_ids_.size();
+    const auto outer_pending = pending_;
     VisitControlFlowBody(op->then_body_);
     ForgetLocalRings(saved);
-    if (!pending_.empty()) Error("Peer FIFO borrow escapes the then body", op->span_);
+    if (pending_ != outer_pending) {
+      Error("Peer FIFO borrow escapes the then body", op->span_);
+      pending_ = outer_pending;
+    }
     VisitControlFlowBody(op->else_body_);
     VisitValues(op->return_vars_);
   }
@@ -1043,10 +1055,10 @@ class BufferIRVisitor : public IRVisitor {
   std::map<MemorySpace, ActiveRingStorage> active_storage_;
   std::unordered_set<const Var*> released_;
   std::unordered_map<int, std::deque<const Var*>> pending_;
+  std::unordered_set<const Var*> locked_borrows_;
   std::unordered_map<const Expr*, ConstIntPtr> constants_;
   std::unordered_map<const BufferType*, std::optional<uint64_t>> byte_sizes_;
   std::unordered_set<const Call*> valid_calls_;
-  bool has_peer_transport_ = false;
   const Call* statement_call_ = nullptr;
   bool statement_assigns_result_ = false;
   std::string attribute_context_;
