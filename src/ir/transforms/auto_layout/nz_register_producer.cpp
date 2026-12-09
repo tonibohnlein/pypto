@@ -503,24 +503,27 @@ class DenseRegisterStores : public IRVisitor {
     if (stack_.empty() && IsOp(call, "reg.full_mask")) masks_[call->GetKwarg<int>("lanes", 0)] = stmt->var_;
     if (!IsOp(call, "reg.store") || call->args_[0] != dst_) return;
     const auto reg = As<RegType>(call->args_[2]->GetType());
-    if (store || !reg || stack_.size() != 2 || call->GetKwarg<int>("block_stride", 1) != 1) {
+    if (store || !reg || stack_.empty() || call->GetKwarg<int>("block_stride", 1) != 1) {
       unsupported = true;
       return;
     }
     lanes = reg->GetLanes();
     if (lanes <= 0 || lanes % 16 || cols_ % lanes || !IsConstValue(stack_[0]->stop_, rows_) ||
-        !IsConstValue(stack_[1]->stop_, cols_ / lanes) ||
+        (stack_.size() == 2 ? !IsConstValue(stack_[1]->stop_, cols_ / lanes) : cols_ != lanes) ||
         reg->GetDType() != As<TileType>(dst_->GetType())->dtype_) {
       unsupported = true;
       return;
     }
     row = stack_[0]->loop_var_;
-    chunk = stack_[1]->loop_var_;
     const auto add = As<Add>(call->args_[1]);
-    const auto a = add ? As<Mul>(add->left_) : nullptr;
-    const auto b = add ? As<Mul>(add->right_) : nullptr;
-    if (!a || !b || a->left_ != row || b->left_ != chunk || !IsConstValue(a->right_, cols_) ||
-        !IsConstValue(b->right_, lanes)) {
+    const auto row_term = As<Mul>(add ? add->left_ : call->args_[1]);
+    const auto chunk_term = add ? As<Mul>(add->right_) : nullptr;
+    if (add && stack_.size() == 2) chunk = stack_[1]->loop_var_;
+    // A one-register row can retain a one-trip loop with its zero offset folded away.
+    const bool covers_chunks =
+        add ? chunk && chunk_term && chunk_term->left_ == chunk && IsConstValue(chunk_term->right_, lanes)
+            : cols_ == lanes;
+    if (!row_term || row_term->left_ != row || !IsConstValue(row_term->right_, cols_) || !covers_chunks) {
       unsupported = true;
       return;
     }
@@ -544,8 +547,6 @@ struct SplitProducerCandidate {
   VarPtr alloc;
   VarPtr flat;
   FunctionPtr vf;
-  TileTypePtr plain;
-  TileTypePtr padded;
   std::map<int64_t, double> stores;
   DenseRegisterStore store;
 };
@@ -644,8 +645,14 @@ class StmtIndependenceCheck : public IRVisitor {
 class SplitProducerHandoffs : public IRVisitor {
  public:
   SplitProducerHandoffs(const ProgramPtr& program, const backend::AscendLayoutSpec& spec,
-                        const SplitFifoSlots& slots, const References& refs, NzRegisterProducerPlans& plans)
-      : program_(program), spec_(spec), slots_(slots), refs_(refs), plans_(plans) {}
+                        const SplitFifoSlots& slots, const References& refs, NzRegisterProducerPlans& plans,
+                        SplitFifoSlots* repack_sites)
+      : program_(program),
+        spec_(spec),
+        slots_(slots),
+        refs_(refs),
+        plans_(plans),
+        repack_sites_(repack_sites) {}
 
  private:
   void VisitStmt_(const SeqStmtsPtr& seq) override {
@@ -663,17 +670,7 @@ class SplitProducerHandoffs : public IRVisitor {
         const auto alloc = call && !call->args_.empty() ? AsVarLike(call->args_.front()) : nullptr;
         if (alloc) {
           if (const auto* cand = pending.FindByAlloc(alloc.get())) {
-            TileTypePtr nz_type =
-                backend::AcceptsSplitFifoSource(spec_, *cand->plain, *slot->second) ? cand->plain : nullptr;
-            TileTypePtr padded_type =
-                backend::AcceptsSplitFifoSource(spec_, *cand->padded, *slot->second) ? cand->padded : nullptr;
-            if (nz_type || padded_type) {
-              plans_.emplace(call.get(),
-                             std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
-                                 cand->alloc, std::move(nz_type), std::move(padded_type), cand->stores, true,
-                                 DenseStoreVfRecipe{cand->vf, cand->flat, cand->store},
-                                 SplitFifoEndpoint{slot->second}}));
-            }
+            RecordHandoff(call, *cand, slot->second);
           }
         }
         if (call) {
@@ -700,6 +697,30 @@ class SplitProducerHandoffs : public IRVisitor {
     }
     IRVisitor::VisitStmt_(seq);
   }
+  void RecordHandoff(const CallPtr& call, const SplitProducerCandidate& candidate, const TileTypePtr& slot) {
+    const auto src = As<TileType>(candidate.alloc->GetType());
+    if (!backend::IsNativeVecToMatHandoff(spec_, *src, *slot)) return;
+    auto view = tile_view_semantics::GetEffectiveTileView(*src);
+    view.stride.clear();
+    view.blayout = TileLayout::col_major;
+    view.slayout = TileLayout::row_major;
+    view.fractal = 512;
+    auto accepted_tile = [&]() -> TileTypePtr {
+      auto tile = std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
+      return backend::AcceptsSplitFifoSource(spec_, *tile, *slot) ? tile : nullptr;
+    };
+    auto plain = accepted_tile();
+    view.compact = CompactMode::row_plus_one;
+    auto padded = accepted_tile();
+    if (!plain && !padded) return;
+    if (repack_sites_) repack_sites_->emplace(call.get(), slot);
+    if (!candidate.store.call) return;
+    plans_.emplace(call.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
+                                   candidate.alloc, std::move(plain), std::move(padded), candidate.stores,
+                                   true, DenseStoreVfRecipe{candidate.vf, candidate.flat, candidate.store},
+                                   SplitFifoEndpoint{slot}}));
+  }
+
   void IndexCandidates(const CallPtr& caller, const FunctionPtr& vf,
                        const std::unordered_map<const Var*, CallPtr>& defs, PendingSplitCandidates& pending) {
     if (caller->args_.size() != vf->params_.size()) return;
@@ -741,7 +762,6 @@ class SplitProducerHandoffs : public IRVisitor {
       if (!contiguous_flat(ft) || !contiguous_flat(flat_type)) continue;
       DenseRegisterStores stores(formal, rows, cols);
       stores.VisitStmt(vf->body_);
-      if (stores.unsupported || !stores.store || refs_.reads.count(stores.stored.get())) continue;
       auto view = tile_view_semantics::GetEffectiveTileView(*src);
       if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
           view.compact != CompactMode::null || view.pad != PadValue::null ||
@@ -750,24 +770,13 @@ class SplitProducerHandoffs : public IRVisitor {
                                     !IsConstValue(view.stride[1], 1))) ||
           !tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, src->shape_))
         continue;
-      view.stride.clear();
-      view.blayout = TileLayout::col_major;
-      view.slayout = TileLayout::row_major;
-      view.fractal = 512;
-      auto plain = std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
-      view.compact = CompactMode::row_plus_one;
-      auto padded =
-          std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
-      DenseRegisterStore store{formal,       stores.store, stores.stored, stores.row,
-                               stores.chunk, stores.mask,  stores.lanes};
-      pending.Insert(
-          SplitProducerCandidate{alloc,
-                                 flat,
-                                 vf,
-                                 std::move(plain),
-                                 std::move(padded),
-                                 {{stores.lanes, static_cast<double>(rows * (cols / stores.lanes))}},
-                                 std::move(store)});
+      SplitProducerCandidate candidate{alloc, flat, vf, {}, {}};
+      if (!stores.unsupported && stores.store && !refs_.reads.count(stores.stored.get())) {
+        candidate.store = {formal,       stores.store, stores.stored, stores.row,
+                           stores.chunk, stores.mask,  stores.lanes};
+        candidate.stores.emplace(stores.lanes, static_cast<double>(rows * (cols / stores.lanes)));
+      }
+      pending.Insert(std::move(candidate));
     }
   }
   const ProgramPtr& program_;
@@ -775,6 +784,7 @@ class SplitProducerHandoffs : public IRVisitor {
   const SplitFifoSlots& slots_;
   const References& refs_;
   NzRegisterProducerPlans& plans_;
+  SplitFifoSlots* repack_sites_;
 };
 }  // namespace
 
@@ -950,10 +960,11 @@ FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bo
             rewrite.Bind(shape.result);
             rewrite.implicit_mask = shape.mask;
             rewrite.full_mask_lanes = shape.lanes;
-            rewrite.calls.emplace(
-                shape.call.get(),
-                MakeAdd(MakeMul(shape.row, MakeIndexConst(16, span), span),
-                        MakeMul(shape.chunk, MakeIndexConst(shape.lanes * pitch, span), span), span));
+            ExprPtr offset = MakeMul(shape.row, MakeIndexConst(16, span), span);
+            if (shape.chunk)
+              offset = MakeAdd(offset, MakeMul(shape.chunk, MakeIndexConst(shape.lanes * pitch, span), span),
+                               span);
+            rewrite.calls.emplace(shape.call.get(), offset);
             return rewrite.VisitFunction(recipe.vf);
           },
       },
@@ -961,7 +972,8 @@ FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bo
 }
 
 NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
-                                                const backend::AscendLayoutSpec& target) {
+                                                const backend::AscendLayoutSpec& target,
+                                                SplitFifoSlots* repack_sites) {
   NzRegisterProducerPlans result;
   if (!target.supports_vec_to_mat_handoff) return result;
   const auto slots = FindSplitFifoSlots(program);
@@ -969,7 +981,7 @@ NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
   for (const auto& [_, func] : program->functions_) refs.VisitStmt(func->body_);
   for (const auto& [_, func] : program->functions_) {
     if (!slots.empty() && func->func_type_ == FunctionType::AIV)
-      SplitProducerHandoffs(program, target, slots, refs, result).VisitStmt(func->body_);
+      SplitProducerHandoffs(program, target, slots, refs, result, repack_sites).VisitStmt(func->body_);
     const bool explicit_insert = func->func_type_ == FunctionType::AIV;
     if (!explicit_insert && (func->func_type_ != FunctionType::InCore ||
                              func->GetSplitMode().value_or(SplitMode::None) != SplitMode::None))

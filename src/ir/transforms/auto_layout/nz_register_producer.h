@@ -24,6 +24,7 @@
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/auto_layout/model.h"
+#include "src/ir/transforms/utils/split_fifo_slots.h"
 
 namespace pypto::ir::auto_layout {
 // One rectangular hardware-loop nest covering the entire private destination.
@@ -139,8 +140,10 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
 int64_t CountMeasuredRegisterCastStores(const FunctionPtr& vf);
 
 /// Discover direct NZ alternatives on the original IR, before layout selection.
+/// When requested, also collect eligible native split repack sites independently of store recognition.
 NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
-                                                const backend::AscendLayoutSpec& target);
+                                                const backend::AscendLayoutSpec& target,
+                                                SplitFifoSlots* repack_sites = nullptr);
 }  // namespace pypto::ir::auto_layout
 
 #endif  // SRC_IR_TRANSFORMS_AUTO_LAYOUT_NZ_REGISTER_PRODUCER_H_

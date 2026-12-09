@@ -2362,7 +2362,11 @@ enum class SplitFifoIntervening {
   SyncEffectBoundary,
 };
 
-void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
+enum class SplitStoreForm { ExplicitChunk, FoldedOffset, FoldedLoop, OpaqueOffset };
+
+void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind,
+                                            SplitStoreForm form = SplitStoreForm::ExplicitChunk) {
+  const int lanes = form == SplitStoreForm::ExplicitChunk ? 64 : 128;
   using Memory = ir::MemorySpace;
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
@@ -2373,13 +2377,13 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
     return std::make_shared<ir::MakeTuple>(std::move(elems), span);
   };
 
-  const auto flat_type = std::make_shared<ir::TileType>(std::vector<int64_t>{1024}, DataType::BF16,
+  const auto flat_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16 * lanes}, DataType::BF16,
                                                         std::nullopt, std::nullopt, Memory::Vec);
-  const auto alloc_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, 64}, DataType::BF16,
+  const auto alloc_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, lanes}, DataType::BF16,
                                                          std::nullopt, std::nullopt, Memory::Vec);
-  const auto slot_type = std::make_shared<ir::TileType>(std::vector<int64_t>{32, 64}, DataType::BF16,
+  const auto slot_type = std::make_shared<ir::TileType>(std::vector<int64_t>{32, lanes}, DataType::BF16,
                                                         std::nullopt, std::nullopt, Memory::Mat);
-  const auto seed_type = std::make_shared<ir::TileType>(std::vector<int64_t>{64}, DataType::FP32,
+  const auto seed_type = std::make_shared<ir::TileType>(std::vector<int64_t>{lanes}, DataType::BF16,
                                                         std::nullopt, std::nullopt, Memory::Vec);
 
   const auto formal = std::make_shared<ir::Var>("dst", flat_type, span);
@@ -2387,18 +2391,19 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
   const auto row = std::make_shared<ir::Var>("row", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
   const auto chunk =
       std::make_shared<ir::Var>("chunk", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
-  const auto mask_call = registry.Create("reg.full_mask", {}, {{"lanes", 64}}, span);
+  const auto mask_call = registry.Create("reg.full_mask", {}, {{"lanes", lanes}}, span);
   const auto mask = std::make_shared<ir::Var>("mask", mask_call->GetType(), span);
-  const auto reg_load = registry.Create("reg.load", {vf_seed, index(0)}, {{"lanes", 64}}, span);
+  const auto reg_load = registry.Create("reg.load", {vf_seed, index(0)}, {{"lanes", lanes}}, span);
   const auto loaded = std::make_shared<ir::Var>("loaded", reg_load->GetType(), span);
-  const auto reg_cast =
-      registry.Create("reg.convert", {loaded},
-                      {{"dtype", DataType::BF16}, {"rounding", std::string("R")}, {"saturate", false}}, span);
-  const auto converted = std::make_shared<ir::Var>("converted", reg_cast->GetType(), span);
-  const auto offset = std::make_shared<ir::Add>(
-      std::make_shared<ir::Mul>(row, index(64), DataType::INDEX, span),
-      std::make_shared<ir::Mul>(chunk, index(64), DataType::INDEX, span), DataType::INDEX, span);
-  const auto reg_store = registry.Create("reg.store", {formal, offset, converted, mask}, span);
+  ir::ExprPtr offset = std::make_shared<ir::Mul>(row, index(lanes), DataType::INDEX, span);
+  if (form == SplitStoreForm::ExplicitChunk) {
+    offset = std::make_shared<ir::Add>(
+        offset, std::make_shared<ir::Mul>(chunk, index(lanes), DataType::INDEX, span), DataType::INDEX, span);
+  } else if (form == SplitStoreForm::OpaqueOffset) {
+    // Equivalent contiguous producer, outside the direct store address recognizer.
+    offset = std::make_shared<ir::Add>(offset, index(0), DataType::INDEX, span);
+  }
+  const auto reg_store = registry.Create("reg.store", {formal, offset, loaded, mask}, span);
   const auto stored = std::make_shared<ir::Var>("stored", reg_store->GetType(), span);
   const auto inner_loop = std::make_shared<ir::ForStmt>(
       chunk, index(0), index(1), index(1), std::vector<ir::IterArgPtr>{},
@@ -2412,7 +2417,12 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
   const auto outer_loop = std::make_shared<ir::ForStmt>(
       row, index(0), index(16), index(1), std::vector<ir::IterArgPtr>{},
       std::make_shared<ir::ControlFlowBody>(
-          std::make_shared<ir::SeqStmts>(std::vector<ir::StmtPtr>{inner_loop}, span),
+          std::make_shared<ir::SeqStmts>(
+              std::vector<ir::StmtPtr>{
+                  form == SplitStoreForm::FoldedLoop
+                      ? ir::StmtPtr(std::make_shared<ir::AssignStmt>(stored, reg_store, span))
+                      : ir::StmtPtr(inner_loop)},
+              span),
           std::vector<ir::ExprPtr>{}, span),
       std::vector<ir::VarPtr>{}, span, ir::ForKind::Sequential,
       std::vector<std::pair<std::string, std::any>>{}, std::vector<std::string>{},
@@ -2425,20 +2435,19 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
           "split_producer",
           std::make_shared<ir::SeqStmts>(
               std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(mask, mask_call, span),
-                                       std::make_shared<ir::AssignStmt>(loaded, reg_load, span),
-                                       std::make_shared<ir::AssignStmt>(converted, reg_cast, span),
-                                       outer_loop},
+                                       std::make_shared<ir::AssignStmt>(loaded, reg_load, span), outer_loop},
               span),
           span),
       span, ir::FunctionType::VF);
 
   const auto zero_i32 = std::make_shared<ir::ConstInt>(0, DataType::INT32, span);
-  const auto reserve_call = registry.Create(
-      "system.reserve_buffer", {}, {{"name", std::string("v2c_buf")}, {"size", 8192}, {"base", 0}}, span);
+  const auto reserve_call =
+      registry.Create("system.reserve_buffer", {},
+                      {{"name", std::string("v2c_buf")}, {"size", 128 * lanes}, {"base", 0}}, span);
   const auto reserved = std::make_shared<ir::Var>("v2c_buf", reserve_call->GetType(), span);
   const auto aic_init = registry.Create("system.aic_initialize_pipe", {zero_i32, reserved},
                                         {{"dir_mask", ir::core_affinity::kDirMaskV2C},
-                                         {"slot_size", 4096},
+                                         {"slot_size", 64 * lanes},
                                          {"slot_num", 2},
                                          {"local_slot_num", 1},
                                          {"id", 0}},
@@ -2466,7 +2475,7 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
   const auto imported = std::make_shared<ir::Var>("v2c_peer", import_call->GetType(), span);
   const auto aiv_init = registry.Create("system.aiv_initialize_pipe", {zero_i32, imported},
                                         {{"dir_mask", ir::core_affinity::kDirMaskV2C},
-                                         {"slot_size", 4096},
+                                         {"slot_size", 64 * lanes},
                                          {"slot_num", 2},
                                          {"local_slot_num", 1},
                                          {"id", 0}},
@@ -2475,10 +2484,10 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
   const auto cond = std::make_shared<ir::Var>("cond", std::make_shared<ir::ScalarType>(DataType::BOOL), span);
   const auto idx_in =
       std::make_shared<ir::Var>("idx_in", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
-  const auto create_call = registry.Create("tile.create", {tuple({index(16), index(64)})},
+  const auto create_call = registry.Create("tile.create", {tuple({index(16), index(lanes)})},
                                            {{"dtype", DataType::BF16}, {"target_memory", Memory::Vec}}, span);
   const auto alloc = std::make_shared<ir::Var>("alloc", alloc_type, span);
-  const auto reshape_call = registry.Create("tile.reshape", {alloc, tuple({index(1024)})}, span);
+  const auto reshape_call = registry.Create("tile.reshape", {alloc, tuple({index(16 * lanes)})}, span);
   const auto flat = std::make_shared<ir::Var>("flat", flat_type, span);
   const auto vf_call = std::make_shared<ir::Call>(std::make_shared<ir::GlobalVar>("split_vf"),
                                                   std::vector<ir::ExprPtr>{flat, seed}, span);
@@ -2497,7 +2506,7 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
       const auto scalar_next =
           std::make_shared<ir::Var>("idx_next", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
       const auto other_create =
-          registry.Create("tile.create", {tuple({index(16), index(64)})},
+          registry.Create("tile.create", {tuple({index(16), index(lanes)})},
                           {{"dtype", DataType::BF16}, {"target_memory", Memory::Vec}}, span);
       const auto other_var = std::make_shared<ir::Var>("unrelated", alloc_type, span);
       aiv_stmts.push_back(
@@ -2542,11 +2551,29 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
       std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{aiv, cube, vf}, "split_fifo_test", span);
 
   const auto plans = al::FindNzRegisterProducers(program, spec);
-  const bool expect_found = kind == SplitFifoIntervening::IndependentScalarAndTile;
+  const bool expect_found =
+      kind == SplitFifoIntervening::IndependentScalarAndTile && form != SplitStoreForm::OpaqueOffset;
   assert(plans.size() == (expect_found ? 1U : 0U));
 
   al::LayoutCostModel model;
   model.SetBackend(*backend);
+  if (kind == SplitFifoIntervening::IndependentScalarAndTile) {
+    for (const auto& layout : {al::LayoutSpec::FractalNZ(), al::LayoutSpec::FractalNZRowPlusOne()}) {
+      model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, layout, false};
+      al::LayoutWritebackBindings bindings;
+      const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+      const auto assignment = al::SolveAutoLayout(instance).WritebackAssignment();
+      const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
+      const auto push =
+          ir::As<ir::EvalStmt>(ir::As<ir::SeqStmts>(rewritten->GetFunction("vec")->body_)->stmts_.back());
+      assert(al::EffectiveTileLayout(
+                 ir::As<ir::TileType>(ir::As<ir::Call>(push->expr_)->args_[0]->GetType())) == layout);
+      assert(al::EffectiveTileLayout(
+                 ir::As<ir::TileType>(rewritten->GetFunction("split_vf")->params_[0]->GetType())) ==
+             al::LayoutSpec::RowMajorFlat());
+    }
+    model.vec_to_mat_force.reset();
+  }
   if (expect_found) {
     const auto caps = al::QueryProducerCapabilities(push_call, plans);
     assert(caps.has_value());
@@ -2559,7 +2586,7 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
     for (const auto& impl : caps->implementations) {
       assert(!impl.requires_row_major_producer);
       assert(impl.has_store_evidence);
-      assert(impl.stores.at(64) == 16.0);
+      assert(impl.stores.at(lanes) == 16.0);
     }
     const auto& plan = *caps->plan;
     assert(std::holds_alternative<al::DenseStoreVfRecipe>(plan.recipe));
@@ -2585,6 +2612,22 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
       assert(al::EffectiveTileLayout(pushed_src) == forced_layout);
       const auto vf_param = ir::As<ir::TileType>(rewritten->GetFunction("split_vf")->params_[0]->GetType());
       assert(al::EffectiveTileLayout(vf_param) == forced_layout);
+      if (form == SplitStoreForm::FoldedOffset || form == SplitStoreForm::FoldedLoop) {
+        struct FindStore : ir::IRVisitor {
+          std::vector<ir::CallPtr> stores;
+          void VisitExpr_(const ir::CallPtr& call) override {
+            if (ir::IsOp(call, "reg.store")) stores.push_back(call);
+            IRVisitor::VisitExpr_(call);
+          }
+        } visitor;
+        visitor.VisitStmt(rewritten->GetFunction("split_vf")->body_);
+        assert(visitor.stores.size() == 1);
+        const auto& store = visitor.stores.front();
+        const auto base = ir::As<ir::Mul>(store->args_[1]);
+        assert(base && base->left_ == row && ir::IsConstValue(base->right_, 16));
+        assert(store->GetKwarg<int>("block_stride", 1) ==
+               16 + static_cast<int>(forced_layout == al::LayoutSpec::FractalNZRowPlusOne()));
+      }
     }
     return;
   }
@@ -3021,6 +3064,9 @@ int main() {
   TestNativeTileRecipeRoutes(false);
   TestNativeTileRecipeRoutes(true);
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::IndependentScalarAndTile);
+  for (const auto form :
+       {SplitStoreForm::FoldedOffset, SplitStoreForm::FoldedLoop, SplitStoreForm::OpaqueOffset})
+    TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::IndependentScalarAndTile, form);
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::ReadFlatAlias);
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::ReadAlloc);
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::ControlFlowBoundary);

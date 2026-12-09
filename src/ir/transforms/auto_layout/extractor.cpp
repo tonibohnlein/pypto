@@ -2306,7 +2306,9 @@ class PostInferInstanceExtractor {
         param_steps_(param_steps) {}
 
   void Extract(const FunctionPtr& func, LayoutWritebackBindings* bindings,
-               const NzRegisterProducerPlans* register_producers = nullptr) {
+               const NzRegisterProducerPlans* register_producers = nullptr,
+               const SplitFifoSlots* repack_sites = nullptr) {
+    split_repack_sites_ = repack_sites;
     register_producers_ = register_producers;
     bindings_ = bindings;
     const auto* spec = backend_ ? backend_->GetExtension<backend::AscendLayoutSpec>() : nullptr;
@@ -3602,7 +3604,7 @@ class PostInferInstanceExtractor {
     };
 
     if (is_split_fifo) {
-      if (active_cap) value.has_dense_vec_span = true;
+      value.has_dense_vec_span = true;  // Split discovery proved the source is a full, contiguous allocation.
       const auto* spec = backend_->GetExtension<backend::AscendLayoutSpec>();
       if (value.current_layout == LayoutSpec::RowMajorFlat()) {
         for (const auto& layout : {plain, padded}) {
@@ -4274,16 +4276,16 @@ class PostInferInstanceExtractor {
         !model_.PlansVecToMat(backend::VecToMatProtocol::MixedFifo))
       return false;
     const auto cap = QueryProducerCapabilities(push, *register_producers_);
-    if (!cap) return false;
-    const auto& plan = *cap->plan;
-    const auto* split = std::get_if<SplitFifoEndpoint>(&plan.endpoint);
-    if (!split) return false;
-    const auto* input = LookupTileValue(plan.allocation.get());
-    if (!input || !register_allocation_positions_.count(plan.allocation.get())) return false;
+    if (!split_repack_sites_) return false;
+    const auto site = split_repack_sites_->find(push.get());
+    if (site == split_repack_sites_->end()) return false;
+    const auto source = AsVarLike(push->args_.front());
+    const auto* input = LookupTileValue(source.get());
+    if (!input) return false;
     const auto id = MakeOpId("push", "split_fifo");
     ValueNode output;
     output.name = FreshValueName(id + "_slot");
-    output.shape = *StaticShape(split->joined_slot->shape_);
+    output.shape = *StaticShape(site->second->shape_);
     output.memory_space = MemorySpace::Mat;
     output.dtype = input->dtype;
     output.current_layout = LayoutSpec::FractalNZ();
@@ -4301,9 +4303,8 @@ class PostInferInstanceExtractor {
     lane.shape = input->shape;
     const double transfer =
         model_.EstimateMoveCost(*input, lane, LayoutSpec::FractalNZ(), output.current_layout);
-    const VecToMatHandoffSpec handoff{push,    0,       plan.allocation,    input->name,
-                                      &output, nullptr, split->joined_slot, transfer};
-    if (!BuildVecToMatConfigs(op, handoff, &*cap)) return false;
+    const VecToMatHandoffSpec handoff{push, 0, source, input->name, &output, nullptr, site->second, transfer};
+    if (!BuildVecToMatConfigs(op, handoff, cap ? &*cap : nullptr)) return false;
     standalone_handoffs_.emplace(push.get(), id);
     instance_.AddValue(std::move(output));
     AddOperation(std::move(op));
@@ -4905,6 +4906,7 @@ class PostInferInstanceExtractor {
   std::unordered_map<const Var*, int64_t> register_cast_stores_;
   int64_t handoff_epochs_ = 1;
   std::unordered_map<const Var*, size_t> mx_quantizer_results_;
+  const SplitFifoSlots* split_repack_sites_ = nullptr;
   const NzRegisterProducerPlans* register_producers_ = nullptr;
   LayoutWritebackBindings* bindings_ = nullptr;
   bool can_plan_aiv_insert_ = false;
@@ -5434,10 +5436,12 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
   }
   const auto* be = resolved_model.GetBackend();
   if (bindings) bindings->backend = be;
+  SplitFifoSlots repack_sites;
   NzRegisterProducerPlans register_producers;
   if (be && (resolved_model.PlansVecToMat(backend::VecToMatProtocol::AivInsert) ||
              resolved_model.PlansVecToMat(backend::VecToMatProtocol::MixedFifo))) {
-    register_producers = FindNzRegisterProducers(program, be->RequireExtension<backend::AscendLayoutSpec>());
+    register_producers =
+        FindNzRegisterProducers(program, be->RequireExtension<backend::AscendLayoutSpec>(), &repack_sites);
   }
 
   LayoutProblemInstance instance;
@@ -5550,7 +5554,7 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
                                    call_mult, orch.gm_names, orch.param_steps);
     // Specializations cannot share a VF if their caller allocations choose
     // different physical orders. Restrict direct producers to a single site.
-    ext.Extract(func, bindings, &register_producers);
+    ext.Extract(func, bindings, &register_producers, &repack_sites);
   }
 
   for (const auto& [name, _] : input_roots.host_inputs) {

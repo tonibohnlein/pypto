@@ -22,7 +22,6 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -58,9 +57,7 @@ class CheckForcedHandoffs : public ir::IRVisitor {
     observed_split_sites_ = 0;
     before_writeback_ = before_writeback;
     if (!insert_ && before_writeback_) {
-      const auto plans = al::FindNzRegisterProducers(program, pypto::backend::GetAscend950LayoutSpec());
-      for (const auto& [call, plan] : plans)
-        if (std::holds_alternative<al::SplitFifoEndpoint>(plan->endpoint)) split_sites_.insert(call);
+      al::FindNzRegisterProducers(program, pypto::backend::GetAscend950LayoutSpec(), &split_sites_);
     }
     for (const auto& [_, function] : program->functions_) {
       authored_only_ = !insert_ && function->func_type_ == ir::FunctionType::AIV;
@@ -105,7 +102,7 @@ class CheckForcedHandoffs : public ir::IRVisitor {
     IRVisitor::VisitExpr_(call);
   }
 
-  std::unordered_set<const ir::Call*> split_sites_;
+  ir::SplitFifoSlots split_sites_;
   size_t observed_split_sites_ = 0;
   bool authored_only_ = false;
   bool insert_;
