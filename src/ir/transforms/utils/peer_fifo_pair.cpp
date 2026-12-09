@@ -70,7 +70,15 @@ struct Endpoint {
     for (const auto& stmt : FlattenToStmts(call.inner_callee->body_)) {
       const auto assign = As<AssignStmt>(stmt);
       const auto decl = GetCallFromStmt(stmt);
-      if (!assign || !decl) continue;
+      if (!assign) continue;
+      if (!decl) {
+        if (As<ScalarType>(assign->var_->GetType())) {
+          if (const auto source = Declaration(assign->value_)) {
+            declarations.emplace(assign->var_.get(), source);
+          }
+        }
+        continue;
+      }
       if (IsOp(decl, "system.reserve_buffer") || IsOp(decl, "buffer.peer_reserve")) {
         if (!reserve_names.insert(decl->GetKwarg<std::string>("name", "")).second) return false;
       } else if (IsOp(decl, "buffer.peer_reserve_addr") && decl->args_.size() == 1) {

@@ -376,7 +376,8 @@ def test_peer_fifo_cube_receive_uses_second_operand_and_implicit_local_depth():
     assert _verify(_program(stmts, func_type=ir.FunctionType.AIC)) == []
 
 
-def test_peer_fifo_borrow_spans_nested_statement_sequence():
+@pytest.mark.parametrize("func_type", [ir.FunctionType.InCore, ir.FunctionType.AIV])
+def test_peer_fifo_borrow_spans_nested_statement_sequence(func_type):
     reserve, declaration = _peer_reserve()
     payload = _var("payload")
     extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
@@ -391,7 +392,7 @@ def test_peer_fifo_borrow_spans_nested_statement_sequence():
         ],
         SPAN,
     )
-    assert _verify(_program(stmts)) == []
+    assert _verify(_program(stmts, func_type=func_type)) == []
 
 
 def test_peer_fifo_effects_identify_the_borrowed_storage():
@@ -431,6 +432,29 @@ def test_peer_fifo_branches_cannot_release_each_others_borrows():
         ),
         "borrow escapes the then body",
     )
+
+
+@pytest.mark.parametrize("release_inside", [False, True])
+def test_peer_fifo_borrow_across_nested_branch(release_inside):
+    reserve, declaration = _peer_reserve()
+    payload = _var("payload")
+    extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
+    body = [_peer_free(payload)] if release_inside else [ir.EvalStmt(_call("buffer.peer_push", [payload, extents], kwargs={"id": 2}), SPAN)]
+    branch = ir.IfStmt(
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody(body, [], SPAN),
+        ir.ControlFlowBody(SPAN),
+        [],
+        SPAN,
+    )
+    stmts = [declaration, *_receive_setup(reserve), _peer_pop(payload, reserve), branch]
+    if not release_inside:
+        stmts.append(_peer_free(payload))
+    program = _program(ir.SeqStmts(stmts, SPAN), func_type=ir.FunctionType.AIV)
+    if release_inside:
+        _assert_error(program, "crosses a control-flow boundary")
+    else:
+        assert _verify(program) == []
 
 
 def test_peer_fifo_reserve_binding_preserves_declared_capacity():

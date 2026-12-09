@@ -245,7 +245,6 @@ struct PeerTransportEffects {
 /// consumer completion before reuse, or ownership of ordinary payloads.
 PeerTransportEffects AnalyzePeerTransportEffects(const FunctionPtr& function,
                                                  const backend::Backend* selected = nullptr);
-std::string VerifyBufferPeerTransport(const FunctionPtr& function);
 
 struct PeerReaderCuts {
   StmtPtr first;
