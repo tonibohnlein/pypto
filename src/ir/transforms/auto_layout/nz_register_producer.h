@@ -23,6 +23,7 @@
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/transforms/auto_layout/model.h"
 
 namespace pypto::ir::auto_layout {
 // One rectangular hardware-loop nest covering the entire private destination.
@@ -85,15 +86,53 @@ struct NzRegisterProducerPlan {
   HandoffEndpoint endpoint;
 };
 
+/// One executable physical output representation advertised for a producer.
+struct ProducerImplementation {
+  LayoutSpec output_layout;
+  TileTypePtr output_type;
+  bool requires_row_major_producer = false;
+  // True when all register lanes are active and executed store counts per lane width are known.
+  bool has_store_evidence = false;
+  std::map<int64_t, double> stores;
+};
+
+/// Advertised direct-write capabilities and writeback binding for a handoff producer.
+struct ProducerCapabilities {
+  std::shared_ptr<const NzRegisterProducerPlan> plan;
+  std::vector<ProducerImplementation> implementations;
+  // True when direct lowering replaces a modeled tile op whose solver output must stay RowMajorFlat.
+  bool requires_row_major_producer = false;
+  // True when direct lowering requires a single-use, whole-tile backing in the same execution domain.
+  bool requires_single_use_whole_tile = false;
+  // True when unpriced/forced selection uses the register-cast physical ranking.
+  bool supports_register_cast_ranking = false;
+  // Populated for native tile producers replaced by a synthesized VF.
+  std::string native_op_name;
+
+  [[nodiscard]] const ProducerImplementation* FindImplementation(const LayoutSpec& layout) const {
+    for (const auto& impl : implementations) {
+      if (impl.output_layout == layout) return &impl;
+    }
+    return nullptr;
+  }
+};
+
+using NzRegisterProducerPlans =
+    std::unordered_map<const Call*, std::shared_ptr<const NzRegisterProducerPlan>>;
+
+/// Query the direct-write implementations advertised for a discovered producer plan.
+ProducerCapabilities QueryProducerCapabilities(const std::shared_ptr<const NzRegisterProducerPlan>& plan);
+
+/// Query the direct-write implementations advertised at a handoff call site, if any.
+std::optional<ProducerCapabilities> QueryProducerCapabilities(const CallPtr& handoff,
+                                                              const NzRegisterProducerPlans& plans);
+
 /// Materialize only the producer selected by the solver.
 FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded);
 
 /// Generate the proven native operation with block-strided stores into the FIFO backing.
 FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer,
                                 const std::vector<VarPtr>& inputs, const TileTypePtr& dest, const Span& span);
-
-using NzRegisterProducerPlans =
-    std::unordered_map<const Call*, std::shared_ptr<const NzRegisterProducerPlan>>;
 
 /// Number of contiguous 64-lane stores in an outlined, fully active FP32-to-BF16
 /// copy. This describes the existing producer; it grants no permission to rewrite it.

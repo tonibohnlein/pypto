@@ -2073,6 +2073,19 @@ void TestNzRegisterProducerScoring(double strided_cycles, bool tight_ub, bool ex
   const auto vf_param = ir::As<ir::TileType>(rewritten->GetFunction("vf")->params_.front()->GetType());
   assert(al::EffectiveTileLayout(vf_param) ==
          (expect_direct ? al::LayoutSpec::FractalNZ() : al::LayoutSpec::RowMajorFlat()));
+
+  // Without strided store pricing, the ordinary route must not be charged contiguous store cost (nd).
+  if (!expect_direct && !tight_ub) {
+    model.vec_to_mat_override->register_stores = {{64, 1, 1.0}};
+    const auto unpriced_inst = al::ExtractLayoutInstance(program, model);
+    assert(unpriced_inst.operations.size() == 1);
+    const auto unpriced_sol = al::SolveAutoLayout(unpriced_inst);
+    const auto& unpriced_sel =
+        unpriced_sol.WritebackAssignment().op_configs.at(unpriced_inst.operations.front().op_id);
+    assert(!unpriced_sel.vec_to_mat_register_producer);
+    assert(unpriced_sol.TotalCostCycles() == 3.0 + 2.0);
+    assert(unpriced_sel.op_cost_cycles == 3.0 + 2.0);
+  }
 }
 
 void TestFp8MxLeftMoveLayouts() {
@@ -2181,17 +2194,19 @@ void TestFloorDivisionAlignment() {
   assert(al::AnalyzeOrchestration(program).param_steps.count({"kernel", 0}) == 0);
 }
 
-void TestNativeTileRecipeRoutes() {
+void TestNativeTileRecipeRoutes(bool multiply) {
   const auto span = ir::Span::unknown();
   const auto& registry = ir::OpRegistry::GetInstance();
   const auto* backend = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
+  const auto& spec = backend->RequireExtension<pypto::backend::AscendLayoutSpec>();
   const auto zero = ir::MakeIndexConst(0, span);
   const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
   const auto make_tensor = [&](const char* name, int64_t rows, int64_t cols, DataType dtype) {
     return std::make_shared<ir::Var>(
         name, std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, cols}, dtype, std::nullopt), span);
   };
-  const auto a = make_tensor("a", 32, 64, DataType::FP32);
+  const auto a = make_tensor("a", 32, 64, multiply ? DataType::BF16 : DataType::FP32);
+  const auto scale = make_tensor("scale", 1, 64, DataType::BF16);
   const auto b = make_tensor("b", 64, 32, DataType::BF16);
   const auto out = make_tensor("out", 32, 32, DataType::FP32);
   std::vector<ir::StmtPtr> body;
@@ -2209,25 +2224,52 @@ void TestNativeTileRecipeRoutes() {
     return registry.Create("tile.move", {tile}, {{"target_memory", space}}, span);
   };
   const auto a_vec = bind("a_vec", load(a, ir::MemorySpace::Vec));
-  const auto casted =
-      bind("casted",
-           registry.Create("tile.cast", {a_vec},
-                           {{"target_type", DataType::BF16}, {"mode", 1}, {"saturation_mode", 0}}, span));
-  const auto a_mat = bind("a_mat", move(casted, ir::MemorySpace::Mat));
+  ir::VarPtr produced;
+  if (multiply) {
+    const auto scale_vec = bind("scale_vec", load(scale, ir::MemorySpace::Vec));
+    produced = bind("scaled", registry.Create("tile.col_expand_mul", {a_vec, scale_vec}, span));
+  } else {
+    produced =
+        bind("casted",
+             registry.Create("tile.cast", {a_vec},
+                             {{"target_type", DataType::BF16}, {"mode", 1}, {"saturation_mode", 0}}, span));
+  }
+  const auto handoff_call = move(produced, ir::MemorySpace::Mat);
+  const auto a_mat = bind("a_mat", handoff_call);
   const auto a_left = bind("a_left", move(a_mat, ir::MemorySpace::Left));
   const auto b_mat = bind("b_mat", load(b, ir::MemorySpace::Mat));
   const auto b_right = bind("b_right", move(b_mat, ir::MemorySpace::Right));
   const auto acc = bind("acc", registry.Create("tile.matmul", {a_left, b_right}, span));
   const auto stored = bind("stored", registry.Create("tile.store", {acc, offsets, out}, span));
   body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, span));
+  std::vector<ir::VarPtr> params{a, b, out};
+  std::vector<ir::ParamDirection> dirs{ir::ParamDirection::In, ir::ParamDirection::In,
+                                       ir::ParamDirection::Out};
+  if (multiply) {
+    params.insert(params.begin() + 1, scale);
+    dirs.insert(dirs.begin() + 1, ir::ParamDirection::In);
+  }
   const auto kernel = std::make_shared<ir::Function>(
-      "native_cast_fifo", std::vector<ir::VarPtr>{a, b, out},
-      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In,
-                                      ir::ParamDirection::Out},
-      std::vector<ir::TypePtr>{out->GetType()}, std::make_shared<ir::SeqStmts>(std::move(body), span), span,
-      ir::FunctionType::InCore);
+      "native_tile_fifo", std::move(params), std::move(dirs), std::vector<ir::TypePtr>{out->GetType()},
+      std::make_shared<ir::SeqStmts>(std::move(body), span), span, ir::FunctionType::InCore);
   const auto program =
-      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "native_cast_fifo", span);
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "native_tile_fifo", span);
+
+  const auto plans = al::FindNzRegisterProducers(program, spec);
+  assert(plans.size() == 1U);
+  const auto caps = al::QueryProducerCapabilities(handoff_call, plans);
+  assert(caps.has_value());
+  assert(caps->requires_row_major_producer);
+  assert(caps->requires_single_use_whole_tile);
+  assert(!caps->supports_register_cast_ranking);
+  assert(caps->native_op_name == (multiply ? "tile.col_expand_mul" : "tile.cast"));
+  assert(caps->implementations.size() == 2U);
+  assert(caps->FindImplementation(al::LayoutSpec::FractalNZ()) != nullptr);
+  assert(caps->FindImplementation(al::LayoutSpec::FractalNZRowPlusOne()) != nullptr);
+  for (const auto& impl : caps->implementations) {
+    assert(impl.requires_row_major_producer);
+    assert(!impl.has_store_evidence);
+  }
 
   for (const bool register_producer : {false, true}) {
     al::LayoutCostModel model;
@@ -2252,6 +2294,63 @@ void TestNativeTileRecipeRoutes() {
     assert(solution.conversions.size() == (register_producer ? 0U : 1U));
     const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
     assert(rewritten->functions_.size() == (register_producer ? 2U : 1U));
+  }
+
+  // Unforced default A5 whole_route has a local repack, so unpriced fallback configs are emitted.
+  {
+    al::LayoutCostModel model;
+    model.SetBackend(*backend);
+    al::LayoutWritebackBindings bindings;
+    const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+    const al::OperationNode* handoff_op = nullptr;
+    for (const auto& op : instance.operations) {
+      if (!op.configs.empty() && op.configs.front().vec_to_mat_source.has_value()) {
+        handoff_op = &op;
+        break;
+      }
+    }
+    assert(handoff_op != nullptr);
+    size_t fallback_count = 0;
+    size_t local_repack_count = 0;
+    for (const auto& cfg : handoff_op->configs) {
+      if (cfg.vec_to_mat_unpriced_fallback) ++fallback_count;
+      if (!cfg.vec_to_mat_register_producer && cfg.local_vec_conversions.size() == 1) ++local_repack_count;
+    }
+    assert(fallback_count == 2U);
+    assert(local_repack_count >= 1U);
+    const auto solution = al::SolveAutoLayout(instance);
+    const auto& selected = solution.WritebackAssignment().op_configs.at(handoff_op->op_id);
+    assert(!selected.vec_to_mat_unpriced_fallback);
+  }
+
+  // Under vec_to_mat_override the repack is a shared conversion, so no unpriced fallback is emitted.
+  {
+    al::LayoutCostModel model;
+    model.SetBackend(*backend);
+    model.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{
+        {{DataType::BF16, 32, 64, 4.0, 2.0}},
+        {{pypto::backend::VecToMatProtocol::MixedFifo, DataType::BF16, 32, 64, 32, 64, 0, 0, std::nullopt,
+          3.0, 1.0}},
+        {}};
+    al::LayoutWritebackBindings bindings;
+    const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+    assert(bindings.nz_register_producers.empty());
+    const al::OperationNode* handoff_op = nullptr;
+    for (const auto& op : instance.operations) {
+      if (!op.configs.empty() && op.configs.front().vec_to_mat_source.has_value()) {
+        handoff_op = &op;
+        break;
+      }
+    }
+    assert(handoff_op != nullptr);
+    for (const auto& cfg : handoff_op->configs) {
+      assert(!cfg.vec_to_mat_unpriced_fallback);
+      assert(!cfg.vec_to_mat_register_producer);
+    }
+    const auto solution = al::SolveAutoLayout(instance);
+    const auto& selected = solution.WritebackAssignment().op_configs.at(handoff_op->op_id);
+    assert(selected.local_vec_conversions.empty());
+    assert(solution.conversions.size() == 1U);
   }
 }
 
@@ -2449,33 +2548,51 @@ void TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening kind) {
   al::LayoutCostModel model;
   model.SetBackend(*backend);
   if (expect_found) {
-    const auto& plan = *plans.begin()->second;
+    const auto caps = al::QueryProducerCapabilities(push_call, plans);
+    assert(caps.has_value());
+    assert(!caps->requires_row_major_producer);
+    assert(!caps->requires_single_use_whole_tile);
+    assert(!caps->supports_register_cast_ranking);
+    assert(caps->implementations.size() == 2U);
+    assert(caps->FindImplementation(al::LayoutSpec::FractalNZ()) != nullptr);
+    assert(caps->FindImplementation(al::LayoutSpec::FractalNZRowPlusOne()) != nullptr);
+    for (const auto& impl : caps->implementations) {
+      assert(!impl.requires_row_major_producer);
+      assert(impl.has_store_evidence);
+      assert(impl.stores.at(64) == 16.0);
+    }
+    const auto& plan = *caps->plan;
     assert(std::holds_alternative<al::DenseStoreVfRecipe>(plan.recipe));
     assert(std::holds_alternative<al::SplitFifoEndpoint>(plan.endpoint));
-    model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, al::LayoutSpec::FractalNZ(), true};
+    for (const auto& forced_layout : {al::LayoutSpec::FractalNZ(), al::LayoutSpec::FractalNZRowPlusOne()}) {
+      model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, forced_layout, true};
+      al::LayoutWritebackBindings bindings;
+      const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+      assert(bindings.nz_register_producers.size() == 1U);
+      const auto solution = al::SolveAutoLayout(instance);
+      const auto assignment = solution.WritebackAssignment();
+      const auto& cfg = assignment.op_configs.at(bindings.nz_register_producers.begin()->first);
+      assert(cfg.vec_to_mat_register_producer);
+      assert(cfg.register_padding_begin.has_value() ==
+             (forced_layout == al::LayoutSpec::FractalNZRowPlusOne()));
+      const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
+      const auto pushed_src = ir::As<ir::TileType>(
+          ir::As<ir::Call>(
+              ir::As<ir::EvalStmt>(ir::As<ir::SeqStmts>(rewritten->GetFunction("vec")->body_)->stmts_.back())
+                  ->expr_)
+              ->args_[0]
+              ->GetType());
+      assert(al::EffectiveTileLayout(pushed_src) == forced_layout);
+      const auto vf_param = ir::As<ir::TileType>(rewritten->GetFunction("split_vf")->params_[0]->GetType());
+      assert(al::EffectiveTileLayout(vf_param) == forced_layout);
+    }
+    return;
   }
   al::LayoutWritebackBindings bindings;
   const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
-  assert(bindings.nz_register_producers.size() == (expect_found ? 1U : 0U));
-  if (expect_found) {
-    const auto solution = al::SolveAutoLayout(instance);
-    const auto assignment = solution.WritebackAssignment();
-    const auto& cfg = assignment.op_configs.at(bindings.nz_register_producers.begin()->first);
-    assert(cfg.vec_to_mat_register_producer);
-    const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
-    const auto pushed_src = ir::As<ir::TileType>(
-        ir::As<ir::Call>(
-            ir::As<ir::EvalStmt>(ir::As<ir::SeqStmts>(rewritten->GetFunction("vec")->body_)->stmts_.back())
-                ->expr_)
-            ->args_[0]
-            ->GetType());
-    assert(al::EffectiveTileLayout(pushed_src) == al::LayoutSpec::FractalNZ());
-    const auto vf_param = ir::As<ir::TileType>(rewritten->GetFunction("split_vf")->params_[0]->GetType());
-    assert(al::EffectiveTileLayout(vf_param) == al::LayoutSpec::FractalNZ());
-  } else {
-    for (const auto& op : instance.operations) {
-      for (const auto& cfg : op.configs) assert(!cfg.vec_to_mat_register_producer);
-    }
+  assert(bindings.nz_register_producers.empty());
+  for (const auto& op : instance.operations) {
+    for (const auto& cfg : op.configs) assert(!cfg.vec_to_mat_register_producer);
   }
 }
 
@@ -2487,7 +2604,8 @@ int main() {
   TestNzRegisterProducerScoring(2.0, false, false);
   TestNzRegisterProducerScoring(2.0, true, true);
   TestNzRegisterProducerScoring(0.5, false, false, true);
-  TestNativeTileRecipeRoutes();
+  TestNativeTileRecipeRoutes(false);
+  TestNativeTileRecipeRoutes(true);
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::IndependentScalarAndTile);
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::ReadFlatAlias);
   TestSplitFifoDiscoveryAcrossStatements(SplitFifoIntervening::ReadAlloc);

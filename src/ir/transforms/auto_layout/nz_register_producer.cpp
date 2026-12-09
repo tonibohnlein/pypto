@@ -823,6 +823,44 @@ template <class... Ts>
 Overloaded(Ts...) -> Overloaded<Ts...>;
 }  // namespace
 
+ProducerCapabilities QueryProducerCapabilities(const std::shared_ptr<const NzRegisterProducerPlan>& plan) {
+  INTERNAL_CHECK(plan) << "QueryProducerCapabilities requires a valid plan";
+  ProducerCapabilities caps;
+  caps.plan = plan;
+  std::visit(
+      [&](const auto& recipe) {
+        using T = std::decay_t<decltype(recipe)>;
+        if constexpr (std::is_same_v<T, NativeTileRecipe>) {
+          caps.requires_row_major_producer = true;
+          caps.requires_single_use_whole_tile = true;
+          caps.native_op_name = recipe.tile_producer->op_->name_;
+        } else if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
+          caps.requires_single_use_whole_tile = true;
+          caps.supports_register_cast_ranking = true;
+        }
+      },
+      plan->recipe);
+  const bool has_evidence =
+      !caps.requires_row_major_producer && plan->all_lanes_active && !plan->stores.empty();
+  auto add = [&](const LayoutSpec& layout, const TileTypePtr& type) {
+    if (!type) return;
+    caps.implementations.push_back(
+        ProducerImplementation{layout, type, caps.requires_row_major_producer, has_evidence,
+                               has_evidence ? plan->stores : std::map<int64_t, double>{}});
+  };
+  add(LayoutSpec::FractalNZ(), plan->nz_type);
+  add(LayoutSpec::FractalNZRowPlusOne(), plan->padded_type);
+  return caps;
+}
+
+std::optional<ProducerCapabilities> QueryProducerCapabilities(const CallPtr& handoff,
+                                                              const NzRegisterProducerPlans& plans) {
+  if (!handoff) return std::nullopt;
+  const auto it = plans.find(handoff.get());
+  if (it == plans.end()) return std::nullopt;
+  return QueryProducerCapabilities(it->second);
+}
+
 FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded) {
   return std::visit(
       Overloaded{
