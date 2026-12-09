@@ -24,6 +24,7 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/vec_to_mat_boundary.h"
@@ -59,7 +60,7 @@ class CheckForcedHandoffs : public ir::IRVisitor {
     if (!insert_ && before_writeback_) {
       const auto plans = al::FindNzRegisterProducers(program, pypto::backend::GetAscend950LayoutSpec());
       for (const auto& [call, plan] : plans)
-        if (plan->joined_slot) split_sites_.insert(call);
+        if (std::holds_alternative<al::SplitFifoEndpoint>(plan->endpoint)) split_sites_.insert(call);
     }
     for (const auto& [_, function] : program->functions_) {
       authored_only_ = !insert_ && function->func_type_ == ir::FunctionType::AIV;

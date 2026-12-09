@@ -24,6 +24,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -3393,6 +3394,8 @@ class PostInferInstanceExtractor {
     if (register_producers_) {
       if (const auto it = register_producers_->find(call.get()); it != register_producers_->end()) {
         register_plan = it->second;
+        INTERNAL_CHECK(offsets ? std::holds_alternative<AivInsertEndpoint>(register_plan->endpoint)
+                               : std::holds_alternative<UnsplitFifoEndpoint>(register_plan->endpoint));
       }
     }
     if (value.is_strided_subview || value.is_vec_slice || source_view.start_offset ||
@@ -3418,9 +3421,9 @@ class PostInferInstanceExtractor {
     std::optional<std::pair<double, double>> register_costs;
     // The register-store component measurements used BF16. Other supported
     // types can use the implementation without inheriting those timings.
-    if (register_plan && value.dtype == DataType::BF16 && !register_plan->tile_producer &&
-        register_plan->all_lanes_active && !force && model_.PlansVecToMatRegisterProducer() && costs &&
-        costs->plain_nz_insert) {
+    if (register_plan && value.dtype == DataType::BF16 &&
+        !std::holds_alternative<NativeTileRecipe>(register_plan->recipe) && register_plan->all_lanes_active &&
+        !force && model_.PlansVecToMatRegisterProducer() && costs && costs->plain_nz_insert) {
       double nd = 0.0, nz = 0.0;
       bool complete = true;
       for (const auto& [lanes, count] : register_plan->stores) {
@@ -3439,21 +3442,34 @@ class PostInferInstanceExtractor {
     // Already-packed sources and conversions hoisted out of loops have different costs.
     std::optional<backend::RepackRank> device_rank;
     std::optional<backend::VecToMatDeviceRanking::RegisterOrder> register_order;
-    if (register_plan && register_plan->tile_producer &&
-        (value.shape != output.shape || tile_reads_[source_var.get()] != 1 ||
-         !register_allocation_positions_.count(source_var.get()) ||
-         vec_definition_domains_.at(value.name) != vec_execution_domain_))
-      register_plan.reset();
-    if (register_plan && register_plan->reshaped) {
-      const auto cast = register_cast_stores_.find(source_var.get());
-      if (value.shape != output.shape || tile_reads_[source_var.get()] != 1 ||
-          !register_allocation_positions_.count(register_plan->allocation.get()) ||
-          vec_definition_domains_.at(value.name) != vec_execution_domain_) {
-        register_plan.reset();
-      } else if (cast != register_cast_stores_.end()) {
-        register_order = backend::VecToMatDeviceRanking::RegisterCastOrder(
-            protocol, value.shape[0], value.shape[1], cast->second, handoff_epochs_);
-      }
+    if (register_plan) {
+      const bool keep = std::visit(
+          [&](const auto& recipe) -> bool {
+            using T = std::decay_t<decltype(recipe)>;
+            if constexpr (std::is_same_v<T, NativeTileRecipe>) {
+              return value.shape == output.shape && tile_reads_[source_var.get()] == 1 &&
+                     register_allocation_positions_.count(source_var.get()) != 0 &&
+                     vec_definition_domains_.at(value.name) == vec_execution_domain_;
+            } else if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
+              if (value.shape != output.shape || tile_reads_[source_var.get()] != 1 ||
+                  !register_allocation_positions_.count(register_plan->allocation.get()) ||
+                  vec_definition_domains_.at(value.name) != vec_execution_domain_) {
+                return false;
+              }
+              if (const auto cast = register_cast_stores_.find(source_var.get());
+                  cast != register_cast_stores_.end()) {
+                register_order = backend::VecToMatDeviceRanking::RegisterCastOrder(
+                    protocol, value.shape[0], value.shape[1], cast->second, handoff_epochs_);
+              }
+              return true;
+            } else if constexpr (std::is_same_v<T, DenseStoreVfRecipe>) {
+              return false;
+            } else {
+              return true;
+            }
+          },
+          register_plan->recipe);
+      if (!keep) register_plan.reset();
     }
     std::optional<backend::VecToMatSingleUseModel::RouteCosts> whole_route;
     if (!costs && !force && !model_.vec_to_mat_override &&
@@ -3566,66 +3582,88 @@ class PostInferInstanceExtractor {
     };
 
     const bool force_register = force && force->register_producer;
-    if (register_plan && register_plan->tile_producer) {
-      // Native tile operations and synthesized VFs have different costs. The measured
-      // existing-register contrasts cannot price that change of instruction.
-      if (!force || force_register) {
-        for (const auto& layout : {plain, padded}) {
-          if (force && force->source != layout) continue;
-          append(value.current_layout, 0.0, true);
-          auto& cfg = op.configs.back();
-          cfg.notes = "Vec-to-Mat fused " + register_plan->tile_producer->op_->name_ + " " +
-                      layout.ShortName() + " (unpriced)";
-          cfg.vec_to_mat_unpriced_fallback = !force;
-          if (layout == padded)
-            cfg.register_padding_begin = register_allocation_positions_.at(source_var.get());
-        }
-        if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
-        if (force_register) {
-          forced_tile_producers_.insert(value.name);
-          return !op.configs.empty();
-        }
-      }
-      // Keep the native producer plus repack as the priced alternatives.
-      register_plan.reset();
-    }
-    // Explicit component prices use the shared insert, store and conversion accounting below.
-    if (register_plan && register_plan->reshaped && (force || (!costs && !model_.vec_to_mat_override))) {
-      using Handoff = backend::RegisterHandoff;
-      // Construction, ownership and liveness prove these alternatives even
-      // when the trip count or a relative timing price is unknown.
-      const backend::VecToMatDeviceRanking::RegisterOrder tied{Handoff::RepackPlain, Handoff::RepackPadded,
-                                                               Handoff::WritePlain, Handoff::WritePadded};
-      for (const auto route : register_order.value_or(tied)) {
-        const bool direct = route == Handoff::WritePlain || route == Handoff::WritePadded;
-        const bool with_padding = route == Handoff::WritePadded || route == Handoff::RepackPadded;
-        const auto& physical = with_padding ? padded : plain;
-        if (force && (force_register != direct || force->source != physical)) continue;
-        if (direct) {
-          append(value.current_layout, 0.0, true);
-          if (with_padding) {
-            op.configs.back().notes += " (RowPlusOne)";
-            op.configs.back().register_padding_begin =
-                register_allocation_positions_.at(register_plan->allocation.get());
+    if (register_plan) {
+      auto append_plain_register = [&]() {
+        if (!force || (force_register && force->source == plain)) {
+          const bool priced = register_costs && !incumbent_unpriced;
+          const double cost = priced ? *costs->plain_nz_insert + register_costs->second : 0.0;
+          append(value.current_layout, cost, true);
+          if (!priced && !force_register) {
+            op.configs.back().vec_to_mat_unpriced_fallback = true;
+            op.configs.back().notes += " (capacity fallback, unpriced)";
           }
-        } else {
-          value.allows_vec_to_mat_repack = true;
-          if (model_.SupportsVecTileConversion(value, value.current_layout, physical)) append(physical, 0.0);
+          if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
         }
-      }
-      CHECK_SPAN(!op.configs.empty(), call->span_) << "Requested register handoff is unavailable";
-      if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
-      return true;
-    }
-    if (register_plan && (!force || (force_register && force->source == plain))) {
-      const bool priced = register_costs && !incumbent_unpriced;
-      const double cost = priced ? *costs->plain_nz_insert + register_costs->second : 0.0;
-      append(value.current_layout, cost, true);
-      if (!priced && !force_register) {
-        op.configs.back().vec_to_mat_unpriced_fallback = true;
-        op.configs.back().notes += " (capacity fallback, unpriced)";
-      }
-      if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
+      };
+      bool reset_plan = false;
+      const bool handled = std::visit(
+          [&](const auto& recipe) -> bool {
+            using T = std::decay_t<decltype(recipe)>;
+            if constexpr (std::is_same_v<T, NativeTileRecipe>) {
+              // Native tile operations and synthesized VFs have different costs. The measured
+              // existing-register contrasts cannot price that change of instruction.
+              if (!force || force_register) {
+                for (const auto& layout : {plain, padded}) {
+                  if (force && force->source != layout) continue;
+                  append(value.current_layout, 0.0, true);
+                  auto& cfg = op.configs.back();
+                  cfg.notes = "Vec-to-Mat fused " + recipe.tile_producer->op_->name_ + " " +
+                              layout.ShortName() + " (unpriced)";
+                  cfg.vec_to_mat_unpriced_fallback = !force;
+                  if (layout == padded)
+                    cfg.register_padding_begin = register_allocation_positions_.at(source_var.get());
+                }
+                if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
+                if (force_register) {
+                  forced_tile_producers_.insert(value.name);
+                  return true;
+                }
+              }
+              // Keep the native producer plus repack as the priced alternatives.
+              reset_plan = true;
+              return false;
+            } else if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
+              // Explicit component prices use the shared insert, store and conversion accounting below.
+              if (force || (!costs && !model_.vec_to_mat_override)) {
+                using Handoff = backend::RegisterHandoff;
+                // Construction, ownership and liveness prove these alternatives even
+                // when the trip count or a relative timing price is unknown.
+                const backend::VecToMatDeviceRanking::RegisterOrder tied{
+                    Handoff::RepackPlain, Handoff::RepackPadded, Handoff::WritePlain, Handoff::WritePadded};
+                for (const auto route : register_order.value_or(tied)) {
+                  const bool direct = route == Handoff::WritePlain || route == Handoff::WritePadded;
+                  const bool with_padding = route == Handoff::WritePadded || route == Handoff::RepackPadded;
+                  const auto& physical = with_padding ? padded : plain;
+                  if (force && (force_register != direct || force->source != physical)) continue;
+                  if (direct) {
+                    append(value.current_layout, 0.0, true);
+                    if (with_padding) {
+                      op.configs.back().notes += " (RowPlusOne)";
+                      op.configs.back().register_padding_begin =
+                          register_allocation_positions_.at(register_plan->allocation.get());
+                    }
+                  } else {
+                    value.allows_vec_to_mat_repack = true;
+                    if (model_.SupportsVecTileConversion(value, value.current_layout, physical))
+                      append(physical, 0.0);
+                  }
+                }
+                CHECK_SPAN(!op.configs.empty(), call->span_) << "Requested register handoff is unavailable";
+                if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, register_plan);
+                return true;
+              }
+              append_plain_register();
+              return false;
+            } else if constexpr (std::is_same_v<T, Register2DVfRecipe>) {
+              append_plain_register();
+              return false;
+            } else {
+              return false;
+            }
+          },
+          register_plan->recipe);
+      if (handled) return !op.configs.empty();
+      if (reset_plan) register_plan.reset();
     }
     if (force_register) {
       CHECK_SPAN(!op.configs.empty(), call->span_)
@@ -4131,14 +4169,16 @@ class PostInferInstanceExtractor {
         !model_.PlansVecToMat(backend::VecToMatProtocol::MixedFifo))
       return false;
     const auto it = register_producers_->find(push.get());
-    if (it == register_producers_->end() || !it->second->joined_slot) return false;
+    if (it == register_producers_->end()) return false;
     const auto& plan = *it->second;
+    const auto* split = std::get_if<SplitFifoEndpoint>(&plan.endpoint);
+    if (!split) return false;
     const auto* input = LookupTileValue(plan.allocation.get());
     if (!input || !register_allocation_positions_.count(plan.allocation.get())) return false;
     const auto id = MakeOpId("push", "split_fifo");
     ValueNode output;
     output.name = FreshValueName(id + "_slot");
-    output.shape = *StaticShape(plan.joined_slot->shape_);
+    output.shape = *StaticShape(split->joined_slot->shape_);
     output.memory_space = MemorySpace::Mat;
     output.dtype = input->dtype;
     output.current_layout = LayoutSpec::FractalNZ();

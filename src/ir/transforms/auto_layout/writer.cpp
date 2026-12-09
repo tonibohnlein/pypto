@@ -22,9 +22,11 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/core/dtype.h"
@@ -483,18 +485,27 @@ class LayoutAssignmentWriter : public IRMutator {
           << "Selected Vec-to-Mat register producer has no writeback plan for " << id;
       const auto& plan = *it->second;
       const auto& type = config.register_padding_begin ? plan.padded_type : plan.nz_type;
+      INTERNAL_CHECK(type) << "Selected Vec-to-Mat register producer lacks target type for " << id;
       nz_register_allocations_.emplace(plan.allocation.get(), type);
-      if (plan.flat_argument) nz_register_allocations_.emplace(plan.flat_argument.get(), type);
-      if (plan.tile_producer) {
-        nz_tile_producers_.insert(plan.tile_producer.get());
-        continue;
-      }
-      const auto helper = MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
-      nz_register_helpers_.emplace(helper->name_, helper);
-      if (plan.returned) {
-        nz_register_allocations_.emplace(plan.returned.get(), type);
-        nz_register_allocations_.emplace(plan.reshaped.get(), type);
-      }
+      std::visit(
+          [&](const auto& recipe) {
+            using T = std::decay_t<decltype(recipe)>;
+            if constexpr (std::is_same_v<T, NativeTileRecipe>) {
+              nz_tile_producers_.insert(recipe.tile_producer.get());
+            } else {
+              if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
+                nz_register_allocations_.emplace(recipe.returned.get(), type);
+                nz_register_allocations_.emplace(recipe.reshaped.get(), type);
+              } else if constexpr (std::is_same_v<T, DenseStoreVfRecipe>) {
+                nz_register_allocations_.emplace(recipe.flat_argument.get(), type);
+              }
+              const auto helper =
+                  MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
+              INTERNAL_CHECK(helper) << "Failed to materialize Vec-to-Mat register helper for " << id;
+              nz_register_helpers_.emplace(helper->name_, helper);
+            }
+          },
+          plan.recipe);
     }
     if (inferred_) {
       for (const auto& op : instance_.operations) {

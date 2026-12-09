@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
@@ -32,25 +33,56 @@ struct DenseRegisterStore {
   VarPtr row;
   VarPtr chunk;
   VarPtr mask;
-  int64_t lanes;
+  int64_t lanes = 0;
 };
+
+/// Native tile op (e.g. tile.cast or tile.col_expand_mul) replaced by a synthesized VF helper.
+struct NativeTileRecipe {
+  CallPtr tile_producer;
+};
+
+/// Existing 2-D VF with reg.store block-stride rewrite already applied for plain NZ.
+struct Register2DVfRecipe {
+  FunctionPtr nz_producer;
+};
+
+/// 1-D flat-cast VF returning a 1-D tile followed by a tile.reshape collapse.
+struct FlatCastVfRecipe {
+  FunctionPtr vf;
+  VarPtr returned;
+  VarPtr reshaped;
+  int64_t cast_stores = 0;
+};
+
+/// Rectangular hardware-loop VF writing a flat alias of a 2-D tile.create.
+struct DenseStoreVfRecipe {
+  FunctionPtr vf;
+  VarPtr flat_argument;
+  DenseRegisterStore store;
+};
+
+using ProducerRecipe =
+    std::variant<NativeTileRecipe, Register2DVfRecipe, FlatCastVfRecipe, DenseStoreVfRecipe>;
+
+struct AivInsertEndpoint {};
+
+struct UnsplitFifoEndpoint {};
+
+struct SplitFifoEndpoint {
+  TileTypePtr joined_slot;
+};
+
+using HandoffEndpoint = std::variant<AivInsertEndpoint, UnsplitFifoEndpoint, SplitFifoEndpoint>;
+
 struct NzRegisterProducerPlan {
   VarPtr allocation;
   TileTypePtr nz_type;
-  FunctionPtr nz_producer;
+  TileTypePtr padded_type;
   // Executed stores per producer call, grouped by register lanes.
   std::map<int64_t, double> stores;
-  bool all_lanes_active;
-  // For a full-write flat cast, these SSA results alias the selected 2-D backing.
-  VarPtr returned = nullptr;
-  VarPtr reshaped = nullptr;
-  TileTypePtr padded_type = nullptr;
-  // A native tile producer is replaced by a vector helper only for a selected direct route.
-  CallPtr tile_producer = nullptr;
-  // An authored push joins two lanes in this checked slot. Its VF writes a flat alias.
-  TileTypePtr joined_slot = nullptr;
-  VarPtr flat_argument = nullptr;
-  std::optional<DenseRegisterStore> dense_store = std::nullopt;
+  bool all_lanes_active = true;
+  ProducerRecipe recipe;
+  HandoffEndpoint endpoint;
 };
 
 /// Materialize only the producer selected by the solver.

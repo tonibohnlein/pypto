@@ -361,8 +361,8 @@ std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(const VarPtr& res
   const auto boundary = backend::ResolveVecToMatBoundary(target, padded, As<TileType>(move->GetType()));
   if (!boundary || boundary->Classify(*padded) != backend::VecToMatHandoff::DirectNZ) return nullptr;
   // Authored VF store timings do not account for replacing a native tile instruction.
-  return std::make_shared<NzRegisterProducerPlan>(
-      NzRegisterProducerPlan{result, boxed, nullptr, {}, true, nullptr, nullptr, padded, producer});
+  return std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
+      result, boxed, padded, {}, true, NativeTileRecipe{producer}, UnsplitFifoEndpoint{}});
 }
 
 // Match native tile definitions or an outlined VF with a private, full-write
@@ -443,10 +443,14 @@ class TileProducerHandoffs : public IRVisitor {
       const auto boundary =
           backend::ResolveVecToMatBoundary(target_, padded, As<TileType>(handoff->GetType()));
       if (!boundary || boundary->Classify(*padded) != backend::VecToMatHandoff::DirectNZ) continue;
-      plans_.emplace(
-          handoff.get(),
-          std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
-              allocation, boxed, vf, {{64, static_cast<double>(stores)}}, true, returned, reshaped, padded}));
+      plans_.emplace(handoff.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
+                                        allocation,
+                                        boxed,
+                                        padded,
+                                        {{64, static_cast<double>(stores)}},
+                                        true,
+                                        FlatCastVfRecipe{vf, returned, reshaped, stores},
+                                        UnsplitFifoEndpoint{}}));
     }
     IRVisitor::VisitStmt_(seq);
   }
@@ -617,21 +621,16 @@ class SplitProducerHandoffs : public IRVisitor {
       if (!backend::AcceptsSplitFifoSource(spec_, *plain, *slot) ||
           !backend::AcceptsSplitFifoSource(spec_, *padded, *slot))
         return;
-      DenseRegisterStore recipe{formal,       stores.store, stores.stored, stores.row,
-                                stores.chunk, stores.mask,  stores.lanes};
+      DenseRegisterStore store{formal,       stores.store, stores.stored, stores.row,
+                               stores.chunk, stores.mask,  stores.lanes};
       plans_.emplace(push.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
                                      alloc,
                                      plain,
-                                     vf,
+                                     padded,
                                      {{stores.lanes, static_cast<double>(rows * (cols / stores.lanes))}},
                                      true,
-                                     nullptr,
-                                     nullptr,
-                                     padded,
-                                     nullptr,
-                                     slot,
-                                     flat,
-                                     std::move(recipe)}));
+                                     DenseStoreVfRecipe{vf, flat, std::move(store)},
+                                     SplitFifoEndpoint{slot}}));
       return;
     }
   }
@@ -725,42 +724,66 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
                                     FunctionType::VF);
 }
 
+namespace {
+template <class... Ts>
+struct Overloaded : Ts... {
+  using Ts::operator()...;
+};
+template <class... Ts>
+Overloaded(Ts...) -> Overloaded<Ts...>;
+}  // namespace
+
 FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded) {
-  if (plan.dense_store) {
-    const auto& shape = *plan.dense_store;
-    const auto& type = padded ? plan.padded_type : plan.nz_type;
-    const int64_t pitch = As<ConstInt>(type->shape_[0])->value_ + static_cast<int>(padded);
-    const auto span = shape.call->span_;
-    Retype rewrite(type, pitch);
-    rewrite.Bind(shape.formal);
-    rewrite.Bind(shape.result);
-    rewrite.implicit_mask = shape.mask;
-    rewrite.full_mask_lanes = shape.lanes;
-    rewrite.calls.emplace(
-        shape.call.get(),
-        MakeAdd(MakeMul(shape.row, MakeIndexConst(16, span), span),
-                MakeMul(shape.chunk, MakeIndexConst(shape.lanes * pitch, span), span), span));
-    return rewrite.VisitFunction(plan.nz_producer);
-  }
-  if (!plan.returned) return plan.nz_producer;
-  const auto& type = padded ? plan.padded_type : plan.nz_type;
-  const auto pitch = As<ConstInt>(type->shape_[0])->value_ + static_cast<int>(padded);
-  const auto cols = As<ConstInt>(type->shape_[1])->value_;
-  const auto& vf = plan.nz_producer;
-  Retype rewrite(type, pitch);
-  rewrite.Bind(vf->params_[1]);
-  const auto scope = As<RegScopeStmt>(As<SeqStmts>(vf->body_)->stmts_.front());
-  for (const auto& statement : As<SeqStmts>(scope->body_)->stmts_) {
-    const auto call = StmtCall(statement);
-    if (!IsOp(call, "reg.store")) continue;
-    const auto offset = As<ConstInt>(call->args_[1])->value_;
-    rewrite.Bind(As<AssignStmt>(statement)->var_);
-    rewrite.calls.emplace(call.get(),
-                          MakeIndexConst((offset % cols) * pitch + offset / cols * 16, call->span_));
-  }
-  auto helper = MutableCopy(rewrite.VisitFunction(vf));
-  helper->return_types_ = {type};
-  return helper;
+  return std::visit(
+      Overloaded{
+          [](const NativeTileRecipe&) -> FunctionPtr {
+            INTERNAL_CHECK(false) << "NativeTileRecipe is materialized inline via RewriteDirectTileProducer";
+            return nullptr;
+          },
+          [&](const Register2DVfRecipe& recipe) -> FunctionPtr {
+            INTERNAL_CHECK(!padded) << "Register2DVfRecipe only supports unpadded NZ";
+            return recipe.nz_producer;
+          },
+          [&](const FlatCastVfRecipe& recipe) -> FunctionPtr {
+            const auto& type = padded ? plan.padded_type : plan.nz_type;
+            INTERNAL_CHECK(type) << "FlatCastVfRecipe lacks target type";
+            const auto pitch = As<ConstInt>(type->shape_[0])->value_ + static_cast<int>(padded);
+            const auto cols = As<ConstInt>(type->shape_[1])->value_;
+            const auto& vf = recipe.vf;
+            Retype rewrite(type, pitch);
+            rewrite.Bind(vf->params_[1]);
+            const auto scope = As<RegScopeStmt>(As<SeqStmts>(vf->body_)->stmts_.front());
+            for (const auto& statement : As<SeqStmts>(scope->body_)->stmts_) {
+              const auto call = StmtCall(statement);
+              if (!IsOp(call, "reg.store")) continue;
+              const auto offset = As<ConstInt>(call->args_[1])->value_;
+              rewrite.Bind(As<AssignStmt>(statement)->var_);
+              rewrite.calls.emplace(
+                  call.get(), MakeIndexConst((offset % cols) * pitch + offset / cols * 16, call->span_));
+            }
+            auto helper = MutableCopy(rewrite.VisitFunction(vf));
+            helper->return_types_ = {type};
+            return helper;
+          },
+          [&](const DenseStoreVfRecipe& recipe) -> FunctionPtr {
+            const auto& shape = recipe.store;
+            const auto& type = padded ? plan.padded_type : plan.nz_type;
+            INTERNAL_CHECK(type) << "DenseStoreVfRecipe lacks target type";
+            const int64_t pitch = As<ConstInt>(type->shape_[0])->value_ + static_cast<int>(padded);
+            const auto span = shape.call->span_;
+            Retype rewrite(type, pitch);
+            rewrite.Bind(shape.formal);
+            rewrite.Bind(shape.result);
+            rewrite.implicit_mask = shape.mask;
+            rewrite.full_mask_lanes = shape.lanes;
+            rewrite.calls.emplace(
+                shape.call.get(),
+                MakeAdd(MakeMul(shape.row, MakeIndexConst(16, span), span),
+                        MakeMul(shape.chunk, MakeIndexConst(shape.lanes * pitch, span), span), span));
+            return rewrite.VisitFunction(recipe.vf);
+          },
+      },
+      plan.recipe);
 }
 
 NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
@@ -824,8 +847,10 @@ NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
                        [&](const auto& item) { return refs.reads[item.first] == item.second; }))
         continue;
       result.emplace(handoff.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
-                                        source, boxed, producer.VisitFunction(vf), std::move(plan.stores),
-                                        plan.all_lanes_active}));
+                                        source, boxed, nullptr, std::move(plan.stores), plan.all_lanes_active,
+                                        Register2DVfRecipe{producer.VisitFunction(vf)},
+                                        explicit_insert ? HandoffEndpoint{AivInsertEndpoint{}}
+                                                        : HandoffEndpoint{UnsplitFifoEndpoint{}}}));
     }
   }
   return result;

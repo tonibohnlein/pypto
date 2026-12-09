@@ -2178,6 +2178,80 @@ void TestFloorDivisionAlignment() {
   assert(al::AnalyzeOrchestration(program).param_steps.count({"kernel", 0}) == 0);
 }
 
+void TestNativeTileRecipeRoutes() {
+  const auto span = ir::Span::unknown();
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto* backend = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
+  const auto zero = ir::MakeIndexConst(0, span);
+  const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
+  const auto make_tensor = [&](const char* name, int64_t rows, int64_t cols, DataType dtype) {
+    return std::make_shared<ir::Var>(
+        name, std::make_shared<ir::TensorType>(std::vector<int64_t>{rows, cols}, dtype, std::nullopt), span);
+  };
+  const auto a = make_tensor("a", 32, 64, DataType::FP32);
+  const auto b = make_tensor("b", 64, 32, DataType::BF16);
+  const auto out = make_tensor("out", 32, 32, DataType::FP32);
+  std::vector<ir::StmtPtr> body;
+  const auto bind = [&](const std::string& name, const ir::CallPtr& call) {
+    auto var = std::make_shared<ir::Var>(name, call->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(var, call, span));
+    return var;
+  };
+  const auto load = [&](const ir::VarPtr& input, ir::MemorySpace space) {
+    const auto type = ir::As<ir::TensorType>(input->GetType());
+    const auto shape = std::make_shared<ir::MakeTuple>(type->shape_, span);
+    return registry.Create("tile.load", {input, offsets, shape, shape}, {{"target_memory", space}}, span);
+  };
+  const auto move = [&](const ir::VarPtr& tile, ir::MemorySpace space) {
+    return registry.Create("tile.move", {tile}, {{"target_memory", space}}, span);
+  };
+  const auto a_vec = bind("a_vec", load(a, ir::MemorySpace::Vec));
+  const auto casted =
+      bind("casted",
+           registry.Create("tile.cast", {a_vec},
+                           {{"target_type", DataType::BF16}, {"mode", 1}, {"saturation_mode", 0}}, span));
+  const auto a_mat = bind("a_mat", move(casted, ir::MemorySpace::Mat));
+  const auto a_left = bind("a_left", move(a_mat, ir::MemorySpace::Left));
+  const auto b_mat = bind("b_mat", load(b, ir::MemorySpace::Mat));
+  const auto b_right = bind("b_right", move(b_mat, ir::MemorySpace::Right));
+  const auto acc = bind("acc", registry.Create("tile.matmul", {a_left, b_right}, span));
+  const auto stored = bind("stored", registry.Create("tile.store", {acc, offsets, out}, span));
+  body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{stored}, span));
+  const auto kernel = std::make_shared<ir::Function>(
+      "native_cast_fifo", std::vector<ir::VarPtr>{a, b, out},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In,
+                                      ir::ParamDirection::Out},
+      std::vector<ir::TypePtr>{out->GetType()}, std::make_shared<ir::SeqStmts>(std::move(body), span), span,
+      ir::FunctionType::InCore);
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "native_cast_fifo", span);
+
+  for (const bool register_producer : {false, true}) {
+    al::LayoutCostModel model;
+    model.SetBackend(*backend);
+    model.vec_to_mat_force = {pypto::backend::VecToMatProtocol::MixedFifo, al::LayoutSpec::FractalNZ(),
+                              register_producer};
+    al::LayoutWritebackBindings bindings;
+    const auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+    const auto solution = al::SolveAutoLayout(instance);
+    const auto assignment = solution.WritebackAssignment();
+    const al::OperatorConfig* handoff_cfg = nullptr;
+    for (const auto& op : instance.operations) {
+      const auto& cfg = assignment.op_configs.at(op.op_id);
+      if (cfg.vec_to_mat_source.has_value()) {
+        assert(!handoff_cfg);
+        handoff_cfg = &cfg;
+      }
+    }
+    assert(handoff_cfg != nullptr);
+    assert(handoff_cfg->vec_to_mat_register_producer == register_producer);
+    assert(handoff_cfg->local_vec_conversions.empty());
+    assert(solution.conversions.size() == (register_producer ? 0U : 1U));
+    const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
+    assert(rewritten->functions_.size() == (register_producer ? 2U : 1U));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2186,6 +2260,7 @@ int main() {
   TestNzRegisterProducerScoring(2.0, false, false);
   TestNzRegisterProducerScoring(2.0, true, true);
   TestNzRegisterProducerScoring(0.5, false, false, true);
+  TestNativeTileRecipeRoutes();
   TestFp8MxLeftMoveLayouts();
   TestGmMxScaleViewRetainsFlatBacking();
   TestVecToMatRoutes(16, 16, VecToMatFixture::Unpriced);
