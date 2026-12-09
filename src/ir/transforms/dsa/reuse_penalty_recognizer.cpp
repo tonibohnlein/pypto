@@ -917,6 +917,9 @@ struct RecordedOperation {
   VarPtr result;
   AccessEndpoint endpoint;
   std::optional<AccumulatorMode> accumulator_mode;
+  AccumulatorMode first_generation = AccumulatorMode::Unknown;
+  bool metadata = false;
+  bool supported = false;
 };
 
 struct IndexReadSite {
@@ -996,7 +999,7 @@ struct PairRecorder {
         explanation(explanation),
         inventory(explanation.accesses),
         callee(callee),
-        program(program) {
+        caller_storage(program) {
     inventory.pair.emplace(first, second);
   }
 
@@ -1005,7 +1008,7 @@ struct PairRecorder {
   ReusePairExplanation& explanation;
   AccessRecorder inventory;
   const FunctionPtr& callee;
-  const ProgramPtr& program;
+  CallerGmDisjointness caller_storage;
 
   [[nodiscard]] bool Matches(size_t lhs, size_t rhs) const { return lhs == first && rhs == second; }
 };
@@ -2792,7 +2795,9 @@ class AccessCollector : public IRVisitor {
       directional_fact.whole_bytes = ByteSpan{0, allocation_bytes};
     }
     RecordDirectional(operand, endpoint, call, pipe, directional_fact, metadata || descriptor);
-    recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode});
+    recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode,
+                                     accumulator_mode.value_or(AccumulatorMode::Unknown), metadata,
+                                     supported});
     recorder_->accesses.push_back(std::move(record));
     return record_index;
   }
@@ -4277,7 +4282,7 @@ void RecordAccumulatorGenerations(AccessRecorder& recorder, const AccessCollecto
   std::map<Key, AccumulatorGenerations> cache;
   for (size_t i = 0; i < recorder.operations.size(); ++i) {
     auto& access = recorder.accesses[i];
-    const auto& operation = recorder.operations[i];
+    auto& operation = recorder.operations[i];
     if (!operation.accumulator_mode || operation.endpoint.loop_stack.empty()) continue;
     const Key key{operation.call.get(), operation.endpoint.node, operation.endpoint.global_order};
     auto found = cache.find(key);
@@ -4287,7 +4292,8 @@ void RecordAccumulatorGenerations(AccessRecorder& recorder, const AccessCollecto
               .emplace(key, ClassifyAccumulatorGenerations(operation, *operation.accumulator_mode, collector))
               .first;
     }
-    access.accumulator_first_generation = AccumulatorModeName(found->second.first);
+    operation.first_generation = found->second.first;
+    access.accumulator_first_generation = AccumulatorModeName(operation.first_generation);
     access.accumulator_later_generations = AccumulatorModeName(found->second.second);
   }
 }
@@ -4490,9 +4496,11 @@ ReuseHandoffWitness DescribeWitness(const PairRecorder& recorder, const OrderInd
   return witness;
 }
 
+enum class CompletionState { Complete, PotentiallyOutstanding, Unknown, NotApplicable };
+
 struct ReadCompletion {
   const char* reason;
-  bool uncertain;
+  CompletionState state;
 };
 
 // Both accumulator and Vec stores read asynchronously. Evaluate the actual
@@ -4501,93 +4509,31 @@ ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const Direction
                                    const AccessCollector& collector, bool carried) {
   const HandoffScenario scenario{};
   if (const auto* reason = CoversCompletion(old, next, collector, scenario.before, scenario.after, carried)) {
-    return {reason, false};
+    return {reason, CompletionState::Complete};
   }
-  if (collector.HasUnmodelledSync()) return {"unmodelled_sync", true};
-  if (collector.AllPipeFences().size() > kDirectionalAccessLimit) return {"fence_analysis_limit", true};
-  if (HasUnresolvedFence(old, next, scenario, carried, collector)) return {"unknown_fence_guard", true};
-  return {"potentially_outstanding", false};
+  if (collector.HasUnmodelledSync()) return {"unmodelled_sync", CompletionState::Unknown};
+  if (collector.AllPipeFences().size() > kDirectionalAccessLimit)
+    return {"fence_analysis_limit", CompletionState::Unknown};
+  if (HasUnresolvedFence(old, next, scenario, carried, collector))
+    return {"unknown_fence_guard", CompletionState::Unknown};
+  return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
 }
 
-// Explain a forward handoff from a terminal FIX store to the first MAD of a
-// distinct Acc lifetime. Equal-base intersection is hypothetical. A release
-// fence can settle completion even when the byte ranges intersect.
-void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPlan& plan,
-                              const AccessCollector& collector, PairRecorder& recorder) {
-  if (plan.intervals[prior].memory_space != MemorySpace::Acc ||
-      plan.intervals[following].memory_space != MemorySpace::Acc || collector.HasEarlyExit() ||
-      collector.ExceedsDirectionalControlDepth() || IsExternalRoot(plan, prior, collector) ||
-      IsExternalRoot(plan, following, collector)) {
-    return;
-  }
+enum class GmDependency { NotExamined, NoLoads, Disjoint, Unknown };
 
-  const auto& accesses = recorder.inventory.accesses;
-  const auto& operations = recorder.inventory.operations;
-  std::optional<size_t> terminal;
-  std::optional<size_t> initial;
-  for (size_t i = 0; i < accesses.size(); ++i) {
-    const auto& access = accesses[i];
-    if (access.effect == "metadata") continue;
-    if (access.interval == prior) {
-      terminal = i;
-    } else if (!initial) {
-      initial = i;
-    }
-  }
-  if (!terminal || !initial) return;
-  const auto& store = operations[*terminal];
-  const auto& first = operations[*initial];
-  // Find the write phase by stable occurrence coordinates. Pair-filtered
-  // records can omit any number of other operands between the two phases.
-  size_t write = *initial;
-  if (accesses[write].phase == "read" && first.accumulator_mode) {
-    const Site site = first.endpoint.GetSite();
-    const auto found = std::find_if(operations.begin(), operations.end(), [&](const auto& operation) {
-      const Site candidate = operation.endpoint.GetSite();
-      return operation.call == first.call && candidate.statement == site.statement &&
-             candidate.expression == site.expression && candidate.position == site.position &&
-             candidate.operand == site.operand && candidate.phase == AccessKind::Write;
-    });
-    if (found == operations.end()) return;
-    write = static_cast<size_t>(found - operations.begin());
-  }
-  if (write >= accesses.size() || accesses[write].interval != following ||
-      operations[write].call != first.call || operations[write].endpoint.node != first.endpoint.node ||
-      !first.endpoint.branch_path.empty() || !store.endpoint.branch_path.empty() ||
-      !store.endpoint.loop_stack.empty() || store.endpoint.node >= first.endpoint.node ||
-      (store.endpoint.statement->GetKind() != ObjectKind::AssignStmt &&
-       store.endpoint.statement->GetKind() != ObjectKind::EvalStmt) ||
-      (first.endpoint.statement->GetKind() != ObjectKind::AssignStmt &&
-       first.endpoint.statement->GetKind() != ObjectKind::EvalStmt)) {
-    return;
-  }
-  const auto& mad = accesses[write];
-  const auto& mode =
-      first.endpoint.loop_stack.empty() ? mad.accumulator_mode : mad.accumulator_first_generation;
-  const auto& read_range = accesses[*terminal].physical_footprint;
-  const auto& write_range = mad.physical_footprint;
-  if (mode != "initialize" || mad.effect != "write" || !read_range || !write_range ||
-      !IsOp(store.call, "tile.store") || !read_range->must) {
-    return;
-  }
-  if (!write_range->must) return;
-  const auto& write_bytes = *write_range->must;
+struct MadIssueEvidence {
+  bool reaches_store_result = false;
+  const char* blocker = nullptr;
+  GmDependency gm = GmDependency::NotExamined;
+  std::vector<std::pair<size_t, size_t>> disjoint_parameters;
+  std::optional<size_t> blocking_node;
+  std::optional<size_t> blocking_interval;
+};
 
-  const DirectionalAccess old{store.endpoint, PipeType::FIX, std::nullopt};
-  const DirectionalAccess next{operations[write].endpoint, PipeType::M, std::nullopt};
-  auto witness =
-      DescribeWitness(recorder, collector.Order(), old.endpoint, next.endpoint, false, nullptr, std::nullopt);
-  witness.reason = "boxed_accumulator_handoff";
-  witness.last_access = "terminal_fix_read";
-  witness.first_definition = "initializing_mad_on_first_iteration";
-  witness.execution_path = "proved_forward";
-  witness.local_intersection = "proved_at_equal_bases";
-  witness.old_byte_offset = read_range->must->offset;
-  witness.old_byte_size = read_range->must->width;
-  witness.new_byte_offset = write_bytes.offset;
-  witness.new_byte_size = write_bytes.width;
-  witness.completion = StoreReadCompletion(old, next, collector, false).reason;
-
+MadIssueEvidence AnalyzeMadIssue(const RecordedOperation& store, const RecordedOperation& first,
+                                 const AccessCollector& collector, const FunctionPtr& callee,
+                                 CallerGmDisjointness& caller_storage) {
+  const auto& mad = first.endpoint;
   struct IssueContext {
     const AccessCollector& collector;
     const Var* store_result;
@@ -4633,11 +4579,11 @@ void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPl
       return written ? std::optional{!*written} : std::nullopt;
     }
     const char* StabilityBlocker() const { return stability_blocker; }
-  } context{collector,      store.result.get(), store.endpoint.node, first.endpoint.node,
-            first.endpoint, std::nullopt,       std::nullopt,        "unknown_issue_budget"};
+  } context{collector, store.result.get(), store.endpoint.node, mad.node,
+            mad,       std::nullopt,       std::nullopt,        "unknown_issue_budget"};
   reuse_access::IssueDependency issue;
   if (collector.DiagnosticWritesOverflow()) issue.Block("unknown_write_index_limit");
-  const auto& call = operations[write].call;
+  const auto& call = first.call;
   const size_t first_input = IsOp(call, "tile.matmul_acc") ? 1 : 0;
   if (!call || call->args_.size() < first_input + 2) {
     issue.Block("unknown_mad_operands");
@@ -4652,7 +4598,7 @@ void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPl
       issue.Visit(call->args_[i], context);
     }
   }
-  for (const auto id : first.endpoint.loop_stack) {
+  for (const auto id : mad.loop_stack) {
     const auto found = collector.Loops().find(id);
     if (found == collector.Loops().end() || !found->second.statement) {
       issue.Block("unknown_loop_control");
@@ -4667,42 +4613,179 @@ void RecordAccumulatorHandoff(size_t prior, size_t following, const AllocationPl
     issue.Visit(loop->stop_, context);
     issue.Visit(loop->step_, context);
   }
-  for (const auto& branch : first.endpoint.branch_path) {
+  for (const auto& branch : mad.branch_path) {
     issue.Visit(collector.Guards().at(branch.id), context);
   }
-  witness.issue_blocking_node = context.blocking_node;
-  witness.issue_blocking_interval = context.blocking_interval;
-  witness.value_dependency = issue.reaches_store_result ? "proved_store_result_ssa_path"
-                             : issue.blocker            ? issue.blocker
-                                                        : "proved_no_store_result_ssa_path";
-  // An SSA path in an index or another operand does not identify the base of
-  // a GM load. Even a shared base would need a separate range-overlap proof.
-  if (!issue.blocker && !issue.gm_load_bases.empty() && store.call->args_.size() > 2) {
-    witness.gm_disjoint_parameters = ProveCallerGmDisjointness(
-        recorder.program, recorder.callee, AsVarLike(store.call->args_[2]).get(), issue.gm_load_bases);
+  MadIssueEvidence result{issue.reaches_store_result, issue.blocker,
+                          GmDependency::NotExamined,  {},
+                          context.blocking_node,      context.blocking_interval};
+  if (issue.blocker) return result;
+  if (issue.gm_load_bases.empty()) {
+    result.gm = GmDependency::NoLoads;
+  } else {
+    if (store.call->args_.size() > 2) {
+      result.disjoint_parameters =
+          caller_storage.Prove(callee, AsVarLike(store.call->args_[2]).get(), issue.gm_load_bases);
+    }
+    result.gm = result.disjoint_parameters.size() == issue.gm_load_bases.size() ? GmDependency::Disjoint
+                                                                                : GmDependency::Unknown;
   }
-  const bool gm_clear = witness.gm_disjoint_parameters.size() == issue.gm_load_bases.size();
-  witness.gm_alias = issue.blocker                 ? "unknown_not_examined"
-                     : issue.gm_load_bases.empty() ? "not_applicable"
-                     : gm_clear                    ? "proved_caller_disjoint"
-                                                   : "unknown_gm_alias";
-  // A single contiguous must==may range is representable as a paired solver
-  // window. It stays diagnostic until completion, feasibility and policy gates.
-  const auto exact = [](const ReusePhysicalFootprint& footprint) {
-    if (!footprint.must || !footprint.may) return false;
-    const auto& a = *footprint.must;
-    const auto& b = *footprint.may;
-    return a.rows == 1 && b.rows == 1 && a.offset == b.offset && a.width == b.width &&
-           a.offset <= std::numeric_limits<uint64_t>::max() - a.width && a.width != 0;
-  };
-  if (!issue.reaches_store_result && !issue.blocker && gm_clear && exact(*read_range) &&
-      exact(*write_range) && write_bytes.offset == 0 && write_bytes.width == plan.intervals[following].size &&
-      witness.completion == "potentially_outstanding") {
-    const auto& old_bytes = *read_range->must;
-    witness.shadow_windows.push_back({{old_bytes.offset, old_bytes.offset + old_bytes.width},
-                                      {write_bytes.offset, write_bytes.offset + write_bytes.width}});
+  return result;
+}
+
+std::optional<ByteSpan> ExactContiguousSpan(const std::optional<ReusePhysicalFootprint>& range) {
+  if (!range || !range->must || !range->may) return std::nullopt;
+  const auto& a = *range->must;
+  const auto& b = *range->may;
+  if (a.rows != 1 || b.rows != 1 || a.offset != b.offset || a.width != b.width || a.width == 0 ||
+      a.width > std::numeric_limits<uint64_t>::max() - a.offset)
+    return std::nullopt;
+  return ByteSpan{a.offset, a.offset + a.width};
+}
+
+// Both endpoints execute in forward order on the first visit. The dependency
+// index separately records whether it already orders those two instructions.
+struct AccumulatorHandoff {
+  size_t old_access;
+  size_t new_access;
+  bool ordered_in_index;
+  AccumulatorMode first_generation;
+  ByteSpan old_read;
+  ByteSpan new_write;
+  uint64_t new_allocation_size;
+  ReadCompletion completion;
+  MadIssueEvidence issue;
+
+  std::optional<dsa::PairedReuseWindow> Window() const {
+    if (first_generation != AccumulatorMode::Initialize ||
+        completion.state != CompletionState::PotentiallyOutstanding || issue.blocker ||
+        issue.reaches_store_result ||
+        (issue.gm != GmDependency::Disjoint && issue.gm != GmDependency::NoLoads) || new_write.begin != 0 ||
+        new_write.end != new_allocation_size) {
+      return std::nullopt;
+    }
+    return dsa::PairedReuseWindow{{old_read.begin, old_read.end}, {new_write.begin, new_write.end}};
   }
-  recorder.explanation.accumulator_handoffs.push_back(std::move(witness));
+};
+
+std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
+    size_t prior, size_t following, const AllocationPlan& plan, const AccessCollector& collector,
+    const AccessRecorder& inventory, const FunctionPtr& callee, CallerGmDisjointness& caller_storage) {
+  if (plan.intervals[prior].memory_space != MemorySpace::Acc ||
+      plan.intervals[following].memory_space != MemorySpace::Acc || collector.HasEarlyExit() ||
+      collector.ExceedsDirectionalControlDepth() || IsExternalRoot(plan, prior, collector) ||
+      IsExternalRoot(plan, following, collector)) {
+    return std::nullopt;
+  }
+
+  const auto& accesses = inventory.accesses;
+  const auto& operations = inventory.operations;
+  std::optional<size_t> terminal;
+  std::optional<size_t> initial;
+  for (size_t i = 0; i < accesses.size(); ++i) {
+    const auto& access = accesses[i];
+    if (operations[i].metadata) continue;
+    if (access.interval == prior) {
+      terminal = i;
+    } else if (access.interval == following && !initial) {
+      initial = i;
+    }
+  }
+  if (!terminal || !initial) return std::nullopt;
+  const auto& store = operations[*terminal];
+  const auto& first = operations[*initial];
+  // Find the write phase by stable occurrence coordinates. Pair-filtered
+  // records can omit any number of other operands between the two phases.
+  size_t write = *initial;
+  if (first.endpoint.access_kind == AccessKind::Read && first.accumulator_mode) {
+    const Site site = first.endpoint.GetSite();
+    const auto found = std::find_if(operations.begin(), operations.end(), [&](const auto& operation) {
+      const Site candidate = operation.endpoint.GetSite();
+      return operation.call == first.call && candidate.statement == site.statement &&
+             candidate.expression == site.expression && candidate.position == site.position &&
+             candidate.operand == site.operand && candidate.phase == AccessKind::Write;
+    });
+    if (found == operations.end()) return std::nullopt;
+    write = static_cast<size_t>(found - operations.begin());
+  }
+  if (write >= accesses.size() || accesses[write].interval != following ||
+      operations[write].call != first.call || operations[write].endpoint.node != first.endpoint.node ||
+      !first.endpoint.branch_path.empty() || !store.endpoint.branch_path.empty() ||
+      !store.endpoint.loop_stack.empty() || store.endpoint.node >= first.endpoint.node ||
+      (store.endpoint.statement->GetKind() != ObjectKind::AssignStmt &&
+       store.endpoint.statement->GetKind() != ObjectKind::EvalStmt) ||
+      (first.endpoint.statement->GetKind() != ObjectKind::AssignStmt &&
+       first.endpoint.statement->GetKind() != ObjectKind::EvalStmt)) {
+    return std::nullopt;
+  }
+  const auto old_range = ExactContiguousSpan(accesses[*terminal].physical_footprint);
+  const auto new_range = ExactContiguousSpan(accesses[write].physical_footprint);
+  const auto mode = operations[write].first_generation;
+  if ((mode != AccumulatorMode::Initialize && mode != AccumulatorMode::Accumulate) ||
+      !operations[write].supported || operations[write].endpoint.access_kind != AccessKind::Write ||
+      store.endpoint.access_kind != AccessKind::Read || store.endpoint.operand_index != 0 ||
+      !IsOp(store.call, "tile.store") || !old_range || !new_range) {
+    return std::nullopt;
+  }
+  const DirectionalAccess old{store.endpoint, PipeType::FIX, std::nullopt};
+  const DirectionalAccess next{operations[write].endpoint, PipeType::M, std::nullopt};
+  MadIssueEvidence issue;
+  if (mode == AccumulatorMode::Initialize) {
+    issue = AnalyzeMadIssue(store, operations[write], collector, callee, caller_storage);
+  }
+  return AccumulatorHandoff{*terminal,
+                            write,
+                            collector.Order().HappensBefore(old.endpoint.node, next.endpoint.node),
+                            mode,
+                            *old_range,
+                            *new_range,
+                            plan.intervals[following].size,
+                            StoreReadCompletion(old, next, collector, false),
+                            std::move(issue)};
+}
+
+ReuseHandoffWitness DescribeAccumulatorHandoff(const AccumulatorHandoff& handoff) {
+  const auto& issue = handoff.issue;
+  ReuseHandoffWitness witness{};
+  witness.old_access = handoff.old_access;
+  witness.new_access = handoff.new_access;
+  witness.reason = "boxed_accumulator_handoff";
+  witness.last_access = "terminal_fix_read";
+  const bool fresh = handoff.first_generation == AccumulatorMode::Initialize;
+  witness.first_definition = fresh ? "initializing_mad_on_first_iteration" : "accumulates_live_value";
+  witness.execution_path = "proved_forward";
+  witness.indexed_order = handoff.ordered_in_index ? "ordered_in_index" : "not_in_index";
+  witness.local_intersection =
+      handoff.old_read.Overlaps(handoff.new_write) ? "proved_at_equal_bases" : "disjoint_at_equal_bases";
+  witness.explicit_store_rule = "not_evaluated";
+  witness.old_byte_offset = handoff.old_read.begin;
+  witness.old_byte_size = handoff.old_read.end - handoff.old_read.begin;
+  witness.new_byte_offset = handoff.new_write.begin;
+  witness.new_byte_size = handoff.new_write.end - handoff.new_write.begin;
+  witness.completion = handoff.completion.reason;
+  witness.issue_blocking_node = issue.blocking_node;
+  witness.issue_blocking_interval = issue.blocking_interval;
+  witness.value_dependency = !fresh                       ? "requires_live_accumulator"
+                             : issue.reaches_store_result ? "proved_store_result_ssa_path"
+                             : issue.blocker              ? issue.blocker
+                                                          : "proved_no_store_result_ssa_path";
+  switch (issue.gm) {
+    case GmDependency::NoLoads:
+      witness.gm_alias = "not_applicable";
+      break;
+    case GmDependency::Disjoint:
+      witness.gm_alias = "proved_caller_disjoint";
+      break;
+    case GmDependency::Unknown:
+      witness.gm_alias = "unknown_gm_alias";
+      break;
+    case GmDependency::NotExamined:
+      witness.gm_alias = "unknown_not_examined";
+      break;
+  }
+  witness.gm_disjoint_parameters = issue.disjoint_parameters;
+  if (auto window = handoff.Window()) witness.shadow_windows.push_back(*window);
+  return witness;
 }
 
 ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t new_interval, bool carried,
@@ -5089,7 +5172,11 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
     RecordIndexDependency(ordered.second, collector, recorder);
   }
   if (explanation.pair_gate != "eligible") return;
-  RecordAccumulatorHandoff(ordered.first, ordered.second, plan, collector, recorder);
+  if (auto handoff =
+          AnalyzeAccumulatorHandoff(ordered.first, ordered.second, plan, collector, recorder.inventory,
+                                    recorder.callee, recorder.caller_storage)) {
+    explanation.accumulator_handoffs.push_back(DescribeAccumulatorHandoff(*handoff));
+  }
   const auto describe = [&](const std::vector<AllocationFrontier>& views, const OrderIndex& order,
                             HandoffRule rule) {
     return std::vector<ReuseDirectionExplanation>{
@@ -5518,12 +5605,13 @@ bool RecordOverwrites(size_t store, const std::vector<size_t>& writes, const Acc
         const bool interposed = first == "disjoint" && overlap != "disjoint";
         const DirectionalAccess old{source.endpoint, PipeType::MTE3, std::nullopt};
         const DirectionalAccess next{destination.endpoint, std::nullopt, std::nullopt};
-        const auto release = overlap == "disjoint" ? ReadCompletion{"not_applicable", false}
+        const auto release = overlap == "disjoint"
+                                 ? ReadCompletion{"not_applicable", CompletionState::NotApplicable}
                              : read.operand.issue_pipe != "MTE3"
-                                 ? ReadCompletion{"unknown_issuing_pipe", true}
+                                 ? ReadCompletion{"unknown_issuing_pipe", CompletionState::Unknown}
                                  : StoreReadCompletion(old, next, collector, carried);
         const auto* completion = release.reason;
-        const bool uncertain = release.uncertain;
+        const bool uncertain = release.state == CompletionState::Unknown;
         const char* reason = interposed ? "earlier_definite_overwrite" : "";
         if (uncertain) MarkIncomplete(report, completion);
         if (overlap == "unresolved" || first == "unresolved") {

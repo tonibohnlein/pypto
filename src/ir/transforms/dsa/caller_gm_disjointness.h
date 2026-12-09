@@ -8,6 +8,7 @@
 #define PYPTO_IR_TRANSFORMS_DSA_CALLER_GM_DISJOINTNESS_H_
 
 #include <cstddef>
+#include <memory>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -18,12 +19,21 @@
 
 namespace pypto::ir::dsa_adapter {
 
-// Returns (store, load) formal indices for the queried direct GM bases only.
-// Evidence is scoped to calls in this Program; absent callers supply no facts.
-std::vector<std::pair<size_t, size_t>> ProveCallerGmDisjointness(const ProgramPtr& program,
-                                                                 const FunctionPtr& callee,
-                                                                 const Var* destination,
-                                                                 const std::unordered_set<const Var*>& loads);
+// Program-scoped analysis. The first relevant query builds the reverse call
+// index; subsequent queries reuse both the index and proven parameter pairs.
+class CallerGmDisjointness {
+ public:
+  explicit CallerGmDisjointness(ProgramPtr program);
+  ~CallerGmDisjointness();
+
+  std::vector<std::pair<size_t, size_t>> Prove(const FunctionPtr& callee, const Var* destination,
+                                               const std::unordered_set<const Var*>& loads);
+
+ private:
+  class Index;
+  ProgramPtr program_;
+  std::unique_ptr<Index> index_;
+};
 
 }  // namespace pypto::ir::dsa_adapter
 #endif  // PYPTO_IR_TRANSFORMS_DSA_CALLER_GM_DISJOINTNESS_H_

@@ -195,6 +195,8 @@ A fresh `tensor.create` has distinct storage from a different live creation or i
 Two external arguments, missing arguments and unresolved views leave the relation unknown.
 Only when every outstanding GM load is covered can this evidence clear the GM check for a diagnostic
 byte window. The FIX completion check and production placement policy are independent.
+A first MAD that consumes the live accumulator is reported as `accumulates_live_value`.
+A live-in value, a completed FIX read, or an unresolved GM dependency suppresses the diagnostic window.
 
 An operand's optional `physical_footprint` gives testing-only byte bounds for
 ordinary A2/A3 Tile-path Vec-to-ND stores, dense literal fills and boxed accumulator MADs. Each reported

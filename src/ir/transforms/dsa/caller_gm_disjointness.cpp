@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -46,11 +47,13 @@ struct Site {
 
 constexpr size_t kMaxCallerDepth = 32;
 
-// Build the reverse call graph once per diagnostic, including asynchronous
-// launches. Storage lineage is needed only on call paths reaching the query.
-class CallerStorage : public IRVisitor {
+}  // namespace
+
+// Include asynchronous launches. Trace storage lineage only on queried paths.
+
+class CallerGmDisjointness::Index : public IRVisitor {
  public:
-  explicit CallerStorage(const ProgramPtr& program) : program_(program) {
+  explicit Index(const ProgramPtr& program) : program_(program) {
     for (const auto& [_, func] : program->functions_) {
       if (!func->body_) continue;
       auto& caller = callers_[func.get()];
@@ -131,22 +134,22 @@ class CallerStorage : public IRVisitor {
   }
 };
 
-}  // namespace
+CallerGmDisjointness::CallerGmDisjointness(ProgramPtr program) : program_(std::move(program)) {}
+CallerGmDisjointness::~CallerGmDisjointness() = default;
 
-std::vector<std::pair<size_t, size_t>> ProveCallerGmDisjointness(
-    const ProgramPtr& program, const FunctionPtr& callee, const Var* destination,
-    const std::unordered_set<const Var*>& loads) {
+std::vector<std::pair<size_t, size_t>> CallerGmDisjointness::Prove(
+    const FunctionPtr& callee, const Var* destination, const std::unordered_set<const Var*>& loads) {
   std::vector<std::pair<size_t, size_t>> pairs;
-  if (!program || !destination || loads.empty()) return pairs;
+  if (!program_ || !destination || loads.empty()) return pairs;
   const auto& params = callee->params_;
   const auto store = std::find_if(params.begin(), params.end(),
                                   [destination](const VarPtr& param) { return param.get() == destination; });
   if (store == params.end() || !As<TensorType>((*store)->GetType())) return pairs;
   const size_t dst = static_cast<size_t>(store - params.begin());
-  CallerStorage storage(program);
+  if (!index_) index_ = std::make_unique<Index>(program_);
   for (size_t i = 0; i < params.size(); ++i) {
     if (loads.count(params[i].get()) && As<TensorType>(params[i]->GetType()) &&
-        storage.Disjoint(callee, dst, i)) {
+        index_->Disjoint(callee, dst, i)) {
       pairs.emplace_back(dst, i);
     }
   }

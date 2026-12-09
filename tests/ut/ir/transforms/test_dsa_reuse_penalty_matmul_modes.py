@@ -284,7 +284,7 @@ def main():
             "unknown_fence_guard",
         ),
         ("2", "k == 0", "pl.system.fence()", "unmodelled_sync"),
-        ("2", "k == 1", "", None),
+        ("2", "k == 1", "", "live_in"),
         ("0", "k == 0", "", None),
         ("n", "k == 0", "", None),
     ],
@@ -304,6 +304,11 @@ def test_acc_handoff_needs_initialization_and_tracks_fix_completion(
         assert not witnesses
         return
     (handoff,) = witnesses
+    if expected == "live_in":
+        assert handoff["first_definition"] == "accumulates_live_value"
+        assert handoff["value_dependency"] == "requires_live_accumulator"
+        assert handoff["shadow_windows"] == []
+        return
     assert handoff["completion"] == expected
     assert (handoff["old_byte_offset"], handoff["old_byte_size"]) == (0, 1024)
     assert (handoff["new_byte_offset"], handoff["new_byte_size"]) == (0, 1024)
@@ -381,6 +386,44 @@ def main(lhs: pl.Tensor[[16, 16], pl.BF16], rhs: pl.Tensor[[16, 16], pl.BF16],
         updated: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul_acc(
             seed, {lhs}, right, init_cond=(k == 0))
 """
+
+
+@pytest.mark.parametrize("store_completed", [False, True])
+def test_straight_line_bf16_acc_handoff(ascend_backend, store_completed):
+    # Independent of the loop initializer and caller lineage used by MTP:
+    # both inputs are ready before FIX and the second product is a fresh MAD.
+    prefix = _issue_dependency_source("fenced").split("    seed:")[0]
+    fence = "    pl.system.barrier(pipe=pl.PipeType.ALL)\n" if store_completed else ""
+    product = """\
+    fresh: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul(
+        left, right)
+    result = pl.store(fresh, [0, 0], drained)
+"""
+    function = pl.parse(prefix + fence + product)
+    assert isinstance(function, ir.Function)
+    proof = _explain_pair(function, "prior", "fresh")
+    (handoff,) = proof["accumulator_handoffs"]
+    assert handoff["gm_alias"] == "not_applicable"
+    assert handoff["value_dependency"] == "proved_no_store_result_ssa_path"
+    completion = "proved_all_pipe_fence" if store_completed else "potentially_outstanding"
+    assert handoff["completion"] == completion
+    assert handoff["shadow_windows"] == ([] if store_completed else [(0, 1024, 0, 1024)])
+
+
+def test_live_product_across_fix_store_blocks_accumulator_reuse(ascend_backend):
+    prefix = _issue_dependency_source("fenced").split("    drained =")[0]
+    body = """\
+    live: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul(left, right)
+    drained = pl.store(prior, [0, 0], out)
+    updated: pl.Tile[[16, 16], pl.FP32, pl.MemRef(new_mem, 0, 1024), pl.Mem.Acc] = pl.tile.matmul_acc(
+        live, left, right)
+    result = pl.store(updated, [0, 0], drained)
+"""
+    function = pl.parse(prefix + body)
+    assert isinstance(function, ir.Function)
+    proof = _explain_pair(function, "prior", "live")
+    assert proof["pair_gate"] == "overlapping_lifetimes"
+    assert proof["accumulator_handoffs"] == []
 
 
 def _issue_dependency_function(mode: str) -> ir.Function:
