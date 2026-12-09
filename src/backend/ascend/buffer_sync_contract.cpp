@@ -89,7 +89,7 @@ const LocalSyncExecutionContract& RequireLocalSyncExecutionContract(const std::s
 
 bool HasA2A3LocalSyncRecipes(const Backend* selected) {
   const auto* execution = selected ? selected->GetExtension<LocalSyncExecutionContract>() : nullptr;
-  return execution && execution->native_recipes == LocalSyncNativeRecipes::AscendA2A3;
+  return execution && execution->native_recipes == LocalSyncNativeRecipes::A2A3;
 }
 
 bool HasA2A3LocalSyncRecipes(const std::string& target) {
@@ -230,8 +230,8 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
                                                const Backend* selected, const std::string& target,
                                                bool resident) {
   const auto* execution = selected ? selected->GetExtension<LocalSyncExecutionContract>() : nullptr;
-  const bool a2a3 = execution && execution->native_recipes == LocalSyncNativeRecipes::AscendA2A3;
-  const bool a5_dma = execution && execution->native_recipes == LocalSyncNativeRecipes::Ascend950Dma;
+  const bool a2a3 = execution && execution->native_recipes == LocalSyncNativeRecipes::A2A3;
+  const bool a5_dma = execution && execution->native_recipes == LocalSyncNativeRecipes::A5Dma;
   using ir::As;
   using ir::BufferType;
   using ir::FunctionType;
@@ -716,8 +716,8 @@ BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call,
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
                                                         const Backend& selected) {
   const auto& execution = RequireLocalSyncExecutionContract(selected);
-  CHECK(execution.native_recipes == LocalSyncNativeRecipes::AscendA2A3 ||
-        execution.native_recipes == LocalSyncNativeRecipes::Ascend950Dma)
+  CHECK(execution.native_recipes == LocalSyncNativeRecipes::A2A3 ||
+        execution.native_recipes == LocalSyncNativeRecipes::A5Dma)
       << "Backend has no qualified Buffer synchronization instruction recipe";
   return BufferSyncImplementation::Select(call, core, &selected, selected.GetTypeName());
 }
@@ -870,11 +870,11 @@ std::optional<BufferSyncOperation> BufferSyncOperation::NonPayload(const ir::Cal
     return std::nullopt;
   }
   const auto recipes = RequireLocalSyncExecutionContract(target).native_recipes;
-  CHECK(recipes == LocalSyncNativeRecipes::AscendA2A3 ||
-        (recipes == LocalSyncNativeRecipes::Ascend950Dma && ir::IsOp(call, "buffer.alloc")))
+  CHECK(recipes == LocalSyncNativeRecipes::A2A3 ||
+        (recipes == LocalSyncNativeRecipes::A5Dma && ir::IsOp(call, "buffer.alloc")))
       << "Backend has no qualified Buffer synchronization descriptor recipe";
   registry.ValidateBufferCall(call);
-  if (recipes == LocalSyncNativeRecipes::Ascend950Dma) {
+  if (recipes == LocalSyncNativeRecipes::A5Dma) {
     const auto buffer = ir::As<ir::BufferType>(call->GetType());
     const auto valid = ir::As<ir::MakeTuple>(call->args_[0]);
     const auto address = call->args_.size() == 2 ? ir::As<ir::ConstInt>(call->args_[1]) : nullptr;
@@ -911,8 +911,8 @@ IsaClaimResolution ResolveIsaMacroClaims(const Backend& backend, const std::stri
                                          const std::string& variant_id, bool signal_free_certified,
                                          ir::FunctionType core) {
   const auto& execution = RequireLocalSyncExecutionContract(backend);
-  CHECK(execution.native_recipes == LocalSyncNativeRecipes::AscendA2A3 ||
-        execution.native_recipes == LocalSyncNativeRecipes::Ascend950Dma)
+  CHECK(execution.native_recipes == LocalSyncNativeRecipes::A2A3 ||
+        execution.native_recipes == LocalSyncNativeRecipes::A5Dma)
       << "Native resource claims require a qualified instruction recipe";
   const auto declaration = backend.FindIsaMacroResources(macro);
   if (!declaration) {

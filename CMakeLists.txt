@@ -542,11 +542,11 @@ set(PYPTO_SOURCES
     src/backend/common/buffer_conversion_recipes.cpp
     src/backend/common/buffer_indexed_recipes.cpp
     src/backend/common/buffer_elementwise_recipes.cpp
-    src/backend/common/buffer_axis_recipes.cpp
+    src/backend/ascend/buffer_axis_recipes.cpp
     src/backend/common/buffer_scalar_recipes.cpp
     src/backend/common/buffer_transpose_recipe.cpp
     src/backend/common/buffer_view_semantics.cpp
-    src/backend/common/buffer_sync_contract.cpp
+    src/backend/ascend/buffer_sync_contract.cpp
     src/backend/ascend/pto_ops_common.cpp
     src/backend/ascend/pto_ops_shared.cpp
     src/backend/ascend/pto_ops_cast.cpp

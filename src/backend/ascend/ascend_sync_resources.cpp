@@ -162,7 +162,7 @@ const LocalSyncExecutionContract& GetAscend910LocalSyncExecutionContract() {
                                                    /*vector_gm_fence_completes_local_pipes=*/true,
                                                    /*hard_mix_completes_local_pipes=*/true,
                                                    IsA2A3LocalSyncPipe,
-                                                   LocalSyncNativeRecipes::AscendA2A3,
+                                                   LocalSyncNativeRecipes::A2A3,
                                                    A2A3LocalSyncBarrierOp,
                                                    /*row_broadcast_scratch=*/{184 * 1024, 192 * 1024}};
   return contract;
@@ -185,7 +185,7 @@ const LocalSyncExecutionContract& GetAscend950DmaLocalSyncExecutionContract() {
         return core == ir::FunctionType::AIC && (pipe == ir::PipeType::MTE1 || pipe == ir::PipeType::MTE2 ||
                                                  pipe == ir::PipeType::M || pipe == ir::PipeType::FIX);
       },
-      LocalSyncNativeRecipes::Ascend950Dma,
+      LocalSyncNativeRecipes::A5Dma,
       [](ir::FunctionType core, ir::PipeType pipe) -> const char* {
         if (core != ir::FunctionType::AIV && core != ir::FunctionType::AIC) return nullptr;
         switch (pipe) {

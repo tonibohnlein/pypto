@@ -1530,7 +1530,7 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& original, bool device_helper
               : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
   const auto* spec = target ? target->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
   const auto* execution = target ? target->GetExtension<backend::LocalSyncExecutionContract>() : nullptr;
-  const bool a5 = execution && execution->native_recipes == backend::LocalSyncNativeRecipes::Ascend950Dma;
+  const bool a5 = execution && execution->native_recipes == backend::LocalSyncNativeRecipes::A5Dma;
   A5DmaPilot pilot(/*buffer=*/false);
   if (a5) {
     pilot.VisitStmt(original->body_);
