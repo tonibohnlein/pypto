@@ -884,7 +884,7 @@ class PrefixRewriter : public IRMutator {
     auto body = VisitControlFlowBody(original->body_);
     auto attributes = MutateScopeAttrs(original->attrs_).first;
     for (const auto& carry : original->iter_args_) var_remap_.erase(carry.get());
-    auto loop = MutableCopy(As<ForStmt>(loop_repair::RebuildForStmt(original, carries, body, results)));
+    auto loop = MutableCopy(As<ForStmt>(original->WithLoopState(carries, body, results)));
     loop->attrs_ = std::move(attributes);
     prologue.push_back(loop);
     return SeqStmts::Flatten(prologue, original->span_);
