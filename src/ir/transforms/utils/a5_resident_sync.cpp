@@ -53,6 +53,17 @@ std::optional<int64_t> ResidentCoordinates::Value(const ExprPtr& expr, int lane)
   return static_cast<int64_t>(v);
 }
 
+std::vector<int64_t> ResidentCoordinates::LoopVisits(const ForStmtPtr& loop) {
+  if (!loop->iter_args_.empty()) return {};
+  const auto domain = LiteralIndexLoop::From(loop.get(), 4);
+  std::vector<int64_t> visits;
+  if (domain) {
+    for (int64_t i = 0; i < domain->count; ++i)
+      visits.push_back(As<ConstInt>(domain->At(i, loop->span_))->value_);
+  }
+  return visits;
+}
+
 bool ResidentCoordinates::Define(const AssignStmtPtr& assign) {
   const auto a = Value(assign->value_, 0), b = Value(assign->value_, 1);
   if (!a || !b) return false;
@@ -123,16 +134,16 @@ class LocalPlan {
         statements.push_back(stmt);
         continue;
       }
-      const auto domain = LiteralIndexLoop::From(loop.get(), 4);
-      CHECK(domain && domain->count > 0 && loop->iter_args_.empty()) << "Unbounded resident update loop";
+      const auto values = ResidentCoordinates::LoopVisits(loop);
+      CHECK(!values.empty()) << "Unbounded resident update loop";
       const auto body = transform_utils::FlattenToStmts(loop->body_->stmts_);
-      CHECK(body.size() * domain->count + statements.size() <= 256) << "Resident visit budget exceeded";
+      CHECK(body.size() * values.size() + statements.size() <= 256) << "Resident visit budget exceeded";
       for (const auto& child : body)
         CHECK(unique.insert(child.get()).second && !As<ReturnStmt>(child))
             << "Invalid repeated resident statement";
-      for (int64_t j = 0; j < domain->count; ++j) {
-        const auto value = domain->At(j, loop->span_);
-        iterations.emplace(statements.size(), std::pair{loop->loop_var_, As<ConstInt>(value)->value_});
+      for (const auto visit : values) {
+        const auto value = std::make_shared<ConstInt>(visit, DataType::INDEX, loop->span_);
+        iterations.emplace(statements.size(), std::pair{loop->loop_var_, visit});
         const auto predicate = MakeEq(loop->loop_var_, value);
         for (const auto& child : body) {
           visits[child.get()].emplace_back(statements.size(), predicate);

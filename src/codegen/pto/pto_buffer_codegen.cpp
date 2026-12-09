@@ -479,13 +479,29 @@ class BufferEmissionPreflight : public ir::IRVisitor {
 
  protected:
   ir::ProgramPtr program_;
-  ir::sync::ResidentCoordinates resident_coords_;
+  std::vector<ir::sync::ResidentCoordinates> resident_coords_{1};
   std::map<const ir::Var*, ir::CallPtr> reserve_addresses_;
+
+  void VisitStmt_(const ir::ForStmtPtr& loop) override {
+    if (conversion_supported_ || function_->func_type_ != ir::FunctionType::AIV)
+      return IRVisitor::VisitStmt_(loop);
+    auto enclosing = resident_coords_;
+    const auto visits = ir::sync::ResidentCoordinates::LoopVisits(loop);
+    // LocalPlan expands one level. Outside that domain an IV must be
+    // irrelevant to the window for its coordinates to remain provable.
+    if (loop_slots_.size() == 1 && !visits.empty()) {
+      resident_coords_.assign(visits.size(), enclosing.front());
+      for (size_t i = 0; i < visits.size(); ++i) resident_coords_[i].BindVisit(loop->loop_var_, visits[i]);
+    }
+    IRVisitor::VisitStmt_(loop);
+    resident_coords_ = std::move(enclosing);
+  }
 
   void VisitStmt_(const ir::AssignStmtPtr& stmt) override {
     if (!conversion_supported_ && As<ir::ScalarType>(stmt->var_->GetType()) &&
-        function_->func_type_ == ir::FunctionType::AIV)
-      resident_coords_.Define(stmt);
+        function_->func_type_ == ir::FunctionType::AIV) {
+      for (auto& coordinates : resident_coords_) coordinates.Define(stmt);
+    }
     const auto call = As<ir::Call>(stmt->value_);
     if (ir::IsOp(call, "system.reserve_buffer") || ir::IsOp(call, "system.import_peer_buffer"))
       reserve_addresses_.emplace(stmt->var_.get(), call);
@@ -653,11 +669,15 @@ class BufferEmissionPreflight : public ir::IRVisitor {
         As<ir::BufferType>(call->args_[0]->GetType())->memory_space_ == ir::MemorySpace::Vec) {
       const auto destination = As<ir::BufferType>(call->args_[3]->GetType());
       const auto* spec = backend_->GetExtension<backend::AscendCrossCoreSpec>();
-      const bool supported = destination->memory_space_ == ir::MemorySpace::Mat
-                                 ? spec && spec->SupportsAIVNZMatInsert(destination->dtype_) &&
-                                       backend::A5NZInsertOperands(resident_coords_.AtLane(call, 0)) &&
-                                       backend::A5NZInsertOperands(resident_coords_.AtLane(call, 1))
-                                 : conversion_supported_;
+      const bool supported =
+          destination->memory_space_ == ir::MemorySpace::Mat
+              ? spec && spec->SupportsAIVNZMatInsert(destination->dtype_) &&
+                    std::all_of(resident_coords_.begin(), resident_coords_.end(),
+                                [&](const auto& coords) {
+                                  return backend::A5NZInsertOperands(coords.AtLane(call, 0)) &&
+                                         backend::A5NZInsertOperands(coords.AtLane(call, 1));
+                                })
+              : conversion_supported_;
       CHECK_SPAN(supported && function_->func_type_ == ir::FunctionType::AIV, call->span_)
           << (destination->memory_space_ == ir::MemorySpace::Mat
                   ? "Direct Buffer Vec to Mat insertion requires a qualified A5 AIV window"

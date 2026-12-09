@@ -65,9 +65,7 @@ class A5DmaPilot : public IRVisitor {
           }
         }
       }
-    } else if (!IsOp(call, buffer_ ? "buffer.alloc" : "tile.alloc") &&
-               !IsOp(call, buffer_ ? "buffer.get_block_idx" : "tile.get_block_idx") &&
-               !IsOp(call, buffer_ ? "buffer.get_block_num" : "tile.get_block_num")) {
+    } else if (!IsOp(call, buffer_ ? "buffer.alloc" : "tile.alloc")) {
       supported = false;
     }
     IRVisitor::VisitExpr_(call);

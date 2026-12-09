@@ -22,6 +22,8 @@ namespace pypto::ir::sync {
 class ResidentCoordinates {
  public:
   void BindVisit(const VarPtr& iv, int64_t visit) { values_[iv.get()] = {visit, visit}; }
+  // Finite resident loops use one coordinate environment per concrete visit.
+  static std::vector<int64_t> LoopVisits(const ForStmtPtr& loop);
   bool Define(const AssignStmtPtr& assign);
   CallPtr AtLane(const CallPtr& call, int lane) const;
 

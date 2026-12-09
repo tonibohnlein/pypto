@@ -62,49 +62,29 @@ constexpr size_t kConcreteVisitLimit = 64;
 // The branch, body sequence, comparison and its two scalar operands.
 constexpr size_t kFirstVisitGuardNodes = 5;
 
-std::optional<Step> ReadCommand(const CallPtr& call, FunctionType type) {
-  if (!call || !call->args_.empty()) return std::nullopt;
-  if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
-    const auto source = call->GetKwarg<int>("src_pipe", -1);
-    const auto dest = call->GetKwarg<int>("dst_pipe", -1);
-    const auto id = call->GetKwarg<int>("event_id", -1);
-    if (source < 0 || dest < 0 || static_cast<size_t>(source) >= kPipeCount ||
-        static_cast<size_t>(dest) >= kPipeCount || source == dest || id < 0 ||
-        call->GetKwarg<std::string>("core_type", "") != (type == FunctionType::AIC ? "aic" : "aiv"))
-      return std::nullopt;
-    return Step{IsOp(call, "system.set_flag") ? StepKind::Set : StepKind::Wait,
-                {static_cast<PipeType>(source), static_cast<PipeType>(dest)},
-                id};
-  }
-  const auto local = type == FunctionType::AIC
-                         ? std::vector<PipeType>{PipeType::MTE2, PipeType::MTE1, PipeType::M, PipeType::FIX}
-                         : std::vector<PipeType>{PipeType::MTE2, PipeType::MTE3, PipeType::V};
-  for (const auto pipe : local) {
-    if (IsOp(call, RequireLocalSyncBarrier(pipe, type))) {
-      if (call->GetKwarg<std::string>("core_type", "") != (type == FunctionType::AIC ? "aic" : "aiv"))
-        return std::nullopt;
-      return Step{StepKind::Barrier, {pipe, pipe}};
-    }
-  }
-  return std::nullopt;
-}
+struct RegionalCommands {
+  FunctionType core;
+  const backend::LocalSyncExecutionContract& execution;
+
+  std::optional<Step> Read(const CallPtr& call) const { return ReadPhysicalSyncStep(call, core, execution); }
+};
 
 CallPtr EvalCall(const StmtPtr& stmt) {
   const auto eval = As<EvalStmt>(stmt);
   return eval ? As<Call>(eval->expr_) : nullptr;
 }
 
-Units ReadHandoff(const std::vector<StmtPtr>& handoff, FunctionType type) {
+Units ReadHandoff(const std::vector<StmtPtr>& handoff, const RegionalCommands& commands) {
   Units units;
   for (size_t at = 0; at < handoff.size(); ++at) {
-    const auto command = ReadCommand(EvalCall(handoff[at]), type);
+    const auto command = commands.Read(EvalCall(handoff[at]));
     if (!command) return {};
     if (command->kind == StepKind::Barrier) {
       units.push_back({handoff[at]});
       continue;
     }
     if (command->kind != StepKind::Set || at + 1 == handoff.size()) return {};
-    const auto wait = ReadCommand(EvalCall(handoff[at + 1]), type);
+    const auto wait = commands.Read(EvalCall(handoff[at + 1]));
     if (!wait || wait->kind != StepKind::Wait || wait->direction != command->direction ||
         wait->id != command->id)
       return {};
@@ -153,6 +133,7 @@ class RegionalProgram {
                   const RecurringVisitPredicates* recurrence = nullptr)
       : core_(core),
         target_(target),
+        execution_(backend::RequireLocalSyncExecutionContract(target)),
         bits_(bits),
         loops_(loops),
         visit_candidates_(visit_candidates),
@@ -205,6 +186,7 @@ class RegionalProgram {
  private:
   FunctionType core_;
   const std::string& target_;
+  const backend::LocalSyncExecutionContract& execution_;
   const CandidateBits& bits_;
   const std::map<const ForStmt*, HandoffLoop>& loops_;
   const std::map<const ForStmt*, uint32_t>& visit_candidates_;
@@ -722,7 +704,7 @@ class RegionalProgram {
       if (!std::all_of(call->args_.begin(), call->args_.end(),
                        [&](const ExprPtr& arg) { return PlainExpression(arg); }))
         return false;
-      auto qualified = ReadCommand(call, core_);
+      auto qualified = ReadPhysicalSyncStep(call, core_, execution_);
       if (!qualified && !backend::QualifyBufferSyncNonPayload(call, target_)) {
         const auto payload = backend::QualifyBufferSyncOperation(call, core_, target_);
         const auto& impl = payload.Implementation();
@@ -1317,7 +1299,7 @@ bool IsRecurrenceCoordinate(const ExprPtr& expression, size_t& remaining, size_t
 
 // Look only inside the contiguous command gap at this payload. Pure scalar
 // bindings may feed its guards. Payloads and control with results end the gap.
-bool IsRecurrenceCommandTree(const StmtPtr& statement, FunctionType core, size_t& remaining,
+bool IsRecurrenceCommandTree(const StmtPtr& statement, const RegionalCommands& commands, size_t& remaining,
                              size_t depth = 0) {
   if (!remaining || depth == kReplayDepthLimit) {
     return false;
@@ -1325,23 +1307,23 @@ bool IsRecurrenceCommandTree(const StmtPtr& statement, FunctionType core, size_t
   --remaining;
   if (const auto sequence = As<SeqStmts>(statement)) {
     return std::all_of(sequence->stmts_.begin(), sequence->stmts_.end(), [&](const auto& child) {
-      return IsRecurrenceCommandTree(child, core, remaining, depth + 1);
+      return IsRecurrenceCommandTree(child, commands, remaining, depth + 1);
     });
   }
   if (const auto branch = As<IfStmt>(statement)) {
     return branch->return_vars_.empty() &&
-           IsRecurrenceCommandTree(branch->then_body_->stmts_, core, remaining, depth + 1) &&
+           IsRecurrenceCommandTree(branch->then_body_->stmts_, commands, remaining, depth + 1) &&
            (!branch->HasElse() ||
-            IsRecurrenceCommandTree(branch->else_body_->stmts_, core, remaining, depth + 1));
+            IsRecurrenceCommandTree(branch->else_body_->stmts_, commands, remaining, depth + 1));
   }
   if (const auto assignment = As<AssignStmt>(statement)) {
     return IsCoordinateScalar(assignment->var_) &&
            IsRecurrenceCoordinate(assignment->value_, remaining, depth + 1);
   }
-  return ReadCommand(EvalCall(statement), core).has_value();
+  return commands.Read(EvalCall(statement)).has_value();
 }
 
-std::vector<StmtPtr> RecurrenceCommandGap(const RecurrenceFlag& flag, FunctionType core) {
+std::vector<StmtPtr> RecurrenceCommandGap(const RecurrenceFlag& flag, const RegionalCommands& commands) {
   constexpr size_t kGapNodeLimit = 128;
   size_t work = kGapNodeLimit;
   const auto& statements = flag.anchor.scope->stmts_;
@@ -1352,11 +1334,11 @@ std::vector<StmtPtr> RecurrenceCommandGap(const RecurrenceFlag& flag, FunctionTy
   auto begin = anchor, end = anchor;
   if (flag.command.kind == StepKind::Set) {
     begin = ++end;
-    while (end != statements.end() && IsRecurrenceCommandTree(*end, core, work)) {
+    while (end != statements.end() && IsRecurrenceCommandTree(*end, commands, work)) {
       ++end;
     }
   } else {
-    while (begin != statements.begin() && IsRecurrenceCommandTree(*std::prev(begin), core, work)) {
+    while (begin != statements.begin() && IsRecurrenceCommandTree(*std::prev(begin), commands, work)) {
       --begin;
     }
   }
@@ -1423,7 +1405,7 @@ class RecurrenceGuardEvaluator {
 // Return the unique old guard which can be opened to reach the flag at this
 // exact point. The gap comparison still decides whether changing it is legal.
 IfStmtPtr RecurrenceClippedGuard(const std::vector<StmtPtr>& gap, const RecurrenceFlag& flag,
-                                 FunctionType core, size_t& work) {
+                                 const RegionalCommands& commands, size_t& work) {
   RecurrenceGuardEvaluator evaluator(flag.parent_active, work);
   for (const auto& [iv, loop, ordinal] : flag.anchor.coordinates) {
     evaluator.coordinates.emplace(iv.get(), loop.At(ordinal, iv->span_));
@@ -1448,7 +1430,7 @@ IfStmtPtr RecurrenceClippedGuard(const std::vector<StmtPtr>& gap, const Recurren
       }
     } else if (const auto assignment = As<AssignStmt>(statement)) {
       return valid && evaluator.Bind(assignment).has_value();
-    } else if (ReadCommand(EvalCall(statement), core) == flag.command) {
+    } else if (commands.Read(EvalCall(statement)) == flag.command) {
       ++matches;
       if (valid) {
         found = std::move(disabled);
@@ -1488,11 +1470,12 @@ struct RecurrenceGapTape {
   std::vector<std::pair<const AssignStmt*, int64_t>> scalar_bindings;
 };
 
-bool ReadRecurrenceGap(const StmtPtr& statement, FunctionType core, RecurrenceGuardEvaluator& evaluator,
-                       RecurrenceGapTape& tape) {
+bool ReadRecurrenceGap(const StmtPtr& statement, const RegionalCommands& commands,
+                       RecurrenceGuardEvaluator& evaluator, RecurrenceGapTape& tape) {
   if (const auto sequence = As<SeqStmts>(statement)) {
-    return std::all_of(sequence->stmts_.begin(), sequence->stmts_.end(),
-                       [&](const auto& child) { return ReadRecurrenceGap(child, core, evaluator, tape); });
+    return std::all_of(sequence->stmts_.begin(), sequence->stmts_.end(), [&](const auto& child) {
+      return ReadRecurrenceGap(child, commands, evaluator, tape);
+    });
   }
   if (const auto branch = As<IfStmt>(statement)) {
     const auto known = evaluator.Predicate(branch->condition_);
@@ -1501,7 +1484,7 @@ bool ReadRecurrenceGap(const StmtPtr& statement, FunctionType core, RecurrenceGu
     }
     const auto checkpoint = evaluator.Checkpoint();
     const auto& selected = known->value_ ? branch->then_body_ : branch->else_body_;
-    const bool verified = ReadRecurrenceGap(selected->stmts_, core, evaluator, tape);
+    const bool verified = ReadRecurrenceGap(selected->stmts_, commands, evaluator, tape);
     evaluator.Restore(checkpoint);
     return verified;
   }
@@ -1513,7 +1496,7 @@ bool ReadRecurrenceGap(const StmtPtr& statement, FunctionType core, RecurrenceGu
     tape.scalar_bindings.emplace_back(assignment.get(), *value);
     return true;
   }
-  const auto command = ReadCommand(EvalCall(statement), core);
+  const auto command = commands.Read(EvalCall(statement));
   if (!command) {
     return false;
   }
@@ -1522,7 +1505,8 @@ bool ReadRecurrenceGap(const StmtPtr& statement, FunctionType core, RecurrenceGu
 }
 
 bool VerifyRecurrenceGap(const std::vector<StmtPtr>& before, const std::vector<StmtPtr>& after,
-                         const std::vector<const RecurrenceFlag*>& flags, FunctionType core, size_t& work) {
+                         const std::vector<const RecurrenceFlag*>& flags, const RegionalCommands& commands,
+                         size_t& work) {
   const auto& first_flag = *flags.front();
   const auto& coordinates = first_flag.anchor.coordinates;
   constexpr size_t kMaxCoordinateTuples = 128;
@@ -1556,7 +1540,7 @@ bool VerifyRecurrenceGap(const std::vector<StmtPtr>& before, const std::vector<S
     const auto read = [&](const auto& gap, auto& tape) {
       const auto checkpoint = evaluator.Checkpoint();
       const bool verified = std::all_of(gap.begin(), gap.end(), [&](const auto& statement) {
-        return ReadRecurrenceGap(statement, core, evaluator, tape);
+        return ReadRecurrenceGap(statement, commands, evaluator, tape);
       });
       evaluator.Restore(checkpoint);
       return verified;
@@ -1588,11 +1572,11 @@ bool VerifyRecurrenceGap(const std::vector<StmtPtr>& before, const std::vector<S
 
 std::vector<StmtPtr> CoalesceRecurrenceGap(const std::vector<StmtPtr>& gap,
                                            const std::vector<const RecurrenceFlag*>& flags,
-                                           FunctionType core) {
+                                           const RegionalCommands& commands) {
   size_t work = kReplayWorkLimit;
   std::map<const IfStmt*, const RecurrenceFlag*> clipped;
   for (const auto* flag : flags) {
-    const auto guard = RecurrenceClippedGuard(gap, *flag, core, work);
+    const auto guard = RecurrenceClippedGuard(gap, *flag, commands, work);
     if (!guard || !clipped.emplace(guard.get(), flag).second) {
       return {};
     }
@@ -1609,7 +1593,7 @@ std::vector<StmtPtr> CoalesceRecurrenceGap(const std::vector<StmtPtr>& gap,
     for (const auto& statement : gap) {
       candidate.push_back(extend.VisitStmt(statement));
     }
-    if (VerifyRecurrenceGap(gap, candidate, flags, core, work)) {
+    if (VerifyRecurrenceGap(gap, candidate, flags, commands, work)) {
       return candidate;
     }
   }
@@ -1622,8 +1606,8 @@ struct RecurrenceEncoding {
   size_t set_sites = 0, wait_sites = 0;
 };
 
-RecurrenceEncoding EncodeRecurrenceFlags(const std::vector<RecurrenceFlag>& flags, FunctionType core,
-                                         bool coalesce) {
+RecurrenceEncoding EncodeRecurrenceFlags(const std::vector<RecurrenceFlag>& flags,
+                                         const RegionalCommands& commands, bool coalesce) {
   using Group = std::pair<StmtPtr, StepKind>;
   std::map<Group, std::vector<const RecurrenceFlag*>> groups;
   for (const auto& flag : flags) {
@@ -1633,7 +1617,7 @@ RecurrenceEncoding EncodeRecurrenceFlags(const std::vector<RecurrenceFlag>& flag
   std::map<const Stmt*, size_t> owners;
   if (coalesce) {
     for (const auto& [group, grouped_flags] : groups) {
-      auto gap = RecurrenceCommandGap(*grouped_flags.front(), core);
+      auto gap = RecurrenceCommandGap(*grouped_flags.front(), commands);
       for (const auto& command : gap) {
         ++owners[command.get()];
       }
@@ -1649,7 +1633,7 @@ RecurrenceEncoding EncodeRecurrenceFlags(const std::vector<RecurrenceFlag>& flag
       const auto& gap = found->second;
       if (std::all_of(gap.begin(), gap.end(),
                       [&](const auto& command) { return owners.at(command.get()) == 1; })) {
-        const auto candidate = CoalesceRecurrenceGap(gap, grouped_flags, core);
+        const auto candidate = CoalesceRecurrenceGap(gap, grouped_flags, commands);
         if (!candidate.empty()) {
           for (size_t i = 0; i < gap.size(); ++i) {
             if (gap[i] != candidate[i]) {
@@ -1751,11 +1735,11 @@ class RewriteRecurrenceCommands : public SyncStatementMutator {
 
 std::optional<std::array<StmtPtr, 2>> RecurrenceIncumbent(const HandoffEntry& entry, const ForStmtPtr& parent,
                                                           const ForStmtPtr& child, SyncDirection direction,
-                                                          FunctionType core) {
+                                                          const RegionalCommands& commands) {
   const auto& body = parent->body_->stmts_->stmts_;
   std::optional<std::array<StmtPtr, 2>> result;
-  for (const auto& unit : ReadHandoff(entry.commands, core)) {
-    if (unit.size() != 2 || ReadCommand(EvalCall(unit.front()), core)->direction != direction) {
+  for (const auto& unit : ReadHandoff(entry.commands, commands)) {
+    if (unit.size() != 2 || commands.Read(EvalCall(unit.front()))->direction != direction) {
       continue;
     }
     const auto found = std::find(body.begin(), body.end(), unit.front());
@@ -1831,8 +1815,9 @@ bool ExtendRetainedRecurringHandoff(PhysicalSyncRealization& result, const std::
   }
   const auto direction = banks.front().direction;
   const auto core = result.function->func_type_;
+  const RegionalCommands commands{core, backend::RequireLocalSyncExecutionContract(target)};
   refusal = "No unique physical entry pair for the selected direction";
-  const auto incumbent = RecurrenceIncumbent(entry, parent, child, direction, core);
+  const auto incumbent = RecurrenceIncumbent(entry, parent, child, direction, commands);
   if (!incumbent) {
     return false;
   }
@@ -1881,7 +1866,7 @@ bool ExtendRetainedRecurringHandoff(PhysicalSyncRealization& result, const std::
     // Scalar-pipe flags can themselves bracket scalar issue. Keep the exact
     // insertion cut for those directions.
     const bool can_coalesce = coalesce && direction.first != PipeType::S && direction.second != PipeType::S;
-    auto encoding = EncodeRecurrenceFlags(flags, core, can_coalesce);
+    auto encoding = EncodeRecurrenceFlags(flags, commands, can_coalesce);
     encoding.replacements.emplace((*incumbent)[0].get(), entry_guard);
     encoding.replacements.emplace((*incumbent)[1].get(), SeqStmts::Flatten({}, span));
     encoding.added.push_back(entry_guard);
@@ -1966,6 +1951,7 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
   if (!body) return;
   const auto core = result.function->func_type_;
   const auto& execution = backend::RequireLocalSyncExecutionContract(target);
+  const RegionalCommands commands{core, execution};
   if (!execution.set_completes_source_prefix || !execution.wait_consumes_before_advance) return;
   const auto serial = execution.scalar_prefix_serialized;
 
@@ -1979,7 +1965,7 @@ void ReduceRegionalSyncHandoffs(PhysicalSyncRealization& result, const std::stri
     if (!available) break;
     // Oversized entries stay in the replay as ordinary physical commands.
     if (handoff.commands.size() > 2 * available) continue;
-    auto units = ReadHandoff(handoff.commands, core);
+    auto units = ReadHandoff(handoff.commands, commands);
     if (units.size() > available) continue;
     for (auto& unit : units) candidates.push_back({std::move(unit), handoff.repeated_parent.get()});
   }
@@ -2158,18 +2144,19 @@ void ReduceClosedPrefixAcks(PhysicalSyncRealization& result, const std::string& 
   const auto body = As<SeqStmts>(result.function->body_);
   if (!body) return;
   const auto core = result.function->func_type_;
+  const RegionalCommands commands{core, backend::RequireLocalSyncExecutionContract(target)};
   std::vector<ClosedPrefixSitePair> sites;
   std::vector<std::optional<Step>> publications;
   const auto count = std::min(acks.size(), kReplayCandidateLimit);
   for (size_t i = 0; i < count; ++i) {
     const auto& pair = acks[i];
     sites.push_back({ClosedPrefixCommandSite{pair[0].get(), 0}, ClosedPrefixCommandSite{pair[1].get(), 0}});
-    publications.push_back(ReadCommand(EvalCall(pair[0]), core));
+    publications.push_back(commands.Read(EvalCall(pair[0])));
   }
   std::vector<ForwardPair> forward_pairs;
   for (const auto& pair : alternatives.forward_pairs) {
-    const auto set = ReadCommand(EvalCall(pair[0]), core);
-    const auto wait = ReadCommand(EvalCall(pair[1]), core);
+    const auto set = commands.Read(EvalCall(pair[0]));
+    const auto wait = commands.Read(EvalCall(pair[1]));
     if (!set || !wait || set->kind != StepKind::Set || wait->kind != StepKind::Wait ||
         set->direction != wait->direction || set->id != wait->id) {
       forward_pairs.clear();

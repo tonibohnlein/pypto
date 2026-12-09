@@ -164,7 +164,8 @@ TypePtr DeduceBufferInsert(const std::vector<ExprPtr>& args,
     if (destination && destination->memory_space_ == MemorySpace::Mat) {
       const auto row = As<ConstInt>(args[1]);
       const auto col = As<ConstInt>(args[2]);
-      CHECK(As<ScalarType>(args[1]->GetType()) && col &&
+      const auto row_type = args[1] ? As<ScalarType>(args[1]->GetType()) : nullptr;
+      CHECK(row_type && (row_type->dtype_.IsInt() || row_type->dtype_ == DataType::INDEX) && col &&
             backend::DescribeA5NZInsert(vec_source, destination, row ? row->value_ : 0, col->value_))
           << "Vec to Mat insert requires an in-bounds native NZ panel window";
       return GetVoidType();

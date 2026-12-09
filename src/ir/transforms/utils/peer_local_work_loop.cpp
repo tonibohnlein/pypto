@@ -87,9 +87,10 @@ void Remember(PrefixEnds& ends, const Effect& effect) {
 }
 
 void AppendSeam(std::vector<StmtPtr>& stmts, const std::vector<SyncDirection>& commands,
-                const PeerWorkSeamIds& ids, FunctionType core, const Span& span) {
+                const PeerWorkSeamIds& ids, FunctionType core, const Span& span,
+                const backend::LocalSyncExecutionContract& execution) {
   const auto append = [&](replay::StepKind kind, SyncDirection direction, int id) {
-    const auto command = PhysicalSyncFlagCall({kind, direction, id}, core, span);
+    const auto command = PhysicalSyncCommandCall({kind, direction, id}, core, span, execution);
     stmts.push_back(std::make_shared<EvalStmt>(command, span));
   };
   for (const auto& direction : commands) {
@@ -106,8 +107,8 @@ void AppendSeam(std::vector<StmtPtr>& stmts, const std::vector<SyncDirection>& c
 class WorkLoopSeams : public SyncStatementMutator {
  public:
   WorkLoopSeams(const std::vector<PeerWorkPlacement>& placements, const PeerWorkSeamIds& ids,
-                FunctionType type)
-      : ids_(ids), type_(type) {
+                FunctionType type, const backend::LocalSyncExecutionContract& execution)
+      : ids_(ids), type_(type), execution_(execution) {
     for (const auto& placement : placements) {
       INTERNAL_CHECK(placements_.emplace(placement.loop->original->loop_var_.get(), &placement).second)
           << "Duplicate original runtime work-loop cut";
@@ -124,11 +125,12 @@ class WorkLoopSeams : public SyncStatementMutator {
   std::unordered_map<const Var*, const PeerWorkPlacement*> placements_;
   const PeerWorkSeamIds& ids_;
   const FunctionType type_;
+  const backend::LocalSyncExecutionContract& execution_;
 
   ControlFlowBodyPtr CompleteItem(const ControlFlowBodyPtr& original, const std::vector<SyncDirection>& exit,
                                   const Span& span) const {
     auto body = original->stmts_->stmts_;
-    AppendSeam(body, exit, ids_, type_, span);
+    AppendSeam(body, exit, ids_, type_, span, execution_);
     return original->WithStmts(std::move(body));
   }
 
@@ -146,7 +148,7 @@ class WorkLoopSeams : public SyncStatementMutator {
       updated = std::move(with_exit);
     }
     std::vector<StmtPtr> stmts;
-    AppendSeam(stmts, placement.entry, ids_, type_, loop->span_);
+    AppendSeam(stmts, placement.entry, ids_, type_, loop->span_, execution_);
     stmts.push_back(std::move(updated));
     return SeqStmts::Flatten(std::move(stmts), loop->span_);
   }
@@ -216,9 +218,10 @@ std::vector<SyncDirection> ClosePeerWorkPairs(const PeerWorkPairs& pairs) {
 }
 
 FunctionPtr AddPeerWorkSeams(const FunctionPtr& function, const std::vector<PeerWorkPlacement>& placements,
-                             const PeerWorkSeamIds& ids) {
+                             const PeerWorkSeamIds& ids,
+                             const backend::LocalSyncExecutionContract& execution) {
   auto result = MutableCopy(function);
-  result->body_ = WorkLoopSeams(placements, ids, function->func_type_).Run(function->body_);
+  result->body_ = WorkLoopSeams(placements, ids, function->func_type_, execution).Run(function->body_);
   return result;
 }
 

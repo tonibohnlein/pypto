@@ -90,7 +90,7 @@ The 32×32 DSL copy uses the existing exact geometry analysis. In its native ent
 
 The 40-layer A2/A3 Qwen host check matched the accepted baseline in leaf ownership and emitted C++ for all 66 leaves under both GM policies. Numerical execution on A5 is pending. Run `pytest -q tests/st/runtime/test_auto_sync_strategy.py::test_pypto_owned_dma_copy_on_a5 --platform=a5` on the target to check four tagged dispatches against a bitwise copy. [Device test](../../../../tests/st/runtime/test_auto_sync_strategy.py)
 
-Four A2/A3 Vec tests still expect delegation for a valid-shape update, a rotating view, a noncontiguous reshape and a pitched GM argument. All four failed with the same ownership assertions on a separate build of the pre-Gate-5 commit `c25a28f4b`. Whether each accepted route proves the required dependences remains a separate review item. [Vec controls](../../../../tests/ut/ir/transforms/test_vec_sync_analysis.py)
+The A2/A3 valid-shape update, unused rotating subview, unused noncontiguous reshape and pitched GM argument fixtures all use `exact_finite_vec` after the compact importer declines. With disjoint external GM, physical-command replay covers both loads feeding the add, the in-place vector update and the final store in each fixture. The pitched GM parameter retains its original strides. The unused descriptors do not exercise a payload access through those views. [Vec controls](../../../../tests/ut/ir/transforms/test_vec_sync_analysis.py)
 
 ## Gate 6 — Qualify the A5 shared-L1 Mat path
 

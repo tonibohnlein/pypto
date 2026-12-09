@@ -55,7 +55,8 @@ void SelectPeerWorkSeams(const CompactSyncInput& input, const PeerLocalRegion& r
 // local sync guards are constant at every original coordinate for each copy.
 FunctionPtr SpecializePeerWorkGuards(const FunctionPtr& owner, const std::set<const Var*>& work_ivs);
 FunctionPtr AddPeerWorkSeams(const FunctionPtr& function, const std::vector<PeerWorkPlacement>& placements,
-                             const PeerWorkSeamIds& ids);
+                             const PeerWorkSeamIds& ids,
+                             const backend::LocalSyncExecutionContract& execution);
 
 }  // namespace pypto::ir::sync
 

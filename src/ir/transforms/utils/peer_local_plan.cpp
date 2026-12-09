@@ -247,8 +247,8 @@ FunctionPtr PlanLane(const PeerLocalLane& lane, const backend::LocalSyncExecutio
     }
   }
   EmitAssignedSync(input, realized, policy);
-  const auto result =
-      placements.empty() ? realized.function : AddPeerWorkSeams(realized.function, placements, ids);
+  const auto result = placements.empty() ? realized.function
+                                         : AddPeerWorkSeams(realized.function, placements, ids, execution);
   CHECK(VerifySyncPlacementResources(input.owner, result,
                                      {input.hardware_target, input.owner->func_type_, lane.reservations}))
       << "Peer lane uses a local event reserved by its native implementation";

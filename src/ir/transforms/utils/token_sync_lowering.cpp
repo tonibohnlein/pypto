@@ -940,8 +940,12 @@ class ExpandCommandSelectors : public IRMutator {
 class ScalarSyncCaseFusion {
  public:
   ScalarSyncCaseFusion(ExprPtr active, const FunctionPtr& positive, const FunctionPtr& zero,
-                       const SyncSchedulePolicy& policy)
-      : active_(std::move(active)), positive_(positive), zero_(zero), policy_(policy) {}
+                       const SyncSchedulePolicy& policy, const backend::LocalSyncExecutionContract& execution)
+      : active_(std::move(active)),
+        positive_(positive),
+        zero_(zero),
+        policy_(policy),
+        execution_(execution) {}
   StmtPtr Merge(const StmtPtr& active, const StmtPtr& skipped) {
     const auto left = Statements(active), right = Statements(skipped);
     size_t a = 0, b = 0;
@@ -996,6 +1000,7 @@ class ScalarSyncCaseFusion {
   ExprPtr active_;
   ExpandCommandSelectors positive_, zero_;
   const SyncSchedulePolicy& policy_;
+  const backend::LocalSyncExecutionContract& execution_;
   size_t loop_depth_ = 0;
   size_t duplicated_payloads_ = 0, duplicated_control_ = 0;
   std::unordered_map<const Stmt*, bool> command_only_;
@@ -1011,16 +1016,7 @@ class ScalarSyncCaseFusion {
     }
     const auto small = [&]() {
       if (const auto eval = As<EvalStmt>(statement)) {
-        const auto call = As<Call>(eval->expr_);
-        if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
-          return true;
-        }
-        for (const auto pipe : {PipeType::MTE2, PipeType::MTE1, PipeType::M, PipeType::FIX}) {
-          if (IsOp(call, RequireLocalSyncBarrier(pipe, FunctionType::AIC))) {
-            return true;
-          }
-        }
-        return false;
+        return ReadPhysicalSyncStep(eval->expr_, FunctionType::AIC, execution_).has_value();
       }
       if (const auto sequence = As<SeqStmts>(statement)) {
         return std::all_of(sequence->stmts_.begin(), sequence->stmts_.end(),
@@ -1314,7 +1310,8 @@ LoweredLogicalSync LowerLogicalSync(const FunctionPtr& function, const std::stri
       auto waits = positive.wait_sites + skipped.wait_sites;
       if (!dry_run_only) {
         auto shared = MutableCopy(positive.function);
-        shared->body_ = ScalarSyncCaseFusion(branch->condition_, positive_source, skipped_source, arm_policy)
+        shared->body_ = ScalarSyncCaseFusion(branch->condition_, positive_source, skipped_source, arm_policy,
+                                             backend::RequireLocalSyncExecutionContract(target))
                             .Merge(positive.function->body_, skipped.function->body_);
         auto& receipt = positive.physical_cases.front();
         physical = FoldEquivalentSyncBranches(shared, target, &receipt, /*final_encoding=*/true);

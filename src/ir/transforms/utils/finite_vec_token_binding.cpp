@@ -37,7 +37,6 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
-#include "src/ir/transforms/utils/closed_prefix_sync.h"
 #include "src/ir/transforms/utils/exact_finite_vec_sync.h"
 #include "src/ir/transforms/utils/finite_vec_activation_guard.h"
 #include "src/ir/transforms/utils/finite_vec_active_rows.h"
@@ -515,28 +514,6 @@ class Control final : public IRVisitor {
   }
 };
 
-std::optional<Command> ReadCommand(const CallPtr& call) {
-  const bool set = IsOp(call, "system.set_flag");
-  if (set || IsOp(call, "system.wait_flag")) {
-    CHECK(call->args_.empty() && call->attrs_.empty() && call->kwargs_.size() == 4 &&
-          call->GetKwarg<std::string>("core_type", "") == "aiv")
-        << "Finite placement changed a literal Vec flag";
-    return Command{set ? CommandKind::Set : CommandKind::Wait,
-                   {static_cast<PipeType>(call->GetKwarg<int>("src_pipe")),
-                    static_cast<PipeType>(call->GetKwarg<int>("dst_pipe"))},
-                   call->GetKwarg<int>("event_id")};
-  }
-  for (const auto pipe : {PipeType::V, PipeType::MTE2, PipeType::MTE3}) {
-    if (IsOp(call, RequireLocalSyncBarrier(pipe, FunctionType::AIV))) {
-      CHECK(call->args_.empty() && call->attrs_.empty() && call->kwargs_.size() == 1 &&
-            call->GetKwarg<std::string>("core_type", "") == "aiv")
-          << "Finite placement changed a literal Vec barrier";
-      return Command{CommandKind::Barrier, {pipe, pipe}, 0};
-    }
-  }
-  return std::nullopt;
-}
-
 using Ranks = std::array<size_t, kPipeCount>;
 
 // A positive literal scan can issue its first-only synchronization
@@ -545,7 +522,8 @@ using Ranks = std::array<size_t, kPipeCount>;
 // comparison after emission, including the allocator's ID lifetime proof.
 class HoistScanEntryCommands final : public SyncStatementMutator {
  public:
-  explicit HoistScanEntryCommands(const std::string& target) : target_(target) {}
+  explicit HoistScanEntryCommands(const std::string& target)
+      : target_(target), execution_(backend::RequireLocalSyncExecutionContract(target)) {}
 
  protected:
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override {
@@ -576,6 +554,7 @@ class HoistScanEntryCommands final : public SyncStatementMutator {
 
  private:
   const std::string& target_;
+  const backend::LocalSyncExecutionContract& execution_;
 
   bool ReadySetup(const StmtPtr& statement) const {
     if (const auto assign = As<AssignStmt>(statement)) {
@@ -587,12 +566,13 @@ class HoistScanEntryCommands final : public SyncStatementMutator {
     return call && backend::QualifyBufferSyncNonPayload(call, target_);
   }
 
-  static bool CommandsOnly(const StmtPtr& statement) {
+  bool CommandsOnly(const StmtPtr& statement) const {
     if (const auto seq = As<SeqStmts>(statement)) {
-      return !seq->stmts_.empty() && std::all_of(seq->stmts_.begin(), seq->stmts_.end(), CommandsOnly);
+      return !seq->stmts_.empty() && std::all_of(seq->stmts_.begin(), seq->stmts_.end(),
+                                                 [&](const auto& child) { return CommandsOnly(child); });
     }
     const auto eval = As<EvalStmt>(statement);
-    return eval && As<Call>(eval->expr_) && ReadCommand(As<Call>(eval->expr_)).has_value();
+    return eval && ReadPhysicalSyncStep(eval->expr_, FunctionType::AIV, execution_).has_value();
   }
 
   static bool FirstVisit(const IfStmtPtr& branch, const ForStmtPtr& loop, const LiteralIndexLoop& frame) {
@@ -691,6 +671,7 @@ class Trace {
         size_t& work, bool replay, bool sparse = false, const PayloadOrigins* origins = nullptr)
       : control_(control),
         target_(target),
+        execution_(backend::RequireLocalSyncExecutionContract(target)),
         activation_(activation),
         work_(work),
         replay_(replay),
@@ -734,6 +715,7 @@ class Trace {
  private:
   const Control& control_;
   std::string target_;
+  const backend::LocalSyncExecutionContract& execution_;
   Activation activation_;
   size_t& work_;
   bool replay_;
@@ -839,7 +821,7 @@ class Trace {
 
   void NativePayload(const CallPtr& call, const Span& span) {
     if (replay_) {
-      if (const auto command = ReadCommand(call)) {
+      if (const auto command = ReadPhysicalSyncStep(call, FunctionType::AIV, execution_)) {
         events.emplace_back(nullptr, *command);
       } else {
         const auto found = origins_ ? origins_->find(call.get()) : PayloadOrigins::const_iterator{};

@@ -23,8 +23,9 @@ from pypto.runtime import RunConfig
 
 from .sync_matmul_cases import staged_fixture
 from .sync_matmul_oracle import validate
-from .sync_physical_oracle import run_physical
+from .sync_physical_oracle import PhysicalExecution, run_physical
 from .test_autosync_switch import apply_hybrid
+from .test_finite_sync_analysis import closure
 from .test_physical_sync_realization import check
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
@@ -375,8 +376,46 @@ def test_vec_downstream_manual_flags_and_cpp(view, tmp_path):
     assert body.count("wait_flag(") == result["wait_sites"]
 
 
+def assert_vec_fixture_hazards(original, emitted):
+    # Both loads feed add, add feeds abs in-place, and abs feeds the final store.
+    # The added subview/reshape descriptors are unused. A valid-shape update
+    # restores the existing full root shape and issues no asynchronous payload.
+    ops = {
+        "buffer.load": ir.PipeType.MTE2,
+        "buffer.add": ir.PipeType.V,
+        "buffer.abs": ir.PipeType.V,
+        "buffer.store": ir.PipeType.MTE3,
+    }
+    payloads = [
+        (s.expr, {}, ops[s.expr.op.name], (), ())
+        for s in original.body.stmts
+        if isinstance(s, ir.EvalStmt) and s.expr.op.name in ops
+    ]
+    assert [call.op.name for call, *_ in payloads] == [
+        "buffer.load",
+        "buffer.load",
+        "buffer.add",
+        "buffer.abs",
+        "buffer.store",
+    ]
+
+    class Replay(PhysicalExecution):
+        def execute(self, stmt, env):
+            if isinstance(stmt, ir.EvalStmt) and stmt.expr.op.name == "buffer.set_validshape":
+                return None
+            return super().execute(stmt, env)
+
+    vertices = {(i, completed) for i in range(len(payloads)) for completed in (False, True)}
+    state = Replay(payloads, vertices, range(8))
+    state.execute(emitted.body, {})
+    assert state.payload_count == 5 and not state.live
+    order = closure(state.vertices, state.edges)
+    assert all(((a, True), (b, False)) in order for a, b in [(0, 2), (1, 2), (2, 3), (3, 4)])
+    assert all(edge in order for edge in state.reuses)
+
+
 @pytest.mark.parametrize("kind", ["valid_update", "rotating_view", "noncontiguous_reshape"])
-def test_unavailable_metadata_and_coordinate_contracts_delegate(kind):
+def test_compact_refusal_preserves_vec_payload_dependencies(kind):
     original = vec_fixture(view="nested")
     span = original.span
     assert isinstance(original.body, ir.SeqStmts)
@@ -430,9 +469,8 @@ def test_unavailable_metadata_and_coordinate_contracts_delegate(kind):
     with pytest.raises(ValueError, match=expected):
         testing.analyze_placed_sync(function, True)
     result = apply_hybrid([function])[function.name]
-    assert not dict(result.attrs)[PYPTO_AUTOSYNC_ATTR]
-    assert expected in dict(result.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
-    ir.assert_structural_equal(function.body, result.body)
+    assert result.attrs[PYPTO_AUTOSYNC_ATTR]
+    assert_vec_fixture_hazards(function, result)
 
 
 def test_gm_pitch_is_not_silently_treated_as_packed():
@@ -450,8 +488,9 @@ def test_gm_pitch_is_not_silently_treated_as_packed():
     with pytest.raises(ValueError, match="unviewed ND tensor arguments"):
         testing.analyze_placed_sync(original, True)
     emitted = apply_hybrid([original])[original.name]
-    assert "unviewed ND tensor arguments" in dict(emitted.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
-    ir.assert_structural_equal(original.body, emitted.body)
+    assert emitted.attrs[PYPTO_AUTOSYNC_ATTR]
+    ir.assert_structural_equal(emitted.params[0].type, parameter.type)
+    assert_vec_fixture_hazards(original, emitted)
 
 
 @pytest.mark.parametrize("vector", [False, True])

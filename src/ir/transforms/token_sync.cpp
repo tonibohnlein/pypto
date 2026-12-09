@@ -304,8 +304,13 @@ void CheckWholeModuleScope(const ProgramPtr& program) {
 // The driver validates this claim against every body and helper in the
 // generated PTO unit before suppressing downstream insertion.
 FunctionPtr MarkCompleteSyncUnit(const FunctionPtr& function) {
+  if (function->GetAttr<bool>(kAttrAutosyncWholeModule, false)) return function;
   auto marked = std::make_shared<Function>(*function);
-  marked->attrs_.emplace_back(kAttrAutosyncWholeModule, true);
+  auto& attrs = marked->attrs_;
+  attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                             [](const auto& attr) { return attr.first == kAttrAutosyncWholeModule; }),
+              attrs.end());
+  attrs.emplace_back(kAttrAutosyncWholeModule, true);
   return marked;
 }
 ProgramPtr PublishWholeModuleOutcome(const ProgramPtr& program) {
