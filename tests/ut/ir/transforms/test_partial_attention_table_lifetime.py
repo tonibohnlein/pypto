@@ -163,7 +163,7 @@ def _realize_table_program(case: str, visits: str) -> tuple[ir.Program, ir.Progr
 @pytest.mark.parametrize(
     ("case", "visits", "refusal"),
     [
-        ("parallel-array", "trips", "unsupported parallel task-ID array update"),
+        ("parallel-array", "trips", None),
         ("early-publication", "trips", "GM publication before cached reader pickup"),
         ("no-reuse", "trips", "cached reader completion before overwrite"),
         ("forget-on-skip", "3", "cached reader completion before overwrite"),

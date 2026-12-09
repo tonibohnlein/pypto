@@ -1448,8 +1448,93 @@ def test_task_array_carries_prove_indexed_cross_visit_edges(loop, carry):
     """)
     assert attrs[PYPTO_AUTOSYNC_ATTR] is (loop == "range"), attrs
     if loop == "parallel":
-        reason = "collection" if carry else "array update"
-        assert f"unsupported parallel task-ID {reason}" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        if carry:
+            assert "unsupported parallel task-ID collection" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        else:
+            assert "no authored dependency from the earlier task occurrence" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("all-slots", True),
+        ("whole-array", True),
+        ("missing-slot", False),
+        ("skipped-write", False),
+        ("slot-collision", False),
+        ("scalar-carry", False),
+        ("nested-parallel", False),
+        ("pre-loop-reader", True),
+    ],
+)
+def test_parallel_task_array_collection_proves_overlapping_writer_order(mode, expected):
+    if mode == "pre-loop-reader":
+        body = """
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            result, reader_id = pl.submit(self.reader, a, b, table, out)
+            for i in pl.parallel(2):
+                relay = pl.system.task_dummy(deps=[reader_id])
+                pl.array.update_element(slots, i, relay)
+            written, writer_id = pl.submit(self.writer, a, table, deps=[slots[0], slots[1]])
+        """
+    elif mode == "scalar-carry":
+        body = """
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            for i, (phase,) in pl.parallel(2, init_values=(0,)):
+                if phase == 0:
+                    result, reader_id = pl.submit(self.reader, a, b, table, out)
+                    pl.array.update_element(slots, 0, reader_id)
+                else:
+                    unrelated = pl.system.task_dummy(deps=[])
+                    pl.array.update_element(slots, 0, unrelated)
+                _next = pl.yield_(phase + 1)
+            written, writer_id = pl.submit(self.writer, a, table, deps=[slots[0]])
+        """
+    elif mode == "nested-parallel":
+        body = """
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            for i in pl.parallel(1):
+                for j in pl.parallel(2):
+                    if j == 0:
+                        unrelated = pl.system.task_dummy(deps=[])
+                        pl.array.update_element(slots, 0, unrelated)
+                    else:
+                        result, reader_id = pl.submit(self.reader, a, b, table, out)
+                        pl.array.update_element(slots, 0, reader_id)
+            written, writer_id = pl.submit(self.writer, a, table, deps=[slots[0]])
+        """
+    else:
+        index = "0" if mode == "slot-collision" else "i"
+        update = (
+            f"if i == 0:\n                    pl.array.update_element(slots, {index}, reader_id)"
+            if mode == "skipped-write"
+            else f"pl.array.update_element(slots, {index}, reader_id)"
+        )
+        writer_deps = (
+            "[slots]"
+            if mode == "whole-array"
+            else "[slots[0]]"
+            if mode == "missing-slot"
+            else "[slots[0], slots[1]]"
+        )
+        body = f"""
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            for i in pl.parallel(2):
+                result, reader_id = pl.submit(self.reader, a, b, table, out)
+                {update}
+            written, writer_id = pl.submit(self.writer, a, table, deps={writer_deps})
+        """
+    attrs = _occurrence_result(body)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is expected, attrs
+    if not expected:
+        if mode in ("scalar-carry", "nested-parallel"):
+            assert "unsupported parallel task-ID array update" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        else:
+            assert "cached reader completion before overwrite" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
 
 
 @pytest.mark.parametrize("builtin", ["read", "tensor-write", "implicit-write"])
