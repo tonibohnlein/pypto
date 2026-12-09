@@ -3590,28 +3590,52 @@ class PostInferInstanceExtractor {
       if (impl.output_layout.compact != CompactMode::row_plus_one) return std::nullopt;
       return register_allocation_positions_.at(active_cap->plan->allocation.get());
     };
+    const auto source = As<TileType>(handoff.source_var->GetType());
+    const auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
+    auto make_repacked_tile = [&](const LayoutSpec& layout) {
+      auto view = source_view;
+      view.stride.clear();
+      view.blayout = layout.blayout;
+      view.slayout = layout.slayout;
+      view.compact = layout.compact;
+      return TileType(source->shape_, source->dtype_, std::nullopt, view, MemorySpace::Vec);
+    };
 
     if (is_split_fifo) {
-      CHECK_SPAN(active_cap != nullptr, handoff.call->span_);
-      value.allows_vec_to_mat_repack = true;
-      for (const auto& impl : active_cap->implementations) {
-        if (force && (force_register || force->source != impl.output_layout)) continue;
-        // A separate repack reads and writes the lane payload. An unknown
-        // component price must not turn a legal native route into a penalty.
-        const double repack_cost =
-            model_.FindVecToMatRepackCost(value, impl.output_layout)
-                .value_or(2.0 * value.ByteSize() / model_.onchip_relayout_bytes_per_cycle);
-        append(impl.output_layout, handoff.transfer_cycles + repack_cost, false,
-               "Vec-to-Mat split FIFO repack");
+      if (active_cap) value.has_dense_vec_span = true;
+      const auto* spec = backend_->GetExtension<backend::AscendLayoutSpec>();
+      if (value.current_layout == LayoutSpec::RowMajorFlat()) {
+        for (const auto& layout : {plain, padded}) {
+          if (force && (force_register || force->source != layout)) continue;
+          if (!spec ||
+              !backend::AcceptsSplitFifoSource(*spec, make_repacked_tile(layout), *handoff.joined_slot)) {
+            continue;
+          }
+          value.allows_vec_to_mat_repack = true;
+          if (!model_.SupportsVecTileConversion(value, value.current_layout, layout)) continue;
+          // A separate repack reads and writes the lane payload. An unknown
+          // component price must not turn a legal native route into a penalty.
+          const double repack_cost =
+              model_.FindVecToMatRepackCost(value, layout)
+                  .value_or(2.0 * value.ByteSize() / model_.onchip_relayout_bytes_per_cycle);
+          append(layout, handoff.transfer_cycles + repack_cost, false, "Vec-to-Mat split FIFO repack");
+        }
       }
-      for (const auto& impl : active_cap->implementations) {
-        if (force && (!force_register || force->source != impl.output_layout)) continue;
-        append(value.current_layout, handoff.transfer_cycles, true,
-               "Vec-to-Mat split FIFO direct register producer", !force, padding_begin_for(impl));
+      if (active_cap) {
+        bool has_direct = false;
+        for (const auto& impl : active_cap->implementations) {
+          if (force && (!force_register || force->source != impl.output_layout)) continue;
+          if (!spec || !backend::AcceptsSplitFifoSource(*spec, *impl.output_type, *handoff.joined_slot)) {
+            continue;
+          }
+          append(value.current_layout, handoff.transfer_cycles, true,
+                 "Vec-to-Mat split FIFO direct register producer", !force, padding_begin_for(impl));
+          has_direct = true;
+        }
+        if (bindings_ && has_direct) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
       }
       CHECK_SPAN(!op.configs.empty(), handoff.call->span_)
           << "Requested split FIFO producer layout is unavailable";
-      if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
       return true;
     }
 
@@ -3672,6 +3696,7 @@ class PostInferInstanceExtractor {
         // when the trip count or a relative timing price is unknown.
         const backend::VecToMatDeviceRanking::RegisterOrder tied{Handoff::RepackPlain, Handoff::RepackPadded,
                                                                  Handoff::WritePlain, Handoff::WritePadded};
+        bool has_direct = false;
         for (const auto route : register_order.value_or(tied)) {
           const bool direct = route == Handoff::WritePlain || route == Handoff::WritePadded;
           const bool with_padding = route == Handoff::WritePadded || route == Handoff::RepackPadded;
@@ -3679,12 +3704,18 @@ class PostInferInstanceExtractor {
           if (force && (force_register != direct || force->source != physical)) continue;
           if (direct) {
             const auto* impl = active_cap->FindImplementation(physical);
-            if (!impl) continue;
+            if (!impl || boundary->Classify(*impl->output_type) != backend::VecToMatHandoff::DirectNZ)
+              continue;
             append(value.current_layout, 0.0, true,
                    with_padding ? "Vec-to-Mat direct NZ register producer (RowPlusOne)"
                                 : "Vec-to-Mat direct NZ register producer",
                    false, padding_begin_for(*impl));
+            has_direct = true;
           } else {
+            if (value.current_layout != LayoutSpec::RowMajorFlat() ||
+                boundary->Classify(make_repacked_tile(physical)) != backend::VecToMatHandoff::DirectNZ) {
+              continue;
+            }
             value.allows_vec_to_mat_repack = true;
             if (model_.SupportsVecTileConversion(value, value.current_layout, physical)) {
               append(physical, 0.0, false, "Vec-to-Mat " + physical.ShortName());
@@ -3692,7 +3723,7 @@ class PostInferInstanceExtractor {
           }
         }
         CHECK_SPAN(!op.configs.empty(), handoff.call->span_) << "Requested register handoff is unavailable";
-        if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
+        if (bindings_ && has_direct) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
         return true;
       } else {
         for (const auto& impl : active_cap->implementations) {
@@ -3735,17 +3766,9 @@ class PostInferInstanceExtractor {
     }
 
     if (value.current_layout == LayoutSpec::RowMajorFlat()) {
-      const auto source = As<TileType>(handoff.source_var->GetType());
-      const auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
       const bool prefer_padded = device_rank == backend::RepackRank::Padded;
       for (const auto& layout : {prefer_padded ? padded : plain, prefer_padded ? plain : padded}) {
-        auto view = source_view;
-        view.stride.clear();
-        view.blayout = layout.blayout;
-        view.slayout = layout.slayout;
-        view.compact = layout.compact;
-        const TileType repacked(source->shape_, source->dtype_, std::nullopt, view, MemorySpace::Vec);
-        if (boundary->Classify(repacked) != backend::VecToMatHandoff::DirectNZ) continue;
+        if (boundary->Classify(make_repacked_tile(layout)) != backend::VecToMatHandoff::DirectNZ) continue;
         value.allows_vec_to_mat_repack = true;
         if (!model_.SupportsVecTileConversion(value, value.current_layout, layout)) continue;
         const auto cost = insert_cost(layout);

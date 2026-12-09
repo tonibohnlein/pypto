@@ -359,10 +359,11 @@ std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(const VarPtr& res
   auto padded =
       std::make_shared<TileType>(boxed->shape_, boxed->dtype_, std::nullopt, padded_view, MemorySpace::Vec);
   const auto boundary = backend::ResolveVecToMatBoundary(target, padded, As<TileType>(move->GetType()));
-  if (!boundary || boundary->Classify(*padded) != backend::VecToMatHandoff::DirectNZ) return nullptr;
+  const TileTypePtr padded_type =
+      (boundary && boundary->Classify(*padded) == backend::VecToMatHandoff::DirectNZ) ? padded : nullptr;
   // Authored VF store timings do not account for replacing a native tile instruction.
   return std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
-      result, boxed, padded, {}, true, NativeTileRecipe{producer}, UnsplitFifoEndpoint{}});
+      result, boxed, padded_type, {}, true, NativeTileRecipe{producer}, UnsplitFifoEndpoint{}});
 }
 
 // Match native tile definitions or an outlined VF with a private, full-write
@@ -442,11 +443,12 @@ class TileProducerHandoffs : public IRVisitor {
                                                      MemorySpace::Vec);
       const auto boundary =
           backend::ResolveVecToMatBoundary(target_, padded, As<TileType>(handoff->GetType()));
-      if (!boundary || boundary->Classify(*padded) != backend::VecToMatHandoff::DirectNZ) continue;
+      const TileTypePtr padded_type =
+          (boundary && boundary->Classify(*padded) == backend::VecToMatHandoff::DirectNZ) ? padded : nullptr;
       plans_.emplace(handoff.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
                                         allocation,
                                         boxed,
-                                        padded,
+                                        padded_type,
                                         {{64, static_cast<double>(stores)}},
                                         true,
                                         FlatCastVfRecipe{vf, returned, reshaped, stores},
@@ -538,24 +540,81 @@ class DenseRegisterStores : public IRVisitor {
   std::unordered_map<int, VarPtr> masks_;
 };
 
+struct SplitProducerCandidate {
+  VarPtr alloc;
+  VarPtr flat;
+  FunctionPtr vf;
+  TileTypePtr plain;
+  TileTypePtr padded;
+  std::map<int64_t, double> stores;
+  DenseRegisterStore store;
+};
+
+struct PendingSplitCandidates {
+  std::unordered_map<const Var*, SplitProducerCandidate> by_alloc;
+  std::unordered_map<const Var*, const Var*> var_to_alloc;
+
+  bool Empty() const { return by_alloc.empty(); }
+
+  void Clear() {
+    by_alloc.clear();
+    var_to_alloc.clear();
+  }
+
+  const SplitProducerCandidate* FindByAlloc(const Var* alloc) const {
+    const auto it = by_alloc.find(alloc);
+    return it == by_alloc.end() ? nullptr : &it->second;
+  }
+
+  void Insert(SplitProducerCandidate cand) {
+    const Var* alloc = cand.alloc.get();
+    const Var* flat = cand.flat.get();
+    Invalidate(alloc);
+    Invalidate(flat);
+    var_to_alloc.emplace(alloc, alloc);
+    var_to_alloc.emplace(flat, alloc);
+    by_alloc.emplace(alloc, std::move(cand));
+  }
+
+  void Invalidate(const Var* var) {
+    const auto idx = var_to_alloc.find(var);
+    if (idx == var_to_alloc.end()) return;
+    const Var* alloc = idx->second;
+    const auto it = by_alloc.find(alloc);
+    if (it != by_alloc.end()) {
+      const Var* flat = it->second.flat.get();
+      var_to_alloc.erase(alloc);
+      var_to_alloc.erase(flat);
+      by_alloc.erase(it);
+    } else {
+      var_to_alloc.erase(idx);
+    }
+  }
+};
+
 class StmtIndependenceCheck : public IRVisitor {
  public:
-  explicit StmtIndependenceCheck(const ProgramPtr& program) : program_(program) {}
-  std::unordered_set<const Var*> vars;
+  StmtIndependenceCheck(const ProgramPtr& program, PendingSplitCandidates& pending)
+      : program_(program), pending_(pending) {}
   bool unsafe_effect = false;
 
  protected:
-  void VisitVarLike_(const VarPtr& var) override { vars.insert(var.get()); }
+  void VisitVarLike_(const VarPtr& var) override {
+    pending_.Invalidate(var.get());
+    IRVisitor::VisitVarLike_(var);
+  }
   void VisitStmt_(const AssignStmtPtr& stmt) override {
-    vars.insert(stmt->var_.get());
+    pending_.Invalidate(stmt->var_.get());
     VisitExpr(stmt->value_);
   }
   void VisitStmt_(const EvalStmtPtr& stmt) override { VisitExpr(stmt->expr_); }
   void VisitExpr_(const CallPtr& call) override {
+    if (unsafe_effect) return;
     if (As<GlobalVar>(call->op_)) {
       const auto callee = ResolveVFCall(call, program_);
       if (!callee || callee->func_type_ != FunctionType::VF) {
         unsafe_effect = true;
+        return;
       }
       IRVisitor::VisitExpr_(call);
       return;
@@ -563,7 +622,6 @@ class StmtIndependenceCheck : public IRVisitor {
     const auto& registry = OpRegistry::GetInstance();
     if (!registry.IsRegistered(call->op_->name_)) {
       unsafe_effect = true;
-      IRVisitor::VisitExpr_(call);
       return;
     }
     const auto& entry = registry.GetEntry(call->op_->name_);
@@ -573,12 +631,14 @@ class StmtIndependenceCheck : public IRVisitor {
     if (!local_category || entry.GetCrossCoreRole().has_value() ||
         call->op_->name_.rfind("system.", 0) == 0) {
       unsafe_effect = true;
+      return;
     }
     IRVisitor::VisitExpr_(call);
   }
 
  private:
   const ProgramPtr& program_;
+  PendingSplitCandidates& pending_;
 };
 
 class SplitProducerHandoffs : public IRVisitor {
@@ -588,23 +648,13 @@ class SplitProducerHandoffs : public IRVisitor {
       : program_(program), spec_(spec), slots_(slots), refs_(refs), plans_(plans) {}
 
  private:
-  struct Candidate {
-    VarPtr alloc;
-    VarPtr flat;
-    FunctionPtr vf;
-    TileTypePtr plain;
-    TileTypePtr padded;
-    std::map<int64_t, double> stores;
-    DenseRegisterStore store;
-  };
-
   void VisitStmt_(const SeqStmtsPtr& seq) override {
     std::unordered_map<const Var*, CallPtr> defs;
-    std::unordered_map<const Var*, Candidate> candidates;
+    PendingSplitCandidates pending;
     for (const auto& stmt : seq->stmts_) {
       // Stop carrying definitions at control-flow or compound scope boundaries.
       if (!As<AssignStmt>(stmt) && !As<EvalStmt>(stmt)) {
-        candidates.clear();
+        pending.Clear();
         continue;
       }
       const auto call = StmtCall(stmt);
@@ -612,34 +662,31 @@ class SplitProducerHandoffs : public IRVisitor {
       if (slot != slots_.end()) {
         const auto alloc = call && !call->args_.empty() ? AsVarLike(call->args_.front()) : nullptr;
         if (alloc) {
-          if (const auto it = candidates.find(alloc.get()); it != candidates.end()) {
-            const auto& cand = it->second;
-            if (backend::AcceptsSplitFifoSource(spec_, *cand.plain, *slot->second) &&
-                backend::AcceptsSplitFifoSource(spec_, *cand.padded, *slot->second)) {
-              plans_.emplace(call.get(), std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
-                                             cand.alloc, cand.plain, cand.padded, cand.stores, true,
-                                             DenseStoreVfRecipe{cand.vf, cand.flat, cand.store},
-                                             SplitFifoEndpoint{slot->second}}));
+          if (const auto* cand = pending.FindByAlloc(alloc.get())) {
+            TileTypePtr nz_type =
+                backend::AcceptsSplitFifoSource(spec_, *cand->plain, *slot->second) ? cand->plain : nullptr;
+            TileTypePtr padded_type =
+                backend::AcceptsSplitFifoSource(spec_, *cand->padded, *slot->second) ? cand->padded : nullptr;
+            if (nz_type || padded_type) {
+              plans_.emplace(call.get(),
+                             std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
+                                 cand->alloc, std::move(nz_type), std::move(padded_type), cand->stores, true,
+                                 DenseStoreVfRecipe{cand->vf, cand->flat, cand->store},
+                                 SplitFifoEndpoint{slot->second}}));
             }
           }
         }
-        candidates.clear();
+        if (call) {
+          for (const auto& arg : call->args_) {
+            if (const auto var = AsVarLike(arg)) pending.Invalidate(var.get());
+          }
+        }
         continue;
       }
-      if (!candidates.empty()) {
-        StmtIndependenceCheck check(program_);
+      if (!pending.Empty()) {
+        StmtIndependenceCheck check(program_, pending);
         check.VisitStmt(stmt);
-        if (check.unsafe_effect) {
-          candidates.clear();
-        } else {
-          for (auto it = candidates.begin(); it != candidates.end();) {
-            if (check.vars.count(it->first) || check.vars.count(it->second.flat.get())) {
-              it = candidates.erase(it);
-            } else {
-              ++it;
-            }
-          }
-        }
+        if (check.unsafe_effect) pending.Clear();
       }
       if (auto assigned = As<AssignStmt>(stmt); assigned && call) {
         defs.emplace(assigned->var_.get(), call);
@@ -647,15 +694,14 @@ class SplitProducerHandoffs : public IRVisitor {
       if (As<EvalStmt>(stmt) && call) {
         const auto vf = ResolveVFCall(call, program_);
         if (vf && vf->return_types_.empty() && refs_.callees.at(vf->name_) == 1) {
-          IndexCandidates(call, vf, defs, candidates);
+          IndexCandidates(call, vf, defs, pending);
         }
       }
     }
     IRVisitor::VisitStmt_(seq);
   }
   void IndexCandidates(const CallPtr& caller, const FunctionPtr& vf,
-                       const std::unordered_map<const Var*, CallPtr>& defs,
-                       std::unordered_map<const Var*, Candidate>& candidates) {
+                       const std::unordered_map<const Var*, CallPtr>& defs, PendingSplitCandidates& pending) {
     if (caller->args_.size() != vf->params_.size()) return;
     for (size_t i = 0; i < caller->args_.size(); ++i) {
       const auto flat = AsVarLike(caller->args_[i]);
@@ -714,14 +760,14 @@ class SplitProducerHandoffs : public IRVisitor {
           std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
       DenseRegisterStore store{formal,       stores.store, stores.stored, stores.row,
                                stores.chunk, stores.mask,  stores.lanes};
-      candidates.emplace(alloc.get(),
-                         Candidate{alloc,
-                                   flat,
-                                   vf,
-                                   std::move(plain),
-                                   std::move(padded),
-                                   {{stores.lanes, static_cast<double>(rows * (cols / stores.lanes))}},
-                                   std::move(store)});
+      pending.Insert(
+          SplitProducerCandidate{alloc,
+                                 flat,
+                                 vf,
+                                 std::move(plain),
+                                 std::move(padded),
+                                 {{stores.lanes, static_cast<double>(rows * (cols / stores.lanes))}},
+                                 std::move(store)});
     }
   }
   const ProgramPtr& program_;
