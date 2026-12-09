@@ -59,10 +59,6 @@
 
 namespace pypto::ir::sync {
 
-const char* RequireLocalSyncBarrier(PipeType pipe, FunctionType core) {
-  return backend::RequireLocalSyncBarrierOp("a2a3", core, pipe);
-}
-
 namespace {
 constexpr size_t kRelayPipeCount = 7;  // MTE1..FIX.
 using RelayMask = uint32_t;

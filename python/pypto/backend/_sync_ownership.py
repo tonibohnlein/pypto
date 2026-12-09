@@ -119,18 +119,19 @@ def validate_a5_owned_domains(source: str, flags: list[str], manifest: dict[str,
     matches = list(re.finditer(r"(?m)^[ \t]*func\.func\b([^\n]*)", uncommented))
     headers = [match[1] for match in matches]
     if len(headers) == 2:
-        names = []
-        for header, kind in zip(headers, ("cube", "vector"), strict=True):
+        endpoints: dict[str, tuple[str, str]] = {}
+        for i, header in enumerate(headers):
             name = re.match(r"\s+@([\w.$-]+)\s*\(", header)
-            if (
-                not name
-                or not header.rstrip().endswith("{")
-                or not re.search(rf"\bpto\.kernel_kind\s*=\s*#pto\.kernel_kind<{kind}>", header)
-            ):
+            kinds = re.findall(r"\bpto\.kernel_kind\s*=\s*#pto\.kernel_kind<(\w+)>", header)
+            if not name or not header.rstrip().endswith("{") or kinds not in (["cube"], ["vector"]):
                 raise ValueError("Owned A5 mixed unit requires one cube and its vector endpoint")
-            names.append(name.group(1))
+            if kinds[0] in endpoints:
+                raise ValueError("Owned A5 mixed unit repeats an endpoint kind")
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(uncommented)
+            endpoints[kinds[0]] = (name.group(1), uncommented[matches[i].end() : end])
+        cube_name, cube = endpoints["cube"]
+        vector_name, vector = endpoints["vector"]
         domains = manifest.get("domains")
-        cube, vector = uncommented[: matches[1].start()], uncommented[matches[1].start() :]
         reserves = re.findall(r'pto\.reserve_buffer\s*\{name = "([^"]+)"', cube)
         imports = re.findall(
             r'pto\.import_reserved_buffer\s*\{name = "([^"]+)", peer_func = @([\w.$-]+)', vector
@@ -138,12 +139,12 @@ def validate_a5_owned_domains(source: str, flags: list[str], manifest: dict[str,
         if (
             "pto.reserve_buffer" in vector
             or "pto.import_reserved_buffer" in cube
-            or names[0] == names[1]
+            or cube_name == vector_name
             or len(reserves) != 1
-            or imports != [(reserves[0], names[0])]
+            or imports != [(reserves[0], cube_name)]
             or not isinstance(domains, list)
             or len(domains) != 2
-            or any({"function": n, "owned": True} not in domains for n in names)
+            or any({"function": n, "owned": True} not in domains for n in (cube_name, vector_name))
         ):
             raise ValueError("Owned A5 manifest must cover both endpoints of the same resident reservation")
         return

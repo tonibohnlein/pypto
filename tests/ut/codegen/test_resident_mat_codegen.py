@@ -218,24 +218,31 @@ def test_shared_update_cannot_overwrite_another_loops_seed(tmp_path):
         _compile(tmp_path, passes.MemoryPlanner.PYPTO, update)
 
 
-@pl.jit
-def _bf16_patch(
-    base: pl.Tensor[[48, 64], pl.BF16],
-    patch: pl.Tensor[[64, 16], pl.BF16],
-    weight: pl.Tensor[[64, 64], pl.BF16],
-    out: pl.Out[pl.Tensor[[96, 64], pl.FP32]],
-):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="bf16_patch"):
-        mat = pl.slice(base, [48, 64], [0, 0])
-        for step, (carry,) in pl.range(2, init_values=(mat,)):
-            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
-                row = lane * 16
-                window = pl.slice(patch, [16, 16], [step * 32 + row, 0])
-                carry = pl.assemble(carry, window, [16 + row, 16])
-            snapshot = pl.matmul(carry, weight, out_dtype=pl.FP32)
-            out = pl.assemble(out, snapshot, [step * 48, 0])
-            _updated = pl.yield_(carry)
-    return out
+def _loop_patch(step_rows, row_bias=0):
+    @pl.jit
+    def _bf16_patch(
+        base: pl.Tensor[[48, 64], pl.BF16],
+        patch: pl.Tensor[[64, 16], pl.BF16],
+        weight: pl.Tensor[[64, 64], pl.BF16],
+        out: pl.Out[pl.Tensor[[96, 64], pl.FP32]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="bf16_patch"):
+            mat = pl.slice(base, [48, 64], [0, 0])
+            for step, (carry,) in pl.range(2, init_values=(mat,)):
+                for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                    row = lane * 16
+                    window = pl.slice(patch, [16, 16], [step * 32 + row, 0])
+                    carry = pl.assemble(carry, window, [row_bias + step * step_rows + row, 16])
+                snapshot = pl.matmul(carry, weight, out_dtype=pl.FP32)
+                out = pl.assemble(out, snapshot, [step * 48, 0])
+                _updated = pl.yield_(carry)
+        return out
+
+    return _bf16_patch
+
+
+_bf16_patch = _loop_patch(0, 16)
+_iv_patch = _loop_patch(16)
 
 
 @pl.jit
@@ -261,6 +268,7 @@ def _repeated_patch(
         (_tile_update(), True, 1),
         (_tile_update(mode="rint"), False, 1),
         (_bf16_patch, True, 1),
+        (_iv_patch, True, 1),
         (_two_updates, True, 2),
         (_repeated_patch, True, 1),
         (_tile_update(mat_dtype=pl.BF16), False, 1),
@@ -309,7 +317,7 @@ def test_resident_event_protocol_and_local_ownership(tmp_path, fixture, owned, u
         ]
     assert cube.index("pto.reserve_buffer") < cube.index("pto.tmatmul")
     assert vector.index("pto.import_reserved_buffer") < vector.index("pto.tinsert")
-    if fixture in (_repeated_patch, _bf16_patch):
+    if fixture in (_repeated_patch, _bf16_patch, _iv_patch):
         for endpoint in (cube, vector):
             assert (
                 endpoint.index("scf.for")
@@ -334,8 +342,8 @@ def test_resident_event_protocol_and_local_ownership(tmp_path, fixture, owned, u
             assert cpp.read_text() == native
 
 
-@pytest.mark.parametrize("removed", ["system.bar_all", "buffer.load"])
-def test_bind_cannot_supply_initialization_or_completion(tmp_path, removed):
+@pytest.mark.parametrize("damage", ["system.bar_all", "buffer.load", "overlapping_mat", "short_ub_tail"])
+def test_resident_pair_refuses_missing_proofs(tmp_path, damage):
     binding = ir.get_op_buffer_result_spec("buffer.bind_reserved_mat")
     assert binding.behavior == ir.BufferResultBehavior.Borrow and binding.alias_arg == 0
     with passes.PassContext(
@@ -350,28 +358,47 @@ def test_bind_cannot_supply_initialization_or_completion(tmp_path, removed):
         )
     dumped = next((tmp_path / "passes_dump").glob("*_after_LowerTileToBuffer.msgpack"))
     before = ir.deserialize_from_file(str(dumped))
-    cube = before.get_function("resident_aic")
-    index = next(
-        i
-        for i, s in enumerate(cube.body.stmts)
-        if isinstance(s, ir.EvalStmt) and isinstance(s.expr, ir.Call) and s.expr.op.name == removed
-    )
-    statements = list(cube.body.stmts)
-    del statements[index]
+    endpoint = before.get_function("resident_aiv" if damage == "short_ub_tail" else "resident_aic")
+    statements = list(endpoint.body.stmts)
+    if damage in ("overlapping_mat", "short_ub_tail"):
+        space = ir.MemorySpace.Mat if damage == "overlapping_mat" else ir.MemorySpace.Vec
+        index, alloc = next(
+            (i, stmt)
+            for i, stmt in enumerate(statements)
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == "buffer.alloc"
+            and stmt.var.type.memory_space == space
+            and (space == ir.MemorySpace.Mat or stmt.var.type.dtype == ir.DataType.BF16)
+        )
+        # The cube reservation starts at zero. On AIV the logical BF16 buffer
+        # fits at UB's end but the last native 256-byte vector read does not.
+        capacity = backend.get_backend_instance(BackendType.Ascend950).get_mem_size(space)
+        offset = 512 if damage == "overlapping_mat" else capacity - 16 * 32 * 2
+        address = ir.ConstInt(offset, alloc.value.args[1].type.dtype, alloc.span)
+        call = ir.Call(alloc.value.op, [alloc.value.args[0], address], alloc.var.type, alloc.span)
+        statements[index] = ir.AssignStmt(alloc.var, call, alloc.span)
+    else:
+        index = next(
+            i
+            for i, s in enumerate(statements)
+            if isinstance(s, ir.EvalStmt) and isinstance(s.expr, ir.Call) and s.expr.op.name == damage
+        )
+        del statements[index]
     damaged = ir.Function(
-        cube.name,
-        list(zip(cube.params, cube.param_directions, strict=True)),
-        cube.return_types,
-        ir.SeqStmts(statements, cube.span),
-        cube.span,
-        cube.func_type,
-        cube.level,
-        cube.role,
-        attrs=cube.attrs,
-        ir_stage=cube.ir_stage,
+        endpoint.name,
+        list(zip(endpoint.params, endpoint.param_directions, strict=True)),
+        endpoint.return_types,
+        ir.SeqStmts(statements, endpoint.span),
+        endpoint.span,
+        endpoint.func_type,
+        endpoint.level,
+        endpoint.role,
+        attrs=endpoint.attrs,
+        ir_stage=endpoint.ir_stage,
     )
     changed = ir.Program(
-        [damaged if fn.name == cube.name else fn for fn in before.functions.values()],
+        [damaged if fn.name == endpoint.name else fn for fn in before.functions.values()],
         before.name,
         before.span,
     )
@@ -383,3 +410,21 @@ def test_bind_cannot_supply_initialization_or_completion(tmp_path, removed):
             result = passes.realize_sync(require_whole_module=False)(source)
             for suffix in ("aic", "aiv"):
                 assert bool(result.get_function(f"resident_{suffix}").attrs.get("pypto_autosync")) == expected
+
+
+def test_last_visit_lane_one_outside_shared_mat_delegates_pair(tmp_path):
+    with passes.PassContext(
+        [], enable_buffer_ir=True, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+    ):
+        ir.compile(
+            _loop_patch(32).specialize(),
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            skip_ptoas=True,
+            dump_passes=True,
+        )
+    report = json.loads((tmp_path / "report" / "autosync.json").read_text())
+    assert {k["function"]: k["selected_route"] for k in report["kernels"]} == {
+        "bf16_patch_aic": "ptoas",
+        "bf16_patch_aiv": "ptoas",
+    }

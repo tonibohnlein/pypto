@@ -84,6 +84,7 @@
 #include "pypto/ir/verifier/verifier.h"
 #include "src/backend/ascend/a5_nz_insert.h"
 #include "src/ir/transforms/utils/a5_resident_sync.h"
+#include "src/ir/transforms/utils/staged_sync_plan.h"
 #include "src/ir/transforms/utils/sync_control_flow.h"
 
 namespace pypto {
@@ -2323,7 +2324,8 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
   const auto* target = context ? context->TryGetBackend() : nullptr;
   const auto* spec = target ? target->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
   if (spec && spec->SupportsAIVNZMatInsert(DataType::BF16) && context->GetEnableBufferIR() &&
-      context->GetEnablePyptoAutoSync() && context->GetAutoSyncPolicy() == "conservative_prefix" &&
+      context->GetEnablePyptoAutoSync() &&
+      sync::ParseAutoSyncPolicy(context->GetAutoSyncPolicy()) == sync::AutoSyncPolicy::ConservativePrefix &&
       context->GetSyncStrategy() == AutoSyncStrategy::Event &&
       context->GetMemoryPlanner() != MemoryPlanner::PtoAS) {
     for (const auto& [cube_fn, vec_fn] : sync::ResidentGroupEndpoints(program)) {
@@ -2346,23 +2348,6 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
         for (const auto& diagnostic : diagnostics) {
           CHECK(diagnostic.severity != DiagnosticSeverity::Error) << diagnostic.message;
         }
-        // Keep an unrepresentable dynamic window on its original Tile path.
-        class Windows : public IRVisitor {
-          void VisitStmt_(const AssignStmtPtr& stmt) override {
-            coordinates_.Define(stmt);
-            IRVisitor::VisitStmt_(stmt);
-          }
-          void VisitExpr_(const CallPtr& call) override {
-            if (IsOp(call, "buffer.insert")) {
-              for (int lane : {0, 1})
-                CHECK(backend::A5NZInsertOperands(coordinates_.AtLane(call, lane)))
-                    << "Unproved shared Mat coordinates";
-            }
-            IRVisitor::VisitExpr_(call);
-          }
-          sync::ResidentCoordinates coordinates_;
-        } windows;
-        windows.VisitFunction(aiv);
         // Admission is transactional. Unsupported native variants, reservations
         // or event plans must delegate the original Tile pair while it still exists.
         sync::PlanA5ResidentPair(aic, aiv, *target);

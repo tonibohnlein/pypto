@@ -67,6 +67,7 @@
 #include "pypto/sync/resource_catalog.h"
 #include "src/backend/ascend/a5_nz_insert.h"
 #include "src/backend/common/blocked_store_support.h"
+#include "src/ir/transforms/utils/peer_local_work_loop.h"
 #include "src/ir/transforms/utils/physical_sync_plan.h"
 
 namespace {
@@ -515,6 +516,28 @@ void TestLocalSyncExecutionContract() {
       pypto::ir::sync::PhysicalSyncCommandCall(command, FunctionType::AIV, ir::Span::unknown(), alternate);
   assert(ir::IsOp(emitted, "system.bar_m"));
   assert(pypto::ir::sync::ReadPhysicalSyncStep(emitted, FunctionType::AIV, alternate));
+
+  // Exercise the actual peer seam emitter at both the entry and the backedge.
+  const auto span = ir::Span::unknown();
+  const auto iv = std::make_shared<ir::Var>("i", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+  const auto bound = [&](int i) { return std::make_shared<ir::ConstInt>(i, DataType::INDEX, span); };
+  const auto loop = std::make_shared<ir::ForStmt>(
+      iv, bound(0), bound(2), bound(1), std::vector<ir::IterArgPtr>{},
+      std::make_shared<ir::ControlFlowBody>(span), std::vector<ir::VarPtr>{}, span);
+  const auto fn =
+      std::make_shared<ir::Function>("peer", std::vector<ir::VarPtr>{}, std::vector<ir::ParamDirection>{},
+                                     std::vector<ir::TypePtr>{}, loop, span, FunctionType::AIV);
+  const ir::sync::PeerLocalWorkLoop work{loop, 0, 1, {}, {}};
+  const auto result =
+      ir::sync::AddPeerWorkSeams(fn, {{&work, {command.direction}, {command.direction}}}, {}, alternate);
+  const auto body = ir::As<ir::SeqStmts>(result->body_);
+  assert(body && body->stmts_.size() == 2);
+  const auto repeated = ir::As<ir::ForStmt>(body->stmts_.back());
+  assert(repeated && repeated->body_->stmts_->stmts_.size() == 1);
+  for (const auto& cut : {body->stmts_.front(), repeated->body_->stmts_->stmts_.front()}) {
+    const auto eval = ir::As<ir::EvalStmt>(cut);
+    assert(eval && ir::sync::ReadPhysicalSyncStep(eval->expr_, FunctionType::AIV, alternate) == command);
+  }
 }
 
 void TestBlockedStoreAdmission() {
