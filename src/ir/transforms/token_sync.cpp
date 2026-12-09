@@ -944,7 +944,7 @@ class OrdinarySyncDriver {
       return false;
     }
     if (backend::RequireLocalSyncExecutionContract(*context_.GetBackend()).native_recipes ==
-        backend::LocalSyncNativeRecipes::Ascend950Dma) {
+        backend::LocalSyncNativeRecipes::A5Dma) {
       auto reported = std::make_shared<Function>(*report_.function);
       if (!reported->HasAttr(kAttrAutosyncAnalysisPolicy)) {
         reported->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, attempt.candidate);
@@ -1079,7 +1079,7 @@ Pass InsertSync(std::vector<std::shared_ptr<const sync::NativeSyncChild>> accept
         CHECK(context) << "InsertSync requires an active pass context";
         const auto& target = LocalSyncTarget(*context->GetBackend());
         CHECK(backend::RequireLocalSyncExecutionContract(*context->GetBackend()).native_recipes !=
-              backend::LocalSyncNativeRecipes::Ascend950Dma)
+              backend::LocalSyncNativeRecipes::A5Dma)
             << "A5 DMA pilot does not support staged synchronization";
         const bool prefix =
             sync::ParseAutoSyncPolicy(context->GetAutoSyncPolicy()) == sync::AutoSyncPolicy::ConservativePrefix;
@@ -1220,7 +1220,7 @@ Pass LowerSync(bool require_whole_module) {
         const auto* staged_execution = staged_backend
             ? staged_backend->GetExtension<backend::LocalSyncExecutionContract>() : nullptr;
         CHECK(!staged_execution || staged_execution->native_recipes !=
-              backend::LocalSyncNativeRecipes::Ascend950Dma)
+              backend::LocalSyncNativeRecipes::A5Dma)
             << "A5 DMA pilot does not support staged synchronization";
         const auto policy = sync::ParseAutoSyncPolicy(context->GetAutoSyncPolicy());
         bool needs_occurrences = require_whole_module || context->GetAutoSyncDisjointGM();
@@ -1458,7 +1458,7 @@ Pass RealizeSync(bool require_whole_module) {
           "Unsupported physical target '" + name + "': local native effects and completion are unavailable");
     }
     const auto& execution = backend::RequireLocalSyncExecutionContract(*selected);
-    const bool a5 = execution.native_recipes == backend::LocalSyncNativeRecipes::Ascend950Dma;
+    const bool a5 = execution.native_recipes == backend::LocalSyncNativeRecipes::A5Dma;
     if (a5) {
       A5DmaPilot body(/*buffer=*/true);
       body.VisitStmt(function->body_);
@@ -1517,7 +1517,7 @@ Pass RealizeSync(bool require_whole_module) {
         auto& gm = *invocation_gm;
         A5NonStandaloneMembers nonstandalone;
         const auto* execution = backend ? backend->GetExtension<backend::LocalSyncExecutionContract>() : nullptr;
-        if (execution && execution->native_recipes == backend::LocalSyncNativeRecipes::Ascend950Dma) {
+        if (execution && execution->native_recipes == backend::LocalSyncNativeRecipes::A5Dma) {
           for (const auto& [global, function] : program->functions_) {
             if (IsInCoreType(function->func_type_) || function->func_type_ == FunctionType::Group) {
               nonstandalone.VisitStmt(function->body_);
@@ -1528,7 +1528,7 @@ Pass RealizeSync(bool require_whole_module) {
         std::set<std::string> paired;
         const auto* resources = backend ? backend->GetExtension<::pypto::sync::ResourceCatalog>() : nullptr;
         if (context && execution &&
-            execution->native_recipes == backend::LocalSyncNativeRecipes::Ascend950Dma &&
+            execution->native_recipes == backend::LocalSyncNativeRecipes::A5Dma &&
             context->GetEnablePyptoAutoSync() && context->GetEnableBufferIR() &&
             context->GetSyncStrategy() == AutoSyncStrategy::Event &&
             sync::ParseAutoSyncPolicy(context->GetAutoSyncPolicy()) ==
@@ -1546,7 +1546,7 @@ Pass RealizeSync(bool require_whole_module) {
             context->GetMemoryPlanner() != MemoryPlanner::PtoAS && resources &&
             backend->GetExtension<backend::LocalSyncExecutionContract>() &&
             backend::RequireLocalSyncExecutionContract(*backend).native_recipes !=
-                backend::LocalSyncNativeRecipes::Ascend950Dma) {
+                backend::LocalSyncNativeRecipes::A5Dma) {
           const auto plan_exact = [&](const FunctionPtr& local, const sync::AuthoredGroupLaunch& launch,
                                       const sync::GmAliasPartition& local_gm,
                                       const sync::SyncNativeReservations& reserved) -> sync::ExactPeerRegionPlan {

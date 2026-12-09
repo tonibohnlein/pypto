@@ -604,7 +604,7 @@ void TestA5DmaContract() {
   using ir::PipeType;
   const auto& contract = b::GetAscend950DmaLocalSyncExecutionContract();
   assert(!contract.scalar_prefix_serialized);
-  assert(contract.native_recipes == b::LocalSyncNativeRecipes::Ascend950Dma);
+  assert(contract.native_recipes == b::LocalSyncNativeRecipes::A5Dma);
   assert(contract.is_local_pipe(FunctionType::AIV, PipeType::MTE2));
   assert(contract.is_local_pipe(FunctionType::AIV, PipeType::MTE3));
   assert(contract.is_local_pipe(FunctionType::AIV, PipeType::V));
