@@ -964,6 +964,7 @@ class Importer {
         disjoint_readonly(policy == SyncExternalPolicy::DisjointReadOnlyProjection),
         chain_local_effects(chain_local_effects) {}
   const bool recover_accesses, readonly_external, disjoint_readonly, chain_local_effects;
+  bool verified_initialization_scopes = false;
 
   std::optional<backend::BufferSyncOperation> NonPayload(const CallPtr& call) const {
     if (shared_import) {
@@ -2502,25 +2503,38 @@ class Importer {
     }
     return site;
   }
-  EvalStmtPtr InitializationCut(const ControlFlowBodyPtr& arm, const SyncSegment& segment) {
-    CHECK(arm->yield_values_.empty()) << "Initialization alternatives must be result-free";
-    const auto& statements = arm->stmts_->stmts_;
-    CHECK(!statements.empty()) << "Conditional synchronization body must contain one payload";
-    // Buffer lowering materializes slot handles at each original use. Such
-    // definitions describe storage, not extra payload events. Qualify them in
-    // their actual arm; do not move them or admit arbitrary conditional work.
-    for (size_t i = 0; i + 1 < statements.size(); ++i) {
-      const auto assign = As<AssignStmt>(statements[i]);
-      CHECK(assign &&
-            (As<ScalarType>(assign->var_->GetType()) || IsOp(As<Call>(assign->value_), "buffer.slot")))
-          << "Initialization alternatives require only qualified scalar/slot definitions before one payload";
-      Definition(assign, segment);
+  struct InitializationCut {
+    std::vector<AssignStmtPtr> definitions;
+    EvalStmtPtr payload;
+  };
+  using InitializationArm = std::vector<InitializationCut>;
+  static std::optional<InitializationArm> MatchInitializationArm(const ControlFlowBodyPtr& arm,
+                                                                 const char* operation) {
+    if (!arm->yield_values_.empty()) return std::nullopt;
+    InitializationArm cuts;
+    InitializationCut cut;
+    for (const auto& statement : arm->stmts_->stmts_) {
+      if (auto assign = As<AssignStmt>(statement)) {
+        if (!As<ScalarType>(assign->var_->GetType()) && !IsOp(As<Call>(assign->value_), "buffer.slot"))
+          return std::nullopt;
+        cut.definitions.push_back(assign);
+      } else {
+        cut.payload = As<EvalStmt>(statement);
+        if (!cut.payload || !IsOp(As<Call>(cut.payload->expr_), operation)) return std::nullopt;
+        cuts.push_back(std::move(cut));
+        cut = {};
+      }
     }
-    const auto eval = As<EvalStmt>(statements.back());
-    CHECK(eval) << "Conditional synchronization body must end in one payload evaluation";
-    const auto call = As<Call>(eval->expr_);
-    CHECK(call) << "Submit/indirect execution is outside the synchronization prototype";
-    return eval;
+    if (cuts.empty() || !cut.definitions.empty()) return std::nullopt;
+    return cuts;
+  }
+  static std::optional<std::pair<InitializationArm, InitializationArm>> MatchInitializationBranch(
+      const IfStmtPtr& branch) {
+    if (!branch->HasElse() || !branch->return_vars_.empty()) return std::nullopt;
+    auto first = MatchInitializationArm(branch->then_body_, "buffer.matmul");
+    auto later = MatchInitializationArm(branch->else_body_, "buffer.matmul_acc");
+    if (!first || !later || first->size() != later->size()) return std::nullopt;
+    return std::make_pair(std::move(*first), std::move(*later));
   }
   bool SameInitializationOperand(const ExprPtr& a, const ExprPtr& b) const {
     // Matrix operands currently admit allocations and explicit slots, not
@@ -2532,25 +2546,6 @@ class Importer {
     if (x == slots.end() || y == slots.end()) return x == slots.end() && y == slots.end();
     return x->second.first == y->second.first && x->second.step == y->second.step &&
            x->second.frame == y->second.frame && x->second.scope == y->second.scope;
-  }
-  static bool IsInitializationContinuationBranch(const IfStmtPtr& branch) {
-    if (!branch || !branch->HasElse() || !branch->return_vars_.empty()) return false;
-    auto single_call = [](const ControlFlowBodyPtr& arm) -> CallPtr {
-      const auto& stmts = arm->stmts_->stmts_;
-      if (stmts.empty()) return nullptr;
-      for (size_t i = 0; i + 1 < stmts.size(); ++i) {
-        const auto assign = As<AssignStmt>(stmts[i]);
-        if (!assign ||
-            (!As<ScalarType>(assign->var_->GetType()) && !IsOp(As<Call>(assign->value_), "buffer.slot"))) {
-          return nullptr;
-        }
-      }
-      const auto eval = As<EvalStmt>(stmts.back());
-      return eval ? As<Call>(eval->expr_) : nullptr;
-    };
-    const auto first = single_call(branch->then_body_);
-    const auto later = single_call(branch->else_body_);
-    return first && later && IsOp(first, "buffer.matmul") && IsOp(later, "buffer.matmul_acc");
   }
   void Body(const StmtPtr& stmt, SyncSegment& segment) {
     bool preceding_matrix = false;
@@ -2568,7 +2563,8 @@ class Importer {
       } else if (auto branch = As<IfStmt>(s)) {
         QualifyBranchCondition(branch->condition_, segment);
         if (!branch->return_vars_.empty() && TryPureScalarBranch(branch, segment)) continue;
-        if (branch->return_vars_.empty() && !IsInitializationContinuationBranch(branch)) {
+        auto initialization = MatchInitializationBranch(branch);
+        if (branch->return_vars_.empty() && !initialization) {
           if (const auto verdict = EvaluateStaticBranchCondition(branch->condition_, segment)) {
             RecordStaticBranch(branch, *verdict);
             if (*verdict) {
@@ -2642,36 +2638,51 @@ class Importer {
           CHECK(found != first_visits.end() && found->second == frames[f].start)
               << "Initialization guard must test consecutive first-visit frames";
         }
-        const auto first_cut = InitializationCut(branch->then_body_, segment);
-        const auto later_cut = InitializationCut(branch->else_body_, segment);
-        const auto first = As<Call>(first_cut->expr_);
-        const auto later = As<Call>(later_cut->expr_);
-        CHECK(IsOp(first, "buffer.matmul") && IsOp(later, "buffer.matmul_acc") &&
-              first->args_.size() == later->args_.size() &&
-              std::equal(first->args_.begin(), first->args_.end(), later->args_.begin(),
-                         [&](const auto& a, const auto& b) { return SameInitializationOperand(a, b); }))
-            << "Conditional payloads must preserve operands and destination";
-        if (has_parameter_guard) {
-          auto site = Site(later, segment, later_cut.get());
-          site.continuation = first;
-          preceding_matrix = true;
-          segment.sites.push_back(std::move(site));
-        } else {
-          auto site = Site(first, segment, first_cut.get());
-          auto continuation = Site(later, segment, later_cut.get());
-          site.continuation = later;
-          if (frames[first_frame].loop != segment.original_loop)
-            site.initialization_scope = frames[first_frame].loop;
-          // A nonleading initialization has startup-only internal demands. Keep
-          // the existing uniform family contract conservative for that site.
-          if (preceding_matrix) site.protected_accumulator.reset();
-          preceding_matrix = true;
-          for (auto a : continuation.accesses)
-            if (!a.write && result.storage[a.storage].space == MemorySpace::Acc) {
-              a.after_first = true;
-              site.accesses.push_back(a);
-            }
-          segment.sites.push_back(std::move(site));
+        CHECK(initialization) << "Initialization alternatives require matching matrix payload sequences";
+        if (initialization->first.size() > 1 && !verified_initialization_scopes) {
+          try {
+            verify_structural_bindings(result.owner);
+          } catch (const StructuralComparisonUnsupported& error) {
+            throw pypto::ValueError(std::string("Cannot qualify initialization arm scopes: ") + error.what());
+          }
+          verified_initialization_scopes = true;
+        }
+        std::set<size_t> accumulators;
+        for (size_t i = 0; i < initialization->first.size(); ++i) {
+          const auto& [first_defs, first_cut] = initialization->first[i];
+          const auto& [later_defs, later_cut] = initialization->second[i];
+          for (const auto& definition : first_defs) Definition(definition, segment);
+          for (const auto& definition : later_defs) Definition(definition, segment);
+          const auto first = As<Call>(first_cut->expr_);
+          const auto later = As<Call>(later_cut->expr_);
+          CHECK(first->args_.size() == 3 && first->args_.size() == later->args_.size() &&
+                std::equal(first->args_.begin(), first->args_.end(), later->args_.begin(),
+                           [&](const auto& a, const auto& b) { return SameInitializationOperand(a, b); }))
+              << "Conditional payloads must preserve operands and destination";
+          CHECK(accumulators.insert(Storage(first->args_.back())).second)
+              << "Initialization sequence requires distinct accumulator storage";
+          if (has_parameter_guard) {
+            auto site = Site(later, segment, later_cut.get());
+            site.continuation = first;
+            preceding_matrix = true;
+            segment.sites.push_back(std::move(site));
+          } else {
+            auto site = Site(first, segment, first_cut.get());
+            auto continuation = Site(later, segment, later_cut.get());
+            site.continuation = later;
+            if (frames[first_frame].loop != segment.original_loop)
+              site.initialization_scope = frames[first_frame].loop;
+            // A nonleading initialization has startup-only internal demands. Keep
+            // the existing uniform family contract conservative for that site.
+            if (preceding_matrix) site.protected_accumulator.reset();
+            preceding_matrix = true;
+            for (auto a : continuation.accesses)
+              if (!a.write && result.storage[a.storage].space == MemorySpace::Acc) {
+                a.after_first = true;
+                site.accesses.push_back(a);
+              }
+            segment.sites.push_back(std::move(site));
+          }
         }
       } else {
         CHECK(false) << "Nested or data-dependent control is outside this compact provider";
@@ -2799,7 +2810,7 @@ SyncRegion ImportStructuredBody(Importer& importer, const StmtPtr& statement,
       parents.pop_back();
     } else if (auto branch = As<IfStmt>(child)) {
       importer.QualifyBranchCondition(branch->condition_, finite);
-      if (branch->return_vars_.empty() && !Importer::IsInitializationContinuationBranch(branch)) {
+      if (branch->return_vars_.empty() && !Importer::MatchInitializationBranch(branch)) {
         if (const auto verdict = importer.EvaluateStaticBranchCondition(branch->condition_, finite)) {
           importer.RecordStaticBranch(branch, *verdict);
           const auto& live_arm = *verdict ? branch->then_body_ : branch->else_body_;
@@ -2841,7 +2852,7 @@ struct StartupSummary {
   using Site = std::pair<size_t, size_t>;
   std::optional<Site> first_matrix;
   std::map<size_t, Site> first_access;
-  std::map<const ForStmt*, Site> pending;
+  std::map<const ForStmt*, std::vector<Site>> pending;
 };
 StartupSummary QualifyStartupScopes(SyncRegion& region, const CompactSyncInput& input,
                                     const std::set<const ForStmt*>& phase_scopes) {
@@ -2855,42 +2866,54 @@ StartupSummary QualifyStartupScopes(SyncRegion& region, const CompactSyncInput& 
       if (live && site.pipe == PipeType::M && !out.first_matrix) out.first_matrix = position;
       if (live)
         for (const auto& access : site.accesses) out.first_access.emplace(access.storage, position);
-      if (site.initialization_scope)
-        CHECK(out.pending.emplace(site.initialization_scope.get(), position).second)
-            << "Multiple initializers in one named scope are unavailable";
+      if (site.initialization_scope) out.pending[site.initialization_scope.get()].push_back(position);
     }
   } else {
     for (auto& child : region.children) {
       auto next = QualifyStartupScopes(child, input, phase_scopes);
       if (!out.first_matrix) out.first_matrix = next.first_matrix;
       out.first_access.insert(next.first_access.begin(), next.first_access.end());
-      for (const auto& [scope, site] : next.pending)
-        CHECK(out.pending.emplace(scope, site).second)
-            << "Multiple initializers in one named scope are unavailable";
+      for (const auto& [scope, sites] : next.pending) {
+        auto& pending = out.pending[scope];
+        pending.insert(pending.end(), sites.begin(), sites.end());
+      }
     }
   }
   if (region.repetition) {
     auto found = out.pending.find(region.repetition->loop.get());
     if (found != out.pending.end()) {
-      const auto [leaf, index] = found->second;
-      const auto& site = input.segments[leaf].sites[index];
-      if (out.first_matrix) {
-        std::optional<size_t> initialized_storage;
-        for (const auto& access : site.accesses)
-          if (access.write && input.storage[access.storage].space == MemorySpace::Acc) {
-            CHECK(!initialized_storage || *initialized_storage == access.storage)
-                << "Scoped initialization requires one accumulator footprint";
-            initialized_storage = access.storage;
-          }
-        // The phase provider reduces the actual finite startup separately.
-        // That construction needs first-touch initialization, not the hardware
-        // >=10-tile exemption. Keep the older invariant provider's stronger
-        // entry contract until its unprotected seam is qualified independently.
-        CHECK(initialized_storage && site.initializes_accumulator &&
-              (site.protected_accumulator || phase_scopes.count(region.repetition->loop.get())) &&
-              out.first_matrix == found->second && out.first_access.at(*initialized_storage) == found->second)
-            << "Scoped initialization requires first-touch qualified accumulator evidence";
-        region.startup = found->second;
+      const bool phased = phase_scopes.count(region.repetition->loop.get());
+      CHECK(phased || found->second.size() == 1)
+          << "Multiple initializers require distinct startup and continuation phase snapshots";
+      // The startup anchor represents one ordered run of matrix payloads.
+      // Independent inner loops need separate anchors and entry proofs.
+      auto expected = found->second.front();
+      for (const auto& position : found->second) {
+        CHECK(position == expected) << "Scoped initialization requires one contiguous payload sequence";
+        ++expected.second;
+        const auto [leaf, index] = position;
+        const auto& site = input.segments[leaf].sites[index];
+        if (out.first_matrix) {
+          std::optional<size_t> initialized_storage;
+          for (const auto& access : site.accesses)
+            if (access.write && input.storage[access.storage].space == MemorySpace::Acc) {
+              CHECK(!initialized_storage || *initialized_storage == access.storage)
+                  << "Scoped initialization requires one accumulator footprint";
+              initialized_storage = access.storage;
+            }
+          // The phase provider reduces the actual finite startup separately.
+          // That construction needs first-touch initialization, not the hardware
+          // >=10-tile exemption. Keep the older invariant provider's stronger
+          // entry contract until its unprotected seam is qualified independently.
+          CHECK(initialized_storage && site.initializes_accumulator &&
+                (site.protected_accumulator || phased) &&
+                ((phased && position != found->second.front()) || out.first_matrix == position) &&
+                out.first_access.at(*initialized_storage) == position)
+              << "Scoped initialization requires first-touch qualified accumulator evidence";
+          // For a periodic scope this anchor requests a separate first phase.
+          // SnapshotPhase resolves every site's own continuation in that phase.
+          if (!region.startup) region.startup = position;
+        }
       }
       out.pending.erase(found);
     }

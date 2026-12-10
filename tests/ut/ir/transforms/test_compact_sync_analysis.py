@@ -35,6 +35,19 @@ def test_streamed_matmul_resets(count, visits):
     validate(function, testing.analyze_placed_sync(function, True))
 
 
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_ordered_initialization_sequence(count):
+    function = staged_fixture(3, accumulators=count)
+    validate(function, testing.analyze_placed_sync(function, True))
+
+
+@pytest.mark.parametrize("mismatch", ["slot", "destinations", "effect"])
+def test_initialization_sequence_requires_corresponding_payloads(mismatch):
+    function = staged_fixture(3, accumulators=2, mismatch=mismatch)
+    with pytest.raises(ValueError, match="Conditional payloads|matching matrix payload sequences"):
+        testing.analyze_placed_sync(function, True)
+
+
 def test_compact_k_does_not_enumerate_iterations():
     signatures = []
     for count in [2, 4, 8, 16, 64, 1024, 1000000]:
