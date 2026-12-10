@@ -690,9 +690,7 @@ States OccurrenceProof::Repeat(const ControlFlowBodyPtr& body, const std::vector
           if (IsTaskArray(carries[i]) && values[i].array != previous) {
             // Array rebinding can entail a codegen copy to the carry's
             // existing backing store. Keep no affected cell proof.
-            for (auto& [array, cells] : back.arrays) {
-              std::fill(cells.begin(), cells.end(), Wait::None);
-            }
+            ClobberTrackedArrays(back);
             values[i].array = nullptr;
             values[i].array_wait_registered = false;
           }
