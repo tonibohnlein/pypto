@@ -4,15 +4,16 @@ Measure the cost of a loop-boundary flag protocol on `mlp_out_cast` and of delay
 
 ## Inputs and setup
 
-Use one 910B2 card and the Run AA A2/A3 environment. Pin compiler 9524505ce, pypto-lib 182990263e and PTOAS v0.80. Use batch 1, two layers and first-chunk sequence length 128. Scalar GM DMA is off in both arms. The PyPTO reference uses Buffer IR, conservative_prefix and disjoint external buffers. Stock uses PTOAS insertion. Record the exact runtime, driver, CANN and compiler identities.
+Reserve eight 910B2 devices for up to eight wall-clock hours. Run one independent single-card experiment per device in the Run AA A2/A3 environment. Pin compiler 9524505ce, pypto-lib 182990263e and PTOAS v0.80. Use batch 1, two layers and first-chunk sequence length 128. Scalar GM DMA is off in both arms. The PyPTO reference uses Buffer IR, conservative_prefix and disjoint external buffers. Stock uses PTOAS insertion. Record the exact runtime, driver, CANN and compiler identities.
 
-Fetch the experiment commit and extract its six generated C++ translation units into a new run directory. The source pack includes complete kernel entry wrappers. Run these commands from the experiments checkout.
+Fetch the experiment commit and extract its six generated C++ translation units into a new run directory. The source pack includes complete kernel entry wrappers. Run these commands once from an existing PyPTO clone. Distribute the verified, read-only inputs and use private writable directories for each device, arm and lane.
 
 ```bash
 git fetch https://github.com/tonibohnlein/pypto.git refs/heads/experiments/qwen-prefill-sync-controls
 git worktree add --detach ../prefill-controls-device FETCH_HEAD
 cd ../prefill-controls-device
 git rev-parse HEAD
+git merge-base --is-ancestor 3f6848cbd HEAD
 KIT="$PWD/tests/benchmarks/prefill_sync/paired_controls"
 RUN="$PWD/build/prefill-control-device"
 mkdir -p "$RUN/sources"
@@ -33,9 +34,36 @@ The primary contrast is `control` minus `pypto` within each leaf. Positive micro
 2. Record overlay source SHA-256, native object SHA-256, executable text hash, size, disassembly and the actual loaded object for each variant. Inspect V→MTE2 flags and branch placement on cast, and ordering of both TLOADs and the ID0 SET on LM head. If executable text is identical, report native equivalence. If the intended instruction change is absent or other native differences are substantial, describe them before interpreting timing.
 3. Run each supplied wrapper with the production runtime tensor descriptors and launch geometry. Capture the same real inputs for the leaf comparisons. For cast use 20 logical AIV workers, valid rows 128 and offset 0. Compare both outputs (done row and BF16 window) and check sentinel padding. Also check 0, 1 and 127 valid rows for correctness, including preservation of untouched rows. For LM head use 24 logical AIC workers and batch 1. Compare the FP32 logits. Restore identical buffers before each arm; require output agreement with the incumbent on deterministic inputs and the existing model golden checks. Retain any mismatch.
 
-## Timing and evidence
+## Overnight allocation
 
-- Time each isolated leaf with PMU and tracing disabled. Warm up all binaries, then collect 24 balanced paired blocks with alternating AB/BA order. For short cast launches, calibrate a fixed serial batch large enough to exceed timer resolution; use the same batch size and timed boundary in both arms and report per-launch microseconds. Capture an identical-object A/A pair to measure the resolution of the harness. Keep stock reference timings separate.
-- Confirm in production with two independent single-leaf overlays at the same prefill shape. Report leaf wall extent and integrated prefill makespan separately. Collect any swimlane attribution in a separate matched run. Record per-block measurements, paired median difference and a 95% bootstrap interval resampling whole blocks. Report effects comparable to the A/A spread as unresolved.
-- In separate matched runs collect absolute total, scalar, vector or cube, MTE1, MTE2 and MTE3 busy cycles and main read/write requests for the actual function ID and core type. Retain the reporting task counts and raw CSVs. Counters support interpretation; they do not measure cycles spent at an individual WAIT.
-- Return a short report, correctness outputs, native identities and instruction diffs, raw timing blocks, A/A results and PMU CSVs. A faster cast control measures the net trade between flags and guards. A slower LM control measures the cost of the later publication across its repeated sites. Keep results for each leaf separate from end-to-end model latency.
+Start the clock at the beginning of the grant. A lane is one kernel and one timing endpoint. Each primary pair runs on the **same physical card**. Record the mapping from these logical IDs to host, card serial and device ID. Spread replica cards across hosts when possible. Reserve host cores per runner, prepare models and compile before timing, and record clocks, throttling, resets, and concurrent load. Use one timing runner per card. If the grant is smaller than requested, keep both arms of each surviving lane together.
+
+| Elapsed time | Cards 0–1 | Cards 2–3 | Cards 4–5 | Cards 6–7 |
+| --- | --- | --- | --- | --- |
+| 0:00–0:45 | All cards: source and native identity, numerical checks, warm-up, clock and timer check. Calibrate fixed cast batch length. Cross-check orchestration, launch dimensions and loaded binaries. | Same | Same | Same |
+| 0:45–2:30, wave 1 | Isolated cast | Isolated LM head | Integrated prefill, cast-only overlay | Integrated prefill, LM-only overlay |
+| 2:30–4:15, wave 2 | Integrated prefill, LM-only overlay | Integrated prefill, cast-only overlay | Isolated LM head | Isolated cast |
+| 4:15–5:30 | Cast PMU | LM-head PMU | Cast integrated attribution and PMU | LM integrated attribution and PMU |
+| 5:30–7:15 | Cast tail sensitivity | LM prefill geometry sensitivity | Integrated stock context and shared-host interference check | Conditional 64-row shared-B replication |
+| 7:15–8:00 | All cards: finish complete blocks, reconcile counts and sources, reduce and verify the archive. Release the devices by the deadline. | Same | Same | Same |
+
+The two waves give **four distinct cards per primary lane**. Use a different predetermined order seed per card. Exchange workloads at the boundary, including on cards that produced the fastest or slowest results. At 2:30 and 4:15 record completed pairs, correctness, A/A resolution and time remaining. If setup or model launches take longer than budgeted, use the secondary window for missing primary replicas or blocks first. End at the last complete balanced cycle. Record any lost card, partial lane or skipped secondary. Keep successful replicas even when another card fails. An early correctness failure quarantines the affected arm and its timings; continue independent lanes.
+
+## Primary measurements
+
+1. Use uninstrumented device latency of one production-geometry leaf as the isolated endpoint. In an integrated lane the primary endpoint is two-layer sequence-128 **entry makespan**. Record leaf wall extent separately from matched swimlane runs. Confirm exactly one leaf changed in each integrated contrast. Preserve the production input seed, descriptors, cold/warm policy and cache settings across arms. Reuse one common input per pair and log its seed.
+2. In each wave target 24 complete paired blocks **per card**, split evenly between AB and BA (A = PyPTO, B = control). For example, randomize the order of each successive AB/BA pair of blocks, flip the initial order on the second replica, and save the schedule before timing. For cast, use a fixed count of serial device launches per timed sample, verify output outside the timed interval and divide by that count. Use the same batching for A/A. Keep model setup and native builds outside all timed intervals.
+3. Run same-loaded-object A/A controls at the beginning and end of each card/lane, aiming for at least eight pairs in total. Retain per-launch or per-batch times, order, monotonic timestamp, card and block ID. Set time-based cutoffs in advance and record sample counts. Avoid extending only lanes showing a favorable effect.
+4. Report per-card medians and paired differences in µs, **control minus PyPTO**. Give a 95% interval per card from whole paired blocks and an equal-card-weight summary per lane with a two-level bootstrap (cards, then blocks within card). Publish individual cards alongside that interval; four cards give limited information about card-to-card variation. Check order dependence, between-card sign reversals and A/A drift. A small effect comparable with A/A noise or inconsistent across cards is unresolved. A confidence interval crossing zero and an equivalence claim are different conclusions.
+5. Collect event 2 (utilization) and event 4 (memory) in separate matched PMU launches after timing. Collect at least four paired samples per event and instrumented lane as time permits, alternating order. Verify the expected function IDs, core types and task rows. Report absolute total and pipe-busy cycles, request bytes, task counts and run-to-run spread. Preserve raw CSVs. Attribute traced integrated runs separately. Busy-cycle changes alone cannot price an individual guard, barrier or WAIT.
+
+## Secondary measurements
+
+- **Cast sensitivity.** Repeat the isolated contrast at 1 and 127 valid rows using the same 20-worker shape. Keep each geometry separate. Zero rows is a correctness control.
+- **LM sensitivity.** Run the same single-leaf overlay at actual first-chunk length 256. Set both model maximum sequence length and requested chunk length to 256, and verify the achieved length from input descriptors and orchestration. Recompile the matched parent model, check that the supplied LM wrapper ABI and payload geometry still match, and report its launch count. A repeated 128-token workload must be labelled as a replication.
+- **Context and interference.** Repeat the original stock vs PyPTO sequence-128 comparison as context. Stagger a quiet timing interval with the other runners on the same host paused, then repeat under concurrent load with a matched configuration. Report load conditions separately. If hosts are independent, use this window for stock context and A/A replication.
+- **64-row shared-B follow-up.** Run AB already validated the new 128-row plan on 910B2. Repeating that lane is lower priority. For the unresolved 64-row shape, use the Run AB kernel and protocol if available, fetch compiler 519c018af from the AutoSync branch on the fork, and regenerate stock, old PyPTO and new PyPTO for that exact shape. Record the new route and replayed last-reader and alternate-slot obligations before interpreting it as the exact fix. Validate output and time new vs old and new vs stock separately on the same cards. Keep this as a separate GEMM result. If sources, tools or a verified new plan are unavailable, use the time for primary replication.
+
+## Handoff
+
+By hour eight return a short result table for the four primary lanes, one row per card and a combined row per lane; add A/A, stock and secondary results in separate tables. Include the commit IDs, launch geometry, native flags, loaded executable text hashes and instruction diffs, correctness receipts, pre-generated schedules, raw timing blocks, raw PMU files, exclusions and archival checksum. Report the net effect of the cast protocol and the LM publication delay, in isolation and in prefill. Run AB's per-operation cycle ratios are hypotheses; these controls do not assume a universal cost per guard. Preserve the smaller verified archive before releasing the machines.
