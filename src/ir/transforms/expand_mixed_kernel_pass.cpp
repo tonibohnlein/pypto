@@ -70,8 +70,8 @@
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
 #include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
-#include "src/ir/transforms/utils/packed_fifo_sources.h"
 #include "src/ir/transforms/utils/split_fifo_slots.h"
+#include "src/ir/transforms/utils/vec_fifo_source_facts.h"
 
 namespace pypto {
 namespace ir {
@@ -559,10 +559,10 @@ using DefinitionMap = std::unordered_map<const Var*, StmtPtr>;
 /// (e.g., split) can be propagated to the replacement tpop.
 void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
                             std::map<const Stmt*, CVBoundaryMove>& boundary_moves, const TpopDefs& tpop_defs,
-                            const backend::AscendLayoutSpec* fifo_layout, PackedFifoSources& packed_sources) {
+                            const backend::AscendLayoutSpec* fifo_layout,
+                            const VecFifoSourceFacts& source_facts) {
   for (const auto& stmt : stmts) {
     if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
-      if (fifo_layout) packed_sources.Record(assign);
       auto call = std::dynamic_pointer_cast<const Call>(assign->value_);
       // Explicit split-reshape ops are op-driven boundaries. The direction is
       // authoritative by op name (both sides keep the input memory), the
@@ -598,10 +598,16 @@ void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
             auto source = As<TileType>(boundary.source_tile->GetType());
             const auto transfer = backend::ResolveVecToMatBoundary(
                 *fifo_layout, source, As<TileType>(boundary.dest_var->GetType()));
-            if (transfer) {
-              boundary.selected_vec_to_mat_handoff = transfer->CanTransferWithoutRepack(
-                  transfer->Classify(*source), packed_sources.Contains(AsVarLike(boundary.source_tile)));
-            }
+            boundary.selected_vec_to_mat_handoff =
+                transfer && transfer->CanTransferWithoutRepack(transfer->Classify(*source),
+                                                               source_facts.HasFullDenseSource(call));
+            // Older selections still admit the backend adapter. A solver
+            // binding produced from the current IR must survive untouched.
+            CHECK_SPAN(
+                boundary.selected_vec_to_mat_handoff || !call->HasAttr(backend::kVecToMatFifoHandoffAttr),
+                call->span_)
+                << "Selected Vec-to-Mat FIFO source no longer matches the slot or has no full dense "
+                   "initialized backing at mixed expansion";
           }
           boundary_moves[stmt.get()] = std::move(boundary);
         }
@@ -611,18 +617,18 @@ void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
     // Recurse into compound statements
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
       CollectCVBoundaryMoves(for_stmt->body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout,
-                             packed_sources);
+                             source_facts);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
       CollectCVBoundaryMoves(if_stmt->then_body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout,
-                             packed_sources);
+                             source_facts);
       const auto& else_body = if_stmt->else_body_;
       if (!else_body->IsEmpty()) {
         CollectCVBoundaryMoves(else_body->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout,
-                               packed_sources);
+                               source_facts);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
       CollectCVBoundaryMoves(while_stmt->body_->stmts_->stmts_, boundary_moves, tpop_defs, fifo_layout,
-                             packed_sources);
+                             source_facts);
     }
   }
 }
@@ -2829,8 +2835,9 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   DefinitionMap original_def_map;
   BuildDefMap(stmts, original_def_map);
   std::map<const Stmt*, CVBoundaryMove> boundary_moves;
-  PackedFifoSources packed_sources;
-  CollectCVBoundaryMoves(stmts, boundary_moves, tpop_defs, fifo_layout, packed_sources);
+  VecFifoSourceFacts source_facts;
+  if (fifo_layout) source_facts.Analyze(std::make_shared<SeqStmts>(stmts, func->span_));
+  CollectCVBoundaryMoves(stmts, boundary_moves, tpop_defs, fifo_layout, source_facts);
 
   // Detect GM-mediated cross-lane store/load dependencies (issue #1433) that
   // CollectCVBoundaryMoves misses, and schedule a tpush/tpop fence for each.

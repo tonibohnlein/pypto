@@ -42,6 +42,7 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/op_rules.h"
+#include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/codegen/codegen_preconditions.h"
 #include "pypto/codegen/distributed/comm_layout.h"
 #include "pypto/codegen/gm_pipe_layout.h"
@@ -81,6 +82,7 @@
 #include "pypto/ir/type_inference.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
+#include "src/ir/transforms/utils/vec_fifo_source_facts.h"
 
 namespace pypto {
 namespace codegen {
@@ -1341,6 +1343,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       std::map<const ir::Var*, size_t> definitions;
       std::unordered_map<const ir::Var*, ExprPtr> index_defs;
       size_t next_definition = 1;
+      bool has_selected_nd_fifo = false;
 
      protected:
       void VisitStmt_(const ir::AssignStmtPtr& stmt) override {
@@ -1417,6 +1420,13 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       }
       void VisitExpr_(const ir::VarPtr& var) override { ++uses[var.get()]; }
       void VisitExpr_(const ir::CallPtr& call) override {
+        if (call->HasAttr(backend::kVecToMatFifoHandoffAttr) && !call->args_.empty()) {
+          if (const auto type = As<ir::TileType>(call->args_[0]->GetType())) {
+            const auto view = ir::tile_view_semantics::GetEffectiveTileView(*type);
+            has_selected_nd_fifo |=
+                view.blayout == ir::TileLayout::row_major && view.slayout == ir::TileLayout::none_box;
+          }
+        }
         if (ir::IsOp(call, "tile.tget_scale_addr")) {
           auto scale = ir::AsVarLike(call->args_[0]);
           auto data = ir::AsVarLike(call->args_[1]);
@@ -1433,6 +1443,11 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     MxScaleBindingCollector collector;
     for (const auto& param : func->params_) collector.definitions[param.get()] = 0;
     collector.VisitStmt(func->body_);
+    if (collector.has_selected_nd_fifo) {
+      ir::VecFifoSourceFacts source_facts;
+      source_facts.Analyze(func->body_);
+      fs_.full_dense_fifo_sources = source_facts.FullDenseSources();
+    }
     // Direct extraction is supported only for its paired MX operands. Check
     // every extracted scale, including one whose only binding is hidden behind
     // an alias or a control-flow result, before filtering the binding map.
@@ -3068,6 +3083,12 @@ void PTOCodegen::ValidateFixpipeInsertShapes() const {
           << "tile.assemble with pre_quant requires a full-width Acc when the Mat target is not reused";
     }
   }
+}
+
+void PTOCodegen::RequireDirectNDFifoSource(const ir::CallPtr& push) {
+  CHECK_SPAN(fs_.full_dense_fifo_sources.count(push.get()) != 0, push->span_)
+      << "A5 direct ND FIFO requires aligned, dense, initialized source storage with a full live descriptor";
+  RequireDirectNDHandoffSource(push->args_[0], push->span_);
 }
 
 void PTOCodegen::RequireDirectNDHandoffSource(const ir::ExprPtr& source, const ir::Span& span) {

@@ -9,6 +9,7 @@
 
 """Extended register APIs through parsing, passes and VMI lowering."""
 
+import csv
 import os
 import re
 import subprocess
@@ -874,30 +875,56 @@ def kernel(a: pl.Tensor[[64,64],pl.FP32], b: pl.Tensor[[64,64],pl.BF16],
     assert ("fractal_nz_row_plus_one" in emitted) == expect_padding
 
 
-def _register_fifo_input(cols, *, rows=32, second_reader=False, epochs: int | str = 64):
-    stores = []
-    for offset in range(0, rows * cols, 64):
-        stores.extend(
-            [
-                f"v = pl.reg.load(flat, {offset}, lanes=64)",
-                'w = pl.reg.convert(v, dtype=pl.BF16, rounding="R", saturate=False)',
-                f"y = pl.reg.store(y, {offset}, w, mask)",
-            ]
-        )
+def _register_fifo_input(
+    cols,
+    *,
+    rows=32,
+    second_reader=False,
+    epochs: int | str = 64,
+    dtype="BF16",
+    schedule="unrolled",
+    defect="",
+):
+    def cast(offset):
+        extra = {
+            "interleaved": ["w = pl.reg.add(w, w)"],
+            "read_destination": [f"prior = pl.reg.load(y, {offset}, lanes=64)", "w = pl.reg.add(w, prior)"],
+        }
+        return [
+            f"v = pl.reg.load(flat, {offset}, lanes=64)",
+            f'w = pl.reg.convert(v, dtype=pl.{dtype}, rounding="R", saturate=False)',
+            *extra.get(defect, []),
+            f"y = pl.reg.store(y, {offset}, w, mask)",
+        ]
+
+    count = rows * cols // 64 - int(defect == "hole")
+    if schedule == "flat_loop":
+        stride = 32 if defect == "overlap" else 64
+        stores = [
+            f"for index in pl.hardware_loop({count}):",
+            *(f"    {s}" for s in cast(f"index * {stride}")),
+        ]
+    elif schedule == "row_loop":
+        stores = [f"for index in pl.hardware_loop({rows}):"]
+        for col in range(0, cols, 64):
+            stores.extend(f"    {s}" for s in cast(f"index * {cols} + {col}"))
+    else:
+        stores = [s for start in range(count) for s in cast(64 * start)]
     body = "\n            ".join(stores)
-    side_param = f", side: pl.Out[pl.Tensor[[{rows},{cols}],pl.BF16]]" if second_reader else ""
+    mask = "pl.reg.active_mask(63, lanes=64)" if defect == "mask" else "pl.reg.full_mask(lanes=64)"
+    side_param = f", side: pl.Out[pl.Tensor[[{rows},{cols}],pl.{dtype}]]" if second_reader else ""
     observe_nd = "pl.store(nd, [0,0], side)" if second_reader else ""
     trip_param = ", trips: pl.Scalar[pl.INDEX]" if epochs == "trips" else ""
     function = pl.parse(f"""@pl.function(type=pl.FunctionType.InCore)
-def kernel(a: pl.Tensor[[2,{rows},{cols}],pl.FP32], b: pl.Tensor[[{cols},64],pl.BF16],
+def kernel(a: pl.Tensor[[2,{rows},{cols}],pl.FP32], b: pl.Tensor[[{cols},64],pl.{dtype}],
            out: pl.Out[pl.Tensor[[{rows},64],pl.FP32]]{side_param}{trip_param}
            ) -> pl.Tensor[[{rows},64],pl.FP32]:
     for e in pl.range({epochs}):
         x = pl.tile.load(a, [e%2,0,0], [1,{rows},{cols}], [1,{rows},{cols}], target_memory=pl.Mem.Vec)
         flat = pl.reshape(x, [{rows * cols}])
-        y = pl.tile.full([{rows * cols}], pl.BF16, 0)
+        y = pl.tile.full([{rows * cols}], pl.{dtype}, 0)
         with pl.reg_scope():
-            mask = pl.reg.full_mask(lanes=64)
+            mask = {mask}
             {body}
         nd = pl.reshape(y, [{rows},{cols}])
         {observe_nd}
@@ -934,6 +961,116 @@ def _lower_fifo_route(program, route, solver, directory):
                 program = step(program)
     assert isinstance(program, ir.Program)
     return program
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("rows", "source", "expected_routes"),
+    [
+        (16, "fresh", {"direct", "plain", "row-plus-one"}),
+        (16, "alias", {"direct", "plain", "row-plus-one"}),
+        (16, "filled", {"direct", "plain", "row-plus-one"}),
+        (64, "filled", {"direct", "plain", "row-plus-one"}),
+        (16, "partial", {"plain", "row-plus-one"}),
+        (16, "partial_multiply", {"plain", "row-plus-one"}),
+        (16, "filled_multiply", {"direct", "plain", "row-plus-one"}),
+        (16, "shrink_then_fill", {"direct", "plain", "row-plus-one"}),
+    ],
+)
+def test_one_panel_fifo_initialized_storage(direct_nz_probe, rows, source, expected_routes):
+    solver, directory = direct_nz_probe
+    valid = f"{rows}, 16" if source in ("fresh", "alias") else "height, 1"
+    if source == "shrink_then_fill":
+        valid = f"{rows}, 8"
+    statements = {
+        "fresh": "src = part",
+        "alias": "alias = part\n        src = alias",
+        "filled": (
+            f"pad = pl.tile.fillpad(part, pad_value=pl.PadValue.zero)\n"
+            f"        src = pl.tile.set_validshape(pad, {rows}, 16)"
+        ),
+        "partial": f"src = pl.tile.set_validshape(part, {rows}, 16)",
+        "partial_multiply": (
+            f"wide = pl.tile.set_validshape(part, {rows}, 16)\n        src = pl.tile.muls(wide, 1.0)"
+        ),
+        "filled_multiply": (
+            "pad = pl.tile.fillpad(part, pad_value=pl.PadValue.zero)\n"
+            f"        wide = pl.tile.set_validshape(pad, {rows}, 16)\n"
+            "        src = pl.tile.muls(wide, 1.0)"
+        ),
+        "shrink_then_fill": (
+            f"narrow = pl.tile.set_validshape(part, {rows}, 4)\n"
+            "        src = pl.tile.fillpad(narrow, pad_value=pl.PadValue.zero)"
+        ),
+    }
+    program = pl.parse(f"""@pl.program
+class OnePanel:
+    @pl.function(type=pl.FunctionType.InCore)
+    def gemm(self, x: pl.Tensor[[{rows}, 16], pl.BF16], height: pl.Scalar[pl.INDEX],
+             rhs: pl.Tensor[[16, 16], pl.BF16], out: pl.Out[pl.Tensor[[{rows}, 16], pl.FP32]]):
+        part = pl.tile.load(x, [0, 0], [{rows}, 16], [{valid}], target_memory=pl.Mem.Vec)
+        {statements[source]}
+        left = pl.tile.move(src, target_memory=pl.Mem.Left)
+        right = pl.tile.load(rhs, [0, 0], [16, 16], [16, 16], target_memory=pl.Mem.Mat)
+        pl.store(pl.matmul(left, right), [0, 0], out)
+""")
+    with passes.PassContext(
+        [],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
+    ):
+        before, after = directory / "one_panel_before.msgpack", directory / "one_panel_after.msgpack"
+        for step in PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes:
+            if step.get_name() == "AutoLayout":
+                ir.serialize_to_file(program, str(before))
+                listed = subprocess.run(
+                    [str(solver), "list-vec-to-mat", str(before)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                routes = list(csv.DictReader(listed.stdout.splitlines(), delimiter="\t"))
+                assert len({row["op_id"] for row in routes}) == 1, listed.stdout
+                assert {row["route"] for row in routes if row["pricing"] != "unavailable"} == expected_routes
+                site = routes[0]["op_id"]
+                forced = subprocess.run(
+                    [str(solver), "force-vec-to-mat-sites", str(before), str(after), f"{site}=direct"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if "direct" in expected_routes:
+                    assert forced.returncode == 0, forced.stderr
+                    program = ir.deserialize_from_file(str(after))
+                    continue
+                assert forced.returncode != 0 and "unavailable" in forced.stderr
+            program = step(program)
+    endpoints = [
+        f for f in program.functions.values() if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC)
+    ]
+    caller = (
+        codegen.PTOCodegen()
+        .generate_bundle(ir.Program(endpoints, "OnePanel", SPAN), emit_tile_addr=True, emit_source_loc=False)
+        .caller_source
+    )
+    (push,) = [line for line in caller.splitlines() if "pto.tpush_to_aic" in line]
+    assert ("blayout=row_major, slayout=none_box" in push) == ("direct" in expected_routes)
+    repacks = re.findall(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", caller)
+    assert len(repacks) == int("direct" not in expected_routes)
+    if source == "filled":
+        (fill,) = [line for line in caller.splitlines() if "pto.tfillpad" in line]
+        assert re.search(r"outs\((%[\w.]+)", fill)[1] == re.search(r"tpush_to_aic\((%[\w.]+)", push)[1]
+    pto, cpp = directory / "one_panel.pto", directory / "one_panel.cpp"
+    pto.write_text(caller)
+    ptoas = find_ptoas_binary()
+    assert ptoas is not None
+    subprocess.run(
+        [ptoas, str(pto), "--pto-arch=a5", "--pto-level=level3", "-o", str(cpp)],
+        check=True,
+        timeout=120,
+    )
 
 
 @pytest.mark.ptoas_compile
@@ -1028,6 +1165,247 @@ def test_direct_register_fifo_preserves_other_reader(direct_nz_probe):
         assert result.returncode != 0
         assert "unavailable" in result.stderr
         assert not after.exists()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("rows", "cols", "dtype", "schedule", "defect", "padded"),
+    [
+        (16, 192, "FP16", "flat_loop", "", True),
+        (16, 192, "FP16", "row_loop", "", False),
+        (16, 192, "FP16", "row_loop", "", True),
+        (32, 128, "BF16", "row_loop", "interleaved", True),
+        (16, 64, "FP16", "unrolled", "", True),
+    ],
+)
+def test_affine_flat_register_fifo(rows, cols, dtype, schedule, defect, padded, direct_nz_probe):
+    solver, directory = direct_nz_probe
+    program = _lower_fifo_route(
+        _register_fifo_input(cols, rows=rows, dtype=dtype, schedule=schedule, defect=defect),
+        "register-row-plus-one" if padded else "register-nz",
+        solver,
+        directory,
+    )
+    functions = [
+        f
+        for f in program.functions.values()
+        if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC, pl.FunctionType.VF)
+    ]
+    vf = next(f for f in functions if f.func_type == pl.FunctionType.VF)
+
+    class Stores(ir.IRVisitor):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def visit_call(self, call):
+            if call.op.name == ir.get_op("reg.store").name:
+                self.calls.append(call)
+            super().visit_call(call)
+
+    def address(expr, index):
+        if isinstance(expr, ir.ConstInt):
+            return expr.value
+        if isinstance(expr, ir.Var):
+            assert expr.name_hint.startswith("index")
+            return index
+        left, right = address(expr.left, index), address(expr.right, index)
+        if isinstance(expr, ir.Add):
+            return left + right
+        if isinstance(expr, ir.Mul):
+            return left * right
+        if isinstance(expr, ir.Sub):
+            return left - right
+        assert schedule != "row_loop", "invariant columns must not require per-row quotient or remainder"
+        if isinstance(expr, ir.FloorDiv):
+            return left // right
+        assert isinstance(expr, ir.FloorMod)
+        return left % right
+
+    stores = Stores()
+    stores.visit_function(vf)
+    iterations = {"flat_loop": rows * cols // 64, "row_loop": rows, "unrolled": 1}[schedule]
+    pitch = rows + int(padded)
+    packed = bytearray(b"\xff\xff" * (pitch * cols))
+    logical = b"".join(n.to_bytes(2, "little") for n in range(rows * cols))
+    assert len(stores.calls) * iterations * 64 == rows * cols
+    for i in range(iterations):
+        for j, store in enumerate(stores.calls):
+            base = address(store.args[1], i)
+            assert store.kwargs["block_stride"] == pitch
+            for lane in range(64):
+                nd = (i * len(stores.calls) + j) * 64 + lane
+                nz = (base + lane // 16 * pitch * 16 + lane % 16) * 2
+                assert packed[nz : nz + 2] == b"\xff\xff"
+                packed[nz : nz + 2] = logical[nd * 2 : nd * 2 + 2]
+    decoded = b"".join(
+        packed[2 * addr : 2 * addr + 2]
+        for row in range(rows)
+        for col in range(cols)
+        for addr in [(col // 16 * pitch + row) * 16 + col % 16]
+    )
+    assert decoded == logical
+    if padded:
+        for panel in range(cols // 16):
+            padding = (panel * pitch + rows) * 32
+            assert packed[padding : padding + 32] == b"\xff" * 32
+
+    bundle = codegen.PTOCodegen().generate_bundle(
+        ir.Program(functions, "AffineFlatRegisterFifo", SPAN),
+        emit_tile_addr=True,
+        emit_source_loc=False,
+    )
+    assert (
+        "compact=2" in next(line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line)
+    ) == padded
+    assert not re.search(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", bundle.caller_source)
+    assert "pto.vsstb " in _compile_native_register_source(bundle.helpers[0].source, directory).lower()
+
+
+@pytest.mark.parametrize(
+    ("cols", "defect"), [(64, "hole"), (64, "overlap"), (64, "mask"), (96, ""), (64, "read_destination")]
+)
+def test_affine_flat_register_fifo_rejects_unsafe_stores(cols, defect, direct_nz_probe):
+    solver, directory = direct_nz_probe
+    program = _register_fifo_input(cols, rows=16, schedule="flat_loop", defect=defect)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _lower_fifo_route(program, "register-nz", solver, directory)
+    assert "unavailable" in error.value.stderr
+
+
+@pytest.mark.ptoas_compile
+def test_per_site_fifo_routes(direct_nz_probe):
+    solver, directory = direct_nz_probe
+    source, target = directory / "sites_before.msgpack", directory / "sites_after.msgpack"
+    program = pl.parse_program("""@pl.program
+class SiteRoutes:
+    @pl.function
+    def mixed(self, x: pl.Tensor[[32, 64], pl.FP32], w: pl.Tensor[[64, 16], pl.FP16],
+              side: pl.Out[pl.Tensor[[32, 64], pl.FP16]],
+              out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]) -> pl.Tensor[[32, 16], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            rhs = pl.tile.load(w, [0, 0], [64, 16], target_memory=pl.Mem.Mat)
+            for none_lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                whole = pl.tile.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+                whole_fp16 = pl.tile.cast(whole, pl.FP16, mode="rint", saturation_mode="off")
+                first = pl.aic_gather(whole_fp16)
+            acc = pl.tile.matmul(first, rhs)
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                half = pl.tile.load(x, [lane * 16, 0], [16, 64], target_memory=pl.Mem.Vec)
+                shared = pl.tile.cast(half, pl.FP16, mode="rint", saturation_mode="off")
+                side = pl.tile.store(shared, [lane * 16, 0], side)
+                second = pl.aic_gather(shared)
+                exclusive = pl.tile.cast(half, pl.FP16, mode="rint", saturation_mode="off")
+                third = pl.aic_gather(exclusive)
+            acc = pl.tile.matmul_acc(acc, second, rhs)
+            acc = pl.tile.matmul_acc(acc, third, rhs)
+            out = pl.tile.store(acc, [0, 0], out)
+        return out
+""")
+
+    def run(command, *args, succeeds=True):
+        result = subprocess.run(
+            [str(solver), command, str(source), *map(str, args)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if succeeds:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0
+        return result
+
+    def read_sites(result):
+        sites = {}
+        for row in csv.DictReader(result.stdout.splitlines(), delimiter="\t"):
+            if row["op_name"] == "tile.aic_gather":
+                sites.setdefault(row["op_id"], {})[row["route"]] = row
+        return sites
+
+    def selected(sites, site):
+        (route,) = [route for route, row in sites[site].items() if row["selected"] == "yes"]
+        return route
+
+    def make_bundle(lowered):
+        endpoints = [
+            f
+            for f in lowered.functions.values()
+            if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC, pl.FunctionType.VF)
+        ]
+        return codegen.PTOCodegen().generate_bundle(
+            ir.Program(endpoints, "SiteRoutes", SPAN),
+            emit_tile_addr=True,
+            emit_source_loc=False,
+        )
+
+    with passes.PassContext(
+        [],
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        _backend=backend.get_backend_instance(backend.BackendType.Ascend950),
+    ):
+        tail = iter(PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes)
+        for step in tail:
+            if step.get_name() == "AutoLayout":
+                break
+            program = step(program)
+        tail = list(tail)
+        ir.serialize_to_file(program, str(source))
+        sites = read_sites(run("list-vec-to-mat"))
+        assert len(sites) == 3
+        (whole,) = [site for site, routes in sites.items() if "backend" in routes]
+        (exclusive,) = [
+            site for site, routes in sites.items() if routes["register-nz"]["producer"] == "register"
+        ]
+        (shared,) = sites.keys() - {whole, exclusive}
+        assert sites[whole]["plain"]["pricing"] == "unavailable"
+        assert sites[shared]["register-nz"]["pricing"] == "unavailable"
+        assert sites[exclusive]["register-row-plus-one"]["pitch"] == "17"
+
+        command = "force-vec-to-mat-sites"
+        bad = run(command, target, f"{whole}=plain", succeeds=False)
+        assert "unavailable" in bad.stderr and not target.exists()
+        bad = run(command, target, f"{shared}=plain", f"{shared}=row-plus-one", succeeds=False)
+        assert "Duplicate" in bad.stderr and not target.exists()
+        bad = run(command, target, "unknown=plain", succeeds=False)
+        assert "Unknown Vec-to-Mat site" in bad.stderr and not target.exists()
+        bad = run(command, target, f"{shared}=unknown", succeeds=False)
+        assert "Unknown Vec-to-Mat route" in bad.stderr and not target.exists()
+        forced = read_sites(run(command, target, f"{shared}=row-plus-one", f"{exclusive}=register-nz"))
+        assert selected(forced, whole) == "backend"
+        assert selected(forced, shared) == "row-plus-one"
+        assert selected(forced, exclusive) == "register-nz"
+        assert "excluded by probe request" in forced[exclusive]["plain"]["detail"]
+
+        def lower_selected():
+            lowered = ir.deserialize_from_file(str(target))
+            for step in tail:
+                lowered = step(lowered)
+            return make_bundle(lowered)
+
+        bundle = lower_selected()
+        pushes = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line]
+        assert len(pushes) == 3
+        assert [("split = 1" in line, "compact=2" in line) for line in pushes] == [
+            (False, False),
+            (True, True),
+            (True, False),
+        ]
+        assert len(bundle.helpers) == 1
+
+        routes = [r for r, row in sites[exclusive].items() if row["pricing"] != "unavailable"]
+        for route in routes:
+            assignments = [f"{exclusive}={r}={0 if r == route else 1000000}" for r in routes]
+            priced = read_sites(run("price-vec-to-mat-sites", target, *assignments))
+            assert selected(priced, exclusive) == route
+            assert selected(priced, whole) == selected(sites, whole)
+            bundle = lower_selected()
+            push = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line][-1]
+            assert ("compact=2" in push) == route.endswith("row-plus-one")
+            assert bool(bundle.helpers) == route.startswith("register-")
+            if bundle.helpers:
+                assert "pto.vsstb" in _compile_native_register_source(bundle.helpers[0].source, directory)
 
 
 def _nz_register_producer_program(
@@ -1277,7 +1655,7 @@ def test_nz_register_producer_late_mat_allocation(extra_use, direct_nz_probe):
             _nz_register_producer_bundle(
                 OptimizationStrategy.AutoLayout, True, late_destination=True, probe=direct_nz_probe
             )
-        assert "Forced Vec-to-Mat layout is unavailable" in failure.value.stderr
+        assert "Forced direct NZ register producer is unavailable for this insertion" in failure.value.stderr
         return
     bundle = _nz_register_producer_bundle(
         OptimizationStrategy.AutoLayout, False, late_destination=True, probe=direct_nz_probe
@@ -1530,6 +1908,59 @@ class BroadcastFifo:
         assert ("pto.vgather" in lowered_helper) == (columns % 128 != 0)
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("cols", "epochs", "scale_placement", "direct"),
+    [
+        (16, "48", "local", False),
+        (128, "48", "local", True),
+        (128, "trips", "local", False),
+        (128, "48", "hoisted", True),
+        (128, "48", "mutated", False),
+    ],
+)
+def test_repeated_native_fifo_ranking(cols, epochs, scale_placement, direct, direct_nz_probe):
+    solver, directory = direct_nz_probe
+    trip_arg = ", trips: pl.Scalar[pl.INDEX]" if epochs == "trips" else ""
+    scale_load = f"scales = pl.load(s, [0,0], [1,{cols}], target_memory=pl.Mem.Vec)"
+    outer_load = scale_load if scale_placement != "local" else ""
+    inner_load = scale_load if scale_placement == "local" else ""
+    mutate = "pl.tile.write(scales, [0,0], pl.const(2.0, pl.BF16))" if scale_placement == "mutated" else ""
+    program = pl.parse(f"""@pl.program
+class RepeatedNativeFifo:
+    @pl.function(type=pl.FunctionType.InCore)
+    def gemm(self, x: pl.Tensor[[64,{cols}],pl.BF16], s: pl.Tensor[[1,{cols}],pl.BF16],
+             b: pl.Tensor[[{cols},32],pl.BF16], out: pl.Out[pl.Tensor[[64,32],pl.FP32]]{trip_arg}):
+        right = pl.load(b, [0,0], [{cols},32], target_memory=pl.Mem.Mat)
+        {outer_load}
+        {mutate}
+        for epoch in pl.range({epochs}):
+            a = pl.load(x, [(epoch % 2) * 32,0], [32,{cols}], target_memory=pl.Mem.Vec)
+            {inner_load}
+            product = pl.col_expand_mul(a, scales)
+            mat = pl.move(product, pl.Mem.Mat)
+            pl.store(pl.matmul(mat,right), [(epoch % 2) * 32,0], out)
+""")
+    lowered = _lower_fifo_route(program, None, solver, directory)
+    endpoints = [
+        f
+        for f in lowered.functions.values()
+        if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC, pl.FunctionType.VF)
+    ]
+    bundle = codegen.PTOCodegen().generate_bundle(
+        ir.Program(endpoints, "RepeatedNativeFifo", SPAN),
+        emit_tile_addr=True,
+        emit_source_loc=False,
+    )
+    push = next(line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line)
+    assert bool(bundle.helpers) == direct
+    if cols == 16:
+        assert "slayout=none_box" in push
+    if direct:
+        assert "compact=2" in push
+        assert "pto.vsstb" in _compile_native_register_source(bundle.helpers[0].source, directory)
+
+
 @pytest.mark.parametrize(
     ("compact", "pitch", "offset", "error"),
     [
@@ -1563,6 +1994,7 @@ def check():
         (16, 128, "plain", ""),
         (16, 128, "row-plus-one", ""),
         (16, 128, "register-nz", "short_write"),
+        (16, 128, "register-nz", "unpublished_sibling"),
         (16, 128, "register-nz", "incompatible_pop"),
         (16, 128, "register-nz", "other_reader"),
         (16, 128, "register-nz", "short_reservation"),
@@ -1578,16 +2010,30 @@ def test_authored_split_fifo_register_producer(rows, columns, route, defect, dir
     extra = "use = pl.tile.add(result, result)" if defect == "other_reader" else ""
     mask_decl = "" if defect == "implicit_mask" else "full = pl.reg.full_mask(lanes=64)"
     mask_arg = "" if defect == "implicit_mask" else ", full"
+    sibling = defect == "unpublished_sibling"
+    sibling_formal = f", other: pl.InOut[pl.Tile[[{n}], pl.BF16, pl.Mem.Vec]]" if sibling else ""
+    sibling_store = (
+        f"shadow = pl.reg.store(other, row * {columns} + chunk * 64, value{mask_arg})" if sibling else ""
+    )
+    sibling_actual = (
+        f"shadow = pl.tile.create([{rows},{columns}],dtype=pl.BF16,target_memory=pl.Mem.Vec)\n"
+        f"        shadow_flat = pl.tile.reshape(shadow,[{n}])"
+        if sibling
+        else ""
+    )
+    sibling_arg = ", shadow_flat" if sibling else ""
+    sibling_reader = "observed = pl.tile.read(shadow, [0, 0])" if sibling else ""
     program = pl.parse(f"""@pl.program
 class SplitProducer:
     @pl.function(type=pl.FunctionType.VF)
-    def generate(self, out: pl.InOut[pl.Tile[[{n}], pl.BF16, pl.Mem.Vec]]):
+    def generate(self, out: pl.InOut[pl.Tile[[{n}], pl.BF16, pl.Mem.Vec]]{sibling_formal}):
         with pl.reg_scope():
             {mask_decl}
             value = pl.reg.broadcast(1, lanes=64, dtype=pl.BF16)
             for row in pl.hardware_loop({rows}):
                 for chunk in pl.hardware_loop({chunks}):
                     stored = pl.reg.store(out, row * {columns} + chunk * 64, value{mask_arg})
+                    {sibling_store}
 
     @pl.function(type=pl.FunctionType.AIC)
     def consume(self):
@@ -1604,9 +2050,11 @@ class SplitProducer:
                                       slot_size={payload}, slot_num=1, id=1)
         result = pl.tile.create([{rows},{columns}],dtype=pl.BF16,target_memory=pl.Mem.Vec)
         flat = pl.tile.reshape(result,[{n}])
-        self.generate(flat)
+        {sibling_actual}
+        self.generate(flat{sibling_arg})
         pl.tile.tpush_to_aic(result,split=1,id=1)
         {extra}
+        {sibling_reader}
 """)
     source = directory / "split.msgpack"
     target = directory / "selected.msgpack"
@@ -1618,7 +2066,7 @@ class SplitProducer:
         timeout=120,
         check=False,
     )
-    if defect and defect != "implicit_mask":
+    if defect and defect not in ("implicit_mask", "unpublished_sibling"):
         # A short producer write invalidates the fused recipe. The FIFO still
         # exists and can repack the source independently.
         reason = (
@@ -1638,3 +2086,74 @@ class SplitProducer:
         assert rewritten.count("reg.full_mask(") == 1
         assert rewritten.index("reg.full_mask(") < rewritten.index("for row")
     assert "split=1" in rewritten and "id=1" in rewritten
+
+
+@pytest.mark.ptoas_compile
+def test_authored_split_fifo_native_full_without_vf(direct_nz_probe):
+    solver, directory = direct_nz_probe
+    program = pl.parse("""@pl.program
+class SplitNative:
+    @pl.function(type=pl.FunctionType.AIC)
+    def consume(self):
+        slot = pl.system.reserve_buffer(name="kv", size=8192, base=-1)
+        pl.system.aic_initialize_pipe(pl.const(0,pl.INT32), slot, dir_mask=2,
+                                      slot_size=8192, slot_num=1, id=1)
+        joined: pl.Tile[[32,128],pl.BF16,pl.Mem.Mat] = pl.tile.tpop_from_aiv(split=1,id=1)
+        pl.system.tfree_to_aiv(joined, split=1, id=1)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def produce(self):
+        pl.func_attr({"dual_aiv_dispatch": True, "split_aiv": True})
+        peer = pl.system.import_peer_buffer(name="kv",peer_func="consume")
+        pl.system.aiv_initialize_pipe(pl.const(0,pl.INT32), peer, dir_mask=2,
+                                      slot_size=8192, slot_num=1, id=1)
+        source = pl.tile.full([16,128], pl.BF16, 1)
+        pl.tile.tpush_to_aic(source,split=1,id=1)
+""")
+    a5 = backend.get_backend_instance(backend.BackendType.Ascend950)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, _backend=a5):
+        pipeline = PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes
+        layout = next(i for i, step in enumerate(pipeline) if step.get_name() == "AutoLayout")
+        for step in pipeline[:layout]:
+            program = step(program)
+    before, after = directory / "native_split.msgpack", directory / "native_split_selected.msgpack"
+    ir.serialize_to_file(program, str(before))
+    listed = subprocess.run(
+        [str(solver), "list-vec-to-mat", str(before)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    routes = list(csv.DictReader(listed.stdout.splitlines(), delimiter="\t"))
+    assert len({row["op_id"] for row in routes}) == 1, listed.stdout
+    assert {row["route"] for row in routes if row["pricing"] != "unavailable"} == {"plain", "row-plus-one"}
+    for route in ("plain", "row-plus-one"):
+        subprocess.run(
+            [str(solver), "force-vec-to-mat-sites", str(before), str(after), f"{routes[0]['op_id']}={route}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        selected = ir.deserialize_from_file(str(after))
+        rewritten = python_print(selected, format=False)
+        assert "tile.move" in rewritten and "split=1" in rewritten
+        assert ("CompactMode.row_plus_one" in rewritten) == (route == "row-plus-one")
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, _backend=a5):
+            for step in pipeline[layout + 1 :]:
+                selected = step(selected)
+            bundle = codegen.PTOCodegen().generate_bundle(
+                selected, emit_tile_addr=True, emit_source_loc=False
+            )
+        (push,) = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line]
+        assert "split = 1" in push and ("compact=2" in push) == (route == "row-plus-one")
+        pto = directory / f"{route}.pto"
+        pto.write_text(bundle.caller_source)
+        ptoas = find_ptoas_binary()
+        assert ptoas is not None
+        subprocess.run(
+            [ptoas, str(pto), "--pto-arch=a5", "--pto-level=level3", "-o", str(pto.with_suffix(".cpp"))],
+            check=True,
+            timeout=120,
+        )

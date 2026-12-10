@@ -48,12 +48,19 @@ struct Register2DVfRecipe {
   FunctionPtr nz_producer;
 };
 
+struct FlatCastStore {
+  StmtPtr statement;
+  int64_t first_offset;
+  int64_t advance;
+};
+
 /// 1-D flat-cast VF returning a 1-D tile followed by a tile.reshape collapse.
 struct FlatCastVfRecipe {
   FunctionPtr vf;
   VarPtr returned;
   VarPtr reshaped;
-  int64_t cast_stores = 0;
+  std::vector<FlatCastStore> stores;
+  ForStmtPtr loop;
 };
 
 /// Rectangular hardware-loop VF writing a flat alias of a 2-D tile.create.
@@ -66,16 +73,6 @@ struct DenseStoreVfRecipe {
 using ProducerRecipe =
     std::variant<NativeTileRecipe, Register2DVfRecipe, FlatCastVfRecipe, DenseStoreVfRecipe>;
 
-struct AivInsertEndpoint {};
-
-struct UnsplitFifoEndpoint {};
-
-struct SplitFifoEndpoint {
-  TileTypePtr joined_slot;
-};
-
-using HandoffEndpoint = std::variant<AivInsertEndpoint, UnsplitFifoEndpoint, SplitFifoEndpoint>;
-
 struct NzRegisterProducerPlan {
   VarPtr allocation;
   TileTypePtr nz_type;
@@ -84,7 +81,6 @@ struct NzRegisterProducerPlan {
   std::map<int64_t, double> stores;
   bool all_lanes_active = true;
   ProducerRecipe recipe;
-  HandoffEndpoint endpoint;
 };
 
 /// One executable physical output representation advertised for a producer.
@@ -98,6 +94,7 @@ struct ProducerImplementation {
 
 /// Advertised direct-write capabilities and writeback binding for a handoff producer.
 struct ProducerCapabilities {
+  CallPtr defining_write;
   std::shared_ptr<const NzRegisterProducerPlan> plan;
   std::vector<ProducerImplementation> implementations;
   // True when direct lowering replaces a modeled tile op whose solver output must stay RowMajorFlat.
@@ -117,15 +114,35 @@ struct ProducerCapabilities {
   }
 };
 
-using NzRegisterProducerPlans =
-    std::unordered_map<const Call*, std::shared_ptr<const NzRegisterProducerPlan>>;
+/// A call and backing identify one production, including an in-place VF write
+/// to a destination argument. Reaching producer bindings are indexed separately.
+class NzRegisterProducerPlans {
+ public:
+  void Bind(const CallPtr& writer, const CallPtr& handoff,
+            std::shared_ptr<const NzRegisterProducerPlan> plan);
 
-/// Query the direct-write implementations advertised for a discovered producer plan.
-ProducerCapabilities QueryProducerCapabilities(const std::shared_ptr<const NzRegisterProducerPlan>& plan);
+  [[nodiscard]] std::optional<ProducerCapabilities> CapabilitiesFor(const CallPtr& handoff) const;
+  [[nodiscard]] bool empty() const { return producers_.empty(); }
+  [[nodiscard]] size_t size() const { return producers_.size(); }
 
-/// Query the direct-write implementations advertised at a handoff call site, if any.
-std::optional<ProducerCapabilities> QueryProducerCapabilities(const CallPtr& handoff,
-                                                              const NzRegisterProducerPlans& plans);
+ private:
+  struct Production {
+    const Call* writer;
+    const Var* backing;
+    bool operator==(const Production& other) const {
+      return writer == other.writer && backing == other.backing;
+    }
+  };
+
+  struct ProductionHash {
+    size_t operator()(const Production& value) const {
+      return std::hash<const Call*>{}(value.writer) ^ (std::hash<const Var*>{}(value.backing) << 1);
+    }
+  };
+
+  std::unordered_map<Production, ProducerCapabilities, ProductionHash> producers_;
+  std::unordered_map<const Call*, Production> reaching_write_;
+};
 
 /// Materialize only the producer selected by the solver.
 FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bool padded);
@@ -138,11 +155,20 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
 /// copy. This describes the existing producer; it grants no permission to rewrite it.
 int64_t CountMeasuredRegisterCastStores(const FunctionPtr& vf);
 
+struct ProducerDiscoveryCounts {
+  size_t caller_statements = 0;
+  size_t formal_candidates = 0;
+  size_t vf_assignments = 0;
+  size_t store_visits = 0;
+};
+
 /// Discover direct NZ alternatives on the original IR, before layout selection.
 /// When requested, also collect eligible native split repack sites independently of store recognition.
 NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
                                                 const backend::AscendLayoutSpec& target,
-                                                SplitFifoSlots* repack_sites = nullptr);
+                                                const SplitFifoSlots& slots,
+                                                SplitFifoSlots* repack_sites = nullptr,
+                                                ProducerDiscoveryCounts* counts = nullptr);
 }  // namespace pypto::ir::auto_layout
 
 #endif  // SRC_IR_TRANSFORMS_AUTO_LAYOUT_NZ_REGISTER_PRODUCER_H_

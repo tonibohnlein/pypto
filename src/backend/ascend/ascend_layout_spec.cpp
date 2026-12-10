@@ -413,6 +413,51 @@ std::optional<VecToMatDeviceRanking::RegisterOrder> VecToMatDeviceRanking::Regis
   return order;
 }
 
+std::optional<NativeFifoRank> VecToMatDeviceRanking::NativeProducer(VecToMatProtocol protocol,
+                                                                    const ir::OpPtr& producer, DataType dtype,
+                                                                    int64_t rows, int64_t cols,
+                                                                    int64_t epochs) {
+  if (protocol != kFifo || rows < 16 || rows > 128 || rows % 16 || cols < 16 || cols > 144 || cols % 16 ||
+      epochs < 16 || epochs > 64 || (dtype != DataType::BF16 && dtype != DataType::FP16)) {
+    return std::nullopt;
+  }
+  // Paired register-minus-repack ns per row, averaged across equal NZ pitches.
+  // The first coefficient predicts L=16; the second predicts each added epoch.
+  // Fitting and controls are documented in a5-vec-to-mat-calibration.md.
+  double mid, late;
+  bool interpolated_width = false;
+  if (ir::IsOp(producer, "tile.cast")) {
+    if (dtype != DataType::BF16) return std::nullopt;
+    const auto full = cols / 64;
+    const bool tail = cols % 64 != 0;
+    mid = -89.469918 + full * 74.410195 + tail * 488.749962;
+    late = -5.575804 + full * 4.629040 + tail * 30.410653;
+  } else if (ir::IsOp(producer, "tile.col_expand_mul")) {
+    struct Profile {
+      int panels;
+      double mid, late;
+    };
+    constexpr std::array profiles = {Profile{1, 318.680013, 19.417548}, Profile{2, 312.481445, 19.792053},
+                                     Profile{3, 304.227865, 18.686171}, Profile{4, -44.733398, -3.354329},
+                                     Profile{8, -69.177246, -4.557037}, Profile{9, -69.384766, -4.392517}};
+    const int panels = static_cast<int>(cols / 16);
+    const auto hi = std::lower_bound(profiles.begin() + 1, profiles.end(), panels,
+                                     [](const auto& p, int count) { return p.panels < count; });
+    const auto lo = hi - 1;
+    interpolated_width = panels != lo->panels && panels != hi->panels;
+    const double t = static_cast<double>(panels - lo->panels) / (hi->panels - lo->panels);
+    mid = lo->mid + t * (hi->mid - lo->mid);
+    late = lo->late + t * (hi->late - lo->late);
+  } else {
+    return std::nullopt;
+  }
+  const double repeats = epochs - 16;
+  const double delta = mid + repeats * late;
+  const double band = 36.755208 + repeats * 0.817871;
+  if (std::abs(delta) <= band) return std::nullopt;
+  return NativeFifoRank{delta < 0, interpolated_width};
+}
+
 const AscendLayoutSpec& GetAscend910LayoutSpec() {
   static constexpr AscendLayoutSpec spec{NzMatLoadEncoding::Gap16WithSplit};
   return spec;

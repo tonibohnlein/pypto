@@ -301,6 +301,7 @@ REGISTER_OP("tile.exp")
     .add_argument("tile", "Input tile (TileType)")
     .set_input_memory(0, MemorySpace::Vec)
     .set_output_memory(MemorySpace::Vec)
+    .set_pointwise_validity_args({0})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileUnaryType(args, kwargs, "tile.exp");
@@ -405,6 +406,7 @@ REGISTER_OP("tile.cast")
     .set_output_memory(MemorySpace::Vec)
     .forbid_output_alias(1)
     .set_lane_invariant_arg(1)
+    .set_pointwise_validity_args({0})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileCastType(args, kwargs, "tile.cast");

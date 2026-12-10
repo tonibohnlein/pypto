@@ -115,14 +115,25 @@ For an exclusive, fully overwritten destination the compiler also offers plain a
 
 The device model orders equivalent legal repack configurations, with plain first on a tie. For a shared handoff group, the solver selects one common repack before checking UB capacity. Capacity repair can switch the whole group to plain NZ if the padded copy does not fit. Both retain their allocation requirements. These local contrasts add no absolute cycles to the global objective. FP8, unmeasured fanouts and dynamic trip counts have no device price from this campaign.
 
+### Proving an existing FIFO source
+
+An unsplit one-panel A5 push may use the existing flat Vec allocation when the live descriptor spans the whole tile, the backing has dense aligned rows, and every lane has been initialized. The analysis follows bare aliases and descriptor updates separately from storage writes. A fresh fillpad covers its destination when the source's current data window is initialized and the fill establishes the fringe. Widening a descriptor by itself leaves the initialization footprint unchanged. Unknown views and slot geometry can exclude direct reads while the ordinary backend transfer remains available.
+
+Extraction, mixed expansion, and PTO emission verify the current IR. The analysis tracks descriptor validity and initialized storage separately. A write through a flattened alias invalidates the same backing. Straight-line code uses a hash table. Branches share unchanged storage states and retain the initialized rectangle and descriptor information common to both exits. Loop analysis visits the body once and accounts for aliases carried across iterations. For an explicit BF16 NZ insert, a symbolic destination row can reach lowering. The offset-specific calibration table requires known coordinates.
+
+Register pricing uses the same alternatives with and without calibration. When a device comparison supplies only an ordering, the compared routes share the analytical transfer plus plain repack estimate. Device order resolves the tie. The score is in estimated cycles, and the ranking retains its ordinal provenance.
+
 ### Writing NZ in the vector producer
 
-AutoLayout can consider an outlined BF16 producer that writes plain NZ
+AutoLayout can consider an outlined FP16 or BF16 producer that writes NZ
 directly. The compiler requires a private, fully valid tile, one call site
 and one following Mat handoff. Each recognized register store starts on a
-16-column boundary and stays within one logical row. The producer writes to
-the original UB allocation. A separate repack requires a second allocation
-and a conversion after the producer runs.
+16-column boundary and stays within one logical row. Constant stores and
+bounded affine stores in a single sequential loop must cover each logical
+element exactly once. The compiler rejects a destination alias that escapes
+or is read with the original layout. A proven passthrough tile carry becomes
+a reference to the same UB allocation in the emitted VF loop. A separate
+repack requires a second allocation and a conversion after the producer runs.
 
 The solver enumerates each producer implementation that can supply the handoff.
 When the required component prices exist, it compares the block-strided store and
@@ -177,11 +188,96 @@ A full-window `tile.col_expand_mul` can also produce the FIFO payload directly. 
 
 A single 16-column panel can use the flat FIFO transfer as well as either direct producer. Eligibility follows the target transfer contract and the 32-byte register-store addressing. The shapes used to fit the timing model impose no upper size limit on the producer rewrite.
 
+### Repeated native producer ranking
+
+The physical 950PR `unsplit-fifo-12-block-mid-slope-v2` archive compares
+native FP32-to-BF16 RINT cast and FP16/BF16 broadcast multiply plus NZ repack
+with the corresponding direct register writes. Within each of 12 matched
+blocks, subtract each native route from the register route with the same
+pitch, then average the two differences. Take the median across blocks and
+divide by the row count. Fit the 16-epoch latency contrast and the 16-to-64
+increment separately. The cast fit uses least squares with an intercept,
+the number of full 64-column chunks and the presence of a tail. The multiply
+fit uses the median at each measured width, pools both dtypes and interpolates
+linearly in 32-byte panels. The uncertainty band uses the 75th percentile
+of the normalized same-binary control bands in the archive.
+
+The compiler applies this evidence to full unsplit FIFO sites with 16–128
+rows, 16–144 columns and a statically known 16–64 epochs. It only orders an
+equal-priced native and direct pair at the same pitch. The existing costs,
+flat-route preference, and memory requirements still determine feasibility
+and global selection. First use, symbolic trip counts, out-of-range geometry,
+FP16 casts, explicit inserts and split FIFOs use the ordinary estimates.
+At intermediate multiply widths the probe labels the tie-breaker
+`same-pitch-native-interpolated-width`. The 48×80 and 48×96 BF16 cases have
+retrospective device comparisons. Width 112 and intermediate-width FP16
+predictions remain provisional. All legal candidates stay available.
+The measured contrasts include the fused helper, FIFO and Cube execution and
+do not identify an absolute operator cycle count.
+
+Run the replay from the same checkout and Python environment used for the
+producer campaign. `ARCHIVE_DATA` is the extracted archive's `data` directory.
+`EXTENSION_ARCHIVE` is the fresh 80/96-column archive with SHA-256
+`b82f3ccf64bddeeb5cc35a18f0ec86dc338ebc168239442965b81cc34cfbc359`.
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python tests/benchmarks/a5_vec_to_mat/replay_native_rank.py "$ARCHIVE_DATA" \
+    --extension-archive "$EXTENSION_ARCHIVE"
+```
+
+The replay refits while excluding all cases of each held-out shape, then
+evaluates the final fit on the fresh widths. Its within-pitch report scores
+both native/register pairs against the paired intervals and control band.
+The full-route report starts with the padded native route and considers all
+measured arms when counting resolved regret. That report isolates the effect
+of changing the producer at the same pitch. Production can also select the
+plain pitch or flat transfer and can reject an option under allocation pressure.
+A producer input can also come from a dominating load into a private Vec
+allocation. The input must still be dense and every use must be read-only.
+The producer and its output handoff remain in the same block.
+
+| Evaluation | At 16 epochs | At 64 epochs |
+| --- | --- | --- |
+| Held-shape, within pitch | 49 wins, 7 losses, 10 unresolved | 59 wins, 6 losses, 1 unresolved |
+| Held-shape, switches to registers only | 12 wins, 0 losses, 4 unresolved | 21 wins, 0 losses, 1 unresolved |
+| Held-shape, full route from padded native | 18 of 33 fastest, 3 resolved misses | 19 of 33 fastest, 7 resolved misses |
+| Fresh widths, full route from padded native | 4 of 4 fastest, 0 resolved misses | 4 of 4 fastest, 0 resolved misses |
+
+The fresh-width result is retrospective because those measurements were
+available when selecting the model design. Separately, the ordinary compiler
+replay across the original 44 cases at 16 and 64 epochs chose the observed
+fastest route in 78 of 88 cells. Compared with padded native it improved 26
+resolved cells and regressed in zero. Its one resolved miss against the
+observed fastest was the 64×64 BF16 cast at 64 epochs. Its worst observed
+selected-to-fastest ratio was 1.0872. All eight ordinary compiler selections
+at the fresh widths were fastest in their archived comparisons. The replay
+queried the solver with literal epoch counts and matched the selected route
+labels against archived measurements of forced routes with runtime trip
+counts. It did not time the newly compiled kernels on hardware.
+
+### Per-site compiler probe
+
+Use the `auto_layout_solver` executable with a serialized program captured
+just before AutoLayout. `list-vec-to-mat INPUT` reports operation IDs,
+available routes, pitch, ordinary selection and pricing provenance. To force
+multiple sites, run `force-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE [...]`.
+Only the specified sites are constrained. The benchmark can also inject
+`price-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE=CYCLES [...]` while retaining
+all alternatives and running the ordinary solver on that instance. Run the
+production suffix on `OUTPUT` to inspect or compile the resulting FIFO.
+
 ### Authored row-split FIFO
 
 An authored AIV push can expose producer alternatives when both pipe initializers, the peer reservation and every matching AIC pop establish the same joined NZ Mat slot. Each Vec lane supplies half its rows. A full row/chunk register-store loop into a private flat view can write plain or RowPlusOne NZ directly. The compiler checks the loop coverage, both destination windows and the lifetime of the lane allocation. The separate native repacks remain available. All four routes participate in the ordinary solve. A separate repack pays for reading and writing the lane payload. An in-place change to the register store avoids that copy. Repeated-handoff hardware timings distinguish the two pitches, but their differences in nanoseconds do not establish absolute cycle costs for a single production handoff.
 
 A full UP_DOWN `tile.aic_gather` can express the same two-lane transfer before the compiler creates the pipe. Separate repacks leave the source available to other readers. A compatible single-reader cast may instead write the selected layout into its own lane buffer. Both forms keep the two lane windows and the joined Mat slot. For a tuple-projected source, AutoLayout checks the backing tile before offering a repack. A sliced or strided backing keeps its ordinary transfer.
+
+When ordinary gather lowering materializes an NZ adapter, AutoLayout accounts
+for its allocation at the gather operation. The adapter is absent when the
+producer already supplies the transfer layout. Explicit zero offsets and
+canonical row strides in ordinary Vec-to-Mat handoffs are eligible under
+the same geometry and backing checks as their implicit forms.
 
 In the DeepSeek V4.1 drafter, two 32×512 BF16 lanes supply one 64×512 KV tile for QK and PV. Direct writes remove the decoder repack at both nonempty publication sites. The empty paths and the probability FIFO retain their own implementations.
 

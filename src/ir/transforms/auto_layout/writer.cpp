@@ -486,7 +486,11 @@ class LayoutAssignmentWriter : public IRMutator {
       const auto& plan = *it->second;
       const auto& type = config.register_padding_begin ? plan.padded_type : plan.nz_type;
       INTERNAL_CHECK(type) << "Selected Vec-to-Mat register producer lacks target type for " << id;
-      nz_register_allocations_.emplace(plan.allocation.get(), type);
+      const auto bind_allocation = [&](const VarPtr& backing) {
+        INTERNAL_CHECK(nz_register_allocations_.emplace(backing.get(), type).second)
+            << "Conflicting Vec-to-Mat backing assignment for " << id;
+      };
+      bind_allocation(plan.allocation);
       std::visit(
           [&](const auto& recipe) {
             using T = std::decay_t<decltype(recipe)>;
@@ -494,15 +498,16 @@ class LayoutAssignmentWriter : public IRMutator {
               nz_tile_producers_.insert(recipe.tile_producer.get());
             } else {
               if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
-                nz_register_allocations_.emplace(recipe.returned.get(), type);
-                nz_register_allocations_.emplace(recipe.reshaped.get(), type);
+                bind_allocation(recipe.returned);
+                bind_allocation(recipe.reshaped);
               } else if constexpr (std::is_same_v<T, DenseStoreVfRecipe>) {
-                nz_register_allocations_.emplace(recipe.flat_argument.get(), type);
+                bind_allocation(recipe.flat_argument);
               }
               const auto helper =
                   MaterializeNzRegisterProducer(plan, config.register_padding_begin.has_value());
               INTERNAL_CHECK(helper) << "Failed to materialize Vec-to-Mat register helper for " << id;
-              nz_register_helpers_.emplace(helper->name_, helper);
+              INTERNAL_CHECK(nz_register_helpers_.emplace(helper->name_, helper).second)
+                  << "Conflicting Vec-to-Mat helper assignment for " << id;
             }
           },
           plan.recipe);
@@ -2415,6 +2420,9 @@ class LayoutAssignmentWriter : public IRMutator {
       args[index] = index == argument ? source : VisitExpr(args[index]);
     }
     auto attrs = ReplaceOrInsertKwarg(call->attrs_, backend::kVecToMatSourceSelectedAttr, true);
+    if (IsOp(call, "tile.move")) {
+      attrs = ReplaceOrInsertKwarg(attrs, backend::kVecToMatFifoHandoffAttr, true);
+    }
     // The Mat result keeps its original descriptor and backing. Only the
     // source operand changes, and mixed expansion inspects its real Vec type.
     auto rebuilt = CreateOpCallWithAttrs(call->op_->name_, args, call->kwargs_, attrs, call->span_);

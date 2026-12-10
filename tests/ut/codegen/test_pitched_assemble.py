@@ -9,9 +9,11 @@
 
 """A Vec TMOV destination window is independent of the source pitch."""
 
+import re
+
 import pypto.language as pl
 import pytest
-from pypto import backend, codegen, passes
+from pypto import backend, codegen, ir, passes
 from pypto.backend import pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -75,3 +77,43 @@ def test_pitched_vec_assemble_window(tmp_path, column, length, pitch, offset, st
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
     assert "TMOV(" in pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("authored_nz", [False, True], ids=["solver-repack", "authored-nz"])
+def test_dynamic_bf16_insert_extends_partial_mat(tmp_path, authored_nz):
+    # k=0 writes within the valid rows; k=1 writes into the second half of
+    # the same allocation. The source extent and destination pitch stay fixed.
+    producer = (
+        "pl.tile.move(nd, target_memory=pl.Mem.Vec, "
+        "blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)"
+        if authored_nz
+        else "nd"
+    )
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel(k: pl.Scalar[pl.INDEX]):
+    nd = pl.tile.full([16, 128], pl.BF16, 1)
+    parent = pl.tile.create([32, 128], pl.BF16, target_memory=pl.Mem.Mat)
+    partial = pl.tile.set_validshape(parent, 16, 128)
+    source = {producer}
+    result = pl.tile.assemble(partial, source, [(k % 2) * 16, 0])
+""")
+    target = backend.BackendType.Ascend950
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    strategy = OptimizationStrategy.Default if authored_nz else OptimizationStrategy.AutoLayout
+    with passes.PassContext([], _backend=backend.get_backend_instance(target)):
+        optimized = PassManager.get_strategy(strategy).run_passes(
+            ir.Program([function], "Insert", ir.Span.unknown())
+        )
+        mlir = codegen.PTOCodegen().generate_bundle(optimized, emit_source_loc=False).caller_source
+    row = re.search(r"(%\w+) = arith.muli .*%c16_index : index", mlir)
+    assert row
+    insert = next(line for line in mlir.splitlines() if "pto.tinsert ins(" in line)
+    assert f", {row.group(1)}, %c0_index :" in insert
+    assert "loc=vec, dtype=bf16, rows=16, cols=128" in insert
+    assert "blayout=col_major, slayout=row_major" in insert
+    assert "loc=mat, dtype=bf16, rows=32, cols=128" in insert
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    assert "TINSERT(" in pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))

@@ -166,6 +166,25 @@ struct VecConversionStorage {
   uint64_t scratch_bytes;
 };
 
+enum class VecToMatPriceSource : uint8_t {
+  Unspecified,
+  ForcedProbe,
+  DeviceRegisterRanking,
+  UnpricedRegisterTie,
+  DeviceRepackRanking,
+  ExtrapolatedSingleUseModel,
+  SingleUseModel,
+  CalibratedInsert,
+  EstimatedTransfer,
+  EstimatedTransferCalibratedRepack,
+  EstimatedTransferRepack,
+  SamePitchNativeEstimate,
+  SamePitchNativeDeviceRanking,
+  InterpolatedNativeDeviceRanking,
+  CalibratedInsertRegisterStore,
+  ProbePriceOverride,
+};
+
 /// One legal input/output layout configuration for an IR operation.
 struct OperatorConfig {
   std::string op_id;
@@ -196,6 +215,8 @@ struct OperatorConfig {
   // Fusing this consumer with its producer requires the input's actual source
   // layout. A conversion between the operations cannot implement this recipe.
   std::optional<size_t> required_source_input = std::nullopt;
+  // Provenance for the route's operator cost or ordering when prices tie.
+  VecToMatPriceSource vec_to_mat_price_source = VecToMatPriceSource::Unspecified;
   [[nodiscard]] double RepeatedCost(int64_t invocations, double effective_invocations) const;
   [[nodiscard]] LayoutSpec ExecutionInputLayout(size_t index) const;
 

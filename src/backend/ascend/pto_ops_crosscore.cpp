@@ -375,7 +375,7 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
                         op->span_)
         << "Internal error: selected Vec->Mat handoff does not match the physical FIFO slot";
     if (handoff == VecToMatHandoff::DirectND) {
-      codegen.RequireDirectNDHandoffSource(op->args_[0], op->span_);
+      codegen.RequireDirectNDFifoSource(op);
     } else {
       codegen.RequireFullHandoffSource(tile_buf, *source, op->span_, /*synthesized_repack=*/false);
     }

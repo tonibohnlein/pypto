@@ -598,6 +598,7 @@ class PTOCodegen : public CodegenBase {
   /// shape must agree with the source handle at the writeback.
   void RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span);
   void RequireDirectNDHandoffSource(const ir::ExprPtr& source, const ir::Span& span);
+  void RequireDirectNDFifoSource(const ir::CallPtr& push);
   void RequireFullHandoffSource(const std::string& ssa_name, const ir::TileType& type, const ir::Span& span,
                                 bool synthesized_repack);
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
@@ -1425,6 +1426,7 @@ class PTOCodegen : public CodegenBase {
     size_t next_tile_alloc_scope = 0;
 
     ir::FunctionPtr current_function;
+    std::unordered_set<const ir::Call*> full_dense_fifo_sources;
     ir::VarPtr current_result_var;
     std::string current_result_buf;
     std::shared_ptr<const ir::TileType> current_result_tile_type;
@@ -1549,6 +1551,7 @@ class PTOCodegen : public CodegenBase {
       tuple_element_index.clear();
       urma_transfer_destinations.clear();
       current_function.reset();
+      full_dense_fifo_sources.clear();
       current_result_var.reset();
       current_result_buf.clear();
       current_result_tile_type = nullptr;

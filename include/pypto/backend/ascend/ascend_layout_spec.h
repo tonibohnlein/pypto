@@ -25,6 +25,7 @@ namespace pypto::ir {
 class Call;
 class Expr;
 class MakeTuple;
+class Op;
 class Span;
 class TileType;
 enum class CompactMode;
@@ -116,6 +117,10 @@ enum class RepackRank { Plain, Padded, Tie };
 
 // Hardware time relative to writing a flat tile and repacking to plain NZ.
 enum class RegisterHandoff { RepackPlain, RepackPadded, WritePlain, WritePadded };
+struct NativeFifoRank {
+  bool prefer_register;
+  bool interpolated_width;
+};
 struct VecToMatDeviceRanking {
   using RegisterOrder = std::array<RegisterHandoff, 4>;
   [[nodiscard]] static std::optional<RegisterOrder> RegisterCastOrder(VecToMatProtocol protocol, int64_t rows,
@@ -126,6 +131,10 @@ struct VecToMatDeviceRanking {
                                                           int64_t epochs);
   [[nodiscard]] static std::optional<RepackRank> RegisterCast(VecToMatProtocol protocol, int64_t rows,
                                                               int64_t cols, int64_t stores, int64_t epochs);
+  /// Relative ranking at the same NZ pitch. An unresolved contrast has no ranking.
+  [[nodiscard]] static std::optional<NativeFifoRank> NativeProducer(
+      VecToMatProtocol protocol, const std::shared_ptr<const ir::Op>& producer, DataType dtype, int64_t rows,
+      int64_t cols, int64_t epochs);
 };
 
 struct VecToMatCostTable {
