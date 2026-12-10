@@ -1451,7 +1451,10 @@ def test_task_array_carries_prove_indexed_cross_visit_edges(loop, carry):
         if carry:
             assert "unsupported parallel task-ID collection" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
         else:
-            assert "no authored dependency from the earlier task occurrence" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+            assert (
+                "no authored dependency from the earlier task occurrence"
+                in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+            )
 
 
 @pytest.mark.parametrize(
@@ -1535,6 +1538,27 @@ def test_parallel_task_array_collection_proves_overlapping_writer_order(mode, ex
             assert "unsupported parallel task-ID array update" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
         else:
             assert "cached reader completion before overwrite" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize(("rebind", "expected"), [(False, True), (True, False)])
+def test_parallel_nested_loop_task_array_rebind_invalidates_parallel_write(rebind, expected):
+    yielded = "empty_slots" if rebind else "carry"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            empty_slots = pl.array.create(2, pl.TASK_ID)
+            for i in pl.parallel(1):
+                result, reader_id = pl.submit(self.reader, a, b, table, out)
+                pl.array.update_element(slots, 0, reader_id)
+                for j, (carry,) in pl.range(2, init_values=(slots,)):
+                    _touch = pl.system.task_dummy(deps=[])
+                    _next = pl.yield_({yielded})
+                _keep = pl.system.task_dummy(deps=[_next[0]])
+            written, writer_id = pl.submit(self.writer, a, table, deps=[slots[0]])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is expected, attrs
+    if not expected:
+        assert "cached reader completion before overwrite" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
 
 
 @pytest.mark.parametrize("builtin", ["read", "tensor-write", "implicit-write"])
