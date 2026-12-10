@@ -91,7 +91,6 @@ struct NzRegisterProducerPlan {
 struct ProducerImplementation {
   LayoutSpec output_layout;
   TileTypePtr output_type;
-  bool requires_row_major_producer = false;
   // True when all register lanes are active and executed store counts per lane width are known.
   bool has_store_evidence = false;
   std::map<int64_t, double> stores;
@@ -105,7 +104,7 @@ struct ProducerCapabilities {
   bool requires_row_major_producer = false;
   // True when direct lowering requires a single-use, whole-tile backing in the same execution domain.
   bool requires_single_use_whole_tile = false;
-  // True when unpriced/forced selection uses the register-cast physical ranking.
+  // True for the register-cast recipe covered by the device ranking.
   bool supports_register_cast_ranking = false;
   // Populated for native tile producers replaced by a synthesized VF.
   std::string native_op_name;

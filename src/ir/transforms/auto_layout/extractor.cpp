@@ -2312,8 +2312,6 @@ class PostInferInstanceExtractor {
     register_producers_ = register_producers;
     bindings_ = bindings;
     const auto* spec = backend_ ? backend_->GetExtension<backend::AscendLayoutSpec>() : nullptr;
-    // Keep the backend's established lowering until the target supplies
-    // prices for competing routes. The test fixture explicitly enables them.
     using Protocol = backend::VecToMatProtocol;
     if (spec && (model_.PlansVecToMat(Protocol::AivInsert) || model_.PlansVecToMat(Protocol::MixedFifo))) {
       VecToMatPlacementConstraints constraints(program_, *spec, func->func_type_ == FunctionType::AIV);
@@ -2324,6 +2322,11 @@ class PostInferInstanceExtractor {
       can_plan_aiv_insert_ = model_.PlansVecToMat(Protocol::AivInsert) &&
                              func->func_type_ == FunctionType::AIV && !constraints.uses_manual_flags;
       const auto split = func->GetSplitMode();
+      // The gather carries its enclosing region's mode. A function mixing
+      // NONE and UP_DOWN regions has no single function-wide split mode.
+      can_plan_split_gather_ = model_.PlansVecToMat(Protocol::MixedFifo) &&
+                               func->func_type_ == FunctionType::InCore && !constraints.uses_manual_flags &&
+                               func->GetAttr<bool>(kAttrSplitAiv, false);
       can_plan_mixed_fifo_ =
           model_.PlansVecToMat(Protocol::MixedFifo) && func->func_type_ == FunctionType::InCore &&
           !constraints.uses_manual_flags && !constraints.uses_explicit_split_or_pipe &&
@@ -2341,22 +2344,7 @@ class PostInferInstanceExtractor {
     vec_memory_.first_operation = begin;
     WalkStmt(func->body_);
     FinalizeMutableVecConfigs(begin);
-    if (!forced_tile_producers_.empty()) {
-      for (size_t i = begin; i < instance_.operations.size(); ++i) {
-        auto& op = instance_.operations[i];
-        if (!forced_tile_producers_.count(op.output)) continue;
-        // A synthesized VF replaces the producer itself. A later conversion
-        // of its result cannot implement this recipe.
-        auto& configs = op.configs;
-        configs.erase(std::remove_if(configs.begin(), configs.end(),
-                                     [](const OperatorConfig& cfg) {
-                                       return cfg.output_layout != LayoutSpec::RowMajorFlat();
-                                     }),
-                      configs.end());
-        CHECK_SPAN(!configs.empty(), func->span_)
-            << "Forced direct tile producer requires a row-major output at " << op.op_id;
-      }
-    }
+    FinalizeSplitGathers();
     if (backend_) {
       vec_memory_.capacity = backend_->GetMemSize(MemorySpace::Vec);
       uint64_t reserved_bytes = 0;
@@ -2635,6 +2623,33 @@ class PostInferInstanceExtractor {
       supported.reserve(op.configs.size());
       for (auto& cfg : op.configs) {
         if (configure(cfg)) supported.push_back(std::move(cfg));
+      }
+      if (supported.empty() && !op.configs.empty() && op.configs.front().vec_to_mat_source &&
+          (op.op_name == "tile.move" || op.op_name == "tile.assemble")) {
+        // The projection's logical descriptor passed the initial boundary check,
+        // but its resolved backing cannot supply any selected route. Preserve
+        // the backend's ordinary transfer and account for its private NZ adapter.
+        const auto slot = *op.configs.front().vec_to_mat_source;
+        const auto& input = instance_.values.at(op.inputs[slot]);
+        const auto plain = LayoutSpec::FractalNZ();
+        auto mat = output;
+        mat.shape = input.shape;
+        mat.memory_space = MemorySpace::Mat;
+        const bool repack = input.current_layout == LayoutSpec::RowMajorFlat() &&
+                            (op.op_name == "tile.move" || input.shape[1] != 16 || output.shape[1] != 16);
+        double cost = model_.EstimateMoveCost(input, mat, plain, plain);
+        if (repack) {
+          cost += model_.EstimateVecToMatRepackCost(input, plain);
+          implicit_vec_scratch_.emplace_back(vec_memory_.operation_positions[index - first_op],
+                                             input.PhysicalVecByteSize(plain));
+        }
+        if (output.memory_space != MemorySpace::Mat) {
+          cost += model_.EstimateMoveCost(mat, output, plain, output.current_layout);
+        }
+        std::vector<LayoutSpec> inputs;
+        for (const auto& name : op.inputs) inputs.push_back(instance_.values.at(name).current_layout);
+        supported.push_back(OperatorConfig{op.op_id, op.op_name, std::move(inputs), output.current_layout,
+                                           cost, "Backend Vec-to-Mat transfer"});
       }
       op.configs = std::move(supported);
     }
@@ -3418,18 +3433,18 @@ class PostInferInstanceExtractor {
     std::optional<backend::VecToMatSingleUseModel::RouteCosts> whole_route;
     const backend::VecToMatInsertCosts* costs = nullptr;
     double post_move_cycles = 0.0;
-    bool uses_plain_repack = false;
-    bool incumbent_unpriced = false;
+    double transfer_estimate = 0.0;
     auto insert_cost = [&](const LayoutSpec& layout) -> std::optional<double> {
       if (force) return force->source == layout ? std::optional<double>(0.0) : std::nullopt;
       if (whole_route) {
-        if (layout == LayoutSpec::RowMajorFlat()) return whole_route->direct;
+        if (layout == LayoutSpec::RowMajorFlat()) return whole_route->direct.value_or(transfer_estimate);
         return layout.compact == CompactMode::row_plus_one ? whole_route->padded : whole_route->plain;
       }
-      if (!costs) return std::nullopt;
-      if (layout == LayoutSpec::RowMajorFlat()) return costs->direct_nd_insert;
-      return layout.compact == CompactMode::row_plus_one ? costs->row_plus_one_insert
-                                                         : costs->plain_nz_insert;
+      if (!costs) return transfer_estimate;
+      const auto measured = layout == LayoutSpec::RowMajorFlat()          ? costs->direct_nd_insert
+                            : layout.compact == CompactMode::row_plus_one ? costs->row_plus_one_insert
+                                                                          : costs->plain_nz_insert;
+      return measured.value_or(transfer_estimate);
     };
 
     if (!is_split_fifo) {
@@ -3491,6 +3506,12 @@ class PostInferInstanceExtractor {
         const auto group = ordinary_handoffs_.find(handoff.source_var.get());
         const bool all_handoffs = group != ordinary_handoffs_.end() && group->second.destinations == reads;
         const bool from_load = group != ordinary_handoffs_.end() && group->second.from_load;
+        // Other Vec readers still see the original flat tile. A proven direct FIFO
+        // read neither rewrites its producer nor materializes a shared conversion.
+        const bool one_flat_fifo = !handoff.offsets && group != ordinary_handoffs_.end() &&
+                                   group->second.destinations == 1 &&
+                                   incumbent == backend::VecToMatHandoff::DirectND &&
+                                   packed_fifo_sources_.Contains(handoff.source_var);
         if (cast != register_cast_stores_.end() && reads == 1 && value.dtype == DataType::BF16) {
           device_rank = backend::VecToMatDeviceRanking::RegisterCast(protocol, rows, cols, cast->second,
                                                                      handoff_epochs_);
@@ -3509,53 +3530,29 @@ class PostInferInstanceExtractor {
           }
           whole_route = backend::VecToMatSingleUseModel::RouteCosts{std::nullopt, 0, 0};
         } else if (spec->single_use_vec_to_mat &&
-                   (reads == 1 || active_cap || (cols == 16 && all_handoffs)) &&
+                   (reads == 1 || active_cap || one_flat_fifo || (cols == 16 && all_handoffs)) &&
                    (handoff_epochs_ == 1 || cols == 16 ||
                     (cast == register_cast_stores_.end() && !from_load))) {
           whole_route = spec->single_use_vec_to_mat->Estimate(rows, cols);
         }
       }
 
-      // A5 mixed expansion's incumbent adapts all ND producers to plain NZ,
-      // including the one-panel geometry for which direct ND is also legal.
-      uses_plain_repack = incumbent == backend::VecToMatHandoff::RepackNZ ||
-                          (!handoff.offsets && incumbent == backend::VecToMatHandoff::DirectND);
-      incumbent_unpriced =
-          !force && !whole_route &&
-          ((uses_plain_repack && (!model_.FindVecToMatRepackCost(value, plain) || !insert_cost(plain))) ||
-           (!uses_plain_repack && !insert_cost(value.current_layout)));
       ValueNode slot;
-      slot.shape = handoff.output->shape;
+      slot.shape = value.shape;
       slot.dtype = handoff.output->dtype;
       slot.memory_space = MemorySpace::Mat;
+      transfer_estimate = model_.EstimateMoveCost(value, slot, plain, plain);
+      slot.shape = handoff.output->shape;
       post_move_cycles =
           destination->memory_space_ == MemorySpace::Mat
               ? 0.0
               : model_.EstimateMoveCost(slot, *handoff.output, plain, handoff.output->current_layout);
-      if (incumbent_unpriced && !active_cap) {
-        if (handoff.offsets) return false;
-        // Keep the existing backend FIFO adapter. Outside the measured domain,
-        // use the same generic move estimate as an explicit Vec -> Mat route;
-        // the final Cube operand is a separate transfer in either spelling.
-        vec_storage_inputs_[op.op_id].insert(handoff.source_slot);
-        if (uses_plain_repack) {
-          // Mixed expansion allocates a plain NZ Vec tile immediately before
-          // this push. It overlaps the source and is dead after the push.
-          implicit_vec_scratch_.emplace_back(vec_position_ + 1, value.PhysicalVecByteSize(plain));
-        }
-        const double to_mat = model_.EstimateMoveCost(value, slot, value.current_layout, plain);
-        op.configs.push_back(OperatorConfig{op.op_id,
-                                            op.op_name,
-                                            {value.current_layout},
-                                            handoff.output->current_layout,
-                                            to_mat + post_move_cycles,
-                                            "Vec-to-Mat backend FIFO (unpriced)"});
-        return true;
-      }
     }
 
+    const bool use_register_order = active_cap && active_cap->supports_register_cast_ranking &&
+                                    (force || (!costs && !model_.vec_to_mat_override));
     auto append = [&](const LayoutSpec& execution, double route_cost, bool direct_register, std::string notes,
-                      bool unpriced_fallback = false, std::optional<size_t> padding_begin = std::nullopt) {
+                      std::optional<size_t> padding_begin = std::nullopt) {
       std::vector<LayoutSpec> inputs;
       inputs.reserve(op.inputs.size());
       for (const auto& name : op.inputs) inputs.push_back(instance_.values.at(name).current_layout);
@@ -3571,17 +3568,20 @@ class PostInferInstanceExtractor {
       }
       config.vec_to_mat_source = handoff.source_slot;
       config.vec_to_mat_register_producer = direct_register;
-      config.vec_to_mat_unpriced_fallback = unpriced_fallback;
+      if (direct_register && active_cap->requires_row_major_producer) {
+        config.required_source_input = handoff.source_slot;
+      }
       config.register_padding_begin = padding_begin;
       // The shared-copy writer inserts at the definition. A branch- or
       // loop-local read cannot speculate a repack into its enclosing scope,
       // and a private register allocation is only initialized by the VF call.
       if (execution != value.current_layout &&
-          (is_split_fifo || active_cap || (whole_route && !value.preferred_shared_repack) ||
+          (is_split_fifo || (active_cap && !active_cap->requires_row_major_producer) ||
+           (whole_route && !value.preferred_shared_repack) ||
            vec_definition_domains_.at(value.name) != vec_execution_domain_)) {
         config.input_layouts[handoff.source_slot] = value.current_layout;
         config.local_vec_conversions.emplace_back(handoff.source_slot, execution);
-        if (!is_split_fifo && !whole_route && !incumbent_unpriced) {
+        if (!is_split_fifo && !whole_route && !use_register_order) {
           config.op_cost_cycles += model_.EstimateConversionCost(value, value.current_layout, execution);
         }
       }
@@ -3594,6 +3594,13 @@ class PostInferInstanceExtractor {
     };
     const auto source = As<TileType>(handoff.source_var->GetType());
     const auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
+    // A short one-panel ND insert is legal even when its rows cannot form
+    // an NZ panel. Check the full physical shape before constructing either pitch.
+    const auto source_shape = StaticShape(source->shape_);
+    const bool can_repack_nz =
+        value.current_layout == LayoutSpec::RowMajorFlat() && source_shape && source_shape->size() == 2 &&
+        IsNzCompatibleShape(*source_shape, source->dtype_) &&
+        tile_view_semantics::ShapeExprListsEquivalent(source_view.valid_shape, source->shape_);
     auto make_repacked_tile = [&](const LayoutSpec& layout) {
       auto view = source_view;
       view.stride.clear();
@@ -3606,7 +3613,7 @@ class PostInferInstanceExtractor {
     if (is_split_fifo) {
       value.has_dense_vec_span = true;  // Split discovery proved the source is a full, contiguous allocation.
       const auto* spec = backend_->GetExtension<backend::AscendLayoutSpec>();
-      if (value.current_layout == LayoutSpec::RowMajorFlat()) {
+      if (can_repack_nz) {
         for (const auto& layout : {plain, padded}) {
           if (force && (force_register || force->source != layout)) continue;
           if (!spec ||
@@ -3617,9 +3624,7 @@ class PostInferInstanceExtractor {
           if (!model_.SupportsVecTileConversion(value, value.current_layout, layout)) continue;
           // A separate repack reads and writes the lane payload. An unknown
           // component price must not turn a legal native route into a penalty.
-          const double repack_cost =
-              model_.FindVecToMatRepackCost(value, layout)
-                  .value_or(2.0 * value.ByteSize() / model_.onchip_relayout_bytes_per_cycle);
+          const double repack_cost = model_.EstimateVecToMatRepackCost(value, layout);
           append(layout, handoff.transfer_cycles + repack_cost, false, "Vec-to-Mat split FIFO repack");
         }
       }
@@ -3630,21 +3635,27 @@ class PostInferInstanceExtractor {
           if (!spec || !backend::AcceptsSplitFifoSource(*spec, *impl.output_type, *handoff.joined_slot)) {
             continue;
           }
-          append(value.current_layout, handoff.transfer_cycles, true,
-                 "Vec-to-Mat split FIFO direct register producer", !force, padding_begin_for(impl));
+          // Rewriting an existing VF store removes the separate repack. A
+          // fused native tile operation replaces the original arithmetic too;
+          // absent a measured contrast, tie the corresponding full native route.
+          const double replacement_cost = active_cap->requires_row_major_producer
+                                              ? model_.EstimateVecToMatRepackCost(value, impl.output_layout)
+                                              : 0.0;
+          append(value.current_layout, handoff.transfer_cycles + replacement_cost, true,
+                 "Vec-to-Mat split FIFO direct register producer", padding_begin_for(impl));
           has_direct = true;
         }
         if (bindings_ && has_direct) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
       }
+      if (!force && op.configs.empty()) return false;
       CHECK_SPAN(!op.configs.empty(), handoff.call->span_)
           << "Requested split FIFO producer layout is unavailable";
       return true;
     }
 
     auto direct_impl_cost = [&](const ProducerImplementation& impl) -> std::optional<double> {
-      if (force || whole_route || !costs || incumbent_unpriced || !ordinary_store_cost_opt ||
-          value.dtype != DataType::BF16 || !model_.PlansVecToMatRegisterProducer() ||
-          !impl.has_store_evidence) {
+      if (force || whole_route || !costs || !ordinary_store_cost_opt || value.dtype != DataType::BF16 ||
+          !model_.PlansVecToMatRegisterProducer() || !impl.has_store_evidence) {
         return std::nullopt;
       }
       const auto insert = insert_cost(impl.output_layout);
@@ -3660,124 +3671,96 @@ class PostInferInstanceExtractor {
       return *insert + nz;
     };
 
-    bool any_direct_priced = false;
-    if (active_cap) {
-      if (active_cap->requires_row_major_producer) {
-        // Native tile operations and synthesized VFs have different costs. The measured
-        // existing-register contrasts cannot price that change of instruction.
-        // Emit unpriced capacity fallback only for a private single-use producer with a local repack.
-        const bool fallthrough_has_local_repack =
-            (whole_route && !value.preferred_shared_repack) ||
-            vec_definition_domains_.at(value.name) != vec_execution_domain_;
-        if (force_register || (!force && fallthrough_has_local_repack)) {
-          for (const auto& impl : active_cap->implementations) {
-            if (force && force->source != impl.output_layout) continue;
-            if (boundary->Classify(*impl.output_type) != backend::VecToMatHandoff::DirectNZ) continue;
-            append(value.current_layout, 0.0, true,
-                   "Vec-to-Mat fused " + active_cap->native_op_name + " " + impl.output_layout.ShortName() +
-                       " (unpriced)",
-                   !force, padding_begin_for(impl));
+    if (use_register_order) {
+      using Handoff = backend::RegisterHandoff;
+      // Construction, ownership and liveness prove these alternatives even
+      // when the trip count or a relative timing price is unknown.
+      const backend::VecToMatDeviceRanking::RegisterOrder tied{Handoff::RepackPlain, Handoff::RepackPadded,
+                                                               Handoff::WritePlain, Handoff::WritePadded};
+      bool has_direct = false;
+      for (const auto route : register_order.value_or(tied)) {
+        const bool direct = route == Handoff::WritePlain || route == Handoff::WritePadded;
+        const bool with_padding = route == Handoff::WritePadded || route == Handoff::RepackPadded;
+        const auto& physical = with_padding ? padded : plain;
+        if (force && (force_register != direct || force->source != physical)) continue;
+        if (direct) {
+          const auto* impl = active_cap->FindImplementation(physical);
+          if (!impl || boundary->Classify(*impl->output_type) != backend::VecToMatHandoff::DirectNZ) continue;
+          append(value.current_layout, 0.0, true,
+                 with_padding ? "Vec-to-Mat direct NZ register producer (RowPlusOne)"
+                              : "Vec-to-Mat direct NZ register producer",
+                 padding_begin_for(*impl));
+          has_direct = true;
+        } else {
+          if (!can_repack_nz ||
+              boundary->Classify(make_repacked_tile(physical)) != backend::VecToMatHandoff::DirectNZ) {
+            continue;
           }
-          if (force_register) {
-            CHECK_SPAN(!op.configs.empty(), handoff.call->span_)
-                << "Forced direct NZ register producer is unavailable for this insertion";
-            if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
-            forced_tile_producers_.insert(value.name);
-            return true;
+          value.allows_vec_to_mat_repack = true;
+          if (model_.SupportsVecTileConversion(value, value.current_layout, physical)) {
+            append(physical, 0.0, false, "Vec-to-Mat " + physical.ShortName());
           }
-          if (bindings_ && !op.configs.empty()) {
-            bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
-          }
-        }
-        // Keep the native producer plus repack as the priced alternatives.
-        active_cap = nullptr;
-      } else if (active_cap->supports_register_cast_ranking &&
-                 (force || (!costs && !model_.vec_to_mat_override))) {
-        using Handoff = backend::RegisterHandoff;
-        // Construction, ownership and liveness prove these alternatives even
-        // when the trip count or a relative timing price is unknown.
-        const backend::VecToMatDeviceRanking::RegisterOrder tied{Handoff::RepackPlain, Handoff::RepackPadded,
-                                                                 Handoff::WritePlain, Handoff::WritePadded};
-        bool has_direct = false;
-        for (const auto route : register_order.value_or(tied)) {
-          const bool direct = route == Handoff::WritePlain || route == Handoff::WritePadded;
-          const bool with_padding = route == Handoff::WritePadded || route == Handoff::RepackPadded;
-          const auto& physical = with_padding ? padded : plain;
-          if (force && (force_register != direct || force->source != physical)) continue;
-          if (direct) {
-            const auto* impl = active_cap->FindImplementation(physical);
-            if (!impl || boundary->Classify(*impl->output_type) != backend::VecToMatHandoff::DirectNZ)
-              continue;
-            append(value.current_layout, 0.0, true,
-                   with_padding ? "Vec-to-Mat direct NZ register producer (RowPlusOne)"
-                                : "Vec-to-Mat direct NZ register producer",
-                   false, padding_begin_for(*impl));
-            has_direct = true;
-          } else {
-            if (value.current_layout != LayoutSpec::RowMajorFlat() ||
-                boundary->Classify(make_repacked_tile(physical)) != backend::VecToMatHandoff::DirectNZ) {
-              continue;
-            }
-            value.allows_vec_to_mat_repack = true;
-            if (model_.SupportsVecTileConversion(value, value.current_layout, physical)) {
-              append(physical, 0.0, false, "Vec-to-Mat " + physical.ShortName());
-            }
-          }
-        }
-        CHECK_SPAN(!op.configs.empty(), handoff.call->span_) << "Requested register handoff is unavailable";
-        if (bindings_ && has_direct) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
-        return true;
-      } else {
-        for (const auto& impl : active_cap->implementations) {
-          if (force && (!force_register || force->source != impl.output_layout)) continue;
-          if (boundary->Classify(*impl.output_type) != backend::VecToMatHandoff::DirectNZ) continue;
-          const auto priced = direct_impl_cost(impl);
-          any_direct_priced |= priced.has_value();
-          const bool with_padding = impl.output_layout.compact == CompactMode::row_plus_one;
-          std::string notes = with_padding ? "Vec-to-Mat direct NZ register producer (RowPlusOne)"
-                                           : "Vec-to-Mat direct NZ register producer";
-          if (!priced && !force_register) notes += " (capacity fallback, unpriced)";
-          append(value.current_layout, priced.value_or(0.0), true, std::move(notes),
-                 !priced && !force_register, padding_begin_for(impl));
-          if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
         }
       }
-    }
-
-    if (force_register) {
-      CHECK_SPAN(!op.configs.empty(), handoff.call->span_)
-          << "Forced direct NZ register producer is unavailable for this insertion";
-      return true;
-    }
-    if (incumbent_unpriced) {
-      // Preserve the backend's ordinary route for an unsampled geometry,
-      // including its separate UB allocation. Only pressure can activate
-      // the alternative with unknown timing.
-      if (uses_plain_repack) value.allows_vec_to_mat_repack = true;
-      const auto execution = uses_plain_repack ? plain : value.current_layout;
-      append(execution, 0.0, false, "Vec-to-Mat " + execution.ShortName() + " (backend incumbent, unpriced)");
+      CHECK_SPAN(!op.configs.empty(), handoff.call->span_) << "Requested register handoff is unavailable";
+      if (bindings_ && has_direct) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
       return true;
     }
 
-    const double ordinary_store_cost = any_direct_priced ? *ordinary_store_cost_opt : 0.0;
-    if (boundary->CanTransferWithoutRepack(incumbent, packed_fifo_sources_.Contains(handoff.source_var))) {
+    // If exact store components are available, compare the ordinary and strided
+    // writes on the same basis. A native tile op already includes its flat store.
+    const bool has_strided_price =
+        active_cap &&
+        std::any_of(active_cap->implementations.begin(), active_cap->implementations.end(),
+                    [&](const auto& impl) {
+                      return boundary->Classify(*impl.output_type) == backend::VecToMatHandoff::DirectNZ &&
+                             direct_impl_cost(impl).has_value();
+                    });
+    const double ordinary_store_cost = has_strided_price ? ordinary_store_cost_opt.value() : 0.0;
+    if (!force_register &&
+        boundary->CanTransferWithoutRepack(incumbent, packed_fifo_sources_.Contains(handoff.source_var))) {
       if (const auto cost = insert_cost(value.current_layout)) {
         append(value.current_layout, ordinary_store_cost + *cost, false,
                "Vec-to-Mat " + value.current_layout.ShortName());
       }
     }
 
-    if (value.current_layout == LayoutSpec::RowMajorFlat()) {
+    if (can_repack_nz) {
       const bool prefer_padded = device_rank == backend::RepackRank::Padded;
       for (const auto& layout : {prefer_padded ? padded : plain, prefer_padded ? plain : padded}) {
         if (boundary->Classify(make_repacked_tile(layout)) != backend::VecToMatHandoff::DirectNZ) continue;
         value.allows_vec_to_mat_repack = true;
         if (!model_.SupportsVecTileConversion(value, value.current_layout, layout)) continue;
         const auto cost = insert_cost(layout);
-        if (cost && (whole_route || force || model_.FindVecToMatRepackCost(value, layout))) {
+        if (cost && !force_register) {
           append(layout, ordinary_store_cost + *cost, false, "Vec-to-Mat " + layout.ShortName());
         }
       }
+    }
+    if (active_cap && (!force || force_register)) {
+      for (const auto& impl : active_cap->implementations) {
+        if (force && force->source != impl.output_layout) continue;
+        if (boundary->Classify(*impl.output_type) != backend::VecToMatHandoff::DirectNZ) continue;
+        const auto measured = direct_impl_cost(impl);
+        const double insert = insert_cost(impl.output_layout).value_or(transfer_estimate);
+        // Until the fused producer has an independent price, use the native
+        // same-pitch route as its estimate. Enumeration order retains the
+        // native recipe on a tie, while UB and producer constraints can decide.
+        const double repack =
+            whole_route || force ? 0.0 : model_.EstimateVecToMatRepackCost(value, impl.output_layout);
+        const double cost = measured.value_or(ordinary_store_cost + insert + repack);
+        const std::string label = active_cap->requires_row_major_producer
+                                      ? "Vec-to-Mat fused " + active_cap->native_op_name + " "
+                                      : "Vec-to-Mat direct NZ register producer ";
+        append(value.current_layout, cost, true, label + impl.output_layout.ShortName(),
+               padding_begin_for(impl));
+        if (bindings_) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
+      }
+    }
+    if (force_register) {
+      CHECK_SPAN(!op.configs.empty(), handoff.call->span_)
+          << "Forced direct NZ register producer is unavailable for this insertion";
+      return true;
     }
     if (force) {
       CHECK_SPAN(!op.configs.empty(), handoff.call->span_)
@@ -3810,7 +3793,9 @@ class PostInferInstanceExtractor {
     }
     // The private allocation proof accepts an explicitly authored canonical
     // row stride, which generic Vec view conversions deliberately exclude.
-    if (cap) value.has_dense_vec_span = true;
+    if (cap || (!offsets && packed_fifo_sources_.Contains(source_var))) {
+      value.has_full_fifo_repack_span = true;
+    }
 
     const auto incumbent = boundary->Classify(*source);
     if (incumbent == backend::VecToMatHandoff::Unsupported) return false;
@@ -4271,11 +4256,44 @@ class PostInferInstanceExtractor {
     return *shape != source.shape;
   }
 
+  bool AddSplitHandoffConfigs(OperationNode& op, const CallPtr& call, const ValueNode& input,
+                              const ValueNode& output, const TileTypePtr& joined) {
+    const auto source = AsVarLike(call->args_.front());
+    const auto source_type = As<TileType>(source->GetType());
+    if (!backend::IsNativeVecToMatHandoff(*backend_, *source_type, *joined)) return false;
+    auto lane = output;
+    lane.shape = input.shape;
+    const double transfer =
+        model_.EstimateMoveCost(input, lane, LayoutSpec::FractalNZ(), output.current_layout);
+    const VecToMatHandoffSpec handoff{call, 0, source, input.name, &output, nullptr, joined, transfer};
+    const auto cap =
+        register_producers_ ? QueryProducerCapabilities(call, *register_producers_) : std::nullopt;
+    return BuildVecToMatConfigs(op, handoff, cap ? &*cap : nullptr);
+  }
+
+  void FinalizeSplitGathers() {
+    // A tuple projection can inherit a sliced or strided backing discovered
+    // after the gather. Keep its ordinary lowering unless the resolved lane
+    // can supply the joined Mat slot.
+    for (const auto& [index, call] : split_gathers_) {
+      auto& op = instance_.operations[index];
+      const auto& input = instance_.values.at(op.inputs.front());
+      if (input.current_layout != LayoutSpec::RowMajorFlat() || !input.has_dense_vec_span ||
+          input.is_strided_subview || input.is_vec_slice) {
+        continue;
+      }
+      OperationNode gather{op.op_id, op.op_name, op.inputs, op.output, op.invocations, {}};
+      if (AddSplitHandoffConfigs(gather, call, input, instance_.values.at(op.output),
+                                 As<TileType>(call->GetType()))) {
+        op.configs = std::move(gather.configs);
+      }
+    }
+  }
+
   bool ExtractSplitFifo(const CallPtr& push) {
     if (!IsOp(push, "tile.tpush_to_aic") || !register_producers_ ||
         !model_.PlansVecToMat(backend::VecToMatProtocol::MixedFifo))
       return false;
-    const auto cap = QueryProducerCapabilities(push, *register_producers_);
     if (!split_repack_sites_) return false;
     const auto site = split_repack_sites_->find(push.get());
     if (site == split_repack_sites_->end()) return false;
@@ -4297,14 +4315,7 @@ class PostInferInstanceExtractor {
                      output.name,
                      InvocationCount(model_.expected_uses, loop_multiplier_),
                      {}};
-    // Both lanes issue a transfer. A full lane has half the joined slot's payload.
-    // Keep the native repack as incumbent until split producer timings are available.
-    auto lane = output;
-    lane.shape = input->shape;
-    const double transfer =
-        model_.EstimateMoveCost(*input, lane, LayoutSpec::FractalNZ(), output.current_layout);
-    const VecToMatHandoffSpec handoff{push, 0, source, input->name, &output, nullptr, site->second, transfer};
-    if (!BuildVecToMatConfigs(op, handoff, cap ? &*cap : nullptr)) return false;
+    if (!AddSplitHandoffConfigs(op, push, *input, output, site->second)) return false;
     standalone_handoffs_.emplace(push.get(), id);
     instance_.AddValue(std::move(output));
     AddOperation(std::move(op));
@@ -4392,6 +4403,10 @@ class PostInferInstanceExtractor {
                                                           detail::AliasesFirstTileOperand(rhs));
     const ValueNode* dst_node = RegisterTileVar(op->var_, op_id, inp_names, is_strided_subview, is_vec_slice);
     if (!dst_node) return;
+    if (can_plan_split_gather_ && IsOp(rhs, "tile.aic_gather") && first_input &&
+        rhs->GetKwarg<int>("split", 0) == kSplitUpDown && !rhs->HasKwarg("lane_stride")) {
+      split_gathers_.emplace_back(instance_.operations.size(), rhs);
+    }
     const auto backing = detail::TileBackingOperand(rhs);
     for (size_t i = 0; i < tile_inputs.size(); ++i) {
       const auto& [index, _, input] = tile_inputs[i];
@@ -4899,7 +4914,6 @@ class PostInferInstanceExtractor {
   std::vector<std::pair<ExprPtr, size_t>> vec_projected_reads_;
   std::unordered_set<const Var*> inline_vec_sources_;
   std::unordered_map<std::string, std::unordered_set<size_t>> vec_storage_inputs_;
-  std::unordered_set<std::string> forced_tile_producers_;
   VecMemoryRegion vec_memory_{};
   std::unordered_map<const Var*, size_t> tile_reads_;
   std::unordered_map<const Var*, OrdinaryHandoffs> ordinary_handoffs_;
@@ -4911,6 +4925,8 @@ class PostInferInstanceExtractor {
   LayoutWritebackBindings* bindings_ = nullptr;
   bool can_plan_aiv_insert_ = false;
   bool can_plan_mixed_fifo_ = false;
+  bool can_plan_split_gather_ = false;
+  std::vector<std::pair<size_t, CallPtr>> split_gathers_;
   PackedFifoSources packed_fifo_sources_;
   size_t vec_execution_domain_ = 0;
   size_t next_vec_execution_domain_ = 0;

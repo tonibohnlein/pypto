@@ -109,6 +109,19 @@ def test_hf8_conversion_does_not_enable_hf8_load(shape):
     assert reg_type(converted).dtype == DataType.FP32
 
 
+def test_full_plain_nz_block_store_preserves_pad_metadata():
+    view = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, pad=ir.PadValue.min)
+    dst = ir.Var(
+        "dst", ir.TileType([32, 128], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    stored = call("store", [dst, integer(0), vec(dtype=DataType.BF16)], block_stride=32)
+    stored_type = stored.type
+    assert isinstance(stored_type, ir.TileType) and stored_type.tile_view is not None
+    assert stored_type.tile_view.pad == ir.PadValue.min
+    with pytest.raises(ValueError, match="contiguous row-major"):
+        call("load", [dst, integer(0)], lanes=64)
+
+
 @pytest.mark.parametrize("rows,cols", [(16, 512), (32, 128)])
 def test_row_plus_one_store_physical_bounds(rows, cols):
     view = ir.TileView(

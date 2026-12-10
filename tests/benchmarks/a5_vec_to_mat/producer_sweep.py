@@ -15,7 +15,6 @@ import json
 import math
 import random
 import statistics
-import subprocess
 from pathlib import Path
 
 import pypto.language as pl
@@ -77,8 +76,8 @@ class Producer:
 
 
 def routes(case, pilot):
-    op, dt, _, c = parse_case(case)
-    arms: list[str] = list(ROUTES[:2] if (op, dt) == ("cast", "fp16") else ROUTES)
+    _, _, _, c = parse_case(case)
+    arms: list[str] = list(ROUTES)
     if c == 16:
         arms.append("direct")
     if pilot:
@@ -87,7 +86,7 @@ def routes(case, pilot):
 
 
 def build(case, root, solver, pilot):
-    op, dt, r, c = parse_case(case)
+    op, _, r, _ = parse_case(case)
     for label in routes(case, pilot):
         dest = root / label
         route = ROUTES[0] if label == "extra" else label
@@ -123,17 +122,6 @@ def build(case, root, solver, pilot):
             if " to %arg" not in loop.splitlines()[0] or any(opname not in loop for opname in operations):
                 raise ValueError(f"Missing repeated {endpoint} work on {case}/{label}")
         print(case, label, hashlib.sha256(pto.encode()).hexdigest(), flush=True)
-    if (op, dt) == ("cast", "fp16"):
-        # Record the actual backend rejection separately from timing.
-        for route in ROUTES[2:]:
-            try:
-                compile_forced(program(case), root / ("probe-" + route), solver, route)
-            except subprocess.CalledProcessError as exc:
-                if "unavailable" not in exc.stderr:
-                    raise
-                print(case, route, "unavailable:", exc.stderr.split("unavailable")[0][-120:], flush=True)
-            else:
-                raise ValueError(f"{case}/{route} is now supported: extend the timing matrix")
 
 
 def fixture(case, seed, extra):

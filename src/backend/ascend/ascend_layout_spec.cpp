@@ -77,12 +77,11 @@ VecToMatHandoff ClassifyInsertWindow(const AscendLayoutSpec& spec, const ir::Til
 
   const auto src_view = GetEffectiveTileView(source);
   const auto dst_view = GetEffectiveTileView(target);
-  // A full one-panel flat FIFO copies every lane. PadValue describes
-  // access outside the valid window; it cannot change any transferred byte.
-  const bool full_flat_panel = full_fifo && src_view.slayout == ir::TileLayout::none_box &&
-                               ir::IsConstValue(source.shape_[1], kPanelCols);
+  // The unsplit FIFO caller has already proved equal, fully valid source
+  // and slot shapes. Its repack and push transport only logical lanes, so
+  // values specified for out-of-window reads have no effect.
   if (src_view.valid_shape.size() != 2 || dst_view.compact != ir::CompactMode::null ||
-      (!full_flat_panel && (src_view.pad != ir::PadValue::null || dst_view.pad != ir::PadValue::null))) {
+      (!full_fifo && (src_view.pad != ir::PadValue::null || dst_view.pad != ir::PadValue::null))) {
     return unsupported;
   }
 

@@ -83,6 +83,14 @@ class CheckForcedHandoffs : public ir::IRVisitor {
           al::EffectiveTileLayout(ir::As<ir::TileType>(call->args_[0]->GetType())) != source_layout_)
         throw pypto::ValueError("Forced layout did not reach the authored FIFO");
     }
+    if (!insert_ && !authored_only_ && ir::IsOp(call, "tile.aic_gather")) {
+      ++count_;
+      if (!before_writeback_ &&
+          (!call->GetAttr<bool>(pypto::backend::kVecToMatSourceSelectedAttr) ||
+           al::EffectiveTileLayout(ir::As<ir::TileType>(call->args_.at(0)->GetType())) != source_layout_)) {
+        throw pypto::ValueError("Forced Vec-to-Mat layout is unavailable for a split gather");
+      }
+    }
     if (!authored_only_ && ir::IsOp(call, insert_ ? "tile.assemble" : "tile.move")) {
       const auto source = ir::As<ir::TileType>(call->args_.at(insert_ ? 1 : 0)->GetType());
       const auto target = ir::As<ir::TileType>(call->GetType());
@@ -192,7 +200,7 @@ int main(int argc, char** argv) {
   const auto problem = al::ExtractLayoutInstance(program);
   if (dump_costs) {
     std::cout << "backend\top_id\top_name\tinputs\toutput\tinvocations\tcycles_per_invocation\tnotes"
-                 "\tinput_values\toutput_value\n";
+                 "\tinput_values\toutput_value\trequired_source_value\n";
     for (const auto& op : problem.operations) {
       for (const auto& config : op.configs) {
         std::cout << pypto::backend::BackendTypeToString(target) << '\t' << op.op_id << '\t' << op.op_name
@@ -207,7 +215,9 @@ int main(int argc, char** argv) {
           if (i > 0) std::cout << ',';
           std::cout << op.inputs[i];
         }
-        std::cout << '\t' << op.output << '\n';
+        std::cout << '\t' << op.output << '\t'
+                  << (config.required_source_input ? op.inputs.at(*config.required_source_input) : "")
+                  << '\n';
       }
     }
     return 0;

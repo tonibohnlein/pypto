@@ -1342,30 +1342,32 @@ class Bf16CastToCube:
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
-    ("columns", "route", "mode", "saturation", "second_reader"),
+    ("dtype", "columns", "route", "mode", "saturation", "second_reader"),
     [
-        (128, "register-nz", "rint", "off", False),
-        (128, "register-row-plus-one", "rint", "off", False),
-        (96, "register-row-plus-one", "rint", "off", False),
-        (112, "register-row-plus-one", "rint", "off", False),
-        (32, "register-nz", "rint", "off", False),
-        (128, None, "rint", "off", False),
-        (128, "register-nz", "floor", "off", False),
-        (128, "register-nz", "rint", "on", False),
-        (128, "register-nz", "rint", "off", True),
+        ("BF16", 128, "register-nz", "rint", "off", False),
+        ("BF16", 128, "register-row-plus-one", "rint", "off", False),
+        ("BF16", 96, "register-row-plus-one", "rint", "off", False),
+        ("BF16", 112, "register-row-plus-one", "rint", "off", False),
+        ("BF16", 32, "register-nz", "rint", "off", False),
+        ("BF16", 128, None, "rint", "off", False),
+        ("BF16", 128, "register-nz", "floor", "off", False),
+        ("BF16", 128, "register-nz", "rint", "on", False),
+        ("BF16", 128, "register-nz", "rint", "off", True),
+        ("FP16", 128, "register-nz", "rint", "off", False),
+        ("FP16", 96, "register-row-plus-one", "rint", "off", False),
     ],
 )
-def test_tile_cast_fifo_producer(columns, route, mode, saturation, second_reader, direct_nz_probe):
+def test_tile_cast_fifo_producer(dtype, columns, route, mode, saturation, second_reader, direct_nz_probe):
     solver, directory = direct_nz_probe
-    side_param = f", side: pl.Out[pl.Tensor[[32,{columns}],pl.BF16]]" if second_reader else ""
+    side_param = f", side: pl.Out[pl.Tensor[[32,{columns}],pl.{dtype}]]" if second_reader else ""
     side_store = "pl.store(y, [0,0], side)" if second_reader else ""
     program = pl.parse(f"""@pl.program
 class CastFifo:
     @pl.function(type=pl.FunctionType.InCore)
-    def gemm(self, x: pl.Tensor[[32,{columns}],pl.FP32], w: pl.Tensor[[{columns},32],pl.BF16],
+    def gemm(self, x: pl.Tensor[[32,{columns}],pl.FP32], w: pl.Tensor[[{columns},32],pl.{dtype}],
              out: pl.Out[pl.Tensor[[32,32],pl.FP32]]{side_param}):
         a = pl.load(x, [0,0], [32,{columns}], target_memory=pl.Mem.Vec)
-        y = pl.cast(a, pl.BF16, mode="{mode}", saturation_mode="{saturation}")
+        y = pl.cast(a, pl.{dtype}, mode="{mode}", saturation_mode="{saturation}")
         {side_store}
         b = pl.load(w, [0,0], [{columns},32], target_memory=pl.Mem.Mat)
         m = pl.move(y, pl.Mem.Mat)
@@ -1397,7 +1399,9 @@ class CastFifo:
     assert not re.search(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", caller)
     (helper,) = bundle.helpers
     vpto = _compile_native_register_source(helper.source, directory)
-    assert 'rnd = "R", sat = "NOSAT"' in vpto
+    convert = next(line for line in vpto.splitlines() if 'rnd = "R", sat = "NOSAT"' in line)
+    result_dtype = "bf16" if dtype == "BF16" else "f16"
+    assert f"-> !pto.vreg<128x{result_dtype}>" in convert
     assert "pto.vsstb" in vpto and "scf.for" in vpto
     if columns % 64:
         assert "pto.vgather" in vpto
@@ -1615,7 +1619,14 @@ class SplitProducer:
         check=False,
     )
     if defect and defect != "implicit_mask":
-        assert run.returncode != 0 and "no Vec-to-Mat handoff" in run.stderr
+        # A short producer write invalidates the fused recipe. The FIFO still
+        # exists and can repack the source independently.
+        reason = (
+            "split FIFO producer layout is unavailable"
+            if defect == "short_write"
+            else "no Vec-to-Mat handoff"
+        )
+        assert run.returncode != 0 and reason in run.stderr
         return
     assert run.returncode == 0, run.stderr
     rewritten = python_print(ir.deserialize_from_file(str(target)), format=False)

@@ -738,6 +738,53 @@ void TestWritebackFeasibilityPrecedesCycleCost() {
           "Report the GM writeback restriction when no layout satisfies both pinned readers");
 }
 
+void TestRequiredPhysicalSourceLayout() {
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto col = al::LayoutSpec::ColMajorFlat();
+  al::LayoutProblemInstance instance;
+  instance.AddValue(MakeValue("tile", "producer", MemorySpace::Vec));
+  instance.AddValue(MakeValue("out", "handoff", MemorySpace::Vec));
+  instance.custom_conversion_costs["tile"][{col, row}] = 1;
+  instance.operations = {
+      MakeOp("producer", {}, "tile", {{{}, col, 0}, {{}, row, 2}}, 1, "tile.cast"),
+      MakeOp("handoff", {"tile"}, "out", {{{row}, row, 10}, {{row}, row, 0}}, 1, "tile.move"),
+  };
+  instance.operations[1].configs[1].required_source_input = 0;
+
+  // Both reader configs request row-major. Only the fused one forbids an
+  // inserted copy. Check singleton and simultaneous producer/consumer moves.
+  const al::IndexedProblem problem(instance);
+  al::IncrementalState state(problem, {0, 0});
+  Require(state.GainScore(1, 1).violations == -1, "Fusing a column-major producer introduces a violation");
+  state.Apply(1, 1);
+  Require(state.GainScore(0, 1).violations == 1, "Changing the producer repairs the fused edge");
+  const std::vector<al::IncrementalState::ChoiceChange> block{{0, 1}, {1, 0}};
+  const auto evaluation = state.EvaluateBlock(block);
+  Require(evaluation.violation_reduction == 1, "Block moves account for the required source once");
+  state.ApplyBlock(block, evaluation);
+  Require(state.GainScore(1, 1).violations == 0, "A row-major producer permits fusion");
+
+  const auto optimal = al::SolveTreewidthDP(instance).WritebackAssignment();
+  Require(optimal.op_configs.at("handoff").required_source_input == 0 &&
+              optimal.op_configs.at("producer").output_layout == row,
+          "Exact search chooses the compatible, jointly cheaper producer and handoff");
+
+  instance.operations[0].configs.resize(1);
+  for (const auto& result : {al::SolveTreewidthDP(instance), al::SolveAutoLayout(instance),
+                             al::SolveGreedy(instance), al::SolveGreedyFM(instance)}) {
+    const auto& chosen = result.WritebackAssignment().op_configs.at("handoff");
+    Require(!chosen.required_source_input,
+            "A pinned column-major producer still permits the separate repack");
+    RequireNear(result.TotalCostCycles(), 11.0, 1e-9, "The materialized conversion is charged once");
+  }
+
+  instance.operations[1].configs.erase(instance.operations[1].configs.begin());
+  const auto impossible = al::SolveTreewidthDP(instance);
+  Require(impossible.writeback_issues ==
+              std::vector<std::string>{"Fused consumer requires the physical source layout of 'tile'"},
+          "A forced incompatible fusion must report its producer constraint");
+}
+
 void TestFMRetainsGreedyIncumbent() {
   const auto nd = al::LayoutSpec::ND();
   const auto nz = al::LayoutSpec::NZ();
@@ -1178,7 +1225,7 @@ void TestDirectRegisterPaddingLifetime() {
           "Capacity repair must select a feasible direct register route");
 }
 
-void TestDirectFallbackRequiresMatchingProducerLayout() {
+void TestDirectCapacityRepairRequiresMatchingProducerLayout() {
   const auto row = al::LayoutSpec::RowMajorFlat();
   const auto col = al::LayoutSpec::ColMajorFlat();
   const auto nz = al::LayoutSpec::FractalNZ();
@@ -1191,7 +1238,8 @@ void TestDirectFallbackRequiresMatchingProducerLayout() {
   auto push = MakeOp("push", {"cast"}, "slot", {{{row}, nz, 1}, {{row}, nz, 0}}, 1, "tile.move");
   for (auto& cfg : push.configs) cfg.vec_to_mat_source = 0;
   push.configs.front().local_vec_conversions.emplace_back(0, al::LayoutSpec::FractalNZRowPlusOne());
-  push.configs.back().vec_to_mat_unpriced_fallback = true;
+  push.configs.back().required_source_input = 0;
+  push.configs.back().op_cost_cycles = 10;
   push.configs.back().vec_to_mat_register_producer = true;
   al::VecMemoryRegion region{};
   region.operation_positions = {0, 2};
@@ -1945,6 +1993,7 @@ int main() {
     TestIncrementalStateAndAsymmetricCosts();
     TestConversionPenaltyRollbackPreservesSmallCosts();
     TestWritebackFeasibilityPrecedesCycleCost();
+    TestRequiredPhysicalSourceLayout();
     TestFMRetainsGreedyIncumbent();
     TestCachedFMDemandMultiplicityAndBudget();
     TestCachedFMToleranceScanOrder();
@@ -1954,7 +2003,7 @@ int main() {
     TestFMRestartsAtLateFanout();
     TestFMPolishesRetainedPrefix();
     TestDirectRegisterPaddingLifetime();
-    TestDirectFallbackRequiresMatchingProducerLayout();
+    TestDirectCapacityRepairRequiresMatchingProducerLayout();
     TestCapacityRepairOfExplicitTranspose();
     TestVecToMatFanoutAndPhysicalFootprint();
     TestUphillFanoutMovesAndRollsBackAtomically();

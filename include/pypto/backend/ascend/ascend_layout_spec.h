@@ -148,8 +148,7 @@ struct AscendLayoutSpec {
   bool models_acc_to_nd_drain_overhead = false;
   /// Native AIV MTE3 insert into a canonical NZ Mat tile.
   bool supports_vec_to_mat_handoff = false;
-  /// Exact, measured per-instruction prices. Missing geometry retains the
-  /// target's existing handoff lowering.
+  /// Optional measured component prices for the legal handoff routes.
   VecToMatCostTable vec_to_mat_costs = {};
   std::optional<VecToMatSingleUseModel> single_use_vec_to_mat = std::nullopt;
   bool has_device_repack_ranking = false;

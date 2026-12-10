@@ -30,7 +30,7 @@ using ValueId = uint32_t;
 using OpId = uint32_t;
 
 /// Layouts requested by selected readers, including the subset whose invocation
-/// counts prevent them from sharing a copy at the source.
+/// counts or producer implementation prevent them from using a converted copy.
 struct LayoutDemands {
   uint64_t layouts = 0;
   uint64_t incompatible = 0;
@@ -136,7 +136,7 @@ class IndexedProblem {
   struct OpConfigUse {
     ValueId value_id = 0;
     uint64_t demand_mask = 0;
-    bool incompatible_invocations = false;
+    uint64_t incompatible_mask = 0;
     /// Parallel `(local_layout_idx, count)` pairs for incremental reference counting.
     std::vector<std::pair<uint16_t, int>> layout_counts;
   };

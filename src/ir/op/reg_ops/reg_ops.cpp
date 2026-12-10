@@ -154,15 +154,15 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   const bool row_plus_one = t->tile_view_ && t->tile_view_->compact == CompactMode::row_plus_one;
   const auto& view = t->tile_view_;
   const bool nz_store_dtype = t->dtype_ == DataType::BF16 || t->dtype_ == DataType::FP16;
-  const bool plain_nz_store =
-      view && !read && block_stride > 0 && nz_store_dtype && t->shape_.size() == 2 &&
-      view->blayout == TileLayout::col_major && view->slayout == TileLayout::row_major &&
-      view->fractal == 512 && view->compact == CompactMode::null && view->pad == PadValue::null &&
-      view->stride.empty() && (!view->start_offset || IsConstValue(view->start_offset, 0)) &&
-      (view->valid_shape.empty() ||
-       tile_view_semantics::ShapeExprListsEquivalent(view->valid_shape, t->shape_)) &&
-      Constant(t->shape_[0], "NZ rows") == block_stride && block_stride % 16 == 0 &&
-      Constant(t->shape_[1], "NZ columns") % 16 == 0;
+  const bool plain_nz_store = view && !read && block_stride > 0 && nz_store_dtype && t->shape_.size() == 2 &&
+                              view->blayout == TileLayout::col_major &&
+                              view->slayout == TileLayout::row_major && view->fractal == 512 &&
+                              view->compact == CompactMode::null && view->stride.empty() &&
+                              (!view->start_offset || IsConstValue(view->start_offset, 0)) &&
+                              (view->valid_shape.empty() ||
+                               tile_view_semantics::ShapeExprListsEquivalent(view->valid_shape, t->shape_)) &&
+                              Constant(t->shape_[0], "NZ rows") == block_stride && block_stride % 16 == 0 &&
+                              Constant(t->shape_[1], "NZ columns") % 16 == 0;
   if (row_plus_one) {
     // A padded NZ tile uses physical element offsets for block stores, not
     // logical ND indices. Only this explicit pitch is supported; ordinary

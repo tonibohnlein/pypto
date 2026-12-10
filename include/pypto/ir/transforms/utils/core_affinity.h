@@ -92,7 +92,7 @@ struct CVBoundaryMove {
   // `lane_stride` attr (explicit partition stride). 0 = the default box
   // partition, where the stride is the tile's own physical half.
   int lane_stride = 0;
-  // Re-proved against the actual Mat pop for an automatic unsplit V2C pipe.
+  // The selected source feeds the Mat slot directly (unsplit move or UP_DOWN gather).
   bool selected_vec_to_mat_handoff = false;
 };
 

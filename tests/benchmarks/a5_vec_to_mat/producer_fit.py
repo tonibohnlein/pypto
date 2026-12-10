@@ -20,7 +20,8 @@ from producer_sweep import CONTRACTS, HOLDOUT, LENGTHS, ROUTES, TRAIN, parse_cas
 
 BASE = ROUTES[0]
 PILOT = "cast-bf16-32x128"
-PROTOCOL = "unsplit-fifo-12-block-mid-slope-v2"
+LEGACY_PROTOCOL = "unsplit-fifo-12-block-mid-slope-v2"
+PROTOCOL = "unsplit-fifo-12-block-mid-slope-v3"
 BLOCKS = 12
 TARGETS = ("mid", "slope", "first")
 
@@ -29,9 +30,17 @@ def cases(shapes):
     return [f"{k}-{r}x{c}" for r, c in shapes for k in CONTRACTS]
 
 
-def panel(data, case, pilot=False):
+def protocol_routes(case, pilot, protocol):
+    arms = routes(case, pilot)
+    if protocol == LEGACY_PROTOCOL and parse_case(case)[:2] == ("cast", "fp16"):
+        # The v2 compiler could only repack FP16 cast results.
+        return [arm for arm in arms if arm not in ("register-nz", "register-row-plus-one")]
+    return arms
+
+
+def panel(data, case, pilot=False, protocol=PROTOCOL):
     folder = data / case
-    arms = [*routes(case, pilot), "repeat"]
+    arms = [*protocol_routes(case, pilot, protocol), "repeat"]
     rows = []
     for file in sorted(folder.glob("block-*.jsonl")):
         block = int(file.stem.split("-")[-1])
@@ -163,11 +172,11 @@ def select(samples):
     return best
 
 
-def fit(data):
+def fit(data, protocol=PROTOCOL):
     samples = {}
     for case in cases(TRAIN):
-        cells = slopes(panel(data, case))
-        for arm in routes(case, False):
+        cells = slopes(panel(data, case, protocol=protocol))
+        for arm in protocol_routes(case, False, protocol):
             for target in TARGETS:
                 key = "/".join((parse_case(case)[0], arm, target))
                 samples.setdefault(key, []).append(
@@ -177,7 +186,7 @@ def fit(data):
     predictions = {}
     for case in cases(HOLDOUT):
         predictions[case] = {}
-        for arm in routes(case, False):
+        for arm in protocol_routes(case, False, protocol):
             pred = {}
             for target in TARGETS:
                 model = models["/".join((parse_case(case)[0], arm, target))]
@@ -185,7 +194,7 @@ def fit(data):
             pred["last"] = pred["mid"] + (LENGTHS[2] - LENGTHS[1]) * pred["slope"]
             predictions[case][arm] = pred
     return dict(
-        protocol=PROTOCOL,
+        protocol=protocol,
         units="microseconds, slope per additional epoch; relative to native RowPlusOne",
         models=models,
         predictions=predictions,
@@ -193,12 +202,15 @@ def fit(data):
 
 
 def score(data, frozen):
-    if frozen.get("protocol") != PROTOCOL:
-        raise ValueError(f"Expected frozen protocol {PROTOCOL}")
+    protocol = frozen.get("protocol")
+    if protocol not in (LEGACY_PROTOCOL, PROTOCOL):
+        raise ValueError(f"Unknown frozen protocol {protocol}")
     outcomes = []
     selections = []
     for case, pred in frozen["predictions"].items():
-        cells = slopes(panel(data, case))
+        if set(pred) != set(protocol_routes(case, False, protocol)):
+            raise ValueError(f"{case}: missing or unexpected frozen routes for {protocol}")
+        cells = slopes(panel(data, case, protocol=protocol))
         for target in ("first", "slope", "mid", "last"):
             band = noise(cells, target)
             if target in ("mid", "last"):
@@ -243,7 +255,7 @@ def score(data, frozen):
                         state=state,
                     )
                 )
-    return dict(protocol=PROTOCOL, pairs=outcomes, selections=selections)
+    return dict(protocol=protocol, pairs=outcomes, selections=selections)
 
 
 def main():
@@ -251,7 +263,12 @@ def main():
     p.add_argument("action", choices=("pilot", "fit", "score"))
     p.add_argument("data", type=Path)
     p.add_argument("--model", type=Path)
+    p.add_argument(
+        "--fit-protocol", choices=(LEGACY_PROTOCOL, PROTOCOL), help="Fit the specified route catalogue"
+    )
     args = p.parse_args()
+    if args.fit_protocol and args.action != "fit":
+        p.error("--fit-protocol applies only to fit")
     if args.action == "pilot":
         cells = slopes(panel(args.data, PILOT, True))
         delta = cells["extra"]["slope"] - cells[BASE]["slope"]
@@ -277,7 +294,7 @@ def main():
     if not args.model:
         p.error("--model is required")
     if args.action == "fit":
-        result = fit(args.data)
+        result = fit(args.data, args.fit_protocol or PROTOCOL)
         with args.model.open("x") as f:
             json.dump(result, f, indent=2, allow_nan=False)
     else:

@@ -124,16 +124,13 @@ and one following Mat handoff. Each recognized register store starts on a
 the original UB allocation. A separate repack requires a second allocation
 and a conversion after the producer runs.
 
-Outside the measured flat-cast family, the solver compares a direct producer's block-strided store and plain-NZ
-insert costs with the contiguous store, repack and insert costs of the
-ordinary alternatives. Store prices match the register lane count and the
-32-byte block stride. The existing relative calibration starts from
-materialized row-major bytes, so the backend needs additional component
-measurements before it can score the direct producer. The compiler probe
-accepts `register-nz` to inspect this route without using a timing estimate.
-If the ordinary plan exceeds Vec capacity at the repack, the solver can
-select the proven direct producer to fit the allocation. Its unknown cycle
-cost does not participate in route ranking.
+The solver enumerates each producer implementation that can supply the handoff.
+When the required component prices exist, it compares the block-strided store and
+insert with the contiguous store, repack and insert. Store prices depend on the
+register lane count and the stride in 32-byte blocks. A missing producer contrast
+leaves the direct implementation tied with its same-pitch native alternative.
+Each implementation still has its own allocation footprint. The probe can force
+a route to test its writeback and measure that contrast.
 
 For a camodel comparison, start with the same BF16 register-cast program
 before AutoLayout. Run `auto_layout_solver force-vec-to-mat` with
@@ -174,15 +171,17 @@ At the reference pypto-lib revision the unforced compiler emits `TROWSUM` and `T
 
 In DeepSeek MTP prefill, `staged_swa_qk_pv` starts with an ordinary 32×128 FP32-to-BF16 `tile.cast` in RINT mode. A5 AutoLayout offers four implementations at its unsplit FIFO handoff. The two native implementations run TCVT and repack to plain or RowPlusOne NZ. The other two generate a vector function that converts the FP32 values and stores BF16 blocks directly at the selected NZ pitch. The FP32 source remains available to the row sum. Only the converted result must have a single reader. The generated function loops over rows and uses a predicated indexed load for a short final register.
 
-The direct implementation requires full static windows, a dense Vec input, an independently allocated result and the supported register conversion (FP32 to BF16, RINT, saturation off). Alignment and pitch limits come from the NZ handoff and block-strided store. The device fit for an existing register producer omits the cost of replacing TCVT with a VF. Until that contrast is measured, ordinary speed ranking uses the native implementations. Allocation pressure can select a direct write, and the probe can select either direct write for measurement. Compare all four on the same production input, including BF16 rounding, padding and the downstream PV output.
+The direct implementation requires full static windows, a dense Vec input, an independently allocated result and the supported register conversion (FP32 to BF16 or FP16, RINT, saturation off). Alignment and pitch limits come from the NZ handoff and block-strided store. The device fit for an existing register producer omits the cost of replacing TCVT with a VF. A direct handoff requires the cast to have a compatible producer configuration. The solver enforces this on the value connecting the two operations. A conversion inserted after the cast cannot satisfy that requirement. Compare all four on the same production input, including BF16 rounding, padding and the downstream PV output.
 
-A full-window `tile.col_expand_mul` can also produce the FIFO payload directly. The matrix and its single broadcast row must be dense, read-only FP16 or BF16 inputs of the same dtype, and the product must feed only the handoff. The helper reuses each scale vector across rows and writes the products into plain or RowPlusOne NZ. Inputs may have other readers. The allocator retains the matrix through its last use, including a second multiply with another scale row as in Qwen GDN `wy_fast`. Native multiply plus repack remains the speed-ranked implementation until comparable device timings price the direct alternatives; direct writes are available for capacity recovery and forced measurement.
+A full-window `tile.col_expand_mul` can also produce the FIFO payload directly. The matrix and its single broadcast row must be dense, read-only FP16 or BF16 inputs of the same dtype, and the product must feed only the handoff. The helper reuses each scale vector across rows and writes the products into plain or RowPlusOne NZ. Inputs may have other readers. The allocator retains the matrix through its last use, including a second multiply with another scale row as in Qwen GDN `wy_fast`. Both direct writes compete with native multiply plus repack in ordinary search. Ranking a direct write ahead of its same-pitch repack on cost requires a model for replacing the native multiply with the register helper.
 
 A single 16-column panel can use the flat FIFO transfer as well as either direct producer. Eligibility follows the target transfer contract and the 32-byte register-store addressing. The shapes used to fit the timing model impose no upper size limit on the producer rewrite.
 
 ### Authored row-split FIFO
 
-An authored AIV push can expose producer alternatives when both pipe initializers, the peer reservation and every matching AIC pop establish the same joined NZ Mat slot. Each Vec lane supplies half its rows. A full row/chunk register-store loop into a private flat view can write plain or RowPlusOne NZ directly. The compiler checks the loop coverage, both destination windows and the lifetime of the lane allocation. The separate native repacks remain available. Split direct writes have no device timing price yet and are available for forced measurement or Vec-capacity recovery.
+An authored AIV push can expose producer alternatives when both pipe initializers, the peer reservation and every matching AIC pop establish the same joined NZ Mat slot. Each Vec lane supplies half its rows. A full row/chunk register-store loop into a private flat view can write plain or RowPlusOne NZ directly. The compiler checks the loop coverage, both destination windows and the lifetime of the lane allocation. The separate native repacks remain available. All four routes participate in the ordinary solve. A separate repack pays for reading and writing the lane payload. An in-place change to the register store avoids that copy. Repeated-handoff hardware timings distinguish the two pitches, but their differences in nanoseconds do not establish absolute cycle costs for a single production handoff.
+
+A full UP_DOWN `tile.aic_gather` can express the same two-lane transfer before the compiler creates the pipe. Separate repacks leave the source available to other readers. A compatible single-reader cast may instead write the selected layout into its own lane buffer. Both forms keep the two lane windows and the joined Mat slot. For a tuple-projected source, AutoLayout checks the backing tile before offering a repack. A sliced or strided backing keeps its ordinary transfer.
 
 In the DeepSeek V4.1 drafter, two 32×512 BF16 lanes supply one 64×512 KV tile for QK and PV. Direct writes remove the decoder repack at both nonempty publication sites. The empty paths and the probability FIFO retain their own implementations.
 

@@ -79,7 +79,7 @@ bool HasMultipleRepresentations(uint64_t mask) { return (mask & (mask - 1)) != 0
 
 void AddDemand(LayoutDemands& demands, const IndexedProblem::OpConfigUse& use) {
   demands.layouts |= use.demand_mask;
-  if (use.incompatible_invocations) demands.incompatible |= use.demand_mask;
+  demands.incompatible |= use.incompatible_mask;
 }
 
 void SetDemandPresence(uint64_t& mask, uint16_t layout, int count) {
@@ -471,12 +471,19 @@ std::pair<std::vector<LayoutConversion>, std::vector<std::string>> BuildConversi
         continue;
       }
       const LayoutSpec& dst_spec = v_info.layouts[dst_idx];
+      bool source_required = false;
       std::vector<OpId> consumer_indices;
       std::vector<std::string> consumer_op_ids;
       for (OpId p : v_info.participants) {
         const uint16_t q = state.Choices()[p];
         for (const auto& use : problem.Ops()[p].config_uses[q]) {
           if (use.value_id == v && (use.demand_mask & (uint64_t{1} << dst_idx)) != 0) {
+            const auto& op = instance.operations[p];
+            const auto& cfg = op.configs[q];
+            if (cfg.required_source_input && op.inputs[*cfg.required_source_input] == v_info.name &&
+                cfg.input_layouts[*cfg.required_source_input] == dst_spec) {
+              source_required = true;
+            }
             consumer_indices.push_back(p);
             consumer_op_ids.push_back(problem.Ops()[p].op_id);
             break;
@@ -491,7 +498,9 @@ std::pair<std::vector<LayoutConversion>, std::vector<std::string>> BuildConversi
                                                     instance.cost_model.vec_unsupported_conversion_cycles);
       conversions.push_back(
           LayoutConversion{v_info.name, src_spec, dst_spec, conv_cost, consumer_op_ids, boundary});
-      if (!compatible_invocations) {
+      if (source_required) {
+        issues.push_back("Fused consumer requires the physical source layout of '" + v_info.name + "'");
+      } else if (!compatible_invocations) {
         issues.push_back("On-chip conversion for '" + v_info.name +
                          "' has differing producer/consumer execution counts");
       } else if (!boundary) {
@@ -1011,8 +1020,7 @@ struct BagFactorDesc {
   LayoutDemands base_demands;
   struct ConsumerEntry {
     size_t bag_pos = 0;
-    bool incompatible_invocations = false;
-    std::vector<uint64_t> demand_by_choice;
+    std::vector<LayoutDemands> demand_by_choice;
   };
   std::vector<ConsumerEntry> consumers;
 };
@@ -1193,10 +1201,10 @@ bool RunTreewidthDPOnSingleComponent(const IndexedProblem& problem, const Active
         BagFactorDesc::ConsumerEntry ce;
         ce.bag_pos = bag_pos.at(op_id);
         const auto& configs = problem.Ops()[op_id].config_uses;
-        ce.incompatible_invocations = configs.front()[consumer.input_slot].incompatible_invocations;
         ce.demand_by_choice.reserve(configs.size());
         for (const auto& uses : configs) {
-          ce.demand_by_choice.push_back(uses[consumer.input_slot].demand_mask);
+          const auto& use = uses[consumer.input_slot];
+          ce.demand_by_choice.push_back({use.demand_mask, use.incompatible_mask});
         }
         fd.consumers.push_back(std::move(ce));
       }
@@ -1230,9 +1238,9 @@ bool RunTreewidthDPOnSingleComponent(const IndexedProblem& problem, const Active
           }
           auto demands = fd.base_demands;
           for (const auto& ce : fd.consumers) {
-            const uint64_t demand = ce.demand_by_choice[bag_q[ce.bag_pos]];
-            demands.layouts |= demand;
-            if (ce.incompatible_invocations) demands.incompatible |= demand;
+            const auto demand = ce.demand_by_choice[bag_q[ce.bag_pos]];
+            demands.layouts |= demand.layouts;
+            demands.incompatible |= demand.incompatible;
           }
           val.violations += FactorViolations(v_info, src_idx, demands);
           if (v_info.forbid_multi_rep && HasMultipleRepresentations(demands.layouts)) {
@@ -1368,6 +1376,18 @@ void ForEachDemandDelta(const IndexedProblem::OpConfigUse& old_use,
   }
   for (const auto& [layout, new_count] : new_use.layout_counts) {
     if ((old_use.demand_mask & (uint64_t{1} << layout)) == 0) visit(layout, new_count);
+  }
+}
+
+// Each reader config contributes one exact-source requirement per layout,
+// independently of ordinary demand counts (which can include repeated operands).
+template <typename Visit>
+void ForEachIncompatibleDelta(const IndexedProblem::OpConfigUse& old_use,
+                              const IndexedProblem::OpConfigUse& new_use, Visit visit) {
+  for (uint64_t changed = old_use.incompatible_mask ^ new_use.incompatible_mask; changed;
+       changed &= changed - 1) {
+    const auto layout = static_cast<uint16_t>(__builtin_ctzll(changed));
+    visit(layout, (new_use.incompatible_mask & (uint64_t{1} << layout)) ? 1 : -1);
   }
 }
 
@@ -1876,10 +1896,10 @@ void VisitSingleMoveFactors(const IncrementalState& state, OpId op_idx, uint16_t
     FMFactorChange change;
     ForEachDemandDelta(old_uses[slot], new_uses[slot], [&](uint16_t layout, int delta) {
       change.NoteCountChange(counts[layout], counts[layout] + delta, repeated);
-      if (old_uses[slot].incompatible_invocations) {
-        const auto count = state.IncompatibleCounts(value)[layout];
-        change.NoteCountChange(count, count + delta, repeated);
-      }
+    });
+    ForEachIncompatibleDelta(old_uses[slot], new_uses[slot], [&](uint16_t layout, int delta) {
+      const auto count = state.IncompatibleCounts(value)[layout];
+      change.NoteCountChange(count, count + delta, repeated);
     });
     visit(value, change);
   }
@@ -2362,6 +2382,9 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
       if (cfg.input_layouts.size() != op.inputs.size()) {
         throw pypto::ValueError("Configuration of '" + op.op_id + "' has wrong number of inputs");
       }
+      if (cfg.required_source_input && *cfg.required_source_input >= op.inputs.size()) {
+        throw pypto::ValueError("Configuration of '" + op.op_id + "' has invalid required source slot");
+      }
       RequireFiniteNonNegative(cfg.op_cost_cycles, "Configuration cost of '" + op.op_id + "'");
 
       // Validate admissible layouts.
@@ -2410,11 +2433,13 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
           OpConfigUse u_entry;
           u_entry.value_id = vid;
           u_entry.demand_mask = uint64_t{1} << lay_idx;
+          if (cfg.required_source_input == i) u_entry.incompatible_mask = u_entry.demand_mask;
           u_entry.layout_counts.emplace_back(static_cast<uint16_t>(lay_idx), 1);
           uses.push_back(std::move(u_entry));
         } else {
           values_[vid].has_repeated_operand = true;
           it->demand_mask |= (uint64_t{1} << lay_idx);
+          if (cfg.required_source_input == i) it->incompatible_mask |= uint64_t{1} << lay_idx;
           auto c_it = std::find_if(it->layout_counts.begin(), it->layout_counts.end(), [&](const auto& pair) {
             return pair.first == static_cast<uint16_t>(lay_idx);
           });
@@ -2522,10 +2547,10 @@ IndexedProblem::IndexedProblem(const LayoutProblemInstance& instance) : instance
       auto& op_info = ops_[consumer.op_id];
       const bool incompatible =
           source_invocations && !CanShareOnChipConversion(*source_invocations, op_info.invocations);
-      v_info.has_incompatible_readers |= incompatible;
       for (auto& uses : op_info.config_uses) {
         auto& use = uses[consumer.input_slot];
-        use.incompatible_invocations = incompatible;
+        if (incompatible) use.incompatible_mask = use.demand_mask;
+        v_info.has_incompatible_readers |= use.incompatible_mask != 0;
         targets |= use.demand_mask;
       }
     }
@@ -2666,9 +2691,9 @@ IncrementalState::IncrementalState(const IndexedProblem& problem, std::vector<ui
       demand_masks_[v] |= use.demand_mask;
       for (const auto& [lay_idx, cnt] : use.layout_counts) {
         counts_[v][lay_idx] += cnt;
-        if (use.incompatible_invocations) incompatible_counts_[v][lay_idx] += cnt;
+        if (use.incompatible_mask & (uint64_t{1} << lay_idx)) ++incompatible_counts_[v][lay_idx];
       }
-      if (use.incompatible_invocations) incompatible_demand_masks_[v] |= use.demand_mask;
+      incompatible_demand_masks_[v] |= use.incompatible_mask;
     }
   }
 
@@ -2750,9 +2775,9 @@ LayoutSearchScore IncrementalState::GainScore(OpId op_idx, uint16_t new_choice,
     auto new_demands = old_demands;
     ForEachDemandDelta(old_use, new_uses[i], [&](uint16_t layout, int count_delta) {
       SetDemandPresence(new_demands.layouts, layout, counts_[v][layout] + count_delta);
-      if (old_use.incompatible_invocations) {
-        SetDemandPresence(new_demands.incompatible, layout, incompatible_counts_[v][layout] + count_delta);
-      }
+    });
+    ForEachIncompatibleDelta(old_use, new_uses[i], [&](uint16_t layout, int count_delta) {
+      SetDemandPresence(new_demands.incompatible, layout, incompatible_counts_[v][layout] + count_delta);
     });
     AddFactorCostDelta(delta, v, sources_[v], old_demands, sources_[v], new_demands);
   }
@@ -2780,10 +2805,10 @@ void IncrementalState::Apply(OpId op_idx, uint16_t new_choice) {
     const auto& use = old_uses[i];
     ForEachDemandDelta(use, new_uses[i], [&](uint16_t layout, int delta) {
       SetDemandPresence(demand_masks_[value], layout, counts_[value][layout] += delta);
-      if (use.incompatible_invocations) {
-        SetDemandPresence(incompatible_demand_masks_[value], layout,
-                          incompatible_counts_[value][layout] += delta);
-      }
+    });
+    ForEachIncompatibleDelta(use, new_uses[i], [&](uint16_t layout, int delta) {
+      SetDemandPresence(incompatible_demand_masks_[value], layout,
+                        incompatible_counts_[value][layout] += delta);
     });
     CommitFactor(value, old_demands, sources_[value]);
   }
@@ -2824,7 +2849,9 @@ IncrementalState::BlockEvaluation IncrementalState::EvaluateBlock(
       ForEachDemandDelta(old_uses[i], new_uses[i], [&](uint16_t layout, int count_delta) {
         auto& factor = get_factor(old_uses[i].value_id);
         factor.counts[layout] += count_delta;
-        if (old_uses[i].incompatible_invocations) factor.incompatible_counts[layout] += count_delta;
+      });
+      ForEachIncompatibleDelta(old_uses[i], new_uses[i], [&](uint16_t layout, int count_delta) {
+        get_factor(old_uses[i].value_id).incompatible_counts[layout] += count_delta;
       });
     }
   }
@@ -3072,7 +3099,6 @@ std::optional<LayoutAssignment> DeclaredLayoutAssignment(const LayoutProblemInst
   LayoutAssignment assignment;
   for (const auto& op : instance.operations) {
     const auto config = std::find_if(op.configs.begin(), op.configs.end(), [&](const OperatorConfig& cfg) {
-      if (cfg.vec_to_mat_unpriced_fallback) return false;
       if (cfg.output_layout != instance.values.at(op.output).current_layout) return false;
       for (size_t i = 0; i < op.inputs.size(); ++i) {
         if (cfg.input_layouts[i] != instance.values.at(op.inputs[i]).current_layout) return false;
@@ -3089,22 +3115,7 @@ template <typename Solve>
 LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
                                         const LayoutSolverConfig& config,
                                         const std::optional<LayoutAssignment>& initial, Solve solve) {
-  std::optional<LayoutProblemInstance> ranked_instance;
-  for (const auto& op : instance.operations) {
-    const auto unpriced = [](const OperatorConfig& cfg) { return cfg.vec_to_mat_unpriced_fallback; };
-    if (!std::any_of(op.configs.begin(), op.configs.end(), unpriced)) continue;
-    ranked_instance = instance;
-    for (auto& candidate : ranked_instance->operations) {
-      auto& configs = candidate.configs;
-      configs.erase(std::remove_if(configs.begin(), configs.end(), unpriced), configs.end());
-    }
-    break;
-  }
-  const auto& ranked = ranked_instance ? *ranked_instance : instance;
-  const bool unpriced_seed =
-      initial && std::any_of(initial->op_configs.begin(), initial->op_configs.end(),
-                             [](const auto& item) { return item.second.vec_to_mat_unpriced_fallback; });
-  auto result = solve(ranked, config, unpriced_seed);
+  auto result = solve(instance, config, false);
   const auto original_conflicts = FindVecCapacityConflicts(instance, result.Assignment());
   const bool capacity_conflict = !original_conflicts.issues.empty();
   if (!capacity_conflict &&
@@ -3130,7 +3141,7 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
         best = std::move(candidate);
       }
     };
-    if (initial && !unpriced_seed) consider(*initial, "feasible_initial_layouts");
+    if (initial) consider(*initial, "feasible_initial_layouts");
     if (const auto declared = DeclaredLayoutAssignment(instance)) {
       consider(*declared, capacity_conflict ? "vec_capacity_declared_layouts" : "feasible_declared_layouts");
     }
@@ -3141,7 +3152,7 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
     return result;
   }
 
-  auto constrained = ranked;
+  auto constrained = instance;
   auto retry_config = config;
   auto conflicts = original_conflicts;
   constexpr int kMaxCapacityRetries = 3;
@@ -3174,7 +3185,7 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
     if (conflicts.issues.empty()) {
       auto repaired = restore_original_score(candidate.Assignment(), "vec_capacity_repaired");
       if (repaired.writeback_issues.empty()) {
-        if (initial && !unpriced_seed) {
+        if (initial) {
           auto incumbent = restore_original_score(*initial, "feasible_initial_layouts");
           if (incumbent.writeback_issues.empty() &&
               incumbent.TotalCostCycles() < repaired.TotalCostCycles() - config.tolerance &&
@@ -3189,30 +3200,6 @@ LayoutSolverResult SolveWithVecCapacity(const LayoutProblemInstance& instance,
   }
 
   if (auto incumbent = feasible_incumbent()) return std::move(*incumbent);
-  if (ranked_instance) {
-    // Keep the ranked solution and replace only handoffs whose own local
-    // repack fails capacity. These alternatives change no other factor's
-    // inputs or outputs and omit the unmeasured work from the cycle score.
-    auto fallback = result.Assignment();
-    bool changed = false;
-    for (const auto& [index, _] : original_conflicts.operation_configs) {
-      const auto& op = instance.operations[index];
-      const auto alternative = std::find_if(op.configs.begin(), op.configs.end(), [&](const auto& cfg) {
-        if (!cfg.vec_to_mat_unpriced_fallback) return false;
-        const auto slot = cfg.vec_to_mat_source.value();
-        // The direct writer replaces the producer of this value. A copy
-        // converting its selected output to the requested layout cannot feed it.
-        return fallback.value_layouts.at(op.inputs.at(slot)) == cfg.input_layouts.at(slot);
-      });
-      if (alternative == op.configs.end()) continue;
-      fallback.op_configs.at(op.op_id) = *alternative;
-      changed = true;
-    }
-    if (changed && CheckVecConversionCapacity(instance, fallback).empty()) {
-      auto repaired = restore_original_score(fallback, "vec_capacity_unpriced_register_producer");
-      if (repaired.writeback_issues.empty()) return repaired;
-    }
-  }
   totals.termination_reason = "vec_capacity_conflict";
   result.stats = std::move(totals);
   result.writeback_issues.insert(result.writeback_issues.end(), original_conflicts.issues.begin(),

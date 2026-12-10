@@ -275,9 +275,8 @@ bool OperatorConfig::operator==(const OperatorConfig& other) const {
          local_vec_load_layout == other.local_vec_load_layout &&
          vec_to_mat_source == other.vec_to_mat_source &&
          vec_to_mat_register_producer == other.vec_to_mat_register_producer &&
-         register_padding_begin == other.register_padding_begin &&
-         vec_to_mat_unpriced_fallback == other.vec_to_mat_unpriced_fallback &&
-         issue_cycles == other.issue_cycles;
+         register_padding_begin == other.register_padding_begin && issue_cycles == other.issue_cycles &&
+         required_source_input == other.required_source_input;
 }
 
 double OperatorConfig::RepeatedCost(int64_t invocations, double effective_invocations) const {
@@ -292,11 +291,8 @@ LayoutSpec OperatorConfig::ExecutionInputLayout(size_t index) const {
 }
 
 bool LayoutCostModel::PlansVecToMat(backend::VecToMatProtocol protocol) const {
-  return vec_to_mat_force
-             ? layout_spec_->supports_vec_to_mat_handoff && vec_to_mat_force->protocol == protocol
-             : HasVecToMatPrices() ||
-                   (!vec_to_mat_override && (layout_spec_->single_use_vec_to_mat.has_value() ||
-                                             layout_spec_->has_device_repack_ranking));
+  return layout_spec_->supports_vec_to_mat_handoff &&
+         (!vec_to_mat_force || vec_to_mat_force->protocol == protocol);
 }
 
 bool LayoutCostModel::HasVecToMatPrices() const {
@@ -341,6 +337,12 @@ std::optional<double> LayoutCostModel::FindVecToMatRepackCost(const ValueNode& s
     }
   }
   return std::nullopt;
+}
+
+double LayoutCostModel::EstimateVecToMatRepackCost(const ValueNode& source, const LayoutSpec& target) const {
+  // A separate repack reads the source and writes a new UB tile.
+  return FindVecToMatRepackCost(source, target)
+      .value_or(2.0 * source.ByteSize() / onchip_relayout_bytes_per_cycle);
 }
 
 bool LayoutCostModel::PlansVecToMatRegisterProducer() const {
@@ -709,10 +711,10 @@ std::optional<VecConversionStorage> LayoutCostModel::GetVecConversionStorage(
     return std::nullopt;
   }
   if (layout_spec_->supports_vec_to_mat_handoff && val_node.allows_vec_to_mat_repack &&
-      src_layout == LayoutSpec::RowMajorFlat() && dst_layout.IsVecToMatNz() && val_node.has_dense_vec_span &&
-      !val_node.is_strided_subview && !val_node.is_vec_slice &&
-      (val_node.dtype == DataType::FP16 || val_node.dtype == DataType::BF16) && val_node.shape.size() == 2 &&
-      IsNzCompatibleShape(val_node.shape, val_node.dtype)) {
+      src_layout == LayoutSpec::RowMajorFlat() && dst_layout.IsVecToMatNz() &&
+      (val_node.has_dense_vec_span || val_node.has_full_fifo_repack_span) && !val_node.is_strided_subview &&
+      !val_node.is_vec_slice && (val_node.dtype == DataType::FP16 || val_node.dtype == DataType::BF16) &&
+      val_node.shape.size() == 2 && IsNzCompatibleShape(val_node.shape, val_node.dtype)) {
     return VecConversionStorage{static_cast<uint64_t>(val_node.PhysicalVecByteSize(dst_layout)), 0};
   }
   if (src_layout.IsVecToMatNz() || dst_layout.IsVecToMatNz()) {
@@ -778,7 +780,7 @@ double LayoutCostModel::EstimateConversionCost(const ValueNode& val_node, const 
       // A forced probe or a whole-group ordinal comparison has no independent repack price.
       if (val_node.preferred_shared_repack || (vec_to_mat_force && vec_to_mat_force->source == dst_layout))
         return 0.0;
-      return FindVecToMatRepackCost(val_node, dst_layout).value_or(vec_unsupported_conversion_cycles);
+      return EstimateVecToMatRepackCost(val_node, dst_layout);
     }
     // TTRANS reads the original tile and writes its transposed copy. The
     // companion transpose view simply reinterprets the same allocation.
@@ -929,6 +931,7 @@ static CostBreakdown EvaluateAssignmentImpl(const LayoutProblemInstance& instanc
   }
 
   std::unordered_map<std::string, std::map<LayoutSpec, std::set<int64_t>>> consumer_invocations;
+  std::unordered_map<std::string, std::set<LayoutSpec>> required_source_layouts;
   std::unordered_map<std::string, OperatorConfig> resolved_configs;
   std::unordered_map<std::string, const OperationNode*> ops_by_id;
   ops_by_id.reserve(instance.operations.size());
@@ -1002,6 +1005,7 @@ static CostBreakdown EvaluateAssignmentImpl(const LayoutProblemInstance& instanc
       const std::string& inp_name = op.inputs[i];
       const LayoutSpec& req_layout = chosen_cfg->input_layouts[i];
       consumer_invocations[inp_name][req_layout].insert(op.invocations);
+      if (chosen_cfg->required_source_input == i) required_source_layouts[inp_name].insert(req_layout);
     }
   }
 
@@ -1028,6 +1032,14 @@ static CostBreakdown EvaluateAssignmentImpl(const LayoutProblemInstance& instanc
     double val_conv = 0.0;
     for (const auto& [dst_lay, invocations] : demands) {
       if (dst_lay == src_lay) continue;
+      const auto required = required_source_layouts.find(val_name);
+      if (required != required_source_layouts.end() && required->second.count(dst_lay)) {
+        if (!allow_incompatible_conversions) {
+          throw pypto::ValueError("Fused consumer requires the physical source layout of '" + val_name + "'");
+        }
+        val_conv += model.vec_unsupported_conversion_cycles;
+        continue;
+      }
       if (allow_incompatible_conversions && source_invocations &&
           std::any_of(invocations.begin(), invocations.end(),
                       [&](int64_t count) { return !CanShareOnChipConversion(*source_invocations, count); })) {

@@ -149,6 +149,9 @@ struct ValueNode {
 
   // An eligible Vec-to-Mat consumer can materialize a separate NZ copy of this backing.
   bool allows_vec_to_mat_repack = false;
+  // Fresh, full FIFO storage can be repacked even when its pad value
+  // prevents changing the descriptor of a generic Vec transpose.
+  bool has_full_fifo_repack_span = false;
   // All consumers in this handoff group share one copy. The ranking compares complete
   // routes and supplies no independent cycle price for this common repack.
   std::optional<CompactMode> preferred_shared_repack;
@@ -188,12 +191,11 @@ struct OperatorConfig {
   // For a direct padded write, the allocation grows from its definition
   // through the sole handoff. The start is an event in the Vec memory region.
   std::optional<size_t> register_padding_begin = std::nullopt;
-  // Unpriced direct writes can replace a single-use, local repack during
-  // capacity recovery. A shared conversion requires a group decision instead.
-  bool vec_to_mat_unpriced_fallback = false;
-
   // Portion of op_cost_cycles paid on each invocation even on an L2 reread.
   double issue_cycles = 0.0;
+  // Fusing this consumer with its producer requires the input's actual source
+  // layout. A conversion between the operations cannot implement this recipe.
+  std::optional<size_t> required_source_input = std::nullopt;
   [[nodiscard]] double RepeatedCost(int64_t invocations, double effective_invocations) const;
   [[nodiscard]] LayoutSpec ExecutionInputLayout(size_t index) const;
 
@@ -256,6 +258,7 @@ struct LayoutCostModel {
       int64_t row_offset, int64_t col_offset) const;
   [[nodiscard]] std::optional<double> FindVecToMatRepackCost(const ValueNode& source,
                                                              const LayoutSpec& target) const;
+  [[nodiscard]] double EstimateVecToMatRepackCost(const ValueNode& source, const LayoutSpec& target) const;
   [[nodiscard]] bool PlansVecToMatRegisterProducer() const;
   [[nodiscard]] std::optional<double> FindVecToMatRegisterStoreCost(int64_t lanes,
                                                                     int64_t block_stride) const;

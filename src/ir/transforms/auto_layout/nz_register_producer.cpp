@@ -231,6 +231,13 @@ TileTypePtr PlainNzDestination(const VarPtr& source, const VarPtr& param, const 
     return nullptr;
   auto offsets = explicit_insert ? As<MakeTuple>(handoff->args_[2]) : nullptr;
   if (explicit_insert && !offsets) return nullptr;
+  const bool split = IsOp(handoff, "tile.aic_gather");
+  if (split) {
+    if (handoff->GetKwarg<int>("split", -1) != kSplitUpDown || handoff->GetKwarg<int>("lane_stride", 0) != 0)
+      return nullptr;
+    const auto zero = MakeIndexConst(0, handoff->span_);
+    offsets = std::make_shared<MakeTuple>(std::vector<ExprPtr>{zero, zero}, handoff->span_);
+  }
   const auto boundary = backend::ResolveVecToMatBoundary(target, src, dst, offsets);
   if (!boundary || formal->memref_) return nullptr;
   // At one panel the flat source can already transfer directly. Both flat
@@ -251,7 +258,9 @@ TileTypePtr PlainNzDestination(const VarPtr& source, const VarPtr& param, const 
   const auto boxed =
       std::make_shared<TileType>(src->shape_, src->dtype_, std::nullopt, view, MemorySpace::Vec);
   const auto rows = As<ConstInt>(src->shape_[0])->value_;
-  if (rows > INT16_MAX || boundary->Classify(*boxed) != backend::VecToMatHandoff::DirectNZ) return nullptr;
+  if (rows > INT16_MAX || boundary->Classify(*boxed) != backend::VecToMatHandoff::DirectNZ ||
+      (split && !backend::AcceptsSplitFifoSource(target, *boxed, *dst)))
+    return nullptr;
   return boxed;
 }
 
@@ -323,9 +332,9 @@ bool IsDenseProducerInput(const VarPtr& input, const References& refs, const Pac
       !IsConstValue(src->shape_[1], cols))
     return false;
   const auto view = tile_view_semantics::GetEffectiveTileView(*src);
+  // The VF reads only logical lanes of this full, private descriptor.
   return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
-         view.compact == CompactMode::null && view.pad == PadValue::null &&
-         (!view.start_offset || IsConstValue(view.start_offset, 0)) &&
+         view.compact == CompactMode::null && (!view.start_offset || IsConstValue(view.start_offset, 0)) &&
          tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, src->shape_) &&
          (view.stride.empty() ||
           (view.stride.size() == 2 && IsConstValue(view.stride[0], cols) && IsConstValue(view.stride[1], 1)));
@@ -345,7 +354,6 @@ std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(const VarPtr& res
     constexpr int kRint = 1;
     if (producer->args_.size() != 1 || producer->GetKwarg<int>("mode", -1) != kRint ||
         GetEmittedSaturationMode(producer) != static_cast<int>(SaturationMode::kOff) ||
-        boxed->dtype_ != DataType::BF16 ||
         !IsDenseProducerInput(AsVarLike(producer->args_[0]), refs, fresh, DataType::FP32, rows, cols))
       return nullptr;
   } else {
@@ -358,12 +366,17 @@ std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(const VarPtr& res
   padded_view.compact = CompactMode::row_plus_one;
   auto padded =
       std::make_shared<TileType>(boxed->shape_, boxed->dtype_, std::nullopt, padded_view, MemorySpace::Vec);
-  const auto boundary = backend::ResolveVecToMatBoundary(target, padded, As<TileType>(move->GetType()));
-  const TileTypePtr padded_type =
-      (boundary && boundary->Classify(*padded) == backend::VecToMatHandoff::DirectNZ) ? padded : nullptr;
+  const auto dst = As<TileType>(move->GetType());
+  const bool split = IsOp(move, "tile.aic_gather");
+  const auto boundary = backend::ResolveVecToMatBoundary(target, padded, dst);
+  const bool accepts_padded =
+      split ? backend::AcceptsSplitFifoSource(target, *padded, *dst)
+            : boundary && boundary->Classify(*padded) == backend::VecToMatHandoff::DirectNZ;
+  const HandoffEndpoint endpoint =
+      split ? HandoffEndpoint{SplitFifoEndpoint{dst}} : HandoffEndpoint{UnsplitFifoEndpoint{}};
   // Authored VF store timings do not account for replacing a native tile instruction.
   return std::make_shared<NzRegisterProducerPlan>(NzRegisterProducerPlan{
-      result, boxed, padded_type, {}, true, NativeTileRecipe{producer}, UnsplitFifoEndpoint{}});
+      result, boxed, accepts_padded ? padded : nullptr, {}, true, NativeTileRecipe{producer}, endpoint});
 }
 
 // Match native tile definitions or an outlined VF with a private, full-write
@@ -371,8 +384,8 @@ std::shared_ptr<const NzRegisterProducerPlan> TileProducerPlan(const VarPtr& res
 class TileProducerHandoffs : public IRVisitor {
  public:
   TileProducerHandoffs(const ProgramPtr& program, const backend::AscendLayoutSpec& target,
-                       const References& refs, NzRegisterProducerPlans& plans)
-      : program_(program), target_(target), refs_(refs), plans_(plans) {}
+                       const References& refs, NzRegisterProducerPlans& plans, bool gathers_only)
+      : program_(program), target_(target), refs_(refs), plans_(plans), gathers_only_(gathers_only) {}
 
  private:
   void VisitStmt_(const SeqStmtsPtr& seq) override {
@@ -391,7 +404,8 @@ class TileProducerHandoffs : public IRVisitor {
       const auto handoff = As<Call>(assigned->value_);
       if (!handoff) continue;
       definitions.emplace(assigned->var_.get(), handoff);
-      if (!IsOp(handoff, "tile.move") || handoff->args_.empty()) continue;
+      const bool gather = IsOp(handoff, "tile.aic_gather");
+      if ((!gather && (gathers_only_ || !IsOp(handoff, "tile.move"))) || handoff->args_.empty()) continue;
       const auto reshaped = AsVarLike(handoff->args_[0]);
       const auto view = definition(reshaped);
       if (!reshaped || refs_.reads.at(reshaped.get()) != 1) continue;
@@ -404,7 +418,7 @@ class TileProducerHandoffs : public IRVisitor {
           continue;
         }
       }
-      if (!IsOp(view, "tile.reshape") || view->args_.empty()) continue;
+      if (gather || !IsOp(view, "tile.reshape") || view->args_.empty()) continue;
       const auto returned = AsVarLike(view->args_[0]);
       const auto call = definition(returned);
       if (!call || !As<GlobalVar>(call->op_) || call->args_.size() != 2 ||
@@ -461,6 +475,7 @@ class TileProducerHandoffs : public IRVisitor {
   const backend::AscendLayoutSpec& target_;
   const References& refs_;
   NzRegisterProducerPlans& plans_;
+  bool gathers_only_;
 };
 
 // A dense row/chunk loop writes every element once. Arithmetic producing each register
@@ -841,13 +856,13 @@ FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer
     auto out = MakeAdd(MakeMul(row, k(16), span), k(col * pitch), span);
     const bool partial = cols - col < lanes;
     auto v = load(src, in, partial);
-    auto w = multiply
-                 ? bind("product", ops.Create("reg.mul", {v, scales[col / lanes]}, span))
-                 : bind("converted",
-                        ops.Create(
-                            "reg.convert", {v},
-                            {{"dtype", DataType::BF16}, {"rounding", std::string("R")}, {"saturate", false}},
-                            span));
+    auto w =
+        multiply
+            ? bind("product", ops.Create("reg.mul", {v, scales[col / lanes]}, span))
+            : bind("converted",
+                   ops.Create("reg.convert", {v},
+                              {{"dtype", dest->dtype_}, {"rounding", std::string("R")}, {"saturate", false}},
+                              span));
     bind("stored",
          ops.Create("reg.store", {dst, out, w, partial ? tail_mask : mask}, {{"block_stride", pitch}}, span));
   }
@@ -900,9 +915,8 @@ ProducerCapabilities QueryProducerCapabilities(const std::shared_ptr<const NzReg
       !caps.requires_row_major_producer && plan->all_lanes_active && !plan->stores.empty();
   auto add = [&](const LayoutSpec& layout, const TileTypePtr& type) {
     if (!type) return;
-    caps.implementations.push_back(
-        ProducerImplementation{layout, type, caps.requires_row_major_producer, has_evidence,
-                               has_evidence ? plan->stores : std::map<int64_t, double>{}});
+    caps.implementations.push_back(ProducerImplementation{
+        layout, type, has_evidence, has_evidence ? plan->stores : std::map<int64_t, double>{}});
   };
   add(LayoutSpec::FractalNZ(), plan->nz_type);
   add(LayoutSpec::FractalNZRowPlusOne(), plan->padded_type);
@@ -983,16 +997,16 @@ NzRegisterProducerPlans FindNzRegisterProducers(const ProgramPtr& program,
     if (!slots.empty() && func->func_type_ == FunctionType::AIV)
       SplitProducerHandoffs(program, target, slots, refs, result, repack_sites).VisitStmt(func->body_);
     const bool explicit_insert = func->func_type_ == FunctionType::AIV;
-    if (!explicit_insert && (func->func_type_ != FunctionType::InCore ||
-                             func->GetSplitMode().value_or(SplitMode::None) != SplitMode::None))
-      continue;
+    if (!explicit_insert && func->func_type_ != FunctionType::InCore) continue;
     auto seq = As<SeqStmts>(func->body_);
     if (!seq) continue;
     References local;
     local.VisitStmt(seq);
     if (local.manual_sync) continue;
     if (!explicit_insert) {
-      TileProducerHandoffs(program, target, refs, result).VisitStmt(seq);
+      const bool split = func->GetSplitMode().value_or(SplitMode::None) != SplitMode::None;
+      TileProducerHandoffs(program, target, refs, result, /*gathers_only=*/split).VisitStmt(seq);
+      if (split) continue;
     }
     if (local.callees.empty()) continue;
     std::unordered_set<const Var*> creates;

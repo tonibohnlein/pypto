@@ -578,7 +578,8 @@ void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
                                                     call->GetType(),
                                                     /*op_driven=*/true,
                                                     call->GetKwarg<int>("split", 0),
-                                                    call->GetKwarg<int>("lane_stride", 0)};
+                                                    call->GetKwarg<int>("lane_stride", 0),
+                                                    call->HasAttr(backend::kVecToMatSourceSelectedAttr)};
       } else if (call) {
         auto dir = ClassifyMoveDirection(call);
         if (dir != CVDirection::NONE) {
@@ -2285,7 +2286,11 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
           auto push = CreateTpush(push_op, push_source, stmt->span_, op_split, op_lane_stride);
           if (bm.selected_vec_to_mat_handoff) {
             auto selected_push = MutableCopy(push);
-            selected_push->attrs_.emplace_back(backend::kVecToMatFifoHandoffAttr, true);
+            // An explicit two-lane gather retains its split transport. Codegen
+            // validates the physical lane against both halves of the Mat slot.
+            selected_push->attrs_.emplace_back(
+                bm.op_driven ? backend::kVecToMatSourceSelectedAttr : backend::kVecToMatFifoHandoffAttr,
+                true);
             push = std::move(selected_push);
           }
           result.push_back(std::make_shared<EvalStmt>(push, stmt->span_));
