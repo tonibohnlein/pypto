@@ -15,7 +15,7 @@ from pypto._function_attrs import PYPTO_AUTOSYNC_ATTR
 
 from .sync_closed_command_oracle import ClosedCommands, opname
 from .sync_matmul_cases import staged_fixture
-from .sync_matmul_oracle import check_imported_accesses, interpret, sequence_stmts
+from .sync_matmul_oracle import check_imported_accesses, interpret, sequence_stmts, validate
 from .sync_physical_oracle import run_physical
 from .test_indexed_sync_analysis import indexed_fixture
 from .test_vec_sync_analysis import vec_fixture
@@ -705,13 +705,16 @@ def test_ancestor_slot_import_preserves_original_frame_and_access_agreement(oute
                 elif access[4] or access[5]:
                     assert address_frame.same_as(inner)
                     assert slot_frame is None
-    # Slot phases are now retained, but these moving GM writes reuse the same
-    # rows in every outer visit. A visit-local disjointness argument is not an
-    # external replay certificate; preserve that independent export refusal.
-    with pytest.raises(
-        ValueError, match="Phased moving GM writes need a scoped external ownership certificate"
-    ):
-        testing.analyze_placed_sync(function, True)
+    # Injective writes along the inner frame are disjoint if no enclosing
+    # frame repeats them. Repeated outer visits still alias the same rows.
+    if outer_count <= 1:
+        projected = {i for i, domain in enumerate(description["storage"]) if domain["name"] == "output"}
+        validate(function, testing.analyze_placed_sync(function, True), unavailable_boundaries=projected)
+    else:
+        with pytest.raises(
+            ValueError, match="Phased moving GM writes need a scoped external ownership certificate"
+        ):
+            testing.analyze_placed_sync(function, True)
 
 
 @pytest.mark.parametrize("constant", [False, True])
@@ -794,14 +797,15 @@ def test_framed_moving_slot_rectangle_is_exact_without_an_interval_export(boxed,
     assert extraction["access_frames"][0].same_as(inner)
 
 
-@pytest.mark.parametrize("kind", ["equivalent", "different_slot", "extra_payload"])
-def test_initialization_macro_qualifies_arm_local_slot_definitions(kind):
-    original = staged_fixture(2, stages=1)
+@pytest.mark.parametrize("kind", ["equivalent", "different_slot", "extra_payload", "shared_statement"])
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_initialization_macro_qualifies_arm_local_slot_definitions(kind, count):
+    original = staged_fixture(2, stages=1, accumulators=count)
     span, index = original.span, ir.DataType.INDEX
     statements = sequence_stmts(original.body)
     loop = next(statement for statement in statements if isinstance(statement, ir.ForStmt))
     branch = next(statement for statement in loop.body.stmts.stmts if isinstance(statement, ir.IfStmt))
-    (initial,) = branch.then_body.stmts.stmts
+    initial = branch.then_body.stmts.stmts[0]
     assert isinstance(initial, ir.EvalStmt) and isinstance(initial.expr, ir.Call)
     element = initial.expr.args[0].type
     assert isinstance(element, ir.BufferType)
@@ -819,13 +823,23 @@ def test_initialization_macro_qualifies_arm_local_slot_definitions(kind):
     )
 
     def arm(region, name, slot):
-        (body,) = region.stmts.stmts
-        selected = ir.Var(name, element, span)
-        prefix = ir.AssignStmt(selected, call("buffer.slot", [group, ci(slot)], element), span)
-        payload = ir.EvalStmt(
-            ir.Call(body.expr.op, [selected, *body.expr.args[1:]], body.expr.type, span), span
-        )
-        return region.with_stmts([prefix, *([payload] if kind == "extra_payload" else []), payload])
+        statements = []
+        for i, body in enumerate(region.stmts.stmts):
+            selected = ir.Var(f"{name}{i}", element, span)
+            # Only the last pair changes its physical slot in the negative case.
+            index = slot if i == count - 1 else 0
+            prefix = ir.AssignStmt(selected, call("buffer.slot", [group, ci(index)], element), span)
+            payload = ir.EvalStmt(
+                ir.Call(body.expr.op, [selected, *body.expr.args[1:]], body.expr.type, span), span
+            )
+            statements.extend([prefix, payload])
+        if kind == "shared_statement":
+            statements.append(payload)
+        elif kind == "extra_payload":
+            statements.append(
+                ir.EvalStmt(ir.Call(payload.expr.op, payload.expr.args, payload.expr.type, span), span)
+            )
+        return region.with_stmts(statements)
 
     class Replace(ir.IRMutator):
         def visit_if_stmt(self, op):
@@ -848,9 +862,18 @@ def test_initialization_macro_qualifies_arm_local_slot_definitions(kind):
         ir_stage=ir.FunctionIRStage.Buffer,
     )
     if kind != "equivalent":
-        message = "preserve operands" if kind == "different_slot" else "qualified scalar/slot definitions"
+        message = {
+            "different_slot": "preserve operands",
+            "extra_payload": "distinct accumulator storage",
+            "shared_statement": "Cannot qualify initialization arm scopes.*SharedStatement",
+        }[kind]
         with pytest.raises(ValueError, match=message):
             testing.describe_placed_sync_input(function, True)
+        if kind == "shared_statement":
+            program = ir.Program([function], "shared_statement", span)
+            with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
+                audit = testing.audit_ordinary_sync(program, function.name)
+            assert any("SharedStatement" in attempt.get("reason", "") for attempt in audit["attempts"])
         return
     description = testing.describe_placed_sync_input(function, True)
     storage, calls = interpret(function)

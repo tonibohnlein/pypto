@@ -71,7 +71,16 @@ def capture_mat_split_k() -> ir.Function:
 
 
 def staged_fixture(
-    count: int, stages: int = 2, visits: int = 1, start: int = 0, step: int = 1, m: int = 16, n: int = 16
+    count: int,
+    stages: int = 2,
+    visits: int = 1,
+    start: int = 0,
+    step: int = 1,
+    m: int = 16,
+    n: int = 16,
+    *,
+    accumulators: int = 1,
+    mismatch: str | None = None,
 ) -> ir.Function:
     """Explicit placed derivative: fixed local slots, streamed GM operand chunks.
 
@@ -119,6 +128,10 @@ def staged_fixture(
         left.append(alloc(f"l{stage}", [m, 32], ir.MemorySpace.Left, stage * m * 128))
         right.append(alloc(f"r{stage}", [32, n], ir.MemorySpace.Right, stage * n * 128))
     acc = alloc("acc", [m, n], ir.MemorySpace.Acc, 0)
+    destinations = [
+        acc,
+        *(alloc(f"acc{i}", [m, n], ir.MemorySpace.Acc, i * m * n * 4) for i in range(1, accumulators)),
+    ]
     body = list(allocations)
     for invocation in range(visits):
         iv = ir.Var(f"k{invocation}", ir.ScalarType(index), span)
@@ -133,11 +146,19 @@ def staged_fixture(
             ]
             args = [left[stage], right[stage], acc]
             if stage == 0:
+                first = [payload("buffer.matmul", [*args[:2], dst]) for dst in destinations]
+                order = destinations[::-1] if mismatch == "destinations" else destinations
+                later = [
+                    payload("buffer.matmul_acc", [left[1] if mismatch == "slot" else args[0], args[1], dst])
+                    for dst in order
+                ]
+                if mismatch == "effect":
+                    later.insert(1, payload("buffer.copy", [mat_a[stage], left[stage]]))
                 loop_body.append(
                     ir.IfStmt(
                         ir.Eq(iv, ci(start), ir.DataType.BOOL, span),
-                        ir.ControlFlowBody([payload("buffer.matmul", args)], [], span),
-                        ir.ControlFlowBody([payload("buffer.matmul_acc", args)], [], span),
+                        ir.ControlFlowBody(first, [], span),
+                        ir.ControlFlowBody(later, [], span),
                         [],
                         span,
                     )

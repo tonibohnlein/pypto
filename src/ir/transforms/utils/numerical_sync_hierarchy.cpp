@@ -608,6 +608,41 @@ NodePtr BuildPhaseSource(const SyncRegion& source, NumericalSourceLayout& layout
       source.repetition ? Repeat(layout.body, source.repetition->count, result, &layout.seam) : layout.body;
   return layout.summary;
 }
+// A moving store family is internally disjoint if its one varying visit
+// advances by at least a full rectangle. Separate families must occupy
+// nonoverlapping invariant row or column bands over every visit.
+bool DisjointMovingStores(const CompactSyncInput& input,
+                          const std::vector<std::tuple<size_t, size_t, size_t>>& accesses) {
+  bool row_bands = false;
+  std::vector<std::pair<int64_t, __int128>> bands;
+  for (const auto& [r, s, a] : accesses) {
+    const auto& segment = input.segments[r];
+    const auto& access = segment.sites[s].accesses[a];
+    if (!access.write || !access.exact_footprint || access.external || !access.coordinate_frame ||
+        !input.storage[access.storage].HasPhysicalBoundary())
+      return false;
+    bool found = false;
+    for (const auto& frame : segment.nested_frames) {
+      if (frame.loop == access.coordinate_frame)
+        found = true;
+      else if (frame.count > 1)
+        return false;
+    }
+    // All families share one invariant axis in the same storage basis.
+    if (!found || (access.row_step && access.column_step)) return false;
+    const bool rows_fixed = access.row_step == 0;
+    const __int128 step = rows_fixed ? access.column_step : access.row_step;
+    if (std::max(step, -step) < (rows_fixed ? access.columns : access.rows)) return false;
+    if (!bands.empty() && rows_fixed != row_bands) return false;
+    row_bands = rows_fixed;
+    const auto begin = row_bands ? access.row : access.column;
+    bands.emplace_back(begin, __int128(begin) + (row_bands ? access.rows : access.columns));
+  }
+  std::sort(bands.begin(), bands.end());
+  for (size_t i = 1; i < bands.size(); ++i)
+    if (bands[i].first < bands[i - 1].second) return false;
+  return true;
+}
 CompactSyncBuilder AnalyzePhasedSource(CompactSyncInput input, const std::string& order) {
   const auto begin = std::chrono::steady_clock::now();
   CompactSyncBuilder result;
@@ -660,6 +695,12 @@ CompactSyncBuilder AnalyzePhasedSource(CompactSyncInput input, const std::string
         }
         CHECK(found && access.rows == owner_row_scale && access.columns == owner_column_scale)
             << "External output ownership has incompatible frame or tile extents";
+        hierarchy->phase_owned_outputs.insert(storage);
+        ++result.Diagnostics().omitted_bridge_domains;
+      } else if (DisjointMovingStores(result.State().input, directory.accesses)) {
+        // These writes still occur. Omitting internal conflicts does not
+        // provide an exit selector for a consumer in a different region.
+        result.State().input.storage[storage].boundary_available = false;
         hierarchy->phase_owned_outputs.insert(storage);
         ++result.Diagnostics().omitted_bridge_domains;
       } else {

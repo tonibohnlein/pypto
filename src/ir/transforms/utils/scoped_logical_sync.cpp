@@ -30,6 +30,7 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
+#include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/verifier/sync.h"
 #include "src/ir/transforms/utils/sync_control_flow.h"
 #include "src/ir/transforms/utils/sync_invocation_domains.h"
@@ -171,35 +172,69 @@ class ScopedRealizer : public IRMutator {
       if (op->HasElse()) return VisitStmt(op->else_body_->stmts_);
       return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, op->span_);
     }
-    // Qualified initialization/accumulation is one payload macro. Never move
-    // a case record into an arm where its SSA fact would become conditional.
-    // Only pointers already certified by the access importer identify the
-    // payload. Definitions and the original terminal yield stay in the macro.
-    auto arm = [this](const StmtPtr& body) -> const Call* {
-      const Call* found = nullptr;
-      std::function<void(const StmtPtr&)> find = [&](const StmtPtr& statement) {
-        if (auto sequence = As<SeqStmts>(statement)) {
-          for (const auto& child : sequence->stmts_) find(child);
-        } else if (auto eval = As<EvalStmt>(statement)) {
-          const auto call = As<Call>(eval->expr_);
-          if (initialization_calls_.count(call.get())) {
-            CHECK(!found) << "Scoped logical macro has multiple certified payload cuts";
-            found = call.get();
-          }
+    // The importer associates corresponding matrix operations with the same cut.
+    // A cut must dominate both alternatives so that its tokens remain available later.
+    auto groups = [&](const ControlFlowBodyPtr& body) {
+      std::vector<std::pair<StmtPtr, std::shared_ptr<LogicalCut>>> result;
+      std::vector<StmtPtr> statements;
+      std::map<const Var*, AssignStmtPtr> preceding_defs;
+      for (const auto& statement : body->stmts_->stmts_) {
+        statements.push_back(statement);
+        const auto eval = As<EvalStmt>(statement);
+        if (!eval) continue;
+        const auto call = As<Call>(eval->expr_);
+        auto group = SeqStmts::Flatten(statements, op->span_);
+        var_collectors::VarDefUseCollector variables;
+        variables.VisitStmt(group);
+        std::vector<StmtPtr> shared_slots;
+        for (const auto* used : variables.var_uses_ordered) {
+          const auto previous = preceding_defs.find(used);
+          if (previous == preceding_defs.end()) continue;
+          // A shared slot handle can be named again in this arm. Its ring
+          // and selector must already dominate both cuts. Scalar definitions
+          // with a shorter lifetime need an explicit cross-cut binding.
+          const auto slot = As<Call>(previous->second->value_);
+          CHECK(IsOp(slot, "buffer.slot")) << "Initialization cut depends on a preceding arm-local scalar";
+          var_collectors::VarDefUseCollector operands;
+          operands.VisitExpr(slot);
+          for (const auto* operand : operands.var_uses)
+            CHECK(!preceding_defs.count(operand)) << "Shared slot has a preceding arm-local selector";
+          shared_slots.push_back(previous->second);
         }
-      };
-      find(body);
-      return found;
+        if (!shared_slots.empty()) {
+          shared_slots.push_back(group);
+          group = DeepClone(SeqStmts::Flatten(std::move(shared_slots), op->span_)).cloned_body;
+        }
+        for (const auto& stmt : statements)
+          if (auto definition = As<AssignStmt>(stmt))
+            preceding_defs.emplace(definition->var_.get(), definition);
+        const auto cut = cuts_.find(call.get());
+        result.emplace_back(std::move(group), cut == cuts_.end() ? nullptr : cut->second);
+        statements.clear();
+      }
+      CHECK(statements.empty()) << "Unmatched definitions after initialization payload";
+      return result;
     };
-    auto found = cuts_.find(arm(op->then_body_->stmts_));
-    if (found == cuts_.end()) {
+    const auto& then_stmts = op->then_body_->stmts_->stmts_;
+    if (!std::any_of(then_stmts.begin(), then_stmts.end(), [&](const StmtPtr& statement) {
+          const auto eval = As<EvalStmt>(statement);
+          return eval && initialization_calls_.count(As<Call>(eval->expr_).get());
+        }))
       return IRMutator::VisitStmt_(op);
+    CHECK(op->HasElse() && op->return_vars_.empty() && op->then_body_->yield_values_.empty() &&
+          op->else_body_->yield_values_.empty())
+        << "Initialization cuts require result-free alternatives";
+    const auto lhs = groups(op->then_body_), rhs = groups(op->else_body_);
+    CHECK(lhs.size() == rhs.size()) << "Initialization alternatives have different payload counts";
+    std::vector<StmtPtr> result;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      const auto& [first, cut] = lhs[i];
+      CHECK(cut == rhs[i].second) << "Initialization alternatives have incompatible cuts";
+      StmtPtr selected =
+          lhs.size() == 1 ? op : MakeResultlessIf(op->condition_, first, rhs[i].first, op->span_);
+      result.push_back(cut ? Wrap(selected, *cut) : selected);
     }
-    CHECK(op->HasElse()) << "Scoped logical macro requires original initialization alternatives";
-    const auto other = cuts_.find(arm(op->else_body_->stmts_));
-    CHECK(other != cuts_.end() && other->second == found->second)
-        << "Scoped logical initialization alternatives have incompatible cuts";
-    return Wrap(op, *found->second);
+    return SeqStmts::Flatten(result, op->span_);
   }
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
     // Inventories are keyed by actual loop identity, not a representative leaf.
@@ -238,6 +273,7 @@ class ScopedRealizer : public IRMutator {
                                                    op->leading_comments_, op->hardware_loop_policy_));
     return SeqStmts::Flatten(statements, op->span_);
   }
+
  private:
   SyncTokenNames names_;
   std::set<const ForStmt*> active_loops_;

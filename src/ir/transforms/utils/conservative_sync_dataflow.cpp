@@ -1669,6 +1669,7 @@ class Builder {
       TryLoopEntrySplit();
       TryScopedReaderRelease();
       TryFirstOverwriteRelease(cfg, live_in);
+      TryAlternatingSlotRelease(cfg, live_in);
     }
     if (enable_precise_captures_ && !loop_capture_sources_.empty()) {
       TryLoopEntrySplit(/*precise_captures=*/true);
@@ -1757,6 +1758,11 @@ class Builder {
   };
 
   struct OverwritePhases {
+    // An alternating split follows the same original CFG twice. Each
+    // backedge advances the physical fibers by exactly one original visit.
+    const ForStmt* alternating_loop = nullptr;
+    bool odd_visit = false;
+    std::vector<std::vector<size_t>> odd_vertices;
     using Visit = std::pair<const ForStmt*, bool>;  // true on entry, false on a backedge
     // Governed by both a CFG-vertex cap during BuildSubCfg (kMaxSplitCfgVertices)
     // and DebtReplayBudget::kMaxWork during fixed-point replay.
@@ -2291,6 +2297,7 @@ class Builder {
       AddCfgEdge(cfg, entry, node);
       if (overwrite) {
         overwrite->occurrences[index].push_back({node, overwrite->active});
+        if (overwrite->odd_visit) overwrite->odd_vertices[index].push_back(node);
       }
       return node;
     }
@@ -2352,6 +2359,27 @@ class Builder {
         AddCfgEdge(cfg, exit_node, exit_v);
         return exit_v;
       };
+      if (overwrite && overwrite->alternating_loop == loop.get()) {
+        overwrite->active.emplace_back(loop.get(), true);
+        auto first_exit = BuildSubCfg(loop->body_->stmts_, entry, cfg, nullptr, false, overwrite);
+        overwrite->active.back().second = false;
+        const size_t odd = cfg.size();
+        cfg.push_back({CfgVertex::Kind::LoopBackedge, 0, {}, {}, loop.get()});
+        AddCfgEdge(cfg, first_exit, odd);
+        overwrite->odd_visit = true;
+        const size_t odd_exit = BuildSubCfg(loop->body_->stmts_, odd, cfg, nullptr, false, overwrite);
+        overwrite->odd_visit = false;
+        const size_t even = cfg.size();
+        cfg.push_back({CfgVertex::Kind::LoopBackedge, 0, {}, {}, loop.get()});
+        AddCfgEdge(cfg, odd_exit, even);
+        const size_t even_exit = BuildSubCfg(loop->body_->stmts_, even, cfg, nullptr, false, overwrite);
+        AddCfgEdge(cfg, even_exit, odd);
+        overwrite->active.pop_back();
+        const size_t merge = cfg.size();
+        cfg.push_back({CfgVertex::Kind::BranchMerge, 0, {}, {}});
+        for (auto end : {first_exit, odd_exit, even_exit}) AddCfgEdge(cfg, end, merge);
+        return wrap_exit(merge);
+      }
       const bool split_legacy = phases && phases->heads.count(loop) != 0;
       const bool split_overwrite = overwrite && overwrite->loops.count(loop.get()) != 0 &&
                                    overwrite->active.size() < OverwritePhases::kMaxNestedSplits &&
@@ -5344,6 +5372,85 @@ class Builder {
         ++cost.certificate_omissions;
       }
     }
+  }
+
+  // A service on one visit can cover readers of both physical slots.
+  // Nominate from placed byte evidence, then prove the weaker deliveries
+  // at every original issue, including joins, loop entry and exit relays.
+  void TryAlternatingSlotRelease(const std::vector<CfgVertex>& original,
+                                 const std::vector<LiveStorageState>& live_in) {
+    if (imported_ || !children.empty() || !earlier_deliveries_.empty() || original.size() > 1024) return;
+    std::map<const ForStmt*, std::vector<size_t>> candidates;
+    std::vector<const ForStmt*> frames;
+    for (size_t i = 0; i < sites.size(); ++i) {
+      const auto& site = sites[i];
+      if (site.post_destination || site.precise_capture || site.guarded_capture) return;
+      if (site.loop_entry || !site.guarded_services.empty()) continue;
+      for (const auto& effect : site.local_crossing_effects) {
+        if (!effect.write || !effect.slot || effect.slot->modulus != 2 || effect.slot->coeff % 2 == 0)
+          continue;
+        auto frame = effect.slot->frame;
+        const auto loop = LiteralIndexLoop::From(frame, std::numeric_limits<int64_t>::max());
+        if (!loop || loop->step != 1 || loop->count < 2 || loop->start < 0 ||
+            frame->hardware_loop_policy_ != HardwareLoopPolicy::Auto)
+          continue;
+        auto [it, added] = candidates.try_emplace(frame);
+        if (added) frames.push_back(frame);
+        if (it->second.empty() || it->second.back() != i) it->second.push_back(i);
+      }
+    }
+    if (frames.empty() || !NativeQueuesAreIndependent()) return;
+    const auto readers = FindIncomingReaderServices(original, live_in);
+    DebtReplayBudget budget;
+    for (auto frame : frames) {
+      if (!budget.remaining) break;
+      const auto& writers = candidates.at(frame);
+      if (std::none_of(writers.begin(), writers.end(), [&](size_t i) { return readers[i]; })) continue;
+      OverwritePhases phases;
+      CollectOverwriteLoops(function_->body_, readers, phases);
+      phases.alternating_loop = frame;
+      phases.occurrences.resize(sites.size());
+      phases.odd_vertices.resize(sites.size());
+      std::vector<CfgVertex> cfg{{CfgVertex::Kind::Nop, 0, {}, {}}};
+      BuildSubCfg(function_->body_, 0, cfg, nullptr, false, &phases);
+      ApplyExistingEntryServices(phases, cfg);
+      // Earlier conditional services are not guaranteed on this partition.
+      for (size_t i = 0; i < sites.size(); ++i)
+        for (const auto& service : sites[i].guarded_services)
+          for (const auto& occurrence : phases.occurrences[i])
+            cfg[occurrence.vertex].withheld_services |= PipeToMask(service.source);
+      std::vector<size_t> rpo, positions;
+      ComputeRpo(cfg, 0, rpo, positions);
+      for (auto i : writers) {
+        auto& site = sites[i];
+        if (!site.guarded_services.empty() || phases.odd_vertices[i].empty() ||
+            !std::all_of(phases.occurrences[i].begin(), phases.occurrences[i].end(),
+                         [&](const auto& occurrence) {
+                           return std::any_of(occurrence.visits.begin(), occurrence.visits.end(),
+                                              [&](const auto& visit) { return visit.first == frame; });
+                         }))
+          continue;
+        for (auto source : site.source_pipes) {
+          if (!(readers[i] & PipeToMask(source)) || !budget.remaining) continue;
+          auto bit = PipeToMask(source);
+          for (auto vertex : phases.odd_vertices[i]) cfg[vertex].withheld_services |= bit;
+          if (CoversFixedDebts(cfg, rpo, positions, &budget)) {
+            const auto& span = site.cut->span_;
+            auto parity = std::make_shared<FloorMod>(frame->loop_var_,
+                                                     std::make_shared<ConstInt>(2, DataType::INDEX, span),
+                                                     DataType::INDEX, span);
+            site.guarded_services.push_back(
+                {source, MakeEq(parity,
+                                std::make_shared<ConstInt>(As<ConstInt>(frame->start_)->value_ % 2,
+                                                           DataType::INDEX, span),
+                                span)});
+          } else {
+            for (auto vertex : phases.odd_vertices[i]) cfg[vertex].withheld_services &= ~bit;
+          }
+        }
+      }
+    }
+    cost.certificate_visits += budget.visits;
   }
 
   void TryLoopEntrySplit(bool precise_captures = false) {
