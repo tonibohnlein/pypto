@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -52,7 +53,7 @@ constexpr int64_t kFp32Bytes = 4;
 
 static_assert(!std::is_default_constructible_v<BufferSyncImplementation>);
 static_assert(!std::is_default_constructible_v<BufferSyncOperation>);
-const char* BufferNativeOperation(const ir::CallPtr& call) {
+const char* BufferNativeOperation(const ir::CallPtr& call, bool select_subview) {
   using ir::IsOp;
   if (IsOp(call, "buffer.load")) return "pto.tload";
   if (IsOp(call, "buffer.store")) return "pto.tstore";
@@ -69,6 +70,8 @@ const char* BufferNativeOperation(const ir::CallPtr& call) {
   if (auto r = FindBufferElementwiseRecipe(call->op_->name_)) return r->native_op;
   if (auto r = FindBufferIndexedRecipe(call->op_->name_)) return r->native_op;
   if (auto r = FindBufferAxisRecipe(call->op_->name_)) return r->native_op;
+  if (IsOp(call, "buffer.sel") && call->args_.size() == 5)
+    return SelectBufferNativeOperation(call, select_subview);
   if (auto r = FindBufferConversionRecipe(call->op_->name_)) return r->native_op;
   return nullptr;
 }
@@ -229,7 +232,7 @@ static std::optional<ir::PipeType> ResidentPayloadPipe(const ir::CallPtr& call, 
 
 static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
                                                const Backend* selected, const std::string& target,
-                                               bool resident) {
+                                               bool resident, std::optional<bool> select_subview) {
   const auto* execution = selected ? selected->GetExtension<LocalSyncExecutionContract>() : nullptr;
   const bool a2a3 = execution && execution->native_recipes == LocalSyncNativeRecipes::A2A3;
   const bool a5_dma = execution && execution->native_recipes == LocalSyncNativeRecipes::A5Dma;
@@ -247,7 +250,7 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
       variant.sync_rejection_reason = std::move(reason);
     }
   };
-  const auto name = BufferNativeOperation(call);
+  const auto name = BufferNativeOperation(call, select_subview.value_or(false));
   if (!name) {
     reject("Unavailable instruction contract in synchronization import: " +
            (call && call->op_ ? call->op_->name_ : std::string("<null>")));
@@ -505,8 +508,17 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
         variant.variant_id = "aiv_cmp";
         variant.signal_free_certified = a2a3;
       } else if (conversion->kind == BufferConversionKind::Select) {
-        variant.variant_id = "aiv_sel";
+        const bool partial = std::string_view(name) == "pto.tpartsel";
+        variant.variant_id = partial ? "aiv_partsel" : (select_subview ? "aiv_sel" : "aiv_sel_family");
         variant.signal_free_certified = a2a3;
+        if (partial) {
+          const auto dst = As<BufferType>(call->args_.back()->GetType());
+          // Pinned FP32 VSEL uses count mode and advances each native
+          // repeat by eight 32-byte blocks. Start with at most four repeats.
+          if (!a2a3 || !dst || dst->valid_shape_.size() != 2 || dst->valid_shape_[1] <= 0 ||
+              dst->valid_shape_[1] > 256 || dst->valid_shape_[1] % 64 != 0)
+            reject("Partial select AutoSync requires A2/A3 FP32 complete 64-lane repeats up to 256 columns");
+        }
       } else if (conversion->kind == BufferConversionKind::SelectScalar) {
         variant.variant_id = "aiv_sels";
       }
@@ -718,17 +730,18 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
 
 BufferNativeVariant SelectA5ResidentNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
                                                   const Backend& selected) {
-  return SelectNativeVariant(call, core, &selected, selected.GetTypeName(), true);
+  return SelectNativeVariant(call, core, &selected, selected.GetTypeName(), true, false);
 }
 
 BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
-                                              const Backend* selected, const std::string& target) {
-  return SelectNativeVariant(call, core, selected, target, false);
+                                              const Backend* selected, const std::string& target,
+                                              std::optional<bool> select_subview) {
+  return SelectNativeVariant(call, core, selected, target, false, select_subview);
 }
 
 BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
-                                              const Backend& selected) {
-  return SelectBufferNativeVariant(call, core, &selected, selected.GetTypeName());
+                                              const Backend& selected, std::optional<bool> select_subview) {
+  return SelectBufferNativeVariant(call, core, &selected, selected.GetTypeName(), select_subview);
 }
 
 bool IsA2A3FullRowAccStore(const ir::CallPtr& call) {
@@ -753,23 +766,26 @@ bool IsA2A3FullRowAccStore(const ir::CallPtr& call) {
 }
 
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
-                                                        const std::string& target) {
-  return BufferSyncImplementation::Select(call, core, FindBackendForPtoTarget(target), target);
+                                                        const std::string& target,
+                                                        std::optional<bool> select_subview) {
+  return BufferSyncImplementation::Select(call, core, FindBackendForPtoTarget(target), target,
+                                          select_subview);
 }
 
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
-                                                        const Backend& selected) {
+                                                        const Backend& selected,
+                                                        std::optional<bool> select_subview) {
   const auto& execution = RequireLocalSyncExecutionContract(selected);
   CHECK(execution.native_recipes == LocalSyncNativeRecipes::A2A3 ||
         execution.native_recipes == LocalSyncNativeRecipes::A5Dma)
       << "Backend has no qualified Buffer synchronization instruction recipe";
-  return BufferSyncImplementation::Select(call, core, &selected, selected.GetTypeName());
+  return BufferSyncImplementation::Select(call, core, &selected, selected.GetTypeName(), select_subview);
 }
 
 BufferSyncImplementation BufferSyncImplementation::Select(const ir::CallPtr& call, ir::FunctionType core,
-                                                          const Backend* selected,
-                                                          const std::string& target) {
-  auto variant = SelectBufferNativeVariant(call, core, selected, target);
+                                                          const Backend* selected, const std::string& target,
+                                                          std::optional<bool> select_subview) {
+  auto variant = SelectBufferNativeVariant(call, core, selected, target, select_subview);
   CHECK(variant.sync_qualified) << variant.sync_rejection_reason;
   return BufferSyncImplementation{std::move(variant), core, target, selected};
 }
@@ -845,21 +861,22 @@ void RequireBufferSyncWorkspaceSeparation(
 }
 
 BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
-                                                const Backend& selected) {
-  return BufferSyncOperation::Describe(call, core, selected);
+                                                const Backend& selected, std::optional<bool> select_subview) {
+  return BufferSyncOperation::Describe(call, core, selected, select_subview);
 }
 
 BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
-                                                const std::string& target) {
-  return BufferSyncOperation::Describe(call, core, target);
+                                                const std::string& target,
+                                                std::optional<bool> select_subview) {
+  return BufferSyncOperation::Describe(call, core, target, select_subview);
 }
 
 template <typename Target>
 BufferSyncOperation BufferSyncOperation::Describe(const ir::CallPtr& call, ir::FunctionType core,
-                                                  const Target& target) {
+                                                  const Target& target, std::optional<bool> select_subview) {
   auto& registry = ir::OpRegistry::GetInstance();
   registry.ValidateBufferCall(call);
-  auto implementation = SelectBufferSyncImplementation(call, core, target);
+  auto implementation = SelectBufferSyncImplementation(call, core, target, select_subview);
   const auto& entry = registry.GetEntry(call->op_->name_);
   std::vector<ir::BufferArgEffect> effects;
   effects.reserve(call->args_.size());
@@ -879,13 +896,17 @@ BufferSyncOperation CheckReadOnlyGM(BufferSyncOperation operation, bool verify_r
 }  // namespace
 
 BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
-                                               const Backend& selected, bool verify_readonly_gm_in_unit) {
-  return CheckReadOnlyGM(DescribeBufferSyncOperation(call, core, selected), verify_readonly_gm_in_unit);
+                                               const Backend& selected, bool verify_readonly_gm_in_unit,
+                                               std::optional<bool> select_subview) {
+  return CheckReadOnlyGM(DescribeBufferSyncOperation(call, core, selected, select_subview),
+                         verify_readonly_gm_in_unit);
 }
 
 BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
-                                               const std::string& target, bool verify_readonly_gm_in_unit) {
-  return CheckReadOnlyGM(DescribeBufferSyncOperation(call, core, target), verify_readonly_gm_in_unit);
+                                               const std::string& target, bool verify_readonly_gm_in_unit,
+                                               std::optional<bool> select_subview) {
+  return CheckReadOnlyGM(DescribeBufferSyncOperation(call, core, target, select_subview),
+                         verify_readonly_gm_in_unit);
 }
 
 std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr& call,
@@ -1015,6 +1036,19 @@ IsaClaimResolution ResolveIsaMacroClaims(const Backend& backend, const std::stri
 
 IsaClaimResolution BufferSyncImplementation::ResolveClaims() const {
   CHECK(backend_) << "Unsupported physical target '" << target_ << "': no registered backend";
+  if (variant_.variant_id == "aiv_sel_family") {
+    // Resource-only callers may lack descriptor provenance. Both pinned
+    // macros dispatch to TSEL_IMPL with no variadic events. Refuse if future
+    // resource declarations invalidate that common certificate.
+    for (const auto& [macro, variant] :
+         {std::pair{"pto::TSEL", "aiv_sel"}, std::pair{"pto::TPARTSEL", "aiv_partsel"}}) {
+      const auto claims =
+          ResolveIsaMacroClaims(*backend_, macro, variant, variant_.signal_free_certified, core_);
+      CHECK(claims.kind == IsaClaimResolutionKind::SignalFree)
+          << "Select with unavailable backing requires both native macros to be signal-free";
+    }
+    return {IsaClaimResolutionKind::SignalFree, {}};
+  }
   return ResolveIsaMacroClaims(*backend_, variant_.macro, variant_.variant_id, variant_.signal_free_certified,
                                core_);
 }

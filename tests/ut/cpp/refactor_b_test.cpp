@@ -1604,6 +1604,40 @@ void TestIndependentSlotAndSubtileFrames() {
   assert(!projected.DefinitelyOverwritesWindow(projected.definite_overwrite));
 }
 
+void TestPartialSelectPlacementAndOverwrite() {
+  const auto data = VecType(2, 64);
+  const auto padded = std::make_shared<BufferType>(std::vector<int64_t>{2, 128}, DataType::FP32,
+                                                   MemorySpace::Vec, std::vector<int64_t>{2, 64});
+  const auto packed = std::make_shared<BufferType>(std::vector<int64_t>{2, 32}, DataType::UINT8,
+                                                   MemorySpace::Vec, std::vector<int64_t>{2, 8});
+  const auto lhs = MakeVar("lhs", data), rhs = MakeVar("rhs", data), full = MakeVar("full", data);
+  const auto masked = MakeVar("masked", padded), mask = MakeVar("mask", packed);
+  const auto tmp = MakeVar("tmp", VecType(1, 16, DataType::UINT32));
+  auto dense = EvalCall("buffer.sel", {mask, lhs, rhs, tmp, full});
+  auto part = EvalCall("buffer.sel", {mask, lhs, rhs, tmp, masked});
+  const auto owner = MakeAicFn("partial_select", {}, {},
+                               {AllocBuf(lhs, 0, data), AllocBuf(rhs, 1024, data), AllocBuf(full, 2048, data),
+                                AllocBuf(masked, 4096, padded), AllocBuf(mask, 8192, packed),
+                                AllocBuf(tmp, 8448, tmp->GetType()), dense, part},
+                               FunctionType::AIV);
+  const SyncFootprintResolver resolver(owner, nullptr, false, "a2a3");
+  const auto dense_call = As<Call>(As<EvalStmt>(dense)->expr_);
+  const auto part_call = As<Call>(As<EvalStmt>(part)->expr_);
+  const auto family = backend::QualifyBufferSyncOperation(dense_call, FunctionType::AIV, std::string{"a2a3"});
+  assert(family.Implementation().VariantId() == "aiv_sel_family");
+  assert(family.Implementation().Claims().empty());
+  const auto selected = resolver.QualifyPayload(part_call, FunctionType::AIV);
+  assert(selected.Implementation().VariantId() == "aiv_partsel");
+  assert(selected.Implementation().Claims().empty());
+  assert(selected.Implementation().ImplicitEffects().empty());
+  const auto complete =
+      resolver.ResolveOperand(dense.get(), dense_call, 4, BufferAccess::Write, MemorySpace::Vec);
+  const auto partial =
+      resolver.ResolveOperand(part.get(), part_call, 4, BufferAccess::Write, MemorySpace::Vec);
+  assert(complete.definite_overwrite && !partial.definite_overwrite);
+  assert(partial.byte_hull && partial.byte_hull->begin == 4096 && partial.byte_hull->end == 5120);
+}
+
 void TestCubeStageRowFootprint() {
   const std::vector<int64_t> shape{1, 512}, valid{1, 144};
   const auto mat = std::make_shared<BufferType>(shape, DataType::FP16, MemorySpace::Mat, valid,
@@ -2993,6 +3027,7 @@ int main() {
   pypto::ir::sync::TestBlockedGmStoreRuns();
   pypto::ir::sync::TestB3IterationFiberRefinement();
   pypto::ir::sync::TestIndependentSlotAndSubtileFrames();
+  pypto::ir::sync::TestPartialSelectPlacementAndOverwrite();
   pypto::ir::sync::TestCubeStageRowFootprint();
   pypto::ir::sync::TestMatrixInsertOverwriteCoverage();
   pypto::ir::sync::TestAffineVecPhysicalByteOrigins();

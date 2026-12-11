@@ -880,15 +880,17 @@ class BufferKernelSupport : public IRVisitor {
           guarded_minimum_fillpad |= supported;
         }
       }
-      for (const auto& arg : call->args_) {
+      for (size_t index = 0; index < call->args_.size(); ++index) {
+        const auto& arg = call->args_[index];
         // A statically valid dense window has the same native cast geometry
-        // as a standalone tile. Its provenance still participates in memory
-        // reuse constraints and placed Buffer alias verification.
+        // as a standalone tile. Select can retain the physical row pitch via TPARTSEL.
         const bool dense_cast_window = conversion->kind == backend::BufferConversionKind::Cast &&
                                        !NeedsRuntimeBufferValid(arg->GetType()) &&
                                        !NeedsRuntimeBufferValid(call->GetType()) &&
                                        views_.HasDenseRowPitch(arg);
-        admission.Require(!views_.IsWindow(arg) || dense_cast_window,
+        const bool select_data_window =
+            conversion->kind == backend::BufferConversionKind::Select && (index == 1 || index == 2);
+        admission.Require(!views_.IsWindow(arg) || dense_cast_window || select_data_window,
                           BufferAdmissionProperty::OperationRecipe);
       }
     } else if (IsOp(call, "tile.transpose")) {

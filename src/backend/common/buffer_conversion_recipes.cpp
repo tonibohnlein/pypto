@@ -174,7 +174,9 @@ const char* OperandError(const BufferConversionRecipe& recipe, const std::vector
                                ((types[0]->dtype_ == DataType::FP32 && types[1]->dtype_ == DataType::BF16) ||
                                 (types[0]->dtype_ == DataType::BF16 && types[1]->dtype_ == DataType::FP32));
   for (size_t i = 0; i < types.size(); ++i) {
-    if (static_cast<int>(i) != recipe.scalar_index &&
+    const bool select_padded_input =
+        recipe.kind == K::Select && (i == 1 || i == 2) && IsFullPaddedVec(types[i]);
+    if (!select_padded_input && static_cast<int>(i) != recipe.scalar_index &&
         !(runtime_cast ? BfloatVecGeometry(types[i])
                        : IsAlignedDenseVecBuffer(types[i]) ||
                              (recipe.kind == K::Cast && IsFullZeroPaddedVec(types[i])) ||
@@ -232,13 +234,16 @@ const char* OperandError(const BufferConversionRecipe& recipe, const std::vector
   }
   const auto& src = types[1];
   const auto& scratch = types[recipe.scratch_index];
-  if (src->dtype_ != DataType::FP32 || dst->dtype_ != DataType::FP32 || !Geometry(src, dst) ||
-      !Predicate(types[0], src)) {
-    return "requires matching FP32 selection values and a packed UINT8 predicate";
-  }
   const bool scalar = recipe.kind == K::SelectScalar;
-  if (!scalar && (types[2]->dtype_ != DataType::FP32 || !Geometry(src, types[2]))) {
-    return "requires matching selection value descriptors";
+  const auto matches_active = [&](const ir::BufferTypePtr& operand) {
+    return operand->dtype_ == DataType::FP32 && operand->valid_shape_ == dst->valid_shape_;
+  };
+  if (dst->dtype_ != DataType::FP32 || !matches_active(src) || !Predicate(types[0], dst) ||
+      (scalar && !Geometry(src, dst))) {
+    return "requires matching active FP32 selection values and a packed UINT8 predicate";
+  }
+  if (!scalar && !matches_active(types[2])) {
+    return "requires matching active selection value extents";
   }
   // Match the existing A2/A3 scratch recipes; no hidden allocation is allowed.
   const auto dtype = scalar ? DataType::FP32 : DataType::UINT32;
@@ -329,7 +334,8 @@ bool SupportsLogicalBufferConversion(const BufferConversionRecipe& recipe, const
       if (!Scalar(call->args_[i], true)) return false;
       types.push_back(nullptr);
     } else {
-      types.push_back(StaticLogicalBufferDescriptor(call->args_[i]->GetType(), permit_zero_pad));
+      const bool allow_padding = permit_zero_pad || (recipe.kind == K::Select && (i == 1 || i == 2));
+      types.push_back(StaticLogicalBufferDescriptor(call->args_[i]->GetType(), allow_padding));
     }
   }
   types.push_back(StaticLogicalBufferDescriptor(call->GetType(), permit_zero_pad));
@@ -341,6 +347,14 @@ bool SupportsLogicalBufferConversion(const BufferConversionRecipe& recipe, const
            PhysicalLogicalVecDescriptor(call->GetType(), /*allow_full_pad=*/false,
                                         /*allow_row_prefix_pad=*/true)};
   return RuntimeBfloatGeometry(types[0], types[1]) && OperandError(recipe, types, call->kwargs_) == nullptr;
+}
+
+const char* SelectBufferNativeOperation(const ir::CallPtr& call, bool any_data_subview) {
+  const auto& src0 = call->args_[1]->GetType();
+  const auto& src1 = call->args_[2]->GetType();
+  const auto& dst = call->args_[4]->GetType();
+  return SelectNativeOperation(ir::structural_equal(src0, dst) && ir::structural_equal(src1, dst),
+                               any_data_subview);
 }
 
 void ValidateBufferConversionOperands(const BufferConversionRecipe& recipe,

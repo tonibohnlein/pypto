@@ -661,6 +661,52 @@ void SyncFootprintResolver::RequireAccReluInsertPlacement(const CallPtr& call) c
       << "FIXPIPE pre_relu insertion requires aligned, placed full-valid Acc and Mat matrix views";
 }
 
+std::optional<bool> SyncFootprintResolver::SelectHasSubviewBacking(const CallPtr& call) const {
+  if (!IsOp(call, "buffer.sel") || call->args_.size() != 5) return std::nullopt;
+  bool known = true;
+  for (size_t index : {size_t{1}, size_t{2}, size_t{4}}) {
+    const auto& arg = call->args_[index];
+    if (subview_backing_.count(arg.get())) return true;
+    known &= ViewOf(arg) != nullptr;
+  }
+  return known ? std::optional<bool>{false} : std::nullopt;
+}
+
+void SyncFootprintResolver::RequirePartialSelectPlacement(const CallPtr& call) const {
+  CHECK(selected_) << "Partial select requires a selected backend";
+  // The FP32 complete-repeat variant uses the destination's active R/C
+  // on all value operands. The packed predicate fits its padded 32-byte
+  // rows; two uint32 scratch slots fit the explicit 64-byte reservation.
+  // Keep those descriptor enclosures, including all native row strides.
+  const auto capacity = selected_->GetMemSize(MemorySpace::Vec);
+  for (const auto& arg : call->args_) {
+    const auto* view = ViewOf(arg);
+    CHECK_SPAN(view && view->type && view->fixed_vec_origin && !view->peer_borrow && view->vec_lattice &&
+                   view->byte_hull && view->byte_hull->end <= capacity && view->base_byte_offset % 32 == 0 &&
+                   view->row_pitch_bytes > 0 && view->row_pitch_bytes % 32 == 0 &&
+                   !OverlapsDynamicValid(MemorySpace::Vec, *view->byte_hull),
+               call->span_)
+        << "Partial select needs placed aligned Vec origins and static validity through all operands";
+    const auto& type = view->type;
+    CHECK_SPAN(view->vec_lattice->base == view->base_byte_offset &&
+                   view->vec_lattice->pitch == view->row_pitch_bytes &&
+                   view->vec_lattice->rows >= type->valid_shape_[0] &&
+                   view->vec_lattice->width >= type->valid_shape_[1] * type->dtype_.GetByte(),
+               call->span_)
+        << "Partial select cannot prove the native rows at the inherited Vec pitch";
+  }
+  const auto* recipe = backend::FindBufferConversionRecipe(call->op_->name_);
+  for (const auto& pair : backend::BufferConversionAliasPairs(*recipe)) {
+    const auto* first = ViewOf(call->args_[pair.first]);
+    const auto* second = ViewOf(call->args_[pair.second]);
+    CHECK_SPAN(!StridedByteFootprint::MayOverlap(*first->vec_lattice, *second->vec_lattice) ||
+                   (pair.exact_allowed && first->vec_lattice->SameGeometry(*second->vec_lattice) &&
+                    first->type->valid_shape_ == second->type->valid_shape_),
+               call->span_)
+        << "Partial select requires separated mask and scratch and disjoint or identical data windows";
+  }
+}
+
 void SyncFootprintResolver::RequireCubePlacement(const CallPtr& call, bool row_stage) const {
   if (!backend::HasA2A3LocalSyncRecipes(selected_)) return;
   if (!row_stage && !IsOp(call, "buffer.matmul") && !IsOp(call, "buffer.matmul_acc")) return;
@@ -770,6 +816,12 @@ void SyncFootprintResolver::WalkStmt(const StmtPtr& stmt) {
 void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
   const auto& var = assign->var_;
   const auto& value = assign->value_;
+  const auto definition = As<Call>(value);
+  if (subview_backing_.count(value.get()) || IsOp(definition, "buffer.subview") ||
+      (IsOp(definition, "buffer.reshape") && !definition->args_.empty() &&
+       subview_backing_.count(definition->args_[0].get()))) {
+    subview_backing_.insert(var.get());
+  }
 
   if (const auto gm = gm_roots_.find(value.get()); gm != gm_roots_.end()) {
     gm_roots_.emplace(var.get(), gm->second);
@@ -1278,12 +1330,16 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
 
 backend::BufferSyncOperation SyncFootprintResolver::QualifyPayload(const CallPtr& call, FunctionType core,
                                                                    bool verify_readonly_gm_in_unit) const {
-  auto operation =
-      selected_ ? backend::QualifyBufferSyncOperation(call, core, *selected_, verify_readonly_gm_in_unit)
-                : backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm_in_unit);
+  const auto select_subview = SelectHasSubviewBacking(call);
+  CHECK(!IsOp(call, "buffer.sel") || select_subview.has_value()) << "Select backing is unavailable";
+  auto operation = selected_ ? backend::QualifyBufferSyncOperation(call, core, *selected_,
+                                                                   verify_readonly_gm_in_unit, select_subview)
+                             : backend::QualifyBufferSyncOperation(
+                                   call, core, target_, verify_readonly_gm_in_unit, select_subview);
   RequireVecTransferPlacement(operation);
   RequireAccReluInsertPlacement(call);
   RequireWorkspaceSeparation(operation);
+  if (operation.Implementation().VariantId() == "aiv_partsel") RequirePartialSelectPlacement(call);
   return operation;
 }
 

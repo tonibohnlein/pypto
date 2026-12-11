@@ -308,6 +308,8 @@ class SyncFootprintResolver {
   std::optional<backend::BufferSyncByteWindow> ExactVecInsertRowWindow(
       const backend::BufferSyncOperation& operation, size_t argument) const;
   // Validate known operand addresses independently of their byte footprint.
+  std::optional<bool> SelectHasSubviewBacking(const CallPtr& call) const;
+  void RequirePartialSelectPlacement(const CallPtr& call) const;
   void RequireCubePlacement(const CallPtr& call, bool row_stage) const;
   void RequireVecTransferPlacement(const backend::BufferSyncOperation& operation) const;
   void RequireAccReluInsertPlacement(const CallPtr& call) const;
@@ -350,6 +352,7 @@ class SyncFootprintResolver {
 
   std::vector<SyncCanonicalRoot> roots_;
   std::unordered_map<const Expr*, SyncResolvedView> views_;
+  std::unordered_set<const Expr*> subview_backing_;
   std::unordered_map<const Expr*, ExprPtr> gm_roots_;
   std::unordered_map<const Expr*, backend::BufferSyncByteWindow> peer_reserves_;
   std::unordered_set<const Expr*> dynamic_valid_targets_;

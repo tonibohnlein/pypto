@@ -18,6 +18,7 @@
 
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/core/dtype.h"
@@ -142,7 +143,7 @@ void RegisterSelect(Backend& backend, AscendPtoTarget target, SelectForm form) {
                              codegen.HasPhysicalSubviewBacking(dst_ssa);
     // TSEL shares one TileData template parameter across the data operands.
     // A subview can retain its parent's physical pitch even with matching PTO types.
-    const std::string select_op = same_mlir_type && !any_subview ? "pto.tsel" : "pto.tpartsel";
+    const std::string select_op = SelectNativeOperation(same_mlir_type, any_subview);
     codegen.Emit(select_op + " " + pto_ops_detail::FormatInsOutsClause(inputs, {{dst_ssa, dst_type}}));
     return std::string{};
   });

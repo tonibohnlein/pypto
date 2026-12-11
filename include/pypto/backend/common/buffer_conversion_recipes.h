@@ -22,6 +22,13 @@
 
 namespace pypto::backend {
 
+// TSEL shares one data template type. TPARTSEL accepts independent physical
+// row strides, including a subview whose printed type matches a dense tile.
+inline const char* SelectNativeOperation(bool same_data_type, bool any_data_subview) {
+  return same_data_type && !any_data_subview ? "pto.tsel" : "pto.tpartsel";
+}
+const char* SelectBufferNativeOperation(const ir::CallPtr& call, bool any_data_subview);
+
 enum class BufferConversionKind { Cast, Compare, CompareScalar, Select, SelectScalar, FillPad };
 
 /// Conversion recipes carry heterogeneous buffers and packed predicates. Each

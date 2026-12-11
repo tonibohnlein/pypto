@@ -134,8 +134,17 @@ const backend::BufferSyncOperation& SyncRegionImport::QualifyCall(const CallPtr&
   const auto it = cache.find(call.get());
   if (it != cache.end()) return it->second;
   const FunctionType core = owner_ ? owner_->func_type_ : FunctionType::AIV;
-  auto operation = selected_ ? backend::QualifyBufferSyncOperation(call, core, *selected_, verify_readonly_gm)
-                             : backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm);
+  const bool select = IsOp(call, "buffer.sel");
+  const auto select_subview = select ? Resolver(false).SelectHasSubviewBacking(call) : std::nullopt;
+  CHECK(!select || select_subview.has_value()) << "Select backing is unavailable";
+  auto operation =
+      selected_
+          ? backend::QualifyBufferSyncOperation(call, core, *selected_, verify_readonly_gm, select_subview)
+          : backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm, select_subview);
+  if (operation.Implementation().VariantId() == "aiv_partsel") {
+    RequireBufferIRProperties();
+    Resolver(false).RequirePartialSelectPlacement(call);
+  }
   return cache.emplace(call.get(), std::move(operation)).first->second;
 }
 

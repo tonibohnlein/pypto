@@ -1220,6 +1220,8 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     } else {
       Emit(name + " = pto.treshape " + source + " : " + source_type + " -> " + descriptor);
     }
+    if (ir::IsOp(call, "buffer.subview") || HasPhysicalSubviewBacking(source))
+      fs_->tile.subview_ssas.insert(name);
     BindVarToMlir(result, name);
     RegisterTileBufType(name, descriptor);
   } else if (ir::IsOp(call, "buffer.set_validshape")) {
@@ -1234,8 +1236,12 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
   } else {
     // Share backend native variant selection with AutoSync so codegen and sync
     // analysis consume the exact same selected instruction descriptor.
-    const auto selected_variant =
-        backend::SelectBufferNativeVariant(call, fs_->core.current_function->func_type_, backend_);
+    const bool select_subview =
+        ir::IsOp(call, "buffer.sel") && (HasPhysicalSubviewBacking(GetExprAsCode(call->args_[1])) ||
+                                         HasPhysicalSubviewBacking(GetExprAsCode(call->args_[2])) ||
+                                         HasPhysicalSubviewBacking(GetExprAsCode(call->args_[4])));
+    const auto selected_variant = backend::SelectBufferNativeVariant(
+        call, fs_->core.current_function->func_type_, *backend_, select_subview);
     INTERNAL_CHECK_SPAN(selected_variant.native_op != nullptr, call->span_)
         << "Internal error: missing selected native variant for " << call->op_->name_;
     const std::string native_op = selected_variant.native_op;
