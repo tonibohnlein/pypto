@@ -29,6 +29,7 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
+#include "pypto/backend/common/buffer_scalar_recipes.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/buffer_view_semantics.h"
@@ -54,6 +55,17 @@
 #include "src/ir/transforms/utils/sync_scalar_readiness.h"
 
 namespace pypto::ir::sync {
+
+bool IsPeerPublicationFence(const std::vector<StmtPtr>& body, size_t position) {
+  if (position + 1 >= body.size()) return false;
+  const auto publish = As<EvalStmt>(body[position]);
+  const auto rendezvous = As<EvalStmt>(body[position + 1]);
+  if (!publish || !rendezvous) return false;
+  const auto fence = As<Call>(publish->expr_);
+  return IsOp(fence, "system.fence") && cross_core_pipe::IsAuthoredGMProtocolCall(fence) &&
+         cross_core_pipe::IsHardMixedSyncAll(As<Call>(rendezvous->expr_));
+}
+
 namespace {
 using cross_core_pipe::PeerTransportEffects;
 using cross_core_pipe::PeerTransportKind;
@@ -329,6 +341,7 @@ class LaneImporter {
     }
     for (size_t i = 0; i < statements.size(); ++i) {
       const auto& statement = statements[i];
+      if (IsPeerPublicationFence(statements, i)) continue;
       if (IsOp(GetCallFromStmt(statement), "system.syncall")) {
         ImportSyncAll(statement);
       } else if (const auto loop = As<ForStmt>(statement)) {
@@ -385,6 +398,17 @@ class LaneImporter {
     for (size_t i = 0; i < body.size(); ++i) {
       const auto& statement = body[i];
       const bool tail = i + 1 == body.size();
+      if (!authored_gm_ && endpoint && IsPeerPublicationFence(body, i)) {
+        // Retain the original publication. Only the following rendezvous may
+        // discharge local pipe debt under the selected target contract.
+        auto& cut = structured_->calls
+                        .try_emplace(GetCallFromStmt(statement).get(),
+                                     ImportedLocalCut{statement.get(), std::nullopt, {}})
+                        .first->second;
+        CHECK(cut.statement == statement.get()) << "Shared peer publication cut";
+        cut.is_transport = true;
+        continue;
+      }
       if (const auto branch = As<IfStmt>(statement)) {
         RequireClosedBorrows(branch->span_);
         CHECK_SPAN(Ready(branch->condition_) && branch->return_vars_.empty(), branch->span_)
@@ -725,14 +749,12 @@ class LaneImporter {
         << "Peer scalar GM read requires a qualified direct A2/A3 scalar definition";
     const auto tensor = As<TensorType>(call->args_[0]->GetType());
     const auto root = gm_roots_.find(AsVarLike(call->args_[0]).get());
-    CHECK_SPAN(root != gm_roots_.end() && tensor && !tensor->tensor_view_ &&
-                   backend::IsBufferTensorShape(tensor->shape_),
-               call->span_)
-        << "Peer scalar GM read requires a plain rank-one or rank-two formal or alias";
+    CHECK_SPAN(root != gm_roots_.end() && backend::IsPackedBufferGMPointSource(tensor), call->span_)
+        << "Peer scalar GM read requires a packed rank-one or rank-two formal or alias";
     const auto formal = As<TensorType>(owner->params_[root->second]->GetType());
     const auto scalar = As<ScalarType>(result->GetType());
     const auto expression = As<ScalarType>(call->GetType());
-    CHECK_SPAN(formal && !formal->tensor_view_ && formal->dtype_ == tensor->dtype_ &&
+    CHECK_SPAN(backend::IsPackedBufferGMPointSource(formal) && formal->dtype_ == tensor->dtype_ &&
                    tile_view_semantics::ShapeExprListsEquivalent(formal->shape_, tensor->shape_) &&
                    (tensor->dtype_ == DataType::INT32 || tensor->dtype_ == DataType::FP32) && scalar &&
                    expression && scalar->dtype_ == tensor->dtype_ && scalar->dtype_ == expression->dtype_,

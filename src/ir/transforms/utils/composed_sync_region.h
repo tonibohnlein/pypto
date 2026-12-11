@@ -108,7 +108,6 @@ struct ComposedSyncRegion {
   const NumericalBoundary* Boundary(size_t cell) const;
   RegionByteBoundary QueryBytes(const RegionByteAccess& incoming,
                                 const RegionEntryPrefix& prefix = {PipeType::ALL, 0}) const;
-  size_t CrossingCount() const { return node ? node->crossings.size() : 0; }
   const std::vector<NumericalCrossing>& Crossings() const;
   const std::vector<ComposedCrossing>& AllCrossings() const { return all_crossings; }
   std::optional<NumericalOrdinal> ResolveOrdinal(const RegionPayloadEvent& event) const;

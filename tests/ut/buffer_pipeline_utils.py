@@ -9,7 +9,8 @@
 
 """Explicit low-level Buffer pipeline for recipes beyond default acceptance."""
 
-from pypto import passes
+from pypto import ir, passes
+from pypto._function_attrs import BUFFER_ADMISSION_LOCATION_ATTR
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 
@@ -25,3 +26,27 @@ def buffer_recipe_pipeline() -> passes.PassPipeline:
         if transform.get_name() != "SelectBufferIRFunctions":
             pipeline.add_pass(transform)
     return pipeline
+
+
+def normalize_admission_locations(program: ir.Program) -> ir.Program:
+    """Compare separately authored IR while preserving every admission fact except its source location."""
+    functions = []
+    for func in program.functions.values():
+        attrs = func.attrs
+        if BUFFER_ADMISSION_LOCATION_ATTR in attrs:
+            attrs[BUFFER_ADMISSION_LOCATION_ATTR] = "<source location>"
+            func = ir.Function(
+                func.name,
+                list(zip(func.params, func.param_directions, strict=True)),
+                func.return_types,
+                func.body,
+                func.span,
+                func.func_type,
+                func.level,
+                func.role,
+                attrs,
+                func.requires_runtime_binding,
+                func.ir_stage,
+            )
+        functions.append(func)
+    return ir.Program(functions, program.name, program.span)

@@ -254,7 +254,6 @@ std::optional<RegionReaderRepeat> ProveRegionReaderRepeat(const FunctionPtr& own
 RegionBoundaryQuality CompactLocalRegionPrecision(const CompactSyncView& view);
 
 class EventfulSyncChild;
-class ConservativeSyncAnalysis;
 struct ConservativeSyncSite;
 struct ConservativeSyncChildEntry;
 struct ConservativeStorageDomain;
@@ -306,9 +305,6 @@ RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const Cons
 // offsets are unavailable. Other compact proofs need uniform interval coverage.
 RegionByteBoundary QueryExactRegionBytes(const EventfulSyncChild& child, const RegionByteAccess& incoming,
                                          const RegionEntryPrefix& prefix);
-RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& analysis, size_t child_index,
-                                                const RegionByteAccess& incoming,
-                                                const RegionEntryPrefix& prefix);
 
 }  // namespace pypto::ir::sync
 #endif  // SRC_IR_TRANSFORMS_UTILS_SYNC_REGION_BOUNDARY_H_

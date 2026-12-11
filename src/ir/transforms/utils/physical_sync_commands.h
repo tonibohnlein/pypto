@@ -245,7 +245,8 @@ RadixBoxGuard IntersectGuards(const RadixBoxGuard& a, const RadixBoxGuard& b);
 std::optional<RadixBoxGuard> UnionGuards(const RadixBoxGuard& a, const RadixBoxGuard& b);
 std::optional<RadixBoxGuard> SubtractGuards(const RadixBoxGuard& s, const RadixBoxGuard& g);
 std::optional<unsigned __int128> GuardCardinality(const RadixBoxGuard& g,
-                                                  const std::vector<AxisId>& universe);
+                                                  const std::vector<AxisId>& universe,
+                                                  const GuardDomainArena* arena);
 std::vector<AxisId> ReferencedAxes(const RadixBoxGuard& a, const RadixBoxGuard& b = {},
                                    const RadixBoxGuard& c = {});
 bool AreDisjointGuardsInScope(const RadixBoxGuard& a, const RadixBoxGuard& b, const RadixBoxGuard& scope);

@@ -217,6 +217,10 @@ def compile_option_identity(
     platform: str | None = None,
     allow_reg_spill: bool = True,
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+    enable_pypto_autosync: bool | None = None,
+    autosync_disjoint_gm: bool | None = None,
+    autosync_policy: str | None = None,
+    enable_scalar_gm_dma: bool | None = None,
 ) -> tuple[Any, ...]:
     """Name the resolved options that change a compiled artifact.
 
@@ -229,6 +233,15 @@ def compile_option_identity(
         None,
         _passes.MemoryPlanner.PYPTO,
     )
+    context = _passes.PassContext.current()
+    if enable_pypto_autosync is None:
+        enable_pypto_autosync = context.get_enable_pypto_autosync() if context else False
+    if autosync_disjoint_gm is None:
+        autosync_disjoint_gm = context.get_autosync_disjoint_gm() if context else False
+    if autosync_policy is None:
+        autosync_policy = context.get_autosync_policy() if context else "exact"
+    if enable_scalar_gm_dma is None:
+        enable_scalar_gm_dma = context.get_enable_scalar_gm_dma() if context else False
     return (
         ("analyze_auto_scopes_for_deps", analyze_auto_scopes_for_deps),
         ("emit_source_loc", emit_source_loc),
@@ -242,6 +255,10 @@ def compile_option_identity(
         ("gather_compare_scratch_version", 2),
         ("enable_software_pipeline", enable_software_pipeline),
         ("allow_reg_spill", allow_reg_spill),
+        ("enable_pypto_autosync", enable_pypto_autosync),
+        ("autosync_disjoint_gm", autosync_disjoint_gm),
+        ("autosync_policy", autosync_policy),
+        ("enable_scalar_gm_dma", enable_scalar_gm_dma),
     )
 
 

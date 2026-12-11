@@ -33,6 +33,9 @@ class Backend;
 
 namespace pypto::ir::sync {
 
+// A publication fence inserted by InsertCommFence at a hard MIX rendezvous.
+bool IsPeerPublicationFence(const std::vector<StmtPtr>& body, size_t position);
+
 struct GmTransferFootprint;
 
 struct PeerLocalWorkLoop {

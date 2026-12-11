@@ -133,6 +133,7 @@ class BufferKernelSupport : public IRVisitor {
   bool has_scalar_write = false;
   bool has_peer_setup = false;
   bool has_peer_payload = false;
+  bool has_authored_flags = false;
   bool guarded_minimum_fillpad = false;
   std::vector<int> required_positive_formals;
 
@@ -307,6 +308,13 @@ class BufferKernelSupport : public IRVisitor {
   void VisitExpr(const ExprPtr& expr) override {
     if (!admission.supported() || !expr) return;
     auto context = admission.At(expr.get());
+    if (const auto tile = As<TileType>(expr->GetType()); tile && !live_peer_borrows_.empty()) {
+      // Runtime-valid operations can introduce control flow during Buffer lowering.
+      const auto valid = ValidShape(tile);
+      admission.Require(std::all_of(valid.begin(), valid.end(),
+                                    [](const ExprPtr& e) { return As<ConstInt>(e) != nullptr; }),
+                        BufferAdmissionProperty::PeerTransport);
+    }
     if (As<TupleGetItemExpr>(expr) || As<Submit>(expr) || As<Pow>(expr)) {
       admission.Require(false, BufferAdmissionProperty::ExpressionForm);
       return;
@@ -317,7 +325,8 @@ class BufferKernelSupport : public IRVisitor {
     const auto call = As<Call>(expr);
     if (!op_predicates::IsInitializePipe(call) && !op_predicates::IsTPush(call) &&
         !op_predicates::IsTPop(call) && !op_predicates::IsTFree(call) &&
-        !cross_core_pipe::IsHardMixedSyncAll(call) && !cross_core_pipe::IsAuthoredGMProtocolCall(call)) {
+        !cross_core_pipe::IsHardMixedSyncAll(call) && !cross_core_pipe::IsAuthoredGMProtocolCall(call) &&
+        !IsOp(call, "system.set_flag") && !IsOp(call, "system.wait_flag")) {
       CheckType(physical_result == assigned_slot_types_.end() ? expr->GetType() : physical_result->second);
     }
     if (const auto var = AsVarLike(expr)) {
@@ -390,6 +399,14 @@ class BufferKernelSupport : public IRVisitor {
   }
 
   void VisitStmt_(const AssignStmtPtr& assign) override {
+    const auto definition = As<Call>(assign->value_);
+    if (op_predicates::IsTPop(definition)) {
+      peer_views_.insert(assign->var_.get());
+      live_peer_borrows_.insert(assign->var_.get());
+    } else if (!peer_views_.empty() &&
+               peer_views_.count(AsVarLike(op_predicates::GetBufferAliasSource(assign->value_)).get())) {
+      peer_views_.insert(assign->var_.get());
+    }
     if (IsIdentityTileSlice(assign)) {
       const auto source = As<Call>(assign->value_)->args_[0];
       VisitExpr(assign->var_);
@@ -599,28 +616,24 @@ class BufferKernelSupport : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const ForStmtPtr& loop) override {
-    admission.Require(GetScalarDtype(loop->loop_var_) == DataType::INDEX,
-                      BufferAdmissionProperty::OperationRecipe);
-    for (const auto& bound : {loop->start_, loop->stop_, loop->step_}) {
-      VisitExpr(bound);
-      const auto dtype = GetScalarDtype(bound);
-      admission.Require(dtype == DataType::INDEX || dtype.IsSignedInt(),
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    if (const auto counted = As<ForStmt>(loop)) {
+      admission.Require(GetScalarDtype(counted->loop_var_) == DataType::INDEX,
                         BufferAdmissionProperty::OperationRecipe);
+      for (const auto& bound : {counted->start_, counted->stop_, counted->step_}) {
+        VisitExpr(bound);
+        const auto dtype = GetScalarDtype(bound);
+        admission.Require(dtype == DataType::INDEX || dtype.IsSignedInt(),
+                          BufferAdmissionProperty::OperationRecipe);
+      }
+      // Buffer conversion preserves the original loop; it needs positivity, not
+      // a numerical trip count. In particular get_block_num is positive by its
+      // operation contract. Unknown signed scalar steps remain unqualified.
+      admission.Require(step_proof_.IsPositive(counted->step_), BufferAdmissionProperty::LoopStep);
+      if (const auto formal = step_proof_.CallerParameter(counted->step_)) {
+        required_positive_formals.push_back(*formal);
+      }
     }
-    // Buffer conversion preserves the original loop; it needs positivity, not
-    // a numerical trip count. In particular get_block_num is positive by its
-    // operation contract. Unknown signed scalar steps remain unqualified.
-    admission.Require(step_proof_.IsPositive(loop->step_), BufferAdmissionProperty::LoopStep);
-    if (const auto formal = step_proof_.CallerParameter(loop->step_)) {
-      required_positive_formals.push_back(*formal);
-    }
-    loop_slots_.EnterLoop();
-    CheckLoop(loop);
-    loop_slots_.ExitLoop();
-  }
-
-  void VisitStmt_(const WhileStmtPtr& loop) override {
     loop_slots_.EnterLoop();
     CheckLoop(loop);
     loop_slots_.ExitLoop();
@@ -649,6 +662,9 @@ class BufferKernelSupport : public IRVisitor {
     }
     if (cross_core_pipe::IsHardMixedSyncAll(call)) {
       admission.Require(scalar_definition_ != call.get(), BufferAdmissionProperty::OperationRecipe);
+    } else if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
+      has_authored_flags = true;
+      admission.Require(evaluation_ == call.get(), BufferAdmissionProperty::OperationRecipe);
     } else if (cross_core_pipe::IsAuthoredGMProtocolCall(call)) {
       admission.Require(evaluation_ == call.get(), BufferAdmissionProperty::OperationRecipe);
       if (IsOp(call, "system.set_ffts")) {
@@ -665,6 +681,8 @@ class BufferKernelSupport : public IRVisitor {
       }
     } else if (op_predicates::IsTPush(call) || op_predicates::IsTPop(call) || op_predicates::IsTFree(call)) {
       has_peer_payload = true;
+      if (op_predicates::IsTFree(call) && !call->args_.empty())
+        live_peer_borrows_.erase(AsVarLike(call->args_[0]).get());
       // Buffer peer_free carries the split from its originating pop explicitly.
       // Tile effects can also be inspected before StampTfreeSplit has run.
       admission.Require(!op_predicates::IsTFree(call) || call->HasKwarg("split"),
@@ -747,10 +765,14 @@ class BufferKernelSupport : public IRVisitor {
         const auto source = views_.Get(call->args_[0]);
         // A setter reconstructs the original slice. Relabelled windows have no
         // such coordinate recipe and need a separate typed-parent conversion.
-        admission.Require(!source.window || (source.root && source.slice),
+        admission.Require(!peer_views_.count(AsVarLike(call->args_[0]).get()) &&
+                              (!source.window || (source.root && source.slice)),
                           BufferAdmissionProperty::OperationRecipe);
       }
     } else if (IsOp(call, "tile.slice") || IsOp(call, "tile.assemble")) {
+      if (IsOp(call, "tile.assemble") && !call->args_.empty())
+        admission.Require(!peer_views_.count(AsVarLike(call->args_[0]).get()),
+                          BufferAdmissionProperty::PeerTransport);
       CheckWindowCall(call);
     } else if (IsOp(call, "tile.reshape") || IsOp(call, "tile.reinterpret_view")) {
       const auto source = call->args_.empty() ? nullptr : As<TileType>(call->args_[0]->GetType());
@@ -1381,16 +1403,20 @@ class BufferKernelSupport : public IRVisitor {
     return alias == aliases.end() ? nullptr : alias->second;
   }
 
+  std::unordered_set<const Var*> peer_views_;
+  std::unordered_set<const Var*> live_peer_borrows_;
+
   void CheckRegion(const ControlFlowBodyPtr& body, Region& region) {
+    admission.Require(live_peer_borrows_.empty(), BufferAdmissionProperty::PeerTransport);
     auto* outer = region_;
     region_ = &region;
     VisitControlFlowBody(body);
+    admission.Require(live_peer_borrows_.empty(), BufferAdmissionProperty::PeerTransport);
     admission.Require(region.results.empty() || region.yielded, BufferAdmissionProperty::RegionYield);
     region_ = outer;
   }
 
-  template <typename LoopPtr>
-  void CheckLoop(const LoopPtr& loop) {
+  void CheckLoop(const LoopStmtPtr& loop) {
     if (!admission.supported() || loop->iter_args_.size() != loop->return_vars_.size()) {
       admission.Require(false, BufferAdmissionProperty::LoopCarry);
       return;
@@ -1414,7 +1440,7 @@ class BufferKernelSupport : public IRVisitor {
         AliasMap(argument->GetType()).emplace(argument.get(), alias);
       }
     }
-    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) VisitExpr(loop->condition_);
+    if (const auto conditional = As<WhileStmt>(loop)) VisitExpr(conditional->condition_);
     Region region(loop->return_vars_);
     CheckRegion(loop->body_, region);
     for (size_t i = 0; admission.supported() && i < loop->iter_args_.size(); ++i) {
@@ -1618,6 +1644,7 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& original, bool device_helper
                                 BufferAdmissionProperty::PeerTransport);
     }
   } else {
+    support.admission.Require(!support.has_authored_flags, BufferAdmissionProperty::OperationRecipe);
     support.admission.Require(
         (support.has_load || support.has_fill || support.has_scalar_write) && support.has_store,
         BufferAdmissionProperty::KernelShape);

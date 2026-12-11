@@ -866,63 +866,6 @@ static const char* BufferTokenEndpoint(ir::PipeType pipe) {
   }
 }
 
-void pto_ops_detail::EmitPeerReserve(const CallPtr& op, codegen::PTOCodegen& codegen) {
-  INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
-      << "reserve_buffer takes no arguments, got " << op->args_.size();
-
-  const auto name = op->GetKwarg<std::string>("name");
-  const int size = op->GetKwarg<int>("size", -1);
-  const int base = op->GetKwarg<int>("base", -1);
-  // Under memory_planner=PtoAS, AllocateMemoryAddr is skipped and ptoas PlanMemory places the
-  // reserved region itself (`auto = true`, base absent — ptoas rejects both being present).
-  const bool auto_alloc = !codegen.EmitTileAddr();
-  CHECK(!name.empty()) << "reserve_buffer requires 'name' attribute";
-  CHECK(size > 0) << "reserve_buffer requires positive 'size' attribute, got " << size;
-  INTERNAL_CHECK_SPAN(auto_alloc || base >= 0, op->span_)
-      << "reserve_buffer requires AllocateMemoryAddr to resolve 'base' before PTO emission, got " << base;
-  CheckSafeIdentifier(name, "reserve_buffer 'name'");
-
-  std::string ssa_name = codegen.GetCurrentResultTarget();
-  if (ssa_name.empty()) {
-    // EvalStmt context — derive SSA name from buffer name hint
-    ssa_name = codegen.NewNamedTemp(name);
-  }
-
-  std::string location;
-  if (codegen.IsAICFunction()) {
-    location = "mat";
-  } else if (codegen.IsAIVFunction()) {
-    location = "vec";
-    if (!auto_alloc) {
-      codegen.RecordVecReservation(ssa_name, base, size);
-    }
-  } else {
-    location = "undefined";
-  }
-
-  std::ostringstream oss;
-  oss << ssa_name << " = pto.reserve_buffer {name = \"" << name << "\", size = " << size
-      << ", location = #pto.address_space<" << location << ">, auto = " << (auto_alloc ? "true" : "false");
-  if (!auto_alloc) {
-    oss << ", base = " << base;
-  }
-  oss << "} -> i32";
-  codegen.Emit(oss.str());
-}
-
-void pto_ops_detail::EmitBufferPeerTransport(const CallPtr& op, codegen::PTOCodegen& codegen,
-                                             const std::pair<std::string, std::string>& valid) {
-  const char* peer = codegen.IsAICFunction() ? "aiv" : "aic";
-  if (ir::IsOp(op, "buffer.peer_pop")) {
-    MakeTpopCodegenPTO(peer, op, codegen, valid);
-  } else if (ir::IsOp(op, "buffer.peer_push")) {
-    MakeTpushCodegenPTO(peer, op, codegen);
-  } else {
-    INTERNAL_CHECK_SPAN(ir::IsOp(op, "buffer.peer_free"), op->span_) << "Unknown Buffer peer operation";
-    MakeTfreeCodegenPTO(peer, op, codegen);
-  }
-}
-
 void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
                           const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic

@@ -245,7 +245,8 @@ void PTOCodegen::VisitExpr_(const ir::FloorModPtr& op) {
     INTERNAL_CHECK_SPAN(divisor, op->span_) << "Internal error: qualified slot has no constant modulus";
     const auto key = std::make_tuple(induction.get(), offset, divisor->value_);
     auto found = fs_->multi_buffer.slot_index_ssa.find(key);
-    if (found != fs_->multi_buffer.slot_index_ssa.end() && fs_->tile.active_tile_alloc_scopes.count(found->second.second)) {
+    if (found != fs_->multi_buffer.slot_index_ssa.end() &&
+        fs_->tile.active_tile_alloc_scopes.count(found->second.second)) {
       fs_->core.current_expr_value = found->second.first;
       return;
     }
@@ -255,7 +256,8 @@ void PTOCodegen::VisitExpr_(const ir::FloorModPtr& op) {
     // Scope IDs are shared with ordinary lexical codegen: a branch-local
     // result cannot escape to its sibling or to the enclosing continuation.
     VisitBinaryArithExpr(op, "arith.remui", "arith.remf");
-    fs_->multi_buffer.slot_index_ssa[key] = {fs_->core.current_expr_value, fs_->tile.tile_alloc_scope_stack.back()};
+    fs_->multi_buffer.slot_index_ssa[key] = {fs_->core.current_expr_value,
+                                             fs_->tile.tile_alloc_scope_stack.back()};
     return;
   }
   const auto dtype = ir::GetScalarDtype(op);

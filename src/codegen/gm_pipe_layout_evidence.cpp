@@ -29,15 +29,10 @@
 
 namespace pypto::codegen::gm_pipe {
 namespace {
-struct CallEvidence {
-  ir::CallPtr call;
-  bool submit = false;
-};
-
 struct FunctionEvidence {
   ir::FunctionPtr function;
   std::vector<std::string> callees;
-  std::vector<CallEvidence> calls;
+  std::vector<ir::CallPtr> calls;
   std::optional<size_t> workspace;
   bool ambiguous_workspace = false;
   std::vector<std::pair<bool, size_t>> actions;  // setup index or local callee index
@@ -61,7 +56,7 @@ class Discover : public ir::IRVisitor {
     }
     const auto call = ir::transform_utils::AsCallOrSubmitView(value);
     if (call) {
-      Record(statement, call, ir::IsA<ir::Submit>(value));
+      Record(statement, call);
     }
     ir::IRVisitor::VisitStmt(statement);
   }
@@ -72,7 +67,7 @@ class Discover : public ir::IRVisitor {
   std::vector<SetupEvidence>& setups_;
   LayoutWork& work_;
   std::unordered_set<std::string> callees_;
-  void Record(const ir::StmtPtr& cut, const ir::CallPtr& call, bool submit) {
+  void Record(const ir::StmtPtr& cut, const ir::CallPtr& call) {
     if (ir::op_predicates::IsInitializePipe(call)) {
       const size_t index = setups_.size();
       setups_.push_back({function_.function, cut, call});
@@ -83,7 +78,7 @@ class Discover : public ir::IRVisitor {
       function_.actions.emplace_back(true, index);
       ++work_.setup_entries;
     } else if (const auto callee = ir::As<ir::GlobalVar>(call->op_)) {
-      function_.calls.push_back({call, submit});
+      function_.calls.push_back(call);
       if (callees_.insert(callee->name_).second) {
         function_.actions.emplace_back(false, function_.callees.size());
         function_.callees.push_back(callee->name_);
@@ -338,20 +333,18 @@ WorkspaceProof ProveWorkspace(const LayoutSource& source, size_t root,
       proof.error = "GM workspace formal must be an original rank-one FP32 tensor";
       return proof;
     }
-    for (const auto& edge : fact.calls) {
+    for (const auto& call : fact.calls) {
       ++work.forwarding_edges;
-      const auto found = source.names.find(edge.call->op_->name_);
+      const auto found = source.names.find(call->op_->name_);
       if (found == source.names.end() || !required.count(found->second)) continue;
       const auto& callee = source.functions[found->second];
       if (!callee.workspace || callee.ambiguous_workspace) {
         proof.error = "GM workspace callee has no unique original injected formal";
         return proof;
       }
-      const bool coverage = edge.submit ? edge.call->args_.size() <= callee.function->params_.size()
-                                        : edge.call->args_.size() == callee.function->params_.size();
       const auto actual =
-          ir::transform_utils::CallerSuppliedArg(edge.call, callee.function, *callee.workspace);
-      if (!coverage || actual.get() != formal.get()) {
+          ir::transform_utils::CallerSuppliedArg(call, callee.function, *callee.workspace);
+      if (actual.get() != formal.get()) {
         proof.error = "GM workspace call must forward the exact original workspace formal from '" +
                       fact.function->name_ + "' to '" + callee.function->name_ + "'";
         return proof;

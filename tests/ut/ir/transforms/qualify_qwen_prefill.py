@@ -204,9 +204,9 @@ def qualify_crossings(receipt, output, previous=None):
                                 continue
                             progress("oracle", name=name, hidden=hidden, band=band, block=block, layer=layer)
                             oracle_start = time.perf_counter()
-                            selected = owner.select_case(block, {3: layer})
+                            selected = owner.select_case(block, {3: layer * hidden})
                             assert selected is not None
-                            checks = validate(worker, selected, parameters={3: layer}, block_index=block)
+                            checks = validate(worker, selected, parameters={3: layer * hidden}, block_index=block)
                             actual = expand_scoped_families(selected.export_scoped_demands())
                             assert actual == set(selected.expand_retained_demands(checks["payloads"]))
                             receipt["semantic_checks"].append(
@@ -365,19 +365,19 @@ def main():
             specs = (
                 [
                     (module.TOK_TILE, module.HIDDEN),
-                    (module.TOK_TILE, module.HIDDEN),
                     (2 * module.HIDDEN, module.HIDDEN),
+                    (module.TOK_TILE, module.HIDDEN),
                 ]
                 if name == "output"
                 else [
-                    (2 * module.MLP_M_TILE, module.MLP_BAND_WIDTH),
                     (module.MLP_M_TILE, module.HIDDEN),
                     (2 * module.HIDDEN, module.INTERMEDIATE),
                     (2 * module.HIDDEN, module.INTERMEDIATE),
+                    (2 * module.MLP_M_TILE, module.MLP_BAND_WIDTH),
                 ]
             )
             inputs = [
-                torch.empty(shape, dtype=torch.float32 if i == 0 else torch.bfloat16, device="meta")
+                torch.empty(shape, dtype=torch.float32 if i == len(specs) - 1 else torch.bfloat16, device="meta")
                 for i, shape in enumerate(specs)
             ]
             output = args.output / name

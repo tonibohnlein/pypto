@@ -70,19 +70,19 @@ def main():
             shapes = (
                 [
                     (module.TOK_TILE, module.HIDDEN),
-                    (module.TOK_TILE, module.HIDDEN),
                     (2 * module.HIDDEN, module.HIDDEN),
+                    (module.TOK_TILE, module.HIDDEN),
                 ]
                 if name == "output"
                 else [
-                    (2 * module.MLP_M_TILE, module.MLP_BAND_WIDTH),
                     (module.MLP_M_TILE, module.HIDDEN),
                     (2 * module.HIDDEN, module.INTERMEDIATE),
                     (2 * module.HIDDEN, module.INTERMEDIATE),
+                    (2 * module.MLP_M_TILE, module.MLP_BAND_WIDTH),
                 ]
             )
             tensors = [
-                torch.empty(shape, dtype=torch.float32 if i == 0 else torch.bfloat16, device="meta")
+                torch.empty(shape, dtype=torch.float32 if i == len(shapes) - 1 else torch.bfloat16, device="meta")
                 for i, shape in enumerate(shapes)
             ]
             output = args.output / f"{name}-band{band}-{'pypto' if enabled else 'ptoas'}"

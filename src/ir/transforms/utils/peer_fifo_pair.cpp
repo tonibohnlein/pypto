@@ -465,6 +465,13 @@ class AuthoredGMMarkers : public IRVisitor {
   }
 
  protected:
+  void VisitStmt_(const SeqStmtsPtr& sequence) override {
+    for (size_t i = 0; i < sequence->stmts_.size(); ++i) {
+      if (!checking_ && IsPeerPublicationFence(sequence->stmts_, i)) continue;
+      VisitStmt(sequence->stmts_[i]);
+    }
+  }
+
   void VisitStmt_(const EvalStmtPtr& stmt) override {
     const auto call = As<Call>(stmt->expr_);
     if (checking_ && IsMarker(call)) {

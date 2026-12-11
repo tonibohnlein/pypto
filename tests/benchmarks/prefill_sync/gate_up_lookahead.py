@@ -253,16 +253,16 @@ def build(variant, band, args, config):
 
 def tensor_contract():
     return (
-        ((256, 4352), torch.float32),
         ((128, 5120), torch.bfloat16),
         ((5120, 17408), torch.bfloat16),
         ((5120, 17408), torch.bfloat16),
+        ((256, 4352), torch.float32),
     )
 
 
 def device_inputs(seed):
     generator = torch.Generator().manual_seed(seed)
-    out_spec, act_spec, gate_spec, up_spec = tensor_contract()
+    act_spec, gate_spec, up_spec, out_spec = tensor_contract()
     output = torch.full(out_spec[0], float("nan"), dtype=out_spec[1])
     activations = tuple(torch.randn(act_spec[0], dtype=act_spec[1], generator=generator) for _ in range(2))
     weights = tuple(
@@ -291,7 +291,7 @@ def run_on_device(compiled, options):
         for visit in range(options.correctness_runs):
             case = visit % 2
             output.fill_(float("nan"))
-            compiled(output, activations[case], *weights, config=run)
+            compiled(activations[case], *weights, output, config=run)
             torch.testing.assert_close(output, expected[case], rtol=0.02, atol=0.02)
             differences = (output - expected[case]).abs()
             for i, half in enumerate(differences.split(128)):
@@ -304,7 +304,7 @@ def run_on_device(compiled, options):
             enable_chip_swimlane=1,
         )
         output.fill_(float("nan"))
-        compiled(output, activations[0], *weights, config=profile_run)
+        compiled(activations[0], *weights, output, config=profile_run)
     print(
         json.dumps(
             {

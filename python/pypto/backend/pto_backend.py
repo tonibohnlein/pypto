@@ -3194,7 +3194,11 @@ def _generate_pto_bundle(
     if not skip_ptoas and uses_native_fp4_mx(program):
         check_native_fp4_mx_support()
     bundle = generator.generate_bundle(
-        program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc, diagnostic_only=skip_ptoas, workspace=workspace
+        program,
+        emit_tile_addr=emit_tile_addr,
+        emit_source_loc=emit_source_loc,
+        diagnostic_only=skip_ptoas,
+        workspace=workspace,
     )
     if skip_ptoas:
         return bundle.caller_source, tuple(bundle.helpers), bundle.entry_helpers

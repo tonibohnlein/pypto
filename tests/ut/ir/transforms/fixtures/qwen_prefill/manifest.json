@@ -27,9 +27,9 @@
     ],
     "adapter_sha256": "8eeaf18b1620d5ca5e63017a3bd7eea1e73b00946dbb8390c4ddb528b489b576",
     "adaptations": [
-      "No compute-body changes; standalone entry changes the JIT role only.",
+      "The original phase is inlined into a standalone wrapper with input tensors before writable outputs.",
       "Configured tests explicitly replace the dynamic layer-row annotation by LAYERS*HIDDEN before parsing."
     ]
   },
-  "configured_caller_sha256": "14e7370c89d88f0bece3d000ddf56d339e0686977f0d2d94aa0eef7ac7245efe"
+  "configured_caller_sha256": "98db4705e37a6b90a8b24808b8a1ebc4c66f0cf455893b955b537d1883c504de"
 }

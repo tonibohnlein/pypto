@@ -76,7 +76,6 @@ class SyncRegionImport {
   const std::string& Target() const { return target_; }
   const backend::Backend* SelectedBackend() const { return selected_; }
   const SyncParameterBounds& Parameters() const { return parameters_; }
-  const std::optional<std::pair<int64_t, int64_t>>& Blocks() const { return blocks_; }
 
   bool Matches(const FunctionPtr& owner, const std::string& target) const {
     return owner_ == owner && target_ == target;

@@ -52,8 +52,8 @@ MLP_M_TILE, MLP_BAND_WIDTH, SILU_OUT_CHUNK, SILU_SPMD_BLOCKS = 128, 4352, 64, 24
 
 @pl.jit(auto_scope=False)
 def silu_prefill(
-    mlp_silu_b: pl.Out[pl.Tensor[[MLP_M_TILE, MLP_BAND_WIDTH], pl.BF16]],
     gate_up_acc_b: pl.Tensor[[2 * MLP_M_TILE, MLP_BAND_WIDTH], pl.FP32],
+    mlp_silu_b: pl.Out[pl.Tensor[[MLP_M_TILE, MLP_BAND_WIDTH], pl.BF16]],
 ) -> pl.Tensor[[MLP_M_TILE, MLP_BAND_WIDTH], pl.BF16]:
     silu_band_blocks = MLP_BAND_WIDTH // SILU_OUT_CHUNK
     with pl.manual_scope():
@@ -205,7 +205,7 @@ def test_bounded_original_production_commands_preserve_order(name, blocks):
     emitted = next(f for f in result.functions.values() if f.func_type == ir.FunctionType.AIC)
     assert dict(emitted.attrs)[PYPTO_AUTOSYNC_ATTR]
     for i, block in enumerate(blocks):
-        run_physical(worker, emitted, range(6), {3: i % 2}, block_index=block)
+        run_physical(worker, emitted, range(6), {3: (i % 2) * 512}, block_index=block)
 
 
 @pytest.mark.parametrize("name", ["output", "gate_up"])
@@ -213,7 +213,7 @@ def test_projection_uses_caller_bounds_without_requiring_disjoint_gm(name):
     configured = capture_qwen_projection(name, layers=2, band=3)
     worker = next(f for f in configured.functions.values() if f.func_type == ir.FunctionType.AIC)
     evidence = testing.sync_invocation_evidence(configured)
-    assert evidence["parameters"][worker.name][3] == (0, 1)
+    assert evidence["parameters"][worker.name][3] == (0, 5120)
     assert evidence["block_indices"][worker.name] == (0, 19 if name == "output" else 23)
     emitted = realize(configured, disjoint=False).get_function(worker.name)
     assert emitted.attrs[PYPTO_AUTOSYNC_ATTR]

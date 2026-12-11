@@ -114,16 +114,12 @@ def load_qwen_projection(
             )
             adapter = _load("qwen_gate_up_source", path, namespace)
             phase = adapter.gate_up_projection
-        if layers is None:
-            entry = JITFunction(phase._func, func_type="orchestration", auto_scope=False)
-        else:
-            namespace[f"{name}_phase"] = JITFunction(phase._func, func_type="inline", auto_scope=False)
-            caller_path = FIXTURES / "configured_callers.py.source"
-            assert (
-                hashlib.sha256(caller_path.read_bytes()).hexdigest() == MANIFEST["configured_caller_sha256"]
-            )
-            caller = _load("qwen_configured_caller", caller_path, namespace)
-            entry = getattr(caller, f"{name}_projection_caller")
+        namespace[f"{name}_phase"] = JITFunction(phase._func, func_type="inline", auto_scope=False)
+        caller_path = FIXTURES / "configured_callers.py.source"
+        assert hashlib.sha256(caller_path.read_bytes()).hexdigest() == MANIFEST["configured_caller_sha256"]
+        caller = _load("qwen_configured_caller", caller_path, namespace)
+        kind = "symbolic" if layers is None else "projection"
+        entry = getattr(caller, f"{name}_{kind}_caller")
         return module, entry
     finally:
         # Local source imports must not replace unrelated caller modules.
@@ -213,10 +209,10 @@ def control_calls(
     return events
 
 
-def original_control_trace(function: ir.Function, layer: int, block: int) -> list[tuple[str, dict[str, int]]]:
+def original_control_trace(function: ir.Function, layer_hidden_base: int, block: int) -> list[tuple[str, dict[str, int]]]:
     return [
         (call.op.name, env)
-        for call, env in control_calls(function, block, {function.params[3].name_hint: layer})
+        for call, env in control_calls(function, block, {function.params[3].name_hint: layer_hidden_base})
     ]
 
 

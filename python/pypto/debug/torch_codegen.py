@@ -839,6 +839,37 @@ def _matrix_alloc(pools, space, address, shape, dtype, valid, row_major, inner_r
                else pools[space][address:address + size])
     return _MatrixBuffer(storage, shape, dtype, valid, row_major, inner_row_major, fractal)
 
+class _PeerReserve:
+    def __init__(self, size):
+        self.storage = bytearray(size)
+        self.next_slot = 0
+        self.live = deque()
+
+    def initialize(self, stride, depth):
+        self.stride = stride
+        self.depth = depth
+
+    def pop(self, payload, shape, valid):
+        if len(self.live) >= self.depth:
+            raise ValueError("FIFO pop would overwrite a live borrow")
+        count = shape[0] * shape[1]
+        if count * payload.element_size() > self.stride:
+            raise ValueError("FIFO payload does not fit in one slot")
+        offset = self.next_slot * self.stride
+        # Slot starts are byte addresses and need not be multiples of the payload element size.
+        view = torch.frombuffer(self.storage, dtype=payload.dtype, count=count, offset=offset).view(shape)
+        rows, cols = _coerce_shape(valid)
+        view[:rows, :cols].copy_(payload[:rows, :cols])
+        view._peer_reserve = self
+        self.live.append(view)
+        self.next_slot = (self.next_slot + 1) % self.depth
+        return _buffer_set_valid(view, valid)
+
+    def free(self, view):
+        if not self.live or self.live[0] is not view:
+            raise ValueError("FIFO free requires the oldest live borrow")
+        self.live.popleft()
+
 def _buffer_alloc_slots(allocate, count, stride, pools, space, address, *descriptor):
     return tuple(allocate(pools, space, None if address is None else address + slot * stride, *descriptor)
                  for slot in range(count))
@@ -2218,6 +2249,7 @@ class TorchCodegen(_ir.IRVisitor):
 
     def visit_function(self, func: _ir.Function) -> None:
         self._function_type = func.func_type
+        self._has_vector_reserve = False
         allocations = _BufferAllocationSizes()
         allocations.visit_stmt(func.body)
         allow_blocked_store = func.ir_stage == _ir.FunctionIRStage.Buffer or bool(
@@ -2374,17 +2406,24 @@ class TorchCodegen(_ir.IRVisitor):
                     f"_matrix_alloc({{}}, {descriptor.memory_space.value}, None, "
                     f"{self._matrix_descriptor_args(descriptor)})"
                 )
+                self._expr_result = f"_buffer_peer_receive({handler([], kwargs)}, {buffer}, {args[1]})"
             else:
-                buffer = (
-                    f"torch.empty({tuple(descriptor.shape)!r}, dtype={_torch_buffer_dtype(descriptor.dtype)})"
-                )
-            self._expr_result = f"_buffer_peer_receive({handler([], kwargs)}, {buffer}, {args[1]})"
-        elif op_name in (
-            _ir.get_op("buffer.peer_reserve").name,
-            _ir.get_op("buffer.peer_reserve_addr").name,
-            _ir.get_op("buffer.peer_free").name,
+                shape = tuple(descriptor.shape)
+                self._expr_result = f"{args[0]}.pop({handler([], kwargs)}, {shape!r}, {args[1]})"
+        elif op_name == _ir.get_op("buffer.peer_reserve").name:
+            self._has_vector_reserve = not cube
+            self._expr_result = f"_PeerReserve({kwargs['size']})" if not cube else "None"
+        elif op_name == _ir.get_op("buffer.peer_reserve_addr").name:
+            self._expr_result = args[0]
+        elif op_name == _ir.get_op("buffer.peer_free").name:
+            self._expr_result = f"{args[0]}._peer_reserve.free({args[0]})" if not cube else "None"
+        elif (
+            self._has_vector_reserve
+            and op_name == _ir.get_op("system.aiv_initialize_pipe").name
+            and kwargs.get("dir_mask", 0) & 1
         ):
-            self._expr_result = "None"
+            depth = kwargs.get("local_slot_num", kwargs.get("slot_num", 4 if kwargs["dir_mask"] == 3 else 8))
+            self._expr_result = f"{args[0]}.initialize({kwargs['slot_size']}, {depth})"
         else:
             return False
         return True

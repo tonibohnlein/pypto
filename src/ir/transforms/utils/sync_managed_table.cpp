@@ -172,8 +172,7 @@ class LaunchInventory : public IRVisitor {
       return false;
     const auto callee = As<GlobalVar>(submit->op_);
     const auto function = callee ? program_->GetFunction(callee->name_) : nullptr;
-    // This lowering requires the fully forwarded ABI. Leave explicit
-    // omitted-Out and CommCtx suffixes to their existing lowering.
+    // Only ordinary submissions with a complete argument list can carry the managed dependency.
     if (!function || function->params_.size() != submit->args_.size() ||
         transform_utils::TrailingCommCtxParamCount(function) != 0)
       return false;

@@ -17,9 +17,9 @@ receives a runtime layer offset bounded by this caller's loop.
 
 @pl.jit(auto_scope=False)
 def output_projection_caller(
-    out: pl.Out[pl.Tensor[[TOK_TILE, HIDDEN], pl.FP32]],
     attn: pl.Tensor[[TOK_TILE, HIDDEN], pl.BF16],
     weight: pl.Tensor[[LAYERS * HIDDEN, HIDDEN], pl.BF16],
+    out: pl.Out[pl.Tensor[[TOK_TILE, HIDDEN], pl.FP32]],
 ) -> pl.Tensor[[TOK_TILE, HIDDEN], pl.FP32]:
     for layer in pl.range(LAYERS):
         out = output_phase(out, attn, weight, pl.cast(layer * HIDDEN, pl.INT32))
@@ -28,10 +28,10 @@ def output_projection_caller(
 
 @pl.jit(auto_scope=False)
 def gate_up_projection_caller(
-    out: pl.Out[pl.Tensor[[2 * MLP_M_TILE, MLP_BAND_WIDTH], pl.FP32]],
     post_norm: pl.Tensor[[MLP_M_TILE, HIDDEN], pl.BF16],
     gate_weight: pl.Tensor[[LAYERS * HIDDEN, INTERMEDIATE], pl.BF16],
     up_weight: pl.Tensor[[LAYERS * HIDDEN, INTERMEDIATE], pl.BF16],
+    out: pl.Out[pl.Tensor[[2 * MLP_M_TILE, MLP_BAND_WIDTH], pl.FP32]],
 ) -> pl.Tensor[[2 * MLP_M_TILE, MLP_BAND_WIDTH], pl.FP32]:
     for layer in pl.range(LAYERS):
         out = gate_up_phase(
@@ -39,3 +39,25 @@ def gate_up_projection_caller(
             pl.cast(layer * HIDDEN, pl.INT32), BAND,
         )
     return out
+
+
+@pl.jit(auto_scope=False)
+def output_symbolic_caller(
+    attn: pl.Tensor[[TOK_TILE, HIDDEN], pl.BF16],
+    weight: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, HIDDEN], pl.BF16],
+    out: pl.Out[pl.Tensor[[TOK_TILE, HIDDEN], pl.FP32]],
+    layer_hidden_base: pl.Scalar[pl.INT32],
+) -> pl.Tensor[[TOK_TILE, HIDDEN], pl.FP32]:
+    return output_phase(out, attn, weight, layer_hidden_base)
+
+
+@pl.jit(auto_scope=False)
+def gate_up_symbolic_caller(
+    post_norm: pl.Tensor[[MLP_M_TILE, HIDDEN], pl.BF16],
+    gate_weight: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
+    up_weight: pl.Tensor[[LAYER_HIDDEN_ROWS_DYN, INTERMEDIATE], pl.BF16],
+    out: pl.Out[pl.Tensor[[2 * MLP_M_TILE, MLP_BAND_WIDTH], pl.FP32]],
+    layer_hidden_base: pl.Scalar[pl.INT32],
+    band: pl.Scalar[pl.INDEX],
+) -> pl.Tensor[[2 * MLP_M_TILE, MLP_BAND_WIDTH], pl.FP32]:
+    return gate_up_phase(out, post_norm, gate_weight, up_weight, layer_hidden_base, band)

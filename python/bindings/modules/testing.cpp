@@ -2369,7 +2369,9 @@ void BindTesting(nb::module_& m) {
             child.eventful ? ir::sync::QueryExactRegionBytes(*child.eventful, access, prefix)
                            : ir::sync::RegionByteBoundary{});
         result["conservative"] = DescribeRegionByteBoundary(
-            ir::sync::QueryConservativeRegionBytes(analysis, child_index, access, prefix));
+            ir::sync::QueryConservativeChildBytes(function.get(), child,
+                                                  ir::sync::IndexRegionStorageDomains(analysis.StorageDomains()),
+                                                  access, prefix));
         result["may_skip"] = child.boundary.may_skip;
         return result;
       },

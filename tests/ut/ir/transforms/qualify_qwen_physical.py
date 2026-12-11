@@ -79,7 +79,7 @@ def main():
                 worker = next(f for f in program.functions.values() if f.func_type == ir.FunctionType.AIC)
                 t = time.perf_counter()
                 owner = testing.analyze_sync_invocation(
-                    worker, True, "a2a3", {3: (0, 1)}, (0, 19 if name == "output" else 23)
+                    worker, True, "a2a3", {3: (0, hidden)}, (0, 19 if name == "output" else 23)
                 )
                 analysis_seconds = time.perf_counter() - t
                 t = time.perf_counter()

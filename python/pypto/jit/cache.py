@@ -106,10 +106,10 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     enable_software_pipeline: bool = False,
     allow_reg_spill: bool = True,
     sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
-    enable_pypto_autosync: bool = False,
-    autosync_disjoint_gm: bool = False,
-    autosync_policy: str = "exact",
-    enable_scalar_gm_dma: bool = False,
+    enable_pypto_autosync: bool | None = None,
+    autosync_disjoint_gm: bool | None = None,
+    autosync_policy: str | None = None,
+    enable_scalar_gm_dma: bool | None = None,
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
 
@@ -217,6 +217,10 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         enable_buffer_ir=enable_buffer_ir,
         enable_software_pipeline=enable_software_pipeline,
         allow_reg_spill=allow_reg_spill,
+        enable_pypto_autosync=enable_pypto_autosync,
+        autosync_disjoint_gm=autosync_disjoint_gm,
+        autosync_policy=autosync_policy,
+        enable_scalar_gm_dma=enable_scalar_gm_dma,
     )
     # Keep the serialized AST tuple byte-for-byte compatible: dep_layouts
     # historically sits between the planner/dbC fields and runtime identity.
@@ -225,10 +229,6 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         *shared[:4],
         ("dep_layouts", dep_layouts),
         *shared[4:],
-        ("enable_pypto_autosync", enable_pypto_autosync),
-        ("autosync_disjoint_gm", autosync_disjoint_gm),
-        ("autosync_policy", autosync_policy),
-        ("enable_scalar_gm_dma", enable_scalar_gm_dma),
     )
     return CacheKey(
         source_hash,

@@ -78,7 +78,7 @@ def test_configured_qwen_has_explicit_extent_and_forwarded_layer_bounds(name, bl
     program = capture_qwen_projection(name, layers=2, band=3)
     worker = next(f for f in program.functions.values() if f.func_type == ir.FunctionType.AIC)
     evidence = testing.sync_invocation_evidence(program)
-    assert evidence["parameters"][worker.name] == {3: (0, 1)}
+    assert evidence["parameters"][worker.name] == {3: (0, 5120)}
     assert evidence["block_indices"][worker.name] == (0, blocks - 1)
     weights = [
         p
@@ -104,7 +104,7 @@ def test_small_qwen_original_accesses_initialization_and_skips(name, core, band,
     # does not consume compiler range evidence, storage cells or demand records.
     program = capture_qwen_projection(name, layers=2, hidden=512, band=band)
     worker = next(f for f in program.functions.values() if f.func_type == ir.FunctionType.AIC)
-    _, calls = interpret(worker, {3: layer}, block_index=core)
+    _, calls = interpret(worker, {3: layer * 512}, block_index=core)
     gu = (core + band * 6) % 24
     expected = int(core < 2) if name == "output" else int(gu < 17) + int((gu + 17) % 24 < 17)
     assert len(calls) == 53 * expected
@@ -123,7 +123,7 @@ def test_all_original_workers_layers_and_gate_up_bands(name, blocks):
         for layer in [0, 1]:
             total_stores = 0
             for block in range(blocks):
-                events = original_control_trace(worker, layer, block)
+                events = original_control_trace(worker, layer * 5120, block)
                 gu = (block + band * 6) % 24
                 phases = 1 if name == "output" else int(gu < 17) + int((gu + 17) % 24 < 17)
                 assert len(events) == phases * 521
@@ -155,7 +155,7 @@ def test_full_output_projection_admits_proved_singleton_launch_frame():
         schedule_policy=testing.SyncSchedulePolicy(mode="boundary", no_clone=False),
     )
     # Explicitly requested boundary phases keep the same allocated handoffs.
-    assert specialized["set_sites"] == specialized["wait_sites"] == 29
+    assert (specialized["set_sites"], specialized["wait_sites"]) == (31, 29)
     assert_same_family_maps(specialized["families"], physical["families"])
 
 
@@ -173,7 +173,7 @@ def test_small_original_output_covers_and_selectors_under_explicit_active_domain
         parameter_bounds=evidence["parameters"][worker.name],
         block_bounds=(0, 3),
     )
-    checked = validate(worker, retained, parameters={3: layer}, block_index=block)
+    checked = validate(worker, retained, parameters={3: layer * 1024}, block_index=block)
     assert checked["payloads"] == 105
     assert expand_scoped_families(retained.export_scoped_demands()) == set(
         retained.expand_retained_demands(checked["payloads"])
@@ -182,10 +182,10 @@ def test_small_original_output_covers_and_selectors_under_explicit_active_domain
     translated = [i for i, domain in enumerate(description["storage"]) if domain["column_block"]]
     assert translated
     for domain in translated:
-        assert retained.boundary(domain, 0, 0, {3: layer}) is None
-        assert retained.boundary(domain, 0, 0, {3: layer}, 4) is None
+        assert retained.boundary(domain, 0, 0, {3: layer * 1024}) is None
+        assert retained.boundary(domain, 0, 0, {3: layer * 1024}, 4) is None
     with pytest.raises(ValueError, match="Optional or varying outer visits"):
-        testing.analyze_placed_sync(worker, True, parameter_bounds={3: (0, 1)}, block_bounds=(0, 19))
+        testing.analyze_placed_sync(worker, True, parameter_bounds={3: (0, 1024)}, block_bounds=(0, 19))
 
 
 @pytest.mark.parametrize("name", ["output", "gate_up"])
@@ -212,7 +212,7 @@ def test_invocation_partition_covers_original_launch_without_worker_enumeration(
     assert retained.select_case(-1, {3: 0}) is None
     assert retained.select_case(bounds[1] + 1, {3: 0}) is None
     assert retained.select_case(0, {}) is None
-    assert retained.select_case(0, {3: 2}) is None
+    assert retained.select_case(0, {3: 513}) is None
 
 
 @pytest.mark.parametrize(

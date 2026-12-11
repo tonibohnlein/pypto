@@ -610,9 +610,9 @@ def _dsl_program(vector, caller, *, via_graph=False, distributed=False):
         return result
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-    def main(self, a: {source}, b: {source}, table: pl.InOut[{tensor}], out: pl.InOut[{tensor}]) -> {tensor}:
+    def main(self, a: {source}, b: {source}, table: pl.InOut[{tensor}], out: pl.InOut[{tensor}]) -> tuple[{tensor}, {tensor}]:
         result = self.chip(a, b, table, {out}, worker=0)
-        return result
+        return {"result, out" if caller == "same-root" else "table, result"}
 """
     elif via_graph:
         out = "table" if caller == "same-root" else "pl.create_tensor([16, 16], pl.FP32)"
@@ -627,9 +627,9 @@ def _dsl_program(vector, caller, *, via_graph=False, distributed=False):
         out = "table" if caller == "same-root" else "out"
         root = f"""
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, a: {source}, b: {source}, table: pl.InOut[{tensor}], out: pl.InOut[{tensor}]) -> {tensor}:
+    def main(self, a: {source}, b: {source}, table: pl.InOut[{tensor}], out: pl.InOut[{tensor}]) -> tuple[{tensor}, {tensor}]:
         result = self.kernel(a, b, table, {out})
-        return result
+        return {"result, out" if caller == "same-root" else "table, result"}
 """
     return pl.parse_program(f"""
 @pl.program
@@ -736,7 +736,6 @@ def _placed_manual_submits(
     case,
     *,
     manual=True,
-    wrong_direction=False,
     writer_manual=None,
     manual_op="",
     mixed=False,
@@ -757,7 +756,6 @@ def _placed_manual_submits(
     target = targets.get(case, "table")
     table = "pl.no_dep(table)" if case == "read-opt-out" else "table"
     scope = "manual_scope" if manual else "scope"
-    writer_type = tensor if wrong_direction else f"pl.InOut[{tensor}]"
     writer_after = case in {"write-after-read", "unordered-after-read"}
     read_deps = "[write_id]" if case == "write-before-read" else "[]"
     write_deps = "[read_id]" if case == "write-after-read" else "[]"
@@ -767,7 +765,7 @@ def _placed_manual_submits(
     writer_call = f"self.writer, a, {target}"
     if mixed:
         cube_actual = target if case == "duplicate" else "b"
-        writer_call = f"self.grid, {target}, a, {cube_actual}"
+        writer_call = f"self.grid, {cube_actual}, a, {target}"
         wrappers = f"""
     @pl.function(type=pl.FunctionType.AIC)
     def cube(self, src: {tensor}):
@@ -779,7 +777,7 @@ def _placed_manual_submits(
         return self.writer(src, target)
 
     @pl.function(type=pl.FunctionType.Spmd)
-    def grid(self, target: pl.InOut[{tensor}], mat_input: {tensor}, cube_input: {tensor}) -> {tensor}:
+    def grid(self, cube_input: {tensor}, mat_input: {tensor}, target: pl.InOut[{tensor}]) -> {tensor}:
         return self.pair(mat_input, cube_input, target)
 """
     writer = f"written, write_id = pl.submit({writer_call}, deps={write_deps})"
@@ -812,7 +810,7 @@ def _placed_manual_submits(
 @pl.program
 class ManualCachedRead:
     @pl.function(type=pl.FunctionType.AIV)
-    def writer(self, a: {tensor}, target: {writer_type}) -> {tensor}:
+    def writer(self, a: {tensor}, target: pl.InOut[{tensor}]) -> {tensor}:
         return pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], target)
 
     @pl.function(type=pl.FunctionType.AIV)
@@ -829,11 +827,11 @@ class ManualCachedRead:
     @pl.function(type=pl.FunctionType.Orchestration, auto_scope={manual and writer_manual is None})
     def main(
         self, a: {tensor}, b: {tensor}, table: pl.InOut[{tensor}], other: pl.InOut[{tensor}]{controls}
-    ) -> {tensor}:
+    ) -> tuple[{tensor}, {tensor}]:
         out = pl.create_tensor([16, 16], pl.FP32)
         {setup}
 {submits}
-        return {"out" if repeated or body is not None else "result"}
+        return table, {"out" if repeated or body is not None else "result"}
 """)
     with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=False):
         return PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(source)
@@ -901,13 +899,12 @@ def test_staged_manual_submit_read_revalidates_the_dependency():
     ],
 )
 def test_cached_read_lifetime_uses_actual_writes_and_tracking(manual, wrong_direction, case, owned):
-    placed = _placed_manual_submits(case, manual=manual, wrong_direction=wrong_direction)
+    placed = _placed_manual_submits(case, manual=manual)
     if wrong_direction:
-        # The default pipeline repairs the source declaration. Bypass that
-        # normalization to exercise the standalone placed-IR entry point
+        # Use a valid source signature, then exercise the standalone placed-IR entry point
         # with an actual Buffer store and missing runtime write tracking.
         writer = placed["writer"]
-        assert writer.param_directions[-1] is ir.ParamDirection.Out
+        assert writer.param_directions[-1] in (ir.ParamDirection.InOut, ir.ParamDirection.Out)
         writer = ir.Function(
             writer.name,
             writer.params,

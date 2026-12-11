@@ -1552,26 +1552,6 @@ std::vector<AxisId> ReferencedAxes(const RadixBoxGuard& a, const RadixBoxGuard& 
   return axes;
 }
 
-std::optional<unsigned __int128> GuardCardinality(const RadixBoxGuard& g,
-                                                  const std::vector<AxisId>& universe) {
-  if (g.IsEmpty()) return unsigned{0};
-  if (g.IsOpaque() || !g.IsDisjoint()) return std::nullopt;
-  if (g.IsTautology()) {
-    if (!g.Arena()) {
-      if (universe.empty()) return unsigned{1};
-      return std::nullopt;
-    }
-  }
-  const auto& arena = g.Arena();
-  if (!arena) return universe.empty() ? std::optional<unsigned __int128>(1) : std::nullopt;
-  unsigned __int128 total = 0;
-  for (const auto& box : g.Boxes()) {
-    const auto card = BoxCardinality(box, universe, *arena);
-    if (!card || !SafeAddU128(total, *card, total)) return std::nullopt;
-  }
-  return total;
-}
-
 namespace {
 std::shared_ptr<const GuardDomainArena> SharedArena(const RadixBoxGuard& a, const RadixBoxGuard& b,
                                                     const RadixBoxGuard& c = {}) {
@@ -1580,9 +1560,10 @@ std::shared_ptr<const GuardDomainArena> SharedArena(const RadixBoxGuard& a, cons
   return c.Arena();
 }
 
-std::optional<unsigned __int128> GuardCardinalityWithArena(const RadixBoxGuard& g,
-                                                           const std::vector<AxisId>& universe,
-                                                           const GuardDomainArena* arena) {
+}  // namespace
+
+std::optional<unsigned __int128> GuardCardinality(const RadixBoxGuard& g, const std::vector<AxisId>& universe,
+                                                  const GuardDomainArena* arena) {
   if (g.IsEmpty()) return unsigned{0};
   if (g.IsOpaque() || !g.IsDisjoint()) return std::nullopt;
   if (!arena) return universe.empty() ? std::optional<unsigned __int128>(1) : std::nullopt;
@@ -1593,7 +1574,6 @@ std::optional<unsigned __int128> GuardCardinalityWithArena(const RadixBoxGuard& 
   }
   return total;
 }
-}  // namespace
 
 bool AreDisjointGuardsInScope(const RadixBoxGuard& a, const RadixBoxGuard& b, const RadixBoxGuard& scope) {
   if (a.IsOpaque() || b.IsOpaque() || scope.IsOpaque()) return false;
@@ -1622,9 +1602,9 @@ bool AreComplementaryGuardsInScope(const RadixBoxGuard& a, const RadixBoxGuard& 
   if (a_eff.IsOpaque() || b_eff.IsOpaque()) return false;
   if (!IntersectGuards(a_eff, b_eff).IsEmpty()) return false;
   const auto universe = ReferencedAxes(scope, a_eff, b_eff);
-  const auto ca = GuardCardinalityWithArena(a_eff, universe, arena.get());
-  const auto cb = GuardCardinalityWithArena(b_eff, universe, arena.get());
-  const auto cs = GuardCardinalityWithArena(scope, universe, arena.get());
+  const auto ca = GuardCardinality(a_eff, universe, arena.get());
+  const auto cb = GuardCardinality(b_eff, universe, arena.get());
+  const auto cs = GuardCardinality(scope, universe, arena.get());
   if (!ca || !cb || !cs) return false;
   unsigned __int128 sum = 0;
   return SafeAddU128(*ca, *cb, sum) && sum == *cs;
@@ -1645,9 +1625,9 @@ bool EquivalentGuardsInScope(const RadixBoxGuard& a, const RadixBoxGuard& b, con
   if (a_eff.Boxes() == b_eff.Boxes()) return true;
   const auto ab = IntersectGuards(a_eff, b_eff);
   const auto universe = ReferencedAxes(scope, a_eff, b_eff);
-  const auto ca = GuardCardinalityWithArena(a_eff, universe, arena.get());
-  const auto cb = GuardCardinalityWithArena(b_eff, universe, arena.get());
-  const auto cab = GuardCardinalityWithArena(ab, universe, arena.get());
+  const auto ca = GuardCardinality(a_eff, universe, arena.get());
+  const auto cb = GuardCardinality(b_eff, universe, arena.get());
+  const auto cab = GuardCardinality(ab, universe, arena.get());
   return ca && cb && cab && *ca == *cb && *ca == *cab;
 }
 
@@ -1696,8 +1676,8 @@ std::vector<RadixBox> RelaxBoxesForExpr(const RadixBoxGuard& g_eff, const RadixB
       RadixBox candidate = box;
       candidate.ranks.erase(candidate.ranks.begin() + static_cast<std::ptrdiff_t>(ri));
       const auto i_guard = IntersectGuards(scope, RadixBoxGuard::FromBox(arena_ref, candidate));
-      const auto ci = GuardCardinalityWithArena(i_guard, universe, &arena);
-      const auto cig = GuardCardinalityWithArena(IntersectGuards(i_guard, g_eff), universe, &arena);
+      const auto ci = GuardCardinality(i_guard, universe, &arena);
+      const auto cig = GuardCardinality(IntersectGuards(i_guard, g_eff), universe, &arena);
       if (ci && cig && *ci == *cig) box = std::move(candidate);
     }
     // 2. Drop implied AxisConstraints innermost-to-outermost.
@@ -1716,8 +1696,8 @@ std::vector<RadixBox> RelaxBoxesForExpr(const RadixBoxGuard& g_eff, const RadixB
       RadixBox candidate = box;
       candidate.constraints.erase(candidate.constraints.begin() + static_cast<std::ptrdiff_t>(ci_idx));
       const auto i_guard = IntersectGuards(scope, RadixBoxGuard::FromBox(arena_ref, candidate));
-      const auto ci = GuardCardinalityWithArena(i_guard, universe, &arena);
-      const auto cig = GuardCardinalityWithArena(IntersectGuards(i_guard, g_eff), universe, &arena);
+      const auto ci = GuardCardinality(i_guard, universe, &arena);
+      const auto cig = GuardCardinality(IntersectGuards(i_guard, g_eff), universe, &arena);
       if (ci && cig && *ci == *cig) box = std::move(candidate);
     }
   }
@@ -1736,8 +1716,8 @@ RadixBoxGuard SimplifyGuardGiven(const RadixBoxGuard& g, const RadixBoxGuard& sc
   const auto arena = SharedArena(g_eff, scope);
   if (!arena) return g_eff;
   const auto universe = ReferencedAxes(scope, g_eff);
-  const auto cs = GuardCardinalityWithArena(scope, universe, arena.get());
-  const auto cg = GuardCardinalityWithArena(g_eff, universe, arena.get());
+  const auto cs = GuardCardinality(scope, universe, arena.get());
+  const auto cg = GuardCardinality(g_eff, universe, arena.get());
   if (!cs || !cg) return g_eff;
   if (*cg == *cs) return RadixBoxGuard::True();
 

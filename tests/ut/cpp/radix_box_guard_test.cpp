@@ -357,11 +357,11 @@ void TestSimplifyGivenAndLoweringShortcuts() {
   b_k0_1.constraints.push_back(AxisConstraint{ak0, AxisAP{1, 2, 1}});
   auto g3 = RadixBoxGuard::FromBoxes(arena2, {b_k1, b_k0_1});
   assert(!g3.IsTautology());
-  auto card3 = GuardCardinality(g3, {ak, ak0});
+  auto card3 = GuardCardinality(g3, {ak, ak0}, g3.Arena().get());
   assert(card3.has_value() && *card3 == 3);
   auto g3_simp = SimplifyGuardGiven(g3, RadixBoxGuard::True());
   assert(!g3_simp.IsTautology());
-  auto card3s = GuardCardinality(g3_simp, {ak, ak0});
+  auto card3s = GuardCardinality(g3_simp, {ak, ak0}, g3_simp.Arena().get());
   assert(card3s.has_value() && *card3s == 3);
   // Relaxed ExprPtr drops k_pair == 0 inside the Or: (k_pair == 5 || k0 == 1).
   ExprPtr expr3 = LowerRadixGuardToExpr(g3_simp, RadixBoxGuard::True(), Span::unknown());
@@ -428,7 +428,7 @@ void TestLargeTripScalingAndIsFirstIteration() {
   mask.Set(2);
   b.ranks.push_back(RankCongruence{6, 0, {RankTerm{a0, 0, 1, 1}, RankTerm{a1, 0, 1, 1}}, mask});
   auto g = RadixBoxGuard::FromBox(arena, b);
-  auto card = GuardCardinality(g, {ab, a0, a1});
+  auto card = GuardCardinality(g, {ab, a0, a1}, g.Arena().get());
   assert(card.has_value() && *card > 0);
   auto simp = SimplifyGuardGiven(g, RadixBoxGuard::True());
   assert(!simp.IsEmpty() && !simp.IsTautology());
@@ -594,7 +594,7 @@ void TestNormalizeNodesLatentBugAndNonAdjacent() {
     }
     auto g_nd = RadixBoxGuard::FromBoxes(arena_nd, std::move(overlap_boxes));
     assert(!g_nd.IsDisjoint() && !g_nd.IsTautology() && !g_nd.IsEmpty());
-    assert(!GuardCardinality(g_nd, {ax0, ax1}).has_value());
+    assert(!GuardCardinality(g_nd, {ax0, ax1}, g_nd.Arena().get()).has_value());
     auto g_nd_simp = SimplifyGuardGiven(g_nd, RadixBoxGuard::True());
     assert(!g_nd_simp.IsTautology() && !g_nd_simp.IsEmpty());
 

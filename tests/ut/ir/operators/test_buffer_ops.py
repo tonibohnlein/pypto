@@ -27,6 +27,20 @@ def internal_call(name: str, args: Sequence[ir.Expr], **kwargs: Any) -> ir.Call:
     return _ir._create_internal_op_call(name, args, kwargs, ir.Span.unknown())
 
 
+@pytest.mark.parametrize("stride,packed", [([1], True), ([2], False), ([32, 1], True), ([40, 1], False)])
+def test_cached_gm_read_checks_explicit_tensor_pitch(stride, packed):
+    span = ir.Span.unknown()
+    shape = [32] if len(stride) == 1 else [8, 32]
+    view = ir.TensorView(stride=stride, layout=ir.TensorLayout.ND)
+    table = ir.Var("table", ir.TensorType(shape, DataType.INT32, tensor_view=view), span)
+    point = ir.MakeTuple([ir.ConstInt(1, DataType.INDEX, span) for _ in shape], span)
+    if packed:
+        assert internal_call("buffer.gm_read", [table, point]).type.dtype == DataType.INT32
+    else:
+        with pytest.raises(ValueError, match="packed rank-one or rank-two"):
+            internal_call("buffer.gm_read", [table, point])
+
+
 @pytest.mark.parametrize("op_name,arg_count", [("buffer.copy", 2), ("buffer.mul", 3), ("buffer.add", 3)])
 def test_buffer_write_has_explicit_destination_and_void_result(op_name, arg_count):
     args = [buffer_var(f"arg_{i}") for i in range(arg_count)]
@@ -89,15 +103,19 @@ def test_dynamic_valid_descriptor_is_preserved(op_name, arg_count):
         {"blayout": ir.TileLayout.col_major},
         {"slayout": ir.TileLayout.row_major},
         {"fractal": 1024},
-        {"pad": ir.PadValue.zero},
         {"compact": ir.CompactMode.normal},
     ],
 )
 @pytest.mark.parametrize("op_name,arg_count", [("buffer.copy", 2), ("buffer.mul", 3), ("buffer.add", 3)])
-def test_every_physical_descriptor_field_must_match(op_name, arg_count, difference):
+def test_physical_geometry_must_match(op_name, arg_count, difference):
     args = [buffer_var(f"arg_{i}") for i in range(arg_count - 1)] + [buffer_var("dst", **difference)]
     with pytest.raises(ValueError, match="identical physical descriptors"):
         internal_call(op_name, args)
+
+
+def test_buffer_copy_requires_matching_padding():
+    with pytest.raises(ValueError, match="identical physical descriptors"):
+        internal_call("buffer.copy", [buffer_var("src"), buffer_var("dst", pad=ir.PadValue.zero)])
 
 
 @pytest.mark.parametrize("op_name,arg_count", [("buffer.copy", 2), ("buffer.mul", 3), ("buffer.add", 3)])

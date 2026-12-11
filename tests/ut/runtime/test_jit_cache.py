@@ -387,6 +387,24 @@ def test_modern_compile_dimensions_match_ast_key(allow_reg_spill, sync_strategy)
     assert ("sync_strategy", sync_strategy.name.lower()) in identity
 
 
+def test_shared_identity_includes_active_autosync_proofs():
+    config = RunConfig(platform="a2a3sim")
+    baseline = run_config_compile_identity(config)
+    with passes.PassContext(
+        [],
+        enable_pypto_autosync=True,
+        autosync_disjoint_gm=True,
+        autosync_policy="conservative_prefix",
+        enable_scalar_gm_dma=True,
+    ):
+        selected = run_config_compile_identity(config)
+    assert selected != baseline
+    assert ("enable_pypto_autosync", True) in selected
+    assert ("autosync_disjoint_gm", True) in selected
+    assert ("autosync_policy", "conservative_prefix") in selected
+    assert ("enable_scalar_gm_dma", True) in selected
+
+
 def test_shared_identity_rejects_the_same_context_conflict_as_compilation():
     with passes.PassContext([], memory_planner=MemoryPlanner.PYPTO):
         with pytest.raises(RuntimeError, match="memory_planner while a PassContext is already active"):

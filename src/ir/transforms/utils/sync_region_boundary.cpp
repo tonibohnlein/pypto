@@ -2023,11 +2023,4 @@ RegionByteBoundary QueryConservativeChildBytes(const Function* owner, const Cons
   }
   return answer;
 }
-RegionByteBoundary QueryConservativeRegionBytes(const ConservativeSyncAnalysis& analysis, size_t child_index,
-                                                const RegionByteAccess& incoming,
-                                                const RegionEntryPrefix& prefix) {
-  if (child_index >= analysis.ChildEntries().size()) return {};
-  return QueryConservativeChildBytes(analysis.Function().get(), analysis.ChildEntries()[child_index],
-                                     IndexRegionStorageDomains(analysis.StorageDomains()), incoming, prefix);
-}
 }  // namespace pypto::ir::sync

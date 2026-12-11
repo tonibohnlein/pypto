@@ -175,6 +175,9 @@ class MatSlotCommands(ClosedCommands):
 
     def evaluate(self, statement, env):
         call = statement.expr
+        if call.op.name == opname("system.fence"):
+            # Only the following rendezvous supplies local completion in this oracle.
+            return
         if call.op.name == opname("system.syncall"):
             # The original hard MIX call drains the local queues but leaves
             # the receive cursor and flag inventory untouched.
@@ -446,7 +449,7 @@ if core < 1:
 pl.tfree_to_aic(received)
 return out""",
     )
-    _check_peer_region_fallback(source, "A live FIFO handle crosses structured control")
+    _check_peer_region_fallback(source, "Receive borrow crosses a control-flow boundary")
 
 
 @pytest.mark.ptoas_compile
@@ -459,7 +462,7 @@ def test_hard_mix_syncall_separates_runtime_work_regions(tmp_path, guarded_until
         if transform.get_name() == "RealizeSync":
             snapshots.append(program)
 
-    mixed_cut = "pl.system.syncall(core_type=pl.KernelType.MIX)"
+    mixed_cut = "pl.system.fence()\npl.system.syncall(core_type=pl.KernelType.MIX)"
     source = _mat_receive_epilogue(
         128,
         "BF16",
@@ -480,6 +483,12 @@ def test_hard_mix_syncall_separates_runtime_work_regions(tmp_path, guarded_until
 
     manifest = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
     assert manifest["owned"] and not manifest["ptoas_insert_sync"], manifest
+    # Publication must survive local planning at the same cut on both endpoints.
+    pto = (tmp_path / "ptoas" / "paired.pto").read_text().splitlines()
+    publications = [i for i, line in enumerate(pto) if "pto.fence.barrier_all #pto.fence_scope<gm>" in line]
+    # Each vector lane emits its two rendezvous sites, in addition to the cube.
+    assert len(publications) == 6
+    assert all("pto.syncall()" in pto[i + 1] for i in publications)
     cube = snapshots[0].get_function("cube")
     for core, workers in [(5, 6), (4, 6), (0, 2)]:
         state = MatSlotCommands(cube, 2, core=core, workers=workers)
@@ -500,7 +509,8 @@ def test_hard_mix_syncall_separates_runtime_work_regions(tmp_path, guarded_until
     ("boundary", "reason"),
     [
         ("", "at most one outer runtime work loop per region"),
-        ("pl.system.syncall(core_type=pl.KernelType.AIC)", "authored hard MIX SYNCALL"),
+        ("pl.system.fence()", "Combined authored GM and managed FIFO"),
+        ("pl.system.syncall(core_type=pl.KernelType.AIC)", "type_layout at system.syncall"),
     ],
 )
 def test_runtime_work_regions_require_hard_mix_syncall(boundary, reason):
@@ -627,7 +637,7 @@ def _check_peer_region_fallback(source, reason):
     endpoints = [cube, vector]
     assert all(not fn.attrs.get(PYPTO_AUTOSYNC_ATTR) for fn in endpoints)
     assert any(reason in fn.attrs.get("autosync_fallback_reason", "") for fn in endpoints), [
-        fn.attrs for fn in endpoints
+        (fn.name, fn.attrs.get("buffer_admission_property"), fn.attrs.get("autosync_fallback_reason")) for fn in endpoints
     ]
 
 
@@ -1090,10 +1100,9 @@ class StoreRows:
         self.cube(x, out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, x: pl.Tensor[[16, {cols}], pl.FP16]) -> pl.Tensor[[320, {width}], pl.FP32]:
+    def main(self, x: pl.Tensor[[16, {cols}], pl.FP16]):
         out = pl.create_tensor([320, {width}], dtype=pl.FP32)
         self.unit(x, out)
-        return out
 """)
 
 

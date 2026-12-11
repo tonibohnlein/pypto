@@ -35,6 +35,7 @@ from textwrap import indent
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
+from buffer_pipeline_utils import normalize_admission_locations
 from pypto import backend, ir
 from pypto.pypto_core import passes
 
@@ -1051,7 +1052,7 @@ def _assert_pipeline_ir(before, expected, pass_manager):
     for transform in pass_manager.passes:
         if transform.get_name() != "InsertCommFence":
             expected = transform(expected)
-    ir.assert_structural_equal(after, expected)
+    ir.assert_structural_equal(normalize_admission_locations(after), normalize_admission_locations(expected))
     ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
 
 

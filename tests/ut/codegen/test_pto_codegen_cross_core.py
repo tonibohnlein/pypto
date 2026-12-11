@@ -33,15 +33,14 @@ from pathlib import Path
 from textwrap import indent
 
 import pypto.language as pl
-from pypto.backend.pto_backend import _build_group_mapping, _get_ptoas_flags, _run_ptoas
-from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 import pytest
 import torch
 from pypto import backend, codegen, ir, passes, testing
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
-from pypto.backend.pto_backend import _build_group_mapping
+from pypto.backend.pto_backend import _build_group_mapping, _get_ptoas_flags, _run_ptoas
 from pypto.debug import torch_codegen
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.runtime import RunConfig
 
 from tests.ut.codegen.peer_native_order_oracle import NativeReceiveReplay
@@ -628,9 +627,11 @@ def test_explicit_peer_preserves_authored_handoff(tmp_path: Path):
 @pytest.mark.ptoas_compile
 @pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize(
-    "authored_waits", [False, True], ids=["buffer-delegated", "functional-unit-fallback"]
+    ("authored_waits", "enable_buffer"),
+    [(False, True), (True, True), (True, False)],
+    ids=["buffer-delegated", "buffer-authored-flags", "tile-authored-flags"],
 )
-def test_delegated_peer_unit_uses_shared_workspace_and_reuse_fence(tmp_path, authored_waits):
+def test_delegated_peer_unit_uses_shared_workspace_and_reuse_fence(tmp_path, authored_waits, enable_buffer):
     # The next pop wraps to the slot still being read by the first add.
     program = _paired_consumer(1, read_after_wrap=False, free_before_wrap=True, authored_waits=authored_waits)
     lowered = []
@@ -643,12 +644,14 @@ def test_delegated_peer_unit_uses_shared_workspace_and_reuse_fence(tmp_path, aut
     with passes.PassContext(
         [passes.CallbackInstrument(after_pass=capture)],
         memory_planner=passes.MemoryPlanner.PYPTO,
-        enable_buffer_ir=True,
+        enable_buffer_ir=enable_buffer,
         enable_pypto_autosync=False,
     ):
         ir.compile(program, **cfg.compile_kwargs())
-    expected = ir.FunctionIRStage.Functional if authored_waits else ir.FunctionIRStage.Buffer
-    assert {lowered[0].get_function(name).ir_stage for name in ("cube", "vector")} == {expected}
+    if enable_buffer:
+        assert all(lowered[0].get_function(name).ir_stage == ir.FunctionIRStage.Buffer for name in ("cube", "vector"))
+    else:
+        assert not lowered  # The pipeline omits LowerTileToBuffer entirely.
     manifest = json.loads((tmp_path / "ptoas" / "paired.sync.json").read_text())
     assert manifest["ptoas_insert_sync"] and {domain["owned"] for domain in manifest["domains"]} == {False}
     emitted = (tmp_path / "ptoas" / "paired.pto").read_text()
@@ -743,7 +746,7 @@ return pl.store(total, [0, 0], out)
     properties = passes.IRPropertySet()
     properties.insert(passes.IRProperty.BufferIR)
     for mode, error in [
-        ("swap", "reserve must match the dominating initializer"),
+        ("swap", "reserve bound by its dominating receive initializer"),
         ("released", "borrow is used after release"),
     ]:
         corrupt = CorruptBorrow(mode).visit_program(lowered[0])
@@ -3318,10 +3321,6 @@ class TestExpandMixedKernelCodegen:
             assert "dir_mask = 3" not in body
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def _fifo_wrap_program(case="ordinary"):
     producer_body = (
         "left = pl.load(x, [16 * i, 0], [16, 16])\npl.tpush_to_aiv(pl.matmul(left, right), split=0)"
@@ -3415,7 +3414,7 @@ class C2VReceiveWrap:
 )
 @pytest.mark.parametrize("enabled", [None, False])
 def test_fifo_wrap_selects_both_device_functions(planner, enabled):
-    program = C2VReceiveWrap
+    program = _fifo_wrap_program()
     options = {} if enabled is None else {"enable_buffer_ir": enabled}
     with passes.PassContext([], memory_planner=planner, **options):
         lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
@@ -3438,7 +3437,7 @@ def test_buffer_peer_push_defaults_to_no_split():
             return super().visit_call(op)
 
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
-        lowered = PassManager(OptimizationStrategy.Default).run_passes(C2VReceiveWrap)
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(_fifo_wrap_program())
     members = _build_group_mapping(lowered)[0]["paired"]
     assert all(fn.ir_stage == ir.FunctionIRStage.Buffer for fn in members)
     explicit = ir.Program(members, "paired", lowered.span)
@@ -3507,3 +3506,7 @@ def test_fifo_torch_replays_borrowed_ring_wrap(case):
     else:
         expected = product
     torch.testing.assert_close(actual, expected.reshape(48, 16))
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
