@@ -42,3 +42,4 @@ IR 定义是整个编译器的真源：pass 可以重写，IR 节点定义不可
 - [自动同步架构契约](33-sync-architecture-contracts.md) —— 共享逻辑阶段、已限定描述符、分配方案和标量绑定所有权。
 
 - [Autosync branch layout](34-autosync-branch-layout.md)
+- [面向 95a44cf35 的局部 AutoSync 上游集成计划](61-local-autosync-upstream-contracts-plan.md)

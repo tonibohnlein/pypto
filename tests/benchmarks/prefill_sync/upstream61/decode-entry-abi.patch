@@ -1,0 +1,26 @@
+diff --git a/models/qwen3_14b/decode_fwd.py b/models/qwen3_14b/decode_fwd.py
+index 001e2c2..0122ec1 100644
+--- a/models/qwen3_14b/decode_fwd.py
++++ b/models/qwen3_14b/decode_fwd.py
+@@ -1396,9 +1396,9 @@ def decode_fwd(  # noqa: PLR0913 -- public model ABI
+     post_rms_weight: pl.Tensor,
+     final_norm_weight: pl.Tensor,
+     lm_head_weight: pl.Tensor,
+-    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
+     embed_weight: pl.Tensor,
+     sampled_ids_in: pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32],
++    out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
+     sampled_ids_out: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
+     next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
+ ):
+@@ -1717,9 +1717,9 @@ def _decode_smoke_inputs(batch: int = BATCH_PAD + 1) -> list[torch.Tensor]:
+         torch.empty([layers, HIDDEN], dtype=torch.float32),
+         torch.empty([1, HIDDEN], dtype=torch.float32),
+         torch.empty([VOCAB, HIDDEN], dtype=torch.bfloat16),
+-        torch.empty([batch, VOCAB], dtype=torch.float32),
+         torch.empty([VOCAB, HIDDEN], dtype=torch.bfloat16),
+         torch.empty([batch, SAMPLED_IDS_PAD], dtype=torch.int32),
++        torch.empty([batch, VOCAB], dtype=torch.float32),
+         torch.empty([batch, SAMPLED_IDS_PAD], dtype=torch.int32),
+         torch.empty([batch, HIDDEN], dtype=torch.bfloat16),
+     ]

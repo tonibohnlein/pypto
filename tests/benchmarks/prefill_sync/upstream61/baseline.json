@@ -1,0 +1,216 @@
+{
+  "compiler_revision": "19ec1b97459b7bc754ab6905caca8a07bc033b95",
+  "decode_abi_patch": {
+    "file": "decode-entry-abi.patch",
+    "sha256": "dce143d5f57c91656bdb6f32be8fec60beaef680237fbadbf98db27095a1f143"
+  },
+  "enable_scalar_gm_dma": true,
+  "library_revision": "182990263ee87ef29c835ead20a716e3f4aa3d19",
+  "policy": "conservative_prefix",
+  "ptoas": {
+    "hash": "33a27536b51efa1f27d9409c91603ee26813d116069b15179b1ab61cd9cf8b53",
+    "version": "ptoas 0.80"
+  },
+  "runs": {
+    "decode-may-alias": {
+      "compiler_dirty_sources": {
+        "tests/benchmarks/prefill_sync/upstream61/decode-entry-abi.patch": "dce143d5f57c91656bdb6f32be8fec60beaef680237fbadbf98db27095a1f143"
+      },
+      "configuration": {
+        "batch": 1,
+        "entry": "decode",
+        "layers": 40
+      },
+      "cpp_sha256": {
+        "compiled/kernels/aic/attn_swpipe_aic.cpp": "0ea0f241a01144a0ba4ab47ef41c94a8529f939997c0738340912ffc070befda",
+        "compiled/kernels/aic/down_proj.cpp": "88c1a46ef3fd7d4cfd7b04c0b0ea2f8fad99fda41ca97faa3aacf04b31a2b409",
+        "compiled/kernels/aic/gate_proj.cpp": "152b25aae990d3e4aaa46d391b967b9de80870e096f6404821f27565d6b4070d",
+        "compiled/kernels/aic/gate_proj_0.cpp": "f6f78601b5c8e7acec0c7a2a99576d7b686106f619cb28217c72430419b35e20",
+        "compiled/kernels/aic/gate_proj_1.cpp": "ec80c06779f9d6388d3d5d19684725b217f2b95a806eb8e4ea4a38ef6a5b0ee6",
+        "compiled/kernels/aic/gate_proj_2.cpp": "43291e6f68c8d8ab3fee124fcd1508e23a7a42d2d8f88857c7f287a73c25038a",
+        "compiled/kernels/aic/gate_proj_3.cpp": "a97d7a877f69b5136db6389cb516f0fe75b50a3dc55c2fc1405a7222aa9ad7a7",
+        "compiled/kernels/aic/gate_proj_4.cpp": "8295b9a99efb44dce911c86a7d0d466698e5be2544ffd6bb1142697748318573",
+        "compiled/kernels/aic/k_proj.cpp": "227dd2cc1d386bf3f9fa40cad19f7f761d0c6c9f03982f8573af35fca529efeb",
+        "compiled/kernels/aic/lm_head.cpp": "ca659d07c6bdbb1d4c51c369a131eb3c97bd89f563efa093f5b78e88a5eb0f93",
+        "compiled/kernels/aic/out_proj.cpp": "b0a8ad9e7e15a0a51bd0d6b23e54142778b823c6ac641109d006d04710330817",
+        "compiled/kernels/aic/out_proj_0.cpp": "c088535c9985f413c615cf9a5157858f600debcf0e5fba31dd8a092ae4ffed8b",
+        "compiled/kernels/aic/out_proj_1.cpp": "a10cf510192058b08a3c532d30df35d2eee6e7800378e5c4b7c09889c739f726",
+        "compiled/kernels/aic/out_proj_2.cpp": "c64fbe6c796b299e11f5d954f66d77763ba4a8aedacd6aa2769c74a5710b83da",
+        "compiled/kernels/aic/q_proj.cpp": "9b53ad9a2e91ad3a5814f0a74a8d296afcf537318a22bb9c662e7a81111a5f09",
+        "compiled/kernels/aiv/attn_out_seed.cpp": "5a42a36ad5e33f80a0c1bfd777ec261d124e219480a5f4159886bc272d5d87f8",
+        "compiled/kernels/aiv/attn_swpipe_aiv.cpp": "d380c7649030d5b8ebc78224244f8f3b3dfadb2a6600dcbcbd13cf7942f7c60a",
+        "compiled/kernels/aiv/copy_hidden.cpp": "b437f75020fe1ae74b0b803914f7d453e9270008f9956e3a42394e17313baf69",
+        "compiled/kernels/aiv/dcr_xgamma.cpp": "ec408fdf4330d0d846dc0284da8097181fa2d2f15915367bb1c9506b87e8af27",
+        "compiled/kernels/aiv/final_rmsnorm.cpp": "0b2324a3111d9ba0435d0013613ee4078b352095e2fe9c20f9a7c7c72a1aeb1c",
+        "compiled/kernels/aiv/greedy_sample.cpp": "7f4d5a465e21ab87909561c2ef39dd25e1eb408fedfbb194c2577295353bae3b",
+        "compiled/kernels/aiv/kv_seed.cpp": "fe9d779d02f2398264ed8a900ffa8eb659890ada289b5f493f8851c68d8023ed",
+        "compiled/kernels/aiv/mlp_out_seed.cpp": "0440410fc826c9f40c4fa426d65cb71e17043a002c1783251a06b5f9c5866153",
+        "compiled/kernels/aiv/post_rms_reduce.cpp": "07a43c1901f87461d153d195b52f4854874e1b480b14c71d9fa9762ca9fce483",
+        "compiled/kernels/aiv/q_seed.cpp": "15960b6c2263332e48b2b131087994a2f21dfc81f5b4d8c4ce1beb8a34428b80",
+        "compiled/kernels/aiv/residual_rms_cast.cpp": "2ea5953969a179ac7d04efcd3addf5374c3135b57e68b89436e75db2d44ea045",
+        "compiled/kernels/aiv/residual_rms_cast_0.cpp": "c6db1563a789d9797d4be1fac63b2a88c982bc1ba0d9f7b6081a8e932f743562",
+        "compiled/kernels/aiv/residual_rms_cast_1.cpp": "8931d391154027fdd78417de422c8bded6104a61a2a76e4ac60fbdd9a9cb4e60",
+        "compiled/kernels/aiv/residual_rms_cast_2.cpp": "fba1b6deedf6232eabd9e77c8f16d4ec3023656f2c4075bff5e439979c5c2f2e",
+        "compiled/kernels/aiv/residual_rms_cast_3.cpp": "69d269fae6919059060ae1da77786f5929b614cfb5cdd79c5987a2b9be8eb02c",
+        "compiled/kernels/aiv/rms_recip.cpp": "4ad8f8e58e7ff53d067b1b41d0158d40e0bda86444218e8224354e3eda223094",
+        "compiled/kernels/aiv/silu.cpp": "0e29133c3bf31b4ff1bac35696fa41ab8eae3c2add9b70b6006c21dbc73b6af4",
+        "compiled/kernels/aiv/token_embed.cpp": "d5f75f053e9d80b533fb1742ec223430ec476f389ce02615892a68a1a83a17bb",
+        "compiled/kernels/aiv/x_gamma0.cpp": "efda62604ff03169f7e0c3ebde58e9ee4c42464741966dd2c4a337bf86c420f6"
+      },
+      "domain_owner_counts": {
+        "delegated": 2,
+        "task_control_owner_observed": 22,
+        "verified_pypto_leaf": 32
+      },
+      "model_source_sha256": "581beeda11d7d6d1424855369d1eecf476dbcecc1e421a282b6018276bd16a00"
+    },
+    "decode-selective": {
+      "compiler_dirty_sources": {
+        "tests/benchmarks/prefill_sync/upstream61/decode-entry-abi.patch": "dce143d5f57c91656bdb6f32be8fec60beaef680237fbadbf98db27095a1f143"
+      },
+      "configuration": {
+        "batch": 1,
+        "entry": "decode",
+        "layers": 40
+      },
+      "cpp_sha256": {
+        "compiled/kernels/aic/attn_swpipe_aic.cpp": "7aa8f0074115ccb520f3a0c71b44846632ef9d04db8d386e59e3097dc7969299",
+        "compiled/kernels/aic/down_proj.cpp": "88c1a46ef3fd7d4cfd7b04c0b0ea2f8fad99fda41ca97faa3aacf04b31a2b409",
+        "compiled/kernels/aic/gate_proj.cpp": "152b25aae990d3e4aaa46d391b967b9de80870e096f6404821f27565d6b4070d",
+        "compiled/kernels/aic/gate_proj_0.cpp": "f6f78601b5c8e7acec0c7a2a99576d7b686106f619cb28217c72430419b35e20",
+        "compiled/kernels/aic/gate_proj_1.cpp": "ec80c06779f9d6388d3d5d19684725b217f2b95a806eb8e4ea4a38ef6a5b0ee6",
+        "compiled/kernels/aic/gate_proj_2.cpp": "43291e6f68c8d8ab3fee124fcd1508e23a7a42d2d8f88857c7f287a73c25038a",
+        "compiled/kernels/aic/gate_proj_3.cpp": "a97d7a877f69b5136db6389cb516f0fe75b50a3dc55c2fc1405a7222aa9ad7a7",
+        "compiled/kernels/aic/gate_proj_4.cpp": "8295b9a99efb44dce911c86a7d0d466698e5be2544ffd6bb1142697748318573",
+        "compiled/kernels/aic/k_proj.cpp": "227dd2cc1d386bf3f9fa40cad19f7f761d0c6c9f03982f8573af35fca529efeb",
+        "compiled/kernels/aic/lm_head.cpp": "b37793fa2de3b3c22d4d16c8eb22c5013b97c231d6e823bc2b3f6ea2cf3b59e7",
+        "compiled/kernels/aic/out_proj.cpp": "b0a8ad9e7e15a0a51bd0d6b23e54142778b823c6ac641109d006d04710330817",
+        "compiled/kernels/aic/out_proj_0.cpp": "c088535c9985f413c615cf9a5157858f600debcf0e5fba31dd8a092ae4ffed8b",
+        "compiled/kernels/aic/out_proj_1.cpp": "a10cf510192058b08a3c532d30df35d2eee6e7800378e5c4b7c09889c739f726",
+        "compiled/kernels/aic/out_proj_2.cpp": "c64fbe6c796b299e11f5d954f66d77763ba4a8aedacd6aa2769c74a5710b83da",
+        "compiled/kernels/aic/q_proj.cpp": "9b53ad9a2e91ad3a5814f0a74a8d296afcf537318a22bb9c662e7a81111a5f09",
+        "compiled/kernels/aiv/attn_out_seed.cpp": "5a42a36ad5e33f80a0c1bfd777ec261d124e219480a5f4159886bc272d5d87f8",
+        "compiled/kernels/aiv/attn_swpipe_aiv.cpp": "7e941cbd3300be3cf3913bf854d9c9874f6fb921afe1c82ee076e0734068d014",
+        "compiled/kernels/aiv/copy_hidden.cpp": "b437f75020fe1ae74b0b803914f7d453e9270008f9956e3a42394e17313baf69",
+        "compiled/kernels/aiv/dcr_xgamma.cpp": "ec408fdf4330d0d846dc0284da8097181fa2d2f15915367bb1c9506b87e8af27",
+        "compiled/kernels/aiv/final_rmsnorm.cpp": "0b2324a3111d9ba0435d0013613ee4078b352095e2fe9c20f9a7c7c72a1aeb1c",
+        "compiled/kernels/aiv/greedy_sample.cpp": "7f4d5a465e21ab87909561c2ef39dd25e1eb408fedfbb194c2577295353bae3b",
+        "compiled/kernels/aiv/kv_seed.cpp": "fe9d779d02f2398264ed8a900ffa8eb659890ada289b5f493f8851c68d8023ed",
+        "compiled/kernels/aiv/mlp_out_seed.cpp": "0440410fc826c9f40c4fa426d65cb71e17043a002c1783251a06b5f9c5866153",
+        "compiled/kernels/aiv/post_rms_reduce.cpp": "07a43c1901f87461d153d195b52f4854874e1b480b14c71d9fa9762ca9fce483",
+        "compiled/kernels/aiv/q_seed.cpp": "15960b6c2263332e48b2b131087994a2f21dfc81f5b4d8c4ce1beb8a34428b80",
+        "compiled/kernels/aiv/residual_rms_cast.cpp": "2ea5953969a179ac7d04efcd3addf5374c3135b57e68b89436e75db2d44ea045",
+        "compiled/kernels/aiv/residual_rms_cast_0.cpp": "c6db1563a789d9797d4be1fac63b2a88c982bc1ba0d9f7b6081a8e932f743562",
+        "compiled/kernels/aiv/residual_rms_cast_1.cpp": "8931d391154027fdd78417de422c8bded6104a61a2a76e4ac60fbdd9a9cb4e60",
+        "compiled/kernels/aiv/residual_rms_cast_2.cpp": "fba1b6deedf6232eabd9e77c8f16d4ec3023656f2c4075bff5e439979c5c2f2e",
+        "compiled/kernels/aiv/residual_rms_cast_3.cpp": "69d269fae6919059060ae1da77786f5929b614cfb5cdd79c5987a2b9be8eb02c",
+        "compiled/kernels/aiv/rms_recip.cpp": "4ad8f8e58e7ff53d067b1b41d0158d40e0bda86444218e8224354e3eda223094",
+        "compiled/kernels/aiv/silu.cpp": "0e29133c3bf31b4ff1bac35696fa41ab8eae3c2add9b70b6006c21dbc73b6af4",
+        "compiled/kernels/aiv/token_embed.cpp": "d5f75f053e9d80b533fb1742ec223430ec476f389ce02615892a68a1a83a17bb",
+        "compiled/kernels/aiv/x_gamma0.cpp": "efda62604ff03169f7e0c3ebde58e9ee4c42464741966dd2c4a337bf86c420f6"
+      },
+      "domain_owner_counts": {
+        "task_control_owner_observed": 22,
+        "verified_pypto_leaf": 34
+      },
+      "model_source_sha256": "581beeda11d7d6d1424855369d1eecf476dbcecc1e421a282b6018276bd16a00"
+    },
+    "prefill-may-alias": {
+      "compiler_dirty_sources": {},
+      "configuration": {
+        "batch": 1,
+        "entry": "prefill",
+        "layers": 40,
+        "sequence": 256
+      },
+      "cpp_sha256": {
+        "compiled/kernels/aic/down_proj.cpp": "7b4a3491e053774244290f18844d314c7299f83b4fa81d87fab8cbee72032f15",
+        "compiled/kernels/aic/gate_up_proj.cpp": "10dcaa9f9e9ba74b46bd6110c4c56a9ad32f171caf12c894f31eff2f434b5c78",
+        "compiled/kernels/aic/kv_proj.cpp": "fcb8db26511685276fded8518960d66ee0e698975ec6a0b02ffe73451e6b2990",
+        "compiled/kernels/aic/lm_head.cpp": "c6e4934981f9108700be0dab2b8a1a88e379adcb3ec204490628543ab990277b",
+        "compiled/kernels/aic/out_proj_aic.cpp": "6e581a1c3a03cd652220a8910f3c6170d0e323e8dc1655cbd850f2502ff83057",
+        "compiled/kernels/aic/q_proj.cpp": "4e27cd68403bfd8574f1d7233cddcba9fc7c0739d2e78cc7e71629fe82808c3f",
+        "compiled/kernels/aic/qk_pv_partial_plan_aic.cpp": "b470b5f307a3361569afb41751e462e004e41c4cb30a33d8cce5dd976f04f76b",
+        "compiled/kernels/aic/qk_pv_single_block_0_aic.cpp": "a47c3c99ee161b521d411ef3f1b2e1aedb9aed4589cab4d6ef40ff04b7ac88ff",
+        "compiled/kernels/aic/qk_pv_single_block_aic.cpp": "9d39a4262f8caa1745a62c448686fa952114804c7edb98ae5d2f946f7fccfa19",
+        "compiled/kernels/aiv/attention_finalize_phase.cpp": "ea427eb4d6b09bfafe840c3bc3fef705dd5d1ff3c7eebe22ae20c9f8ce27bf7d",
+        "compiled/kernels/aiv/final_rmsnorm.cpp": "bae8970d5444424f36aea948b64e663a56cbbe28e2d93a94d74d065f7f1ed303",
+        "compiled/kernels/aiv/mlp_out_cast.cpp": "444f65987d7e759c869dac6db2487f7999e8faa187dc9e86020d80aab5f8fc18",
+        "compiled/kernels/aiv/mlp_out_cast_0.cpp": "2d2b41f89e81c5182c9fbb4a315296068fba050811fab283f218f4c2bfd8991f",
+        "compiled/kernels/aiv/mlp_out_seed.cpp": "e1f56bcf2c412070e0f47502d15f3d375bdd3938d3f3d2925772e42ca62aad9a",
+        "compiled/kernels/aiv/out_proj_aiv.cpp": "037ec3a6d3d6608306f0515b7d0b86998528de67f54bbb9ffac0688da3e75837",
+        "compiled/kernels/aiv/out_proj_aiv_0.cpp": "6f450947224115f16dcb91a37e2bf9ee409a1545bef0f54778e54c4e45791ff3",
+        "compiled/kernels/aiv/post_rmsnorm.cpp": "3b6e510da4453d6a1bbd015e8881a66f793b68d2ba7121bec4a45388234197e9",
+        "compiled/kernels/aiv/qk_pv_partial_merge.cpp": "43d575e3a27d4b28b0a19a2fb6776147b8a0b3ed55f1273ac61f04091f8e7925",
+        "compiled/kernels/aiv/qk_pv_partial_plan_aiv.cpp": "4cf9285c5c920fffbc21ab1cfc8c2b73ad5f1ecabbc46770198208a021f84b8d",
+        "compiled/kernels/aiv/qk_pv_single_block_0_aiv.cpp": "29d003235c0dfa5902970c6858e6060f73db0a74d18b9e87b296c60fd5934058",
+        "compiled/kernels/aiv/qk_pv_single_block_aiv.cpp": "edba6f208bcc4cc28a50af7f8dbd2106c6ac7c29855ca907e548c70f5ea1c152",
+        "compiled/kernels/aiv/qkpv_plan.cpp": "0532f29ca582ebe8b3fd612c14ec05fc62cf1ecf7a4c31b52e42af4cb6f45fc3",
+        "compiled/kernels/aiv/rms_recip.cpp": "ada429b1af56e4cbfc82889ee692069c8b876eafaf6ec0d052c193f6e078dcf4",
+        "compiled/kernels/aiv/rms_recip_0.cpp": "40ee24eb0b3f2fdae9096202042a77fa8defef19b21348b1d3d49ad7a4199740",
+        "compiled/kernels/aiv/rope_kv_cache.cpp": "ffc8aa193dd1a8abf89a17bcbf87cbe46434ee2058cdc5553214536ba63eaf9c",
+        "compiled/kernels/aiv/save_prefill_last_token_group.cpp": "201ee46289ccb876f72ba6ef9718526c48a6534aa54e747a57aea94abd8e7a8b",
+        "compiled/kernels/aiv/save_prefill_last_token_single.cpp": "428019b636ddd39edd26991b61a50ff875d3dcf5429f39a35f9327dff07d621b",
+        "compiled/kernels/aiv/silu.cpp": "494be2fe0a656eb9c60b2164dd151779a9445d536267ba817210a427f509981e",
+        "compiled/kernels/aiv/token_embed_group.cpp": "fffe68daff8618264f915274614ad06b10b522dd11c250a29603a41936d37a73",
+        "compiled/kernels/aiv/token_embed_single.cpp": "3647f86a4c7dd3111f938f70b77174de9e2a36180f9755bae4e4890211347efd",
+        "compiled/kernels/aiv/x_gamma.cpp": "4f5a4215ace0910ead49335a486eb273040fd8138c383b1054f896152f919dd3",
+        "compiled/kernels/aiv/x_gamma_0.cpp": "daf02b644d5827743028b925a6e0f0bd594a85969fee6ba52d01952fac73a709"
+      },
+      "domain_owner_counts": {
+        "delegated": 6,
+        "task_control_owner_observed": 47,
+        "verified_pypto_leaf": 26
+      },
+      "model_source_sha256": "036e6df37a78eb3eb59eb5387f28546eb2d2d6f5853009166779266f0a708f9f"
+    },
+    "prefill-selective": {
+      "compiler_dirty_sources": {},
+      "configuration": {
+        "batch": 1,
+        "entry": "prefill",
+        "layers": 40,
+        "sequence": 256
+      },
+      "cpp_sha256": {
+        "compiled/kernels/aic/down_proj.cpp": "7b4a3491e053774244290f18844d314c7299f83b4fa81d87fab8cbee72032f15",
+        "compiled/kernels/aic/gate_up_proj.cpp": "10dcaa9f9e9ba74b46bd6110c4c56a9ad32f171caf12c894f31eff2f434b5c78",
+        "compiled/kernels/aic/kv_proj.cpp": "fcb8db26511685276fded8518960d66ee0e698975ec6a0b02ffe73451e6b2990",
+        "compiled/kernels/aic/lm_head.cpp": "c6e4934981f9108700be0dab2b8a1a88e379adcb3ec204490628543ab990277b",
+        "compiled/kernels/aic/out_proj_aic.cpp": "6e581a1c3a03cd652220a8910f3c6170d0e323e8dc1655cbd850f2502ff83057",
+        "compiled/kernels/aic/q_proj.cpp": "4e27cd68403bfd8574f1d7233cddcba9fc7c0739d2e78cc7e71629fe82808c3f",
+        "compiled/kernels/aic/qk_pv_partial_plan_aic.cpp": "c4de2fcdf5adfdc1b9a85793908ba2ed169be930a228959281dd20bceec89c4e",
+        "compiled/kernels/aic/qk_pv_single_block_0_aic.cpp": "12e433bc66003f1c2cae20e721d229b9e48e2d5c147be58cce9d2c17b62dec80",
+        "compiled/kernels/aic/qk_pv_single_block_aic.cpp": "d4e76c434c2fe45cd480aae033bba22f1059081e75f9e8369cd19a10f77a8f33",
+        "compiled/kernels/aiv/attention_finalize_phase.cpp": "ea427eb4d6b09bfafe840c3bc3fef705dd5d1ff3c7eebe22ae20c9f8ce27bf7d",
+        "compiled/kernels/aiv/final_rmsnorm.cpp": "bae8970d5444424f36aea948b64e663a56cbbe28e2d93a94d74d065f7f1ed303",
+        "compiled/kernels/aiv/mlp_out_cast.cpp": "444f65987d7e759c869dac6db2487f7999e8faa187dc9e86020d80aab5f8fc18",
+        "compiled/kernels/aiv/mlp_out_cast_0.cpp": "2d2b41f89e81c5182c9fbb4a315296068fba050811fab283f218f4c2bfd8991f",
+        "compiled/kernels/aiv/mlp_out_seed.cpp": "e1f56bcf2c412070e0f47502d15f3d375bdd3938d3f3d2925772e42ca62aad9a",
+        "compiled/kernels/aiv/out_proj_aiv.cpp": "037ec3a6d3d6608306f0515b7d0b86998528de67f54bbb9ffac0688da3e75837",
+        "compiled/kernels/aiv/out_proj_aiv_0.cpp": "6f450947224115f16dcb91a37e2bf9ee409a1545bef0f54778e54c4e45791ff3",
+        "compiled/kernels/aiv/post_rmsnorm.cpp": "3b6e510da4453d6a1bbd015e8881a66f793b68d2ba7121bec4a45388234197e9",
+        "compiled/kernels/aiv/qk_pv_partial_merge.cpp": "43d575e3a27d4b28b0a19a2fb6776147b8a0b3ed55f1273ac61f04091f8e7925",
+        "compiled/kernels/aiv/qk_pv_partial_plan_aiv.cpp": "1247fedb53c88db787174b3f23ef700d41d745cd2686defacfe65d21ed1c640b",
+        "compiled/kernels/aiv/qk_pv_single_block_0_aiv.cpp": "a872793118e46bb6ba782a9d1c579aa8dd5ced1175b6c73200393e3d34b537b6",
+        "compiled/kernels/aiv/qk_pv_single_block_aiv.cpp": "ad80d9b91cef520ad2f4c8e0bf26ed40b47b4ae04815cd5f713583a5d0e5da5b",
+        "compiled/kernels/aiv/qkpv_plan.cpp": "0532f29ca582ebe8b3fd612c14ec05fc62cf1ecf7a4c31b52e42af4cb6f45fc3",
+        "compiled/kernels/aiv/rms_recip.cpp": "ada429b1af56e4cbfc82889ee692069c8b876eafaf6ec0d052c193f6e078dcf4",
+        "compiled/kernels/aiv/rms_recip_0.cpp": "40ee24eb0b3f2fdae9096202042a77fa8defef19b21348b1d3d49ad7a4199740",
+        "compiled/kernels/aiv/rope_kv_cache.cpp": "ffc8aa193dd1a8abf89a17bcbf87cbe46434ee2058cdc5553214536ba63eaf9c",
+        "compiled/kernels/aiv/save_prefill_last_token_group.cpp": "201ee46289ccb876f72ba6ef9718526c48a6534aa54e747a57aea94abd8e7a8b",
+        "compiled/kernels/aiv/save_prefill_last_token_single.cpp": "428019b636ddd39edd26991b61a50ff875d3dcf5429f39a35f9327dff07d621b",
+        "compiled/kernels/aiv/silu.cpp": "494be2fe0a656eb9c60b2164dd151779a9445d536267ba817210a427f509981e",
+        "compiled/kernels/aiv/token_embed_group.cpp": "fffe68daff8618264f915274614ad06b10b522dd11c250a29603a41936d37a73",
+        "compiled/kernels/aiv/token_embed_single.cpp": "3647f86a4c7dd3111f938f70b77174de9e2a36180f9755bae4e4890211347efd",
+        "compiled/kernels/aiv/x_gamma.cpp": "4f5a4215ace0910ead49335a486eb273040fd8138c383b1054f896152f919dd3",
+        "compiled/kernels/aiv/x_gamma_0.cpp": "daf02b644d5827743028b925a6e0f0bd594a85969fee6ba52d01952fac73a709"
+      },
+      "domain_owner_counts": {
+        "task_control_owner_observed": 47,
+        "verified_pypto_leaf": 32
+      },
+      "model_source_sha256": "036e6df37a78eb3eb59eb5387f28546eb2d2d6f5853009166779266f0a708f9f"
+    }
+  }
+}

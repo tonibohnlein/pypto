@@ -43,3 +43,4 @@ the page covering what you are changing.
 - [Autosync architecture contracts](33-sync-architecture-contracts.md) — shared logical stage, qualified descriptors, assigned plans and scalar-binding ownership.
 
 - [Autosync branch layout](34-autosync-branch-layout.md)
+- [Local AutoSync upstream integration plan for 95a44cf35](61-local-autosync-upstream-contracts-plan.md)
