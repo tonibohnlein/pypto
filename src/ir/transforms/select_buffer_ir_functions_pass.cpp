@@ -293,7 +293,9 @@ class BufferKernelSupport : public IRVisitor {
           const auto cols = As<ConstInt>(tensor->shape_[1]);
           const auto row_stride = view.stride.size() == 2 ? As<ConstInt>(view.stride[0]) : nullptr;
           const bool single_row = rows && rows->value_ == 1;
-          admission.Require(view.stride.empty() ||
+          const bool pitched_vec = core_ == FunctionType::AIV && backend::HasA2A3LocalSyncRecipes(target_) &&
+                                   backend::IsA2A3PitchedNdGmTensor(tensor);
+          admission.Require(pitched_vec || view.stride.empty() ||
                                 (view.stride.size() == 2 && ConstantEquals(view.stride[1], 1) &&
                                  (structural_equal(view.stride[0], tensor->shape_[1]) ||
                                   (single_row && cols && row_stride && row_stride->value_ >= cols->value_))),
@@ -1181,6 +1183,11 @@ class BufferKernelSupport : public IRVisitor {
       return;
     }
     const auto space = tile->GetMemorySpace();
+    if (core_ == FunctionType::AIV && backend::HasA2A3LocalSyncRecipes(target_) &&
+        backend::IsA2A3PitchedNdGmTensor(tensor)) {
+      admission.Require(backend::IsAlignedDenseVecBufferGeometry(backend::PhysicalLogicalVecDescriptor(tile)),
+                        BufferAdmissionProperty::TransferTypes);
+    }
     // DN-to-DN preserves packed singleton columns. A column into a wider
     // ND tensor still needs a separate layout/footprint construction.
     const auto tensor_columns = As<ConstInt>(tensor->shape_.back());

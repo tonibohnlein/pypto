@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/placed_native_workspace.h"
@@ -92,7 +93,38 @@ std::optional<GmTransferFootprint> BlockedGmFootprint(const BlockedStoreDescript
   const auto offset = store.gm.within_block_start_bytes;
   const auto width = store.gm.run_width_bytes;
   const GmTransferFootprint::Axis bytes{offset, offset + width, width, 0, offset};
-  return GmTransferFootprint{descriptor, blocks, bytes, std::nullopt};
+  return GmTransferFootprint{descriptor, blocks, bytes, std::nullopt, nullptr, std::nullopt};
+}
+
+std::optional<int64_t> GmViewOrigin(const CallPtr& call, const SyncResolvedView& parent,
+                                    const TensorTypePtr& result, const Stmt* cut,
+                                    const SyncControlRangeProver& prover) {
+  const auto input = As<TensorType>(call->args_[0]->GetType());
+  const auto result_pitch = backend::ConstantNdGmRowPitch(result);
+  if (!parent.gm_byte_root || !input || result->dtype_ != input->dtype_ ||
+      !backend::IsDenseBufferTransferDtype(input->dtype_) || !result_pitch)
+    return std::nullopt;
+  const auto pitch = backend::ConstantNdGmRowPitch(input);
+  if (!pitch) return std::nullopt;
+  if (!IsWindowTensorView(call)) return parent.gm_byte_origin;
+  if (*result_pitch != *pitch) return std::nullopt;
+  const auto offsets = As<MakeTuple>(call->args_[2]);
+  if (!offsets || offsets->elements_.size() != 2) return std::nullopt;
+  std::array<int64_t, 2> starts{};
+  for (size_t axis = 0; axis < starts.size(); ++axis) {
+    const auto offset = prover.LookupAtCut(cut, offsets->elements_[axis]);
+    const auto capacity = As<ConstInt>(input->shape_[axis]);
+    const auto extent = As<ConstInt>(result->shape_[axis]);
+    if (!offset || !offset->is_const() || !capacity || !extent || extent->value_ <= 0 || offset->lo < 0 ||
+        __int128(offset->lo) + extent->value_ > capacity->value_)
+      return std::nullopt;
+    starts[axis] = offset->lo;
+  }
+  const auto element_offset = __int128(starts[0]) * *pitch + starts[1];
+  const auto bytes = input->dtype_.GetByte();
+  const auto limit = (std::numeric_limits<int64_t>::max() - parent.gm_byte_origin) / bytes;
+  if (element_offset > limit) return std::nullopt;
+  return parent.gm_byte_origin + static_cast<int64_t>(element_offset) * bytes;
 }
 
 std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, size_t arg_idx,
@@ -116,9 +148,12 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
   const bool dense_vec = backend::IsAlignedDenseVecBufferGeometry(buffer) &&
                          (buffer->shape_ == buffer->valid_shape_ ||
                           (runtime_valid && runtime_valid->ProvesExactVecTransferShape(call)));
-  if (!backend::HasPackedNdGmLayout(tensor) || tensor->shape_.size() != 2 || !buffer ||
-      buffer->dtype_ != tensor->dtype_ || !backend::IsDenseBufferTransferDtype(tensor->dtype_) ||
-      (!dense_vec && !acc_store) || !extents || extents->elements_.size() != 2) return std::nullopt;
+  const auto pitch = backend::ConstantNdGmRowPitch(tensor);
+  const bool packed = backend::HasPackedNdGmLayout(tensor);
+  if (!pitch || (!dense_vec && !packed) || !buffer || buffer->dtype_ != tensor->dtype_ ||
+      !backend::IsDenseBufferTransferDtype(tensor->dtype_) || (!dense_vec && !acc_store) || !extents ||
+      extents->elements_.size() != 2)
+    return std::nullopt;
   const auto offsets = FootprintRangeOperands(call);
   std::array<GmTransferFootprint::Axis, 2> axes{};
   std::optional<MonotoneRowStripe> stripe;
@@ -140,12 +175,12 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
                   lo == hi ? 0 : range->congruence_step,
                   lo == hi ? lo : range->congruence_base};
   }
-  const auto width = As<ConstInt>(tensor->shape_[1])->value_;
-  const auto element_bytes = tensor->dtype_.GetByte();
+  const auto width = *pitch;
+  const int64_t element_bytes = tensor->dtype_.GetByte();
   const auto block_elements = 32 / element_bytes;
   auto& columns = axes[1];
-  // Full aligned rows use the dense Vec transfer burst. Preserve the packed
-  // tensor's real row pitch, including the gaps between successive rows.
+  // Full aligned rows use the dense Vec transfer burst. Keep the physical
+  // pitch when it leaves gaps between native bursts.
   const __int128 end = __int128(axes[0].end - 1) * width + columns.end;
   if (width % block_elements || end > std::numeric_limits<int64_t>::max() / element_bytes)
     return std::nullopt;
@@ -154,7 +189,30 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
     columns.step = block_elements;
     columns.residue = 0;
   }
-  return GmTransferFootprint{view->gm_descriptor, axes[0], columns, stripe};
+  if (view->gm_byte_origin % 32 != 0) return std::nullopt;
+  constexpr int64_t kMaxBurstCount = 4095;
+  constexpr int64_t kMaxBlockField = std::numeric_limits<uint16_t>::max();
+  if (!packed && (axes[0].width > kMaxBurstCount || columns.width % block_elements != 0 ||
+                  columns.width / block_elements > kMaxBlockField ||
+                  (width - columns.width) / block_elements > kMaxBlockField))
+    return std::nullopt;
+
+  GmTransferFootprint footprint{view->gm_descriptor, axes[0], columns, stripe, nullptr, std::nullopt};
+  // The final element index above bounds this start before byte scaling.
+  const auto first_element = static_cast<int64_t>(__int128(axes[0].begin) * width + columns.begin);
+  const __int128 origin = __int128(view->gm_byte_origin) + __int128(first_element) * element_bytes;
+  if (view->gm_byte_root && width <= std::numeric_limits<int64_t>::max() / element_bytes &&
+      origin <= std::numeric_limits<int64_t>::max()) {
+    const auto rows = axes[0].end - axes[0].begin;
+    const auto span = (columns.end - columns.begin) * element_bytes;
+    StridedByteFootprint bytes{static_cast<int64_t>(origin), width * element_bytes, rows, span, false};
+    if (bytes.ByteHull()) {
+      footprint.byte_root = view->gm_byte_root;
+      footprint.byte_rows = bytes;
+    }
+  }
+  if ((!packed || view->gm_descriptor != view->gm_byte_root) && !footprint.byte_rows) return std::nullopt;
+  return footprint;
 }
 
 bool FitsAffineByteInterval(__int128 origin, __int128 extent) {
@@ -285,6 +343,9 @@ bool StridedByteFootprint::MayOverlap(const StridedByteFootprint& a, const Strid
 }
 
 bool GmTransferFootprint::MayOverlap(const GmTransferFootprint& other) const {
+  if (byte_root && byte_root == other.byte_root && byte_rows && other.byte_rows &&
+      !StridedByteFootprint::MayOverlap(*byte_rows, *other.byte_rows))
+    return false;
   if (descriptor != other.descriptor) return true;
   const auto intersects = [](const Axis& a, const Axis& b) {
     if (a.end <= b.begin || b.end <= a.begin) return false;
@@ -670,6 +731,7 @@ void SyncFootprintResolver::WalkFunction(const FunctionPtr& owner) {
       view.kind = SyncViewKind::ExternalTensor;
       view.space = MemorySpace::DDR;
       view.gm_descriptor = param;
+      view.gm_byte_root = param;
       views_.emplace(param.get(), std::move(view));
     }
   }
@@ -707,7 +769,10 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
       if (copy.vec_lattice) copy.vec_lattice->exact = copy.static_full_valid;
       if (copy.matrix_box) copy.matrix_box->exact = copy.static_full_valid;
     }
-    if (copy.gm_descriptor && var->GetType() != value->GetType()) copy.gm_descriptor.reset();
+    if (copy.gm_descriptor && var->GetType() != value->GetType()) {
+      copy.gm_descriptor.reset();
+      copy.gm_byte_root.reset();
+    }
     views_.emplace(var.get(), std::move(copy));
     return;
   }
@@ -716,7 +781,21 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
   if (!call) return;
 
   // Handle GM tensor alias non-payload descriptors (e.g. tensor.view / tensor.alias).
-  if (As<TensorType>(var->GetType())) {
+  if (const auto tensor = As<TensorType>(var->GetType())) {
+    if (IsOp(call, "tensor.view") && !call->args_.empty()) {
+      const auto* parent = ViewOf(call->args_[0]);
+      if (parent) {
+        const auto origin = GmViewOrigin(call, *parent, tensor, assign.get(), *prover_);
+        if (origin) {
+          SyncResolvedView view;
+          view.kind = SyncViewKind::ExternalTensor;
+          view.gm_descriptor = var;
+          view.gm_byte_root = parent->gm_byte_root;
+          view.gm_byte_origin = *origin;
+          views_.emplace(var.get(), std::move(view));
+        }
+      }
+    }
     if (selected_ || !target_.empty()) {
       if (const auto descriptor = selected_ ? backend::QualifyBufferSyncNonPayload(call, *selected_)
                                             : backend::QualifyBufferSyncNonPayload(call, target_)) {

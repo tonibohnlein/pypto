@@ -486,8 +486,9 @@ def test_gm_pitch_is_not_silently_treated_as_packed():
             return parameter if op.name_hint == "a" else op
 
     original = Pitched().visit_function(original)
-    with pytest.raises(ValueError, match="packed ND tensor arguments"):
-        testing.analyze_placed_sync(original, True)
+    pitched = testing.analyze_placed_sync(original, True).describe()
+    packed = testing.analyze_placed_sync(vec_fixture(), True).describe()
+    assert pitched["qualified_intervals"] == packed["qualified_intervals"] - 1
     emitted = apply_hybrid([original])[original.name]
     assert emitted.attrs[PYPTO_AUTOSYNC_ATTR]
     ir.assert_structural_equal(emitted.params[0].type, parameter.type)

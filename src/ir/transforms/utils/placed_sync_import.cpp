@@ -66,11 +66,11 @@ int64_t Checked(__int128 value) {
 // No enclosure or partial boxed layout is flattened into an exact interval.
 std::optional<std::pair<int64_t, int64_t>> PhysicalInterval(const SyncStorage& storage,
                                                             const SyncAccess& access) {
-  if (storage.conflict_only || storage.gm_coordinates == SyncStorage::GmCoordinates::WriterDomain ||
-      access.external || !access.exact_footprint || access.row_step || access.column_step ||
-      access.after_first || !storage.row_parameters.empty() || !storage.column_parameters.empty() ||
-      storage.row_block || storage.column_block || storage.row_extent_parameter ||
-      storage.invocation_translation)
+  if (storage.pitched_nd || storage.conflict_only ||
+      storage.gm_coordinates == SyncStorage::GmCoordinates::WriterDomain || access.external ||
+      !access.exact_footprint || access.row_step || access.column_step || access.after_first ||
+      !storage.row_parameters.empty() || !storage.column_parameters.empty() || storage.row_block ||
+      storage.column_block || storage.row_extent_parameter || storage.invocation_translation)
     return std::nullopt;
   const auto row_end = __int128(access.row) + access.rows;
   const auto column_end = __int128(access.column) + access.columns;
@@ -2204,6 +2204,12 @@ class Importer {
             if (disjoint_readonly && gm_write) {
               external_cuts.try_emplace(call.get(), cut);
             }
+            if (storage.pitched_nd) {
+              const auto effect =
+                  resolver->ResolveOperand(cut, call, gm_arg, gm_mode, MemorySpace::DDR, false, false);
+              CHECK(effect.gm_transfer && effect.gm_transfer->byte_rows)
+                  << "Pitched compact DMA requires a qualified aligned A2/A3 Vec transfer at this cut";
+            }
             const auto rows = Constant(shape->elements_[0]), columns = Constant(shape->elements_[1]);
             CHECK(rows > 0 && columns > 0 &&
                   __int128(coordinates.Upper(row_root)) + rows <=
@@ -4017,8 +4023,12 @@ static CompactSyncInput ImportQualifiedSync(
     }
     if (!recover_accesses) continue;  // GM geometry is not token-order evidence.
     auto t = As<TensorType>(param->GetType());
-    CHECK(t && t->shape_.size() == 2 && t->dtype_.GetBit() % 8 == 0 && backend::HasPackedNdGmLayout(t))
-        << "Synchronization prototype requires packed ND tensor arguments";
+    const bool packed = backend::HasPackedNdGmLayout(t);
+    const auto pitch = packed ? std::nullopt : backend::ConstantNdGmRowPitch(t);
+    CHECK(t && t->shape_.size() == 2 && t->dtype_.GetBit() % 8 == 0 &&
+          (packed || (pitch && As<ConstInt>(t->shape_[0]) &&
+                      backend::HasA2A3LocalSyncRecipes(importer.resolver->SelectedBackend()))))
+        << "Synchronization prototype requires packed ND tensor arguments or an aligned constant A2/A3 pitch";
     std::optional<size_t> row_parameter;
     bool caller_rows = false;
     int64_t rows;
@@ -4049,8 +4059,10 @@ static CompactSyncInput ImportQualifiedSync(
     }
     auto cols = Constant(t->shape_[1]);
     importer.objects[param.get()] = importer.result.storage.size();
+    const auto elements = Checked(pitch ? (__int128(rows) - 1) * *pitch + cols : __int128(rows) * cols);
     importer.result.storage.push_back({param->name_hint_, MemorySpace::DDR, 0, rows, cols,
-                                       Checked(__int128(rows) * cols * t->dtype_.GetByte()), nullptr});
+                                       Checked(__int128(elements) * t->dtype_.GetByte()), nullptr});
+    importer.result.storage.back().pitched_nd = pitch.has_value();
     importer.result.storage.back().row_extent_parameter = row_parameter;
     if (caller_rows) {
       importer.caller_row_extents.insert(importer.result.storage.size() - 1);

@@ -150,7 +150,8 @@ std::string BufferTypeString(const ir::BufferTypePtr& type, const ir::Span& span
                                  valid_rows, valid_cols, valid_rows == -1, valid_cols == -1);
 }
 
-void CheckBufferTensorParameter(const ir::TensorTypePtr& tensor, const ir::Span& span) {
+void CheckBufferTensorParameter(const ir::TensorTypePtr& tensor, const ir::Span& span,
+                                bool allow_pitched_vec) {
   if (backend::IsBufferScalarGMSource(tensor) || ir::cross_core_pipe::IsFFTSWorkspace(tensor)) {
     return;
   }
@@ -174,6 +175,7 @@ void CheckBufferTensorParameter(const ir::TensorTypePtr& tensor, const ir::Span&
       << "Direct Buffer IR GM parameters currently require rank-1/rank-2 FP16/BF16/FP32/INT32/INT8 tensors";
   CHECK_SPAN(backend::IsBufferTensorShape(tensor->shape_), span)
       << "Direct Buffer IR GM parameters require positive static or INDEX tensor extents";
+  if (allow_pitched_vec && backend::IsA2A3PitchedNdGmTensor(tensor)) return;
   if (tensor->tensor_view_) {
     const auto& view = *tensor->tensor_view_;
     CHECK_SPAN(view.layout == ir::TensorLayout::ND && view.pad == ir::PadValue::null, span)
@@ -315,7 +317,9 @@ class BufferEmissionPreflight : public ir::IRVisitor {
         function_, function_->GetAttr<std::vector<int>>(ir::kAttrBufferPositiveStepParameters, {}));
     for (size_t i = 0; i < function_->params_.size(); ++i) {
       if (auto tensor = As<ir::TensorType>(function_->params_[i]->GetType())) {
-        CheckBufferTensorParameter(tensor, function_->params_[i]->span_);
+        CheckBufferTensorParameter(
+            tensor, function_->params_[i]->span_,
+            function_->func_type_ == ir::FunctionType::AIV && backend::HasA2A3LocalSyncRecipes(backend_));
         tensor_parameters_.emplace(function_->params_[i].get(), function_->param_directions_[i]);
       }
     }
@@ -762,6 +766,11 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       const bool load = ir::IsOp(call, "buffer.load");
       const auto buffer = As<ir::BufferType>(call->args_[load ? 3 : 0]->GetType());
       const auto tensor_type = As<ir::TensorType>(call->args_[load ? 0 : 3]->GetType());
+      if (function_->func_type_ == ir::FunctionType::AIV && backend::HasA2A3LocalSyncRecipes(backend_) &&
+          backend::IsA2A3PitchedNdGmTensor(tensor_type)) {
+        CHECK_SPAN(backend::IsAlignedDenseVecBufferGeometry(buffer), call->span_)
+            << "Pitched ND Buffer DMA requires a dense aligned Vec buffer";
+      }
       const auto tensor_columns = tensor_type ? As<ir::ConstInt>(tensor_type->shape_.back()) : nullptr;
       // A point-shaped partition may also satisfy an ordinary vector or
       // rectangle DMA contract on a target without scalar GM staging.

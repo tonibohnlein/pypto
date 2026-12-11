@@ -66,6 +66,8 @@ struct GmAxis {
 };
 struct GmWindow {
   const Expr* descriptor = nullptr;
+  const Expr* byte_root = nullptr;
+  std::optional<GmTransferFootprint> transfer;
   bool isolated = false;
   GmAxis row, column;
   ExprPtr row_coordinate;
@@ -130,7 +132,9 @@ bool PossibleGmConflict(const GmWindow& a, const ExactFiniteVecOccurrence& ao, c
   if (!a.descriptor || !b.descriptor) {
     return true;
   }
+  if (a.transfer && b.transfer && !a.transfer->MayOverlap(*b.transfer)) return false;
   if (a.descriptor != b.descriptor) {
+    if (a.byte_root && a.byte_root == b.byte_root) return true;
     return !a.isolated && !b.isolated;
   }
   if (a.independent_visits && b.independent_visits && ao.loop == bo.loop && ao.visit != bo.visit) {
@@ -244,11 +248,18 @@ class Footprints {
       return result;
     }
     result.descriptor = view->gm_descriptor.get();
-    result.isolated = isolated_.count(result.descriptor);
+    result.byte_root = view->gm_byte_root.get();
+    // The existing isolation proof covers the formal; it cannot separate two
+    // handles derived from that formal.
+    result.isolated = isolated_.count(result.byte_root);
+    const auto access = IsOp(call, "buffer.load") ? BufferAccess::Read : BufferAccess::Write;
+    result.transfer =
+        resolver_.ResolveOperand(cut, call, index, access, MemorySpace::DDR, false, false).gm_transfer;
     const auto type = As<TensorType>(view->gm_descriptor->GetType());
     const auto shape = As<MakeTuple>(call->args_[2]);
-    if (!backend::HasPackedNdGmLayout(type) || type->shape_.size() != 2 ||
-        !backend::IsDenseBufferTransferDtype(type->dtype_) || !shape || shape->elements_.size() != 2) {
+    if (view->gm_descriptor != view->gm_byte_root || !backend::HasPackedNdGmLayout(type) ||
+        type->shape_.size() != 2 || !backend::IsDenseBufferTransferDtype(type->dtype_) || !shape ||
+        shape->elements_.size() != 2) {
       return result;
     }
     const auto columns = As<ConstInt>(shape->elements_[1]);

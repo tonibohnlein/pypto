@@ -733,7 +733,7 @@ def launch_block_column_worker(worker, cores):
 
 
 @pytest.mark.parametrize("load_column", [0, 8])
-def test_finite_vec_packed_gm_store_to_guarded_load(load_column):
+def test_finite_vec_gm_store_to_guarded_load(load_column):
     # The store writes [0, 32). The conditional load uses a separate UB tile,
     # so only the GM proof can distinguish overlap from adjacent columns.
     def analyze(view):
@@ -747,13 +747,14 @@ def test_finite_vec_packed_gm_store_to_guarded_load(load_column):
     implicit = analyze(None)
     packed = analyze(ir.TensorView([16, 1], ir.TensorLayout.ND))
     pitched = analyze(ir.TensorView([32, 1], ir.TensorLayout.ND))
-    refused = [pitched]
+    unaligned = analyze(ir.TensorView([31, 1], ir.TensorLayout.ND))
+    refused = [unaligned]
     if load_column == 8:
-        for attempt in (implicit, packed):
+        for attempt in (implicit, packed, pitched):
             assert attempt["stage"] == "ready", attempt["reason"]
         assert implicit["mathematics"]["cases"] == packed["mathematics"]["cases"]
     else:
-        refused.extend([implicit, packed])
+        refused.extend([implicit, packed, pitched])
     for attempt in refused:
         assert attempt["stage"] == "analysis"
         assert "outside the mandatory/native closure" in attempt["reason"]

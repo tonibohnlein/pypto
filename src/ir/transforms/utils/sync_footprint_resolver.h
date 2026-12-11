@@ -78,7 +78,7 @@ enum class SyncViewKind : uint8_t {
   ExternalTensor,  // Qualified DDR formal Tensor or plain alias
 };
 
-// Periodic 2D strided byte footprint in Vec:
+// Periodic two-dimensional byte footprint in a shared physical basis:
 // union_{r=0}^{rows-1} [base + r*pitch, base + r*pitch + width).
 struct StridedByteFootprint {
   int64_t base = 0;
@@ -101,9 +101,8 @@ struct StridedByteFootprint {
   static bool MayOverlap(const StridedByteFootprint& a, const StridedByteFootprint& b);
 };
 
-// A packed rank-two GM transfer, expressed in one unchanged tensor descriptor's
-// coordinates. Different GM descriptors may alias even when their relative
-// rectangles are disjoint.
+// GM transfer coordinates are local to a descriptor. A separately proven
+// byte basis allows comparison between different views of one backing root.
 struct GmTransferFootprint {
   struct Axis {
     int64_t begin;
@@ -118,7 +117,11 @@ struct GmTransferFootprint {
   Axis rows;
   Axis columns;
   std::optional<MonotoneRowStripe> row_stripe;
-  auto Fields() const { return std::tuple{descriptor, rows.Fields(), columns.Fields(), row_stripe}; }
+  ExprPtr byte_root;
+  std::optional<StridedByteFootprint> byte_rows;
+  auto Fields() const {
+    return std::tuple{descriptor, rows.Fields(), columns.Fields(), row_stripe, byte_root, byte_rows};
+  }
   bool operator==(const GmTransferFootprint& other) const { return Fields() == other.Fields(); }
   bool operator<(const GmTransferFootprint& other) const { return Fields() < other.Fields(); }
   bool MayOverlap(const GmTransferFootprint& other) const;
@@ -213,6 +216,8 @@ struct SyncResolvedView {
   IterationFiber fiber;
   // Original GM formal after only descriptor-preserving SSA aliases.
   ExprPtr gm_descriptor;
+  ExprPtr gm_byte_root;
+  int64_t gm_byte_origin = 0;
 };
 
 // Widen a Vec read window for a native instruction whose per-row vector repeat

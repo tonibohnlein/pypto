@@ -47,6 +47,41 @@ bool HasPackedNdGmLayout(const ir::TensorTypePtr& tensor) {
              view.stride, ir::tensor_view_semantics::BuildRowMajorStrides(tensor->shape_));
 }
 
+std::optional<int64_t> ConstantNdGmRowPitch(const ir::TensorTypePtr& tensor) {
+  using namespace ir;
+  if (!tensor || tensor->shape_.size() != 2) return std::nullopt;
+  const auto columns = As<ConstInt>(tensor->shape_[1]);
+  if (!columns || columns->value_ <= 0) return std::nullopt;
+  if (HasPackedNdGmLayout(tensor)) return columns->value_;
+  const auto& view = *tensor->tensor_view_;
+  if (view.layout != TensorLayout::ND || view.pad != PadValue::null || view.c0 || view.stride.size() != 2)
+    return std::nullopt;
+  if (!view.valid_shape.empty()) {
+    if (view.valid_shape.size() != 2) return std::nullopt;
+    for (size_t axis = 0; axis < 2; ++axis) {
+      const auto extent = As<ConstInt>(view.valid_shape[axis]);
+      const auto capacity = As<ConstInt>(tensor->shape_[axis]);
+      if (!extent || !capacity || extent->value_ != capacity->value_) return std::nullopt;
+    }
+  }
+  const auto row = As<ConstInt>(view.stride[0]), column = As<ConstInt>(view.stride[1]);
+  if (!row || !column || row->value_ < columns->value_ || column->value_ != 1) return std::nullopt;
+  return row->value_;
+}
+
+bool IsA2A3PitchedNdGmTensor(const ir::TensorTypePtr& tensor) {
+  const auto pitch = ConstantNdGmRowPitch(tensor);
+  if (!pitch || !IsDenseBufferTransferDtype(tensor->dtype_)) return false;
+  const auto rows = ir::As<ir::ConstInt>(tensor->shape_[0]);
+  const auto columns = ir::As<ir::ConstInt>(tensor->shape_[1])->value_;
+  if (!rows || rows->value_ <= 1 || *pitch <= columns) return false;
+  constexpr int64_t kBlockBytes = 32;
+  constexpr int64_t kMaxPitchBlocks = int64_t{std::numeric_limits<uint16_t>::max()} + 1;
+  const int64_t elements_per_block = kBlockBytes / tensor->dtype_.GetByte();
+  return *pitch % elements_per_block == 0 && *pitch / elements_per_block <= kMaxPitchBlocks &&
+         rows->value_ <= std::numeric_limits<int64_t>::max() / (*pitch * tensor->dtype_.GetByte());
+}
+
 std::optional<uint64_t> DenseBufferBytes(const ir::BufferTypePtr& type) {
   if (!type || type->blayout_ != ir::TileLayout::row_major || type->slayout_ != ir::TileLayout::none_box ||
       type->fractal_ != 512 || type->pad_ != ir::PadValue::null || type->compact_ != ir::CompactMode::null) {

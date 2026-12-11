@@ -25,6 +25,13 @@ namespace pypto::backend {
 /// Storage identity, separation and native DMA legality are checked by callers.
 bool HasPackedNdGmLayout(const ir::TensorTypePtr& tensor);
 
+/// Positive static rank-two ND row pitch in elements. Full valid extent and
+/// unit inner stride are required. This establishes addressing only.
+std::optional<int64_t> ConstantNdGmRowPitch(const ir::TensorTypePtr& tensor);
+
+/// Multi-row, full-valid A2/A3 pitched ND Vec DMA descriptor.
+bool IsA2A3PitchedNdGmTensor(const ir::TensorTypePtr& tensor);
+
 /// Dense physical window size. Unsupported layouts and overflow are unproven.
 std::optional<uint64_t> DenseBufferBytes(const ir::BufferTypePtr& type);
 

@@ -9,11 +9,16 @@
 
 """Compare unconditional exact demands with independent concrete address assignments."""
 
+import re
 from itertools import combinations, product
 
 import pytest
-from pypto import ir, passes, testing
+from pypto import codegen, ir, passes, testing
+from pypto import language as pl
+from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.op.distributed import tensor_ops
+from pypto.ir.pass_manager import PassManager
 
 from .sync_closed_command_oracle import ClosedCommands, assert_payload_hazards
 from .test_compact_sync_analysis import placed_tile
@@ -22,10 +27,10 @@ from .test_finite_sync_analysis import closure
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def transfer_sequence(trips, *, store_y=True, gm_view=None, readback_row=None):
+def transfer_sequence(trips, *, store_y=True, gm_view=None, readback_row=None, gm_width=8):
     span = ir.Span.unknown()
     fp32 = ir.DataType.FP32
-    gm_type = ir.TensorType([4, 8], fp32, tensor_view=gm_view)
+    gm_type = ir.TensorType([4, gm_width], fp32, tensor_view=gm_view)
     gm = [ir.Var(name, gm_type, span) for name in ("x", "y", "z")]
     tile = ir.BufferType([1, 8], fp32, ir.MemorySpace.Vec)
     buffers, allocations = zip(
@@ -198,6 +203,221 @@ def test_packed_dma_executes_same_script(readback_row, force_prefix):
         assert script
         snapshots.append((script, order))
     assert snapshots[0] == snapshots[1]
+
+
+class PitchedCommands(ClosedCommands):
+    def __init__(self, function, env, pitch, *, tensor_bases=None):
+        super().__init__(function, env, range(8), tensor_bases=tensor_bases)
+        self.pitch = pitch
+
+    def bytes(self, operand, rect=None):
+        space, base, height, width, item_bytes = self.storage[operand]
+        if space != "gm":
+            return super().bytes(operand, rect)
+        row, col, rows, cols = rect or (0, 0, height, width)
+        return frozenset(
+            (space, base + (r * self.pitch + c) * item_bytes + byte)
+            for r in range(row, row + rows)
+            for c in range(col, col + cols)
+            for byte in range(item_bytes)
+        )
+
+
+@pytest.mark.parametrize("pitch", [24, 32], ids=["96-byte", "128-byte"])
+@pytest.mark.parametrize("readback_row", [1, 2], ids=["overlap", "gap"])
+@pytest.mark.parametrize("clamped", [False, True])
+def test_pitched_dma_conservative_replay(pitch, readback_row, clamped):
+    view = ir.TensorView([pitch, 1], ir.TensorLayout.ND, valid_shape=[4, 8] if clamped else [4, 16])
+    leaf = transfer_sequence(1, gm_view=view, readback_row=readback_row, gm_width=16)
+    program = ir.Program([leaf], "Pitched", leaf.span)
+
+    original = PitchedCommands(leaf, {}, pitch)
+    original.run()
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_disjoint_gm=True):
+        logical = testing.insert_conservative_prefixes(leaf)
+        realized = testing.lower_sync_schedule(logical, eligible_ids=list(range(8)))["function"]
+        assert realized.attrs["autosync_analysis_policy"] == "conservative_prefix"
+        report = testing.audit_ordinary_sync(program, leaf.name, bind_physical=True)
+        assert report["attempts"][0]["candidate"] == "exact geometry"
+        assert report["attempts"][0]["stage"] == ("analysis" if clamped else "ready")
+    executed = PitchedCommands(realized, {}, pitch)
+    order = executed.run()
+    assert executed.payloads == original.payloads
+    assert_payload_hazards(original.payloads, order)
+    edge = (("payload", 3, "C"), ("payload", 4, "I"))
+    assert (edge in order) == (readback_row == 1 or clamped)
+    assert len(executed.publications) == (2 if readback_row == 1 or clamped else 1)
+    if not clamped:
+        with passes.PassContext(
+            [], enable_pypto_autosync=True, autosync_disjoint_gm=True, autosync_policy="exact"
+        ):
+            exact = passes.realize_sync()(program)[leaf.name]
+        assert exact.attrs["pypto_autosync"]
+        replay = PitchedCommands(exact, {}, pitch)
+        exact_order = replay.run()
+        assert replay.payloads == original.payloads
+        assert_payload_hazards(original.payloads, exact_order)
+        assert (edge in exact_order) == (readback_row == 1)
+
+
+def test_pitched_dma_preserves_possible_alias_at_a_distinct_handle():
+    pitch = 24
+    view = ir.TensorView([pitch, 1], ir.TensorLayout.ND)
+    leaf = transfer_sequence(1, gm_view=view, gm_width=16)
+    bases = {0: 0, 1: 4096, 2: 4 * pitch}
+    with passes.PassContext([], enable_pypto_autosync=True):
+        logical = testing.insert_conservative_prefixes(leaf)
+        realized = testing.lower_sync_schedule(logical, eligible_ids=list(range(8)))["function"]
+    original = PitchedCommands(leaf, {}, pitch, tensor_bases=bases)
+    original.run()
+    executed = PitchedCommands(realized, {}, pitch, tensor_bases=bases)
+    order = executed.run()
+    assert executed.payloads == original.payloads
+    one_burst = original.payloads[3][3] & original.payloads[4][2]
+    assert one_burst == {("gm", byte) for byte in range(192, 224)}
+    assert_payload_hazards(original.payloads, order)
+    assert (("payload", 3, "C"), ("payload", 4, "I")) in order
+
+
+@pytest.mark.parametrize("readback_row", [1, 2], ids=["overlap", "gap"])
+def test_pitched_dma_retained_child_before_sibling_and_next_overwrite(readback_row):
+    pitch = 16
+    view = ir.TensorView([pitch, 1], ir.TensorLayout.ND)
+    leaf = transfer_sequence(1, gm_view=view, readback_row=readback_row)
+    span = leaf.span
+    index = ir.DataType.INDEX
+
+    def ci(value):
+        return ir.ConstInt(value, index, span)
+
+    def frame(var, stop, body):
+        return ir.ForStmt(var, ci(0), stop, ci(1), [], ir.ControlFlowBody(body, [], span), [], span)
+
+    a, b, c, child_load, parent_load, _, child_store, readback, old_store, terminal = leaf.body.stmts
+    args = old_store.expr.args
+    store = ir.Call(
+        old_store.expr.op,
+        [args[0], ir.MakeTuple([ci(readback_row), ci(0)], span), args[2], leaf.params[2]],
+        ir.VoidType(),
+        span,
+    )
+    trips, visit, inner = (ir.Var(name, ir.ScalarType(index), span) for name in ("trips", "visit", "inner"))
+    child = frame(inner, ci(2), [child_load, child_store])
+    active = ir.Eq(ir.FloorMod(visit, ci(2), index, span), ci(0), ir.DataType.BOOL, span)
+    guard = ir.IfStmt(active, ir.ControlFlowBody([child], [], span), ir.ControlFlowBody(span), [], span)
+    outer = frame(
+        visit,
+        ir.FloorMod(trips, ci(2**30), index, span),
+        [parent_load, guard, readback, ir.EvalStmt(store, span)],
+    )
+    original = ir.Function(
+        leaf.name,
+        [
+            leaf.params[0],
+            (leaf.params[1], ir.ParamDirection.InOut),
+            (leaf.params[2], ir.ParamDirection.InOut),
+            trips,
+        ],
+        [],
+        ir.SeqStmts([a, b, c, outer, terminal], span),
+        span,
+        leaf.func_type,
+        ir_stage=leaf.ir_stage,
+    )
+    program = ir.Program([original], "PitchedChild", span)
+    with passes.PassContext(
+        [], enable_pypto_autosync=True, autosync_disjoint_gm=True, autosync_policy="conservative_prefix"
+    ):
+        evidence = testing.analyze_conservative_sync(original, automatic_children=True)
+        (retained,) = evidence["children"]
+        assert retained["scope"] == child
+        assert retained["entry_qualified"]
+        report = testing.audit_ordinary_sync(program, original.name, bind_physical=True)
+        assert report["attempts"][0]["stage"] == "analysis"
+        assert report["attempts"][-1]["candidate"] == "regional prefixes"
+        assert report["attempts"][-1]["stage"] == "ready"
+        realized = passes.realize_sync()(program)[original.name]
+    assert realized.attrs["pypto_autosync"]
+    assert realized.attrs["autosync_retained_child_count"] == 1
+
+    counts = []
+    for visits in (0, 1, 2, 3, 5):
+        expected = PitchedCommands(original, {3: visits}, pitch)
+        expected.run()
+        replay = PitchedCommands(realized, {3: visits}, pitch)
+        order = replay.run()
+        assert replay.payloads == expected.payloads
+        assert len(replay.payloads) == 3 * visits + 4 * ((visits + 1) // 2)
+        assert_payload_hazards(expected.payloads, order)
+        if visits:
+            assert ((("payload", 4, "C"), ("payload", 5, "I")) in order) == (readback_row == 1)
+            assert (("payload", 5, "C"), ("payload", 6, "I")) in order
+        if visits >= 2:
+            # At the skipped visit, the preceding write stays live.
+            assert (("payload", 6, "C"), ("payload", 8, "I")) in order
+            assert (("payload", 8, "C"), ("payload", 9, "I")) in order
+        assert replay.barriers == 1
+        counts.append(len(replay.publications))
+    assert counts == ([0, 8, 11, 19, 30] if readback_row == 1 else [0, 7, 9, 16, 25])
+
+
+PITCHED_OUTLINED_SOURCE = """
+@pl.program
+class Probe:
+    @pl.function(type=pl.FunctionType.AIV)
+    def worker(self, backing: pl.InOut[pl.Tensor[[4, 16], pl.FP32]]):
+        x = pl.tile.load(backing, [0, 0], [2, 8], [2, 8])
+        updated = pl.tile.store(x, [1, 0], backing)
+        y = pl.tile.load(updated, [2, 0], [2, 8], [2, 8])
+        final = pl.tile.store(y, [2, 0], updated)
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, window: pl.InOut[pl.Tensor[[4, 16], pl.FP32]]):
+        self.worker(window)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, parent: pl.InOut[pl.Tensor[[6, PITCH], pl.FP32]]):
+        window = pl.tensor.slice(parent, [4, 16], [1, 8])
+        self.forward(window)
+"""
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("pitch", [24, 32])
+def test_outlined_window_emits_propagated_pitched_buffer_dma(pitch, tmp_path):
+    original = pl.parse_program(PITCHED_OUTLINED_SOURCE.replace("PITCH", str(pitch)))
+    with passes.PassContext([], enable_pypto_autosync=True, enable_buffer_ir=True):
+        manager = PassManager.get_strategy(ir.OptimizationStrategy.Default)
+        program = manager.run_passes(original)
+    leaf = program["worker"]
+    assert leaf.ir_stage == ir.FunctionIRStage.Buffer
+    assert leaf.attrs["pypto_autosync"]
+    assert [item.value for item in leaf.params[0].type.tensor_view.stride] == [pitch, 1]
+    text = codegen.PTOCodegen().generate(ir.Program([leaf], "Kernel", leaf.span), emit_tile_addr=True)
+    stride = re.search(r"(%[A-Za-z0-9_]+) = arith.constant " + str(pitch) + r" : index", text)[1]
+    assert f"strides = [{stride}, " in text
+    assert text.count("pto.tload ") == text.count("pto.tstore ") == 2
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    source, output = tmp_path / "pitched.pto", tmp_path / "pitched.cpp"
+    source.write_text(text)
+    _run_ptoas(
+        str(source), str(output), ["--pto-level=level3", "--pto-arch=a2", "--enable-insert-sync=false"]
+    )
+    cpp = output.read_text()
+    assert cpp.count("TLOAD(") == cpp.count("TSTORE(") == 2
+    assert f"pto::Stride<{2 * pitch}, {2 * pitch}, {2 * pitch}, {pitch}, 1>" in cpp
+    assert "pto::Shape<1, 1, 1, 2, 8>" in cpp
+
+
+def test_shared_outlined_body_declines_different_physical_pitches():
+    source = PITCHED_OUTLINED_SOURCE.replace("PITCH", "24").replace(
+        "parent: pl.InOut[pl.Tensor[[6, 24], pl.FP32]]",
+        "parent: pl.InOut[pl.Tensor[[6, 24], pl.FP32]], other: pl.InOut[pl.Tensor[[6, 32], pl.FP32]]",
+    )
+    source += "        second = pl.tensor.slice(other, [4, 16], [1, 8])\n        self.forward(second)\n"
+    with pytest.raises(ValueError, match="consistent.*stride"):
+        passes.optimize_orch_tensors()(pl.parse_program(source))
 
 
 @pytest.mark.parametrize("disjoint", [False, True])

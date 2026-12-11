@@ -96,6 +96,7 @@ struct SyncStorage {
   // The synthetic cell participates only in cross-formal read/write conflicts.
   bool disjoint_alias_writes = false;
   bool conflict_only = false;
+  bool pitched_nd = false;  // Pitched GM rectangles have no contiguous interval export.
   bool HasPhysicalBoundary() const {
     return boundary_available && !conflict_only && gm_coordinates == GmCoordinates::Independent;
   }
