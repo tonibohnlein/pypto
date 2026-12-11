@@ -1047,6 +1047,7 @@ class OnePanel:
                     continue
                 assert forced.returncode != 0 and "unavailable" in forced.stderr
             program = step(program)
+    assert isinstance(program, ir.Program)
     endpoints = [
         f for f in program.functions.values() if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC)
     ]
@@ -1061,7 +1062,10 @@ class OnePanel:
     assert len(repacks) == int("direct" not in expected_routes)
     if source == "filled":
         (fill,) = [line for line in caller.splitlines() if "pto.tfillpad" in line]
-        assert re.search(r"outs\((%[\w.]+)", fill)[1] == re.search(r"tpush_to_aic\((%[\w.]+)", push)[1]
+        fill_output = re.search(r"outs\((%[\w.]+)", fill)
+        push_input = re.search(r"tpush_to_aic\((%[\w.]+)", push)
+        assert fill_output is not None and push_input is not None
+        assert fill_output.group(1) == push_input.group(1)
     pto, cpp = directory / "one_panel.pto", directory / "one_panel.cpp"
     pto.write_text(caller)
     ptoas = find_ptoas_binary()
@@ -1198,10 +1202,10 @@ def test_affine_flat_register_fifo(rows, cols, dtype, schedule, defect, padded, 
             super().__init__()
             self.calls = []
 
-        def visit_call(self, call):
-            if call.op.name == ir.get_op("reg.store").name:
-                self.calls.append(call)
-            super().visit_call(call)
+        def visit_call(self, op):
+            if op.op.name == ir.get_op("reg.store").name:
+                self.calls.append(op)
+            super().visit_call(op)
 
     def address(expr, index):
         if isinstance(expr, ir.ConstInt):
@@ -2115,6 +2119,7 @@ class SplitNative:
         pipeline = PassManager.get_strategy(OptimizationStrategy.AutoLayout).passes
         layout = next(i for i, step in enumerate(pipeline) if step.get_name() == "AutoLayout")
         for step in pipeline[:layout]:
+            assert isinstance(program, ir.Program)
             program = step(program)
     before, after = directory / "native_split.msgpack", directory / "native_split_selected.msgpack"
     ir.serialize_to_file(program, str(before))
@@ -2143,6 +2148,7 @@ class SplitNative:
         with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, _backend=a5):
             for step in pipeline[layout + 1 :]:
                 selected = step(selected)
+            assert isinstance(selected, ir.Program)
             bundle = codegen.PTOCodegen().generate_bundle(
                 selected, emit_tile_addr=True, emit_source_loc=False
             )

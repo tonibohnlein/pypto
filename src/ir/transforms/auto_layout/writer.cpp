@@ -55,6 +55,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
+#include "src/ir/transforms/auto_layout/operation_prices.h"
 
 namespace pypto {
 namespace ir {
@@ -2261,8 +2262,9 @@ class LayoutAssignmentWriter : public IRMutator {
     // ND TTRANS writes the element permutation to new storage. Swapping axes
     // with the flat transpose dual on one side restores the logical shape
     // while changing the backing order from ROW to COL, or vice versa.
+    const auto plan = detail::PlanFlatVecTranspose(src_layout, dst_layout);
     VarPtr row_source = source;
-    if (src_layout == LayoutSpec::ColMajorFlat()) {
+    if (plan.row_view_before) {
       row_source = bind(CreateOpCallWithAttrs(kOpTileTransposeView, {source}, {}, {}, span), "_row_view");
     }
     const auto row_type = As<TileType>(row_source->GetType());
@@ -2276,7 +2278,7 @@ class LayoutAssignmentWriter : public IRMutator {
                                    {row_source, MakeIndexConst(0, span), MakeIndexConst(1, span), scratch},
                                    {}, attrs, span),
              "_transposed", /*binds_destination=*/true);
-    if (dst_layout == LayoutSpec::ColMajorFlat()) {
+    if (plan.column_view_after) {
       auto view = CreateOpCallWithAttrs(kOpTileTransposeView, {transposed}, {}, {}, span);
       transposed = bind(view, "_column_view");
     }

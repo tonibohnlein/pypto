@@ -31,6 +31,7 @@
 #include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/operation_cost.h"
 #include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -43,18 +44,354 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
+#include "src/ir/transforms/auto_layout/operation_prices.h"
 #include "src/ir/transforms/utils/vec_fifo_source_facts.h"
 
 namespace ir = pypto::ir;
 namespace al = ir::auto_layout;
+namespace backend = pypto::backend;
 using pypto::DataType;
 
 namespace {
+
+backend::OperationPriceAttempt SyntheticOperationPrice(double cycles, std::optional<double> issue = {}) {
+  return {backend::OperationCostMiss::None,
+          backend::OperationCycleEstimate{cycles,
+                                          issue,
+                                          {backend::OperationCostSource::Override,
+                                           backend::OperationCostScope::Component, "test", "1", "test"}}};
+}
+
+void TestOperationCostRegistry() {
+  using Family = backend::OperationCostFamily;
+  using Miss = backend::OperationCostMiss;
+  using Recipe = backend::OperationCostRecipe;
+  using Registry = backend::OperationCostRegistry;
+  int exact_calls = 0;
+  int family_calls = 0;
+  const auto exact = [&](const backend::OperationCostQuery& query) -> backend::OperationPriceAttempt {
+    ++exact_calls;
+    if (query.opcode == "pto.tadd") return SyntheticOperationPrice(137);
+    return {Miss::ProfileMismatch, std::nullopt};
+  };
+  const auto family = [&](const backend::OperationCostQuery&) {
+    ++family_calls;
+    return SyntheticOperationPrice(150);
+  };
+  const auto free = [](const backend::OperationCostQuery&) { return SyntheticOperationPrice(0); };
+  const Registry registry({{"pto.tadd", exact}, {"pto.texp", exact}, {"pto.tcvt", free}},
+                          {{Family::Pointwise, family}, {Family::View, free}});
+  backend::OperationCostQuery query;
+  query.opcode = "pto.tadd";
+  assert(registry.TryPrice(query).estimate->cycles == 137);
+  query.opcode = "pto.texp";
+  assert(registry.TryPrice(query).estimate->cycles == 150);
+  assert(exact_calls == 2 && family_calls == 1);
+  query.family = Family::Cast;
+  query.opcode = "pto.tcvt";
+  assert(registry.TryPrice(query).miss == Miss::InvalidEstimate);
+  query.lowering_known = false;
+  assert(registry.TryPrice(query).miss == Miss::UnknownLowering);
+  query.lowering_known = true;
+  query.opcode = "tile.transpose_view";
+  query.family = Family::View;
+  query.recipe = Recipe::MetadataView;
+  assert(registry.TryPrice(query).estimate->cycles == 0.0);
+  try {
+    const Registry duplicate({{"pto.tadd", exact}, {"pto.tadd", exact}}, {});
+    assert(false && "duplicate opcode registration accepted");
+  } catch (const pypto::Error&) {
+  }
+}
+
+void TestPtoIsaOperationCostControls() {
+  using Family = backend::OperationCostFamily;
+  using Miss = backend::OperationCostMiss;
+  const auto* a5 = backend::GetBackendInstance(backend::BackendType::Ascend950);
+  const auto* a2a3 = backend::GetBackendInstance(backend::BackendType::Ascend910);
+  const auto& a5_costs = a5->RequireExtension<backend::OperationCostRegistry>();
+  const auto& a2a3_costs = a2a3->RequireExtension<backend::OperationCostRegistry>();
+  const auto dense = [](DataType dtype, int64_t rows, int64_t cols) {
+    backend::OperationCostOperand operand;
+    operand.dtype = dtype;
+    operand.space = ir::MemorySpace::Vec;
+    operand.physical_extents = std::vector<int64_t>{rows, cols};
+    operand.valid_extents = operand.physical_extents;
+    operand.strides_in_elements = std::vector<int64_t>{cols, 1};
+    operand.offset_in_elements = 0;
+    return operand;
+  };
+  backend::OperationCostQuery query;
+  query.target_arch = a5->GetTargetName();
+  query.family = Family::Broadcast;
+  query.opcode = "pto.tcolexpandmul";
+  query.row_loop = true;
+  query.broadcast_axis = backend::OperationCostBroadcastAxis::Rows;
+  // Equal element counts reach different numbers of physical row-loop iterations.
+  for (const auto& [rows, cols, expected] : {std::tuple{16, 64, 114.0}, std::tuple{32, 32, 210.0}}) {
+    query.inputs = {dense(DataType::FP32, rows, cols), dense(DataType::FP32, 1, cols)};
+    query.outputs = {query.inputs.front()};
+    assert(a5_costs.TryPrice(query).estimate->cycles == expected);
+  }
+  query.inputs = {dense(DataType::FP16, 128, 128), dense(DataType::FP16, 1, 128)};
+  query.outputs = {query.inputs.front()};
+  assert(a5_costs.TryPrice(query).miss == Miss::ProfileMismatch);  // The wy_fast native VF is 2-D.
+
+  query.family = Family::Cast;
+  query.opcode = "pto.tcvt";
+  query.rounding = backend::OperationCostRounding::Rint;
+  query.saturation = ir::SaturationMode::kOn;
+  query.inputs = {dense(DataType::FP32, 32, 128)};
+  query.outputs = {dense(DataType::BF16, 32, 128)};
+  assert(a5_costs.TryPrice(query).estimate->cycles == 161.0);
+  query.saturation = ir::SaturationMode::kOff;
+  assert(a5_costs.TryPrice(query).miss == Miss::ProfileMismatch);  // MTP uses this mode.
+  query.saturation = ir::SaturationMode::kOn;
+  query.rounding = backend::OperationCostRounding::None;
+  assert(a5_costs.TryPrice(query).miss == Miss::ProfileMismatch);
+  query.inputs = {dense(DataType::FP16, 8, 64)};
+  query.outputs = {dense(DataType::FP32, 8, 64)};
+  assert(a5_costs.TryPrice(query).estimate.has_value());
+  query.inputs = {dense(DataType::FP16, 7, 64)};
+  query.outputs = {dense(DataType::FP32, 7, 64)};
+  assert(a5_costs.TryPrice(query).miss == Miss::ProfileMismatch);
+  query.inputs = {dense(DataType::BF16, 1, 3008)};
+  query.outputs = {dense(DataType::FP32, 1, 3008)};
+  query.row_loop = false;
+  query.rounding = backend::OperationCostRounding::Rint;
+  assert(a5_costs.TryPrice(query).miss == Miss::InvalidEstimate);
+
+  query.family = Family::Transpose;
+  query.opcode = "pto.ttrans";
+  query.inputs = {dense(DataType::FP32, 16, 64)};
+  query.outputs = {dense(DataType::FP32, 64, 16)};
+  assert(a5_costs.TryPrice(query).estimate->cycles == 576.0);
+  std::swap(query.inputs, query.outputs);
+  assert(a5_costs.TryPrice(query).miss == Miss::ProfileMismatch);
+  std::swap(query.inputs, query.outputs);
+  query.inputs.front().strides_in_elements = std::vector<int64_t>{72, 1};
+  assert(a5_costs.TryPrice(query).miss == Miss::ProfileMismatch);
+
+  query.family = Family::Pointwise;
+  query.opcode = "pto.tadd";
+  query.row_loop = true;
+  query.inputs = {dense(DataType::FP32, 16, 64), dense(DataType::FP32, 16, 64)};
+  query.outputs = {query.inputs.front()};
+  assert(a5_costs.TryPrice(query).estimate->cycles == 120.0);
+  query.opcode = "pto.texp";
+  query.inputs.pop_back();
+  assert(a5_costs.TryPrice(query).estimate->cycles == 131.0);
+  query.target_arch = a2a3->GetTargetName();
+  assert(a2a3_costs.TryPrice(query).estimate->cycles == 62.0);
+  query.inputs.push_back(query.inputs.front());
+  query.opcode = "pto.tmul";
+  assert(a2a3_costs.TryPrice(query).estimate->cycles == 58.0);
+  query.opcode = "pto.tadd";
+  assert(a2a3_costs.TryPrice(query).miss == Miss::ProfileMismatch);
+}
+
+void TestPricedCoreWithPrivateAdapters() {
+  const auto span = ir::Span::unknown();
+  const std::vector<int64_t> dims{16, 64};
+  ir::TileView column;
+  column.blayout = ir::TileLayout::col_major;
+  const auto type =
+      std::make_shared<ir::TileType>(dims, DataType::FP32, std::nullopt, column, ir::MemorySpace::Vec);
+  const auto lhs = std::make_shared<ir::Var>("lhs", type, span);
+  const auto rhs = std::make_shared<ir::Var>("rhs", type, span);
+  const auto patch = std::make_shared<ir::Var>("patch", type, span);
+  const auto zero = ir::MakeIndexConst(0, span);
+  const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{zero, zero}, span);
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto write = [&](const ir::VarPtr& dst) {
+    return std::make_shared<ir::EvalStmt>(registry.Create("tile.assemble", {dst, patch, offsets}, {}, span),
+                                          span);
+  };
+  const auto add = registry.Create("tile.add", {lhs, rhs}, {}, span);
+  const auto output = std::make_shared<ir::Var>("sum", add->GetType(), span);
+  const auto kernel = std::make_shared<ir::Function>(
+      "price", std::vector<ir::VarPtr>{lhs, rhs, patch},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::InOut, ir::ParamDirection::InOut,
+                                      ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{},
+      std::make_shared<ir::SeqStmts>(
+          std::vector<ir::StmtPtr>{write(lhs), write(rhs),
+                                   std::make_shared<ir::AssignStmt>(output, add, span)},
+          span),
+      span, ir::FunctionType::InCore);
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "price", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  model.expected_uses = 3;
+  auto baseline = al::ExtractLayoutInstance(program, model);
+  int calls = 0;
+  model.operation_cost_override = std::make_shared<const backend::OperationCostRegistry>(
+      std::vector<backend::OperationCostRegistry::OpcodeRegistration>{
+          {"pto.tadd",
+           [&](const backend::OperationCostQuery& query) {
+             ++calls;
+             assert(query.target_arch == "a5" && query.invocations == 3);
+             assert(query.inputs.size() == 2 && query.outputs.size() == 1);
+             for (const auto& input : query.inputs) assert(input.blayout == ir::TileLayout::row_major);
+             return SyntheticOperationPrice(25.0, 4.0);
+           }}},
+      std::vector<backend::OperationCostRegistry::FamilyRegistration>{});
+  model.use_comparable_operation_costs = true;
+  const auto priced = al::ExtractLayoutInstance(program, model);
+  const auto& legacy = baseline.operations.back().configs.front();
+  const auto& active = priced.operations.back().configs.front();
+  assert(calls == 1);
+  assert(active.local_vec_conversions.size() == 2);
+  assert(active.op_cost_cycles == legacy.op_cost_cycles + 17.0);
+  assert(active.issue_cycles == 4.0);
+  assert(active.RepeatedCost(3, 1.0) == active.op_cost_cycles + 8.0);
+  assert(std::count_if(priced.operation_cost_diagnostics.begin(), priced.operation_cost_diagnostics.end(),
+                       [&](const auto& record) {
+                         return record.key == active.op_id &&
+                                record.query.owner == backend::OperationCostOwner::PrivateInput;
+                       }) == 2);
+}
+
+void TestUncertainNativeGeometry(bool software_pipeline) {
+  const auto span = ir::Span::unknown();
+  const auto type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, 64}, DataType::FP32, std::nullopt,
+                                                   std::nullopt, ir::MemorySpace::Vec);
+  const auto input = std::make_shared<ir::Var>("input", type, span);
+  const auto& registry = ir::OpRegistry::GetInstance();
+  const auto exp = registry.Create("tile.exp", {input}, {}, span);
+  const auto output = std::make_shared<ir::Var>("result", exp->GetType(), span);
+  const auto run_exp = std::make_shared<ir::AssignStmt>(output, exp, span);
+  std::vector<ir::StmtPtr> stmts;
+  const auto idx = [&](int64_t n) { return ir::MakeIndexConst(n, span); };
+  if (software_pipeline) {
+    const auto induction = std::make_shared<ir::Var>("i", idx(0)->GetType(), span);
+    const auto body = std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{run_exp},
+                                                            std::vector<ir::ExprPtr>{}, span);
+    stmts.push_back(std::make_shared<ir::ForStmt>(
+        induction, idx(0), idx(4), idx(1), std::vector<ir::IterArgPtr>{}, body, std::vector<ir::VarPtr>{},
+        span, ir::ForKind::Pipeline,
+        std::vector<std::pair<std::string, std::any>>{{ir::kPipelineStagesAttr, 2}}));
+  } else {
+    // Narrow the live descriptor through an SSA alias. Reading the original
+    // variable still prints a full TileType before PTO lowering.
+    const auto alias = std::make_shared<ir::Var>("alias", type, span);
+    const auto narrow = registry.Create("tile.set_validshape", {alias, idx(16), idx(32)}, {}, span);
+    const auto narrowed = std::make_shared<ir::Var>("narrowed", narrow->GetType(), span);
+    stmts = {std::make_shared<ir::AssignStmt>(alias, input, span),
+             std::make_shared<ir::AssignStmt>(narrowed, narrow, span), run_exp};
+  }
+  const auto kernel = std::make_shared<ir::Function>(
+      "proof", std::vector<ir::VarPtr>{input}, std::vector<ir::ParamDirection>{ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{}, std::make_shared<ir::SeqStmts>(stmts, span), span,
+      ir::FunctionType::InCore);
+  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "proof", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  model.record_operation_costs = true;
+  const auto priced = al::ExtractLayoutInstance(program, model);
+  const auto exp_cost =
+      std::find_if(priced.operation_cost_diagnostics.begin(), priced.operation_cost_diagnostics.end(),
+                   [](const auto& record) { return record.query.opcode == "pto.texp"; });
+  assert(exp_cost != priced.operation_cost_diagnostics.end());
+  assert(exp_cost->attempt.miss == backend::OperationCostMiss::UnknownLowering);
+  assert(!exp_cost->query.row_loop && exp_cost->legacy_cycles == exp_cost->active_cycles);
+  assert(priced.values.at("input").has_mutated_vec_validity != software_pipeline);
+  if (!software_pipeline) assert(!exp_cost->query.inputs.front().valid_extents);
+}
+
+void TestIncomparableOperationCosts() {
+  const auto span = ir::Span::unknown();
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto nz = al::LayoutSpec::FractalNZ();
+  const std::vector<int64_t> dims{32, 64};
+  const auto type =
+      std::make_shared<ir::TileType>(dims, DataType::FP32, std::nullopt, std::nullopt, ir::MemorySpace::Vec);
+  const auto src = std::make_shared<ir::Var>("src", type, span);
+  const auto exp = ir::OpRegistry::GetInstance().Create("tile.exp", {src}, {}, span);
+  al::LayoutProblemInstance instance;
+  instance.cost_model.use_comparable_operation_costs = true;
+  size_t calls = 0;
+  instance.cost_model.operation_cost_override = std::make_shared<const backend::OperationCostRegistry>(
+      std::vector<backend::OperationCostRegistry::OpcodeRegistration>{
+          {"pto.texp",
+           [&](const backend::OperationCostQuery& query) -> backend::OperationPriceAttempt {
+             ++calls;
+             if (query.outputs.front().slayout != ir::TileLayout::none_box) {
+               return {backend::OperationCostMiss::ProfileMismatch, std::nullopt};
+             }
+             return SyntheticOperationPrice(100.0);
+           }}},
+      std::vector<backend::OperationCostRegistry::FamilyRegistration>{});
+  al::detail::OperationPriceExtraction facts;
+  for (const auto* key : {"src", "exp"}) {
+    instance.AddValue(al::ValueNode{key, dims, DataType::FP32, ir::MemorySpace::Vec, row, {row, nz}});
+    facts.RecordTile(key, type);
+  }
+  instance.operations.push_back(
+      {"exp",
+       "tile.exp",
+       {"src"},
+       "exp",
+       1,
+       {{"exp", "tile.exp", {row}, row, 16.0, ""}, {"exp", "tile.exp", {nz}, nz, 16.0, ""}}});
+  facts.RecordCore("exp", exp, {0}, 16.0);
+  facts.Freeze(instance);
+  assert(calls == 2);
+  const auto& configs = instance.operations.front().configs;
+  assert(configs.size() == 2);
+  assert(configs[0].op_cost_cycles == 16.0 && configs[1].op_cost_cycles == 16.0);
+  assert(instance.operation_cost_diagnostics[0].attempt.estimate->cycles == 100.0);
+  assert(instance.operation_cost_diagnostics[1].attempt.miss == backend::OperationCostMiss::ProfileMismatch);
+}
+
+void TestHandoffDelta(double difference, int64_t producer_invocations, double expected) {
+  using Ranking = backend::OperationRelativeRanking;
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto nz = al::LayoutSpec::FractalNZ();
+  const std::vector<int64_t> dims{32, 64};
+  al::LayoutProblemInstance instance;
+  instance.cost_model.use_comparable_operation_costs = true;
+  instance.cost_model.operation_cost_override = std::make_shared<const backend::OperationCostRegistry>(
+      std::vector<backend::OperationCostRegistry::OpcodeRegistration>{},
+      std::vector<backend::OperationCostRegistry::FamilyRegistration>{
+          {backend::OperationCostFamily::Handoff,
+           [=](const backend::OperationCostQuery&) -> backend::OperationPriceAttempt {
+             return {backend::OperationCostMiss::None, std::nullopt,
+                     Ranking{Ranking::Units::Cycles,
+                             difference,
+                             std::nullopt,
+                             {backend::OperationCostSource::Override, backend::OperationCostScope::WholeRoute,
+                              "test-same-pitch", "1", "test"}}};
+           }}});
+  instance.AddValue(al::ValueNode{"src", dims, DataType::FP16, ir::MemorySpace::Vec, row, {row}, "producer"});
+  instance.AddValue(al::ValueNode{"dst", dims, DataType::FP16, ir::MemorySpace::Mat, nz, {nz}, "push"});
+  instance.operations.push_back({"producer",
+                                 "tile.cast",
+                                 {},
+                                 "src",
+                                 producer_invocations,
+                                 {{"producer", "tile.cast", {}, row, 100.0, ""}}});
+  al::detail::OperationPriceExtraction facts;
+  al::OperatorConfig repack{"push", "tile.move", {row}, nz, 10.0, ""};
+  repack.vec_to_mat_source = 0;
+  repack.issue_cycles = 2.0;
+  repack.handoff_price_index = facts.RecordHandoff(nz, false, 10.0, std::nullopt, false);
+  auto direct = repack;
+  direct.vec_to_mat_register_producer = true;
+  direct.handoff_price_index = facts.RecordHandoff(nz, false, 10.0, std::nullopt, true);
+  instance.operations.push_back({"push", "tile.move", {"src"}, "dst", 2, {repack, direct}});
+  facts.Freeze(instance);
+  const auto& configs = instance.operations.back().configs;
+  assert(configs[0].op_cost_cycles == 10.0 && configs[1].op_cost_cycles == expected);
+  assert(configs[1].issue_cycles == 2.0);
+  assert(instance.operations.front().configs.front().op_cost_cycles == 100.0);
+}
 
 void TestContextBoundLayoutBackend() {
   using pypto::backend::BackendConfig;
@@ -982,7 +1319,26 @@ void TestVecCopyLifetime(int64_t a_columns, int64_t b_columns, bool overlap, boo
       std::make_shared<ir::SeqStmts>(allocations, span), span, ir::FunctionType::Orchestration);
   const auto program =
       std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel, entry}, "pressure", span);
-  auto instance = al::ExtractLayoutInstance(program);
+  al::LayoutCostModel price_model;
+  price_model.use_comparable_operation_costs = true;
+  size_t provider_calls = 0;
+  price_model.operation_cost_override = std::make_shared<const backend::OperationCostRegistry>(
+      std::vector<backend::OperationCostRegistry::OpcodeRegistration>{},
+      std::vector<backend::OperationCostRegistry::FamilyRegistration>{
+          {backend::OperationCostFamily::Transpose, [&](const backend::OperationCostQuery& query) {
+             ++provider_calls;
+             const auto& src = query.inputs.front();
+             const auto& dst = query.outputs.front();
+             assert(src.physical_extents && dst.physical_extents);
+             assert(src.physical_extents->front() == dst.physical_extents->back());
+             assert(src.physical_extents->back() == dst.physical_extents->front());
+             assert(src.strides_in_elements->front() == src.physical_extents->back());
+             assert(dst.strides_in_elements->front() == dst.physical_extents->back());
+             return SyntheticOperationPrice(12.0);
+           }}});
+  auto instance = al::ExtractLayoutInstance(program, price_model);
+  const auto extraction_calls = provider_calls;
+  assert(extraction_calls >= 2);
   if (scope == VecPressureScope::UnmodeledGenerator) {
     // B is only used by skipped stores. It still owns storage at the last modeled store of A.
     assert(!instance.FindValue("b"));
@@ -992,6 +1348,8 @@ void TestVecCopyLifetime(int64_t a_columns, int64_t b_columns, bool overlap, boo
   const auto row = al::LayoutSpec::RowMajorFlat();
   const auto col = al::LayoutSpec::ColMajorFlat();
   assert(instance.cost_model.SupportsVecTileConversion(instance.values.at("a"), row, col));
+  assert(instance.EstimateConversionCost(instance.values.at("a"), row, col) == 12.0);
+  assert(instance.EstimateConversionCost(instance.values.at("a"), col, row) == 12.0);
   if (convert_b) {
     assert(instance.cost_model.SupportsVecTileConversion(instance.values.at("b"), row, col));
   }
@@ -1005,6 +1363,9 @@ void TestVecCopyLifetime(int64_t a_columns, int64_t b_columns, bool overlap, boo
     const auto& tile = op.inputs.front();
     const auto target = op.inputs.size() == 1 && (tile == "a" || convert_b) ? col : row;
     instance.custom_conversion_costs[tile][{row, col}] = 0;
+    if (instance.cost_model.SupportsVecTileConversion(instance.values.at(tile), row, col)) {
+      assert(instance.EstimateConversionCost(instance.values.at(tile), row, col) == 0.0);
+    }
     for (auto& cfg : op.configs) cfg.op_cost_cycles = cfg.input_layouts.front() == target ? 0 : 1000;
     const auto selected = std::find_if(op.configs.begin(), op.configs.end(),
                                        [&](const auto& cfg) { return cfg.input_layouts.front() == target; });
@@ -1034,6 +1395,8 @@ void TestVecCopyLifetime(int64_t a_columns, int64_t b_columns, bool overlap, boo
     assert(al::CheckVecConversionCapacity(instance, result.Assignment()).empty());
   }
   const auto result = al::SolveAutoLayout(instance);
+  assert(al::EvaluateAssignment(instance, result.Assignment()).conversion_cost_cycles == 0.0);
+  assert(provider_calls == extraction_calls);
   const auto rewritten = al::ApplyLayoutAssignment(program, result.WritebackAssignment());
   size_t transposes = 0;
   auto count = [&](auto& self, const ir::StmtPtr& stmt) -> void {
@@ -2462,8 +2825,64 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
   }
   for (bool direct : {false, true}) {
     al::LayoutWritebackBindings bindings;
+    model.record_operation_costs = true;
     auto instance = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+    // Split discovery replaces the provisional generic candidate. Each
+    // surviving gather configuration owns a receipt for its actual transfer.
+    for (const auto& op : instance.operations) {
+      if (op.output != "joined_exclusive") continue;
+      const auto receipts = std::count_if(
+          instance.operation_cost_diagnostics.begin(), instance.operation_cost_diagnostics.end(),
+          [&](const auto& record) {
+            return record.key == op.op_id && record.query.owner == backend::OperationCostOwner::Handoff &&
+                   record.query.split_fifo == true && record.config_index < op.configs.size();
+          });
+      assert(static_cast<size_t>(receipts) == op.configs.size());
+    }
     check_fallback_adapter(instance, 64 * 64 * 2);
+    if (!direct) {
+      const auto first_ranked = [](const al::LayoutProblemInstance& problem) {
+        return std::find_if(problem.operations.begin(), problem.operations.end(),
+                            [](const auto& op) { return op.output == "joined_shared"; });
+      };
+      const auto shared = first_ranked(instance);
+      assert(shared != instance.operations.end() && shared->configs.size() == 2);
+      const auto plain = al::LayoutSpec::FractalNZ();
+      const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
+      assert(shared->configs.front().ExecutionInputLayout(0) == padded);
+      assert(shared->configs.back().ExecutionInputLayout(0) == plain);
+      assert(shared->configs.front().op_cost_cycles == shared->configs.back().op_cost_cycles);
+      assert(shared->configs.front().vec_to_mat_price_source ==
+             al::VecToMatPriceSource::SplitFifoRepackDeviceRanking);
+      const auto ordinary = al::SolveAutoLayout(instance);
+      assert(ordinary.WritebackAssignment().op_configs.at(shared->op_id).ExecutionInputLayout(0) == padded);
+
+      auto repeated = model;
+      repeated.expected_uses = 7;
+      const auto repeated_instance = al::ExtractLayoutInstance(program, repeated);
+      assert(first_ranked(repeated_instance)->configs.front().ExecutionInputLayout(0) == padded);
+      auto forced = model;
+      forced.vec_to_mat_force = {backend::VecToMatProtocol::MixedFifo, plain, false};
+      const auto forced_instance = al::ExtractLayoutInstance(program, forced);
+      assert(first_ranked(forced_instance)->configs.size() == 1);
+      assert(first_ranked(forced_instance)->configs.front().ExecutionInputLayout(0) == plain);
+      auto overridden = model;
+      overridden.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{};
+      const auto overridden_instance = al::ExtractLayoutInstance(program, overridden);
+      assert(first_ranked(overridden_instance)->configs.front().ExecutionInputLayout(0) == plain);
+
+      // Model co-resident usage at the first gather with room for one plain
+      // copy. Only the extra row of the padded allocation exceeds capacity.
+      auto tight = instance;
+      auto& region = tight.vec_memory_regions.front();
+      const auto index = static_cast<size_t>(shared - instance.operations.begin());
+      const auto position = region.operation_positions.at(index - region.first_operation);
+      const auto plain_bytes = tight.values.at(shared->inputs.front()).PhysicalVecByteSize(plain);
+      region.original_bytes.at(position) = static_cast<int64_t>(region.capacity) - plain_bytes;
+      assert(al::CheckVecConversionCapacity(tight, ordinary.Assignment()).size() == 1);
+      const auto repaired = al::SolveAutoLayout(tight);
+      assert(repaired.WritebackAssignment().op_configs.at(shared->op_id).ExecutionInputLayout(0) == plain);
+    }
     size_t gathers = 0;
     for (auto& op : instance.operations) {
       if (op.op_name != "tile.aic_gather") continue;
@@ -3701,6 +4120,15 @@ void TestVecFifoUseFacts() {
 }  // namespace
 
 int main() {
+  TestOperationCostRegistry();
+  TestPtoIsaOperationCostControls();
+  TestPricedCoreWithPrivateAdapters();
+  TestUncertainNativeGeometry(false);
+  TestUncertainNativeGeometry(true);
+  TestIncomparableOperationCosts();
+  TestHandoffDelta(-4.0, 2, 6.0);
+  TestHandoffDelta(-40.0, 2, 10.0);  // The saving cannot be represented by the charged route.
+  TestHandoffDelta(-4.0, 3, 10.0);   // The producer and the push have different scopes.
   TestVecFifoUseFacts();
   TestMultiFormalProducerDiscovery();
   TestContextBoundLayoutBackend();

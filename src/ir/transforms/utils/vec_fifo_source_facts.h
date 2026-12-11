@@ -4,7 +4,7 @@
  * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
@@ -280,7 +280,9 @@ class VecFifoSourceFacts {
     if (left == right) return left;
     if (!left || !right) return 0;
     const MeetKey key{std::min(left, right), std::max(left, right)};
-    if (const auto found = meets_.find(key); found != meets_.end()) return found->second;
+    if (const auto found = meets_.find(key); found != meets_.end()) {
+      return found->second;
+    }
     if (counts_) ++counts_->join_nodes;
     const auto lhs = nodes_[left];
     const auto rhs = nodes_[right];

@@ -405,10 +405,22 @@ void LayoutCostModel::SetBackend(const backend::Backend& target) {
   const auto& l0 = target.RequireExtension<backend::AscendL0Spec>();
   const auto& memory = target.RequireExtension<backend::AscendTargetSpec>().memory;
   backend_ = &target;
+  operation_costs_ = target.GetExtension<backend::OperationCostRegistry>();
+  operation_cost_target_ = target.GetTargetName();
   layout_spec_ = &layout;
   l0_costs_ = l0.cost_model;
   gm_access_granularity_bytes_ = memory.gm_access_granularity_bytes;
   acc_nz_store_max_columns_ = l0.acc_to_nz_gm_store_max_cols;
+}
+
+backend::OperationPriceAttempt LayoutCostModel::TryPrice(backend::OperationCostQuery& query) const {
+  query.target_arch = operation_cost_target_;
+  if (!query.lowering_known) return {backend::OperationCostMiss::UnknownLowering, std::nullopt};
+  if (operation_cost_override) {
+    auto attempt = operation_cost_override->TryPrice(query);
+    if (attempt.estimate || attempt.ranking || !operation_costs_) return attempt;
+  }
+  return operation_costs_ ? operation_costs_->TryPrice(query) : backend::OperationPriceAttempt{};
 }
 
 int64_t LayoutCostModel::GmAccessGranularityBytes() const { return gm_access_granularity_bytes_; }
@@ -857,6 +869,13 @@ double LayoutProblemInstance::EstimateConversionCost(const ValueNode& val_node, 
     const auto rows = val_node.shape[val_node.shape.size() - 2];
     const auto c0 = TryC0Elements(val_node.dtype);
     if (c0 && val_node.shape.back() == *c0 && rows > 0 && rows % 16 == 0) return 0.0;
+  }
+  if (frozen_conversion_costs && cost_model.SupportsVecTileConversion(val_node, src_layout, dst_layout)) {
+    const auto value = frozen_conversion_costs->find(val_node.name);
+    if (value != frozen_conversion_costs->end()) {
+      const auto pair = value->second.find({src_layout, dst_layout});
+      if (pair != value->second.end()) return pair->second;
+    }
   }
   return cost_model.EstimateConversionCost(val_node, src_layout, dst_layout);
 }

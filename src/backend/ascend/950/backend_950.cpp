@@ -39,6 +39,7 @@
 #include "pypto/sync/isa_macro_resources.h"
 #include "pypto/sync/resource_catalog.h"
 #include "src/backend/ascend/isa_macro_resources.h"
+#include "src/backend/ascend/pto_operation_cost.h"
 
 namespace pypto {
 namespace backend {
@@ -52,6 +53,7 @@ Backend950::Backend950() : Backend(Create950SoC()) {
   RegisterExtension(&fixpipe);
   RegisterExtension(&GetAscend950L0Spec());
   RegisterExtension(&GetAscend950LayoutSpec());
+  RegisterExtension(&GetAscend950OperationCosts());
   RegisterExtension(&GetAscend950CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend950SyncResourceCatalog());
   RegisterExtension(&GetAscend950SimtSpec());

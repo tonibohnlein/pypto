@@ -26,6 +26,7 @@
 #include "pypto/backend/common/vec_to_mat_handoff.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
@@ -456,6 +457,43 @@ std::optional<NativeFifoRank> VecToMatDeviceRanking::NativeProducer(VecToMatProt
   const double band = 36.755208 + repeats * 0.817871;
   if (std::abs(delta) <= band) return std::nullopt;
   return NativeFifoRank{delta < 0, interpolated_width};
+}
+
+std::optional<RepackRank> VecToMatDeviceRanking::SplitNativeRepack(const ir::CallPtr& cast,
+                                                                   const ir::TileType& joined) {
+  if (!ir::IsOp(cast, "tile.cast") || cast->args_.size() != 1 || cast->GetKwarg<int>("mode", -1) != 1 ||
+      ir::GetEmittedSaturationMode(cast) != static_cast<int>(ir::SaturationMode::kOff)) {
+    return std::nullopt;
+  }
+  const auto source = ir::As<ir::TileType>(cast->args_.front()->GetType());
+  const auto result = ir::As<ir::TileType>(cast->GetType());
+  if (!source || !result || source->dtype_ != DataType::FP32 || result->dtype_ != DataType::FP16 ||
+      joined.dtype_ != DataType::FP16 || joined.GetMemorySpace() != ir::MemorySpace::Mat ||
+      joined.shape_.size() != 2 || !ir::IsConstValue(joined.shape_[0], 128) ||
+      !ir::IsConstValue(joined.shape_[1], 128)) {
+    return std::nullopt;
+  }
+  const auto full_flat_lane = [](const ir::TileType& tile) {
+    const auto view = ir::tile_view_semantics::GetEffectiveTileView(tile);
+    return tile.GetMemorySpace() == ir::MemorySpace::Vec && tile.shape_.size() == 2 &&
+           ir::IsConstValue(tile.shape_[0], 64) && ir::IsConstValue(tile.shape_[1], 128) &&
+           view.blayout == ir::TileLayout::row_major && view.slayout == ir::TileLayout::none_box &&
+           view.fractal == 512 && view.pad == ir::PadValue::null && view.compact == ir::CompactMode::null &&
+           ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, tile.shape_) &&
+           (!view.start_offset || ir::IsConstValue(view.start_offset, 0)) &&
+           (view.stride.empty() || (view.stride.size() == 2 && ir::IsConstValue(view.stride[0], 128) &&
+                                    ir::IsConstValue(view.stride[1], 1)));
+  };
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(joined);
+  if (!full_flat_lane(*source) || !full_flat_lane(*result) || !IsNZ(view) ||
+      view.compact != ir::CompactMode::null || view.pad != ir::PadValue::null ||
+      !ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, joined.shape_)) {
+    return std::nullopt;
+  }
+  // The 950PR production comparison changes only the native repack pitch
+  // (64 versus 65). Its whole-leaf ratio supplies an order for equal-price
+  // candidates. See auto-layout-operation-costs.md for the archival control.
+  return RepackRank::Padded;
 }
 
 const AscendLayoutSpec& GetAscend910LayoutSpec() {

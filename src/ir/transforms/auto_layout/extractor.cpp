@@ -53,6 +53,7 @@
 #include "pypto/ir/transforms/auto_layout/model.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/declared_allocation.h"
 #include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
@@ -68,6 +69,7 @@
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/auto_layout/nz_register_producer.h"
+#include "src/ir/transforms/auto_layout/operation_prices.h"
 #include "src/ir/transforms/utils/nz_mat_load_window.h"
 #include "src/ir/transforms/utils/packed_fifo_sources.h"
 #include "src/ir/transforms/utils/vec_fifo_source_facts.h"
@@ -2290,7 +2292,7 @@ class PostInferInstanceExtractor {
                              const std::unordered_set<std::string>& nz_ineligible_names,
                              const std::unordered_set<std::string>& dn_ineligible_names,
                              const std::unordered_set<std::string>& internal_buffers,
-                             LayoutProblemInstance& instance,
+                             LayoutProblemInstance& instance, detail::OperationPriceExtraction* pricing,
                              std::unordered_set<std::string>& consumed_values, size_t& op_counter,
                              std::string tile_prefix, int64_t call_multiplier, const GmNames& gm_names,
                              const std::map<std::pair<std::string, size_t>, int64_t>& param_steps)
@@ -2307,6 +2309,7 @@ class PostInferInstanceExtractor {
         dn_ineligible_names_(dn_ineligible_names),
         internal_buffers_(internal_buffers),
         instance_(instance),
+        pricing_(pricing),
         consumed_values_(consumed_values),
         op_counter_(op_counter),
         tile_prefix_(std::move(tile_prefix)),
@@ -2361,6 +2364,7 @@ class PostInferInstanceExtractor {
     vec_memory_.first_operation = begin;
     WalkStmt(func->body_);
     FinalizeMutableVecConfigs(begin);
+    FinalizeVecValidity();
     FinalizeSplitGathers();
     if (backend_) {
       vec_memory_.capacity = backend_->GetMemSize(MemorySpace::Vec);
@@ -2444,7 +2448,9 @@ class PostInferInstanceExtractor {
   using VecProjectionAliases = std::map<std::pair<const Expr*, std::vector<size_t>>, const Var*>;
 
   void TraceVecProjection(const Var* alias, const ExprPtr& expression, VecProjectionAliases& projections,
-                          std::optional<size_t> read_position = std::nullopt) {
+                          std::optional<size_t> read_position = std::nullopt,
+                          std::unordered_set<const Var*>* metadata_targets = nullptr) {
+    auto& writes = metadata_targets ? *metadata_targets : vec_written_vars_;
     auto resolve = [&](auto& self, const ExprPtr& expr, std::vector<size_t> path) -> void {
       if (!expr) return;
       auto [prior, inserted] = projections.try_emplace(std::make_pair(expr.get(), path), alias);
@@ -2452,7 +2458,7 @@ class PostInferInstanceExtractor {
         if (alias && prior->second) {
           vec_storage_.Union(alias, prior->second);
         } else if (const auto* written = alias ? alias : prior->second) {
-          vec_written_vars_.insert(written);
+          writes.insert(written);
         }
         return;
       }
@@ -2476,7 +2482,7 @@ class PostInferInstanceExtractor {
               unresolved_vec_projections_.insert(alias);
             }
           } else {
-            vec_written_vars_.insert(var.get());
+            writes.insert(var.get());
           }
         } else if (auto sources = vec_tuple_sources_.find(var.get()); sources != vec_tuple_sources_.end()) {
           for (const auto& source : sources->second) self(self, source, path);
@@ -2501,6 +2507,13 @@ class PostInferInstanceExtractor {
   }
 
   void RecordVecAccesses(const CallPtr& call) {
+    if ((pricing_ || can_plan_split_gather_) && IsOp(call, "tile.set_validshape") &&
+        call->args_.size() == 3) {
+      const auto tile = As<TileType>(call->args_.front()->GetType());
+      if (tile && tile->GetMemorySpace().value_or(MemorySpace::Vec) == MemorySpace::Vec) {
+        vec_validity_adjustments_.push_back(call->args_.front());
+      }
+    }
     for (size_t index = 0; index < call->args_.size(); ++index) {
       const auto& arg = call->args_[index];
       if (auto type = As<TileType>(arg->GetType());
@@ -2511,6 +2524,28 @@ class PostInferInstanceExtractor {
         } else if (auto var = AsVarLike(arg); var && WritesVecOperand(call, index)) {
           vec_written_vars_.insert(var.get());
         }
+      }
+    }
+  }
+
+  void FinalizeVecValidity() {
+    if (vec_validity_adjustments_.empty()) return;
+    std::unordered_set<const Var*> roots;
+    bool has_unknown_target = false;
+    for (const auto& expression : vec_validity_adjustments_) {
+      VecProjectionAliases paths;
+      std::unordered_set<const Var*> targets;
+      TraceVecProjection(nullptr, expression, paths, std::nullopt, &targets);
+      has_unknown_target |= targets.empty();
+      for (const auto* target : targets) roots.insert(vec_storage_.Find(target));
+    }
+    // Runtime validity edits follow aliases but do not change the pass's
+    // data-write, allocation, or layout-feasibility rules.
+    for (const auto& [var, name] : var_to_name_) {
+      auto& value = instance_.values.at(name);
+      if (value.memory_space == MemorySpace::Vec &&
+          (has_unknown_target || roots.count(vec_storage_.Find(var)))) {
+        value.has_mutated_vec_validity = true;
       }
     }
   }
@@ -3268,6 +3303,7 @@ class PostInferInstanceExtractor {
       }
       vec_definitions_.emplace(name, definition);
     }
+    if (pricing_) pricing_->RecordTile(name, tile_type);
     instance_.AddValue(std::move(node));
     return instance_.FindValue(name);
   }
@@ -3417,6 +3453,7 @@ class PostInferInstanceExtractor {
                                                    src_node->current_layout.ShortName() + " -> " +
                                                    dst_node->current_layout.ShortName() + ")"});
     }
+    if (pricing_) pricing_->RecordCore(op_id, rhs, {0}, 0.0);
     AddOperation(std::move(op_node));
   }
 
@@ -3429,6 +3466,7 @@ class PostInferInstanceExtractor {
     MakeTuplePtr offsets = nullptr;
     TileTypePtr joined_slot = nullptr;
     double transfer_cycles = 0.0;
+    bool prefer_padded_split_repack = false;
   };
 
   bool BuildVecToMatConfigs(OperationNode& op, const VecToMatHandoffSpec& handoff,
@@ -3590,7 +3628,8 @@ class PostInferInstanceExtractor {
     };
     auto append = [&](const LayoutSpec& execution, double route_cost, bool direct_register, std::string notes,
                       std::optional<size_t> padding_begin = std::nullopt,
-                      Pricing price_source = Pricing::Unspecified) {
+                      Pricing price_source = Pricing::Unspecified,
+                      std::optional<LayoutSpec> register_layout = std::nullopt) {
       std::vector<LayoutSpec> inputs;
       inputs.reserve(op.inputs.size());
       for (const auto& name : op.inputs) inputs.push_back(instance_.values.at(name).current_layout);
@@ -3624,6 +3663,11 @@ class PostInferInstanceExtractor {
         if (!is_split_fifo && !whole_route && !use_register_order) {
           config.op_cost_cycles += model_.EstimateConversionCost(value, value.current_layout, execution);
         }
+      }
+      if (pricing_) {
+        config.handoff_price_index = pricing_->RecordHandoff(
+            register_layout.value_or(execution), is_split_fifo, route_cost,
+            is_split_fifo ? std::optional<double>(handoff.transfer_cycles) : std::nullopt, direct_register);
       }
       op.configs.push_back(std::move(config));
     };
@@ -3689,10 +3733,32 @@ class PostInferInstanceExtractor {
           append(value.current_layout, handoff.transfer_cycles + replacement_cost, true,
                  "Vec-to-Mat split FIFO direct register producer", padding_begin_for(impl),
                  active_cap->requires_row_major_producer ? Pricing::SamePitchNativeEstimate
-                                                         : Pricing::EstimatedTransfer);
+                                                         : Pricing::EstimatedTransfer,
+                 impl.output_layout);
           has_direct = true;
         }
         if (bindings_ && has_direct) bindings_->nz_register_producers.emplace(op.op_id, active_cap->plan);
+      }
+      if (handoff.prefer_padded_split_repack && !force && !model_.vec_to_mat_override) {
+        const auto repack = [&](const LayoutSpec& pitch) {
+          return std::find_if(op.configs.begin(), op.configs.end(), [&](const auto& cfg) {
+            return !cfg.vec_to_mat_register_producer &&
+                   cfg.ExecutionInputLayout(handoff.source_slot) == pitch;
+          });
+        };
+        const auto dense = repack(plain);
+        const auto compact = repack(padded);
+        // Rank equivalent native repacks only. Keep separate producer routes
+        // and the solver's capacity checks on both pitches.
+        if (dense != op.configs.end() && compact != op.configs.end() &&
+            dense->input_layouts == compact->input_layouts &&
+            dense->output_layout == compact->output_layout &&
+            dense->op_cost_cycles == compact->op_cost_cycles &&
+            dense->issue_cycles == compact->issue_cycles) {
+          dense->vec_to_mat_price_source = compact->vec_to_mat_price_source =
+              Pricing::SplitFifoRepackDeviceRanking;
+          std::iter_swap(dense, compact);
+        }
       }
       if (!force && op.configs.empty()) return false;
       CHECK_SPAN(!op.configs.empty(), handoff.call->span_)
@@ -3783,7 +3849,8 @@ class PostInferInstanceExtractor {
                label + impl.output_layout.ShortName(), padding_begin_for(impl),
                use_register_order ? transfer_price_source(value.current_layout)
                : measured         ? Pricing::CalibratedInsertRegisterStore
-                                  : Pricing::SamePitchNativeEstimate);
+                                  : Pricing::SamePitchNativeEstimate,
+               impl.output_layout);
         if (native_rank) {
           auto direct = std::prev(op.configs.end());
           auto native = std::find_if(op.configs.begin(), direct, [&](const auto& other) {
@@ -4315,7 +4382,8 @@ class PostInferInstanceExtractor {
   }
 
   bool AddSplitHandoffConfigs(OperationNode& op, const CallPtr& call, const ValueNode& input,
-                              const ValueNode& output, const TileTypePtr& joined) {
+                              const ValueNode& output, const TileTypePtr& joined,
+                              std::optional<size_t> gather_domain = std::nullopt) {
     const auto source = AsVarLike(call->args_.front());
     const auto source_type = As<TileType>(source->GetType());
     if (!backend::IsNativeVecToMatHandoff(*backend_, *source_type, *joined)) return false;
@@ -4323,7 +4391,22 @@ class PostInferInstanceExtractor {
     lane.shape = input.shape;
     const double transfer =
         model_.EstimateMoveCost(input, lane, LayoutSpec::FractalNZ(), output.current_layout);
-    const VecToMatHandoffSpec handoff{call, 0, source, input.name, &output, nullptr, joined, transfer};
+    bool prefer_padded = false;
+    const auto& spec = backend_->RequireExtension<backend::AscendLayoutSpec>();
+    if (gather_domain && spec.has_device_repack_ranking && !model_.vec_to_mat_force &&
+        !model_.vec_to_mat_override && !input.has_mutable_vec_backing && !input.has_mutated_vec_validity) {
+      const auto cast = split_repack_casts_.find(input.name);
+      if (cast != split_repack_casts_.end() && cast->second.execution_domain == *gather_domain &&
+          cast->second.invocations == op.invocations) {
+        const auto producer_arg = AsVarLike(cast->second.call->args_.front());
+        const auto* original = LookupTileValue(producer_arg.get());
+        prefer_padded = original && !original->has_mutated_vec_validity &&
+                        backend::VecToMatDeviceRanking::SplitNativeRepack(cast->second.call, *joined) ==
+                            backend::RepackRank::Padded;
+      }
+    }
+    const VecToMatHandoffSpec handoff{call,    0,      source,   input.name,   &output,
+                                      nullptr, joined, transfer, prefer_padded};
     const auto cap = register_producers_ ? register_producers_->CapabilitiesFor(call) : std::nullopt;
     return BuildVecToMatConfigs(op, handoff, cap ? &*cap : nullptr);
   }
@@ -4332,7 +4415,7 @@ class PostInferInstanceExtractor {
     // A tuple projection can inherit a sliced or strided backing discovered
     // after the gather. Keep its ordinary lowering unless the resolved lane
     // can supply the joined Mat slot.
-    for (const auto& [index, call] : split_gathers_) {
+    for (const auto& [index, call, execution_domain] : split_gathers_) {
       auto& op = instance_.operations[index];
       const auto& input = instance_.values.at(op.inputs.front());
       const auto joined = As<TileType>(call->GetType());
@@ -4340,7 +4423,8 @@ class PostInferInstanceExtractor {
           !call->HasKwarg("lane_stride") && input.current_layout == LayoutSpec::RowMajorFlat() &&
           input.has_dense_vec_span && !input.is_strided_subview && !input.is_vec_slice) {
         OperationNode gather{op.op_id, op.op_name, op.inputs, op.output, op.invocations, {}};
-        if (AddSplitHandoffConfigs(gather, call, input, instance_.values.at(op.output), joined)) {
+        if (AddSplitHandoffConfigs(gather, call, input, instance_.values.at(op.output), joined,
+                                   execution_domain)) {
           op.configs = std::move(gather.configs);
           continue;
         }
@@ -4489,7 +4573,13 @@ class PostInferInstanceExtractor {
     const ValueNode* dst_node = RegisterTileVar(op->var_, op_id, inp_names, is_strided_subview, is_vec_slice);
     if (!dst_node) return;
     if ((can_plan_split_gather_ || models_gather_adapter_) && IsOp(rhs, "tile.aic_gather") && first_input) {
-      split_gathers_.emplace_back(instance_.operations.size(), rhs);
+      split_gathers_.emplace_back(instance_.operations.size(), rhs, vec_execution_domain_);
+    }
+    if (can_plan_split_gather_ && !pending_pipeline_lowering_ && IsOp(rhs, "tile.cast") &&
+        dst_node->dtype == DataType::FP16) {
+      split_repack_casts_.emplace(dst_node->name,
+                                  SplitRepackCast{rhs, vec_execution_domain_,
+                                                  InvocationCount(model_.expected_uses, loop_multiplier_)});
     }
     const auto backing = detail::TileBackingOperand(rhs);
     for (size_t i = 0; i < tile_inputs.size(); ++i) {
@@ -4573,6 +4663,16 @@ class PostInferInstanceExtractor {
       configs = BuildPointwiseVecConfigs(op_id, op_name, rhs, tile_inputs, *dst_node);
     }
 
+    if (pricing_ && dst_node->memory_space == MemorySpace::Vec && !configs.empty() &&
+        RowReductionOps().count(op_name) == 0 && ColReductionOps().count(op_name) == 0 &&
+        OtherRowExpandOps().count(op_name) == 0) {
+      std::vector<size_t> slots;
+      for (size_t i = 0; i < tile_inputs.size(); ++i) {
+        if (!IsTileWorkspace(rhs, std::get<0>(tile_inputs[i]))) slots.push_back(i);
+      }
+      pricing_->RecordCore(op_id, rhs, std::move(slots), configs.front().op_cost_cycles,
+                           !pending_pipeline_lowering_);
+    }
     AddOperation(OperationNode{op_id, op_name, std::move(inp_names), dst_node->name,
                                InvocationCount(model_.expected_uses, loop_multiplier_), std::move(configs)});
   }
@@ -4845,8 +4945,15 @@ class PostInferInstanceExtractor {
       }
     } else if (auto fs = As<ForStmt>(stmt)) {
       const auto trips = StaticForTripCount(fs, scalar_defs_);
+      const bool enclosing_pipeline = pending_pipeline_lowering_;
+      if ((pricing_ || can_plan_split_gather_) && fs->kind_ == ForKind::Pipeline &&
+          fs->GetAttr<int>(kPipelineStagesAttr, 1) > 1) {
+        // The slot planner can still change the PTO valid-column type.
+        pending_pipeline_lowering_ = true;
+      }
       WalkLoop(fs->iter_args_, fs->body_, fs->return_vars_, trips.value_or(1), !trips || *trips > 1,
                trips.value_or(0));
+      pending_pipeline_lowering_ = enclosing_pipeline;
       return;
     } else if (auto ws = As<WhileStmt>(stmt)) {
       const auto condition = As<ConstBool>(ws->condition_);
@@ -4979,6 +5086,7 @@ class PostInferInstanceExtractor {
   const std::unordered_set<std::string>& dn_ineligible_names_;
   const std::unordered_set<std::string>& internal_buffers_;
   LayoutProblemInstance& instance_;
+  detail::OperationPriceExtraction* pricing_;
   std::unordered_set<std::string>& consumed_values_;
   size_t& op_counter_;
   size_t next_value_suffix_ = 0;
@@ -4990,6 +5098,8 @@ class PostInferInstanceExtractor {
   std::unordered_map<const Var*, std::string> var_to_name_;
   VarUnionFind vec_storage_;
   std::unordered_set<const Var*> vec_written_vars_;
+  std::vector<ExprPtr> vec_validity_adjustments_;
+  bool pending_pipeline_lowering_ = false;
   std::unordered_map<const Var*, std::vector<ExprPtr>> vec_tuple_sources_;
   std::vector<std::pair<VarPtr, ExprPtr>> vec_projection_aliases_;
   std::unordered_set<const Var*> unresolved_vec_projections_;
@@ -5012,7 +5122,13 @@ class PostInferInstanceExtractor {
   bool can_plan_mixed_fifo_ = false;
   bool can_plan_split_gather_ = false;
   bool models_gather_adapter_ = false;
-  std::vector<std::pair<size_t, CallPtr>> split_gathers_;
+  std::vector<std::tuple<size_t, CallPtr, size_t>> split_gathers_;
+  struct SplitRepackCast {
+    CallPtr call;
+    size_t execution_domain;
+    int64_t invocations;
+  };
+  std::unordered_map<std::string, SplitRepackCast> split_repack_casts_;
   VecFifoSourceFacts vec_fifo_source_facts_;
   PackedFifoSources packed_fifo_repack_sources_;
   size_t vec_execution_domain_ = 0;
@@ -5552,6 +5668,9 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
   LayoutProblemInstance instance;
   instance.cost_model = resolved_model;
   instance.forbid_unmaterializable_gm_conversions = true;
+  std::optional<detail::OperationPriceExtraction> pricing;
+  if (resolved_model.CollectOperationCosts()) pricing.emplace();
+  auto* pricing_facts = pricing ? &*pricing : nullptr;
 
   std::vector<FunctionPtr> incore_funcs;
   std::vector<FunctionPtr> non_incore_funcs;
@@ -5642,8 +5761,8 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
         PostInferInstanceExtractor ext(
             resolved_model, be, program, input_roots.reusable, input_roots.nz, input_roots.host_inputs,
             orch.projected_dispatches, orch.external_outputs, orch.reshaped_names, orch.nz_ineligible_names,
-            orch.dn_ineligible_names, orch.internal_buffers, instance, consumed_values, op_counter, prefix,
-            site.multiplicity, site.gm_names, orch.param_steps);
+            orch.dn_ineligible_names, orch.internal_buffers, instance, pricing_facts, consumed_values,
+            op_counter, prefix, site.multiplicity, site.gm_names, orch.param_steps);
         ext.Extract(func, bindings);
       }
       continue;
@@ -5655,8 +5774,8 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
     PostInferInstanceExtractor ext(resolved_model, be, program, input_roots.reusable, input_roots.nz,
                                    input_roots.host_inputs, orch.projected_dispatches, orch.external_outputs,
                                    orch.reshaped_names, orch.nz_ineligible_names, orch.dn_ineligible_names,
-                                   orch.internal_buffers, instance, consumed_values, op_counter, prefix,
-                                   call_mult, orch.gm_names, orch.param_steps);
+                                   orch.internal_buffers, instance, pricing_facts, consumed_values,
+                                   op_counter, prefix, call_mult, orch.gm_names, orch.param_steps);
     // Specializations cannot share a VF if their caller allocations choose
     // different physical orders. Restrict direct producers to a single site.
     ext.Extract(func, bindings, &register_producers, &repack_sites, &split_slots);
@@ -5671,6 +5790,7 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
   PruneUnsupportedGmAndFractalLayouts(instance, orch.nz_ineligible_names, orch.dn_ineligible_names,
                                       orch.reshaped_names);
   SanitizeInstanceInvariants(instance);
+  if (pricing) pricing->Freeze(instance);
   if (bindings) {
     bindings->host_input_roots = input_roots.host_slots;
     bindings->host_input_entry = input_roots.host_entry;

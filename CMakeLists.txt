@@ -310,6 +310,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/auto_layout/auto_layout_pass.cpp
     src/ir/transforms/auto_layout/extractor.cpp
     src/ir/transforms/auto_layout/model.cpp
+    src/ir/transforms/auto_layout/operation_prices.cpp
     src/ir/transforms/auto_layout/solver.cpp
     src/ir/transforms/auto_layout/nz_register_producer.cpp
     src/ir/transforms/auto_layout/writer.cpp
@@ -478,6 +479,8 @@ set(PYPTO_SOURCES
     src/backend/common/backend.cpp
     src/backend/common/backend_config.cpp
     src/backend/common/backend_registry.cpp
+    src/backend/common/operation_cost.cpp
+    src/backend/ascend/pto_operation_cost.cpp
     src/backend/common/buffer_conversion_recipes.cpp
     src/backend/common/buffer_indexed_recipes.cpp
     src/backend/common/buffer_elementwise_recipes.cpp

@@ -114,7 +114,11 @@ def replay_loso(data):
 def replay_extension(archive, model):
     counts = defaultdict(Counter)
     with tarfile.open(archive, "r:gz") as tar:
-        data = json.load(tar.extractfile("./analysis/ext3.json"))
+        member = tar.extractfile("./analysis/ext3.json")
+        if member is None:
+            raise ValueError("Expected a file at ./analysis/ext3.json")
+        with member:
+            data = json.load(member)
     observed = {(s["case"], s["target"]): s["observed_fastest"] for s in data["selections"]}
     groups = defaultdict(dict)
     for pair in data["pairs"]:

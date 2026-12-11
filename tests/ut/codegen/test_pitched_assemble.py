@@ -98,6 +98,7 @@ def kernel(k: pl.Scalar[pl.INDEX]):
     source = {producer}
     result = pl.tile.assemble(partial, source, [(k % 2) * 16, 0])
 """)
+    assert isinstance(function, ir.Function)
     target = backend.BackendType.Ascend950
     backend.reset_for_testing()
     backend.set_backend_type(target)

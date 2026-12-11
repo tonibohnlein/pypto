@@ -57,7 +57,7 @@ using ir::ScalarType;
 using ir::TensorType;
 using ir::Var;
 
-const PtoNativeOpSpec& GetPtoNativeOpSpec(std::string_view logical_op) {
+const PtoNativeOpSpec* FindPtoNativeOpSpec(std::string_view logical_op) {
   static const std::unordered_map<std::string_view, PtoNativeOpSpec> specs = {
       {"tile.add", {"pto.tadd"}},
       {"tile.mul", {"pto.tmul"}},
@@ -103,9 +103,13 @@ const PtoNativeOpSpec& GetPtoNativeOpSpec(std::string_view logical_op) {
       {"tile.transpose", {"pto.ttrans"}},
   };
   const auto found = specs.find(logical_op);
-  INTERNAL_CHECK(found != specs.end())
-      << "Internal error: missing shared PTO emission metadata for " << logical_op;
-  return found->second;
+  return found != specs.end() ? &found->second : nullptr;
+}
+
+const PtoNativeOpSpec& GetPtoNativeOpSpec(std::string_view logical_op) {
+  const auto* found = FindPtoNativeOpSpec(logical_op);
+  INTERNAL_CHECK(found) << "Internal error: missing shared PTO emission metadata for " << logical_op;
+  return *found;
 }
 
 namespace pto_ops_detail {

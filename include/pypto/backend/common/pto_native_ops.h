@@ -28,6 +28,9 @@ struct PtoNativeOpSpec {
 /// internal registration error, never a reason to enable an unsupported recipe.
 const PtoNativeOpSpec& GetPtoNativeOpSpec(std::string_view logical_op);
 
+/// Optional form for analyses that preserve the backend's baseline on a miss.
+const PtoNativeOpSpec* FindPtoNativeOpSpec(std::string_view logical_op);
+
 }  // namespace pypto::backend
 
 #endif  // PYPTO_BACKEND_COMMON_PTO_NATIVE_OPS_H_

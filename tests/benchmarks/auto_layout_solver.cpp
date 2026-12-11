@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/ascend/vec_to_mat_boundary.h"
@@ -50,6 +51,114 @@ namespace {
 
 namespace ir = pypto::ir;
 using pypto::backend::VecToMatProtocol;
+
+struct OperationCostProbeOptions {
+  al::LayoutCostModel model;
+  std::string output;
+  bool dump = false;
+
+  bool Consume(int argc, char** argv, int& index) {
+    const std::string_view flag(argv[index]);
+    if (flag == "--shadow-operation-costs" || flag == "--dump-operation-costs") {
+      model.record_operation_costs = true;
+      dump |= flag == "--dump-operation-costs";
+    } else if (flag == "--apply-comparable-operation-costs") {
+      model.use_comparable_operation_costs = true;
+    } else if (flag == "--write-priced-ir") {
+      if (++index == argc) throw pypto::ValueError("--write-priced-ir requires an output path");
+      output = argv[index];
+    } else {
+      return false;
+    }
+    return true;
+  }
+};
+
+void PrintOperationCostOperands(const std::vector<pypto::backend::OperationCostOperand>& operands) {
+  auto print_dims = [](const std::optional<std::vector<int64_t>>& dims) {
+    if (!dims) {
+      std::cout << '?';
+      return;
+    }
+    for (size_t i = 0; i < dims->size(); ++i) {
+      if (i) std::cout << 'x';
+      std::cout << (*dims)[i];
+    }
+  };
+  for (size_t i = 0; i < operands.size(); ++i) {
+    if (i) std::cout << ';';
+    const auto& operand = operands[i];
+    std::cout << operand.dtype.ToString() << '/';
+    if (operand.space) std::cout << static_cast<int>(*operand.space);
+    std::cout << '/' << static_cast<int>(operand.blayout) << '/' << static_cast<int>(operand.slayout) << '/'
+              << operand.fractal << '/' << static_cast<int>(operand.compact) << '/'
+              << static_cast<int>(operand.pad) << '/';
+    print_dims(operand.logical_extents);
+    std::cout << '/';
+    print_dims(operand.physical_extents);
+    std::cout << '/';
+    print_dims(operand.valid_extents);
+    std::cout << '/';
+    print_dims(operand.strides_in_elements);
+    std::cout << '/';
+    if (operand.offset_in_elements) std::cout << *operand.offset_in_elements;
+  }
+}
+
+void PrintOperationCostDiagnostics(const al::LayoutProblemInstance& instance) {
+  std::cout << "arch\tkey\tconfig\tsource_layout\tdestination_layout\toperand\towner\topcode\trecipe"
+               "\tinputs\toutputs\tbroadcast_axis\trounding\tsaturation\trow_loop\tsplit_fifo\tinvocations"
+               "\tproducer_invocations\tlegacy_scope\tlegacy_cycles\tlegacy_issue_cycles"
+               "\tattempt\tsource\tscope\tprofile\trevision\tcomparison_basis"
+               "\tshadow_cycles\tshadow_issue_cycles\tactive_cycles\n";
+  auto print_optional = [](const auto& value) {
+    if (value) std::cout << *value;
+    std::cout << '\t';
+  };
+  auto print_enum = [&](const auto& value) {
+    if (value) std::cout << static_cast<int>(*value);
+    std::cout << '\t';
+  };
+  for (const auto& record : instance.operation_cost_diagnostics) {
+    const auto& query = record.query;
+    std::cout << query.target_arch << '\t' << record.key << '\t';
+    print_optional(record.config_index);
+    if (record.conversion) {
+      std::cout << record.conversion->first.ShortName() << '\t' << record.conversion->second.ShortName();
+    } else {
+      std::cout << '\t';
+    }
+    std::cout << '\t';
+    print_optional(record.operand);
+    std::cout << pypto::backend::OperationCostOwnerName(query.owner) << '\t' << query.opcode << '\t'
+              << static_cast<int>(query.recipe) << '\t';
+    PrintOperationCostOperands(query.inputs);
+    std::cout << '\t';
+    PrintOperationCostOperands(query.outputs);
+    std::cout << '\t';
+    print_enum(query.broadcast_axis);
+    print_enum(query.rounding);
+    print_enum(query.saturation);
+    print_optional(query.row_loop);
+    print_optional(query.split_fifo);
+    print_optional(query.invocations);
+    print_optional(query.producer_invocations);
+    std::cout << std::setprecision(17) << static_cast<int>(record.legacy_scope) << '\t'
+              << record.legacy_cycles << '\t' << record.legacy_issue_cycles << '\t'
+              << pypto::backend::OperationCostMissName(record.attempt.miss) << '\t';
+    const auto& estimate = record.attempt.estimate;
+    if (estimate) {
+      std::cout << static_cast<int>(estimate->evidence.source) << '\t'
+                << static_cast<int>(estimate->evidence.scope) << '\t' << estimate->evidence.profile << '\t'
+                << estimate->evidence.revision << '\t' << estimate->evidence.comparison_basis << '\t'
+                << estimate->cycles << '\t';
+      print_optional(estimate->issue_cycles);
+    } else {
+      std::cout << "\t\t\t\t\t\t\t";
+    }
+    std::cout << record.active_cycles << '\n';
+  }
+}
 
 class CheckForcedHandoffs : public ir::IRVisitor {
  public:
@@ -248,6 +357,8 @@ std::string_view PriceSourceName(al::VecToMatPriceSource source) {
       return "calibrated-insert+register-store";
     case Pricing::ProbePriceOverride:
       return "probe-price-override";
+    case Pricing::SplitFifoRepackDeviceRanking:
+      return "split-fifo-repack-device-ranking";
   }
   throw pypto::ValueError("Unknown Vec-to-Mat pricing source");
 }
@@ -321,8 +432,9 @@ void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::Lay
 int VecToMatSites(std::string_view command, int argc, char** argv) {
   const bool list = command == "list-vec-to-mat";
   const bool price = command == "price-vec-to-mat-sites";
-  if (list ? argc != 3 : argc < 5) {
-    std::cerr << "Usage: auto_layout_solver list-vec-to-mat INPUT\n"
+  if (list ? argc < 3 : argc < 5) {
+    std::cerr << "Usage: auto_layout_solver list-vec-to-mat INPUT [--apply-comparable-operation-costs]"
+                 " [--dump-operation-costs] [--write-priced-ir OUTPUT]\n"
                  "       auto_layout_solver force-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE [...]\n"
                  "       auto_layout_solver price-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE=CYCLES [...]\n";
     return 2;
@@ -332,8 +444,14 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
         std::dynamic_pointer_cast<const ir::Program>(ir::serialization::DeserializeFromFile(argv[2]));
     if (!program) throw pypto::ValueError("Expected serialized Program");
     pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend950);
+    OperationCostProbeOptions probe;
+    if (list) {
+      for (int i = 3; i < argc; ++i) {
+        if (!probe.Consume(argc, argv, i)) throw pypto::ValueError("Unknown option " + std::string(argv[i]));
+      }
+    }
     al::LayoutWritebackBindings bindings;
-    auto instance = al::ExtractLayoutInstance(program, {}, {}, {}, &bindings);
+    auto instance = al::ExtractLayoutInstance(program, probe.model, {}, {}, &bindings);
     std::unordered_map<std::string, al::OperationNode*> sites;
     for (auto& op : instance.operations) {
       if (FindVecToMatSource(instance, op)) sites.emplace(op.op_id, &op);
@@ -341,7 +459,7 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
 
     std::unordered_map<std::string, std::string> forced;
     std::unordered_map<std::string, std::unordered_map<std::string, double>> prices;
-    for (int i = 4; i < argc; ++i) {
+    for (int i = 4; !list && i < argc; ++i) {
       const std::string argument = argv[i];
       const size_t separator = argument.find('=');
       const size_t price_separator = argument.rfind('=');
@@ -399,13 +517,17 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
         throw pypto::ValueError("Solver did not select '" + route + "' at '" + id + "'");
       }
     }
-    if (!list) {
+    if (!list || !probe.output.empty()) {
       const auto conflicts = al::CheckVecConversionCapacity(instance, assignment);
       if (!conflicts.empty()) throw pypto::ValueError(conflicts.front());
       const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
-      ir::serialization::SerializeToFile(rewritten, argv[3]);
+      ir::serialization::SerializeToFile(rewritten, list ? probe.output : argv[3]);
     }
-    PrintVecToMatSites(instance, assignment, ordinary.Assignment(), before_filter);
+    if (probe.dump) {
+      PrintOperationCostDiagnostics(instance);
+    } else {
+      PrintVecToMatSites(instance, assignment, ordinary.Assignment(), before_filter);
+    }
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
@@ -426,6 +548,7 @@ int main(int argc, char** argv) {
   using pypto::backend::BackendType;
   BackendType target = BackendType::Ascend910;
   bool dump_costs = false;
+  OperationCostProbeOptions probe;
   for (int i = 2; i < argc; ++i) {
     const std::string flag = argv[i];
     if (flag == "--dump-costs") {
@@ -437,21 +560,35 @@ int main(int argc, char** argv) {
         return 2;
       }
       target = arch == "a5" ? BackendType::Ascend950 : BackendType::Ascend910;
-    } else {
+    } else if (!probe.Consume(argc, argv, i)) {
       std::cerr << "Unknown or incomplete argument: " << flag << '\n';
       return 2;
     }
   }
   if (argc < 2) {
-    std::cerr
-        << "Usage: auto_layout_solver <pre-layout-program.msgpack> [--backend a2a3|a5] [--dump-costs]\n";
+    std::cerr << "Usage: auto_layout_solver <pre-layout-program.msgpack> [--backend a2a3|a5]"
+                 " [--dump-costs|--dump-operation-costs] [--apply-comparable-operation-costs]"
+                 " [--write-priced-ir OUTPUT]\n";
     return 2;
   }
   const auto program = std::dynamic_pointer_cast<const pypto::ir::Program>(
       pypto::ir::serialization::DeserializeFromFile(argv[1]));
   if (!program) throw pypto::ValueError("Expected serialized Program");
   pypto::backend::BackendConfig::SetBackendType(target);
-  const auto problem = al::ExtractLayoutInstance(program);
+  al::LayoutWritebackBindings bindings;
+  const auto problem =
+      al::ExtractLayoutInstance(program, probe.model, {}, {}, probe.output.empty() ? nullptr : &bindings);
+  if (!probe.output.empty()) {
+    const auto solved = al::SolveAutoLayout(problem);
+    const auto rewritten =
+        al::detail::ApplySolvedLayout(problem, std::move(bindings), solved.WritebackAssignment());
+    pypto::ir::serialization::SerializeToFile(rewritten, probe.output);
+  }
+  if (probe.dump) {
+    PrintOperationCostDiagnostics(problem);
+    return 0;
+  }
+  if (!probe.output.empty() && !dump_costs) return 0;
   if (dump_costs) {
     std::cout << "backend\top_id\top_name\tinputs\toutput\tinvocations\tcycles_per_invocation\tnotes"
                  "\tinput_values\toutput_value\trequired_source_value\n";

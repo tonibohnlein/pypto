@@ -105,3 +105,22 @@ add_test(NAME pypto_auto_layout_pass_test COMMAND pypto_auto_layout_pass_test)
 
 add_executable(auto_layout_solver EXCLUDE_FROM_ALL ../../benchmarks/auto_layout_solver.cpp)
 target_link_libraries(auto_layout_solver PRIVATE pypto_native msgpackc-cxx)
+
+# The ordinary and wheel builds use the checked-in subset without an upstream tree.
+set(PYPTO_PTO_ISA_COST_REFERENCE "" CACHE PATH "Pinned local PTO-ISA tree for operation-cost parity")
+if(PYPTO_PTO_ISA_COST_REFERENCE)
+    find_package(Python REQUIRED COMPONENTS Interpreter)
+    add_executable(pypto_pto_operation_cost_reference_test pto_operation_cost_reference_test.cpp)
+    target_link_libraries(pypto_pto_operation_cost_reference_test PRIVATE pypto_native)
+    target_include_directories(pypto_pto_operation_cost_reference_test SYSTEM PRIVATE
+        "${PYPTO_PTO_ISA_COST_REFERENCE}/include/pto/costmodel/stubs"
+        "${PYPTO_PTO_ISA_COST_REFERENCE}/include")
+    set_property(TARGET pypto_pto_operation_cost_reference_test PROPERTY CXX_STANDARD 23)
+    target_compile_definitions(pypto_pto_operation_cost_reference_test PRIVATE
+        __COSTMODEL __NPU_ARCH__=2201 PTO_COMM_NOT_SUPPORTED)
+    target_compile_options(pypto_pto_operation_cost_reference_test PRIVATE -UNDEBUG -include stddef.h)
+    add_test(NAME pypto_pto_operation_cost_reference_test COMMAND pypto_pto_operation_cost_reference_test)
+    add_test(NAME pypto_pto_operation_cost_snapshot_test COMMAND "${Python_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/scripts/generate_pto_operation_costs.py" --check
+        "${PYPTO_PTO_ISA_COST_REFERENCE}")
+endif()

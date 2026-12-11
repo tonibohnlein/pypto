@@ -135,6 +135,9 @@ struct VecToMatDeviceRanking {
   [[nodiscard]] static std::optional<NativeFifoRank> NativeProducer(
       VecToMatProtocol protocol, const std::shared_ptr<const ir::Op>& producer, DataType dtype, int64_t rows,
       int64_t cols, int64_t epochs);
+  /// Whole-leaf pitch ordering for the measured split FP16 cast and repack.
+  [[nodiscard]] static std::optional<RepackRank> SplitNativeRepack(
+      const std::shared_ptr<const ir::Call>& cast, const ir::TileType& joined);
 };
 
 struct VecToMatCostTable {

@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -23,6 +24,7 @@
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_layout_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/operation_cost.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
@@ -155,6 +157,8 @@ struct ValueNode {
   // All consumers in this handoff group share one copy. The ranking compares complete
   // routes and supplies no independent cycle price for this common repack.
   std::optional<CompactMode> preferred_shared_repack;
+  // A set_validshape may have changed the active descriptor through this backing.
+  bool has_mutated_vec_validity = false;
 
   [[nodiscard]] int64_t NumElements() const;
   [[nodiscard]] int64_t ByteSize() const;
@@ -183,6 +187,7 @@ enum class VecToMatPriceSource : uint8_t {
   InterpolatedNativeDeviceRanking,
   CalibratedInsertRegisterStore,
   ProbePriceOverride,
+  SplitFifoRepackDeviceRanking,
 };
 
 /// One legal input/output layout configuration for an IR operation.
@@ -217,6 +222,8 @@ struct OperatorConfig {
   std::optional<size_t> required_source_input = std::nullopt;
   // Provenance for the route's operator cost or ordering when prices tie.
   VecToMatPriceSource vec_to_mat_price_source = VecToMatPriceSource::Unspecified;
+  // Temporary extraction-only binding. Cleared once this recipe's costs are frozen.
+  std::optional<size_t> handoff_price_index = std::nullopt;
   [[nodiscard]] double RepeatedCost(int64_t invocations, double effective_invocations) const;
   [[nodiscard]] LayoutSpec ExecutionInputLayout(size_t index) const;
 
@@ -253,6 +260,15 @@ struct LayoutCostModel {
   // precedence over the backend's calibrated defaults.
   void SetBackend(const backend::Backend& target);
   [[nodiscard]] const backend::Backend* GetBackend() const { return backend_; }
+  // An explicit experiment takes precedence over the target's optional registry.
+  std::shared_ptr<const backend::OperationCostRegistry> operation_cost_override;
+  bool record_operation_costs = false;
+  bool use_comparable_operation_costs = false;
+  [[nodiscard]] bool CollectOperationCosts() const {
+    return record_operation_costs || operation_cost_override ||
+           (use_comparable_operation_costs && operation_costs_);
+  }
+  [[nodiscard]] backend::OperationPriceAttempt TryPrice(backend::OperationCostQuery& query) const;
   [[nodiscard]] bool SupportsStridedVecRelayout() const {
     return layout_spec_->supports_strided_vec_relayout;
   }
@@ -366,6 +382,8 @@ struct LayoutCostModel {
                                        const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
 
   const backend::Backend* backend_ = nullptr;
+  const backend::OperationCostRegistry* operation_costs_ = nullptr;
+  std::string operation_cost_target_;
   const backend::AscendLayoutSpec* layout_spec_ = &backend::kUnconfiguredAscendLayoutSpec;
   backend::AscendL0CostModel l0_costs_ = backend::GetAscend910L0Spec().cost_model;
   int64_t gm_access_granularity_bytes_ = 512;
@@ -376,6 +394,22 @@ struct LayoutCostModel {
 using CustomConversionCostMap =
     std::unordered_map<std::string,
                        std::unordered_map<std::pair<LayoutSpec, LayoutSpec>, double, LayoutPairHash>>;
+
+/// A pricing attempt retained independently of solver and writeback identity.
+/// A configuration index refers to the final candidate list. Conversion endpoints
+/// are in the original value's coordinates, even when the instruction swaps axes.
+struct OperationCostDiagnostic {
+  std::string key;
+  std::optional<size_t> config_index;
+  std::optional<std::pair<LayoutSpec, LayoutSpec>> conversion;
+  std::optional<size_t> operand;
+  backend::OperationCostQuery query;
+  backend::OperationCostScope legacy_scope;
+  double legacy_cycles;
+  double legacy_issue_cycles;
+  double active_cycles;
+  backend::OperationPriceAttempt attempt;
+};
 
 /// Vec pressure events for one kernel call site, indexed by operation and value.
 struct VecMemoryRegion {
@@ -410,6 +444,10 @@ struct LayoutProblemInstance {
   LayoutCostModel cost_model;
   /// Optional per-value `(src, dst) -> cost` overrides, in modeled cycles.
   CustomConversionCostMap custom_conversion_costs;
+  /// Per-invocation provider bases, set once after extraction and shared by copies
+  /// of the instance used for capacity repair. Legality and loader policies still apply.
+  std::shared_ptr<const CustomConversionCostMap> frozen_conversion_costs;
+  std::vector<OperationCostDiagnostic> operation_cost_diagnostics;
   /// When true (set by `ExtractLayoutInstance`), penalize unmaterializable GM internal conversions and
   /// multi-representation GM inputs so the solver avoids unrewritable assignments.
   bool forbid_unmaterializable_gm_conversions = false;
