@@ -1,5 +1,22 @@
 # 910B2 device task for Qwen prefill synchronization controls
 
+## Closed on 2026-12-11
+
+Retain the production schedules for both kernels and end this device experiment. Neither control delivered a measurable entry-latency benefit in two-layer, batch-1 Qwen prefill at sequence length 128.
+
+| Control | Endpoint | Physical cards | Pairs | Control − PyPTO, µs (95% interval) |
+| --- | --- | ---: | ---: | ---: |
+| Cast loop-boundary flags | Isolated leaf | 3 | 96 | +0.013 [−0.077, +0.140] |
+| LM-head publication delay | Isolated leaf | 4 | 96 | −1.265 [−2.398, +0.375] |
+| Cast loop-boundary flags | Prefill entry | 3 | 65 | −8.703 [−19.833, +3.810] |
+| LM-head publication delay | Prefill entry | 4 | 104 | −4.498 [−16.030, +4.540] |
+
+These are swimlane timings. The estimate averages per-card median paired differences, pooling lanes on the same physical card before bootstrapping cards and then paired blocks. All four intervals include zero. Host replay shows that cast removed 240 guard evaluations at the cost of 80 extra flag pairs. LM head delayed publication enough to add 3,960 completion requirements at extraction. Both changes passed the device correctness checks. The timing results apply to these two protocols and this geometry.
+
+The archive `run-qps-prefill-sync-controls-20261211.tar.gz` (SHA-256 `b146272f309292ec480f1d6cc609dd17649bd485e405b1b4b9f5158bc1b1678f`) contains the raw measurements, six verified sources and device report. The following sections preserve the original task at experiment commit `1ecc94918`.
+
+## Original objective
+
 Measure the cost of a loop-boundary flag protocol on `mlp_out_cast` and of delaying the first extraction in each four-load K-loop group on `lm_head`. The deliverable is a paired latency result for each change, with numerical checks and native evidence that the change survived compilation.
 
 ## Inputs and setup
