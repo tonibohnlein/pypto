@@ -32,6 +32,7 @@
 
 #include "caller_gm_disjointness.h"
 #include "loop_placement_ranges.h"
+#include "pipeline_reuse.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
@@ -1099,6 +1100,7 @@ class AccessCollector : public IRVisitor {
   const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
   const TransferViewAnalysis& Definitions() const { return Views(); }
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
+  const auto& IntervalsByBase() const { return interval_by_base_; }
   bool HasEarlyExit() const { return has_early_exit_; }
   bool HasUnmodelledSync() const { return unmodelled_sync_; }
   bool IsInvariantLoopScalar(const Var* var, const CountedLoop& loop) const {
@@ -5223,7 +5225,8 @@ AccessCollector CollectAccesses(const FunctionPtr& func, const AllocationPlan& a
   return collector;
 }
 
-std::vector<RecognizedReusePenalty> RecognizeCollected(const AllocationPlan& allocation_plan,
+std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func, const backend::Backend& backend,
+                                                       const AllocationPlan& allocation_plan,
                                                        const AccessCollector& collector,
                                                        ReuseEnumeration enumeration, PairRecorder* recorder) {
   FrontierModels models;
@@ -5275,6 +5278,28 @@ std::vector<RecognizedReusePenalty> RecognizeCollected(const AllocationPlan& all
       enumeration == ReuseEnumeration::ReferenceAllPairs
           ? EnumerateAllPairs(allocation_plan, models, collector, recorder)
           : EnumerateIndexedSweep(allocation_plan, models, collector, recorder);
+  if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
+      !collector.HasEarlyExit() && !collector.HasUnmodelledSync() && collector.AllPipeFences().empty()) {
+    const auto candidates = FindSplitStoreHandoffs(func);
+    if (!candidates.empty()) {
+      std::unordered_set<PairKey, PairKeyHash> excluded;
+      for (const auto& edge : penalties) excluded.insert({edge.first_interval, edge.second_interval});
+      for (const auto& sep : allocation_plan.separations) excluded.insert(NormalizePair(sep.first, sep.second));
+      const auto& ids = collector.IntervalsByBase();
+      for (const auto& [load, store] : candidates) {
+        const auto a = ids.find(load), b = ids.find(store);
+        if (a == ids.end() || b == ids.end() || a->second == b->second) continue;
+        const auto pair = NormalizePair(a->second, b->second);
+        if (LifetimePairBlocker(allocation_plan.intervals[pair.first], allocation_plan.intervals[pair.second]) ||
+            !excluded.insert(pair).second) continue;
+        penalties.push_back({pair.first, pair.second, 1, {}});
+        if (recorder && recorder->Matches(pair.first, pair.second)) {
+          recorder->explanation.visited_by_enumerator = true;
+          recorder->explanation.edge_origin = "pipeline_split_store";
+        }
+      }
+    }
+  }
   std::sort(penalties.begin(), penalties.end(),
             [](const RecognizedReusePenalty& lhs, const RecognizedReusePenalty& rhs) {
               return std::tie(lhs.first_interval, lhs.second_interval) <
@@ -5643,7 +5668,7 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& f
                                                             ReuseEnumeration enumeration) {
   if (!func || allocation_plan.intervals.empty()) return {};
   const auto collector = CollectAccesses(func, allocation_plan, backend, nullptr);
-  return RecognizeCollected(allocation_plan, collector, enumeration, nullptr);
+  return RecognizeCollected(func, backend, allocation_plan, collector, enumeration, nullptr);
 }
 
 ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const AllocationPlan& allocation_plan,
@@ -5661,7 +5686,7 @@ ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const Alloca
   const auto pair = NormalizePair(first_interval, second_interval);
   PairRecorder recorder{pair.first, pair.second, result, func, program};
   const auto collector = CollectAccesses(func, allocation_plan, backend, &recorder.inventory);
-  result.production_edges = RecognizeCollected(allocation_plan, collector, enumeration, &recorder);
+  result.production_edges = RecognizeCollected(func, backend, allocation_plan, collector, enumeration, &recorder);
   return result;
 }
 
@@ -5734,7 +5759,7 @@ LoopPlacementExplanation ExplainLoopPlacement(const FunctionPtr& func,
   const auto& loop = report.loop.emplace(DescribeLoop(*loop_id, collector.Loops().at(*loop_id), collector));
 
   const auto reserve = ResolveReserveBufferBases(func, *policy);
-  const auto penalties = RecognizeCollected(plan, collector, ReuseEnumeration::IndexedSweep, nullptr);
+  const auto penalties = RecognizeCollected(func, backend, plan, collector, ReuseEnumeration::IndexedSweep, nullptr);
   const auto prepared =
       BuildProblem(func, plan, *policy, reserve.reserved_end_by_space, &backend, &penalties);
   if (!ValidateLoopPlacement(plan, prepared, offsets, report)) return report;

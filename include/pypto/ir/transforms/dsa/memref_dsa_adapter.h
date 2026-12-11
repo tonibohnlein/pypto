@@ -63,7 +63,8 @@ struct PreparedProblem {
 /**
  * @brief Remove only pipeline-only hard relations and price the newly legal reuse.
  */
-[[nodiscard]] dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared);
+[[nodiscard]] dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, const FunctionPtr& func,
+                                                  const backend::Backend* backend);
 
 /**
  * @brief Convert validated offsets to fresh MemRefs, preserving view offsets.
