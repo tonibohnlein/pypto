@@ -31,6 +31,7 @@
 #include "pypto/backend/common/buffer_scalar_recipes.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/buffer_view_semantics.h"
+#include "pypto/backend/common/cube_operand_types.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/kind_traits.h"
@@ -239,6 +240,7 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
   using ir::MemorySpace;
   using ir::PipeType;
   BufferNativeVariant variant;
+  int64_t stage_row_bytes = 0;
   auto reject = [&](std::string reason) {
     if (variant.sync_qualified) {
       variant.sync_qualified = false;
@@ -406,6 +408,25 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
       variant.pipe = PipeType::MTE1;
       variant.variant_id = extract ? "aic_mat_extract" : "aic_mat_copy";
       variant.signal_free_certified = a2a3;
+      if (a2a3 && !extract && destination->memory_space_ == MemorySpace::Left && source->shape_[0] == 1 &&
+          source->blayout_ == ir::TileLayout::row_major) {
+        const bool row_descriptors =
+            IsCubeOperandDtype(source->dtype_) && source->slayout_ == ir::TileLayout::none_box &&
+            source->fractal_ == 512 && destination->blayout_ == ir::TileLayout::col_major &&
+            destination->slayout_ == ir::TileLayout::row_major && destination->fractal_ == 512 &&
+            source->compact_ == ir::CompactMode::null && destination->compact_ == ir::CompactMode::null &&
+            source->pad_ == ir::PadValue::null && destination->pad_ == ir::PadValue::null &&
+            source->valid_shape_[0] == 1;
+        const auto width = row_descriptors
+                               ? CubeStageRowBytes(source->dtype_, source->shape_[1], source->valid_shape_[1])
+                               : std::nullopt;
+        if (width) {
+          stage_row_bytes = *width;
+          variant.variant_id = "aic_mat_to_left_row";
+        } else {
+          reject("A2/A3 Mat-to-Left row staging requires static valid K and 512-byte physical blocks");
+        }
+      }
     }
   } else if (IsOp(call, "buffer.insert")) {
     const auto source = As<BufferType>(call->args_[0]->GetType());
@@ -440,11 +461,33 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
     const auto lhs = As<BufferType>(call->args_[0]->GetType());
     const auto rhs = As<BufferType>(call->args_[1]->GetType());
     const auto dst = As<BufferType>(call->args_[2]->GetType());
+    if (selected) {
+      const auto support = selected->CheckOpSupport(call);
+      if (support.status == OpSupportStatus::Unsupported) reject(support.reason);
+    }
+    if (lhs && rhs && dst && lhs->valid_shape_.size() == 2 && rhs->valid_shape_.size() == 2 &&
+        dst->valid_shape_.size() == 2) {
+      const auto active = [](int64_t value) {
+        return value < 0 ? std::nullopt : std::optional<int64_t>{value};
+      };
+      const auto m = active(lhs->valid_shape_[0]), k = active(lhs->valid_shape_[1]);
+      const auto rhs_k = active(rhs->valid_shape_[0]), n = active(rhs->valid_shape_[1]);
+      for (auto extent : {m, k, rhs_k, n}) {
+        if (extent && !IsCubeActiveExtent(*extent))
+          reject("Matmul has a static active extent outside [1,4095]");
+      }
+      if (!CubeActiveExtentsAgree(k, rhs_k) || !CubeActiveExtentsAgree(m, active(dst->valid_shape_[0])) ||
+          !CubeActiveExtentsAgree(n, active(dst->valid_shape_[1]))) {
+        reject("Matmul active M/N/K must describe a common product");
+      }
+      if (a2a3 && !HasA2A3MatmulRowBacking(lhs->valid_shape_[0], lhs->shape_[0], dst->shape_[0]))
+        reject("A2/A3 TMATMUL with active M=1 requires 16 physical rows in Left and Acc");
+    }
     variant.accumulator_size_eligible =
         a2a3 && lhs && rhs && dst && lhs->memory_space_ == MemorySpace::Left &&
         rhs->memory_space_ == MemorySpace::Right && dst->memory_space_ == MemorySpace::Acc &&
-        lhs->shape_[0] > 0 && lhs->shape_[0] <= 4095 && lhs->shape_[1] > 0 && lhs->shape_[1] <= 4095 &&
-        rhs->shape_[1] > 0 && rhs->shape_[1] <= 4095 && lhs->shape_[1] == rhs->shape_[0] &&
+        IsCubeActiveExtent(lhs->shape_[0]) && IsCubeActiveExtent(lhs->shape_[1]) &&
+        IsCubeActiveExtent(rhs->shape_[1]) && lhs->shape_[1] == rhs->shape_[0] &&
         dst->shape_[0] == lhs->shape_[0] && dst->shape_[1] == rhs->shape_[1] &&
         (lhs->shape_[0] / 16) * (rhs->shape_[1] / 16) >= 10;
   } else {
@@ -625,6 +668,7 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
     const auto data = entry.GetBufferArgEffect(i, call->kwargs_).data;
     const bool workspace = entry.IsWorkspaceArg(i);
     auto& contract = variant.operand_contracts[i];
+    contract.access_prefix_bytes = stage_row_bytes;
     contract.may_read = (data == ir::BufferAccess::Read || data == ir::BufferAccess::ReadWrite);
     contract.may_write = (data == ir::BufferAccess::Write || data == ir::BufferAccess::ReadWrite);
     const auto buf = As<BufferType>(call->args_[i]->GetType());

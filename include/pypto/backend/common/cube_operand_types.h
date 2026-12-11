@@ -13,6 +13,7 @@
 #define PYPTO_BACKEND_COMMON_CUBE_OPERAND_TYPES_H_
 
 #include <cstdint>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -20,6 +21,42 @@
 #include "pypto/core/dtype.h"
 
 namespace pypto::backend {
+
+inline constexpr int64_t kMaxCubeActiveExtent = 4095;
+
+constexpr bool IsCubeActiveExtent(int64_t value) {
+  return value > 0 && value <= kMaxCubeActiveExtent;
+}
+
+// A missing extent is checked from the live descriptor at emission.
+inline bool CubeActiveExtentsAgree(std::optional<int64_t> lhs, std::optional<int64_t> rhs) {
+  return !lhs || !rhs || *lhs == *rhs;
+}
+
+// A2/A3 TMATMUL expands M=1 to M=16. The L0A and L0C descriptors
+// must both provide physical backing for those lanes. GEMV is separate.
+inline bool HasA2A3MatmulRowBacking(int64_t active_m, int64_t lhs_rows, int64_t acc_rows) {
+  return (active_m > 1) || (lhs_rows >= 16 && acc_rows >= 16);
+}
+
+// Mat-to-Left row-vector staging copies whole 512-byte blocks. Columns
+// count storage carriers (including packed FP4), not logical K elements.
+inline constexpr int64_t kCubeStageBlockBytes = 512;
+
+inline bool IsCubeStageRowWidth(DataType dtype, int64_t columns) {
+  const auto bytes = static_cast<int64_t>(dtype.GetByte());
+  return bytes > 0 && kCubeStageBlockBytes % bytes == 0 && columns > 0 &&
+         columns % (kCubeStageBlockBytes / bytes) == 0;
+}
+
+inline std::optional<int64_t> CubeStageRowBytes(DataType dtype, int64_t columns, int64_t active_columns) {
+  if (!IsCubeStageRowWidth(dtype, columns) || active_columns <= 0 || active_columns > columns)
+    return std::nullopt;
+  const auto block_columns = kCubeStageBlockBytes / static_cast<int64_t>(dtype.GetByte());
+  const auto blocks = 1 + (active_columns - 1) / block_columns;
+  if (blocks > 255) return std::nullopt;  // Native repeat field.
+  return blocks * kCubeStageBlockBytes;
+}
 
 /// Architectures a Cube operand pair is available on, as a bit mask.
 inline constexpr uint8_t kCubeArchA2A3 = 1U << 0;

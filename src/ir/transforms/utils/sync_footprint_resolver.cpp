@@ -661,6 +661,19 @@ void SyncFootprintResolver::RequireAccReluInsertPlacement(const CallPtr& call) c
       << "FIXPIPE pre_relu insertion requires aligned, placed full-valid Acc and Mat matrix views";
 }
 
+void SyncFootprintResolver::RequireCubePlacement(const CallPtr& call, bool row_stage) const {
+  if (!backend::HasA2A3LocalSyncRecipes(selected_)) return;
+  if (!row_stage && !IsOp(call, "buffer.matmul") && !IsOp(call, "buffer.matmul_acc")) return;
+  for (const auto& arg : call->args_) {
+    const auto* view = ViewOf(arg);
+    if (!view || !view->byte_hull) continue;
+    const auto alignment = selected_->GetMemAlignment(view->space);
+    CHECK_SPAN(alignment > 0 && view->byte_hull->begin % alignment == 0, call->span_)
+        << call->op_->name_ << " requires a " << alignment << "-byte aligned "
+        << MemorySpaceToString(view->space) << " address";
+  }
+}
+
 void SyncFootprintResolver::RequireVecTransferPlacement(const backend::BufferSyncOperation& operation) const {
   const auto& call = operation.Operation();
   const bool insert = IsOp(call, "buffer.insert");
@@ -1428,15 +1441,19 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(
   out.byte_hull = view->byte_hull;
   bool full_write_operand = false;
   int64_t read_granularity_bytes = 0;
+  int64_t access_prefix_bytes = 0;
   if (operand_contract) {
     full_write_operand = operand_contract->definite_overwrite;
     read_granularity_bytes = operand_contract->read_granularity_bytes;
-  } else if (call && arg_idx < call->args_.size() && (out.write || (space == MemorySpace::Vec && out.read))) {
+    access_prefix_bytes = operand_contract->access_prefix_bytes;
+  } else if (call && arg_idx < call->args_.size() &&
+             (out.write || (out.read && (space == MemorySpace::Vec || IsOp(call, "buffer.copy"))))) {
     const auto variant = selected_ ? backend::SelectBufferNativeVariant(call, core_, *selected_)
                                    : backend::SelectBufferNativeVariant(call, core_, nullptr, target_);
     if (arg_idx < variant.operand_contracts.size()) {
       full_write_operand = variant.operand_contracts[arg_idx].definite_overwrite;
       read_granularity_bytes = variant.operand_contracts[arg_idx].read_granularity_bytes;
+      access_prefix_bytes = variant.operand_contracts[arg_idx].access_prefix_bytes;
     }
   }
   out.writes_full_view =
@@ -1478,6 +1495,23 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(
   // Matrix space: Mat, Left, Right, Acc.
   if (view->root_id == 0) return out;
   const auto& root = roots_[view->root_id - 1];
+  if (access_prefix_bytes && selected_) {
+    const auto has_fixed_stage_address = [&](const ExprPtr& argument) {
+      const auto* staged = ViewOf(argument);
+      if (!staged || staged->kind != SyncViewKind::PlacedLocal || staged->peer_borrow || !staged->byte_hull ||
+          IsDynamicValidTouched(argument.get()) || OverlapsDynamicValid(staged->space, *staged->byte_hull))
+        return false;
+      const auto alignment = selected_->GetMemAlignment(staged->space);
+      return alignment && staged->byte_hull->begin % alignment == 0 &&
+             access_prefix_bytes <= staged->byte_hull->end - staged->byte_hull->begin;
+    };
+    if (std::all_of(call->args_.begin(), call->args_.end(), has_fixed_stage_address)) {
+      out.byte_hull->end = out.byte_hull->begin + access_prefix_bytes;
+    }
+    // Staging does not inherit a generic matrix overwrite certificate.
+    out.writes_full_view = false;
+    return out;
+  }
   out.matrix_box = view->matrix_box;
 
   // Subtile coordinate resolution for buffer.extract (Mat -> Left/Right) and buffer.insert (Acc -> Mat).

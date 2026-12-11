@@ -40,6 +40,7 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/cube_operand_types.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_preconditions.h"
 #include "pypto/codegen/distributed/comm_layout.h"
@@ -83,8 +84,8 @@
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/codegen/pto/pto_function_state.h"
 #include "pypto/ir/verifier/sync.h"
+#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
@@ -3141,7 +3142,7 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     }
     if (value) {
       // An extent can become constant after type inference during loop specialization.
-      CHECK_SPAN(*value > 0 && *value <= 4095, op->span_)
+      CHECK_SPAN(backend::IsCubeActiveExtent(*value), op->span_)
           << op->op_->name_ << " requires instruction valid M, K and N between 1 and 4095, got " << *value;
       if (mx_k) {
         CHECK_SPAN(*value % 64 == 0, op->span_) << "MAD_MX valid K must be divisible by 64";
@@ -3151,8 +3152,8 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     const auto lo = NewTemp(), hi = NewTemp(), ok = NewTemp();
     Emit(lo + " = arith.cmpi sgt, " + dim + ", " + GetOrEmitConstant(int64_t{0}, DataType::INDEX) +
          " : index");
-    Emit(hi + " = arith.cmpi sle, " + dim + ", " + GetOrEmitConstant(int64_t{4095}, DataType::INDEX) +
-         " : index");
+    Emit(hi + " = arith.cmpi sle, " + dim + ", " +
+         GetOrEmitConstant(backend::kMaxCubeActiveExtent, DataType::INDEX) + " : index");
     Emit(ok + " = arith.andi " + lo + ", " + hi + " : i1");
     EmitCubeGuard(ok, "MAD valid extent outside [1,4095]");
     return {std::nullopt, dim};
@@ -3184,7 +3185,8 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     Emit(equal + " = arith.cmpi eq, " + as_index(a) + ", " + as_index(b) + " : index");
     EmitCubeGuard(equal, "MAD operands require matching valid K");
   } else {
-    CHECK_SPAN(*a.value == *b.value, op->span_) << op->op_->name_ << " requires matching valid K";
+    CHECK_SPAN(backend::CubeActiveExtentsAgree(a.value, b.value), op->span_)
+        << op->op_->name_ << " requires matching valid K";
   }
   if (mx && (!a.value || !b.value)) {
     auto rem = NewTemp(), aligned = NewTemp();

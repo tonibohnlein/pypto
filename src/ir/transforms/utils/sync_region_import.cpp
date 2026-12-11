@@ -146,6 +146,7 @@ const backend::BufferSyncOperation& SyncRegionImport::QualifyPayload(const CallP
   if (!checked.count(call.get())) {
     const auto& resolver = Resolver(/*resolve_peer_slots=*/false);
     resolver.RequireVecTransferPlacement(operation);
+    resolver.RequireCubePlacement(call, operation.Implementation().VariantId() == "aic_mat_to_left_row");
     resolver.RequireAccReluInsertPlacement(call);
     resolver.RequireWorkspaceSeparation(operation);
     checked.insert(call.get());

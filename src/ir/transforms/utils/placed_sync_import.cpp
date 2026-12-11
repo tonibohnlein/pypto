@@ -2073,6 +2073,7 @@ class Importer {
                                    : backend::QualifyBufferSyncOperation(call, result.owner->func_type_,
                                                                          result.hardware_target));
     const auto& implementation = operation.Implementation();
+    resolver->RequireCubePlacement(call, implementation.VariantId() == "aic_mat_to_left_row");
     SyncSite site{call, nullptr, implementation.Pipe(), {}};
     site.projected_gm_read = CheckExternalEffects(operation, call);
     // Track modes by operand, not storage: in-place operands can share bytes
@@ -2279,7 +2280,12 @@ class Importer {
       auto sid = Storage(call->args_[0]), tid = Storage(call->args_[target]);
       const auto& s = result.storage[sid];
       const auto& t = result.storage[tid];
-      if (!extract && implementation.Pipe() == PipeType::V) {
+      if (!extract && implementation.OperandContract(0).access_prefix_bytes) {
+        CHECK(implementation.OperandContract(0).access_prefix_bytes == s.bytes && s.bytes == t.bytes)
+            << "Compact Mat-to-Left row staging requires a full native byte footprint";
+        enclosure(0, false);
+        enclosure(target, true);
+      } else if (!extract && implementation.Pipe() == PipeType::V) {
         resolver->RequireVecTransferPlacement(operation);
         const auto type = As<BufferType>(call->args_[0]->GetType());
         if (type->valid_shape_ == type->shape_) {
@@ -2361,10 +2367,20 @@ class Importer {
       }
       modes[3].second = true;
     } else if (IsOp(call, "buffer.matmul") || IsOp(call, "buffer.matmul_acc")) {
-      whole(0, false);
-      whole(1, false);
-      if (IsOp(call, "buffer.matmul_acc")) whole(2, false);
-      whole(2, true);
+      const auto cube_box = [&](size_t operand, bool write) {
+        const auto type = As<BufferType>(call->args_[operand]->GetType());
+        if (type->valid_shape_ == type->shape_) {
+          whole(operand, write);
+        } else {
+          // Tail MAD uses hardware operand/accumulator granularity. The
+          // physical capacity bounds it but does not certify a full write.
+          enclosure(operand, write);
+        }
+      };
+      cube_box(0, false);
+      cube_box(1, false);
+      if (IsOp(call, "buffer.matmul_acc")) cube_box(2, false);
+      cube_box(2, true);
       // Initialization is an operation effect, independent of native completion
       // protection. Small valid tiles still overwrite rather than read L0C.
       site.initializes_accumulator = IsOp(call, "buffer.matmul");

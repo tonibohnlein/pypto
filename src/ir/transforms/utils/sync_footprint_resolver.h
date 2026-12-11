@@ -307,6 +307,8 @@ class SyncFootprintResolver {
   // first qualify native transfer placement for both operands.
   std::optional<backend::BufferSyncByteWindow> ExactVecInsertRowWindow(
       const backend::BufferSyncOperation& operation, size_t argument) const;
+  // Validate known operand addresses independently of their byte footprint.
+  void RequireCubePlacement(const CallPtr& call, bool row_stage) const;
   void RequireVecTransferPlacement(const backend::BufferSyncOperation& operation) const;
   void RequireAccReluInsertPlacement(const CallPtr& call) const;
   void RequireWorkspaceSeparation(const backend::BufferSyncOperation& operation) const;

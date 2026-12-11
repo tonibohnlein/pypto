@@ -35,9 +35,9 @@
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/buffer_view_semantics.h"
+#include "pypto/backend/common/cube_operand_types.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/codegen/pto/pto_codegen.h"
-#include "src/codegen/pto/pto_function_state.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -72,6 +72,7 @@
 #include "pypto/ir/verifier/verifier.h"
 #include "src/backend/ascend/a5_nz_insert.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
 #include "src/ir/transforms/utils/a5_resident_sync.h"
@@ -726,6 +727,24 @@ class BufferEmissionPreflight : public ir::IRVisitor {
         !ir::IsOp(call, "buffer.write");
     CHECK_SPAN(direct_non_payload || direct_payload, call->span_)
         << "Operation '" << call->op_->name_ << "' is not supported by direct Buffer IR codegen";
+    const bool cube_matmul = ir::IsOp(call, "buffer.matmul") || ir::IsOp(call, "buffer.matmul_acc");
+    const bool row_stage = selected_variant.variant_id == "aic_mat_to_left_row";
+    if (cube_matmul) {
+      const auto support = backend_->CheckOpSupport(call);
+      CHECK_SPAN(support.status != backend::OpSupportStatus::Unsupported, call->span_) << support.reason;
+      const auto lhs = As<ir::BufferType>(call->args_[0]->GetType());
+      const auto acc = As<ir::BufferType>(call->args_[2]->GetType());
+      CHECK_SPAN(!backend::HasA2A3LocalSyncRecipes(backend_) ||
+                     backend::HasA2A3MatmulRowBacking(lhs->valid_shape_[0], lhs->shape_[0], acc->shape_[0]),
+                 call->span_)
+          << "A2/A3 TMATMUL with active M=1 requires 16 physical rows in Left and Acc";
+    }
+    if ((cube_matmul || row_stage) && backend::HasA2A3LocalSyncRecipes(backend_)) {
+      if (!workspace_footprints_)
+        workspace_footprints_ =
+            std::make_unique<ir::sync::SyncFootprintResolver>(function_, nullptr, false, *backend_);
+      workspace_footprints_->RequireCubePlacement(call, row_stage);
+    }
     if (direct_payload) {
       for (size_t i = 0; i < selected_variant.operand_contracts.size() && i < call->args_.size(); ++i) {
         const auto& contract = selected_variant.operand_contracts[i];

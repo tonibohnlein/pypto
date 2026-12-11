@@ -1604,6 +1604,44 @@ void TestIndependentSlotAndSubtileFrames() {
   assert(!projected.DefinitelyOverwritesWindow(projected.definite_overwrite));
 }
 
+void TestCubeStageRowFootprint() {
+  const std::vector<int64_t> shape{1, 512}, valid{1, 144};
+  const auto mat = std::make_shared<BufferType>(shape, DataType::FP16, MemorySpace::Mat, valid,
+                                                TileLayout::row_major, TileLayout::none_box);
+  const auto left = std::make_shared<BufferType>(shape, DataType::FP16, MemorySpace::Left, valid,
+                                                 TileLayout::col_major, TileLayout::row_major);
+  const auto mutable_mat =
+      std::make_shared<BufferType>(shape, DataType::FP16, MemorySpace::Mat, std::vector<int64_t>{1, -1},
+                                   TileLayout::row_major, TileLayout::none_box);
+  for (bool update_alias : {false, true}) {
+    const auto src = MakeVar("source", mat), dst = MakeVar("staged", left);
+    const auto alias = MakeVar("mutable_alias", mutable_mat);
+    const auto unplaced = MakeVar("unplaced", left);
+    std::vector<StmtPtr> body{AllocBuf(src, 0, mat), AllocBuf(dst, 0, left)};
+    if (update_alias) {
+      body.push_back(AllocBuf(alias, 0, mutable_mat));
+      body.push_back(EvalCall("buffer.set_validshape", {alias, ConstTup({1, 384})}));
+    }
+    auto copy = EvalCall("buffer.copy", {src, dst});
+    auto copy_unplaced = EvalCall("buffer.copy", {src, unplaced});
+    body.push_back(copy);
+    body.push_back(copy_unplaced);
+    const auto fn = MakeAicFn("stage_row", {unplaced}, {ParamDirection::InOut}, body);
+    const SyncFootprintResolver resolver(fn, nullptr, false, "a2a3");
+    const auto call = As<Call>(As<EvalStmt>(copy)->expr_);
+    const auto read = resolver.ResolveOperand(copy.get(), call, 0, BufferAccess::Read, MemorySpace::Mat);
+    const auto write = resolver.ResolveOperand(copy.get(), call, 1, BufferAccess::Write, MemorySpace::Left);
+    const int64_t expected = update_alias ? 1024 : 512;
+    assert(read.byte_hull && read.byte_hull->begin == 0 && read.byte_hull->end == expected);
+    assert(write.byte_hull && write.byte_hull->begin == 0 && write.byte_hull->end == expected);
+    assert(!write.definite_overwrite && !write.matrix_box);
+    const auto unknown =
+        resolver.ResolveOperand(copy_unplaced.get(), As<Call>(As<EvalStmt>(copy_unplaced)->expr_), 0,
+                                BufferAccess::Read, MemorySpace::Mat);
+    assert(unknown.byte_hull && unknown.byte_hull->end == 1024);
+  }
+}
+
 void TestMatrixInsertOverwriteCoverage() {
   // A full FIX insert has a slot-relative guarantee even when the slot moves.
   // Only a fixed slot has an absolute overwrite interval.
@@ -2955,6 +2993,7 @@ int main() {
   pypto::ir::sync::TestBlockedGmStoreRuns();
   pypto::ir::sync::TestB3IterationFiberRefinement();
   pypto::ir::sync::TestIndependentSlotAndSubtileFrames();
+  pypto::ir::sync::TestCubeStageRowFootprint();
   pypto::ir::sync::TestMatrixInsertOverwriteCoverage();
   pypto::ir::sync::TestAffineVecPhysicalByteOrigins();
   pypto::ir::sync::TestB4InitGuardAndSubblockPromotion();

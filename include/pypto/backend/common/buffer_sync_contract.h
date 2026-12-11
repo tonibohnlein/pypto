@@ -72,6 +72,8 @@ struct BufferOperandSyncContract {
   /// native instruction may read ceil(bytes / read_granularity_bytes) * read_granularity_bytes
   /// starting at the operand base address, and that rounded span must fit UB capacity.
   int64_t read_granularity_bytes = 0;
+  /// A certified contiguous native read/write prefix, measured from the operand origin.
+  int64_t access_prefix_bytes = 0;
 };
 
 // Explicit three-state resolution of ISA macro signal resource claims.

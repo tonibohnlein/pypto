@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/cube_operand_types.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -1077,11 +1078,7 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
   const bool packed_left_vector = to_left_vector && out_dtype.IsPackedFp4();
   if (to_left_vector) {
     const auto cols = As<ConstInt>(input_shape[1]);
-    constexpr int64_t kCubeFractalBytes = 512;
-    // TExtractToAVector copies whole blocks for every payload type. For packed FP4,
-    // an IR column counts one byte carrier with two logical K values.
-    const auto block_cols = kCubeFractalBytes / static_cast<int64_t>(out_dtype.GetByte());
-    CHECK_SPAN(!cols || (cols->value_ > 0 && cols->value_ % block_cols == 0), args[0]->span_)
+    CHECK_SPAN(!cols || backend::IsCubeStageRowWidth(out_dtype, cols->value_), args[0]->span_)
         << op_name << " requires a " << out_dtype.ToString()
         << " Mat-to-Left row vector to be physically "
            "padded to a multiple of 512 bytes; keep K in valid_shape";

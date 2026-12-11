@@ -61,6 +61,16 @@ GCC 15.3.1 主机构建通过 663 项 Python 专项测试及全部 16 项 CTest 
 
 **验收**：覆盖合法尾块、单行传输、暂存范围内的相邻写入、不相交邻居、未对齐视图和有效 K 不匹配。按支持的目标记录准入、原生变体和回放。保留[共享 B 回归](../../../../tests/ut/ir/transforms/test_shared_rhs_sync.py)的精确路由，运行其保守覆盖对照。调用方改用共享规则后再删除重复检查。
 
+### 阶段 3 主机验证
+
+Ascend910 AIC 使用目标后端的 Cube 操作数配对规则、与 PTO 代码生成共用的有效维度范围及相等判断，并沿用目标后端的放置对齐要求。普通 A2/A3 TMATMUL 在有效 M 为 1 时可发出 16 行，因此 Buffer 检查要求在有效 M 为 1 或可能为 1 时，Left 和 Acc 均有至少 16 行物理存储。物理 M 为 16、有效 M/K/N 分别为 1/24/8 和 12/24/8 的 FP16 乘法均通过保守前缀规划，PTOAS 0.80 生成 TMATMUL。字节回放验证了暂存、Left 和 Right 读取、Acc 写入及输出写回的顺序。紧凑路径首先拒绝有效范围小于容量的分配。K 不匹配及 L0A 地址偏移 128 字节分别在有效维度和对齐检查处被拒绝。[Cube 生产路径测试](../../../../tests/ut/ir/transforms/test_cube_sync_geometry.py)
+
+已验证的单行 TMOV 使用 A2/A3 的 Mat 到 Left 路径，有效 K 向上取整到 512 字节传输块。回放中，144 个 FP16 元素选中一个块。字节 384 处的写入与其相交 128 字节，保留 MTE1→MTE2 等待。字节 512 处的写入不相交，省去该等待。两种情况均保留 MTE2→MTE1 的生产者标志对，且均生成 TMOV。静态标志对分别为两组和一组，PTO 文本分别为 2,709 和 2,600 字节，生成的 C++ 分别为 4,624 和 4,533 字节。任一端点的有效范围可变或放置未知时，使用分配范围作为保守包络。单行传输前缀不提供确定覆盖证明。[取整暂存回放](../../../../tests/ut/ir/transforms/test_cube_sync_geometry.py) · [别名和放置对照](../../../../tests/ut/cpp/refactor_b_test.cpp)
+
+普通 GEMV 首先在 `SelectBufferIRFunctions/type_layout` 对单行 Mat 输入变量的检查处离开 Buffer 路径。Tile 路径经 PTOAS 生成 TGEMV，由 PTOAS 负责调度。显式编写的 MX GEMM 在 Ascend910 上由 `InsertMxScaleAddr` 拒绝，因为该指令需要 A5。在 Ascend950 上，`SelectBufferIRFunctions/target_architecture` 拒绝 AutoSync 接管，Tile 路径仍在 `pto.tmatmul.mx` 中保留两个缩放操作数。本阶段没有新增 MX 或 GEMV AutoSync 契约。[目标对照](../../../../tests/ut/ir/transforms/test_cube_sync_geometry.py)
+
+GCC 15.3.1 主机构建通过 863 项 Python 测试及全部 16 项 CTest 检查。shared-B 仍能走精确绑定路径，强制保守调度仍在交替槽覆盖写处保留带守卫的 MTE1→MTE2 等待。Qwen 的 132 个 C++ 文件哈希、逐叶路由、接管归属及回退原因均与固定基线一致。[shared-B 回归](../../../../tests/ut/ir/transforms/test_shared_rhs_sync.py) · [基线定义](../../../../tests/benchmarks/prefill_sync/upstream61/baseline.json)
+
 ## 阶段 4 — 用共享变体选择器验证部分选择
 
 上游 Tile 代码生成对不同物理 tile-buffer 类型或基于子视图的操作数选择 `pto.tpartsel`，对类型相同的稠密 tile-buffer 选择 `pto.tsel`。当前 Buffer 配方仅指定 `pto.tsel`。按 Tile 物理视图与子视图规则在 Buffer 代码生成中实现 `pto.tpartsel`。对相同布局的操作数比较 Tile 和 Buffer 输出。按实际重载验证掩码、两个输入读取、目标写入、父视图行距及隐式暂存或事件占用。代码生成和 AutoSync 共享变体选择依据。对尚未验证的重载给出明确拒绝原因。[Tile 选择](../../../../src/backend/ascend/pto_ops_select.cpp) · [Buffer 原生契约](../../../../src/backend/ascend/buffer_sync_contract.cpp)
