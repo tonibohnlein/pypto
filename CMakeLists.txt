@@ -200,6 +200,7 @@ set(PYPTO_SOURCES
     # IR - Transforms
     src/ir/transforms/dsa/allocation_plan.cpp
     src/ir/transforms/dsa/dsa_reuse_penalty_solver.cpp
+    src/ir/transforms/dsa/pipeline_reuse.cpp
     src/ir/transforms/dsa/memref_dsa_adapter.cpp
     src/ir/transforms/dsa/reuse_penalty_recognizer.cpp
     src/ir/transforms/allocate_memory_addr_pass.cpp

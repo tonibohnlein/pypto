@@ -291,6 +291,8 @@ Pipeline intent uses a strict-then-soft policy:
    compile-time OOM/no-fit error. If it reaches the fixed work budget first,
    report search exhaustion without claiming that capacity is insufficient.
 
+On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. This prices their possible reuse across the loop backedge. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
+
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas
 > containing the tile-native memory planner and its cross-root local-overlap

@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "pipeline_reuse.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
@@ -827,7 +828,9 @@ class AccessCollector : public IRVisitor {
   const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
   const TransferViewAnalysis& Definitions() const { return Views(); }
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
+  const auto& IntervalsByBase() const { return interval_by_base_; }
   bool HasEarlyExit() const { return has_early_exit_; }
+  bool HasUnmodelledSync() const { return unmodelled_sync_; }
   bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
   bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
   const char* DirectionalPolicyBlocker() const {
@@ -3429,6 +3432,28 @@ std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const All
       enumeration == ReuseEnumeration::ReferenceAllPairs
           ? EnumerateAllPairs(allocation_plan, models, collector, recorder)
           : EnumerateIndexedSweep(allocation_plan, models, collector, recorder);
+  if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
+      !collector.HasEarlyExit() && !collector.HasUnmodelledSync() && collector.AllPipeFences().empty()) {
+    const auto candidates = FindSplitStoreHandoffs(func);
+    if (!candidates.empty()) {
+      std::unordered_set<PairKey, PairKeyHash> excluded;
+      for (const auto& edge : penalties) excluded.insert({edge.first_interval, edge.second_interval});
+      for (const auto& sep : allocation_plan.separations) excluded.insert(NormalizePair(sep.first, sep.second));
+      const auto& ids = collector.IntervalsByBase();
+      for (const auto& [load, store] : candidates) {
+        const auto a = ids.find(load), b = ids.find(store);
+        if (a == ids.end() || b == ids.end() || a->second == b->second) continue;
+        const auto pair = NormalizePair(a->second, b->second);
+        if (LifetimePairBlocker(allocation_plan.intervals[pair.first], allocation_plan.intervals[pair.second]) ||
+            !excluded.insert(pair).second) continue;
+        penalties.push_back({pair.first, pair.second, 1, {}});
+        if (recorder && recorder->Matches(pair.first, pair.second)) {
+          recorder->explanation.visited_by_enumerator = true;
+          recorder->explanation.edge_origin = "pipeline_split_store";
+        }
+      }
+    }
+  }
   std::sort(penalties.begin(), penalties.end(),
             [](const RecognizedReusePenalty& lhs, const RecognizedReusePenalty& rhs) {
               return std::tie(lhs.first_interval, lhs.second_interval) <
