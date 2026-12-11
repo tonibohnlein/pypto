@@ -1462,6 +1462,13 @@ Pass RealizeSync(bool require_whole_module) {
     if (a5) {
       A5DmaPilot body(/*buffer=*/true);
       body.VisitStmt(function->body_);
+      if (body.bypass_reads != 0) {
+        // The separately compiled VPTO helper changes scalar control state.
+        // Its load result alone cannot certify GM publication or task retirement.
+        return sync::SyncOutcome(function, false,
+                                 "A5 scalar DCache bypass ownership requires native publication and "
+                                 "reader-completion qualification");
+      }
       if (!a5_standalone || function->func_type_ != FunctionType::AIV ||
           ctx->GetSyncStrategy() != AutoSyncStrategy::Event || !body.supported || !body.control_supported ||
           body.sources.size() != 1 || body.destinations.size() != 1) {

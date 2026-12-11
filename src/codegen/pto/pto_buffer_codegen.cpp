@@ -621,6 +621,14 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       IRVisitor::VisitExpr_(call);
       return;
     }
+    if (ir::IsOp(call, "buffer.gm_read_bypass")) {
+      CHECK_SPAN(backend::SupportsBufferGMBypassRead(
+                     call->args_, function_->func_type_ == ir::FunctionType::AIV, backend_),
+                 call->span_)
+          << "Direct Buffer DCache bypass requires a static packed A5 AIV i32 point";
+      IRVisitor::VisitExpr_(call);
+      return;
+    }
     if (ir::IsOp(call, "buffer.read") || ir::IsOp(call, "buffer.write") || ir::IsOp(call, "buffer.gm_read")) {
       const bool gm_read = ir::IsOp(call, "buffer.gm_read");
       const bool supported_core = function_->func_type_ == ir::FunctionType::AIV ||
@@ -1072,7 +1080,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     const auto name = NewNamedTemp(result->name_hint_);
     Emit(name + " = arith.index_cast " + argument + " : i32 to index");
     BindVarToMlir(result, name);
-  } else if (ir::IsOp(call, "buffer.gm_read")) {
+  } else if (ir::IsOp(call, "buffer.gm_read") || ir::IsOp(call, "buffer.gm_read_bypass")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Buffer GM scalar read requires an SSA result";
     registry.ValidateBufferCall(call);
     const auto name = NewNamedTemp(result->name_hint_);

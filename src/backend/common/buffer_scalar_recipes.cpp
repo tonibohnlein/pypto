@@ -141,6 +141,16 @@ bool SupportsBufferGMRead(const std::vector<ir::ExprPtr>& args) {
   return true;
 }
 
+bool IsBufferGMBypassReadPoint(const std::vector<ir::ExprPtr>& args) {
+  if (!SupportsBufferGMRead(args)) return false;
+  const auto tensor = ir::As<ir::TensorType>(args[0]->GetType());
+  const auto indices = ir::As<ir::MakeTuple>(args[1]);
+  if (tensor->dtype_ != DataType::INT32 || tensor->shape_.size() != 1) return false;
+  const auto extent = ir::As<ir::ConstInt>(tensor->shape_[0]);
+  const auto coordinate = ir::As<ir::ConstInt>(indices->elements_[0]);
+  return extent && coordinate && coordinate->value_ >= 0 && coordinate->value_ < extent->value_;
+}
+
 bool SupportsBufferScalarTransfer(const std::vector<ir::ExprPtr>& args, bool load) {
   if (args.size() != 4) return false;
   for (const auto& arg : args)

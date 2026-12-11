@@ -1125,7 +1125,7 @@ void pto_ops_detail::EmitScalarTensorRead(const CallPtr& op, codegen::PTOCodegen
   std::string src = codegen.GetTensorBasePtr(AsVarLike(op->args_[0]));
   const auto src_type = "!pto.ptr<" + codegen.GetTypeString(tensor_type_ptr->dtype_) + ">";
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
-  if (ir::op_predicates::IsDCacheBypassRead(op)) {
+  if (ir::op_predicates::IsDCacheBypassRead(op) || ir::IsOp(op, "buffer.gm_read_bypass")) {
     const auto dst = result.empty() ? codegen.NewTemp() : result;
     EmitScalarDeviceAccess(codegen, tensor_type_ptr->dtype_, src, off, "", dst);
     codegen.SetCurrentExprValue(dst);

@@ -209,10 +209,27 @@ def _validate_delegated_domains(pto_path: Path, source: str, receipt: dict) -> N
         or manifest.get("source_sha256") != receipt.get("source_sha256")
         or manifest_domains != receipt.get("ownership_inventory")
         or helpers != receipt.get("helper_inventory")
+        or manifest.get("helper_artifacts") != receipt.get("helper_artifacts")
         or manifest.get("selected_routes", {}) != receipt.get("selected_routes", {})
         or expected != actual
     ):
         raise ValueError(f"Ownership differs from compiler receipt {receipt_path}; recompile original IR")
+
+
+def _validate_helper_artifacts(pto_path: Path, receipt: dict) -> None:
+    artifacts = receipt.get("helper_artifacts")
+    if artifacts is None:
+        # Older compiler receipts did not record independently compiled sources.
+        return
+    if not isinstance(artifacts, dict) or "manifest.json" not in artifacts:
+        raise ValueError(f"Invalid scalar helper inventory for {pto_path}")
+    helper_dir = pto_path.parent.parent / "vpto" / pto_path.stem
+    for name, digest in artifacts.items():
+        if name != "manifest.json" and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\.pto", name):
+            raise ValueError(f"Invalid scalar helper artifact {name!r} for {pto_path}")
+        path = helper_dir / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Scalar helper artifact {path} is missing or edited; recompile original IR")
 
 
 def _receipt_changed(pto_path: Path, source: str, flags: list[str] | None) -> bool:
@@ -230,6 +247,7 @@ def _receipt_changed(pto_path: Path, source: str, flags: list[str] | None) -> bo
     current_digest = source_sha256(source)
     if flags is None and (domains or "ownership_inventory" in receipt):
         _validate_delegated_domains(pto_path, source, receipt)
+    _validate_helper_artifacts(pto_path, receipt)
     semantic = [
         flag for flag in requested if not isinstance(flag, str) or not flag.startswith("--mlir-print-ir-")
     ]

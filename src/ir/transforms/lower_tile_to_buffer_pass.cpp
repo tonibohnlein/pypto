@@ -1581,14 +1581,22 @@ class TileToBufferMutator : public IRMutator {
                call->span_)
         << "LowerTileToBuffer: device-call attributes require an explicit conversion contract";
     if (IsOp(call, "tensor.read")) {
-      CHECK_SPAN(!op_predicates::IsDCacheBypassRead(call), call->span_)
-          << "DCache bypass requires native Tile lowering";
-      CHECK_SPAN(result && (core_ == FunctionType::AIC || core_ == FunctionType::AIV) &&
-                     backend::SupportsBufferGMRead(call->args_),
-                 call->span_)
-          << "LowerTileToBuffer: GM scalar read needs a qualified packed A2/A3 pointer";
+      const bool bypass = op_predicates::IsDCacheBypassRead(call);
+      const auto* context = PassContext::Current();
+      if (bypass) {
+        CHECK_SPAN(result && context && context->GetSyncStrategy() == AutoSyncStrategy::Event &&
+                       backend::SupportsBufferGMBypassRead(call->args_, core_ == FunctionType::AIV, target_),
+                   call->span_)
+            << "LowerTileToBuffer: DCache bypass requires a static packed A5 AIV i32 point in EVENT mode";
+      } else {
+        CHECK_SPAN(result && (core_ == FunctionType::AIC || core_ == FunctionType::AIV) &&
+                       backend::SupportsBufferGMRead(call->args_),
+                   call->span_)
+            << "LowerTileToBuffer: GM scalar read needs a qualified packed A2/A3 pointer";
+      }
       auto value = OpRegistry::GetInstance().CreateInternal(
-          "buffer.gm_read", {VisitExpr(call->args_[0]), VisitExpr(call->args_[1])}, {}, call->span_);
+          bypass ? "buffer.gm_read_bypass" : "buffer.gm_read",
+          {VisitExpr(call->args_[0]), VisitExpr(call->args_[1])}, {}, call->span_);
       return std::make_shared<AssignStmt>(result, value, call->span_);
     }
     if (IsOp(call, "tile.read") || IsOp(call, "tile.write")) {

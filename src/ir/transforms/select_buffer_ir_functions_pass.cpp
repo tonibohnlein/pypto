@@ -823,9 +823,12 @@ class BufferKernelSupport : public IRVisitor {
       const auto scalar = As<ScalarType>(call->GetType());
       // Eligible opt-in DMA staging has already replaced the Tile read.
       // For a retained pointer read, autosync must separately prove visibility.
-      admission.Require((core_ == FunctionType::AIC || core_ == FunctionType::AIV) &&
-                            scalar_definition_ == call.get() && backend::SupportsBufferGMRead(call->args_) &&
-                            call->kwargs_.empty() && scalar &&
+      const bool bypass = op_predicates::IsDCacheBypassRead(call);
+      const bool recipe =
+          bypass ? backend::SupportsBufferGMBypassRead(call->args_, core_ == FunctionType::AIV, target_)
+                 : (core_ == FunctionType::AIC || core_ == FunctionType::AIV) &&
+                       backend::SupportsBufferGMRead(call->args_) && call->kwargs_.empty();
+      admission.Require(recipe && scalar_definition_ == call.get() && scalar &&
                             scalar->dtype_ == As<TensorType>(call->args_[0]->GetType())->dtype_,
                         BufferAdmissionProperty::OperationRecipe);
       if (admission.supported()) CheckTransferParameter(call, 0, /*load=*/true);
@@ -1574,10 +1577,10 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& original, bool device_helper
     pilot.VisitStmt(original->body_);
   }
   const bool a5_eligible =
-      !a5 ||
-      (context && context->GetEnablePyptoAutoSync() &&
-       context->GetSyncStrategy() == AutoSyncStrategy::Event && original->func_type_ == FunctionType::AIV &&
-       !device_helper && pilot.supported && pilot.sources.size() == 1 && pilot.destinations.size() == 1);
+      !a5 || (context && context->GetEnablePyptoAutoSync() &&
+              context->GetSyncStrategy() == AutoSyncStrategy::Event &&
+              original->func_type_ == FunctionType::AIV && !device_helper && pilot.supported &&
+              pilot.bypass_reads <= 1 && pilot.sources.size() == 1 && pilot.destinations.size() == 1);
   auto function = original;
   if (!device_helper && (!context || context->GetEnableBufferIR()) && spec && spec->supports_selection) {
     // Value-definedness and observable-use evidence qualify an explicit Tile

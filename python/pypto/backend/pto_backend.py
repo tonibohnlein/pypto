@@ -2159,6 +2159,8 @@ def _write_compiler_receipt(
     if sync_ownership is not None:
         invocation["ownership_inventory"] = sync_ownership["domains"]
         invocation["helper_inventory"] = sync_ownership["helpers"]
+        if "helper_artifacts" in sync_ownership:
+            invocation["helper_artifacts"] = sync_ownership["helper_artifacts"]
         invocation["selected_routes"] = sync_ownership.get("selected_routes", {})
         manual = invocation.get("manual_tokens", {})
         routes = sync_ownership.get("selected_routes", {})
@@ -2507,8 +2509,10 @@ def _emit_unit(
     local_files: dict[str, str] = {}
     # Each helper is self-contained. ABI data is retained beside the sources for
     # review, while source contents participate in the runtime binary cache key.
-    helpers = [h for h in unit.helpers if h.kind in ("vf", "simt")]
-    for helper in unit.helpers:
+    helpers = unit.helpers
+    kinds = {h.kind for h in helpers}
+    helper_dir = f"vpto/{unit.name}"
+    for helper in helpers:
         policy = ""
         if helper.kind == "vf":
             policy = f"// pypto.reg_spill: {'allow' if unit.allow_reg_spill else 'deny'}\n"
@@ -2517,13 +2521,21 @@ def _emit_unit(
             dump = "dump" if dump_ptoas_passes else "quiet"
             sync = sync_flag(sync_strategy)
             policy = f"// pypto.device_callable: scalar {helper.adapter_symbol} {level} {sync} {dump}\n"
-        local_files[f"vpto/{unit.name}/{helper.symbol}.pto"] = policy + helper.source
+        local_files[f"{helper_dir}/{helper.symbol}.pto"] = policy + helper.source
     if helpers:
         helper_symbols = {h.symbol for h in helpers}
         uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
             unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
         )
-        local_files[f"vpto/{unit.name}/manifest.json"] = (
+        scalar_only = kinds == {"scalar"}
+        core_type = "aiv"
+        if scalar_only:
+            cores = {h.symbol.rsplit("_", 1)[-1] for h in helpers}
+            core_type = next(iter(cores)) if len(cores) == 1 else "mixed"
+        effect_scope = "whole-storage" if "simt" in kinds else "whole-tile"
+        if scalar_only:
+            effect_scope = "scalar-point"
+        local_files[f"{helper_dir}/manifest.json"] = (
             json.dumps(
                 {
                     "schema_version": 5,
@@ -2532,15 +2544,18 @@ def _emit_unit(
                         for name, deps in unit.entry_helpers.items()
                     },
                     "target": "a5",
-                    "core_type": "aiv",
+                    "core_type": core_type,
                     "bridge": False,
                     "synchronization": "ptoas-bufid-sync" if uses_bufids else "ptoas-insert-sync",
-                    "effect_scope": "whole-storage"
-                    if any(h.kind == "simt" for h in helpers)
-                    else "whole-tile",
+                    "effect_scope": effect_scope,
                     "helpers": [
                         {
                             "kind": h.kind,
+                            **(
+                                {"core_type": h.symbol.rsplit("_", 1)[-1], "effect_scope": "scalar-point"}
+                                if h.kind == "scalar"
+                                else {}
+                            ),
                             "symbol": h.symbol,
                             "adapter_symbol": h.adapter_symbol,
                             "parameter_types": h.parameter_types,
@@ -2551,7 +2566,7 @@ def _emit_unit(
                             "capture_byte_offsets": h.capture_byte_offsets,
                             "source": f"{h.symbol}.pto",
                             "source_sha256": hashlib.sha256(
-                                local_files[f"vpto/{unit.name}/{h.symbol}.pto"].encode()
+                                local_files[f"{helper_dir}/{h.symbol}.pto"].encode()
                             ).hexdigest(),
                         }
                         for h in helpers
@@ -2585,6 +2600,13 @@ def _emit_unit(
             pto_code, unit.sync_domains, [helper.symbol for helper in unit.helpers]
         )
         sync_ownership["selected_routes"] = unit.sync_routes
+        if "scalar" in kinds:
+            # An up-to-date caller does not attest the separately compiled VPTO source.
+            helper_artifacts = ["manifest.json", *(f"{h.symbol}.pto" for h in helpers if h.kind == "scalar")]
+            sync_ownership["helper_artifacts"] = {
+                name: hashlib.sha256(local_files[f"{helper_dir}/{name}"].encode()).hexdigest()
+                for name in helper_artifacts
+            }
         if unit.sync_whole_requested and not sync_ownership["owned"]:
             raise ValueError(
                 "Explicit whole-module synchronization ownership lacks a qualified peer/helper domain"
@@ -2609,7 +2631,7 @@ def _emit_unit(
                 else _get_kernel_output_path(unit.funcs[0], "sync.json")
             )
             local_files[path] = manifest
-        if helpers and not skip_ptoas:
+        if kinds & {"vf", "simt"} and not skip_ptoas:
             ptoas_bin = _find_ptoas_binary()
             if ptoas_bin is None:
                 raise RuntimeError("VF/SIMT adapter compilation requires PTOAS; set PTOAS_ROOT.")

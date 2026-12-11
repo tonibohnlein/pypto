@@ -17,18 +17,19 @@ import shutil
 import subprocess
 import textwrap
 from contextlib import ExitStack, nullcontext
+from itertools import permutations
 from pathlib import Path
 
 import pypto.language as pl
 import pytest
-from pypto import DataType, backend, codegen, ir, passes
+from pypto import CacheConfig, DataType, Error, backend, cache_stats, codegen, ir, passes
 from pypto.backend import pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 from pypto.language.parser import parse_program
-from pypto.runtime import ExecutionMode, pto_isa_include_dir
+from pypto.runtime import ExecutionMode, RunConfig, pto_isa_include_dir
 from pypto.runtime._vpto import ptoas_flags_for_source
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel, compile_review_pto
@@ -595,6 +596,267 @@ class Width:
     assert f"call void @llvm.hivm.ST.DEV.u{width}" in _compile_scalar_helper(store, tmp_path)
 
 
+@pl.jit.incore
+def _bypass_point_reader(
+    table: pl.Tensor[[8], pl.INT32],
+    data: pl.Tensor[[64, 32], pl.FP32],
+    out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+) -> pl.Tensor[[32, 32], pl.FP32]:
+    flag = pl.tensor.read(table, 2, cache=pl.CachePolicy.DCACHE_BYPASS)
+    tile = pl.tile.load(data, [pl.cast(flag & 1, pl.INDEX) * 32, 0], [32, 32], target_memory=pl.Mem.Vec)
+    return pl.tile.store(tile, [0, 0], out)
+
+
+@pl.jit
+def _bypass_point_entry(
+    table: pl.Tensor[[8], pl.INT32],
+    data: pl.Tensor[[64, 32], pl.FP32],
+    out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+) -> pl.Tensor[[32, 32], pl.FP32]:
+    return _bypass_point_reader(table, data, out)
+
+
+@pytest.mark.ptoas_compile
+def test_a5_buffer_bypass_scalar_helper_identity(tmp_path, monkeypatch):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(tmp_path))
+    config = RunConfig(
+        backend_type=backend.BackendType.Ascend950,
+        cache_config=CacheConfig(enabled=False),
+    )
+    before = cache_stats()
+    with passes.PassContext(
+        [], enable_buffer_ir=True, enable_pypto_autosync=True, sync_strategy=passes.AutoSyncStrategy.EVENT
+    ):
+        compiled = _bypass_point_entry.compile(config=config)
+        assert _bypass_point_entry.compile(config=config) is compiled
+        staged = _bypass_point_entry.lower(config=config)
+    assert cache_stats().object_hits == before.object_hits + 1
+
+    entry = next(fn for fn in staged.functions.values() if fn.ir_stage == ir.FunctionIRStage.Buffer)
+    assert "buffer.gm_read_bypass" in entry.as_python()
+    assert not entry.attrs["pypto_autosync"]
+    root = Path(compiled.output_dir)
+    pto = root / "ptoas" / f"{entry.name}.pto"
+    native = pto.with_suffix(".cpp")
+    helper_root = root / "vpto" / entry.name
+    symbol = "__pypto_ld_dev_i32_aiv"
+    adapter = symbol + "_mix_aiv"
+    helper = helper_root / f"{symbol}.pto"
+    helper_bytes = helper.read_bytes()
+    assert f"func.call @{adapter}(" in pto.read_text()
+    assert f"{adapter}(" in native.read_text()
+    assert "pto.ld_dev" in helper_bytes.decode()
+    manifest = json.loads((helper_root / "manifest.json").read_text())
+    assert manifest["schema_version"] == 5
+    assert manifest["entry_helpers"] == {entry.name: [symbol]}
+    assert manifest["effect_scope"] == "scalar-point"
+    assert manifest["core_type"] == "aiv"
+    (identity,) = manifest["helpers"]
+    assert identity["symbol"] == symbol
+    assert identity["adapter_symbol"] == adapter
+    assert identity["source_sha256"] == hashlib.sha256(helper_bytes).hexdigest()
+    assert str(helper.relative_to(root)) in (root / "kernel_config.py").read_text()
+
+    receipt = json.loads(pto.with_suffix(".receipt.json").read_text())
+    assert receipt["reported_version"].startswith("ptoas ")
+    assert receipt["resolved_strategy"] == "event"
+    assert receipt["helper_inventory"] == [symbol]
+    assert receipt["helper_artifacts"][helper.name] == identity["source_sha256"]
+    assert [(d["function"], d["owner"]) for d in receipt["domains"]] == [
+        (entry.name, "ptoas"),
+        (symbol, "unknown"),
+    ]
+
+    llvm = tmp_path / "device.ll"
+    flags = list(ptoas_flags_for_source(helper_bytes.decode(), emit_llvm=True))
+    pto_backend._run_ptoas(str(helper), str(llvm), ptoas_flags=flags)
+    lowered = llvm.read_bytes()
+    assert lowered.count(b"call i64 @llvm.hivm.LD.DEV.u32.GM") == 1
+    assert re.search(rb"call i64 @llvm.hivm.SBITSET0\(i64 %\d+, i64 60\)", lowered)
+    assert b"call void @llvm.hivm.SET.CTRL" in lowered
+    assert not re.search(rb"(?i)@[^\s(]*(set.flag|wait.flag|barrier|st.dev)", lowered)
+
+    restored = ir.deserialize(ir.serialize(staged))
+    leaf = ir.Program([restored[entry.name]], "Replay", SPAN)
+    for policy in ("exact", "conservative_prefix"):
+        with (
+            passes.PassContext(
+                [], enable_pypto_autosync=True, autosync_policy=policy, autosync_disjoint_gm=True
+            ),
+            pytest.raises(ValueError, match="ownership refused.*native publication and reader-completion"),
+        ):
+            passes.realize_sync(require_whole_module=True)(leaf)
+    with passes.PassContext(
+        [], enable_buffer_ir=True, enable_pypto_autosync=True, sync_strategy=passes.AutoSyncStrategy.BUFID
+    ):
+        assert _bypass_point_entry.lower(config=config)[entry.name].ir_stage == ir.FunctionIRStage.Functional
+    replay = codegen.PTOCodegen().generate_bundle(leaf)
+    (replayed_helper,) = replay.helpers
+    assert replay.entry_helpers == manifest["entry_helpers"]
+    assert replayed_helper.source == helper_bytes.decode().partition("\n")[2]
+    assert f"func.call @{adapter}(" in replay.caller_source
+
+    original = native.read_bytes()
+    native.unlink()
+    assert rebuild_kernel_cpp_from_pto(root)
+    assert native.read_bytes() == original
+    replayed = json.loads(pto.with_suffix(".replay.json").read_text())
+    assert replayed["effective_flags"] == receipt["effective_flags"]
+    assert helper.read_bytes() == helper_bytes
+    helper.write_bytes(helper_bytes + b"// edited\n")
+    with pytest.raises(ValueError, match="Scalar helper artifact .* is missing or edited"):
+        rebuild_kernel_cpp_from_pto(root)
+    helper.write_bytes(helper_bytes)
+    pto_backend._run_ptoas(str(helper), str(llvm), ptoas_flags=flags)
+    assert llvm.read_bytes() == lowered
+
+
+def _bypass_reader(policy, *, point=2, slots=8):
+    return f"""    @pl.function(type=pl.FunctionType.AIV)
+    def reader(
+        self, flags: pl.Tensor[[{slots}], pl.INT32], src: pl.Tensor[[64, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
+    ) -> pl.Tensor[[32, 32], pl.FP32]:
+        flag = pl.tensor.read(flags, {point}{policy})
+        tile = pl.tile.load(src, [pl.cast(flag & 1, pl.INDEX) * 32, 0], [32, 32], target_memory=pl.Mem.Vec)
+        return pl.tile.store(tile, [0, 0], out)
+"""
+
+
+def _bypass_task_program(*, policy="", publish=True, retire=True):
+    publication = ", deps=[published]" if publish else ""
+    completion = ", deps=[consumed]" if retire else ""
+    return pl.parse_program(f"""
+@pl.program
+class BypassTaskOrder:
+    @pl.function(type=pl.FunctionType.AIV)
+    def writer(
+        self, data: pl.Tensor[[8], pl.INT32], flags: pl.InOut[pl.Tensor[[8], pl.INT32]]
+    ) -> pl.Tensor[[8], pl.INT32]:
+        grid = pl.tensor.view(data, [1, 8])
+        target = pl.tensor.view(flags, [1, 8])
+        pl.tile.store(pl.tile.load(grid, [0, 0], [1, 8], target_memory=pl.Mem.Vec), [0, 0], target)
+        return flags
+
+{_bypass_reader(policy)}
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, first: pl.Tensor[[8], pl.INT32], second: pl.Tensor[[8], pl.INT32],
+        src: pl.Tensor[[64, 32], pl.FP32], flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+        out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.INT32], pl.Tensor[[32, 32], pl.FP32]]:
+        with pl.manual_scope():
+            _first, published = pl.submit(self.writer, first, flags)
+            result, consumed = pl.submit(self.reader, flags, src, out{publication})
+            _second, _last = pl.submit(self.writer, second, flags{completion})
+        return flags, result
+""")
+
+
+_BYPASS_POLICY = ", cache=pl.CachePolicy.DCACHE_BYPASS"
+
+
+def _replay_bypass_task_observations(orchestration):
+    # Use the actual emitted manual dependencies and shared argument, independent
+    # of Buffer admission and its ownership diagnostic. The replay models complete
+    # task actions assuming native completion publishes their GM effects.
+    assert "SIMPLER_SCOPE(ScopeMode::MANUAL)" in orchestration
+    tasks = re.findall(r"// Task (\d+): (\w+)", orchestration)
+    assert tasks == [("0", "writer"), ("1", "reader"), ("2", "writer")]
+    assert re.findall(r"params_t(\d+)\.add_(\w+)\(ext_flags\);", orchestration) == [
+        ("0", "inout"),
+        ("1", "input"),
+        ("2", "inout"),
+    ]
+    task_ids = {
+        name: task for name, task in re.findall(r"TaskId (\w+) = task_(\d+)_outs.task_id\(\);", orchestration)
+    }
+    dependencies = [
+        (task_ids[name], task)
+        for task, name in re.findall(r"params_t(\d+)_deps\[\w+\+\+\] = (\w+);", orchestration)
+    ]
+    assert sorted(re.findall(r"params_t(\d+)\.set_dependencies\(", orchestration)) == sorted(
+        task for _, task in dependencies
+    )
+    observed = set()
+    for order in permutations(task for task, _ in tasks):
+        if any(order.index(producer) > order.index(consumer) for producer, consumer in dependencies):
+            continue
+        point = 0
+        for task in order:
+            if task == "1":
+                observed.add(point)
+            else:
+                point = 17 if task == "0" else 42
+    return observed
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("publish", "retire", "observed"),
+    [(True, True, {17}), (False, True, {0, 17}), (True, False, {17, 42})],
+    ids=["ordered", "missing-publication", "early-overwrite"],
+)
+def test_a5_buffer_bypass_still_requires_each_gm_task_edge(tmp_path, publish, retire, observed):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    program = _bypass_task_program(policy=_BYPASS_POLICY, publish=publish, retire=retire)
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=True):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=backend.BackendType.Ascend950,
+            dump_passes=False,
+        )
+    writer = (tmp_path / "ptoas" / "writer.cpp").read_text()
+    assert "TSTORE(" in writer and "int32_t" in writer
+    reader = (tmp_path / "ptoas" / "reader.pto").read_text()
+    assert re.search(r"func.call @__pypto_ld_dev_i32_aiv_mix_aiv\(%arg0, %c2_index\)", reader)
+    report = json.loads((tmp_path / "report" / "autosync.json").read_text())
+    row = next(row for row in report["kernels"] if row["function"] == "reader")
+    assert row["selected_route"] == "ptoas"
+    assert "native publication and reader-completion qualification" in row["reason"]
+    orchestration = (tmp_path / "orchestration" / "main.cpp").read_text()
+    assert _replay_bypass_task_observations(orchestration) == observed
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("target", [backend.BackendType.Ascend950, backend.BackendType.Ascend910])
+def test_a5_buffer_bypass_cached_and_target_controls(tmp_path, target):
+    backend.reset_for_testing()
+    backend.set_backend_type(target)
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=True):
+        ir.compile(_bypass_task_program(), output_dir=str(tmp_path), backend_type=target, dump_passes=False)
+        if target == backend.BackendType.Ascend910:
+            with pytest.raises(Error, match="Scalar DCache bypass requires an A5"):
+                ir.compile(
+                    _bypass_task_program(policy=_BYPASS_POLICY),
+                    output_dir=str(tmp_path / "unsupported"),
+                    backend_type=target,
+                    dump_passes=False,
+                )
+    reader = (tmp_path / "ptoas" / "reader.pto").read_text()
+    assert "pto.load " in reader
+    assert "ld_dev" not in reader
+    assert not (tmp_path / "vpto" / "reader").exists()
+
+
+@pytest.mark.parametrize(("slots", "point"), [(8, -1), (8, 8), (0, 0)])
+def test_a5_buffer_bypass_rejects_unproved_static_point(slots, point):
+    reader = _bypass_reader(_BYPASS_POLICY, slots=slots, point=point)
+    program = pl.parse_program(f"@pl.program\nclass Point:\n{reader}")
+    # Exercise admission only. The out-of-bounds Tile calls must not execute.
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=True):
+        staged = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    assert staged["reader"].ir_stage == ir.FunctionIRStage.Functional
+    assert "buffer.gm_read_bypass" not in staged["reader"].as_python()
+
+
 @pytest.mark.ptoas_compile
 def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
     @pl.function(type=pl.FunctionType.AIC)
@@ -610,6 +872,10 @@ def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
 
     unit, files = _emit_access_bundle([cube, vector], tmp_path, group=True)
     assert "pto.reserve_buffer" in unit.pto_code and "peer_func = @vector" in unit.pto_code
+    manifest = json.loads(files[f"vpto/{unit.name}/manifest.json"])
+    assert manifest["core_type"] == "mixed"
+    assert {helper["core_type"] for helper in manifest["helpers"]} == {"aic", "aiv"}
+    assert manifest["entry_helpers"] == unit.entry_helpers
     for name, sources in unit.runtime_sources().items():
         core = "aic" if name == "cube" else "aiv"
         assert len(sources) == (1 if name == "cube" else 2)
@@ -635,6 +901,13 @@ def test_scalar_access_preserves_manual_vf_policy(tmp_path):
     assert 'pto.mem_bar "VST_VLD"' in files[vf]
     assert all(path.endswith(".pto") for path in sources)
     assert sum(files[p].startswith("// pypto.device_callable: scalar ") for p in sources) == 2
+    manifest = json.loads(files[f"vpto/{unit.name}/manifest.json"])
+    assert manifest["effect_scope"] == "whole-tile"
+    assert {helper["kind"] for helper in manifest["helpers"]} == {"scalar", "vf"}
+    assert {helper["effect_scope"] for helper in manifest["helpers"] if helper["kind"] == "scalar"} == {
+        "scalar-point"
+    }
+    assert manifest["entry_helpers"] == unit.entry_helpers
 
 
 @pytest.mark.ptoas_compile

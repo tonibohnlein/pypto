@@ -41,6 +41,9 @@ bool IsPackedBufferGMPointSource(const ir::TensorTypePtr& tensor);
 // original caller's validity precondition and needs read-only alias evidence
 // over the invocation before PyPTO may own local synchronization.
 bool SupportsBufferGMRead(const std::vector<ir::ExprPtr>& args);
+// Host codegen pilot: one statically in-range signed i32 element. This
+// describes the access geometry only and carries no publication proof.
+bool IsBufferGMBypassReadPoint(const std::vector<ir::ExprPtr>& args);
 ir::MakeTuplePtr MakeBufferScalarGMExtent(const ir::TensorType& tensor, const ir::Span& span);
 // Direction is part of the contract: load reads four GM bytes; store writes
 // exactly four GM bytes. Both retain a complete aligned 32-byte local carrier.

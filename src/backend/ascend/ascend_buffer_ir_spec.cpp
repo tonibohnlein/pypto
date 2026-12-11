@@ -11,6 +11,10 @@
 
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/buffer_scalar_recipes.h"
+
 namespace pypto::backend {
 
 const AscendBufferIrSpec& GetAscend910BufferIrSpec() {
@@ -25,6 +29,11 @@ const AscendBufferIrSpec& GetAscend910BufferIrSpec() {
 const AscendBufferIrSpec& GetAscend950DmaBufferIrSpec() {
   static const AscendBufferIrSpec spec{/*supports_selection=*/true};
   return spec;
+}
+
+bool SupportsBufferGMBypassRead(const std::vector<ir::ExprPtr>& args, bool aiv, const Backend* target) {
+  const auto* spec = target ? target->GetExtension<AscendTargetSpec>() : nullptr;
+  return aiv && spec && spec->supports_scalar_dcache_bypass && IsBufferGMBypassReadPoint(args);
 }
 
 }  // namespace pypto::backend

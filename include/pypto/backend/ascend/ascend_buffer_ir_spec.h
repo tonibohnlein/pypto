@@ -12,7 +12,13 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_BUFFER_IR_SPEC_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_BUFFER_IR_SPEC_H_
 
+#include <vector>
+
+#include "pypto/ir/expr.h"
+
 namespace pypto::backend {
+
+class Backend;
 
 struct AscendBufferIrSpec {
   bool supports_selection = false;
@@ -24,6 +30,11 @@ struct AscendBufferIrSpec {
 
 [[nodiscard]] const AscendBufferIrSpec& GetAscend910BufferIrSpec();
 [[nodiscard]] const AscendBufferIrSpec& GetAscend950DmaBufferIrSpec();
+
+// Host codegen capability only. The VPTO helper needs separate completion
+// and publication qualification before PyPTO can own its callers.
+[[nodiscard]] bool SupportsBufferGMBypassRead(const std::vector<ir::ExprPtr>& args, bool aiv,
+                                              const Backend* target);
 
 }  // namespace pypto::backend
 

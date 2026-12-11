@@ -16,6 +16,7 @@
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir {
@@ -28,6 +29,7 @@ class A5DmaPilot : public IRVisitor {
   explicit A5DmaPilot(bool buffer) : buffer_(buffer) {}
   bool supported = true;
   bool control_supported = true;
+  size_t bypass_reads = 0;
   std::set<const Var*> sources;
   std::set<const Var*> destinations;
 
@@ -65,6 +67,8 @@ class A5DmaPilot : public IRVisitor {
           }
         }
       }
+    } else if (buffer_ ? IsOp(call, "buffer.gm_read_bypass") : op_predicates::IsDCacheBypassRead(call)) {
+      ++bypass_reads;
     } else if (!IsOp(call, buffer_ ? "buffer.alloc" : "tile.alloc")) {
       supported = false;
     }

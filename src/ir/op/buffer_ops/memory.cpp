@@ -588,6 +588,24 @@ REGISTER_OP("buffer.gm_read")
       return std::make_shared<ScalarType>(As<TensorType>(args[0]->GetType())->dtype_);
     });
 
+REGISTER_OP("buffer.gm_read_bypass")
+    .set_description("Read one packed i32 GM element using a device load")
+    .set_op_category("BufferOp")
+    .set_ir_stage(OpIRStage::Buffer)
+    .set_internal_only()
+    .add_argument("src", "Source GM tensor")
+    .add_argument("indices", "Static in-range coordinate tuple")
+    .set_output_arity(1)
+    .set_buffer_arg_effect(0, BufferAccess::Read, BufferAccess::Read)
+    .set_buffer_non_memory_arg(1)
+    .set_buffer_result_behavior(BufferResultBehavior::Value)
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      CHECK(kwargs.empty() && backend::IsBufferGMBypassReadPoint(args))
+          << "buffer.gm_read_bypass requires a static packed rank-one i32 GM point";
+      return std::make_shared<ScalarType>(DataType::INT32);
+    });
+
 // These are real synchronous scalar payloads, not descriptor queries. Their
 // operands still require synchronization against asynchronous Vec accesses.
 // The selected native implementation, rather than Value result behavior alone,
