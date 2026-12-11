@@ -31,9 +31,21 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::backend {
+
+bool HasPackedNdGmLayout(const ir::TensorTypePtr& tensor) {
+  if (!tensor) return false;
+  if (!tensor->tensor_view_) return true;
+  const auto& view = *tensor->tensor_view_;
+  return view.layout == ir::TensorLayout::ND && !view.c0 && view.pad == ir::PadValue::null &&
+         (view.valid_shape.empty() ||
+          ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, tensor->shape_)) &&
+         ir::tile_view_semantics::ShapeExprListsEquivalent(
+             view.stride, ir::tensor_view_semantics::BuildRowMajorStrides(tensor->shape_));
+}
 
 std::optional<uint64_t> DenseBufferBytes(const ir::BufferTypePtr& type) {
   if (!type || type->blayout_ != ir::TileLayout::row_major || type->slayout_ != ir::TileLayout::none_box ||

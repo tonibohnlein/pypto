@@ -31,12 +31,16 @@ from .test_vec_sync_analysis import vec_fixture
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def _owner(vector=False):
+def _owner(vector=False, *, packed_table=False):
     original = vec_fixture() if vector else staged_fixture(count=2, stages=1)
     assert isinstance(original.body, ir.SeqStmts)
     span = original.span
     fp = ir.DataType.FP32
-    table = ir.Var("table", original.params[-1].type, span)
+    table_type = original.params[-1].type
+    if packed_table:
+        view = ir.TensorView([table_type.shape[1], 1], ir.TensorLayout.ND)
+        table_type = ir.TensorType(table_type.shape, table_type.dtype, tensor_view=view)
+    table = ir.Var("table", table_type, span)
     scalar = ir.Var("loaded_scalar", ir.ScalarType(fp), span)
     zero = ir.ConstInt(0, ir.DataType.INDEX, span)
     point = ir.MakeTuple([zero, zero], span)
@@ -137,14 +141,16 @@ def test_cached_read_accepts_disjoint_or_fresh_storage(vector, storage, disjoint
 
 @pytest.mark.parametrize("vector", [False, True], ids=["aic", "aiv"])
 @pytest.mark.parametrize(("storage", "disjoint"), [("same-root", True), ("formals", False)])
-def test_cached_read_refuses_aliased_or_unproved_storage(vector, storage, disjoint):
-    cube = _owner(vector)
+@pytest.mark.parametrize("packed_table", [False, True])
+def test_cached_read_refuses_aliased_or_unproved_storage(vector, storage, disjoint, packed_table):
+    cube = _owner(vector, packed_table=packed_table)
     with _context(disjoint), pytest.raises(ValueError, match="invocation-wide read-only alias evidence"):
         passes.realize_sync(require_whole_module=True)(_program(cube, storage))
 
 
-def test_selective_root_pair_qualifies_cached_read_without_global_separation():
-    owner = _owner(vector=True)
+@pytest.mark.parametrize("packed_table", [False, True])
+def test_selective_root_pair_qualifies_cached_read_without_global_separation(packed_table):
+    owner = _owner(vector=True, packed_table=packed_table)
     root = _caller(owner, "formals")
     # Root positions 2 (table) and 3 (output) are separate. The other
     # tensor formals still may alias both, so neither gets an isolated domain.

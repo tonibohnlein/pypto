@@ -1247,6 +1247,72 @@ void TestB2StridedVecAndMatStorageClasses() {
 
 // Compare the selected NC1HWC0 store to a physical byte oracle. In the
 // first transfer each of two channel blocks has a full untouched spatial row.
+void TestPackedGmDmaFootprints() {
+  const std::vector<int64_t> dims{32, 32}, strides{32, 1};
+  auto check = [&](std::optional<TensorView> view, bool packed, bool accumulator) {
+    const auto tensor = std::make_shared<TensorType>(dims, DataType::FP32, std::nullopt, view);
+    const auto gm = MakeVar("gm", tensor), alias = MakeVar("alias", tensor);
+    const std::vector<int64_t> acc_shape{16, 32};
+    const auto type = accumulator
+                          ? std::make_shared<BufferType>(acc_shape, DataType::FP32, MemorySpace::Acc, acc_shape,
+                                                         TileLayout::col_major, TileLayout::row_major, 1024)
+                          : VecType(1, 8);
+    const auto tile = MakeVar("tile", type);
+    std::vector<StmtPtr> body{AllocBuf(tile, 0, type)};
+    const auto add = [&](bool load, const VarPtr& root, int row, int column) {
+      const auto offset = ConstTup({row, column}), shape = ConstTup({type->shape_[0], type->shape_[1]});
+      const auto operands = load ? std::vector<ExprPtr>{root, offset, shape, tile}
+                                 : std::vector<ExprPtr>{tile, offset, shape, root};
+      body.push_back(std::make_shared<EvalStmt>(
+          TypedCall(load ? "buffer.load" : "buffer.store", operands, std::make_shared<VoidType>()), kSpan));
+    };
+    if (accumulator) {
+      add(false, gm, 0, 0);
+    } else {
+      add(false, gm, 2, 8);
+      add(true, gm, 2, 16);
+      add(true, gm, 2, 8);
+      add(true, alias, 2, 16);
+    }
+    const auto fn = MakeAicFn("dense_dma", {gm, alias}, {ParamDirection::InOut, ParamDirection::In}, body,
+                              accumulator ? FunctionType::AIC : FunctionType::AIV);
+    const SyncFootprintResolver resolver(fn, nullptr, false, "a2a3");
+    std::vector<GmTransferFootprint> windows;
+    for (size_t i = 1; i < body.size(); ++i) {
+      const auto call = As<Call>(As<EvalStmt>(body[i])->expr_);
+      const bool store = i == 1;
+      const auto result = resolver.ResolveOperand(body[i].get(), call, store ? 3 : 0,
+                                                  store ? BufferAccess::Write : BufferAccess::Read,
+                                                  MemorySpace::DDR, false, false);
+      assert(result.gm_transfer.has_value() == packed);
+      if (!packed) continue;
+      const auto& footprint = *result.gm_transfer;
+      windows.push_back(footprint);
+      // Translate the exact overlap axes into bytes at FP32 pitch 128.
+      const auto first = 128 * footprint.rows.begin + 4 * footprint.columns.begin;
+      const auto last = 128 * (footprint.rows.end - 1) + 4 * footprint.columns.end;
+      const bool second_window = i == 2 || i == 4;
+      const auto expected_begin = accumulator ? 0 : (second_window ? 320 : 288);
+      assert(first == expected_begin);
+      assert(last == first + (accumulator ? 2048 : 32));
+    }
+    if (packed && !accumulator) {
+      assert(!windows[0].MayOverlap(windows[1]));
+      assert(windows[0].MayOverlap(windows[2]));
+      assert(windows[0].MayOverlap(windows[3]));  // Distinct external bases can be displaced.
+    }
+  };
+  for (bool acc : {false, true}) {
+    check(std::nullopt, true, acc);
+    check(TensorView(strides, TensorLayout::ND, dims), true, acc);
+    check(TensorView({64, 1}, TensorLayout::ND), false, acc);
+    check(TensorView(strides, TensorLayout::ND, {31, 32}), false, acc);
+    check(TensorView(strides, TensorLayout::ND, {}, PadValue::zero), false, acc);
+    check(TensorView(strides, TensorLayout::DN), false, acc);
+    check(TensorView(strides, TensorLayout::NZ, {}, PadValue::null, 16), false, acc);
+  }
+}
+
 void TestBlockedGmStoreRuns() {
   const auto tensor = std::make_shared<TensorType>(
       std::vector<int64_t>{1, 4, 3, 16, 16}, DataType::FP16, std::nullopt,
@@ -2804,6 +2870,7 @@ int main() {
   pypto::ir::sync::TestB1PositiveTripCompletionAndRelay();
   pypto::ir::sync::TestB2StridedVecAndMatStorageClasses();
   pypto::ir::sync::TestMatrixAtomProjectionBudget();
+  pypto::ir::sync::TestPackedGmDmaFootprints();
   pypto::ir::sync::TestBlockedGmStoreRuns();
   pypto::ir::sync::TestB3IterationFiberRefinement();
   pypto::ir::sync::TestIndependentSlotAndSubtileFrames();

@@ -29,6 +29,7 @@
 #include "pypto/backend/common/buffer_scalar_recipes.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
 #include "pypto/backend/common/buffer_type_support.h"
+#include "pypto/backend/common/buffer_view_semantics.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/visitor.h"
@@ -246,7 +247,7 @@ class Footprints {
     result.isolated = isolated_.count(result.descriptor);
     const auto type = As<TensorType>(view->gm_descriptor->GetType());
     const auto shape = As<MakeTuple>(call->args_[2]);
-    if (!type || type->tensor_view_ || type->shape_.size() != 2 ||
+    if (!backend::HasPackedNdGmLayout(type) || type->shape_.size() != 2 ||
         !backend::IsDenseBufferTransferDtype(type->dtype_) || !shape || shape->elements_.size() != 2) {
       return result;
     }

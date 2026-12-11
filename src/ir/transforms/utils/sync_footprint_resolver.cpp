@@ -116,7 +116,7 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
   const bool dense_vec = backend::IsAlignedDenseVecBufferGeometry(buffer) &&
                          (buffer->shape_ == buffer->valid_shape_ ||
                           (runtime_valid && runtime_valid->ProvesExactVecTransferShape(call)));
-  if (!tensor || tensor->tensor_view_ || tensor->shape_.size() != 2 || !buffer ||
+  if (!backend::HasPackedNdGmLayout(tensor) || tensor->shape_.size() != 2 || !buffer ||
       buffer->dtype_ != tensor->dtype_ || !backend::IsDenseBufferTransferDtype(tensor->dtype_) ||
       (!dense_vec && !acc_store) || !extents || extents->elements_.size() != 2) return std::nullopt;
   const auto offsets = FootprintRangeOperands(call);

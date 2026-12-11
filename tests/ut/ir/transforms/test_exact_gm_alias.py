@@ -15,17 +15,18 @@ import pytest
 from pypto import ir, passes, testing
 from pypto.ir.op.distributed import tensor_ops
 
-from .sync_closed_command_oracle import ClosedCommands
+from .sync_closed_command_oracle import ClosedCommands, assert_payload_hazards
 from .test_compact_sync_analysis import placed_tile
 from .test_finite_sync_analysis import closure
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def transfer_sequence(trips, *, store_y=True):
+def transfer_sequence(trips, *, store_y=True, gm_view=None, readback_row=None):
     span = ir.Span.unknown()
     fp32 = ir.DataType.FP32
-    gm = [ir.Var(name, ir.TensorType([4, 8], fp32), span) for name in ("x", "y", "z")]
+    gm_type = ir.TensorType([4, 8], fp32, tensor_view=gm_view)
+    gm = [ir.Var(name, gm_type, span) for name in ("x", "y", "z")]
     tile = ir.BufferType([1, 8], fp32, ir.MemorySpace.Vec)
     buffers, allocations = zip(
         *(placed_tile(name, tile, i * 32, span) for i, name in enumerate(("a", "b", "c"))), strict=True
@@ -42,7 +43,7 @@ def transfer_sequence(trips, *, store_y=True):
         (True, 1, 0, 1),
         (False, 2, 0, 0),
         (False, 2, 1, 0),
-        (True, 0, 2, 2),
+        (True, 0, 2, 2) if readback_row is None else (True, 2, readback_row, 2),
         (False, 1, 2, 1),
     ]:
         if not load and root == 1 and not store_y:
@@ -73,8 +74,10 @@ def transfer_sequence(trips, *, store_y=True):
 
 @pytest.mark.parametrize("disjoint", [False, True])
 @pytest.mark.parametrize("trips", [1, 3])
-def test_exact_demands_and_realization_under_the_gm_contract(disjoint, trips):
-    leaf = transfer_sequence(trips)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_exact_demands_and_realization_under_the_gm_contract(disjoint, trips, explicit):
+    view = ir.TensorView([8, 1], ir.TensorLayout.ND) if explicit else None
+    leaf = transfer_sequence(trips, gm_view=view)
     program = ir.Program([leaf], "Probe", leaf.span)
     analysis = testing.analyze_placed_sync(leaf, disjoint)
     description = analysis.describe()
@@ -157,6 +160,44 @@ def test_exact_demands_and_realization_under_the_gm_contract(disjoint, trips):
             ir.assert_structural_equal(staged, fused)
     assert fused.attrs["pypto_autosync"], fused.attrs
     assert required <= ClosedCommands(fused, {}, range(8)).run()
+
+
+@pytest.mark.parametrize("readback_row", [1, 2], ids=["overlap", "disjoint"])
+@pytest.mark.parametrize("force_prefix", [False, True], ids=["exact", "conservative"])
+def test_packed_dma_executes_same_script(readback_row, force_prefix):
+    class Commands(ClosedCommands):
+        def physical(self, call):
+            script.append((len(self.payloads), call.op.name, dict(call.kwargs)))
+            super().physical(call)
+
+    snapshots = []
+    for view in (None, ir.TensorView([8, 1], ir.TensorLayout.ND, valid_shape=[4, 8])):
+        leaf = transfer_sequence(1, gm_view=view, readback_row=readback_row)
+        program = ir.Program([leaf], "Packed", leaf.span)
+        with passes.PassContext(
+            [], enable_pypto_autosync=True, autosync_policy="exact", autosync_disjoint_gm=True
+        ):
+            if force_prefix:
+                logical = testing.insert_conservative_prefixes(leaf)
+                emitted = testing.lower_sync_schedule(logical, eligible_ids=list(range(8)))["function"]
+                assert emitted.attrs["autosync_analysis_policy"] == "conservative_prefix"
+            else:
+                emitted = passes.realize_sync()(program)[leaf.name]
+                assert emitted.attrs["pypto_autosync"]
+                report = testing.audit_ordinary_sync(program, leaf.name, bind_physical=True)
+                assert report["attempts"][-1]["candidate"] == "exact geometry"
+        script = []
+        replay = Commands(emitted, {}, range(8))
+        order = replay.run()
+        original = ClosedCommands(leaf, {}, range(8))
+        original.run()
+        assert replay.payloads == original.payloads
+        assert_payload_hazards(original.payloads, order)
+        edge = (("payload", 3, "C"), ("payload", 4, "I"))
+        assert (edge in order) == (readback_row == 1)
+        assert script
+        snapshots.append((script, order))
+    assert snapshots[0] == snapshots[1]
 
 
 @pytest.mark.parametrize("disjoint", [False, True])

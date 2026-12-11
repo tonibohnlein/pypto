@@ -635,7 +635,7 @@ def test_captured_vec_rejects_an_unknown_scalar_payload_definition():
             passes.lower_sync()(dispatch_fixture(modified))
 
 
-def block_column_worker(*, use_block_column=True, worker_loop=None):
+def block_column_worker(*, use_block_column=True, worker_loop=None, gm_view=None, load_column=8):
     span = ir.Span.unknown()
     index, fp32 = ir.DataType.INDEX, ir.DataType.FP32
     scalar = ir.ScalarType(index)
@@ -649,7 +649,7 @@ def block_column_worker(*, use_block_column=True, worker_loop=None):
     def payload(op, *args):
         return ir.EvalStmt(ir.Call(ir.get_op(op), list(args), ir.VoidType(), span), span)
 
-    tensor = ir.Var("tensor", ir.TensorType([1, 16], fp32), span)
+    tensor = ir.Var("tensor", ir.TensorType([1, 16], fp32, tensor_view=gm_view), span)
     enabled = ir.Var("enabled", scalar, span)
     block = ir.Var("block", scalar, span)
     block_def = ir.AssignStmt(block, ir.Call(ir.get_op("buffer.get_block_idx"), [], scalar, span), span)
@@ -665,7 +665,7 @@ def block_column_worker(*, use_block_column=True, worker_loop=None):
             ir.Gt(enabled, number(0), ir.DataType.BOOL, span),
             ir.ControlFlowBody(
                 [
-                    payload("buffer.load", tensor, point(number(8)), shape, b),
+                    payload("buffer.load", tensor, point(number(load_column)), shape, b),
                 ],
                 [],
                 span,
@@ -730,6 +730,33 @@ def launch_block_column_worker(worker, cores):
     )
     main = forward("main", wrapper.name, ir.FunctionType.Orchestration, {})
     return ir.Program([worker, wrapper, main], "BlockColumnVec", span)
+
+
+@pytest.mark.parametrize("load_column", [0, 8])
+def test_finite_vec_packed_gm_store_to_guarded_load(load_column):
+    # The store writes [0, 32). The conditional load uses a separate UB tile,
+    # so only the GM proof can distinguish overlap from adjacent columns.
+    def analyze(view):
+        worker = block_column_worker(use_block_column=False, gm_view=view, load_column=load_column)
+        with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="exact"):
+            audit = testing.audit_ordinary_sync(
+                launch_block_column_worker(worker, 1), "worker", bind_physical=True
+            )
+        return next(a for a in audit["attempts"] if a["candidate"] == "exact finite Vec")
+
+    implicit = analyze(None)
+    packed = analyze(ir.TensorView([16, 1], ir.TensorLayout.ND))
+    pitched = analyze(ir.TensorView([32, 1], ir.TensorLayout.ND))
+    refused = [pitched]
+    if load_column == 8:
+        for attempt in (implicit, packed):
+            assert attempt["stage"] == "ready", attempt["reason"]
+        assert implicit["mathematics"]["cases"] == packed["mathematics"]["cases"]
+    else:
+        refused.extend([implicit, packed])
+    for attempt in refused:
+        assert attempt["stage"] == "analysis"
+        assert "outside the mandatory/native closure" in attempt["reason"]
 
 
 @pytest.mark.parametrize("use_block_column", [False, True])

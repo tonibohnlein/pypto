@@ -1024,10 +1024,10 @@ class LaneImporter {
     const auto& tensor = call->args_[load ? 0 : 2];
     const auto tensor_type = As<TensorType>(tensor->GetType());
     const auto root = gm_roots_.find(AsVarLike(tensor).get());
-    CHECK_SPAN(tensor_type && tensor_type->shape_.size() == 2 && !tensor_type->tensor_view_ &&
+    CHECK_SPAN(backend::HasPackedNdGmLayout(tensor_type) && tensor_type->shape_.size() == 2 &&
                    root != gm_roots_.end(),
                call->span_)
-        << "Peer local transfer requires a plain rank-two GM formal or alias";
+        << "Peer local transfer requires a packed rank-two GM formal or alias";
     CHECK_SPAN(std::all_of(tensor_type->shape_.begin(), tensor_type->shape_.end(),
                            [this](const ExprPtr& dim) { return Ready(dim); }),
                call->span_)

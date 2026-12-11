@@ -25,21 +25,25 @@ pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 def _program(
     *,
-    rank_two: bool = False,
     position_type: str = "INT32",
     coordinate: str = "position",
     writer: bool = False,
     alias: str = "",
-    columns: str = "16",
+    columns: str | None = None,
     fresh_writer: bool = False,
     rank_one_extent: str = "length",
     rhs_rows: str = "32",
     root_pairs: tuple[int, ...] = (),
+    packed: bool = False,
 ) -> ir.Program:
+    layout = ", pl.TensorView(stride=[16, 1], layout=pl.TensorLayout.ND)" if packed else ""
+    output = f"pl.InOut[pl.Tensor[[16, 16], pl.FP32{layout}]]"
     source = (
-        f"pl.Tensor[[16, {columns}], pl.FP32]" if rank_two else f"pl.Tensor[[{rank_one_extent}], pl.INT32]"
+        f"pl.Tensor[[16, {columns}], pl.FP32{layout}]"
+        if columns is not None
+        else f"pl.Tensor[[{rank_one_extent}], pl.INT32]"
     )
-    coordinates = f"[{coordinate}, 0]" if rank_two else f"[{coordinate}]"
+    coordinates = f"[{coordinate}, 0]" if columns is not None else f"[{coordinate}]"
     update = (
         "\n        tile = pl.load(out, [0, 0], [16, 16], target_memory=pl.Mem.Vec)"
         "\n        pl.store(tile, [0, 0], out)"
@@ -71,7 +75,7 @@ class PeerScalarRead:
         product = pl.matmul(left, right)
 
     @pl.function(type=pl.FunctionType.AIV)
-    def vector(self, x: pl.Tensor[[16, 16], pl.FP16], out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]):
+    def vector(self, x: pl.Tensor[[16, 16], pl.FP16], out: {output}):
         peer = pl.import_peer_buffer(name="inbox", peer_func="cube")
         pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=1024, slot_num=2)
         data = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
@@ -79,14 +83,14 @@ class PeerScalarRead:
 
     @pl.function(type=pl.FunctionType.Group)
     def paired(self, table: {source}, rhs: pl.Tensor[[{rhs_rows}, 16], pl.FP16],
-               x: pl.Tensor[[16, 16], pl.FP16], out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+               x: pl.Tensor[[16, 16], pl.FP16], out: {output},
                position: pl.Scalar[pl.{position_type}]):
         self.cube(table, rhs, position)
         self.vector(x, {vector_actual})
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, table: {source}, rhs: pl.Tensor[[{rhs_rows}, 16], pl.FP16],
-             x: pl.Tensor[[16, 16], pl.FP16], out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+             x: pl.Tensor[[16, 16], pl.FP16], out: {output},
              position: pl.Scalar[pl.{position_type}]):
         {attrs}
         {allocation}
@@ -110,13 +114,13 @@ def _context(disjoint: bool, instruments=(), enable_buffer_ir=True) -> passes.Pa
     [
         pytest.param({"writer": True}, False, "may alias a GM write", id="may-alias-writer"),
         pytest.param(
-            {"writer": True, "rank_two": True, "alias": "group"},
+            {"writer": True, "columns": "16", "alias": "group"},
             True,
             "aliases a GM write",
             id="same-group-actual",
         ),
         pytest.param(
-            {"writer": True, "rank_two": True, "alias": "root"},
+            {"writer": True, "columns": "16", "alias": "root"},
             True,
             "aliases a GM write",
             id="same-root-actual",
@@ -127,9 +131,9 @@ def _context(disjoint: bool, instruments=(), enable_buffer_ir=True) -> passes.Pa
             "scalar GM address",
             id="oversized-static-byte-offset",
         ),
-        pytest.param({"rank_two": True, "coordinate": "16"}, False, "scalar GM address", id="out-of-bounds"),
+        pytest.param({"columns": "16", "coordinate": "16"}, False, "scalar GM address", id="out-of-bounds"),
         pytest.param(
-            {"rank_two": True, "columns": "length"}, False, "static inner extent", id="dynamic-pitch"
+            {"columns": "length"}, False, "static inner extent", id="dynamic-pitch"
         ),
     ],
 )
@@ -144,14 +148,17 @@ def test_original_peer_scalar_load_delegates_without_qualification(options, disj
 
 
 @pytest.mark.parametrize("alias", ["", "root"])
-def test_selective_root_contract_for_peer_cached_read(alias):
-    program = _program(writer=True, rank_two=True, alias=alias, root_pairs=(0, 3))
+@pytest.mark.parametrize("packed", [False, True])
+def test_selective_root_contract_for_peer_cached_read(alias, packed):
+    program = _program(writer=True, columns="16", alias=alias, root_pairs=(0, 3), packed=packed)
     restored = pl.parse(ir.python_print(program, format=False))
     assert isinstance(restored, ir.Program)
     assert restored["main"].attrs["gm_disjoint_pairs"] == [0, 3]
     restored = ir.deserialize(ir.serialize(restored))
     assert isinstance(restored, ir.Program)
     assert restored["main"].attrs["gm_disjoint_pairs"] == [0, 3]
+    if packed:
+        assert restored["vector"].params[1].type.tensor_view is not None
     with _context(False):
         lowered = PassManager(ir.OptimizationStrategy.Default).run_passes(restored)
     for name in ("cube", "vector"):
@@ -176,7 +183,7 @@ def test_selective_root_contract_requires_tensor_formals():
         pytest.param({"position_type": "INDEX"}, False, id="direct-host-dynamic-extent"),
         pytest.param({"writer": True, "fresh_writer": True}, False, id="fresh-writer-under-may-alias"),
         pytest.param({"writer": True}, True, id="rank-one-read-with-disjoint-writer"),
-        pytest.param({"writer": True, "rank_two": True}, True, id="rank-two-read-with-disjoint-writer"),
+        pytest.param({"writer": True, "columns": "16"}, True, id="rank-two-read-with-disjoint-writer"),
     ],
 )
 def test_owned_peer_scalar_read_emits_original_native_load(tmp_path, options, disjoint):
@@ -215,7 +222,7 @@ def test_known_external_base_alias_overrides_disjoint_contract(selective):
             snapshots.append(current)
 
     with _context(True, [passes.CallbackInstrument(before_pass=capture)]):
-        PassManager(ir.OptimizationStrategy.Default).run_passes(_program(writer=True, rank_two=True))
+        PassManager(ir.OptimizationStrategy.Default).run_passes(_program(writer=True, columns="16"))
     (program,) = snapshots
     main = program.get_function("main")
     assert main is not None

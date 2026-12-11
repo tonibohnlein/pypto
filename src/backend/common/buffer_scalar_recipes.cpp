@@ -24,7 +24,6 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/structural_comparison.h"
-#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 
 namespace pypto::backend {
 std::optional<BufferScalarPointLayout> GetBufferScalarPointLayout(const ir::BufferTypePtr& buffer,
@@ -58,20 +57,8 @@ std::optional<BufferScalarPointLayout> GetBufferScalarPointLayout(const ir::Buff
 
 bool IsPackedBufferGMPointSource(const ir::TensorTypePtr& tensor) {
   if (!tensor || (tensor->dtype_ != DataType::INT32 && tensor->dtype_ != DataType::FP32) ||
-      !IsBufferTensorShape(tensor->shape_)) {
+      !IsBufferTensorShape(tensor->shape_) || !HasPackedNdGmLayout(tensor)) {
     return false;
-  }
-  // Orchestration can preserve an explicit ND view on a packed argument.
-  // The native pointer load uses the row-major offset from the logical shape.
-  if (tensor->tensor_view_) {
-    const auto& view = *tensor->tensor_view_;
-    if (view.layout != ir::TensorLayout::ND || view.c0 || view.pad != ir::PadValue::null ||
-        (!view.valid_shape.empty() &&
-         !ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, tensor->shape_)) ||
-        !ir::tile_view_semantics::ShapeExprListsEquivalent(
-            view.stride, ir::tensor_view_semantics::BuildRowMajorStrides(tensor->shape_))) {
-      return false;
-    }
   }
   for (const auto& extent : tensor->shape_) {
     if (!ir::As<ir::ConstInt>(extent) && !ir::As<ir::Var>(extent)) {

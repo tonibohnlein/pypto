@@ -30,6 +30,7 @@
 #include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_sync_contract.h"
+#include "pypto/backend/common/buffer_view_semantics.h"
 #include "pypto/codegen/gm_pipe_layout_evidence.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -253,7 +254,8 @@ std::pair<size_t, size_t> CheckRootGmPair(const FunctionPtr& function, int32_t f
       << kAttrGmDisjointPairs << " pair (" << first << ", " << second << ") has an out-of-range formal";
   const auto lhs = static_cast<size_t>(first);
   const auto rhs = static_cast<size_t>(second);
-  CHECK_SPAN(lhs != rhs && IsPlainTensor(function->params_[lhs]) && IsPlainTensor(function->params_[rhs]),
+  CHECK_SPAN(lhs != rhs && backend::HasPackedNdGmLayout(As<TensorType>(function->params_[lhs]->GetType())) &&
+                 backend::HasPackedNdGmLayout(As<TensorType>(function->params_[rhs]->GetType())),
              span)
       << kAttrGmDisjointPairs << " pair (" << first << ", " << second
       << ") requires two distinct plain GM tensor formals";
@@ -420,7 +422,8 @@ class RootInventory final : public IRVisitor {
       const auto& formal = root->params_[i];
       formal_names_.insert(formal->name_hint_);
       Define(formal);
-      if (IsPlainTensor(formal) || (declaration_ && As<TensorType>(formal->GetType()))) {
+      const auto tensor = As<TensorType>(formal->GetType());
+      if (tensor && (declaration_ || backend::HasPackedNdGmLayout(tensor))) {
         formal_positions_.emplace(formal.get(), i);
         Update({formal.get(), {}}, {false, {{formal.get(), OriginKind::Formal}}});
       }
@@ -481,7 +484,7 @@ class RootInventory final : public IRVisitor {
   void CheckHostRankOneExtent(const FunctionPtr& launch, size_t formal, const TensorType& expected) const {
     const auto matches = [&](const Var* value) {
       const auto type = value ? As<TensorType>(value->GetType()) : nullptr;
-      return type && !type->tensor_view_ && type->dtype_ == expected.dtype_ &&
+      return backend::HasPackedNdGmLayout(type) && type->dtype_ == expected.dtype_ &&
              tile_view_semantics::ShapeExprListsEquivalent(type->shape_, expected.shape_);
     };
     CHECK(matches(launch->params_.at(formal).get()))
@@ -2313,7 +2316,7 @@ void InvocationGmEvidence::Check(const FunctionPtr& group, const std::set<size_t
       << "Peer Group has no plain managed workspace formal";
   for (const auto formal : ordinary_formals) {
     CHECK(formal < group->params_.size() && formal != workspace_formal &&
-          IsPlainTensor(group->params_[formal]))
+          backend::HasPackedNdGmLayout(As<TensorType>(group->params_[formal]->GetType())))
         << "Peer Group has no distinct ordinary GM tensor formal";
   }
   if (const auto checked = state_->qualified.find(group->name_); checked != state_->qualified.end()) {
@@ -2397,7 +2400,7 @@ std::optional<SyncDispatchCoordinates> InvocationGmEvidence::TryLaunchCoordinate
 void InvocationGmEvidence::CheckHostRankOneExtent(const FunctionPtr& group, size_t formal) const {
   const auto expected = As<TensorType>(group->params_.at(formal)->GetType());
   const auto extent = expected && expected->shape_.size() == 1 ? As<Var>(expected->shape_.front()) : nullptr;
-  CHECK(expected && !expected->tensor_view_ && extent && GetScalarDtype(extent) == DataType::INDEX)
+  CHECK(backend::HasPackedNdGmLayout(expected) && extent && GetScalarDtype(extent) == DataType::INDEX)
       << "Peer scalar GM address requires a plain symbolic rank-one Group formal";
   for (const auto& [inventory, launch] : state_->qualified.at(group->name_)) {
     inventory->CheckHostRankOneExtent(launch, formal, *expected);

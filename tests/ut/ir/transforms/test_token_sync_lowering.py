@@ -586,6 +586,29 @@ def test_optimize_sync_iter_arg_carried_alias_and_wait_bundle():
     assert "sync.join" not in text
 
 
+@pytest.mark.parametrize("stale", [False, True], ids=["current", "stale"])
+def test_flat_aiv_dma_barrier_requires_the_captured_prefix(stale):
+    original, _ = _two_streams()
+    alloc_x, alloc_y, load_x, _, _, load_y, _, finish = original.body.stmts
+    span = original.span
+    pipe = ir.PipeType.MTE2
+    token = ir.Var("first_load", ir.SyncTokenType(pipe), span)
+    record = ir.AssignStmt(token, sync.record(pipe), span)
+    wait = ir.EvalStmt(sync.wait(token, pipe), span)
+    cuts = [load_y, wait] if stale else [wait, load_y]
+    owner = clone(original, body=ir.SeqStmts([alloc_x, alloc_y, load_x, record, *cuts, finish], span))
+    if stale:
+        # A barrier would additionally capture the second independent load.
+        with pytest.raises(ValueError, match="same-pipe barrier mechanism"):
+            testing.freeze_finite_sync_plan(owner)
+        return
+    plan = testing.freeze_finite_sync_plan(owner)
+    emitted = testing.emit_finite_sync_plan(owner, plan)
+    replay = ClosedCommands(emitted, {}, range(8))
+    assert (("payload", 0, "C"), ("payload", 1, "I")) in replay.run()
+    assert replay.barriers == 1
+
+
 def test_empty_finite_plan_rebind_checks_selected_backend():
     original, _ = _two_streams()
     # A single load needs no flag or barrier. The allocator must still validate

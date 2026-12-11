@@ -404,7 +404,11 @@ class FiniteLowering {
           // The wait cut dominates following issues on this pipe. A barrier
           // here also completes payloads issued since the record.
           if ((destination == PipeType::S && scalar_native_order_) || !record.payload) return;
-          const bool vec_transfer = allow_vec_transfer_barriers_ &&
+          // An AIV DMA barrier on an unchanged producer prefix completes
+          // exactly the payloads captured by this token.
+          const bool current_prefix = record.payload == payloads_[destination] &&
+                                      backend::HasA2A3LocalSyncRecipes(target_);
+          const bool vec_transfer = (allow_vec_transfer_barriers_ || current_prefix) &&
                                     function_->func_type_ == FunctionType::AIV &&
                                     (destination == PipeType::MTE2 || destination == PipeType::MTE3);
           CHECK(destination == PipeType::M || destination == PipeType::V || vec_transfer)

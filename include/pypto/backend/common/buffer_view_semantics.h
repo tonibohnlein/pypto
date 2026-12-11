@@ -21,6 +21,10 @@
 
 namespace pypto::backend {
 
+/// Packed row-major addressing relative to this descriptor's own origin.
+/// Storage identity, separation and native DMA legality are checked by callers.
+bool HasPackedNdGmLayout(const ir::TensorTypePtr& tensor);
+
 /// Dense physical window size. Unsupported layouts and overflow are unproven.
 std::optional<uint64_t> DenseBufferBytes(const ir::BufferTypePtr& type);
 

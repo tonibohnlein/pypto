@@ -693,7 +693,7 @@ bool IsA2A3FullRowAccStore(const ir::CallPtr& call) {
       !call->attrs_.empty()) return false;
   const auto source = As<BufferType>(call->args_[0]->GetType());
   const auto output = As<TensorType>(call->args_[3]->GetType());
-  if (!source || !output || output->tensor_view_ || output->shape_.size() != 2 ||
+  if (!source || !HasPackedNdGmLayout(output) || output->shape_.size() != 2 ||
       output->dtype_ != DataType::FP32 || source->memory_space_ != MemorySpace::Acc ||
       source->dtype_ != DataType::FP32 || source->shape_.size() != 2 ||
       source->valid_shape_ != source->shape_ || source->blayout_ != TileLayout::col_major ||

@@ -3270,7 +3270,7 @@ class InvocationBounds : public IRVisitor {
       }
       forwarded_positions.try_emplace(actual.get(), i);
       if (auto tensor = As<TensorType>(actual->GetType());
-          tensor && !tensor->tensor_view_ && tensor->shape_.size() == 2) {
+          backend::HasPackedNdGmLayout(tensor) && tensor->shape_.size() == 2) {
         if (callee->param_directions_[i] != ParamDirection::In) {
           const auto key = Definition(tensor->shape_[0]).get();
           const auto [entry, inserted] = tensor_rows.emplace(key, i);
@@ -3995,8 +3995,8 @@ static CompactSyncInput ImportQualifiedSync(
     if (importer.ProjectsExternal(param)) {
       const auto type = As<TensorType>(param->GetType());
       CHECK(type && (type->shape_.size() == 1 || type->shape_.size() == 2) &&
-            type->dtype_.GetBit() % 8 == 0 && !type->tensor_view_)
-          << "Projected external roots require the existing unviewed rank-one/two ND descriptor contract";
+            type->dtype_.GetBit() % 8 == 0 && backend::HasPackedNdGmLayout(type))
+          << "Projected external roots require the packed rank-one/two ND descriptor contract";
       for (const auto& dim : type->shape_) {
         if (As<ConstInt>(dim)) {
           CHECK(Constant(dim) > 0) << "Projected external extent must remain positive";
@@ -4017,8 +4017,8 @@ static CompactSyncInput ImportQualifiedSync(
     }
     if (!recover_accesses) continue;  // GM geometry is not token-order evidence.
     auto t = As<TensorType>(param->GetType());
-    CHECK(t && t->shape_.size() == 2 && t->dtype_.GetBit() % 8 == 0 && !t->tensor_view_)
-        << "Synchronization prototype requires unviewed ND tensor arguments";
+    CHECK(t && t->shape_.size() == 2 && t->dtype_.GetBit() % 8 == 0 && backend::HasPackedNdGmLayout(t))
+        << "Synchronization prototype requires packed ND tensor arguments";
     std::optional<size_t> row_parameter;
     bool caller_rows = false;
     int64_t rows;

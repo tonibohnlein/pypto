@@ -1149,7 +1149,7 @@ def test_retained_prefix_supplies_only_first_guarded_overwrite(overlap):
                 assert (("payload", cut - 1, "C"), ("payload", cut, "I")) in execution.order
 
 
-def _paired_pipeline(original, *, expect_binding_refusal=False):
+def _paired_pipeline(original):
     program = ir.Program([original], "PairedConsumerPrefixes", original.span)
     with passes.PassContext(
         [],
@@ -1162,16 +1162,6 @@ def _paired_pipeline(original, *, expect_binding_refusal=False):
         optimized = passes.optimize_sync()(staged)
         realized = passes.realize_sync()(program).get_function(original.name)
         assert realized.attrs["pypto_autosync"]
-        if expect_binding_refusal:
-            with pytest.raises(ValueError, match="same-pipe barrier mechanism"):
-                passes.lower_sync()(optimized)
-            assert "exact geometry physical binding" in realized.attrs["autosync_recovery"]
-            report = testing.audit_ordinary_sync(program, original.name, bind_physical=True)
-            winner = report["attempts"][-1]
-            assert winner["stage"] == "ready" and winner["logical"] is not None
-            replay = ir.Program([winner["logical"]], program.name, program.span)
-            lowered = passes.lower_sync()(passes.optimize_sync()(replay)).get_function(original.name)
-            return winner["logical"], [lowered, realized]
         lowered = passes.lower_sync()(optimized).get_function(original.name)
         return staged.get_function(original.name), [lowered, realized]
 
@@ -1212,9 +1202,7 @@ def test_each_consumer_gets_its_own_required_prefix(mode, source, consumers, ran
         with passes.PassContext([], autosync_disjoint_gm=False):
             analysis = testing.analyze_conservative_sync(original, automatic_children=True)
         assert len(analysis["children"]) == 1
-    logical, candidates = _paired_pipeline(
-        original, expect_binding_refusal=mode in ("overlap", "store", "native", "inline_store")
-    )
+    logical, candidates = _paired_pipeline(original)
     original_commands = ClosedCommands(original, {}, range(8))
     original_commands.run()
     for candidate in candidates:

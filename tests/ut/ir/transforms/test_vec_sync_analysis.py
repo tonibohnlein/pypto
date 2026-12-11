@@ -324,7 +324,7 @@ def test_original_vec_examples_use_production_pass(name):
     run_physical(original, emitted, range(6))
 
 
-def test_same_dma_pipe_overlap_remains_unrealized():
+def test_same_dma_pipe_overlap_binds_the_current_prefix():
     class RemoveConsumer(ir.IRMutator):
         def visit_seq_stmts(self, op):
             stmts = list(op.stmts)
@@ -342,11 +342,12 @@ def test_same_dma_pipe_overlap_remains_unrealized():
     original = RemoveConsumer().visit_function(vec_fixture(view="overlap"))
     analysis = testing.analyze_placed_sync(original, True)
     validate(original, analysis)
-    with pytest.raises(ValueError, match="same-pipe barrier mechanism"):
-        analysis.realize_physical("a2a3", list(range(6)))
+    physical = analysis.realize_physical("a2a3", list(range(6)))
+    run_physical(original, physical["function"], range(6))
     emitted = apply_hybrid([original])[original.name]
-    ir.assert_structural_equal(original.body, emitted.body)
-    assert not dict(emitted.attrs)[PYPTO_AUTOSYNC_ATTR]
+    assert emitted.attrs[PYPTO_AUTOSYNC_ATTR]
+    run_physical(original, emitted)
+
 
 
 @pytest.mark.parametrize("view", ["dense", "nested", "reshape", "byte_root"])
@@ -485,7 +486,7 @@ def test_gm_pitch_is_not_silently_treated_as_packed():
             return parameter if op.name_hint == "a" else op
 
     original = Pitched().visit_function(original)
-    with pytest.raises(ValueError, match="unviewed ND tensor arguments"):
+    with pytest.raises(ValueError, match="packed ND tensor arguments"):
         testing.analyze_placed_sync(original, True)
     emitted = apply_hybrid([original])[original.name]
     assert emitted.attrs[PYPTO_AUTOSYNC_ATTR]
