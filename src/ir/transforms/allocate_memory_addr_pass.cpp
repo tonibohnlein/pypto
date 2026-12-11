@@ -626,7 +626,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   const bool strict_search_failed =
       result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted;
   if (strict_search_failed && !prepared.pipeline_pairs.empty()) {
-    solved_problem = dsa_adapter::RelaxPipelineIntent(prepared);
+    solved_problem = dsa_adapter::RelaxPipelineIntent(prepared, func, active_backend);
     result = solver.Solve(solved_problem);
   }
 

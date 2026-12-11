@@ -11,6 +11,9 @@
 
 #include "pypto/ir/transforms/dsa/memref_dsa_adapter.h"
 
+#include "pipeline_reuse.h"
+#include "pypto/ir/transforms/utils/buffer_ir_selection.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -210,8 +213,29 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   return prepared;
 }
 
-dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared) {
-  return dsa::RelaxSeparationsToPenalties(prepared.strict_problem, prepared.pipeline_pairs, 1);
+dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, const FunctionPtr& func,
+                                    const backend::Backend* backend) {
+  auto relaxed = dsa::RelaxSeparationsToPenalties(prepared.strict_problem, prepared.pipeline_pairs, 1);
+  if (!backend || backend->GetTargetName() != "a2a3" || func->GetAttr<bool>(kAttrBufferIrSelected, false))
+    return relaxed;
+  std::set<std::pair<dsa::BufferId, dsa::BufferId>> carried;
+  for (const auto& [load, scratch] : FindGuardedScratchHandoffs(func)) {
+    const auto a = prepared.buffer_id_by_base.find(load), b = prepared.buffer_id_by_base.find(scratch);
+    if (a != prepared.buffer_id_by_base.end() && b != prepared.buffer_id_by_base.end())
+      carried.insert(CanonicalPair(a->second, b->second));
+  }
+  if (carried.empty()) return relaxed;
+  // Ordinary hazard penalties on other pairs, including windowed penalties,
+  // keep their original cost. Only boost relations demoted in this solve.
+  std::set<std::pair<dsa::BufferId, dsa::BufferId>> boost;
+  for (const auto& pair : prepared.pipeline_pairs) {
+    auto key = CanonicalPair(pair.first, pair.second);
+    if (carried.count(key)) boost.insert(key);
+  }
+  for (auto& edge : relaxed.reuse_penalties) {
+    if (edge.windows.empty() && boost.count(CanonicalPair(edge.first, edge.second))) ++edge.weight;
+  }
+  return relaxed;
 }
 
 std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(
