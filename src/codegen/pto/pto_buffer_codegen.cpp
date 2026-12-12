@@ -1249,7 +1249,8 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
                                          HasPhysicalSubviewBacking(GetExprAsCode(call->args_[2])) ||
                                          HasPhysicalSubviewBacking(GetExprAsCode(call->args_[4])));
     const auto selected_variant = backend::SelectBufferNativeVariant(
-        call, fs_->core.current_function->func_type_, *backend_, select_subview);
+        call, fs_->core.current_function->func_type_, *backend_,
+        select_subview ? backend::SelectBacking::Subview : backend::SelectBacking::Dense);
     INTERNAL_CHECK_SPAN(selected_variant.native_op != nullptr, call->span_)
         << "Internal error: missing selected native variant for " << call->op_->name_;
     const std::string native_op = selected_variant.native_op;

@@ -29,6 +29,7 @@ class InvocationGmEvidence;
 struct PeerLocalDecision {
   FunctionPtr function;  // Original on delegation, physically synchronized on publication.
   std::string fallback_reason;
+  std::string verified_local_planner{};  // Survives rollback to the original body on unit delegation.
 };
 
 std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,

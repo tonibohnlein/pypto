@@ -50,6 +50,7 @@ from pypto._function_attrs import (
     AUTOSYNC_ACCESS_PRECISION_ATTR,
     AUTOSYNC_ANALYSIS_POLICY_ATTR,
     AUTOSYNC_FALLBACK_REASON_ATTR,
+    AUTOSYNC_LOCAL_PLANNER_ATTR,
     AUTOSYNC_REALIZATION_ORDER_ATTR,
     AUTOSYNC_REGION_PROVIDERS_ATTR,
     AUTOSYNC_WHOLE_MODULE_ATTR,
@@ -3293,10 +3294,16 @@ def _autosync_report(transformed_program: _ir_core.Program) -> dict[str, str]:
         owner = attrs[PYPTO_AUTOSYNC_ATTR]
         if type(owner) is not bool:
             raise ValueError("pypto_autosync ownership must be a boolean")
+        # A verified endpoint can still share a delegated emission unit. Older
+        # artifacts and refusals before local planning carry no planner evidence.
+        planner = attrs.get(AUTOSYNC_LOCAL_PLANNER_ATTR)
         sync_reports.append(
             {
                 "function": function.name,
                 "selected_route": "pypto" if owner else "ptoas",
+                "local_planner": planner,
+                "local_proof_status": "verified" if planner else "unreported",
+                "ownership_refusal": None if owner else attrs.get(AUTOSYNC_FALLBACK_REASON_ATTR),
                 "reason": attrs.get(
                     AUTOSYNC_FALLBACK_REASON_ATTR,
                     "complete module invocation contract"
@@ -3306,8 +3313,7 @@ def _autosync_report(transformed_program: _ir_core.Program) -> dict[str, str]:
             }
         )
         # Precision is independent of ownership and allocation. Preserve the
-        # producer's report only when supplied; older exact/manual plans retain
-        # their existing report shape and acquire no invented guarantee.
+        # producer's precision report only when supplied.
         for key in (
             AUTOSYNC_ANALYSIS_POLICY_ATTR,
             AUTOSYNC_ACCESS_PRECISION_ATTR,

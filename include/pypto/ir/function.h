@@ -509,6 +509,8 @@ inline constexpr const char* kAttrBufferAdmissionOperation = "buffer_admission_o
 inline constexpr const char* kAttrBufferAdmissionLocation = "buffer_admission_location";
 // Reports describe the selected construction; these attributes never authorize
 // lowering or substitute for rechecking the actual token program.
+// Diagnostic provenance only. This attribute cannot authorize local ownership.
+inline constexpr const char* kAttrAutosyncLocalPlanner = "autosync_local_planner";
 inline constexpr const char* kAttrAutosyncAnalysisPolicy = "autosync_analysis_policy";
 inline constexpr const char* kAttrAutosyncRegionProviders = "autosync_region_providers";
 inline constexpr const char* kAttrAutosyncAccessPrecision = "autosync_access_precision";

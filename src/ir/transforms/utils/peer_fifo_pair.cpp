@@ -738,9 +738,10 @@ void RemapGmPartition(const WrapperCallInfo& endpoint, const FormalPositions& po
   }
 }
 
-FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& group,
-                              const SyncInvocationEvidence& invocation, InvocationGmEvidence& gm,
-                              codegen::gm_pipe::LayoutEvidence& layout, InvocationGmEffects& group_effects) {
+PeerLocalDecision PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& group,
+                                    const SyncInvocationEvidence& invocation, InvocationGmEvidence& gm,
+                                    codegen::gm_pipe::LayoutEvidence& layout,
+                                    InvocationGmEffects& group_effects) {
   const auto fn = DistinctIssueCuts().Run(call.inner_callee);
   CHECK(!fn->requires_runtime_binding_ && !fn->HasAttr(kAttrExternalSource) &&
         !fn->HasAttr(kAttrBuiltinTemplateDir))
@@ -822,7 +823,7 @@ FunctionPtr PlanLocalEndpoint(const WrapperCallInfo& call, const FunctionPtr& gr
         << "Peer scalar GM address requires the original Group tensor shape";
     gm.CheckHostRankOneExtent(group, positions.at(argument.get()));
   }
-  return RealizePeerLocalPlan(local);
+  return {RealizePeerLocalPlan(local), {}, local.structured ? "conservative_prefix" : "direct_peer"};
 }
 
 size_t MapAuthoredFormal(const WrapperCallInfo& endpoint, const FormalPositions& positions, size_t index) {
@@ -968,20 +969,32 @@ std::vector<PeerLocalDecision> PlanAuthoredGMUnit(const PeerDispatch& dispatch,
   // The conservative policy can instead bind that endpoint from its already
   // qualified original effect inventory. The unit-level protocol checks above
   // are mandatory for both policies, and ownership waits for both endpoints.
-  const bool all_exact = plan_exact && refusal.empty();
-  CHECK(all_exact || allow_conservative) << "Authored GM exact local composition refused: " << refusal;
   std::vector<PeerLocalDecision> decisions;
-  for (size_t i = 0; i < endpoints.size(); ++i) {
-    auto& plan = local_plans[i];
-    if (!plan.function) {
+  for (const auto& plan : local_plans) {
+    const auto planner = plan.function ? plan.function->GetAttr<std::string>(kAttrAutosyncLocalPlanner) : "";
+    decisions.push_back({plan.function, {}, planner});
+  }
+  std::string unit_refusal;
+  if ((!plan_exact || !refusal.empty()) && !allow_conservative) {
+    unit_refusal = "Authored GM exact local composition refused: " + refusal;
+  } else {
+    for (size_t i = 0; i < endpoints.size(); ++i) {
+      if (decisions[i].function) continue;
       try {
-        plan.function = RealizePeerLocalPlan(endpoints[i]);
+        decisions[i].function = RealizePeerLocalPlan(endpoints[i]);
+        decisions[i].verified_local_planner = "conservative_prefix";
       } catch (const ValueError& error) {
-        const auto& endpoint = endpoints[i].structured->owner;
-        throw ValueError("Conservative local planning for " + endpoint->name_ + ": " + error.what());
+        unit_refusal =
+            "Conservative local planning for " + endpoints[i].structured->owner->name_ + ": " + error.what();
+        break;
       }
     }
-    decisions.push_back({std::move(plan.function), {}});
+  }
+  if (!unit_refusal.empty()) {
+    for (size_t i = 0; i < decisions.size(); ++i) {
+      decisions[i].function = dispatch.endpoints[i].inner_callee;
+      decisions[i].fallback_reason = unit_refusal;
+    }
   }
   return decisions;
 }
@@ -1042,7 +1055,7 @@ std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
     InvocationGmEffects effects;
     for (const auto& endpoint : dispatch.endpoints) {
       try {
-        local.push_back({PlanLocalEndpoint(endpoint, dispatch.group, invocation, gm, layout, effects), {}});
+        local.push_back(PlanLocalEndpoint(endpoint, dispatch.group, invocation, gm, layout, effects));
       } catch (const ValueError& error) {
         auto detail = "local planning for " + endpoint.inner_callee->name_ + ": " + error.what();
         if (!failures.empty()) failures += "; ";
@@ -1059,8 +1072,9 @@ std::vector<PeerLocalDecision> PlanPeerLocalUnits(const ProgramPtr& program,
     }
     for (size_t i = 0; i < local.size(); ++i) {
       if (!failures.empty() && local[i].fallback_reason.empty()) {
-        local[i] = {dispatch.endpoints[i].inner_callee,
-                    "local plan verified; shared PTOAS invocation requires fallback: " + failures};
+        local[i].function = dispatch.endpoints[i].inner_callee;
+        local[i].fallback_reason =
+            "local plan verified; shared PTOAS invocation requires fallback: " + failures;
       }
       decisions.push_back(std::move(local[i]));
     }
@@ -1079,7 +1093,10 @@ std::map<std::string, FunctionPtr> TestAuthoredRoundTripPlan(const ProgramPtr& p
   InvocationGmEvidence gm(program, invocation, target);
   const auto plans = PlanAuthoredGMUnit(dispatches[0], invocation, gm, false, empty_exclusive_banks, {}, true);
   std::map<std::string, FunctionPtr> result;
-  for (const auto& plan : plans) result.emplace(plan.function->name_, plan.function);
+  for (const auto& plan : plans) {
+    CHECK(plan.fallback_reason.empty()) << plan.fallback_reason;
+    result.emplace(plan.function->name_, plan.function);
+  }
   return result;
 }
 

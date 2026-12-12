@@ -338,7 +338,7 @@ bool HasPhysicalCommands(const sync::LoweredLogicalSync& result) {
 // Internal child lowering never calls this wrapper: a child may return pending
 // payloads. This changes the invocation boundary, not the internal demand set.
 FunctionPtr CompleteOwnedInvocation(const sync::LoweredLogicalSync& physical,
-                                    const backend::Backend& selected) {
+                                    const backend::Backend& selected, const std::string& planner) {
   const auto& function = physical.function;
   CHECK_SPAN(GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS, function->span_)
       << "Synchronization ownership requires PyPTO-placed storage";
@@ -380,7 +380,7 @@ FunctionPtr CompleteOwnedInvocation(const sync::LoweredLogicalSync& physical,
   } complete(function->func_type_, execution.terminal_completion_op);
   auto completed = MutableCopy(function);
   completed->body_ = complete.VisitStmt(function->body_);
-  return sync::SyncOutcome(completed, true, "");
+  return sync::SyncOutcome(completed, true, "", planner);
 }
 // Validate the requested original cuts in one statement occurrence walk before
 // constructing mathematics. Pointer membership alone cannot detect a shared
@@ -518,7 +518,7 @@ class OrdinarySyncDriver {
         if (&last != refusal && !last.reason.empty()) {
           reason += "\n" + DescribeRefusal(last);
         }
-        report_.function = sync::SyncOutcome(original, false, reason);
+        report_.function = sync::SyncOutcome(original, false, reason, unpublished_planner_);
       }
     }
     return std::move(report_);
@@ -892,6 +892,11 @@ class OrdinarySyncDriver {
         return false;
       }
     }
+    auto& attrs = staged->attrs_;
+    attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                               [](const auto& attr) { return attr.first == kAttrAutosyncLocalPlanner; }),
+                attrs.end());
+    attrs.emplace_back(kAttrAutosyncLocalPlanner, attempt.candidate);
     attempt.logical = std::move(staged);
     if (!bind_physical_) {
       attempt.stage = OrdinarySyncStage::Ready;
@@ -929,6 +934,8 @@ class OrdinarySyncDriver {
     // InsertSyncPass only skips functions with explicit set/wait ops unless
     // whole-module ownership publishes --enable-insert-sync=false.
     if (!require_whole_module_ && (!physical.set_sites || !physical.wait_sites)) {
+      // Binding succeeded. The marker is a downstream ownership requirement.
+      unpublished_planner_ = attempt.candidate;
       attempt.reason = "Candidate has no SET/WAIT marker; delegate the original kernel";
       stop_owner_ = true;
       return false;
@@ -937,8 +944,8 @@ class OrdinarySyncDriver {
       report_.function = require_whole_module_ &&
                                  !sync::QualifyLocalSyncInvocation(optimized, target_, &gm_partition_) &&
                                  !HasPhysicalCommands(physical)
-                             ? sync::SyncOutcome(physical.function, true, "")
-                             : CompleteOwnedInvocation(physical, *context_.GetBackend());
+                             ? sync::SyncOutcome(physical.function, true, "", attempt.candidate)
+                             : CompleteOwnedInvocation(physical, *context_.GetBackend(), attempt.candidate);
     } catch (const pypto::ValueError& error) {
       Refuse(attempt, error);
       return false;
@@ -974,6 +981,7 @@ class OrdinarySyncDriver {
   const sync::SyncSchedulePolicy* audit_schedule_;
   sync::GmAliasPartition gm_partition_;
   FunctionPtr generated_sync_source_;
+  std::string unpublished_planner_;
   OrdinarySyncReport report_;
   bool workspace_ = false;
   bool stop_owner_ = false;
@@ -1248,6 +1256,8 @@ Pass LowerSync(bool require_whole_module) {
           const auto& selected = *context->GetBackend();
           const auto& target = LocalSyncTarget(selected);
           const bool has_staged_schema = function->HasAttr(kAttrAutosyncStagedSchemaVersion);
+          const auto planner =
+              has_staged_schema ? function->GetAttr<std::string>(kAttrAutosyncLocalPlanner) : "";
           const bool has_staged_target = function->HasAttr(kAttrAutosyncStagedTarget);
           CHECK(has_staged_schema == has_staged_target) << "Incomplete staged sync schema/target metadata";
           std::optional<sync::SyncResourcePlan> resource_plan;
@@ -1302,9 +1312,13 @@ Pass LowerSync(bool require_whole_module) {
               staged_external_policy || has_staged_schema || has_staged_target) {
             auto checked = std::make_shared<Function>(*function);
             auto& attrs = checked->attrs_;
-            attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
-                                       [](const auto& attr) { return IsStagedInvocationAttr(attr.first); }),
-                        attrs.end());
+            attrs.erase(
+                std::remove_if(attrs.begin(), attrs.end(),
+                               [&](const auto& attr) {
+                                 return IsStagedInvocationAttr(attr.first) ||
+                                        (has_staged_schema && attr.first == kAttrAutosyncLocalPlanner);
+                               }),
+                attrs.end());
             function = std::move(checked);
           }
           if (!require_whole_module && function->GetAttr<bool>(kAttrPyptoAutosync) &&
@@ -1342,18 +1356,19 @@ Pass LowerSync(bool require_whole_module) {
             }
           }();
           if (require_whole_module && !payloads && !HasPhysicalCommands(result)) {
-            function = sync::SyncOutcome(result.function, true, "");
+            function = sync::SyncOutcome(result.function, true, "", planner);
           } else if (!require_whole_module && (!result.set_sites || !result.wait_sites)) {
             if (!HasPhysicalCommands(result)) {
               function = result.function;
             } else {
               // PTOAS can add storage synchronization, but a supplied token may
               // order independent payloads. Preserve the barrier at its lowered cut.
-              function = sync::SyncOutcome(result.function, false,
-                                           "Candidate has no SET/WAIT marker; preserve lowered barriers");
+              function =
+                  sync::SyncOutcome(result.function, false,
+                                    "Candidate has no SET/WAIT marker; preserve lowered barriers", planner);
             }
           } else {
-            function = CompleteOwnedInvocation(result, selected);
+            function = CompleteOwnedInvocation(result, selected, planner);
           }
         }
         auto result = std::make_shared<Program>(functions, program->name_, program->span_);
@@ -1545,7 +1560,7 @@ Pass RealizeSync(bool require_whole_module) {
             result->attrs_.emplace_back(kAttrAutosyncAnalysisPolicy, std::string("conservative_prefix"));
             result->attrs_.emplace_back(kAttrAutosyncAccessPrecision, std::string("enclosure"));
             functions.at(program->GetGlobalVar(name)) =
-                MarkCompleteSyncUnit(sync::SyncOutcome(result, true, ""));
+                MarkCompleteSyncUnit(sync::SyncOutcome(result, true, "", "a5_resident"));
             paired.insert(name);
           }
         }
@@ -1576,9 +1591,10 @@ Pass RealizeSync(bool require_whole_module) {
             if (!IsOwnedLeaf(fn)) continue;
             paired.insert(fn->name_);
             auto& candidate = functions.at(program->GetGlobalVar(fn->name_));
-            candidate = decision.fallback_reason.empty()
-                            ? MarkCompleteSyncUnit(sync::SyncOutcome(fn, true, ""))
-                            : sync::SyncOutcome(fn, false, decision.fallback_reason);
+            candidate =
+                decision.fallback_reason.empty()
+                    ? MarkCompleteSyncUnit(sync::SyncOutcome(fn, true, "", decision.verified_local_planner))
+                    : sync::SyncOutcome(fn, false, decision.fallback_reason, decision.verified_local_planner);
           }
         }
         for (auto& [global, function] : functions) {

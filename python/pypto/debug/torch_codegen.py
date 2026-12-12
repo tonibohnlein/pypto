@@ -21,7 +21,7 @@ import torch
 import pypto.language as pl
 from pypto import DataType
 from pypto import ir as _ir
-from pypto._function_attrs import DUAL_AIV_DISPATCH_ATTR
+from pypto._function_attrs import BUFFER_IR_SELECTED_ATTR, DUAL_AIV_DISPATCH_ATTR
 from pypto.pypto_core import backend as _backend
 from pypto.pypto_core import ir as _ir_core
 
@@ -2253,7 +2253,7 @@ class TorchCodegen(_ir.IRVisitor):
         allocations = _BufferAllocationSizes()
         allocations.visit_stmt(func.body)
         allow_blocked_store = func.ir_stage == _ir.FunctionIRStage.Buffer or bool(
-            func.attrs.get("buffer_ir_selected", False)
+            func.attrs.get(BUFFER_IR_SELECTED_ATTR, False)
         )
         for param in func.params:
             is_store_destination = any(param.same_as(dst) for dst in allocations.blocked_store_destinations)

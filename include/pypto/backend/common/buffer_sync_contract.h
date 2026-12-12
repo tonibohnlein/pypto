@@ -46,9 +46,13 @@ struct BufferSyncImplicitEffect {
   // workspace even when the selected payload touches a smaller prefix.
   BufferSyncByteWindow reserved_workspace;
 };
+// Physical backing of the select data operands and destination. Dense means
+// all three are known to have no subview backing.
+enum class SelectBacking { Unknown, Dense, Subview };
+
 // Operation identity shared with Buffer emission. This does not qualify effects,
 // target execution, aliases, readiness or synchronization ownership.
-const char* BufferNativeOperation(const ir::CallPtr& call, bool select_subview = false);
+const char* BufferNativeOperation(const ir::CallPtr& call, SelectBacking backing = SelectBacking::Unknown);
 
 // Static native NZ-to-ND FP32 FIX writeback shape. The caller must
 // independently prove actual descriptor state, coordinates and GM identity.
@@ -133,11 +137,11 @@ class BufferSyncImplementation {
 
  private:
   friend BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr&, ir::FunctionType,
-                                                                 const std::string&, std::optional<bool>);
+                                                                 const std::string&, SelectBacking);
   friend BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr&, ir::FunctionType,
-                                                                 const Backend&, std::optional<bool>);
+                                                                 const Backend&, SelectBacking);
   static BufferSyncImplementation Select(const ir::CallPtr&, ir::FunctionType, const Backend*,
-                                         const std::string& target, std::optional<bool> select_subview);
+                                         const std::string& target, SelectBacking backing);
   BufferSyncImplementation(BufferNativeVariant variant, ir::FunctionType core, std::string target,
                            const Backend* selected)
       : variant_(std::move(variant)), core_(core), target_(std::move(target)), backend_(selected) {}
@@ -153,11 +157,11 @@ class BufferSyncImplementation {
 // require a selected contract; Claims() always refuses unknown physical targets.
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
                                                         const std::string& target,
-                                                        std::optional<bool> select_subview = std::nullopt);
+                                                        SelectBacking backing = SelectBacking::Unknown);
 
 BufferSyncImplementation SelectBufferSyncImplementation(const ir::CallPtr& call, ir::FunctionType core,
                                                         const Backend& selected,
-                                                        std::optional<bool> select_subview = std::nullopt);
+                                                        SelectBacking backing = SelectBacking::Unknown);
 
 // Static payload qualification shared by exact and conservative consumers.
 // The original immutable call owns every operand, including Tensor GM operands,
@@ -190,12 +194,12 @@ class BufferSyncOperation {
 
  private:
   friend BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr&, ir::FunctionType,
-                                                         const std::string&, std::optional<bool>);
+                                                         const std::string&, SelectBacking);
   friend BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr&, ir::FunctionType, const Backend&,
-                                                         std::optional<bool>);
+                                                         SelectBacking);
   template <typename Target>
   static BufferSyncOperation Describe(const ir::CallPtr&, ir::FunctionType, const Target&,
-                                      std::optional<bool> select_subview);
+                                      SelectBacking backing);
   friend std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr&,
                                                                         const std::string&);
   friend std::optional<BufferSyncOperation> QualifyBufferSyncNonPayload(const ir::CallPtr&, const Backend&);
@@ -221,22 +225,22 @@ class BufferSyncOperation {
 BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
                                                const std::string& target,
                                                bool verify_readonly_gm_in_unit = false,
-                                               std::optional<bool> select_subview = std::nullopt);
+                                               SelectBacking backing = SelectBacking::Unknown);
 
 BufferSyncOperation QualifyBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
                                                const Backend& selected,
                                                bool verify_readonly_gm_in_unit = false,
-                                               std::optional<bool> select_subview = std::nullopt);
+                                               SelectBacking backing = SelectBacking::Unknown);
 
 // Inspect the selected native effects before caller qualification. The caller
 // must discharge Implementation().RequiresReadOnlyGM() before binding a plan.
 BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
                                                 const std::string& target,
-                                                std::optional<bool> select_subview = std::nullopt);
+                                                SelectBacking backing = SelectBacking::Unknown);
 
 BufferSyncOperation DescribeBufferSyncOperation(const ir::CallPtr& call, ir::FunctionType core,
                                                 const Backend& selected,
-                                                std::optional<bool> select_subview = std::nullopt);
+                                                SelectBacking backing = SelectBacking::Unknown);
 
 // Placement evidence is separate from selected instruction semantics. A supplied
 // half-open hull must enclose every admitted address of this operand; absence
@@ -289,10 +293,10 @@ const char* RequireLocalSyncBarrierOp(const std::string& target, ir::FunctionTyp
 // does not yet have a qualified AutoSync contract.
 BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
                                               const Backend* selected, const std::string& target = {},
-                                              std::optional<bool> select_subview = std::nullopt);
+                                              SelectBacking backing = SelectBacking::Unknown);
 BufferNativeVariant SelectBufferNativeVariant(const ir::CallPtr& call, ir::FunctionType core,
                                               const Backend& selected,
-                                              std::optional<bool> select_subview = std::nullopt);
+                                              SelectBacking backing = SelectBacking::Unknown);
 // Resolve native ISA resource claims with explicit Unknown / SignalFree / KnownReservations.
 IsaClaimResolution ResolveIsaMacroClaims(const Backend& backend, const std::string& macro,
                                          const std::string& variant_id, bool signal_free_certified,

@@ -13,6 +13,7 @@ from itertools import product
 
 import pytest
 from pypto import codegen, ir, passes
+from pypto._function_attrs import AUTOSYNC_LOCAL_PLANNER_ATTR
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 
@@ -244,6 +245,8 @@ def test_exact_endpoint_with_a_mate_that_needs_an_imported_protocol_cut(policy):
     result = _realize(program, policy)
     endpoints = [result.get_function(name) for name in ("cube", "vec")]
     if policy == "exact":
+        assert AUTOSYNC_LOCAL_PLANNER_ATTR not in endpoints[0].attrs
+        assert endpoints[1].attrs[AUTOSYNC_LOCAL_PLANNER_ATTR] == "regional sequence"
         for fn in endpoints:
             assert not fn.attrs["pypto_autosync"]
             ir.assert_structural_equal(fn.body, program.get_function(fn.name).body)

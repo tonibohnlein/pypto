@@ -17,6 +17,7 @@ import pytest
 from pypto import ir, passes
 from pypto._function_attrs import (
     AUTOSYNC_ANALYSIS_POLICY_ATTR,
+    AUTOSYNC_LOCAL_PLANNER_ATTR,
     AUTOSYNC_WHOLE_MODULE_ATTR,
     PYPTO_AUTOSYNC_ATTR,
 )
@@ -1005,6 +1006,8 @@ def test_peer_finite_and_structured_routes_order_the_same_moving_matrix_bytes():
     # its policy outcome, even though both runs have the same PassContext.
     direct, structured = (output["cube"] for output in outputs)
     assert direct is not None and structured is not None
+    assert direct.attrs[AUTOSYNC_LOCAL_PLANNER_ATTR] == "direct_peer"
+    assert structured.attrs[AUTOSYNC_LOCAL_PLANNER_ATTR] == "conservative_prefix"
     assert AUTOSYNC_ANALYSIS_POLICY_ATTR not in direct.attrs
     assert structured.attrs[AUTOSYNC_ANALYSIS_POLICY_ATTR] == "conservative_prefix"
 

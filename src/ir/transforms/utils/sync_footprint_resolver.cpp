@@ -39,7 +39,6 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
-#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/placed_native_workspace.h"
@@ -93,38 +92,7 @@ std::optional<GmTransferFootprint> BlockedGmFootprint(const BlockedStoreDescript
   const auto offset = store.gm.within_block_start_bytes;
   const auto width = store.gm.run_width_bytes;
   const GmTransferFootprint::Axis bytes{offset, offset + width, width, 0, offset};
-  return GmTransferFootprint{descriptor, blocks, bytes, std::nullopt, nullptr, std::nullopt};
-}
-
-std::optional<int64_t> GmViewOrigin(const CallPtr& call, const SyncResolvedView& parent,
-                                    const TensorTypePtr& result, const Stmt* cut,
-                                    const SyncControlRangeProver& prover) {
-  const auto input = As<TensorType>(call->args_[0]->GetType());
-  const auto result_pitch = backend::ConstantNdGmRowPitch(result);
-  if (!parent.gm_byte_root || !input || result->dtype_ != input->dtype_ ||
-      !backend::IsDenseBufferTransferDtype(input->dtype_) || !result_pitch)
-    return std::nullopt;
-  const auto pitch = backend::ConstantNdGmRowPitch(input);
-  if (!pitch) return std::nullopt;
-  if (!IsWindowTensorView(call)) return parent.gm_byte_origin;
-  if (*result_pitch != *pitch) return std::nullopt;
-  const auto offsets = As<MakeTuple>(call->args_[2]);
-  if (!offsets || offsets->elements_.size() != 2) return std::nullopt;
-  std::array<int64_t, 2> starts{};
-  for (size_t axis = 0; axis < starts.size(); ++axis) {
-    const auto offset = prover.LookupAtCut(cut, offsets->elements_[axis]);
-    const auto capacity = As<ConstInt>(input->shape_[axis]);
-    const auto extent = As<ConstInt>(result->shape_[axis]);
-    if (!offset || !offset->is_const() || !capacity || !extent || extent->value_ <= 0 || offset->lo < 0 ||
-        __int128(offset->lo) + extent->value_ > capacity->value_)
-      return std::nullopt;
-    starts[axis] = offset->lo;
-  }
-  const auto element_offset = __int128(starts[0]) * *pitch + starts[1];
-  const auto bytes = input->dtype_.GetByte();
-  const auto limit = (std::numeric_limits<int64_t>::max() - parent.gm_byte_origin) / bytes;
-  if (element_offset > limit) return std::nullopt;
-  return parent.gm_byte_origin + static_cast<int64_t>(element_offset) * bytes;
+  return GmTransferFootprint{descriptor, blocks, bytes, std::nullopt, std::nullopt};
 }
 
 std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, size_t arg_idx,
@@ -189,7 +157,6 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
     columns.step = block_elements;
     columns.residue = 0;
   }
-  if (view->gm_byte_origin % 32 != 0) return std::nullopt;
   constexpr int64_t kMaxBurstCount = 4095;
   constexpr int64_t kMaxBlockField = std::numeric_limits<uint16_t>::max();
   if (!packed && (axes[0].width > kMaxBurstCount || columns.width % block_elements != 0 ||
@@ -197,21 +164,16 @@ std::optional<GmTransferFootprint> ResolveDenseGmTransfer(const CallPtr& call, s
                   (width - columns.width) / block_elements > kMaxBlockField))
     return std::nullopt;
 
-  GmTransferFootprint footprint{view->gm_descriptor, axes[0], columns, stripe, nullptr, std::nullopt};
+  GmTransferFootprint footprint{view->gm_descriptor, axes[0], columns, stripe, std::nullopt};
   // The final element index above bounds this start before byte scaling.
   const auto first_element = static_cast<int64_t>(__int128(axes[0].begin) * width + columns.begin);
-  const __int128 origin = __int128(view->gm_byte_origin) + __int128(first_element) * element_bytes;
-  if (view->gm_byte_root && width <= std::numeric_limits<int64_t>::max() / element_bytes &&
-      origin <= std::numeric_limits<int64_t>::max()) {
+  if (width <= std::numeric_limits<int64_t>::max() / element_bytes) {
     const auto rows = axes[0].end - axes[0].begin;
     const auto span = (columns.end - columns.begin) * element_bytes;
-    StridedByteFootprint bytes{static_cast<int64_t>(origin), width * element_bytes, rows, span, false};
-    if (bytes.ByteHull()) {
-      footprint.byte_root = view->gm_byte_root;
-      footprint.byte_rows = bytes;
-    }
+    StridedByteFootprint bytes{first_element * element_bytes, width * element_bytes, rows, span, false};
+    if (bytes.ByteHull()) footprint.byte_rows = bytes;
   }
-  if ((!packed || view->gm_descriptor != view->gm_byte_root) && !footprint.byte_rows) return std::nullopt;
+  if (!packed && !footprint.byte_rows) return std::nullopt;
   return footprint;
 }
 
@@ -343,10 +305,9 @@ bool StridedByteFootprint::MayOverlap(const StridedByteFootprint& a, const Strid
 }
 
 bool GmTransferFootprint::MayOverlap(const GmTransferFootprint& other) const {
-  if (byte_root && byte_root == other.byte_root && byte_rows && other.byte_rows &&
-      !StridedByteFootprint::MayOverlap(*byte_rows, *other.byte_rows))
+  if (!descriptor || descriptor != other.descriptor) return true;
+  if (byte_rows && other.byte_rows && !StridedByteFootprint::MayOverlap(*byte_rows, *other.byte_rows))
     return false;
-  if (descriptor != other.descriptor) return true;
   const auto intersects = [](const Axis& a, const Axis& b) {
     if (a.end <= b.begin || b.end <= a.begin) return false;
     return PeriodicIntervalsMayOverlap(a.residue, a.width, b.residue, b.width, std::gcd(a.step, b.step));
@@ -661,15 +622,17 @@ void SyncFootprintResolver::RequireAccReluInsertPlacement(const CallPtr& call) c
       << "FIXPIPE pre_relu insertion requires aligned, placed full-valid Acc and Mat matrix views";
 }
 
-std::optional<bool> SyncFootprintResolver::SelectHasSubviewBacking(const CallPtr& call) const {
-  if (!IsOp(call, "buffer.sel") || call->args_.size() != 5) return std::nullopt;
+backend::SelectBacking SyncFootprintResolver::RequireSelectBacking(const CallPtr& call) const {
+  if (!IsOp(call, "buffer.sel")) return backend::SelectBacking::Unknown;
+  CHECK(call->args_.size() == 5) << "Select backing is unavailable";
   bool known = true;
   for (size_t index : {size_t{1}, size_t{2}, size_t{4}}) {
     const auto& arg = call->args_[index];
-    if (subview_backing_.count(arg.get())) return true;
+    if (subview_backing_.count(arg.get())) return backend::SelectBacking::Subview;
     known &= ViewOf(arg) != nullptr;
   }
-  return known ? std::optional<bool>{false} : std::nullopt;
+  CHECK(known) << "Select backing is unavailable";
+  return backend::SelectBacking::Dense;
 }
 
 void SyncFootprintResolver::RequirePartialSelectPlacement(const CallPtr& call) const {
@@ -790,7 +753,6 @@ void SyncFootprintResolver::WalkFunction(const FunctionPtr& owner) {
       view.kind = SyncViewKind::ExternalTensor;
       view.space = MemorySpace::DDR;
       view.gm_descriptor = param;
-      view.gm_byte_root = param;
       views_.emplace(param.get(), std::move(view));
     }
   }
@@ -836,7 +798,6 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
     }
     if (copy.gm_descriptor && var->GetType() != value->GetType()) {
       copy.gm_descriptor.reset();
-      copy.gm_byte_root.reset();
     }
     views_.emplace(var.get(), std::move(copy));
     return;
@@ -846,21 +807,7 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
   if (!call) return;
 
   // Handle GM tensor alias non-payload descriptors (e.g. tensor.view / tensor.alias).
-  if (const auto tensor = As<TensorType>(var->GetType())) {
-    if (IsOp(call, "tensor.view") && !call->args_.empty()) {
-      const auto* parent = ViewOf(call->args_[0]);
-      if (parent) {
-        const auto origin = GmViewOrigin(call, *parent, tensor, assign.get(), *prover_);
-        if (origin) {
-          SyncResolvedView view;
-          view.kind = SyncViewKind::ExternalTensor;
-          view.gm_descriptor = var;
-          view.gm_byte_root = parent->gm_byte_root;
-          view.gm_byte_origin = *origin;
-          views_.emplace(var.get(), std::move(view));
-        }
-      }
-    }
+  if (As<TensorType>(var->GetType())) {
     if (selected_ || !target_.empty()) {
       if (const auto descriptor = selected_ ? backend::QualifyBufferSyncNonPayload(call, *selected_)
                                             : backend::QualifyBufferSyncNonPayload(call, target_)) {
@@ -1328,17 +1275,20 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
   }
 }
 
+void SyncFootprintResolver::RequirePayloadPlacement(const backend::BufferSyncOperation& operation) const {
+  RequireVecTransferPlacement(operation);
+  RequireAccReluInsertPlacement(operation.Operation());
+  RequireWorkspaceSeparation(operation);
+}
+
 backend::BufferSyncOperation SyncFootprintResolver::QualifyPayload(const CallPtr& call, FunctionType core,
                                                                    bool verify_readonly_gm_in_unit) const {
-  const auto select_subview = SelectHasSubviewBacking(call);
-  CHECK(!IsOp(call, "buffer.sel") || select_subview.has_value()) << "Select backing is unavailable";
-  auto operation = selected_ ? backend::QualifyBufferSyncOperation(call, core, *selected_,
-                                                                   verify_readonly_gm_in_unit, select_subview)
-                             : backend::QualifyBufferSyncOperation(
-                                   call, core, target_, verify_readonly_gm_in_unit, select_subview);
-  RequireVecTransferPlacement(operation);
-  RequireAccReluInsertPlacement(call);
-  RequireWorkspaceSeparation(operation);
+  const auto backing = RequireSelectBacking(call);
+  auto operation =
+      selected_
+          ? backend::QualifyBufferSyncOperation(call, core, *selected_, verify_readonly_gm_in_unit, backing)
+          : backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm_in_unit, backing);
+  RequirePayloadPlacement(operation);
   if (operation.Implementation().VariantId() == "aiv_partsel") RequirePartialSelectPlacement(call);
   return operation;
 }

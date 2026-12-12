@@ -57,15 +57,18 @@ FunctionPtr EmitAssignedSyncCases(const FunctionPtr& owner, const SyncParameterB
   return physical::CompileAssignedSyncSchedule(owner, cases, blocks, policy);
 }
 
-FunctionPtr SyncOutcome(const FunctionPtr& function, bool pypto, const std::string& reason) {
+FunctionPtr SyncOutcome(const FunctionPtr& function, bool pypto, const std::string& reason,
+                        const std::string& verified_local_planner) {
   auto attrs = function->attrs_;
   attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
                              [](const auto& attr) {
                                return attr.first == kAttrPyptoAutosync ||
-                                      attr.first == kAttrAutosyncFallbackReason;
+                                      attr.first == kAttrAutosyncFallbackReason ||
+                                      attr.first == kAttrAutosyncLocalPlanner;
                              }),
               attrs.end());
   attrs.emplace_back(kAttrPyptoAutosync, pypto);
+  if (!verified_local_planner.empty()) attrs.emplace_back(kAttrAutosyncLocalPlanner, verified_local_planner);
   if (!pypto) attrs.emplace_back(kAttrAutosyncFallbackReason, reason);
   return std::make_shared<Function>(function->name_, function->params_, function->param_directions_,
                                     function->return_types_, function->body_, function->span_,

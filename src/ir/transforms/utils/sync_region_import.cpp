@@ -135,12 +135,10 @@ const backend::BufferSyncOperation& SyncRegionImport::QualifyCall(const CallPtr&
   if (it != cache.end()) return it->second;
   const FunctionType core = owner_ ? owner_->func_type_ : FunctionType::AIV;
   const bool select = IsOp(call, "buffer.sel");
-  const auto select_subview = select ? Resolver(false).SelectHasSubviewBacking(call) : std::nullopt;
-  CHECK(!select || select_subview.has_value()) << "Select backing is unavailable";
+  const auto backing = select ? Resolver(false).RequireSelectBacking(call) : backend::SelectBacking::Unknown;
   auto operation =
-      selected_
-          ? backend::QualifyBufferSyncOperation(call, core, *selected_, verify_readonly_gm, select_subview)
-          : backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm, select_subview);
+      selected_ ? backend::QualifyBufferSyncOperation(call, core, *selected_, verify_readonly_gm, backing)
+                : backend::QualifyBufferSyncOperation(call, core, target_, verify_readonly_gm, backing);
   if (operation.Implementation().VariantId() == "aiv_partsel") {
     RequireBufferIRProperties();
     Resolver(false).RequirePartialSelectPlacement(call);
@@ -154,10 +152,8 @@ const backend::BufferSyncOperation& SyncRegionImport::QualifyPayload(const CallP
   auto& checked = payload_placement_checked_[verify_readonly_gm ? 1 : 0];
   if (!checked.count(call.get())) {
     const auto& resolver = Resolver(/*resolve_peer_slots=*/false);
-    resolver.RequireVecTransferPlacement(operation);
+    resolver.RequirePayloadPlacement(operation);
     resolver.RequireCubePlacement(call, operation.Implementation().VariantId() == "aic_mat_to_left_row");
-    resolver.RequireAccReluInsertPlacement(call);
-    resolver.RequireWorkspaceSeparation(operation);
     checked.insert(call.get());
   }
   return operation;

@@ -416,22 +416,24 @@ def _event_boundary_mixed_program(events, *, interleaved=False, launches=(), gm_
     row = "pl.tile.get_block_idx() * 16" if launches else "0"
     input_row = "pl.tile.get_block_num() * 16" if launches else "0"
     load = "x = pl.load(product, [row, 0], [16, 16], target_memory=pl.Mem.Vec)"
-    dispatch = "self.unit(workspace, a, product, bias, out)"
+    dispatch = "self.unit(workspace, a, bias, product, out)"
     wrapper = ""
     if launches:
         wrapper = """
     @pl.function(type=pl.FunctionType.Spmd)
     def grid(self, workspace: pl.Tensor[[256], pl.INT64], a: pl.Tensor[[64, 16], pl.BF16],
-             product: pl.InOut[pl.Tensor[[64, 16], pl.FP32]], bias: pl.Tensor[[64, 16], pl.FP32],
-             out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
-        return self.unit(workspace, a, product, bias, out)
+             bias: pl.Tensor[[64, 16], pl.FP32], product: pl.InOut[pl.Tensor[[64, 16], pl.FP32]],
+             out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]
+    ) -> tuple[pl.Tensor[[64, 16], pl.FP32], pl.Tensor[[64, 16], pl.FP32]]:
+        self.unit(workspace, a, bias, product, out)
+        return product, out
 """
         dispatch = "\n".join(
             f"""workspace = pl.create_tensor([256], dtype=pl.INT64)
 product = pl.create_tensor([64, 16], dtype=pl.FP32)
 out = pl.create_tensor([64, 16], dtype=pl.FP32)
 with pl.manual_scope():
-    out, _ = pl.spmd_submit(self.grid, workspace, a, product, bias, out, core_num={count})"""
+    (product, out), _ = pl.spmd_submit(self.grid, workspace, a, bias, product, out, core_num={count})"""
             for count in launches
         )
     else:
@@ -447,7 +449,7 @@ out = pl.create_tensor([64, 16], dtype=pl.FP32)
 workspace = pl.create_tensor([256], dtype=pl.INT64)
 product = pl.create_tensor([64, 16], dtype=pl.FP32)
 out = pl.create_tensor([64, 16], dtype=pl.FP32)
-self.unit(workspace, a, product, out, out)"""
+self.unit(workspace, a, out, product, out)"""
     early_store = "pl.store(x, [row, 0], out)" if gm_alias_control is not None else ""
     vec = "\n".join((load, acquire) if interleaved else (acquire, load))
     return pl.parse_program(f"""
@@ -481,10 +483,10 @@ class EventBoundaryMixed:
 
     @pl.function(type=pl.FunctionType.Group)
     def unit(self, workspace: pl.Tensor[[256], pl.INT64], a: pl.Tensor[[64, 16], pl.BF16],
-             product: pl.InOut[pl.Tensor[[64, 16], pl.FP32]], bias: pl.Tensor[[64, 16], pl.FP32],
-             out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]) -> pl.Tensor[[64, 16], pl.FP32]:
+             bias: pl.Tensor[[64, 16], pl.FP32], product: pl.InOut[pl.Tensor[[64, 16], pl.FP32]],
+             out: pl.Out[pl.Tensor[[64, 16], pl.FP32]]):
         self.cube(workspace, a, product)
-        return self.vec(product, workspace, bias, out)
+        self.vec(product, workspace, bias, out)
 
 {wrapper}    @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, a: pl.Tensor[[64, 16], pl.BF16], bias: pl.Tensor[[64, 16], pl.FP32]):

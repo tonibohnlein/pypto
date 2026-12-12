@@ -101,8 +101,7 @@ struct StridedByteFootprint {
   static bool MayOverlap(const StridedByteFootprint& a, const StridedByteFootprint& b);
 };
 
-// GM transfer coordinates are local to a descriptor. A separately proven
-// byte basis allows comparison between different views of one backing root.
+// GM transfer coordinates and native byte runs are relative to the same formal descriptor.
 struct GmTransferFootprint {
   struct Axis {
     int64_t begin;
@@ -117,10 +116,9 @@ struct GmTransferFootprint {
   Axis rows;
   Axis columns;
   std::optional<MonotoneRowStripe> row_stripe;
-  ExprPtr byte_root;
   std::optional<StridedByteFootprint> byte_rows;
   auto Fields() const {
-    return std::tuple{descriptor, rows.Fields(), columns.Fields(), row_stripe, byte_root, byte_rows};
+    return std::tuple{descriptor, rows.Fields(), columns.Fields(), row_stripe, byte_rows};
   }
   bool operator==(const GmTransferFootprint& other) const { return Fields() == other.Fields(); }
   bool operator<(const GmTransferFootprint& other) const { return Fields() < other.Fields(); }
@@ -216,8 +214,6 @@ struct SyncResolvedView {
   IterationFiber fiber;
   // Original GM formal after only descriptor-preserving SSA aliases.
   ExprPtr gm_descriptor;
-  ExprPtr gm_byte_root;
-  int64_t gm_byte_origin = 0;
 };
 
 // Widen a Vec read window for a native instruction whose per-row vector repeat
@@ -308,7 +304,8 @@ class SyncFootprintResolver {
   std::optional<backend::BufferSyncByteWindow> ExactVecInsertRowWindow(
       const backend::BufferSyncOperation& operation, size_t argument) const;
   // Validate known operand addresses independently of their byte footprint.
-  std::optional<bool> SelectHasSubviewBacking(const CallPtr& call) const;
+  backend::SelectBacking RequireSelectBacking(const CallPtr& call) const;
+  void RequirePayloadPlacement(const backend::BufferSyncOperation& operation) const;
   void RequirePartialSelectPlacement(const CallPtr& call) const;
   void RequireCubePlacement(const CallPtr& call, bool row_stage) const;
   void RequireVecTransferPlacement(const backend::BufferSyncOperation& operation) const;

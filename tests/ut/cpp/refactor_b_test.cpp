@@ -1316,60 +1316,40 @@ void TestPackedGmDmaFootprints() {
   }
 }
 
-void TestPitchedGmSiblingDmaFootprints() {
+void TestPitchedGmDmaFootprints() {
   const auto type = [](int64_t rows, int64_t cols, int64_t pitch) {
     return std::make_shared<TensorType>(std::vector<int64_t>{rows, cols}, DataType::FP32, std::nullopt,
                                         TensorView({pitch, 1}, TensorLayout::ND));
   };
-  const auto root = MakeVar("root", type(4, 64, 64));
+  const auto root = MakeVar("root", type(4, 48, 64));
   const auto foreign = MakeVar("foreign", root->GetType());
-  const auto wide = MakeVar("wide", type(2, 32, 64));
-  const auto gap = MakeVar("gap", type(1, 32, 64));
-  const auto overlap = MakeVar("overlap", type(1, 8, 64));
-  const auto mismatch = MakeVar("mismatch", type(2, 32, 96));
-  const auto unaligned = MakeVar("unaligned", type(1, 8, 64));
-  const auto huge = MakeVar("huge", type(std::numeric_limits<int64_t>::max(), 64, 64));
-  const auto overflow = MakeVar("overflow", type(1, 8, 64));
+  const auto huge = MakeVar("huge", type(std::numeric_limits<int64_t>::max(), 48, 64));
   const auto pitch = MakeVar("pitch", std::make_shared<ScalarType>(DataType::INDEX));
   const auto dynamic =
       MakeVar("dynamic",
               std::make_shared<TensorType>(std::vector<int64_t>{4, 32}, DataType::FP32, std::nullopt,
                                            TensorView(std::vector<ExprPtr>{pitch, CI(1)}, TensorLayout::ND)));
   const auto rows = MakeVar("rows", VecType(2, 32));
-  const auto block = MakeVar("block", VecType(1, 32));
+  const auto block = MakeVar("block", VecType(1, 16));
   const auto burst = MakeVar("burst", VecType(1, 8));
   std::vector<StmtPtr> body{AllocBuf(rows, 0, rows->GetType()), AllocBuf(block, 256, block->GetType()),
                             AllocBuf(burst, 384, burst->GetType())};
-  const auto window = [&](const VarPtr& dst, const VarPtr& parent, int64_t r, int64_t c, int64_t m,
-                          int64_t n) {
-    body.push_back(std::make_shared<AssignStmt>(
-        dst,
-        TypedCall("tensor.view", {parent, ConstTup({m, n}), ConstTup({r, c}), ConstTup({m, n})},
-                  dst->GetType()),
-        kSpan));
-  };
-  window(wide, root, 0, 0, 2, 32);
-  window(gap, root, 0, 32, 1, 32);
-  window(overlap, wide, 1, 0, 1, 8);
-  window(mismatch, root, 0, 0, 2, 32);
-  window(unaligned, root, 0, 1, 1, 8);
-  window(overflow, huge, std::numeric_limits<int64_t>::max() - 1, 0, 1, 8);
   const size_t first = body.size();
-  const auto add = [&](bool load, const VarPtr& gm, const VarPtr& tile) {
+  const auto add = [&](bool load, const VarPtr& gm, const VarPtr& tile, int64_t row, int64_t column) {
     const auto shape = As<BufferType>(tile->GetType())->shape_;
-    const std::vector<ExprPtr> args{load ? gm : tile, ConstTup({0, 0}), ConstTup({shape[0], shape[1]}),
+    const std::vector<ExprPtr> args{load ? gm : tile, ConstTup({row, column}), ConstTup({shape[0], shape[1]}),
                                     load ? tile : gm};
     body.push_back(std::make_shared<EvalStmt>(
         TypedCall(load ? "buffer.load" : "buffer.store", args, std::make_shared<VoidType>()), kSpan));
   };
-  add(true, wide, rows);
-  add(false, gap, block);
-  add(false, overlap, burst);
-  add(false, foreign, burst);
-  add(true, mismatch, rows);
-  add(false, unaligned, burst);
-  add(false, overflow, burst);
-  add(true, dynamic, rows);
+  add(true, root, rows, 0, 0);
+  add(false, root, block, 0, 32);
+  add(false, root, burst, 1, 0);
+  add(false, foreign, burst, 0, 32);
+  add(true, root, rows, 3, 0);
+  add(false, root, burst, 0, 1);
+  add(false, huge, burst, std::numeric_limits<int64_t>::max() - 1, 0);
+  add(true, dynamic, rows, 0, 0);
   const auto fn = MakeAicFn("pitched_dma", {root, foreign, huge, pitch, dynamic},
                             {ParamDirection::InOut, ParamDirection::InOut, ParamDirection::InOut,
                              ParamDirection::In, ParamDirection::In},
@@ -1385,7 +1365,7 @@ void TestPitchedGmSiblingDmaFootprints() {
   const auto a = resolve(0, BufferAccess::Read), b = resolve(1, BufferAccess::Write),
              c = resolve(2, BufferAccess::Write), d = resolve(3, BufferAccess::Write);
   assert(a && b && c && d);
-  const StridedByteFootprint ar{0, 256, 2, 128, false}, br{128, 256, 1, 128, false},
+  const StridedByteFootprint ar{0, 256, 2, 128, false}, br{128, 256, 1, 64, false},
       cr{256, 256, 1, 32, false};
   assert(a->byte_rows == ar && b->byte_rows == br && c->byte_rows == cr);
   assert(!a->MayOverlap(*b) && a->MayOverlap(*c) && a->MayOverlap(*d));
@@ -3023,7 +3003,7 @@ int main() {
   pypto::ir::sync::TestB2StridedVecAndMatStorageClasses();
   pypto::ir::sync::TestMatrixAtomProjectionBudget();
   pypto::ir::sync::TestPackedGmDmaFootprints();
-  pypto::ir::sync::TestPitchedGmSiblingDmaFootprints();
+  pypto::ir::sync::TestPitchedGmDmaFootprints();
   pypto::ir::sync::TestBlockedGmStoreRuns();
   pypto::ir::sync::TestB3IterationFiberRefinement();
   pypto::ir::sync::TestIndependentSlotAndSubtileFrames();

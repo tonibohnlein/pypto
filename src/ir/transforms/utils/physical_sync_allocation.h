@@ -102,7 +102,8 @@ FunctionPtr EmitAssignedSyncCases(const FunctionPtr& owner, const SyncParameterB
 
 // Publish only an established complete physical owner (literal SET and WAIT),
 // or an explicit delegation outcome. This does not qualify or allocate a plan.
-FunctionPtr SyncOutcome(const FunctionPtr& function, bool pypto, const std::string& reason);
+FunctionPtr SyncOutcome(const FunctionPtr& function, bool pypto, const std::string& reason,
+                        const std::string& verified_local_planner = {});
 
 enum class SyncEndpointKind { Source, Target };
 enum class SyncEmptyAxes { ContiguousVisits, Singleton };

@@ -186,6 +186,8 @@ builtin-template and runtime-bound functions retain external ownership and
 are omitted from the planning report. Preserve owned IR bodies and their
 compiler-generated attributes. Reapplying the pass to an owned plan is refused.
 
+The per-kernel report records the physical planner in `local_planner` and marks its local proof as `verified` when the pass retained that evidence. A mixed unit can have a verified endpoint and still delegate both original bodies to PTOAS. In that case `ownership_refusal` gives the reason for delegation. A null planner with `local_proof_status: unreported` means no verified local planner was recorded, including when an invocation check ran before local planning. These fields are diagnostic.
+
 The toggle and disjointness contract are part of JIT cache identity. Dumping and
 profiling preserve them. A `PassManager` cannot change either after construction.
 Allocation algorithms are unchanged. This interface does not expose an unsafe

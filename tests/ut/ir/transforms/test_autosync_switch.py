@@ -16,7 +16,11 @@ from pathlib import Path
 import pytest
 import torch
 from pypto import codegen, ir, passes, testing
-from pypto._function_attrs import AUTOSYNC_FALLBACK_REASON_ATTR, PYPTO_AUTOSYNC_ATTR
+from pypto._function_attrs import (
+    AUTOSYNC_FALLBACK_REASON_ATTR,
+    AUTOSYNC_LOCAL_PLANNER_ATTR,
+    PYPTO_AUTOSYNC_ATTR,
+)
 from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _get_ptoas_flags, _run_ptoas
@@ -78,7 +82,14 @@ def test_compile_owns_sync_after_context_exit(name, dump, tmp_path, monkeypatch)
     report = json.loads((tmp_path / "report/autosync.json").read_text())
     assert report["downstream_autosync_enabled"]
     assert report["kernels"] == [
-        {"function": function.name, "selected_route": "pypto", "reason": "complete literal flag plan"}
+        {
+            "function": function.name,
+            "selected_route": "pypto",
+            "reason": "complete literal flag plan",
+            "local_planner": function.attrs[AUTOSYNC_LOCAL_PLANNER_ATTR],
+            "local_proof_status": "verified",
+            "ownership_refusal": None,
+        }
     ]
     assert "--enable-insert-sync" in _get_ptoas_flags()
     path = tmp_path / "owned.msgpack"
@@ -112,6 +123,7 @@ def test_empty_candidate_delegates_original_body():
     function = next(iter(result.functions.values()))
     run_physical(original, function, range(6))
     assert not dict(function.attrs)[PYPTO_AUTOSYNC_ATTR]
+    assert function.attrs[AUTOSYNC_LOCAL_PLANNER_ATTR]
     assert "no SET/WAIT marker" in dict(function.attrs)[AUTOSYNC_FALLBACK_REASON_ATTR]
     ir.assert_structural_equal(original.body, function.body)
 

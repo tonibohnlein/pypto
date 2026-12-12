@@ -536,6 +536,10 @@ def test_peer_event_pressure_is_atomic(tmp_path, count):
     assert {d["owned"] for d in info["domains"]} == {count == 3}
     if count == 9:
         reasons = json.loads((tmp_path / "report" / "autosync.json").read_text())["kernels"]
+        cube, vector = (next(k for k in reasons if k["function"] == name) for name in ("cube", "vector"))
+        assert cube["local_planner"] and cube["local_proof_status"] == "verified"
+        assert vector["local_planner"] is None and vector["local_proof_status"] == "unreported"
+        assert all(k["ownership_refusal"] == k["reason"] and k["selected_route"] == "ptoas" for k in reasons)
         per_core = {k["function"]: k["reason"] for k in reasons}
         assert per_core["cube"].startswith("local plan verified; shared PTOAS invocation")
         assert per_core["vector"].startswith("local planning for vector")
