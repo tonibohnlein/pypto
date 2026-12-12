@@ -37,6 +37,8 @@ namespace dsa_adapter {
 
 using MemRefWithSpace = std::pair<MemRefPtr, MemorySpace>;
 
+struct RecognizedReusePenalty;
+
 /**
  * @brief In-memory DSA-RP problem and transient writeback information.
  *
@@ -55,8 +57,8 @@ struct PreparedProblem {
  */
 [[nodiscard]] PreparedProblem BuildProblem(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const MemoryAllocatorPolicy& policy,
-    const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space,
-    const std::unordered_map<MemorySpace, uint64_t>& pool_caps, const backend::Backend* backend);
+    const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space, const backend::Backend* backend,
+    const std::vector<RecognizedReusePenalty>* collected_penalties = nullptr);
 
 /**
  * @brief Remove only pipeline-only hard relations and price the newly legal reuse.

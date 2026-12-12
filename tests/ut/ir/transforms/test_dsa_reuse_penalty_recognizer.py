@@ -7,11 +7,26 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+import gzip
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
-from pypto import DataType, ir, passes, testing
+from pypto import DataType, codegen, ir, passes, testing
 from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.pypto_core import ir as core_ir
+
+if TYPE_CHECKING:
+    from pypto.pypto_core.testing import DsaByteRows, DsaOperandAccess, DsaPairExplanation
+
+
+def _parse_function(source: str) -> ir.Function:
+    function = pl.parse(source)
+    assert isinstance(function, ir.Function)
+    return function
 
 
 def _plan_with_dsa_rp(program, *, enable_buffer_ir=True):
@@ -106,16 +121,21 @@ def _find_call(program, op_name: str) -> ir.Call:
     return calls[0]
 
 
-def _tile_ranges(program) -> dict[str, tuple[int, int]]:
+def _tile_ranges(program, *, roots_by_name=None) -> dict[str, tuple[int, int]]:
     function = next(iter(program.functions.values()))
     result: dict[str, tuple[int, int]] = {}
 
     def record(var):
         tile_type = var.type
         if isinstance(tile_type, ir.TileType) and tile_type.memref is not None:
+            key = var.name_hint
+            if roots_by_name is not None:
+                key = tile_type.memref.base_.name_hint
+                if (var.name_hint, key) not in roots_by_name:
+                    return
             offset = tile_type.memref.byte_offset_
             assert isinstance(offset, ir.ConstInt)
-            result[var.name_hint] = (offset.value, tile_type.memref.size_)
+            result[key] = (offset.value, tile_type.memref.size_)
 
     def visit(stmt):
         if isinstance(stmt, ir.SeqStmts):
@@ -973,6 +993,42 @@ def test_dsa_rp_keeps_logically_ordered_cross_pipe_handoff():
     assert explanation["accesses"][witness["new_access"]]["issue_pipe"] == "MTE2"
 
 
+def test_dsa_rp_remote_store_source_release_remains_unknown(ascend_backend):
+    # A separate local GM store/reload orders that GM value, but says nothing
+    # about completion of the remote transfer's on-chip source operand.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            src: pl.Tensor[[16, 16], pl.FP32],
+            other: pl.Tensor[[16, 16], pl.FP32],
+            scratch: pl.Tensor[[16, 16], pl.FP32],
+            remote: pld.DistributedTensor[[16, 16], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+            output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            prior = pl.load(src, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            pld.tile.remote_store(prior, target=remote, peer=peer, offsets=[0, 0])
+            independent = pl.load(other, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            updated = pl.store(independent, [0, 0], scratch)
+            next_value = pl.load(updated, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            return pl.store(next_value, [0, 0], output)
+
+    explanation, (old, new) = _explain_pair(Before, "prior", "next_value")
+    (remote_access,) = [
+        access
+        for access in explanation["accesses"]
+        if access["op"] == "pld.tile.remote_store" and access["interval"] == old
+    ]
+    assert remote_access["local_source_completion"] == "unknown_remote_release"
+    assert remote_access["footprint"] == "unknown"
+    assert all(
+        {edge["first_interval"], edge["second_interval"]} != {old, new}
+        for edge in explanation["production_edges"]
+    )
+
+
 @pytest.mark.parametrize(
     ("store_shape", "atomic", "dtype", "pitched", "expected"),
     [
@@ -1012,6 +1068,9 @@ class Before:
     assert explanation["pair_gate"] == "eligible"
     (store,) = [a for a in explanation["accesses"] if a["op"] == "tile.store" and a["interval"] == old]
     assert (store["position"], store["index"], store["view"]) == ("argument", 0, store_source)
+    physical = store["physical_footprint"]
+    assert physical is not None and physical["reason"] == "unsupported_store_signature"
+    assert physical["must"] is None and physical["may"] is None
     if pitched:
         assert (store["shape"], store["row_pitch_bytes"]) == ([2, 64], 256)
     assert store["store_proof"] == expected
@@ -1134,8 +1193,12 @@ def test_dsa_rp_explains_partial_store_reload(ascend_backend, enable_buffer_ir):
             result = pl.store(next_value, [0, 0], output)
             return result
 
-    explanation, _ = _explain_pair(Before, "prior", "next_value", enable_buffer_ir=enable_buffer_ir)
+    explanation, (old, _) = _explain_pair(Before, "prior", "next_value", enable_buffer_ir=enable_buffer_ir)
     assert explanation["buffer_ir_selected"] == enable_buffer_ir
+    physical = _store_access(explanation, old)["physical_footprint"]
+    assert physical is not None
+    assert physical["reason"] == ("buffer_ir_selected" if enable_buffer_ir else "non_static_tile_extents")
+    assert physical["must"] is None and physical["may"] is None
     assert explanation["production_edges"] == []
     (witness,) = explanation["gm_dependencies"]
     assert witness["value_dependency"] == "proved_same_gm_raw"
@@ -1217,7 +1280,7 @@ def test_dsa_rp_exact_muls_requires_pre_store_inputs_and_acyclic_execution(ascen
     if mode == "repeat":
         body = ["for i in pl.range(2):", *["    " + line for line in body]]
     body_text = "\n".join("    " + line for line in body)
-    before = pl.parse(f"""\
+    before = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(
     src: pl.Tensor[[8, 8], pl.FP32],
@@ -1257,7 +1320,7 @@ def main(
     result = pl.tile.full([8, 32], dtype=pl.FP32, value=2.0)
     return pl.store(result, [0, 0], output)
 """
-    function = pl.parse(text)
+    function = _parse_function(text)
     program = ir.Program([function], "main", function.span)
     proof, _ = _explain_pair(program, "first", "second")
     witness = _directional_witness(proof, 1, "tile.store", "tile.full")
@@ -1294,7 +1357,7 @@ def main(
     partial = pl.tile.set_validshape(following, 8, 6)
     _followed = pl.store(partial, [0, 0], dst)
 """
-    function = pl.parse(text)
+    function = _parse_function(text)
     proof, _ = _explain_pair(ir.Program([function], "main", function.span), "prior", "following")
     witness = _directional_witness(proof, 0, "tile.store", "tile.full")
     assert witness["completion"] == ("proved_all_pipe_fence" if mode == "all" else "unknown_async_release")
@@ -1323,7 +1386,7 @@ def test_dsa_rp_directional_control_depth_limit(ascend_backend, depth):
             "_followed = pl.store(partial, [0, 0], dst)",
         )
     )
-    function = pl.parse(f"""\
+    function = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(
     scratch: pl.Tensor[[8, 32], pl.FP32], dst: pl.Tensor[[8, 6], pl.INT32], predicate: pl.Scalar[pl.BOOL],
@@ -1378,7 +1441,7 @@ def main(scratch: pl.Tensor[[8, 32], pl.FP32], predicate: pl.Scalar[pl.BOOL]):
 @pytest.mark.parametrize("yield_lane", [False, True])
 def test_dsa_rp_distinguishes_yielded_index_from_iter_arg_initializer(ascend_backend, yield_lane):
     yielded = "lane" if yield_lane else "initial"
-    before = pl.parse(f"""\
+    before = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(src: pl.Tensor[[16, 8], pl.INT32], initial: pl.Scalar[pl.INT32]):
     for i, (row,) in pl.range(3, 5, init_values=(initial,)):
@@ -1411,7 +1474,7 @@ def test_dsa_rp_does_not_assume_dynamic_control_feasibility(ascend_backend, earl
         following = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
 """
     )
-    before = pl.parse(f"""\
+    before = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(dst: pl.Tensor[[4, 8], pl.FP32], limit: pl.Scalar[pl.INDEX]):
     for i in pl.range(3, 5):
@@ -1425,7 +1488,7 @@ def main(dst: pl.Tensor[[4, 8], pl.FP32], limit: pl.Scalar[pl.INDEX]):
 
 
 def test_dsa_rp_keeps_predicated_mad_initialization_unproved(ascend_backend):
-    before = pl.parse("""\
+    before = _parse_function("""\
 @pl.function(type=pl.FunctionType.AIC)
 def main(
     lhs: pl.Tile[[16, 16], pl.BF16, pl.Mem.Left],
@@ -1458,7 +1521,7 @@ def test_dsa_rp_places_with_root_relative_store_window(ascend_backend, row):
     view = (
         "pl.tile.set_validshape(prior, 4, 8)" if row is None else f"pl.tile.slice(prior, [1, 16], [{row}, 0])"
     )
-    function = pl.parse(f"""\
+    function = _parse_function(f"""\
 @pl.function(type=pl.FunctionType.AIV)
 def main(
     first: pl.Out[pl.Tensor[{first_shape}, pl.FP32]],
@@ -1482,13 +1545,372 @@ def main(
     assert proof["edge_origin"] == "directional_windows"
     (edge,) = proof["production_edges"]
     assert (edge["first_interval"], edge["second_interval"], edge["cost"]) == (*ids, 1)
-    assert edge["windows"] == [(64 * row, 64 * (row + 1), 0, 32)]
+    assert edge.get("windows") == [(64 * row, 64 * (row + 1), 0, 32)]
     placed = _tile_ranges(_run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True))
     old = placed["prior__ssa_v0"]
     following = placed["following__ssa_v0"]
     assert _overlap(old, following)
     assert not _overlap((old[0] + 64 * row, 64), following)
     assert (old, following) == ((0, 256), (64 if row == 0 else 0, 32))
+
+
+def _reported_bytes(rows: "DsaByteRows") -> set[int]:
+    # The oracle expands only the small shapes in these tests.
+    assert rows["rows"] <= 8 and rows["width"] <= 1024
+    return {
+        byte
+        for row in range(rows["rows"])
+        for byte in range(
+            rows["offset"] + row * rows["pitch"], rows["offset"] + row * rows["pitch"] + rows["width"]
+        )
+    }
+
+
+def _fp32_bytes(columns: int, rows: range, valid_columns: range) -> set[int]:
+    return {4 * (row * columns + col) + byte for row in rows for col in valid_columns for byte in range(4)}
+
+
+def _pitched_store_program(
+    view: str, *, physical_shape: str = "[4, 8]", output_shape: str = "[4, 8]", source_annotation: str = ""
+) -> ir.Program:
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(first: pl.Out[pl.Tensor[{output_shape}, pl.FP32]],
+         second: pl.Out[pl.Tensor[[4, 8], pl.FP32]], columns: pl.Scalar[pl.INDEX]):
+    prior{source_annotation} = pl.tile.full({physical_shape}, dtype=pl.FP32, value=1.0)
+    {view}
+    stored = pl.store(view, [0, 0], first)
+    following = pl.tile.full([4, 8], dtype=pl.FP32, value=2.0)
+    return stored, pl.store(following, [0, 0], second)
+""")
+    assert isinstance(function, ir.Function)
+    return ir.Program([function], "main", function.span)
+
+
+def _store_access(trace: "DsaPairExplanation", interval: int) -> "DsaOperandAccess":
+    (record,) = [
+        access
+        for access in trace["accesses"]
+        if access["op"] == ir.get_op("tile.store").name and access["interval"] == interval
+    ]
+    return record
+
+
+def test_dsa_rp_fillpad_unknown_source_does_not_label_result(ascend_backend):
+    function = pl.parse("""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]]):
+    source = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
+    result = pl.tile.fillpad(source)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (old, new) = _explain_pair(ir.Program([function], "main", function.span), "source", "result")
+    accesses = [a for a in trace["accesses"] if a["op"] == "tile.fillpad"]
+    (read,) = [a for a in accesses if a["interval"] == old and a["phase"] == "read"]
+    (write,) = [a for a in accesses if a["interval"] == new and a["phase"] == "write"]
+    read_footprint = read["physical_footprint"]
+    assert read_footprint is not None
+    assert read_footprint["reason"] == "fillpad_source_footprint_unproved"
+    assert read_footprint["must"] is None
+    assert write["physical_footprint"] is None
+
+
+@pytest.mark.parametrize("rows", ["4", "n", "pl.min(pl.max(n, 0), 4)"])
+def test_dsa_rp_fillpad_source_rows_bound(ascend_backend, rows):
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(src: pl.Tensor[[4, 8], pl.FP32], dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
+         n: pl.Scalar[pl.INDEX]):
+    source = pl.load(src, [0, 0], [4, 8], valid_shape=[{rows}, 8], target_memory=pl.Mem.Vec)
+    result = pl.tile.fillpad(source)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (old, _) = _explain_pair(ir.Program([function], "main", function.span), "source", "result")
+    (read,) = [a for a in trace["accesses"] if a["interval"] == old and a["op"] == "tile.fillpad"]
+    footprint = read["physical_footprint"]
+    assert footprint is not None
+    if rows == "n":
+        assert footprint["reason"] == "fillpad_source_footprint_unproved"
+        assert footprint["must"] is None and footprint["may"] is None
+        return
+    assert footprint["reason"] == "proved_fillpad_source_rows"
+    assert footprint["may"] is not None
+    assert _reported_bytes(footprint["may"]) == set(range(128))
+    # Either the source row count or destination validity can be zero.
+    assert footprint["must"] is None
+
+
+@pytest.mark.parametrize("columns", [512, 256, 64])
+def test_dsa_rp_row_max_scratch_footprint_is_geometry_specific(ascend_backend, columns):
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[8, 1], pl.FP32]]):
+    source = pl.tile.full([8, {columns}], dtype=pl.FP32, value=1.0)
+    scratch = pl.tile.create([8, {columns}], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    result = pl.tile.row_max(source, scratch)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (_, scratch) = _explain_pair(ir.Program([function], "main", function.span), "source", "scratch")
+    (access,) = [a for a in trace["accesses"] if a["op"] == "tile.row_max" and a["interval"] == scratch]
+    footprint = access["physical_footprint"]
+    assert footprint is not None
+    if columns >= 128:
+        assert footprint["reason"] == "proved_row_max_scratch_rows"
+        assert footprint["must"] == footprint["may"]
+        assert footprint["must"] is not None
+        assert _reported_bytes(footprint["must"]) == {
+            row * columns * 4 + byte for row in range(8) for byte in range(256)
+        }
+    else:
+        # The one-repeat implementation can avoid scratch altogether.
+        assert footprint["reason"] == "row_max_scratch_geometry_unproved"
+        assert footprint["must"] is None and footprint["may"] is None
+
+
+def test_dsa_rp_row_max_scratch_rejects_slotted_source(ascend_backend):
+    slots = pl.MemRef(slots=2)
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, inp: pl.Tensor[[8, 512], pl.FP32], dst: pl.Out[pl.Tensor[[8, 1], pl.FP32]]):
+            source: pl.Tile[[8, 512], pl.FP32, slots[1], pl.Mem.Vec] = pl.load(
+                inp, [0, 0], [8, 512], target_memory=pl.Mem.Vec
+            )
+            scratch = pl.tile.create([8, 512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            result = pl.tile.row_max(source, scratch)
+            return pl.store(result, [0, 0], dst)
+
+    trace, (_, scratch) = _explain_pair(Before, "source", "scratch")
+    (access,) = [a for a in trace["accesses"] if a["op"] == "tile.row_max" and a["interval"] == scratch]
+    footprint = access["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "row_max_scratch_geometry_unproved"
+    assert footprint["must"] is None and footprint["may"] is None
+
+
+@pytest.mark.parametrize("mode", ["full", "partial", "prior_update"])
+def test_dsa_rp_abs_physical_footprint_requires_full_valid_rectangle(ascend_backend, mode):
+    # The full ABS rectangle has an exact footprint; a partial valid
+    # rectangle does not establish the same full-allocation footprint.
+    view = {
+        "full": "view = source",
+        "partial": "view = pl.tile.set_validshape(source, 1, 4)",
+        "prior_update": "narrow = pl.tile.set_validshape(source, 1, 4)\n    view = source",
+    }[mode]
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[1, 8], pl.FP32]]):
+    source = pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0)
+    {view}
+    result = pl.tile.abs(view)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (old, new) = _explain_pair(ir.Program([function], "main", function.span), "source", "result")
+    accesses = [a for a in trace["accesses"] if a["op"] == "tile.abs"]
+    for interval, phase in ((old, "read"), (new, "write")):
+        (access,) = [a for a in accesses if a["interval"] == interval and a["phase"] == phase]
+        footprint = access["physical_footprint"]
+        if mode != "full":
+            assert footprint is None
+        else:
+            assert footprint is not None and footprint["reason"] == "proved_dense_abs"
+            assert footprint["must"] == footprint["may"]
+            assert footprint["must"] is not None
+            assert _reported_bytes(footprint["must"]) == set(range(32))
+
+
+@pytest.mark.parametrize("valid_columns", [6, 8])
+def test_dsa_rp_store_footprint_distinguishes_logical_bytes_and_padding(ascend_backend, valid_columns):
+    view = "view = prior" if valid_columns == 8 else "view = pl.tile.set_validshape(prior, 4, 6)"
+    program = _pitched_store_program(view, output_shape=f"[4, {valid_columns}]")
+    trace, (old, new) = _explain_pair(program, "prior", "following")
+    store = _store_access(trace, old)
+    footprint = store["physical_footprint"]
+    assert footprint is not None
+    logical, must, may = footprint["logical_valid_rows"], footprint["must"], footprint["may"]
+    assert logical is not None and must is not None and may is not None
+    expected = _fp32_bytes(8, range(4), range(valid_columns))
+    assert _reported_bytes(logical) == _reported_bytes(must) == expected
+    assert _reported_bytes(may) == _fp32_bytes(8, range(4), range(8))
+
+    (fill,) = [
+        access
+        for access in trace["accesses"]
+        if access["op"] == ir.get_op("tile.full").name and access["interval"] == new
+    ]
+    fill_bounds = fill["physical_footprint"]
+    assert fill_bounds is not None and fill_bounds["reason"] == "proved_dense_fill"
+    assert fill_bounds["must"] == fill_bounds["may"]
+    assert fill_bounds["must"] is not None
+    assert _reported_bytes(fill_bounds["must"]) == _fp32_bytes(8, range(4), range(8))
+
+    if valid_columns == 6:
+        assert footprint["reason"] == "conservative_storage_envelope"
+        assert logical == {"offset": 0, "rows": 4, "pitch": 32, "width": 24}
+        padding = _fp32_bytes(8, range(4), range(6, 8))
+        assert _reported_bytes(must).isdisjoint(padding)
+        assert _reported_bytes(may) & padding == padding
+        endpoint_contact = {byte + 128 for byte in _reported_bytes(fill_bounds["must"])}
+        assert _reported_bytes(may).isdisjoint(endpoint_contact)
+        relabels = [
+            access for access in trace["accesses"] if access["op"] == ir.get_op("tile.set_validshape").name
+        ]
+        assert relabels and all(access["effect"] == "metadata" for access in relabels)
+        assert all(access["physical_footprint"] is None for access in relabels)
+        assert store["footprint"] == "unknown"
+    else:
+        assert footprint["reason"] == "proved_dense_store"
+
+
+def test_dsa_rp_nested_store_footprint_uses_native_pitch_once(ascend_backend):
+    program = _pitched_store_program(
+        "mid = pl.tile.slice(prior, [5, 24], [1, 8])\n    view = pl.tile.slice(mid, [2, 8], [2, 8])",
+        physical_shape="[8, 32]",
+        output_shape="[2, 8]",
+    )
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    store = _store_access(trace, old)
+    footprint = store["physical_footprint"]
+    assert footprint is not None
+    assert store["memref_byte_offset"] == 384  # Auxiliary annotation uses the intermediate width of 24.
+    assert footprint["logical_valid_rows"] == footprint["must"]
+    assert footprint["must"] is not None
+    assert footprint["must"] == {"offset": 448, "rows": 2, "pitch": 128, "width": 32}
+    assert footprint["may"] is not None
+    assert _reported_bytes(footprint["must"]) == _fp32_bytes(32, range(3, 5), range(16, 24))
+    assert _reported_bytes(footprint["may"]) == _fp32_bytes(32, range(8), range(32))
+
+
+@pytest.mark.parametrize(
+    ("argument", "reason"),
+    [
+        (None, "conservative_storage_envelope"),
+        (1, "inconsistent_subview_shape"),
+        (3, "unproved_subview_validity"),
+    ],
+)
+def test_dsa_rp_store_footprint_checks_explicit_subview_operands(
+    ascend_backend, argument: int | None, reason: str
+):
+    program = _pitched_store_program(
+        "view = pl.tile.slice(prior, [2, 8], [1, 8], valid_shape=[2, 6])",
+        physical_shape="[4, 16]",
+        output_shape="[2, 6]",
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = passes.init_mem_ref()(program)
+        program = passes.materialize_semantic_aliases()(program)
+
+    if argument is not None:
+        # Keep the original types and MemRefs while changing the operands the
+        # native emitter actually consumes.
+        class ChangeSubviewOperand(ir.IRMutator):
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> ir.Stmt:
+                call = op.value
+                if not isinstance(call, ir.Call) or call.op.name != ir.get_op("tile.slice").name:
+                    return super().visit_assign_stmt(op)
+                args = list(call.args)
+                args[argument] = ir.MakeTuple(
+                    [ir.ConstInt(2, DataType.INDEX, op.span), ir.ConstInt(4, DataType.INDEX, op.span)],
+                    op.span,
+                )
+                return ir.AssignStmt(op.var, ir.Call(call.op, args, call.type, call.span), op.span)
+
+        program = ChangeSubviewOperand().visit_program(program)
+    function = program.get_function("main")
+    assert function is not None
+    trace, (old, _) = _explain_function_pair(function, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == reason
+    if argument is None:
+        assert footprint["must"] is not None
+        assert _reported_bytes(footprint["must"]) == _fp32_bytes(16, range(1, 3), range(8, 14))
+    else:
+        assert footprint["logical_valid_rows"] is None
+        assert footprint["must"] is None and footprint["may"] is None
+
+
+def test_dsa_rp_store_footprint_reports_static_elision(ascend_backend):
+    program = _pitched_store_program("view = pl.tile.set_validshape(prior, 4, 0)")
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "statically_elided_store"
+    logical, must, may = footprint["logical_valid_rows"], footprint["must"], footprint["may"]
+    assert logical is not None and must is not None and may is not None
+    assert _reported_bytes(logical) == _reported_bytes(must) == _reported_bytes(may) == set()
+
+    allocated = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True)
+    pto = codegen.PTOCodegen().generate(allocated)
+    assert pto.count("pto.tstore ") == 1
+
+
+@pytest.mark.parametrize(
+    ("view", "physical_shape", "output_shape", "reason"),
+    [
+        ("view = pl.tile.set_validshape(prior, 4, columns)", "[4, 8]", "[4, 8]", "non_static_tile_extents"),
+        (
+            "_narrow = pl.tile.set_validshape(prior, 4, 6)\n    view = prior",
+            "[4, 8]",
+            "[4, 8]",
+            "ambiguous_validshape_update",
+        ),
+        ("view = prior", "[4096, 8]", "[4096, 8]", "store_descriptor_limit"),
+        ("view = prior", "[4, 8]", "[4, 1073741824]", "store_descriptor_limit"),
+    ],
+)
+def test_dsa_rp_store_footprint_records_unknown_bounds(
+    ascend_backend, view, physical_shape, output_shape, reason
+):
+    program = _pitched_store_program(view, physical_shape=physical_shape, output_shape=output_shape)
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == reason
+    assert footprint["must"] is None and footprint["may"] is None
+
+
+def test_dsa_rp_store_footprint_caps_slice_provenance(ascend_backend):
+    prior = "prior"
+    slices = []
+    for depth in range(17):
+        view = "view" if depth == 16 else f"slice_{depth}"
+        slices.append(f"{view} = pl.tile.slice({prior}, [4, 8], [0, 0])")
+        prior = view
+    program = _pitched_store_program("\n    ".join(slices))
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "view_depth_limit"
+    assert footprint["must"] is None and footprint["may"] is None
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_dsa_rp_store_footprint_rejects_boxed_layout(ascend_backend, empty):
+    program = _pitched_store_program(
+        "view = pl.tile.set_validshape(prior, 16, 0)" if empty else "view = prior",
+        physical_shape="[16, 16]",
+        output_shape="[16, 16]",
+        source_annotation=(
+            ": pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec, "
+            "pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)]"
+        ),
+    )
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "unsupported_tile_layout"
+    assert footprint["must"] is None and footprint["may"] is None
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_dsa_rp_store_footprint_uses_a2a3_tile_contract(ascend_backend):
+    program = _pitched_store_program("view = prior")
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    assert not trace["buffer_ir_selected"]
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["reason"] == "unsupported_target"
+    assert footprint["must"] is None and footprint["may"] is None
 
 
 def _assert_operand_role_handoff(handoff, ids, old_op, new_op, expected):
@@ -1566,6 +1988,75 @@ class Before:
         )
         ranges = _tile_ranges(allocated)
         assert not _overlap(ranges["prior__ssa_v0"], ranges["expanded__ssa_v0"])
+
+
+@pytest.mark.parametrize("mode", ["independent", "shared", "fence", "partial", "opposite", "all_lanes"])
+def test_dsa_rp_gather_shadow_requires_independent_same_path(ascend_backend, mode):
+    source = "prior" if mode == "shared" else "source"
+    if mode == "partial":
+        source = "view"
+    setup = "view = pl.tile.set_validshape(source, 1, 32)" if mode == "partial" else ""
+    barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)" if mode == "fence" else ""
+    pattern = "P1111" if mode == "all_lanes" else "P1010"
+    output_width = 64 if mode == "all_lanes" else 32
+    if mode == "opposite":
+        handoff = """if flag:
+        stored = pl.store(prior, [0, 0], first)
+    else:
+        result = pl.tile.gather_mask(source, pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+        _done = pl.store(result, [0, 0], second)"""
+    else:
+        handoff = f"""stored = pl.store(prior, [0, 0], first)
+    {barrier}
+    result = pl.tile.gather_mask({source}, pl.tile.MaskPattern.{pattern}, output_dtype=pl.INT32)
+    _done = pl.store(result, [0, 0], second)"""
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(first: pl.Out[pl.Tensor[[1, 64], pl.FP32]], second: pl.Out[pl.Tensor[[1, {output_width}], pl.INT32]],
+         flag: pl.Scalar[pl.BOOL]):
+    source = pl.tile.full([1, 64], dtype=pl.FP32, value=1.0)
+    prior = pl.tile.full([1, 64], dtype=pl.FP32, value=2.0)
+    {setup}
+    {handoff}
+""")
+    assert isinstance(function, ir.Function)
+    proof, _ = _explain_pair(ir.Program([function], "main", function.span), "prior", "result")
+    shadows = [
+        witness["shadow_windows"]
+        for direction in proof["directional_proofs"]
+        for witness in direction["witnesses"]
+        if not direction["loop_carried"]
+    ]
+    if mode == "independent":
+        assert [(0, 256, 0, 128)] in shadows
+    else:
+        assert not any(shadows)
+
+
+@pytest.mark.parametrize("columns", [32, 64])
+@pytest.mark.parametrize("narrow", [False, True])
+def test_dsa_rp_gather_result_slice_footprint(ascend_backend, columns, narrow):
+    view = f"view = pl.tile.set_validshape(sliced, 1, {columns // 2})" if narrow else "view = sliced"
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[1, {columns // 2}], pl.INT32]]):
+    source = pl.tile.full([1, {columns * 2}], dtype=pl.FP32, value=1.0)
+    sliced = pl.tile.slice(source, [1, {columns}], [0, 0])
+    {view}
+    result = pl.tile.gather_mask(view, pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+    return pl.store(result, [0, 0], dst)
+""")
+    assert isinstance(function, ir.Function)
+    trace, (_, result) = _explain_pair(ir.Program([function], "main", function.span), "source", "result")
+    (write,) = [a for a in trace["accesses"] if a["interval"] == result and a["op"] == "tile.gather_mask"]
+    footprint = write["physical_footprint"]
+    if narrow:
+        assert footprint is None
+    else:
+        assert footprint is not None and footprint["reason"] == "proved_alternating_gather_result"
+        assert footprint["must"] is not None
+        assert _reported_bytes(footprint["must"]) == set(range(columns * 2))
+        assert footprint["must"] == footprint["may"]
 
 
 @pytest.mark.parametrize("enable_buffer_ir", [False, True])
@@ -1982,5 +2473,347 @@ def test_dsa_rp_unit_edges_and_placement_are_deterministic():
             assert not _overlap(ranges[prior], ranges[later])
 
 
+def _loop_placement_program(
+    bounds: str = "0, 2",
+    *,
+    view: str = "pl.tile.set_validshape(ids, 4, 6)",
+    before_loop: str = "",
+    after_first_store: str = "",
+    loop_kind: str = "range",
+    extra_after_fills: str = "",
+) -> ir.Program:
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dense: pl.Out[pl.Tensor[[64, 16], pl.FP32]], indices: pl.Out[pl.Tensor[[64, 6], pl.INT32]],
+         weights: pl.Out[pl.Tensor[[64, 6], pl.FP32]], step: pl.Scalar[pl.INDEX], pred: pl.Scalar[pl.BOOL]):
+    {before_loop}
+    for i in pl.{loop_kind}({bounds}):
+        row = i * 4
+        zeros = pl.tile.full([4, 16], dtype=pl.FP32, value=0.0)
+        _zeros = pl.store(zeros, [row, 0], dense)
+        {after_first_store}
+        ids = pl.tile.full([4, 8], dtype=pl.INT32, value=0)
+        ids_view = {view}
+        _ids = pl.store(ids_view, [row, 0], indices)
+        values = pl.tile.full([4, 8], dtype=pl.FP32, value=0.0)
+        values_view = pl.tile.set_validshape(values, 4, 6)
+        _values = pl.store(values_view, [row, 0], weights)
+        {extra_after_fills}
+""")
+    assert isinstance(function, ir.Function)
+    return ir.Program([function], "main", function.span)
+
+
+def _loop_placement_input(program: ir.Program):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        initialized = passes.materialize_semantic_aliases()(passes.init_mem_ref()(program))
+    function = next(iter(initialized.functions.values()))
+    intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+    ids = {record["name"]: index for index, record in enumerate(intervals)}
+    return initialized, function, ids
+
+
+def _bytes_in_spans(spans: list[tuple[int, int]] | None) -> set[int]:
+    assert spans is not None
+    return {byte for begin, end in spans for byte in range(begin, end)}
+
+
+@pytest.mark.parametrize("bases", [(0, 0, 0), (0, 0, 32), (0, 0, 128), (0, 256, 384)])
+def test_dsa_loop_placement_matches_per_byte_first_overwrite(ascend_backend, bases):
+    _, function, ids = _loop_placement_input(_loop_placement_program())
+    roots = [ids[name] for name in ("zeros", "ids", "values")]
+    report = testing.explain_dsa_loop_placement(function, dict(zip(roots, bases, strict=True)))
+    assert report["validation"] == "valid" and report["complete"]
+    assert report["peak_vec_bytes"] == max(
+        base + size for base, size in zip(bases, (256, 128, 128), strict=True)
+    )
+    assert report["loop"] is not None and report["loop"]["carried_status"] == "proved_same_worker_successor"
+    assert len(report["local_data_flow"]) == 3
+
+    # Independently assign each physical byte to the first later writer over
+    # two iterations. Repeat for the guaranteed lanes and the allocation envelope.
+    writes = [set(range(base, base + size)) for base, size in zip(bases, (256, 128, 128), strict=True)]
+    reads = [writes[0], *[{base + byte for byte in _fp32_bytes(8, range(4), range(6))} for base in bases[1:]]]
+    expected = {}
+    for old, (must, may) in enumerate(zip(reads, writes, strict=True)):
+        candidates = [("forward", new) for new in range(old + 1, len(roots))]
+        candidates += [("carried", new) for new in range(len(roots))]
+        for field, read in (("must", must), ("may", may)):
+            first = {}
+            for byte in read:
+                for phase, new in candidates:
+                    if byte in writes[new]:
+                        first.setdefault((phase, new), set()).add(byte)
+                        break
+            for phase, new in candidates:
+                expected[(old, phase, new, f"first_{field}")] = first.get((phase, new), set())
+                expected[(old, phase, new, f"raw_{field}")] = read & writes[new]
+    seen = set()
+    for witness in report["witnesses"]:
+        access = report["accesses"][witness["store_access"]]
+        writer = report["accesses"][witness["write_access"]]
+        key = (roots.index(access["interval"]), witness["phase"], roots.index(writer["interval"]))
+        seen.add(key)
+        for field in ("raw_must", "raw_may", "first_must", "first_may"):
+            assert _bytes_in_spans(witness[field]) == expected[(*key, field)]
+        if witness["first_overwrite"] == "excluded":
+            assert witness["completion"] == "potentially_outstanding"
+    assert seen == {key[:3] for key in expected}
+
+
+@pytest.mark.parametrize(
+    ("bounds", "status", "phases"),
+    [
+        ("0, 0", "zero_trip", set()),
+        ("0, 1", "single_trip", {"forward"}),
+        ("0, 2", "proved_same_worker_successor", {"forward", "carried"}),
+        ("worker, 16, step", "conditional_same_worker_successor", {"forward", "carried"}),
+    ],
+)
+def test_dsa_loop_placement_conditions_on_a_same_worker_successor(ascend_backend, bounds, status, phases):
+    _, function, ids = _loop_placement_input(
+        _loop_placement_program(bounds, before_loop="worker = pl.tile.get_block_idx()")
+    )
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid" and report["complete"]
+    assert report["loop"] is not None and report["loop"]["carried_status"] == status
+    assert {item["phase"] for item in report["witnesses"]} == phases
+    if bounds == "worker, 16, step":
+        assert report["loop"]["trip_count"] is None
+        assert "step > 0" in report["loop"]["carried_condition"]
+        assert "uint64(stop) - uint64(i)" in report["loop"]["carried_condition"]
+
+
+def test_dsa_loop_placement_cannot_assume_parallel_iterations_share_a_worker(ascend_backend):
+    _, function, ids = _loop_placement_input(_loop_placement_program(loop_kind="parallel"))
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert not report["complete"] and report["reason"] == "unknown_loop_scope"
+    assert not report["witnesses"]
+
+
+def test_dsa_loop_placement_leaves_iteration_dependent_views_unresolved(ascend_backend):
+    _, function, ids = _loop_placement_input(
+        _loop_placement_program(view="pl.tile.set_validshape(ids, 4, i + 4)")
+    )
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid" and not report["complete"]
+    (store,) = [
+        index
+        for index, access in enumerate(report["accesses"])
+        if access["interval"] == ids["ids"] and access["op"] == "tile.store"
+    ]
+    assert report["accesses"][store]["translated_may"] is None
+    from_store = [w for w in report["witnesses"] if w["store_access"] == store]
+    assert from_store and all(w["overlap"] == "unresolved" and w["phase"] == "forward" for w in from_store)
+
+
+@pytest.mark.parametrize(
+    ("lane", "first_bytes"),
+    [("0", set(range(4, 128))), ("i", None)],
+)
+def test_dsa_loop_placement_preserves_partial_and_possible_same_root_interposition(
+    ascend_backend, lane, first_bytes
+):
+    _, function, ids = _loop_placement_input(
+        _loop_placement_program(after_first_store=f"pl.tile.write(zeros, [{lane}, 0], 1.0)")
+    )
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid"
+    (handoff,) = [
+        w
+        for w in report["witnesses"]
+        if w["phase"] == "forward"
+        and report["accesses"][w["store_access"]]["interval"] == ids["zeros"]
+        and report["accesses"][w["write_access"]]["interval"] == ids["ids"]
+    ]
+    assert _bytes_in_spans(handoff["raw_must"]) == set(range(128))
+    if first_bytes is None:
+        assert not report["complete"]
+        assert handoff["first_must"] == [] and _bytes_in_spans(handoff["first_may"]) == set(range(128))
+    else:
+        assert _bytes_in_spans(handoff["first_must"]) == _bytes_in_spans(handoff["first_may"]) == first_bytes
+    assert handoff["completion"] == "potentially_outstanding"
+
+
+@pytest.mark.parametrize(
+    ("fence", "completion"),
+    [
+        ("pl.system.barrier(pipe=pl.PipeType.ALL)", "proved_all_pipe_fence"),
+        ("if pred:\n            pl.system.barrier(pipe=pl.PipeType.ALL)", "unknown_fence_guard"),
+        ("pl.system.fence()", "unmodelled_sync"),
+    ],
+)
+def test_dsa_loop_placement_keeps_completion_separate_from_first_overwrite(ascend_backend, fence, completion):
+    _, function, ids = _loop_placement_input(_loop_placement_program(after_first_store=fence))
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid"
+    assert report["complete"] is (completion == "proved_all_pipe_fence")
+    (handoff,) = [
+        w
+        for w in report["witnesses"]
+        if w["phase"] == "forward"
+        and report["accesses"][w["store_access"]]["interval"] == ids["zeros"]
+        and report["accesses"][w["write_access"]]["interval"] == ids["ids"]
+    ]
+    assert handoff["completion"] == completion
+    assert _bytes_in_spans(handoff["first_must"]) == set(range(128))
+
+
+@pytest.mark.parametrize(
+    ("offset", "message"),
+    [(0, "reserved range"), (257, "violates alignment"), (2**32, "exceeds pool capacity")],
+)
+def test_dsa_loop_placement_uses_allocator_reserve_alignment_and_capacity(ascend_backend, offset, message):
+    initialized, function, ids = _loop_placement_input(
+        _loop_placement_program(before_loop='_buf = pl.reserve_buffer(name="reserved", size=256)')
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        addresses = _tile_ranges(passes.allocate_memory_addr()(initialized))
+    native_bases = {index: addresses[name][0] for name, index in ids.items()}
+    native = testing.explain_dsa_loop_placement(function, native_bases)
+    assert native["validation"] == "valid"
+    assert native["peak_vec_bytes"] == max(sum(addresses[name]) for name in ids)
+    invalid = testing.explain_dsa_loop_placement(function, {**native_bases, ids["zeros"]: offset})
+    assert invalid["validation"] == "invalid" and not invalid["witnesses"]
+    assert any(message in error for error in invalid["validation_errors"])
+
+
+def test_dsa_loop_placement_rejects_incomplete_unknown_and_conflicting_offsets(ascend_backend):
+    _, function, ids = _loop_placement_input(
+        _loop_placement_program(extra_after_fills="_live = pl.add(zeros, zeros)")
+    )
+    bases = dict.fromkeys(ids.values(), 0)
+    for offsets, message in [
+        ({}, "has no offset"),
+        ({**bases, 999: 0}, "unknown interval"),
+        ({**bases, ids["zeros"]: -1}, "nonnegative integers"),
+        (bases, "hard-conflicting buffers"),
+    ]:
+        report = testing.explain_dsa_loop_placement(function, offsets)
+        assert report["validation"] == "invalid" and not report["witnesses"]
+        assert any(message in error for error in report["validation_errors"])
+
+
+def test_dsa_loop_placement_caps_mapping_before_conversion(ascend_backend):
+    _, function, _ = _loop_placement_input(_loop_placement_program())
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(range(33), 0))
+    assert not report["complete"] and report["reason"] == "vec_root_limit"
+    assert report["validation"] == "not_evaluated"
+
+
+def _many_loop_accesses(roots: int, rows: int, *, repeats: int = 1) -> ir.Program:
+    body = []
+    for index in range(roots):
+        body.append(f"tile_{index} = pl.tile.full([{rows}, 8], dtype=pl.FP32, value=0.0)")
+        if rows != 1:
+            body.append(f"view_{index} = pl.tile.set_validshape(tile_{index}, {rows}, 6)")
+        value = f"tile_{index}" if rows == 1 else f"view_{index}"
+        body.extend(f"pl.store({value}, [0, 0], dst)" for _ in range(repeats))
+    statements = "\n        ".join(body)
+    cols = 8 if rows == 1 else 6
+    function = pl.parse(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(dst: pl.Out[pl.Tensor[[{rows}, {cols}], pl.FP32]]):
+    for i in pl.range(2):
+        {statements}
+""")
+    assert isinstance(function, ir.Function)
+    return ir.Program([function], "main", function.span)
+
+
+@pytest.mark.parametrize(
+    ("roots", "rows", "repeats", "reason", "validation"),
+    [
+        (33, 1, 1, "vec_root_limit", "not_evaluated"),
+        (1, 1, 64, "loop_access_limit", "not_evaluated"),
+        (2, 33, 1, "spans_per_access_limit", "valid"),
+        (16, 1, 1, "witness_limit", "valid"),
+        (10, 32, 1, "segment_comparison_limit", "valid"),
+    ],
+)
+def test_dsa_loop_placement_reports_budget_exhaustion(
+    ascend_backend, roots, rows, repeats, reason, validation
+):
+    _, function, ids = _loop_placement_input(_many_loop_accesses(roots, rows, repeats=repeats))
+    # Pass at most 32 bases so the root-limit case exercises IR preflight.
+    offsets = {index: 0 for index in list(ids.values())[:32]}
+    report = testing.explain_dsa_loop_placement(function, offsets)
+    assert report["validation"] == validation
+    assert not report["complete"] and report["reason"] == reason
+    if reason == "witness_limit":
+        assert len(report["witnesses"]) == 256
+    elif reason == "spans_per_access_limit":
+        (store, _) = [access for access in report["accesses"] if access["op"] == "tile.store"]
+        assert store["translated_must"] is None and store["translated_may"] == [(0, rows * 32)]
+
+
+def test_dsa_loop_placement_rejects_staggered_in_place_alias(ascend_backend):
+    # The add admits exact base reuse, but a staggered overwrite could corrupt
+    # bytes its own operands still need. The loop roots are irrelevant
+    # to this strict placement check.
+    prelude = (
+        "prior = pl.tile.full([4, 16], dtype=pl.FP32, value=1.0)\n"
+        "    doubled = pl.add(prior, prior)\n"
+        "    pl.store(doubled, [0, 0], dense)"
+    )
+    _, function, ids = _loop_placement_input(_loop_placement_program(before_loop=prelude))
+    plan = testing.get_dsa_allocation_plan(function)
+    assert ("prior", "doubled") in plan["same_base_or_disjoint"]
+    report = testing.explain_dsa_loop_placement(
+        function, {**dict.fromkeys(ids.values(), 0), ids["doubled"]: 32}
+    )
+    assert report["validation"] == "invalid"
+    assert any("different base addresses" in error for error in report["validation_errors"])
+
+
+def test_dsa_loop_placement_does_not_qualify_writes_around_unmodelled_effects(ascend_backend):
+    # This nested call is outside the statement-level access inventory.
+    program = _loop_placement_program(after_first_store="_scalar = pl.tile.read(zeros, [0, 0]) + 1.0")
+    _, function, ids = _loop_placement_input(program)
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["validation"] == "valid"
+    assert report["reason"] == "unmodelled_loop_effect" and not report["complete"]
+    assert not report["witnesses"]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_dsa_loop_placement_requires_a2a3_tile_lowering(ascend_backend):
+    _, function, ids = _loop_placement_input(_loop_placement_program())
+    report = testing.explain_dsa_loop_placement(function, dict.fromkeys(ids.values(), 0))
+    assert report["reason"] == "unsupported_lowering" and not report["complete"]
+    assert not report["witnesses"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("name", ["hc_head_rms", "qproj_dequant_rms_nope_rope"])
+def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
+    """Replay the pre-allocation A2/A3 Tile IR from the pypto-lib production kernels."""
+    fixture = Path(__file__).parent / "fixtures" / "dsa" / f"{name}.msgpack.gz"
+    function = core_ir.deserialize(gzip.decompress(fixture.read_bytes()))
+    assert isinstance(function, ir.Function)
+    program = ir.Program([function], "capture", function.span)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+        pairs = [(1, 33), (6, 37)] if name == "hc_head_rms" else [(5, 28), (7, 48)]
+        roots = {}
+        for first, second in pairs:
+            why = testing.explain_dsa_reuse_penalties(function, first, second, program=program)
+            if name == "hc_head_rms":
+                assert why["separations"] == ["pipeline_stage"]
+            else:
+                assert why["edge_origin"] == "pipeline_split_store"
+                assert any(
+                    (e["first_interval"], e["second_interval"], e["cost"]) == (first, second, 1)
+                    for e in why["production_edges"]
+                )
+            for interval in (first, second):
+                (roots[interval],) = {a["base"] for a in why["accesses"] if a["interval"] == interval}
+        # Unrolled stages reuse SSA name hints. Follow each interval's own allocation root.
+        targets = {(intervals[i]["name"], root) for i, root in roots.items()}
+        ranges = _tile_ranges(passes.allocate_memory_addr()(program), roots_by_name=targets)
+        for first, second in pairs:
+            assert not _overlap(ranges[roots[first]], ranges[roots[second]])
