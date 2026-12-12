@@ -24,9 +24,18 @@ validation type. Keep CI-to-standalone mappings and conditional paths explicit.
 | ---------------------------------- | --------------------- | ------------------- | -------------------- | ---------------------- | --------- |
 | N/A | N/A | N/A | N/A | N/A | N/A |
 
-Specify units, synchronization boundaries, raw sample paths, replay/reset policy,
-per-rank aggregation and timing source. Do not substitute process wall seconds,
-swimlane durations or core sums for device latency.
+Record the primary timer, start and completion events, units, clock domain and
+included staging or readback. For paired comparisons record the loaded hashes,
+input/state replay, card and rank mapping, order, planned block count, warmups,
+calls and materiality band. Link raw rounds and per-block summaries.
+
+| Primary metric | Independent paired blocks | Candidate − baseline (time) | Paired change (95% interval) | Same-image change (95% interval per control) | Interpretation |
+| -------------- | ------------------------- | --------------------------- | ---------------------------- | -------------------------------------------- | -------------- |
+| N/A | N/A | N/A | N/A | N/A | N/A |
+
+For distributed cases give the rank-start skew and completion spread on a shared
+host clock when available. Label secondary timings and exploratory splits. State
+the effect of missing ranks, failed controls or unavailable output checks.
 
 ## Workflow and Worker kernels
 

@@ -51,6 +51,24 @@ host              编排                  AICore
 - **构建输出里的 `report/perf_hints.log`。** 编译器把它在编译期注意到的东西写在这里 —— 过小的搬运、它没能 tile 的 matmul、没放得下的流水深度。每次编译还会往 stderr 打一行摘要。
 - **host / device 的分野。** `run()` 并不返回计时对象 —— 它的 `execution_time` 是整段墙上时间，含编译与 golden。要用 `pypto.runtime.benchmark`，它的 `BenchmarkStats` 分开给出 `device_wall_us` 与 `host_wall_us`。如果时间在 host 上，00–05 页里没有任何东西能动它 —— 直接去 [Host](06-host.md)。
 
+## 选择计时边界 {#choosing-a-timing-boundary}
+
+| 问题 | 测量方法 |
+| ---- | -------- |
+| 调用方等待一次前向执行需要多久？ | 在同一主机单调时钟上，从提交计时到所有 rank 完成。计入调用方需要的输入传输和输出交付。 |
+| 分布式运行时执行了多久？ | 在单机上，L3 的 `BenchmarkStats.per_round("union")` 从第一个 rank 开始主机侧派发算到最后一个 rank 完成。确认记录包含所有预期的 rank 和派发。 |
+| 放置方案是否加快了某个 kernel？ | 在独立于前向基准的采集中，按 kernel 名称和核类型匹配物理 Worker 事件，比较 `kernel-duration-us` 或经验证的设备起止时间。 |
+
+较早到达的 rank 在设备上可能需要等待仍在传输输入的其他 rank。L3 的
+`per_round("effective")` 先对各 rank 的编排与调度窗口分别求和，再取最大值。
+即使运行同一二进制，rank 到达时间的变化也会影响该指标。使用共享的主机时钟记录
+各 rank 进入和完成执行的时间差。跨卡计算时间跨度前需要先对齐各卡的设备时钟。
+
+若测量数据常驻设备（resident）的前向执行，应在计时前完成**所有 rank** 的输入传输
+和可变状态恢复。若运行时支持，可在传输完成后同步各 rank，从放行一直计时到全部完成，
+并记录放行后实际开始执行的时间差。如果生产执行包含输入传输，应同时报告常驻模式和
+调用方实际观察到的耗时。
+
 ## 参见
 
 - [调度调优](../tutorials/05-scheduling-tuning.md) —— 同样的内容，以动手教程的形式。

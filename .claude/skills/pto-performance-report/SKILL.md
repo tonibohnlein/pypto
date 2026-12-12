@@ -82,12 +82,38 @@ status; bounded retries do not authorize administrator policy changes.
 
 ## Separate benchmark and swimlane collection
 
-Benchmark with swimlanes disabled. Follow CI sampling; absent an established
-contract start with 10 warmups, 100 timed samples and at least three alternating
-groups. Verify synchronization and timing boundaries, excluding compilation,
-initialization, loading and warmup. Keep raw per-round/per-rank samples and label
-host/end-to-end time separately. Record actual rounds, groups and replay mode;
-failed-validation timing is diagnostic, not accepted performance.
+Follow the CI timing boundary and sampling contract for CI results. For a separate
+placement comparison, select the primary metric for the claim before collecting
+data. See [choosing a timing boundary](../../../docs/en/user/performance/index.md#choosing-a-timing-boundary).
+Benchmark completed forwards with swimlanes disabled. Collect named physical
+kernel durations in separate matched captures when the claim concerns a kernel.
+
+1. Pilot identical executable bytes through both launch paths on the same reserved
+   cards. Verify the loaded callable hashes. Match residency, seed, inputs, and
+   host thread settings. Restore mutable state before timing each invocation, or
+   replay the same sequence of states in each arm for a stateful workload.
+   Keep compilation, registration, warmup and diagnostic readback outside timing.
+2. Without a prescribed sample count, start the pilot with 10 warmups, 100 timed
+   calls and at least three alternating groups. Adjust for workload cost, warmup
+   drift and variability between groups. Before the comparison, record the warmup,
+   calls per group, block count, order, statistic, confidence level and materiality
+   band. Alternate ABBA and BAAB blocks in equal numbers for two images. For four
+   arms, including duplicate-image controls, balance each arm across all four
+   positions and which arm precedes it. Verify the digest at each registration.
+3. Save every round and its block, order, rank and physical card. Record other
+   work observed on the host. Summarize calls within each arm and block. Report
+   absolute times and paired differences, with a 95% interval across independent
+   blocks (for example, a paired t interval on block log-ratios, transformed back
+   to percent). Repeated calls and multiple ranks from one launch share a block.
+4. Include same-image repeats through the measured paths. For a case with an agreed
+   ±3% band, require the repeat intervals to lie inside the band. With valid
+   controls, a comparison interval wholly below −3% supports a material gain,
+   wholly above +3% a material loss, and wholly inside the band equivalence at
+   that threshold. Otherwise report the result as unresolved. If controls fail,
+   examine launch position, input staging and rank arrival on a short capture
+   before planning a new comparison. Retain the original blocks and label any
+   metric selected after inspecting the traces as exploratory. Record golden,
+   output agreement or execution-only status with the timing.
 
 Collect separate captures with supported enable_chip_swimlane=4 and dependency
 export enabled. Verify final effective configuration, including CI wrapper

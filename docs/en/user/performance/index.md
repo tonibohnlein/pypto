@@ -66,6 +66,27 @@ Two cheap checks come before any of this, and both are already done for you:
   `host_wall_us` separately. If the time is on the host, nothing in pages 00–05 will move
   it — go to [Host](06-host.md).
 
+## Choosing a timing boundary
+
+| Question | Measurement |
+| -------- | ----------- |
+| How long does the caller wait for a forward? | Use one monotonic host clock from submission through completion on every rank. Include the input staging and output delivery the caller requires. |
+| How long does the distributed runtime take? | On one host, L3 `BenchmarkStats.per_round("union")` runs from the first rank's host dispatch start to the last rank's completion. Verify all expected ranks and dispatches are present. |
+| Did the placement improve a particular kernel? | Compare matched physical Worker events for that named kernel and core type using `kernel-duration-us` or verified device start/end events. Collect the timing separately from the forward benchmark. |
+
+An early rank can spend part of its device window waiting for a peer that is
+still staging inputs. L3 `per_round("effective")` takes the largest per-rank
+sum of orchestration/scheduler windows. Even identical images can give different
+values when ranks enter at different times. Record rank entry and completion
+skew on a shared host clock. Device timestamps from different cards require
+clock alignment before computing cross-rank spans.
+
+To measure a resident forward, stage inputs and restore mutable state on **every**
+rank before timing. If the runtime supports it, let ranks rendezvous after staging,
+then time from their release through completion on all ranks. Record residual
+launch skew. Report this resident experiment alongside the normal caller timing
+when staging is part of production execution.
+
 ## See also
 
 - [Tuning the schedule](../tutorials/05-scheduling-tuning.md) — the same ground as a
