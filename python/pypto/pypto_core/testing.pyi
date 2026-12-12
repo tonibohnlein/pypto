@@ -15,7 +15,7 @@ Internal testing utilities (do not use in production)
 
 from typing import Literal, NoReturn, TypedDict
 
-from .ir import BufferAccess, BufferResultBehavior, Call, Expr, Function, OpIRStage, Type
+from .ir import BufferAccess, BufferResultBehavior, Call, Expr, Function, OpIRStage, Program, Type
 
 def validate_buffer_op_contract(
     stage: OpIRStage,
@@ -107,16 +107,33 @@ def get_dsa_target_hazard_pairs(function: Function) -> list[tuple[str, str]]:
     """Return hard target-hazard allocation pairs without running placement."""
 
 def recognize_dsa_reuse_penalties(
-    function: Function, reference_enumeration: bool = False
+    function: Function, reference_enumeration: bool = False, program: Program | None = None
 ) -> list[DsaReusePenaltyEdge]:
     """Return recognized DSA-RP edges without running placement.
 
     Args:
         function: Function to analyze
+        program: Optional owning program for caller-proven GM storage disjointness.
         reference_enumeration: Enumerate every allocation pair instead of the
             compiler's indexed sweep. Both apply the same promotion policy, so
             tests use this to pin one strategy against the other.
     """
+
+class DsaByteRows(TypedDict):
+    """Half-open byte rows relative to the allocation base."""
+
+    offset: int
+    rows: int
+    pitch: int
+    width: int
+
+class DsaPhysicalFootprint(TypedDict):
+    """Logical rows and physical read or write bounds when an operand executes."""
+
+    logical_valid_rows: DsaByteRows | None
+    must: DsaByteRows | None
+    may: DsaByteRows | None
+    reason: str
 
 class DsaOperandAccess(TypedDict):
     interval: int
@@ -125,6 +142,8 @@ class DsaOperandAccess(TypedDict):
     op: str
     position: str
     index: int
+    expression: int
+    phase: Literal["read", "write"]
     view: str
     base: str
     effect: str
@@ -138,6 +157,10 @@ class DsaOperandAccess(TypedDict):
     memref_byte_offset: int | None
     memref_byte_size: int
     first_write_coverage: str
+    accumulator_mode: Literal["initialize", "accumulate", "conditional"] | None
+    accumulator_first_generation: Literal["initialize", "accumulate", "unknown", "none"] | None
+    local_source_completion: Literal["unknown_remote_release"] | None
+    accumulator_later_generations: Literal["initialize", "accumulate", "mixed", "unknown", "none"] | None
     dtype: str
     shape: list[int | None]
     valid_shape: list[int | None]
@@ -146,6 +169,7 @@ class DsaOperandAccess(TypedDict):
     store_proof: str
     row_pitch_bytes: int | None
     partition_shape: list[int | None]
+    physical_footprint: DsaPhysicalFootprint | None
 
 class DsaHandoffWitness(TypedDict):
     old_access: int
@@ -155,6 +179,11 @@ class DsaHandoffWitness(TypedDict):
     local_intersection: str
     indexed_order: str
     value_dependency: str
+    gm_alias: str
+    gm_disjoint_parameters: list[tuple[int, int]]
+    shadow_windows: list[tuple[int, int, int, int]]
+    issue_blocking_node: int | None
+    issue_blocking_interval: int | None
     completion: str
     gm_base: str
     explicit_store_rule: str
@@ -175,28 +204,69 @@ class DsaDirectionExplanation(TypedDict):
     witnesses: list[DsaHandoffWitness]
     witnesses_truncated: bool
 
+class DsaFrontierComparison(TypedDict):
+    interval: int
+    implementation: str
+    equal: bool
+
+class DsaIndexDependency(TypedDict):
+    writer_access: int
+    source_read_access: int
+    consumer_interval: int
+    consumer_statement: int
+    consumer_expression: int
+    consumer_operand: Literal[1]
+    cast_container_statement: int | None
+    cast_container_expression: int | None
+    scope: str
+    payload_freshness: Literal["not_proved"]
+
 class DsaPairExplanation(TypedDict):
     target: str
     buffer_ir_selected: bool
+    dynamic_store_decisions: dict[str, int]
     visited_by_enumerator: bool
     enumeration_reason: str
     pair_gate: str
     edge_origin: Literal[
-        "none", "legacy", "explicit_nd_store", "operand_roles", "directional_whole", "directional_windows"
+        "none",
+        "legacy",
+        "explicit_nd_store",
+        "operand_roles",
+        "directional_whole",
+        "directional_windows",
+        "pipeline_split_store",
+        "dynamic_store",
     ]
     separations: list[str]
     production_edges: list[DsaReusePenaltyEdge]
     accesses: list[DsaOperandAccess]
     legacy_directions: list[DsaDirectionExplanation]
     explicit_store_directions: list[DsaDirectionExplanation]
+    explicit_frontier_comparisons: list[DsaFrontierComparison]
     operand_role_direction: DsaDirectionExplanation | None
     directional_proofs: list[DsaDirectionExplanation]
     gm_dependencies: list[DsaHandoffWitness]
+    accumulator_handoffs: list[DsaHandoffWitness]
+    index_dependency_status: str
+    index_dependencies: list[DsaIndexDependency]
 
 def explain_dsa_reuse_penalties(
-    function: Function, first_interval: int, second_interval: int, reference_enumeration: bool = False
+    function: Function,
+    first_interval: int,
+    second_interval: int,
+    reference_enumeration: bool = False,
+    program: Program | None = None,
 ) -> DsaPairExplanation:
     """Explain one pair of pre-allocation interval IDs without running placement.
+
+    Supply the owning pre-allocation program to check FIX destination/load source parameter pairs
+    across its call sites. Without callers the GM alias result stays conservative.
+
+    ``index_dependencies`` reports a bounded SSA path from a tile writer through
+    a scalar ``tile.read`` and optional casts to another tile read's index.
+    Its scope is conditional on execution and does not prove payload freshness.
+    A no-match status applies only to this supported form.
 
     ``old_access`` and ``new_access`` index ``accesses``. ``legacy_directions`` shows
     the original frontier decisions. ``explicit_store_directions`` includes the added store
@@ -207,6 +277,62 @@ def explain_dsa_reuse_penalties(
     ``edge_origin`` identifies which rule emitted the requested pair's edge.
     Footprints are relative to the corresponding allocation base. Indexed
     ordering and a GM value dependency do not establish async completion.
+    The optional ``physical_footprint`` holds diagnostic store-read, fill-write or accumulator-write
+    bounds. ``accumulator_handoffs`` pairs a terminal boxed FIX read with an initializing
+    MAD and reports completion evidence separately from hypothetical equal-base overlap.
+    A missing bound is unknown. A bound with zero rows is empty.
+    """
+
+class DsaLoopPlacementAccess(DsaOperandAccess):
+    root_base: int
+    translated_must: list[tuple[int, int]] | None
+    translated_may: list[tuple[int, int]] | None
+
+class DsaLoopPlacementWitness(TypedDict):
+    store_access: int
+    write_access: int
+    phase: Literal["forward", "carried"]
+    execution_condition: str
+    overlap: Literal["guaranteed", "possible", "disjoint", "unresolved"]
+    raw_must: list[tuple[int, int]] | None
+    raw_may: list[tuple[int, int]] | None
+    first_must: list[tuple[int, int]] | None
+    first_may: list[tuple[int, int]] | None
+    first_overwrite: Literal["guaranteed", "possible", "disjoint", "excluded", "unresolved"]
+    completion: str
+    reason: str
+
+class DsaLoopPlacementLoop(TypedDict):
+    id: int
+    span: str
+    induction: str
+    start: str
+    stop: str
+    step: str
+    trip_count: int | None
+    forward_condition: str
+    carried_condition: str
+    carried_status: str
+
+class DsaLoopPlacementExplanation(TypedDict):
+    validation: Literal["valid", "invalid", "not_evaluated"]
+    validation_errors: list[str]
+    peak_vec_bytes: int | None
+    complete: bool
+    reason: str
+    loop: DsaLoopPlacementLoop | None
+    accesses: list[DsaLoopPlacementAccess]
+    witnesses: list[DsaLoopPlacementWitness]
+    local_data_flow: list[tuple[int, int]]
+
+def explain_dsa_loop_placement(function: Function, offsets: dict[int, int]) -> DsaLoopPlacementExplanation:
+    """Validate absolute bases keyed by pre-allocation DSA interval ID and explain store reuse.
+
+    Witnesses index ``accesses`` and carry their execution condition. All spans
+    are half-open. ``None`` represents an unknown bound, while ``[]`` is empty.
+    ``complete`` is false if any required proof is incomplete or hits a budget.
+    The analysis concerns physical reuse. ``local_data_flow`` separately records
+    pairs of fill and store access indices with SSA value dependence.
     """
 
 def try_infer_pipe(call: Call) -> int | None:

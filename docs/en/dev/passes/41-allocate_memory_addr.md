@@ -171,12 +171,108 @@ ordinary Vec store that hands off to a separate full-tile fill. The added
 proofs preserve the previous penalty edges, hard separations, and lifetime
 constraints.
 
+Ascend lowers `pld.tile.remote_store` to a `pto.tstore` into a partition of
+the peer's memory. The access report records `unknown_remote_release` in
+`local_source_completion` because the recognizer lacks an event proving when
+the transfer releases its local source tile. Ordering a separate GM transfer
+only establishes a dependency for that transfer.
+
+For a fresh MAD or the accumulator operand of `tile.matmul_acc`, the pair
+explanation reports whether the instruction initializes or accumulates.
+In up to two statically counted sequential loops it reports the first lexical
+iteration tuple separately from the later tuples, within a total budget of
+eight tuples. For example, `init_cond=(k == 0)` initializes on the first
+iteration of `range(4)` and accumulates on the remaining three. Dynamic bounds,
+skipped or unresolved execution, and a larger iteration space remain unknown.
+A partial tile can initialize its product while other bytes
+of the allocation remain live, so this evidence cannot establish a whole-root write.
+
 `testing.explain_dsa_reuse_penalties` reports one interval pair before placement.
 It includes the production edges, which rule emitted the requested edge,
 operand roles and footprints, and any proved GM value dependence. For the
 operand-role rule it also includes the forward witness when available. Local
 asynchronous completion is reported separately from GM dependence and indexed
 order.
+
+For an accumulator handoff, the optional `program` argument supplies caller storage evidence.
+`gm_disjoint_parameters` lists (FIX destination, MAD input load source) parameter indices proved
+disjoint across every call in that program, including forwarding wrappers and asynchronous submits.
+A fresh `tensor.create` has distinct storage from a different live creation or incoming argument.
+Two external arguments, missing arguments and unresolved views leave the relation unknown.
+Only when every outstanding GM load is covered can this evidence clear the GM check for a diagnostic
+byte window. The FIX completion check and production placement policy are independent.
+A first MAD that consumes the live accumulator is reported as `accumulates_live_value`.
+A live-in value, a completed FIX read, or an unresolved GM dependency suppresses the diagnostic window.
+
+An operand's optional `physical_footprint` gives testing-only byte bounds for
+ordinary A2/A3 Tile-path Vec-to-ND stores, dense literal fills and boxed accumulator MADs. Each reported
+set has an allocation-relative `offset`, a row count `rows`, and a `pitch` and
+`width` in bytes. Row `i` covers `[offset + i * pitch, offset + i * pitch + width)`.
+`logical_valid_rows` describes the valid element lanes. When the access executes,
+`must` is a lower bound and `may` is an upper bound on physical bytes read by a
+store or written by a fill or MAD. `None` means the bound is unknown. Zero rows means an
+empty set, as with a statically empty ordinary store that Tile lowering elides.
+A dense whole-allocation fill gives equal write bounds. `tile.set_validshape`
+remains a metadata-only access.
+
+For a supported MAD, the Left operand gives the valid row count and the Right operand gives
+the valid column count. When the MAD writes all physical rows and a whole number of 16-column
+boxes, these boxes occupy a contiguous prefix of the ordinary A2/A3 accumulator. For example,
+a 16 × 256 INT32 product writes 16 KiB even if the allocator reserves 32 KiB. The write bounds
+apply to both initialization and accumulation. Only a proved initialization covering the entire
+reservation establishes whole-allocation first-write coverage. Partial boxes and unresolved
+descriptors have unknown physical bounds.
+
+The ordinary store emits `pto.partition_view` and `pto.tstore`. The diagnostic
+requires a rank-two ND destination, static source extents, a verified local
+allocation and aligned source geometry. It composes nested subview offsets
+using the inherited physical pitch and checks that the slice size and any
+explicit valid extents agree with the inferred result. InitMemRef may annotate
+a nested slice using the intermediate logical width, while the native subview
+retains the physical pitch. Symbolic or conflicting validity updates, ambiguous storage,
+unsupported layouts, targets and descriptor limits produce a `reason` when
+a bound is unavailable. The diagnostic stores compact rows without expanding
+them and keeps the byte spans used by the placement rules separate.
+
+For a four-row FP32 or INT32 tile whose physical and valid widths are eight
+and six elements, the read lower bound is `[0,24)`, `[32,56)`, `[64,88)` and
+`[96,120)`. The read upper bound covers the proven 128-byte allocation.
+`TStoreUb2gmNd2nd` specifies four 24-byte bursts with the UB gap encoded in
+32-byte blocks. A2/A3 lowers the transfer to `copy_ubuf_to_gm_align_b32`.
+The burst descriptor specifies the required lanes and leaves physical reads
+of padding unresolved. [Pinned burst descriptor](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/common/arch/memory/tstore_common.hpp#L365-L395), [pinned A2/A3 implementation](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/npu/a2a3/TStore.hpp#L18-L30).
+
+`testing.explain_dsa_loop_placement(function, offsets)` checks absolute Vec
+bases keyed by the original pre-allocation interval IDs. It uses the strict
+DSA problem from the allocation pass, including active backend capacity,
+alignment, reserved prefixes and hard alias constraints. `peak_vec_bytes`
+includes the reserved prefix. The diagnostic supports A2/A3 Tile IR with Vec
+as the only allocated pool and one top-level sequential loop with straight-line
+local accesses. GM tensor arguments are allowed.
+
+Witnesses index the store read and the later write in `accesses`. Both
+operands' `translated_must` and `translated_may` use absolute Vec byte
+coordinates. `raw_must` and `raw_may` give the intersections of those bounds.
+`first_must` removes bytes an earlier write may touch, while `first_may`
+removes bytes an earlier write must touch. A write that is first for some
+bytes may be preceded by a different write to other bytes. Completion of
+an asynchronous read is separate. An all-pipe barrier can prove completion
+when it executes between the endpoints on every covered path.
+`local_data_flow` records fill-to-store SSA dependencies as access index pairs.
+
+A forward witness requires a reachable iteration on the worker. A carried
+witness also requires a positive invariant step and a successor below the
+stop. For signed bounds with `i < stop`, the check
+`uint64(step) < uint64(stop) - uint64(i)` compares the positive step to the
+exact distance without overflowing signed addition. Zero trips produce no
+witnesses, and one trip produces only forward witnesses. Runtime bounds
+produce conditional witnesses for established invariant views and effects.
+Event assignment and wait counts are outside the diagnostic's scope.
+
+The report sets `complete` to false when a proof is unavailable or a budget
+is reached. Limits are 32 Vec roots, 64 loop operand accesses, 32 spans per
+access, 256 witnesses, and 4,096 segment operations. Adjacent dense rows
+combine into one span. A missing upper bound is distinct from an empty bound.
 
 `directional_proofs` qualifies the bytes of the outgoing access and incoming
 write independently. It partitions constant root-relative spans at access
@@ -210,8 +306,8 @@ storage unmodified until the multiply. Distinct GM parameters do not establish
 this independence.
 An all-pipe barrier that completes the store on the candidate path, unmodeled
 manual synchronization, declared or external roots, and hard separations
-exclude the additional preference. Functions with a potentially repeating loop
-retain their previous placement policy because relocating one allocation can
+exclude the additional preference. This forward rule skips functions with a potentially repeating loop
+because relocating one allocation can
 also change loop-carried reuse with other allocations. Directional loop
 witnesses remain available in the diagnostic. Existing store-to-load
 preferences retain their GM alias checks.
@@ -292,6 +388,12 @@ Pipeline intent uses a strict-then-soft policy:
    report search exhaustion without claiming that capacity is insufficient.
 
 On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. This prices their possible reuse across the loop backedge. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
+
+The A2/A3 Tile recognizer also prices a bounded sequential loop handoff across two feasible iterations. It follows a BF16 or FP32 dense store source through a matching `tile.set_validshape` and cast, and identifies the first full input load or independent literal fill on the next iteration. Each distinct-root pair can add one unit cost over the accessed byte windows. A load requires proof that its GM input and the preceding store destination are disjoint at every known call site. The pass traces fresh tensor allocations and forwarded arguments through the original program, sharing its lazy caller index across functions. An unresolved binding, a partial tile, or a software-pipelined loop does not qualify. Standalone tensor parameters alone provide no disjointness guarantee.
+
+For DeepSeek V4.1 `vision_rmsnorm` at 256 × 1024, the caller allocates a fresh output intermediate. The outgoing BF16 store and the next iteration's input loads therefore access disjoint GM regions. On one Ascend 910B2 the previous and revised DSA-RP images averaged 8.234 and 7.116 µs of kernel time, respectively. Four balanced TaskQueue reservations, each with two registrations per image, 20 warmups and 100 measured invocations per registration, gave a paired change of −13.61% (95% interval −14.21% to −12.99%). Both same-image repeat intervals lay within ±1%. Outputs matched between images and passed the reference check on two seeds.
+
+`python -m pypto.tools.dsa_catalogue` inspects serialized pre-allocation IR for store/vector, vector/input, store/load, rotary staging, dynamic store, reduction scratch, semantic alias and same-root reuse patterns. Its `production_edges` use the same caller information as placement. Pair explanations identify `dynamic_store` edges and report function-wide acceptance and rejection counts on request.
 
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas

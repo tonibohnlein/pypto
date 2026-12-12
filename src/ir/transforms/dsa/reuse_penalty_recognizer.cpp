@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -29,6 +30,9 @@
 #include <utility>
 #include <vector>
 
+#include "caller_gm_disjointness.h"
+#include "dynamic_store_reuse.h"
+#include "loop_placement_ranges.h"
 #include "pipeline_reuse.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
@@ -39,6 +43,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
@@ -49,19 +54,38 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
+#include "pypto/ir/transforms/dsa/memref_dsa_adapter.h"
+#include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "pypto/ir/transforms/utils/stmt_dependency_analysis.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "reuse_access_facts.h"
+#include "reuse_guarded_transfer.h"
+#include "reuse_index_dependency.h"
+#include "reuse_issue_dependency.h"
 
 namespace pypto {
 namespace ir {
 namespace dsa_adapter {
 namespace {
+
+using reuse_access::AccessKind;
+using reuse_access::ByteSpan;
+using reuse_access::ExplicitStoreAccess;
+using reuse_access::ExplicitStoreStatus;
+using reuse_access::Occurrence;
+using reuse_access::OperandPosition;
+using reuse_access::PayloadCoverage;
+using reuse_access::Site;
+using reuse_access::VectorOperandFact;
+using reuse_access::VectorOperandRole;
 
 // Complexity. Let V be the statements of one InCore function, E its
 // dependency edges, D its control nesting depth, A its recorded allocation
@@ -94,11 +118,6 @@ namespace {
 // that C collapses to near zero when the kernel has no cross-resource reuse,
 // where an all-pairs scan would still pay Theta(B^2). Nothing here performs a
 // nested scan over IR nodes.
-
-enum class AccessKind : uint8_t {
-  Read,
-  Write,
-};
 
 /// Portable memory classes used to identify an access route. L0A/L0B/L0C stay
 /// separate physical arenas; they are merged only in this taxonomy.
@@ -178,18 +197,68 @@ struct AccessEndpoint {
   bool range_known = false;
   bool full_allocation = false;
   size_t record = kNoAccessRecord;
+  // Node, expression and phase are already stored above; retain just the
+  // operand coordinates here so frontiers do not duplicate the full site.
+  size_t operand_index = 0;
+  OperandPosition operand_position = OperandPosition::Argument;
+  [[nodiscard]] Site GetSite() const {
+    return {node, global_order, operand_position, operand_index, access_kind};
+  }
+  void SetSite(const Site& site) {
+    operand_position = site.position;
+    operand_index = site.operand;
+  }
   bool proved_explicit_store = false;
   bool proved_whole_load = false;
   bool exact_operand_role_access = false;
 };
 
-struct ByteSpan {
-  uint64_t begin;
-  uint64_t end;
+const char* ExplicitStoreStatusName(ExplicitStoreStatus status) {
+  switch (status) {
+    case ExplicitStoreStatus::NotEvaluated:
+      return "not_evaluated";
+    case ExplicitStoreStatus::FixpipeControl:
+      return "fixpipe_control";
+    case ExplicitStoreStatus::AtomicStore:
+      return "atomic_store";
+    case ExplicitStoreStatus::UnsupportedStoreRoute:
+      return "unsupported_store_route";
+    case ExplicitStoreStatus::NonDenseNdDestination:
+      return "non_dense_nd_destination";
+    case ExplicitStoreStatus::PackedOrMismatchedDtype:
+      return "packed_or_mismatched_dtype";
+    case ExplicitStoreStatus::UnsupportedPartitionSignature:
+      return "unsupported_partition_signature";
+    case ExplicitStoreStatus::PartialOrDynamicValidity:
+      return "partial_or_dynamic_validity";
+    case ExplicitStoreStatus::NonStaticPartition:
+      return "non_static_partition";
+    case ExplicitStoreStatus::PartitionOutOfBounds:
+      return "partition_out_of_bounds";
+    case ExplicitStoreStatus::PartitionShapeMismatch:
+      return "partition_shape_mismatch";
+    case ExplicitStoreStatus::UnprovedDenseVecProvenance:
+      return "unproved_dense_vec_provenance";
+    case ExplicitStoreStatus::UnalignedDmaRows:
+      return "unaligned_dma_rows";
+    case ExplicitStoreStatus::ProvedWholeContiguousNdStore:
+      return "proved_whole_contiguous_nd_store";
+  }
+  INTERNAL_UNREACHABLE << "Internal error: unknown explicit store status";
+}
 
-  [[nodiscard]] bool Contains(ByteSpan other) const { return begin <= other.begin && other.end <= end; }
-  [[nodiscard]] bool Overlaps(ByteSpan other) const { return begin < other.end && other.begin < end; }
-};
+// Convert a row/column in a proven view to an allocation-relative address.
+// The callers establish geometry and ownership independently; this helper only
+// checks the arithmetic and does not imply that any resulting bytes are touched.
+std::optional<uint64_t> RootRelativeOffset(uint64_t origin, uint64_t row, uint64_t pitch, uint64_t col,
+                                           uint64_t element_bytes) {
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  if ((row && pitch > kMax / row) || (col && element_bytes > kMax / col)) return std::nullopt;
+  const uint64_t row_offset = row * pitch;
+  const uint64_t col_offset = col * element_bytes;
+  if (row_offset > kMax - origin || col_offset > kMax - origin - row_offset) return std::nullopt;
+  return origin + row_offset + col_offset;
+}
 
 /// An unknown effect can both observe and retain data until completion.
 struct DirectionalAccess {
@@ -566,6 +635,60 @@ std::vector<std::optional<int64_t>> ShapeEvidence(const std::vector<ExprPtr>& sh
   return result;
 }
 
+using StaticRectangle = std::array<int64_t, 2>;
+
+std::optional<StaticRectangle> GetStaticRectangle(const std::vector<ExprPtr>& shape) {
+  if (shape.size() != 2) return std::nullopt;
+  const auto rows = ConstantValue(shape[0]);
+  const auto cols = ConstantValue(shape[1]);
+  if (!rows || !cols) return std::nullopt;
+  return StaticRectangle{*rows, *cols};
+}
+
+bool FitsRectangle(StaticRectangle shape, StaticRectangle offset, StaticRectangle parent) {
+  for (size_t axis = 0; axis < shape.size(); ++axis) {
+    if (shape[axis] <= 0 || offset[axis] < 0 || offset[axis] > parent[axis] ||
+        shape[axis] > parent[axis] - offset[axis]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A full-height prefix of complete NZ box columns is contiguous. Callers
+// supply the extents of the instruction that touches the bytes, independently
+// of the reservation size. Partial boxes need a different padding contract.
+std::optional<ReuseByteRows> BoxedAccumulatorPrefix(const TileType& tile, StaticRectangle touched,
+                                                    uint64_t capacity) {
+  const auto geometry = tile_view_semantics::GetAccumulatorTileGeometry(tile);
+  const auto [rows, cols] = touched;
+  const auto shape = GetStaticRectangle(tile.shape_);
+  if (!geometry || !shape || !FitsRectangle(touched, {0, 0}, *shape) || rows != geometry->col_stride ||
+      cols % geometry->box.cols != 0 || rows > 4095 || cols > 4095) {
+    return std::nullopt;
+  }
+  const auto bytes = static_cast<uint64_t>(rows * cols) * tile.dtype_.GetByte();
+  if (bytes > capacity) return std::nullopt;
+  return ReuseByteRows{0, 1, 0, bytes};
+}
+
+bool IsOrdinaryVecFootprintLayout(const TileTypePtr& tile) {
+  if (!tile || !tile->memref_ || tile->memory_space_ != MemorySpace::Vec || tile->shape_.size() != 2) {
+    return false;
+  }
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
+         view.pad == PadValue::null && view.compact == CompactMode::null && view.stride.empty() &&
+         (!view.start_offset || ConstantValue(view.start_offset) == 0);
+}
+
+bool IsA2A3VecStoreDtype(DataType dtype) {
+  return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
+         dtype == DataType::INT8 || dtype == DataType::UINT8 || dtype == DataType::INT16 ||
+         dtype == DataType::UINT16 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
+         dtype == DataType::INT64 || dtype == DataType::UINT64;
+}
+
 bool IsOrdinaryNdTensor(const TensorTypePtr& tensor) {
   if (!tensor) return false;
   // Materialized ND strides can have a symbolic leading extent, but every
@@ -698,24 +821,111 @@ bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const B
 
 class TransferViewAnalysis : public BufferViewAnalysis {
  public:
-  explicit TransferViewAnalysis(const StmtPtr& body) { VisitStmt(body); }
+  explicit TransferViewAnalysis(const StmtPtr& body, bool collect_footprints)
+      : collect_footprints_(collect_footprints) {
+    VisitStmt(body);
+  }
 
   ExprPtr DefinitionOf(const VarPtr& value) const {
     const auto it = definitions_.find(value.get());
     return it == definitions_.end() ? nullptr : it->second;
   }
 
+  bool AllowsStaticValidity(const Var* base, StaticRectangle valid, bool is_window) const {
+    const auto it = valid_shape_updates_.find(base);
+    return it == valid_shape_updates_.end() || (!is_window && it->second == valid);
+  }
+
  protected:
   void VisitStmt_(const AssignStmtPtr& assign) override {
     definitions_.emplace(assign->var_.get(), assign->value_);
+    if (collect_footprints_) RecordValidShapeUpdate(assign->value_);
     BufferViewAnalysis::VisitStmt_(assign);
   }
 
+  void VisitStmt_(const EvalStmtPtr& eval) override {
+    if (collect_footprints_) RecordValidShapeUpdate(eval->expr_);
+    IRVisitor::VisitStmt_(eval);
+  }
+
  private:
+  void RecordValidShapeUpdate(const ExprPtr& expression) {
+    const auto call = As<Call>(expression);
+    if (!IsOp(call, "tile.set_validshape") || call->args_.size() != 3) return;
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    if (!tile || !tile->memref_) return;
+    const Var* base = GetDefinedMemRef(tile)->base_.get();
+    const auto valid = GetStaticRectangle({call->args_[1], call->args_[2]});
+    const auto [it, inserted] = valid_shape_updates_.try_emplace(base, valid);
+    if (!inserted && it->second != valid) it->second = std::nullopt;
+  }
+
+  bool collect_footprints_;
   std::unordered_map<const Var*, ExprPtr> definitions_;
+  // A Tile relabel mutates the native descriptor shared by its SSA aliases.
+  // Conflicting or symbolic updates make its static validity unprovable here.
+  std::unordered_map<const Var*, std::optional<StaticRectangle>> valid_shape_updates_;
 };
 
+// Logical MAD mode is separate from physical accumulator coverage.
+enum class AccumulatorMode { Initialize, Accumulate, Conditional, Mixed, Unknown, None };
+
+const char* AccumulatorModeName(AccumulatorMode mode) {
+  switch (mode) {
+    case AccumulatorMode::Initialize:
+      return "initialize";
+    case AccumulatorMode::Accumulate:
+      return "accumulate";
+    case AccumulatorMode::Conditional:
+      return "conditional";
+    case AccumulatorMode::Mixed:
+      return "mixed";
+    case AccumulatorMode::Unknown:
+      return "unknown";
+    case AccumulatorMode::None:
+      return "none";
+  }
+  INTERNAL_UNREACHABLE << "Internal error: unknown accumulator mode";
+}
+
+std::optional<AccumulatorMode> GetAccumulatorMode(const CallPtr& call, const char* position, size_t index,
+                                                  bool write) {
+  if (!call) {
+    return std::nullopt;
+  }
+  if (IsOp(call, "tile.matmul") && write && std::string_view(position) == "result") {
+    return AccumulatorMode::Initialize;
+  }
+  if (!IsOp(call, "tile.matmul_acc") || index != 0 || std::string_view(position) != "argument") {
+    return std::nullopt;
+  }
+  if (call->args_.size() == 3) {
+    return AccumulatorMode::Accumulate;
+  }
+  if (call->args_.size() != 4) {
+    return std::nullopt;
+  }
+  if (const auto init = As<ConstBool>(call->args_[3])) {
+    return init->value_ ? AccumulatorMode::Initialize : AccumulatorMode::Accumulate;
+  }
+  if (const auto init = As<ConstInt>(call->args_[3])) {
+    return init->value_ != 0 ? AccumulatorMode::Initialize : AccumulatorMode::Accumulate;
+  }
+  return AccumulatorMode::Conditional;
+}
+
 struct RecordedOperation {
+  CallPtr call;
+  VarPtr result;
+  AccessEndpoint endpoint;
+  std::optional<AccumulatorMode> accumulator_mode;
+  AccumulatorMode first_generation = AccumulatorMode::Unknown;
+  bool metadata = false;
+  bool supported = false;
+};
+
+struct IndexReadSite {
+  size_t interval;
   CallPtr call;
   VarPtr result;
   AccessEndpoint endpoint;
@@ -724,6 +934,7 @@ struct RecordedOperation {
 struct CountedLoop {
   const ForStmt* statement;
   std::optional<uint64_t> trip_count;
+  size_t node;
 };
 
 std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
@@ -751,13 +962,56 @@ std::pair<CallPtr, VarPtr> GetStatementCall(const Stmt* statement) {
   return {};
 }
 
+using loop_placement::ClassifyOverlap;
+using loop_placement::IntersectLoopRanges;
+using loop_placement::IsEmpty;
+using loop_placement::LoopPlacementBudget;
+using loop_placement::SubtractLoopRanges;
+using loop_placement::TranslateRows;
+
+constexpr size_t kLoopPlacementAccessLimit = 64;
+constexpr size_t kLoopPlacementWitnessLimit = 256;
+
+struct AccessRecorder {
+  explicit AccessRecorder(std::vector<ReuseOperandAccess>& accesses) : accesses(accesses) {}
+
+  std::vector<ReuseOperandAccess>& accesses;
+  std::vector<RecordedOperation> operations;
+  const ForStmt* loop = nullptr;
+  std::optional<size_t> loop_id;
+  std::optional<std::pair<size_t, size_t>> pair;
+  bool overflow = false;
+
+  bool Includes(size_t interval, const std::vector<size_t>& loop_stack) {
+    if (pair) return interval == pair->first || interval == pair->second;
+    if (!loop_id || loop_stack.empty() || loop_stack.back() != *loop_id) return false;
+    if (accesses.size() == kLoopPlacementAccessLimit) {
+      overflow = true;
+      return false;
+    }
+    return true;
+  }
+};
+
 struct PairRecorder {
+  PairRecorder(size_t first, size_t second, ReusePairExplanation& explanation, const FunctionPtr& callee,
+               const ProgramPtr& program)
+      : first(first),
+        second(second),
+        explanation(explanation),
+        inventory(explanation.accesses),
+        callee(callee),
+        caller_storage(program) {
+    inventory.pair.emplace(first, second);
+  }
+
   size_t first;
   size_t second;
   ReusePairExplanation& explanation;
-  std::vector<RecordedOperation> operations;
+  AccessRecorder inventory;
+  const FunctionPtr& callee;
+  CallerGmDisjointness caller_storage;
 
-  [[nodiscard]] bool Includes(size_t interval) const { return interval == first || interval == second; }
   [[nodiscard]] bool Matches(size_t lhs, size_t rhs) const { return lhs == first && rhs == second; }
 };
 
@@ -779,16 +1033,34 @@ class TupleResultCollector : public IRVisitor {
   TupleResultElements elements_;
 };
 
+bool IsAllPipeBarrier(const CallPtr& call) {
+  return IsOp(call, "system.bar_all") && call->args_.empty() && call->kwargs_.empty();
+}
+
+bool IsManualSync(const CallPtr& call) {
+  return core_affinity::IsPipeBarrier(call) || core_affinity::IsBufferToken(call) ||
+         IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") || IsOp(call, "system.fence") ||
+         IsOp(call, "system.sync_src") || IsOp(call, "system.sync_dst") || IsOp(call, "system.syncall") ||
+         IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
+         IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block");
+}
+
 class AccessCollector : public IRVisitor {
  public:
   AccessCollector(const AllocationPlan& plan, std::unordered_map<const Var*, size_t> interval_by_base,
-                  TupleResultElements tuple_results, const backend::Backend* backend, PairRecorder* recorder,
-                  bool buffer_ir_selected, const std::vector<VarPtr>& params)
+                  TupleResultElements tuple_results, const backend::Backend* backend,
+                  AccessRecorder* recorder, bool buffer_ir_selected, const std::vector<VarPtr>& params)
       : plan_(plan),
         interval_by_base_(std::move(interval_by_base)),
         tuple_results_(std::move(tuple_results)),
         backend_(backend),
         recorder_(recorder),
+        track_issue_dependencies_(recorder && recorder->pair &&
+                                  plan.intervals[recorder->pair->first].memory_space == MemorySpace::Acc &&
+                                  plan.intervals[recorder->pair->second].memory_space == MemorySpace::Acc),
+        track_index_dependencies_(recorder && recorder->pair &&
+                                  plan.intervals[recorder->pair->first].memory_space == MemorySpace::Vec &&
+                                  plan.intervals[recorder->pair->second].memory_space == MemorySpace::Vec),
         buffer_ir_selected_(buffer_ir_selected),
         use_directional_policy_(
             !buffer_ir_selected && backend->GetExtension<backend::AscendTargetSpec>() &&
@@ -797,6 +1069,7 @@ class AccessCollector : public IRVisitor {
         summaries_(plan.intervals.size()) {
     if (TracksDirection()) {
       for (const auto& param : params) {
+        if (track_issue_dependencies_ || track_index_dependencies_) parameters_.insert(param.get());
         const auto scalar = As<ScalarType>(param->GetType());
         if (scalar && scalar->dtype_ == DataType::BOOL) boolean_parameters_.push_back(param.get());
         if (scalar) scalar_parameters_.insert(param.get());
@@ -829,10 +1102,70 @@ class AccessCollector : public IRVisitor {
   const TransferViewAnalysis& Definitions() const { return Views(); }
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
   const auto& IntervalsByBase() const { return interval_by_base_; }
+  bool HasRepeatingLoop() const { return has_repeating_loop_; }
   bool HasEarlyExit() const { return has_early_exit_; }
   bool HasUnmodelledSync() const { return unmodelled_sync_; }
+  bool IsInvariantLoopScalar(const Var* var, const CountedLoop& loop) const {
+    const auto definition = definition_nodes_.find(var);
+    return scalar_parameters_.count(var) != 0 ||
+           (definition != definition_nodes_.end() && definition->second < loop.node);
+  }
   bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
   bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
+  bool IsParameter(const Var* var) const { return parameters_.count(var) != 0; }
+  bool IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const {
+    return std::any_of(endpoint.loop_stack.begin(), endpoint.loop_stack.end(), [&](size_t id) {
+      const auto found = loops_.find(id);
+      return found != loops_.end() && found->second.statement && found->second.trip_count &&
+             found->second.statement->loop_var_.get() == var;
+    });
+  }
+  const std::vector<IndexReadSite>& IndexReadSites() const { return index_read_sites_; }
+  bool IndexReadSitesOverflow() const { return index_read_sites_.size() > kIndexReadSiteLimit; }
+  std::optional<size_t> DefinitionOrder(const Var* var) const {
+    const auto found = definition_orders_.find(var);
+    return found == definition_orders_.end() ? std::nullopt : std::optional{found->second};
+  }
+  std::optional<size_t> DefinitionNode(const Var* var) const {
+    const auto found = definition_nodes_.find(var);
+    return found == definition_nodes_.end() ? std::nullopt : std::optional{found->second};
+  }
+  std::optional<size_t> IntervalOf(const VarPtr& value) const { return FindInterval(value); }
+  bool DiagnosticWritesOverflow() const { return diagnostic_writes_.size() > kDiagnosticWriteLimit; }
+  std::optional<bool> MayWriteBetween(size_t interval, std::optional<size_t> begin, size_t end,
+                                      size_t& budget, std::optional<size_t>& blocking_node,
+                                      std::optional<size_t>& blocking_interval) const {
+    for (const auto& entry : diagnostic_writes_) {
+      if (budget == 0) return std::nullopt;
+      --budget;
+      if ((!begin || entry.first > *begin) && entry.first < end &&
+          (entry.second == interval || entry.second == kNoAccessRecord)) {
+        blocking_node = entry.first;
+        if (entry.second != kNoAccessRecord) blocking_interval = entry.second;
+        return true;
+      }
+    }
+    return false;
+  }
+  bool IsConditionalDefinition(const Var* var, const AccessEndpoint& issue) const {
+    const auto found = definition_scopes_.find(var);
+    if (found == definition_scopes_.end()) return false;
+    const auto& [branches, loops] = found->second;
+    if (!branches.empty() || loops.size() > issue.loop_stack.size() ||
+        !std::equal(loops.begin(), loops.end(), issue.loop_stack.begin())) {
+      return true;
+    }
+    for (size_t id : loops) {
+      const auto loop = loops_.find(id);
+      if (loop == loops_.end() || !loop->second.statement ||
+          loop->second.statement->kind_ != ForKind::Sequential || !loop->second.trip_count ||
+          *loop->second.trip_count == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   const char* DirectionalPolicyBlocker() const {
     if (!use_directional_policy_) return "unsupported_lowering";
     if (exceeds_directional_control_depth_) return "control_depth_limit";
@@ -923,6 +1256,10 @@ class AccessCollector : public IRVisitor {
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (TracksDirection()) definition_nodes_.emplace(op->var_.get(), node_stack_.back());
+    if (track_index_dependencies_) definition_orders_.emplace(op->var_.get(), global_order_);
+    if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
+      definition_scopes_.emplace(op->var_.get(), std::make_pair(branch_path_, loop_stack_));
+    }
     RecordValue(op->value_, op->var_);
     ++global_order_;
   }
@@ -958,9 +1295,10 @@ class AccessCollector : public IRVisitor {
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
+    if (recorder_ && recorder_->loop == op.get()) recorder_->loop_id = next_control_id_;
     if (TracksDirection()) {
       const auto count = GetTripCount(op);
-      loops_.emplace(next_control_id_, CountedLoop{op.get(), count});
+      loops_.emplace(next_control_id_, CountedLoop{op.get(), count, node_stack_.back()});
       has_repeating_loop_ |= !count || *count > 1;
     }
     VisitLoop(op->body_);
@@ -968,7 +1306,7 @@ class AccessCollector : public IRVisitor {
 
   void VisitStmt_(const WhileStmtPtr& op) override {
     if (TracksDirection()) {
-      loops_.emplace(next_control_id_, CountedLoop{nullptr, std::nullopt});
+      loops_.emplace(next_control_id_, CountedLoop{nullptr, std::nullopt, node_stack_.back()});
       has_repeating_loop_ = true;
     }
     VisitLoop(op->body_);
@@ -1093,22 +1431,21 @@ class AccessCollector : public IRVisitor {
     size_t index;
   };
 
-  enum class PayloadCoverage : uint8_t { Unknown, Bounded, Whole };
-
   struct VectorOperandProof {
     size_t payload_index;
     PayloadCoverage payload_coverage = PayloadCoverage::Unknown;
     bool whole_result = false;
-  };
 
-  size_t GetResultIndex(const VarPtr& output, const VarPtr& binding) const {
-    if (output == binding) return 0;
-    for (const auto& [index, value] : tuple_results_.at(binding.get())) {
-      if (value == output) return static_cast<size_t>(index);
+    // Coverage describes the allocation-level operand proof. In particular,
+    // bounded gather payload is not an exact physical lane map.
+    [[nodiscard]] VectorOperandFact ForOperand(const Operand& operand, bool write) const {
+      if (write) {
+        return {VectorOperandRole::Result, whole_result ? PayloadCoverage::Whole : PayloadCoverage::Unknown};
+      }
+      if (operand.index != payload_index) return {VectorOperandRole::Descriptor, PayloadCoverage::Unknown};
+      return {VectorOperandRole::Payload, payload_coverage};
     }
-    INTERNAL_CHECK(false) << "Internal error: missing projected result index";
-    return 0;
-  }
+  };
 
   AccessRange GetAccessRange(const VarPtr& var, size_t interval) const {
     AccessRange range;
@@ -1147,8 +1484,349 @@ class AccessCollector : public IRVisitor {
   }
 
   const TransferViewAnalysis& Views() const {
-    if (!views_) views_.emplace(body_);
+    if (!views_) views_.emplace(body_, recorder_ != nullptr);
     return *views_;
+  }
+
+  const char* CheckStoreViewChain(const Operand& operand, const VarPtr& root, uint64_t root_origin,
+                                  StaticRectangle root_shape, uint64_t pitch, uint64_t element_bytes) const {
+    constexpr size_t kViewDepthLimit = 16;
+    const uint64_t allocation = plan_.intervals[operand.interval].size;
+    VarPtr value = operand.value;
+    for (size_t depth = 0; value != root; ++depth) {
+      if (depth == kViewDepthLimit) return "view_depth_limit";
+      const auto definition = Views().DefinitionOf(value);
+      const auto call = As<Call>(definition);
+      const bool slice = IsOp(call, "tile.slice");
+      const bool relabel = IsOp(call, "tile.set_validshape");
+      VarPtr parent = AsVarLike(definition);
+      if ((slice || relabel) && !call->args_.empty()) parent = AsVarLike(call->args_[0]);
+      if (!SameAllocation(value, parent)) return "unproved_view_provenance";
+
+      const auto type = As<TileType>(value->GetType());
+      const auto parent_type = As<TileType>(parent->GetType());
+      if (!IsOrdinaryVecFootprintLayout(type) || !IsOrdinaryVecFootprintLayout(parent_type) ||
+          type->dtype_ != parent_type->dtype_) {
+        return "unsupported_tile_layout";
+      }
+      const auto memory = GetDefinedMemRef(type);
+      const auto parent_memory = GetDefinedMemRef(parent_type);
+      const auto stored = ConstantValue(memory->byte_offset_);
+      const auto parent_stored = ConstantValue(parent_memory->byte_offset_);
+      if (memory->slot_count_ != 1 || memory->slot_index_ || !stored || *stored < 0 || !parent_stored ||
+          *parent_stored < 0 || static_cast<uint64_t>(*parent_stored) > allocation ||
+          static_cast<uint64_t>(*stored) > allocation || memory->size_ > allocation - *stored) {
+        return "unproved_memref_bounds";
+      }
+
+      const auto shape = GetStaticRectangle(type->shape_);
+      const auto parent_shape = GetStaticRectangle(parent_type->shape_);
+      if (slice) {
+        if (call->args_.size() != 3 && call->args_.size() != 4) return "unsupported_subview_signature";
+        const auto shape_tuple = As<MakeTuple>(call->args_[1]);
+        const auto offset_tuple = As<MakeTuple>(call->args_[2]);
+        const auto offsets = offset_tuple ? GetStaticRectangle(offset_tuple->elements_) : std::nullopt;
+        const auto native_offsets = Views().Get(value).offsets;
+        if (!shape || !parent_shape || !offsets || !native_offsets) return "non_static_slice";
+        if (!shape_tuple || GetStaticRectangle(shape_tuple->elements_) != shape) {
+          return "inconsistent_subview_shape";
+        }
+        if (!FitsRectangle(*parent_shape, {0, 0}, root_shape) ||
+            !FitsRectangle(*shape, *offsets, *parent_shape) ||
+            !FitsRectangle(*shape, *native_offsets, root_shape)) {
+          return "slice_out_of_bounds";
+        }
+
+        // An explicit validity tuple is passed directly to pto.subview. For
+        // the implicit form prove the whole window valid, so differing parent
+        // descriptor conventions cannot change the native valid extents.
+        const auto valid_tuple = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : nullptr;
+        if (call->args_.size() == 4 && !valid_tuple) return "unsupported_subview_signature";
+        const auto requested = valid_tuple && !valid_tuple->elements_.empty()
+                                   ? GetStaticRectangle(valid_tuple->elements_)
+                                   : shape;
+        const auto valid = GetStaticRectangle(GetValidShape(type));
+        const auto parent_valid = GetStaticRectangle(GetValidShape(parent_type));
+        if (!valid || !parent_valid || valid != requested || !FitsRectangle(*valid, {0, 0}, *shape) ||
+            !FitsRectangle(*parent_valid, {0, 0}, *parent_shape) ||
+            !FitsRectangle(*valid, *offsets, *parent_valid)) {
+          return "unproved_subview_validity";
+        }
+
+        // InitMemRef can annotate a nested slice using each parent's logical
+        // width. The Tile emitter consumes the subview itself, whose native
+        // address uses the inherited physical pitch at every step.
+        const uint64_t native =
+            root_origin + (*native_offsets)[0] * pitch + (*native_offsets)[1] * element_bytes;
+        const uint64_t delta = ((*offsets)[0] * (*parent_shape)[1] + (*offsets)[1]) * element_bytes;
+        if (*stored != *parent_stored && static_cast<uint64_t>(*stored) != native &&
+            (delta > allocation - *parent_stored ||
+             static_cast<uint64_t>(*stored) != *parent_stored + delta)) {
+          return "inconsistent_memref_offset";
+        }
+      } else if ((relabel && Views().IsWindow(parent)) || shape != parent_shape || stored != parent_stored) {
+        return "unproved_view_provenance";
+      } else if (!relabel && !AreExprVectorsEqual(GetValidShape(type), GetValidShape(parent_type))) {
+        return "ambiguous_validshape_update";
+      }
+      value = std::move(parent);
+    }
+    return nullptr;
+  }
+
+  static const char* CheckStorePartition(const CallPtr& call, const TileTypePtr& tile,
+                                         const std::optional<StaticRectangle>& valid) {
+    const auto destination = AsTensorTypeLike(call->args_[2]->GetType());
+    const auto offsets = As<MakeTuple>(call->args_[1]);
+    if (!AsVarLike(call->args_[2]) || !IsOrdinaryNdTensor(destination) ||
+        destination->dtype_ != tile->dtype_ || destination->shape_.size() != 2 || !offsets ||
+        offsets->elements_.size() != 2) {
+      return "unsupported_nd_partition";
+    }
+    const auto gm = GetStaticRectangle(destination->shape_);
+    if (!gm) return "non_static_gm_shape";
+    // The Tile emitter maps a singleton trailing GM dimension to DN.
+    if ((*gm)[1] == 1) return "unsupported_nd_partition";
+    if ((*gm)[0] <= 0 || (*gm)[1] <= 0) return "partition_out_of_bounds";
+    if (!valid) return nullptr;
+    if (!FitsRectangle(*valid, {0, 0}, *gm)) return "partition_out_of_bounds";
+    const uint64_t element_bytes = tile->dtype_.GetByte();
+    if (static_cast<uint64_t>((*gm)[1]) > std::numeric_limits<int32_t>::max() / element_bytes) {
+      return "store_descriptor_limit";
+    }
+    for (size_t axis = 0; axis < valid->size(); ++axis) {
+      const auto offset = ConstantValue(offsets->elements_[axis]);
+      if (offset && (*offset < 0 || *offset > (*gm)[axis] - (*valid)[axis])) return "partition_out_of_bounds";
+    }
+    return nullptr;
+  }
+
+  const char* DescribeStoreFootprint(const Operand& operand, const CallPtr& call, const TileTypePtr& tile,
+                                     std::optional<PipeType> pipe, ReusePhysicalFootprint& result) const {
+    if (call->args_.size() != 3 || pipe != PipeType::MTE3 || !IsOrdinaryStoreControl(call) ||
+        GetIntKwarg(call->kwargs_, "atomic", 0) != 0) {
+      return "unsupported_store_signature";
+    }
+    if (!IsOrdinaryVecFootprintLayout(tile)) return "unsupported_tile_layout";
+    if (!IsA2A3VecStoreDtype(tile->dtype_)) return "unsupported_store_dtype";
+    const auto valid_shape = tile_view_semantics::GetEffectiveTileView(*tile).valid_shape;
+    // The Tile emitter elides this ordinary store before creating its partition.
+    if (valid_shape.size() == 2 && tile_view_semantics::HasZeroValidExtent(valid_shape)) {
+      if (const char* reason = CheckStorePartition(call, tile, std::nullopt)) return reason;
+      result.logical_valid_rows = result.must = result.may = ReuseByteRows{};
+      return "statically_elided_store";
+    }
+    const auto valid = GetStaticRectangle(valid_shape);
+    const auto shape = GetStaticRectangle(tile->shape_);
+    if (!valid || !shape) return "non_static_tile_extents";
+    if (!FitsRectangle(*valid, {0, 0}, *shape)) return "invalid_tile_extents";
+    // TStoreUb2gmNd2nd uses the penultimate GM dimension as the burst count.
+    if ((*valid)[0] >= 4096) return "store_descriptor_limit";
+
+    const auto view = Views().Get(operand.value);
+    if (!view.root || !view.offsets || !view.row_bytes || !SameAllocation(operand.value, view.root)) {
+      return "unproved_view_provenance";
+    }
+    const auto root_type = As<TileType>(view.root->GetType());
+    if (!IsOrdinaryVecFootprintLayout(root_type) || root_type->dtype_ != tile->dtype_) {
+      return "unsupported_tile_layout";
+    }
+    const auto definition = As<Call>(Views().DefinitionOf(view.root));
+    if (!IsOp(definition, "tile.full") && !IsOp(definition, "tile.load") &&
+        !IsOp(definition, "tile.create")) {
+      return "unproved_storage_owner";
+    }
+    const auto memory = GetDefinedMemRef(root_type);
+    const auto root_origin = ConstantValue(memory->byte_offset_);
+    const uint64_t allocation = plan_.intervals[operand.interval].size;
+    const uint64_t capacity = backend_->GetMemSize(MemorySpace::Vec);
+    if (!root_origin || *root_origin < 0 || memory->slot_count_ != 1 || memory->slot_index_ ||
+        static_cast<uint64_t>(*root_origin) > allocation || memory->size_ > allocation - *root_origin ||
+        allocation > capacity) {
+      return "unproved_memref_bounds";
+    }
+    const auto root_shape = GetStaticRectangle(root_type->shape_);
+    if (!root_shape || !FitsRectangle(*shape, *view.offsets, *root_shape)) return "slice_out_of_bounds";
+    const uint64_t pitch = *view.row_bytes;
+    const uint64_t element_bytes = tile->dtype_.GetByte();
+    if (pitch == 0 || pitch % element_bytes != 0 ||
+        pitch / element_bytes != static_cast<uint64_t>((*root_shape)[1]) ||
+        static_cast<uint64_t>((*root_shape)[0]) > memory->size_ / pitch) {
+      return "unproved_storage_bounds";
+    }
+    // The root geometry bounds all products below by the checked Vec capacity.
+    if (const char* reason =
+            CheckStoreViewChain(operand, view.root, *root_origin, *root_shape, pitch, element_bytes)) {
+      return reason;
+    }
+    if (!Views().AllowsStaticValidity(memory->base_.get(), *valid, view.window)) {
+      return "ambiguous_validshape_update";
+    }
+    const auto [row, col] = *view.offsets;
+    const auto root_offset = RootRelativeOffset(*root_origin, row, pitch, col, element_bytes);
+    if (!root_offset) return "unproved_storage_bounds";
+    const uint64_t offset = *root_offset;
+    const uint64_t width = (*valid)[1] * element_bytes;
+    const uint64_t rows = (*valid)[0];
+    result.logical_valid_rows = ReuseByteRows{offset, rows, pitch, width};
+    if (const char* reason = CheckStorePartition(call, tile, valid)) return reason;
+
+    // PTO-ISA 01439aa7 TStoreUb2gmNd2nd passes a byte burst length and a UB
+    // gap in whole 32-byte blocks to the A2/A3 aligned-copy instruction. For
+    // an aligned origin and pitch the programmed UB stride is the inherited
+    // pitch. The valid bytes are required; the descriptors leave any padding
+    // reads unresolved. The aligned burst must also fit in the owning row.
+    const uint64_t rounded_width = (width + kVecBlockBytes - 1) / kVecBlockBytes * kVecBlockBytes;
+    if (pitch % kVecBlockBytes != 0 || offset % kVecBlockBytes != 0) return "unaligned_store_geometry";
+    if (rounded_width > pitch - col * element_bytes) return "unproved_storage_bounds";
+    result.must = result.logical_valid_rows;
+    result.may = ReuseByteRows{static_cast<uint64_t>(*root_origin), 1, 0, (*root_shape)[0] * pitch};
+    return offset == static_cast<uint64_t>(*root_origin) && rows == static_cast<uint64_t>((*root_shape)[0]) &&
+                   width == pitch
+               ? "proved_dense_store"
+               : "conservative_storage_envelope";
+  }
+
+  std::optional<StaticRectangle> StaticOperandDescriptor(const VarPtr& value, MemorySpace space) const {
+    const auto type = value ? As<TileType>(value->GetType()) : nullptr;
+    if (!type || !type->memref_ || type->memory_space_ != space || Views().IsWindow(value)) {
+      return std::nullopt;
+    }
+    const auto mem = GetDefinedMemRef(type);
+    const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+    const auto shape = GetStaticRectangle(type->shape_);
+    const auto valid = GetStaticRectangle(view.valid_shape);
+    if (!shape || !valid || !FitsRectangle(*valid, {0, 0}, *shape) || mem->slot_count_ != 1 ||
+        mem->slot_index_ || ConstantValue(mem->byte_offset_) != 0 || !view.stride.empty() ||
+        view.start_offset || view.compact != CompactMode::null ||
+        !Views().AllowsStaticValidity(mem->base_.get(), *valid, false)) {
+      return std::nullopt;
+    }
+    return valid;
+  }
+
+  std::optional<ReuseByteRows> AccStoreReadBytes(const Operand& operand, const CallPtr& call,
+                                                 const TileTypePtr& tile) const {
+    const auto valid = StaticOperandDescriptor(operand.value, MemorySpace::Acc);
+    // A2/A3 TStoreAccNz2nd programs m/n from the source valid extents and
+    // source stride from the physical height. Limit this to the ordinary
+    // unquantized full-shape ND store whose partition agrees with that view.
+    if ((tile->dtype_ != DataType::FP32 && tile->dtype_ != DataType::INT32) || !valid ||
+        valid != GetStaticRectangle(tile->shape_) || call->args_.size() != 3 ||
+        !IsOrdinaryStoreControl(call) || GetIntKwarg(call->kwargs_, "atomic", 0) != 0 ||
+        CheckStorePartition(call, tile, valid)) {
+      return std::nullopt;
+    }
+    return BoxedAccumulatorPrefix(
+        *tile, *valid,
+        std::min<uint64_t>(GetDefinedMemRef(tile)->size_, plan_.intervals[operand.interval].size));
+  }
+
+  // A2/A3 TMATMUL uses Left.ValidRow and Right.ValidCol. In ordinary boxed
+  // Acc storage, complete block columns are contiguous when MAD covers all
+  // physical rows. An INT32 allocation may reserve more rows than MAD writes.
+  std::optional<ReuseByteRows> MadWriteBytes(const Operand& operand, const CallPtr& call,
+                                             const VarPtr& result) const {
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
+        !SameAllocation(operand.value, result)) {
+      return std::nullopt;
+    }
+    const size_t lhs_index = IsOp(call, "tile.matmul") ? 0 : 1;
+    if (call->args_.size() < lhs_index + 2) return std::nullopt;
+    // Use the result handle, as PTO codegen does for both forms of MAD. Each
+    // operand must have an independently known descriptor. Windows, slots and
+    // conflicting descriptor updates need their actual lowering semantics.
+    const auto left = AsVarLike(call->args_[lhs_index]);
+    const auto right = AsVarLike(call->args_[lhs_index + 1]);
+    const auto materialized = [&](const VarPtr& value) {
+      if (!value) return false;
+      auto definition = As<Call>(Views().DefinitionOf(value));
+      if (IsOp(definition, "tile.set_validshape") && !definition->args_.empty()) {
+        const auto parent = AsVarLike(definition->args_[0]);
+        if (!SameAllocation(parent, value)) return false;
+        definition = As<Call>(Views().DefinitionOf(parent));
+      }
+      return IsOp(definition, "tile.create") || IsOp(definition, "tile.extract") ||
+             IsOp(definition, "tile.move");
+    };
+    if (!materialized(left) || !materialized(right)) return std::nullopt;
+    const auto lhs = StaticOperandDescriptor(left, MemorySpace::Left);
+    const auto rhs = StaticOperandDescriptor(right, MemorySpace::Right);
+    const auto dst = StaticOperandDescriptor(result, MemorySpace::Acc);
+    if (!lhs || !rhs || !dst || StaticOperandDescriptor(operand.value, MemorySpace::Acc) != dst) {
+      return std::nullopt;
+    }
+    const auto acc = As<TileType>(result->GetType());
+    const auto source = As<TileType>(operand.value->GetType());
+    if (source->dtype_ != acc->dtype_ ||
+        GetStaticRectangle(source->shape_) != GetStaticRectangle(acc->shape_) ||
+        !tile_view_semantics::GetAccumulatorTileGeometry(*source)) {
+      return std::nullopt;
+    }
+    const auto m = (*lhs)[0];
+    const auto k = (*lhs)[1];
+    const auto n = (*rhs)[1];
+    // Restrict the proof to complete boxes. Partial-box writes (including
+    // the hardware m==1 promotion) and their padding are not proved here.
+    if ((*rhs)[0] != k || (*dst)[0] != m || n > (*dst)[1] || k > 4095) {
+      return std::nullopt;
+    }
+    const auto input_dtype = As<TileType>(left->GetType())->dtype_;
+    if (input_dtype != As<TileType>(right->GetType())->dtype_ ||
+        !((input_dtype == DataType::INT8 && acc->dtype_ == DataType::INT32) ||
+          ((input_dtype == DataType::BF16 || input_dtype == DataType::FP16) &&
+           acc->dtype_ == DataType::FP32))) {
+      return std::nullopt;
+    }
+    return BoxedAccumulatorPrefix(
+        *acc, {m, n},
+        std::min<uint64_t>(GetDefinedMemRef(acc)->size_, plan_.intervals[operand.interval].size));
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribePhysicalFootprint(
+      const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call, const TileTypePtr& tile,
+      std::optional<PipeType> pipe, bool exact) const {
+    if (endpoint.memory_space == MemorySpace::Acc && operand.index == 0 &&
+        endpoint.access_kind == AccessKind::Read && pipe == PipeType::FIX && IsOp(call, "tile.store")) {
+      const auto* spec = backend_->GetExtension<backend::AscendTargetSpec>();
+      if (!buffer_ir_selected_ && spec && spec->toolchain.pto_target_arch == "a2a3") {
+        if (const auto bytes = AccStoreReadBytes(operand, call, tile)) {
+          return ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_boxed_fix_read"};
+        }
+      }
+      return std::nullopt;
+    }
+    if (endpoint.memory_space != MemorySpace::Vec || operand.index != 0) return std::nullopt;
+    const bool store = endpoint.access_kind == AccessKind::Read && IsOp(call, "tile.store");
+    const bool fill = endpoint.access_kind == AccessKind::Write && IsOp(call, "tile.full");
+    if (!store && !fill) return std::nullopt;
+    ReusePhysicalFootprint result;
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    if (buffer_ir_selected_) {
+      result.reason = "buffer_ir_selected";
+    } else if (!target || target->toolchain.pto_target_arch != "a2a3") {
+      result.reason = "unsupported_target";
+    } else if (endpoint.branch_path.size() + endpoint.loop_stack.size() > kDirectionalControlDepthLimit) {
+      result.reason = "control_depth_limit";
+    } else if (store) {
+      result.reason = DescribeStoreFootprint(operand, call, tile, pipe, result);
+    } else {
+      result.reason = "unproved_dense_fill";
+      const auto memory = GetDefinedMemRef(tile);
+      if (!exact || memory->slot_count_ != 1 || memory->slot_index_ || memory->size_ == 0 ||
+          memory->size_ > backend_->GetMemSize(MemorySpace::Vec)) {
+        return result;
+      }
+      const auto shape = GetStaticRectangle(tile->shape_);
+      const auto row_bytes = Views().Get(operand.value).row_bytes;
+      if (!shape || !row_bytes) return result;
+      const auto pitch = static_cast<uint64_t>(*row_bytes);
+      result.logical_valid_rows = result.must = result.may =
+          ReuseByteRows{0, static_cast<uint64_t>((*shape)[0]), pitch, pitch};
+      result.reason = "proved_dense_fill";
+    }
+    return result;
   }
 
   const Var* GmRoot(VarPtr value) const {
@@ -1257,6 +1935,269 @@ class AccessCollector : public IRVisitor {
            HasBlockAlignedRows(result);
   }
 
+  bool HasDenseAbsFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
+                            AccessKind kind, std::optional<PipeType> pipe) {
+    // A2/A3 TABS uses TUNARY with matching full valid FP32 rectangles. Its
+    // vector mask covers exactly the dense rectangle; partial valid shapes,
+    // aliases and other target implementations need independent proof.
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
+        pipe != PipeType::V || !IsOp(call, "tile.abs") || call->args_.size() != 1 || !call->kwargs_.empty() ||
+        operand.index != 0 || !result) {
+      return false;
+    }
+    const auto source = AsVarLike(call->args_[0]);
+    const auto source_interval = FindInterval(source);
+    const auto dest_interval = FindInterval(result);
+    if (!source_interval || !dest_interval || *source_interval == *dest_interval ||
+        operand.value != (kind == AccessKind::Read ? source : result)) {
+      return false;
+    }
+    const auto src = As<TileType>(source->GetType());
+    const auto dst = As<TileType>(result->GetType());
+    if (!src || !dst || !src->memref_ || !dst->memref_ || src->dtype_ != DataType::FP32 ||
+        dst->dtype_ != src->dtype_ || !AreExprVectorsEqual(src->shape_, dst->shape_)) {
+      return false;
+    }
+    for (const auto& value : {source, result}) {
+      const auto ref = GetDefinedMemRef(As<TileType>(value->GetType()));
+      const auto interval = FindInterval(value);
+      const auto shape = GetStaticRectangle(As<TileType>(value->GetType())->shape_);
+      if (ref->slot_count_ != 1 || ref->slot_index_ || !interval || !shape ||
+          !IsWholeDenseVecView(value, plan_.intervals[*interval].size, Views()) ||
+          !Views().AllowsStaticValidity(ref->base_.get(), *shape, Views().IsWindow(value)) ||
+          !HasBlockAlignedRows(value)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Bounds only constants and monotone min/max, with bounded SSA following.
+  // Unknown arithmetic stays unknown; this avoids overflow-prone evaluation.
+  std::pair<std::optional<int64_t>, std::optional<int64_t>> ScalarBounds(const ExprPtr& expr,
+                                                                         size_t& budget) {
+    if (!expr || budget == 0) {
+      return {};
+    }
+    --budget;
+    if (const auto value = ConstantValue(expr)) {
+      return {*value, *value};
+    }
+    if (const auto var = AsVarLike(expr)) {
+      return ScalarBounds(Views().DefinitionOf(var), budget);
+    }
+    const auto minimum = As<Min>(expr);
+    const auto maximum = As<Max>(expr);
+    if (!minimum && !maximum) {
+      return {};
+    }
+    const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr);
+    const auto [left_lo, left_hi] = ScalarBounds(binary->left_, budget);
+    const auto [right_lo, right_hi] = ScalarBounds(binary->right_, budget);
+    if (minimum) {
+      const auto lo = left_lo && right_lo ? std::optional{std::min(*left_lo, *right_lo)} : std::nullopt;
+      const auto hi = left_hi && right_hi ? std::optional{std::min(*left_hi, *right_hi)}
+                      : left_hi           ? left_hi
+                                          : right_hi;
+      return {lo, hi};
+    }
+    const auto lo = left_lo && right_lo ? std::optional{std::max(*left_lo, *right_lo)}
+                    : left_lo           ? left_lo
+                                        : right_lo;
+    const auto hi = left_hi && right_hi ? std::optional{std::max(*left_hi, *right_hi)} : std::nullopt;
+    return {lo, hi};
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribeFillpadSource(const CallPtr& call, const Operand& operand,
+                                                              const VarPtr& result) {
+    ReusePhysicalFootprint unknown{std::nullopt, std::nullopt, std::nullopt,
+                                   "fillpad_source_footprint_unproved"};
+    if (call->args_.size() != 1 || !result || FindInterval(result) == operand.interval ||
+        !FindInterval(result)) {
+      return unknown;
+    }
+    const auto source = AsVarLike(call->args_[0]);
+    const auto tile = source ? As<TileType>(source->GetType()) : nullptr;
+    const auto output = As<TileType>(call->GetType());
+    const auto src_ref = tile && tile->memref_ ? GetDefinedMemRef(tile) : nullptr;
+    if (!tile || !output || !src_ref || tile->dtype_ != DataType::FP32 || output->dtype_ != tile->dtype_ ||
+        !AreExprVectorsEqual(tile->shape_, output->shape_) || Views().IsWindow(source) ||
+        !IsOp(As<Call>(Views().DefinitionOf(source)), "tile.load") || src_ref->slot_count_ != 1 ||
+        src_ref->slot_index_ || ConstantValue(src_ref->byte_offset_) != 0) {
+      return unknown;
+    }
+    const auto shape = GetStaticRectangle(tile->shape_);
+    const auto valid = GetValidShape(tile);
+    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+    const auto pitch = Views().Get(source).row_bytes;
+    if (!shape || (*shape)[0] <= 0 || (*shape)[1] <= 0 ||
+        static_cast<uint64_t>((*shape)[1]) > std::numeric_limits<uint64_t>::max() / 4 || valid.size() != 2 ||
+        !AreExprsEqual(valid[1], tile->shape_[1]) || !pitch || *pitch <= 0 ||
+        static_cast<uint64_t>(*pitch) != static_cast<uint64_t>((*shape)[1]) * 4 ||
+        static_cast<uint64_t>((*shape)[0]) >
+            std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(*pitch) ||
+        *pitch % kVecBlockBytes != 0 || view.blayout != TileLayout::row_major ||
+        view.slayout != TileLayout::none_box || view.pad != PadValue::null ||
+        view.compact != CompactMode::null || !view.stride.empty() ||
+        (view.start_offset && ConstantValue(view.start_offset) != 0) ||
+        !Views().AllowsStaticValidity(src_ref->base_.get(), *shape, false) ||
+        src_ref->size_ != plan_.intervals[operand.interval].size ||
+        src_ref->size_ != static_cast<uint64_t>((*shape)[0]) * static_cast<uint64_t>(*pitch)) {
+      return unknown;
+    }
+    size_t bounds_budget = 64;
+    const auto [lower_rows, upper_rows] = ScalarBounds(valid[0], bounds_budget);
+    if (!lower_rows || !upper_rows || *lower_rows < 0 || *upper_rows > (*shape)[0]) {
+      return unknown;
+    }
+    const ReuseByteRows may{0, static_cast<uint64_t>((*shape)[0]), static_cast<uint64_t>(*pitch),
+                            static_cast<uint64_t>(*pitch)};
+    // Even a static source descriptor does not prove a read: TFILLPAD can
+    // return when its destination descriptor is empty or was narrowed.
+    return ReusePhysicalFootprint{std::nullopt, std::nullopt, may, "proved_fillpad_source_rows"};
+  }
+
+  static std::optional<int> GatherMaskPattern(const CallPtr& call, const TileTypePtr& src,
+                                              const TileTypePtr& dst) {
+    int pattern = 0;
+    DataType output_dtype = src->dtype_;
+    for (const auto& [key, value] : call->kwargs_) {
+      if (key == "mask_pattern") {
+        const auto* mask = std::any_cast<int>(&value);
+        if (!mask) {
+          return std::nullopt;
+        }
+        pattern = *mask;
+      } else if (key == "output_dtype") {
+        const auto* dtype = std::any_cast<DataType>(&value);
+        if (!dtype) {
+          return std::nullopt;
+        }
+        output_dtype = *dtype;
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (pattern < 1 || pattern > 7 ||
+        (src->dtype_ != DataType::FP16 && src->dtype_ != DataType::FP32 && src->dtype_ != DataType::INT16 &&
+         src->dtype_ != DataType::INT32) ||
+        dst->dtype_ != output_dtype || dst->dtype_.GetBit() != src->dtype_.GetBit()) {
+      return std::nullopt;
+    }
+    return pattern;
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribeAlternatingGatherResult(const CallPtr& call,
+                                                                        const Operand& operand,
+                                                                        const VarPtr& result) {
+    if (call->args_.size() != 1 || !result || result != operand.value) {
+      return std::nullopt;
+    }
+    // This diagnostic accepts the two alternating-lane patterns only. The
+    // input may be a checked contiguous slice of a larger dense root, as in
+    // top-k; no source-range fact is inferred from the compacted result.
+    const auto source = AsVarLike(call->args_[0]);
+    const auto src = source ? As<TileType>(source->GetType()) : nullptr;
+    const auto dst = As<TileType>(result->GetType());
+    const auto source_interval = FindInterval(source);
+    if (!src || !dst || !src->memref_ || !dst->memref_ || !source_interval ||
+        *source_interval == operand.interval || src->dtype_ != DataType::FP32 ||
+        (dst->dtype_ != DataType::FP32 && dst->dtype_ != DataType::INT32) ||
+        GetDefinedMemRef(src)->slot_count_ != 1 || GetDefinedMemRef(src)->slot_index_ ||
+        GetDefinedMemRef(dst)->slot_count_ != 1 || GetDefinedMemRef(dst)->slot_index_) {
+      return std::nullopt;
+    }
+    const auto pattern = GatherMaskPattern(call, src, dst);
+    if (!pattern || (*pattern != 1 && *pattern != 2)) {
+      return std::nullopt;
+    }
+    const auto src_shape = GetStaticRectangle(src->shape_);
+    const auto dst_shape = GetStaticRectangle(dst->shape_);
+    const auto root = Views().Get(source).root;
+    const auto root_type = root ? As<TileType>(root->GetType()) : nullptr;
+    const auto root_shape = root_type ? GetStaticRectangle(root_type->shape_) : std::nullopt;
+    if (!src_shape || !dst_shape || !root_type || !root_type->memref_ || !root_shape ||
+        (*src_shape)[0] != 1 || (*dst_shape)[0] != 1 || (*src_shape)[1] <= 0 || (*src_shape)[1] > 2040 ||
+        (*src_shape)[1] % 16 != 0 || (*dst_shape)[1] != (*src_shape)[1] / 2 || !IsFullyValidTile(src) ||
+        !IsWholeDenseVecView(result, plan_.intervals[operand.interval].size, Views()) ||
+        !Views().AllowsStaticValidity(GetDefinedMemRef(root_type)->base_.get(), *root_shape, false) ||
+        !Views().AllowsStaticValidity(GetDefinedMemRef(dst)->base_.get(), *dst_shape, false) ||
+        !(IsFullVectorBlockView(source) || ContiguousSlice(source, *source_interval))) {
+      return std::nullopt;
+    }
+    const auto bytes = plan_.intervals[operand.interval].size;
+    return ReusePhysicalFootprint{std::nullopt, ReuseByteRows{0, 1, 0, bytes}, ReuseByteRows{0, 1, 0, bytes},
+                                  "proved_alternating_gather_result"};
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribeRowMaxScratch(const CallPtr& call, const Operand& operand,
+                                                              const VarPtr& result) {
+    if (call->args_.size() != 2) {
+      return std::nullopt;
+    }
+    ReusePhysicalFootprint unknown{std::nullopt, std::nullopt, std::nullopt,
+                                   "row_max_scratch_geometry_unproved"};
+    const auto source = AsVarLike(call->args_[0]);
+    const auto source_interval = FindInterval(source);
+    const auto tile = As<TileType>(operand.value->GetType());
+    const auto src = source ? As<TileType>(source->GetType()) : nullptr;
+    const auto result_interval = FindInterval(result);
+    if (!source_interval || !result_interval || *result_interval == *source_interval ||
+        *result_interval == operand.interval || *source_interval == operand.interval || !tile || !src ||
+        !tile->memref_ || !src->memref_ || tile->dtype_ != DataType::FP32 || src->dtype_ != DataType::FP32 ||
+        !IsWholeDenseVecView(source, plan_.intervals[*source_interval].size, Views()) ||
+        !IsWholeDenseVecView(operand.value, plan_.intervals[operand.interval].size, Views()) ||
+        GetDefinedMemRef(tile)->slot_count_ != 1 || GetDefinedMemRef(tile)->slot_index_ ||
+        GetDefinedMemRef(src)->slot_count_ != 1 || GetDefinedMemRef(src)->slot_index_) {
+      return unknown;
+    }
+    const auto source_shape = GetStaticRectangle(src->shape_);
+    const auto scratch_shape = GetStaticRectangle(tile->shape_);
+    if (!source_shape || source_shape != scratch_shape ||
+        !Views().AllowsStaticValidity(GetDefinedMemRef(src)->base_.get(), *source_shape,
+                                      Views().IsWindow(source))) {
+      return unknown;
+    }
+    const auto [rows, cols] = *source_shape;
+    // The optimized specializations use a different scratch layout. The
+    // generic FillTmp writes one repeat per row when there are at least two
+    // complete repeats, then TmpProc and the reduction reread only that repeat.
+    // Bound strides and row count so no alternate wide-stride or split path is
+    // needed, and exclude a trailing partial repeat.
+    const bool optimized = (rows == 64 && cols == 128) || (rows == 32 && cols == 256) ||
+                           (rows == 16 && cols == 512) || (rows == 8 && cols == 1024);
+    if (optimized || rows <= 0 || rows >= 255 || cols < 128 || cols % 64 != 0 || cols / 8 > 255) {
+      return unknown;
+    }
+    const ReuseByteRows bytes{0, static_cast<uint64_t>(rows), static_cast<uint64_t>(cols) * 4, 256};
+    return ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_row_max_scratch_rows"};
+  }
+
+  std::optional<ReusePhysicalFootprint> DescribeSpecialOperandFootprint(const CallPtr& call,
+                                                                        const Operand& operand,
+                                                                        const VarPtr& result,
+                                                                        std::optional<PipeType> pipe) {
+    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
+        pipe != PipeType::V || !call) {
+      return std::nullopt;
+    }
+    if (IsOp(call, "tile.fillpad") && operand.index == 0 &&
+        std::string_view(operand.position) == "argument") {
+      return DescribeFillpadSource(call, operand, result);
+    }
+    if (IsOp(call, "tile.gather_mask") && operand.index == 0 &&
+        std::string_view(operand.position) == "result") {
+      return DescribeAlternatingGatherResult(call, operand, result);
+    }
+    if (IsOp(call, "tile.row_max") && operand.index == 1 &&
+        std::string_view(operand.position) == "argument") {
+      return DescribeRowMaxScratch(call, operand, result);
+    }
+    return std::nullopt;
+  }
+
   std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) {
     const auto view = Views().Get(value);
     const auto tile = As<TileType>(value->GetType());
@@ -1285,7 +2226,9 @@ class AccessCollector : public IRVisitor {
     // The bounds above and the root's checked physical size bound the products.
     const uint64_t row_bytes = *view.row_bytes;
     const uint64_t width = static_cast<uint64_t>(*cols) * tile->dtype_.GetByte();
-    const uint64_t offset = static_cast<uint64_t>(row) * row_bytes + col * tile->dtype_.GetByte();
+    const auto root_offset = RootRelativeOffset(0, row, row_bytes, col, tile->dtype_.GetByte());
+    if (!root_offset) return std::nullopt;
+    const uint64_t offset = *root_offset;
     const uint64_t size = static_cast<uint64_t>(*rows) * width;
     const auto reference = GetDefinedMemRef(tile);
     const auto stored_offset = ConstantValue(reference->byte_offset_);
@@ -1323,7 +2266,7 @@ class AccessCollector : public IRVisitor {
   }
 
   void RecordDirectional(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
-                         std::optional<PipeType> pipe, bool exact, bool metadata) {
+                         std::optional<PipeType> pipe, const Occurrence& fact, bool metadata) {
     const auto& interval = plan_.intervals[operand.interval];
     if (exceeds_directional_control_depth_ || metadata || interval.memory_space != MemorySpace::Vec) return;
     auto& accesses = directional_accesses_[operand.interval];
@@ -1335,10 +2278,10 @@ class AccessCollector : public IRVisitor {
     std::optional<ByteSpan> bytes;
     bool initial_only = false;
     if (reference->slot_count_ == 1 && !reference->slot_index_) {
-      if (exact) {
-        bytes = ByteSpan{0, interval.size};
-      } else if (!buffer_ir_selected_ && IsExactOrdinaryDma(call, tile, endpoint.access_kind, pipe)) {
-        bytes = ContiguousSlice(operand.value, operand.interval);
+      if (fact.whole_bytes) {
+        bytes = fact.whole_bytes;
+      } else if (fact.contiguous_dma) {
+        bytes = fact.directional_bytes;
       } else if (const auto lane = ScalarLane(call, operand)) {
         if (IsOp(call, "tile.write") && endpoint.access_kind == AccessKind::Read) {
           // tsetval only accesses one physical lane. Its returned value still
@@ -1401,27 +2344,8 @@ class AccessCollector : public IRVisitor {
 
     // Exactly the row-axis TGATHER mask overload: the pattern is an
     // instruction attribute. There are no index or scratch operands.
-    int pattern = 0;
-    DataType output_dtype = src->dtype_;
-    for (const auto& [key, value] : call->kwargs_) {
-      if (key == "mask_pattern") {
-        const auto* mask = std::any_cast<int>(&value);
-        if (!mask) return std::nullopt;
-        pattern = *mask;
-      } else if (key == "output_dtype") {
-        const auto* dtype = std::any_cast<DataType>(&value);
-        if (!dtype) return std::nullopt;
-        output_dtype = *dtype;
-      } else {
-        return std::nullopt;
-      }
-    }
-    if (pattern < 1 || pattern > 7 ||
-        (src->dtype_ != DataType::FP16 && src->dtype_ != DataType::FP32 && src->dtype_ != DataType::INT16 &&
-         src->dtype_ != DataType::INT32) ||
-        dst->dtype_ != output_dtype || dst->dtype_.GetBit() != src->dtype_.GetBit()) {
-      return std::nullopt;
-    }
+    const auto pattern = GatherMaskPattern(call, src, dst);
+    if (!pattern) return std::nullopt;
     VectorOperandProof proof{payload_index};
     if (!IsFullVectorBlockView(source)) return proof;
 
@@ -1436,7 +2360,7 @@ class AccessCollector : public IRVisitor {
       return proof;
     }
     proof.payload_coverage = PayloadCoverage::Bounded;
-    const int64_t stride = pattern == 7 ? 1 : (pattern <= 2 ? 2 : 4);
+    const int64_t stride = *pattern == 7 ? 1 : (*pattern <= 2 ? 2 : 4);
     proof.whole_result = *cols % stride == 0 && ConstantValue(dst->shape_[0]) == *rows &&
                          ConstantValue(dst->shape_[1]) == *cols / stride && !SameAllocation(source, result) &&
                          IsFullVectorBlockView(result);
@@ -1457,18 +2381,20 @@ class AccessCollector : public IRVisitor {
       const bool write = operands == &writes;
       for (const auto& operand : *operands) {
         auto endpoint = MakeEndpoint(write ? AccessKind::Write : AccessKind::Read, route);
+        const auto role = proof.ForOperand(operand, write);
+        const auto fact =
+            MakeOccurrence(operand, endpoint, call, result, "unclassified_access", PipeType::V, {}, role);
+        endpoint.SetSite(fact.site);
         endpoint.record =
             RecordOperand(operand, endpoint, call, result, call->span_, call->op_->name_.c_str(),
-                          "unclassified_access", route, PipeType::V, "not_evaluated", &proof);
+                          "unclassified_access", route, PipeType::V, fact);
         if (!eligible) continue;
-        const bool descriptor = !write && operand.index != proof.payload_index;
-        const bool whole = write ? proof.whole_result : proof.payload_coverage == PayloadCoverage::Whole;
-        if (!descriptor && !whole) {
+        if (!role.descriptor() && !role.whole()) {
           unresolved.insert(operand.interval);
           continue;
         }
         auto& update = updates[operand.interval];
-        if (descriptor) continue;
+        if (role.descriptor()) continue;
         endpoint.memory_space = MemorySpace::Vec;
         endpoint.byte_size = plan_.intervals[operand.interval].size;
         endpoint.range_known = endpoint.full_allocation = endpoint.exact_operand_role_access = true;
@@ -1528,19 +2454,21 @@ class AccessCollector : public IRVisitor {
     return proved;
   }
 
-  const char* DescribeExplicitStore(const CallPtr& call, const Operand& operand,
-                                    std::optional<PipeType> pipe) {
+  ExplicitStoreAccess DescribeExplicitStore(const CallPtr& call, const Operand& operand,
+                                            std::optional<PipeType> pipe) {
     if (!IsOrdinaryStoreControl(call)) {
-      return "fixpipe_control";
+      return {ExplicitStoreStatus::FixpipeControl};
     }
-    if (GetIntKwarg(call->kwargs_, "atomic", 0) != 0) return "atomic_store";
-    if (buffer_ir_selected_ || pipe != PipeType::MTE3) return "unsupported_store_route";
+    if (GetIntKwarg(call->kwargs_, "atomic", 0) != 0) return {ExplicitStoreStatus::AtomicStore};
+    if (buffer_ir_selected_ || pipe != PipeType::MTE3) return {ExplicitStoreStatus::UnsupportedStoreRoute};
 
     const auto source = As<TileType>(operand.value->GetType());
     const auto destination = AsTensorTypeLike(call->args_[2]->GetType());
-    if (!AsVarLike(call->args_[2]) || !IsOrdinaryNdTensor(destination)) return "non_dense_nd_destination";
+    if (!AsVarLike(call->args_[2]) || !IsOrdinaryNdTensor(destination)) {
+      return {ExplicitStoreStatus::NonDenseNdDestination};
+    }
     if (source->dtype_ != destination->dtype_ || !IsByteAddressableUnpacked(source->dtype_)) {
-      return "packed_or_mismatched_dtype";
+      return {ExplicitStoreStatus::PackedOrMismatchedDtype};
     }
     const auto partition = As<MakeTuple>(call->args_[3]);
     const auto offsets = As<MakeTuple>(call->args_[1]);
@@ -1549,25 +2477,27 @@ class AccessCollector : public IRVisitor {
     // tensor. Its row order is the dense flattening of the leading axes.
     if (rank <= 2 || !partition || !offsets || partition->elements_.size() != rank ||
         offsets->elements_.size() != rank || source->shape_.size() != 2) {
-      return "unsupported_partition_signature";
+      return {ExplicitStoreStatus::UnsupportedPartitionSignature};
     }
-    if (!IsFullyValidTile(source)) return "partial_or_dynamic_validity";
+    if (!IsFullyValidTile(source)) return {ExplicitStoreStatus::PartialOrDynamicValidity};
     for (size_t axis = 0; axis < rank; ++axis) {
       const auto size = ConstantValue(partition->elements_[axis]);
-      if (!size || *size <= 0) return "non_static_partition";
+      if (!size || *size <= 0) return {ExplicitStoreStatus::NonStaticPartition};
       const auto parent = ConstantValue(destination->shape_[axis]);
       const auto offset = ConstantValue(offsets->elements_[axis]);
       if ((parent && *size > *parent) || (offset && (*offset < 0 || (parent && *offset > *parent - *size)))) {
-        return "partition_out_of_bounds";
+        return {ExplicitStoreStatus::PartitionOutOfBounds};
       }
     }
-    if (!MatchesFlattenedNdShape(partition->elements_, source->shape_)) return "partition_shape_mismatch";
+    if (!MatchesFlattenedNdShape(partition->elements_, source->shape_)) {
+      return {ExplicitStoreStatus::PartitionShapeMismatch};
+    }
     Views();
     if (!HasDenseVecProvenance(operand.value, plan_.intervals[operand.interval].size)) {
-      return "unproved_dense_vec_provenance";
+      return {ExplicitStoreStatus::UnprovedDenseVecProvenance};
     }
-    if (!HasBlockAlignedRows(operand.value)) return "unaligned_dma_rows";
-    return "proved_whole_contiguous_nd_store";
+    if (!HasBlockAlignedRows(operand.value)) return {ExplicitStoreStatus::UnalignedDmaRows};
+    return {ExplicitStoreStatus::ProvedWholeContiguousNdStore, plan_.intervals[operand.interval].size};
   }
 
   static bool IsProvablyWholeAssemble(const CallPtr& call, const std::vector<VarPtr>& results) {
@@ -1663,57 +2593,108 @@ class AccessCollector : public IRVisitor {
     return endpoint;
   }
 
+  bool IncludesRecordedAccess(size_t interval) const {
+    return recorder_ && (recorder_->pair || plan_.intervals[interval].memory_space == MemorySpace::Vec) &&
+           recorder_->Includes(interval, loop_stack_);
+  }
+
+  Occurrence MakeOccurrence(const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call,
+                            const VarPtr& result, const char* reason, std::optional<PipeType> pipe,
+                            ExplicitStoreAccess store = {},
+                            std::optional<VectorOperandFact> vector_role = std::nullopt) {
+    const auto position = std::string_view(operand.position) == "argument" ? OperandPosition::Argument
+                          : std::string_view(operand.position) == "result" ? OperandPosition::Result
+                                                                           : OperandPosition::Dependency;
+    Occurrence fact{{endpoint.node, endpoint.global_order, position, operand.index, endpoint.access_kind},
+                    operand.interval,
+                    store,
+                    vector_role,
+                    std::nullopt,
+                    std::nullopt,
+                    false,
+                    false,
+                    false,
+                    false};
+    if (!IncludesRecordedAccess(operand.interval) &&
+        (!use_directional_policy_ || plan_.intervals[operand.interval].memory_space != MemorySpace::Vec)) {
+      return fact;
+    }
+    fact.metadata = std::string_view(reason) == "metadata_only";
+    fact.supported = std::string_view(reason) == "classified";
+    const bool write = fact.site.phase == AccessKind::Write;
+    fact.exact = operand.index == 0 && !write && fact.store.proved();
+    // Whole-root evidence and directional windows have different contracts:
+    // a pitched physical footprint must not become one contiguous span.
+    if (!fact.exact && fact.supported &&
+        (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
+      Views();
+      fact.exact = HasExactVectorFootprint(call, operand.value, fact.site.phase, pipe, operand.interval,
+                                           /*allow_bf16=*/true);
+    }
+    if (!fact.exact && fact.supported) {
+      fact.exact = HasExactScalarElementwiseFootprint(call, operand, result, fact.site.phase, pipe);
+    }
+    if (fact.exact || (fact.vector_role && fact.vector_role->whole())) {
+      fact.whole_bytes = ByteSpan{0, plan_.intervals[operand.interval].size};
+    }
+    const auto& interval = plan_.intervals[operand.interval];
+    const auto accesses = directional_accesses_.find(operand.interval);
+    const bool within_limit =
+        accesses == directional_accesses_.end() || accesses->second.size() <= kDirectionalAccessLimit;
+    if (!fact.whole_bytes && !exceeds_directional_control_depth_ && within_limit && !fact.metadata &&
+        !(fact.vector_role && fact.vector_role->descriptor()) && interval.memory_space == MemorySpace::Vec) {
+      const auto tile = As<TileType>(operand.value->GetType());
+      const auto reference = GetDefinedMemRef(tile);
+      if (reference->slot_count_ == 1 && !reference->slot_index_ && !buffer_ir_selected_ &&
+          IsExactOrdinaryDma(call, tile, fact.site.phase, pipe)) {
+        fact.contiguous_dma = true;
+        fact.directional_bytes = ContiguousSlice(operand.value, operand.interval);
+      }
+    }
+    return fact;
+  }
+
   size_t RecordOperand(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
                        const VarPtr& result, const Span& span, const char* op, const char* reason,
                        std::optional<AccessRoute> route, std::optional<PipeType> pipe,
-                       const char* store_proof = "not_evaluated",
-                       const VectorOperandProof* vector_proof = nullptr) {
-    const bool record_access = recorder_ && recorder_->Includes(operand.interval);
+                       const Occurrence& fact) {
+    endpoint.SetSite(fact.site);
+    const bool record_access = IncludesRecordedAccess(fact.interval);
     if (!record_access &&
-        (!use_directional_policy_ || plan_.intervals[operand.interval].memory_space != MemorySpace::Vec)) {
+        (!use_directional_policy_ || plan_.intervals[fact.interval].memory_space != MemorySpace::Vec)) {
       return kNoAccessRecord;
     }
-    const bool metadata = std::string_view(reason) == "metadata_only";
-    const bool supported = std::string_view(reason) == "classified";
-    const bool write = endpoint.access_kind == AccessKind::Write;
-    const bool proved_store =
-        operand.index == 0 && !write && std::string_view(store_proof) == "proved_whole_contiguous_nd_store";
-    // Legacy support classifies whole-root accesses. Exact contiguous bytes
-    // require the stronger dense-view proof and a known transfer contract.
-    bool exact = proved_store;
-    if (!exact && supported &&
-        (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
-      Views();
-      exact = HasExactVectorFootprint(call, operand.value, endpoint.access_kind, pipe, operand.interval,
-                                      /*allow_bf16=*/true);
-    }
-    if (!exact && supported) {
-      exact = HasExactScalarElementwiseFootprint(call, operand, result, endpoint.access_kind, pipe);
-    }
-    const bool descriptor = vector_proof && !write && operand.index != vector_proof->payload_index;
-    const bool full_vector_role =
-        vector_proof &&
-        (write ? vector_proof->whole_result : vector_proof->payload_coverage == PayloadCoverage::Whole);
+    const bool metadata = fact.metadata;
+    const bool supported = fact.supported;
+    const bool write = fact.site.phase == AccessKind::Write;
+    const bool proved_store = fact.site.operand == 0 && !write && fact.store.proved();
+    const bool exact = fact.exact;
+    const auto& vector_fact = fact.vector_role;
+    const bool descriptor = vector_fact && vector_fact->descriptor();
+    const bool full_vector_role = vector_fact && vector_fact->whole();
+    const auto allocation_bytes = plan_.intervals[fact.interval].size;
+    const auto& store_access = fact.store;
     if (!record_access) {
-      RecordDirectional(operand, std::move(endpoint), call, pipe, exact || full_vector_role,
-                        metadata || descriptor);
+      RecordDirectional(operand, std::move(endpoint), call, pipe, fact, metadata || descriptor);
       return kNoAccessRecord;
     }
 
     const auto tile = As<TileType>(operand.value->GetType());
     const auto range = GetAccessRange(operand.value, operand.interval);
-    const auto allocation_bytes = plan_.intervals[operand.interval].size;
     endpoint.memory_space = plan_.intervals[operand.interval].memory_space;
     endpoint.byte_offset = range.offset;
     endpoint.byte_size = range.size;
     endpoint.range_known = range.known;
     endpoint.full_allocation = range.full_allocation;
-    const auto record_index = recorder_->explanation.accesses.size();
+    const auto record_index = recorder_->accesses.size();
     endpoint.record = record_index;
     ReuseOperandAccess record(operand.interval, endpoint.node, span);
     record.op = op;
     record.position = operand.position;
-    record.index = operand.index;
+    const Site site = endpoint.GetSite();
+    record.index = site.operand;
+    record.expression = site.expression;
+    record.phase = write ? "write" : "read";
     record.view = operand.value->name_hint_;
     record.base = GetDefinedMemRef(tile)->base_->name_hint_;
     record.effect = metadata ? "metadata" : supported ? (write ? "write" : "read") : "unknown";
@@ -1731,7 +2712,7 @@ class AccessCollector : public IRVisitor {
       if (const auto partition = As<MakeTuple>(call->args_[3])) {
         record.partition_shape = ShapeEvidence(partition->elements_);
       }
-      record.store_proof = store_proof;
+      record.store_proof = ExplicitStoreStatusName(store_access.status);
       if (proved_store) {
         proved_stores_.at(operand.interval).back().record = record_index;
         record.effect = "read";
@@ -1741,12 +2722,57 @@ class AccessCollector : public IRVisitor {
     record.footprint = metadata ? "none" : exact ? "exact" : supported ? "upper_bound" : "unknown";
     if (exact || supported) {
       record.byte_offset = 0;
-      record.byte_size = allocation_bytes;
+      record.byte_size = proved_store ? store_access.byte_size : allocation_bytes;
     }
     record.first_write_coverage = !write || metadata ? "not_applicable" : exact ? "proved" : "unknown";
-    if (vector_proof) {
-      const bool bounded = !write && vector_proof->payload_coverage == PayloadCoverage::Bounded;
-      record.operand_role = descriptor ? "shape_descriptor" : write ? "result" : "payload";
+    if (!write && operand.index == 0 && IsOp(call, "pld.tile.remote_store")) {
+      record.local_source_completion = "unknown_remote_release";
+    }
+    const auto accumulator_mode = GetAccumulatorMode(call, operand.position, operand.index, write);
+    if (accumulator_mode) {
+      record.accumulator_mode = AccumulatorModeName(*accumulator_mode);
+    }
+    if (!metadata && !descriptor) {
+      record.physical_footprint = DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
+      if (const auto special = DescribeSpecialOperandFootprint(call, operand, result, pipe)) {
+        record.physical_footprint = special;
+      }
+      if (supported && HasDenseAbsFootprint(call, operand, result, endpoint.access_kind, pipe)) {
+        const auto shape = GetStaticRectangle(tile->shape_);
+        const auto pitch = Views().Get(operand.value).row_bytes;
+        if (shape && pitch) {
+          const ReuseByteRows bytes{0, static_cast<uint64_t>((*shape)[0]), static_cast<uint64_t>(*pitch),
+                                    static_cast<uint64_t>(*pitch)};
+          record.physical_footprint = ReusePhysicalFootprint{bytes, bytes, bytes, "proved_dense_abs"};
+        }
+      }
+      if (write && accumulator_mode && pipe == PipeType::M) {
+        if (const auto bytes = MadWriteBytes(operand, call, result)) {
+          record.physical_footprint =
+              ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_boxed_mad_write"};
+          if (*accumulator_mode == AccumulatorMode::Initialize && bytes->width == allocation_bytes) {
+            record.first_write_coverage = "proved";
+          }
+        }
+      }
+      if (recorder_->loop && pipe && IsOp(call, "tile.write") &&
+          std::string_view(operand.position) == "argument") {
+        const auto lane = ScalarLane(call, operand);
+        const auto reference = GetDefinedMemRef(tile);
+        if (lane && reference->slot_count_ == 1 && !reference->slot_index_) {
+          // TSETVAL writes one lane. The incoming SSA value supplies all
+          // other lanes of the result without a physical read at this op.
+          const auto bytes =
+              write ? ReuseByteRows{lane->begin, 1, 0, lane->end - lane->begin} : ReuseByteRows{};
+          record.physical_footprint = ReusePhysicalFootprint{bytes, bytes, bytes, "proved_scalar_lane"};
+        }
+      }
+    }
+    if (vector_fact) {
+      const bool bounded = vector_fact->coverage == PayloadCoverage::Bounded;
+      record.operand_role = descriptor                                       ? "shape_descriptor"
+                            : vector_fact->role == VectorOperandRole::Result ? "result"
+                                                                             : "payload";
       record.effect = descriptor ? "metadata" : write ? "write" : "read";
       if (descriptor) {
         record.issue_pipe = "none";
@@ -1765,10 +2791,27 @@ class AccessCollector : public IRVisitor {
       record.branches.emplace_back(branch.id, branch.alternative);
     }
     record.loops = endpoint.loop_stack;
-    RecordDirectional(operand, endpoint, call, pipe, exact || full_vector_role, metadata || descriptor);
-    recorder_->operations.push_back({call, result, std::move(endpoint)});
-    recorder_->explanation.accesses.push_back(std::move(record));
+    auto directional_fact = fact;
+    // Pair explanations may use the compact-gather footprint in the existing
+    // first/terminal query. Production recognition retains its frozen facts.
+    if (recorder_->pair && write && record.physical_footprint &&
+        record.physical_footprint->reason == "proved_alternating_gather_result") {
+      directional_fact.whole_bytes = ByteSpan{0, allocation_bytes};
+    }
+    RecordDirectional(operand, endpoint, call, pipe, directional_fact, metadata || descriptor);
+    recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode,
+                                     accumulator_mode.value_or(AccumulatorMode::Unknown), metadata,
+                                     supported});
+    recorder_->accesses.push_back(std::move(record));
     return record_index;
+  }
+
+  size_t RecordOperand(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
+                       const VarPtr& result, const Span& span, const char* op, const char* reason,
+                       std::optional<AccessRoute> route, std::optional<PipeType> pipe,
+                       ExplicitStoreAccess store = {}) {
+    const auto fact = MakeOccurrence(operand, endpoint, call, result, reason, pipe, store);
+    return RecordOperand(operand, std::move(endpoint), call, result, span, op, reason, route, pipe, fact);
   }
 
   void RecordValue(const ExprPtr& value, const VarPtr& result) {
@@ -1783,6 +2826,11 @@ class AccessCollector : public IRVisitor {
   /// and TaskId dependencies are real uses, so every allocation it touches is
   /// left unsupported rather than silently unconstrained.
   void RecordSubmit(const SubmitPtr& submit) {
+    // An opaque launch may mutate an indirect local pointer that does not map
+    // to an operand interval. Do not certify stability across the launch.
+    if (track_issue_dependencies_ && diagnostic_writes_.size() <= kDiagnosticWriteLimit) {
+      diagnostic_writes_.emplace_back(node_stack_.back(), kNoAccessRecord);
+    }
     std::unordered_set<size_t> touched;
     const auto note = [&](const std::vector<ExprPtr>& operands, const char* position) {
       for (size_t index = 0; index < operands.size(); ++index) {
@@ -1799,24 +2847,22 @@ class AccessCollector : public IRVisitor {
     };
     note(submit->args_, "argument");
     note(submit->deps_, "dependency");
-    for (size_t interval : touched) ++summaries_[interval].unsupported_accesses;
+    for (size_t interval : touched) {
+      if (track_issue_dependencies_ && diagnostic_writes_.size() <= kDiagnosticWriteLimit) {
+        diagnostic_writes_.emplace_back(node_stack_.back(), interval);
+      }
+      ++summaries_[interval].unsupported_accesses;
+    }
   }
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
-    if (TracksDirection() && !buffer_ir_selected_ && IsOp(call, "system.bar_all") && call->args_.empty() &&
-        call->kwargs_.empty()) {
+    if (TracksDirection() && !buffer_ir_selected_ && IsAllPipeBarrier(call)) {
       // Keep one overflow sentinel so diagnostics can distinguish too many fences.
       if (!exceeds_directional_control_depth_ && all_pipe_fences_.size() <= kDirectionalAccessLimit) {
         all_pipe_fences_.push_back(MakeEndpoint(AccessKind::Read, std::nullopt));
       }
-    } else if (use_directional_policy_ &&
-               (core_affinity::IsPipeBarrier(call) || core_affinity::IsBufferToken(call) ||
-                IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
-                IsOp(call, "system.fence") || IsOp(call, "system.sync_src") ||
-                IsOp(call, "system.sync_dst") || IsOp(call, "system.syncall") ||
-                IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
-                IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block"))) {
+    } else if (TracksDirection() && IsManualSync(call)) {
       unmodelled_sync_ = true;
     }
 
@@ -1840,24 +2886,78 @@ class AccessCollector : public IRVisitor {
         write_arguments.push_back(var);
       }
     }
+    // Resolve each tuple projection once. Repeated aliases retain the first
+    // projection, matching the previous diagnostic lookup without a scan per result.
+    std::unordered_map<const Var*, size_t> result_indices;
+    if (result && As<TupleType>(result->GetType())) {
+      const auto found = tuple_results_.find(result.get());
+      if (found != tuple_results_.end()) {
+        for (const auto& [index, value] : found->second) {
+          result_indices.emplace(value.get(), static_cast<size_t>(index));
+        }
+      }
+    }
     for (const VarPtr& output : results) {
       if (ResultWriteIsRepresentedByArgument(output, write_arguments)) continue;
       if (const auto interval = FindInterval(output)) {
-        writes.push_back({*interval, output, "result", recorder_ ? GetResultIndex(output, result) : 0});
+        const size_t result_index = output == result ? 0 : result_indices.at(output.get());
+        writes.push_back({*interval, output, "result", result_index});
       }
+    }
+    if (track_index_dependencies_ && IsOp(call, "tile.read") && result && call->args_.size() == 2 &&
+        !reads.empty() && reads.front().index == 0 && index_read_sites_.size() <= kIndexReadSiteLimit) {
+      auto endpoint = MakeEndpoint(AccessKind::Read, std::nullopt);
+      endpoint.operand_position = OperandPosition::Argument;
+      endpoint.operand_index = 0;
+      index_read_sites_.push_back({reads.front().interval, call, result, std::move(endpoint)});
+    }
+    if (track_issue_dependencies_ &&
+        std::any_of(call->args_.begin(), call->args_.end(),
+                    [](const ExprPtr& argument) { return argument && As<PtrType>(argument->GetType()); }) &&
+        diagnostic_writes_.size() <= kDiagnosticWriteLimit) {
+      // Pointer-based effects cannot be matched to a root by operand identity.
+      diagnostic_writes_.emplace_back(node_stack_.back(), kNoAccessRecord);
     }
     if (reads.empty() && writes.empty()) return;
 
     const ExecutionMemoryAccessEvidence evidence = ResolveAccessEvidence(call, results);
+    if (track_issue_dependencies_ && evidence != ExecutionMemoryAccessEvidence::NoAccess) {
+      // The pair-filtered recorder omits Left/Right operands. Keep a bounded
+      // function-wide write index for the diagnostic issue-dependency query.
+      // Unknown operations may write any allocation they touch.
+      const auto note = [&](const std::vector<Operand>& operands) {
+        for (const auto& operand : operands) {
+          if (diagnostic_writes_.size() <= kDiagnosticWriteLimit) {
+            diagnostic_writes_.emplace_back(node_stack_.back(), operand.interval);
+          }
+        }
+      };
+      note(writes);
+      // TEXTRACT has a read-only source and a separately written result.
+      // Count the result above even when a hand-written IR aliases it to the
+      // source; if its storage is unresolved, keep the unknown-input fallback.
+      const bool extract_with_known_result =
+          IsOp(call, "tile.extract") && results.size() == 1 && FindInterval(results.front()) &&
+          std::any_of(writes.begin(), writes.end(),
+                      [&](const Operand& operand) { return operand.value == results.front(); });
+      if (evidence == ExecutionMemoryAccessEvidence::Unknown && !extract_with_known_result) note(reads);
+    }
+    std::optional<Occurrence> store_fact;
     const auto record = [&](const char* reason, std::optional<AccessRoute> route = std::nullopt,
                             std::optional<PipeType> pipe = std::nullopt,
-                            const char* store_proof = "not_evaluated") {
+                            ExplicitStoreAccess store_access = {}) {
       if (!TracksDirection()) return;
       for (const auto* operands : {&reads, &writes}) {
         const auto kind = operands == &reads ? AccessKind::Read : AccessKind::Write;
         for (const auto& operand : *operands) {
-          RecordOperand(operand, MakeEndpoint(kind, route), call, result, call->span_,
-                        call->op_->name_.c_str(), reason, route, pipe, store_proof);
+          auto endpoint = MakeEndpoint(kind, route);
+          if (store_fact && kind == AccessKind::Read && operand.index == 0) {
+            RecordOperand(operand, std::move(endpoint), call, result, call->span_, call->op_->name_.c_str(),
+                          reason, route, pipe, *store_fact);
+          } else {
+            RecordOperand(operand, std::move(endpoint), call, result, call->span_, call->op_->name_.c_str(),
+                          reason, route, pipe, store_access);
+          }
         }
       }
     };
@@ -1872,22 +2972,24 @@ class AccessCollector : public IRVisitor {
       if (explicit_store || TracksDirection() || vector_form) {
         const auto route = ClassifyOperationRoute(call, results);
         const auto pipe = backend_->TryInferPipe(call);
-        const char* proof = "not_evaluated";
+        ExplicitStoreAccess proof;
         if (explicit_store) {
           const auto& source = reads.front();
           proof = DescribeExplicitStore(call, source, pipe);
           const auto statement_kind = node_statement_[node_stack_.back()]->GetKind();
-          if (std::string_view(proof) == "proved_whole_contiguous_nd_store" && route &&
-              route->resource == AccessResource::OutboundDma &&
-              (statement_kind == ObjectKind::AssignStmt || statement_kind == ObjectKind::EvalStmt)) {
-            AccessEndpoint endpoint = MakeEndpoint(AccessKind::Read, route);
+          const bool eligible =
+              route && route->resource == AccessResource::OutboundDma &&
+              (statement_kind == ObjectKind::AssignStmt || statement_kind == ObjectKind::EvalStmt);
+          if (proof.proved() && !eligible) proof = {ExplicitStoreStatus::UnsupportedStoreRoute};
+          AccessEndpoint endpoint = MakeEndpoint(AccessKind::Read, route);
+          store_fact = MakeOccurrence(source, endpoint, call, result, "unclassified_access", pipe, proof);
+          if (store_fact->store.proved()) {
+            endpoint.SetSite(store_fact->site);
             endpoint.memory_space = MemorySpace::Vec;
-            endpoint.byte_size = plan_.intervals[source.interval].size;
+            endpoint.byte_size = store_fact->store.byte_size;
             endpoint.range_known = endpoint.full_allocation = endpoint.proved_explicit_store = true;
             proved_store_nodes_.emplace(endpoint.node, route->resource);
-            proved_stores_[source.interval].push_back(std::move(endpoint));
-          } else if (std::string_view(proof) == "proved_whole_contiguous_nd_store") {
-            proof = "unsupported_store_route";
+            proved_stores_[store_fact->interval].push_back(std::move(endpoint));
           }
         }
         const auto vector_proof = vector_form ? ProveVectorOperandRoles(call, result, pipe) : std::nullopt;
@@ -1936,11 +3038,14 @@ class AccessCollector : public IRVisitor {
 
     for (const auto* operands : {&reads, &writes}) {
       const auto kind = operands == &reads ? AccessKind::Read : AccessKind::Write;
-      AccessEndpoint endpoint = MakeEndpoint(kind, route);
+      const AccessEndpoint endpoint = MakeEndpoint(kind, route);
       for (const auto& operand : *operands) {
-        endpoint.record = RecordOperand(operand, endpoint, call, result, call->span_,
-                                        call->op_->name_.c_str(), "classified", route, pipe);
-        RecordAccess(operand.interval, endpoint, operand.value);
+        auto access = endpoint;
+        const auto fact = MakeOccurrence(operand, access, call, result, "classified", pipe);
+        access.SetSite(fact.site);
+        access.record = RecordOperand(operand, access, call, result, call->span_, call->op_->name_.c_str(),
+                                      "classified", route, pipe, fact);
+        RecordAccess(operand.interval, std::move(access), operand.value);
       }
     }
   }
@@ -1949,7 +3054,9 @@ class AccessCollector : public IRVisitor {
   std::unordered_map<const Var*, size_t> interval_by_base_;
   TupleResultElements tuple_results_;
   const backend::Backend* backend_;
-  PairRecorder* recorder_;
+  AccessRecorder* recorder_;
+  bool track_issue_dependencies_ = false;
+  bool track_index_dependencies_ = false;
   bool buffer_ir_selected_;
   bool use_directional_policy_;
   StmtPtr body_;
@@ -1967,6 +3074,14 @@ class AccessCollector : public IRVisitor {
   std::vector<AccessEndpoint> all_pipe_fences_;
   std::vector<const Var*> boolean_parameters_;
   std::unordered_set<const Var*> scalar_parameters_;
+  std::unordered_set<const Var*> parameters_;
+  std::unordered_map<const Var*, std::pair<std::vector<BranchChoice>, std::vector<size_t>>>
+      definition_scopes_;
+  static constexpr size_t kDiagnosticWriteLimit = 256;
+  static constexpr size_t kIndexReadSiteLimit = 64;
+  std::vector<IndexReadSite> index_read_sites_;
+  std::unordered_map<const Var*, size_t> definition_orders_;
+  std::vector<std::pair<size_t, size_t>> diagnostic_writes_;
   std::unordered_set<size_t> parameter_intervals_;
   std::unordered_map<const Var*, size_t> definition_nodes_;
   bool has_early_exit_ = false;
@@ -2115,24 +3230,108 @@ AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const O
   return frontier;
 }
 
+// This bounded whole-root transfer walks guarded occurrences in statement
+// order in the frozen explicit-store projection. A site keeps its branch tags:
+// an access in an optional arm cannot retire an earlier site on the bypass,
+// and an initial access can be suppressed only by a predecessor covering its
+// path. Opposite arms therefore remain separate at the implicit join. The
+// resource index supplies the historical completion relation; this is not a
+// general region summary or a new completion proof. Loop joins are deferred.
+constexpr size_t kProjectedSummaryAccessLimit = 32;
+constexpr size_t kProjectedSummaryDepthLimit = 16;
+
+auto ProjectedEndpointKey(const AccessEndpoint& access) {
+  return std::tie(access.route.resource, access.memory_space, access.branch_path, access.loop_stack,
+                  access.range_known, access.byte_offset, access.byte_size);
+}
+
+const char* ProjectedSummaryFallback(const AllocationAccessSummary& summary) {
+  if (summary.unsupported_accesses || summary.accesses.empty()) return "incomplete";
+  if (summary.accesses.size() > kProjectedSummaryAccessLimit) return "access_limit";
+  for (const auto& access : summary.accesses) {
+    if (!access.loop_stack.empty()) return "loop";
+    if (access.branch_path.size() > kProjectedSummaryDepthLimit) return "control_depth";
+  }
+  return nullptr;
+}
+
+AllocationFrontier BuildBoundedGuardedTransfer(const AllocationAccessSummary& summary,
+                                               const OrderIndex& order) {
+  AllocationFrontier frontier;
+  if (summary.unsupported_accesses || summary.accesses.empty()) return frontier;
+  frontier.complete = true;
+  std::vector<size_t> sequence;
+  sequence.reserve(summary.accesses.size());
+  for (size_t i = 0; i < summary.accesses.size(); ++i) sequence.push_back(i);
+  std::stable_sort(sequence.begin(), sequence.end(), [&](size_t lhs, size_t rhs) {
+    return summary.accesses[lhs].node < summary.accesses[rhs].node;
+  });
+  const auto compose = [&](const auto& self, size_t begin, size_t end) -> reuse_access::GuardedTransferState {
+    if (end - begin == 1) return {{sequence[begin]}, {sequence[begin]}};
+    const size_t middle = begin + (end - begin) / 2;
+    auto left = self(self, begin, middle);
+    auto right = self(self, middle, end);
+    return reuse_access::ComposeGuarded(std::move(left), right, summary.accesses, order, ProjectedEndpointKey,
+                                        CompletionOrdered, CoversControlPath);
+  };
+  auto state = compose(compose, 0, sequence.size());
+  std::sort(state.first.begin(), state.first.end());
+  std::sort(state.terminal.begin(), state.terminal.end(), [&](size_t lhs, size_t rhs) {
+    return ProjectedEndpointKey(summary.accesses[lhs]) < ProjectedEndpointKey(summary.accesses[rhs]);
+  });
+  for (size_t index : state.first) {
+    frontier.initial_write.push_back(summary.accesses[index]);
+    frontier.conservative_initial_anchor |= summary.accesses[index].access_kind != AccessKind::Write;
+  }
+  for (size_t index : state.terminal) frontier.terminal.push_back(summary.accesses[index]);
+  frontier.terminal_resources = DistinctResources(frontier.terminal);
+  frontier.initial_resources = DistinctResources(frontier.initial_write);
+  return frontier;
+}
+
+// Both projections resolve an existing unsupported-statement count with
+// independently proved occurrences. Never allow either projection to repair
+// evidence from the other interpretation.
+class ProjectedInput {
+ public:
+  ProjectedInput(const AllocationAccessSummary& original, size_t resolved,
+                 const std::vector<AccessEndpoint>* additions)
+      : original_(original), valid_(original.unsupported_accesses == resolved) {
+    INTERNAL_CHECK(original.unsupported_accesses >= resolved);
+    if (valid_ && (resolved != 0 || (additions && !additions->empty()))) {
+      merged_ = original;
+      merged_->unsupported_accesses = 0;
+      if (additions) merged_->accesses.insert(merged_->accesses.end(), additions->begin(), additions->end());
+    }
+  }
+  [[nodiscard]] bool valid() const { return valid_; }
+  [[nodiscard]] const AllocationAccessSummary& summary() const { return merged_ ? *merged_ : original_; }
+
+ private:
+  const AllocationAccessSummary& original_;
+  bool valid_;
+  std::optional<AllocationAccessSummary> merged_;
+};
+
 AllocationFrontier BuildExtendedFrontier(const AccessCollector& collector, const OrderIndex& order,
-                                         const AllocationPlan& plan, size_t interval) {
+                                         const AllocationPlan& plan, size_t interval, bool reference = false,
+                                         std::string* implementation = nullptr) {
+  if (implementation) *implementation = "ineligible_pool";
   if (plan.intervals[interval].memory_space != MemorySpace::Vec) return {};
   const auto& original = collector.Summaries()[interval];
   const auto stores = collector.ProvedStores().find(interval);
   const size_t additions = stores == collector.ProvedStores().end() ? 0 : stores->second.size();
-  INTERNAL_CHECK(original.unsupported_accesses >= additions);
-  if (original.unsupported_accesses != additions) return {};
-
-  AllocationFrontier frontier;
-  if (additions == 0) {
-    frontier = BuildFrontier(original, order, /*require_path_coverage=*/true);
-  } else {
-    auto summary = original;
-    summary.unsupported_accesses = 0;
-    summary.accesses.insert(summary.accesses.end(), stores->second.begin(), stores->second.end());
-    frontier = BuildFrontier(summary, order, /*require_path_coverage=*/true);
+  const ProjectedInput input(original, additions, additions ? &stores->second : nullptr);
+  if (!input.valid()) {
+    if (implementation) *implementation = "incomplete";
+    return {};
   }
+  const auto& summary = input.summary();
+  const char* fallback = ProjectedSummaryFallback(summary);
+  if (implementation) *implementation = fallback ? fallback : "composed";
+  AllocationFrontier frontier = reference || fallback
+                                    ? BuildFrontier(summary, order, /*require_path_coverage=*/true)
+                                    : BuildBoundedGuardedTransfer(summary, order);
   for (auto& access : frontier.initial_write) {
     access.proved_whole_load = collector.IsProvedWholeLoad(access, plan.intervals[interval].size);
   }
@@ -2158,20 +3357,10 @@ AllocationFrontier BuildOperandRoleFrontier(const AccessCollector& collector, co
   const auto found = collector.OperandRoleUpdates().find(interval);
   const bool updated = found != collector.OperandRoleUpdates().end();
   const size_t resolved = updated ? found->second.resolved_statements : 0;
-  INTERNAL_CHECK(original.unsupported_accesses >= resolved);
-  if (original.unsupported_accesses != resolved) return {};
-
-  AllocationFrontier frontier;
-  if (updated) {
-    auto summary = original;
-    summary.unsupported_accesses = 0;
-    const auto& accesses = found->second.accesses;
-    summary.accesses.insert(summary.accesses.end(), accesses.begin(), accesses.end());
-    frontier = BuildFrontier(summary, order, /*require_path_coverage=*/true);
-    frontier.used_operand_role_proof = true;
-  } else {
-    frontier = BuildFrontier(original, order, /*require_path_coverage=*/true);
-  }
+  const ProjectedInput input(original, resolved, updated ? &found->second.accesses : nullptr);
+  if (!input.valid()) return {};
+  AllocationFrontier frontier = BuildFrontier(input.summary(), order, /*require_path_coverage=*/true);
+  frontier.used_operand_role_proof = updated;
   // Check endpoint precision after computing the frontiers. A classified
   // access with unproved coverage still constrains which accesses are last
   // or first and may prevent an earlier exact witness from qualifying.
@@ -2188,6 +3377,32 @@ AllocationFrontier BuildOperandRoleFrontier(const AccessCollector& collector, co
   frontier.initial_resources = filter_exact(frontier.initial_write);
   frontier.conservative_initial_anchor |= frontier.initial_write.size() != initial_count;
   return frontier;
+}
+
+// Testing-only differential includes the selected representative, not just
+// the eventual pair edges. These fields are consumed by promotion and by the
+// explanation interface; equal resources alone are insufficient.
+bool SameProjectedEndpoint(const AccessEndpoint& lhs, const AccessEndpoint& rhs) {
+  return std::tie(lhs.node, lhs.statement, lhs.global_order, lhs.operand_position, lhs.operand_index,
+                  lhs.access_kind, lhs.route.source, lhs.route.destination, lhs.route.resource,
+                  lhs.memory_space, lhs.branch_path, lhs.loop_stack, lhs.byte_offset, lhs.byte_size,
+                  lhs.range_known, lhs.full_allocation, lhs.record, lhs.proved_explicit_store,
+                  lhs.proved_whole_load, lhs.exact_operand_role_access) ==
+         std::tie(rhs.node, rhs.statement, rhs.global_order, rhs.operand_position, rhs.operand_index,
+                  rhs.access_kind, rhs.route.source, rhs.route.destination, rhs.route.resource,
+                  rhs.memory_space, rhs.branch_path, rhs.loop_stack, rhs.byte_offset, rhs.byte_size,
+                  rhs.range_known, rhs.full_allocation, rhs.record, rhs.proved_explicit_store,
+                  rhs.proved_whole_load, rhs.exact_operand_role_access);
+}
+
+bool SameProjectedFrontier(const AllocationFrontier& lhs, const AllocationFrontier& rhs) {
+  const auto same = [](const std::vector<AccessEndpoint>& a, const std::vector<AccessEndpoint>& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), SameProjectedEndpoint);
+  };
+  return lhs.complete == rhs.complete && lhs.conservative_initial_anchor == rhs.conservative_initial_anchor &&
+         lhs.used_operand_role_proof == rhs.used_operand_role_proof &&
+         lhs.terminal_resources == rhs.terminal_resources && lhs.initial_resources == rhs.initial_resources &&
+         same(lhs.terminal, rhs.terminal) && same(lhs.initial_write, rhs.initial_write);
 }
 
 struct FrontierModels {
@@ -2591,6 +3806,11 @@ struct ExecutionChoice {
   std::vector<std::pair<const Var*, bool>> booleans;
   const Var* induction = nullptr;
   std::optional<int64_t> index;
+  // Only the diagnostic MAD analysis supplies a second induction variable
+  // and enables arithmetic; production handoff evaluation stays unchanged.
+  const Var* second_induction = nullptr;
+  std::optional<int64_t> second_index;
+  bool diagnostic_arithmetic = false;
 };
 
 constexpr size_t kGuardExpressionLimit = 24;
@@ -2605,6 +3825,7 @@ std::optional<int64_t> EvaluateGuard(const ExprPtr& expression, const ExecutionC
   if (const auto constant = As<ConstBool>(expression)) return constant->value_;
   if (const auto var = AsVarLike(expression)) {
     if (var.get() == choice.induction) return choice.index;
+    if (var.get() == choice.second_induction) return choice.second_index;
     for (const auto& [parameter, value] : choice.booleans) {
       if (var.get() == parameter) return value;
     }
@@ -2621,6 +3842,22 @@ std::optional<int64_t> EvaluateGuard(const ExprPtr& expression, const ExecutionC
   const auto rhs = EvaluateGuard(binary->right_, choice, collector, budget);
   if (!lhs || !rhs) return std::nullopt;
   switch (expression->GetKind()) {
+    case ObjectKind::Add: {
+      if (!choice.diagnostic_arithmetic) return std::nullopt;
+      const auto type = As<ScalarType>(expression->GetType());
+      const auto left_type = As<ScalarType>(binary->left_->GetType());
+      const auto right_type = As<ScalarType>(binary->right_->GetType());
+      if (!type || !left_type || !right_type ||
+          (type->dtype_ != DataType::INDEX && type->dtype_ != DataType::INT64) ||
+          left_type->dtype_ != type->dtype_ || right_type->dtype_ != type->dtype_) {
+        return std::nullopt;
+      }
+      int64_t result;
+      if (__builtin_add_overflow(*lhs, *rhs, &result)) {
+        return std::nullopt;
+      }
+      return result;
+    }
     case ObjectKind::Eq:
       return *lhs == *rhs;
     case ObjectKind::Ne:
@@ -2840,6 +4077,34 @@ struct HandoffScenario {
   ExecutionChoice after;
 };
 
+using IterationPair = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
+
+// Enumerate only bounded, constant loop values. The null pair preserves the
+// handoff analysis fallback for an unenumerated loop or no enclosing loop.
+std::vector<IterationPair> EnumerateIterations(const CountedLoop* loop, bool carried) {
+  std::vector<IterationPair> iterations;
+  if (loop && loop->trip_count && *loop->trip_count <= kLoopIterationLimit) {
+    const auto step = ConstantValue(loop->statement->step_);
+    const auto start = ConstantValue(loop->statement->start_);
+    if (!step || !start) return {};
+    int64_t current = *start;
+    for (uint64_t iteration = 0; iteration < *loop->trip_count; ++iteration) {
+      if (!carried) iterations.emplace_back(current, current);
+      if (iteration + 1 == *loop->trip_count) break;
+      // A successor still below the signed loop stop is representable.
+      const int64_t following = current + *step;
+      if (carried) iterations.emplace_back(current, following);
+      current = following;
+    }
+  } else {
+    // Without enumerated IV values, an independent or unconditional guard
+    // can still witness a handoff if the loop executes. An IV-dependent guard
+    // remains unknown. The reverse case above requires two actual trips.
+    iterations.emplace_back(std::nullopt, std::nullopt);
+  }
+  return iterations;
+}
+
 std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, const DirectionalAccess& next,
                                               bool carried, const AccessCollector& collector,
                                               const CountedLoop** crossed, const char** reason,
@@ -2876,26 +4141,7 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
       return {};
     }
   }
-  std::vector<std::pair<std::optional<int64_t>, std::optional<int64_t>>> iterations;
-  if (loop && count && *count <= kLoopIterationLimit) {
-    const auto step = ConstantValue(loop->statement->step_);
-    const auto start = ConstantValue(loop->statement->start_);
-    if (!step || !start) return {};
-    int64_t current = *start;
-    for (uint64_t iteration = 0; iteration < *count; ++iteration) {
-      if (!carried) iterations.emplace_back(current, current);
-      if (iteration + 1 == *count) break;
-      // A successor still below the signed loop stop is representable.
-      const int64_t following = current + *step;
-      if (carried) iterations.emplace_back(current, following);
-      current = following;
-    }
-  } else {
-    // Without enumerated IV values, an independent or unconditional guard
-    // can still witness a handoff if the loop executes. An IV-dependent guard
-    // remains unknown. The reverse case above requires two actual trips.
-    iterations.emplace_back(std::nullopt, std::nullopt);
-  }
+  const auto iterations = EnumerateIterations(loop, carried);
 
   const auto& parameters = collector.BooleanParameters();
   if (parameters.size() > kBooleanParameterLimit) {
@@ -2934,6 +4180,126 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
                                          : "proved_same_iteration";
   }
   return scenarios;
+}
+
+using AccumulatorGenerations = std::pair<AccumulatorMode, AccumulatorMode>;
+
+// A skipped or unresolved operation cannot prove its generation's mode.
+// Both joins use bounded choices; disagreement across Boolean assignments is
+// unknown, while different concrete iterations may prove mixed later modes.
+AccumulatorGenerations ClassifyAccumulatorGenerations(const RecordedOperation& operation,
+                                                      AccumulatorMode mode,
+                                                      const AccessCollector& collector) {
+  constexpr AccumulatorGenerations unknown{AccumulatorMode::Unknown, AccumulatorMode::Unknown};
+  const auto& loop_stack = operation.endpoint.loop_stack;
+  if (loop_stack.empty() || loop_stack.size() > 2 || collector.HasEarlyExit()) {
+    return unknown;
+  }
+  std::vector<const CountedLoop*> loops;
+  uint64_t total = 1;
+  for (const auto id : loop_stack) {
+    const auto& loop = collector.Loops().at(id);
+    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count) {
+      return unknown;
+    }
+    if (*loop.trip_count == 0) {
+      return {AccumulatorMode::None, AccumulatorMode::None};
+    }
+    if (*loop.trip_count > kLoopIterationLimit / total) {
+      return unknown;
+    }
+    total *= *loop.trip_count;
+    loops.push_back(&loop);
+  }
+  const auto& parameters = collector.BooleanParameters();
+  if (parameters.size() > kBooleanParameterLimit) {
+    return unknown;
+  }
+  const auto outer = EnumerateIterations(loops[0], false);
+  const auto inner = loops.size() == 2 ? EnumerateIterations(loops[1], false)
+                                       : std::vector<IterationPair>{{std::nullopt, std::nullopt}};
+  if (loops[0]->trip_count != outer.size() || (loops.size() == 2 && loops[1]->trip_count != inner.size())) {
+    return unknown;
+  }
+  std::vector<ExecutionChoice> choices;
+  for (const auto& outer_iteration : outer) {
+    if (!outer_iteration.second) {
+      return unknown;
+    }
+    for (const auto& inner_iteration : inner) {
+      if (loops.size() == 2 && !inner_iteration.second) {
+        return unknown;
+      }
+      ExecutionChoice choice{{}, loops[0]->statement->loop_var_.get(), outer_iteration.second};
+      if (loops.size() == 2) {
+        choice.second_induction = loops[1]->statement->loop_var_.get();
+        choice.second_index = inner_iteration.second;
+      }
+      choice.diagnostic_arithmetic = true;
+      choices.push_back(std::move(choice));
+    }
+  }
+  std::optional<AccumulatorMode> first;
+  std::optional<AccumulatorMode> later;
+  for (size_t tuple_index = 0; tuple_index < choices.size(); ++tuple_index) {
+    std::optional<AccumulatorMode> iteration_mode;
+    for (size_t assignment = 0; assignment < (size_t{1} << parameters.size()); ++assignment) {
+      auto choice = choices[tuple_index];
+      for (size_t j = 0; j < parameters.size(); ++j) {
+        choice.booleans.emplace_back(parameters[j], (assignment & (size_t{1} << j)) != 0);
+      }
+      auto observed = AccumulatorMode::Unknown;
+      if (Executes(operation.endpoint, choice, collector) == true) {
+        observed = mode;
+        if (observed == AccumulatorMode::Conditional) {
+          size_t budget = kGuardExpressionLimit;
+          const auto init = EvaluateGuard(operation.call->args_[3], choice, collector, budget);
+          observed = !init   ? AccumulatorMode::Unknown
+                     : *init ? AccumulatorMode::Initialize
+                             : AccumulatorMode::Accumulate;
+        }
+      }
+      if (!iteration_mode) {
+        iteration_mode = observed;
+      } else if (*iteration_mode != observed) {
+        iteration_mode = AccumulatorMode::Unknown;
+      }
+    }
+    auto& generation = tuple_index == 0 ? first : later;
+    const auto observed = iteration_mode.value_or(AccumulatorMode::Unknown);
+    if (!generation) {
+      generation = observed;
+    } else if (*generation == AccumulatorMode::Unknown || observed == AccumulatorMode::Unknown) {
+      generation = AccumulatorMode::Unknown;
+    } else if (*generation != observed) {
+      generation = AccumulatorMode::Mixed;
+    }
+  }
+  return {first.value_or(AccumulatorMode::Unknown),
+          later.value_or(total == 1 ? AccumulatorMode::None : AccumulatorMode::Unknown)};
+}
+
+void RecordAccumulatorGenerations(AccessRecorder& recorder, const AccessCollector& collector) {
+  // Pair filtering can omit intervening operands. Key by static call and
+  // expression site rather than relying on diagnostic-record adjacency.
+  using Key = std::tuple<const Call*, size_t, size_t>;
+  std::map<Key, AccumulatorGenerations> cache;
+  for (size_t i = 0; i < recorder.operations.size(); ++i) {
+    auto& access = recorder.accesses[i];
+    auto& operation = recorder.operations[i];
+    if (!operation.accumulator_mode || operation.endpoint.loop_stack.empty()) continue;
+    const Key key{operation.call.get(), operation.endpoint.node, operation.endpoint.global_order};
+    auto found = cache.find(key);
+    if (found == cache.end()) {
+      found =
+          cache
+              .emplace(key, ClassifyAccumulatorGenerations(operation, *operation.accumulator_mode, collector))
+              .first;
+    }
+    operation.first_generation = found->second.first;
+    access.accumulator_first_generation = AccumulatorModeName(operation.first_generation);
+    access.accumulator_later_generations = AccumulatorModeName(found->second.second);
+  }
 }
 
 const char* CheckFirstDefinitions(std::vector<ByteSpan> undefined,
@@ -3126,11 +4492,303 @@ ReuseHandoffWitness DescribeWitness(const PairRecorder& recorder, const OrderInd
     witness.value_dependency = "unknown_value_dependency";
   } else {
     witness.indexed_order = order.HappensBefore(old.node, next.node) ? "ordered_in_index" : "not_in_index";
-    witness.value_dependency =
-        DescribeStoreReload(recorder.operations[old.record], recorder.operations[next.record]);
+    witness.value_dependency = DescribeStoreReload(recorder.inventory.operations[old.record],
+                                                   recorder.inventory.operations[next.record]);
   }
   witness.completion =
       !loop_carried && !CoversControlPath(next, old) ? "unknown_bypass_path" : "unknown_async_release";
+  return witness;
+}
+
+enum class CompletionState { Complete, PotentiallyOutstanding, Unknown, NotApplicable };
+
+struct ReadCompletion {
+  const char* reason;
+  CompletionState state;
+};
+
+// Both accumulator and Vec stores read asynchronously. Evaluate the actual
+// issuing pipes and intervening fences independently of the bytes they touch.
+ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
+                                   const AccessCollector& collector, bool carried) {
+  const HandoffScenario scenario{};
+  if (const auto* reason = CoversCompletion(old, next, collector, scenario.before, scenario.after, carried)) {
+    return {reason, CompletionState::Complete};
+  }
+  if (collector.HasUnmodelledSync()) return {"unmodelled_sync", CompletionState::Unknown};
+  if (collector.AllPipeFences().size() > kDirectionalAccessLimit)
+    return {"fence_analysis_limit", CompletionState::Unknown};
+  if (HasUnresolvedFence(old, next, scenario, carried, collector))
+    return {"unknown_fence_guard", CompletionState::Unknown};
+  return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
+}
+
+enum class GmDependency { NotExamined, NoLoads, Disjoint, Unknown };
+
+struct MadIssueEvidence {
+  bool reaches_store_result = false;
+  const char* blocker = nullptr;
+  GmDependency gm = GmDependency::NotExamined;
+  std::vector<std::pair<size_t, size_t>> disjoint_parameters;
+  std::optional<size_t> blocking_node;
+  std::optional<size_t> blocking_interval;
+};
+
+MadIssueEvidence AnalyzeMadIssue(const RecordedOperation& store, const RecordedOperation& first,
+                                 const AccessCollector& collector, const FunctionPtr& callee,
+                                 CallerGmDisjointness& caller_storage) {
+  const auto& mad = first.endpoint;
+  struct IssueContext {
+    const AccessCollector& collector;
+    const Var* store_result;
+    size_t store_node;
+    size_t mad_node;
+    const AccessEndpoint& mad;
+    mutable std::optional<size_t> blocking_node;
+    mutable std::optional<size_t> blocking_interval;
+    mutable const char* stability_blocker = "unknown_issue_budget";
+    ExprPtr Definition(const VarPtr& var) const { return collector.Definitions().DefinitionOf(var); }
+    std::optional<size_t> DefinitionNode(const Var* var) const { return collector.DefinitionNode(var); }
+    bool IsParameter(const Var* var) const { return collector.IsParameter(var); }
+    bool IsLoopInduction(const Var* var) const {
+      return std::any_of(mad.loop_stack.begin(), mad.loop_stack.end(), [&](size_t id) {
+        const auto found = collector.Loops().find(id);
+        return found != collector.Loops().end() && found->second.statement &&
+               found->second.statement->loop_var_.get() == var;
+      });
+    }
+    bool IsConditionalDefinition(const Var* var) const { return collector.IsConditionalDefinition(var, mad); }
+    bool PreStoreLoadFinished(size_t load_node) const {
+      const auto& fences = collector.AllPipeFences();
+      if (fences.size() > kDirectionalAccessLimit) return false;
+      return std::any_of(fences.begin(), fences.end(), [&](const auto& fence) {
+        return load_node < fence.node && fence.node < store_node && fence.branch_path.empty() &&
+               fence.loop_stack.empty();
+      });
+    }
+    std::optional<bool> Stable(const VarPtr& var, size_t& budget) const {
+      if (collector.DiagnosticWritesOverflow()) {
+        stability_blocker = "unknown_write_index_limit";
+        return std::nullopt;
+      }
+      const auto interval = collector.IntervalOf(var);
+      if (!interval) {
+        stability_blocker = "unknown_untracked_local_storage";
+        return false;
+      }
+      const auto definition = collector.DefinitionNode(var.get());
+      const auto written = collector.MayWriteBetween(*interval, definition, mad_node, budget, blocking_node,
+                                                     blocking_interval);
+      stability_blocker = written ? "unknown_intervening_write" : "unknown_issue_budget";
+      return written ? std::optional{!*written} : std::nullopt;
+    }
+    const char* StabilityBlocker() const { return stability_blocker; }
+  } context{collector, store.result.get(), store.endpoint.node, mad.node,
+            mad,       std::nullopt,       std::nullopt,        "unknown_issue_budget"};
+  reuse_access::IssueDependency issue;
+  if (collector.DiagnosticWritesOverflow()) issue.Block("unknown_write_index_limit");
+  const auto& call = first.call;
+  const size_t first_input = IsOp(call, "tile.matmul_acc") ? 1 : 0;
+  if (!call || call->args_.size() < first_input + 2) {
+    issue.Block("unknown_mad_operands");
+  } else {
+    // The old accumulator argument is intentionally excluded only after the
+    // first-generation initializer has been proved above.
+    for (size_t i = first_input; i < call->args_.size(); ++i) {
+      if (issue.budget == 0) {
+        issue.Block("unknown_issue_budget");
+        break;
+      }
+      issue.Visit(call->args_[i], context);
+    }
+  }
+  for (const auto id : mad.loop_stack) {
+    const auto found = collector.Loops().find(id);
+    if (found == collector.Loops().end() || !found->second.statement) {
+      issue.Block("unknown_loop_control");
+      continue;
+    }
+    const auto* loop = found->second.statement;
+    if (issue.budget == 0) {
+      issue.Block("unknown_issue_budget");
+      break;
+    }
+    issue.Visit(loop->start_, context);
+    issue.Visit(loop->stop_, context);
+    issue.Visit(loop->step_, context);
+  }
+  for (const auto& branch : mad.branch_path) {
+    issue.Visit(collector.Guards().at(branch.id), context);
+  }
+  MadIssueEvidence result{issue.reaches_store_result, issue.blocker,
+                          GmDependency::NotExamined,  {},
+                          context.blocking_node,      context.blocking_interval};
+  if (issue.blocker) return result;
+  if (issue.gm_load_bases.empty()) {
+    result.gm = GmDependency::NoLoads;
+  } else {
+    if (store.call->args_.size() > 2) {
+      result.disjoint_parameters =
+          caller_storage.Prove(callee, AsVarLike(store.call->args_[2]).get(), issue.gm_load_bases);
+    }
+    result.gm = result.disjoint_parameters.size() == issue.gm_load_bases.size() ? GmDependency::Disjoint
+                                                                                : GmDependency::Unknown;
+  }
+  return result;
+}
+
+std::optional<ByteSpan> ExactContiguousSpan(const std::optional<ReusePhysicalFootprint>& range) {
+  if (!range || !range->must || !range->may) return std::nullopt;
+  const auto& a = *range->must;
+  const auto& b = *range->may;
+  if (a.rows != 1 || b.rows != 1 || a.offset != b.offset || a.width != b.width || a.width == 0 ||
+      a.width > std::numeric_limits<uint64_t>::max() - a.offset)
+    return std::nullopt;
+  return ByteSpan{a.offset, a.offset + a.width};
+}
+
+// Both endpoints execute in forward order on the first visit. The dependency
+// index separately records whether it already orders those two instructions.
+struct AccumulatorHandoff {
+  size_t old_access;
+  size_t new_access;
+  bool ordered_in_index;
+  AccumulatorMode first_generation;
+  ByteSpan old_read;
+  ByteSpan new_write;
+  uint64_t new_allocation_size;
+  ReadCompletion completion;
+  MadIssueEvidence issue;
+
+  std::optional<dsa::PairedReuseWindow> Window() const {
+    if (first_generation != AccumulatorMode::Initialize ||
+        completion.state != CompletionState::PotentiallyOutstanding || issue.blocker ||
+        issue.reaches_store_result ||
+        (issue.gm != GmDependency::Disjoint && issue.gm != GmDependency::NoLoads) || new_write.begin != 0 ||
+        new_write.end != new_allocation_size) {
+      return std::nullopt;
+    }
+    return dsa::PairedReuseWindow{{old_read.begin, old_read.end}, {new_write.begin, new_write.end}};
+  }
+};
+
+std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
+    size_t prior, size_t following, const AllocationPlan& plan, const AccessCollector& collector,
+    const AccessRecorder& inventory, const FunctionPtr& callee, CallerGmDisjointness& caller_storage) {
+  if (plan.intervals[prior].memory_space != MemorySpace::Acc ||
+      plan.intervals[following].memory_space != MemorySpace::Acc || collector.HasEarlyExit() ||
+      collector.ExceedsDirectionalControlDepth() || IsExternalRoot(plan, prior, collector) ||
+      IsExternalRoot(plan, following, collector)) {
+    return std::nullopt;
+  }
+
+  const auto& accesses = inventory.accesses;
+  const auto& operations = inventory.operations;
+  std::optional<size_t> terminal;
+  std::optional<size_t> initial;
+  for (size_t i = 0; i < accesses.size(); ++i) {
+    const auto& access = accesses[i];
+    if (operations[i].metadata) continue;
+    if (access.interval == prior) {
+      terminal = i;
+    } else if (access.interval == following && !initial) {
+      initial = i;
+    }
+  }
+  if (!terminal || !initial) return std::nullopt;
+  const auto& store = operations[*terminal];
+  const auto& first = operations[*initial];
+  // Find the write phase by stable occurrence coordinates. Pair-filtered
+  // records can omit any number of other operands between the two phases.
+  size_t write = *initial;
+  if (first.endpoint.access_kind == AccessKind::Read && first.accumulator_mode) {
+    const Site site = first.endpoint.GetSite();
+    const auto found = std::find_if(operations.begin(), operations.end(), [&](const auto& operation) {
+      const Site candidate = operation.endpoint.GetSite();
+      return operation.call == first.call && candidate.statement == site.statement &&
+             candidate.expression == site.expression && candidate.position == site.position &&
+             candidate.operand == site.operand && candidate.phase == AccessKind::Write;
+    });
+    if (found == operations.end()) return std::nullopt;
+    write = static_cast<size_t>(found - operations.begin());
+  }
+  if (write >= accesses.size() || accesses[write].interval != following ||
+      operations[write].call != first.call || operations[write].endpoint.node != first.endpoint.node ||
+      !first.endpoint.branch_path.empty() || !store.endpoint.branch_path.empty() ||
+      !store.endpoint.loop_stack.empty() || store.endpoint.node >= first.endpoint.node ||
+      (store.endpoint.statement->GetKind() != ObjectKind::AssignStmt &&
+       store.endpoint.statement->GetKind() != ObjectKind::EvalStmt) ||
+      (first.endpoint.statement->GetKind() != ObjectKind::AssignStmt &&
+       first.endpoint.statement->GetKind() != ObjectKind::EvalStmt)) {
+    return std::nullopt;
+  }
+  const auto old_range = ExactContiguousSpan(accesses[*terminal].physical_footprint);
+  const auto new_range = ExactContiguousSpan(accesses[write].physical_footprint);
+  const auto mode = operations[write].first_generation;
+  if ((mode != AccumulatorMode::Initialize && mode != AccumulatorMode::Accumulate) ||
+      !operations[write].supported || operations[write].endpoint.access_kind != AccessKind::Write ||
+      store.endpoint.access_kind != AccessKind::Read || store.endpoint.operand_index != 0 ||
+      !IsOp(store.call, "tile.store") || !old_range || !new_range) {
+    return std::nullopt;
+  }
+  const DirectionalAccess old{store.endpoint, PipeType::FIX, std::nullopt};
+  const DirectionalAccess next{operations[write].endpoint, PipeType::M, std::nullopt};
+  MadIssueEvidence issue;
+  if (mode == AccumulatorMode::Initialize) {
+    issue = AnalyzeMadIssue(store, operations[write], collector, callee, caller_storage);
+  }
+  return AccumulatorHandoff{*terminal,
+                            write,
+                            collector.Order().HappensBefore(old.endpoint.node, next.endpoint.node),
+                            mode,
+                            *old_range,
+                            *new_range,
+                            plan.intervals[following].size,
+                            StoreReadCompletion(old, next, collector, false),
+                            std::move(issue)};
+}
+
+ReuseHandoffWitness DescribeAccumulatorHandoff(const AccumulatorHandoff& handoff) {
+  const auto& issue = handoff.issue;
+  ReuseHandoffWitness witness{};
+  witness.old_access = handoff.old_access;
+  witness.new_access = handoff.new_access;
+  witness.reason = "boxed_accumulator_handoff";
+  witness.last_access = "terminal_fix_read";
+  const bool fresh = handoff.first_generation == AccumulatorMode::Initialize;
+  witness.first_definition = fresh ? "initializing_mad_on_first_iteration" : "accumulates_live_value";
+  witness.execution_path = "proved_forward";
+  witness.indexed_order = handoff.ordered_in_index ? "ordered_in_index" : "not_in_index";
+  witness.local_intersection =
+      handoff.old_read.Overlaps(handoff.new_write) ? "proved_at_equal_bases" : "disjoint_at_equal_bases";
+  witness.explicit_store_rule = "not_evaluated";
+  witness.old_byte_offset = handoff.old_read.begin;
+  witness.old_byte_size = handoff.old_read.end - handoff.old_read.begin;
+  witness.new_byte_offset = handoff.new_write.begin;
+  witness.new_byte_size = handoff.new_write.end - handoff.new_write.begin;
+  witness.completion = handoff.completion.reason;
+  witness.issue_blocking_node = issue.blocking_node;
+  witness.issue_blocking_interval = issue.blocking_interval;
+  witness.value_dependency = !fresh                       ? "requires_live_accumulator"
+                             : issue.reaches_store_result ? "proved_store_result_ssa_path"
+                             : issue.blocker              ? issue.blocker
+                                                          : "proved_no_store_result_ssa_path";
+  switch (issue.gm) {
+    case GmDependency::NoLoads:
+      witness.gm_alias = "not_applicable";
+      break;
+    case GmDependency::Disjoint:
+      witness.gm_alias = "proved_caller_disjoint";
+      break;
+    case GmDependency::Unknown:
+      witness.gm_alias = "unknown_gm_alias";
+      break;
+    case GmDependency::NotExamined:
+      witness.gm_alias = "unknown_not_examined";
+      break;
+  }
+  witness.gm_disjoint_parameters = issue.disjoint_parameters;
+  if (auto window = handoff.Window()) witness.shadow_windows.push_back(*window);
   return witness;
 }
 
@@ -3222,6 +4880,33 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
             terminal.front().Overlaps(initial.front()) ? "proved_at_equal_bases" : "disjoint_at_equal_bases";
         witness.reason = "candidate";
         result.reason = "candidate";
+        const auto old_call = GetStatementCall(old.endpoint.statement).first;
+        const auto source = writer && !writer->args_.empty() ? AsVarLike(writer->args_[0]) : nullptr;
+        const auto source_interval = collector.IntervalOf(source);
+        // A shadow window requires issue independence in addition to the
+        // first/terminal byte query. In particular, the gather must not read
+        // the reused old root, and its already-defined input must be stable.
+        // Identical scope and no unresolved fence keep both endpoints on the
+        // same visit; later consumers of the gathered value are unaffected.
+        const auto& records = recorder.explanation.accesses;
+        const auto& result_footprint = next.endpoint.record < records.size()
+                                           ? records[next.endpoint.record].physical_footprint
+                                           : std::optional<ReusePhysicalFootprint>{};
+        if (!carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 &&
+            old.endpoint.access_kind == AccessKind::Read && old.endpoint.operand_index == 0 &&
+            IsOp(writer, "tile.gather_mask") && next.pipe == PipeType::V &&
+            next.endpoint.access_kind == AccessKind::Write &&
+            next.endpoint.operand_position == OperandPosition::Result && result_footprint &&
+            result_footprint->reason == "proved_alternating_gather_result" && source_interval &&
+            *source_interval != old_interval && *source_interval != new_interval &&
+            old.endpoint.branch_path == next.endpoint.branch_path &&
+            old.endpoint.loop_stack == next.endpoint.loop_stack && !collector.HasEarlyExit() &&
+            !collector.HasUnmodelledSync() &&
+            collector.OperandsPredateStore(writer, old.endpoint, next.endpoint) &&
+            !HasUnresolvedFence(old, next, scenario, false, collector)) {
+          witness.shadow_windows.push_back(
+              {{terminal.front().begin, terminal.front().end}, {initial.front().begin, initial.front().end}});
+        }
         break;
       }
       if (result.witnesses.size() == kWitnessLimit) {
@@ -3240,8 +4925,8 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
 
 void RecordGmDependencies(PairRecorder& recorder, const OrderIndex& order) {
   std::unordered_map<const Var*, size_t> store_by_result;
-  for (size_t index = 0; index < recorder.operations.size(); ++index) {
-    const auto& op = recorder.operations[index];
+  for (size_t index = 0; index < recorder.inventory.operations.size(); ++index) {
+    const auto& op = recorder.inventory.operations[index];
     const auto& access = recorder.explanation.accesses[index];
     if (!op.call || !op.result) continue;
     if (op.endpoint.access_kind == AccessKind::Read && IsOp(op.call, "tile.store") && access.index == 0) {
@@ -3254,7 +4939,7 @@ void RecordGmDependencies(PairRecorder& recorder, const OrderIndex& order) {
     }
     const auto store = store_by_result.find(AsVarLike(op.call->args_[0]).get());
     if (store == store_by_result.end()) continue;
-    const auto& old = recorder.operations[store->second];
+    const auto& old = recorder.inventory.operations[store->second];
     if (recorder.explanation.accesses[store->second].interval == access.interval ||
         !CoversControlPath(old.endpoint, op.endpoint)) {
       continue;
@@ -3319,10 +5004,147 @@ ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_ca
   return direction;
 }
 
+// Explain a bounded SSA path from the later root's writer through a scalar
+// tile.read into a different tile.read's index. This does not establish that
+// aliases have not overwritten the producer's storage, nor any FIX/DMA wait.
+void RecordIndexDependency(size_t incoming, const AccessCollector& collector, PairRecorder& recorder) {
+  auto& report = recorder.explanation;
+  report.index_dependency_status = "no_matching_tile_read_index";
+  if (collector.IndexReadSitesOverflow()) {
+    report.index_dependency_status = "read_site_limit";
+    return;
+  }
+  if (collector.ExceedsDirectionalControlDepth()) {
+    report.index_dependency_status = "control_depth_limit";
+    return;
+  }
+  if (recorder.inventory.operations.size() > 256) {
+    report.index_dependency_status = "pair_access_limit";
+    return;
+  }
+  const auto& reads = collector.IndexReadSites();
+  const auto& operations = recorder.inventory.operations;
+  const auto& accesses = recorder.inventory.accesses;
+  size_t remaining = 4096;
+  for (const auto& source : reads) {
+    if (remaining == 0) {
+      report.index_dependency_status = "index_trace_budget";
+      return;
+    }
+    --remaining;
+    if (source.interval != incoming) continue;
+    const VarPtr payload = AsVarLike(source.call->args_[0]);
+    const auto producer = payload ? As<Call>(collector.Definitions().DefinitionOf(payload)) : nullptr;
+    std::optional<size_t> writer_index;
+    std::optional<size_t> read_index;
+    for (size_t i = 0; i < operations.size(); ++i) {
+      if (remaining == 0) {
+        report.index_dependency_status = "index_trace_budget";
+        return;
+      }
+      --remaining;
+      if (accesses[i].interval != incoming) continue;
+      if (operations[i].call == producer && operations[i].result == payload &&
+          operations[i].endpoint.access_kind == AccessKind::Write &&
+          operations[i].endpoint.operand_position == OperandPosition::Result) {
+        writer_index = i;
+      }
+      if (operations[i].call == source.call && operations[i].endpoint.node == source.endpoint.node &&
+          operations[i].endpoint.global_order == source.endpoint.global_order &&
+          operations[i].endpoint.access_kind == AccessKind::Read) {
+        read_index = i;
+      }
+    }
+    if (!writer_index || !read_index) {
+      report.index_dependency_status = "unknown_writer_or_read";
+      continue;
+    }
+    const auto& writer = operations[*writer_index].endpoint;
+    for (const auto& consumer : reads) {
+      if (remaining == 0) {
+        report.index_dependency_status = "index_trace_budget";
+        return;
+      }
+      --remaining;
+      if (consumer.interval == incoming || consumer.endpoint.node <= source.endpoint.node ||
+          consumer.endpoint.global_order <= source.endpoint.global_order) {
+        continue;
+      }
+      struct TraceContext {
+        const AccessCollector& collector;
+        const AccessEndpoint& endpoint;
+        [[nodiscard]] ExprPtr Definition(const VarPtr& value) const {
+          return collector.Definitions().DefinitionOf(value);
+        }
+        std::optional<std::pair<size_t, size_t>> SiteOf(const Var* var) const {
+          const auto node = collector.DefinitionNode(var);
+          const auto order = collector.DefinitionOrder(var);
+          return node && order ? std::optional{std::make_pair(*node, *order)} : std::nullopt;
+        }
+        bool IsParameter(const Var* var) const { return collector.IsParameter(var); }
+        bool IsLoopInduction(const Var* var) const { return collector.IsLoopInduction(var, endpoint); }
+      } context{collector, consumer.endpoint};
+      reuse_access::IndexTrace trace;
+      trace.budget = std::min<size_t>(remaining, 128);
+      const size_t initial_budget = trace.budget;
+      const auto path = trace.Visit(consumer.call->args_[1], source.result.get(), context,
+                                    consumer.endpoint.node, consumer.endpoint.global_order);
+      remaining -= initial_budget - trace.budget;
+      if (trace.exhausted) {
+        report.index_dependency_status = "index_trace_budget";
+        return;
+      }
+      if (path == reuse_access::IndexTraceResult::Unknown) {
+        report.index_dependency_status = "unknown_index_expression";
+        continue;
+      }
+      if (path != reuse_access::IndexTraceResult::Found) continue;
+      // A direct SSA use is not an execution witness across different arms,
+      // unrelated loops or a carried generation. A producer outside a loop is
+      // valid for its first visit only when every intervening loop is nonempty.
+      bool scope = writer.node < source.endpoint.node && writer.global_order < source.endpoint.global_order &&
+                   source.endpoint.branch_path == consumer.endpoint.branch_path &&
+                   source.endpoint.loop_stack == consumer.endpoint.loop_stack &&
+                   writer.loop_stack.size() <= source.endpoint.loop_stack.size() &&
+                   std::equal(writer.loop_stack.begin(), writer.loop_stack.end(),
+                              source.endpoint.loop_stack.begin()) &&
+                   std::includes(source.endpoint.branch_path.begin(), source.endpoint.branch_path.end(),
+                                 writer.branch_path.begin(), writer.branch_path.end());
+      for (size_t i = 0; scope && i < source.endpoint.loop_stack.size(); ++i) {
+        const auto found = collector.Loops().find(source.endpoint.loop_stack[i]);
+        scope = found != collector.Loops().end() && found->second.statement &&
+                found->second.statement->kind_ == ForKind::Sequential && found->second.trip_count &&
+                *found->second.trip_count > 0;
+      }
+      if (!scope) {
+        report.index_dependency_status = "unknown_scope_or_generation";
+        continue;
+      }
+      ReuseIndexDependency dependency{*writer_index,
+                                      *read_index,
+                                      consumer.interval,
+                                      consumer.endpoint.node,
+                                      consumer.endpoint.global_order,
+                                      std::nullopt,
+                                      std::nullopt,
+                                      "same_iteration_if_executed",
+                                      "not_proved"};
+      if (trace.cast_site) {
+        dependency.cast_container_statement = trace.cast_site->first;
+        dependency.cast_container_expression = trace.cast_site->second;
+      }
+      report.index_dependencies.push_back(std::move(dependency));
+      report.index_dependency_status = "proved_ssa_index_path";
+      return;
+    }
+  }
+}
+
 void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& collector,
                           const FrontierModels& models, const OrderIndex* extended_order,
                           const OrderIndex* operand_role_order, PairRecorder& recorder) {
   auto& explanation = recorder.explanation;
+  RecordAccumulatorGenerations(recorder.inventory, collector);
   RecordGmDependencies(recorder, collector.Order());
   const PairKey requested{recorder.first, recorder.second};
   for (const auto& separation : plan.separations) {
@@ -3349,7 +5171,16 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
   }
 
   const auto ordered = LifetimeOrder(plan, requested);
+  if (plan.intervals[ordered.first].memory_space == MemorySpace::Vec &&
+      plan.intervals[ordered.second].memory_space == MemorySpace::Vec) {
+    RecordIndexDependency(ordered.second, collector, recorder);
+  }
   if (explanation.pair_gate != "eligible") return;
+  if (auto handoff =
+          AnalyzeAccumulatorHandoff(ordered.first, ordered.second, plan, collector, recorder.inventory,
+                                    recorder.callee, recorder.caller_storage)) {
+    explanation.accumulator_handoffs.push_back(DescribeAccumulatorHandoff(*handoff));
+  }
   const auto describe = [&](const std::vector<AllocationFrontier>& views, const OrderIndex& order,
                             HandoffRule rule) {
     return std::vector<ReuseDirectionExplanation>{
@@ -3378,11 +5209,8 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
   }
 }
 
-std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const AllocationPlan& allocation_plan,
-                                              const backend::Backend& backend, ReuseEnumeration enumeration,
-                                              PairRecorder* recorder) {
-  if (!func || allocation_plan.intervals.empty()) return {};
-
+AccessCollector CollectAccesses(const FunctionPtr& func, const AllocationPlan& allocation_plan,
+                                const backend::Backend& backend, AccessRecorder* recorder) {
   std::unordered_map<const Var*, size_t> interval_by_base;
   for (size_t index = 0; index < allocation_plan.intervals.size(); ++index) {
     const auto tile = As<TileType>(allocation_plan.intervals[index].variable->GetType());
@@ -3396,7 +5224,14 @@ std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const All
                             &backend, recorder, func->GetAttr<bool>(kAttrBufferIrSelected, false),
                             func->params_);
   collector.Collect(func->body_);
+  return collector;
+}
 
+std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func, const backend::Backend& backend,
+                                                       const AllocationPlan& allocation_plan,
+                                                       const AccessCollector& collector,
+                                                       ReuseEnumeration enumeration, PairRecorder* recorder,
+                                                       CallerGmDisjointness& caller) {
   FrontierModels models;
   const auto interval_count = collector.Summaries().size();
   models.legacy.reserve(interval_count);
@@ -3408,8 +5243,22 @@ std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const All
     extended_order.emplace(collector.Order().WithAdditionalAccesses(collector.ProvedStoreNodes()));
     models.explicit_store.reserve(interval_count);
     for (size_t index = 0; index < interval_count; ++index) {
-      models.explicit_store.push_back(
-          BuildExtendedFrontier(collector, *extended_order, allocation_plan, index));
+      std::string implementation;
+      auto frontier = BuildExtendedFrontier(collector, *extended_order, allocation_plan, index, false,
+                                            recorder ? &implementation : nullptr);
+      // The exhaustive enumeration testing entry point also checks roots that
+      // cannot form any pair; ordinary compilation executes one engine only.
+      if (enumeration == ReuseEnumeration::ReferenceAllPairs || recorder) {
+        const auto reference =
+            BuildExtendedFrontier(collector, *extended_order, allocation_plan, index, true);
+        const bool equal = SameProjectedFrontier(frontier, reference);
+        INTERNAL_CHECK(equal) << "Explicit-store projected frontier mismatch at allocation " << index << " ("
+                              << (implementation.empty() ? "comparison" : implementation) << ")";
+        if (recorder && (index == recorder->first || index == recorder->second)) {
+          recorder->explanation.explicit_frontier_comparisons.push_back({index, implementation, equal});
+        }
+      }
+      models.explicit_store.push_back(std::move(frontier));
     }
   }
   std::optional<OrderIndex> operand_role_order;
@@ -3453,6 +5302,16 @@ std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const All
         }
       }
     }
+    if (collector.HasRepeatingLoop() && !collector.ExceedsDirectionalControlDepth()) {
+      auto* decisions = recorder ? &recorder->explanation.dynamic_store_decisions : nullptr;
+      for (auto& edge : RecognizeDynamicStores(func, caller, allocation_plan, penalties, decisions)) {
+        if (recorder && recorder->Matches(edge.first_interval, edge.second_interval)) {
+          recorder->explanation.visited_by_enumerator = true;
+          recorder->explanation.edge_origin = "dynamic_store";
+        }
+        penalties.push_back(std::move(edge));
+      }
+    }
   }
   std::sort(penalties.begin(), penalties.end(),
             [](const RecognizedReusePenalty& lhs, const RecognizedReusePenalty& rhs) {
@@ -3466,28 +5325,510 @@ std::vector<RecognizedReusePenalty> Recognize(const FunctionPtr& func, const All
   return penalties;
 }
 
+// The full allocation plan can materialize pairwise constraints. Check the
+// number of physical roots with a linear walk before asking for that plan.
+class LoopPlacementPreflight : public IRVisitor {
+ public:
+  explicit LoopPlacementPreflight(const MemoryAllocatorPolicy& policy) : policy_(policy) {}
+
+  const ForStmt* loop = nullptr;
+  size_t loop_count = 0;
+  const char* reason = nullptr;
+
+ protected:
+  void VisitVarLike_(const VarPtr& var) override {
+    const auto tile = As<TileType>(var->GetType());
+    if (reason || !tile || !tile->memory_space_ || *tile->memory_space_ == MemorySpace::DDR ||
+        !policy_.ShouldAllocate(*tile->memory_space_)) {
+      return;
+    }
+    if (*tile->memory_space_ != MemorySpace::Vec) {
+      reason = "unsupported_allocated_pool";
+    } else if (!tile->memref_) {
+      reason = "missing_preallocation_memref";
+    } else {
+      roots_.insert(GetDefinedMemRef(tile)->base_.get());
+      if (roots_.size() > kLoopPlacementRootLimit) reason = "vec_root_limit";
+    }
+  }
+
+  void VisitStmt_(const ForStmtPtr& op) override {
+    ++loop_count;
+    loop = op.get();
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const WhileStmtPtr& op) override {
+    ++loop_count;
+    IRVisitor::VisitStmt_(op);
+  }
+
+ private:
+  const MemoryAllocatorPolicy& policy_;
+  std::unordered_set<const Var*> roots_;
+};
+
+bool IsTopLevelLoop(const StmtPtr& statement, const ForStmt* loop) {
+  if (statement.get() == loop) return true;
+  const auto seq = As<SeqStmts>(statement);
+  return seq && std::any_of(seq->stmts_.begin(), seq->stmts_.end(),
+                            [&](const StmtPtr& child) { return IsTopLevelLoop(child, loop); });
+}
+
+// Expressions inside a qualifying statement can name or calculate operands,
+// but they cannot launch an operation hidden from the statement inventory.
+class NestedLoopEffect : public IRVisitor {
+ public:
+  bool found = false;
+
+ protected:
+  void VisitExpr_(const CallPtr&) override { found = true; }
+  void VisitExpr_(const SubmitPtr&) override { found = true; }
+};
+
+bool ContainsOnlyBarriers(const ControlFlowBodyPtr& body) {
+  return body->yield_values_.empty() &&
+         std::all_of(body->stmts_->stmts_.begin(), body->stmts_->stmts_.end(),
+                     [](const auto& stmt) { return IsAllPipeBarrier(GetStatementCall(stmt.get()).first); });
+}
+
+const char* CheckLoopBody(const ForStmt& loop) {
+  NestedLoopEffect nested;
+  for (const auto& yielded : loop.body_->yield_values_) nested.VisitExpr(yielded);
+  for (const auto& stmt : loop.body_->stmts_->stmts_) {
+    if (const auto branch = As<IfStmt>(stmt)) {
+      // Conditional fences may occur between straight-line accesses, but
+      // require their own completion proof. Branch-local local-memory effects
+      // would require separate paths for every byte, so leave those unresolved.
+      if (!ContainsOnlyBarriers(branch->then_body_) ||
+          (branch->HasElse() && !ContainsOnlyBarriers(branch->else_body_))) {
+        return "non_straight_line_loop";
+      }
+      nested.VisitExpr(branch->condition_);
+      continue;
+    }
+    const auto assign = As<AssignStmt>(stmt);
+    const auto eval = As<EvalStmt>(stmt);
+    if (!assign && !eval) return "non_straight_line_loop";
+    const auto value = assign ? assign->value_ : eval->expr_;
+    const auto call = As<Call>(value);
+    if (!call) {
+      nested.VisitExpr(value);
+      continue;
+    }
+    // Limit positive claims to the operations for which we have a local
+    // footprint or metadata contract. An opaque operation may touch memory
+    // even when it has no explicit Vec operand in the IR.
+    if (!IsOp(call, "tile.full") && !IsOp(call, "tile.store") && !IsOp(call, "tile.set_validshape") &&
+        !IsOp(call, "tile.slice") && !IsOp(call, "tile.reshape") && !IsOp(call, "tile.reinterpret_view") &&
+        !IsOp(call, "tile.write") && !IsManualSync(call)) {
+      return "unmodelled_loop_effect";
+    }
+    if (IsOp(call, "tile.write") && assign &&
+        (call->args_.empty() || !SameAllocation(assign->var_, AsVarLike(call->args_[0])))) {
+      return "unproved_scalar_write_alias";
+    }
+    for (const auto& arg : call->args_) nested.VisitExpr(arg);
+  }
+  return nested.found ? "unmodelled_loop_effect" : nullptr;
+}
+
+bool ExceedsLoopAccessLimit(const ForStmt& loop) {
+  size_t count = 0;
+  const auto uses_vec = [](const VarPtr& var) {
+    const auto tile = var ? As<TileType>(var->GetType()) : nullptr;
+    return tile && tile->memory_space_ == MemorySpace::Vec;
+  };
+  for (const auto& stmt : loop.body_->stmts_->stmts_) {
+    const auto [call, result] = GetStatementCall(stmt.get());
+    if (!call) continue;
+    bool result_is_write_argument = false;
+    for (size_t arg = 0; arg < call->args_.size(); ++arg) {
+      const auto var = AsVarLike(call->args_[arg]);
+      if (!uses_vec(var)) continue;
+      const auto effect = GetArgumentEffect(call, arg);
+      count += ArgEffectReads(effect);
+      count += ArgEffectWrites(effect);
+      if (ArgEffectWrites(effect) && SameAllocation(result, var)) result_is_write_argument = true;
+      if (count > kLoopPlacementAccessLimit) return true;
+    }
+    if (uses_vec(result) && !result_is_write_argument && ++count > kLoopPlacementAccessLimit) return true;
+  }
+  return false;
+}
+
+bool IsInvariantLoopBound(const ExprPtr& expr, const CountedLoop& loop, const AccessCollector& collector,
+                          size_t& budget) {
+  if (!expr || budget == 0) return false;
+  --budget;
+  if (As<ConstInt>(expr)) return true;
+  if (As<IterArg>(expr)) return false;
+  if (const auto var = AsVarLike(expr)) {
+    return As<ScalarType>(var->GetType()) && collector.IsInvariantLoopScalar(var.get(), loop);
+  }
+  if (const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr)) {
+    return IsInvariantLoopBound(binary->left_, loop, collector, budget) &&
+           IsInvariantLoopBound(binary->right_, loop, collector, budget);
+  }
+  return false;
+}
+
+LoopPlacementLoop DescribeLoop(size_t id, const CountedLoop& facts, const AccessCollector& collector) {
+  const ForStmt& loop = *facts.statement;
+  LoopPlacementLoop result{id,
+                           loop.span_.to_string(),
+                           loop.loop_var_->name_hint_,
+                           PythonPrint(loop.start_),
+                           PythonPrint(loop.stop_),
+                           PythonPrint(loop.step_),
+                           facts.trip_count,
+                           {},
+                           {},
+                           {}};
+  size_t budget = kGuardExpressionLimit;
+  if (!IsInvariantLoopBound(loop.start_, facts, collector, budget) ||
+      !IsInvariantLoopBound(loop.stop_, facts, collector, budget) ||
+      !IsInvariantLoopBound(loop.step_, facts, collector, budget) ||
+      ConstantValue(loop.step_).value_or(1) <= 0) {
+    result.carried_status = "unresolved_successor";
+    return result;
+  }
+  if (facts.trip_count == 0) {
+    result.carried_status = "zero_trip";
+    return result;
+  }
+  result.forward_condition = "i is a reachable iteration of this worker";
+  if (facts.trip_count == 1) {
+    result.carried_status = "single_trip";
+    return result;
+  }
+  // Under i < stop, unsigned subtraction gives the mathematical distance
+  // even across INT64_MIN..INT64_MAX. Checking the step against that distance
+  // avoids evaluating i + step until a representable successor is known.
+  result.carried_condition =
+      result.forward_condition + " and i < stop and step > 0 and uint64(step) < uint64(stop) - uint64(i)";
+  result.carried_status =
+      facts.trip_count ? "proved_same_worker_successor" : "conditional_same_worker_successor";
+  return result;
+}
+
+void MarkIncomplete(LoopPlacementExplanation& report, const char* reason) {
+  report.complete = false;
+  if (report.reason.empty()) report.reason = reason;
+}
+
+bool ValidateLoopPlacement(const AllocationPlan& plan, const PreparedProblem& prepared,
+                           const std::map<size_t, uint64_t>& offsets, LoopPlacementExplanation& report) {
+  const auto& problem = prepared.strict_problem;
+  if (problem.pools.size() != 1 || problem.pools.front().id != static_cast<dsa::PoolId>(MemorySpace::Vec)) {
+    report.reason = "unsupported_allocated_pool";
+    return false;
+  }
+  dsa::DsaSolution solution;
+  for (const auto& [interval, base] : offsets) {
+    if (interval >= plan.intervals.size()) {
+      report.validation_errors.push_back("unknown interval " + std::to_string(interval));
+      continue;
+    }
+    const auto ref = GetTypeMemRef(plan.intervals[interval].variable->GetType());
+    if (!ref || !*ref) {
+      report.validation_errors.push_back("interval has no allocated base " + std::to_string(interval));
+      continue;
+    }
+    const auto id = prepared.buffer_id_by_base.find((*ref)->base_.get());
+    if (id == prepared.buffer_id_by_base.end()) {
+      report.validation_errors.push_back("interval has no allocated base " + std::to_string(interval));
+      continue;
+    }
+    if (!solution.offsets.emplace(id->second, base).second) {
+      report.validation_errors.push_back("multiple placements name allocated buffer " +
+                                         std::to_string(id->second));
+    }
+  }
+  // The validator owns alignment, capacity, reserve, lifetime, hard
+  // separations, operation alias constraints and complete solution coverage.
+  const auto errors = dsa::ValidateSolution(problem, solution);
+  report.validation_errors.insert(report.validation_errors.end(), errors.begin(), errors.end());
+  if (!report.validation_errors.empty()) {
+    report.validation = "invalid";
+    report.reason = "invalid_strict_placement";
+    return false;
+  }
+  report.validation = "valid";
+  report.peak_vec_bytes = dsa::EvaluateObjective(problem, solution).peak_by_pool.at(problem.pools.front().id);
+  return true;
+}
+
+bool CollectPlacementSpans(const AllocationPlan& plan, const std::map<size_t, uint64_t>& offsets,
+                           std::vector<ReuseOperandAccess>& records, LoopPlacementBudget& budget,
+                           LoopPlacementExplanation& report) {
+  for (auto& access : records) {
+    const auto found = offsets.find(access.interval);
+    if (found == offsets.end()) {
+      MarkIncomplete(report, "unplaced_access_root");
+      return false;
+    }
+    const auto base = found->second;
+    const auto size = plan.intervals[access.interval].size;
+    LoopByteSpans must;
+    LoopByteSpans may;
+    if (access.physical_footprint) {
+      const auto& footprint = *access.physical_footprint;
+      const char* reason = footprint.reason.c_str();
+      must = TranslateRows(footprint.must, base, size, budget, &reason);
+      may = TranslateRows(footprint.may, base, size, budget, &reason);
+      if (!must || !may) MarkIncomplete(report, reason);
+    } else if (access.effect != "metadata") {
+      // An operation with an unproved contract might touch padding or an
+      // aliased view. Its allocation size alone cannot provide an upper bound.
+      MarkIncomplete(report, "unproved_loop_access_effect");
+    }
+    if (budget.exhausted) return false;
+    report.accesses.push_back({std::move(access), base, std::move(must), std::move(may)});
+  }
+  return true;
+}
+
+void RecordLoopDataFlow(size_t store, const std::vector<size_t>& writes, const AccessRecorder& recorder,
+                        const AccessCollector& collector, LoopPlacementBudget& budget,
+                        LoopPlacementExplanation& report) {
+  const auto& old = recorder.operations[store];
+  for (const auto write : writes) {
+    if (!budget.Charge()) return;
+    const auto& definition = recorder.operations[write];
+    if (definition.endpoint.node >= old.endpoint.node ||
+        report.accesses[write].operand.interval != report.accesses[store].operand.interval ||
+        !IsOp(definition.call, "tile.full") || !report.accesses[write].translated_must ||
+        !report.accesses[store].translated_must) {
+      continue;
+    }
+    const DirectionalAccess fill{definition.endpoint, PipeType::V, std::nullopt};
+    const DirectionalAccess read{old.endpoint, PipeType::MTE3, std::nullopt};
+    if (ConsumesLocalWrite(fill, read, collector)) report.local_data_flow.emplace_back(write, store);
+  }
+}
+
+bool RecordOverwrites(size_t store, const std::vector<size_t>& writes, const AccessRecorder& recorder,
+                      const AccessCollector& collector, LoopPlacementBudget& budget,
+                      LoopPlacementExplanation& report) {
+  if (!report.loop) return false;
+  const auto& loop = *report.loop;
+  const auto& read = report.accesses[store];
+  const auto& source = recorder.operations[store];
+  auto remaining_must = read.translated_must;
+  auto remaining_may = read.translated_may;
+  for (bool carried : {false, true}) {
+    const auto& guard = carried ? loop.carried_condition : loop.forward_condition;
+    if (guard.empty()) continue;
+    for (const size_t write : writes) {
+      const auto& destination = recorder.operations[write];
+      if (!carried && destination.endpoint.node <= source.endpoint.node) continue;
+      const auto& written = report.accesses[write];
+      // Unknown geometry still participates as an intervening may-write.
+      // A carried witness itself needs stable geometry at both endpoints.
+      if (!carried || (read.translated_must && read.translated_may && written.translated_must &&
+                       written.translated_may)) {
+        if (report.witnesses.size() == kLoopPlacementWitnessLimit) {
+          report.reason = "witness_limit";
+          return false;
+        }
+        if (!budget.Charge()) return false;
+        auto raw_must = IntersectLoopRanges(read.translated_must, written.translated_must, budget);
+        auto raw_may = IntersectLoopRanges(read.translated_may, written.translated_may, budget);
+        auto first_must = IntersectLoopRanges(remaining_must, written.translated_must, budget);
+        auto first_may = IntersectLoopRanges(remaining_may, written.translated_may, budget);
+        if (budget.exhausted) return false;
+        const std::string_view overlap = ClassifyOverlap(raw_must, raw_may);
+        const std::string_view first = ClassifyOverlap(first_must, first_may);
+        const bool interposed = first == "disjoint" && overlap != "disjoint";
+        const DirectionalAccess old{source.endpoint, PipeType::MTE3, std::nullopt};
+        const DirectionalAccess next{destination.endpoint, std::nullopt, std::nullopt};
+        const auto release = overlap == "disjoint"
+                                 ? ReadCompletion{"not_applicable", CompletionState::NotApplicable}
+                             : read.operand.issue_pipe != "MTE3"
+                                 ? ReadCompletion{"unknown_issuing_pipe", CompletionState::Unknown}
+                                 : StoreReadCompletion(old, next, collector, carried);
+        const auto* completion = release.reason;
+        const bool uncertain = release.state == CompletionState::Unknown;
+        const char* reason = interposed ? "earlier_definite_overwrite" : "";
+        if (uncertain) MarkIncomplete(report, completion);
+        if (overlap == "unresolved" || first == "unresolved") {
+          reason = "unknown_byte_bound";
+        } else if (uncertain) {
+          reason = completion;
+        }
+        report.witnesses.push_back({store, write, carried ? "carried" : "forward", guard,
+                                    std::string(overlap), std::move(raw_must), std::move(raw_may),
+                                    std::move(first_must), std::move(first_may),
+                                    interposed ? "excluded" : std::string(first), completion, reason});
+      }
+      // A possible earlier write defeats a guarantee of being first. A
+      // definite earlier write removes its own bytes from the possible first
+      // set. Neither operation is evidence that the MTE3 read completed.
+      remaining_must = SubtractLoopRanges(remaining_must, written.translated_may, true, budget);
+      remaining_may = SubtractLoopRanges(remaining_may, written.translated_must, false, budget);
+      if (budget.exhausted) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& func,
                                                             const AllocationPlan& allocation_plan,
                                                             const backend::Backend& backend,
-                                                            ReuseEnumeration enumeration) {
-  return Recognize(func, allocation_plan, backend, enumeration, nullptr);
+                                                            ReuseEnumeration enumeration,
+                                                            const ProgramPtr& program) {
+  CHECK(!program || (func && program->GetFunction(func->name_) == func))
+      << "Caller evidence requires the exact function from the supplied program";
+  CallerGmDisjointness caller(program);
+  return RecognizeWithCaller(func, allocation_plan, backend, enumeration, caller);
+}
+
+std::vector<RecognizedReusePenalty> RecognizeWithCaller(const FunctionPtr& func, const AllocationPlan& allocation_plan,
+    const backend::Backend& backend, ReuseEnumeration enumeration, CallerGmDisjointness& caller) {
+  if (!func || allocation_plan.intervals.empty()) return {};
+  const auto collector = CollectAccesses(func, allocation_plan, backend, nullptr);
+  return RecognizeCollected(func, backend, allocation_plan, collector, enumeration, nullptr, caller);
 }
 
 ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const AllocationPlan& allocation_plan,
                                            const backend::Backend& backend, size_t first_interval,
-                                           size_t second_interval, ReuseEnumeration enumeration) {
+                                           size_t second_interval, ReuseEnumeration enumeration,
+                                           const ProgramPtr& program) {
   CHECK(func && first_interval != second_interval && first_interval < allocation_plan.intervals.size() &&
         second_interval < allocation_plan.intervals.size())
       << "ExplainReusePenalties requires two distinct interval IDs in the supplied allocation plan";
+  CHECK(!program || program->GetFunction(func->name_) == func)
+      << "Caller evidence requires the exact function from the supplied program";
   ReusePairExplanation result;
   result.target = backend.GetTargetName();
   result.buffer_ir_selected = func->GetAttr<bool>(kAttrBufferIrSelected, false);
   const auto pair = NormalizePair(first_interval, second_interval);
-  PairRecorder recorder{pair.first, pair.second, result, {}};
-  result.production_edges = Recognize(func, allocation_plan, backend, enumeration, &recorder);
+  PairRecorder recorder{pair.first, pair.second, result, func, program};
+  const auto collector = CollectAccesses(func, allocation_plan, backend, &recorder.inventory);
+  result.production_edges = RecognizeCollected(func, backend, allocation_plan, collector, enumeration, &recorder, recorder.caller_storage);
   return result;
+}
+
+LoopPlacementExplanation ExplainLoopPlacement(const FunctionPtr& func,
+                                              const std::map<size_t, uint64_t>& offsets,
+                                              const backend::Backend& backend) {
+  LoopPlacementExplanation report;
+  if (!func || !IsInCoreType(func->func_type_)) {
+    report.reason = "unsupported_function";
+    return report;
+  }
+  if (offsets.size() > kLoopPlacementRootLimit) {
+    report.reason = "vec_root_limit";
+    return report;
+  }
+  BufferIRFunctionScope buffer_scope(func);
+  const auto policy = backend.CreateMemoryAllocatorPolicy();
+  INTERNAL_CHECK(policy) << "Backend::CreateMemoryAllocatorPolicy() returned null";
+  LoopPlacementPreflight preflight(*policy);
+  preflight.VisitFunction(func);
+  if (preflight.loop_count == 0) {
+    report.reason = "no_loop";
+  } else if (preflight.loop_count > 1) {
+    report.reason = "multiple_loops";
+  } else if (preflight.reason) {
+    report.reason = preflight.reason;
+  } else if (!preflight.loop || preflight.loop->kind_ != ForKind::Sequential ||
+             !IsTopLevelLoop(func->body_, preflight.loop)) {
+    report.reason = "unknown_loop_scope";
+  }
+  if (!report.reason.empty()) return report;
+  const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
+  if (func->GetAttr<bool>(kAttrBufferIrSelected, false) || !target ||
+      target->toolchain.pto_target_arch != "a2a3") {
+    report.reason = "unsupported_lowering";
+    return report;
+  }
+  const char* body_reason = CheckLoopBody(*preflight.loop);
+  if (ExceedsLoopAccessLimit(*preflight.loop)) {
+    report.reason = "loop_access_limit";
+    return report;
+  }
+
+  const auto plan = BuildDsaAllocationPlan(func);
+  if (plan.intervals.size() > kLoopPlacementRootLimit) {
+    report.reason = "allocation_interval_limit";
+    return report;
+  }
+  std::vector<ReuseOperandAccess> records;
+  AccessRecorder recorder(records);
+  recorder.loop = preflight.loop;
+  const auto collector = CollectAccesses(func, plan, backend, &recorder);
+  if (recorder.overflow) {
+    report.reason = "loop_access_limit";
+  } else if (collector.ExceedsDirectionalControlDepth()) {
+    report.reason = "control_depth_limit";
+  } else if (collector.HasEarlyExit()) {
+    report.reason = "unknown_early_exit";
+  }
+  if (!report.reason.empty()) return report;
+  const auto loop_id = recorder.loop_id;
+  if (!loop_id) {
+    report.reason = "unknown_loop_scope";
+    return report;
+  }
+  if (collector.BooleanParameters().size() > kBooleanParameterLimit) {
+    report.reason = "guard_analysis_limit";
+    return report;
+  }
+  const auto& loop = report.loop.emplace(DescribeLoop(*loop_id, collector.Loops().at(*loop_id), collector));
+
+  const auto reserve = ResolveReserveBufferBases(func, *policy);
+  CallerGmDisjointness caller(nullptr);
+  const auto penalties = RecognizeCollected(func, backend, plan, collector, ReuseEnumeration::IndexedSweep, nullptr, caller);
+  const auto prepared =
+      BuildProblem(func, plan, *policy, reserve.reserved_end_by_space, &backend, &penalties);
+  if (!ValidateLoopPlacement(plan, prepared, offsets, report)) return report;
+  if (body_reason) {
+    report.reason = body_reason;
+    return report;
+  }
+  if (loop.carried_status == "unresolved_successor") {
+    report.reason = "unresolved_loop_bounds";
+    return report;
+  }
+  report.complete = true;
+  if (loop.trip_count == 0) return report;
+  LoopPlacementBudget budget;
+  if (!CollectPlacementSpans(plan, offsets, records, budget, report)) {
+    if (budget.exhausted) report.reason = "segment_comparison_limit";
+    report.complete = false;
+    return report;
+  }
+  if (collector.HasUnmodelledSync()) MarkIncomplete(report, "unmodelled_sync");
+  if (collector.AllPipeFences().size() > kDirectionalAccessLimit) {
+    MarkIncomplete(report, "fence_analysis_limit");
+    return report;
+  }
+  std::vector<size_t> writes;
+  for (size_t index = 0; index < report.accesses.size(); ++index) {
+    if (recorder.operations[index].endpoint.access_kind == AccessKind::Write &&
+        report.accesses[index].operand.effect != "metadata") {
+      writes.push_back(index);
+    }
+  }
+  for (size_t index = 0; index < report.accesses.size(); ++index) {
+    const auto& operation = recorder.operations[index];
+    const auto& access = report.accesses[index];
+    if (!IsOp(operation.call, "tile.store") || access.operand.index != 0 ||
+        access.operand.position != "argument" || IsEmpty(access.translated_may)) {
+      continue;
+    }
+    RecordLoopDataFlow(index, writes, recorder, collector, budget, report);
+    if (budget.exhausted || !RecordOverwrites(index, writes, recorder, collector, budget, report)) {
+      report.complete = false;
+      if (budget.exhausted) report.reason = "segment_comparison_limit";
+      break;
+    }
+  }
+  return report;
 }
 
 }  // namespace dsa_adapter

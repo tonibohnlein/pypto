@@ -14,12 +14,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "pypto/ir/function.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
@@ -88,7 +90,25 @@ enum class ReuseEnumeration : uint8_t {
  */
 [[nodiscard]] std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
-    ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep);
+    ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep, const ProgramPtr& program = nullptr);
+
+/// `rows` half-open ranges starting at `offset + row * pitch`, each of `width`
+/// bytes. The empty set has no rows. Offsets are relative to the allocation base.
+struct ReuseByteRows {
+  uint64_t offset = 0;
+  uint64_t rows = 0;
+  uint64_t pitch = 0;
+  uint64_t width = 0;
+};
+
+/// Diagnostic bounds hold when the operand executes. Missing bounds are unknown.
+/// For a store they describe reads, and for a fill or a supported accumulator MAD they describe writes.
+struct ReusePhysicalFootprint {
+  std::optional<ReuseByteRows> logical_valid_rows;
+  std::optional<ReuseByteRows> must;
+  std::optional<ReuseByteRows> may;
+  std::string reason;
+};
 
 /// Diagnostic records are scoped to one pre-allocation function and one pair.
 /// Byte offsets are relative to the allocation base. An upper bound is not a
@@ -103,6 +123,9 @@ struct ReuseOperandAccess {
   std::string op;
   std::string position;
   size_t index = 0;
+  size_t expression = 0;
+  // Operand phase remains distinct from an unknown or metadata diagnostic effect.
+  std::string phase;
   std::string view;
   std::string base;
   std::string effect;
@@ -116,6 +139,14 @@ struct ReuseOperandAccess {
   std::optional<uint64_t> memref_byte_offset;
   uint64_t memref_byte_size = 0;
   std::string first_write_coverage;
+  // Logical MAD mode only; it does not prove physical accumulator coverage.
+  std::optional<std::string> accumulator_mode;
+  // Modes over the first and remaining loop iterations, or unknown when the
+  // operation can be skipped or its generation cannot be resolved.
+  std::optional<std::string> accumulator_first_generation;
+  std::optional<std::string> accumulator_later_generations;
+  // Remote source ownership is independent of destination visibility.
+  std::optional<std::string> local_source_completion;
   std::string dtype;
   std::vector<std::optional<int64_t>> shape;
   std::vector<std::optional<int64_t>> valid_shape;
@@ -124,6 +155,7 @@ struct ReuseOperandAccess {
   std::string store_proof = "not_evaluated";
   std::optional<int64_t> row_pitch_bytes;
   std::vector<std::optional<int64_t>> partition_shape;
+  std::optional<ReusePhysicalFootprint> physical_footprint;
 };
 
 struct ReuseHandoffWitness {
@@ -145,6 +177,13 @@ struct ReuseHandoffWitness {
   std::optional<uint64_t> old_byte_size;
   std::optional<uint64_t> new_byte_offset;
   std::optional<uint64_t> new_byte_size;
+  // GM aliasing is separate from SSA dependence and asynchronous completion.
+  std::string gm_alias = "not_evaluated";
+  // (FIX destination, GM load source) formal indices proved separate at every observed call.
+  std::vector<std::pair<size_t, size_t>> gm_disjoint_parameters;
+  std::vector<dsa::PairedReuseWindow> shadow_windows;
+  std::optional<size_t> issue_blocking_node;
+  std::optional<size_t> issue_blocking_interval;
 };
 
 struct ReuseDirectionExplanation {
@@ -156,6 +195,26 @@ struct ReuseDirectionExplanation {
   bool witnesses_truncated = false;
 };
 
+struct ReuseFrontierComparison {
+  size_t interval;
+  std::string implementation;
+  bool equal;
+};
+
+// A scalar read of the incoming tile is used in another tile read's index.
+// This establishes SSA provenance only, not freshness of aliased payload bytes.
+struct ReuseIndexDependency {
+  size_t writer_access;
+  size_t source_read_access;
+  size_t consumer_interval;
+  size_t consumer_statement;
+  size_t consumer_expression;
+  std::optional<size_t> cast_container_statement;
+  std::optional<size_t> cast_container_expression;
+  std::string scope;
+  std::string payload_freshness = "not_proved";
+};
+
 struct ReusePairExplanation {
   std::string target;
   bool buffer_ir_selected;
@@ -163,22 +222,87 @@ struct ReusePairExplanation {
   std::string enumeration_reason;
   std::string pair_gate;
   std::string edge_origin = "none";
+  /// Function-wide counts from the bounded store analysis, collected only on explanation requests.
+  std::map<std::string, size_t> dynamic_store_decisions;
   std::vector<AllocationSeparationReason> separations;
   std::vector<RecognizedReusePenalty> production_edges;
   std::vector<ReuseOperandAccess> accesses;
   std::vector<ReuseDirectionExplanation> legacy_directions;
   std::vector<ReuseDirectionExplanation> explicit_store_directions;
+  std::vector<ReuseFrontierComparison> explicit_frontier_comparisons;
   std::optional<ReuseDirectionExplanation> operand_role_direction;
   std::vector<ReuseDirectionExplanation> directional_proofs;
   /// Direct store-to-load SSA dependencies can be established on a partial
   /// window even when it has no whole-allocation frontier witness.
   std::vector<ReuseHandoffWitness> gm_dependencies;
+  // Forward FIX-to-MAD evidence at hypothetical equal bases. Diagnostic only.
+  std::vector<ReuseHandoffWitness> accumulator_handoffs;
+  std::string index_dependency_status = "not_evaluated";
+  std::vector<ReuseIndexDependency> index_dependencies;
 };
 
 [[nodiscard]] ReusePairExplanation ExplainReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
     size_t first_interval, size_t second_interval,
-    ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep);
+    ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep, const ProgramPtr& program = nullptr);
+
+/// Testing-only limits on a query against a supplied pre-allocation placement.
+inline constexpr size_t kLoopPlacementRootLimit = 32;
+
+/// Disjoint, sorted absolute byte spans in the Vec arena. Missing means unknown.
+using LoopByteSpans = std::optional<std::vector<std::pair<uint64_t, uint64_t>>>;
+
+struct LoopPlacementAccess {
+  ReuseOperandAccess operand;
+  uint64_t root_base;
+  LoopByteSpans translated_must;
+  LoopByteSpans translated_may;
+};
+
+struct LoopPlacementWitness {
+  size_t store_access;
+  size_t write_access;
+  std::string phase;
+  std::string execution_condition;
+  std::string overlap;
+  LoopByteSpans raw_must;
+  LoopByteSpans raw_may;
+  LoopByteSpans first_must;
+  LoopByteSpans first_may;
+  std::string first_overwrite;
+  std::string completion;
+  std::string reason;
+};
+
+struct LoopPlacementLoop {
+  size_t id;
+  std::string span;
+  std::string induction;
+  std::string start;
+  std::string stop;
+  std::string step;
+  std::optional<uint64_t> trip_count;
+  std::string forward_condition;
+  std::string carried_condition;
+  std::string carried_status;
+};
+
+struct LoopPlacementExplanation {
+  std::string validation = "not_evaluated";
+  std::vector<std::string> validation_errors;
+  std::optional<uint64_t> peak_vec_bytes;
+  bool complete = false;
+  std::string reason;
+  std::optional<LoopPlacementLoop> loop;
+  std::vector<LoopPlacementAccess> accesses;
+  std::vector<LoopPlacementWitness> witnesses;
+  /// Forward fill-to-store SSA evidence, indexed into accesses.
+  std::vector<std::pair<size_t, size_t>> local_data_flow;
+};
+
+[[nodiscard]] LoopPlacementExplanation ExplainLoopPlacement(const FunctionPtr& func,
+                                                            const std::map<size_t, uint64_t>& offsets,
+                                                            const backend::Backend& backend);
 
 }  // namespace dsa_adapter
 }  // namespace ir

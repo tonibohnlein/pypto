@@ -379,6 +379,19 @@ void TestPairedWindowsFollowTheirBuffers() {
   }
 }
 
+void TestWindowAlternativesKeepPathEndpointsPaired() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 320, {}}};
+  problem.buffers = {{0, 160, 32, 0, {0, 1}}, {1, 96, 32, 0, {1, 2}}};
+  problem.reuse_penalties = {{0, 1, 1, {{{0, 32}, {0, 32}}, {{128, 160}, {64, 96}}}}};
+  Require(dsa::ValidateProblem(problem).empty(), "paired path windows must form a valid problem");
+  for (uint64_t base = 0; base <= 128; base += 32) {
+    const uint64_t expected = (base == 0 || base == 64) ? 1 : 0;
+    Require(dsa::EvaluateObjective(problem, {{{0, 0}, {1, base}}}).reuse_cost == expected,
+            "only endpoints from the same path may activate a charge");
+  }
+}
+
 void TestAlignedWindowBoundaryCanAvoidCostInsideAnotherBuffer() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 40, {{0, 8}}}};
@@ -469,6 +482,7 @@ int main() {
     TestPipelineRelaxationIgnoresLifetimeConflict();
     TestIndependentValidationRejectsCorruption();
     TestPairedWindowsFollowTheirBuffers();
+    TestWindowAlternativesKeepPathEndpointsPaired();
     TestAlignedWindowBoundaryCanAvoidCostInsideAnotherBuffer();
     TestWindowAlternativesChargeOnceAndAvoidCounterOverflow();
     TestWindowValidationAndRelaxationPreserveGeometry();

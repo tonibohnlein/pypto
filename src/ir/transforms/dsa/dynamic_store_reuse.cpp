@@ -1,0 +1,381 @@
+// Copyright (c) PyPTO Contributors. Licensed under CANN Open Software License Agreement Version 2.0.
+#include "dynamic_store_reuse.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <vector>
+
+#include "caller_gm_disjointness.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/buffer_ir_selection.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/type_inference.h"
+
+namespace pypto::ir::dsa_adapter {
+namespace {
+using Values = std::map<const Var*, int64_t>;
+using Pair = std::pair<size_t, size_t>;
+using Integer = std::optional<int64_t>;
+
+// A bounded concrete witness in index arithmetic. In particular a kernel's block 0
+// is a real worker and outer induction values stay fixed across the inner successor.
+Integer Value(const ExprPtr& e, const Values& env, size_t depth = 0) {
+  if (!e || depth > 16) return {};
+  if (auto c = As<ConstInt>(e)) return c->value_;
+  if (auto v = AsVarLike(e)) {
+    auto it = env.find(v.get());
+    return it == env.end() ? Integer{} : Integer(it->second);
+  }
+  if (auto c = As<Call>(e); c && IsOp(c, "tile.get_block_idx") && c->args_.empty()) return 0;
+  auto b = As<BinaryExpr>(e);
+  if (!b || !As<ScalarType>(e->GetType()) || As<ScalarType>(e->GetType())->dtype_ != DataType::INDEX)
+    return {};
+  auto x = Value(b->left_, env, depth + 1), y = Value(b->right_, env, depth + 1);
+  if (!x || !y) return {};
+  // Keep the witness in an intentionally small nonoverflowing domain.
+  constexpr int64_t limit = 1 << 27;
+  if (*x < 0 || *x > limit || *y < 0 || *y > limit) return {};
+  switch (e->GetKind()) {
+    case ObjectKind::Add:
+      return *x + *y;
+    case ObjectKind::Sub:
+      return *x - *y;
+    case ObjectKind::Mul:
+      return *x * *y;
+    case ObjectKind::Min:
+      return std::min(*x, *y);
+    case ObjectKind::Max:
+      return std::max(*x, *y);
+    case ObjectKind::FloorDiv:
+      if (*y) return *x / *y;
+      break;
+    case ObjectKind::FloorMod:
+      if (*y) return *x % *y;
+      break;
+    default:
+      break;
+  }
+  return {};
+}
+
+const Var* Local(const ExprPtr& e) {
+  auto t = e ? As<TileType>(e->GetType()) : nullptr;
+  return t && t->memory_space_ == MemorySpace::Vec && t->memref_ ? GetDefinedMemRef(t)->base_.get() : nullptr;
+}
+
+using Dims = std::vector<int64_t>;
+std::optional<Dims> Dimensions(const std::vector<ExprPtr>& exprs, const Values& env) {
+  Dims dims;
+  if (exprs.empty() || exprs.size() > 2) return {};
+  for (auto& e : exprs) {
+    auto v = Value(e, env);
+    if (!v || *v < 0 || *v > (1 << 26)) return {};
+    dims.push_back(*v);
+  }
+  return dims;
+}
+
+struct Rect {
+  Dims shape;
+  uint64_t bytes;
+};
+std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
+  if (!Local(e)) return {};
+  auto t = As<TileType>(e->GetType());
+  auto v = tile_view_semantics::GetEffectiveTileView(*t);
+  if (v.blayout != TileLayout::row_major || v.slayout != TileLayout::none_box || v.pad != PadValue::null ||
+      v.compact != CompactMode::null || !v.stride.empty() ||
+      (v.start_offset && Value(v.start_offset, env) != 0) ||
+      Value(GetDefinedMemRef(t)->byte_offset_, env) != 0 || GetDefinedMemRef(t)->slot_count_ != 1 ||
+      GetDefinedMemRef(t)->is_pinned_)
+    return {};
+  auto shape = Dimensions(t->shape_, env), valid = Dimensions(GetValidShape(t), env);
+  if (!shape || !valid || *shape != *valid || (t->dtype_ != DataType::BF16 && t->dtype_ != DataType::FP32))
+    return {};
+  uint64_t bytes = t->dtype_.GetBit() / 8;
+  if ((bytes * shape->back()) % 32) return {};
+  for (auto n : *shape) {
+    if (n <= 0) return {};
+    bytes *= n;
+  }
+  if (bytes != GetDefinedMemRef(t)->size_) return {};
+  return Rect{*shape, bytes};
+}
+
+class DynamicStoreRecognizer {
+ public:
+  DynamicStoreRecognizer(const FunctionPtr& f, CallerGmDisjointness& caller, const AllocationPlan& plan,
+                         const std::vector<RecognizedReusePenalty>& existing,
+                         DynamicStoreDecisions* decisions)
+      : decisions_(decisions), func_(f), plan_(plan), caller_(caller) {
+    for (size_t i = 0; i < plan.intervals.size(); i++)
+      if (auto root = Local(plan.intervals[i].variable); root && !plan.declared_allocation_sizes.count(root))
+        ids_[root] = i;
+    for (const auto& edge : existing) used_.emplace(edge.first_interval, edge.second_interval);
+    for (const auto& s : plan.separations) hard_.insert(std::minmax(s.first, s.second));
+  }
+
+  std::vector<RecognizedReusePenalty> Run() {
+    Walk(As<SeqStmts>(func_->body_), {}, 0);
+    return std::move(added_);
+  }
+
+ private:
+  void Decline(const char* reason) {
+    if (decisions_) ++(*decisions_)[reason];
+  }
+  std::optional<size_t> Binding(const ExprPtr& gm, const ExprPtr& offset, const Rect& rect,
+                                const ExprPtr& local, const Values& env) const {
+    auto t = AsTensorTypeLike(gm->GetType());
+    if (!t || !t->memref_ || t->dtype_ != As<TileType>(local->GetType())->dtype_ ||
+        Value((*t->memref_)->byte_offset_, env) != 0 || t->tensor_view_)
+      return {};
+    auto shape = Dimensions(t->shape_, env);
+    auto off = As<MakeTuple>(offset);
+    auto os = off ? Dimensions(off->elements_, env) : std::nullopt;
+    if (!shape || !os || shape->size() != os->size() || rect.shape.size() != shape->size()) return {};
+    uint64_t bytes = t->dtype_.GetBit() / 8;
+    for (size_t i = 0; i < shape->size(); i++) {
+      if ((*os)[i] + rect.shape[i] > (*shape)[i]) return {};
+      bytes *= (*shape)[i];
+    }
+    if (bytes > (*t->memref_)->size_) return {};
+    for (size_t i = 0; i < func_->params_.size(); i++) {
+      auto pt = AsTensorTypeLike(func_->params_[i]->GetType());
+      if (pt && pt->memref_ && (*pt->memref_)->base_ == (*t->memref_)->base_ && pt->dtype_ == t->dtype_ &&
+          Dimensions(pt->shape_, env) == shape && Value((*pt->memref_)->byte_offset_, env) == 0)
+        return i;
+    }
+    return {};
+  }
+  bool Disjoint(size_t a, size_t b) {
+    if (a == b) return false;
+    return !caller_.Prove(func_, func_->params_[a].get(), {func_->params_[b].get()}).empty();
+  }
+  void Walk(const SeqStmtsPtr& seq, Values env, size_t depth) {
+    if (!seq || depth > 2 || seq->stmts_.size() > 256) {
+      Decline("bounded_region_limit");
+      return;
+    }
+    for (auto& s : seq->stmts_) {
+      if (auto a = As<AssignStmt>(s)) {
+        if (auto v = Value(a->value_, env)) env[a->var_.get()] = *v;
+      } else if (auto loop = As<ForStmt>(s)) {
+        if (!loop->attrs_.empty()) {
+          Decline("scheduled_loop");
+          continue;
+        }
+        auto start = Value(loop->start_, env), stop = Value(loop->stop_, env), step = Value(loop->step_, env);
+        if (loop->kind_ != ForKind::Sequential || !start || !stop || !step || *start < 0 || *start >= *stop ||
+            *stop > (1 << 27) || *step <= 0 || *step > (1 << 27)) {
+          Decline("unknown_or_empty_loop");
+          continue;
+        }
+        // Only inspect straight-line innermost loops. Descend into containers
+        // using the first feasible outer iteration, never an outer backedge.
+        const auto& body = loop->body_->stmts_;
+        Values first = env;
+        first[loop->loop_var_.get()] = *start;
+        if (std::any_of(body->stmts_.begin(), body->stmts_.end(),
+                        [](const StmtPtr& n) { return bool(As<ForStmt>(n)); })) {
+          Walk(body, first, depth + 1);
+          continue;
+        }
+        if (*start + *step >= *stop) {
+          Decline("no_inner_successor");
+          continue;
+        }
+        if ((*stop - *start) % *step) {
+          Decline("partial_iteration");
+          continue;
+        }
+        Values next = env;
+        next[loop->loop_var_.get()] = *start + *step;
+        Inspect(body, std::move(first), std::move(next));
+      } else if (As<ReturnStmt>(s)) {
+        return;
+      } else {
+        Decline("unsupported_enclosing_control");
+        return;
+      }
+    }
+  }
+
+  void Inspect(const SeqStmtsPtr& body, Values first, Values next) {
+    if (body->stmts_.empty() || body->stmts_.size() > 128) return;
+    const auto end = As<AssignStmt>(body->stmts_.back());
+    const auto store = end ? As<Call>(end->value_) : nullptr;
+    if (!store || !IsOp(store, "tile.store") || store->args_.size() != 3 || !store->kwargs_.empty()) return;
+    if (store->HasAttr("pipeline_membership")) {
+      Decline("software_pipeline_membership");
+      return;
+    }
+    auto source = AsVarLike(store->args_[0]);
+    if (!source || !ids_.count(Local(source))) return;
+    std::map<const Var*, CallPtr> definitions;
+    struct Writer {
+      size_t id;
+      Rect rect;
+      std::optional<size_t> gm;
+      bool old_root_touched;
+    };
+    std::vector<Writer> writers;
+    std::set<const Var*> touched;
+    for (auto& s : body->stmts_) {
+      auto a = As<AssignStmt>(s);
+      if (!a) {
+        Decline("guard_or_unmodelled_control");
+        return;
+      }
+      if (auto v = Value(a->value_, first)) first[a->var_.get()] = *v;
+      if (auto v = Value(a->value_, next)) next[a->var_.get()] = *v;
+      auto c = As<Call>(a->value_);
+      if (!c) {
+        if (!As<ScalarType>(a->var_->GetType()) || !Value(a->value_, next)) {
+          Decline("unproved_scalar");
+          return;
+        }
+        continue;
+      }
+      definitions.emplace(a->var_.get(), c);
+      if (c == store) break;
+      // Software-pipeline membership can change overlap between iterations.
+      // Only the sequential schedule has a proved successor here.
+      if (c->HasAttr("pipeline_membership")) {
+        Decline("software_pipeline_membership");
+        return;
+      }
+      if (IsOp(c, "tile.load")) {
+        const auto root = Local(a->var_);
+        if (c->args_.size() != 4 || !ids_.count(root)) {
+          Decline("unknown_load");
+          return;
+        }
+        auto rect = FullRect(a->var_, next);
+        auto shape = As<MakeTuple>(c->args_[2]), valid = As<MakeTuple>(c->args_[3]);
+        if (!rect || !shape || !valid || Dimensions(shape->elements_, next) != rect->shape ||
+            Dimensions(valid->elements_, next) != rect->shape) {
+          Decline("load_extent_unknown_or_partial");
+          return;
+        }
+        auto gm = Binding(c->args_[0], c->args_[1], *rect, a->var_, next);
+        if (!gm) {
+          Decline("unproved_load_binding_or_bounds");
+          return;
+        }
+        // No read or definition of the new root may precede the proposed load.
+        if (touched.count(root)) {
+          Decline("not_first_load");
+          return;
+        }
+        writers.push_back({ids_.at(root), *rect, *gm, touched.count(Local(source)) != 0});
+      } else if (IsOp(c, "tile.full")) {
+        // Only a constant full-tile vector fill is admitted: no predecessor
+        // scalar, tile value, address dependency or inherited payload.
+        auto root = Local(a->var_);
+        auto rect = FullRect(a->var_, next);
+        if (!root || !ids_.count(root) || !rect || c->args_.size() != 2 ||
+            !(As<ConstInt>(c->args_[1]) || As<ConstFloat>(c->args_[1])) || !As<MakeTuple>(c->args_[0]) ||
+            Dimensions(As<MakeTuple>(c->args_[0])->elements_, next) != rect->shape ||
+            c->GetKwarg<DataType>("dtype", DataType{}) != As<TileType>(a->var_->GetType())->dtype_) {
+          Decline("unproved_vector_definition");
+          return;
+        }
+        if (!touched.count(root))
+          writers.push_back({ids_.at(root), *rect, {}, touched.count(Local(source)) != 0});
+      } else if (!IsOp(c, "tile.cast") && !IsOp(c, "tile.reshape") && !IsOp(c, "tile.row_expand_mul") &&
+                 !IsOp(c, "tile.col_expand_mul") && !IsOp(c, "tile.set_validshape")) {
+        Decline("unsupported_intervening_operation");
+        return;
+      }
+      for (auto& arg : c->args_)
+        if (auto r = Local(arg)) touched.insert(r);
+      if (auto r = Local(a->var_)) touched.insert(r);
+    }
+    auto rect = FullRect(source, first);
+    auto meta = definitions.find(source.get());
+    if (!rect || meta == definitions.end() || !IsOp(meta->second, "tile.set_validshape")) {
+      Decline("unproved_validshape_provenance");
+      return;
+    }
+    const auto& args = meta->second->args_;
+    const auto parent = args.empty() ? std::nullopt : FullRect(args.front(), first);
+    if (args.size() != rect->shape.size() + 1 || Local(args.front()) != Local(source) || !parent ||
+        parent->shape != rect->shape || parent->bytes != rect->bytes ||
+        Dimensions(std::vector<ExprPtr>(args.begin() + 1, args.end()), first) != rect->shape) {
+      Decline("unproved_store_rectangle");
+      return;
+    }
+    auto producer = AsVarLike(args[0]);
+    auto def = producer ? definitions.find(producer.get()) : definitions.end();
+    if (def == definitions.end() || !IsOp(def->second, "tile.cast")) {
+      Decline("unknown_store_producer");
+      return;
+    }
+    auto destination = Binding(store->args_[2], store->args_[1], *rect, source, first);
+    if (!destination) {
+      Decline("unproved_store_binding_or_bounds");
+      return;
+    }
+    size_t output = ids_.at(Local(source));
+    for (auto& load : writers) {
+      // A dependence through an earlier load also prevents independence of
+      // the following input issues on the same MTE2 resource.
+      if (load.gm && !Disjoint(*destination, *load.gm)) {
+        Decline("gm_disjointness_unproved");
+        break;
+      }
+      if (output == load.id) {
+        Decline("same_root");
+        continue;
+      }
+      if (load.old_root_touched) {
+        Decline("earlier_access_to_store_root");
+        continue;
+      }
+      const Pair p = std::minmax(output, load.id);
+      if (used_.count(p) || hard_.count(p)) {
+        Decline("existing_or_hard_relation");
+        continue;
+      }
+      const auto& a = plan_.intervals.at(p.first);
+      const auto& b = plan_.intervals.at(p.second);
+      if (!(a.last_use_point < b.def_point || b.last_use_point < a.def_point)) {
+        Decline("live_overlap");
+        continue;
+      }
+      const uint64_t x = p.first == output ? rect->bytes : load.rect.bytes,
+                     y = p.second == output ? rect->bytes : load.rect.bytes;
+      if (x > a.size || y > b.size) {
+        Decline("root_extent");
+        continue;
+      }
+      used_.insert(p);
+      added_.push_back({p.first, p.second, 1, {{{0, x}, {0, y}}}});
+      if (decisions_) ++(*decisions_)[load.gm ? "added_store_to_load" : "added_store_to_vector_fill"];
+    }
+  }
+  DynamicStoreDecisions* decisions_;
+  FunctionPtr func_;
+  const AllocationPlan& plan_;
+  CallerGmDisjointness& caller_;
+  std::map<const Var*, size_t> ids_;
+  std::set<Pair> used_, hard_;
+  std::vector<RecognizedReusePenalty> added_;
+};
+}  // namespace
+
+std::vector<RecognizedReusePenalty> RecognizeDynamicStores(
+    const FunctionPtr& func, CallerGmDisjointness& caller, const AllocationPlan& plan,
+    const std::vector<RecognizedReusePenalty>& existing, DynamicStoreDecisions* decisions) {
+  return DynamicStoreRecognizer(func, caller, plan, existing, decisions).Run();
+}
+}  // namespace pypto::ir::dsa_adapter

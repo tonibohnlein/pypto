@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "dsa/dynamic_store_reuse.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
@@ -53,7 +54,6 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
-#include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memory_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -592,23 +592,19 @@ std::string ObviousDsaCapacityOverflow(const dsa::DsaProblem& problem,
 std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
     const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
     const ReserveBufferResolution& reserve_resolution, const std::vector<MemRefWithSpace>& memrefs,
-    const RelativeMemRefOffsets& relative_offsets) {
+    const RelativeMemRefOffsets& relative_offsets, dsa_adapter::CallerGmDisjointness& caller) {
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
-  std::unordered_map<MemorySpace, uint64_t> pool_caps;
   const backend::Backend* active_backend =
       backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
-  if (active_backend != nullptr) {
-    for (const LifetimeInterval& lifetime : allocation_plan.intervals) {
-      if (pool_caps.count(lifetime.memory_space) != 0) continue;
-      const uint64_t capacity = active_backend->GetMemSize(lifetime.memory_space);
-      if (capacity > 0) pool_caps[lifetime.memory_space] = capacity;
-    }
+  std::vector<dsa_adapter::RecognizedReusePenalty> penalties;
+  if (active_backend) {
+    penalties = dsa_adapter::RecognizeWithCaller(func, allocation_plan, *active_backend,
+                                                dsa_adapter::ReuseEnumeration::IndexedSweep, caller);
   }
-
   const dsa_adapter::PreparedProblem prepared = dsa_adapter::BuildProblem(
-      func, allocation_plan, policy, reserve_resolution.reserved_end_by_space, pool_caps, active_backend);
+      func, allocation_plan, policy, reserve_resolution.reserved_end_by_space, active_backend, &penalties);
   if (prepared.strict_problem.buffers.empty()) return {};
 
   // Reject capacity failures that are provable without searching before they
@@ -675,7 +671,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
  * This pass assigns real addresses and updates both variable MemRef references
  * and the alloc statement arguments in place.
  */
-FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
+FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, dsa_adapter::CallerGmDisjointness& caller) {
   BufferIRFunctionScope buffer_scope(func);
   // Only InCore-variant functions use reserve_buffer / tile memory allocation.
   // Spmd, Group, Orchestration, and Opaque functions do not have on-chip tile buffers.
@@ -701,7 +697,7 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
   // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
   std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
   if (planner == MemoryPlanner::DsaRP) {
-    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets);
+    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets, caller);
   } else {
     // Multi-slot compiler pools also reserve more than a single member window;
     // their full capacity survives reuse without acquiring pinned ownership.
@@ -757,7 +753,15 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 // Factory function
 namespace pass {
 Pass AllocateMemoryAddr() {
-  return CreateFunctionPass(TransformAllocateMemoryAddr, "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
+  return CreateProgramPass([](const ProgramPtr& program) -> ProgramPtr {
+    dsa_adapter::CallerGmDisjointness caller(program);
+    std::vector<FunctionPtr> functions;
+    functions.reserve(program->functions_.size());
+    for (const auto& entry : program->functions_) {
+      functions.push_back(TransformAllocateMemoryAddr(entry.second, caller));
+    }
+    return std::make_shared<const Program>(functions, program->name_, program->span_);
+  }, "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
 }
 }  // namespace pass
 
