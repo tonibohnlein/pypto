@@ -102,6 +102,12 @@ and a conservative half-open lifetime. The problem has:
 - a hard arena-capacity bound. Capacity and correctness are never traded for a
   lower reuse cost.
 
+On A2/A3 the scalar-column FP32 overload of `tile.row_expand_add` also permits its result
+to reuse the matrix operand's base on its final read. The target checks arity and dense
+matrix geometry. Allocation checks that the matrix owns its storage, since a window
+can begin at offset zero yet retain a wider parent pitch. The column stays disjoint.
+The packed-column and explicit-scratch forms have separate native memory behavior.
+
 `tile.sel` declares its value reads, result write, and scratch write explicitly.
 DSA-RP may reuse a final-use value operand's base for the result, but the mask
 and scratch remain no-alias operands. Scratch also retains the written-workspace

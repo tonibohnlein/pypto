@@ -309,6 +309,74 @@ def test_dsa_rp_inplace_reuse_respects_operand_view_starts(
         assert not _overlap(ranges["source"], ranges["result"])
 
 
+def test_row_expand_add_matrix_reuse_under_capacity_pressure(ascend_backend):
+    """Two 96-KiB matrix buffers would exceed the 184-KiB A2/A3 Vec capacity."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            a: pl.Tensor[[96, 256], pl.FP32],
+            b: pl.Tensor[[96, 1], pl.FP32],
+            out: pl.Tensor[[96, 256], pl.FP32],
+        ) -> pl.Tensor[[96, 256], pl.FP32]:
+            matrix = pl.load(a, [0, 0], [96, 256], target_memory=pl.Mem.Vec)
+            column = pl.load(b, [0, 0], [96, 1], target_memory=pl.Mem.Vec)
+            result = pl.row_expand_add(matrix, column)
+            return pl.store(result, [0, 0], out)
+
+    ranges = _tile_ranges(_plan_with_dsa_rp(Before, enable_buffer_ir=False))
+    assert ranges["matrix"] == ranges["result"]
+    assert not _overlap(ranges["column"], ranges["result"])
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "variant", ["dense", "fp16", "scratch", "packed", "later_read", "origin_window", "shifted"]
+)
+def test_row_expand_add_exact_alias_scope(ascend_backend, variant):
+    """Matrix overwrite requires a final read of native, matching matrix storage."""
+    dtype = "pl.FP16" if variant == "fp16" else "pl.FP32"
+    cols = 8 if variant == "packed" else 1
+    matrix = ""
+    if variant in ("origin_window", "shifted"):
+        offset = 0 if variant == "origin_window" else 8
+        matrix = f"matrix = pl.tile.slice(source, [64, 64], [0, {offset}])"
+    src_cols = 128 if variant in ("origin_window", "shifted") else 64
+    scratch = "scratch = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)"
+    operand = "matrix" if matrix else "source"
+    operands = f"{operand}, column" + (", scratch" if variant == "scratch" else "")
+    tail = "final = pl.add(result, source)" if variant == "later_read" else ""
+    output = "final" if tail else "result"
+    program = pl.parse_program(f"""
+@pl.program
+class Case:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[64, {src_cols}], {dtype}], b: pl.Tensor[[64, {cols}], {dtype}],
+             out: pl.Tensor[[64, 64], {dtype}]) -> pl.Tensor[[64, 64], {dtype}]:
+        source = pl.load(a, [0, 0], [64, {src_cols}], target_memory=pl.Mem.Vec)
+        {matrix}
+        column = pl.load(b, [0, 0], [64, {cols}], target_memory=pl.Mem.Vec)
+        {scratch if variant == "scratch" else ""}
+        result = pl.row_expand_add({operands})
+        {tail}
+        return pl.store({output}, [0, 0], out)
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        initialized = passes.init_mem_ref()(program)
+        plan = testing.get_dsa_allocation_plan(initialized.get_function("main"))
+        ranges = _tile_ranges(passes.allocate_memory_addr()(initialized))
+    reusable = {name for pair in plan["same_base_or_disjoint"] if "result" in pair for name in pair}
+    expected = ascend_backend == BackendType.Ascend910 and variant == "dense"
+    assert bool(reusable & {"source", "matrix"}) == expected
+    assert not _overlap(ranges["column"], ranges["result"])
+    if variant == "scratch":
+        assert not _overlap(ranges["scratch"], ranges["result"])
+    if not expected:
+        assert not _overlap(ranges["source"], ranges["result"])
+
+
 def test_dsa_rp_select_reuses_value_storage_under_capacity_pressure(ascend_backend):
     """A missing TSEL access contract must not add a sixth 32-KiB live tile."""
 
