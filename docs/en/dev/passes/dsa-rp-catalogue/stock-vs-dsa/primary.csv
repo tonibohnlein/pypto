@@ -1,0 +1,32 @@
+model,fixture,kernel,core,reservations,stock_us,dsa_us,pct,low95,high95,stock_repeat_low,stock_repeat_high,dsa_repeat_low,dsa_repeat_high,same_child_bytes,repeat_control_within_3pct,shape,verdict
+DS-DSpark,dshead,hc_head_reduce,aiv,4,10.0699,9.6855,-3.818,-4.007,-3.629,-0.595,0.393,-0.447,0.869,False,True,,faster
+DS-DSpark,dshead-rms,hc_head_rms,aiv,4,10.6695,10.1733,-4.648,-5.286,-4.006,-0.634,0.346,-1.128,1.647,False,True,,faster
+DS-DSpark,dsproj,qproj_dequant_rms_nope_rope,aiv,4,7.2449,7.3776,1.839,1.519,2.16,-1.859,1.582,-1.139,1.769,False,True,,within 3%
+DS-MTP,mtphead,hc_head_reduce,aiv,4,6.0607,5.9968,-1.057,-1.584,-0.527,-0.645,0.864,-0.704,0.385,False,True,,within 3%
+DS-MTP,mtp,hc_head_rms,aiv,4,1.995,1.6731,-16.163,-18.555,-13.702,-1.103,1.08,-2.062,1.605,False,True,,faster
+DS-V4.1,vision1024,vision_rmsnorm,aiv,4,8.2773,8.3478,0.851,0.561,1.142,-0.19,0.36,-0.4,0.253,False,True,256x1024,within 3%
+DS-V4.1,vision128,vision_rmsnorm,aiv,4,2.8772,2.8753,-0.045,-0.761,0.675,-1.786,0.848,-0.575,0.7,False,True,256x128,within 3%
+DS-W8A8,confidence,dspark_confidence,aiv,4,14.2608,11.4118,-19.979,-20.607,-19.345,-0.388,0.342,-0.138,0.508,False,True,,faster
+DS-W8A8,lookup,dspark_markov_lookup,aiv,4,1.5328,1.3471,-12.112,-12.657,-11.563,-0.62,0.724,-0.805,0.876,False,True,,faster
+DS-W8A8,markov,lm_head_greedy_sample,aiv,4,32.6434,32.6439,0.002,-0.043,0.046,-0.042,0.058,-0.029,0.052,False,True,,within 3%
+DS-lowlat,lowpost,hc_post,aiv,4,6.6534,5.8354,-12.354,-15.197,-9.416,-0.096,0.354,-0.42,0.041,False,True,,faster
+DS-lowlat,hcpre,hc_pre_rms,aiv,4,8.9994,9.0485,0.546,0.212,0.881,-0.206,0.356,-0.212,0.328,False,True,,within 3%
+DS-lowlat,hcmix,mix_x,aiv,4,4.5252,4.5784,1.132,-4.062,6.607,-1.211,2.531,-0.335,1.363,False,True,,inconclusive
+DS-lowlat,llproj,qproj_dequant_rms_nope_rope,aiv,4,10.7705,10.8561,0.795,0.504,1.086,-0.108,0.268,-0.348,0.444,False,True,,within 3%
+DS-lowlat,drms,rms_norm,aiv,4,1.959,1.9622,0.167,-0.251,0.588,-0.319,0.397,-0.666,0.513,False,True,,within 3%
+GLM,dense,dn_gate_up_act_q,aiv,4,65.5811,63.8737,-2.604,-2.751,-2.456,-0.045,0.026,-0.059,0.121,False,True,,within 3%
+GLM,route-clean,glm53_rmsnorm_quant,aiv,4,108.117,104.0362,-3.775,-3.85,-3.699,-0.053,0.077,-0.042,0.037,False,True,,faster
+Qwen14,greedy,greedy_sample,aiv,4,247.3206,253.4784,2.49,2.385,2.595,-0.032,0.015,-0.014,0.013,False,True,,within 3%
+Qwen14,q14,rope_kv_cache,aiv,4,44.8125,29.8972,-33.286,-33.9,-32.667,-0.603,0.279,-0.101,0.26,False,True,,faster
+Qwen27,attnquant,attn_gate_quant_token,aiv,4,4.4123,4.2778,-3.051,-3.825,-2.271,-0.438,0.482,-0.662,0.575,False,True,,inconclusive
+Qwen27,short,decode_short_conv,aiv,4,8.8858,8.5206,-4.148,-7.576,-0.594,-1.26,0.768,-1.188,0.792,False,True,,inconclusive
+Qwen27,gate192,gated_rmsnorm_bf16_token,aiv,4,17.4528,15.9258,-8.754,-9.581,-7.92,-1.159,0.79,0.007,0.439,False,True,192 tokens,faster
+Qwen27,gate64,gated_rmsnorm_bf16_token,aiv,4,9.8045,9.9041,1.168,-5.665,8.497,-0.952,1.463,-2.006,2.237,False,True,64 tokens,inconclusive
+Qwen27,grms,gated_rmsnorm_token,aiv,4,6.2013,6.2943,1.503,0.095,2.93,-0.727,0.67,-0.824,0.477,False,True,,within 3%
+Qwen27,qknorm,qk_norm,aiv,4,17.6554,16.4459,-6.851,-7.097,-6.604,-0.646,0.258,-0.199,0.142,False,True,,faster
+Qwen27,rope1536,qk_rmsnorm_rope,aiv,4,60.9316,55.1366,-9.51,-13.03,-5.848,-0.659,0.374,-0.944,0.82,False,True,1536 tokens,faster
+Qwen27,rope32,qk_rmsnorm_rope,aiv,4,3.7241,3.7068,-0.444,-2.554,1.711,-1.56,2.258,-1.523,1.307,False,True,32 tokens,within 3%
+Qwen27,quantx,quant_x_apply,aiv,4,2.7565,2.561,-7.112,-9.224,-4.95,-0.832,1.643,-0.838,1.437,False,True,,faster
+Qwen27,conv,short_conv,aiv,4,29.7502,28.7758,-3.264,-4.66,-1.848,-0.439,0.08,-0.089,0.201,False,True,,inconclusive
+Qwen27,swiglu,swiglu_quant,aiv,4,133.9126,133.0806,-0.621,-0.724,-0.518,-0.112,0.062,-0.011,0.032,False,True,,within 3%
+Qwen27,wy,wy_fast_aiv,aiv,4,106.0314,95.9569,-9.502,-9.903,-9.099,-0.049,0.086,-0.055,0.068,False,True,,faster

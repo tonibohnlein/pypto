@@ -1,0 +1,15 @@
+{
+  "reference_commit": "57285bf080a7e5764163f1df125dcca7ecc1183d",
+  "programs": 23,
+  "functions": 158,
+  "changed": {
+    "eight-dsproj/qproj_dequant_rms_nope_rope": {
+      "before": "193309edf2054bae9979a4499bc0dcec4d8da68d6cd1ca8d6c451d0714235eed",
+      "after": "7847ab51bd08bc0e91db2538d9d0e0b737a3ea4879008a103e7f08a6ca5ee02c"
+    },
+    "eight-dsproj/qproj_stream_dequant_rope_aiv": {
+      "before": "3bb2de3d8ad4ea3ebb415dbe9c19b013476013063b681e754705ef9f28ecc824",
+      "after": "f0ed19f7c0668a3837e452a67a0c1e0c1760878c02d6423f4f4e6b319c25c3a1"
+    }
+  }
+}

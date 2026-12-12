@@ -1,0 +1,15 @@
+case,model,entry,primary,cards,blocks,stock_runs,dsa_runs,stock_ms,dsa_ms,change_pct,lo95,hi95,stock_device_ms,dsa_device_ms,device_change_pct,device_lo95,device_hi95,validation,identical_child_images,stock_error,dsa_error
+dspark-prefill,deepseek_v4_flash_dspark,prefill_fwd,True,2,4,4,4,203.201,203.413,0.103,-0.797,1.012,200.246,200.411,0.081,-1.183,1.361,golden passed,False,,
+dspark-decode,deepseek_v4_flash_dspark,decode_fwd,True,2,4,4,4,258.273,274.904,6.443,-17.393,37.157,183.3,183.587,0.069,-12.089,13.908,execution only,False,,
+mtp-prefill,deepseek_v4_flash_mtp,prefill_fwd,True,2,4,4,4,194.547,192.431,-1.088,-2.631,0.478,185.878,184.243,-0.88,-1.1,-0.659,execution only,False,,
+mtp-decode,deepseek_v4_flash_mtp,decode_fwd_mtp,False,2,4,4,4,46.739,46.496,-0.519,-2.038,1.023,43.544,43.221,-0.742,-1.586,0.108,execution only,False,,
+lowlat-decode,deepseek_v4_flash_lowlat,decode_fwd,False,2,0,0,0,,,,,,,,,,,,,507015 ACL_ERROR_RT_AICORE_EXCEPTION,507015 ACL_ERROR_RT_AICORE_EXCEPTION
+q14-prefill,qwen3_14b,prefill_fwd,True,1,4,4,4,216.169,218.812,1.229,-3.658,6.364,22.763,22.796,0.142,-1.337,1.642,golden passed,False,,
+q14-decode,qwen3_14b,decode_fwd,False,1,4,4,4,408.273,420.853,8.343,-55.883,166.072,1.924,1.916,-0.455,-1.039,0.133,golden passed,False,,
+q27-prefill,qwen3_8_27b,prefill_fwd,True,1,0,4,0,107.97,,,,,27.443,,,,,golden passed,,,Vec buffer usage (197632 bytes) exceeds platform limit (188416 bytes)
+q27-decode,qwen3_8_27b,decode_fwd,True,1,4,4,4,404.821,487.879,18.042,-44.278,150.059,5.398,5.254,-2.671,-3.333,-2.005,execution only,False,,
+q14-direct-decode,qwen3_14b,decode_fwd,True,1,4,4,4,170.914,170.294,-0.343,-7.14,6.952,1.923,1.913,-0.483,-0.778,-0.188,golden passed,False,,
+mtp-main-decode,deepseek_v4_flash_mtp,decode_fwd,True,2,4,4,4,38.498,38.135,-0.943,-2.065,0.192,36.027,35.835,-0.531,-1.057,-0.002,execution only,False,,
+dspark-fused-decode,deepseek_v4_flash_dspark,decode_fwd_dspark,False,2,0,0,0,,,,,,,,,,,,,507018 ACL_ERROR_RT_AICPU_EXCEPTION,507018 ACL_ERROR_RT_AICPU_EXCEPTION
+lowlat-43-decode,deepseek_v4_flash_lowlat,decode_fwd,True,8,4,4,4,33.531,32.277,-3.636,-11.856,5.349,30.422,29.672,-2.422,-8.468,4.024,execution only,False,,
+q27-text-prefill,qwen3_8_27b,prefill_text_fwd,False,1,0,4,0,340.196,,,,,29.941,,,,,golden passed,,,Vec buffer usage (197632 bytes) exceeds platform limit (188416 bytes)

@@ -1,0 +1,38 @@
+{
+  "conv_state": {
+    "mismatches": 817099,
+    "elements": 3010560,
+    "changed": 2947295,
+    "max_absolute": 224.0
+  },
+  "final_state": {
+    "mismatches": 62914358,
+    "elements": 77070336,
+    "changed": 75497469,
+    "max_absolute": 16.31512451171875
+  },
+  "k_pages": {
+    "mismatches": 32698,
+    "elements": 16777216,
+    "changed": 32743,
+    "max_absolute": 5.1171875
+  },
+  "v_pages": {
+    "mismatches": 32699,
+    "elements": 16777216,
+    "changed": 32765,
+    "max_absolute": 186.5
+  },
+  "residual_out": {
+    "mismatches": 81920,
+    "elements": 81920,
+    "changed": 81920,
+    "max_absolute": 816331.5
+  },
+  "mlp_out": {
+    "mismatches": 81811,
+    "elements": 81920,
+    "changed": 81920,
+    "max_absolute": 402432.0
+  }
+}

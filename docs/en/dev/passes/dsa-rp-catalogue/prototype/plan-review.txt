@@ -1,0 +1,90 @@
+Independent design review, 2026-12-11. Reviewed plan.txt against PyPTO
+8f6273c9d84d1fd9a70c845adafce3bf265fcee1 and retained pre-allocation production
+fixtures. This is a review of proposed behavior, with no implementation under test.
+
+Changes needed before enabling an experimental placement edge
+
+1. Specify the exact carried iteration. Vision's interval 16 store and interval 11
+load both report loops [0,2]. The preallocation function has an outer worker-stride
+row loop and a separate eight-trip sequential column loop in its output phase.
+HandoffScenarios rejects carried cases with more than one enclosing loop. The
+existing DirectionalPolicyBlocker rejects potentially repeating loops altogether.
+Grant the experimental rule a separately bounded inner-successor proof, keeping
+outer bindings fixed and validating execution for the source and next write.
+Gate unknown/dynamic bounds; a potential lexical backedge is insufficient. Recompile
+width 128: one column iteration has no such successor. Original complete-entry
+timings at width 128 remain neutral, while this narrower rule can still encounter
+valid forward accesses. Preserve behavior of all legacy policies.
+Source: src/ir/transforms/dsa/reuse_penalty_recognizer.cpp lines 1165, 3435, 4104, 5267.
+Evidence: edge-round-02/recognizer/replays/proof-eight-vision-vision_rmsnorm-11-16.json;
+eight-vision-vision_rmsnorm.ir in that directory.
+
+2. Define what proves active rows and columns. Vision's load/cast starts from
+[None,None] valid extents in the API; calling set_validshape does not itself write
+payload or prove the local physical footprint of its later store. Trace its
+actual arguments to dominating expressions under the chosen iteration, preserve
+the same physical base, derive local origin/row pitch/layout and bound arithmetic
+(including zero, tails, overflow and block alignment). Use exact row intervals or
+one proved contiguous interval. Record a precise unknown reason otherwise. On
+both sides qualify terminal read / first independent physical write on overlapping
+bytes, including whether branches bypass the chosen writer, intervening completion
+fences, same-window GM reloads, inherited bytes and SSA/index dependencies. Distinct
+GM parameter names alone do not prove disjointness. Shape and dtype can be identical
+across a metadata view, a payload conversion and a scratch operand.
+Source: BuildDirectionalRoles, DirectionalPenalty, UniversallyFirstBytes, SharedGmBlocker.
+Evidence: pattern-round/corroboration/coverage.csv and exact pair 4/18; Vision 11/16.
+
+3. Add experimental candidates to the real indexed search. VisitIndexedResources
+currently uses OutboundDma for old and VectorCompute for new directional endpoints.
+EnumerateIndexedSweep independently rejects incomplete frontiers unless another
+eligible model has endpoints. A new MTE2 first-write needs both filters and the
+reverse/backedge direction. Fit the new fact table into PairPromoter::Consider
+after prior origins, reuse hard exclusions, detect actual end/def lifetime
+compatibility and normalize interval/window order exactly once. Keep self edges
+diagnostic. Return the same full production edge set as exhaustive reference
+with the experimental flag both on and off, including at the fixture pair IDs.
+Cap row expansion, pair witnesses, and control exploration with explicit reasons.
+Avoid calling full pair explanations for every pair in the normal compiler path.
+Source: lines 3562–3625, 3642–3737; memref_dsa_adapter.cpp BuildProblem.
+
+4. Emit relational windows before solving. The compiler does not yet know chosen
+base offsets at recognition time. Emit proposed paired root-relative byte ranges;
+EvaluateObjective charges physical overlap only after translating candidate
+bases. At most one charge per unordered root pair, including multiple views of
+gamma, possible paths, or two evidence patterns for the same pair. Keep the two
+windows paired for their shared execution; avoid cross-products for unrelated
+guards/iterations. [] means a whole-root preference in this solver, so it must
+never encode zero touched bytes or unknown geometry. Leave capacity and objective
+ordering to the existing solver. Document a single explicit opt-in route, whether
+it actually participates in production indexed placement, and how compiled-artifact
+identity distinguishes it. A diagnostic-only selection/forced child is a different
+intervention from a naturally selected layout in the experimental compiler.
+Source: dsa_reuse_penalty_solver.cpp EvaluateObjective, IsBetterObjective,
+CanonicalGreedySolver::Solve; reuse_penalty_recognizer.cpp PairPromoter.
+
+5. Keep the eight reports tied to distinct evidence. Qwen14 38→39 is already a
+unit-cost whole-root legacy edge. Its partial-overlap and touching placements test
+the solver and native wait, not a missing edge or necessarily a subrange edge.
+ROTARY_STAGING is a structural group: label actual consecutive loops, distinct
+staging roles and cross-pipe opportunities rather than matching operation names,
+allocations or generated SSA IDs. Provide a same-op unrelated control. Row_sum
+scratch has no proven footprint in both Vision and confidence; the existing
+DescribeRowMaxScratch helper specializes a different operation. Use backend
+operand roles and keep unknown effects diagnostic unless separately proved.
+ALIASED_STORAGE should retain same-base/different-offset window semantics and
+pinned hard separations. SELF_REUSE needs a real successor at the same local
+storage; give a same-root/loop example and a zero/one-trip control. An operation
+which reads and writes in place is not automatically loop-carried self-reuse.
+Source: lines 2130, 2192, 3435; allocation_plan.cpp; memory_reuse/lifetime_analysis.cpp.
+Evidence: independent/coverage under edge-round-02; pattern-round/corroboration.
+
+Acceptance. Test off-mode parity of emitted edges, offsets, existing compiler
+entry points and no-fit behavior. Rebuild the natural experimental layout for
+Vision 1024, Vision 128, HC-pre mix_x and a known-covered Qwen case, checking
+indexed/reference agreement and legal geometry. Separate the worker from the
+whole entry. The observed Vision 1024 joint-input move improves entry 4.14%;
+width 128 and independent mix_x have stable neutral entry results. An unchanged
+natural layout is a valid outcome; log the actual competing penalties and
+placement instead of treating a forced result as evidence of compiler speedup.
+Retain two-fixture output checks, independent same-image timing and prior
+materiality criterion for any device claim. No source changes were made by review.

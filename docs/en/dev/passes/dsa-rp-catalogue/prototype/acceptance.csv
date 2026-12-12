@@ -1,0 +1,9 @@
+pattern,implementation_mode,prototype_evidence,limitation
+STORE_VECTOR,existing edge and frontier report,Qwen14 intervals 38 and 39 score 1 for 64 overlapping bytes and 0 for touching intervals,classification uses requested pair IDs
+VECTOR_INPUT,existing edge and frontier report,real Tile IR tests of vector operand read followed by DMA definition and mutually exclusive branches,no new cost
+STORE_LOAD,existing edge and frontier report with experimental dynamic specialization,real Tile IR distinct-root tests and Vision coverage,checked GM contract or a caller proof needed for the experimental rule
+ROTARY_STAGING,structural group,Qwen14 and Qwen27 complementary projected halves feeding store roots; unrelated coefficient and shape controls,group does not justify another cost
+DYNAMIC_STORE,opt-in solver preference,Vision1024 output-to-activation 16/11 and output-to-gamma 16/13; width128 and pipelined mix_x have zero additions,bounded sequential full dense rectangle only; observed GM ranges must hold at dispatch
+REDUCTION_SCRATCH,operand diagnostic,native row reduction scratch slot with known root and fixture controls,physical byte coverage and latency are unresolved
+ALIASED_STORAGE,storage identity diagnostic,actual metadata view has same native root while unrelated equal-shaped roots remain distinct,canonical identity establishes a constraint rather than an extra penalty
+SELF_REUSE,loop scheduling diagnostic,mix_x repeated output roots; zero or single trip and parallel and early-exit controls,a root cannot be separated from itself by an allocation preference

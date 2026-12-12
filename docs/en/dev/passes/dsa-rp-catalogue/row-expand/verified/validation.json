@@ -1,0 +1,53 @@
+{
+  "compiler_revision": "eaf026a00fe6aa433ff3e842c19288d6fc65dd16",
+  "compiler_source_diff_sha256": "5904a4066a2ae1999213f1de3d4d55a0dddcdbc685da06b2643ba3aaa530c803",
+  "core_sha256": "de854bda5004447ab937e690609959ad435fb0c3f43a9a075214d5297e2104ee",
+  "entries": {
+    "prefill_fwd": {
+      "shape": "[case] prefill_fwd groups=1 (4 layers) T=512 starts=(0,) page_bases=(0,) resume=False random weights",
+      "card": "0",
+      "vec_high_water_bytes": 180992,
+      "vec_headroom_bytes": 7424,
+      "addresses": {
+        "diff": 131072,
+        "diff_v1": 131072,
+        "g_col": 163840
+      },
+      "callable_sha256": {
+        "chip": "19dda913018035b243d62338a8f5093ddde8ad72e15fc26c9a8b11495051f26f"
+      },
+      "golden_passed": [
+        "conv_state",
+        "final_state",
+        "k_pages",
+        "v_pages",
+        "residual_out",
+        "mlp_out"
+      ]
+    },
+    "prefill_text_fwd": {
+      "shape": "[case] prefill_text_fwd groups=1 (4 layers) T=512 starts=(0,) page_bases=(0,) logits=1 random weights",
+      "card": "0",
+      "vec_high_water_bytes": 180992,
+      "vec_headroom_bytes": 7424,
+      "addresses": {
+        "diff": 131072,
+        "diff_v1": 131072,
+        "g_col": 163840
+      },
+      "callable_sha256": {
+        "chip": "b4d17c8946f516f5389e2f6f394e0c7643585e9117957a2dae7353f219f44369"
+      },
+      "golden_passed": [
+        "conv_state",
+        "final_state",
+        "k_pages",
+        "v_pages",
+        "residual_out",
+        "mlp_out",
+        "logits"
+      ]
+    }
+  },
+  "verified_compiler_commit": "57285bf080a7e5764163f1df125dcca7ecc1183d"
+}

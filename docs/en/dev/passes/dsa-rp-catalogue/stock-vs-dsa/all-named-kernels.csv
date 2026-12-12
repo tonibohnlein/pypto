@@ -1,0 +1,93 @@
+model,fixture,kernel,core,reservations,stock_us,dsa_us,pct,low95,high95,stock_repeat_low,stock_repeat_high,dsa_repeat_low,dsa_repeat_high,same_child_bytes,repeat_control_within_3pct,verdict
+DS-DSpark,dshead,hc_head_linear,aic,4,25.5579,25.5184,-0.179,-1.758,1.426,-0.494,0.559,-0.094,0.317,False,True,within 3%
+DS-DSpark,dshead,hc_head_reduce,aiv,4,10.0699,9.6855,-3.818,-4.007,-3.629,-0.595,0.393,-0.447,0.869,False,True,faster
+DS-DSpark,dshead,hc_head_rms,aiv,4,10.8583,10.3309,-4.838,-6.882,-2.75,-0.854,1.391,-0.69,0.412,False,True,inconclusive
+DS-DSpark,dshead-rms,hc_head_linear,aic,4,26.1209,26.1545,0.125,-0.833,1.092,-0.132,0.511,-0.834,0.597,False,True,within 3%
+DS-DSpark,dshead-rms,hc_head_reduce,aiv,4,10.1128,9.7255,-3.833,-4.237,-3.427,-0.779,0.568,-0.224,0.48,False,True,faster
+DS-DSpark,dshead-rms,hc_head_rms,aiv,4,10.6695,10.1733,-4.648,-5.286,-4.006,-0.634,0.346,-1.128,1.647,False,True,faster
+DS-DSpark,dsproj,qr_proj_matmul,aic,4,8.6679,8.6478,-0.237,-0.949,0.48,-0.111,0.61,-1.009,0.723,False,True,within 3%
+DS-DSpark,dsproj,qproj_matmul,aic,4,27.9313,27.9284,-0.011,-0.292,0.271,-0.454,0.377,-0.228,0.505,False,True,within 3%
+DS-DSpark,dsproj,kv_proj_matmul,aic,4,16.3893,16.3514,-0.222,-0.981,0.544,-0.132,0.102,-0.42,0.923,False,True,within 3%
+DS-DSpark,dsproj,qproj_dequant_rms_nope_rope,aiv,4,7.2449,7.3776,1.839,1.519,2.16,-1.859,1.582,-1.139,1.769,False,True,within 3%
+DS-DSpark,dsproj,q_rope_prepare,aiv,4,3.0426,3.0861,1.42,-1.49,4.416,-2.086,2.082,-1.424,1.49,False,True,inconclusive
+DS-DSpark,dsproj,kv_proj_reduce,aiv,4,1.5583,1.638,4.915,-2.546,12.947,-2.472,5.554,-3.494,2.216,True,False,repeat unresolved
+DS-DSpark,dsproj,kv_rms_norm_rope,aiv,4,8.4403,8.5265,1.073,-1.04,3.232,-2.327,2.888,-1.354,3.038,False,False,repeat unresolved
+DS-DSpark,dsproj,qr_proj_seed,aiv,4,3.4634,3.4855,0.642,-0.461,1.758,-0.725,0.592,-0.248,1.234,True,True,within 3%
+DS-DSpark,dsproj,qr_rms_norm_quant,aiv,4,5.5927,5.318,-4.916,-6.769,-3.026,-0.404,0.987,-1.756,0.908,False,True,faster
+DS-MTP,mtphead,hc_head_linear_tail,aic,4,5.7849,5.7903,0.089,-0.708,0.893,-1.992,0.54,-0.994,1.888,False,True,within 3%
+DS-MTP,mtphead,hc_head_linear_seed,aiv,4,0.6425,0.6141,-4.404,-6.187,-2.586,-3.224,2.831,-1.621,1.966,True,False,repeat unresolved
+DS-MTP,mtphead,hc_head_reduce,aiv,4,6.0607,5.9968,-1.057,-1.584,-0.527,-0.645,0.864,-0.704,0.385,False,True,within 3%
+DS-MTP,mtphead,hc_head_rms,aiv,4,1.9653,1.6276,-17.21,-19.739,-14.6,-0.213,0.238,-0.396,0.657,False,True,faster
+DS-MTP,mtp,hc_head_linear_tail,aic,4,6.0273,6.0367,0.158,-0.629,0.951,-0.57,1.314,-0.551,1.497,False,True,within 3%
+DS-MTP,mtp,hc_head_linear_seed,aiv,4,0.6368,0.5979,-6.091,-6.77,-5.407,-5.51,5.236,-1.743,2.914,True,False,repeat unresolved
+DS-MTP,mtp,hc_head_reduce,aiv,4,6.3726,6.2966,-1.194,-1.625,-0.761,-0.865,1.34,-0.934,0.568,False,True,within 3%
+DS-MTP,mtp,hc_head_rms,aiv,4,1.995,1.6731,-16.163,-18.555,-13.702,-1.103,1.08,-2.062,1.605,False,True,faster
+DS-V4.1,vision1024,vision_rmsnorm,aiv,4,8.2773,8.3478,0.851,0.561,1.142,-0.19,0.36,-0.4,0.253,False,True,within 3%
+DS-V4.1,vision128,vision_rmsnorm,aiv,4,2.8772,2.8753,-0.045,-0.761,0.675,-1.786,0.848,-0.575,0.7,False,True,within 3%
+DS-W8A8,confidence,dspark_markov_projection,aic,4,76.6133,76.6343,0.027,-0.01,0.065,-0.186,0.071,-0.032,0.033,False,True,within 3%
+DS-W8A8,confidence,dspark_markov_logits,aiv,4,5.9107,4.8381,-18.146,-18.714,-17.575,-1.133,1.058,0.179,0.722,False,True,faster
+DS-W8A8,confidence,dspark_confidence,aiv,4,14.2608,11.4118,-19.979,-20.607,-19.345,-0.388,0.342,-0.138,0.508,False,True,faster
+DS-W8A8,confidence,dspark_markov_lookup,aiv,4,1.5351,1.335,-13.033,-13.344,-12.722,-0.373,1.2,-0.488,0.334,False,True,faster
+DS-W8A8,confidence,lm_head_greedy_sample,aiv,4,32.7976,32.801,0.01,-0.014,0.034,-0.071,0.052,-0.058,0.034,False,True,within 3%
+DS-W8A8,lookup,dspark_markov_projection,aic,4,76.6032,76.581,-0.027,-0.103,0.049,-0.122,0.171,-0.062,0.054,False,True,within 3%
+DS-W8A8,lookup,dspark_confidence,aiv,4,14.4683,11.5978,-19.842,-20.967,-18.701,-0.274,0.063,-0.23,0.138,False,True,faster
+DS-W8A8,lookup,dspark_markov_logits,aiv,4,5.9388,4.855,-18.254,-18.984,-17.519,-1.204,0.435,-0.541,0.78,False,True,faster
+DS-W8A8,lookup,dspark_markov_lookup,aiv,4,1.5328,1.3471,-12.112,-12.657,-11.563,-0.62,0.724,-0.805,0.876,False,True,faster
+DS-W8A8,lookup,lm_head_greedy_sample,aiv,4,32.6136,32.6177,0.012,-0.015,0.04,-0.047,0.025,-0.054,0.022,False,True,within 3%
+DS-W8A8,markov,dspark_markov_projection,aic,4,77.1894,77.1817,-0.01,-0.104,0.084,-0.14,0.018,-0.141,0.125,False,True,within 3%
+DS-W8A8,markov,dspark_confidence,aiv,4,14.2445,11.4773,-19.422,-20.122,-18.716,-0.181,0.42,-0.493,0.382,False,True,faster
+DS-W8A8,markov,dspark_markov_logits,aiv,4,5.9465,4.8606,-18.273,-19.399,-17.132,-0.624,0.775,-0.226,0.92,False,True,faster
+DS-W8A8,markov,lm_head_greedy_sample,aiv,4,32.6434,32.6439,0.002,-0.043,0.046,-0.042,0.058,-0.029,0.052,False,True,within 3%
+DS-W8A8,markov,dspark_markov_lookup,aiv,4,1.5293,1.3429,-12.189,-12.78,-11.594,-0.409,0.467,0.026,0.391,False,True,faster
+DS-lowlat,lowpost,hc_post,aiv,4,6.6534,5.8354,-12.354,-15.197,-9.416,-0.096,0.354,-0.42,0.041,False,True,faster
+DS-lowlat,hcpre,hc_pre_linear,aic,4,5.6453,5.6486,0.057,-0.29,0.405,-0.919,0.244,-0.559,0.71,False,True,within 3%
+DS-lowlat,hcpre,comb_sinkhorn,aiv,4,14.2897,14.3362,0.325,0.247,0.402,-0.2,0.305,-0.067,0.123,False,True,within 3%
+DS-lowlat,hcpre,hc_pre_rms,aiv,4,8.9994,9.0485,0.546,0.212,0.881,-0.206,0.356,-0.212,0.328,False,True,within 3%
+DS-lowlat,hcpre,mix_x,aiv,4,4.4298,4.4973,1.469,-2.611,5.721,-2.243,2.719,-0.426,1.374,False,True,inconclusive
+DS-lowlat,hcpre,hc_pre_linear_reduce,aiv,4,2.5109,2.5256,0.587,0.06,1.116,-1.032,0.049,-0.047,0.239,True,True,within 3%
+DS-lowlat,hcpre,split_pre_post,aiv,4,2.8563,2.4708,-13.502,-15.072,-11.902,-1.715,2.198,-0.941,1.837,False,True,faster
+DS-lowlat,hcmix,hc_pre_linear,aic,4,5.649,5.6418,-0.128,-0.701,0.449,-0.29,0.781,-0.517,0.278,False,True,within 3%
+DS-lowlat,hcmix,hc_pre_rms,aiv,4,9.3098,9.3233,0.153,-1.245,1.572,-1.477,1.483,-0.562,1.019,False,True,within 3%
+DS-lowlat,hcmix,mix_x,aiv,4,4.5252,4.5784,1.132,-4.062,6.607,-1.211,2.531,-0.335,1.363,False,True,inconclusive
+DS-lowlat,hcmix,hc_pre_linear_reduce,aiv,4,2.4391,2.473,1.398,0.333,2.474,-1.406,1.449,-1.263,0.514,True,True,within 3%
+DS-lowlat,hcmix,comb_sinkhorn,aiv,4,14.3996,14.4585,0.409,0.236,0.583,-0.25,0.192,-0.131,0.109,False,True,within 3%
+DS-lowlat,hcmix,split_pre_post,aiv,4,2.8545,2.4987,-12.465,-14.143,-10.755,-2.299,0.679,-1.482,1.333,False,True,faster
+DS-lowlat,llproj,kv_proj_matmul,aic,4,13.5158,13.5183,0.018,-0.056,0.093,-0.336,0.121,-0.014,0.098,False,True,within 3%
+DS-lowlat,llproj,qproj_matmul,aic,4,8.7293,8.7214,-0.09,-0.342,0.162,-0.401,-0.14,-0.463,0.094,False,True,within 3%
+DS-lowlat,llproj,qr_proj_matmul,aic,4,24.938,24.9315,-0.026,-0.238,0.186,-0.255,0.249,-0.089,0.061,False,True,within 3%
+DS-lowlat,llproj,qr_proj_seed,aiv,4,2.0088,2.0061,-0.131,-0.569,0.309,-1.182,1.632,-1.061,1.235,True,True,within 3%
+DS-lowlat,llproj,kv_proj_seed,aiv,4,1.3445,1.3312,-0.987,-3.216,1.293,-1.13,0.573,-2.381,2.191,True,True,inconclusive
+DS-lowlat,llproj,q_rope_prepare,aiv,4,1.964,2.0669,5.241,3.944,6.554,-0.454,1.993,-1.588,1.59,False,True,slower
+DS-lowlat,llproj,qr_rms_norm_quant,aiv,4,5.1751,4.6331,-10.472,-10.967,-9.975,-0.568,1.097,-0.673,1.489,False,True,faster
+DS-lowlat,llproj,qproj_dequant_rms_nope_rope,aiv,4,10.7705,10.8561,0.795,0.504,1.086,-0.108,0.268,-0.348,0.444,False,True,within 3%
+DS-lowlat,llproj,kv_rms_norm_rope,aiv,4,4.6331,4.2975,-7.246,-7.612,-6.88,-1.452,0.952,-0.935,1.365,False,True,faster
+DS-lowlat,drms,rms_norm,aiv,4,1.959,1.9622,0.167,-0.251,0.588,-0.319,0.397,-0.666,0.513,False,True,within 3%
+GLM,dense,dn_gate_up_mm,aic,4,10.3963,10.3959,-0.004,-0.146,0.139,-0.478,0.486,-0.473,0.512,False,True,within 3%
+GLM,dense,dn_w2_mm,aic,4,4.1358,3.9826,-3.705,-5.251,-2.134,-1.007,1.087,-1.275,0.569,False,True,inconclusive
+GLM,dense,dn_h_i8_init,aiv,4,1.1161,1.1068,-0.815,-4.605,3.125,-1.777,1.525,-2.315,3.457,True,False,repeat unresolved
+GLM,dense,dn_gate_up_act_q,aiv,4,65.5811,63.8737,-2.604,-2.751,-2.456,-0.045,0.026,-0.059,0.121,False,True,within 3%
+GLM,dense,dn_w2_act,aiv,4,7.3294,7.0135,-4.309,-4.811,-3.805,-0.57,0.434,-0.893,0.302,False,True,faster
+GLM,route-clean,gate,aiv,4,154.7055,152.4142,-1.481,-1.516,-1.446,-0.01,0.016,-0.009,0.011,False,True,within 3%
+GLM,route-clean,glm53_rmsnorm_quant,aiv,4,108.117,104.0362,-3.775,-3.85,-3.699,-0.053,0.077,-0.042,0.037,False,True,faster
+GLM,route-clean,route_sort,aiv,4,9.6099,9.6168,0.072,-1.504,1.673,-0.965,0.724,-1.06,0.84,False,True,within 3%
+GLM,route-clean,gate_pre_route,aiv,4,1.3458,1.2219,-9.203,-10.342,-8.05,-0.204,1.496,-0.857,0.996,False,True,faster
+Qwen14,greedy,greedy_sample,aiv,4,247.3206,253.4784,2.49,2.385,2.595,-0.032,0.015,-0.014,0.013,False,True,within 3%
+Qwen14,q14,rope_kv_cache,aiv,4,44.8125,29.8972,-33.286,-33.9,-32.667,-0.603,0.279,-0.101,0.26,False,True,faster
+Qwen27,attnquant,attn_gate_quant_token,aiv,4,4.4123,4.2778,-3.051,-3.825,-2.271,-0.438,0.482,-0.662,0.575,False,True,inconclusive
+Qwen27,attnquant,attn_gate_quant_scale,aiv,4,0.8591,0.8578,-0.156,-1.658,1.37,-0.726,0.462,-0.99,1.632,False,True,within 3%
+Qwen27,short,decode_short_conv,aiv,4,8.8858,8.5206,-4.148,-7.576,-0.594,-1.26,0.768,-1.188,0.792,False,True,inconclusive
+Qwen27,gate192,gated_rmsnorm_bf16_token,aiv,4,17.4528,15.9258,-8.754,-9.581,-7.92,-1.159,0.79,0.007,0.439,False,True,faster
+Qwen27,gate64,gated_rmsnorm_bf16_token,aiv,4,9.8045,9.9041,1.168,-5.665,8.497,-0.952,1.463,-2.006,2.237,False,True,inconclusive
+Qwen27,grms,gated_rmsnorm_scale,aiv,4,0.8399,0.8437,0.445,-0.965,1.876,-0.277,1.213,-1.175,1.501,False,True,within 3%
+Qwen27,grms,gated_rmsnorm_token,aiv,4,6.2013,6.2943,1.503,0.095,2.93,-0.727,0.67,-0.824,0.477,False,True,within 3%
+Qwen27,qknorm,qk_norm,aiv,4,17.6554,16.4459,-6.851,-7.097,-6.604,-0.646,0.258,-0.199,0.142,False,True,faster
+Qwen27,qknorm,gate,aiv,4,10.2937,10.1361,-1.53,-2.034,-1.024,-0.346,0.099,-0.219,0.413,False,True,within 3%
+Qwen27,rope1536,qk_rmsnorm_rope,aiv,4,60.9316,55.1366,-9.51,-13.03,-5.848,-0.659,0.374,-0.944,0.82,False,True,faster
+Qwen27,rope32,qk_rmsnorm_rope,aiv,4,3.7241,3.7068,-0.444,-2.554,1.711,-1.56,2.258,-1.523,1.307,False,True,within 3%
+Qwen27,quantx,quant_x_amax,aiv,4,3.2858,3.2665,-0.582,-1.184,0.024,-1.342,-0.379,-2.505,2.248,True,True,within 3%
+Qwen27,quantx,quant_x_apply,aiv,4,2.7565,2.561,-7.112,-9.224,-4.95,-0.832,1.643,-0.838,1.437,False,True,faster
+Qwen27,quantx,quant_x_scale,aiv,4,0.6584,0.6623,0.579,-0.285,1.451,-3.689,2.785,-2.111,1.685,True,False,repeat unresolved
+Qwen27,conv,short_conv,aiv,4,29.7502,28.7758,-3.264,-4.66,-1.848,-0.439,0.08,-0.089,0.201,False,True,inconclusive
+Qwen27,swiglu,swiglu_quant,aiv,4,133.9126,133.0806,-0.621,-0.724,-0.518,-0.112,0.062,-0.011,0.032,False,True,within 3%
+Qwen27,wy,wy_fast_aic,aic,4,107.6103,97.0975,-9.769,-10.164,-9.374,-0.038,0.078,-0.097,0.074,False,True,faster
+Qwen27,wy,wy_fast_aiv,aiv,4,106.0314,95.9569,-9.502,-9.903,-9.099,-0.049,0.086,-0.055,0.068,False,True,faster

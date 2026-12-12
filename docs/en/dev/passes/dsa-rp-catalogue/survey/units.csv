@@ -1,0 +1,27 @@
+family,kernel,allocations,stock_sites,vec_extent_estimate
+quantx,quant_x_amax,14,"[2, 2, 4]",163968
+quantx,quant_x_apply,16,"[4, 4, 7]",122944
+quantx,quant_x_scale,2,"[2, 2, 2]",1024
+dshead,hc_head_linear,12,"[19, 19, 3]",1024
+dshead,hc_head_linear_tail,12,"[19, 19, 4]",1024
+dshead,hc_head_reduce,87,"[36, 36, 41]",131584
+dshead,hc_head_rms,56,"[15, 15, 19]",132352
+pack,pack_x_hc,2,"[6, 6, 1]",3072
+lowpost,hc_post,45,"[27, 27, 18]",163840
+attnquant,attn_gate_quant_scale,5,"[2, 2, 1]",9280
+attnquant,attn_gate_quant_token,28,"[9, 9, 17]",62976
+greedy,greedy_sample,22,"[19, 19, 13]",14336
+route,gate,545,"[15, 15, 318]",49664
+route,gate_pre_route,3,"[6, 6, 5]",18432
+route,glm53_rmsnorm_quant,177,"[38, 38, 93]",51872
+route,route_sort,61,"[7, 7, 37]",36896
+markov,dspark_confidence,25,"[10, 10, 10]",24640
+markov,dspark_markov_logits,3,"[4, 4, 0]",2048
+markov,dspark_markov_lookup,2,"[3, 3, 0]",8192
+markov,dspark_markov_projection,5,"[12, 12, 2]",0
+markov,lm_head_greedy_sample,28,"[22, 22, 10]",20512
+mtphead,hc_head_linear,12,"[19, 19, 3]",1024
+mtphead,hc_head_linear_seed,1,"[1, 1, 0]",1024
+mtphead,hc_head_linear_tail,12,"[19, 19, 4]",1024
+mtphead,hc_head_reduce,51,"[9, 9, 18]",65792
+mtphead,hc_head_rms,14,"[4, 4, 4]",65600

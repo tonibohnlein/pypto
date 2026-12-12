@@ -1,0 +1,20 @@
+{
+  "*.pto": {
+    "count": 33,
+    "changed": []
+  },
+  "*.cpp": {
+    "count": 76,
+    "changed": []
+  },
+  "changed_orchestration_sections": [
+    ".note.gnu.build-id",
+    ".rodata",
+    ".debug_info",
+    ".debug_line",
+    ".debug_str"
+  ],
+  "orchestration_text_sha256": "4b3a12a4d3f9b536dfaa1466b33cf70575921194ee121ded22ef4783762ddce1",
+  "only_rodata_difference_is_arm_path": true,
+  "host_orch_identical": true
+}

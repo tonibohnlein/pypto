@@ -1,0 +1,154 @@
+{
+  "1-N": {
+    "conv_state": {
+      "mismatches": 816843,
+      "elements": 3010560,
+      "changed": 2947294,
+      "max_absolute": 198.5
+    },
+    "final_state": {
+      "mismatches": 62914394,
+      "elements": 77070336,
+      "changed": 75497470,
+      "max_absolute": 13.917511940002441
+    },
+    "k_pages": {
+      "mismatches": 32677,
+      "elements": 16777216,
+      "changed": 32748,
+      "max_absolute": 4.78125
+    },
+    "v_pages": {
+      "mismatches": 32692,
+      "elements": 16777216,
+      "changed": 32764,
+      "max_absolute": 173.5
+    },
+    "residual_out": {
+      "mismatches": 81920,
+      "elements": 81920,
+      "changed": 81920,
+      "max_absolute": 726692.0
+    },
+    "mlp_out": {
+      "mismatches": 81773,
+      "elements": 81920,
+      "changed": 81919,
+      "max_absolute": 419840.0
+    }
+  },
+  "2-Nb": {
+    "conv_state": {
+      "mismatches": 816756,
+      "elements": 3010560,
+      "changed": 2947299,
+      "max_absolute": 185.5
+    },
+    "final_state": {
+      "mismatches": 62914298,
+      "elements": 77070336,
+      "changed": 75497470,
+      "max_absolute": 13.895248413085938
+    },
+    "k_pages": {
+      "mismatches": 32677,
+      "elements": 16777216,
+      "changed": 32743,
+      "max_absolute": 5.1572265625
+    },
+    "v_pages": {
+      "mismatches": 32695,
+      "elements": 16777216,
+      "changed": 32767,
+      "max_absolute": 162.6875
+    },
+    "residual_out": {
+      "mismatches": 81920,
+      "elements": 81920,
+      "changed": 81920,
+      "max_absolute": 744028.125
+    },
+    "mlp_out": {
+      "mismatches": 81799,
+      "elements": 81920,
+      "changed": 81919,
+      "max_absolute": 395264.0
+    }
+  },
+  "3-B": {
+    "conv_state": {
+      "mismatches": 816728,
+      "elements": 3010560,
+      "changed": 2947292,
+      "max_absolute": 188.0
+    },
+    "final_state": {
+      "mismatches": 62914341,
+      "elements": 77070336,
+      "changed": 75497465,
+      "max_absolute": 23.99240493774414
+    },
+    "k_pages": {
+      "mismatches": 32693,
+      "elements": 16777216,
+      "changed": 32737,
+      "max_absolute": 4.80859375
+    },
+    "v_pages": {
+      "mismatches": 32689,
+      "elements": 16777216,
+      "changed": 32768,
+      "max_absolute": 172.5
+    },
+    "residual_out": {
+      "mismatches": 81920,
+      "elements": 81920,
+      "changed": 81920,
+      "max_absolute": 662197.875
+    },
+    "mlp_out": {
+      "mismatches": 81792,
+      "elements": 81920,
+      "changed": 81920,
+      "max_absolute": 471040.0
+    }
+  },
+  "4-B": {
+    "conv_state": {
+      "mismatches": 817099,
+      "elements": 3010560,
+      "changed": 2947295,
+      "max_absolute": 224.0
+    },
+    "final_state": {
+      "mismatches": 62914358,
+      "elements": 77070336,
+      "changed": 75497469,
+      "max_absolute": 16.31512451171875
+    },
+    "k_pages": {
+      "mismatches": 32698,
+      "elements": 16777216,
+      "changed": 32743,
+      "max_absolute": 5.1171875
+    },
+    "v_pages": {
+      "mismatches": 32699,
+      "elements": 16777216,
+      "changed": 32765,
+      "max_absolute": 186.5
+    },
+    "residual_out": {
+      "mismatches": 81920,
+      "elements": 81920,
+      "changed": 81920,
+      "max_absolute": 816331.5
+    },
+    "mlp_out": {
+      "mismatches": 81811,
+      "elements": 81920,
+      "changed": 81920,
+      "max_absolute": 402432.0
+    }
+  }
+}

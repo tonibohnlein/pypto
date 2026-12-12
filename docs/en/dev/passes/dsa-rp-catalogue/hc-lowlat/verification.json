@@ -1,0 +1,28 @@
+{
+  "programs": 23,
+  "functions": 158,
+  "changed_placed_ir": [
+    "dshead/hc_head_rms",
+    "eight-llproj/qproj_dequant_rms_nope_rope"
+  ],
+  "added_strict_edges": [
+    {
+      "first_interval": 5,
+      "second_interval": 28,
+      "first_name": "q_head_acc_inline107__tile",
+      "second_name": "q_rope_bf16_inline128__tile",
+      "cost": 1
+    },
+    {
+      "first_interval": 7,
+      "second_interval": 48,
+      "first_name": "q_head_acc_inline107__tile",
+      "second_name": "q_rope_bf16_inline128__tile",
+      "cost": 1
+    }
+  ],
+  "packet_sha256": {
+    "dshead-rms": "bc818a9a1b87ff09683fcb1e2ef2f7a5033e78364c12697a77508d9e42101396",
+    "llproj": "fba0f93c6662bf9ae7463da4b56b935efa1cc5b0c79f84b593e9008e1fa04784"
+  }
+}

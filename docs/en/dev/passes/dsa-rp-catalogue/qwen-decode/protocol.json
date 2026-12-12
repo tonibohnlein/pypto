@@ -1,0 +1,9 @@
+{
+  "warmups": 4,
+  "blocks": 12,
+  "order": "ABBA, BAAB alternating; 6 blocks each",
+  "inference": "paired block mean latency difference; geometric mean paired ratio, two-sided Student t interval on block log ratios; 95%",
+  "control": "N/Nb 95% interval wholly within -3% to +3%",
+  "material": "B/N 95% interval wholly beyond +/-3%, valid control and output agreement required for production claim",
+  "validation": "execution-only: seed 17 same-N repeat and B/N readbacks disagreed"
+}

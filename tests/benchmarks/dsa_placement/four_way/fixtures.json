@@ -1,0 +1,1775 @@
+{
+  "attnquant": {
+    "bench.py": "fixtures/attnquant/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "attnquant": {
+        "family": "attnquant",
+        "kernel": "attn_gate_quant_token",
+        "tile": "11",
+        "role": "store",
+        "old": "1536",
+        "new": "73728",
+        "bytes": "6144",
+        "peers": "att__tile act__tile q__tile q32__tile",
+        "base_sets": "9",
+        "new_sets": "7",
+        "delta": "-2",
+        "waits_delta": "-2",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "attnquant-base": {
+        "sha256": "f6a5b89deedbd93acb86f9370799e0798ac4cb0dc3a91d4b40285d86edece42c",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "attnquant-stock": {
+        "sha256": "19eee4053bbec5d6c60daf7fffa561227330ad32ba2d371530039a07e7affdc3",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "attnquant-forced": {
+        "sha256": "bc1f4c0d32b7ea6ffce33f4e7e1efc9540e7c9d67b9a89294282fb01a8fde5bc",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "attnquant-local": {
+        "sha256": "f6a5b89deedbd93acb86f9370799e0798ac4cb0dc3a91d4b40285d86edece42c",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "confidence": {
+    "bench.py": "fixtures/confidence/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "markov": {
+        "family": "markov",
+        "kernel": "dspark_confidence",
+        "tile": "weight__tile",
+        "role": "load",
+        "old": "8192",
+        "new": "32768",
+        "bytes": "1024",
+        "peers": "t__tile 0 tmp_tile 4 markov_weight__tile 7 8",
+        "base_sets": "10",
+        "new_sets": "9",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "1"
+      }
+    },
+    "images.json": {
+      "markov-base": {
+        "sha256": "bd7a20ce6afe7bb513048e2e1de5e6c6fb23f213d0b85ecad772f2e193fb7129",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-stock": {
+        "sha256": "38780128c3f5cc69bc1b543675b3a46b8d9892632d442bb396f523e30a8612b6",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-forced": {
+        "sha256": "51b96af9b5acf726f875918cce1843ad6631114f7f3d9c2cfd9d647dc59254da",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-local": {
+        "sha256": "bd7a20ce6afe7bb513048e2e1de5e6c6fb23f213d0b85ecad772f2e193fb7129",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "conv": {
+    "bench.py": "fixtures/conv/bench.py",
+    "cases.py": "fixtures/conv/cases.py",
+    "selected.json": {
+      "conv": {
+        "family": "conv",
+        "kernel": "short_conv",
+        "tile": "t__tile",
+        "role": "load",
+        "old": "94208",
+        "new": "139264",
+        "bytes": "8192",
+        "peers": "7 13 19",
+        "base_sets": "22",
+        "new_sets": "26",
+        "delta": "4",
+        "waits_delta": "4",
+        "barriers_delta": "-1"
+      }
+    },
+    "images.json": {
+      "conv-base": {
+        "sha256": "98058248d3e32f38765c9f48f94484bcca1911dbda77eef91231263674b1bdb6",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "conv-stock": {
+        "sha256": "47bb57067c169b893eae82c2c637cad5f2d5d13d7e68c8a9dacb148356bafbe1",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "conv-forced": {
+        "sha256": "437d59999371f3f9276f2de822cd0918acf55b3ebc1c34ad4ab5571cc801ffdc",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "conv-local": {
+        "sha256": "98058248d3e32f38765c9f48f94484bcca1911dbda77eef91231263674b1bdb6",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "dense": {
+    "bench.py": "fixtures/dense/bench.py",
+    "cases.py": "fixtures/dense/cases.py",
+    "selected.json": {
+      "dense": {
+        "family": "dense",
+        "kernel": "dn_gate_up_act_q",
+        "tile": "0",
+        "role": "load",
+        "old": "4096",
+        "new": "73728",
+        "bytes": "512",
+        "peers": "up_w_scale_inline77__tile up_w_scale_v1_inline81__tile 8 10 limited_inline137__tile rh_inline140__tile 13 rt_inline143__tile 316 320 330 332 bits_inline163__tile scale_inline164__tile denominator_inline93__tile 348 chunk_amax_inline98__tile cmp_zero 353 approximate_inline176__tile",
+        "base_sets": "18",
+        "new_sets": "15",
+        "delta": "-3",
+        "waits_delta": "-3",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "dense-base": {
+        "sha256": "cc0d53ca4b9094d609b45276df3d44249391431c99155ad1c021ac363d334bfd",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dense-stock": {
+        "sha256": "5653ed62d446b1b6b89eae6b701d3e68d6ee957ca718841164369501e24db6d6",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dense-forced": {
+        "sha256": "ac2211349db9b93ac17757bbc34ac0b7727a50861db4a329242c0ac9ba84a698",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dense-local": {
+        "sha256": "cc0d53ca4b9094d609b45276df3d44249391431c99155ad1c021ac363d334bfd",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "drms": {
+    "bench.py": "fixtures/drms/bench.py",
+    "cases.py": "fixtures/drms/cases.py",
+    "selected.json": {
+      "drms": {
+        "family": "drms",
+        "kernel": "rms_norm",
+        "tile": "x_row_bf16_inline4__ssa_v0",
+        "role": "load",
+        "old": "16448",
+        "new": "73728",
+        "bytes": "8192",
+        "peers": "w_row_inline7__ssa_v0 normed_bf16_inline25__ssa_v0",
+        "base_sets": "4",
+        "new_sets": "4",
+        "delta": "0",
+        "waits_delta": "0",
+        "barriers_delta": "-1"
+      }
+    },
+    "images.json": {
+      "drms-base": {
+        "sha256": "ec25c183d9917d3dddce7e6636fc39f2276dcd53a508f32d6a2eddc70f521863",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "drms-stock": {
+        "sha256": "30ab22e367e8f8e5409da59b59b122791aaa934625b28a2153e26ca7ba5025af",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "drms-forced": {
+        "sha256": "0337587fc517f40c874b8b1b83397251cf3981fdf3f56b569da25a0a1e400f3a",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "drms-local": {
+        "sha256": "ec25c183d9917d3dddce7e6636fc39f2276dcd53a508f32d6a2eddc70f521863",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "dshead": {
+    "bench.py": "fixtures/attnquant/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "dshead": {
+        "family": "dshead",
+        "kernel": "hc_head_reduce",
+        "tile": "mix__tile",
+        "role": "load",
+        "old": "512",
+        "new": "139264",
+        "bytes": "512",
+        "peers": "0 tmp_tile t__row_major_tmp_v1 2 t__rm_a0_tmp_v2 t__row_major_tmp_v3 3 inv_row__rm_a0_tmp_v4 4 scaled__tile logits__tile 6 7 8 pre_val__tile x_h0_full__tile 15 y01_full__tile y_tile_full__tile x_h0_tail__tile 20 y01_tail__tile y_tile_tail__tile",
+        "base_sets": "36",
+        "new_sets": "35",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "1"
+      }
+    },
+    "images.json": {
+      "dshead-base": {
+        "sha256": "01f1b39c261036caf41e032acdd192ad7119e60616b0cde9caa23fc9178a264b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dshead-stock": {
+        "sha256": "81396ff8de15ec8d8c390e377c3387167cc4f757eab284c16f38dde84aa19b9a",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dshead-forced": {
+        "sha256": "4ad56125600fe490ae871cc7a7945b79f8278f588eb67ddecb28d1a165b2aaa8",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dshead-local": {
+        "sha256": "01f1b39c261036caf41e032acdd192ad7119e60616b0cde9caa23fc9178a264b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "dshead-rms": {
+    "bench.py": "fixtures/attnquant/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "dshead": {
+        "family": "dshead",
+        "kernel": "hc_head_rms",
+        "tile": "x_rms_full__tile",
+        "role": "load",
+        "old": "66560",
+        "new": "139264",
+        "bytes": "32768",
+        "peers": "t__tile x_rms_tail__tile 2 5 19 20 25 26 30",
+        "base_sets": "15",
+        "new_sets": "15",
+        "delta": "0",
+        "waits_delta": "0",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "dshead-base": {
+        "sha256": "01f1b39c261036caf41e032acdd192ad7119e60616b0cde9caa23fc9178a264b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dshead-stock": {
+        "sha256": "81396ff8de15ec8d8c390e377c3387167cc4f757eab284c16f38dde84aa19b9a",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dshead-forced": {
+        "sha256": "c09aef8e675821aad6f21b57518932215ad2361865fb5dc2b4a411cff0241c45",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dshead-local": {
+        "sha256": "01f1b39c261036caf41e032acdd192ad7119e60616b0cde9caa23fc9178a264b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "dsproj": {
+    "bench.py": "fixtures/dense/bench.py",
+    "cases.py": "fixtures/dense/cases.py",
+    "selected.json": {
+      "dsproj": {
+        "family": "dsproj",
+        "kernel": "qproj_dequant_rms_nope_rope",
+        "tile": "q_nope_bf16_inline1314__ssa_v0",
+        "role": "store",
+        "old": "121024",
+        "new": "172032",
+        "bytes": "14336",
+        "peers": "q_head_scale_raw_inline1311__ssa_v0 q_head_scale_inline1312__ssa_v0 squares_inline1359__ssa_v0 nope_bf16_inline1366__ssa_v0 10 11 14 15 41 42 45 46 q_row_offset_inline1326__ssa_v0 q_head_sq_sum_tail_inline1340__ssa_v0 t__rm_a0_tmp_v0 q_nope_bf16_tail_inline1343__ssa_v0",
+        "base_sets": "59",
+        "new_sets": "58",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "dsproj-base": {
+        "sha256": "7c7946c430a939d5cfe26158371d248936b9373be9a6a01cd154347980a889c7",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dsproj-stock": {
+        "sha256": "6e9fa4838e4b73b24ac0758b7b98ca4bbd6129007fb0ffed7b5a6aa6d4d18ef3",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dsproj-forced": {
+        "sha256": "6100fb7cd577c736a54cc3033fce6e31fbde4c5c70f3555bcf00a406a4f80dcc",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "dsproj-local": {
+        "sha256": "d307037aaea4bf2851a5f8cefa754169a1cb7d89caafaee1aa208f2b06fdf19d",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "gate192": {
+    "bench.py": "fixtures/gate192/bench.py",
+    "cases.py": "fixtures/gate192/cases.py",
+    "selected.json": {
+      "gatebf": {
+        "family": "gatebf",
+        "kernel": "gated_rmsnorm_bf16_token",
+        "tile": "14",
+        "role": "store",
+        "old": "25472",
+        "new": "81920",
+        "bytes": "12288",
+        "peers": "1 2 t__row_major_tmp_v1 4 t__rm_a0_tmp_v2 t__row_major_tmp_v3 5 inv_rms__rm_a0_tmp_v4 normed_bf__tile 8 9 10 11 12 y_bf__tile",
+        "aliases": "y_bf__tile 14",
+        "reader_only_screen": {
+          "base_sets": "9",
+          "new_sets": "6",
+          "delta": "-3",
+          "waits_delta": "-3",
+          "barriers_delta": "1"
+        },
+        "base_sets": 10,
+        "new_sets": 10,
+        "delta": 0,
+        "waits_delta": 0,
+        "barriers_delta": 0,
+        "source_for_counts": "assembled frozen callable C++",
+        "moved_descriptors": [
+          "y_bf__tile",
+          "14"
+        ],
+        "changed_pipes": {
+          "MTE3->MTE2": -2,
+          "MTE3->V": 2
+        }
+      }
+    },
+    "images.json": {
+      "gatebf-base": {
+        "sha256": "8df0612d89552351754880a12c7595efdc91bef87c19da889f5c291ffdcdee2c",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "gatebf-stock": {
+        "sha256": "5187b7d09de43c7e1ce4bba8259ae1d9b610c15952c209730c2372a3c2e2b9cb",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "gatebf-forced": {
+        "sha256": "68ee0429ba73afab9c12a2f6630162d243f899b7583364616beab6a0379cd9db",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "gatebf-local": {
+        "sha256": "8df0612d89552351754880a12c7595efdc91bef87c19da889f5c291ffdcdee2c",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "gate64": {
+    "bench.py": "fixtures/gate192/bench.py",
+    "cases.py": "fixtures/gate64/cases.py",
+    "selected.json": {
+      "gatebf": {
+        "family": "gatebf",
+        "kernel": "gated_rmsnorm_bf16_token",
+        "tile": "14",
+        "role": "store",
+        "old": "25472",
+        "new": "81920",
+        "bytes": "12288",
+        "peers": "1 2 t__row_major_tmp_v1 4 t__rm_a0_tmp_v2 t__row_major_tmp_v3 5 inv_rms__rm_a0_tmp_v4 normed_bf__tile 8 9 10 11 12 y_bf__tile",
+        "aliases": "y_bf__tile 14",
+        "reader_only_screen": {
+          "base_sets": "9",
+          "new_sets": "6",
+          "delta": "-3",
+          "waits_delta": "-3",
+          "barriers_delta": "1"
+        },
+        "base_sets": 10,
+        "new_sets": 10,
+        "delta": 0,
+        "waits_delta": 0,
+        "barriers_delta": 0,
+        "source_for_counts": "assembled frozen callable C++",
+        "moved_descriptors": [
+          "y_bf__tile",
+          "14"
+        ],
+        "changed_pipes": {
+          "MTE3->MTE2": -2,
+          "MTE3->V": 2
+        }
+      }
+    },
+    "images.json": {
+      "gatebf-base": {
+        "sha256": "71a2d0a0e2ec1e09e87990470d267e64c9cb5134b752611747e869048fb599ab",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "gatebf-stock": {
+        "sha256": "ed14b4e1ca782dd82115e6ba0b3bb4d054fdf396289c97c0f2969f2076770163",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "gatebf-forced": {
+        "sha256": "385f761d28985b5186e3caf2c5acf158452057ac6ba1ee71c2f5aa760ce8bafe",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "gatebf-local": {
+        "sha256": "71a2d0a0e2ec1e09e87990470d267e64c9cb5134b752611747e869048fb599ab",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "greedy": {
+    "bench.py": "fixtures/attnquant/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "greedy": {
+        "family": "greedy",
+        "kernel": "greedy_sample",
+        "tile": "winning_logits__tile",
+        "role": "load",
+        "old": "10240",
+        "new": "24576",
+        "bytes": "2048",
+        "peers": "sorted_pairs__phi_v2 idx_init__ci_tmp_v0 t__tile sorted_pairs__tile 1 3 top_pairs__tile chunk_sorted__tile chunk_sorted_v2__tile chunk_top_pairs__tile token_out__tile",
+        "base_sets": "19",
+        "new_sets": "16",
+        "delta": "-3",
+        "waits_delta": "-3",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "greedy-base": {
+        "sha256": "dd3c8caff621812136346dce524c9bdf1fce15d78424505e7db5e090f9b28914",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "greedy-stock": {
+        "sha256": "1fc6ef031af41b83ac4b326b428ea8d2fbed1cf31882cdc681c7e1a52c2e6122",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "greedy-forced": {
+        "sha256": "ba6226627cd0fd2536ac707253c87bd59f9a6acf3d93911d68b5a2b3c4f8b322",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "greedy-local": {
+        "sha256": "dd3c8caff621812136346dce524c9bdf1fce15d78424505e7db5e090f9b28914",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "grms": {
+    "bench.py": "fixtures/conv/bench.py",
+    "cases.py": "fixtures/conv/cases.py",
+    "selected.json": {
+      "grms": {
+        "family": "grms",
+        "kernel": "gated_rmsnorm_token",
+        "tile": "8",
+        "role": "load",
+        "old": "0",
+        "new": "81920",
+        "bytes": "12288",
+        "peers": "1 2 t__row_major_tmp_v1 4 t__rm_a0_tmp_v2 t__row_major_tmp_v3 5 inv_rms__rm_a0_tmp_v4 normed_bf__tile 9 10 11 12 13 14 15 lane_max__tile lanes__tile 18 t__row_major_tmp_v8 19 t__rm_a0_tmp_v9 t__row_major_tmp_v10 20 q_i8__cast_fp16_tmp_v0",
+        "base_sets": "9",
+        "new_sets": "8",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "grms-base": {
+        "sha256": "cf12b335c4e315eb175b82c08c98aa90cadd53e68fcde09f3c862b18d2fe939e",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "grms-stock": {
+        "sha256": "119dbd7b71e820db0b13b7e9043ce0b4a870b9d527475957a5572dcb420acf7d",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "grms-forced": {
+        "sha256": "0e1cad193f446d6f5a0c7e835cd16179db6c90a393ba14d2106ceb4ba570ef3d",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "grms-local": {
+        "sha256": "cf12b335c4e315eb175b82c08c98aa90cadd53e68fcde09f3c862b18d2fe939e",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "hcmix": {
+    "bench.py": "fixtures/drms/bench.py",
+    "cases.py": "fixtures/drms/cases.py",
+    "selected.json": {
+      "hcmix": {
+        "family": "hcpre",
+        "kernel": "mix_x",
+        "tile": "x1_inline129__tile",
+        "role": "load",
+        "old": "41216",
+        "new": "73728",
+        "bytes": "8192",
+        "peers": "transpose_tmp y1_inline133__tile 9 y_bf16_inline137__tile",
+        "base_sets": "24",
+        "new_sets": "22",
+        "delta": "-2",
+        "waits_delta": "-2",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "hcmix-base": {
+        "sha256": "358b3caa2d7ae1c51bd78d0dc2f5111996e73f734a02aad506562911546e8247",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "hcmix-stock": {
+        "sha256": "e5f69856f7d0cd40fd3185738dfbfd9d769951a597b0adf6cb9bd508ff8fdcfc",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "hcmix-forced": {
+        "sha256": "a30b09d73cc4fe34268aa1053346ba1278a27d62898a184133152d9f4e105530",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "hcmix-local": {
+        "sha256": "358b3caa2d7ae1c51bd78d0dc2f5111996e73f734a02aad506562911546e8247",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "hcpre": {
+    "bench.py": "fixtures/drms/bench.py",
+    "cases.py": "fixtures/drms/cases.py",
+    "selected.json": {
+      "hcpre": {
+        "family": "hcpre",
+        "kernel": "hc_pre_rms",
+        "tile": "0",
+        "role": "load",
+        "old": "65696",
+        "new": "139264",
+        "bytes": "16384",
+        "peers": "4 8 20 inv_inline18__tile",
+        "base_sets": "11",
+        "new_sets": "9",
+        "delta": "-2",
+        "waits_delta": "-2",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "hcpre-base": {
+        "sha256": "358b3caa2d7ae1c51bd78d0dc2f5111996e73f734a02aad506562911546e8247",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "hcpre-stock": {
+        "sha256": "e5f69856f7d0cd40fd3185738dfbfd9d769951a597b0adf6cb9bd508ff8fdcfc",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "hcpre-forced": {
+        "sha256": "df23f7561007bdbe8e9c3e1960570b9c124fdf77b45b78b62489c75b0b92d281",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "hcpre-local": {
+        "sha256": "358b3caa2d7ae1c51bd78d0dc2f5111996e73f734a02aad506562911546e8247",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "llproj": {
+    "bench.py": "fixtures/dense/bench.py",
+    "cases.py": "fixtures/dense/cases.py",
+    "selected.json": {
+      "llproj": {
+        "family": "llproj",
+        "kernel": "qproj_dequant_rms_nope_rope",
+        "tile": "q_head_acc_inline107__tile",
+        "role": "load",
+        "old": "2048",
+        "new": "114688",
+        "bytes": "16384",
+        "peers": "q_swap_idx_inline101__tile q_head_acc_fp32_inline110__tile q_head_row_scaled_inline111__tile q_head_dq_inline112__tile 2 q_rope_chunk_raw_inline122__tile q_rope_chunk_inline123__tile q_rope_base_inline125__tile q_rope_rot_inline127__tile",
+        "base_sets": "35",
+        "new_sets": "34",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "llproj-base": {
+        "sha256": "809adec70d5f4f80fdc1142af0407bdb414cd30299af4c47786bd3db405ef582",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "llproj-stock": {
+        "sha256": "e1c1aecd18e4922801b0048d5e89e6025efec6c533ad1e1bf8d4a4511fe00d83",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "llproj-forced": {
+        "sha256": "b83db0fd261eba9835f333e74c4b5807d08bbaa9c6936f70b09d5a77fdbb4408",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "llproj-local": {
+        "sha256": "809adec70d5f4f80fdc1142af0407bdb414cd30299af4c47786bd3db405ef582",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "lookup": {
+    "bench.py": "fixtures/confidence/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "markov": {
+        "family": "markov",
+        "kernel": "dspark_markov_lookup",
+        "tile": "0",
+        "role": "load",
+        "old": "0",
+        "new": "16384",
+        "bytes": "512",
+        "peers": "t__tile",
+        "base_sets": "3",
+        "new_sets": "2",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "1"
+      }
+    },
+    "images.json": {
+      "markov-base": {
+        "sha256": "bd7a20ce6afe7bb513048e2e1de5e6c6fb23f213d0b85ecad772f2e193fb7129",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-stock": {
+        "sha256": "38780128c3f5cc69bc1b543675b3a46b8d9892632d442bb396f523e30a8612b6",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-forced": {
+        "sha256": "709ab15eb0efe22370bf2bbb656a8ba4ed63c32d84943c7dede41ce2a05c73f5",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-local": {
+        "sha256": "bd7a20ce6afe7bb513048e2e1de5e6c6fb23f213d0b85ecad772f2e193fb7129",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "lowpost": {
+    "bench.py": "fixtures/attnquant/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "lowpost": {
+        "family": "lowpost",
+        "kernel": "hc_post",
+        "tile": "res_row_inline15__tile",
+        "role": "load",
+        "old": "147456",
+        "new": "172032",
+        "bytes": "16384",
+        "peers": "t__tile weighted_inline16__tile 4 25 28 32 33",
+        "base_sets": "27",
+        "new_sets": "26",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "lowpost-base": {
+        "sha256": "e0fa50481f356367a40450b2df3fc74411e5a74057f1dd887cd7081fd6fbe8b6",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "lowpost-stock": {
+        "sha256": "bb3403e5bf225a13b3b37f2ec7f7ff7febdf3b61afa9fc1f9212143618d310f6",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "lowpost-forced": {
+        "sha256": "d231d2de03acd390203987e92f4f86f58d6e2671ad565b4c363addd8ca2dd119",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "lowpost-local": {
+        "sha256": "d31cb5b7054620c94e1c90289868468e81a442c22b673b4430a57ac886914240",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "markov": {
+    "bench.py": "fixtures/confidence/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "markov": {
+        "family": "markov",
+        "kernel": "lm_head_greedy_sample",
+        "tile": "winning_scores_inline51__tile",
+        "role": "load",
+        "old": "4096",
+        "new": "32768",
+        "bytes": "1024",
+        "peers": "chunk_idx_init_inline23__ci_tmp_v0 t__tile panel_scores_inline27__ssa_v0 matrix_inline28__ssa_v0 sorted_pairs_inline35__tile mrgsort2_tmp top_values_inline39__tile maxima_idx_init_inline40__ci_tmp_v1 sorted_maxima_inline41__tile sorted_maxima_v2_inline43__tile top_maximum_pair_inline44__tile sampled_row_inline55__tile",
+        "base_sets": "22",
+        "new_sets": "19",
+        "delta": "-3",
+        "waits_delta": "-3",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "markov-base": {
+        "sha256": "bd7a20ce6afe7bb513048e2e1de5e6c6fb23f213d0b85ecad772f2e193fb7129",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-stock": {
+        "sha256": "38780128c3f5cc69bc1b543675b3a46b8d9892632d442bb396f523e30a8612b6",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-forced": {
+        "sha256": "f2668e7cfb726c4c847132ba97dd4b1650ef346bef9731e54509fe680c0460a8",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "markov-local": {
+        "sha256": "bd7a20ce6afe7bb513048e2e1de5e6c6fb23f213d0b85ecad772f2e193fb7129",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "mtp": {
+    "bench.py": "fixtures/attnquant/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "mtphead": {
+        "family": "mtphead",
+        "kernel": "hc_head_rms",
+        "tile": "2",
+        "role": "load",
+        "old": "49216",
+        "new": "73728",
+        "bytes": "16384",
+        "peers": "sq_sum__tile 3 7 sq_sum__rv_v2",
+        "base_sets": "4",
+        "new_sets": "3",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "1"
+      }
+    },
+    "images.json": {
+      "mtphead-base": {
+        "sha256": "303056024f5042d42046617c8c487fc2bf3cfde18a9fb4c65df435a56f054ba4",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "mtphead-stock": {
+        "sha256": "fed2cd6c876b753ff9e1e2fd34ba414b1280e6273f4aa6aade3776fe6128dae1",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "mtphead-forced": {
+        "sha256": "b87602a141e2c4d4e818d75d9f7201699579c8fbae5f748b789d15b515459fca",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "mtphead-local": {
+        "sha256": "303056024f5042d42046617c8c487fc2bf3cfde18a9fb4c65df435a56f054ba4",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "mtphead": {
+    "bench.py": "fixtures/attnquant/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "mtphead": {
+        "family": "mtphead",
+        "kernel": "hc_head_reduce",
+        "tile": "mix__tile",
+        "role": "load",
+        "old": "256",
+        "new": "73728",
+        "bytes": "256",
+        "peers": "0 tmp_tile t__row_major_tmp_v1 2 t__rm_a0_tmp_v2 t__row_major_tmp_v3 3 inv_row__rm_a0_tmp_v4 4 scaled__tile logits__tile 6 7 8 pre_val__tile x_h0__tile 15 y01__tile y_tile__tile",
+        "base_sets": "9",
+        "new_sets": "8",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "1"
+      }
+    },
+    "images.json": {
+      "mtphead-base": {
+        "sha256": "303056024f5042d42046617c8c487fc2bf3cfde18a9fb4c65df435a56f054ba4",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "mtphead-stock": {
+        "sha256": "fed2cd6c876b753ff9e1e2fd34ba414b1280e6273f4aa6aade3776fe6128dae1",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "mtphead-forced": {
+        "sha256": "aa52d5b19b833a2896d81233ee2e02dc9c38261832652fdc2606610c6179aabd",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "mtphead-local": {
+        "sha256": "303056024f5042d42046617c8c487fc2bf3cfde18a9fb4c65df435a56f054ba4",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "q14": {
+    "bench.py": "fixtures/q14/bench.py",
+    "cases.py": "fixtures/q14/cases.py",
+    "fixture.py": "fixtures/q14/fixture.py",
+    "selected.json": {
+      "q14": {
+        "family": "q14",
+        "tile": "joint",
+        "kernel": "rope_kv_cache",
+        "moves": [
+          [
+            10,
+            163840,
+            8192
+          ],
+          [
+            20,
+            172032,
+            128
+          ],
+          [
+            22,
+            172160,
+            128
+          ],
+          [
+            24,
+            172288,
+            256
+          ],
+          [
+            29,
+            172544,
+            640
+          ],
+          [
+            30,
+            173184,
+            640
+          ],
+          [
+            32,
+            173824,
+            2816
+          ]
+        ]
+      }
+    },
+    "images.json": {
+      "q14-base": {
+        "sha256": "e8169baea8faa857f31e40c32c330fdc308947231298f025e3f4df0c3ba1f069",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "q14-stock": {
+        "sha256": "12c792a5dd1269ec8599603e5040ab1f510b12eb7cee64ce6e57e324f7211c63",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "q14-forced": {
+        "sha256": "94d928a4693d3f0d2ec958351e9a313c696930b8cc56b77a440a5e5ab6863bfa",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "q14-local": {
+        "sha256": "e8169baea8faa857f31e40c32c330fdc308947231298f025e3f4df0c3ba1f069",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "qknorm": {
+    "bench.py": "fixtures/drms/bench.py",
+    "cases.py": "fixtures/drms/cases.py",
+    "selected.json": {
+      "qknorm": {
+        "family": "qknorm",
+        "kernel": "qk_norm",
+        "tile": "13",
+        "role": "store",
+        "old": "132096",
+        "new": "172032",
+        "bytes": "16384",
+        "peers": "t__tile 3 t__row_major_tmp_v1 5 q_inv__rm_a0_tmp_v2 8 t__row_major_tmp_v6 11 k_inv__rm_a0_tmp_v7 15 19 20 22 30 34 35 37 42",
+        "base_sets": "11",
+        "new_sets": "10",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "1"
+      }
+    },
+    "images.json": {
+      "qknorm-base": {
+        "sha256": "123886b0c61832f0cc3732ba87c667471bb352b091aae5f67d143bd90488ff0e",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "qknorm-stock": {
+        "sha256": "8c8dd95e1bc6d635a30098b45f769425e2eaf7bcd8fe2969afffe5904761a867",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "qknorm-forced": {
+        "sha256": "76c71289b2a7291dc6394281584f54fbce30e6c5d1ed214a0e9e6adaa0a4c474",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "qknorm-local": {
+        "sha256": "f810d276652cf9f49bea44873f2f61cfcbba17bbca565ff583390e2036ad3f3b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "quantx": {
+    "bench.py": "fixtures/attnquant/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "quantx": {
+        "family": "quantx",
+        "kernel": "quant_x_apply",
+        "tile": "2",
+        "role": "load",
+        "old": "64",
+        "new": "131072",
+        "bytes": "40960",
+        "peers": "t__row_major_tmp_v1 1 inv__rm_a0_tmp_v2 t__cast_fp16_tmp_v0",
+        "base_sets": "4",
+        "new_sets": "3",
+        "delta": "-1",
+        "waits_delta": "-1",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "quantx-base": {
+        "sha256": "c2853dfb8e744b5bf7b9cdfcf92b5a14289b3e675dd62c4ecf9c410ef6162ba3",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "quantx-stock": {
+        "sha256": "77235934ff9be3c8020458cc547c8f67e4bf33bc971adf23a6ed3d1c5fe906e4",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "quantx-forced": {
+        "sha256": "3d9a20d781eb82b63687fec872e0b5342d468ccce88f1e22db9b3be159ef13fa",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "quantx-local": {
+        "sha256": "c2853dfb8e744b5bf7b9cdfcf92b5a14289b3e675dd62c4ecf9c410ef6162ba3",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "rope1536": {
+    "bench.py": "fixtures/rope1536/bench.py",
+    "cases.py": "fixtures/rope1536/cases.py",
+    "selected.json": {
+      "ropefull": {
+        "family": "rope",
+        "kernel": "qk_rmsnorm_rope",
+        "tile": "2+14+13+27",
+        "role": "load+store",
+        "old": "43008/10240",
+        "new": "131072",
+        "bytes": "32768",
+        "peers": "query/key loop buffers",
+        "base_sets": "22",
+        "new_sets": 21,
+        "delta": -1,
+        "waits_delta": -1,
+        "barriers_delta": 0
+      }
+    },
+    "images.json": {
+      "ropefull-base": {
+        "sha256": "57f523140593b9374e4a819f23b0491d529395f7d712e935e6dd9f3d556d427d",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "ropefull-stock": {
+        "sha256": "96d30933ac66954b27ef2ddfda2d3da3432c44f6e8154317e76eb831bf0f5e95",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "ropefull-forced": {
+        "sha256": "718d212d0d8886b86745d93095e6ac3d0f55725e463cd0a2712ca911b0862825",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "ropefull-local": {
+        "sha256": "57f523140593b9374e4a819f23b0491d529395f7d712e935e6dd9f3d556d427d",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "rope32": {
+    "bench.py": "fixtures/rope32/bench.py",
+    "cases.py": "fixtures/rope32/cases.py",
+    "selected.json": {
+      "ropeboth": {
+        "family": "rope",
+        "kernel": "qk_rmsnorm_rope",
+        "tile": "2+14+13+27",
+        "role": "load+store",
+        "old": "43008/10240",
+        "new": "131072",
+        "bytes": "32768",
+        "peers": "query/key loop buffers",
+        "base_sets": "22",
+        "new_sets": 21,
+        "delta": -1,
+        "waits_delta": -1,
+        "barriers_delta": 0
+      }
+    },
+    "images.json": {
+      "ropeboth-base": {
+        "sha256": "57f523140593b9374e4a819f23b0491d529395f7d712e935e6dd9f3d556d427d",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "ropeboth-stock": {
+        "sha256": "96d30933ac66954b27ef2ddfda2d3da3432c44f6e8154317e76eb831bf0f5e95",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "ropeboth-forced": {
+        "sha256": "ec3579c7aa9d1bbf75edf4e0d1bb94f642a0ac926e30e0c83a2a8bdf3bc2cfbe",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "ropeboth-local": {
+        "sha256": "57f523140593b9374e4a819f23b0491d529395f7d712e935e6dd9f3d556d427d",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "route-clean": {
+    "bench.py": "fixtures/route-clean/bench.py",
+    "cases.py": "fixtures/attnquant/cases.py",
+    "selected.json": {
+      "route": {
+        "family": "route",
+        "kernel": "glm53_rmsnorm_quant",
+        "tile": "normalized_bf16_inline369__tile",
+        "role": "store",
+        "old": "34816",
+        "new": "57344",
+        "bytes": "2048",
+        "peers": "tmp_tile scale_bits_inline405__row_major_tmp_v11 scale_bits_inline405__tile scale_inline406__tile 3 high_inline410__row_major_tmp_v13 high_inline410__tile high_integral_inline411__rm_a0_tmp_v14 part_high_inline350__rm_a0_tmp_v28 part_high_inline350__row_major_tmp_v30 part_high_inline350__tile part_sum_inline352__tile 11 error_inline356__tile squared_inline418__tile al_v1_inline431__tile 33 pe_v3_inline436__tile 35 36 37 source_fillpad_inline363__tile 41 gamma_inline366__tile partial_tmp_inline375__ssa_v0 amax_tmp_inline379__ssa_v0 safe_amax_inline383__sel_true_tmp_v0 safe_amax_inline383__ssa_v0",
+        "base_sets": "38",
+        "new_sets": "40",
+        "delta": "2",
+        "waits_delta": "2",
+        "barriers_delta": "0"
+      }
+    },
+    "images.json": {
+      "route-base": {
+        "sha256": "265d192e20f8dcbf330d9ad79e7427119bed90bc018074da8257658d5da4437c",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "route-stock": {
+        "sha256": "d2b383e1e5d48b8c5e7b82d3690b46b5db48bd0621c96b916d6183215b9665d7",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "route-forced": {
+        "sha256": "2dbdf4ebe9f713ef859cdb8b14eb487e01abf8ddd765959508f21c6bed5990cf",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "route-local": {
+        "sha256": "265d192e20f8dcbf330d9ad79e7427119bed90bc018074da8257658d5da4437c",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "short": {
+    "bench.py": "fixtures/short/bench.py",
+    "cases.py": "fixtures/short/cases.py",
+    "selected.json": {
+      "short": {
+        "family": "short",
+        "kernel": "decode_short_conv",
+        "tile": "11+12+33+34+55+56+77+78",
+        "role": "store",
+        "old": "8192/53248",
+        "new": 81920,
+        "bytes": 8192,
+        "peers": "two state shift buffers across four unrolled tokens",
+        "base_sets": "39",
+        "new_sets": 35,
+        "delta": -4,
+        "waits_delta": -4,
+        "barriers_delta": 0
+      }
+    },
+    "images.json": {
+      "short-base": {
+        "sha256": "338ea470914e22f887698634f8ea104cd6a63ebc3f8ae11fb4f6f4cc5f5c79b9",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "short-stock": {
+        "sha256": "378dbb21df2cfea4419cdd386bc309af71de3a55b0930fee7f60bf92dd288485",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "short-forced": {
+        "sha256": "36f6aa785179fd4a92ce1273d350205193bef7eb13444f0121ab882684ad0d57",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "short-local": {
+        "sha256": "338ea470914e22f887698634f8ea104cd6a63ebc3f8ae11fb4f6f4cc5f5c79b9",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "swiglu": {
+    "bench.py": "fixtures/drms/bench.py",
+    "cases.py": "fixtures/drms/cases.py",
+    "selected.json": {
+      "swiglu": {
+        "family": "swiglu",
+        "kernel": "swiglu_quant",
+        "tile": "q_i8__tile+11",
+        "role": "store",
+        "old": "39712",
+        "new": "151552",
+        "bytes": "17408",
+        "peers": "q__tile q32__tile gate_run__tile",
+        "base_sets": "10",
+        "new_sets": 10,
+        "delta": 0,
+        "waits_delta": 0,
+        "barriers_delta": 0
+      }
+    },
+    "images.json": {
+      "swiglu-base": {
+        "sha256": "8106c6f7552ab6f7ad9f45b9044fa9c803307903736ea92ff1fd55fe5525679b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "swiglu-stock": {
+        "sha256": "d9b44e99c4a161f2640031cbdd79df03dfa21716fd70a112199add206f2dd76e",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "swiglu-forced": {
+        "sha256": "d40f1091c3e5351bfc788247e4aac9275d19595f02d81a6f490aa9197a7bdb35",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "swiglu-local": {
+        "sha256": "5ab58ce40d265782aef9ebbfdcd04bb55a7792ab90d188ac198f34ff8f298aa8",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "vision1024": {
+    "bench.py": "fixtures/vision1024/bench.py",
+    "cases.py": "fixtures/vision1024/cases.py",
+    "selected.json": {
+      "vision": {
+        "kernel": "vision_rmsnorm",
+        "type": "natural-compiler-selection"
+      }
+    },
+    "gm-ranges.json": [
+      [
+        20619064885248,
+        524288
+      ],
+      [
+        20619064356864,
+        524288
+      ],
+      [
+        20619064881152,
+        4096
+      ]
+    ],
+    "images.json": {
+      "vision-base": {
+        "sha256": "629d66bd64f68f2d5e1de1f8d722da4166c6162301d6f66ece24126509dbf43f",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "vision-stock": {
+        "sha256": "cbd57e6ce81f8e66c2155ae5533277983bfa9c2a6f362385aac6b586fe67569d",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "vision-forced": {
+        "sha256": "4810d734e5997f74be54948ba775d9950b17fd0832d996afa17f9db3808e3b1b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "vision-local": {
+        "sha256": "629d66bd64f68f2d5e1de1f8d722da4166c6162301d6f66ece24126509dbf43f",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "vision128": {
+    "bench.py": "fixtures/vision1024/bench.py",
+    "cases.py": "fixtures/vision128/cases.py",
+    "selected.json": {
+      "vision": {
+        "kernel": "vision_rmsnorm",
+        "type": "natural-compiler-selection"
+      }
+    },
+    "gm-ranges.json": [
+      [
+        20619064426496,
+        65536
+      ],
+      [
+        20619064356864,
+        65536
+      ],
+      [
+        20619064422400,
+        512
+      ]
+    ],
+    "images.json": {
+      "vision-base": {
+        "sha256": "fef75b9e438de9a23fe9145b4bd5767f7aaeb27e324056271766cfe4fc2c874b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "vision-stock": {
+        "sha256": "df6b0078afb984e032cca1ae91f933510ee8ad0cdbbd875e839263f023672ed1",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "vision-forced": {
+        "sha256": "99862ef57837d58d8845bf8180d5531366ae600a88848f214c0ff2554910fb63",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "vision-local": {
+        "sha256": "fef75b9e438de9a23fe9145b4bd5767f7aaeb27e324056271766cfe4fc2c874b",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  },
+  "wy": {
+    "bench.py": "fixtures/wy/bench.py",
+    "cases.py": "fixtures/rope32/cases.py",
+    "selected.json": {
+      "wy": {
+        "family": "wy",
+        "kernel": "wy_fast",
+        "tile": "a_chunk__tile",
+        "role": "load",
+        "old": "33536",
+        "new": "73728",
+        "bytes": "32768",
+        "peers": "0 a1__tile 8",
+        "base_sets": "28",
+        "new_sets": "32",
+        "delta": "4",
+        "waits_delta": "4",
+        "barriers_delta": "-1"
+      }
+    },
+    "images.json": {
+      "wy-base": {
+        "sha256": "f4bdb0dae6978ae3ac9dbdbdfd395b0e2476328b6b9d9bbf841ba1ac151591af",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "wy-stock": {
+        "sha256": "f77fe84ec40612bfb00ed3b492a6eddc80cc81a14a3ffbb1ed50e8f50400deba",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "wy-forced": {
+        "sha256": "337fb463746f9ff769263e767a45fed2d3e4cb46468596a661569643dfa4acc0",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      },
+      "wy-local": {
+        "sha256": "f4bdb0dae6978ae3ac9dbdbdfd395b0e2476328b6b9d9bbf841ba1ac151591af",
+        "runtime": "tensormap_and_ringbuffer",
+        "config": {
+          "runtime": "tensormap_and_ringbuffer",
+          "aicpu_thread_num": 0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "infrastructure": {
+    "summary": "5 failed, 1215 passed, 91 skipped, 20 warnings in 180.10s (0:03:00)",
+    "failures": [
+      "tests/ut/core/test_error.py::TestRethrowWithMessage::test_bug_class_keeps_the_original_throw_site[AssertionError]",
+      "tests/ut/core/test_error.py::TestRethrowWithMessage::test_bug_class_keeps_the_original_throw_site[InternalError]",
+      "tests/ut/core/test_error.py::TestRethrowWithMessage::test_direct_raise_has_one_frame_at_the_throw_site",
+      "tests/ut/core/test_error.py::TestStackTraceContents::test_different_errors_have_different_traces",
+      "tests/ut/core/test_error.py::TestStackTraceContents::test_traceback_names_the_real_throw_site"
+    ],
+    "unchanged_release": "5 failed in 5.83s",
+    "candidate_only": []
+  },
+  "codegen": {
+    "summary": "4 failed, 6430 passed, 12 skipped, 596 warnings in 1657.67s (0:27:37)",
+    "failures": [
+      "tests/ut/codegen/distributed/test_distributed_pto_codegen.py::test_urma_scatter_get_compiles_with_a5_runtime[fp32]",
+      "tests/ut/codegen/distributed/test_distributed_pto_codegen.py::test_urma_scatter_get_compiles_with_a5_runtime[hf8]",
+      "tests/ut/codegen/distributed/test_distributed_pto_codegen.py::test_urma_scatter_get_mix_members_share_scratch_payload",
+      "tests/ut/codegen/test_urma_async_adapter_runtime.py::test_urma_adapter_compiles_with_a5_runtime"
+    ],
+    "unchanged_release": "4 failed in 19.31s",
+    "candidate_only": []
+  },
+  "ir": {
+    "summary": "18415 passed, 4 skipped, 3 xfailed, 415 warnings in 1001.73s (0:16:41)",
+    "failures": []
+  },
+  "integration": {
+    "summary": "10 failed, 8175 passed, 42 skipped, 399 warnings in 1105.67s (0:18:25)",
+    "failures": [
+      "tests/ut/jit/test_build_identity.py::test_search_change_that_selects_another_tool_changes_identity[cwd]",
+      "tests/ut/jit/test_cannbotdsl_provider.py::test_host_build_graph_compiles_device_entry_with_pinned_runtime_headers[aic]",
+      "tests/ut/jit/test_cannbotdsl_provider.py::test_host_build_graph_compiles_device_entry_with_pinned_runtime_headers[aiv]",
+      "tests/ut/jit/test_cannbotdsl_provider.py::test_host_build_graph_compiles_device_entry_with_pinned_runtime_headers[mixed]",
+      "tests/ut/jit/test_toolchain_inventory.py::test_search_changes_rediscover_but_reuse_identical_evidence[cwd-build]",
+      "tests/ut/runtime/test_kernel_compiler.py::test_real_native_entry_layout[False]",
+      "tests/ut/runtime/test_kernel_compiler.py::test_real_native_entry_layout[True]",
+      "tests/ut/runtime/test_kernel_compiler.py::test_real_vf_external_reference_is_resolved_at_final_link[False]",
+      "tests/ut/runtime/test_kernel_compiler.py::test_real_vf_external_reference_is_resolved_at_final_link[True]",
+      "tests/ut/tools/test_check_backend_boundaries.py::test_real_repository_passes"
+    ],
+    "unchanged_release": "10 failed in 25.31s",
+    "candidate_only": []
+  }
+}

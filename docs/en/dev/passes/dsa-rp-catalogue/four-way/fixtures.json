@@ -1,0 +1,219 @@
+{
+  "dshead": {
+    "kernel": "DS-DSpark/hc_head_reduce",
+    "shape": "",
+    "case": "dshead",
+    "replay": "head-to-head/dshead",
+    "placement": "mix__tile 512\u2192139264"
+  },
+  "dshead-rms": {
+    "kernel": "DS-DSpark/hc_head_rms",
+    "shape": "",
+    "case": "dshead",
+    "replay": "head-to-head/dshead-rms",
+    "placement": "x_rms_full__tile 66560\u2192139264"
+  },
+  "dsproj": {
+    "kernel": "DS-DSpark/qproj_dequant_rms_nope_rope",
+    "shape": "",
+    "case": "dsproj",
+    "replay": "head-to-head/dsproj-swap",
+    "placement": "dq_swap_cols_inline1304__ssa_v0 16512\u2192172032"
+  },
+  "mtphead": {
+    "kernel": "DS-MTP/hc_head_reduce",
+    "shape": "",
+    "case": "mtphead",
+    "replay": "head-to-head/mtphead",
+    "placement": "mix__tile 256\u219273728"
+  },
+  "mtp": {
+    "kernel": "DS-MTP/hc_head_rms",
+    "shape": "",
+    "case": "mtphead",
+    "replay": "head-to-head/mtp",
+    "placement": "2 49216\u219273728"
+  },
+  "vision1024": {
+    "kernel": "DS-V4.1/vision_rmsnorm",
+    "shape": "256x1024",
+    "case": "vision",
+    "replay": "coverage/stock-output",
+    "placement": "result_inline26__tile 4160\u219216384"
+  },
+  "vision128": {
+    "kernel": "DS-V4.1/vision_rmsnorm",
+    "shape": "256x128",
+    "case": "vision",
+    "replay": "coverage/single-column",
+    "placement": "result_inline26__tile 4096\u21928288"
+  },
+  "confidence": {
+    "kernel": "DS-W8A8/dspark_confidence",
+    "shape": "",
+    "case": "markov",
+    "replay": "head-to-head/confidence",
+    "placement": "weight__tile 8192\u219232768"
+  },
+  "lookup": {
+    "kernel": "DS-W8A8/dspark_markov_lookup",
+    "shape": "",
+    "case": "markov",
+    "replay": "head-to-head/lookup",
+    "placement": "0 0\u219216384"
+  },
+  "markov": {
+    "kernel": "DS-W8A8/lm_head_greedy_sample",
+    "shape": "",
+    "case": "markov",
+    "replay": "head-to-head/markov",
+    "placement": "winning_scores_inline51__tile 4096\u219232768"
+  },
+  "lowpost": {
+    "kernel": "DS-lowlat/hc_post",
+    "shape": "",
+    "case": "lowpost",
+    "replay": "head-to-head/lowpost",
+    "placement": "res_row_inline15__tile 147456\u2192172032"
+  },
+  "hcpre": {
+    "kernel": "DS-lowlat/hc_pre_rms",
+    "shape": "",
+    "case": "hcpre",
+    "replay": "head-to-head/hcpre",
+    "placement": "0 65696\u2192139264"
+  },
+  "hcmix": {
+    "kernel": "DS-lowlat/mix_x",
+    "shape": "",
+    "case": "hcmix",
+    "replay": "head-to-head/hcmix",
+    "placement": "x1_inline129__tile 41216\u219273728"
+  },
+  "llproj": {
+    "kernel": "DS-lowlat/qproj_dequant_rms_nope_rope",
+    "shape": "",
+    "case": "llproj",
+    "replay": "head-to-head/llproj",
+    "placement": "q_head_acc_inline107__tile 2048\u2192114688"
+  },
+  "drms": {
+    "kernel": "DS-lowlat/rms_norm",
+    "shape": "",
+    "case": "drms",
+    "replay": "head-to-head/drms",
+    "placement": "x_row_bf16_inline4__ssa_v0 16448\u219273728"
+  },
+  "dense": {
+    "kernel": "GLM/dn_gate_up_act_q",
+    "shape": "",
+    "case": "dense",
+    "replay": "head-to-head/dense",
+    "placement": "0 4096\u219273728 | up_w_scale_inline77__tile 4096\u219273728"
+  },
+  "route-clean": {
+    "kernel": "GLM/glm53_rmsnorm_quant",
+    "shape": "",
+    "case": "route",
+    "replay": "head-to-head/route",
+    "placement": "normalized_bf16_inline369__tile 34816\u219257344"
+  },
+  "greedy": {
+    "kernel": "Qwen14/greedy_sample",
+    "shape": "",
+    "case": "greedy",
+    "replay": "head-to-head/greedy",
+    "placement": "winning_logits__tile 10240\u219224576"
+  },
+  "q14": {
+    "kernel": "Qwen14/rope_kv_cache",
+    "shape": "",
+    "case": "q14",
+    "replay": "head-to-head/q14",
+    "placement": "10 32768\u2192163840 | 20 73728\u2192172032 | 22 73728\u2192172160 | 24 73728\u2192172288 | 29 114688\u2192172544 | 30 114688\u2192173184 | 32 114688\u2192173824"
+  },
+  "attnquant": {
+    "kernel": "Qwen27/attn_gate_quant_token",
+    "shape": "",
+    "case": "attnquant",
+    "replay": "head-to-head/attnquant",
+    "placement": "11 1536\u219273728"
+  },
+  "short": {
+    "kernel": "Qwen27/decode_short_conv",
+    "shape": "",
+    "case": "short",
+    "replay": "head-to-head/short",
+    "placement": "11 8192\u219281920 | 12 8192\u219286016 | 33 8192\u219281920 | 34 8192\u219286016 | 55 8192\u219281920 | 56 8192\u219286016 | 77 53248\u219281920 | 78 53248\u219286016"
+  },
+  "gate192": {
+    "kernel": "Qwen27/gated_rmsnorm_bf16_token",
+    "shape": "192 tokens",
+    "case": "gatebf",
+    "replay": "head-to-head/gate192",
+    "placement": "14 25472\u219281920 | y_bf__tile 25472\u219281920"
+  },
+  "gate64": {
+    "kernel": "Qwen27/gated_rmsnorm_bf16_token",
+    "shape": "64 tokens",
+    "case": "gatebf",
+    "replay": "head-to-head/gate64",
+    "placement": "14 25472\u219281920 | y_bf__tile 25472\u219281920"
+  },
+  "grms": {
+    "kernel": "Qwen27/gated_rmsnorm_token",
+    "shape": "",
+    "case": "grms",
+    "replay": "head-to-head/grms",
+    "placement": "8 0\u219281920"
+  },
+  "qknorm": {
+    "kernel": "Qwen27/qk_norm",
+    "shape": "",
+    "case": "qknorm",
+    "replay": "head-to-head/qknorm",
+    "placement": "13 132096\u2192172032"
+  },
+  "rope1536": {
+    "kernel": "Qwen27/qk_rmsnorm_rope",
+    "shape": "1536 tokens",
+    "case": "ropefull",
+    "replay": "qwen27",
+    "placement": "13 10240\u2192147456 | 14 43008\u2192131072 | 2 43008\u2192131072 | 27 10240\u2192147456"
+  },
+  "rope32": {
+    "kernel": "Qwen27/qk_rmsnorm_rope",
+    "shape": "32 tokens",
+    "case": "ropeboth",
+    "replay": "coverage/ropeboth",
+    "placement": "13 10240\u2192147456 | 14 43008\u2192131072 | 2 43008\u2192131072 | 27 10240\u2192147456"
+  },
+  "quantx": {
+    "kernel": "Qwen27/quant_x_apply",
+    "shape": "",
+    "case": "quantx",
+    "replay": "head-to-head/quantx",
+    "placement": "2 64\u2192131072"
+  },
+  "conv": {
+    "kernel": "Qwen27/short_conv",
+    "shape": "",
+    "case": "conv",
+    "replay": "head-to-head/conv",
+    "placement": "t__tile 94208\u2192139264"
+  },
+  "swiglu": {
+    "kernel": "Qwen27/swiglu_quant",
+    "shape": "",
+    "case": "swiglu",
+    "replay": "head-to-head/swiglu",
+    "placement": "11 39712\u2192151552 | q_i8__tile 39712\u2192151552"
+  },
+  "wy": {
+    "kernel": "Qwen27/wy_fast",
+    "shape": "",
+    "case": "wy",
+    "replay": "head-to-head/wy",
+    "placement": "a_chunk__tile 33536\u219273728"
+  }
+}

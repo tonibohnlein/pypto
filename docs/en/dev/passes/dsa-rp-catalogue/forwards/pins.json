@@ -1,0 +1,13 @@
+{
+  "models": "a2998c6043eced42445cc664a1f0ccea09759266",
+  "runtime": "4d0a818f7f36986b98724a3ffb65a58a0e49cdcc",
+  "isa": "01439aa71c1affc1751d60efa55324978bcfc533",
+  "ptoas": "0.80",
+  "assembler_binaries": {
+    "bin/ptoas": "46c5f8d73565f6a3ede37478b839a159852a9da9feb0cf803180a80b52e36c7c",
+    "ptoas/_core.cpython-312-aarch64-linux-gnu.so": "3082f11c79dd75ab12fcc392981e67223404e779ef5dc48fbc1ba8b69e02bb27"
+  },
+  "compiler": "bc58cb372c5dc838cb6a9b6674cdcbf2c990ae2c",
+  "stock": "MemoryPlanner.PYPTO",
+  "dsa": "MemoryPlanner.DSA_RP"
+}
