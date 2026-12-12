@@ -154,6 +154,7 @@ struct SolverStatistics {
   uint64_t exact_candidates_evaluated = 0;
   bool exact_fallback_used = false;
   bool exact_search_complete = false;
+  size_t local_moves_accepted = 0;
 };
 
 struct DsaResult {
@@ -168,6 +169,11 @@ struct CanonicalGreedyOptions {
   uint64_t seed = 0;
   size_t random_restarts = 4;
   uint64_t exact_search_candidate_budget = 100000;
+  /// Optional coordinate-descent sweeps after finding a feasible incumbent.
+  /// Zero preserves the constructive solver's placement and running time.
+  size_t local_search_sweeps = 0;
+  /// Advance the seeded shuffle sequence before evaluating random_restarts orders.
+  size_t skipped_random_restarts = 0;
 };
 
 /**

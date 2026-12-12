@@ -354,6 +354,16 @@ function-local, uses a fixed number of constructive restarts, and bounds the
 otherwise exponential fallback explicitly. The explicit legacy `PYPTO`
 planner retains its sequential allocation path.
 
+The experimental testing entry point `allocate_memory_addr_with_search(program,
+function_name, random_restarts, local_search_sweeps)` varies the DSA solver for one
+named kernel. Each sweep revisits buffers with soft neighbors in input order,
+holding all other offsets fixed. A move must satisfy the original constraints
+and improve the complete (reuse cost, total peak, maximum peak) tuple. A sweep
+stops the search when it accepts no move. Zero reuse cost also ends refinement.
+The ordinary pass uses four seeded restarts and zero refinement sweeps.
+The optional final argument `skipped_random_restarts` advances the seeded shuffle sequence.
+For example, one restart after two skips evaluates only the third shuffled order.
+
 Canonical greedy tries offset zero, reserved-range ends, and aligned tops of
 already placed hard or whole-buffer soft neighbors. For a given placed neighbor,
 each paired window defines an interval of candidate bases that incur its cost.
@@ -552,3 +562,41 @@ tile that crosses the cube/vector boundary
 The ring is `slot_size x slot_num` bytes, built by `BuildAutomaticPipeSetup` (`src/ir/transforms/utils/cross_core_pipe.cpp`) — `slot_size` is the FULL tile the consuming core pops, and `slot_num` defaults to `kDefaultAutoPipeSlotNum` (2, in every direction). That policy number is deliberately kept out of the message so it cannot go stale; the byte count it reports is read from the same `ResolveReserveBufferBases` result the allocator used as its floor. The ring lives in the **consuming** core's memory — Mat/L1 for V2C (`pl.aic_gather`), Vec/UB for C2V (`pl.aiv_shard`) — so the note is emitted only for the space that `GetReserveBufferMemorySpace` maps the function to. Two things are scoped deliberately: a Vec overflow in a function whose reserve buffer is in Mat gets the bare message, and the `pl.cross_core_slot` remediation is appended only when a buffer is actually one of the pipe rings. That is an **exact** name match, not a suffix test: `BuildPipeBufferName` is re-applied to this function's own kernel name (`<kernel>_aic` / `<kernel>_aiv` -> `<kernel>_v2c_slot_buffer`), because `pl.reserve_buffer` takes an arbitrary name and a hand-authored `scratch_v2c_slot_buffer` must not be pointed at a knob that cannot resize it. A hand-authored `pl.reserve_buffer` still gets its bytes attributed, but is not pointed at a knob that cannot shrink it.
 
 The ring depth is deliberately **not** auto-capped to fit: depth is the cross-core pipelining depth, so silently shrinking it would turn a loud compile error into a quiet throughput regression.
+
+### Experimental catalogue analysis (Ascend 910)
+
+On the prototype branch, `pypto.tools.dsa_catalogue` inspects serialized Tile IR from
+immediately before `AllocateMemoryAddr`. The command below inspects the two store
+intervals in the catalogue's Qwen 14B replay. The IDs are local to that function.
+An offset is in bytes. At 73792 the existing unit penalty has cost 1; at 73856 the
+two intervals touch and its cost is 0. This query does not test placement feasibility.
+
+```bash
+python -m pypto.tools.dsa_catalogue prealloc.msgpack rope_kv_cache \
+  --pair 38 39 --offset 38 73728 --offset 39 73856
+```
+
+| Catalogue pattern | Prototype behavior |
+| --- | --- |
+| Store to vector; vector to input; store to input | For requested interval pairs, reports compiler frontier witnesses, direction, blocking reasons, existing edges and optional translated cost. |
+| Rotary staging | Looks for complementary dataflow on adjacent projected halves feeding stores. Reports the group for inspection. |
+| Dynamic store | Reports valid-shape metadata on a store root. A separate experimental analyzer can add a bounded store-to-load preference to a test allocation. |
+| Reduction scratch | Identifies the reduction's explicit scratch operand and keeps its physical coverage unresolved. |
+| Aliased storage | Finds metadata views sharing their source's native memref base. View identity is a placement constraint. |
+| Self reuse | Looks for a repeated write to the same storage on a supported loop backedge. Separating iterations would require storage scheduling. |
+
+The opt-in test hooks are `testing.recognize_dynamic_store(program, function_name,
+gm_ranges)` and `testing.allocate_memory_addr_dynamic_store(program, function_name,
+gm_ranges)`. Supply the pre-allocation program and a fixture contract of
+`(base_address, byte_length)` pairs in formal parameter order when external
+GM disjointness is known. A hypothetical range is insufficient evidence about
+actual buffers. The returned program is specialized to that contract. Validate
+the same contract before each dispatch of a specialized artifact. Ordinary
+`MemoryPlanner.DSA_RP` uses its original policy and ordinary cache path.
+
+The experimental proof handles a limited class of dense, full-row reads in a
+feasible sequential successor iteration with a bounded index witness. Partial rows,
+unsupported control or operations, and missing GM-disjointness evidence can
+suppress a new edge. Consult the decision counters. The overlap score is a soft
+unit cost, not a duration or an instruction count. Worker time, complete device
+entry and completed host dispatch have separate performance acceptance criteria.

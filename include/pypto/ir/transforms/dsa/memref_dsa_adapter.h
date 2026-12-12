@@ -12,7 +12,9 @@
 #ifndef PYPTO_IR_TRANSFORMS_DSA_MEMREF_DSA_ADAPTER_H_
 #define PYPTO_IR_TRANSFORMS_DSA_MEMREF_DSA_ADAPTER_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -21,6 +23,7 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -51,6 +54,11 @@ struct PreparedProblem {
   std::unordered_map<const Var*, dsa::BufferId> buffer_id_by_base;
   std::vector<dsa::Separation> pipeline_pairs;
 };
+
+/// Replay AllocateMemoryAddr with alternative search settings on one named DSA-RP kernel.
+ProgramPtr AllocateWithSearchForTesting(const ProgramPtr& program, const std::string& name,
+                                        size_t random_restarts, size_t local_search_sweeps,
+                                        size_t skipped_random_restarts);
 
 /**
  * @brief Translate PyPTO allocation facts into the narrow in-tree DSA-RP model.

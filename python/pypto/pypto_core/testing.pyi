@@ -357,3 +357,21 @@ def classify_call_affinity(call: Call) -> Literal["cube", "vector", "shared", "m
     special cases, output memory spec, first tile argument, result tile
     memory), so the answer depends on how far the call has been lowered.
     """
+
+class DynamicStoreReport(TypedDict):
+    added: list[DsaReusePenaltyEdge]
+    decisions: dict[str, int]
+
+def recognize_dynamic_store(
+    program: Program, function_name: str, gm_ranges: list[tuple[int, int]] = []
+) -> DynamicStoreReport: ...
+def allocate_memory_addr_dynamic_store(
+    program: Program, function_name: str, gm_ranges: list[tuple[int, int]] = []
+) -> Program: ...
+def allocate_memory_addr_with_search(
+    program: Program,
+    function_name: str,
+    random_restarts: int,
+    local_search_sweeps: int,
+    skipped_random_restarts: int = 0,
+) -> Program: ...

@@ -45,6 +45,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
+#include "pypto/ir/transforms/dsa/dynamic_store_prototype.h"
 #include "pypto/ir/transforms/dsa/memref_dsa_adapter.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
@@ -591,14 +592,16 @@ std::string ObviousDsaCapacityOverflow(const dsa::DsaProblem& problem,
 std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
     const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
     const ReserveBufferResolution& reserve_resolution, const std::vector<MemRefWithSpace>& memrefs,
-    const RelativeMemRefOffsets& relative_offsets) {
+    const RelativeMemRefOffsets& relative_offsets,
+    const std::vector<dsa_adapter::RecognizedReusePenalty>* penalties,
+    const dsa::CanonicalGreedyOptions& options) {
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
   const backend::Backend* active_backend =
       backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
   const dsa_adapter::PreparedProblem prepared = dsa_adapter::BuildProblem(
-      func, allocation_plan, policy, reserve_resolution.reserved_end_by_space, active_backend);
+      func, allocation_plan, policy, reserve_resolution.reserved_end_by_space, active_backend, penalties);
   if (prepared.strict_problem.buffers.empty()) return {};
 
   // Reject capacity failures that are provable without searching before they
@@ -610,7 +613,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
       ObviousDsaCapacityOverflow(prepared.strict_problem, reserve_resolution, func->name_);
   CHECK_SPAN(obvious_overflow.empty(), func->span_) << obvious_overflow;
 
-  const dsa::CanonicalGreedySolver solver;
+  const dsa::CanonicalGreedySolver solver(options);
   dsa::DsaProblem solved_problem = prepared.strict_problem;
   dsa::DsaResult result = solver.Solve(solved_problem);
   const bool strict_search_failed =
@@ -665,7 +668,9 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
  * This pass assigns real addresses and updates both variable MemRef references
  * and the alloc statement arguments in place.
  */
-FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
+FunctionPtr TransformAllocateMemoryAddr(
+    const FunctionPtr& func, const std::vector<dsa_adapter::RecognizedReusePenalty>* penalties = nullptr,
+    const dsa::CanonicalGreedyOptions& options = {}) {
   BufferIRFunctionScope buffer_scope(func);
   // Only InCore-variant functions use reserve_buffer / tile memory allocation.
   // Spmd, Group, Orchestration, and Opaque functions do not have on-chip tile buffers.
@@ -691,7 +696,7 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
   // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
   std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
   if (planner == MemoryPlanner::DsaRP) {
-    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets);
+    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets, penalties, options);
   } else {
     // Multi-slot compiler pools also reserve more than a single member window;
     // their full capacity survives reuse without acquiring pinned ownership.
@@ -744,10 +749,47 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 
 }  // namespace
 
+namespace dsa_adapter {
+ProgramPtr AllocateWithSearchForTesting(const ProgramPtr& program, const std::string& name,
+                                        size_t random_restarts, size_t local_search_sweeps,
+                                        size_t skipped_random_restarts) {
+  const auto target = program->GetFunction(name);
+  CHECK(target && GetFunctionMemoryPlanner(target) == MemoryPlanner::DsaRP)
+      << "Alternative solver settings require a named DSA_RP function";
+  dsa::CanonicalGreedyOptions options;
+  options.random_restarts = random_restarts;
+  options.local_search_sweeps = local_search_sweeps;
+  options.skipped_random_restarts = skipped_random_restarts;
+  return pass::CreateFunctionPass(
+      [&](const FunctionPtr& f) {
+        return f == target ? TransformAllocateMemoryAddr(f, nullptr, options) : TransformAllocateMemoryAddr(f);
+      },
+      "AllocateMemoryAddr", pass::kAllocateMemoryAddrProperties)(program);
+}
+
+ProgramPtr AllocateDynamicStoreForTesting(const ProgramPtr& program, const std::string& name,
+                                          const GmRanges& ranges) {
+  const auto target = program->GetFunction(name);
+  CHECK(target && GetFunctionMemoryPlanner(target) == MemoryPlanner::DsaRP)
+      << "Experimental allocation requires a named DSA_RP function";
+  const auto& backend = *backend::BackendConfig::GetBackend();
+  const auto plan = BuildDsaAllocationPlan(target);
+  auto penalties = RecognizeReusePenalties(target, plan, backend);
+  const auto report = AnalyzeDynamicStores(program, target, plan, backend, ranges, penalties);
+  penalties.insert(penalties.end(), report.added.begin(), report.added.end());
+  return pass::CreateFunctionPass(
+      [&](const FunctionPtr& f) {
+        return TransformAllocateMemoryAddr(f, f == target ? &penalties : nullptr);
+      },
+      "AllocateMemoryAddr", pass::kAllocateMemoryAddrProperties)(program);
+}
+}  // namespace dsa_adapter
+
 // Factory function
 namespace pass {
 Pass AllocateMemoryAddr() {
-  return CreateFunctionPass(TransformAllocateMemoryAddr, "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
+  return CreateFunctionPass([](const FunctionPtr& f) { return TransformAllocateMemoryAddr(f); },
+                            "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
 }
 }  // namespace pass
 

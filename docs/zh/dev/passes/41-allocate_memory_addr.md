@@ -259,6 +259,12 @@ fallback 会在固定的 100,000 个候选放置工作预算内枚举对齐放�
 planner 对通用 pass 复杂度策略的已记录例外；其范围限于单个函数，使用固定数量的构造式 restart，
 并对原本可能呈指数复杂度的 fallback 设置明确上界。显式选择的旧版 `PYPTO` planner 仍使用顺序分配路径。
 
+实验测试入口 `allocate_memory_addr_with_search(program, function_name, random_restarts,
+local_search_sweeps)` 仅调整指定内核的 DSA 求解器。每轮按输入顺序重新考虑有软约束邻居的缓冲区，
+固定其他偏移。移动必须满足原有约束，并改善完整布局的（复用代价、各池峰值之和、最大池峰值）
+字典序目标。一轮内没有接受移动或复用代价已为零时结束。常规路径使用四次固定种子的重启和零轮局部搜索。
+可选末参数 `skipped_random_restarts` 指定先跳过几次打乱；跳过两次后尝试一次重启表示仅评估第三个随机顺序。
+
 Canonical greedy 尝试偏移 `0`、预留范围末尾，以及已放置的硬约束邻居或整分配软约束邻居
 的对齐顶部。每个配对窗口在已放置邻居固定后定义一段产生成本的候选基址。求解器对每项偏好
 取这些区间的并集，并将对齐后的起点和终点加入候选。边界扫描与最终目标函数采用同一半开
@@ -444,3 +450,33 @@ tile that crosses the cube/vector boundary
 该 ring 大小为 `slot_size x slot_num` 字节，由 `BuildAutomaticPipeSetup`（`src/ir/transforms/utils/cross_core_pipe.cpp`）构建——`slot_size` 是消费方弹出的**完整** tile，`slot_num` 默认取 `kDefaultAutoPipeSlotNum`（每个方向均为 2）。该策略数值刻意不写入诊断信息以免过期；信息中报告的字节数直接取自分配器用作下界的同一个 `ResolveReserveBufferBases` 结果。该 ring 位于**消费侧**核的内存中——V2C（`pl.aic_gather`）为 Mat/L1，C2V（`pl.aiv_shard`）为 Vec/UB——因此该提示只会针对 `GetReserveBufferMemorySpace` 为该函数映射到的空间发出。有两处刻意做了限定：若某函数的 reserve buffer 在 Mat 而溢出发生在 Vec，则只给出基础信息；而 `pl.cross_core_slot` 这条修复建议仅在该 buffer 确实是流水 ring 时才追加。这是**精确**名称匹配而非后缀判断：会用本函数自身的 kernel 名重新调用 `BuildPipeBufferName`（`<kernel>_aic` / `<kernel>_aiv` -> `<kernel>_v2c_slot_buffer`），因为 `pl.reserve_buffer` 接受任意名称，手写的 `scratch_v2c_slot_buffer` 不应被指向一个无法调整它的旋钮。手写的 `pl.reserve_buffer` 仍会得到字节归因，但不会被指向一个无法缩小它的旋钮。
 
 ring 深度刻意**不**自动收缩以适配容量：深度就是跨核流水的深度，静默调小会把一个显式的编译错误变成一次无声的吞吐回退。
+
+### 实验性目录分析（Ascend 910）
+
+在原型分支上，`pypto.tools.dsa_catalogue` 可检查紧邻 `AllocateMemoryAddr` 之前序列化的 Tile IR。
+下例检查 Qwen 14B 回放中的两个区间。区间编号仅在该函数内有效，偏移量以字节为单位。
+将第 39 个区间放在 73792 时，已有边的代价为 1；放在 73856 时两个区间恰好相邻，代价为 0。
+该查询只计算重叠代价，不验证布局的可行性。
+
+```bash
+python -m pypto.tools.dsa_catalogue prealloc.msgpack rope_kv_cache \
+  --pair 38 39 --offset 38 73728 --offset 39 73856
+```
+
+| 类别 | 原型行为 |
+| --- | --- |
+| 写出后向量写入、向量读取后搬入、写出后搬入 | 检查指定区间对的访问边界、方向、已有边、阻断原因和给定偏移下的代价。 |
+| 旋转位置编码暂存 | 在相邻分片上识别流向写出操作的互补计算。仅报告数据流结构。 |
+| 动态写出 | 报告写出缓冲区的有效形状元数据。实验性接口可为有证明的写出与下一次搬入添加软约束。 |
+| 归约临时缓冲区 | 识别显式临时操作数，保留其物理覆盖范围的不确定性。 |
+| 存储别名 | 识别与源共享 memref 根的元数据视图。 |
+| 同一存储的跨迭代复用 | 在支持的循环中识别下一迭代对同一存储的写入。分开不同迭代需要额外的存储调度。 |
+
+使用 `testing.recognize_dynamic_store(program, function_name, gm_ranges)` 检查实验性边，
+使用 `testing.allocate_memory_addr_dynamic_store(program, function_name, gm_ranges)` 获得实验性布局。
+若外部 GM 缓冲区的不相交性已知，按形参顺序提供实际的 `(起始地址, 字节长度)`。
+所得程序依赖该特化条件，执行前应验证实际缓冲区仍满足契约。常规 DSA_RP 保留原策略和缓存路径。
+
+实验规则对有限的稠密完整行和可证明的顺序循环后继迭代进行分析。不支持的控制流、部分有效行、
+无法证明 GM 不相交等情况会阻止添加新边；可查看诊断计数。软约束代价并不表示耗时。
+评估性能时应分别检查工作核、设备入口和主机端完整调用的时间。

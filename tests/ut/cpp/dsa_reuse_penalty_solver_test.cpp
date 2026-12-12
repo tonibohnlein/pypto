@@ -57,6 +57,33 @@ void TestFeasiblePackingAndTemporalConflict() {
           "solver result must pass independent validation");
 }
 
+void TestLocalSearchRevisitsTheFeasibleIncumbent() {
+  // All six lifetimes are disjoint. The 12-byte pool forces some soft
+  // overlaps. Greedy orders can miss a legal relocation after the other
+  // endpoints have received their addresses.
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 12, {}}};
+  problem.buffers = {{0, 8, 2, 0, {0, 1}}, {1, 2, 2, 0, {1, 2}}, {2, 8, 2, 0, {2, 3}},
+                     {3, 8, 2, 0, {3, 4}}, {4, 4, 2, 0, {4, 5}}, {5, 8, 2, 0, {5, 6}}};
+  problem.separations = {{1, 2}};
+  problem.reuse_penalties = {{0, 2, 4}, {0, 3, 1}, {0, 5, 2}, {1, 4, 3},
+                             {1, 5, 1}, {2, 3, 3}, {3, 5, 3}, {4, 5, 2}};
+
+  // Use only canonical orders so the regression is independent of the
+  // standard library's shuffle implementation.
+  dsa::CanonicalGreedyOptions options;
+  options.random_restarts = 0;
+  const auto baseline = dsa::CanonicalGreedySolver(options).Solve(problem);
+  options.local_search_sweeps = 2;
+  const auto refined = dsa::CanonicalGreedySolver(options).Solve(problem);
+  const auto& solution = RequireSolution(refined, "relocation must retain a feasible incumbent");
+  Require(refined.objective.reuse_cost < baseline.objective.reuse_cost,
+          "local search must improve the complete placement score");
+  Require(refined.statistics.local_moves_accepted > 0 && baseline.statistics.local_moves_accepted == 0,
+          "refinement must be opt-in");
+  Require(dsa::ValidateSolution(problem, solution).empty(), "relocation must preserve hard separations");
+}
+
 void TestExactFallbackRecoversGreedyMiss() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 16, {}}};
@@ -467,6 +494,7 @@ void TestWindowTranslationAtMaximumAddress() {
 int main() {
   try {
     TestFeasiblePackingAndTemporalConflict();
+    TestLocalSearchRevisitsTheFeasibleIncumbent();
     TestExactFallbackRecoversGreedyMiss();
     TestExactFallbackReportsBudgetExhaustion();
     TestExplicitHardSeparation();

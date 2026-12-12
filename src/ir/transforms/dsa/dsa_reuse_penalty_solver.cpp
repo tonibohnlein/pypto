@@ -254,6 +254,11 @@ struct SoftBoundaries {
   orders.push_back(nodes);
 
   std::mt19937_64 random(options.seed);
+  if (options.random_restarts != 0) {
+    for (size_t skip = 0; skip < options.skipped_random_restarts; ++skip) {
+      std::shuffle(nodes.begin(), nodes.end(), random);
+    }
+  }
   for (size_t restart = 0; restart < options.random_restarts; ++restart) {
     std::shuffle(nodes.begin(), nodes.end(), random);
     orders.push_back(nodes);
@@ -448,6 +453,59 @@ struct SoftBoundaries {
   return BuildSolution(search, offsets);
 }
 
+// With an incomplete layout this ranks constructive choices. With a complete
+// layout it ranks relocations against every fixed neighbor using the same rules.
+[[nodiscard]] std::optional<uint64_t> BestOffset(const DsaProblem& problem, const SearchSpace& search,
+                                                 const std::vector<bool>& placed,
+                                                 const std::vector<uint64_t>& offsets, size_t current,
+                                                 const Pool& pool, uint64_t* evaluated) {
+  const auto soft = BuildSoftBoundaries(search, placed, offsets, current);
+  const std::set<uint64_t> candidates =
+      CandidateOffsets(problem, search, placed, offsets, current, soft.candidate_breakpoints);
+  const std::vector<AddressRange> blocked =
+      MergeBlockingRanges(BlockingRanges(problem, search, placed, offsets, current));
+  const SearchNode& node = search.nodes[current];
+
+  size_t blocked_index = 0;
+  size_t start_index = 0;
+  size_t end_index = 0;
+  uint64_t active_weight = 0;
+  std::optional<std::tuple<uint64_t, uint64_t>> best;
+  for (uint64_t offset : candidates) {
+    ++(*evaluated);
+    if (AddOverflows(offset, node.size) || offset + node.size > pool.capacity) continue;
+    const uint64_t candidate_end = offset + node.size;
+
+    while (blocked_index < blocked.size() && blocked[blocked_index].end <= offset) {
+      ++blocked_index;
+    }
+    if (blocked_index < blocked.size() && blocked[blocked_index].begin < candidate_end) continue;
+    if (!RespectsSameBaseOrDisjoint(search, placed, offsets, current, offset)) continue;
+
+    while (start_index < soft.starts.size() || end_index < soft.ends.size()) {
+      const bool end_next = end_index < soft.ends.size() &&
+                            (start_index == soft.starts.size() ||
+                             soft.ends[end_index].position <= soft.starts[start_index].position);
+      const auto& boundary = end_next ? soft.ends[end_index] : soft.starts[start_index];
+      if (boundary.position > offset) break;
+      // End before start at a shared boundary. Each event's merged domains
+      // are disjoint, so active weight is bounded by the validated sum of
+      // record weights even when a group re-enters at a later offset.
+      if (end_next) {
+        active_weight -= boundary.weight;
+        ++end_index;
+      } else {
+        active_weight += boundary.weight;
+        ++start_index;
+      }
+    }
+    const auto score = std::make_tuple(active_weight, offset);
+    if (!best || score < *best) best = score;
+  }
+  if (!best) return std::nullopt;
+  return std::get<1>(*best);
+}
+
 [[nodiscard]] std::optional<DsaSolution> PlaceCanonicalOrder(const DsaProblem& problem,
                                                              const SearchSpace& search,
                                                              const std::vector<size_t>& order,
@@ -457,55 +515,48 @@ struct SoftBoundaries {
   const auto pools = PoolsById(problem);
 
   for (size_t current : order) {
-    const auto soft = BuildSoftBoundaries(search, placed, offsets, current);
-    const std::set<uint64_t> candidates =
-        CandidateOffsets(problem, search, placed, offsets, current, soft.candidate_breakpoints);
-    const std::vector<AddressRange> blocked =
-        MergeBlockingRanges(BlockingRanges(problem, search, placed, offsets, current));
-    const SearchNode& node = search.nodes[current];
-    const Pool* pool = pools.at(node.pool);
-
-    size_t blocked_index = 0;
-    size_t start_index = 0;
-    size_t end_index = 0;
-    uint64_t active_weight = 0;
-    std::optional<std::tuple<uint64_t, uint64_t>> best;
-    for (uint64_t offset : candidates) {
-      ++(*evaluated);
-      if (AddOverflows(offset, node.size) || offset + node.size > pool->capacity) continue;
-      const uint64_t candidate_end = offset + node.size;
-
-      while (blocked_index < blocked.size() && blocked[blocked_index].end <= offset) {
-        ++blocked_index;
-      }
-      if (blocked_index < blocked.size() && blocked[blocked_index].begin < candidate_end) continue;
-      if (!RespectsSameBaseOrDisjoint(search, placed, offsets, current, offset)) continue;
-
-      while (start_index < soft.starts.size() || end_index < soft.ends.size()) {
-        const bool end_next = end_index < soft.ends.size() &&
-                              (start_index == soft.starts.size() ||
-                               soft.ends[end_index].position <= soft.starts[start_index].position);
-        const auto& boundary = end_next ? soft.ends[end_index] : soft.starts[start_index];
-        if (boundary.position > offset) break;
-        // End before start at a shared boundary. Each event's merged domains
-        // are disjoint, so active weight is bounded by the validated sum of
-        // record weights even when a group re-enters at a later offset.
-        if (end_next) {
-          active_weight -= boundary.weight;
-          ++end_index;
-        } else {
-          active_weight += boundary.weight;
-          ++start_index;
-        }
-      }
-      const auto score = std::make_tuple(active_weight, offset);
-      if (!best || score < *best) best = score;
-    }
+    const auto best = BestOffset(problem, search, placed, offsets, current,
+                                 *pools.at(search.nodes[current].pool), evaluated);
     if (!best) return std::nullopt;
-    offsets[current] = std::get<1>(*best);
+    offsets[current] = *best;
     placed[current] = true;
   }
   return BuildSolution(search, offsets);
+}
+
+// A single-buffer move can change only its incident penalties and its own
+// pool peak. Equal-cost moves are accepted only if the global peak improves;
+// walking across equal-score plateaus would perturb codegen without evidence.
+void RefinePlacement(const DsaProblem& problem, const SearchSpace& search, size_t sweep_limit,
+                     DsaResult& result) {
+  if (!result.solution || sweep_limit == 0 || result.objective.reuse_cost == 0) return;
+  auto& solution = *result.solution;
+  const auto pools = PoolsById(problem);
+  std::vector<bool> placed(search.nodes.size(), true);
+  std::vector<uint64_t> offsets;
+  for (const auto& node : search.nodes) offsets.push_back(solution.offsets.at(node.id));
+
+  for (size_t sweep = 0; sweep < sweep_limit; ++sweep) {
+    const auto previous_moves = result.statistics.local_moves_accepted;
+    for (size_t i = 0; i < search.nodes.size(); ++i) {
+      if (search.soft_neighbors[i].empty()) continue;
+      const auto& node = search.nodes[i];
+      const auto best = BestOffset(problem, search, placed, offsets, i, *pools.at(node.pool),
+                                   &result.statistics.candidate_offsets_evaluated);
+      if (!best || *best == offsets[i]) continue;
+      auto& address = solution.offsets.at(node.id);
+      address = *best;
+      const auto objective = EvaluateObjective(problem, solution);
+      if (IsBetterObjective(objective, result.objective)) {
+        result.objective = objective;
+        offsets[i] = address;
+        ++result.statistics.local_moves_accepted;
+      } else {
+        address = offsets[i];
+      }
+    }
+    if (previous_moves == result.statistics.local_moves_accepted || result.objective.reuse_cost == 0) break;
+  }
 }
 
 enum class ExactSearchStatus : uint8_t { kFound, kNoFit, kExhausted };
@@ -981,6 +1032,15 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
     } else {
       result.status = SolveStatus::kSearchExhausted;
       result.diagnostics.emplace_back("exact fallback reached its candidate budget before resolving fit");
+    }
+  }
+  RefinePlacement(problem, search, options_.local_search_sweeps, result);
+  if (result.statistics.local_moves_accepted != 0) {
+    const auto errors = ValidateSolution(problem, *result.solution);
+    if (!errors.empty()) {
+      result.status = SolveStatus::kInvalidProblem;
+      result.solution.reset();
+      result.diagnostics.insert(result.diagnostics.end(), errors.begin(), errors.end());
     }
   }
   return result;

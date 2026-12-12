@@ -18,6 +18,7 @@
  */
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>    // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/pair.h>        // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/shared_ptr.h>  // NOLINT(misc-include-cleaner) -- registers shared_ptr casters
@@ -48,6 +49,8 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dynamic_store_prototype.h"
+#include "pypto/ir/transforms/dsa/memref_dsa_adapter.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
@@ -734,6 +737,29 @@ void BindTesting(nb::module_& m) {
               nb::arg("replacement"),
               "Raise `kind` and rethrow it via Error::RethrowWithMessage for testing");
 
+  testing.def(
+      "recognize_dynamic_store",
+      [](const ir::ProgramPtr& program, const std::string& name, const ir::dsa_adapter::GmRanges& gm_ranges) {
+        const auto func = program->GetFunction(name);
+        CHECK(func) << "Unknown function " << name;
+        const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+        const auto& backend = *backend::BackendConfig::GetBackend();
+        const auto existing = ir::dsa_adapter::RecognizeReusePenalties(func, plan, backend);
+        const auto report =
+            ir::dsa_adapter::AnalyzeDynamicStores(program, func, plan, backend, gm_ranges, existing);
+        nb::dict out;
+        out["added"] = ReusePenaltyEdges(plan, report.added);
+        out["decisions"] = nb::cast(report.decisions);
+        return out;
+      },
+      nb::arg("program"), nb::arg("function_name"), nb::arg("gm_ranges") = ir::dsa_adapter::GmRanges{});
+  testing.def("allocate_memory_addr_with_search", &ir::dsa_adapter::AllocateWithSearchForTesting,
+              nb::arg("program"), nb::arg("function_name"), nb::arg("random_restarts"),
+              nb::arg("local_search_sweeps"), nb::arg("skipped_random_restarts") = 0,
+              "Apply alternative DSA search settings to the named function for controlled comparisons.");
+  testing.def("allocate_memory_addr_dynamic_store", &ir::dsa_adapter::AllocateDynamicStoreForTesting,
+              nb::arg("program"), nb::arg("function_name"),
+              nb::arg("gm_ranges") = ir::dsa_adapter::GmRanges{});
   testing.def("get_dsa_target_hazard_pairs", &GetDsaTargetHazardPairsForTesting, nb::arg("function"),
               "Return hard target-hazard allocation pairs without running placement");
   testing.def("recognize_dsa_reuse_penalties", &RecognizeDsaReusePenaltiesForTesting, nb::arg("function"),
