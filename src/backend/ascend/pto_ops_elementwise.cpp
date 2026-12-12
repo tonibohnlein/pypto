@@ -32,6 +32,7 @@
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/cube_operand_types.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/pto_native_ops.h"
@@ -625,6 +626,16 @@ static int64_t GetA2A3RemainderScratchColumns(const std::shared_ptr<const ir::Ti
     required = std::max(required, staged);
   }
   return required;
+}
+
+// A2/A3 expands the scalar column into private scratch. Each vector add may
+// overwrite its matrix input at exactly the same address. The scalar-column
+// recipe checks both matrix descriptors (including pitch) and excludes the
+// packed carrier and caller-supplied scratch overloads.
+static OpAliasRule RowExpandAddAliasRule(const CallPtr& call) {
+  const auto* recipe = FindLogicalBufferAxisRecipe(call->op_->name_);
+  if (!recipe || !SupportsLogicalBufferAxis(*recipe, call)) return {};
+  return OpAliasRule{std::nullopt, {0}};
 }
 
 static std::string MakeRemainderCodegenPTO(AscendPtoTarget pto_target, const std::string& pto_op_name,
@@ -1286,6 +1297,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   // backend layout repair may reshape [M, 1] to [1, M], which changes semantics.
   if (ShouldRegister(exclude_ops, "tile.row_expand_add")) {
     auto reg_entry = backend.RegisterOp("tile.row_expand_add");
+    if (pto_target == AscendPtoTarget::kA2A3) reg_entry.f_alias_rule(RowExpandAddAliasRule);
     reg_entry.f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
       const size_t arity = op->args_.size();
       INTERNAL_CHECK_SPAN(arity == 2 || arity == 3, op->span_)

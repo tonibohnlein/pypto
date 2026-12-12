@@ -375,12 +375,25 @@ class ForbidAliasCollector : public IRVisitor {
           if (target && source && target->base_ != source->base_) forbid_arg(1);
         }
         std::vector<VarPtr> same_base_inputs;
-        if (entry.IsInplaceSafe() &&
-            entry.GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional) {
-          for (size_t i = 0; i < call->args_.size(); ++i) {
-            if (forbidden_indices.count(i) != 0) continue;
-            if (auto input = AsVarLike(call->args_[i]); input && As<TileType>(input->GetType())) {
-              same_base_inputs.push_back(std::move(input));
+        auto allow_exact_alias = [&](size_t i) {
+          if (forbidden_indices.count(i) != 0) return;
+          if (auto input = AsVarLike(call->args_[i]); input && As<TileType>(input->GetType())) {
+            same_base_inputs.push_back(std::move(input));
+          }
+        };
+        if (entry.IsInplaceSafe()) {
+          if (entry.GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Functional) {
+            for (size_t i = 0; i < call->args_.size(); ++i) allow_exact_alias(i);
+          } else if (rule) {
+            for (size_t i : rule->exact_output_alias_args) {
+              if (i >= call->args_.size()) continue;
+              const auto input = AsVarLike(call->args_[i]);
+              if (!input || As<IterArg>(input)) continue;
+              // A subview can start at byte zero and still inherit a wider
+              // parent's pitch. The backend checked the operand descriptor,
+              // so only apply its permission to the owning allocation.
+              const auto owner = member_to_rep_.find(input.get());
+              if (owner == member_to_rep_.end() || owner->second == input.get()) allow_exact_alias(i);
             }
           }
         }
