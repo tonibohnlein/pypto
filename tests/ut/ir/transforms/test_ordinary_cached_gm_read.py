@@ -9,10 +9,11 @@
 
 """Ordinary ownership depends on the launch's aliases for cached scalar reads."""
 
+import struct
 from textwrap import dedent, indent
 
 import pytest
-from pypto import codegen, ir, passes
+from pypto import codegen, ir, passes, testing
 from pypto import language as pl
 from pypto._function_attrs import (
     AUTOSYNC_FALLBACK_REASON_ATTR,
@@ -1590,6 +1591,101 @@ def test_automatic_scope_inventory_requires_a_known_builtin_effect(builtin):
             "unknown write reach from caller operation system.unqualified_effect"
             in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
         )
+
+
+@pytest.mark.parametrize(
+    ("case", "direction", "status"),
+    [
+        ("write-before-read", "publication_before_pickup", "already_ordered"),
+        ("write-after-read", "reader_completion_before_overwrite", "already_ordered"),
+        ("unordered-alias", "publication_before_pickup", "proof_limitation"),
+        ("fresh", "publication_before_pickup", "proved_disjoint"),
+    ],
+)
+def test_cached_gm_inventory_uses_real_task_edges(case, direction, status):
+    program = _placed_manual_submits(case)
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+    ):
+        before = passes.realize_sync()(program)
+        rows = testing.audit_cached_gm_reads(program, {"reader", "absent"})
+        after = passes.realize_sync()(program)
+    ir.assert_structural_equal(before, after, enable_auto_mapping=True)
+    sites = {r["id"]: r for r in rows if r["kind"] == "submission"}
+    pairs = [r for r in rows if r["kind"] == "witness"]
+    (sibling,) = [r for r in pairs if sites[r["writer"]]["callee"] == "writer"]
+    assert (sibling["direction"], sibling["status"]) == (direction, status)
+    assert bool(sibling["first_unproved_step"]) == (status == "proof_limitation")
+    assert sibling["budget_limited"] == "false"
+    assert any(r["direction"] == "same_dispatch" for r in pairs)
+    assert any(r["kind"] == "incomplete" and r["reader"] == "absent" for r in rows)
+    assert any(r.get("descriptor_byte_enclosure") == "[0,1024)" for r in rows)
+
+
+def test_cached_gm_inventory_distinguishes_same_dispatch_and_repeated_visits():
+    with passes.PassContext(
+        [], enable_buffer_ir=True, memory_planner=passes.MemoryPlanner.PYPTO, enable_pypto_autosync=True
+    ):
+        cube = _owner()
+        single = testing.audit_cached_gm_reads(_program(cube, "same-root"), {cube.name})
+        repeated = testing.audit_cached_gm_reads(
+            _placed_manual_submits("unordered-alias", repeated=True), {"reader"}
+        )
+    (pair,) = [r for r in single if r["kind"] == "witness"]
+    assert (pair["direction"], pair["storage"], pair["status"]) == (
+        "same_dispatch",
+        "shared",
+        "unresolved_semantics",
+    )
+    (writer_id,) = [r["id"] for r in repeated if r.get("callee") == "writer"]
+    assert {r["direction"] for r in repeated if r.get("writer") == writer_id} == {
+        "publication_before_pickup",
+        "reader_completion_before_overwrite",
+    }
+
+
+@pytest.mark.parametrize("blanket", [False, True])
+def test_cached_gm_inventory_requires_uncontracted_entry(blanket):
+    owner = _owner(vector=True)
+    root = _caller(owner, "formals")
+    if not blanket:
+        root = clone(root, attrs={"gm_disjoint_pairs": [3, 2]})
+    with (
+        passes.PassContext(
+            [],
+            enable_buffer_ir=True,
+            memory_planner=passes.MemoryPlanner.PYPTO,
+            enable_pypto_autosync=True,
+            autosync_disjoint_gm=blanket,
+        ),
+        pytest.raises(ValueError, match="uncontracted entry formals"),
+    ):
+        testing.audit_cached_gm_reads(ir.Program([owner, root], "Inventory", owner.span), {owner.name})
+
+
+def test_qwen_metadata_overlap_value_reference():
+    # Two valid pages and lengths. Different metadata values change the selected
+    # physical page and the last live KV row even when every access is in bounds.
+    pages = ((11, 12), (21, 22))
+
+    def attention_probe(storage):
+        page, length = struct.unpack_from("<ii", storage)
+        return pages[page][length - 1]
+
+    for byte_offset, expected in [(0, 21), (4, 12), (8, 11)]:
+        storage = bytearray(struct.pack("<iii", 0, 1, 0))
+        entry_snapshot = storage[:8]
+        assert attention_probe(storage) == 11
+        # The writer shares exactly four bytes of a real backing allocation,
+        # or writes the adjacent word for the disjoint control.
+        writer = memoryview(storage)[byte_offset : byte_offset + 4]
+        struct.pack_into("<i", writer, 0, 2 if byte_offset == 4 else 1)
+        assert attention_probe(storage) == expected
+        assert attention_probe(entry_snapshot) == 11
 
 
 if __name__ == "__main__":

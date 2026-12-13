@@ -493,6 +493,13 @@ def parse_arguments() -> tuple[argparse.Namespace, dict[str, Any], dict[str, Any
         help="Compare native C++ with downstream automatic insertion disabled for each unit",
     )
     parser.add_argument("--require-pypto", action="store_true")
+    parser.add_argument(
+        "--audit-cached-gm",
+        action="append",
+        default=[],
+        metavar="UNIT",
+        help="Inventory cached GM reads for this submission or mixed Group in may-alias mode (repeatable)",
+    )
     parser.add_argument("--scalar-gm-dma", action="store_true", help="Explicit DMA scalar implementation")
     parser.add_argument(
         "--require-domain-owners",
@@ -508,6 +515,8 @@ def parse_arguments() -> tuple[argparse.Namespace, dict[str, Any], dict[str, Any
     parser.add_argument("--tool-artifact", type=Path, action="append", default=[])
     parser.add_argument("--check-function", action="append", default=[])
     args = parser.parse_args()
+    if args.audit_cached_gm and (args.mode != "pypto" or args.gm_alias_policy != "may-alias"):
+        parser.error("--audit-cached-gm requires PyPTO with the may-alias policy")
     if args.layers < 1 or args.batch < 1:
         parser.error("layers and batch must be positive")
     if args.entry == "decode" and args.sequence is not None:
@@ -522,6 +531,23 @@ def parse_arguments() -> tuple[argparse.Namespace, dict[str, Any], dict[str, Any
     except ValueError as error:
         parser.error(str(error))
     return args, context_options, access_contract
+
+
+def write_cached_gm_inventory(program: ir.Program, readers: set[str], output: Path) -> str:
+    """Collect declaration-relative witnesses on independent post-preparation evidence."""
+    rows = testing.audit_cached_gm_reads(program, readers)
+    audit = {
+        "schema_version": 1,
+        "units": sorted(readers),
+        "pre_sync_sha256": digest(output / "before-sync.msgpack"),
+        "enumeration_complete": not any(
+            r["kind"] == "incomplete" or r.get("reach") == "unknown" for r in rows
+        ),
+        "rows": rows,
+    }
+    path = output / "cached-gm-inventory.json"
+    path.write_text(json.dumps(audit, indent=2, sort_keys=True) + "\n")
+    return digest(path)
 
 
 def main() -> None:
@@ -590,6 +616,10 @@ def main() -> None:
             (output / "before-sync.py").write_text(str(program))
             ir.serialize_to_file(program, str(output / "before-sync.msgpack"))
             receipt["functions_before_sync"] = function_inventory(program)
+            if args.audit_cached_gm:
+                receipt["cached_gm_inventory_sha256"] = write_cached_gm_inventory(
+                    program, set(args.audit_cached_gm), output
+                )
 
     def after(pass_obj, program):
         if pass_obj.get_name() == "SelectBufferIRFunctions":

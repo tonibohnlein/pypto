@@ -122,7 +122,7 @@ class PartialAttentionTable:
     def main(
         self, a: pl.Tensor[[16, 16], pl.FP16], b: pl.Tensor[[16, 16], pl.FP16],
         tag_rows: pl.Tensor[[4, 128], pl.INT32], trips: pl.Scalar[pl.INDEX], skip: pl.Scalar[pl.INDEX],
-    ) -> pl.Tensor[[32, 16], pl.FP32]:
+    ):
         {"pass" if fresh_each_epoch else allocation}
         out = pl.create_tensor([32, 16], pl.FP32)
         with pl.{scope}():
@@ -147,7 +147,6 @@ class PartialAttentionTable:
                         next_writer = last_writer
                         next_reader = {skipped_id}
                     writer_exit, reader_exit = pl.yield_(next_writer, next_reader)
-        return out
 """)
 
 

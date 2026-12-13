@@ -187,6 +187,10 @@ class FiniteSyncResult(TypedDict):
     boundaries: list[FiniteSyncBoundary | None]
     work: dict[str, int]
 
+def audit_cached_gm_reads(program: Program, readers: set[str]) -> list[dict[str, str]]:
+    """Inspect may-alias cached reads at named CHIP submissions or their mixed Groups."""
+    ...
+
 def check_regional_groupings(
     program: Program,
     name: str,

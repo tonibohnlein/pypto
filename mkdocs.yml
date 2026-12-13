@@ -312,6 +312,7 @@ nav:
           - en/dev/ir/10-operator-effects.md
           - en/dev/ir/11-simt.md
           - en/dev/ir/53-local-autosync-architecture.md
+          - en/dev/ir/62-local-autosync-qwen-may-alias-plan.md
           - en/dev/ir/12-intra-block-sync.md
           - en/dev/ir/11-logical-sync.md
           - en/dev/ir/12-sync-demand-analysis.md

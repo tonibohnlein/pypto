@@ -42,6 +42,8 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/parent_stmt_analysis.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
@@ -180,6 +182,7 @@ struct DispatchWrites {
   using Effect = std::tuple<Reach, size_t, std::string, bool>;
   std::set<Effect> effects;
   std::set<size_t> cached_reads;
+  bool cached_read_origins_complete = true;
   bool independently_completes = false;
   bool retryable = false;
 
@@ -191,6 +194,8 @@ struct DispatchWrites {
     Add(Reach::Unknown, 0, source, publishes);
   }
 };
+
+using CachedReadSites = std::map<size_t, std::set<std::string>>;
 
 struct ScopedOperation {
   StmtPtr statement;
@@ -550,7 +555,7 @@ class RootInventory final : public IRVisitor {
                        [&](const auto& origin) { return manual_tensor_roots_.count(origin.root) != 0; });
   }
 
-  std::string OrderedOccurrences(const TaskOccurrenceQuery& query) const {
+  std::string OrderedOccurrences(const TaskOccurrenceQuery& query, bool independent_budget = false) const {
     if (non_ssa_) {
       return "non-SSA bindings in task occurrence proof";
     }
@@ -559,7 +564,9 @@ class RootInventory final : public IRVisitor {
                                      query.publishes_to_gm, query.automatic_predecessor);
     const auto [entry, fresh] = task_proofs_.try_emplace(key);
     if (fresh) {
-      entry->second = ProveTaskOccurrenceOrder(body_, task_sites_, query, task_proof_work_);
+      size_t per_query = kTaskOccurrenceWork;
+      entry->second = ProveTaskOccurrenceOrder(body_, task_sites_, query,
+                                               independent_budget ? per_query : task_proof_work_);
     }
     return entry->second;
   }
@@ -1279,6 +1286,8 @@ struct InvocationGmEvidence::State {
   std::map<std::string, std::unique_ptr<RootInventory>> view_roots;
   std::map<std::string, bool> qualified_forwarders;
   std::map<std::string, DispatchWrites> native_writes;
+  // Populated only for diagnostic replay. Keep native access expressions through wrapper permutations.
+  std::optional<std::map<std::string, CachedReadSites>> cached_read_sites;
   std::set<std::string> active_write_summaries;
   bool task_tracking = false;
 
@@ -1526,6 +1535,10 @@ class InvocationGmEvidence::State::CallerProof {
            Result::Proved;
   }
 
+  using AuditRow = std::map<std::string, std::string>;
+  void AuditEntry(const FunctionPtr& entry, const std::set<std::string>& readers, std::set<std::string>& found,
+                  std::vector<AuditRow>& rows);
+
  private:
   enum class Requirement { Dispatch, Known, IsolationOrigin, Separate, StableRead };
   enum class Result { Unknown, Proved, Alias };
@@ -1685,25 +1698,36 @@ class InvocationGmEvidence::State::CallerProof {
            !inventory.OptsOutOfTaskTracking(writer, output);
   }
 
+  struct DispatchOrders {
+    std::optional<TaskOccurrenceQuery> before, after;
+  };
+
+  static DispatchOrders LifetimeQueries(const Site& read, const Site& write, const Stmt* renews_storage,
+                                        bool edges, bool publishes, bool automatic) {
+    DispatchOrders orders;
+    // Repeated sites may execute in either order, including distinct visits to one statement.
+    const bool repeated = read.repeated || write.repeated;
+    if (repeated || write.ordinal < read.ordinal)
+      orders.before = TaskOccurrenceQuery{
+          write.statement.get(), read.statement.get(), renews_storage, edges, true, publishes, automatic};
+    if (repeated || read.ordinal < write.ordinal)
+      orders.after = TaskOccurrenceQuery{
+          read.statement.get(), write.statement.get(), renews_storage, edges, false, false, false};
+    return orders;
+  }
+
   std::string DispatchLifetime(const RootInventory& inventory, const Site& read, const Site& write,
                                const Stmt* renews_storage, bool edges, bool publishes, bool automatic) const {
-    // Distinct non-loop sites cannot appear in the reverse order of the
-    // structured lexical walk. For repeated sites ask the occurrence solver
-    // in both directions, including self-pairs at different visits.
-    const bool compare_visits = read.repeated || write.repeated;
-    if (compare_visits || write.ordinal < read.ordinal) {
-      const auto before = inventory.OrderedOccurrences({write.statement.get(), read.statement.get(),
-                                                        renews_storage, edges, true, publishes, automatic});
-      if (!before.empty()) {
-        return "earlier writer, missing GM publication before cached reader pickup: " + before;
-      }
+    const auto orders = LifetimeQueries(read, write, renews_storage, edges, publishes, automatic);
+    if (orders.before) {
+      const auto reason = inventory.OrderedOccurrences(*orders.before);
+      if (!reason.empty())
+        return "earlier writer, missing GM publication before cached reader pickup: " + reason;
     }
-    if (compare_visits || read.ordinal < write.ordinal) {
-      const auto after = inventory.OrderedOccurrences({read.statement.get(), write.statement.get(),
-                                                       renews_storage, edges, false, false, false});
-      if (!after.empty()) {
-        return "later writer, missing cached reader completion before overwrite: " + after;
-      }
+    if (orders.after) {
+      const auto reason = inventory.OrderedOccurrences(*orders.after);
+      if (!reason.empty())
+        return "later writer, missing cached reader completion before overwrite: " + reason;
     }
     return {};
   }
@@ -1841,6 +1865,268 @@ class InvocationGmEvidence::State::CallerProof {
     return Result::Proved;
   }
 };
+
+namespace {
+std::string AuditContext(const ParentStmtAnalysis& parents, StmtPtr stmt) {
+  std::string context;
+  while (auto parent = parents.GetParent(stmt)) {
+    std::string frame;
+    if (const auto loop = As<ForStmt>(parent)) frame = "for " + loop->loop_var_->name_hint_;
+    if (const auto loop = As<WhileStmt>(parent)) frame = "while " + PythonPrint(loop->condition_);
+    if (const auto branch = As<IfStmt>(parent)) {
+      frame = (stmt == branch->then_body_->stmts_ ? "then " : "else ") + PythonPrint(branch->condition_);
+    }
+    if (!frame.empty()) context = frame + (context.empty() ? "" : " / " + context);
+    stmt = parent;
+  }
+  return context.empty() ? "entry" : context;
+}
+
+// Relative to the actual descriptor, independent of its address or the offset of a sliced view.
+std::string AuditPackedBytes(const Var* actual) {
+  const auto tensor = actual ? As<TensorType>(actual->GetType()) : nullptr;
+  if (!backend::HasPackedNdGmLayout(tensor) || tensor->dtype_.GetBit() % 8 != 0) return "unknown";
+  int64_t bytes = tensor->dtype_.GetByte();
+  for (const auto& dim : tensor->shape_) {
+    const auto extent = transform_utils::EvalConstInt(dim);
+    if (!extent || *extent <= 0 || bytes > std::numeric_limits<int64_t>::max() / *extent) return "unknown";
+    bytes *= *extent;
+  }
+  return "[0," + std::to_string(bytes) + ")";
+}
+
+const char* AuditBool(bool value) { return value ? "true" : "false"; }
+}  // namespace
+
+void InvocationGmEvidence::State::CallerProof::AuditEntry(const FunctionPtr& caller,
+                                                          const std::set<std::string>& readers,
+                                                          std::set<std::string>& found,
+                                                          std::vector<AuditRow>& rows) {
+  const auto& inventory = state_.Inventory(caller, true);
+  ParentStmtAnalysis parents;
+  parents.BuildMap(caller);
+  const auto site_id = [&](const Site& s) { return caller->name_ + "#" + std::to_string(s.ordinal); };
+  for (const auto& [name, sites] : inventory.AllSites()) {
+    for (const auto& site : sites) {
+      rows.push_back({{"kind", "submission"},
+                      {"id", site_id(site)},
+                      {"callee", name},
+                      {"context", AuditContext(parents, site.statement)},
+                      {"ir", PythonPrint(site.statement)},
+                      {"early_resolve", AuditBool(site.early_resolve)},
+                      {"qualified", AuditBool(site.qualified)}});
+      for (size_t i = 0; i < site.arguments.size(); ++i) {
+        const auto& arg = site.arguments[i];
+        if (!arg.tensor) continue;
+        std::string formals;
+        const auto& origins = inventory.ActualOrigins(site, i);
+        for (const auto& origin : origins.roots) {
+          if (origin.kind != OriginKind::Formal) continue;
+          if (!formals.empty()) formals += ", ";
+          formals += DescribeFormal(caller, inventory.FormalPosition(origin));
+        }
+        rows.push_back({{"kind", "argument"},
+                        {"entry_formals", origins.unknown ? "unknown" : formals},
+                        {"site", site_id(site)},
+                        {"index", std::to_string(i)},
+                        {"actual", DescribeActual(site, i, inventory.ActualOrigins(site, i))},
+                        {"type", arg.value ? PythonPrint(arg.value->GetType()) : "unknown"},
+                        {"direction", ArgDirectionToString(arg.direction)},
+                        {"descriptor_byte_enclosure", AuditPackedBytes(arg.value)},
+                        {"opts_out_of_tracking", AuditBool(inventory.OptsOutOfTaskTracking(site, i))}});
+      }
+    }
+  }
+  for (const auto& op : inventory.Operations()) {
+    if (IsOp(op.call, "system.task_dummy")) {
+      rows.push_back({{"kind", "relay"},
+                      {"entry", caller->name_},
+                      {"ir", PythonPrint(op.statement)},
+                      {"context", AuditContext(parents, op.statement)}});
+    }
+  }
+  for (const auto& [reader, submissions] : inventory.AllSites()) {
+    // Accept a Group name so every outlined SPMD wrapper is inventoried, including clones.
+    std::set<std::string> units;
+    if (readers.count(reader)) units.insert(reader);
+    const auto children = state_.invocation.callees.find(reader);
+    if (children != state_.invocation.callees.end() &&
+        state_.program->GetFunction(reader)->func_type_ == FunctionType::Spmd) {
+      for (const auto& child : children->second) {
+        if (readers.count(child)) units.insert(child);
+      }
+    }
+    if (units.empty()) continue;
+    found.insert(units.begin(), units.end());
+    const auto& summary = state_.NativeDispatchWrites(reader);
+    const auto incomplete = [&](const std::string& reason) {
+      rows.push_back(
+          {{"kind", "incomplete"}, {"entry", caller->name_}, {"reader", reader}, {"reason", reason}});
+    };
+    if (!summary.cached_read_origins_complete) incomplete("cached read with unbound declaration origin");
+    if (summary.cached_reads.empty()) incomplete("no declaration-relative cached read recovered");
+    for (const auto& [reach, formal, source, publishes] : summary.effects) {
+      if (reach == WriteReach::Unknown) incomplete(source);
+    }
+    for (const auto& read : submissions) {
+      if (!read.qualified) {
+        incomplete("unqualified reader " + site_id(read));
+        continue;
+      }
+      for (const auto input : summary.cached_reads) {
+        const auto& lhs = inventory.ActualOrigins(read, input);
+        for (const auto& access : (*state_.cached_read_sites)[reader][input]) {
+          rows.push_back({{"kind", "cached_load"},
+                          {"reader", site_id(read)},
+                          {"input", std::to_string(input)},
+                          {"native_access", access}});
+        }
+        for (const auto& unit : units) {
+          rows.push_back({{"kind", "reader"},
+                          {"site", site_id(read)},
+                          {"unit", unit},
+                          {"input", std::to_string(input)}});
+        }
+        for (const auto& op : inventory.Operations()) {
+          if (IsOrchestrationWithoutGmWrite(caller, op.call) ||
+              IsReadOnlyOpaqueForwarder(state_.program, op.call))
+            continue;
+          const bool bounded =
+              TaskEdgesAvailable(caller) && IsOp(op.call, "tensor.write") && op.arguments.size() == 3;
+          const auto site_context = AuditContext(parents, op.statement);
+          if (!bounded) {
+            incomplete("unknown caller write " + op.name + " in " + site_context);
+            continue;
+          }
+          const auto& target = inventory.Origins(op.arguments.front());
+          Query query{Requirement::Separate, input, 0, true, false};
+          CallerProof comparison(state_, false);
+          const bool separate =
+              ValidOrigins(lhs, query) && ValidOrigins(target, query) &&
+              comparison.SeparateOrigins(caller, inventory, lhs, target, query, 0) == Result::Proved;
+          const bool exclusive =
+              !separate && op.direct && op.statement != read.statement &&
+              inventory.OrderedOccurrences({op.statement.get(), read.statement.get()}, true).empty() &&
+              inventory.OrderedOccurrences({read.statement.get(), op.statement.get()}, true).empty();
+          rows.push_back({{"kind", "caller_write"},
+                          {"reader", site_id(read)},
+                          {"input", std::to_string(input)},
+                          {"operation", PythonPrint(op.statement)},
+                          {"context", site_context},
+                          {"status", separate    ? "proved_disjoint"
+                                     : exclusive ? "mutually_exclusive"
+                                                 : "unresolved_semantics"}});
+        }
+        for (const auto& [callee, peers] : inventory.AllSites()) {
+          for (const auto& peer : peers) {
+            if (!peer.qualified || (&peer != &read && peer.statement == read.statement)) {
+              incomplete("unqualified writer " + site_id(peer));
+              continue;
+            }
+            for (const auto& [reach, output, source, publishes] :
+                 state_.NativeDispatchWrites(callee).effects) {
+              const bool bounded = reach != WriteReach::Unknown;
+              Query query{Requirement::Separate, input, output, true, false};
+              const auto* rhs = bounded ? &inventory.ActualOrigins(peer, output) : nullptr;
+              // Use an independent caller-proof budget for each separation comparison.
+              CallerProof comparison(state_, false);
+              const auto separation = rhs && ValidOrigins(lhs, query) && ValidOrigins(*rhs, query)
+                                          ? comparison.SeparateOrigins(caller, inventory, lhs, *rhs, query, 0)
+                                          : Result::Unknown;
+              const auto* renews = bounded ? inventory.RenewedStorage(read, input, peer, output) : nullptr;
+              const bool edges = TaskEdgesAvailable(caller);
+              const bool automatic = edges && reach == WriteReach::Known &&
+                                     AutomaticallyTrackedPredecessor(inventory, read, input, peer, output);
+              AuditRow row{{"kind", "witness"},
+                           {"reader", site_id(read)},
+                           {"writer", site_id(peer)},
+                           {"input", std::to_string(input)},
+                           {"output", bounded ? std::to_string(output) : "unknown"},
+                           {"source", source},
+                           {"publishes_to_gm", AuditBool(publishes)},
+                           {"reach", reach == WriteReach::Known ? "known"
+                                     : bounded                  ? "possible"
+                                                                : "unknown"},
+                           {"storage", separation == Result::Alias    ? "shared"
+                                       : separation == Result::Proved ? "disjoint"
+                                                                      : "may_alias"},
+                           {"access_byte_bounds", "unknown"},
+                           {"expected_value", "unresolved"}};
+              const auto emit = [&](const char* direction, const TaskOccurrenceQuery* order) {
+                row["direction"] = direction;
+                row["automatic_predecessor"] = AuditBool(order && order->automatic_predecessor);
+                std::string reason;
+                if (separation == Result::Proved) {
+                  row["status"] = "proved_disjoint";
+                } else if (!order) {
+                  row["status"] = "unresolved_semantics";
+                  reason = "same dispatch: inter-task ordering cannot order the endpoints";
+                } else {
+                  reason = inventory.OrderedOccurrences(*order, true);
+                  row["status"] = reason.empty() ? "already_ordered" : "proof_limitation";
+                }
+                if (separation == Result::Proved) {
+                  row["expected_value"] = "unaffected_by_this_writer";
+                } else if (order && reason.empty()) {
+                  row["expected_value"] = order->needs_cache_visibility
+                                              ? "published_value_if_coexecuted_and_overlapping"
+                                              : "value_before_this_overwrite_if_coexecuted";
+                } else {
+                  row["expected_value"] = "unresolved";
+                }
+                row["first_unproved_step"] = reason;
+                row["budget_limited"] =
+                    AuditBool(reason.find("limit") != std::string::npos ||
+                              source.find("work limit") != std::string::npos || comparison.remaining_ == 0);
+                rows.push_back(row);
+              };
+              if (&read == &peer) emit("same_dispatch", nullptr);
+              const auto orders = LifetimeQueries(read, peer, renews, edges, publishes, automatic);
+              if (orders.before) emit("publication_before_pickup", &*orders.before);
+              if (orders.after) emit("reader_completion_before_overwrite", &*orders.after);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+std::vector<std::map<std::string, std::string>> InvocationGmEvidence::AuditCachedReads(
+    const ProgramPtr& original, const std::set<std::string>& readers) {
+  const auto* context = PassContext::Current();
+  CHECK(context && context->GetRuntime() == RuntimeKind::TensorMapAndRingBuffer &&
+        backend::HasA2A3LocalSyncRecipes(context->TryGetBackend()) && context->GetEnableBufferIR() &&
+        context->GetEnablePyptoAutoSync() && context->GetMemoryPlanner() != MemoryPlanner::PtoAS)
+      << "Cached read inventory requires the A2/A3 TensorMap AutoSync pipeline";
+  const auto* target = context->GetBackend();
+  const auto original_evidence = CollectSyncInvocationEvidence(original);
+  InvocationGmEvidence initial(original, original_evidence, target);
+  CHECK(!context->GetAutoSyncDisjointGM() &&
+        std::none_of(initial.state_->root_contracts.begin(), initial.state_->root_contracts.end(),
+                     [](const auto& entry) { return !entry.second.pairs.empty(); }))
+      << "May-alias inventory requires uncontracted entry formals";
+  const auto program = initial.PrepareManagedCachedTableDependencies();
+  const auto evidence = CollectSyncInvocationEvidence(program);
+  InvocationGmEvidence audit(program, evidence, target);
+  audit.state_->cached_read_sites.emplace();
+  State::CallerProof proof(*audit.state_, false);
+  std::vector<State::CallerProof::AuditRow> rows;
+  std::set<std::string> found;
+  for (const auto& [global, fn] : program->functions_) {
+    if (fn->func_type_ == FunctionType::Orchestration && audit.state_->IsHostRoot(fn))
+      proof.AuditEntry(fn, readers, found, rows);
+  }
+  for (const auto& reader : readers) {
+    if (!found.count(reader))
+      rows.push_back({{"kind", "incomplete"},
+                      {"reader", reader},
+                      {"reason", "no matching submission in a root chip entry"}});
+  }
+  std::sort(rows.begin(), rows.end());
+  rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+  return rows;
+}
 
 const DmaOffsetProof& InvocationGmEvidence::ProveDmaOffsetAlignment(const ExprPtr& offset, int64_t divisor) {
   auto [it, fresh] = state_->offset_alignments.try_emplace({offset, divisor});
@@ -2008,7 +2294,7 @@ PeerGmWrites PeerWorkspaceWrites(const FunctionPtr& function, const backend::Bac
 
 void CollectNativeOperationWrites(const ScopedOperation& operation, const FunctionPtr& function,
                                   const RootInventory& inventory, const backend::Backend& target,
-                                  DispatchWrites& summary) {
+                                  DispatchWrites& summary, CachedReadSites* read_sites) {
   const auto& call = operation.call;
   const std::string source = function->name_ + " operation " + operation.name;
   if (!call || As<GlobalVar>(call->op_)) {
@@ -2060,7 +2346,11 @@ void CollectNativeOperationWrites(const ScopedOperation& operation, const Functi
     const auto& origins = inventory.Origins(operation.arguments.front());
     const auto origin = origins.Singleton();
     if (!origins.unknown && origin.kind == OriginKind::Formal) {
-      summary.cached_reads.insert(inventory.FormalPosition(origin));
+      const auto formal = inventory.FormalPosition(origin);
+      summary.cached_reads.insert(formal);
+      if (read_sites) (*read_sites)[formal].insert(function->name_ + " " + PythonPrint(call));
+    } else if (origins.unknown || origin.kind != OriginKind::Fresh) {
+      summary.cached_read_origins_complete = false;
     }
   }
   // TSTORE and the FIX writeback publish to GM once their native pipe
@@ -2102,6 +2392,7 @@ DispatchWrites InvocationGmEvidence::State::CollectDispatchWrites(const std::str
 
   const RootInventory inventory(function, dispatches, program, returns, max_clusters,
                                 /*allow_slice_origins=*/true, /*declaration=*/true);
+  auto* read_sites = cached_read_sites ? &(*cached_read_sites)[callee] : nullptr;
   std::optional<PeerGmWrites> peer_writes;
   for (const auto& operation : inventory.Operations()) {
     if (work == 0) {
@@ -2142,7 +2433,7 @@ DispatchWrites InvocationGmEvidence::State::CollectDispatchWrites(const std::str
                           *effect->second, callee + " operation " + operation.name + " (GM FIFO workspace)");
         }
       } else {
-        CollectNativeOperationWrites(operation, function, inventory, *selected_target, summary);
+        CollectNativeOperationWrites(operation, function, inventory, *selected_target, summary, read_sites);
       }
     } catch (const pypto::ValueError& error) {
       summary.Unknown(callee + " operation " + operation.name +
@@ -2156,6 +2447,7 @@ DispatchWrites InvocationGmEvidence::State::CollectDispatchWrites(const std::str
     }
     const auto child_writes = NativeDispatchWrites(child, depth + 1, work);
     summary.retryable |= child_writes.retryable;
+    summary.cached_read_origins_complete &= child_writes.cached_read_origins_complete;
     for (const auto& site : sites) {
       if (!site.qualified) {
         summary.Unknown(callee + " has an unqualified call to " + child);
@@ -2165,7 +2457,14 @@ DispatchWrites InvocationGmEvidence::State::CollectDispatchWrites(const std::str
         const auto& origins = inventory.ActualOrigins(site, formal);
         const auto origin = origins.Singleton();
         if (!origins.unknown && origin.kind == OriginKind::Formal) {
-          summary.cached_reads.insert(inventory.FormalPosition(origin));
+          const auto parent = inventory.FormalPosition(origin);
+          summary.cached_reads.insert(parent);
+          if (read_sites) {
+            const auto& sites = cached_read_sites->at(child)[formal];
+            (*read_sites)[parent].insert(sites.begin(), sites.end());
+          }
+        } else if (origins.unknown || origin.kind != OriginKind::Fresh) {
+          summary.cached_read_origins_complete = false;
         }
       }
       for (const auto& [reach, formal, source, publishes] : child_writes.effects) {

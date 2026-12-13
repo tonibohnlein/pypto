@@ -94,6 +94,7 @@
 #include "src/ir/transforms/utils/scoped_sync_palette.h"
 #include "src/ir/transforms/utils/scoped_token_families.h"
 #include "src/ir/transforms/utils/scoped_token_order.h"
+#include "src/ir/transforms/utils/sync_gm_invocation.h"
 #include "src/ir/transforms/utils/sync_region_boundary.h"
 #include "src/ir/transforms/utils/token_sync_lowering.h"
 
@@ -2804,6 +2805,8 @@ void BindTesting(nb::module_& m) {
         return out;
       },
       nb::arg("program"), "Inspect caller proof traversal work in each bound environment");
+  testing.def("audit_cached_gm_reads", &ir::sync::InvocationGmEvidence::AuditCachedReads, nb::arg("program"),
+              nb::arg("readers"));
   testing.def("check_regional_groupings", &CheckRegionalGroupings, nb::arg("program"), nb::arg("name"),
               nb::arg("activation"), nb::arg("pipes"), nb::arg("selectors"), nb::arg("positive_order"),
               "Compare both groupings with a third provider on the production sequence partition.");

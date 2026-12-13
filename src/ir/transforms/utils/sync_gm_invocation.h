@@ -96,6 +96,9 @@ class InvocationGmEvidence {
 
   const backend::Backend* SelectedTarget() const;
   ProgramPtr PrepareManagedCachedTableDependencies();
+  // Diagnostic replay on private evidence. Names identify submissions in the chip entry.
+  static std::vector<std::map<std::string, std::string>> AuditCachedReads(
+      const ProgramPtr& original, const std::set<std::string>& readers);
   const std::set<std::string>& CallersOf(const std::string& callee) const;
   // Alignment is in elements of the GM tensor, proved across every known caller.
   const DmaOffsetProof& ProveDmaOffsetAlignment(const ExprPtr& offset, int64_t divisor);
