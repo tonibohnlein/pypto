@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "pypto/ir/stmt.h"
 
@@ -32,6 +33,10 @@ struct TaskOccurrenceSite {
   bool submits = false;
   bool early_resolve = false;
   bool managed_table_dependency = false;
+  // Nonempty, directly named, tracked private tensors. TensorMap looks up
+  // INPUT/INOUT and registers OUTPUT_EXISTING/INOUT after the lookup.
+  std::vector<const Var*> modifier_inputs{};
+  std::vector<const Var*> modifier_outputs{};
 };
 
 struct TaskOccurrenceQuery {

@@ -37,6 +37,22 @@ Decode 的 20 个跨任务义务均在并行 task-ID 收集处停止。另有四
 
 **验收。** 每个恢复的实参对都有真实重叠的正例，以及从汇合中移除最后一个读者的反例。覆盖空窗口、跳过窗口和第二次执行。每次更新重新检查三个单元，报告剩余冲突。纯证明修改应保持编排及原有已取得所有权的叶函数代码。真正缺边的情况进入阶段 4。
 
+### 阶段 2 主机验证结果
+
+任务次序证明现在可以识别同一个 CHIP 分支中互斥的提交。若条件仅取决于入口处不变的值，重复访问也不会改变所选分支。prefill 的 `BATCH_DYN` 来自入口张量描述符，单批次分支中的 attention 和分组分支中的 RoPE 无法在同一次调用中共同执行。这消除了 24 项跨分支证明义务。
+
+对于共同执行的任务，证明器可以组合显式任务 ID 和 TensorMap 自动依赖。它在每条执行路径上保留最近一次提交对非空、直接命名的私有张量的登记，检查生产者的 INOUT / OUTPUT_EXISTING 和消费者的 INPUT / INOUT 方向及跟踪开关。中间提交和不透明调用会清除记录，并行收集不使用此规则。提前解析只保证执行顺序时，缓存读取仍需另证领取前的 GM 发布。测试覆盖同一张量上的读写、跳过和重复访问、跟踪关闭、提前解析和合流时漏掉最后一个读者。[运行时依赖规则](../../../../runtime/src/a2a3/runtime/tensormap_and_ringbuffer/runtime/dep_compute.h) · [主机测试](../../../../tests/ut/ir/transforms/test_ordinary_cached_gm_read.py)
+
+| prefill 冲突 | 阶段 1 未证 | 阶段 2 未证 | 剩余义务 |
+|---|---:|---:|---|
+| 不同分支的 RoPE K/V | 24 | 0 | 两者互斥。 |
+| 同一分支的 RoPE K/V | 24 | 24 | 六个读者、两个缓存参数，各须证明两个访问方向。手工 RoPE 提交等待本次的 `rope_ready_deps[0]` 和 `kv_tail[layer * 16 + b]`，不能由单次依赖推出所有层和行的次序。 |
+| LM head 覆写 | 6 | 6 | 六个 attention 读取均须在写入 `out` 前完成。 |
+
+在活跃窗口内，attention 经过输出投影和 post-RMSNorm，随后汇合 post-norm 任务 ID。MLP 输出转换（22/46）接收最多四个 down-projection 任务 ID，以 INOUT 方式登记 `window_done` 的行视图。保存最后一个 token 前，带条件的 CHIP `get_tensor_data` 会等待与整个 `window_done` 描述符重叠的已登记写者。要使用这条边，还须证明每个活跃读者到达相应的转换任务、该行视图非空且窗口实际执行了等待。两个最终提交均允许提前解析，`final_hidden` 和 `final_normed` 的传递本身也无法证明所有读者都已完成。目前这 30 项义务均未获证明，尚无证据表明运行时缺边。[标量读取的运行时等待](../../../../runtime/src/a2a3/runtime/tensormap_and_ringbuffer/runtime/runtime_core.cpp)
+
+四次 40 层主机编译的内核、编排、下游同步插入选项和所有权与阶段 1 一致。may-alias 下 prefill 为 26/32，decode 为 32/34，选择性不相交模式分别为 32/32 和 34/34。清单枚举完整，所有查询均未耗尽预算。[阶段 2 验证记录](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/gate2.json)
+
 ## 阶段 3 — 验证 decode 的循环携带任务 ID 和缓存领取时序
 
 先定位确切的拒绝位置。已发射 IR 中存在 `parallel(0, 16, 16, init_values=(cur, prev_out_tid))`，携带单元素任务 ID 数组。零次迭代直接转发初值；一次迭代在自身作用域绑定实际归纳变量，执行一次并把 yield 绑定映射到结果。多次并行迭代优先复用已有的不同槽位收集证明。只有观察到确有必要且可证明每个槽位写者唯一、汇合等待所有必要 ID 时才扩展。槽位冲突、遗漏读者和未知执行次数都要保留明确拒绝。[任务 ID 收集和别名测试](../../../../tests/ut/ir/transforms/test_ordinary_cached_gm_read.py)

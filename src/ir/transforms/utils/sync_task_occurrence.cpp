@@ -109,12 +109,15 @@ struct State {
   std::optional<std::map<const Var*, std::vector<ParallelSlotWrite>>> parallel_writes;
   std::set<const Var*> parallel_arrays_read;
   bool parallel_sink_reached = false;
+  // Registration by the last qualified submission on this execution path.
+  const TaskOccurrenceSite* modifier = nullptr;
+  Wait modifier_wait = Wait::None;
 
   bool operator==(const State& rhs) const {
     return std::tie(watched, bindings, arrays, yields, parallel_writes, parallel_arrays_read,
-                    parallel_sink_reached) ==
+                    parallel_sink_reached, modifier, modifier_wait) ==
            std::tie(rhs.watched, rhs.bindings, rhs.arrays, rhs.yields, rhs.parallel_writes,
-                    rhs.parallel_arrays_read, rhs.parallel_sink_reached);
+                    rhs.parallel_arrays_read, rhs.parallel_sink_reached, rhs.modifier, rhs.modifier_wait);
   }
 };
 using States = std::vector<State>;
@@ -439,19 +442,26 @@ Wait OccurrenceProof::Dependencies(const ExprPtr& expr, State& state) {
 
 void OccurrenceProof::Bind(const VarPtr& lhs, const ExprPtr& rhs, State& state,
                            const TaskOccurrenceSite* site, Wait incoming, bool watching) {
-  if (!lhs) {
-    return;
+  // New submissions supersede the one retained registration. A covered
+  // INOUT can retire a modifier in TensorMap; never resurrect its credit.
+  if (site || !rhs || transform_utils::AsCallOrSubmitView(rhs)) {
+    state.modifier = nullptr;
+    state.modifier_wait = Wait::None;
   }
   Binding value;
   if (site && site->submits) {
     const bool ordered = watching || incoming != Wait::None;
-    // TensorMap propagates a producer's early-dispatch credit only after its
-    // blocks have been published. A relay held until the watched writer
-    // completes therefore cannot grant its successor early pickup before
-    // that completion. A relay allowed to stage early has no such guarantee.
+    // An early-resolving relay preserves pickup credit only if the watched
+    // task was already complete before this relay could be picked up.
     const auto outgoing = !ordered                                                 ? Wait::None
                           : !site->early_resolve || incoming == Wait::BeforePickup ? Wait::BeforePickup
                                                                                    : Wait::BeforeExecute;
+    if (query_.runtime_wait_edges && !parallel_depth_ && outgoing != Wait::None &&
+        !site->modifier_outputs.empty()) {
+      state.modifier = site;
+      state.modifier_wait = outgoing;
+    }
+    if (!lhs) return;
     if (const auto submit = As<Submit>(rhs)) {
       if (const auto tuple = As<TupleType>(submit->GetType());
           tuple && !tuple->types_.empty() && tuple->types_.size() < kMaxBindingNodes) {
@@ -462,6 +472,8 @@ void OccurrenceProof::Bind(const VarPtr& lhs, const ExprPtr& rhs, State& state,
     } else if (IsOp(As<Call>(rhs), "system.task_dummy")) {
       value = Binding::Task(outgoing);
     }
+  } else if (!lhs) {
+    return;
   } else if (const auto call = As<Call>(rhs); call && IsTaskArray(lhs)) {
     value = ArrayWrite(lhs, call, state);
   } else {
@@ -493,6 +505,15 @@ States OccurrenceProof::Step(const StmtPtr& stmt, const VarPtr& lhs, const ExprP
   const auto found = tasks_.find(stmt.get());
   const auto* task = found != tasks_.end() ? &found->second : nullptr;
   auto incoming = task ? Dependencies(rhs, state) : Wait::None;
+  if (task && state.modifier && !parallel_depth_) {
+    const auto& outputs = state.modifier->modifier_outputs;
+    for (const auto* input : task->modifier_inputs) {
+      if (std::find(outputs.begin(), outputs.end(), input) != outputs.end()) {
+        incoming = std::max(incoming, state.modifier_wait);
+        break;
+      }
+    }
+  }
   if (stmt.get() == query_.sink && state.parallel_writes) {
     state.parallel_sink_reached = true;
   }
@@ -940,6 +961,8 @@ States OccurrenceProof::WalkOne(const StmtPtr& stmt, State state, size_t depth) 
           return {};
         }
       }
+      state.modifier = nullptr;
+      state.modifier_wait = Wait::None;
       return ParallelRepeat(loop, state, depth);
     }
     return Repeat(loop->body_, loop->iter_args_, loop->return_vars_, loop, state, depth);

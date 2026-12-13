@@ -1,0 +1,230 @@
+{
+  "baseline": "gate1.json",
+  "gate1_commit": "b0139197c16f455573a8fbca15643736cdf53732",
+  "plan": "62 / Gate 2",
+  "runs": {
+    "decode-may-alias": {
+      "budget_limited_queries": 0,
+      "enumeration_complete": true,
+      "insertion_audit_sha256": "02180c5428b01d6309e31c97577ccc2b33b7a05dd5a4fd3e60cb1c2c0ab508ae",
+      "inventory_sha256": "d6aedff9426ecebd535ff35454747b9366bcaa336a0d7723bfe17b45de114247",
+      "leaves": 34,
+      "matches_gate1": [
+        "cpp",
+        "runtime_source_sha256",
+        "ptoas_insertion_audit",
+        "domain_owner_counts",
+        "model_sources",
+        "library_revision",
+        "arguments",
+        "configuration",
+        "enable_scalar_gm_dma",
+        "autosync_disjoint_gm",
+        "policy"
+      ],
+      "newly_discharged": 0,
+      "orchestration_sha256": "2606d4a3dce8e68ad816b55a60cf2ea2e676b5710874547f35dca7db05f35749",
+      "owned": 32,
+      "status_counts": {
+        "proof_limitation": 20,
+        "proved_disjoint": 226,
+        "unresolved_semantics": 4
+      }
+    },
+    "decode-selective": {
+      "insertion_audit_sha256": "9127ba0fdfc10c457e825e2ce2692eacbda31b609e8b6d180d868975d561edbf",
+      "leaves": 34,
+      "matches_gate1": [
+        "cpp",
+        "runtime_source_sha256",
+        "ptoas_insertion_audit",
+        "domain_owner_counts",
+        "model_sources",
+        "library_revision",
+        "arguments",
+        "configuration",
+        "enable_scalar_gm_dma",
+        "autosync_disjoint_gm",
+        "policy"
+      ],
+      "orchestration_sha256": "c989541874feb68912263ea5e7b8b4f433588d7a090ccb4f626f650e26ddf19d",
+      "owned": 34
+    },
+    "prefill-may-alias": {
+      "budget_limited_queries": 0,
+      "enumeration_complete": true,
+      "insertion_audit_sha256": "7a7bb3a5e67e8ddadb3f549bea9f743824db0449fe62d575eaab8f6d3ea0fa81",
+      "inventory_sha256": "d34ad261cb0bc3191d8d9e1f819ef41849d04b928b99c238d12296710fd35714",
+      "leaves": 32,
+      "matches_gate1": [
+        "cpp",
+        "runtime_source_sha256",
+        "ptoas_insertion_audit",
+        "domain_owner_counts",
+        "model_sources",
+        "library_revision",
+        "arguments",
+        "configuration",
+        "enable_scalar_gm_dma",
+        "autosync_disjoint_gm",
+        "policy"
+      ],
+      "newly_discharged": 24,
+      "orchestration_sha256": "71aa0a20f26a18cb16c53f4e60d7297f607c0561e76d712120ba063acf0da336",
+      "owned": 26,
+      "prefill_changes_and_remaining": [
+        {
+          "reader_sites": [
+            "prefill_fwd#12",
+            "prefill_fwd#6",
+            "prefill_fwd#8"
+          ],
+          "result": "opposite_entry_arms",
+          "writer": "prefill_fwd#29",
+          "writer_formal_and_direction": [
+            [
+              "2",
+              "publication_before_pickup"
+            ],
+            [
+              "2",
+              "reader_completion_before_overwrite"
+            ],
+            [
+              "3",
+              "publication_before_pickup"
+            ],
+            [
+              "3",
+              "reader_completion_before_overwrite"
+            ]
+          ]
+        },
+        {
+          "reader_sites": [
+            "prefill_fwd#30",
+            "prefill_fwd#32",
+            "prefill_fwd#36"
+          ],
+          "result": "unproved",
+          "writer": "prefill_fwd#29",
+          "writer_formal_and_direction": [
+            [
+              "2",
+              "publication_before_pickup"
+            ],
+            [
+              "2",
+              "reader_completion_before_overwrite"
+            ],
+            [
+              "3",
+              "publication_before_pickup"
+            ],
+            [
+              "3",
+              "reader_completion_before_overwrite"
+            ]
+          ]
+        },
+        {
+          "reader_sites": [
+            "prefill_fwd#12",
+            "prefill_fwd#30",
+            "prefill_fwd#32",
+            "prefill_fwd#36",
+            "prefill_fwd#6",
+            "prefill_fwd#8"
+          ],
+          "result": "unproved",
+          "writer": "prefill_fwd#49",
+          "writer_formal_and_direction": [
+            [
+              "1",
+              "reader_completion_before_overwrite"
+            ]
+          ]
+        },
+        {
+          "reader_sites": [
+            "prefill_fwd#30",
+            "prefill_fwd#32",
+            "prefill_fwd#36"
+          ],
+          "result": "opposite_entry_arms",
+          "writer": "prefill_fwd#5",
+          "writer_formal_and_direction": [
+            [
+              "2",
+              "publication_before_pickup"
+            ],
+            [
+              "2",
+              "reader_completion_before_overwrite"
+            ],
+            [
+              "3",
+              "publication_before_pickup"
+            ],
+            [
+              "3",
+              "reader_completion_before_overwrite"
+            ]
+          ]
+        },
+        {
+          "reader_sites": [
+            "prefill_fwd#12",
+            "prefill_fwd#6",
+            "prefill_fwd#8"
+          ],
+          "result": "unproved",
+          "writer": "prefill_fwd#5",
+          "writer_formal_and_direction": [
+            [
+              "2",
+              "publication_before_pickup"
+            ],
+            [
+              "2",
+              "reader_completion_before_overwrite"
+            ],
+            [
+              "3",
+              "publication_before_pickup"
+            ],
+            [
+              "3",
+              "reader_completion_before_overwrite"
+            ]
+          ]
+        }
+      ],
+      "status_counts": {
+        "already_ordered": 38,
+        "proof_limitation": 30,
+        "proved_disjoint": 2122
+      }
+    },
+    "prefill-selective": {
+      "insertion_audit_sha256": "f3bca7913ad8ad8bcda3f9d54824a859bd947f29999d9e1a382f2b682860b0fa",
+      "leaves": 32,
+      "matches_gate1": [
+        "cpp",
+        "runtime_source_sha256",
+        "ptoas_insertion_audit",
+        "domain_owner_counts",
+        "model_sources",
+        "library_revision",
+        "arguments",
+        "configuration",
+        "enable_scalar_gm_dma",
+        "autosync_disjoint_gm",
+        "policy"
+      ],
+      "orchestration_sha256": "4f3e8e1bbc2aa8afe9b7a8acadbd3343845d4fbfcc47391867424c3dc6c202d7",
+      "owned": 32
+    }
+  },
+  "schema_version": 1
+}

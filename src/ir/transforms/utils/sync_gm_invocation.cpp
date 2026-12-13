@@ -428,6 +428,14 @@ class RootInventory final : public IRVisitor {
       formal_names_.insert(formal->name_hint_);
       Define(formal);
       const auto tensor = As<TensorType>(formal->GetType());
+      if (chip_ && !declaration_) {
+        if (As<ScalarType>(formal->GetType())) entry_scalars_.insert(formal.get());
+        if (tensor) {
+          for (const auto& dim : tensor->shape_) {
+            if (const auto var = AsVarLike(dim)) entry_scalars_.insert(var.get());
+          }
+        }
+      }
       if (tensor && (declaration_ || backend::HasPackedNdGmLayout(tensor))) {
         formal_positions_.emplace(formal.get(), i);
         Update({formal.get(), {}}, {false, {{formal.get(), OriginKind::Formal}}});
@@ -442,6 +450,7 @@ class RootInventory final : public IRVisitor {
       }
     }
     Propagate(settled);
+    if (chip_ && !declaration_ && !non_ssa_) CollectModifierBindings();
   }
 
   void Check(const FunctionPtr& launch, const std::set<size_t>& ordinary_formals, size_t workspace_formal,
@@ -563,7 +572,7 @@ class RootInventory final : public IRVisitor {
                                      query.runtime_wait_edges, query.needs_cache_visibility,
                                      query.publishes_to_gm, query.automatic_predecessor);
     const auto [entry, fresh] = task_proofs_.try_emplace(key);
-    if (fresh) {
+    if (fresh && !OppositeEntryArms(query.source, query.sink)) {
       size_t per_query = kTaskOccurrenceWork;
       entry->second = ProveTaskOccurrenceOrder(body_, task_sites_, query,
                                                independent_budget ? per_query : task_proof_work_);
@@ -656,6 +665,12 @@ class RootInventory final : public IRVisitor {
     const auto previous_statement = statement_;
     const auto depth = live_order_.size();
     statement_ = statement;
+    if (chip_ && !declaration_ && (As<AssignStmt>(statement) || As<EvalStmt>(statement))) {
+      if (auto [it, first] = statement_arms_.try_emplace(statement.get(), active_arms_); !first) {
+        it->second.clear();
+        repeated_statements_.insert(statement.get());
+      }
+    }
     qualified_ &= As<SeqStmts>(statement) || As<RuntimeScopeStmt>(statement) || As<AssignStmt>(statement) ||
                   As<EvalStmt>(statement) || As<IfStmt>(statement) || As<ForStmt>(statement) ||
                   As<WhileStmt>(statement);
@@ -731,13 +746,16 @@ class RootInventory final : public IRVisitor {
     VisitExpr(branch->condition_);
     const auto depth = live_order_.size();
     const bool incoming_ffts = ffts_configured_;
+    const bool entry_guard = chip_ && !declaration_ && IsEntryGuard(branch.get());
     const auto walk_arm = [&](const ControlFlowBodyPtr& body) {
+      if (entry_guard) active_arms_.emplace_back(branch.get(), body == branch->then_body_);
       ffts_configured_ = incoming_ffts;
       VisitControlFlowBody(body);
       for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
         Connect(branch->return_vars_[i], YieldValue(body, i));
       }
       Restore(depth);
+      if (entry_guard) active_arms_.pop_back();
       return ffts_configured_;
     };
     const auto condition = As<ConstBool>(branch->condition_);
@@ -748,6 +766,7 @@ class RootInventory final : public IRVisitor {
   }
 
   void VisitStmt_(const ForStmtPtr& loop) override {
+    entry_scalars_.erase(loop->loop_var_.get());
     VisitExpr(loop->start_);
     VisitExpr(loop->stop_);
     VisitExpr(loop->step_);
@@ -772,6 +791,49 @@ class RootInventory final : public IRVisitor {
   }
 
  private:
+  // TensorMap hashes the allocation address, then intersects descriptor ranges.
+  // A direct private create denotes the same nonempty interval on both sides.
+  bool IsModifierDescriptor(const Site& site, size_t i) const {
+    const auto* actual = site.arguments[i].value;
+    const auto origin = ActualOrigins(site, i).Singleton();
+    if (origin.kind != OriginKind::Fresh || actual != origin.root || OptsOutOfTaskTracking(site, i))
+      return false;
+    const auto tensor = As<TensorType>(actual->GetType());
+    const auto create = As<Call>(assignments_.at(actual)->value_);
+    const auto shape = create && create->args_.size() == 1 ? As<MakeTuple>(create->args_.front()) : nullptr;
+    if (!backend::HasPackedNdGmLayout(tensor) || !shape || shape->elements_.empty() ||
+        shape->elements_.size() != tensor->shape_.size())
+      return false;
+    // The generated runtime shapes and strides are uint32_t.
+    uint64_t elements = 1;
+    for (size_t d = 0; d < shape->elements_.size(); ++d) {
+      const auto extent = transform_utils::EvalConstInt(shape->elements_[d]);
+      if (!extent || *extent <= 0 || extent != transform_utils::EvalConstInt(tensor->shape_[d]) ||
+          static_cast<uint64_t>(*extent) > std::numeric_limits<uint32_t>::max() / elements)
+        return false;
+      elements *= static_cast<uint64_t>(*extent);
+    }
+    return true;
+  }
+
+  void CollectModifierBindings() {
+    for (const auto& [callee, sites] : calls_) {
+      for (const auto& site : sites) {
+        auto task = task_sites_.find(site.statement.get());
+        if (!site.qualified || task == task_sites_.end() || repeated_statements_.count(site.statement.get()))
+          continue;
+        for (size_t i = 0; i < site.arguments.size(); ++i) {
+          const auto& actual = site.arguments[i];
+          if (!IsModifierDescriptor(site, i)) continue;
+          if (actual.direction == ArgDirection::Input || actual.direction == ArgDirection::InOut)
+            task->second.modifier_inputs.push_back(actual.value);
+          if (actual.direction == ArgDirection::OutputExisting || actual.direction == ArgDirection::InOut)
+            task->second.modifier_outputs.push_back(actual.value);
+        }
+      }
+    }
+  }
+
   bool ExternalIsolationAtSite(const Site& site, const std::set<size_t>& ordinary, size_t formal,
                                const RootGmContract& contract) const {
     const auto origin = ActualOrigins(site, formal).Singleton();
@@ -790,6 +852,35 @@ class RootInventory final : public IRVisitor {
     OriginAlternatives origins;
     std::vector<StorageSlot> users;
   };
+
+  // Both visits of this very IfStmt select the same arm when its operands
+  // are immutable CHIP entry scalars (including dimensions of entry tensors).
+  std::unordered_set<const Var*> entry_scalars_;
+  using Arms = std::vector<std::pair<const IfStmt*, bool>>;
+  Arms active_arms_;
+  std::unordered_set<const Stmt*> repeated_statements_;
+  std::map<const Stmt*, Arms> statement_arms_;
+
+  bool IsEntryGuard(const IfStmt* branch) const {
+    const auto stable = [&](const ExprPtr& e) {
+      const auto v = AsVarLike(e);
+      return As<ConstInt>(e) || As<ConstBool>(e) || (v && entry_scalars_.count(v.get()));
+    };
+    if (const auto eq = As<Eq>(branch->condition_)) return stable(eq->left_) && stable(eq->right_);
+    return stable(branch->condition_);
+  }
+  bool OppositeEntryArms(const Stmt* a, const Stmt* b) const {
+    const auto left = statement_arms_.find(a), right = statement_arms_.find(b);
+    if (left == statement_arms_.end() || right == statement_arms_.end()) return false;
+    // Paths have a common prefix up to their first differing branch or arm.
+    const auto count = std::min(left->second.size(), right->second.size());
+    for (size_t i = 0; i < count; ++i) {
+      const auto& [branch, arm] = left->second[i];
+      if (branch != right->second[i].first) return false;
+      if (arm != right->second[i].second) return IsEntryGuard(branch);
+    }
+    return false;
+  }
 
   const std::set<std::string>& dispatches_;
   ProgramPtr program_;
@@ -860,6 +951,7 @@ class RootInventory final : public IRVisitor {
   }
 
   bool Define(const VarPtr& variable) {
+    entry_scalars_.erase(variable.get());
     if (live_.insert(variable.get()).second) live_order_.push_back(variable.get());
     auto [entry, first] = definitions_.try_emplace(variable.get(), 1);
     if (!first) {

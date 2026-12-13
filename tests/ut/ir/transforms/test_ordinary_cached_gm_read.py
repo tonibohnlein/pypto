@@ -617,7 +617,9 @@ def _dsl_program(vector, caller, *, via_graph=False, distributed=False):
         return result
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-    def main(self, a: {source}, b: {source}, table: pl.InOut[{tensor}], out: pl.InOut[{tensor}]) -> tuple[{tensor}, {tensor}]:
+    def main(
+        self, a: {source}, b: {source}, table: pl.InOut[{tensor}], out: pl.InOut[{tensor}]
+    ) -> tuple[{tensor}, {tensor}]:
         result = self.chip(a, b, table, {out}, worker=0)
         return {"result, out" if caller == "same-root" else "table, result"}
 """
@@ -634,7 +636,9 @@ def _dsl_program(vector, caller, *, via_graph=False, distributed=False):
         out = "table" if caller == "same-root" else "out"
         root = f"""
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, a: {source}, b: {source}, table: pl.InOut[{tensor}], out: pl.InOut[{tensor}]) -> tuple[{tensor}, {tensor}]:
+    def main(
+        self, a: {source}, b: {source}, table: pl.InOut[{tensor}], out: pl.InOut[{tensor}]
+    ) -> tuple[{tensor}, {tensor}]:
         result = self.kernel(a, b, table, {out})
         return {"result, out" if caller == "same-root" else "table, result"}
 """
@@ -1120,8 +1124,10 @@ def test_buffer_store_through_a_leaf_reshape_keeps_its_declaration_root(case):
         assert "writer operation buffer.store" in reason
 
 
-def _occurrence_result(body, *, runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, check_codegen=False):
-    placed = _placed_manual_submits("unordered-alias", body=body)
+def _occurrence_result(
+    body, *, runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, check_codegen=False, manual=True
+):
+    placed = _placed_manual_submits("unordered-alias", body=body, manual=manual)
     with _context(False, runtime=runtime):
         result = passes.realize_sync()(placed)
     ir.assert_structural_equal(placed["main"].body, result["main"].body, enable_auto_mapping=True)
@@ -1690,3 +1696,69 @@ def test_qwen_metadata_overlap_value_reference():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("control", ["tracked", "opt-out", "drop-dependency", "manual"])
+def test_private_modifier_relay_orders_cached_reader_before_overwrite(control):
+    scope = "manual_scope" if control == "manual" else "scope"
+    relay_input = "pl.no_dep(out)" if control == "opt-out" else "out"
+    deps = "[]" if control == "drop-dependency" else "[relay_id]"
+    attrs = _occurrence_result(
+        f"""
+        with pl.{scope}():
+            spare = pl.create_tensor([16, 16], pl.FP32)
+            result, reader_id = pl.submit(self.reader, a, b, table, out)
+            tmp, relay_id = pl.submit(self.writer, {relay_input}, spare)
+            written, writer_id = pl.submit(self.writer, a, table, deps={deps})
+    """,
+        manual=False,
+    )
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (control == "tracked"), attrs
+
+
+@pytest.mark.parametrize("early_relay", [False, True])
+def test_automatic_modifier_relay_preserves_pickup_strength(early_relay):
+    attrs = _occurrence_result(
+        f"""
+        with pl.scope():
+            spare = pl.create_tensor([16, 16], pl.FP32)
+            written, writer_id = pl.submit(self.writer, a, table, allow_early_resolve=True)
+            tmp, relay_id = pl.submit(
+                self.writer, a, spare, deps=[writer_id], allow_early_resolve={early_relay}
+            )
+            result, reader_id = pl.submit(self.reader, spare, b, pl.no_dep(table), out)
+    """,
+        manual=False,
+    )
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (not early_relay), attrs
+
+
+@pytest.mark.parametrize("condition", ["use_writer", "visit == 0"])
+def test_opposite_arms_across_zero_one_or_many_visits(condition):
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            for visit in pl.range(trips):
+                if {condition}:
+                    result, reader_id = pl.submit(self.reader, a, b, table, out)
+                else:
+                    written, writer_id = pl.submit(self.writer, a, table)
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (condition == "use_writer"), attrs
+
+
+@pytest.mark.parametrize("drop_last", [False, True])
+def test_skipped_or_repeated_reader_must_reach_last_join(drop_last):
+    join = "[prior]" if drop_last else "[prior, reader_id]"
+    attrs = _occurrence_result(f"""
+        with pl.manual_scope():
+            seed = pl.system.task_invalid()
+            for i, (prior,) in pl.range(trips, init_values=(seed,)):
+                if use_writer:
+                    result, reader_id = pl.submit(self.reader, a, b, table, out)
+                    joined = pl.system.task_dummy(deps={join})
+                else:
+                    joined = prior
+                last = pl.yield_(joined)
+            written, writer_id = pl.submit(self.writer, a, table, deps=[last])
+    """)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (not drop_last), attrs
