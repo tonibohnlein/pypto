@@ -34,6 +34,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/compiler_task_id_uses.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/orchestration/orchestration_stmt_codegen.h"
 
@@ -428,57 +429,11 @@ const OrchestrationStmtCodegen::ManualTaskIdBinding* OrchestrationStmtCodegen::R
 }
 
 void OrchestrationStmtCodegen::CollectCompilerDepTaskIds(const ProgramPtr& program) {
-  class Collector : public IRVisitor {
-   public:
-    std::unordered_set<const Var*> vars;
-    std::unordered_set<std::string> loop_return_task_id_keys;
-
-   protected:
-    void VisitStmt_(const ForStmtPtr& for_stmt) override {
-      for (const auto& return_var : for_stmt->return_vars_) {
-        if (return_var) {
-          loop_return_task_id_keys.insert(TaskIdKey(return_var.get()));
-        }
-      }
-      IRVisitor::VisitStmt_(for_stmt);
-    }
-
-    void VisitExpr_(const CallPtr& call) override {
-      CollectFromAttrs(call->attrs_);
-      IRVisitor::VisitExpr_(call);
-    }
-
-    void VisitExpr_(const SubmitPtr& submit) override {
-      CollectFromAttrs(submit->attrs_);
-      IRVisitor::VisitExpr_(submit);
-    }
-
-   private:
-    void CollectFromAttrs(const std::vector<std::pair<std::string, std::any>>& attrs) {
-      for (const auto& [key, value] : attrs) {
-        if (key != kAttrCompilerManualDepEdges) continue;
-        const auto* edges = std::any_cast<std::vector<VarPtr>>(&value);
-        if (!edges) continue;
-        for (const auto& edge : *edges) {
-          if (edge) vars.insert(edge.get());
-        }
-      }
-    }
-
-    static std::string TaskIdKey(const Var* var) {
-      if (!var->name_hint_.empty()) return GetSSABaseName(var->name_hint_);
-      return std::to_string(var->UniqueId());
-    }
-  };
-
-  Collector collector;
-  collector.VisitProgram(program);
-  compiler_dep_task_id_vars_ = std::move(collector.vars);
-  compiler_dep_loop_return_task_id_keys_ = std::move(collector.loop_return_task_id_keys);
-  compiler_dep_task_id_keys_.clear();
-  for (const Var* var : compiler_dep_task_id_vars_) {
-    compiler_dep_task_id_keys_.insert(CompilerDepAliasKey(var));
-  }
+  ir::transform_utils::CompilerTaskIdUses uses;
+  uses.VisitProgram(program);
+  compiler_dep_task_id_vars_ = std::move(uses.vars);
+  compiler_dep_task_id_keys_ = std::move(uses.keys);
+  compiler_dep_loop_return_task_id_keys_ = std::move(uses.loop_return_keys);
 }
 
 bool OrchestrationStmtCodegen::ShouldCaptureTaskOutputs(const CallPtr& call, bool capture_plain_task_id) {
@@ -676,8 +631,7 @@ void OrchestrationStmtCodegen::DeclareHoistedTaskId(const Var* var) {
 uint64_t OrchestrationStmtCodegen::TaskIdHoistKey(const Var* var) { return var->UniqueId(); }
 
 std::string OrchestrationStmtCodegen::CompilerDepAliasKey(const Var* var) {
-  if (!var->name_hint_.empty()) return GetSSABaseName(var->name_hint_);
-  return std::to_string(var->UniqueId());
+  return ir::transform_utils::CompilerTaskIdKey(var);
 }
 
 const OrchestrationStmtCodegen::ManualTaskIdBinding* OrchestrationStmtCodegen::ResolveManualTaskIdBinding(

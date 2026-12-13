@@ -1,0 +1,132 @@
+{
+  "baseline": "gate2.json",
+  "gate2_commit": "5a3dd8b7cf98269c9c1a6f135b0a01a0ed9fff35",
+  "library_revision": "182990263ee87ef29c835ead20a716e3f4aa3d19",
+  "matched_gate2_fields": [
+    "cpp",
+    "runtime_source_sha256",
+    "ptoas_insertion_audit",
+    "domain_owner_counts",
+    "arguments",
+    "model_sources",
+    "configuration",
+    "policy",
+    "enable_scalar_gm_dma",
+    "autosync_disjoint_gm",
+    "library_revision"
+  ],
+  "runs": {
+    "decode-may-alias": {
+      "budget_limited_queries": 0,
+      "counts": {
+        "already_ordered": 4,
+        "proof_limitation": 16,
+        "proved_disjoint": 226,
+        "unresolved_semantics": 4
+      },
+      "directed_conflicts_by_writer": {
+        "decode_fwd#0/2": {
+          "callee": "token_embed",
+          "directions": {
+            "publication_before_pickup": "no authored dependency from the earlier task occurrence",
+            "reader_completion_before_overwrite": "order cannot occur"
+          },
+          "early_resolve": false,
+          "metadata_formals": [
+            "formal 6 (seq_lens__ssa_v0)",
+            "formal 7 (block_table__ssa_v0)"
+          ],
+          "write_actual": "formal 24 (next_hidden__ssa_v0)"
+        },
+        "decode_fwd#11/2": {
+          "callee": "attn_swpipe_spmd",
+          "directions": {
+            "publication_before_pickup": "no authored dependency from the earlier task occurrence",
+            "reader_completion_before_overwrite": "no authored dependency from the earlier task occurrence",
+            "same_dispatch": "same dispatch: inter-task ordering cannot order the endpoints"
+          },
+          "early_resolve": true,
+          "metadata_formals": [
+            "formal 6 (seq_lens__ssa_v0)",
+            "formal 7 (block_table__ssa_v0)"
+          ],
+          "write_actual": "formal 11 (k_cache__ssa_v0)"
+        },
+        "decode_fwd#11/4": {
+          "callee": "attn_swpipe_spmd",
+          "directions": {
+            "publication_before_pickup": "no authored dependency from the earlier task occurrence",
+            "reader_completion_before_overwrite": "no authored dependency from the earlier task occurrence",
+            "same_dispatch": "same dispatch: inter-task ordering cannot order the endpoints"
+          },
+          "early_resolve": true,
+          "metadata_formals": [
+            "formal 6 (seq_lens__ssa_v0)",
+            "formal 7 (block_table__ssa_v0)"
+          ],
+          "write_actual": "formal 12 (v_cache__ssa_v0)"
+        },
+        "decode_fwd#38/1": {
+          "callee": "lm_head_spmd",
+          "directions": {
+            "publication_before_pickup": "no authored dependency from the earlier task occurrence",
+            "reader_completion_before_overwrite": "no authored dependency from the earlier task occurrence"
+          },
+          "early_resolve": true,
+          "metadata_formals": [
+            "formal 6 (seq_lens__ssa_v0)",
+            "formal 7 (block_table__ssa_v0)"
+          ],
+          "write_actual": "formal 22 (out__ssa_v0)"
+        },
+        "decode_fwd#39/2": {
+          "callee": "greedy_sample",
+          "directions": {
+            "publication_before_pickup": "order cannot occur",
+            "reader_completion_before_overwrite": "no authored dependency from the earlier task occurrence"
+          },
+          "early_resolve": false,
+          "metadata_formals": [
+            "formal 6 (seq_lens__ssa_v0)",
+            "formal 7 (block_table__ssa_v0)"
+          ],
+          "write_actual": "formal 23 (sampled_ids_out__ssa_v0)"
+        }
+      },
+      "enumeration_complete": true,
+      "insertion_audit_sha256": "02180c5428b01d6309e31c97577ccc2b33b7a05dd5a4fd3e60cb1c2c0ab508ae",
+      "inventory_sha256": "7278679edb6cac3934a09178cd7144b656e1dc3c5ebefed35a7121fab24ab7c8",
+      "leaves": 34,
+      "reader": "decode_fwd#11",
+      "runtime_source_map_sha256": "4e77970c7a79f40edfcaf753db27129f46d6f6e2ced30932b441f89c509694c9",
+      "verified_pypto_leaves": 32
+    },
+    "decode-selective": {
+      "insertion_audit_sha256": "9127ba0fdfc10c457e825e2ce2692eacbda31b609e8b6d180d868975d561edbf",
+      "leaves": 34,
+      "runtime_source_map_sha256": "67423aea0dc8686ab26fee8e6e290bdb0338cdf91ab2eb0bc98237e2c4c9fd38",
+      "verified_pypto_leaves": 34
+    },
+    "prefill-may-alias": {
+      "budget_limited_queries": 0,
+      "counts": {
+        "already_ordered": 38,
+        "proof_limitation": 30,
+        "proved_disjoint": 2122
+      },
+      "enumeration_complete": true,
+      "insertion_audit_sha256": "7a7bb3a5e67e8ddadb3f549bea9f743824db0449fe62d575eaab8f6d3ea0fa81",
+      "inventory_sha256": "d34ad261cb0bc3191d8d9e1f819ef41849d04b928b99c238d12296710fd35714",
+      "leaves": 32,
+      "runtime_source_map_sha256": "c97c7ea097f939baf51ac0ecdce7b5a6530a9b887cf7db898dee35a78169a6f2",
+      "verified_pypto_leaves": 26
+    },
+    "prefill-selective": {
+      "insertion_audit_sha256": "f3bca7913ad8ad8bcda3f9d54824a859bd947f29999d9e1a382f2b682860b0fa",
+      "leaves": 32,
+      "runtime_source_map_sha256": "f667ee16fd47aae878576d50efe0788fb890f891b7a4ba7207ba54070b163017",
+      "verified_pypto_leaves": 32
+    }
+  },
+  "schema_version": 1
+}

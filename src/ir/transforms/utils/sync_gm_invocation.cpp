@@ -43,12 +43,13 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/printer.h"
-#include "pypto/ir/transforms/utils/parent_stmt_analysis.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/transforms/utils/compact_sync_analysis.h"
+#include "pypto/ir/transforms/utils/compiler_task_id_uses.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/parent_stmt_analysis.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
@@ -412,12 +413,14 @@ class GmForwardingBody final : public IRVisitor {
 class RootInventory final : public IRVisitor {
  public:
   RootInventory(const FunctionPtr& root, const std::set<std::string>& dispatches, const ProgramPtr& program,
-                ReturnParamCache& returns, int64_t max_clusters, bool allow_slice_origins = false,
+                ReturnParamCache& returns, int64_t max_clusters,
+                const std::unordered_set<std::string>& compiler_task_keys, bool allow_slice_origins = false,
                 bool declaration = false, const RootGmContract* contract = nullptr)
       : dispatches_(dispatches),
         program_(program),
         body_(root->body_),
         chip_(root->func_type_ == FunctionType::Orchestration),
+        compiler_task_keys_(compiler_task_keys),
         returns_(returns),
         max_clusters_(max_clusters),
         allow_slice_origins_(allow_slice_origins),
@@ -574,7 +577,7 @@ class RootInventory final : public IRVisitor {
     const auto [entry, fresh] = task_proofs_.try_emplace(key);
     if (fresh && !OppositeEntryArms(query.source, query.sink)) {
       size_t per_query = kTaskOccurrenceWork;
-      entry->second = ProveTaskOccurrenceOrder(body_, task_sites_, query,
+      entry->second = ProveTaskOccurrenceOrder(body_, task_sites_, compiler_task_keys_, query,
                                                independent_budget ? per_query : task_proof_work_);
     }
     return entry->second;
@@ -891,6 +894,7 @@ class RootInventory final : public IRVisitor {
   using TaskProofKey = std::tuple<const Stmt*, const Stmt*, const Stmt*, bool, bool, bool, bool>;
   mutable std::map<TaskProofKey, std::string> task_proofs_;
   mutable size_t task_proof_work_ = kTaskOccurrenceWork;
+  const std::unordered_set<std::string>& compiler_task_keys_;
   ReturnParamCache& returns_;
   int64_t max_clusters_;
   bool allow_slice_origins_;
@@ -1373,6 +1377,7 @@ struct InvocationGmEvidence::State {
   std::map<const Function*, RootGmContract> root_contracts;
   // Both inventory modes analyze the same original callees; share the
   // structural return proof across callers and policies.
+  std::unordered_set<std::string> compiler_task_keys;
   ReturnParamCache returns;
   std::map<std::string, std::unique_ptr<RootInventory>> roots;
   std::map<std::string, std::unique_ptr<RootInventory>> view_roots;
@@ -1407,6 +1412,11 @@ struct InvocationGmEvidence::State {
     const auto* context = PassContext::Current();
     task_tracking = context && context->GetRuntime() == RuntimeKind::TensorMapAndRingBuffer &&
                     backend::HasA2A3LocalSyncRecipes(target);
+    if (task_tracking) {
+      transform_utils::CompilerTaskIdUses uses;
+      uses.VisitProgram(program);
+      compiler_task_keys = std::move(uses.keys);
+    }
     for (const auto& [global, function] : program->functions_) {
       if (function->func_type_ == FunctionType::Group || function->func_type_ == FunctionType::Spmd ||
           function->func_type_ == FunctionType::AIC || function->func_type_ == FunctionType::AIV ||
@@ -1544,8 +1554,9 @@ RootInventory& InvocationGmEvidence::State::Inventory(const FunctionPtr& functio
   auto& inventories = allow_views ? view_roots : roots;
   auto& inventory = inventories[function->name_];
   if (!inventory) {
-    inventory = std::make_unique<RootInventory>(function, dispatches, program, returns, max_clusters,
-                                                allow_views, false, RootContract(function));
+    inventory =
+        std::make_unique<RootInventory>(function, dispatches, program, returns, max_clusters,
+                                        compiler_task_keys, allow_views, false, RootContract(function));
   }
   return *inventory;
 }
@@ -2482,7 +2493,7 @@ DispatchWrites InvocationGmEvidence::State::CollectDispatchWrites(const std::str
     return summary;
   }
 
-  const RootInventory inventory(function, dispatches, program, returns, max_clusters,
+  const RootInventory inventory(function, dispatches, program, returns, max_clusters, compiler_task_keys,
                                 /*allow_slice_origins=*/true, /*declaration=*/true);
   auto* read_sites = cached_read_sites ? &(*cached_read_sites)[callee] : nullptr;
   std::optional<PeerGmWrites> peer_writes;

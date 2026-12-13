@@ -22,6 +22,7 @@
 
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/transforms/utils/compiler_task_id_uses.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 
@@ -72,7 +73,7 @@ constexpr size_t kMaxStates = 48;
 constexpr size_t kMaxDepth = 96;
 constexpr size_t kMaxBindingNodes = 64;
 constexpr int64_t kMaxExactTrips = 16;
-constexpr int64_t kMaxArraySlots = 64;
+constexpr int64_t kMaxArraySlots = 128;
 
 struct Binding {
   Wait wait = Wait::None;
@@ -144,9 +145,10 @@ bool IsTaskArray(const ExprPtr& expr) {
 
 class OccurrenceProof {
  public:
-  OccurrenceProof(const std::map<const Stmt*, TaskOccurrenceSite>& tasks, const TaskOccurrenceQuery& query,
+  OccurrenceProof(const std::map<const Stmt*, TaskOccurrenceSite>& tasks,
+                  const std::unordered_set<std::string>& compiler_task_keys, const TaskOccurrenceQuery& query,
                   size_t& work)
-      : tasks_(tasks), query_(query), work_(work) {}
+      : tasks_(tasks), compiler_task_keys_(compiler_task_keys), query_(query), work_(work) {}
 
   std::string Run(const StmtPtr& body) {
     if (!IsEffectCut(query_.source) || !IsEffectCut(query_.sink)) {
@@ -165,6 +167,7 @@ class OccurrenceProof {
 
  private:
   const std::map<const Stmt*, TaskOccurrenceSite>& tasks_;
+  const std::unordered_set<std::string>& compiler_task_keys_;
   const TaskOccurrenceQuery& query_;
   size_t& work_;
   std::string failure_;
@@ -633,9 +636,9 @@ struct TripPlan {
   int64_t step = 0;
 };
 
-static TripPlan SmallTripPlan(const ForStmtPtr& loop) {
+static TripPlan SmallTripPlan(const ForStmtPtr& loop, int64_t limit = kMaxExactTrips) {
   const auto trips = TaskOccurrenceTripCount(loop);
-  if (!trips || *trips > kMaxExactTrips) {
+  if (!trips || *trips > limit) {
     return {};
   }
   const auto start = *SignedLiteral(loop->start_);
@@ -664,7 +667,10 @@ States OccurrenceProof::Repeat(const ControlFlowBodyPtr& body, const std::vector
     }
     init.push_back(std::move(value));
   }
-  const auto trip = SmallTripPlan(loop);
+  // Keep inner slot coordinates concrete while collecting disjoint writes
+  // for an enclosing parallel visit (e.g. row * row_width + column).
+  const bool collecting = entry.parallel_writes && std::any_of(args.begin(), args.end(), IsTaskArray);
+  const auto trip = SmallTripPlan(loop, collecting ? kMaxArraySlots : kMaxExactTrips);
   BindValues(first, carries, init);
   States heads{std::move(first)}, completed, seen;
   int64_t visit = 0;
@@ -734,8 +740,52 @@ States OccurrenceProof::Repeat(const ControlFlowBodyPtr& body, const std::vector
 }
 
 States OccurrenceProof::ParallelRepeat(const ForStmtPtr& loop, const State& entry, size_t depth) {
-  const auto trip = SmallTripPlan(loop);
-  if (!trip.exact || parallel_depth_ > 0 || !loop->iter_args_.empty()) {
+  const auto& args = loop->iter_args_;
+  const bool carries_ids = !scalar_task_ids_ && std::any_of(args.begin(), args.end(), IsTaskArray);
+  if (args.size() != loop->return_vars_.size()) {
+    failure_ = "mismatched parallel loop results";
+    return {};
+  }
+  const auto trip = SmallTripPlan(loop, carries_ids ? kMaxArraySlots : kMaxExactTrips);
+  std::vector<Binding> initial(args.size());
+  State base = entry;
+  size_t type_budget = kMaxBindingNodes;
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto type = args[i]->GetType();
+    const auto scalar = As<ScalarType>(type);
+    const bool collection = !scalar_task_ids_ && MayContainTaskArray(type, type_budget);
+    // Scalar task-ID fan-in has a distinct codegen ABI. The in-place array
+    // proof requires an existing registered C-stack backing of matching size.
+    if ((scalar && scalar->dtype_ == DataType::TASK_ID) ||
+        (carries_ids && !IsTaskArray(args[i]) && !As<TensorType>(type)) ||
+        (collection && (!trip.exact || !IsTaskArray(args[i]) || !transform_utils::IterArgIsRebind(loop, i) ||
+                        transform_utils::IterArgArraySize(loop, i) != 0))) {
+      failure_ = "unsupported parallel task-ID collection at " + loop->loop_var_->name_hint_;
+      return {};
+    }
+    if (collection) {
+      auto binding = Resolve(args[i]->initValue_, base);
+      if (!failure_.empty()) return {};
+      const auto backing = entry.arrays.find(binding.array);
+      const auto extent = transform_utils::EvalConstInt(As<ArrayType>(type)->extent());
+      if (!AsVarLike(args[i]->initValue_) || !binding.array_wait_registered ||
+          backing == entry.arrays.end() || extent != static_cast<int64_t>(backing->second.size())) {
+        failure_ = "unproved parallel task-ID array backing at " + loop->loop_var_->name_hint_;
+        return {};
+      }
+      initial[i] = binding;
+    }
+  }
+  if (carries_ids && trip.trips <= 1) {
+    // No sibling visits. The ordinary loop transfer preserves an empty
+    // initializer or evaluates the single yield with the actual IV in scope.
+    return Repeat(loop->body_, args, loop->return_vars_, loop, entry, depth);
+  }
+  if (carries_ids && parallel_depth_) {
+    failure_ = "unsupported nested parallel task-ID collection at " + loop->loop_var_->name_hint_;
+    return {};
+  }
+  if (!trip.exact || parallel_depth_ > 0 || (!args.empty() && !carries_ids)) {
     const auto saved_depth = parallel_depth_;
     const bool saved_blocked = parallel_writes_blocked_;
     const auto saved_outer = parallel_outer_arrays_;
@@ -757,7 +807,7 @@ States OccurrenceProof::ParallelRepeat(const ForStmtPtr& loop, const State& entr
     return {std::move(end)};
   }
 
-  State base = entry;
+  BindValues(base, std::vector<VarPtr>(args.begin(), args.end()), initial);
   base.parallel_writes.emplace();
   for (const auto& [array, cells] : entry.arrays) {
     (*base.parallel_writes)[array] = std::vector<ParallelSlotWrite>(cells.size());
@@ -766,42 +816,11 @@ States OccurrenceProof::ParallelRepeat(const ForStmtPtr& loop, const State& entr
   base.parallel_sink_reached = false;
 
   const auto count = static_cast<size_t>(trip.trips);
-  std::vector<States> unwatched(count), watched(count);
-  const auto saved_depth = parallel_depth_;
-  const auto saved_outer = parallel_outer_arrays_;
-  ++parallel_depth_;
-  for (const auto& [array, cells] : entry.arrays) {
-    parallel_outer_arrays_.insert(array);
-  }
-  for (size_t k = 0; k < count; ++k) {
-    if (!Spend(depth)) {
-      parallel_depth_ = saved_depth;
-      parallel_outer_arrays_ = saved_outer;
-      return {};
-    }
-    State iter_entry = base;
-    iter_entry.bindings[loop->loop_var_.get()].integer = trip.start + static_cast<int64_t>(k) * trip.step;
-    auto exits = Walk(loop->body_, {std::move(iter_entry)}, depth + 1);
-    if (!failure_.empty()) {
-      parallel_depth_ = saved_depth;
-      parallel_outer_arrays_ = saved_outer;
-      return {};
-    }
-    for (auto& exit : exits) {
-      if (exit.watched) {
-        watched[k].push_back(std::move(exit));
-      } else {
-        unwatched[k].push_back(std::move(exit));
-      }
-    }
-  }
-  parallel_depth_ = saved_depth;
-  parallel_outer_arrays_ = saved_outer;
-
   struct IterSummary {
     std::map<const Var*, std::vector<ParallelSlotWrite>> writes;
     std::set<const Var*> arrays_read;
     bool sink_reached = false;
+    bool reachable = false;
   };
   const auto summarize = [&](const States& exits) {
     IterSummary summary;
@@ -811,6 +830,7 @@ States OccurrenceProof::ParallelRepeat(const ForStmtPtr& loop, const State& entr
     if (exits.empty()) {
       return summary;
     }
+    summary.reachable = true;
     for (const auto& [array, cells] : entry.arrays) {
       auto& out = summary.writes[array];
       for (size_t s = 0; s < cells.size(); ++s) {
@@ -836,20 +856,78 @@ States OccurrenceProof::ParallelRepeat(const ForStmtPtr& loop, const State& entr
     return summary;
   };
 
+  std::vector<IterSummary> watched_sum(count), unwatched_sum(count);
+  const auto saved_depth = parallel_depth_;
+  const auto saved_outer = parallel_outer_arrays_;
+  ++parallel_depth_;
+  for (const auto& [array, cells] : entry.arrays) {
+    parallel_outer_arrays_.insert(array);
+  }
+  for (size_t k = 0; k < count; ++k) {
+    if (!Spend(depth)) {
+      parallel_depth_ = saved_depth;
+      parallel_outer_arrays_ = saved_outer;
+      return {};
+    }
+    State iter_entry = base;
+    iter_entry.bindings[loop->loop_var_.get()].integer = trip.start + static_cast<int64_t>(k) * trip.step;
+    auto exits = Walk(loop->body_, {std::move(iter_entry)}, depth + 1);
+    States watched, unwatched;
+    for (const auto& exit : exits) {
+      if (!failure_.empty()) break;
+      for (size_t i = 0; i < args.size(); ++i) {
+        // A different yielded array may be copied back into the carry by
+        // codegen. Its writes would be absent from the per-cell summary.
+        if (initial[i].array &&
+            (!exit.yields || i >= exit.yields->size() || (*exit.yields)[i].array != initial[i].array)) {
+          failure_ = "rebound parallel task-ID array at " + loop->loop_var_->name_hint_;
+        }
+      }
+    }
+    if (!failure_.empty()) {
+      parallel_depth_ = saved_depth;
+      parallel_outer_arrays_ = saved_outer;
+      return {};
+    }
+    for (auto& exit : exits) {
+      if (exit.watched) {
+        watched.push_back(std::move(exit));
+      } else {
+        unwatched.push_back(std::move(exit));
+      }
+    }
+    watched_sum[k] = summarize(watched);
+    unwatched_sum[k] = summarize(unwatched);
+  }
+  parallel_depth_ = saved_depth;
+  parallel_outer_arrays_ = saved_outer;
+
   const auto finalize_state = [&](State state) {
     state.parallel_writes.reset();
     state.parallel_arrays_read.clear();
     state.parallel_sink_reached = false;
     ExitScope(state, entry);
-    std::vector<Binding> values(loop->return_vars_.size());
-    BindValues(state, loop->return_vars_, values);
+    BindValues(state, loop->return_vars_, initial);
     return state;
   };
 
-  std::vector<IterSummary> watched_sum(count), unwatched_sum(count);
-  for (size_t k = 0; k < count; ++k) {
-    watched_sum[k] = summarize(watched[k]);
-    unwatched_sum[k] = summarize(unwatched[k]);
+  // A carried slot has at most one publishing visit, across both watched
+  // and unwatched executions. Requiring uniqueness also rejects unknown
+  // slot indices that could clobber another visit's publication.
+  for (const auto& carry : initial) {
+    if (!carry.array) continue;
+    for (size_t s = 0; s < entry.arrays.at(carry.array).size(); ++s) {
+      size_t writers = 0;
+      for (size_t k = 0; k < count; ++k) {
+        if (watched_sum[k].writes.at(carry.array)[s].may_write ||
+            unwatched_sum[k].writes.at(carry.array)[s].may_write)
+          ++writers;
+      }
+      if (writers > 1) {
+        failure_ = "overlapping parallel task-ID slot writers at " + loop->loop_var_->name_hint_;
+        return {};
+      }
+    }
   }
 
   // Reject cross-iteration read-write races on tracked task-ID arrays.
@@ -880,7 +958,7 @@ States OccurrenceProof::ParallelRepeat(const ForStmtPtr& loop, const State& entr
         bool all_writers_must = true;
         Wait min_written = Wait::BeforePickup;
         for (size_t k = 0; k < count; ++k) {
-          if (watched[k].empty()) continue;
+          if (!watched_sum[k].reachable) continue;
           const auto& w = watched_sum[k].writes.at(array)[s];
           if (!w.may_write) continue;
           ++writer_count;
@@ -907,7 +985,7 @@ States OccurrenceProof::ParallelRepeat(const ForStmtPtr& loop, const State& entr
   // Entry is unwatched: either no iteration watches source, or one iteration k* watches it.
   Add(completed, finalize_state(entry));
   for (size_t k_star = 0; k_star < count; ++k_star) {
-    if (watched[k_star].empty()) continue;
+    if (!watched_sum[k_star].reachable) continue;
     for (size_t other = 0; other < count; ++other) {
       if (other != k_star && unwatched_sum[other].sink_reached) {
         const auto found = tasks_.find(query_.sink);
@@ -950,17 +1028,19 @@ States OccurrenceProof::WalkOne(const StmtPtr& stmt, State state, size_t depth) 
     return Branch(branch, std::move(state), depth);
   }
   if (const auto loop = As<ForStmt>(stmt)) {
-    const bool parallel = loop->kind_ == ForKind::Parallel;
-    if (parallel) {
-      size_t type_budget = kMaxBindingNodes;
-      for (const auto& arg : loop->iter_args_) {
-        const auto scalar = As<ScalarType>(arg->GetType());
-        if ((scalar && scalar->dtype_ == DataType::TASK_ID) ||
-            (!scalar_task_ids_ && MayContainTaskArray(arg->GetType(), type_budget))) {
-          failure_ = "unsupported parallel task-ID collection";
+    // A compiler fan-in collection can override the stamped array-carry
+    // plan, including through an SSA alias. Its result is a distinct array.
+    if (!scalar_task_ids_ && !compiler_task_keys_.empty()) {
+      for (const auto& result : loop->return_vars_) {
+        if (IsTaskArray(result) &&
+            compiler_task_keys_.count(transform_utils::CompilerTaskIdKey(result.get()))) {
+          failure_ = "compiler-derived task-ID collection at " + loop->loop_var_->name_hint_;
           return {};
         }
       }
+    }
+    const bool parallel = loop->kind_ == ForKind::Parallel;
+    if (parallel) {
       state.modifier = nullptr;
       state.modifier_wait = Wait::None;
       return ParallelRepeat(loop, state, depth);
@@ -1046,8 +1126,9 @@ States OccurrenceProof::Walk(const StmtPtr& stmt, States states, size_t depth) {
 
 std::string ProveTaskOccurrenceOrder(const StmtPtr& body,
                                      const std::map<const Stmt*, TaskOccurrenceSite>& tasks,
+                                     const std::unordered_set<std::string>& compiler_task_keys,
                                      const TaskOccurrenceQuery& query, size_t& work) {
-  return OccurrenceProof(tasks, query, work).Run(body);
+  return OccurrenceProof(tasks, compiler_task_keys, query, work).Run(body);
 }
 
 }  // namespace pypto::ir::sync

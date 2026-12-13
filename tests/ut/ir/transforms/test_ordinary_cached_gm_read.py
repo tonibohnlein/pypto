@@ -1458,13 +1458,9 @@ def test_task_array_carries_prove_indexed_cross_visit_edges(loop, carry):
     """)
     assert attrs[PYPTO_AUTOSYNC_ATTR] is (loop == "range"), attrs
     if loop == "parallel":
-        if carry:
-            assert "unsupported parallel task-ID collection" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
-        else:
-            assert (
-                "no authored dependency from the earlier task occurrence"
-                in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
-            )
+        assert (
+            "no authored dependency from the earlier task occurrence" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        )
 
 
 @pytest.mark.parametrize(
@@ -1762,3 +1758,84 @@ def test_skipped_or_repeated_reader_must_reach_last_join(drop_last):
             written, writer_id = pl.submit(self.writer, a, table, deps=[last])
     """)
     assert attrs[PYPTO_AUTOSYNC_ATTR] is (not drop_last), attrs
+
+
+@pytest.mark.parametrize(
+    ("stop", "before", "during", "early", "owned"),
+    [
+        (7, "writer_id", "invalid", False, True),
+        (7, "invalid", "writer_id", False, False),
+        (12, "invalid", "writer_id", False, True),
+        (12, "writer_id", "invalid", False, False),
+        (12, "invalid", "writer_id", True, False),
+        ("trips", "invalid", "writer_id", False, False),
+    ],
+)
+def test_parallel_task_array_carry_preserves_pickup(stop, before, during, early, owned):
+    attrs = _occurrence_result(
+        f"""
+        with pl.manual_scope():
+            slots = pl.array.create(1, pl.TASK_ID)
+            invalid = pl.system.task_invalid()
+            written, writer_id = pl.submit(self.writer, a, table, allow_early_resolve={early})
+            slots[0] = {before}
+            for i, (carry,) in pl.parallel(7, {stop}, 16, init_values=(slots,)):
+                carry[i - 7] = {during}
+                result_slots = pl.yield_(carry)
+            result, reader_id = pl.submit(self.reader, a, b, table, out, deps=[result_slots[0]])
+    """,
+        check_codegen=owned,
+    )
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is owned, attrs
+    if early:
+        assert "PIPE_S cache visibility" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize("mode", ["all", "missing", "collision", "rebind", "skip", "compiler-collection"])
+def test_parallel_task_array_carry_requires_each_reader(mode):
+    slot = "0" if mode == "collision" else "i"
+    yielded = "spare" if mode == "rebind" else "carry"
+    update = f"carry[{slot}] = reader_id"
+    if mode == "skip":
+        update = (
+            "if use_writer:\n                    waited = reader_id\n"
+            "                else:\n                    waited = pl.system.task_invalid()\n"
+            "                carry[i] = waited"
+        )
+    deps = "result_slots[0]" if mode == "missing" else "result_slots"
+    attrs_arg = ', attrs={"compiler_manual_dep_edges": [result_slots]}' if mode == "compiler-collection" else ""
+    attrs = _occurrence_result(
+        f"""
+        with pl.manual_scope():
+            slots = pl.array.create(26, pl.TASK_ID)
+            spare = pl.array.create(26, pl.TASK_ID)
+            for i, (carry,) in pl.parallel(26, init_values=(slots,)):
+                result, reader_id = pl.submit(self.reader, a, b, table, out)
+                {update}
+                result_slots = pl.yield_({yielded})
+            written, writer_id = pl.submit(self.writer, a, table, deps=[{deps}]{attrs_arg})
+    """,
+        check_codegen=(mode == "all"),
+    )
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (mode == "all"), attrs
+    if mode == "compiler-collection":
+        assert "compiler-derived task-ID collection" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize("last_column", [16, 15])
+def test_parallel_carry_with_sequential_row_fills(last_column):
+    attrs = _occurrence_result(
+        f"""
+        with pl.manual_scope():
+            slots = pl.array.create(85, pl.TASK_ID)
+            result, reader_id = pl.submit(self.reader, a, b, table, out)
+            for row, (rows,) in pl.parallel(5, init_values=(slots,)):
+                for col, (cells,) in pl.range({last_column + 1}, init_values=(rows,)):
+                    cells[row * 17 + col] = reader_id
+                    filled = pl.yield_(cells)
+                joined = pl.yield_(filled)
+            written, writer_id = pl.submit(self.writer, a, table, deps=[joined[84]])
+    """,
+        check_codegen=(last_column == 16),
+    )
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is (last_column == 16), attrs

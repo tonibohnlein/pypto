@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "pypto/ir/stmt.h"
@@ -55,6 +56,7 @@ struct TaskOccurrenceQuery {
 // The same statement can be both endpoints; it then denotes distinct visits.
 std::string ProveTaskOccurrenceOrder(const StmtPtr& body,
                                      const std::map<const Stmt*, TaskOccurrenceSite>& tasks,
+                                     const std::unordered_set<std::string>& compiler_task_keys,
                                      const TaskOccurrenceQuery& query, size_t& work);
 
 }  // namespace pypto::ir::sync

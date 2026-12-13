@@ -81,6 +81,25 @@ Recovering a task ID identifies the predecessor; it does not upgrade execution o
 
 **Accept** positive and negative 0/1/many-trip tests and rerun the decode inventory. For each recovered cached read show actual GM publication before reader **pickup**, including repeated layers. A dependency effective only before execution is too late for pickup-time cache invalidation. Check the AIV store and AIC read in the same dispatch where their ranges can overlap; a dependency between dispatches cannot order those endpoints. Record any remaining obligation for Gate 4. Gates 2 and 3 can proceed independently after Gate 1.
 
+### Gate 3 host results
+
+The first decode loop carries `prev_out_tid[1]` through `parallel(0, 16, 16)`. Its only visit uses IV 0, replaces slot 0 with the copy task ID and forwards the array to the next submission. Fixing this loop alone left all 20 inter-task queries at a later parallel collection. The emitted output projection also fills 26 slots of a 50-element array. Down projection fills 85 slots as `row * 17 + column`, with five parallel rows and 17 sequential columns.
+
+The occurrence prover forwards the initializer on zero visits and evaluates the scoped yield on one visit. For multiple visits it follows the emitted in-place array backing, proves unique writers per slot and checks the dependencies the consumer actually reads. It rejects array replacement, competing writers, and a compiler-derived fan-in that changes the backing. The bounded array replay handles up to 128 slots. Work and path-state budgets still apply. [Occurrence proof](../../../../src/ir/transforms/utils/sync_task_occurrence.cpp) · [Overlap, missing-reader and early-pickup tests](../../../../tests/ut/ir/transforms/test_ordinary_cached_gm_read.py)
+
+| Decode obligations under may-alias | Gate 2 | Gate 3 |
+|---|---:|---:|
+| Storage proved disjoint | 226 | 226 |
+| Visit order cannot occur | 0 | 4 |
+| Inter-task order unproved | 20 | 16 |
+| Same-dispatch overlap unresolved | 4 | 4 |
+
+The four discharged queries cover both metadata inputs. Token embedding writes `next_hidden` before any attention submission, so an attention visit cannot be the earlier submission in that pair. Greedy sampling writes `sampled_ids_out` after all attention submissions, so it cannot be the earlier writer in a publication-before-pickup query. Each reverse direction still needs a completion edge. No cached load acquired a new publication guarantee.
+
+**Gate 4 handoff.** The first production refusal now identifies the AIV store to `k_cache` and a later AIC cached load from `seq_lens`. The mixed attention task allows early resolve. Its seven predecessor slots establish neither an all-layer publication proof nor an order between its own AIC read and AIV store. The four same-dispatch cases pair `seq_lens` or `block_table` with K or V. Establish the required metadata value under genuine overlap before selecting a repair. The sixteen inter-task refusals report unavailable order evidence; none stopped on the collection shape or proof budget.
+
+All four pinned 40-layer builds reproduced Gate 2 kernel C++, orchestration and per-unit PTOAS insertion flags. May-alias owns 26/32 prefill and 32/34 decode leaves. Selective disjointness owns all 66. [Gate 3 qualification receipt](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/gate3.json)
+
 ## Gate 4 — Repair demonstrated gaps in orchestration
 
 Choose the smallest repair justified by the required value. For an old value whose last readers precede a later overwrite, carry and join the actual outstanding reader IDs at that writer. A skipped branch preserves prior outstanding readers. For a required newly written value, establish publication and a runtime-supported dependency that delays cached pickup. For metadata required to keep its entry value through an overwrite, a private snapshot is a candidate: establish copy completion before any clobber, order its consumers, prove freshness and lifetime, and redirect only the qualifying reads and derived views. A snapshot would be incorrect for a consumer entitled to a later write. If alias semantics are undefined or the intended value is ambiguous, document the limitation and obtain a contract decision.
