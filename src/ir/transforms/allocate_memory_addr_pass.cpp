@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "dsa/caller_gm_disjointness.h"
 #include "dsa/dynamic_store_reuse.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
@@ -45,8 +46,10 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_allocation_decision.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/memref_dsa_adapter.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
@@ -599,7 +602,8 @@ std::string ObviousDsaCapacityOverflow(const dsa::DsaProblem& problem,
 std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
     const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
     const ReserveBufferResolution& reserve_resolution, const std::vector<MemRefWithSpace>& memrefs,
-    const RelativeMemRefOffsets& relative_offsets, dsa_adapter::CallerGmDisjointness& caller) {
+    const RelativeMemRefOffsets& relative_offsets, dsa_adapter::CallerGmDisjointness& caller,
+    dsa_adapter::DsaAllocationDecision* decision) {
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
@@ -608,11 +612,16 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   std::vector<dsa_adapter::RecognizedReusePenalty> penalties;
   if (active_backend) {
     penalties = dsa_adapter::RecognizeWithCaller(func, allocation_plan, *active_backend,
-                                                dsa_adapter::ReuseEnumeration::IndexedSweep, caller);
+                                                 dsa_adapter::ReuseEnumeration::IndexedSweep, caller);
   }
-  const dsa_adapter::PreparedProblem prepared = dsa_adapter::BuildProblem(
-      func, allocation_plan, policy, reserve_resolution.reserved_end_by_space, active_backend, &penalties);
+  const dsa_adapter::PreparedProblem prepared =
+      dsa_adapter::BuildProblem(func, allocation_plan, policy, reserve_resolution.reserved_end_by_space,
+                                active_backend, &penalties, decision);
   if (prepared.strict_problem.buffers.empty()) return {};
+  if (decision) {
+    decision->strict_problem = prepared.strict_problem;
+    decision->eligible_pipeline_pairs = prepared.pipeline_pairs;
+  }
 
   // Reject capacity failures that are provable without searching before they
   // reach the solver. In particular, a reserve_buffer prefix may itself exceed
@@ -621,18 +630,32 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   // preserves the reserve-buffer attribution in the diagnostic.
   const std::string obvious_overflow =
       ObviousDsaCapacityOverflow(prepared.strict_problem, reserve_resolution, func->name_);
+  if (decision && !obvious_overflow.empty()) {
+    decision->capacity_error = obvious_overflow;
+    return {};
+  }
   CHECK_SPAN(obvious_overflow.empty(), func->span_) << obvious_overflow;
 
   const dsa::CanonicalGreedySolver solver;
-  dsa::DsaProblem solved_problem = prepared.strict_problem;
-  dsa::DsaResult result = solver.Solve(solved_problem);
+  const dsa::DsaProblem* solved_problem = &prepared.strict_problem;
+  std::optional<dsa::DsaProblem> relaxed_problem;
+  dsa::DsaResult result = solver.Solve(*solved_problem);
+  if (decision) decision->strict_result = result;
   const bool strict_search_failed =
       result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted;
   if (strict_search_failed && !prepared.pipeline_pairs.empty()) {
-    solved_problem = dsa_adapter::RelaxPipelineIntent(prepared, func, active_backend);
-    result = solver.Solve(solved_problem);
+    relaxed_problem = dsa_adapter::RelaxPipelineIntent(prepared, func, active_backend, decision);
+    solved_problem = &*relaxed_problem;
+    result = solver.Solve(*solved_problem);
+    if (decision) {
+      decision->relaxed_problem = *relaxed_problem;
+      decision->relaxed_result = result;
+    }
   }
 
+  // The observer returns unsuccessful attempts as data. Feasible results go through the
+  // same independent validation and MemRef address computation as production.
+  if (decision && result.status != dsa::SolveStatus::kFeasible) return {};
   INTERNAL_CHECK_SPAN(result.status != dsa::SolveStatus::kInvalidProblem, func->span_)
       << "DSA-RP constructed or produced invalid state for '" << func->name_ << "'"
       << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
@@ -650,14 +673,18 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   // validates its own incumbent. This keeps writeback independent of solver
   // bookkeeping and catches future solver implementations that violate the
   // shared solution contract.
-  const std::vector<std::string> validation = dsa::ValidateSolution(solved_problem, *result.solution);
+  const std::vector<std::string> validation = dsa::ValidateSolution(*solved_problem, *result.solution);
   INTERNAL_CHECK_SPAN(validation.empty(), func->span_)
       << "Independent validation rejected DSA-RP placement for '" << func->name_
       << "': " << validation.front();
 
   const size_t active_pipeline_pairs =
       dsa::CountOverlappingPairs(prepared.strict_problem, *result.solution, prepared.pipeline_pairs);
-  if (active_pipeline_pairs != 0) {
+  if (decision) {
+    decision->penalty_contributions =
+        dsa::EvaluateReusePenaltyContributions(*solved_problem, *result.solution);
+    decision->active_pipeline_pairs = active_pipeline_pairs;
+  } else if (active_pipeline_pairs != 0) {
     std::ostringstream message;
     message << "DSA-RP's bounded strict search did not retain all software-pipeline buffer "
                "separations for '"
@@ -678,7 +705,8 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
  * This pass assigns real addresses and updates both variable MemRef references
  * and the alloc statement arguments in place.
  */
-FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, dsa_adapter::CallerGmDisjointness& caller) {
+FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, dsa_adapter::CallerGmDisjointness& caller,
+                                        dsa_adapter::DsaAllocationDecision* decision = nullptr) {
   BufferIRFunctionScope buffer_scope(func);
   // Only InCore-variant functions use reserve_buffer / tile memory allocation.
   // Spmd, Group, Orchestration, and Opaque functions do not have on-chip tile buffers.
@@ -688,6 +716,10 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, dsa_adapter::Ca
 
   const auto planner = GetFunctionMemoryPlanner(func);
   if (planner == MemoryPlanner::PtoAS) return func;
+  if (decision) {
+    decision->selected = planner == MemoryPlanner::DsaRP;
+    if (!decision->selected) return func;
+  }
 
   // Obtain the allocation policy from the backend (or fall back to the default).
   auto policy = backend::BackendConfig::IsConfigured() ? backend::GetBackend()->CreateMemoryAllocatorPolicy()
@@ -704,7 +736,9 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, dsa_adapter::Ca
   // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
   std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
   if (planner == MemoryPlanner::DsaRP) {
-    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets, caller);
+    memref_pairs =
+        PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets, caller, decision);
+    if (decision) return func;
   } else {
     // Multi-slot compiler pools also reserve more than a single member window;
     // their full capacity survives reuse without acquiring pinned ownership.
@@ -758,18 +792,32 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, dsa_adapter::Ca
 
 }  // namespace
 
+namespace dsa_adapter {
+DsaAllocationDecision GetDsaAllocationDecisionForTesting(const FunctionPtr& func, const ProgramPtr& program) {
+  CHECK(func) << "DSA-RP decision inspection requires a function";
+  CHECK(!program || program->GetFunction(func->name_) == func)
+      << "DSA-RP decision inspection requires the original function from the supplied program";
+  CallerGmDisjointness caller(program);
+  DsaAllocationDecision decision;
+  TransformAllocateMemoryAddr(func, caller, &decision);
+  return decision;
+}
+}  // namespace dsa_adapter
+
 // Factory function
 namespace pass {
 Pass AllocateMemoryAddr() {
-  return CreateProgramPass([](const ProgramPtr& program) -> ProgramPtr {
-    dsa_adapter::CallerGmDisjointness caller(program);
-    std::vector<FunctionPtr> functions;
-    functions.reserve(program->functions_.size());
-    for (const auto& entry : program->functions_) {
-      functions.push_back(TransformAllocateMemoryAddr(entry.second, caller));
-    }
-    return std::make_shared<const Program>(functions, program->name_, program->span_);
-  }, "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
+  return CreateProgramPass(
+      [](const ProgramPtr& program) -> ProgramPtr {
+        dsa_adapter::CallerGmDisjointness caller(program);
+        std::vector<FunctionPtr> functions;
+        functions.reserve(program->functions_.size());
+        for (const auto& entry : program->functions_) {
+          functions.push_back(TransformAllocateMemoryAddr(entry.second, caller));
+        }
+        return std::make_shared<const Program>(functions, program->name_, program->span_);
+      },
+      "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
 }
 }  // namespace pass
 

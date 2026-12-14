@@ -17,6 +17,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -162,6 +163,33 @@ void TestWeightedPenaltyAvoidance() {
           "the highest-weight pair should be separated");
   Require(dsa::EvaluateObjective(problem, RequireSolution(result, "expected solution")).reuse_cost == 1,
           "independent objective evaluation must match the solver result");
+}
+
+void TestReusePenaltyContributions() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 64, {}}};
+  problem.buffers = {{9, 32, 8, 0, {0, 1}}, {3, 32, 8, 0, {1, 2}}, {17, 16, 8, 0, {2, 3}}};
+  problem.reuse_penalties = {{9, 3, 2},
+                             {9, 3, 7, {{{0, 8}, {0, 8}}, {{4, 12}, {4, 12}}}},
+                             {9, 3, 11, {{{16, 24}, {0, 8}}}},
+                             {3, 17, 5}};
+  Require(dsa::ValidateProblem(problem).empty(), "the weighted whole and window records must be valid");
+
+  // At a shared base both seven-weight alternatives overlap and charge once. The
+  // eleven-weight window stays inactive even though its allocation roots overlap.
+  const dsa::DsaSolution shared{{{9, 0}, {3, 0}, {17, 32}}};
+  Require(dsa::ValidateSolution(problem, shared).empty(), "the shared-base placement must be valid");
+  Require(dsa::EvaluateReusePenaltyContributions(problem, shared) == std::vector<uint64_t>{2, 7, 0, 0} &&
+              dsa::EvaluateObjective(problem, shared).reuse_cost == 9,
+          "per-record contributions must agree with the objective and exclude touching ranges");
+
+  // Shifting buffer 3 turns off both seven-weight alternatives and activates
+  // the differently oriented eleven-weight window and the last whole edge.
+  const dsa::DsaSolution shifted{{{9, 0}, {3, 16}, {17, 32}}};
+  Require(dsa::ValidateSolution(problem, shifted).empty(), "the shifted placement must be valid");
+  Require(dsa::EvaluateReusePenaltyContributions(problem, shifted) == std::vector<uint64_t>{2, 0, 11, 5} &&
+              dsa::EvaluateObjective(problem, shifted).reuse_cost == 18,
+          "contributions must preserve record order and paired window orientation");
 }
 
 void TestPenaltyFreeRetryPreservesGeometryOrders() {
@@ -503,6 +531,7 @@ int main() {
     TestExplicitHardSeparation();
     TestSameBaseOrDisjointPlacement();
     TestWeightedPenaltyAvoidance();
+    TestReusePenaltyContributions();
     TestCapacityNoFit();
     TestPenaltyFreeRetryPreservesGeometryOrders();
     TestAlignmentAndReservedRanges();

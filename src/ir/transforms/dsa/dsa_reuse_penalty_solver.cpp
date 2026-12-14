@@ -150,6 +150,39 @@ struct SoftBoundaries {
   return result;
 }
 
+// Use the same geometry for the solver objective and the selected-placement diagnostic.
+template <typename Visitor>
+void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& solution, Visitor visit) {
+  const auto buffers = BuffersById(problem);
+  for (size_t index = 0; index < problem.reuse_penalties.size(); ++index) {
+    const ReusePenalty& penalty = problem.reuse_penalties[index];
+    const auto first_buffer = buffers.find(penalty.first);
+    const auto second_buffer = buffers.find(penalty.second);
+    const uint64_t* first_offset = solution.Find(penalty.first);
+    const uint64_t* second_offset = solution.Find(penalty.second);
+    if (first_buffer == buffers.end() || second_buffer == buffers.end() || first_offset == nullptr ||
+        second_offset == nullptr) {
+      continue;
+    }
+    const Buffer* first = first_buffer->second;
+    const Buffer* second = second_buffer->second;
+    if (first->pool != second->pool || first->lifetime.Overlaps(second->lifetime)) continue;
+    if (AddOverflows(*first_offset, first->size) || AddOverflows(*second_offset, second->size)) continue;
+    const auto overlaps = [&](AddressRange moving, AddressRange fixed) {
+      const auto domain = OverlappingBases(moving, fixed, *second_offset);
+      return domain && domain->begin <= *first_offset && *first_offset < domain->end;
+    };
+    const bool active =
+        penalty.windows.empty()
+            ? overlaps({0, first->size}, {0, second->size})
+            : std::any_of(penalty.windows.begin(), penalty.windows.end(), [&](const auto& window) {
+                return ValidWindow(window.first, first->size) && ValidWindow(window.second, second->size) &&
+                       overlaps(window.first, window.second);
+              });
+    if (active) visit(index, penalty.weight);
+  }
+}
+
 [[nodiscard]] SearchSpace BuildSearchSpace(const DsaProblem& problem) {
   SearchSpace search;
   search.nodes.reserve(problem.buffers.size());
@@ -786,33 +819,18 @@ ObjectiveValue EvaluateObjective(const DsaProblem& problem, const DsaSolution& s
     objective.max_peak = std::max(objective.max_peak, peak);
   }
 
-  const auto buffers = BuffersById(problem);
-  for (const ReusePenalty& penalty : problem.reuse_penalties) {
-    const Buffer* first = buffers.count(penalty.first) ? buffers.at(penalty.first) : nullptr;
-    const Buffer* second = buffers.count(penalty.second) ? buffers.at(penalty.second) : nullptr;
-    const uint64_t* first_offset = solution.Find(penalty.first);
-    const uint64_t* second_offset = solution.Find(penalty.second);
-    if (first == nullptr || second == nullptr || first_offset == nullptr || second_offset == nullptr ||
-        first->pool != second->pool || first->lifetime.Overlaps(second->lifetime)) {
-      continue;
-    }
-    if (AddOverflows(*first_offset, first->size) || AddOverflows(*second_offset, second->size)) continue;
-    const auto overlaps = [&](AddressRange moving, AddressRange fixed) {
-      const auto domain = OverlappingBases(moving, fixed, *second_offset);
-      return domain && domain->begin <= *first_offset && *first_offset < domain->end;
-    };
-    const bool active =
-        penalty.windows.empty()
-            ? overlaps({0, first->size}, {0, second->size})
-            : std::any_of(penalty.windows.begin(), penalty.windows.end(), [&](const auto& window) {
-                return ValidWindow(window.first, first->size) && ValidWindow(window.second, second->size) &&
-                       overlaps(window.first, window.second);
-              });
-    if (active) {
-      objective.reuse_cost = SaturatingAdd(objective.reuse_cost, penalty.weight);
-    }
-  }
+  ForEachActiveReusePenalty(problem, solution, [&](size_t, uint64_t weight) {
+    objective.reuse_cost = SaturatingAdd(objective.reuse_cost, weight);
+  });
   return objective;
+}
+
+std::vector<uint64_t> EvaluateReusePenaltyContributions(const DsaProblem& problem,
+                                                        const DsaSolution& solution) {
+  std::vector<uint64_t> contributions(problem.reuse_penalties.size());
+  ForEachActiveReusePenalty(problem, solution,
+                            [&](size_t index, uint64_t weight) { contributions[index] = weight; });
+  return contributions;
 }
 
 DsaProblem RelaxSeparationsToPenalties(const DsaProblem& problem, const std::vector<Separation>& relaxable,

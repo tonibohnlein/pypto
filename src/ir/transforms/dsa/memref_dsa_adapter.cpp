@@ -32,9 +32,9 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_allocation_decision.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -62,7 +62,8 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
                              const MemoryAllocatorPolicy& policy,
                              const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space,
                              const backend::Backend* backend,
-                             const std::vector<RecognizedReusePenalty>* collected_penalties) {
+                             const std::vector<RecognizedReusePenalty>* collected_penalties,
+                             DsaAllocationDecision* decision) {
   INTERNAL_CHECK(func != nullptr) << "DSA-RP cannot analyze a null function";
 
   const auto mx_bases = memref_collectors::CollectMxFp8Bases(func->body_);
@@ -92,6 +93,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
     prepared.strict_problem.buffers.push_back({id, lifetime.size, alignment, ToPoolId(lifetime.memory_space),
                                                allocation_plan.effective_lifetimes[index]});
     buffer_by_interval[index] = id;
+    if (decision) decision->buffer_origins.push_back({id, index, lifetime.variable->name_hint_});
 
     const auto inserted = prepared.buffer_id_by_base.emplace(memref->base_.get(), id);
     INTERNAL_CHECK_SPAN(inserted.second, lifetime.variable->span_)
@@ -139,6 +141,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   }
   for (const auto& [pair, reasons] : hard_reasons) {
     prepared.strict_problem.separations.push_back({pair.first, pair.second});
+    if (decision) decision->strict_separation_reasons.emplace_back(reasons.begin(), reasons.end());
     const dsa::Buffer& first = prepared.strict_problem.buffers[pair.first];
     const dsa::Buffer& second = prepared.strict_problem.buffers[pair.second];
     // A pipeline relation between co-live buffers is redundant with ordinary
@@ -205,15 +208,26 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
 }
 
 dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, const FunctionPtr& func,
-                                    const backend::Backend* backend) {
-  auto relaxed = dsa::RelaxSeparationsToPenalties(prepared.strict_problem, prepared.pipeline_pairs, 1);
-  if (!backend || backend->GetTargetName() != "a2a3" || func->GetAttr<bool>(kAttrBufferIrSelected, false))
+                                    const backend::Backend* backend, DsaAllocationDecision* decision) {
+  constexpr uint64_t kPipelineWeight = 1;
+  auto relaxed =
+      dsa::RelaxSeparationsToPenalties(prepared.strict_problem, prepared.pipeline_pairs, kPipelineWeight);
+  if (decision) {
+    for (const auto& pair : prepared.pipeline_pairs) {
+      decision->pipeline_relaxations.emplace(
+          CanonicalPair(pair.first, pair.second),
+          PipelineRelaxation{kPipelineWeight, PipelineRelaxationReason::PipelineStage});
+    }
+  }
+  if (!backend || backend->GetTargetName() != "a2a3" || func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
     return relaxed;
+  }
   std::set<std::pair<dsa::BufferId, dsa::BufferId>> carried;
   for (const auto& [load, scratch] : FindGuardedScratchHandoffs(func)) {
     const auto a = prepared.buffer_id_by_base.find(load), b = prepared.buffer_id_by_base.find(scratch);
-    if (a != prepared.buffer_id_by_base.end() && b != prepared.buffer_id_by_base.end())
+    if (a != prepared.buffer_id_by_base.end() && b != prepared.buffer_id_by_base.end()) {
       carried.insert(CanonicalPair(a->second, b->second));
+    }
   }
   if (carried.empty()) return relaxed;
   // Ordinary hazard penalties on other pairs, including windowed penalties,
@@ -224,7 +238,14 @@ dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, const Funct
     if (carried.count(key)) boost.insert(key);
   }
   for (auto& edge : relaxed.reuse_penalties) {
-    if (edge.windows.empty() && boost.count(CanonicalPair(edge.first, edge.second))) ++edge.weight;
+    if (!edge.windows.empty()) continue;
+    const auto pair = CanonicalPair(edge.first, edge.second);
+    if (boost.count(pair) == 0) continue;
+    ++edge.weight;
+    if (decision) {
+      decision->pipeline_relaxations.at(pair) = {kPipelineWeight + 1,
+                                                 PipelineRelaxationReason::GuardedScratchHandoff};
+    }
   }
   return relaxed;
 }

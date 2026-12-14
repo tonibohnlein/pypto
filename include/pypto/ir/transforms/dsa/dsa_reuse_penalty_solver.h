@@ -217,6 +217,10 @@ class CanonicalGreedySolver {
  */
 [[nodiscard]] ObjectiveValue EvaluateObjective(const DsaProblem& problem, const DsaSolution& solution);
 
+/// Return the weight charged by each reuse penalty, in problem order.
+[[nodiscard]] std::vector<uint64_t> EvaluateReusePenaltyContributions(const DsaProblem& problem,
+                                                                      const DsaSolution& solution);
+
 /**
  * @brief Replace selected hard separations with weighted soft penalties.
  *

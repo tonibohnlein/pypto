@@ -37,6 +37,7 @@ namespace dsa_adapter {
 
 using MemRefWithSpace = std::pair<MemRefPtr, MemorySpace>;
 
+struct DsaAllocationDecision;
 struct RecognizedReusePenalty;
 
 /**
@@ -58,13 +59,15 @@ struct PreparedProblem {
 [[nodiscard]] PreparedProblem BuildProblem(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const MemoryAllocatorPolicy& policy,
     const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space, const backend::Backend* backend,
-    const std::vector<RecognizedReusePenalty>* collected_penalties = nullptr);
+    const std::vector<RecognizedReusePenalty>* collected_penalties = nullptr,
+    DsaAllocationDecision* decision = nullptr);
 
 /**
  * @brief Remove only pipeline-only hard relations and price the newly legal reuse.
  */
 [[nodiscard]] dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, const FunctionPtr& func,
-                                                  const backend::Backend* backend);
+                                                  const backend::Backend* backend,
+                                                  DsaAllocationDecision* decision = nullptr);
 
 /**
  * @brief Convert validated offsets to fresh MemRefs, preserving view offsets.

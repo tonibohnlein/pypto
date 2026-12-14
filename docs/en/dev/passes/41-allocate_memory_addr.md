@@ -392,6 +392,15 @@ Pipeline intent uses a strict-then-soft policy:
    compile-time OOM/no-fit error. If it reaches the fixed work budget first,
    report search exhaustion without claiming that capacity is insufficient.
 
+The optional placement diagnostic follows the same strict solve and any retry.
+It distinguishes pipeline pairs eligible for relaxation, pairs actually relaxed,
+and penalties activated by the chosen addresses. For example, a relaxed pair
+with weight two contributes zero when its ranges are disjoint. A windowed edge
+contributes its weight once even if several paired windows overlap. The solver
+uses this same calculation for the objective. The diagnostic identifies buffers
+by allocation interval so that repeated variable names in unrolled code remain
+unambiguous.
+
 On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. This prices their possible reuse across the loop backedge. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
 
 The A2/A3 Tile recognizer also prices a bounded sequential loop handoff across two feasible iterations. It follows a BF16 or FP32 dense store source through a matching `tile.set_validshape` and cast, and identifies the first full input load or independent literal fill on the next iteration. Each distinct-root pair can add one unit cost over the accessed byte windows. A load requires proof that its GM input and the preceding store destination are disjoint at every known call site. The pass traces fresh tensor allocations and forwarded arguments through the original program, sharing its lazy caller index across functions. An unresolved binding, a partial tile, or a software-pipelined loop does not qualify. Standalone tensor parameters alone provide no disjointness guarantee.
