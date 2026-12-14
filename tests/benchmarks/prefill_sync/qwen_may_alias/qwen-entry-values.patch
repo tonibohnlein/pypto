@@ -1,0 +1,20 @@
+--- a/models/qwen3_14b/prefill_fwd.py
++++ b/models/qwen3_14b/prefill_fwd.py
+@@ -1773,6 +1773,7 @@
+     embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
+     out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
+ ) -> pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]:
++    pl.func_attr({"entry_value_params": "seq_lens block_table"})
+     return _prefill_fwd(
+         input_ids,
+         seq_lens,
+--- a/models/qwen3_14b/decode_fwd.py
++++ b/models/qwen3_14b/decode_fwd.py
+@@ -1402,6 +1402,7 @@
+     sampled_ids_out: pl.Out[pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]],
+     next_hidden: pl.Out[pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]],
+ ):
++    pl.func_attr({"entry_value_params": "seq_lens block_table"})
+     score_transfer = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.FP32)
+     probability_transfer = pl.create_tensor([PA_TRANSFER_ROWS, PA_STACK_TOKENS], dtype=pl.BF16)
+     pv_transfer = pl.create_tensor([PA_TRANSFER_ROWS, HEAD_DIM], dtype=pl.FP32)

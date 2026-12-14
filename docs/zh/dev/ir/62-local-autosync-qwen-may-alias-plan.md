@@ -104,6 +104,12 @@ decode 首个并行循环 `parallel(0, 16, 16)` 携带 `prev_out_tid[1]`。唯�
 
 在编译器 Python 环境中，将固定版本的库根目录及其 `models/qwen3_14b` 加入 `PYTHONPATH` 后运行测试。这八个主机结果可以区分两种契约；设备上的重叠执行以及跨层的完整入口语义仍待验证。Qwen 已确定入口语义：所有层和窗口都读取 `seq_lens` 和 `block_table` 的入口值，缓存和输出仍写回调用者存储。入口须逐一显式声明这两个形参。编译器在可能的覆写之前生成无条件私有副本，再验证调用证据。未标注的输入保留原有语义。阶段 5 首先衡量无条件复制的代价。
 
+### 阶段 4 的主机实现与验证
+
+CHIP 入口通过 `pl.func_attr({"entry_value_params": "seq_lens block_table"})` 显式声明输入值契约。编译器检查一维 int32 元数据只读，在首次提交任务前用 TensorMap 同步读写复制到本次调用的私有存储，并重定向原有读取。K/V 和输出仍写入调用者的存储。本次 prefill 复制 12 个逻辑字节，decode 复制 132 个逻辑字节，各使用两个私有张量。普通调用分析在改写后的 IR 上重新验证初始化先于任务领取，并检查私有张量的实际分配尺寸。主机重叠对照覆盖零次、一次和三次读取，去掉声明后可观测到覆盖后的值。[模型补丁](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/qwen-entry-values.patch) · [重叠测试](../../../../tests/ut/ir/transforms/test_entry_values.py)
+
+40 层模型在 may-alias 且没有不相交参数对的严格验证下，prefill 由 26/32 恢复至 32/32，decode 由 32/34 恢复至 34/34。四个恢复的混合模块均关闭下游同步插入。显式关闭插入时，29 个 prefill 和 33 个 decode 模块的内核 C++ 均一致。设备上的重叠正确性和开销由阶段 5 验证。[主机验证记录](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/gate4.json)
+
 ## 阶段 5 — 验证 66/66 并衡量代价
 
 1. 两个入口均使用 may-alias 和 `--require-pypto`。要求 32/32 和 34/34，原委托端点均有局部规划凭据，混合单元原子取得所有权，每个已取得所有权的单元禁用下游同步插入。保留 selective 66/66 对照，分别报告所有权和精确或保守规划。

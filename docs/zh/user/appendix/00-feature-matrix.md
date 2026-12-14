@@ -45,6 +45,7 @@ diagnostics = ir.check_backend_support(program, target)
 | `ir.matmul_fp8` | 不支持 | 支持 |
 | `ir.row_quant` | 不支持 | 支持 |
 | `ir.hardware_loop` | 不支持 | 支持 |
+| `ascend.tensormap_entry_values` | 支持 | 不支持 |
 | `ascend.urma_async` | 不支持 | 支持 |
 | `ascend.ccu_collective` | 不支持 | 支持 |
 | `ascend.manual_buffer_token` | 不支持 | 支持 |

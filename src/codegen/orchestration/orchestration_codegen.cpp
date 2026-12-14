@@ -851,6 +851,8 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
       runtime.value_or(ctx != nullptr ? ctx->GetRuntime() : ir::kDefaultRuntimeKind);
   CHECK(program != nullptr) << "Cannot generate orchestration for null program";
   CHECK(func != nullptr) << "Cannot generate orchestration for null function";
+  CHECK_SPAN(!func->HasAttr("entry_value_params"), func->span_)
+      << "entry_value_params must be materialized by the single-chip frontend pipeline before codegen";
   VerifyOrchestrationCodegenPreconditions(program, func);
 
   KernelRegistrations registrations(std::move(layout));

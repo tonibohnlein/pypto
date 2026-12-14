@@ -72,7 +72,13 @@ const bool registered = [] {
 }();
 }  // namespace
 
-std::vector<BackendCapability> Backend910::GetCapabilities() const { return GetAscendCapabilities(*this); }
+std::vector<BackendCapability> Backend910::GetCapabilities() const {
+  auto capabilities = GetAscendCapabilities(*this);
+  capabilities.push_back({"ascend.tensormap_entry_values",
+                          "Synchronous CHIP entry snapshots of integer metadata",
+                          "Requires TensorMap execution"});
+  return capabilities;
+}
 
 OpSupportResult Backend910::CheckTypeSupport(const ir::TypePtr& type, bool device) const {
   return CheckAscendTypeSupport(*this, type, device);

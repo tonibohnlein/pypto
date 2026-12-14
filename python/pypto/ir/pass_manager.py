@@ -20,6 +20,7 @@ from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import ir as core_ir
 from pypto.pypto_core import passes
 
+from ._entry_values import prepare_entry_values
 from .printer import python_print
 
 # Regex to extract variable name from warning messages like:
@@ -278,6 +279,7 @@ class PassManager:
                 if _backend_core.is_backend_configured()
                 else _backend_core.get_backend_instance(_backend_core.BackendType.Ascend910)
             )
+        self._backend = backend
         self._pipeline = passes.PassPipeline()
         for factory in self._get_frontend_pass_factories(strategy):
             self._pipeline.add_pass(factory())
@@ -371,6 +373,7 @@ class PassManager:
         self._check_planner_consistency()
         dump_level = coerce_dump_level(dump_ir)
         if dump_level is PassDumpLevel.NONE:
+            input_ir = prepare_entry_values(input_ir, self._backend)
             prof = CompileProfiler.current()
             if prof is not None:
                 return self._run_with_profiling(input_ir, prof)
@@ -392,6 +395,7 @@ class PassManager:
         # Save frontend IR
         frontend_path = os.path.join(output_dir, "00_frontend.py")
         _write_ir_dump(input_ir, frontend_path, prefix, explicit_layout)
+        input_ir = prepare_entry_values(input_ir, self._backend)
 
         # Use instrument for IR dumping -- verification handled by C++ pipeline.
         # Snapshot the pipeline-derived names for stable callback indexing during

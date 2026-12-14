@@ -1,0 +1,124 @@
+{
+  "compiler_base": "50b98023dadefae0fb275f3d86232b2abf04433d",
+  "compiler_implementation_sha256": {
+    "python/pypto/ir/_entry_values.py": "0c5689afdcd01e9a43b1de2913b404ca148916096cc3999c658b6fda65374cf0",
+    "python/pypto/ir/pass_manager.py": "de4468c2cb16bda47a6b7bd2bdd34d1af7b1e12fd381a51ff34ae65717ee6cdf",
+    "src/backend/ascend/910/backend_910.cpp": "f7d1284115454709b7c5465bae40553764659aa3f0b17e054fd19408c14a2591",
+    "src/codegen/distributed/distributed_codegen.cpp": "f45534ead9a92a1a30be728efbc8c2869b8dac63efef3813bfa4a694e43fa50c",
+    "src/codegen/orchestration/orchestration_codegen.cpp": "59fefe29655da1bc1a1a0c9793f29f588da11d3121c4950708d6d90e77cef72b",
+    "src/ir/transforms/utils/sync_gm_invocation.cpp": "f5086948ebee3eb7b80f95619bf8b4a1cf55fe7a79571660b0b2c50b79f904e8"
+  },
+  "decode_abi_patch_sha256": "dce143d5f57c91656bdb6f32be8fec60beaef680237fbadbf98db27095a1f143",
+  "entry_value_patch_sha256": "990dbf25b0b3103e7a53dea0819dedbbdae1fba67f103122a9a94eab15c8a702",
+  "library_revision": "182990263ee87ef29c835ead20a716e3f4aa3d19",
+  "measurement": "Gate 4 working tree, host compilation only",
+  "ptoas": {
+    "artifacts": {
+      "_core.cpython-310-x86_64-linux-gnu.so": "acd952d6cd848fe33f7068c4550d32c4a8af49a6653b1e6f7a2513e6ac9d5df0"
+    },
+    "hash": "33a27536b51efa1f27d9409c91603ee26813d116069b15179b1ab61cd9cf8b53",
+    "version": "ptoas 0.80"
+  },
+  "runs": {
+    "decode": {
+      "autosync_disjoint_gm": false,
+      "caller_writes": {
+        "initialized_before_pickup": 2,
+        "proved_disjoint": 2
+      },
+      "changed_kernel_cpp_vs_gate3_may_alias": [
+        "compiled/kernels/aic/attn_swpipe_aic.cpp",
+        "compiled/kernels/aiv/attn_swpipe_aiv.cpp"
+      ],
+      "complete_cached_read_inventory": true,
+      "configuration": {
+        "batch": 1,
+        "entry": "decode",
+        "layers": 40
+      },
+      "copy_bytes": {
+        "block_table": 128,
+        "seq_lens": 4
+      },
+      "downstream_audit": {
+        "all_generated_units": 33,
+        "identical_with_insertion_disabled": 33,
+        "modules_requesting_insertion": 32
+      },
+      "emitted_orchestration_sha256": "fa5c4d0b90b9c8ee08b68e0ccbcc6b8b57d3157dea8ece66aeb44592a7acb6a2",
+      "enable_scalar_gm_dma": true,
+      "entry_source_sha256": "1b79caad41e58d4605ffc7ebdd1ab60899d805aee3441760c0c7834689adacda",
+      "formerly_delegated": {
+        "attn_swpipe_aic": "conservative_prefix",
+        "attn_swpipe_aiv": "conservative_prefix"
+      },
+      "gm_alias_policy": "may-alias",
+      "host_compile_seconds_inclusive": 10.362090844660997,
+      "owned_after": 34,
+      "owned_before": 32,
+      "recovered_unit_ptoas_insert_sync": {
+        "attn_swpipe": false
+      },
+      "require_pypto": true,
+      "witnesses": {
+        "proved_disjoint": 250
+      }
+    },
+    "prefill": {
+      "autosync_disjoint_gm": false,
+      "caller_writes": {
+        "initialized_before_pickup": 6,
+        "proved_disjoint": 34
+      },
+      "changed_kernel_cpp_vs_gate3_may_alias": [
+        "compiled/kernels/aic/qk_pv_partial_plan_aic.cpp",
+        "compiled/kernels/aic/qk_pv_single_block_0_aic.cpp",
+        "compiled/kernels/aic/qk_pv_single_block_aic.cpp",
+        "compiled/kernels/aiv/qk_pv_partial_plan_aiv.cpp",
+        "compiled/kernels/aiv/qk_pv_single_block_0_aiv.cpp",
+        "compiled/kernels/aiv/qk_pv_single_block_aiv.cpp"
+      ],
+      "complete_cached_read_inventory": true,
+      "configuration": {
+        "batch": 1,
+        "entry": "prefill",
+        "layers": 40,
+        "sequence": 256
+      },
+      "copy_bytes": {
+        "block_table": 8,
+        "seq_lens": 4
+      },
+      "downstream_audit": {
+        "all_generated_units": 29,
+        "identical_with_insertion_disabled": 29,
+        "modules_requesting_insertion": 26
+      },
+      "emitted_orchestration_sha256": "7a45193bd7fdd93d6d7c0c4dae8db275bd63681cf2cc6db02d1a008fc61e4d6e",
+      "enable_scalar_gm_dma": true,
+      "entry_source_sha256": "ebe7d49d70f3c30e948b445d6c3496e29834cc569e34dd873de00867c7eaf469",
+      "formerly_delegated": {
+        "qk_pv_partial_plan_aic": "conservative_prefix",
+        "qk_pv_partial_plan_aiv": "conservative_prefix",
+        "qk_pv_single_block_0_aic": "direct_peer",
+        "qk_pv_single_block_0_aiv": "conservative_prefix",
+        "qk_pv_single_block_aic": "direct_peer",
+        "qk_pv_single_block_aiv": "conservative_prefix"
+      },
+      "gm_alias_policy": "may-alias",
+      "host_compile_seconds_inclusive": 25.530732076615095,
+      "owned_after": 32,
+      "owned_before": 26,
+      "recovered_unit_ptoas_insert_sync": {
+        "qk_pv_partial_plan": false,
+        "qk_pv_single_block": false,
+        "qk_pv_single_block_0": false
+      },
+      "require_pypto": true,
+      "witnesses": {
+        "already_ordered": 8,
+        "proved_disjoint": 2182
+      }
+    }
+  }
+}

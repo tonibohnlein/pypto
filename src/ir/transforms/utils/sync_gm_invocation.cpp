@@ -444,6 +444,7 @@ class RootInventory final : public IRVisitor {
         Update({formal.get(), {}}, {false, {{formal.get(), OriginKind::Formal}}});
       }
     }
+    entry_sequence_ = As<SeqStmts>(transform_utils::UnwrapAutoScope(body_)).get();
     VisitStmt(root->body_);
     Propagate(0);
     const size_t settled = pending_.size();
@@ -509,10 +510,30 @@ class RootInventory final : public IRVisitor {
     for (const auto& site : calls_.at(launch->name_)) {
       const auto* argument = site.arguments.at(formal).value;
       const auto origin = StorageOf(argument);
-      // The actual root formal is described by the runtime Tensor ABI,
-      // whose shapes[0] is uint32_t. Do not use this evidence for constructed
-      // views or for a value that merely shares the original backing storage.
-      CHECK_SPAN(origin.kind == OriginKind::Formal && origin.root == argument && matches(argument), site.span)
+      // The entry ABI supplies uint32 extents. A direct allocation also has
+      // that bound if its actual size operand is the very same immutable
+      // entry dimension (a type annotation alone is insufficient).
+      bool bounded = origin.kind == OriginKind::Formal;
+      if (!non_ssa_ && origin.kind == OriginKind::Fresh && origin.root == argument) {
+        const auto def = assignments_.find(argument);
+        const auto create = def == assignments_.end() ? nullptr : As<Call>(def->second->value_);
+        const auto shape = IsOp(create, "tensor.create") && create->args_.size() == 1
+                               ? As<MakeTuple>(create->args_.front())
+                               : nullptr;
+        const auto dim = shape && shape->elements_.size() == 1 ? As<Var>(shape->elements_[0]) : nullptr;
+        const auto actual_type = As<TensorType>(argument->GetType());
+        if (dim && entry_scalars_.count(dim.get()) && actual_type && actual_type->shape_.size() == 1 &&
+            actual_type->shape_[0] == dim) {
+          for (const auto& [param, pos] : formal_positions_) {
+            const auto ext = As<TensorType>(param->GetType());
+            if (ext && ext->shape_.size() == 1 && ext->shape_[0] == dim) {
+              bounded = true;
+              break;
+            }
+          }
+        }
+      }
+      CHECK_SPAN(bounded && origin.root == argument && matches(argument), site.span)
           << "Peer scalar GM address requires a direct bounded host Tensor extent";
     }
   }
@@ -557,6 +578,20 @@ class RootInventory final : public IRVisitor {
   const auto& Operations() const { return operations_; }
 
   const OriginAlternatives& Origins(const StorageSlot& slot) const { return StorageAlternativesOf(slot); }
+
+  // TensorMap performs a CHIP tensor.write synchronously. A private allocation
+  // cannot alias work from another invocation. When its write is in an earlier
+  // outermost statement, every visit to the later submission picks up after
+  // that write, even if the writer and reader are nested in different loops.
+  bool InitializesBeforePickup(const StmtPtr& write, const StmtPtr& read, const OriginAlternatives& target,
+                               const OriginAlternatives& source) const {
+    if (non_ssa_ || target.unknown || source.unknown || target.Singleton().kind != OriginKind::Fresh ||
+        !(target.Singleton() == source.Singleton()) || repeated_statements_.count(write.get()) ||
+        repeated_statements_.count(read.get()))
+      return false;
+    const auto a = entry_cuts_.find(write.get()), b = entry_cuts_.find(read.get());
+    return a != entry_cuts_.end() && b != entry_cuts_.end() && a->second < b->second;
+  }
 
   bool OptsOutOfTaskTracking(const Site& site, size_t formal) const {
     const auto& actual = site.arguments.at(formal);
@@ -669,6 +704,7 @@ class RootInventory final : public IRVisitor {
     const auto depth = live_order_.size();
     statement_ = statement;
     if (chip_ && !declaration_ && (As<AssignStmt>(statement) || As<EvalStmt>(statement))) {
+      if (entry_cut_) entry_cuts_.emplace(statement.get(), *entry_cut_);
       if (auto [it, first] = statement_arms_.try_emplace(statement.get(), active_arms_); !first) {
         it->second.clear();
         repeated_statements_.insert(statement.get());
@@ -729,7 +765,15 @@ class RootInventory final : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& sequence) override {
     const auto* parent = sequence_;
     sequence_ = sequence.get();
-    IRVisitor::VisitStmt_(sequence);
+    if (sequence.get() == entry_sequence_ && chip_ && !declaration_) {
+      for (size_t i = 0; i < sequence->stmts_.size(); ++i) {
+        entry_cut_ = i;
+        VisitStmt(sequence->stmts_[i]);
+      }
+      entry_cut_.reset();
+    } else {
+      IRVisitor::VisitStmt_(sequence);
+    }
     sequence_ = parent;
   }
 
@@ -908,6 +952,9 @@ class RootInventory final : public IRVisitor {
   size_t next_site_ = 0;
   const Expr* direct_ = nullptr;
   const SeqStmts* sequence_ = nullptr;
+  const SeqStmts* entry_sequence_ = nullptr;
+  std::optional<size_t> entry_cut_;
+  std::unordered_map<const Stmt*, size_t> entry_cuts_;
   StmtPtr statement_;
   std::set<std::string> formal_names_;
   std::unordered_map<const Var*, size_t> formal_positions_;
@@ -1891,6 +1938,11 @@ class InvocationGmEvidence::State::CallerProof {
       if (bounded && separation(inventory.Origins(operation.arguments.front())) == Result::Proved) {
         continue;
       }
+      if (scalar_write && bounded && operation.direct && site.qualified &&
+          inventory.InitializesBeforePickup(operation.statement, site.statement,
+                                            inventory.Origins(operation.arguments.front()), read)) {
+        continue;
+      }
       const auto* effect = operation.statement.get();
       const auto* launch = site.statement.get();
       if (operation.direct && effect != launch &&
@@ -2107,8 +2159,10 @@ void InvocationGmEvidence::State::CallerProof::AuditEntry(const FunctionPtr& cal
           const bool separate =
               ValidOrigins(lhs, query) && ValidOrigins(target, query) &&
               comparison.SeparateOrigins(caller, inventory, lhs, target, query, 0) == Result::Proved;
+          const bool initialization =
+              op.direct && inventory.InitializesBeforePickup(op.statement, read.statement, target, lhs);
           const bool exclusive =
-              !separate && op.direct && op.statement != read.statement &&
+              !separate && !initialization && op.direct && op.statement != read.statement &&
               inventory.OrderedOccurrences({op.statement.get(), read.statement.get()}, true).empty() &&
               inventory.OrderedOccurrences({read.statement.get(), op.statement.get()}, true).empty();
           rows.push_back({{"kind", "caller_write"},
@@ -2116,9 +2170,10 @@ void InvocationGmEvidence::State::CallerProof::AuditEntry(const FunctionPtr& cal
                           {"input", std::to_string(input)},
                           {"operation", PythonPrint(op.statement)},
                           {"context", site_context},
-                          {"status", separate    ? "proved_disjoint"
-                                     : exclusive ? "mutually_exclusive"
-                                                 : "unresolved_semantics"}});
+                          {"status", separate         ? "proved_disjoint"
+                                     : initialization ? "initialized_before_pickup"
+                                     : exclusive      ? "mutually_exclusive"
+                                                      : "unresolved_semantics"}});
         }
         for (const auto& [callee, peers] : inventory.AllSites()) {
           for (const auto& peer : peers) {

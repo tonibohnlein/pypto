@@ -1803,7 +1803,9 @@ def test_parallel_task_array_carry_requires_each_reader(mode):
             "                carry[i] = waited"
         )
     deps = "result_slots[0]" if mode == "missing" else "result_slots"
-    attrs_arg = ', attrs={"compiler_manual_dep_edges": [result_slots]}' if mode == "compiler-collection" else ""
+    attrs_arg = (
+        ', attrs={"compiler_manual_dep_edges": [result_slots]}' if mode == "compiler-collection" else ""
+    )
     attrs = _occurrence_result(
         f"""
         with pl.manual_scope():
@@ -1839,3 +1841,19 @@ def test_parallel_carry_with_sequential_row_fills(last_column):
         check_codegen=(last_column == 16),
     )
     assert attrs[PYPTO_AUTOSYNC_ATTR] is (last_column == 16), attrs
+
+
+@pytest.mark.parametrize("write_first", [True, False])
+def test_synchronous_private_initializer_must_precede_all_reader_pickups(write_first):
+    initialize = """
+        for index in pl.range(16):
+            pl.tensor.write(private, [index, 0], 1.0)
+    """
+    read = """
+        for visit in pl.range(2):
+            with pl.manual_scope():
+                result, reader_id = pl.submit(self.reader, a, b, private, out)
+    """
+    first, second = (initialize, read) if write_first else (read, initialize)
+    attrs = _occurrence_result("        private = pl.create_tensor([16, 16], pl.FP32)\n" + first + second)
+    assert attrs[PYPTO_AUTOSYNC_ATTR] is write_first, attrs
