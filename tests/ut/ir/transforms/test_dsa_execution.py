@@ -248,6 +248,55 @@ return pl.store(following,[0,0],out)""",
     assert edge["cost"] == 1
 
 
+@pytest.mark.parametrize("rows", [16, 17, 33])
+def test_pitched_store_respects_work_limits_without_pricing_a_prefix(rows: int):
+    proof, offsets, peaks = _analyze(
+        f"dst: pl.Tensor[[{rows},8],pl.FP32], out: pl.Out[pl.Tensor[[1,8],pl.FP32]]",
+        f"""prior = pl.tile.full([{rows},16],dtype=pl.FP32,value=0.0)
+view = pl.tile.set_validshape(prior,{rows},8)
+a = pl.store(view,[0,0],dst)
+following = pl.tile.full([1,8],dtype=pl.FP32,value=1.0)
+return pl.store(following,[0,0],out)""",
+        ("prior", "following"),
+    )
+    assert peaks == {"Vec": 64 * rows}
+    if rows == 16:
+        (edge,) = proof["production_edges"]
+        assert "windows" in edge and edge["windows"] == [(64 * i, 64 * i + 32, 0, 32) for i in range(rows)]
+        assert offsets == (0, 32)
+    else:
+        # Either the 16 endpoint pairs or the 32 root accesses overflow.
+        assert not proof["activations"] and not proof["production_edges"]
+        assert offsets == (0, 0)
+
+
+def test_fragmented_terminal_store_keeps_both_sides_of_later_read():
+    proof, offsets, peaks = _analyze(
+        "dst: pl.Tensor[[4,16],pl.FP32], out: pl.Out[pl.Tensor[[1,8],pl.FP32]]",
+        """prior = pl.tile.full([4,16],dtype=pl.FP32,value=0.0)
+a = pl.store(prior,[0,0],dst)
+view = pl.tile.slice(prior,[1,16],[1,0])
+b = pl.store(view,[0,0],a)
+following = pl.tile.full([1,8],dtype=pl.FP32,value=1.0)
+return pl.store(following,[0,0],out)""",
+        ("prior", "following"),
+    )
+    # The second MTE3 store replaces row 1 on the terminal frontier. The
+    # original store still contributes row 0 and rows 2-3, under one site.
+    first, second = [i for i, a in enumerate(proof["accesses"]) if a["op"] == "tile.store"][:2]
+    expected = {(first, 0, 64), (first, 128, 128), (second, 64, 64)}
+    events = proof["activations"]
+    assert {(e["old_access"], w[0], w[1] - w[0]) for e in events if (w := e["window"])} == expected
+    assert {
+        (w["old_access"], w["old_byte_offset"], w["old_byte_size"])
+        for w in proof["directional_proofs"][0]["witnesses"]
+        if w["reason"] == "candidate"
+    } == expected
+    (edge,) = proof["production_edges"]
+    assert edge["cost"] == 1
+    assert offsets == (0, 256) and peaks == {"Vec": 288}
+
+
 def _outstanding_at_write(trace: list[str]) -> bool:
     """Execute one concrete trace of the fixture's store and vector engines.
 

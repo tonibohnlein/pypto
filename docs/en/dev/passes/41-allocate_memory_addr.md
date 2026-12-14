@@ -210,7 +210,7 @@ byte window. The FIX completion check and production placement policy are indepe
 A first MAD that consumes the live accumulator is reported as `accumulates_live_value`.
 A live-in value, a completed FIX read, or an unresolved GM dependency suppresses the diagnostic window.
 
-An operand's optional `physical_footprint` gives testing-only byte bounds for
+An operand's optional `physical_footprint` reports byte bounds for
 ordinary A2/A3 Tile-path Vec-to-ND stores, dense literal fills and boxed accumulator MADs. Each reported
 set has an allocation-relative `offset`, a row count `rows`, and a `pitch` and
 `width` in bytes. Row `i` covers `[offset + i * pitch, offset + i * pitch + width)`.
@@ -237,8 +237,10 @@ explicit valid extents agree with the inferred result. InitMemRef may annotate
 a nested slice using the intermediate logical width, while the native subview
 retains the physical pitch. Symbolic or conflicting validity updates, ambiguous storage,
 unsupported layouts, targets and descriptor limits produce a `reason` when
-a bound is unavailable. The diagnostic stores compact rows without expanding
-them and keeps the byte spans used by the placement rules separate.
+a bound is unavailable. The diagnostic represents the rows compactly. For
+a store whose origin, pitch and valid width are multiples of 32 bytes, each
+burst reads whole UB blocks and skips the gap before the next row. The
+read bounds coincide. Placement can use those exact rows.
 
 For a four-row FP32 or INT32 tile whose physical and valid widths are eight
 and six elements, the read lower bound is `[0,24)`, `[32,56)`, `[64,88)` and
@@ -325,8 +327,25 @@ allocation bases. At equal bases an old slice at `[64,96)` and a new write at
 `[0,32)` incur zero cost. Moving the new base by 64 bytes makes the physical
 windows overlap. Alternatives for an allocation pair charge a single unit
 if any overlap. Duplicate views cannot multiply that cost. An existing
-whole-buffer preference already covers that pair. Pitched rows, runtime
-offsets and unsupported ownership remain unresolved.
+whole-buffer preference already covers that pair.
+
+For an ordinary A2/A3 Tile store with exact row bounds, adjacent rows
+coalesce into a single span. Separated rows retain the same store identity
+and contribute one window each. An ordered later access can split a
+terminal span into multiple surviving windows. For example, four 32-byte
+reads at pitch 64 leave room for a 32-byte fill at offset 32 within a
+256-byte allocation. The directional analysis allows up to 32 fragments
+and other accesses combined per root, 16 store-fragment and writer pairs
+per allocation pair, and 32 distinct activation windows. Exceeding a limit
+discards the affected directional proof in full. Unresolved padding,
+dynamic local geometry and unknown ownership cannot establish exact rows.
+
+The cost models overlap of accessed bytes. Synchronization insertion can
+still depend on the enclosing tile. In the four-row example above, moving
+the fill from offset 0 to 32 under PTOAS 0.80 with A2 synchronization
+insertion replaced an MTE3-to-V set/wait pair with a vector barrier for
+`tile.slice`. The same move with `tile.set_validshape` retained the pair.
+A zero overlap cost therefore gives no latency guarantee.
 
 Ordering comes from a chain-cover reachability index rather than per-statement
 transitive predecessor sets. Each abstract resource is one completion-ordered

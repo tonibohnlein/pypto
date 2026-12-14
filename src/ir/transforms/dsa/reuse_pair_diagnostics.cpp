@@ -538,7 +538,17 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
     result.reason = "external_or_declared_root";
     return result;
   }
-  constexpr size_t kWitnessLimit = 256;
+  const auto append = [&](ReuseHandoffWitness witness) {
+    constexpr size_t kWitnessLimit = 256;
+    if (result.witnesses.size() < kWitnessLimit) {
+      result.witnesses.push_back(std::move(witness));
+      return true;
+    }
+    result.witnesses_truncated = true;
+    if (witness.reason != "candidate") return true;
+    result.witnesses.back() = std::move(witness);
+    return false;
+  };
   for (const auto& old : old_accesses) {
     if (!old.bytes || old.initial_only) continue;
     for (const auto& next : new_accesses) {
@@ -594,16 +604,10 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
             HasUnresolvedFence(old, next, scenario, carried, analysis)) {
           witness.directional_policy = "unresolved_fence";
         }
-        if (terminal.size() != 1 || initial.size() != 1) {
+        if (initial.size() != 1) {
           witness.reason = "multiple_exact_segments";
           continue;
         }
-        witness.old_byte_offset = terminal.front().begin;
-        witness.old_byte_size = terminal.front().end - terminal.front().begin;
-        witness.new_byte_offset = initial.front().begin;
-        witness.new_byte_size = initial.front().end - initial.front().begin;
-        witness.local_intersection =
-            terminal.front().Overlaps(initial.front()) ? "proved_at_equal_bases" : "disjoint_at_equal_bases";
         witness.reason = "candidate";
         result.reason = "candidate";
         const auto old_call = GetStatementCall(old.endpoint.statement).first;
@@ -618,32 +622,37 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
         const auto& result_footprint = next.endpoint.record < records.size()
                                            ? records[next.endpoint.record].physical_footprint
                                            : std::optional<ReusePhysicalFootprint>{};
-        if (!carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 &&
-            old.endpoint.access_kind == AccessKind::Read && old.endpoint.operand_index == 0 &&
-            IsOp(writer, "tile.gather_mask") && next.pipe == PipeType::V &&
-            next.endpoint.access_kind == AccessKind::Write &&
-            next.endpoint.operand_position == OperandPosition::Result && result_footprint &&
-            result_footprint->reason == "proved_alternating_gather_result" && source_interval &&
-            *source_interval != old_interval && *source_interval != new_interval &&
-            old.endpoint.branch_path == next.endpoint.branch_path &&
-            old.endpoint.loop_stack == next.endpoint.loop_stack && !analysis.HasEarlyExit() &&
-            !analysis.HasUnmodelledSync() &&
-            analysis.OperandsPredateStore(writer, old.endpoint, next.endpoint) &&
-            !HasUnresolvedFence(old, next, scenario, false, analysis)) {
-          witness.shadow_windows.push_back(
-              {{terminal.front().begin, terminal.front().end}, {initial.front().begin, initial.front().end}});
+        const bool shadow = !carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 &&
+                            old.endpoint.access_kind == AccessKind::Read && old.endpoint.operand_index == 0 &&
+                            IsOp(writer, "tile.gather_mask") && next.pipe == PipeType::V &&
+                            next.endpoint.access_kind == AccessKind::Write &&
+                            next.endpoint.operand_position == OperandPosition::Result && result_footprint &&
+                            result_footprint->reason == "proved_alternating_gather_result" &&
+                            source_interval && *source_interval != old_interval &&
+                            *source_interval != new_interval &&
+                            old.endpoint.branch_path == next.endpoint.branch_path &&
+                            old.endpoint.loop_stack == next.endpoint.loop_stack && !analysis.HasEarlyExit() &&
+                            !analysis.HasUnmodelledSync() &&
+                            analysis.OperandsPredateStore(writer, old.endpoint, next.endpoint) &&
+                            !HasUnresolvedFence(old, next, scenario, false, analysis);
+        const ByteSpan incoming = initial.front();
+        witness.new_byte_offset = incoming.begin;
+        witness.new_byte_size = incoming.end - incoming.begin;
+        // A later completed access can split a single store. Report each
+        // surviving span under the original site, just like production.
+        for (const auto span : terminal) {
+          witness.old_byte_offset = span.begin;
+          witness.old_byte_size = span.end - span.begin;
+          witness.local_intersection =
+              span.Overlaps(incoming) ? "proved_at_equal_bases" : "disjoint_at_equal_bases";
+          if (shadow) {
+            witness.shadow_windows = {{{span.begin, span.end}, {incoming.begin, incoming.end}}};
+          }
+          if (!append(witness)) return result;
         }
         break;
       }
-      if (result.witnesses.size() == kWitnessLimit) {
-        result.witnesses_truncated = true;
-        if (witness.reason == "candidate") {
-          result.witnesses.back() = std::move(witness);
-          return result;
-        }
-      } else {
-        result.witnesses.push_back(std::move(witness));
-      }
+      if (witness.reason != "candidate" && !append(std::move(witness))) return result;
     }
   }
   return result;

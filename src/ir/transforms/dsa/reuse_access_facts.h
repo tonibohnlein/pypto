@@ -85,7 +85,7 @@ struct Occurrence {
   std::optional<VectorOperandFact> vector_role;
   std::optional<ByteSpan> whole_bytes;
   std::optional<ByteSpan> directional_bytes;
-  bool contiguous_dma = false;
+  bool ordinary_dma = false;
   bool exact = false;
   bool metadata = false;
   bool supported = false;

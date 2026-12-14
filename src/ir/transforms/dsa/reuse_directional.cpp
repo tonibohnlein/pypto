@@ -427,20 +427,22 @@ std::optional<PairHandoff> DirectionalPenalty(const AccessAnalysis& analysis, co
           continue;
         }
         const auto terminal = QualifiedBytes(*store, accesses, scenario.before, analysis, false, &reason);
-        if (terminal.size() != 1) continue;
-        const auto& old_span = terminal.front();
-        HandoffEvent event{store->endpoint.GetSite(), write->endpoint.GetSite(), IterationRelation::Forward,
-                           std::nullopt, std::nullopt};
-        if (old_span.Contains({0, old_bytes})) {
-          return PairHandoff{ReusePenaltyOrigin::DirectionalWhole, old_interval, {event}};
-        }
-        const std::array<uint64_t, 4> key{old_span.begin, old_span.end, new_span.begin, new_span.end};
-        if (!exceeded && seen.insert(key).second) {
-          event.window =
-              dsa::PairedReuseWindow{{old_span.begin, old_span.end}, {new_span.begin, new_span.end}};
-          handoff.alternatives.push_back(event);
-          domains.insert(key);
-          exceeded = domains.size() > kDirectionalAccessLimit;
+        // Later ordered accesses may split one store into disjoint
+        // terminal windows. Each is an alternative for this same handoff.
+        for (const auto& old_span : terminal) {
+          HandoffEvent event{store->endpoint.GetSite(), write->endpoint.GetSite(), IterationRelation::Forward,
+                             std::nullopt, std::nullopt};
+          if (old_span.Contains({0, old_bytes})) {
+            return PairHandoff{ReusePenaltyOrigin::DirectionalWhole, old_interval, {event}};
+          }
+          const std::array<uint64_t, 4> key{old_span.begin, old_span.end, new_span.begin, new_span.end};
+          if (!exceeded && seen.insert(key).second) {
+            event.window =
+                dsa::PairedReuseWindow{{old_span.begin, old_span.end}, {new_span.begin, new_span.end}};
+            handoff.alternatives.push_back(event);
+            domains.insert(key);
+            exceeded = domains.size() > kDirectionalAccessLimit;
+          }
         }
       }
     }

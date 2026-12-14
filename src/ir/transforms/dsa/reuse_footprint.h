@@ -55,10 +55,7 @@ bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const B
 
 class TransferViewAnalysis : public BufferViewAnalysis {
  public:
-  explicit TransferViewAnalysis(const StmtPtr& body, bool collect_footprints)
-      : collect_footprints_(collect_footprints) {
-    VisitStmt(body);
-  }
+  explicit TransferViewAnalysis(const StmtPtr& body) { VisitStmt(body); }
 
   ExprPtr DefinitionOf(const VarPtr& value) const {
     const auto it = definitions_.find(value.get());
@@ -73,12 +70,12 @@ class TransferViewAnalysis : public BufferViewAnalysis {
  protected:
   void VisitStmt_(const AssignStmtPtr& assign) override {
     definitions_.emplace(assign->var_.get(), assign->value_);
-    if (collect_footprints_) RecordValidShapeUpdate(assign->value_);
+    RecordValidShapeUpdate(assign->value_);
     BufferViewAnalysis::VisitStmt_(assign);
   }
 
   void VisitStmt_(const EvalStmtPtr& eval) override {
-    if (collect_footprints_) RecordValidShapeUpdate(eval->expr_);
+    RecordValidShapeUpdate(eval->expr_);
     IRVisitor::VisitStmt_(eval);
   }
 
@@ -94,7 +91,6 @@ class TransferViewAnalysis : public BufferViewAnalysis {
     if (!inserted && it->second != valid) it->second = std::nullopt;
   }
 
-  bool collect_footprints_;
   std::unordered_map<const Var*, ExprPtr> definitions_;
   // A Tile relabel mutates the native descriptor shared by its SSA aliases.
   // Conflicting or symbolic updates make its static validity unprovable here.
@@ -137,7 +133,7 @@ struct VectorOperandProof {
 class FootprintAnalysis {
  public:
   FootprintAnalysis(const AllocationPlan& plan, const backend::Backend& backend, StmtPtr body,
-                    bool buffer_ir_selected, bool collect_footprints);
+                    bool buffer_ir_selected);
   const auto& IntervalsByBase() const { return interval_by_base_; }
   std::optional<size_t> FindInterval(const VarPtr& var) const;
   AccessRange GetAccessRange(const VarPtr& var, size_t interval) const;
@@ -201,7 +197,6 @@ class FootprintAnalysis {
   const backend::Backend* backend_;
   StmtPtr body_;
   bool buffer_ir_selected_;
-  bool collect_footprints_;
 
   std::unordered_map<const Var*, size_t> interval_by_base_;
 

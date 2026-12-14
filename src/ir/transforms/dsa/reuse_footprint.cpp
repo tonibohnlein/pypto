@@ -269,12 +269,8 @@ bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const B
 }
 
 FootprintAnalysis::FootprintAnalysis(const AllocationPlan& plan, const backend::Backend& backend,
-                                     StmtPtr body, bool buffer_ir_selected, bool collect_footprints)
-    : plan_(plan),
-      backend_(&backend),
-      body_(std::move(body)),
-      buffer_ir_selected_(buffer_ir_selected),
-      collect_footprints_(collect_footprints) {
+                                     StmtPtr body, bool buffer_ir_selected)
+    : plan_(plan), backend_(&backend), body_(std::move(body)), buffer_ir_selected_(buffer_ir_selected) {
   for (size_t index = 0; index < plan.intervals.size(); ++index) {
     const auto tile = As<TileType>(plan.intervals[index].variable->GetType());
     if (!tile || !tile->memref_) continue;
@@ -327,7 +323,7 @@ bool FootprintAnalysis::IsProvablyWholeStore(const CallPtr& call) {
 }
 
 const TransferViewAnalysis& FootprintAnalysis::Views() const {
-  if (!views_) views_.emplace(body_, collect_footprints_);
+  if (!views_) views_.emplace(body_);
   return *views_;
 }
 
@@ -521,11 +517,17 @@ const char* FootprintAnalysis::DescribeStoreFootprint(const Operand& operand, co
   if (pitch % kVecBlockBytes != 0 || offset % kVecBlockBytes != 0) return "unaligned_store_geometry";
   if (rounded_width > pitch - col * element_bytes) return "unproved_storage_bounds";
   result.must = result.logical_valid_rows;
+  // A complete number of UB blocks leaves no partial block at either
+  // end. The programmed gap skips whole blocks between consecutive bursts.
+  if (width == rounded_width) {
+    result.may = result.must;
+    return offset == static_cast<uint64_t>(*root_origin) && rows == static_cast<uint64_t>((*root_shape)[0]) &&
+                   width == pitch
+               ? "proved_dense_store"
+               : "proved_block_aligned_store";
+  }
   result.may = ReuseByteRows{static_cast<uint64_t>(*root_origin), 1, 0, (*root_shape)[0] * pitch};
-  return offset == static_cast<uint64_t>(*root_origin) && rows == static_cast<uint64_t>((*root_shape)[0]) &&
-                 width == pitch
-             ? "proved_dense_store"
-             : "conservative_storage_envelope";
+  return "conservative_storage_envelope";
 }
 
 std::optional<StaticRectangle> FootprintAnalysis::StaticOperandDescriptor(const VarPtr& value,

@@ -65,6 +65,20 @@ std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
   return transform_utils::ComputeUnsignedTripCount(*start, *stop, *step);
 }
 
+// Equal nonempty bounds prove the read set. Coalesce adjacent rows only,
+// so a gap can never count as a read or retire an earlier access.
+std::optional<ReuseByteRows> ExactRows(const std::optional<ReusePhysicalFootprint>& footprint) {
+  if (!footprint || !footprint->must || !footprint->may) return std::nullopt;
+  const auto& rows = *footprint->must;
+  const auto& upper = *footprint->may;
+  if (!rows.rows || !rows.width || rows.offset != upper.offset || rows.rows != upper.rows ||
+      rows.pitch != upper.pitch || rows.width != upper.width) {
+    return std::nullopt;
+  }
+  if (rows.width == rows.pitch) return ReuseByteRows{rows.offset, 1, 0, rows.rows * rows.width};
+  return rows;
+}
+
 class TupleResultCollector : public IRVisitor {
  public:
   const TupleResultElements& Elements() const { return elements_; }
@@ -282,7 +296,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
   void RecordDirectional(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
-                         std::optional<PipeType> pipe, const Occurrence& fact, bool metadata) {
+                         std::optional<PipeType> pipe, const Occurrence& fact, bool metadata,
+                         const std::optional<ReuseByteRows>& store_rows) {
     const auto& interval = plan_.intervals[operand.interval];
     if (facts_.exceeds_directional_control_depth_ || metadata || interval.memory_space != MemorySpace::Vec) {
       return;
@@ -298,7 +313,15 @@ class AccessAnalysis::Builder final : public IRVisitor {
     if (reference->slot_count_ == 1 && !reference->slot_index_) {
       if (fact.whole_bytes) {
         bytes = fact.whole_bytes;
-      } else if (fact.contiguous_dma) {
+      } else if (store_rows) {
+        // Fragments share an occurrence identity and count against the
+        // existing analysis limit. An overflow invalidates the entire root.
+        for (uint64_t i = 0; i < store_rows->rows && accesses.size() <= kDirectionalAccessLimit; ++i) {
+          const uint64_t start = store_rows->offset + i * store_rows->pitch;
+          accesses.push_back({endpoint, pipe, ByteSpan{start, start + store_rows->width}});
+        }
+        return;
+      } else if (fact.ordinary_dma) {
         bytes = fact.directional_bytes;
       } else if (const auto lane = facts_.footprints_.ScalarLane(call, operand)) {
         if (IsOp(call, "tile.write") && endpoint.access_kind == AccessKind::Read) {
@@ -468,7 +491,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       const auto reference = GetDefinedMemRef(tile);
       if (reference->slot_count_ == 1 && !reference->slot_index_ && !buffer_ir_selected_ &&
           IsExactOrdinaryDma(call, tile, fact.site.phase, pipe)) {
-        fact.contiguous_dma = true;
+        fact.ordinary_dma = true;
         fact.directional_bytes = facts_.footprints_.ContiguousSlice(operand.value, operand.interval);
       }
     }
@@ -495,14 +518,20 @@ class AccessAnalysis::Builder final : public IRVisitor {
     const bool full_vector_role = vector_fact && vector_fact->whole();
     const auto allocation_bytes = plan_.intervals[fact.interval].size;
     const auto& store_access = fact.store;
+    const auto tile = As<TileType>(operand.value->GetType());
+    endpoint.memory_space = plan_.intervals[fact.interval].memory_space;
+    std::optional<ReusePhysicalFootprint> footprint;
+    const bool needs_rows = fact.ordinary_dma && !fact.directional_bytes && !write;
+    if (!metadata && !descriptor && (record_access || needs_rows)) {
+      footprint = facts_.footprints_.DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
+    }
+    const auto store_rows = needs_rows ? ExactRows(footprint) : std::nullopt;
     if (!record_access) {
-      RecordDirectional(operand, std::move(endpoint), call, pipe, fact, metadata || descriptor);
+      RecordDirectional(operand, std::move(endpoint), call, pipe, fact, metadata || descriptor, store_rows);
       return kNoAccessRecord;
     }
 
-    const auto tile = As<TileType>(operand.value->GetType());
     const auto range = facts_.footprints_.GetAccessRange(operand.value, operand.interval);
-    endpoint.memory_space = plan_.intervals[operand.interval].memory_space;
     endpoint.byte_offset = range.offset;
     endpoint.byte_size = range.size;
     endpoint.range_known = range.known;
@@ -553,9 +582,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
     if (accumulator_mode) {
       record.accumulator_mode = AccumulatorModeName(*accumulator_mode);
     }
+    RecordDirectional(operand, endpoint, call, pipe, fact, metadata || descriptor, store_rows);
     if (!metadata && !descriptor) {
-      record.physical_footprint =
-          facts_.footprints_.DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
+      record.physical_footprint = std::move(footprint);
       if (const auto special =
               facts_.footprints_.DescribeSpecialOperandFootprint(call, operand, result, pipe)) {
         record.physical_footprint = special;
@@ -615,7 +644,6 @@ class AccessAnalysis::Builder final : public IRVisitor {
       record.branches.emplace_back(branch.id, branch.alternative);
     }
     record.loops = endpoint.loop_stack;
-    RecordDirectional(operand, endpoint, call, pipe, fact, metadata || descriptor);
     recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode,
                                      accumulator_mode.value_or(AccumulatorMode::Unknown), metadata,
                                      supported});
@@ -904,8 +932,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
 AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan& plan,
                                const backend::Backend& backend, AccessRecorder* recorder,
                                ReuseRecognitionWork* work)
-    : footprints_(plan, backend, function->body_, function->GetAttr<bool>(kAttrBufferIrSelected, false),
-                  recorder != nullptr),
+    : footprints_(plan, backend, function->body_, function->GetAttr<bool>(kAttrBufferIrSelected, false)),
       backend_(backend),
       use_directional_policy_(
           !function->GetAttr<bool>(kAttrBufferIrSelected, false) &&

@@ -1596,7 +1596,7 @@ def main(
 def test_dsa_rp_places_with_root_relative_store_window(ascend_backend, row):
     # The same old allocation can leave either a prefix or suffix available.
     # Four rows of eight lanes retain the pitch of the 16-lane root, yielding
-    # four disjoint segments outside the current single-window proof.
+    # four disjoint segments and a free 32-byte gap after each one.
     first_shape = "[4, 8]" if row is None else "[1, 16]"
     view = (
         "pl.tile.set_validshape(prior, 4, 8)" if row is None else f"pl.tile.slice(prior, [1, 16], [{row}, 0])"
@@ -1618,24 +1618,27 @@ def main(
     proof, ids = _explain_function_pair(
         next(iter(before.functions.values())), "prior__ssa_v0", "following__ssa_v0"
     )
-    if row is None:
-        assert proof["edge_origin"] == "none"
-        assert proof["production_edges"] == []
-        return
+    expected = (
+        [(offset, offset + 32, 0, 32) for offset in range(0, 256, 64)]
+        if row is None
+        else [(64 * row, 64 * (row + 1), 0, 32)]
+    )
     assert proof["edge_origin"] == "directional_windows"
     (edge,) = proof["production_edges"]
     assert (edge["first_interval"], edge["second_interval"], edge["cost"]) == (*ids, 1)
-    assert "windows" in edge and edge["windows"] == [(64 * row, 64 * (row + 1), 0, 32)]
-    (event,) = proof["activations"]
-    assert event["iteration"] == "forward" and event["window"] == edge["windows"][0]
-    assert proof["accesses"][event["old_access"]]["op"] == "tile.store"
-    assert proof["accesses"][event["new_access"]]["op"] == "tile.full"
+    assert "windows" in edge and edge["windows"] == expected
+    events = proof["activations"]
+    assert [event["window"] for event in events] == expected
+    assert len({(event["old_access"], event["new_access"]) for event in events}) == 1
+    assert all(event["iteration"] == "forward" for event in events)
+    assert proof["accesses"][events[0]["old_access"]]["op"] == "tile.store"
+    assert proof["accesses"][events[0]["new_access"]]["op"] == "tile.full"
     placed = _tile_ranges(_run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True))
     old = placed["prior__ssa_v0"]
     following = placed["following__ssa_v0"]
     assert _overlap(old, following)
-    assert not _overlap((old[0] + 64 * row, 64), following)
-    assert (old, following) == ((0, 256), (64 if row == 0 else 0, 32))
+    assert all(not _overlap((old[0] + start, end - start), following) for start, end, _, _ in expected)
+    assert (old, following) == ((0, 256), ({None: 32, 0: 64, 2: 0}[row], 32))
 
 
 def _reported_bytes(rows: "DsaByteRows") -> set[int]:
@@ -1834,6 +1837,7 @@ def test_dsa_rp_store_footprint_distinguishes_logical_bytes_and_padding(ascend_b
 
     if valid_columns == 6:
         assert footprint["reason"] == "conservative_storage_envelope"
+        assert trace["production_edges"] == []
         assert logical == {"offset": 0, "rows": 4, "pitch": 32, "width": 24}
         padding = _fp32_bytes(8, range(4), range(6, 8))
         assert _reported_bytes(must).isdisjoint(padding)
@@ -1848,6 +1852,22 @@ def test_dsa_rp_store_footprint_distinguishes_logical_bytes_and_padding(ascend_b
         assert store["footprint"] == "unknown"
     else:
         assert footprint["reason"] == "proved_dense_store"
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "view = pl.tile.set_validshape(prior, 4, columns)",
+        "narrow = pl.tile.set_validshape(prior, 4, 6)\n    view = pl.tile.set_validshape(prior, 4, 8)",
+        "view = pl.tile.slice(prior, [4, 8], [0, 1])",
+    ],
+)
+def test_dsa_rp_pitched_store_requires_exact_bounds(ascend_backend, view):
+    program = _pitched_store_program(view, physical_shape="[4, 16]")
+    trace, (old, _) = _explain_pair(program, "prior", "following")
+    footprint = _store_access(trace, old)["physical_footprint"]
+    assert footprint is not None and footprint["must"] is None and footprint["may"] is None
+    assert not trace["production_edges"]
 
 
 def test_dsa_rp_nested_store_footprint_uses_native_pitch_once(ascend_backend):
@@ -1866,7 +1886,9 @@ def test_dsa_rp_nested_store_footprint_uses_native_pitch_once(ascend_backend):
     assert footprint["must"] == {"offset": 448, "rows": 2, "pitch": 128, "width": 32}
     assert footprint["may"] is not None
     assert _reported_bytes(footprint["must"]) == _fp32_bytes(32, range(3, 5), range(16, 24))
-    assert _reported_bytes(footprint["may"]) == _fp32_bytes(32, range(8), range(32))
+    assert footprint["may"] == footprint["must"]
+    (edge,) = trace["production_edges"]
+    assert "windows" in edge and edge["windows"] == [(448, 480, 0, 128), (576, 608, 0, 128)]
 
 
 @pytest.mark.parametrize(
@@ -1987,14 +2009,40 @@ def test_dsa_rp_store_footprint_rejects_boxed_layout(ascend_backend, empty):
     assert footprint["must"] is None and footprint["may"] is None
 
 
-@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_dsa_rp_store_footprint_uses_a2a3_tile_contract(ascend_backend):
-    program = _pitched_store_program("view = prior")
-    trace, (old, _) = _explain_pair(program, "prior", "following")
-    assert not trace["buffer_ir_selected"]
+@pytest.mark.parametrize(
+    ("ascend_backend", "enable_buffer_ir", "reason"),
+    [
+        (BackendType.Ascend910, False, "proved_block_aligned_store"),
+        (BackendType.Ascend910, True, "buffer_ir_selected"),
+        (BackendType.Ascend950, False, "unsupported_target"),
+    ],
+    indirect=["ascend_backend"],
+)
+def test_dsa_rp_store_footprint_uses_a2a3_tile_contract(ascend_backend, enable_buffer_ir, reason):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self, src: pl.Tensor[[4, 16], pl.FP32], dst: pl.InOut[pl.Tensor[[4, 8], pl.FP32]]
+        ) -> pl.Tensor[[4, 8], pl.FP32]:
+            prior = pl.load(src, [0, 0], [4, 16], target_memory=pl.Mem.Vec)
+            view = pl.tile.slice(prior, [4, 8], [0, 0])
+            a = pl.store(view, [0, 0], dst)
+            following = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
+            return pl.store(following, [0, 0], a)
+
+    before = _run_default_dsa_rp_to_allocation(Before, enable_buffer_ir=enable_buffer_ir, allocate=False)
+    function = before.get_function("main")
+    assert function is not None
+    trace, (old, _) = _explain_function_pair(function, "prior__ssa_v0", "following__ssa_v0")
+    assert trace["buffer_ir_selected"] == enable_buffer_ir
     footprint = _store_access(trace, old)["physical_footprint"]
-    assert footprint is not None and footprint["reason"] == "unsupported_target"
-    assert footprint["must"] is None and footprint["may"] is None
+    assert footprint is not None and footprint["reason"] == reason
+    if reason == "proved_block_aligned_store":
+        assert trace["edge_origin"] == "directional_windows"
+    else:
+        assert not trace["production_edges"]
+        assert footprint["must"] is None and footprint["may"] is None
 
 
 def _assert_operand_role_handoff(handoff, ids, old_op, new_op, expected):
