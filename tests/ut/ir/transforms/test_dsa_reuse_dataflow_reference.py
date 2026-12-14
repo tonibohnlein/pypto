@@ -466,12 +466,11 @@ def main(
         lowered, reference_enumeration=True
     )
     if mode in {"guarded", "arms"}:
-        # This frozen projection retains the unconditional store when no
-        # individual guarded endpoint covers it, even across complementary arms.
+        # Only the one-arm case has a bypass on which the earlier store is terminal.
         witnesses = report["explicit_store_directions"][0]["witnesses"]
         old = [report["accesses"][w["old_access"]] for w in witnesses]
         stores = [access for access in old if access["op"] == "tile.store"]
-        assert any(not access["branches"] for access in stores)
+        assert any(not access["branches"] for access in stores) == (mode == "guarded")
         assert any(access["branches"] for access in stores)
         if mode == "arms":
             assert {tuple(access["branches"]) for access in stores if access["branches"]} == {

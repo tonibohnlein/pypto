@@ -64,9 +64,11 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "pypto/ir/transforms/utils/stmt_dependency_analysis.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "reuse_access_facts.h"
+#include "reuse_control_flow.h"
 #include "reuse_guarded_transfer.h"
 #include "reuse_index_dependency.h"
 #include "reuse_issue_dependency.h"
@@ -77,7 +79,9 @@ namespace dsa_adapter {
 namespace {
 
 using reuse_access::AccessKind;
+using reuse_access::BranchChoice;
 using reuse_access::ByteSpan;
+using reuse_access::CoveredBranchPaths;
 using reuse_access::ExplicitStoreAccess;
 using reuse_access::ExplicitStoreStatus;
 using reuse_access::Occurrence;
@@ -168,20 +172,6 @@ struct AccessRoute {
   AccessResource resource = AccessResource::ScalarAccess;
 };
 
-struct BranchChoice {
-  size_t id = 0;
-  bool alternative = false;
-  size_t loop_depth = 0;
-
-  bool operator<(const BranchChoice& other) const {
-    return std::tie(id, alternative, loop_depth) < std::tie(other.id, other.alternative, other.loop_depth);
-  }
-
-  bool operator==(const BranchChoice& other) const {
-    return id == other.id && alternative == other.alternative && loop_depth == other.loop_depth;
-  }
-};
-
 struct AccessEndpoint {
   /// Ordering-index node of the hosting statement.
   size_t node = 0;
@@ -191,6 +181,7 @@ struct AccessEndpoint {
   MemorySpace memory_space = MemorySpace::ScalarLocal;
   AccessKind access_kind = AccessKind::Read;
   std::vector<BranchChoice> branch_path;
+  size_t preceding_early_exits = 0;
   std::vector<size_t> loop_stack;
   uint64_t byte_offset = 0;
   uint64_t byte_size = 0;
@@ -588,36 +579,6 @@ std::optional<AccessRoute> ClassifyOperationRoute(const CallPtr& call, const std
 }
 
 // ---------------------------------------------------------------------------
-// Control-flow compatibility
-// ---------------------------------------------------------------------------
-
-bool ControlPathsCompatible(const AccessEndpoint& first, const AccessEndpoint& second,
-                            std::optional<size_t> crossed_loop_depth) {
-  // Enclosing branches are recorded in increasing lexical ID order.
-  auto second_choice = second.branch_path.begin();
-  for (const auto& choice : first.branch_path) {
-    while (second_choice != second.branch_path.end() && second_choice->id < choice.id) ++second_choice;
-    if (second_choice == second.branch_path.end()) break;
-    // Only branches within a crossed loop may choose different arms.
-    if (second_choice->id == choice.id && second_choice->alternative != choice.alternative &&
-        (!crossed_loop_depth || choice.loop_depth < *crossed_loop_depth)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::vector<std::pair<size_t, size_t>> SharedLoopContexts(const AccessEndpoint& first,
-                                                          const AccessEndpoint& second) {
-  std::vector<std::pair<size_t, size_t>> result;
-  const size_t limit = std::min(first.loop_stack.size(), second.loop_stack.size());
-  for (size_t index = 0; index < limit && first.loop_stack[index] == second.loop_stack[index]; ++index) {
-    result.emplace_back(first.loop_stack[index], index + 1);
-  }
-  return result;
-}
-
-// ---------------------------------------------------------------------------
 // Access collection
 // ---------------------------------------------------------------------------
 
@@ -938,16 +899,12 @@ struct CountedLoop {
 };
 
 std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
-  if (loop->kind_ != ForKind::Sequential) return std::nullopt;
   if (AreExprsEqual(loop->start_, loop->stop_)) return 0;
-  const auto start = ConstantValue(loop->start_);
-  const auto stop = ConstantValue(loop->stop_);
-  const auto step = ConstantValue(loop->step_);
-  if (!start || !stop || !step || *step <= 0) return std::nullopt;
-  if (*start >= *stop) return 0;
-  // The signed distance can exceed INT64_MAX even for valid bounds.
-  const uint64_t distance = static_cast<uint64_t>(*stop) - static_cast<uint64_t>(*start);
-  return 1 + (distance - 1) / static_cast<uint64_t>(*step);
+  const auto start = transform_utils::EvalConstInt(loop->start_);
+  const auto stop = transform_utils::EvalConstInt(loop->stop_);
+  const auto step = transform_utils::EvalConstInt(loop->step_);
+  if (!start || !stop || !step || *step == 0) return std::nullopt;
+  return transform_utils::ComputeUnsignedTripCount(*start, *stop, *step);
 }
 
 std::pair<CallPtr, VarPtr> GetStatementCall(const Stmt* statement) {
@@ -1103,7 +1060,7 @@ class AccessCollector : public IRVisitor {
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
   const auto& IntervalsByBase() const { return interval_by_base_; }
   bool HasRepeatingLoop() const { return has_repeating_loop_; }
-  bool HasEarlyExit() const { return has_early_exit_; }
+  bool HasEarlyExit() const { return early_exit_count_ != 0; }
   bool HasUnmodelledSync() const { return unmodelled_sync_; }
   bool IsInvariantLoopScalar(const Var* var, const CountedLoop& loop) const {
     const auto definition = definition_nodes_.find(var);
@@ -1116,7 +1073,8 @@ class AccessCollector : public IRVisitor {
   bool IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const {
     return std::any_of(endpoint.loop_stack.begin(), endpoint.loop_stack.end(), [&](size_t id) {
       const auto found = loops_.find(id);
-      return found != loops_.end() && found->second.statement && found->second.trip_count &&
+      return found != loops_.end() && found->second.statement &&
+             found->second.statement->kind_ == ForKind::Sequential && found->second.trip_count &&
              found->second.statement->loop_var_.get() == var;
     });
   }
@@ -1170,7 +1128,7 @@ class AccessCollector : public IRVisitor {
     if (!use_directional_policy_) return "unsupported_lowering";
     if (exceeds_directional_control_depth_) return "control_depth_limit";
     if (unmodelled_sync_) return "unmodelled_sync";
-    if (has_early_exit_) return "unknown_early_exit";
+    if (HasEarlyExit()) return "unknown_early_exit";
     if (has_repeating_loop_) return "potentially_repeating_loop";
     if (all_pipe_fences_.size() > kDirectionalAccessLimit) return "fence_analysis_limit";
     return nullptr;
@@ -1199,7 +1157,7 @@ class AccessCollector : public IRVisitor {
     return std::none_of(source_accesses.begin(), source_accesses.end(), [&](const auto& access) {
       return store.node < access.endpoint.node && access.endpoint.node < writer.node &&
              (!access.bytes || access.endpoint.access_kind == AccessKind::Write) &&
-             ControlPathsCompatible(access.endpoint, writer, std::nullopt);
+             ControlPathsCompatible(access.endpoint.branch_path, writer.branch_path, std::nullopt);
     });
   }
 
@@ -1270,15 +1228,15 @@ class AccessCollector : public IRVisitor {
   }
 
   void VisitStmt_(const ReturnStmtPtr& op) override {
-    if (TracksDirection() && (!loop_stack_.empty() || !branch_path_.empty())) has_early_exit_ = true;
     for (const ExprPtr& value : op->value_) {
       RecordValue(value, nullptr);
       ++global_order_;
     }
+    if (!loop_stack_.empty() || !branch_path_.empty()) ++early_exit_count_;
   }
 
-  void VisitStmt_(const BreakStmtPtr&) override { has_early_exit_ = true; }
-  void VisitStmt_(const ContinueStmtPtr&) override { has_early_exit_ = true; }
+  void VisitStmt_(const BreakStmtPtr&) override { ++early_exit_count_; }
+  void VisitStmt_(const ContinueStmtPtr&) override { ++early_exit_count_; }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     const size_t branch_id = next_control_id_++;
@@ -1296,19 +1254,17 @@ class AccessCollector : public IRVisitor {
 
   void VisitStmt_(const ForStmtPtr& op) override {
     if (recorder_ && recorder_->loop == op.get()) recorder_->loop_id = next_control_id_;
-    if (TracksDirection()) {
-      const auto count = GetTripCount(op);
-      loops_.emplace(next_control_id_, CountedLoop{op.get(), count, node_stack_.back()});
-      has_repeating_loop_ |= !count || *count > 1;
-    }
+    const auto count = GetTripCount(op);
+    loops_.emplace(next_control_id_, CountedLoop{op.get(), count, node_stack_.back()});
+    // Nonsequential scheduling still blocks the directional policy even if
+    // its range has just one element.
+    has_repeating_loop_ |= op->kind_ != ForKind::Sequential || !count || *count > 1;
     VisitLoop(op->body_);
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
-    if (TracksDirection()) {
-      loops_.emplace(next_control_id_, CountedLoop{nullptr, std::nullopt, node_stack_.back()});
-      has_repeating_loop_ = true;
-    }
+    loops_.emplace(next_control_id_, CountedLoop{nullptr, std::nullopt, node_stack_.back()});
+    has_repeating_loop_ = true;
     VisitLoop(op->body_);
   }
 
@@ -2589,6 +2545,7 @@ class AccessCollector : public IRVisitor {
     if (route) endpoint.route = *route;
     endpoint.access_kind = kind;
     endpoint.branch_path = branch_path_;
+    endpoint.preceding_early_exits = early_exit_count_;
     endpoint.loop_stack = loop_stack_;
     return endpoint;
   }
@@ -3084,7 +3041,7 @@ class AccessCollector : public IRVisitor {
   std::vector<std::pair<size_t, size_t>> diagnostic_writes_;
   std::unordered_set<size_t> parameter_intervals_;
   std::unordered_map<const Var*, size_t> definition_nodes_;
-  bool has_early_exit_ = false;
+  size_t early_exit_count_ = 0;
   bool exceeds_directional_control_depth_ = false;
   // Moving one root can alter reuse with other roots in the same function.
   // In a repeating loop that includes carried hazards beyond this pair.
@@ -3119,6 +3076,8 @@ struct AllocationFrontier {
   /// At least one otherwise unsupported statement has been resolved for this allocation.
   bool used_operand_role_proof = false;
   std::vector<AccessEndpoint> terminal;
+  // Conditional successors that retire a terminal on only some paths.
+  std::map<size_t, CoveredBranchPaths> retired_on;
   std::vector<AccessEndpoint> initial_write;
   /// Resources appearing in `terminal` / `initial_write`, for the sweep index.
   std::vector<size_t> terminal_resources;
@@ -3132,21 +3091,28 @@ bool CoversControlPath(const AccessEndpoint& dominating, const AccessEndpoint& g
 /// through both arms of a branch, so it can connect two accesses that never
 /// execute together. Mutually exclusive accesses order neither way.
 bool CompletionOrdered(const OrderIndex& order, const AccessEndpoint& earlier, const AccessEndpoint& later) {
-  if (!ControlPathsCompatible(earlier, later, std::nullopt)) return false;
+  // A break, continue or conditional return can bypass a lexically later
+  // access, even when its branch ancestry covers the earlier one.
+  if (earlier.preceding_early_exits != later.preceding_early_exits) return false;
+  if (!ControlPathsCompatible(earlier.branch_path, later.branch_path, std::nullopt)) return false;
   return order.HappensBefore(earlier.node, later.node);
+}
+
+auto ProjectedEndpointKey(const AccessEndpoint& access) {
+  return std::tie(access.route.resource, access.memory_space, access.branch_path, access.loop_stack,
+                  access.preceding_early_exits, access.range_known, access.byte_offset, access.byte_size);
 }
 
 /// Maximal accesses under happens-before: those no other access follows.
 std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoint>& accesses,
-                                                  const OrderIndex& order, bool require_path_coverage) {
+                                                  const OrderIndex& order) {
   // One representative per (resource, control path, byte range): the latest on
   // its chain dominates the others by chain order.
   using FrontierKey = std::tuple<AccessResource, MemorySpace, std::vector<BranchChoice>, std::vector<size_t>,
-                                 bool, uint64_t, uint64_t>;
+                                 size_t, bool, uint64_t, uint64_t>;
   std::map<FrontierKey, AccessEndpoint> representatives;
   for (const AccessEndpoint& access : accesses) {
-    const FrontierKey key{access.route.resource, access.memory_space, access.branch_path, access.loop_stack,
-                          access.range_known,    access.byte_offset,  access.byte_size};
+    const FrontierKey key = ProjectedEndpointKey(access);
     const auto found = representatives.find(key);
     if (found == representatives.end() ||
         order.ChainIndexOf(found->second.node) <= order.ChainIndexOf(access.node)) {
@@ -3171,8 +3137,7 @@ std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoi
         std::any_of(candidates.begin(), candidates.end(), [&](const AccessEndpoint& other) {
           // A later access in an optional arm cannot discharge a prior
           // access on executions that bypass the arm.
-          return CompletionOrdered(order, candidate, other) &&
-                 (!require_path_coverage || CoversControlPath(other, candidate));
+          return CompletionOrdered(order, candidate, other) && CoversControlPath(other, candidate);
         });
     if (!dominated) maximal.push_back(candidate);
   }
@@ -3183,7 +3148,7 @@ std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoi
 /// define the allocation; a minimal read leaves initialization unproven.
 std::vector<AccessEndpoint> BuildInitialWriteFrontier(const std::vector<AccessEndpoint>& accesses,
                                                       const OrderIndex& order, bool* conservative_anchor,
-                                                      bool require_path_coverage) {
+                                                      bool require_initial_path_coverage) {
   if (conservative_anchor != nullptr) *conservative_anchor = false;
   if (accesses.empty()) return {};
 
@@ -3194,7 +3159,7 @@ std::vector<AccessEndpoint> BuildInitialWriteFrontier(const std::vector<AccessEn
     const bool has_predecessor =
         std::any_of(accesses.begin(), accesses.end(), [&](const AccessEndpoint& other) {
           return CompletionOrdered(order, other, access) &&
-                 (!require_path_coverage || CoversControlPath(other, access));
+                 (!require_initial_path_coverage || CoversControlPath(other, access));
         });
     if (!has_predecessor) minimal.push_back(access);
   }
@@ -3217,14 +3182,42 @@ std::vector<size_t> DistinctResources(const std::vector<AccessEndpoint>& accesse
   return {resources.begin(), resources.end()};
 }
 
+// Refine the union at a join when it is small enough to retain per-terminal
+// guards. Larger frontiers retain all possible terminals. No IR is revisited.
+constexpr size_t kProjectedSummaryAccessLimit = 32;
+
+void RefineTerminalPaths(AllocationFrontier& frontier, const OrderIndex& order) {
+  auto& terminals = frontier.terminal;
+  if (terminals.size() > kProjectedSummaryAccessLimit ||
+      std::none_of(terminals.begin(), terminals.end(),
+                   [](const AccessEndpoint& access) { return !access.branch_path.empty(); }))
+    return;
+  for (const auto& old : terminals) {
+    for (const auto& next : terminals) {
+      if (next.branch_path.empty() || old.loop_stack != next.loop_stack ||
+          !CompletionOrdered(order, old, next))
+        continue;
+      frontier.retired_on[old.node].Add(next.branch_path);
+    }
+  }
+  terminals.erase(std::remove_if(terminals.begin(), terminals.end(),
+                                 [&](const AccessEndpoint& access) {
+                                   const auto found = frontier.retired_on.find(access.node);
+                                   return found != frontier.retired_on.end() &&
+                                          found->second.Covers(access.branch_path);
+                                 }),
+                  terminals.end());
+}
+
 AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const OrderIndex& order,
-                                 bool require_path_coverage = false) {
+                                 bool require_initial_path_coverage = false) {
   AllocationFrontier frontier;
   if (summary.unsupported_accesses != 0 || summary.accesses.empty()) return frontier;
   frontier.complete = true;
-  frontier.terminal = BuildTerminalFrontier(summary.accesses, order, require_path_coverage);
+  frontier.terminal = BuildTerminalFrontier(summary.accesses, order);
   frontier.initial_write = BuildInitialWriteFrontier(
-      summary.accesses, order, &frontier.conservative_initial_anchor, require_path_coverage);
+      summary.accesses, order, &frontier.conservative_initial_anchor, require_initial_path_coverage);
+  RefineTerminalPaths(frontier, order);
   frontier.terminal_resources = DistinctResources(frontier.terminal);
   frontier.initial_resources = DistinctResources(frontier.initial_write);
   return frontier;
@@ -3237,13 +3230,7 @@ AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const O
 // path. Opposite arms therefore remain separate at the implicit join. The
 // resource index supplies the historical completion relation; this is not a
 // general region summary or a new completion proof. Loop joins are deferred.
-constexpr size_t kProjectedSummaryAccessLimit = 32;
 constexpr size_t kProjectedSummaryDepthLimit = 16;
-
-auto ProjectedEndpointKey(const AccessEndpoint& access) {
-  return std::tie(access.route.resource, access.memory_space, access.branch_path, access.loop_stack,
-                  access.range_known, access.byte_offset, access.byte_size);
-}
 
 const char* ProjectedSummaryFallback(const AllocationAccessSummary& summary) {
   if (summary.unsupported_accesses || summary.accesses.empty()) return "incomplete";
@@ -3284,6 +3271,7 @@ AllocationFrontier BuildBoundedGuardedTransfer(const AllocationAccessSummary& su
     frontier.conservative_initial_anchor |= summary.accesses[index].access_kind != AccessKind::Write;
   }
   for (size_t index : state.terminal) frontier.terminal.push_back(summary.accesses[index]);
+  RefineTerminalPaths(frontier, order);
   frontier.terminal_resources = DistinctResources(frontier.terminal);
   frontier.initial_resources = DistinctResources(frontier.initial_write);
   return frontier;
@@ -3330,7 +3318,7 @@ AllocationFrontier BuildExtendedFrontier(const AccessCollector& collector, const
   const char* fallback = ProjectedSummaryFallback(summary);
   if (implementation) *implementation = fallback ? fallback : "composed";
   AllocationFrontier frontier = reference || fallback
-                                    ? BuildFrontier(summary, order, /*require_path_coverage=*/true)
+                                    ? BuildFrontier(summary, order, /*require_initial_path_coverage=*/true)
                                     : BuildBoundedGuardedTransfer(summary, order);
   for (auto& access : frontier.initial_write) {
     access.proved_whole_load = collector.IsProvedWholeLoad(access, plan.intervals[interval].size);
@@ -3359,7 +3347,7 @@ AllocationFrontier BuildOperandRoleFrontier(const AccessCollector& collector, co
   const size_t resolved = updated ? found->second.resolved_statements : 0;
   const ProjectedInput input(original, resolved, updated ? &found->second.accesses : nullptr);
   if (!input.valid()) return {};
-  AllocationFrontier frontier = BuildFrontier(input.summary(), order, /*require_path_coverage=*/true);
+  AllocationFrontier frontier = BuildFrontier(input.summary(), order, /*require_initial_path_coverage=*/true);
   frontier.used_operand_role_proof = updated;
   // Check endpoint precision after computing the frontiers. A classified
   // access with unproved coverage still constrains which accesses are last
@@ -3402,7 +3390,8 @@ bool SameProjectedFrontier(const AllocationFrontier& lhs, const AllocationFronti
   return lhs.complete == rhs.complete && lhs.conservative_initial_anchor == rhs.conservative_initial_anchor &&
          lhs.used_operand_role_proof == rhs.used_operand_role_proof &&
          lhs.terminal_resources == rhs.terminal_resources && lhs.initial_resources == rhs.initial_resources &&
-         same(lhs.terminal, rhs.terminal) && same(lhs.initial_write, rhs.initial_write);
+         lhs.retired_on == rhs.retired_on && same(lhs.terminal, rhs.terminal) &&
+         same(lhs.initial_write, rhs.initial_write);
 }
 
 struct FrontierModels {
@@ -3436,31 +3425,58 @@ const char* FrontierBlocker(const AllocationFrontier& prior, const AllocationFro
   return nullptr;
 }
 
-const char* HandoffBlocker(const AccessEndpoint& terminal, const AccessEndpoint& initial, bool loop_carried,
+const char* HandoffBlocker(const AccessCollector& collector, const AllocationFrontier& prior,
+                           const AccessEndpoint& terminal, const AccessEndpoint& initial, bool loop_carried,
                            std::optional<size_t>* crossed_loop = nullptr) {
   if (terminal.route.resource == initial.route.resource) return "same_resource";
   // Two endpoints of one operation are governed by its alias contract.
   if (terminal.statement == initial.statement) return "same_statement";
+  const auto unreachable = [&](size_t id) { return collector.Loops().at(id).trip_count == 0; };
+  if (std::any_of(terminal.loop_stack.begin(), terminal.loop_stack.end(), unreachable) ||
+      std::any_of(initial.loop_stack.begin(), initial.loop_stack.end(), unreachable))
+    return "zero_trip";
+  const auto retired = prior.retired_on.find(terminal.node);
+  auto retired_on_incoming_path = [&](std::optional<size_t> crossed_depth) {
+    return retired != prior.retired_on.end() && retired->second.Covers(initial.branch_path, crossed_depth);
+  };
   if (!loop_carried) {
     if (terminal.global_order > initial.global_order) return "lexically_reversed";
-    return ControlPathsCompatible(terminal, initial, std::nullopt) ? nullptr : "mutually_exclusive";
+    if (!ControlPathsCompatible(terminal.branch_path, initial.branch_path, std::nullopt))
+      return "mutually_exclusive";
+    return retired_on_incoming_path(std::nullopt) ? "superseded_on_path" : nullptr;
   }
   // The reversed handoff can occur only at a loop backedge.
   if (terminal.global_order <= initial.global_order) return "not_a_backedge";
-  const auto loops = SharedLoopContexts(terminal, initial);
-  for (const auto& [loop_id, depth] : loops) {
-    if (!ControlPathsCompatible(terminal, initial, depth)) continue;
-    if (crossed_loop) *crossed_loop = loop_id;
+  if (terminal.loop_stack.empty() || initial.loop_stack.empty() ||
+      terminal.loop_stack.front() != initial.loop_stack.front())
+    return "no_shared_loop";
+  const char* blocker = "mutually_exclusive";
+  const size_t limit = std::min(terminal.loop_stack.size(), initial.loop_stack.size());
+  for (size_t i = 0; i < limit && terminal.loop_stack[i] == initial.loop_stack[i]; ++i) {
+    const size_t id = terminal.loop_stack[i];
+    // Any compatible enclosing loop can carry the handoff, including an outer
+    // loop around a single-trip inner loop. An unknown count may repeat.
+    if (collector.Loops().at(id).trip_count == 1) {
+      blocker = "single_trip";
+      continue;
+    }
+    if (!ControlPathsCompatible(terminal.branch_path, initial.branch_path, i + 1)) continue;
+    if (retired_on_incoming_path(i + 1)) {
+      blocker = "superseded_on_path";
+      continue;
+    }
+    if (crossed_loop) *crossed_loop = id;
     return nullptr;
   }
-  return loops.empty() ? "no_shared_loop" : "mutually_exclusive";
+  return blocker;
 }
 
-bool RequiresHandoff(const AllocationFrontier& prior, const AllocationFrontier& next, bool loop_carried) {
+bool RequiresHandoff(const AccessCollector& collector, const AllocationFrontier& prior,
+                     const AllocationFrontier& next, bool loop_carried) {
   if (FrontierBlocker(prior, next)) return false;
   for (const AccessEndpoint& terminal : prior.terminal) {
     for (const AccessEndpoint& initial : next.initial_write) {
-      if (!HandoffBlocker(terminal, initial, loop_carried)) return true;
+      if (!HandoffBlocker(collector, prior, terminal, initial, loop_carried)) return true;
     }
   }
   return false;
@@ -3482,7 +3498,7 @@ bool RequiresExplicitStoreHandoff(const AccessCollector& collector, const Alloca
   for (const auto& terminal : prior.terminal) {
     if (!terminal.proved_explicit_store) continue;
     for (const auto& initial : next.initial_write) {
-      if (!HandoffBlocker(terminal, initial, false) &&
+      if (!HandoffBlocker(collector, prior, terminal, initial, false) &&
           !ExplicitStoreRuleBlocker(collector, terminal, initial, false)) {
         return true;
       }
@@ -3508,12 +3524,13 @@ const char* OperandRoleRuleBlocker(const AllocationFrontier& prior, const Alloca
              : "requires_vector_dma_handoff";
 }
 
-bool RequiresOperandRoleHandoff(const AllocationFrontier& prior, const AllocationFrontier& next) {
+bool RequiresOperandRoleHandoff(const AccessCollector& collector, const AllocationFrontier& prior,
+                                const AllocationFrontier& next) {
   if (FrontierBlocker(prior, next)) return false;
   return std::any_of(prior.terminal.begin(), prior.terminal.end(), [&](const AccessEndpoint& terminal) {
     return std::any_of(next.initial_write.begin(), next.initial_write.end(),
                        [&](const AccessEndpoint& initial) {
-                         return !HandoffBlocker(terminal, initial, false) &&
+                         return !HandoffBlocker(collector, prior, terminal, initial, false) &&
                                 !OperandRoleRuleBlocker(prior, next, terminal, initial);
                        });
   });
@@ -3595,14 +3612,14 @@ class PairPromoter {
     const auto& [legacy, explicit_store, operand_roles, directional] = models_;
     const char* origin = nullptr;
     std::vector<dsa::PairedReuseWindow> windows;
-    if (RequiresHandoff(legacy[earlier], legacy[later], false) ||
-        RequiresHandoff(legacy[later], legacy[earlier], true)) {
+    if (RequiresHandoff(collector_, legacy[earlier], legacy[later], false) ||
+        RequiresHandoff(collector_, legacy[later], legacy[earlier], true)) {
       origin = "legacy";
     } else if (!explicit_store.empty() &&
                RequiresExplicitStoreHandoff(collector_, explicit_store[earlier], explicit_store[later])) {
       origin = "explicit_nd_store";
     } else if (!operand_roles.empty() && OperandRoleLifetimesPermitReuse(plan_, earlier, later) &&
-               RequiresOperandRoleHandoff(operand_roles[earlier], operand_roles[later])) {
+               RequiresOperandRoleHandoff(collector_, operand_roles[earlier], operand_roles[later])) {
       origin = "operand_roles";
     } else if (!directional.empty() && OperandRoleLifetimesPermitReuse(plan_, earlier, later)) {
       auto bounds = DirectionalPenalty(collector_, directional[earlier], directional[later], earlier,
@@ -4042,7 +4059,8 @@ std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
     if (initial ? other.endpoint.node > anchor.endpoint.node : other.endpoint.node <= anchor.endpoint.node) {
       continue;
     }
-    if (!ControlPathsCompatible(anchor.endpoint, other.endpoint, std::nullopt)) continue;
+    if (!ControlPathsCompatible(anchor.endpoint.branch_path, other.endpoint.branch_path, std::nullopt))
+      continue;
     if (other.endpoint.loop_stack != anchor.endpoint.loop_stack) {
       *reason = "unknown_other_iteration_access";
       return {};
@@ -4084,14 +4102,14 @@ using IterationPair = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
 std::vector<IterationPair> EnumerateIterations(const CountedLoop* loop, bool carried) {
   std::vector<IterationPair> iterations;
   if (loop && loop->trip_count && *loop->trip_count <= kLoopIterationLimit) {
-    const auto step = ConstantValue(loop->statement->step_);
-    const auto start = ConstantValue(loop->statement->start_);
+    const auto step = transform_utils::EvalConstInt(loop->statement->step_);
+    const auto start = transform_utils::EvalConstInt(loop->statement->start_);
     if (!step || !start) return {};
     int64_t current = *start;
     for (uint64_t iteration = 0; iteration < *loop->trip_count; ++iteration) {
       if (!carried) iterations.emplace_back(current, current);
       if (iteration + 1 == *loop->trip_count) break;
-      // A successor still below the signed loop stop is representable.
+      // A successor within the signed loop bounds is representable.
       const int64_t following = current + *step;
       if (carried) iterations.emplace_back(current, following);
       current = following;
@@ -4116,7 +4134,8 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
     *reason = "unknown_early_exit";
     return {};
   }
-  if (!carried && !ControlPathsCompatible(old.endpoint, next.endpoint, std::nullopt)) {
+  if (!carried &&
+      !ControlPathsCompatible(old.endpoint.branch_path, next.endpoint.branch_path, std::nullopt)) {
     *reason = "mutually_exclusive";
     return {};
   }
@@ -4969,7 +4988,7 @@ ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_ca
   for (const auto& terminal : prior.terminal) {
     for (const auto& initial : later.initial_write) {
       std::optional<size_t> loop;
-      const char* blocker = HandoffBlocker(terminal, initial, loop_carried, &loop);
+      const char* blocker = HandoffBlocker(collector, prior, terminal, initial, loop_carried, &loop);
       const char* extension_blocker = nullptr;
       if (rule == HandoffRule::ExplicitStore && !blocker) {
         extension_blocker = ExplicitStoreRuleBlocker(collector, terminal, initial, loop_carried);
@@ -5489,7 +5508,7 @@ LoopPlacementLoop DescribeLoop(size_t id, const CountedLoop& facts, const Access
   if (!IsInvariantLoopBound(loop.start_, facts, collector, budget) ||
       !IsInvariantLoopBound(loop.stop_, facts, collector, budget) ||
       !IsInvariantLoopBound(loop.step_, facts, collector, budget) ||
-      ConstantValue(loop.step_).value_or(1) <= 0) {
+      transform_utils::EvalConstInt(loop.step_).value_or(1) <= 0) {
     result.carried_status = "unresolved_successor";
     return result;
   }

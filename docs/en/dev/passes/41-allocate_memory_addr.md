@@ -120,10 +120,15 @@ Reuse is safe to charge only when the earlier allocation's accesses are not
 already guaranteed to finish before the later allocation's first write. The
 recognizer therefore keeps, for each allocation, the **maximal accesses** under
 the guaranteed execution order and the complete **minimal initial-write
-frontier**, rather than one access per resource. Ordering the maximal accesses
-before the new first write also orders every other access, so an access that is
-already ordered before another one of the same allocation cannot create a
-handoff and is dropped.
+frontier**, rather than one access per resource. An ordered successor retires an earlier terminal only where that successor executes. If
+a DMA load is read by a vector instruction in one arm of an `if`, the load remains
+terminal on the bypass. For small frontiers the recognizer records which lexical arms
+retire each terminal, folds complementary arms at joins, and checks whether the incoming
+write can take the bypass. An intervening early exit can bypass even complementary readers, so the earlier terminal is retained. Above 32 terminal entries it retains the conservative union.
+
+A reverse whole-buffer handoff needs a shared loop that may execute again. An enclosing
+zero-trip loop rules out the endpoints. A one-trip loop cannot carry the handoff itself,
+but an enclosing repeating loop can. An unknown count leaves a possible soft penalty.
 
 A pair is promoted when some maximal access of the earlier allocation and some
 first write of the later one use **two different abstract resources**, both

@@ -1303,6 +1303,9 @@ def main(
         ("n, n", "zero_trip"),
         ("3, 4", "single_trip"),
         ("3, 5", "proved_next_iteration"),
+        ("0, n", "unknown_trip_count"),
+        ("5, 3, -2", "single_trip"),
+        ("5, 2, -2", "proved_next_iteration"),
     ],
 )
 def test_dsa_rp_proves_reverse_loop_execution(ascend_backend, bounds, execution):
@@ -1322,10 +1325,82 @@ def main(
 """
     function = _parse_function(text)
     program = ir.Program([function], "main", function.span)
-    proof, _ = _explain_pair(program, "first", "second")
+    proof, ids = _explain_pair(program, "first", "second")
     witness = _directional_witness(proof, 1, "tile.store", "tile.full")
     assert witness["execution_path"] == execution
     assert (witness["reason"] == "candidate") == (execution == "proved_next_iteration")
+
+    # The directional proof needs a known successor. The whole-buffer rule
+    # also prices a possible successor when the trip count is unknown.
+    possible = execution in {"proved_next_iteration", "unknown_trip_count"}
+    assert (
+        any((e["first_interval"], e["second_interval"]) == ids for e in proof["production_edges"]) == possible
+    )
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner", "possible"), [(1, 1, False), (2, 1, True), (1, 2, True), (2, 0, False)]
+)
+def test_nested_reverse_handoff_needs_an_executable_backedge(ascend_backend, outer, inner, possible):
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(scratch: pl.Out[pl.Tensor[[8, 32], pl.FP32]]):
+    for i in pl.range({outer}):
+        for j in pl.range({inner}):
+            first = pl.tile.full([8, 32], dtype=pl.FP32, value=0.0)
+            second = pl.tile.full([8, 32], dtype=pl.FP32, value=1.0)
+            _stored = pl.store(second, [0, 0], scratch)
+""")
+    proof, _ = _explain_pair(ir.Program([function], "main", function.span), "first", "second")
+    assert (proof["edge_origin"] == "legacy") == possible
+
+
+@pytest.mark.parametrize(
+    ("guard", "origin"),
+    [("unconditional", "none"), ("optional", "legacy"), ("same_arm", "none"), ("both_arms", "none")],
+)
+def test_terminal_frontier_retains_load_on_branch_bypass(ascend_backend, guard, origin):
+    read = "used = pl.add(source, source)"
+    write = "following = pl.tile.full([8, 32], dtype=pl.FP32, value=1.0)"
+    if guard != "unconditional":
+        read = "if predicate:\n        " + read
+    if guard == "same_arm":
+        write = "    " + write
+    elif guard == "both_arms":
+        read += "\n    else:\n        other = pl.add(source, source)"
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(inp: pl.Tensor[[8, 32], pl.FP32], predicate: pl.Scalar[pl.BOOL]):
+    source = pl.load(inp, [0, 0], [8, 32], target_memory=pl.Mem.Vec)
+    {read}
+    {write}
+""")
+    proof, _ = _explain_pair(ir.Program([function], "main", function.span), "source", "following")
+    # The vector read and fill share a resource. Only a path reaching the
+    # fill without either read leaves the inbound DMA as a final access.
+    assert proof["edge_origin"] == origin
+
+
+@pytest.mark.parametrize("early_exit", ["break", "continue", None])
+@pytest.mark.parametrize("conditional", [True, False], ids=["complementary_readers", "unconditional_reader"])
+def test_terminal_survives_an_exit_before_its_readers(ascend_backend, early_exit, conditional):
+    exit_stmt = f"if stop:\n            {early_exit}" if early_exit else ""
+    readers = "x = pl.add(source, source)"
+    if conditional:
+        readers = (
+            f"if predicate:\n            {readers}\n        else:\n            y = pl.add(source, source)"
+        )
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(inp: pl.Tensor[[8, 32], pl.FP32], stop: pl.Scalar[pl.BOOL], predicate: pl.Scalar[pl.BOOL]):
+    for i in pl.range(1):
+        source = pl.load(inp, [0, 0], [8, 32], target_memory=pl.Mem.Vec)
+        {exit_stmt}
+        {readers}
+    following = pl.tile.full([8, 32], dtype=pl.FP32, value=1.0)
+""")
+    proof, _ = _explain_pair(ir.Program([function], "main", function.span), "source", "following")
+    assert proof["edge_origin"] == ("legacy" if early_exit else "none")
 
 
 @pytest.mark.parametrize(

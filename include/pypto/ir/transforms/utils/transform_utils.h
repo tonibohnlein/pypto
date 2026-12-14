@@ -237,10 +237,8 @@ inline std::optional<int64_t> EvalConstInt(const ExprPtr& expr) {
 /// arithmetic would be UB at the edges of the range — ``stop - start``
 /// overflows for a full-width span, and ``-step`` overflows at ``INT64_MIN`` —
 /// and UB here would silently corrupt a carry-array size. Unsigned wraparound
-/// is defined and yields the exact magnitude in both directions. A trip count
-/// that does not fit in ``int64_t`` saturates: every caller uses this as a size
-/// or a threshold, so saturating is safe where wrapping negative is not.
-inline int64_t ComputeStaticTripCount(int64_t start, int64_t stop, int64_t step) {
+/// is defined and yields the exact magnitude in both directions.
+inline uint64_t ComputeUnsignedTripCount(int64_t start, int64_t stop, int64_t step) {
   const bool ascending = step > 0 && start < stop;
   const bool descending = step < 0 && start > stop;
   if (!ascending && !descending) return 0;
@@ -252,7 +250,12 @@ inline int64_t ComputeStaticTripCount(int64_t start, int64_t stop, int64_t step)
   const uint64_t span = ascending ? ustop - ustart : ustart - ustop;
   const uint64_t magnitude = ascending ? ustep : (0U - ustep);
 
-  const uint64_t trips = (span - 1) / magnitude + 1;
+  return (span - 1) / magnitude + 1;
+}
+
+/// Signed sizes and thresholds saturate when the exact count exceeds INT64_MAX.
+inline int64_t ComputeStaticTripCount(int64_t start, int64_t stop, int64_t step) {
+  const uint64_t trips = ComputeUnsignedTripCount(start, stop, step);
   constexpr auto kMax = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
   return static_cast<int64_t>(trips > kMax ? kMax : trips);
 }
