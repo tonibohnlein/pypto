@@ -1,0 +1,213 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_
+#define PYPTO_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "pypto/backend/common/backend.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/type.h"
+#include "reuse_access_contracts.h"
+#include "reuse_access_facts.h"
+
+namespace pypto::ir::dsa_adapter::reuse_access {
+
+using StaticRectangle = std::array<int64_t, 2>;
+
+std::vector<std::optional<int64_t>> ShapeEvidence(const std::vector<ExprPtr>& shape);
+
+std::optional<StaticRectangle> GetStaticRectangle(const std::vector<ExprPtr>& shape);
+
+bool IsOrdinaryNdTensor(const TensorTypePtr& tensor);
+
+bool MatchesFlattenedNdShape(const std::vector<ExprPtr>& extents, const std::vector<ExprPtr>& tile_shape);
+
+bool IsExactOrdinaryDma(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
+                        std::optional<PipeType> pipe);
+
+bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const BufferViewAnalysis& views);
+
+class TransferViewAnalysis : public BufferViewAnalysis {
+ public:
+  explicit TransferViewAnalysis(const StmtPtr& body, bool collect_footprints)
+      : collect_footprints_(collect_footprints) {
+    VisitStmt(body);
+  }
+
+  ExprPtr DefinitionOf(const VarPtr& value) const {
+    const auto it = definitions_.find(value.get());
+    return it == definitions_.end() ? nullptr : it->second;
+  }
+
+  bool AllowsStaticValidity(const Var* base, StaticRectangle valid, bool is_window) const {
+    const auto it = valid_shape_updates_.find(base);
+    return it == valid_shape_updates_.end() || (!is_window && it->second == valid);
+  }
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& assign) override {
+    definitions_.emplace(assign->var_.get(), assign->value_);
+    if (collect_footprints_) RecordValidShapeUpdate(assign->value_);
+    BufferViewAnalysis::VisitStmt_(assign);
+  }
+
+  void VisitStmt_(const EvalStmtPtr& eval) override {
+    if (collect_footprints_) RecordValidShapeUpdate(eval->expr_);
+    IRVisitor::VisitStmt_(eval);
+  }
+
+ private:
+  void RecordValidShapeUpdate(const ExprPtr& expression) {
+    const auto call = As<Call>(expression);
+    if (!IsOp(call, "tile.set_validshape") || call->args_.size() != 3) return;
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    if (!tile || !tile->memref_) return;
+    const Var* base = GetDefinedMemRef(tile)->base_.get();
+    const auto valid = GetStaticRectangle({call->args_[1], call->args_[2]});
+    const auto [it, inserted] = valid_shape_updates_.try_emplace(base, valid);
+    if (!inserted && it->second != valid) it->second = std::nullopt;
+  }
+
+  bool collect_footprints_;
+  std::unordered_map<const Var*, ExprPtr> definitions_;
+  // A Tile relabel mutates the native descriptor shared by its SSA aliases.
+  // Conflicting or symbolic updates make its static validity unprovable here.
+  std::unordered_map<const Var*, std::optional<StaticRectangle>> valid_shape_updates_;
+};
+
+struct AccessRange {
+  uint64_t offset = 0;
+  uint64_t size = 0;
+  bool known = false;
+  bool full_allocation = false;
+};
+
+struct Operand {
+  size_t interval;
+  VarPtr value;
+  const char* position;
+  size_t index;
+};
+
+struct VectorOperandProof {
+  size_t payload_index;
+  PayloadCoverage payload_coverage = PayloadCoverage::Unknown;
+  bool whole_result = false;
+
+  // Coverage describes the allocation-level operand proof. In particular,
+  // bounded gather payload is not an exact physical lane map.
+  [[nodiscard]] VectorOperandFact ForOperand(const Operand& operand, bool write) const {
+    if (write) {
+      return {VectorOperandRole::Result, whole_result ? PayloadCoverage::Whole : PayloadCoverage::Unknown};
+    }
+    if (operand.index != payload_index) return {VectorOperandRole::Descriptor, PayloadCoverage::Unknown};
+    return {VectorOperandRole::Payload, payload_coverage};
+  }
+};
+
+// Per-function view and operand proofs. Root identities come from the plan.
+// No traversal order, access frontier or reuse policy participates in a proof.
+// Querying a range can build the view index lazily, once per analysis.
+class FootprintAnalysis {
+ public:
+  FootprintAnalysis(const AllocationPlan& plan, const backend::Backend& backend, StmtPtr body,
+                    bool buffer_ir_selected, bool collect_footprints);
+  const auto& IntervalsByBase() const { return interval_by_base_; }
+  std::optional<size_t> FindInterval(const VarPtr& var) const;
+  AccessRange GetAccessRange(const VarPtr& var, size_t interval) const;
+  const TransferViewAnalysis& Views() const;
+  std::optional<ReuseByteRows> MadWriteBytes(const Operand& operand, const CallPtr& call,
+                                             const VarPtr& result) const;
+  std::optional<ReusePhysicalFootprint> DescribePhysicalFootprint(
+      const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call, const TileTypePtr& tile,
+      std::optional<PipeType> pipe, bool exact) const;
+  const Var* GmRoot(VarPtr value) const;
+  bool HasBlockAlignedRows(const VarPtr& value) const;
+  bool HasExactVectorFootprint(const CallPtr& call, const VarPtr& value, AccessKind kind,
+                               std::optional<PipeType> pipe, size_t interval, bool allow_bf16 = false) const;
+  bool HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
+                                          AccessKind kind, std::optional<PipeType> pipe);
+  bool HasDenseAbsFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
+                            AccessKind kind, std::optional<PipeType> pipe);
+  std::optional<ReusePhysicalFootprint> DescribeSpecialOperandFootprint(const CallPtr& call,
+                                                                        const Operand& operand,
+                                                                        const VarPtr& result,
+                                                                        std::optional<PipeType> pipe);
+  std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval);
+  std::optional<ByteSpan> ScalarLane(const CallPtr& call, const Operand& operand);
+  std::optional<VectorOperandProof> ProveVectorOperandRoles(const CallPtr& call, const VarPtr& result,
+                                                            std::optional<PipeType> pipe);
+  ExplicitStoreAccess DescribeExplicitStore(const CallPtr& call, const Operand& operand,
+                                            std::optional<PipeType> pipe);
+  static bool IsProvablyWholeAssemble(const CallPtr& call, const std::vector<VarPtr>& results);
+  static ExecutionMemoryAccessEvidence ResolveAccessEvidence(const CallPtr& call,
+                                                             const std::vector<VarPtr>& results);
+
+ private:
+  static bool IsFullyValidTile(const TileTypePtr& tile);
+  static bool IsZeroOffsetTuple(const ExprPtr& expression, size_t expected_rank);
+  static bool IsProvablyWholeStore(const CallPtr& call);
+  const char* CheckStoreViewChain(const Operand& operand, const VarPtr& root, uint64_t root_origin,
+                                  StaticRectangle root_shape, uint64_t pitch, uint64_t element_bytes) const;
+  static const char* CheckStorePartition(const CallPtr& call, const TileTypePtr& tile,
+                                         const std::optional<StaticRectangle>& valid);
+  const char* DescribeStoreFootprint(const Operand& operand, const CallPtr& call, const TileTypePtr& tile,
+                                     std::optional<PipeType> pipe, ReusePhysicalFootprint& result) const;
+  std::optional<StaticRectangle> StaticOperandDescriptor(const VarPtr& value, MemorySpace space) const;
+  std::optional<ReuseByteRows> AccStoreReadBytes(const Operand& operand, const CallPtr& call,
+                                                 const TileTypePtr& tile) const;
+  bool IsFullVectorBlockView(const VarPtr& value);
+  bool UsesDenseVectorOperandContract() const;
+  std::pair<std::optional<int64_t>, std::optional<int64_t>> ScalarBounds(const ExprPtr& expr, size_t& budget);
+  std::optional<ReusePhysicalFootprint> DescribeFillpadSource(const CallPtr& call, const Operand& operand,
+                                                              const VarPtr& result);
+  static std::optional<int> GatherMaskPattern(const CallPtr& call, const TileTypePtr& src,
+                                              const TileTypePtr& dst);
+  std::optional<ReusePhysicalFootprint> DescribeAlternatingGatherResult(const CallPtr& call,
+                                                                        const Operand& operand,
+                                                                        const VarPtr& result);
+  std::optional<ReusePhysicalFootprint> DescribeRowMaxScratch(const CallPtr& call, const Operand& operand,
+                                                              const VarPtr& result);
+  bool HasDenseVecProvenance(VarPtr value, uint64_t bytes);
+  static bool IsProvablyBoundScaleExtract(const CallPtr& call, const std::vector<VarPtr>& results);
+
+  const AllocationPlan& plan_;
+  const backend::Backend* backend_;
+  StmtPtr body_;
+  bool buffer_ir_selected_;
+  bool collect_footprints_;
+
+  std::unordered_map<const Var*, size_t> interval_by_base_;
+
+  mutable std::optional<TransferViewAnalysis> views_;
+  std::unordered_map<const Var*, bool> dense_vec_provenance_;
+  mutable std::unordered_map<const Var*, const Var*> gm_roots_;
+};
+}  // namespace pypto::ir::dsa_adapter::reuse_access
+#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_FOOTPRINT_H_

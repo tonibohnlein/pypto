@@ -12,7 +12,6 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 
 #include <algorithm>
-#include <any>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -37,7 +36,6 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
-#include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -51,7 +49,6 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
@@ -59,8 +56,6 @@
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
-#include "pypto/ir/transforms/utils/core_affinity.h"
-#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
@@ -68,9 +63,11 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "reuse_access_contracts.h"
 #include "reuse_access_facts.h"
 #include "reuse_control_flow.h"
 #include "reuse_execution_order.h"
+#include "reuse_footprint.h"
 #include "reuse_guarded_transfer.h"
 #include "reuse_index_dependency.h"
 #include "reuse_issue_dependency.h"
@@ -97,6 +94,35 @@ using reuse_access::Site;
 using reuse_access::VectorOperandFact;
 using reuse_access::VectorOperandRole;
 
+using reuse_access::AccessEndpoint;
+using reuse_access::AccessRange;
+using reuse_access::AccessRoute;
+using reuse_access::AccumulatorMode;
+using reuse_access::AccumulatorModeName;
+using reuse_access::ClassifyOperationRoute;
+using reuse_access::ExplicitStoreStatusName;
+using reuse_access::FootprintAnalysis;
+using reuse_access::GetAccumulatorMode;
+using reuse_access::GetArgumentEffect;
+using reuse_access::GetMemorySpace;
+using reuse_access::GetStatementCall;
+using reuse_access::GetStaticRectangle;
+using reuse_access::IsAllPipeBarrier;
+using reuse_access::IsExactOrdinaryDma;
+using reuse_access::IsManualSync;
+using reuse_access::IsOrdinaryNdTensor;
+using reuse_access::IsWholeDenseVecView;
+using reuse_access::kDirectionalAccessLimit;
+using reuse_access::kDirectionalControlDepthLimit;
+using reuse_access::kNoAccessRecord;
+using reuse_access::MatchesFlattenedNdShape;
+using reuse_access::Operand;
+using reuse_access::ResourceName;
+using reuse_access::ResultWriteIsRepresentedByArgument;
+using reuse_access::SameAllocation;
+using reuse_access::ShapeEvidence;
+using reuse_access::TransferViewAnalysis;
+using reuse_access::VectorOperandProof;
 // Complexity. Let V be the statements of one InCore function, E its
 // dependency edges, D its control nesting depth, A its recorded allocation
 // accesses, a_i the accesses of allocation i, k the fixed number of abstract
@@ -129,113 +155,6 @@ using reuse_access::VectorOperandRole;
 // where an all-pairs scan would still pay Theta(B^2). Nothing here performs a
 // nested traversal of the full IR for each candidate pair.
 
-/// Portable memory classes used to identify an access route. L0A/L0B/L0C stay
-/// separate physical arenas; they are merged only in this taxonomy.
-enum class MemoryClass : uint8_t {
-  External,
-  Ub,
-  L1,
-  L0,
-  Scalar,
-};
-
-constexpr size_t kNoAccessRecord = std::numeric_limits<size_t>::max();
-constexpr int64_t kVecBlockBytes = 32;
-constexpr size_t kDirectionalAccessLimit = 32;
-constexpr size_t kDirectionalControlDepthLimit = 16;
-
-const char* ResourceName(AccessResource resource) {
-  constexpr std::array<const char*, kResourceCount> names = {
-      "inbound_dma", "outbound_dma", "l0_to_external", "l1_to_l0",       "l0_to_l1",       "ub_to_l1",
-      "l1_to_ub",    "ub_to_l0",     "l0_to_ub",       "vector_compute", "matrix_compute", "scalar_access"};
-  return names[ResourceIndex(resource)];
-}
-
-struct AccessRoute {
-  MemoryClass source = MemoryClass::Scalar;
-  MemoryClass destination = MemoryClass::Scalar;
-  AccessResource resource = AccessResource::ScalarAccess;
-};
-
-struct AccessEndpoint {
-  /// Ordering-index node of the hosting statement.
-  size_t node = 0;
-  const Stmt* statement = nullptr;
-  size_t global_order = 0;
-  AccessRoute route;
-  MemorySpace memory_space = MemorySpace::ScalarLocal;
-  AccessKind access_kind = AccessKind::Read;
-  std::vector<BranchChoice> branch_path;
-  size_t preceding_early_exits = 0;
-  std::vector<size_t> loop_stack;
-  uint64_t byte_offset = 0;
-  uint64_t byte_size = 0;
-  bool range_known = false;
-  bool full_allocation = false;
-  size_t record = kNoAccessRecord;
-  // Node, expression and phase are already stored above; retain just the
-  // operand coordinates here so frontiers do not duplicate the full site.
-  size_t operand_index = 0;
-  OperandPosition operand_position = OperandPosition::Argument;
-  [[nodiscard]] Site GetSite() const {
-    return {node, global_order, operand_position, operand_index, access_kind};
-  }
-  void SetSite(const Site& site) {
-    operand_position = site.position;
-    operand_index = site.operand;
-  }
-  bool proved_explicit_store = false;
-  bool proved_whole_load = false;
-  bool exact_operand_role_access = false;
-};
-
-const char* ExplicitStoreStatusName(ExplicitStoreStatus status) {
-  switch (status) {
-    case ExplicitStoreStatus::NotEvaluated:
-      return "not_evaluated";
-    case ExplicitStoreStatus::FixpipeControl:
-      return "fixpipe_control";
-    case ExplicitStoreStatus::AtomicStore:
-      return "atomic_store";
-    case ExplicitStoreStatus::UnsupportedStoreRoute:
-      return "unsupported_store_route";
-    case ExplicitStoreStatus::NonDenseNdDestination:
-      return "non_dense_nd_destination";
-    case ExplicitStoreStatus::PackedOrMismatchedDtype:
-      return "packed_or_mismatched_dtype";
-    case ExplicitStoreStatus::UnsupportedPartitionSignature:
-      return "unsupported_partition_signature";
-    case ExplicitStoreStatus::PartialOrDynamicValidity:
-      return "partial_or_dynamic_validity";
-    case ExplicitStoreStatus::NonStaticPartition:
-      return "non_static_partition";
-    case ExplicitStoreStatus::PartitionOutOfBounds:
-      return "partition_out_of_bounds";
-    case ExplicitStoreStatus::PartitionShapeMismatch:
-      return "partition_shape_mismatch";
-    case ExplicitStoreStatus::UnprovedDenseVecProvenance:
-      return "unproved_dense_vec_provenance";
-    case ExplicitStoreStatus::UnalignedDmaRows:
-      return "unaligned_dma_rows";
-    case ExplicitStoreStatus::ProvedWholeContiguousNdStore:
-      return "proved_whole_contiguous_nd_store";
-  }
-  INTERNAL_UNREACHABLE << "Internal error: unknown explicit store status";
-}
-
-// Convert a row/column in a proven view to an allocation-relative address.
-// The callers establish geometry and ownership independently; this helper only
-// checks the arithmetic and does not imply that any resulting bytes are touched.
-std::optional<uint64_t> RootRelativeOffset(uint64_t origin, uint64_t row, uint64_t pitch, uint64_t col,
-                                           uint64_t element_bytes) {
-  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
-  if ((row && pitch > kMax / row) || (col && element_bytes > kMax / col)) return std::nullopt;
-  const uint64_t row_offset = row * pitch;
-  const uint64_t col_offset = col * element_bytes;
-  if (row_offset > kMax - origin || col_offset > kMax - origin - row_offset) return std::nullopt;
-  return origin + row_offset + col_offset;
-}
-
 /// An unknown effect can both observe and retain data until completion.
 struct DirectionalAccess {
   AccessEndpoint endpoint;
@@ -259,505 +178,7 @@ struct OperandRoleUpdate {
   std::vector<AccessEndpoint> accesses;
 };
 
-// ---------------------------------------------------------------------------
-// Route classification
-// ---------------------------------------------------------------------------
-
-std::optional<MemorySpace> GetMemorySpace(const TypePtr& type) {
-  if (!type) return std::nullopt;
-  const auto shaped = As<ShapedType>(type);
-  return shaped ? shaped->GetMemorySpace() : std::nullopt;
-}
-
-std::optional<MemorySpace> GetMemorySpace(const VarPtr& var) {
-  return var ? GetMemorySpace(var->GetType()) : std::nullopt;
-}
-
-MemoryClass ClassifyMemory(MemorySpace space) {
-  switch (space) {
-    case MemorySpace::DDR:
-      return MemoryClass::External;
-    case MemorySpace::Vec:
-      return MemoryClass::Ub;
-    case MemorySpace::Mat:
-      return MemoryClass::L1;
-    case MemorySpace::Left:
-    case MemorySpace::Right:
-    case MemorySpace::Acc:
-    case MemorySpace::Bias:
-    case MemorySpace::LeftScale:
-    case MemorySpace::RightScale:
-      return MemoryClass::L0;
-    case MemorySpace::ScalarLocal:
-      return MemoryClass::Scalar;
-    case MemorySpace::Scaling:
-      break;
-  }
-  throw pypto::ValueError("Unknown memory space in DSA route classifier");
-}
-
-std::optional<AccessRoute> LookupTransferRoute(MemoryClass source, MemoryClass destination) {
-  using Memory = MemoryClass;
-  using Resource = AccessResource;
-  if (source == Memory::External && (destination == Memory::Ub || destination == Memory::L1)) {
-    return AccessRoute{source, destination, Resource::InboundDma};
-  }
-  if ((source == Memory::Ub || source == Memory::L1) && destination == Memory::External) {
-    return AccessRoute{source, destination, Resource::OutboundDma};
-  }
-  if (source == Memory::L0 && destination == Memory::External) {
-    return AccessRoute{source, destination, Resource::L0ToExternal};
-  }
-  if (source == Memory::L1 && destination == Memory::L0) {
-    return AccessRoute{source, destination, Resource::L1ToL0};
-  }
-  if (source == Memory::L0 && destination == Memory::L1) {
-    return AccessRoute{source, destination, Resource::L0ToL1};
-  }
-  if (source == Memory::Ub && destination == Memory::L1) {
-    return AccessRoute{source, destination, Resource::UbToL1};
-  }
-  if (source == Memory::L1 && destination == Memory::Ub) {
-    return AccessRoute{source, destination, Resource::L1ToUb};
-  }
-  if (source == Memory::Ub && destination == Memory::L0) {
-    return AccessRoute{source, destination, Resource::UbToL0};
-  }
-  if (source == Memory::L0 && destination == Memory::Ub) {
-    return AccessRoute{source, destination, Resource::L0ToUb};
-  }
-  return std::nullopt;
-}
-
-bool SameAllocation(const VarPtr& first, const VarPtr& second) {
-  const auto first_tile = first ? As<TileType>(first->GetType()) : nullptr;
-  const auto second_tile = second ? As<TileType>(second->GetType()) : nullptr;
-  if (!first_tile || !second_tile || !first_tile->memref_ || !second_tile->memref_) return false;
-  return GetDefinedMemRef(first_tile)->base_.get() == GetDefinedMemRef(second_tile)->base_.get();
-}
-
-ArgEffect GetArgumentEffect(const CallPtr& call, size_t argument_index) {
-  const auto& registry = OpRegistry::GetInstance();
-  if (!call || !call->op_ || !registry.IsRegistered(call->op_->name_)) return ArgEffect::Read;
-  return registry.GetEntry(call->op_->name_).GetArgEffect(argument_index, call->kwargs_);
-}
-
-bool ResultWriteIsRepresentedByArgument(const VarPtr& result, const std::vector<VarPtr>& arguments) {
-  return result && std::any_of(arguments.begin(), arguments.end(),
-                               [&](const VarPtr& argument) { return SameAllocation(result, argument); });
-}
-
-void CollectMemoryClasses(const TypePtr& type, std::set<MemoryClass>* classes) {
-  if (!type || classes == nullptr) return;
-  if (const auto space = GetMemorySpace(type)) {
-    classes->insert(ClassifyMemory(*space));
-    return;
-  }
-  if (const auto tuple = As<TupleType>(type)) {
-    for (const TypePtr& element : tuple->types_) CollectMemoryClasses(element, classes);
-  }
-}
-
-/// Identify the abstract source/destination route of one operation. The route
-/// is target independent: it names which engine class must complete, not which
-/// hardware pipe the selected SoC assigns.
-std::optional<AccessRoute> ClassifyOperationRoute(const CallPtr& call, const std::vector<VarPtr>& results) {
-  if (!call || !call->op_) return std::nullopt;
-  using Memory = MemoryClass;
-  using Resource = AccessResource;
-
-  std::set<Memory> result_classes;
-  for (const VarPtr& result : results) {
-    CollectMemoryClasses(result ? result->GetType() : nullptr, &result_classes);
-  }
-  if (result_classes.empty()) CollectMemoryClasses(call->GetType(), &result_classes);
-  std::vector<std::pair<VarPtr, Memory>> inputs;
-  bool has_scalar_input = false;
-  for (size_t argument_index = 0; argument_index < call->args_.size(); ++argument_index) {
-    const VarPtr var = AsVarLike(call->args_[argument_index]);
-    const auto space = GetMemorySpace(var);
-    const ArgEffect effect = GetArgumentEffect(call, argument_index);
-    if (space && ArgEffectWrites(effect)) result_classes.insert(ClassifyMemory(*space));
-    if (space && ArgEffectReads(effect)) {
-      inputs.emplace_back(var, ClassifyMemory(*space));
-    } else if (ArgEffectReads(effect) && var && As<ScalarType>(var->GetType())) {
-      has_scalar_input = true;
-    }
-  }
-  const std::optional<Memory> result_class =
-      result_classes.size() == 1 ? std::optional<Memory>(*result_classes.begin()) : std::nullopt;
-
-  // A cube-to-vector push reads an accumulator but returns no local value, so
-  // result-type inference alone cannot classify this real source access.
-  if (IsOp(call, "tile.tpush_to_aiv") && results.empty() && inputs.size() == 1 &&
-      inputs.front().second == Memory::L0) {
-    return AccessRoute{Memory::L0, Memory::Ub, Resource::L0ToUb};
-  }
-
-  const auto scalar_result = std::find_if(results.begin(), results.end(), [](const VarPtr& result) {
-    return result && As<ScalarType>(result->GetType());
-  });
-  if (scalar_result != results.end()) {
-    const auto local = std::find_if(inputs.begin(), inputs.end(), [](const auto& input) {
-      return input.second != Memory::External && input.second != Memory::Scalar;
-    });
-    if (local != inputs.end()) {
-      return AccessRoute{local->second, Memory::Scalar, Resource::ScalarAccess};
-    }
-  }
-
-  if (result_class && *result_class != Memory::External && has_scalar_input &&
-      std::any_of(inputs.begin(), inputs.end(), [&](const auto& input) {
-        return input.second == *result_class &&
-               std::any_of(results.begin(), results.end(),
-                           [&](const VarPtr& result) { return SameAllocation(input.first, result); });
-      })) {
-    return AccessRoute{Memory::Scalar, *result_class, Resource::ScalarAccess};
-  }
-
-  if (result_class && *result_class != Memory::External) {
-    if (std::any_of(inputs.begin(), inputs.end(),
-                    [](const auto& input) { return input.second == Memory::External; })) {
-      return LookupTransferRoute(Memory::External, *result_class);
-    }
-    std::set<Memory> local_inputs;
-    for (const auto& [var, memory] : inputs) {
-      static_cast<void>(var);
-      if (memory != Memory::External && memory != Memory::Scalar) local_inputs.insert(memory);
-    }
-    // A mutating operation such as tile.assemble reads its destination and
-    // returns an updated value in that same memory class. The destination-side
-    // read does not identify the transfer engine.
-    std::set<Memory> transfer_sources = local_inputs;
-    transfer_sources.erase(*result_class);
-    if (transfer_sources.size() == 1) {
-      if (const auto transfer = LookupTransferRoute(*transfer_sources.begin(), *result_class)) {
-        return transfer;
-      }
-    }
-    // A move within one memory class is a copy, not a compute operation: the
-    // vector unit performs it even between two L0 buffers. Reading the class
-    // alone would call it matrix compute and hide a real handoff.
-    if (IsOp(call, "tile.move") && transfer_sources.empty() && !local_inputs.empty()) {
-      return AccessRoute{*result_class, *result_class, Resource::VectorCompute};
-    }
-    const bool all_ub =
-        *result_class == Memory::Ub && std::all_of(local_inputs.begin(), local_inputs.end(),
-                                                   [](Memory memory) { return memory == Memory::Ub; });
-    if (all_ub) return AccessRoute{Memory::Ub, Memory::Ub, Resource::VectorCompute};
-    const bool all_l0 =
-        *result_class == Memory::L0 && std::all_of(local_inputs.begin(), local_inputs.end(),
-                                                   [](Memory memory) { return memory == Memory::L0; });
-    if (all_l0) return AccessRoute{Memory::L0, Memory::L0, Resource::MatrixCompute};
-  }
-
-  if (result_class && *result_class == Memory::External) {
-    std::set<Memory> local_inputs;
-    for (const auto& [var, memory] : inputs) {
-      static_cast<void>(var);
-      if (memory != Memory::External && memory != Memory::Scalar) local_inputs.insert(memory);
-    }
-    if (local_inputs.size() == 1) return LookupTransferRoute(*local_inputs.begin(), Memory::External);
-  }
-  return std::nullopt;
-}
-
-// ---------------------------------------------------------------------------
-// Access collection
-// ---------------------------------------------------------------------------
-
 using TupleResultElements = std::unordered_map<const Var*, std::map<int, VarPtr>>;
-
-std::optional<int64_t> ConstantValue(const ExprPtr& value) {
-  const auto constant = As<ConstInt>(value);
-  return constant ? std::optional<int64_t>(constant->value_) : std::nullopt;
-}
-
-std::vector<std::optional<int64_t>> ShapeEvidence(const std::vector<ExprPtr>& shape) {
-  std::vector<std::optional<int64_t>> result;
-  result.reserve(shape.size());
-  for (const auto& dim : shape) result.push_back(ConstantValue(dim));
-  return result;
-}
-
-using StaticRectangle = std::array<int64_t, 2>;
-
-std::optional<StaticRectangle> GetStaticRectangle(const std::vector<ExprPtr>& shape) {
-  if (shape.size() != 2) return std::nullopt;
-  const auto rows = ConstantValue(shape[0]);
-  const auto cols = ConstantValue(shape[1]);
-  if (!rows || !cols) return std::nullopt;
-  return StaticRectangle{*rows, *cols};
-}
-
-bool FitsRectangle(StaticRectangle shape, StaticRectangle offset, StaticRectangle parent) {
-  for (size_t axis = 0; axis < shape.size(); ++axis) {
-    if (shape[axis] <= 0 || offset[axis] < 0 || offset[axis] > parent[axis] ||
-        shape[axis] > parent[axis] - offset[axis]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// A full-height prefix of complete NZ box columns is contiguous. Callers
-// supply the extents of the instruction that touches the bytes, independently
-// of the reservation size. Partial boxes need a different padding contract.
-std::optional<ReuseByteRows> BoxedAccumulatorPrefix(const TileType& tile, StaticRectangle touched,
-                                                    uint64_t capacity) {
-  const auto geometry = tile_view_semantics::GetAccumulatorTileGeometry(tile);
-  const auto [rows, cols] = touched;
-  const auto shape = GetStaticRectangle(tile.shape_);
-  if (!geometry || !shape || !FitsRectangle(touched, {0, 0}, *shape) || rows != geometry->col_stride ||
-      cols % geometry->box.cols != 0 || rows > 4095 || cols > 4095) {
-    return std::nullopt;
-  }
-  const auto bytes = static_cast<uint64_t>(rows * cols) * tile.dtype_.GetByte();
-  if (bytes > capacity) return std::nullopt;
-  return ReuseByteRows{0, 1, 0, bytes};
-}
-
-bool IsOrdinaryVecFootprintLayout(const TileTypePtr& tile) {
-  if (!tile || !tile->memref_ || tile->memory_space_ != MemorySpace::Vec || tile->shape_.size() != 2) {
-    return false;
-  }
-  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-  return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
-         view.pad == PadValue::null && view.compact == CompactMode::null && view.stride.empty() &&
-         (!view.start_offset || ConstantValue(view.start_offset) == 0);
-}
-
-bool IsA2A3VecStoreDtype(DataType dtype) {
-  return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
-         dtype == DataType::INT8 || dtype == DataType::UINT8 || dtype == DataType::INT16 ||
-         dtype == DataType::UINT16 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
-         dtype == DataType::INT64 || dtype == DataType::UINT64;
-}
-
-bool IsOrdinaryNdTensor(const TensorTypePtr& tensor) {
-  if (!tensor) return false;
-  // Materialized ND strides can have a symbolic leading extent, but every
-  // stride must still equal the row-major product of its trailing dimensions.
-  if (!tensor->tensor_view_) return true;
-  const auto& view = *tensor->tensor_view_;
-  if (view.layout != TensorLayout::ND || view.pad != PadValue::null ||
-      (!view.valid_shape.empty() && !AreExprVectorsEqual(view.valid_shape, tensor->shape_))) {
-    return false;
-  }
-  if (view.stride.empty()) return true;
-  if (view.stride.size() != tensor->shape_.size()) return false;
-  int64_t expected_stride = 1;
-  for (size_t axis = view.stride.size(); axis-- > 0;) {
-    if (ConstantValue(view.stride[axis]) != expected_stride) return false;
-    if (axis == 0) break;
-    const auto extent = ConstantValue(tensor->shape_[axis]);
-    if (!extent || *extent <= 0 || expected_stride > std::numeric_limits<int64_t>::max() / *extent) {
-      return false;
-    }
-    expected_stride *= *extent;
-  }
-  return true;
-}
-
-bool IsByteAddressableUnpacked(DataType dtype) {
-  return dtype.GetBit() >= 8 && dtype.GetBit() % 8 == 0 && !dtype.IsPackedFp4();
-}
-
-bool IsOrdinaryStoreControl(const CallPtr& call) {
-  return !GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call) &&
-         !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") && !call->GetKwarg<bool>("pre_relu", false) &&
-         GetIntKwarg(call->kwargs_, "st_phase", 0) == 0;
-}
-
-bool MatchesFlattenedNdShape(const std::vector<ExprPtr>& extents, const std::vector<ExprPtr>& tile_shape) {
-  if (extents.size() < 2 || tile_shape.size() != 2 || !AreExprsEqual(extents.back(), tile_shape.back())) {
-    return false;
-  }
-  int64_t rows = 1;
-  for (size_t axis = 0; axis + 1 < extents.size(); ++axis) {
-    const auto size = ConstantValue(extents[axis]);
-    if (!size || *size <= 0 || rows > std::numeric_limits<int64_t>::max() / *size) return false;
-    rows *= *size;
-  }
-  return ConstantValue(tile_shape.front()) == rows;
-}
-
-bool IsExactOrdinaryDma(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
-                        std::optional<PipeType> pipe) {
-  if (!tile || !call || call->args_.size() < 3 || call->args_.size() > 4) return false;
-  const auto offsets = As<MakeTuple>(call->args_[1]);
-  if (!offsets) return false;
-  if (kind == AccessKind::Write && pipe == PipeType::MTE2 && IsOp(call, "tile.load")) {
-    const auto gm = AsTensorTypeLike(call->args_[0]->GetType());
-    const auto shape = As<MakeTuple>(call->args_[2]);
-    const auto valid = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : shape;
-    return IsOrdinaryNdTensor(gm) && gm->dtype_ == tile->dtype_ &&
-           offsets->elements_.size() == gm->shape_.size() && shape &&
-           shape->elements_.size() == gm->shape_.size() && valid &&
-           AreExprVectorsEqual(valid->elements_, shape->elements_) &&
-           MatchesFlattenedNdShape(shape->elements_, tile->shape_);
-  }
-  if (kind == AccessKind::Read && pipe == PipeType::MTE3 && IsOp(call, "tile.store") &&
-      call->args_.size() == 3) {
-    const auto gm = AsTensorTypeLike(call->args_[2]->GetType());
-    return IsOrdinaryNdTensor(gm) && gm->dtype_ == tile->dtype_ && gm->shape_.size() == 2 &&
-           offsets->elements_.size() == 2 && IsOrdinaryStoreControl(call) &&
-           GetIntKwarg(call->kwargs_, "atomic", 0) == 0;
-  }
-  return false;
-}
-
-bool IsExactVectorFill(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
-                       std::optional<PipeType> pipe, bool allow_bf16 = false) {
-  if (!tile || kind != AccessKind::Write || pipe != PipeType::V || !IsOp(call, "tile.full") ||
-      call->args_.size() != 2) {
-    return false;
-  }
-  // A2/A3 TEXPANDS writes the complete valid rectangle of these native
-  // types. The caller still has to establish that it fills the allocation.
-  if (tile->dtype_ != DataType::FP16 && tile->dtype_ != DataType::FP32 && tile->dtype_ != DataType::INT16 &&
-      tile->dtype_ != DataType::INT32 && !(allow_bf16 && tile->dtype_ == DataType::BF16)) {
-    return false;
-  }
-  const auto shape = As<MakeTuple>(call->args_[0]);
-  return shape && AreExprVectorsEqual(shape->elements_, tile->shape_) &&
-         (As<ConstInt>(call->args_[1]) || As<ConstFloat>(call->args_[1])) &&
-         call->GetKwarg<DataType>("dtype", DataType{}) == tile->dtype_;
-}
-
-bool IsDenseScalarElementwise(const CallPtr& call) {
-  if (!IsOp(call, "tile.adds") && !IsOp(call, "tile.muls")) return false;
-  if (call->args_.size() != 2 || !call->kwargs_.empty()) return false;
-  const auto input = As<TileType>(call->args_[0]->GetType());
-  const auto scalar = As<ScalarType>(call->args_[1]->GetType());
-  const auto output = As<TileType>(call->GetType());
-  // The A2/A3 Tile emitter lowers these FP32 signatures to one TADDS/TMULS
-  // with matching source and destination geometry and no scratch operand.
-  return input && scalar && output && input->dtype_ == DataType::FP32 && scalar->dtype_ == input->dtype_ &&
-         output->dtype_ == input->dtype_ && AreExprVectorsEqual(input->shape_, output->shape_) &&
-         AreExprVectorsEqual(GetValidShape(input), input->shape_) &&
-         AreExprVectorsEqual(GetValidShape(output), output->shape_);
-}
-
-/// Prove that one view covers a complete allocation in ordinary row-major
-/// order. MemRef size alone cannot distinguish padding or inherited pitch.
-bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const BufferViewAnalysis& views) {
-  const auto tile = As<TileType>(value->GetType());
-  if (!tile || !tile->memref_ || tile->shape_.size() != 2 || tile->memory_space_ != MemorySpace::Vec ||
-      !IsByteAddressableUnpacked(tile->dtype_)) {
-    return false;
-  }
-  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-  if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
-      view.pad != PadValue::null || view.compact != CompactMode::null ||
-      (view.start_offset && ConstantValue(view.start_offset) != 0) ||
-      !AreExprVectorsEqual(view.valid_shape, tile->shape_)) {
-    return false;
-  }
-  if (!view.stride.empty() && (view.stride.size() != 2 || ConstantValue(view.stride[1]) != 1 ||
-                               ConstantValue(view.stride[0]) != ConstantValue(tile->shape_[1]))) {
-    return false;
-  }
-  const auto memref = GetDefinedMemRef(tile);
-  return ConstantValue(memref->byte_offset_) == 0 && memref->size_ == allocation_bytes &&
-         utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec) == allocation_bytes &&
-         !views.IsWindow(value) && views.HasDenseRowPitch(value);
-}
-
-class TransferViewAnalysis : public BufferViewAnalysis {
- public:
-  explicit TransferViewAnalysis(const StmtPtr& body, bool collect_footprints)
-      : collect_footprints_(collect_footprints) {
-    VisitStmt(body);
-  }
-
-  ExprPtr DefinitionOf(const VarPtr& value) const {
-    const auto it = definitions_.find(value.get());
-    return it == definitions_.end() ? nullptr : it->second;
-  }
-
-  bool AllowsStaticValidity(const Var* base, StaticRectangle valid, bool is_window) const {
-    const auto it = valid_shape_updates_.find(base);
-    return it == valid_shape_updates_.end() || (!is_window && it->second == valid);
-  }
-
- protected:
-  void VisitStmt_(const AssignStmtPtr& assign) override {
-    definitions_.emplace(assign->var_.get(), assign->value_);
-    if (collect_footprints_) RecordValidShapeUpdate(assign->value_);
-    BufferViewAnalysis::VisitStmt_(assign);
-  }
-
-  void VisitStmt_(const EvalStmtPtr& eval) override {
-    if (collect_footprints_) RecordValidShapeUpdate(eval->expr_);
-    IRVisitor::VisitStmt_(eval);
-  }
-
- private:
-  void RecordValidShapeUpdate(const ExprPtr& expression) {
-    const auto call = As<Call>(expression);
-    if (!IsOp(call, "tile.set_validshape") || call->args_.size() != 3) return;
-    const auto tile = As<TileType>(call->args_[0]->GetType());
-    if (!tile || !tile->memref_) return;
-    const Var* base = GetDefinedMemRef(tile)->base_.get();
-    const auto valid = GetStaticRectangle({call->args_[1], call->args_[2]});
-    const auto [it, inserted] = valid_shape_updates_.try_emplace(base, valid);
-    if (!inserted && it->second != valid) it->second = std::nullopt;
-  }
-
-  bool collect_footprints_;
-  std::unordered_map<const Var*, ExprPtr> definitions_;
-  // A Tile relabel mutates the native descriptor shared by its SSA aliases.
-  // Conflicting or symbolic updates make its static validity unprovable here.
-  std::unordered_map<const Var*, std::optional<StaticRectangle>> valid_shape_updates_;
-};
-
-// Logical MAD mode is separate from physical accumulator coverage.
-enum class AccumulatorMode { Initialize, Accumulate, Conditional, Mixed, Unknown, None };
-
-const char* AccumulatorModeName(AccumulatorMode mode) {
-  switch (mode) {
-    case AccumulatorMode::Initialize:
-      return "initialize";
-    case AccumulatorMode::Accumulate:
-      return "accumulate";
-    case AccumulatorMode::Conditional:
-      return "conditional";
-    case AccumulatorMode::Mixed:
-      return "mixed";
-    case AccumulatorMode::Unknown:
-      return "unknown";
-    case AccumulatorMode::None:
-      return "none";
-  }
-  INTERNAL_UNREACHABLE << "Internal error: unknown accumulator mode";
-}
-
-std::optional<AccumulatorMode> GetAccumulatorMode(const CallPtr& call, const char* position, size_t index,
-                                                  bool write) {
-  if (!call) {
-    return std::nullopt;
-  }
-  if (IsOp(call, "tile.matmul") && write && std::string_view(position) == "result") {
-    return AccumulatorMode::Initialize;
-  }
-  if (!IsOp(call, "tile.matmul_acc") || index != 0 || std::string_view(position) != "argument") {
-    return std::nullopt;
-  }
-  if (call->args_.size() == 3) {
-    return AccumulatorMode::Accumulate;
-  }
-  if (call->args_.size() != 4) {
-    return std::nullopt;
-  }
-  if (const auto init = As<ConstBool>(call->args_[3])) {
-    return init->value_ ? AccumulatorMode::Initialize : AccumulatorMode::Accumulate;
-  }
-  if (const auto init = As<ConstInt>(call->args_[3])) {
-    return init->value_ != 0 ? AccumulatorMode::Initialize : AccumulatorMode::Accumulate;
-  }
-  return AccumulatorMode::Conditional;
-}
 
 struct RecordedOperation {
   CallPtr call;
@@ -789,18 +210,6 @@ std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
   const auto step = transform_utils::EvalConstInt(loop->step_);
   if (!start || !stop || !step || *step == 0) return std::nullopt;
   return transform_utils::ComputeUnsignedTripCount(*start, *stop, *step);
-}
-
-std::pair<CallPtr, VarPtr> GetStatementCall(const Stmt* statement) {
-  if (!statement) return {};
-  if (statement->GetKind() == ObjectKind::AssignStmt) {
-    const auto& assign = static_cast<const AssignStmt&>(*statement);
-    return {As<Call>(assign.value_), assign.var_};
-  }
-  if (statement->GetKind() == ObjectKind::EvalStmt) {
-    return {As<Call>(static_cast<const EvalStmt&>(*statement).expr_), nullptr};
-  }
-  return {};
 }
 
 using loop_placement::ClassifyOverlap;
@@ -874,26 +283,13 @@ class TupleResultCollector : public IRVisitor {
   TupleResultElements elements_;
 };
 
-bool IsAllPipeBarrier(const CallPtr& call) {
-  return IsOp(call, "system.bar_all") && call->args_.empty() && call->kwargs_.empty();
-}
-
-bool IsManualSync(const CallPtr& call) {
-  return core_affinity::IsPipeBarrier(call) || core_affinity::IsBufferToken(call) ||
-         IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") || IsOp(call, "system.fence") ||
-         IsOp(call, "system.sync_src") || IsOp(call, "system.sync_dst") || IsOp(call, "system.syncall") ||
-         IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
-         IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block");
-}
-
 class AccessCollector : public IRVisitor {
  public:
-  AccessCollector(const AllocationPlan& plan, std::unordered_map<const Var*, size_t> interval_by_base,
-                  TupleResultElements tuple_results, const backend::Backend* backend,
-                  AccessRecorder* recorder, bool buffer_ir_selected, const std::vector<VarPtr>& params,
-                  ReuseRecognitionWork* work)
+  AccessCollector(const AllocationPlan& plan, const StmtPtr& body, TupleResultElements tuple_results,
+                  const backend::Backend* backend, AccessRecorder* recorder, bool buffer_ir_selected,
+                  const std::vector<VarPtr>& params, ReuseRecognitionWork* work)
       : plan_(plan),
-        interval_by_base_(std::move(interval_by_base)),
+        footprints_(plan, *backend, body, buffer_ir_selected, recorder != nullptr),
         tuple_results_(std::move(tuple_results)),
         backend_(backend),
         recorder_(recorder),
@@ -916,15 +312,14 @@ class AccessCollector : public IRVisitor {
         const auto scalar = As<ScalarType>(param->GetType());
         if (scalar && scalar->dtype_ == DataType::BOOL) boolean_parameters_.push_back(param.get());
         if (scalar) scalar_parameters_.insert(param.get());
-        if (const auto interval = FindInterval(param)) parameter_intervals_.insert(*interval);
+        if (const auto interval = footprints_.FindInterval(param)) parameter_intervals_.insert(*interval);
       }
     }
   }
 
   void Collect(const StmtPtr& body) {
-    body_ = body;
     VisitRegion(body);
-    if (TracksDirection()) Views();
+    if (TracksDirection()) footprints_.Views();
     order_.Finalize();
   }
 
@@ -942,9 +337,9 @@ class AccessCollector : public IRVisitor {
   const std::map<size_t, CountedLoop>& Loops() const { return loops_; }
   const std::map<size_t, ExprPtr>& Guards() const { return guards_; }
   const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
-  const TransferViewAnalysis& Definitions() const { return Views(); }
+  const TransferViewAnalysis& Definitions() const { return footprints_.Views(); }
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
-  const auto& IntervalsByBase() const { return interval_by_base_; }
+  const auto& IntervalsByBase() const { return footprints_.IntervalsByBase(); }
   bool HasRepeatingLoop() const { return has_repeating_loop_; }
   bool HasEarlyExit() const { return early_exit_count_ != 0; }
   bool HasUnmodelledSync() const { return unmodelled_sync_; }
@@ -974,7 +369,7 @@ class AccessCollector : public IRVisitor {
     const auto found = definition_nodes_.find(var);
     return found == definition_nodes_.end() ? std::nullopt : std::optional{found->second};
   }
-  std::optional<size_t> IntervalOf(const VarPtr& value) const { return FindInterval(value); }
+  std::optional<size_t> IntervalOf(const VarPtr& value) const { return footprints_.FindInterval(value); }
   bool DiagnosticWritesOverflow() const { return diagnostic_writes_.size() > kDiagnosticWriteLimit; }
   std::optional<bool> MayWriteBetween(size_t interval, std::optional<size_t> begin, size_t end,
                                       size_t& budget, std::optional<size_t>& blocking_node,
@@ -1034,7 +429,7 @@ class AccessCollector : public IRVisitor {
           return it != definition_nodes_.end() && it->second < store.node;
         });
     if (!definitions_predate) return false;
-    const auto interval = FindInterval(AsVarLike(call->args_[0]));
+    const auto interval = footprints_.FindInterval(AsVarLike(call->args_[0]));
     if (!interval) return false;
     const auto& source_accesses = DirectionalAccesses(*interval);
     if (source_accesses.empty() || source_accesses.size() > kDirectionalAccessLimit) return false;
@@ -1055,8 +450,9 @@ class AccessCollector : public IRVisitor {
         access.access_kind == AccessKind::Read && IsOp(call, "tile.store") && !call->args_.empty()
             ? AsVarLike(call->args_[0])
             : result;
-    return FindInterval(value) == interval &&
-           HasExactVectorFootprint(call, value, access.access_kind, backend_->TryInferPipe(call), interval);
+    return footprints_.FindInterval(value) == interval &&
+           footprints_.HasExactVectorFootprint(call, value, access.access_kind, backend_->TryInferPipe(call),
+                                               interval);
   }
 
   bool IsProvedWholeLoad(const AccessEndpoint& access, uint64_t bytes) const {
@@ -1067,7 +463,7 @@ class AccessCollector : public IRVisitor {
     return result && call && IsOp(call, "tile.load") &&
            IsExactOrdinaryDma(call, As<TileType>(result->GetType()), AccessKind::Write,
                               backend_->TryInferPipe(call)) &&
-           IsWholeDenseVecView(result, bytes, Views()) && HasBlockAlignedRows(result);
+           IsWholeDenseVecView(result, bytes, footprints_.Views()) && footprints_.HasBlockAlignedRows(result);
   }
 
   const char* SharedGmBlocker(const AccessEndpoint& store, const AccessEndpoint& load) const {
@@ -1091,8 +487,8 @@ class AccessCollector : public IRVisitor {
         (*source_type->memref_)->base_ == (*dest_type->memref_)->base_) {
       return "shared_gm_storage";
     }
-    const Var* source_root = GmRoot(source);
-    return source_root && source_root == GmRoot(destination) ? "shared_gm_storage" : nullptr;
+    const Var* source_root = footprints_.GmRoot(source);
+    return source_root && source_root == footprints_.GmRoot(destination) ? "shared_gm_storage" : nullptr;
   }
 
  protected:
@@ -1236,15 +632,6 @@ class AccessCollector : public IRVisitor {
     if (!compound_stack_.empty()) compound_stack_.back().children.push_back(representative);
   }
 
-  std::optional<size_t> FindInterval(const VarPtr& var) const {
-    if (!var) return std::nullopt;
-    const auto tile = As<TileType>(var->GetType());
-    if (!tile || !tile->memref_) return std::nullopt;
-    const MemRefPtr memref = GetDefinedMemRef(tile);
-    const auto found = interval_by_base_.find(memref->base_.get());
-    return found == interval_by_base_.end() ? std::nullopt : std::optional<size_t>(found->second);
-  }
-
   std::vector<VarPtr> ResolveCallResults(const VarPtr& result) const {
     if (!result) return {};
     if (!As<TupleType>(result->GetType())) return {result};
@@ -1257,854 +644,6 @@ class AccessCollector : public IRVisitor {
       results.push_back(element);
     }
     return results;
-  }
-
-  struct AccessRange {
-    uint64_t offset = 0;
-    uint64_t size = 0;
-    bool known = false;
-    bool full_allocation = false;
-  };
-
-  struct Operand {
-    size_t interval;
-    VarPtr value;
-    const char* position;
-    size_t index;
-  };
-
-  struct VectorOperandProof {
-    size_t payload_index;
-    PayloadCoverage payload_coverage = PayloadCoverage::Unknown;
-    bool whole_result = false;
-
-    // Coverage describes the allocation-level operand proof. In particular,
-    // bounded gather payload is not an exact physical lane map.
-    [[nodiscard]] VectorOperandFact ForOperand(const Operand& operand, bool write) const {
-      if (write) {
-        return {VectorOperandRole::Result, whole_result ? PayloadCoverage::Whole : PayloadCoverage::Unknown};
-      }
-      if (operand.index != payload_index) return {VectorOperandRole::Descriptor, PayloadCoverage::Unknown};
-      return {VectorOperandRole::Payload, payload_coverage};
-    }
-  };
-
-  AccessRange GetAccessRange(const VarPtr& var, size_t interval) const {
-    AccessRange range;
-    const auto tile = As<TileType>(var->GetType());
-    if (!tile || !tile->memref_) return range;
-    const MemRefPtr memref = GetDefinedMemRef(tile);
-    const auto offset = As<ConstInt>(memref->byte_offset_);
-    if (!offset || offset->value_ < 0) return range;
-    range.offset = static_cast<uint64_t>(offset->value_);
-    range.size = memref->size_;
-    range.known = true;
-    // A view that covers the allocation's bytes but only part of its logical
-    // window is still a partial access.
-    range.full_allocation = range.offset == 0 &&
-                            range.size == static_cast<uint64_t>(plan_.intervals[interval].size) &&
-                            IsFullyValidTile(tile);
-    return range;
-  }
-
-  static bool IsFullyValidTile(const TileTypePtr& tile) {
-    return tile && AreExprVectorsEqual(GetValidShape(tile), tile->shape_);
-  }
-
-  static bool IsZeroOffsetTuple(const ExprPtr& expression, size_t expected_rank) {
-    const auto offsets = As<MakeTuple>(expression);
-    if (!offsets || offsets->elements_.size() != expected_rank) return false;
-    return std::all_of(offsets->elements_.begin(), offsets->elements_.end(), [](const ExprPtr& offset) {
-      const auto value = As<ConstInt>(offset);
-      return value && value->value_ == 0;
-    });
-  }
-
-  static bool IsProvablyWholeStore(const CallPtr& call) {
-    if (!IsOp(call, "tile.store") || call->args_.size() != 3) return false;
-    return IsFullyValidTile(As<TileType>(call->args_[0]->GetType()));
-  }
-
-  const TransferViewAnalysis& Views() const {
-    if (!views_) views_.emplace(body_, recorder_ != nullptr);
-    return *views_;
-  }
-
-  const char* CheckStoreViewChain(const Operand& operand, const VarPtr& root, uint64_t root_origin,
-                                  StaticRectangle root_shape, uint64_t pitch, uint64_t element_bytes) const {
-    constexpr size_t kViewDepthLimit = 16;
-    const uint64_t allocation = plan_.intervals[operand.interval].size;
-    VarPtr value = operand.value;
-    for (size_t depth = 0; value != root; ++depth) {
-      if (depth == kViewDepthLimit) return "view_depth_limit";
-      const auto definition = Views().DefinitionOf(value);
-      const auto call = As<Call>(definition);
-      const bool slice = IsOp(call, "tile.slice");
-      const bool relabel = IsOp(call, "tile.set_validshape");
-      VarPtr parent = AsVarLike(definition);
-      if ((slice || relabel) && !call->args_.empty()) parent = AsVarLike(call->args_[0]);
-      if (!SameAllocation(value, parent)) return "unproved_view_provenance";
-
-      const auto type = As<TileType>(value->GetType());
-      const auto parent_type = As<TileType>(parent->GetType());
-      if (!IsOrdinaryVecFootprintLayout(type) || !IsOrdinaryVecFootprintLayout(parent_type) ||
-          type->dtype_ != parent_type->dtype_) {
-        return "unsupported_tile_layout";
-      }
-      const auto memory = GetDefinedMemRef(type);
-      const auto parent_memory = GetDefinedMemRef(parent_type);
-      const auto stored = ConstantValue(memory->byte_offset_);
-      const auto parent_stored = ConstantValue(parent_memory->byte_offset_);
-      if (memory->slot_count_ != 1 || memory->slot_index_ || !stored || *stored < 0 || !parent_stored ||
-          *parent_stored < 0 || static_cast<uint64_t>(*parent_stored) > allocation ||
-          static_cast<uint64_t>(*stored) > allocation || memory->size_ > allocation - *stored) {
-        return "unproved_memref_bounds";
-      }
-
-      const auto shape = GetStaticRectangle(type->shape_);
-      const auto parent_shape = GetStaticRectangle(parent_type->shape_);
-      if (slice) {
-        if (call->args_.size() != 3 && call->args_.size() != 4) return "unsupported_subview_signature";
-        const auto shape_tuple = As<MakeTuple>(call->args_[1]);
-        const auto offset_tuple = As<MakeTuple>(call->args_[2]);
-        const auto offsets = offset_tuple ? GetStaticRectangle(offset_tuple->elements_) : std::nullopt;
-        const auto native_offsets = Views().Get(value).offsets;
-        if (!shape || !parent_shape || !offsets || !native_offsets) return "non_static_slice";
-        if (!shape_tuple || GetStaticRectangle(shape_tuple->elements_) != shape) {
-          return "inconsistent_subview_shape";
-        }
-        if (!FitsRectangle(*parent_shape, {0, 0}, root_shape) ||
-            !FitsRectangle(*shape, *offsets, *parent_shape) ||
-            !FitsRectangle(*shape, *native_offsets, root_shape)) {
-          return "slice_out_of_bounds";
-        }
-
-        // An explicit validity tuple is passed directly to pto.subview. For
-        // the implicit form prove the whole window valid, so differing parent
-        // descriptor conventions cannot change the native valid extents.
-        const auto valid_tuple = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : nullptr;
-        if (call->args_.size() == 4 && !valid_tuple) return "unsupported_subview_signature";
-        const auto requested = valid_tuple && !valid_tuple->elements_.empty()
-                                   ? GetStaticRectangle(valid_tuple->elements_)
-                                   : shape;
-        const auto valid = GetStaticRectangle(GetValidShape(type));
-        const auto parent_valid = GetStaticRectangle(GetValidShape(parent_type));
-        if (!valid || !parent_valid || valid != requested || !FitsRectangle(*valid, {0, 0}, *shape) ||
-            !FitsRectangle(*parent_valid, {0, 0}, *parent_shape) ||
-            !FitsRectangle(*valid, *offsets, *parent_valid)) {
-          return "unproved_subview_validity";
-        }
-
-        // InitMemRef can annotate a nested slice using each parent's logical
-        // width. The Tile emitter consumes the subview itself, whose native
-        // address uses the inherited physical pitch at every step.
-        const uint64_t native =
-            root_origin + (*native_offsets)[0] * pitch + (*native_offsets)[1] * element_bytes;
-        const uint64_t delta = ((*offsets)[0] * (*parent_shape)[1] + (*offsets)[1]) * element_bytes;
-        if (*stored != *parent_stored && static_cast<uint64_t>(*stored) != native &&
-            (delta > allocation - *parent_stored ||
-             static_cast<uint64_t>(*stored) != *parent_stored + delta)) {
-          return "inconsistent_memref_offset";
-        }
-      } else if ((relabel && Views().IsWindow(parent)) || shape != parent_shape || stored != parent_stored) {
-        return "unproved_view_provenance";
-      } else if (!relabel && !AreExprVectorsEqual(GetValidShape(type), GetValidShape(parent_type))) {
-        return "ambiguous_validshape_update";
-      }
-      value = std::move(parent);
-    }
-    return nullptr;
-  }
-
-  static const char* CheckStorePartition(const CallPtr& call, const TileTypePtr& tile,
-                                         const std::optional<StaticRectangle>& valid) {
-    const auto destination = AsTensorTypeLike(call->args_[2]->GetType());
-    const auto offsets = As<MakeTuple>(call->args_[1]);
-    if (!AsVarLike(call->args_[2]) || !IsOrdinaryNdTensor(destination) ||
-        destination->dtype_ != tile->dtype_ || destination->shape_.size() != 2 || !offsets ||
-        offsets->elements_.size() != 2) {
-      return "unsupported_nd_partition";
-    }
-    const auto gm = GetStaticRectangle(destination->shape_);
-    if (!gm) return "non_static_gm_shape";
-    // The Tile emitter maps a singleton trailing GM dimension to DN.
-    if ((*gm)[1] == 1) return "unsupported_nd_partition";
-    if ((*gm)[0] <= 0 || (*gm)[1] <= 0) return "partition_out_of_bounds";
-    if (!valid) return nullptr;
-    if (!FitsRectangle(*valid, {0, 0}, *gm)) return "partition_out_of_bounds";
-    const uint64_t element_bytes = tile->dtype_.GetByte();
-    if (static_cast<uint64_t>((*gm)[1]) > std::numeric_limits<int32_t>::max() / element_bytes) {
-      return "store_descriptor_limit";
-    }
-    for (size_t axis = 0; axis < valid->size(); ++axis) {
-      const auto offset = ConstantValue(offsets->elements_[axis]);
-      if (offset && (*offset < 0 || *offset > (*gm)[axis] - (*valid)[axis])) return "partition_out_of_bounds";
-    }
-    return nullptr;
-  }
-
-  const char* DescribeStoreFootprint(const Operand& operand, const CallPtr& call, const TileTypePtr& tile,
-                                     std::optional<PipeType> pipe, ReusePhysicalFootprint& result) const {
-    if (call->args_.size() != 3 || pipe != PipeType::MTE3 || !IsOrdinaryStoreControl(call) ||
-        GetIntKwarg(call->kwargs_, "atomic", 0) != 0) {
-      return "unsupported_store_signature";
-    }
-    if (!IsOrdinaryVecFootprintLayout(tile)) return "unsupported_tile_layout";
-    if (!IsA2A3VecStoreDtype(tile->dtype_)) return "unsupported_store_dtype";
-    const auto valid_shape = tile_view_semantics::GetEffectiveTileView(*tile).valid_shape;
-    // The Tile emitter elides this ordinary store before creating its partition.
-    if (valid_shape.size() == 2 && tile_view_semantics::HasZeroValidExtent(valid_shape)) {
-      if (const char* reason = CheckStorePartition(call, tile, std::nullopt)) return reason;
-      result.logical_valid_rows = result.must = result.may = ReuseByteRows{};
-      return "statically_elided_store";
-    }
-    const auto valid = GetStaticRectangle(valid_shape);
-    const auto shape = GetStaticRectangle(tile->shape_);
-    if (!valid || !shape) return "non_static_tile_extents";
-    if (!FitsRectangle(*valid, {0, 0}, *shape)) return "invalid_tile_extents";
-    // TStoreUb2gmNd2nd uses the penultimate GM dimension as the burst count.
-    if ((*valid)[0] >= 4096) return "store_descriptor_limit";
-
-    const auto view = Views().Get(operand.value);
-    if (!view.root || !view.offsets || !view.row_bytes || !SameAllocation(operand.value, view.root)) {
-      return "unproved_view_provenance";
-    }
-    const auto root_type = As<TileType>(view.root->GetType());
-    if (!IsOrdinaryVecFootprintLayout(root_type) || root_type->dtype_ != tile->dtype_) {
-      return "unsupported_tile_layout";
-    }
-    const auto definition = As<Call>(Views().DefinitionOf(view.root));
-    if (!IsOp(definition, "tile.full") && !IsOp(definition, "tile.load") &&
-        !IsOp(definition, "tile.create")) {
-      return "unproved_storage_owner";
-    }
-    const auto memory = GetDefinedMemRef(root_type);
-    const auto root_origin = ConstantValue(memory->byte_offset_);
-    const uint64_t allocation = plan_.intervals[operand.interval].size;
-    const uint64_t capacity = backend_->GetMemSize(MemorySpace::Vec);
-    if (!root_origin || *root_origin < 0 || memory->slot_count_ != 1 || memory->slot_index_ ||
-        static_cast<uint64_t>(*root_origin) > allocation || memory->size_ > allocation - *root_origin ||
-        allocation > capacity) {
-      return "unproved_memref_bounds";
-    }
-    const auto root_shape = GetStaticRectangle(root_type->shape_);
-    if (!root_shape || !FitsRectangle(*shape, *view.offsets, *root_shape)) return "slice_out_of_bounds";
-    const uint64_t pitch = *view.row_bytes;
-    const uint64_t element_bytes = tile->dtype_.GetByte();
-    if (pitch == 0 || pitch % element_bytes != 0 ||
-        pitch / element_bytes != static_cast<uint64_t>((*root_shape)[1]) ||
-        static_cast<uint64_t>((*root_shape)[0]) > memory->size_ / pitch) {
-      return "unproved_storage_bounds";
-    }
-    // The root geometry bounds all products below by the checked Vec capacity.
-    if (const char* reason =
-            CheckStoreViewChain(operand, view.root, *root_origin, *root_shape, pitch, element_bytes)) {
-      return reason;
-    }
-    if (!Views().AllowsStaticValidity(memory->base_.get(), *valid, view.window)) {
-      return "ambiguous_validshape_update";
-    }
-    const auto [row, col] = *view.offsets;
-    const auto root_offset = RootRelativeOffset(*root_origin, row, pitch, col, element_bytes);
-    if (!root_offset) return "unproved_storage_bounds";
-    const uint64_t offset = *root_offset;
-    const uint64_t width = (*valid)[1] * element_bytes;
-    const uint64_t rows = (*valid)[0];
-    result.logical_valid_rows = ReuseByteRows{offset, rows, pitch, width};
-    if (const char* reason = CheckStorePartition(call, tile, valid)) return reason;
-
-    // PTO-ISA 01439aa7 TStoreUb2gmNd2nd passes a byte burst length and a UB
-    // gap in whole 32-byte blocks to the A2/A3 aligned-copy instruction. For
-    // an aligned origin and pitch the programmed UB stride is the inherited
-    // pitch. The valid bytes are required; the descriptors leave any padding
-    // reads unresolved. The aligned burst must also fit in the owning row.
-    const uint64_t rounded_width = (width + kVecBlockBytes - 1) / kVecBlockBytes * kVecBlockBytes;
-    if (pitch % kVecBlockBytes != 0 || offset % kVecBlockBytes != 0) return "unaligned_store_geometry";
-    if (rounded_width > pitch - col * element_bytes) return "unproved_storage_bounds";
-    result.must = result.logical_valid_rows;
-    result.may = ReuseByteRows{static_cast<uint64_t>(*root_origin), 1, 0, (*root_shape)[0] * pitch};
-    return offset == static_cast<uint64_t>(*root_origin) && rows == static_cast<uint64_t>((*root_shape)[0]) &&
-                   width == pitch
-               ? "proved_dense_store"
-               : "conservative_storage_envelope";
-  }
-
-  std::optional<StaticRectangle> StaticOperandDescriptor(const VarPtr& value, MemorySpace space) const {
-    const auto type = value ? As<TileType>(value->GetType()) : nullptr;
-    if (!type || !type->memref_ || type->memory_space_ != space || Views().IsWindow(value)) {
-      return std::nullopt;
-    }
-    const auto mem = GetDefinedMemRef(type);
-    const auto view = tile_view_semantics::GetEffectiveTileView(*type);
-    const auto shape = GetStaticRectangle(type->shape_);
-    const auto valid = GetStaticRectangle(view.valid_shape);
-    if (!shape || !valid || !FitsRectangle(*valid, {0, 0}, *shape) || mem->slot_count_ != 1 ||
-        mem->slot_index_ || ConstantValue(mem->byte_offset_) != 0 || !view.stride.empty() ||
-        view.start_offset || view.compact != CompactMode::null ||
-        !Views().AllowsStaticValidity(mem->base_.get(), *valid, false)) {
-      return std::nullopt;
-    }
-    return valid;
-  }
-
-  std::optional<ReuseByteRows> AccStoreReadBytes(const Operand& operand, const CallPtr& call,
-                                                 const TileTypePtr& tile) const {
-    const auto valid = StaticOperandDescriptor(operand.value, MemorySpace::Acc);
-    // A2/A3 TStoreAccNz2nd programs m/n from the source valid extents and
-    // source stride from the physical height. Limit this to the ordinary
-    // unquantized full-shape ND store whose partition agrees with that view.
-    if ((tile->dtype_ != DataType::FP32 && tile->dtype_ != DataType::INT32) || !valid ||
-        valid != GetStaticRectangle(tile->shape_) || call->args_.size() != 3 ||
-        !IsOrdinaryStoreControl(call) || GetIntKwarg(call->kwargs_, "atomic", 0) != 0 ||
-        CheckStorePartition(call, tile, valid)) {
-      return std::nullopt;
-    }
-    return BoxedAccumulatorPrefix(
-        *tile, *valid,
-        std::min<uint64_t>(GetDefinedMemRef(tile)->size_, plan_.intervals[operand.interval].size));
-  }
-
-  // A2/A3 TMATMUL uses Left.ValidRow and Right.ValidCol. In ordinary boxed
-  // Acc storage, complete block columns are contiguous when MAD covers all
-  // physical rows. An INT32 allocation may reserve more rows than MAD writes.
-  std::optional<ReuseByteRows> MadWriteBytes(const Operand& operand, const CallPtr& call,
-                                             const VarPtr& result) const {
-    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
-    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
-        !SameAllocation(operand.value, result)) {
-      return std::nullopt;
-    }
-    const size_t lhs_index = IsOp(call, "tile.matmul") ? 0 : 1;
-    if (call->args_.size() < lhs_index + 2) return std::nullopt;
-    // Use the result handle, as PTO codegen does for both forms of MAD. Each
-    // operand must have an independently known descriptor. Windows, slots and
-    // conflicting descriptor updates need their actual lowering semantics.
-    const auto left = AsVarLike(call->args_[lhs_index]);
-    const auto right = AsVarLike(call->args_[lhs_index + 1]);
-    const auto materialized = [&](const VarPtr& value) {
-      if (!value) return false;
-      auto definition = As<Call>(Views().DefinitionOf(value));
-      if (IsOp(definition, "tile.set_validshape") && !definition->args_.empty()) {
-        const auto parent = AsVarLike(definition->args_[0]);
-        if (!SameAllocation(parent, value)) return false;
-        definition = As<Call>(Views().DefinitionOf(parent));
-      }
-      return IsOp(definition, "tile.create") || IsOp(definition, "tile.extract") ||
-             IsOp(definition, "tile.move");
-    };
-    if (!materialized(left) || !materialized(right)) return std::nullopt;
-    const auto lhs = StaticOperandDescriptor(left, MemorySpace::Left);
-    const auto rhs = StaticOperandDescriptor(right, MemorySpace::Right);
-    const auto dst = StaticOperandDescriptor(result, MemorySpace::Acc);
-    if (!lhs || !rhs || !dst || StaticOperandDescriptor(operand.value, MemorySpace::Acc) != dst) {
-      return std::nullopt;
-    }
-    const auto acc = As<TileType>(result->GetType());
-    const auto source = As<TileType>(operand.value->GetType());
-    if (source->dtype_ != acc->dtype_ ||
-        GetStaticRectangle(source->shape_) != GetStaticRectangle(acc->shape_) ||
-        !tile_view_semantics::GetAccumulatorTileGeometry(*source)) {
-      return std::nullopt;
-    }
-    const auto m = (*lhs)[0];
-    const auto k = (*lhs)[1];
-    const auto n = (*rhs)[1];
-    // Restrict the proof to complete boxes. Partial-box writes (including
-    // the hardware m==1 promotion) and their padding are not proved here.
-    if ((*rhs)[0] != k || (*dst)[0] != m || n > (*dst)[1] || k > 4095) {
-      return std::nullopt;
-    }
-    const auto input_dtype = As<TileType>(left->GetType())->dtype_;
-    if (input_dtype != As<TileType>(right->GetType())->dtype_ ||
-        !((input_dtype == DataType::INT8 && acc->dtype_ == DataType::INT32) ||
-          ((input_dtype == DataType::BF16 || input_dtype == DataType::FP16) &&
-           acc->dtype_ == DataType::FP32))) {
-      return std::nullopt;
-    }
-    return BoxedAccumulatorPrefix(
-        *acc, {m, n},
-        std::min<uint64_t>(GetDefinedMemRef(acc)->size_, plan_.intervals[operand.interval].size));
-  }
-
-  std::optional<ReusePhysicalFootprint> DescribePhysicalFootprint(
-      const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call, const TileTypePtr& tile,
-      std::optional<PipeType> pipe, bool exact) const {
-    if (endpoint.memory_space == MemorySpace::Acc && operand.index == 0 &&
-        endpoint.access_kind == AccessKind::Read && pipe == PipeType::FIX && IsOp(call, "tile.store")) {
-      const auto* spec = backend_->GetExtension<backend::AscendTargetSpec>();
-      if (!buffer_ir_selected_ && spec && spec->toolchain.pto_target_arch == "a2a3") {
-        if (const auto bytes = AccStoreReadBytes(operand, call, tile)) {
-          return ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_boxed_fix_read"};
-        }
-      }
-      return std::nullopt;
-    }
-    if (endpoint.memory_space != MemorySpace::Vec || operand.index != 0) return std::nullopt;
-    const bool store = endpoint.access_kind == AccessKind::Read && IsOp(call, "tile.store");
-    const bool fill = endpoint.access_kind == AccessKind::Write && IsOp(call, "tile.full");
-    if (!store && !fill) return std::nullopt;
-    ReusePhysicalFootprint result;
-    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
-    if (buffer_ir_selected_) {
-      result.reason = "buffer_ir_selected";
-    } else if (!target || target->toolchain.pto_target_arch != "a2a3") {
-      result.reason = "unsupported_target";
-    } else if (endpoint.branch_path.size() + endpoint.loop_stack.size() > kDirectionalControlDepthLimit) {
-      result.reason = "control_depth_limit";
-    } else if (store) {
-      result.reason = DescribeStoreFootprint(operand, call, tile, pipe, result);
-    } else {
-      result.reason = "unproved_dense_fill";
-      const auto memory = GetDefinedMemRef(tile);
-      if (!exact || memory->slot_count_ != 1 || memory->slot_index_ || memory->size_ == 0 ||
-          memory->size_ > backend_->GetMemSize(MemorySpace::Vec)) {
-        return result;
-      }
-      const auto shape = GetStaticRectangle(tile->shape_);
-      const auto row_bytes = Views().Get(operand.value).row_bytes;
-      if (!shape || !row_bytes) return result;
-      const auto pitch = static_cast<uint64_t>(*row_bytes);
-      result.logical_valid_rows = result.must = result.may =
-          ReuseByteRows{0, static_cast<uint64_t>((*shape)[0]), pitch, pitch};
-      result.reason = "proved_dense_fill";
-    }
-    return result;
-  }
-
-  const Var* GmRoot(VarPtr value) const {
-    std::vector<VarPtr> aliases;
-    const Var* root = value.get();
-    while (value) {
-      if (const auto known = gm_roots_.find(value.get()); known != gm_roots_.end()) {
-        root = known->second;
-        break;
-      }
-      root = value.get();
-      aliases.push_back(value);
-      const auto definition = Views().DefinitionOf(value);
-      const auto call = As<Call>(definition);
-      if (call && call->args_.size() >= 3 && IsOp(call, "tile.store")) {
-        value = AsVarLike(call->args_[2]);
-      } else if (call && !call->args_.empty() &&
-                 (IsOp(call, "tensor.view") || IsOp(call, "tensor.reshape"))) {
-        value = AsVarLike(call->args_[0]);
-      } else {
-        value = AsVarLike(definition);
-      }
-    }
-    for (const auto& alias : aliases) gm_roots_.emplace(alias.get(), root);
-    return root;
-  }
-
-  bool HasBlockAlignedRows(const VarPtr& value) const {
-    const auto pitch = Views().Get(value).row_bytes;
-    return pitch && *pitch % kVecBlockBytes == 0;
-  }
-
-  bool IsFullVectorBlockView(const VarPtr& value) {
-    const auto interval = FindInterval(value);
-    if (!interval) return false;
-    const auto bytes = plan_.intervals[*interval].size;
-    const auto type = As<TileType>(value->GetType());
-    const auto memref = GetDefinedMemRef(type);
-    if (memref->slot_count_ != 1 || memref->slot_index_) return false;
-    if (IsWholeDenseVecView(value, bytes, Views())) return HasBlockAlignedRows(value);
-
-    // A packed rank-one load can be relabeled as the single row of
-    // TCOLEXPAND. BufferViewAnalysis has no pitch for rank one, so prove this
-    // specific relabel without assuming that arbitrary reshapes are dense.
-    const auto reshape = As<Call>(Views().DefinitionOf(value));
-    if (type->shape_.size() != 2 || ConstantValue(type->shape_[0]) != 1 || Views().IsWindow(value) ||
-        bytes % kVecBlockBytes != 0 || !IsOp(reshape, "tile.reshape") || reshape->args_.size() != 2) {
-      return false;
-    }
-    const auto parent = AsVarLike(reshape->args_[0]);
-    if (!SameAllocation(value, parent)) return false;
-    const auto parent_type = As<TileType>(parent->GetType());
-    const auto load = As<Call>(Views().DefinitionOf(parent));
-    if (!IsOp(load, "tile.load") || parent_type->shape_.size() != 1 ||
-        !AreExprsEqual(type->shape_[1], parent_type->shape_[0]) || type->dtype_ != parent_type->dtype_) {
-      return false;
-    }
-    for (const auto& tile : {type, parent_type}) {
-      const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-      const auto reference = GetDefinedMemRef(tile);
-      if (tile->memory_space_ != MemorySpace::Vec || view.blayout != TileLayout::row_major ||
-          view.slayout != TileLayout::none_box || view.pad != PadValue::null ||
-          view.compact != CompactMode::null || (view.start_offset && ConstantValue(view.start_offset) != 0) ||
-          !view.stride.empty() || !IsFullyValidTile(tile) || ConstantValue(reference->byte_offset_) != 0 ||
-          reference->slot_count_ != 1 || reference->slot_index_ || reference->size_ != bytes ||
-          utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec) != bytes) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  bool UsesDenseVectorOperandContract() const {
-    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
-    return !buffer_ir_selected_ && target && target->toolchain.has_dense_tcolexpand_and_mask_tgather_contract;
-  }
-
-  bool HasExactVectorFootprint(const CallPtr& call, const VarPtr& value, AccessKind kind,
-                               std::optional<PipeType> pipe, size_t interval, bool allow_bf16 = false) const {
-    const auto tile = value ? As<TileType>(value->GetType()) : nullptr;
-    return (IsExactOrdinaryDma(call, tile, kind, pipe) ||
-            (UsesDenseVectorOperandContract() && IsExactVectorFill(call, tile, kind, pipe, allow_bf16))) &&
-           IsWholeDenseVecView(value, plan_.intervals[interval].size, Views()) && HasBlockAlignedRows(value);
-  }
-
-  bool HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
-                                          AccessKind kind, std::optional<PipeType> pipe) {
-    if (pipe != PipeType::V || !UsesDenseVectorOperandContract() || !IsDenseScalarElementwise(call) ||
-        !result || operand.index != 0) {
-      return false;
-    }
-    const auto source = AsVarLike(call->args_[0]);
-    const auto source_interval = FindInterval(source);
-    const auto dest_interval = FindInterval(result);
-    if (!source_interval || !dest_interval || *source_interval == *dest_interval ||
-        operand.value != (kind == AccessKind::Read ? source : result)) {
-      return false;
-    }
-    for (const auto& value : {source, result}) {
-      const auto reference = GetDefinedMemRef(As<TileType>(value->GetType()));
-      if (reference->slot_count_ != 1 || reference->slot_index_) return false;
-    }
-    return IsWholeDenseVecView(source, plan_.intervals[*source_interval].size, Views()) &&
-           HasBlockAlignedRows(source) &&
-           IsWholeDenseVecView(result, plan_.intervals[*dest_interval].size, Views()) &&
-           HasBlockAlignedRows(result);
-  }
-
-  bool HasDenseAbsFootprint(const CallPtr& call, const Operand& operand, const VarPtr& result,
-                            AccessKind kind, std::optional<PipeType> pipe) {
-    // A2/A3 TABS uses TUNARY with matching full valid FP32 rectangles. Its
-    // vector mask covers exactly the dense rectangle; partial valid shapes,
-    // aliases and other target implementations need independent proof.
-    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
-    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
-        pipe != PipeType::V || !IsOp(call, "tile.abs") || call->args_.size() != 1 || !call->kwargs_.empty() ||
-        operand.index != 0 || !result) {
-      return false;
-    }
-    const auto source = AsVarLike(call->args_[0]);
-    const auto source_interval = FindInterval(source);
-    const auto dest_interval = FindInterval(result);
-    if (!source_interval || !dest_interval || *source_interval == *dest_interval ||
-        operand.value != (kind == AccessKind::Read ? source : result)) {
-      return false;
-    }
-    const auto src = As<TileType>(source->GetType());
-    const auto dst = As<TileType>(result->GetType());
-    if (!src || !dst || !src->memref_ || !dst->memref_ || src->dtype_ != DataType::FP32 ||
-        dst->dtype_ != src->dtype_ || !AreExprVectorsEqual(src->shape_, dst->shape_)) {
-      return false;
-    }
-    for (const auto& value : {source, result}) {
-      const auto ref = GetDefinedMemRef(As<TileType>(value->GetType()));
-      const auto interval = FindInterval(value);
-      const auto shape = GetStaticRectangle(As<TileType>(value->GetType())->shape_);
-      if (ref->slot_count_ != 1 || ref->slot_index_ || !interval || !shape ||
-          !IsWholeDenseVecView(value, plan_.intervals[*interval].size, Views()) ||
-          !Views().AllowsStaticValidity(ref->base_.get(), *shape, Views().IsWindow(value)) ||
-          !HasBlockAlignedRows(value)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  // Bounds only constants and monotone min/max, with bounded SSA following.
-  // Unknown arithmetic stays unknown; this avoids overflow-prone evaluation.
-  std::pair<std::optional<int64_t>, std::optional<int64_t>> ScalarBounds(const ExprPtr& expr,
-                                                                         size_t& budget) {
-    if (!expr || budget == 0) {
-      return {};
-    }
-    --budget;
-    if (const auto value = ConstantValue(expr)) {
-      return {*value, *value};
-    }
-    if (const auto var = AsVarLike(expr)) {
-      return ScalarBounds(Views().DefinitionOf(var), budget);
-    }
-    const auto minimum = As<Min>(expr);
-    const auto maximum = As<Max>(expr);
-    if (!minimum && !maximum) {
-      return {};
-    }
-    const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr);
-    const auto [left_lo, left_hi] = ScalarBounds(binary->left_, budget);
-    const auto [right_lo, right_hi] = ScalarBounds(binary->right_, budget);
-    if (minimum) {
-      const auto lo = left_lo && right_lo ? std::optional{std::min(*left_lo, *right_lo)} : std::nullopt;
-      const auto hi = left_hi && right_hi ? std::optional{std::min(*left_hi, *right_hi)}
-                      : left_hi           ? left_hi
-                                          : right_hi;
-      return {lo, hi};
-    }
-    const auto lo = left_lo && right_lo ? std::optional{std::max(*left_lo, *right_lo)}
-                    : left_lo           ? left_lo
-                                        : right_lo;
-    const auto hi = left_hi && right_hi ? std::optional{std::max(*left_hi, *right_hi)} : std::nullopt;
-    return {lo, hi};
-  }
-
-  std::optional<ReusePhysicalFootprint> DescribeFillpadSource(const CallPtr& call, const Operand& operand,
-                                                              const VarPtr& result) {
-    ReusePhysicalFootprint unknown{std::nullopt, std::nullopt, std::nullopt,
-                                   "fillpad_source_footprint_unproved"};
-    if (call->args_.size() != 1 || !result || FindInterval(result) == operand.interval ||
-        !FindInterval(result)) {
-      return unknown;
-    }
-    const auto source = AsVarLike(call->args_[0]);
-    const auto tile = source ? As<TileType>(source->GetType()) : nullptr;
-    const auto output = As<TileType>(call->GetType());
-    const auto src_ref = tile && tile->memref_ ? GetDefinedMemRef(tile) : nullptr;
-    if (!tile || !output || !src_ref || tile->dtype_ != DataType::FP32 || output->dtype_ != tile->dtype_ ||
-        !AreExprVectorsEqual(tile->shape_, output->shape_) || Views().IsWindow(source) ||
-        !IsOp(As<Call>(Views().DefinitionOf(source)), "tile.load") || src_ref->slot_count_ != 1 ||
-        src_ref->slot_index_ || ConstantValue(src_ref->byte_offset_) != 0) {
-      return unknown;
-    }
-    const auto shape = GetStaticRectangle(tile->shape_);
-    const auto valid = GetValidShape(tile);
-    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    const auto pitch = Views().Get(source).row_bytes;
-    if (!shape || (*shape)[0] <= 0 || (*shape)[1] <= 0 ||
-        static_cast<uint64_t>((*shape)[1]) > std::numeric_limits<uint64_t>::max() / 4 || valid.size() != 2 ||
-        !AreExprsEqual(valid[1], tile->shape_[1]) || !pitch || *pitch <= 0 ||
-        static_cast<uint64_t>(*pitch) != static_cast<uint64_t>((*shape)[1]) * 4 ||
-        static_cast<uint64_t>((*shape)[0]) >
-            std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(*pitch) ||
-        *pitch % kVecBlockBytes != 0 || view.blayout != TileLayout::row_major ||
-        view.slayout != TileLayout::none_box || view.pad != PadValue::null ||
-        view.compact != CompactMode::null || !view.stride.empty() ||
-        (view.start_offset && ConstantValue(view.start_offset) != 0) ||
-        !Views().AllowsStaticValidity(src_ref->base_.get(), *shape, false) ||
-        src_ref->size_ != plan_.intervals[operand.interval].size ||
-        src_ref->size_ != static_cast<uint64_t>((*shape)[0]) * static_cast<uint64_t>(*pitch)) {
-      return unknown;
-    }
-    size_t bounds_budget = 64;
-    const auto [lower_rows, upper_rows] = ScalarBounds(valid[0], bounds_budget);
-    if (!lower_rows || !upper_rows || *lower_rows < 0 || *upper_rows > (*shape)[0]) {
-      return unknown;
-    }
-    const ReuseByteRows may{0, static_cast<uint64_t>((*shape)[0]), static_cast<uint64_t>(*pitch),
-                            static_cast<uint64_t>(*pitch)};
-    // Even a static source descriptor does not prove a read: TFILLPAD can
-    // return when its destination descriptor is empty or was narrowed.
-    return ReusePhysicalFootprint{std::nullopt, std::nullopt, may, "proved_fillpad_source_rows"};
-  }
-
-  static std::optional<int> GatherMaskPattern(const CallPtr& call, const TileTypePtr& src,
-                                              const TileTypePtr& dst) {
-    int pattern = 0;
-    DataType output_dtype = src->dtype_;
-    for (const auto& [key, value] : call->kwargs_) {
-      if (key == "mask_pattern") {
-        const auto* mask = std::any_cast<int>(&value);
-        if (!mask) {
-          return std::nullopt;
-        }
-        pattern = *mask;
-      } else if (key == "output_dtype") {
-        const auto* dtype = std::any_cast<DataType>(&value);
-        if (!dtype) {
-          return std::nullopt;
-        }
-        output_dtype = *dtype;
-      } else {
-        return std::nullopt;
-      }
-    }
-    if (pattern < 1 || pattern > 7 ||
-        (src->dtype_ != DataType::FP16 && src->dtype_ != DataType::FP32 && src->dtype_ != DataType::INT16 &&
-         src->dtype_ != DataType::INT32) ||
-        dst->dtype_ != output_dtype || dst->dtype_.GetBit() != src->dtype_.GetBit()) {
-      return std::nullopt;
-    }
-    return pattern;
-  }
-
-  std::optional<ReusePhysicalFootprint> DescribeAlternatingGatherResult(const CallPtr& call,
-                                                                        const Operand& operand,
-                                                                        const VarPtr& result) {
-    if (call->args_.size() != 1 || !result || result != operand.value) {
-      return std::nullopt;
-    }
-    // This diagnostic accepts the two alternating-lane patterns only. The
-    // input may be a checked contiguous slice of a larger dense root, as in
-    // top-k; no source-range fact is inferred from the compacted result.
-    const auto source = AsVarLike(call->args_[0]);
-    const auto src = source ? As<TileType>(source->GetType()) : nullptr;
-    const auto dst = As<TileType>(result->GetType());
-    const auto source_interval = FindInterval(source);
-    if (!src || !dst || !src->memref_ || !dst->memref_ || !source_interval ||
-        *source_interval == operand.interval || src->dtype_ != DataType::FP32 ||
-        (dst->dtype_ != DataType::FP32 && dst->dtype_ != DataType::INT32) ||
-        GetDefinedMemRef(src)->slot_count_ != 1 || GetDefinedMemRef(src)->slot_index_ ||
-        GetDefinedMemRef(dst)->slot_count_ != 1 || GetDefinedMemRef(dst)->slot_index_) {
-      return std::nullopt;
-    }
-    const auto pattern = GatherMaskPattern(call, src, dst);
-    if (!pattern || (*pattern != 1 && *pattern != 2)) {
-      return std::nullopt;
-    }
-    const auto src_shape = GetStaticRectangle(src->shape_);
-    const auto dst_shape = GetStaticRectangle(dst->shape_);
-    const auto root = Views().Get(source).root;
-    const auto root_type = root ? As<TileType>(root->GetType()) : nullptr;
-    const auto root_shape = root_type ? GetStaticRectangle(root_type->shape_) : std::nullopt;
-    if (!src_shape || !dst_shape || !root_type || !root_type->memref_ || !root_shape ||
-        (*src_shape)[0] != 1 || (*dst_shape)[0] != 1 || (*src_shape)[1] <= 0 || (*src_shape)[1] > 2040 ||
-        (*src_shape)[1] % 16 != 0 || (*dst_shape)[1] != (*src_shape)[1] / 2 || !IsFullyValidTile(src) ||
-        !IsWholeDenseVecView(result, plan_.intervals[operand.interval].size, Views()) ||
-        !Views().AllowsStaticValidity(GetDefinedMemRef(root_type)->base_.get(), *root_shape, false) ||
-        !Views().AllowsStaticValidity(GetDefinedMemRef(dst)->base_.get(), *dst_shape, false) ||
-        !(IsFullVectorBlockView(source) || ContiguousSlice(source, *source_interval))) {
-      return std::nullopt;
-    }
-    const auto bytes = plan_.intervals[operand.interval].size;
-    return ReusePhysicalFootprint{std::nullopt, ReuseByteRows{0, 1, 0, bytes}, ReuseByteRows{0, 1, 0, bytes},
-                                  "proved_alternating_gather_result"};
-  }
-
-  std::optional<ReusePhysicalFootprint> DescribeRowMaxScratch(const CallPtr& call, const Operand& operand,
-                                                              const VarPtr& result) {
-    if (call->args_.size() != 2) {
-      return std::nullopt;
-    }
-    ReusePhysicalFootprint unknown{std::nullopt, std::nullopt, std::nullopt,
-                                   "row_max_scratch_geometry_unproved"};
-    const auto source = AsVarLike(call->args_[0]);
-    const auto source_interval = FindInterval(source);
-    const auto tile = As<TileType>(operand.value->GetType());
-    const auto src = source ? As<TileType>(source->GetType()) : nullptr;
-    const auto result_interval = FindInterval(result);
-    if (!source_interval || !result_interval || *result_interval == *source_interval ||
-        *result_interval == operand.interval || *source_interval == operand.interval || !tile || !src ||
-        !tile->memref_ || !src->memref_ || tile->dtype_ != DataType::FP32 || src->dtype_ != DataType::FP32 ||
-        !IsWholeDenseVecView(source, plan_.intervals[*source_interval].size, Views()) ||
-        !IsWholeDenseVecView(operand.value, plan_.intervals[operand.interval].size, Views()) ||
-        GetDefinedMemRef(tile)->slot_count_ != 1 || GetDefinedMemRef(tile)->slot_index_ ||
-        GetDefinedMemRef(src)->slot_count_ != 1 || GetDefinedMemRef(src)->slot_index_) {
-      return unknown;
-    }
-    const auto source_shape = GetStaticRectangle(src->shape_);
-    const auto scratch_shape = GetStaticRectangle(tile->shape_);
-    if (!source_shape || source_shape != scratch_shape ||
-        !Views().AllowsStaticValidity(GetDefinedMemRef(src)->base_.get(), *source_shape,
-                                      Views().IsWindow(source))) {
-      return unknown;
-    }
-    const auto [rows, cols] = *source_shape;
-    // The optimized specializations use a different scratch layout. The
-    // generic FillTmp writes one repeat per row when there are at least two
-    // complete repeats, then TmpProc and the reduction reread only that repeat.
-    // Bound strides and row count so no alternate wide-stride or split path is
-    // needed, and exclude a trailing partial repeat.
-    const bool optimized = (rows == 64 && cols == 128) || (rows == 32 && cols == 256) ||
-                           (rows == 16 && cols == 512) || (rows == 8 && cols == 1024);
-    if (optimized || rows <= 0 || rows >= 255 || cols < 128 || cols % 64 != 0 || cols / 8 > 255) {
-      return unknown;
-    }
-    const ReuseByteRows bytes{0, static_cast<uint64_t>(rows), static_cast<uint64_t>(cols) * 4, 256};
-    return ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_row_max_scratch_rows"};
-  }
-
-  std::optional<ReusePhysicalFootprint> DescribeSpecialOperandFootprint(const CallPtr& call,
-                                                                        const Operand& operand,
-                                                                        const VarPtr& result,
-                                                                        std::optional<PipeType> pipe) {
-    const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
-    if (buffer_ir_selected_ || !target || target->toolchain.pto_target_arch != "a2a3" ||
-        pipe != PipeType::V || !call) {
-      return std::nullopt;
-    }
-    if (IsOp(call, "tile.fillpad") && operand.index == 0 &&
-        std::string_view(operand.position) == "argument") {
-      return DescribeFillpadSource(call, operand, result);
-    }
-    if (IsOp(call, "tile.gather_mask") && operand.index == 0 &&
-        std::string_view(operand.position) == "result") {
-      return DescribeAlternatingGatherResult(call, operand, result);
-    }
-    if (IsOp(call, "tile.row_max") && operand.index == 1 &&
-        std::string_view(operand.position) == "argument") {
-      return DescribeRowMaxScratch(call, operand, result);
-    }
-    return std::nullopt;
-  }
-
-  std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) {
-    const auto view = Views().Get(value);
-    const auto tile = As<TileType>(value->GetType());
-    const uint64_t bytes = plan_.intervals[interval].size;
-    if (!view.window || !view.root || !view.offsets || !view.row_bytes || *view.row_bytes <= 0 ||
-        !SameAllocation(value, view.root) || !IsWholeDenseVecView(view.root, bytes, Views()) ||
-        tile->shape_.size() != 2 || !IsFullyValidTile(tile)) {
-      return std::nullopt;
-    }
-    const auto layout = tile_view_semantics::GetEffectiveTileView(*tile);
-    const auto root = As<TileType>(view.root->GetType());
-    const auto rows = ConstantValue(tile->shape_[0]);
-    const auto cols = ConstantValue(tile->shape_[1]);
-    const auto root_rows = ConstantValue(root->shape_[0]);
-    const auto root_cols = ConstantValue(root->shape_[1]);
-    const auto [row, col] = *view.offsets;
-    if (tile->dtype_ != root->dtype_ || layout.blayout != TileLayout::row_major ||
-        layout.slayout != TileLayout::none_box || layout.pad != PadValue::null ||
-        layout.compact != CompactMode::null ||
-        (layout.start_offset && ConstantValue(layout.start_offset) != 0) || !layout.stride.empty() || !rows ||
-        !cols || !root_rows || !root_cols || *rows <= 0 || *cols <= 0 || row > *root_rows ||
-        *rows > *root_rows - row || col > *root_cols || *cols > *root_cols - col ||
-        (*rows > 1 && *cols != *root_cols)) {
-      return std::nullopt;
-    }
-    // The bounds above and the root's checked physical size bound the products.
-    const uint64_t row_bytes = *view.row_bytes;
-    const uint64_t width = static_cast<uint64_t>(*cols) * tile->dtype_.GetByte();
-    const auto root_offset = RootRelativeOffset(0, row, row_bytes, col, tile->dtype_.GetByte());
-    if (!root_offset) return std::nullopt;
-    const uint64_t offset = *root_offset;
-    const uint64_t size = static_cast<uint64_t>(*rows) * width;
-    const auto reference = GetDefinedMemRef(tile);
-    const auto stored_offset = ConstantValue(reference->byte_offset_);
-    // A logical slice can carry the allocation MemRef unchanged. If the
-    // MemRef already carries the slice offset, use the root-relative value once.
-    if (offset > bytes || size > bytes - offset || offset % kVecBlockBytes != 0 ||
-        width % kVecBlockBytes != 0 || !stored_offset || *stored_offset < 0 ||
-        (*stored_offset != 0 && static_cast<uint64_t>(*stored_offset) != offset) ||
-        reference->slot_count_ != 1 || reference->slot_index_) {
-      return std::nullopt;
-    }
-    return ByteSpan{offset, offset + size};
-  }
-
-  std::optional<ByteSpan> ScalarLane(const CallPtr& call, const Operand& operand) {
-    if (buffer_ir_selected_ || !call || !backend_->GetExtension<backend::AscendTargetSpec>() ||
-        operand.index != 0 || (!IsOp(call, "tile.read") && !IsOp(call, "tile.write")) ||
-        call->args_.size() != (IsOp(call, "tile.read") ? 2U : 3U) ||
-        !IsWholeDenseVecView(operand.value, plan_.intervals[operand.interval].size, Views())) {
-      return std::nullopt;
-    }
-    const auto indices = As<MakeTuple>(call->args_[1]);
-    if (!indices || indices->elements_.size() != 2) return std::nullopt;
-    const auto tile = As<TileType>(operand.value->GetType());
-    const auto row = ConstantValue(indices->elements_[0]);
-    const auto col = ConstantValue(indices->elements_[1]);
-    const auto rows = ConstantValue(tile->shape_[0]);
-    const auto cols = ConstantValue(tile->shape_[1]);
-    if (!row || !col || !rows || !cols || *row < 0 || *row >= *rows || *col < 0 || *col >= *cols) {
-      return std::nullopt;
-    }
-    const uint64_t width = tile->dtype_.GetByte();
-    const uint64_t offset = (static_cast<uint64_t>(*row) * *cols + *col) * width;
-    return ByteSpan{offset, offset + width};
   }
 
   void RecordDirectional(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
@@ -2124,7 +663,7 @@ class AccessCollector : public IRVisitor {
         bytes = fact.whole_bytes;
       } else if (fact.contiguous_dma) {
         bytes = fact.directional_bytes;
-      } else if (const auto lane = ScalarLane(call, operand)) {
+      } else if (const auto lane = footprints_.ScalarLane(call, operand)) {
         if (IsOp(call, "tile.write") && endpoint.access_kind == AccessKind::Read) {
           // tsetval only accesses one physical lane. Its returned value still
           // imports the incoming contents of every other lane.
@@ -2144,69 +683,6 @@ class AccessCollector : public IRVisitor {
                             ((!call->args_.empty() && AsVarLike(call->args_[0]) != operand.value) ||
                              (IsOp(call, "tile.write") && operand.index == 0));
     accesses.push_back({std::move(endpoint), pipe, bytes, pure_write, initial_only});
-  }
-
-  std::optional<VectorOperandProof> ProveVectorOperandRoles(const CallPtr& call, const VarPtr& result,
-                                                            std::optional<PipeType> pipe) {
-    const bool broadcast = IsOp(call, "tile.col_expand");
-    if (!broadcast && !IsOp(call, "tile.gather_mask")) return std::nullopt;
-    // Neither unary form has a Buffer recipe. The similarly named binary
-    // broadcast and indexed gather lower to different, multi-input ops.
-    if (!UsesDenseVectorOperandContract() || pipe != PipeType::V ||
-        call->args_.size() != (broadcast ? 2U : 1U) || !result) {
-      return std::nullopt;
-    }
-
-    const size_t payload_index = broadcast ? 1 : 0;
-    const auto source = AsVarLike(call->args_[payload_index]);
-    const auto src = source ? As<TileType>(source->GetType()) : nullptr;
-    const auto dst = As<TileType>(result->GetType());
-    if (!src || !dst || src->memory_space_ != MemorySpace::Vec || dst->memory_space_ != MemorySpace::Vec ||
-        src->shape_.size() != 2 || dst->shape_.size() != 2 || !IsByteAddressableUnpacked(src->dtype_)) {
-      return std::nullopt;
-    }
-    if (broadcast) {
-      // The Tile emitter passes only arg 1 to TCOLEXPAND. Arg 0 supplies
-      // the shape and validity from which the result descriptor was inferred.
-      const auto shape = As<TileType>(call->args_[0]->GetType());
-      if (!call->kwargs_.empty() || !shape || shape->memory_space_ != MemorySpace::Vec) return std::nullopt;
-      VectorOperandProof proof{payload_index};
-      const auto valid = GetValidShape(dst);
-      if (IsFullVectorBlockView(source) && src->dtype_ == dst->dtype_ && ConstantValue(src->shape_[0]) == 1 &&
-          AreExprsEqual(src->shape_[1], dst->shape_[1]) && valid.size() == 2 &&
-          ConstantValue(valid[0]).value_or(0) > 0 && AreExprsEqual(src->shape_[1], valid[1]) &&
-          (src->dtype_.GetByte() == 1 || src->dtype_.GetByte() == 2 || src->dtype_.GetByte() == 4)) {
-        proof.payload_coverage = PayloadCoverage::Whole;
-        proof.whole_result = AreExprVectorsEqual(shape->shape_, dst->shape_) &&
-                             AreExprVectorsEqual(GetValidShape(shape), GetValidShape(dst)) &&
-                             !SameAllocation(source, result) && IsFullVectorBlockView(result);
-      }
-      return proof;
-    }
-
-    // Exactly the row-axis TGATHER mask overload: the pattern is an
-    // instruction attribute. There are no index or scratch operands.
-    const auto pattern = GatherMaskPattern(call, src, dst);
-    if (!pattern) return std::nullopt;
-    VectorOperandProof proof{payload_index};
-    if (!IsFullVectorBlockView(source)) return proof;
-
-    // A2/A3 VREDUCEv2 consumes source rows in whole blocks and compacts
-    // the selected lanes into a dense destination. Keep the source as an
-    // upper bound because the selected lanes are not its physical access map.
-    constexpr int64_t kMaxRepeatField = 255;
-    const auto rows = ConstantValue(src->shape_[0]);
-    const auto cols = ConstantValue(src->shape_[1]);
-    const auto pitch = Views().Get(source).row_bytes;
-    if (!rows || !cols || !pitch || *rows > kMaxRepeatField || *pitch / kVecBlockBytes > kMaxRepeatField) {
-      return proof;
-    }
-    proof.payload_coverage = PayloadCoverage::Bounded;
-    const int64_t stride = *pattern == 7 ? 1 : (*pattern <= 2 ? 2 : 4);
-    proof.whole_result = *cols % stride == 0 && ConstantValue(dst->shape_[0]) == *rows &&
-                         ConstantValue(dst->shape_[1]) == *cols / stride && !SameAllocation(source, result) &&
-                         IsFullVectorBlockView(result);
-    return proof;
   }
 
   void RecordVectorCall(const CallPtr& call, const VarPtr& result, const VectorOperandProof& proof,
@@ -2252,150 +728,6 @@ class AccessCollector : public IRVisitor {
     }
   }
 
-  bool HasDenseVecProvenance(VarPtr value, uint64_t bytes) {
-    // Reshape and reinterpret are metadata-only relabels in Tile lowering.
-    // Check both ends, the materialized identity and the byte order at each
-    // step before treating a relabeled MemRef as a dense allocation.
-    std::vector<const Var*> inspected;
-    bool proved = false;
-    while (value) {
-      if (const auto known = dense_vec_provenance_.find(value.get()); known != dense_vec_provenance_.end()) {
-        proved = known->second;
-        break;
-      }
-      // Each link has the same allocation base, so the requested byte count
-      // is fixed for a value. Cache the walk even if it reaches a bad view.
-      inspected.push_back(value.get());
-      if (!IsWholeDenseVecView(value, bytes, Views())) break;
-      const auto definition = Views().DefinitionOf(value);
-      if (!definition) break;
-      VarPtr parent = AsVarLike(definition);
-      if (!parent) {
-        const auto call = As<Call>(definition);
-        if (!call || !call->op_) break;
-        const bool reinterpret = IsOp(call, "tile.reinterpret_view");
-        if (!IsOp(call, "tile.reshape") && !reinterpret && !IsOp(call, "tile.set_validshape")) {
-          // Originating executable writes are validated independently by
-          // the allocation frontier. Opaque aliases cannot establish pitch.
-          proved = ResolveAccessEvidence(call, {value}) == ExecutionMemoryAccessEvidence::Functional &&
-                   std::none_of(call->args_.begin(), call->args_.end(),
-                                [&](const ExprPtr& arg) { return SameAllocation(value, AsVarLike(arg)); });
-          break;
-        }
-        if (call->args_.empty()) break;
-        parent = AsVarLike(call->args_[0]);
-        const auto parent_tile = parent ? As<TileType>(parent->GetType()) : nullptr;
-        if (!parent_tile || (!reinterpret && parent_tile->dtype_ != As<TileType>(value->GetType())->dtype_)) {
-          break;
-        }
-      }
-      if (!SameAllocation(value, parent)) break;
-      value = std::move(parent);
-    }
-    for (const Var* item : inspected) dense_vec_provenance_.emplace(item, proved);
-    return proved;
-  }
-
-  ExplicitStoreAccess DescribeExplicitStore(const CallPtr& call, const Operand& operand,
-                                            std::optional<PipeType> pipe) {
-    if (!IsOrdinaryStoreControl(call)) {
-      return {ExplicitStoreStatus::FixpipeControl};
-    }
-    if (GetIntKwarg(call->kwargs_, "atomic", 0) != 0) return {ExplicitStoreStatus::AtomicStore};
-    if (buffer_ir_selected_ || pipe != PipeType::MTE3) return {ExplicitStoreStatus::UnsupportedStoreRoute};
-
-    const auto source = As<TileType>(operand.value->GetType());
-    const auto destination = AsTensorTypeLike(call->args_[2]->GetType());
-    if (!AsVarLike(call->args_[2]) || !IsOrdinaryNdTensor(destination)) {
-      return {ExplicitStoreStatus::NonDenseNdDestination};
-    }
-    if (source->dtype_ != destination->dtype_ || !IsByteAddressableUnpacked(source->dtype_)) {
-      return {ExplicitStoreStatus::PackedOrMismatchedDtype};
-    }
-    const auto partition = As<MakeTuple>(call->args_[3]);
-    const auto offsets = As<MakeTuple>(call->args_[1]);
-    const size_t rank = destination->shape_.size();
-    // The Tile emitter uses the explicit partition only for a rank-N GM
-    // tensor. Its row order is the dense flattening of the leading axes.
-    if (rank <= 2 || !partition || !offsets || partition->elements_.size() != rank ||
-        offsets->elements_.size() != rank || source->shape_.size() != 2) {
-      return {ExplicitStoreStatus::UnsupportedPartitionSignature};
-    }
-    if (!IsFullyValidTile(source)) return {ExplicitStoreStatus::PartialOrDynamicValidity};
-    for (size_t axis = 0; axis < rank; ++axis) {
-      const auto size = ConstantValue(partition->elements_[axis]);
-      if (!size || *size <= 0) return {ExplicitStoreStatus::NonStaticPartition};
-      const auto parent = ConstantValue(destination->shape_[axis]);
-      const auto offset = ConstantValue(offsets->elements_[axis]);
-      if ((parent && *size > *parent) || (offset && (*offset < 0 || (parent && *offset > *parent - *size)))) {
-        return {ExplicitStoreStatus::PartitionOutOfBounds};
-      }
-    }
-    if (!MatchesFlattenedNdShape(partition->elements_, source->shape_)) {
-      return {ExplicitStoreStatus::PartitionShapeMismatch};
-    }
-    Views();
-    if (!HasDenseVecProvenance(operand.value, plan_.intervals[operand.interval].size)) {
-      return {ExplicitStoreStatus::UnprovedDenseVecProvenance};
-    }
-    if (!HasBlockAlignedRows(operand.value)) return {ExplicitStoreStatus::UnalignedDmaRows};
-    return {ExplicitStoreStatus::ProvedWholeContiguousNdStore, plan_.intervals[operand.interval].size};
-  }
-
-  static bool IsProvablyWholeAssemble(const CallPtr& call, const std::vector<VarPtr>& results) {
-    if (!IsOp(call, "tile.assemble") || call->args_.size() != 3 || results.size() != 1) return false;
-
-    const VarPtr target_var = AsVarLike(call->args_[0]);
-    const VarPtr source_var = AsVarLike(call->args_[1]);
-    const VarPtr& result_var = results.front();
-    const auto target = target_var ? As<TileType>(target_var->GetType()) : nullptr;
-    const auto source = source_var ? As<TileType>(source_var->GetType()) : nullptr;
-    const auto result = result_var ? As<TileType>(result_var->GetType()) : nullptr;
-    if (!target || !source || !result || !target->memref_ || !source->memref_ || !result->memref_) {
-      return false;
-    }
-    if (!AreExprVectorsEqual(target->shape_, source->shape_) ||
-        !AreExprVectorsEqual(target->shape_, result->shape_)) {
-      return false;
-    }
-    if (!IsFullyValidTile(target) || !IsFullyValidTile(source) || !IsFullyValidTile(result)) return false;
-    if (!IsZeroOffsetTuple(call->args_[2], target->shape_.size())) return false;
-    return SameAllocation(target_var, result_var);
-  }
-
-  static bool IsProvablyBoundScaleExtract(const CallPtr& call, const std::vector<VarPtr>& results) {
-    if (!IsOp(call, "tile.extract_into") || call->args_.size() != 4 || results.size() != 1) {
-      return false;
-    }
-    const auto dst_var = AsVarLike(call->args_[0]);
-    const auto dst = dst_var ? As<TileType>(dst_var->GetType()) : nullptr;
-    // The pre-existing MX path writes an address-bound scale handle and
-    // returns that storage. A general caller-owned L0 window is not evidence
-    // of a whole-allocation transfer, so do not promote it.
-    return dst &&
-           (dst->memory_space_ == MemorySpace::LeftScale || dst->memory_space_ == MemorySpace::RightScale) &&
-           SameAllocation(dst_var, results.front());
-  }
-
-  static ExecutionMemoryAccessEvidence ResolveAccessEvidence(const CallPtr& call,
-                                                             const std::vector<VarPtr>& results) {
-    const auto& registry = OpRegistry::GetInstance();
-    if (!registry.IsRegistered(call->op_->name_)) return ExecutionMemoryAccessEvidence::Unknown;
-
-    const ExecutionMemoryAccessEvidence registered =
-        registry.GetEntry(call->op_->name_).GetExecutionMemoryAccessEvidence();
-    if (registered != ExecutionMemoryAccessEvidence::Unknown) return registered;
-
-    // Destination-passing and subrange operations remain Unknown by default.
-    // These cases are promoted locally only when their operands prove an
-    // exact whole-window access.
-    if (IsProvablyWholeStore(call) || IsProvablyWholeAssemble(call, results) ||
-        IsProvablyBoundScaleExtract(call, results)) {
-      return ExecutionMemoryAccessEvidence::Functional;
-    }
-    return ExecutionMemoryAccessEvidence::Unknown;
-  }
-
   void Poison(const std::vector<Operand>& reads, const std::vector<Operand>& writes) {
     std::unordered_set<size_t> touched;
     for (const auto& read : reads) touched.insert(read.interval);
@@ -2409,7 +741,7 @@ class AccessCollector : public IRVisitor {
       ++summaries_[interval].unsupported_accesses;
       return;
     }
-    const AccessRange range = GetAccessRange(var, interval);
+    const AccessRange range = footprints_.GetAccessRange(var, interval);
     endpoint.memory_space = *memory_space;
     endpoint.byte_offset = range.offset;
     endpoint.byte_size = range.size;
@@ -2470,12 +802,14 @@ class AccessCollector : public IRVisitor {
     // a pitched physical footprint must not become one contiguous span.
     if (!fact.exact && fact.supported &&
         (IsOp(call, "tile.load") || IsOp(call, "tile.store") || IsOp(call, "tile.full"))) {
-      Views();
-      fact.exact = HasExactVectorFootprint(call, operand.value, fact.site.phase, pipe, operand.interval,
-                                           /*allow_bf16=*/true);
+      footprints_.Views();
+      fact.exact =
+          footprints_.HasExactVectorFootprint(call, operand.value, fact.site.phase, pipe, operand.interval,
+                                              /*allow_bf16=*/true);
     }
     if (!fact.exact && fact.supported) {
-      fact.exact = HasExactScalarElementwiseFootprint(call, operand, result, fact.site.phase, pipe);
+      fact.exact =
+          footprints_.HasExactScalarElementwiseFootprint(call, operand, result, fact.site.phase, pipe);
     }
     if (fact.exact || (fact.vector_role && fact.vector_role->whole())) {
       fact.whole_bytes = ByteSpan{0, plan_.intervals[operand.interval].size};
@@ -2491,7 +825,7 @@ class AccessCollector : public IRVisitor {
       if (reference->slot_count_ == 1 && !reference->slot_index_ && !buffer_ir_selected_ &&
           IsExactOrdinaryDma(call, tile, fact.site.phase, pipe)) {
         fact.contiguous_dma = true;
-        fact.directional_bytes = ContiguousSlice(operand.value, operand.interval);
+        fact.directional_bytes = footprints_.ContiguousSlice(operand.value, operand.interval);
       }
     }
     return fact;
@@ -2523,7 +857,7 @@ class AccessCollector : public IRVisitor {
     }
 
     const auto tile = As<TileType>(operand.value->GetType());
-    const auto range = GetAccessRange(operand.value, operand.interval);
+    const auto range = footprints_.GetAccessRange(operand.value, operand.interval);
     endpoint.memory_space = plan_.intervals[operand.interval].memory_space;
     endpoint.byte_offset = range.offset;
     endpoint.byte_size = range.size;
@@ -2547,7 +881,7 @@ class AccessCollector : public IRVisitor {
     record.dtype = DataTypeToString(tile->dtype_);
     record.shape = ShapeEvidence(tile->shape_);
     record.valid_shape = ShapeEvidence(GetValidShape(tile));
-    record.row_pitch_bytes = Views().Get(operand.value).row_bytes;
+    record.row_pitch_bytes = footprints_.Views().Get(operand.value).row_bytes;
     record.memref_byte_size = GetDefinedMemRef(tile)->size_;
     if (range.known) record.memref_byte_offset = range.offset;
     if (std::string_view(reason) == "unclassified_access" && call && IsOp(call, "tile.store") &&
@@ -2576,13 +910,14 @@ class AccessCollector : public IRVisitor {
       record.accumulator_mode = AccumulatorModeName(*accumulator_mode);
     }
     if (!metadata && !descriptor) {
-      record.physical_footprint = DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
-      if (const auto special = DescribeSpecialOperandFootprint(call, operand, result, pipe)) {
+      record.physical_footprint =
+          footprints_.DescribePhysicalFootprint(operand, endpoint, call, tile, pipe, exact);
+      if (const auto special = footprints_.DescribeSpecialOperandFootprint(call, operand, result, pipe)) {
         record.physical_footprint = special;
       }
-      if (supported && HasDenseAbsFootprint(call, operand, result, endpoint.access_kind, pipe)) {
+      if (supported && footprints_.HasDenseAbsFootprint(call, operand, result, endpoint.access_kind, pipe)) {
         const auto shape = GetStaticRectangle(tile->shape_);
-        const auto pitch = Views().Get(operand.value).row_bytes;
+        const auto pitch = footprints_.Views().Get(operand.value).row_bytes;
         if (shape && pitch) {
           const ReuseByteRows bytes{0, static_cast<uint64_t>((*shape)[0]), static_cast<uint64_t>(*pitch),
                                     static_cast<uint64_t>(*pitch)};
@@ -2590,7 +925,7 @@ class AccessCollector : public IRVisitor {
         }
       }
       if (write && accumulator_mode && pipe == PipeType::M) {
-        if (const auto bytes = MadWriteBytes(operand, call, result)) {
+        if (const auto bytes = footprints_.MadWriteBytes(operand, call, result)) {
           record.physical_footprint =
               ReusePhysicalFootprint{std::nullopt, bytes, bytes, "proved_boxed_mad_write"};
           if (*accumulator_mode == AccumulatorMode::Initialize && bytes->width == allocation_bytes) {
@@ -2600,7 +935,7 @@ class AccessCollector : public IRVisitor {
       }
       if (recorder_->loop && pipe && IsOp(call, "tile.write") &&
           std::string_view(operand.position) == "argument") {
-        const auto lane = ScalarLane(call, operand);
+        const auto lane = footprints_.ScalarLane(call, operand);
         const auto reference = GetDefinedMemRef(tile);
         if (lane && reference->slot_count_ == 1 && !reference->slot_index_) {
           // TSETVAL writes one lane. The incoming SSA value supplies all
@@ -2671,7 +1006,7 @@ class AccessCollector : public IRVisitor {
     const auto note = [&](const std::vector<ExprPtr>& operands, const char* position) {
       for (size_t index = 0; index < operands.size(); ++index) {
         const auto var = AsVarLike(operands[index]);
-        const auto interval = FindInterval(var);
+        const auto interval = footprints_.FindInterval(var);
         if (!interval) continue;
         touched.insert(*interval);
         if (work_) ++work_->access_occurrences;
@@ -2704,13 +1039,13 @@ class AccessCollector : public IRVisitor {
     }
 
     const std::vector<VarPtr> results = ResolveCallResults(result);
-    const bool whole_assemble = IsProvablyWholeAssemble(call, results);
+    const bool whole_assemble = FootprintAnalysis::IsProvablyWholeAssemble(call, results);
     std::vector<Operand> reads;
     std::vector<Operand> writes;
     std::vector<VarPtr> write_arguments;
     for (size_t argument_index = 0; argument_index < call->args_.size(); ++argument_index) {
       const VarPtr var = AsVarLike(call->args_[argument_index]);
-      const auto interval = FindInterval(var);
+      const auto interval = footprints_.FindInterval(var);
       if (!interval) continue;
       const ArgEffect effect = GetArgumentEffect(call, argument_index);
       // A whole-window assemble overwrites its target, so the target's old
@@ -2736,7 +1071,7 @@ class AccessCollector : public IRVisitor {
     }
     for (const VarPtr& output : results) {
       if (ResultWriteIsRepresentedByArgument(output, write_arguments)) continue;
-      if (const auto interval = FindInterval(output)) {
+      if (const auto interval = footprints_.FindInterval(output)) {
         const size_t result_index = output == result ? 0 : result_indices.at(output.get());
         writes.push_back({*interval, output, "result", result_index});
       }
@@ -2758,7 +1093,7 @@ class AccessCollector : public IRVisitor {
     if (reads.empty() && writes.empty()) return;
     if (work_) work_->access_occurrences += reads.size() + writes.size();
 
-    const ExecutionMemoryAccessEvidence evidence = ResolveAccessEvidence(call, results);
+    const ExecutionMemoryAccessEvidence evidence = FootprintAnalysis::ResolveAccessEvidence(call, results);
     if (track_issue_dependencies_ && evidence != ExecutionMemoryAccessEvidence::NoAccess) {
       // The pair-filtered recorder omits Left/Right operands. Keep a bounded
       // function-wide write index for the diagnostic issue-dependency query.
@@ -2775,7 +1110,7 @@ class AccessCollector : public IRVisitor {
       // Count the result above even when a hand-written IR aliases it to the
       // source; if its storage is unresolved, keep the unknown-input fallback.
       const bool extract_with_known_result =
-          IsOp(call, "tile.extract") && results.size() == 1 && FindInterval(results.front()) &&
+          IsOp(call, "tile.extract") && results.size() == 1 && footprints_.FindInterval(results.front()) &&
           std::any_of(writes.begin(), writes.end(),
                       [&](const Operand& operand) { return operand.value == results.front(); });
       if (evidence == ExecutionMemoryAccessEvidence::Unknown && !extract_with_known_result) note(reads);
@@ -2813,7 +1148,7 @@ class AccessCollector : public IRVisitor {
         ExplicitStoreAccess proof;
         if (explicit_store) {
           const auto& source = reads.front();
-          proof = DescribeExplicitStore(call, source, pipe);
+          proof = footprints_.DescribeExplicitStore(call, source, pipe);
           const auto statement_kind = node_statement_[node_stack_.back()]->GetKind();
           const bool eligible =
               route && route->resource == AccessResource::OutboundDma &&
@@ -2830,7 +1165,8 @@ class AccessCollector : public IRVisitor {
             proved_stores_[store_fact->interval].push_back(std::move(endpoint));
           }
         }
-        const auto vector_proof = vector_form ? ProveVectorOperandRoles(call, result, pipe) : std::nullopt;
+        const auto vector_proof =
+            vector_form ? footprints_.ProveVectorOperandRoles(call, result, pipe) : std::nullopt;
         if (vector_proof && route) {
           RecordVectorCall(call, result, *vector_proof, *route, reads, writes);
         } else {
@@ -2889,7 +1225,8 @@ class AccessCollector : public IRVisitor {
   }
 
   const AllocationPlan& plan_;
-  std::unordered_map<const Var*, size_t> interval_by_base_;
+
+  FootprintAnalysis footprints_;
   TupleResultElements tuple_results_;
   const backend::Backend* backend_;
   AccessRecorder* recorder_;
@@ -2898,10 +1235,7 @@ class AccessCollector : public IRVisitor {
   bool track_index_dependencies_ = false;
   bool buffer_ir_selected_;
   bool use_directional_policy_;
-  StmtPtr body_;
-  mutable std::optional<TransferViewAnalysis> views_;
-  std::unordered_map<const Var*, bool> dense_vec_provenance_;
-  mutable std::unordered_map<const Var*, const Var*> gm_roots_;
+
   std::map<size_t, AccessResource> proved_store_nodes_;
   std::map<size_t, std::vector<AccessEndpoint>> proved_stores_;
   std::map<size_t, AccessResource> operand_role_nodes_;
@@ -5165,18 +3499,10 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
 AccessCollector CollectAccesses(const FunctionPtr& func, const AllocationPlan& allocation_plan,
                                 const backend::Backend& backend, AccessRecorder* recorder,
                                 ReuseRecognitionWork* work = nullptr) {
-  std::unordered_map<const Var*, size_t> interval_by_base;
-  for (size_t index = 0; index < allocation_plan.intervals.size(); ++index) {
-    const auto tile = As<TileType>(allocation_plan.intervals[index].variable->GetType());
-    if (!tile || !tile->memref_) continue;
-    interval_by_base.emplace(GetDefinedMemRef(tile)->base_.get(), index);
-  }
-
   TupleResultCollector tuple_result_collector;
   tuple_result_collector.VisitStmt(func->body_);
-  AccessCollector collector(allocation_plan, std::move(interval_by_base), tuple_result_collector.Elements(),
-                            &backend, recorder, func->GetAttr<bool>(kAttrBufferIrSelected, false),
-                            func->params_, work);
+  AccessCollector collector(allocation_plan, func->body_, tuple_result_collector.Elements(), &backend,
+                            recorder, func->GetAttr<bool>(kAttrBufferIrSelected, false), func->params_, work);
   collector.Collect(func->body_);
   return collector;
 }
