@@ -669,8 +669,10 @@ ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const Alloca
   reuse_access::PairRecorder recorder{pair.first, pair.second, result, func, program};
   const reuse_access::AccessAnalysis analysis(func, allocation_plan, backend, &recorder.inventory);
   reuse_access::RecognitionTrace trace(pair, result);
-  result.production_edges = reuse_access::RecognizeFromAccesses(
-      func, backend, allocation_plan, analysis, enumeration, recorder.caller_storage, nullptr, &trace);
+  result.production_edges =
+      reuse_access::RecognizeFromAccesses(func, backend, allocation_plan, analysis, enumeration,
+                                          recorder.caller_storage, nullptr, &trace)
+          .penalties;
   if (const auto& accepted = trace.accepted.evidence) {
     for (const auto& event : accepted->alternatives) {
       using Relation = reuse_access::IterationRelation;

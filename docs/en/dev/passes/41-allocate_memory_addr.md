@@ -587,8 +587,8 @@ Pass AllocateMemoryAddr();
   frontier, increments `bounded_analysis_fallbacks` and keeps all hard
   constraints. Independent structural rules remain available.
 - `EnumerateCandidates` sends indexed and exhaustive candidates through
-  `FindPairHandoff`. Pair rules, split stores and dynamic loop stores
-  submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes
+  `FindPairHandoff`. Pair rules, accumulator FIX handoffs, split stores and
+  dynamic loop stores submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes
   separated pairs and overlapping lifetimes and charges the first eligible
   witness once per unordered pair. Reversing a pair swaps both sides of
   each byte window together. The pair explanation lists `activations`
@@ -597,10 +597,21 @@ Pass AllocateMemoryAddr();
   execution order. Distinct sites can activate at identical offsets.
   The policy deduplicates paired alternatives in interval order and
   charges their union once. A whole-root proof can stop the search.
-- After strict placement fails, the adapter maps guarded scratch evidence
-  to buffer IDs. `PricePipelineRelaxation` adds a unit for each demoted
-  stage relation and one more for a matching guarded scratch handoff.
-  Existing strict penalties retain their weights and byte windows.
+- The A2/A3 Tile recognizer uses its counted loop index for split stores and
+  conditional pipeline turnover. For guarded reduction scratch it matches
+  consecutive stages in one pipeline group under the same loop-invariant
+  guard. A counted successor can execute the same guard side, with the final
+  stage's last scratch use followed by the first stage's initial load. The
+  proof requires a stable guard across visits and excludes a fence in the
+  loop or another payload at either boundary.
+- The adapter associates the resulting evidence with pipeline-only
+  separations whose effective lifetimes permit reuse. The placement report
+  lists them in `pipeline_turnovers`, including the loop, guard value, stage
+  pair and operand coordinates in execution order. Strict placement retains
+  those separations. If strict placement fails, `PricePipelineRelaxation`
+  adds one unit per demoted stage relation and one additional unit for a
+  matching guarded scratch handoff. Existing strict penalties retain their
+  weights and byte windows.
 - `dsa_adapter::BuildProblem` derives the narrow in-memory DSA-RP model
 - `dsa::CanonicalGreedySolver` searches capacity-fitting placements and
   `dsa::ValidateSolution` independently checks the result

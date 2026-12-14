@@ -609,17 +609,17 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
 
   const backend::Backend* active_backend =
       backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
-  std::vector<dsa_adapter::RecognizedReusePenalty> penalties;
+  dsa_adapter::ReuseRecognition recognition;
   if (active_backend) {
-    penalties = dsa_adapter::RecognizeWithCaller(func, allocation_plan, *active_backend,
-                                                 dsa_adapter::ReuseEnumeration::IndexedSweep, caller,
-                                                 decision ? &decision->recognition_work : nullptr);
+    recognition = dsa_adapter::RecognizeWithCaller(func, allocation_plan, *active_backend,
+                                                   dsa_adapter::ReuseEnumeration::IndexedSweep, caller,
+                                                   decision ? &decision->recognition_work : nullptr, true);
   }
   const dsa_adapter::PreparedProblem prepared =
       dsa_adapter::BuildProblem(func, allocation_plan, policy, reserve_resolution.reserved_end_by_space,
-                                active_backend, &penalties, decision);
+                                active_backend, recognition, decision);
   if (decision) {
-    decision->recognized_penalties = std::move(penalties);
+    decision->recognized_penalties = std::move(recognition.penalties);
     decision->interval_names.reserve(allocation_plan.intervals.size());
     for (const auto& interval : allocation_plan.intervals) {
       decision->interval_names.push_back(interval.variable->name_hint_);
@@ -650,7 +650,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   const bool strict_search_failed =
       result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted;
   if (strict_search_failed && !prepared.pipeline_pairs.empty()) {
-    relaxed_problem = dsa_adapter::RelaxPipelineIntent(prepared, func, active_backend, decision);
+    relaxed_problem = dsa_adapter::RelaxPipelineIntent(prepared, decision);
     solved_problem = &*relaxed_problem;
     result = solver.Solve(*solved_problem);
     if (decision) {

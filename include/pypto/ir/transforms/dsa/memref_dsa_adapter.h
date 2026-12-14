@@ -13,6 +13,7 @@
 #define PYPTO_IR_TRANSFORMS_DSA_MEMREF_DSA_ADAPTER_H_
 
 #include <cstdint>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,7 +39,7 @@ namespace dsa_adapter {
 using MemRefWithSpace = std::pair<MemRefPtr, MemorySpace>;
 
 struct DsaAllocationDecision;
-struct RecognizedReusePenalty;
+struct ReuseRecognition;
 
 /**
  * @brief In-memory DSA-RP problem and transient writeback information.
@@ -51,6 +52,7 @@ struct PreparedProblem {
   dsa::DsaProblem strict_problem;
   std::unordered_map<const Var*, dsa::BufferId> buffer_id_by_base;
   std::vector<dsa::Separation> pipeline_pairs;
+  std::set<std::pair<dsa::BufferId, dsa::BufferId>> guarded_scratch_pairs;
 };
 
 /**
@@ -59,14 +61,12 @@ struct PreparedProblem {
 [[nodiscard]] PreparedProblem BuildProblem(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const MemoryAllocatorPolicy& policy,
     const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space, const backend::Backend* backend,
-    const std::vector<RecognizedReusePenalty>* collected_penalties = nullptr,
-    DsaAllocationDecision* decision = nullptr);
+    const ReuseRecognition& recognition, DsaAllocationDecision* decision = nullptr);
 
 /**
  * @brief Remove only pipeline-only hard relations and price the newly legal reuse.
  */
-[[nodiscard]] dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, const FunctionPtr& func,
-                                                  const backend::Backend* backend,
+[[nodiscard]] dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared,
                                                   DsaAllocationDecision* decision = nullptr);
 
 /**

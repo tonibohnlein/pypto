@@ -46,6 +46,29 @@ enum class ReusePenaltyOrigin : uint8_t {
 
 [[nodiscard]] const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin);
 
+/// Operand coordinates use the pre-allocation recognition order. The
+/// terminal site is the row_sum scratch argument, and the initial site is
+/// the next visit's tile.load result.
+struct PipelineTurnoverSite {
+  size_t statement;
+  size_t expression;
+  size_t operand;
+};
+
+/// Conditional evidence can price a legal demotion of a pipeline-stage
+/// separation, but never contributes a penalty to the strict problem.
+struct PipelineTurnoverWitness {
+  size_t terminal_interval;
+  size_t initial_interval;
+  size_t crossed_loop;
+  int32_t group;
+  int32_t terminal_stage;
+  int32_t initial_stage;
+  bool guard_value;
+  PipelineTurnoverSite terminal;
+  PipelineTurnoverSite initial;
+};
+
 /// Optional counts of work performed by one production recognition.
 struct ReuseRecognitionWork {
   /// Local operand occurrences discovered in calls and opaque submits, before evidence filtering.
@@ -73,6 +96,12 @@ struct RecognizedReusePenalty {
   /// Alternatives in first/second interval order. Empty denotes whole roots.
   std::vector<dsa::PairedReuseWindow> windows{};
   ReusePenaltyOrigin origin = ReusePenaltyOrigin::Legacy;
+};
+
+/// Recognition and conditional placement evidence travel together to the adapter.
+struct ReuseRecognition {
+  std::vector<RecognizedReusePenalty> penalties;
+  std::vector<PipelineTurnoverWitness> pipeline_turnovers;
 };
 
 /**

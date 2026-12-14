@@ -67,10 +67,11 @@ namespace reuse_access {
 // where an all-pairs scan would still pay Theta(B^2). Nothing here performs a
 // nested traversal of the full IR for each candidate pair.
 
-std::vector<RecognizedReusePenalty> RecognizeFromAccesses(
-    const FunctionPtr& func, const backend::Backend& backend, const AllocationPlan& allocation_plan,
-    const AccessAnalysis& analysis, ReuseEnumeration enumeration, CallerGmDisjointness& caller,
-    ReuseRecognitionWork* work, RecognitionTrace* trace) {
+ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::Backend& backend,
+                                       const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
+                                       ReuseEnumeration enumeration, CallerGmDisjointness& caller,
+                                       ReuseRecognitionWork* work, RecognitionTrace* trace,
+                                       bool collect_pipeline_turnovers) {
   auto models =
       BuildFrontiers(allocation_plan, analysis, enumeration, trace ? &trace->frontier : nullptr, work);
   ReusePenaltyPolicy policy(allocation_plan, trace ? &trace->accepted : nullptr);
@@ -79,10 +80,13 @@ std::vector<RecognizedReusePenalty> RecognizeFromAccesses(
 
   RecognizeAccumulatorHandoffs(func, allocation_plan, analysis, caller, policy, work);
 
+  ReuseRecognition result;
   if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
-      !analysis.HasEarlyExit() && !analysis.HasUnmodelledSync() && analysis.AllPipeFences().empty()) {
+      !analysis.HasEarlyExit() && !analysis.HasUnmodelledSync()) {
     const auto& ids = analysis.IntervalsByBase();
-    for (const auto& [load, store, load_result, store_result] : FindSplitStoreHandoffs(func)) {
+    for (const auto& [load, store, load_result, store_result, loop] :
+         DiscoverPipelineHandoffs(allocation_plan, backend, analysis,
+                                  collect_pipeline_turnovers ? &result.pipeline_turnovers : nullptr)) {
       const auto a = ids.find(load), b = ids.find(store);
       if (a == ids.end() || b == ids.end() || a->second == b->second) continue;
       if (work) ++work->candidate_pairs;
@@ -90,17 +94,19 @@ std::vector<RecognizedReusePenalty> RecognizeFromAccesses(
                                analysis.AssignmentSite(load_result, AccessKind::Write),
                                b->second,
                                IterationRelation::NextIteration,
-                               std::nullopt,
+                               loop,
                                std::nullopt};
       policy.Submit({a->second, b->second}, {ReusePenaltyOrigin::PipelineSplitStore, {event}});
     }
-    if (analysis.HasRepeatingLoop() && !analysis.ExceedsDirectionalControlDepth()) {
+    if (analysis.AllPipeFences().empty() && analysis.HasRepeatingLoop() &&
+        !analysis.ExceedsDirectionalControlDepth()) {
       RecognizeDynamicStores(func, caller, allocation_plan, analysis, policy,
                              trace ? &trace->dynamic_stores : nullptr, work);
     }
   }
   if (trace) trace->models = std::move(models);
-  return std::move(policy).Finish();
+  result.penalties = std::move(policy).Finish();
+  return result;
 }
 }  // namespace reuse_access
 
@@ -135,16 +141,17 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& f
   CHECK(!program || (func && program->GetFunction(func->name_) == func))
       << "Caller evidence requires the exact function from the supplied program";
   CallerGmDisjointness caller(program);
-  return RecognizeWithCaller(func, allocation_plan, backend, enumeration, caller);
+  return RecognizeWithCaller(func, allocation_plan, backend, enumeration, caller).penalties;
 }
 
-std::vector<RecognizedReusePenalty> RecognizeWithCaller(
-    const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
-    ReuseEnumeration enumeration, CallerGmDisjointness& caller, ReuseRecognitionWork* work) {
+ReuseRecognition RecognizeWithCaller(const FunctionPtr& func, const AllocationPlan& allocation_plan,
+                                     const backend::Backend& backend, ReuseEnumeration enumeration,
+                                     CallerGmDisjointness& caller, ReuseRecognitionWork* work,
+                                     bool collect_pipeline_turnovers) {
   if (!func || allocation_plan.intervals.empty()) return {};
   const reuse_access::AccessAnalysis analysis(func, allocation_plan, backend, nullptr, work);
   return reuse_access::RecognizeFromAccesses(func, backend, allocation_plan, analysis, enumeration, caller,
-                                             work, nullptr);
+                                             work, nullptr, collect_pipeline_turnovers);
 }
 
 }  // namespace pypto::ir::dsa_adapter

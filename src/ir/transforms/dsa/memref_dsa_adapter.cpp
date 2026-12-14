@@ -23,7 +23,6 @@
 #include <utility>
 #include <vector>
 
-#include "pipeline_reuse.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
@@ -62,8 +61,7 @@ uint64_t SaturatingAdd(uint64_t first, uint64_t second) {
 PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allocation_plan,
                              const MemoryAllocatorPolicy& policy,
                              const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space,
-                             const backend::Backend* backend,
-                             const std::vector<RecognizedReusePenalty>* collected_penalties,
+                             const backend::Backend* backend, const ReuseRecognition& recognition,
                              DsaAllocationDecision* decision) {
   INTERNAL_CHECK(func != nullptr) << "DSA-RP cannot analyze a null function";
 
@@ -154,6 +152,23 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
     }
   }
 
+  // Demotable pairs were emitted in canonical buffer-pair order above.
+  for (const auto& witness : recognition.pipeline_turnovers) {
+    const auto& terminal = buffer_by_interval.at(witness.terminal_interval);
+    const auto& initial = buffer_by_interval.at(witness.initial_interval);
+    if (!terminal || !initial) continue;
+    const auto pair = CanonicalPair(*terminal, *initial);
+    const auto allowed = std::lower_bound(prepared.pipeline_pairs.begin(), prepared.pipeline_pairs.end(),
+                                          pair, [](const dsa::Separation& edge, BufferPair key) {
+                                            return BufferPair{edge.first, edge.second} < key;
+                                          });
+    if (allowed == prepared.pipeline_pairs.end() || BufferPair{allowed->first, allowed->second} != pair) {
+      continue;
+    }
+    prepared.guarded_scratch_pairs.insert(pair);
+    if (decision) decision->pipeline_turnovers.push_back(witness);
+  }
+
   std::set<BufferPair> same_base_or_disjoint;
   for (const AllocationSameBaseOrDisjoint& relation : allocation_plan.same_base_or_disjoint) {
     INTERNAL_CHECK(relation.first < buffer_by_interval.size() && relation.second < buffer_by_interval.size())
@@ -176,15 +191,8 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   // normalized, and interval -> buffer is injective, so distinct interval
   // pairs cannot collide into one buffer pair. Accumulating them through a map
   // would merge nothing and re-derive an order we were handed.
-  // A testing caller that already collected the full inventory can reuse its
-  // production edges without repeating the access and ordering traversal.
-  std::vector<RecognizedReusePenalty> recognized;
-  if (!collected_penalties) {
-    if (backend) recognized = RecognizeReusePenalties(func, allocation_plan, *backend);
-    collected_penalties = &recognized;
-  }
-  prepared.strict_problem.reuse_penalties.reserve(collected_penalties->size());
-  for (const RecognizedReusePenalty& penalty : *collected_penalties) {
+  prepared.strict_problem.reuse_penalties.reserve(recognition.penalties.size());
+  for (const RecognizedReusePenalty& penalty : recognition.penalties) {
     INTERNAL_CHECK(penalty.first_interval < buffer_by_interval.size() &&
                    penalty.second_interval < buffer_by_interval.size())
         << "DSA-RP recognizer returned an out-of-range interval";
@@ -208,17 +216,9 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
   return prepared;
 }
 
-dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, const FunctionPtr& func,
-                                    const backend::Backend* backend, DsaAllocationDecision* decision) {
-  std::set<reuse_access::BufferPair> carried;
-  for (const auto& [load, scratch] : FindGuardedScratchHandoffs(func, backend)) {
-    const auto a = prepared.buffer_id_by_base.find(load), b = prepared.buffer_id_by_base.find(scratch);
-    if (a != prepared.buffer_id_by_base.end() && b != prepared.buffer_id_by_base.end()) {
-      carried.insert(CanonicalPair(a->second, b->second));
-    }
-  }
-  return reuse_access::PricePipelineRelaxation(prepared.strict_problem, prepared.pipeline_pairs, carried,
-                                               decision);
+dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, DsaAllocationDecision* decision) {
+  return reuse_access::PricePipelineRelaxation(prepared.strict_problem, prepared.pipeline_pairs,
+                                               prepared.guarded_scratch_pairs, decision);
 }
 
 std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(

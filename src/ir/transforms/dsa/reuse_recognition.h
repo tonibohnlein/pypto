@@ -46,9 +46,10 @@ struct RecognitionTrace {
   AccessFrontiers models;
 };
 
-std::vector<RecognizedReusePenalty> RecognizeFromAccesses(
-    const FunctionPtr& func, const backend::Backend& backend, const AllocationPlan& allocation_plan,
-    const AccessAnalysis& analysis, ReuseEnumeration enumeration, CallerGmDisjointness& caller,
-    ReuseRecognitionWork* work, RecognitionTrace* trace);
+ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::Backend& backend,
+                                       const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
+                                       ReuseEnumeration enumeration, CallerGmDisjointness& caller,
+                                       ReuseRecognitionWork* work, RecognitionTrace* trace,
+                                       bool collect_pipeline_turnovers = false);
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_RECOGNITION_H_

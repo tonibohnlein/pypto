@@ -491,10 +491,10 @@ LoopPlacementExplanation ExplainLoopPlacement(const FunctionPtr& func,
 
   const auto reserve = ResolveReserveBufferBases(func, *policy);
   CallerGmDisjointness caller(nullptr);
-  const auto penalties = reuse_access::RecognizeFromAccesses(
+  const auto recognition = reuse_access::RecognizeFromAccesses(
       func, backend, plan, analysis, ReuseEnumeration::IndexedSweep, caller, nullptr, nullptr);
   const auto prepared =
-      BuildProblem(func, plan, *policy, reserve.reserved_end_by_space, &backend, &penalties);
+      BuildProblem(func, plan, *policy, reserve.reserved_end_by_space, &backend, recognition);
   if (!reuse_access::ValidateLoopPlacement(plan, prepared, offsets, report)) return report;
   if (body_reason) {
     report.reason = body_reason;

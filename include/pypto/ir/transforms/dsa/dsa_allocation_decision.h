@@ -64,6 +64,7 @@ struct DsaAllocationDecision {
   /// Indexed in strict_problem.separations order. Ordinary interference uses the buffer lifetimes.
   std::vector<std::vector<AllocationSeparationReason>> strict_separation_reasons;
   std::vector<dsa::Separation> eligible_pipeline_pairs;
+  std::vector<PipelineTurnoverWitness> pipeline_turnovers;
   std::map<std::pair<dsa::BufferId, dsa::BufferId>, PipelineRelaxation> pipeline_relaxations;
   /// A capacity proof can reject the problem before either solve is attempted.
   std::string capacity_error;

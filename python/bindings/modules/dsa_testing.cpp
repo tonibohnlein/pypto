@@ -175,6 +175,21 @@ void SerializeConstraints(const adapter::DsaAllocationDecision& decision, nb::di
   for (const auto& edge : decision.eligible_pipeline_pairs) {
     eligible.append(intervals(edge.first, edge.second));
   }
+  nb::list turnovers;
+  for (const auto& witness : decision.pipeline_turnovers) {
+    nb::dict item;
+    item["terminal_interval"] = witness.terminal_interval;
+    item["initial_interval"] = witness.initial_interval;
+    item["crossed_loop"] = witness.crossed_loop;
+    item["group"] = witness.group;
+    item["stages"] = nb::make_tuple(witness.terminal_stage, witness.initial_stage);
+    item["guard_value"] = witness.guard_value;
+    item["terminal_site"] =
+        nb::make_tuple(witness.terminal.statement, witness.terminal.expression, witness.terminal.operand);
+    item["initial_site"] =
+        nb::make_tuple(witness.initial.statement, witness.initial.expression, witness.initial.operand);
+    turnovers.append(std::move(item));
+  }
   nb::list relaxations;
   for (const auto& [pair, relaxation] : decision.pipeline_relaxations) {
     nb::dict item;
@@ -191,6 +206,7 @@ void SerializeConstraints(const adapter::DsaAllocationDecision& decision, nb::di
   placement["same_base_or_disjoint"] = std::move(same_base_or_disjoint);
   placement["eligible_pipeline_pairs"] = std::move(eligible);
   placement["relaxations"] = std::move(relaxations);
+  placement["pipeline_turnovers"] = std::move(turnovers);
 }
 
 nb::list SerializeEffectivePenalties(const adapter::DsaAllocationDecision& decision, bool placed) {

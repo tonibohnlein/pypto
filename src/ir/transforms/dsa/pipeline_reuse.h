@@ -1,23 +1,29 @@
 // Copyright (c) PyPTO Contributors. Licensed under CANN Open Software License Agreement Version 2.0.
 #pragma once
 
-#include <utility>
+#include <cstddef>
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/ir/function.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "reuse_access_analysis.h"
 
 namespace pypto::ir::dsa_adapter {
 
-// Pairs of Vec allocation roots. The caller maps roots to its own interval or buffer IDs.
-using PipelineRootPairs = std::vector<std::pair<const Var*, const Var*>>;
-PipelineRootPairs FindGuardedScratchHandoffs(const FunctionPtr& func, const backend::Backend* backend);
 struct SplitStoreHandoff {
   const Var* load_root;
   const Var* store_root;
   const Var* load_result;
   const Var* store_result;
+  size_t crossed_loop;
 };
-std::vector<SplitStoreHandoff> FindSplitStoreHandoffs(const FunctionPtr& func);
+
+// Inspect immediate staged bodies reached through the shared loop index.
+std::vector<SplitStoreHandoff> DiscoverPipelineHandoffs(const AllocationPlan& plan,
+                                                        const backend::Backend& backend,
+                                                        const reuse_access::AccessAnalysis& analysis,
+                                                        std::vector<PipelineTurnoverWitness>* turnovers);
 
 }  // namespace pypto::ir::dsa_adapter

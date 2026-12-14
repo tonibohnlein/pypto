@@ -100,6 +100,16 @@ class DsaPipelineRelaxation(TypedDict):
     weight: int
     reason: Literal["pipeline_stage", "guarded_scratch_handoff"]
 
+class DsaPipelineTurnover(TypedDict):
+    terminal_interval: int
+    initial_interval: int
+    crossed_loop: int
+    group: int
+    stages: tuple[int, int]
+    guard_value: bool
+    terminal_site: tuple[int, int, int]
+    initial_site: tuple[int, int, int]
+
 class DsaPlacementPenalty(TypedDict):
     first_interval: int
     second_interval: int
@@ -148,6 +158,7 @@ class DsaPlacementReport(TypedDict):
     same_base_or_disjoint: list[tuple[int, int]]
     eligible_pipeline_pairs: list[tuple[int, int]]
     relaxations: list[DsaPipelineRelaxation]
+    pipeline_turnovers: list[DsaPipelineTurnover]
     active_pipeline_pairs: int | None
     penalties: list[DsaPlacementPenalty]
     selected_offsets: dict[int, int] | None

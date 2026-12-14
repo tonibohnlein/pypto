@@ -3192,6 +3192,10 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
         edge["reasons"] == ["pipeline_stage"] for edge in placement["separations"] if not edge["effective"]
     )
     relaxations = {edge["intervals"]: edge for edge in placement["relaxations"]}
+    turnovers = {
+        frozenset((witness["terminal_interval"], witness["initial_interval"])): witness
+        for witness in placement["pipeline_turnovers"]
+    }
     eligible = set(placement["eligible_pipeline_pairs"])
     assert set(relaxations) == removed <= eligible
     assert placement["strict_attempt"] is not None
@@ -3200,12 +3204,15 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
         assert placement["relaxed_attempt"] is not None
         assert placement["relaxed_attempt"]["status"] == "feasible"
         assert len(eligible) == len(relaxations) == 512
+        assert len(turnovers) == 2
+        assert {witness["guard_value"] for witness in turnovers.values()} == {False, True}
         assert placement["active_pipeline_pairs"] == 20
         assert placement["objective"]["reuse_cost"] == 20
     else:
         assert placement["strict_attempt"]["status"] == "feasible"
         assert placement["relaxed_attempt"] is None
         assert len(eligible) == 360 and not removed
+        assert not turnovers
         assert placement["active_pipeline_pairs"] == 0
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         intervals = testing.get_dsa_allocation_plan(function)["intervals"]
@@ -3228,12 +3235,33 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
                     "reason": "guarded_scratch_handoff",
                 }
                 assert edge["weight"] == 2 and edge["strict_origin"] is None and edge["strict_weight"] is None
+                turnover = turnovers[frozenset((first, second))]
+                assert turnover["stages"] == (3, 0)
+                for role, op, position in (
+                    ("terminal", ir.get_op("tile.row_sum").name, "argument"),
+                    ("initial", ir.get_op("tile.load").name, "result"),
+                ):
+                    site = turnover["terminal_site"] if role == "terminal" else turnover["initial_site"]
+                    interval = (
+                        turnover["terminal_interval"] if role == "terminal" else turnover["initial_interval"]
+                    )
+                    assert any(
+                        (access["statement"], access["expression"], access["index"]) == site
+                        and access["interval"] == interval
+                        and access["op"] == op
+                        and access["position"] == position
+                        and turnover["crossed_loop"] in access["loops"]
+                        for access in why["accesses"]
+                    )
             else:
                 assert why["edge_origin"] == "pipeline_split_store"
                 (event,) = why["activations"]
                 assert event["iteration"] == "next_iteration" and event["window"] is None
-                assert why["accesses"][event["old_access"]]["op"] == "tile.store"
-                assert why["accesses"][event["new_access"]]["op"] == "tile.load"
+                assert event["crossed_loop"] is not None
+                outgoing = why["accesses"][event["old_access"]]
+                incoming = why["accesses"][event["new_access"]]
+                assert outgoing["op"] == "tile.store" and event["crossed_loop"] in outgoing["loops"]
+                assert incoming["op"] == "tile.load" and event["crossed_loop"] in incoming["loops"]
                 assert edge["strict_origin"] == "pipeline_split_store"
                 assert edge["weight"] == edge["strict_weight"] == 1
                 assert any(
@@ -3259,3 +3287,123 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
         assert {i: ranges[root][0] for i, root in roots.items()} == {i: offsets[i] for i in roots}
         for first, second in pairs:
             assert not _overlap(ranges[roots[first]], ranges[roots[second]])
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "then_only",
+        "else_only",
+        "changing_guard",
+        "single_visit",
+        "all_pipe_fence",
+        "manual_sync",
+        "later_scratch_payload",
+    ],
+)
+def test_dsa_rp_catalogue_requires_outstanding_recurrent_pipeline_scratch(ascend_backend, mode):
+    fixture = Path(__file__).parent / "fixtures" / "dsa" / "hc_head_rms.msgpack.gz"
+    function = core_ir.deserialize(gzip.decompress(fixture.read_bytes()))
+    assert isinstance(function, ir.Function)
+    sync = {
+        "all_pipe_fence": "pl.system.barrier(pipe=pl.PipeType.ALL)",
+        "manual_sync": "pl.system.fence()",
+    }.get(mode)
+
+    class ChangeStages(ir.IRMutator):
+        changed = False
+
+        def visit_for_stmt(self, op: ir.ForStmt) -> ir.Stmt:
+            loop = op
+            if loop.loop_var.name_hint != "kb__idx_v0":
+                return super().visit_for_stmt(loop)
+            self.changed = True
+            zero = ir.ConstInt(0, DataType.INDEX, loop.span)
+            stop = loop.stop
+            body = loop.body
+            if mode in {"then_only", "else_only", "changing_guard"}:
+                # At visits 0 and 4 the induction test flips. A constant guard
+                # instead permits only one side to carry the scratch handoff.
+                condition = (
+                    core_ir.Eq(loop.loop_var, zero, DataType.BOOL, loop.span)
+                    if mode == "changing_guard"
+                    else core_ir.ConstBool(mode == "then_only", loop.span)
+                )
+                stages = [
+                    ir.IfStmt(condition, stmt.then_body, stmt.else_body, stmt.return_vars, stmt.span)
+                    if isinstance(stmt, ir.IfStmt)
+                    else stmt
+                    for stmt in body.stmts.stmts
+                ]
+                assert sum(isinstance(stmt, ir.IfStmt) for stmt in stages) == 4
+                body = body.with_stmts(stages)
+                stop = ir.ConstInt(8, DataType.INDEX, loop.span)
+            elif mode == "single_visit":
+                stop = ir.ConstInt(4, DataType.INDEX, loop.span)
+            elif mode == "later_scratch_payload":
+                # Preserve the stage pattern and insert a payload assignment
+                # after the last reduction on only the true guard side.
+                stages = list(body.stmts.stmts)
+                last_if = max(i for i, stmt in enumerate(stages) if isinstance(stmt, ir.IfStmt))
+                stage = stages[last_if]
+                assert isinstance(stage, ir.IfStmt)
+                (reduction,) = [
+                    stmt.value
+                    for stmt in stage.then_body.stmts.stmts
+                    if isinstance(stmt, ir.AssignStmt)
+                    and isinstance(stmt.value, ir.Call)
+                    and stmt.value.op.name == ir.get_op("tile.row_sum").name
+                ]
+                read = core_ir.create_op_call(
+                    "tile.read", [reduction.args[1], ir.MakeTuple([zero, zero], loop.span)], loop.span
+                )
+                late = ir.AssignStmt(ir.Var("late_scratch_read", read.type, loop.span), read, loop.span)
+                stages[last_if] = ir.IfStmt(
+                    stage.condition,
+                    stage.then_body.append_stmt(late),
+                    stage.else_body,
+                    stage.return_vars,
+                    stage.span,
+                )
+                body = body.with_stmts(stages)
+            else:
+                fence = _parse_function(
+                    f"@pl.function(type=pl.FunctionType.AIV)\ndef main():\n    {sync}\n"
+                ).body
+                if isinstance(fence, ir.SeqStmts):
+                    (fence,) = fence.stmts
+                body = body.append_stmt(fence)
+            return ir.ForStmt(
+                loop.loop_var,
+                loop.start,
+                stop,
+                loop.step,
+                loop.iter_args,
+                body,
+                loop.return_vars,
+                loop.span,
+                loop.kind,
+                loop.attrs,
+                loop.hardware_loop_policy,
+            )
+
+    mutator = ChangeStages()
+    changed = mutator.visit_function(function)
+    assert mutator.changed
+    program = ir.Program([changed], "capture", changed.span)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        placement = testing.get_dsa_allocation_decision(changed, program)["placement"]
+    assert placement["status"] == "feasible"
+    assert placement["strict_attempt"] is not None and placement["strict_attempt"]["status"] != "feasible"
+    assert placement["relaxed_attempt"] is not None and placement["relaxed_attempt"]["status"] == "feasible"
+    assert {(1, 33), (6, 37)} <= set(placement["eligible_pipeline_pairs"])
+    expected = {"then_only": (1, 33), "else_only": (6, 37), "later_scratch_payload": (6, 37)}.get(mode)
+    assert [(w["initial_interval"], w["terminal_interval"]) for w in placement["pipeline_turnovers"]] == (
+        [expected] if expected else []
+    )
+    for edge in placement["relaxations"]:
+        if edge["intervals"] == expected:
+            assert edge["reason"] == "guarded_scratch_handoff" and edge["weight"] == 2
+        else:
+            assert edge["reason"] == "pipeline_stage" and edge["weight"] == 1

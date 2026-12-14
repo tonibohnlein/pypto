@@ -1,10 +1,12 @@
 // Copyright (c) PyPTO Contributors. Licensed under CANN Open Software License Agreement Version 2.0.
 #include "pipeline_reuse.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -12,18 +14,26 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
-#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "reuse_access_analysis.h"
+#include "reuse_access_contracts.h"
+#include "reuse_access_facts.h"
+#include "reuse_execution_paths.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
 namespace {
@@ -40,40 +50,66 @@ MemRefPtr Root(const ExprPtr& value) {
   if (!tile || tile->memory_space_ != MemorySpace::Vec || !tile->memref_) return {};
   auto ref = GetDefinedMemRef(tile);
   auto offset = As<ConstInt>(ref->byte_offset_);
-  if (!offset || offset->value_ != 0 || ref->slot_count_ != 1 || ref->is_pinned_) return {};
+  if (!offset || offset->value_ != 0 || ref->slot_count_ != 1 || ref->slot_index_ || ref->is_pinned_) {
+    return {};
+  }
   return ref;
 }
 
-// Only count actual sequential backedges. Work on the immediate statements of
-// each loop, so nested loops and distinct pipeline groups never share endpoints.
-template <typename Pairs>
-class LoopVisitor final : public IRVisitor {
- public:
-  using MatchLoop = void (*)(const ForStmtPtr&, Pairs&);
-  explicit LoopVisitor(MatchLoop match) : match_(match) {}
-  Pairs pairs;
+using reuse_access::AccessAnalysis;
+using reuse_access::CountedLoop;
 
- private:
-  void VisitStmt_(const ForStmtPtr& loop) override {
-    auto lo = As<ConstInt>(loop->start_), hi = As<ConstInt>(loop->stop_), step = As<ConstInt>(loop->step_);
-    if (loop->kind_ == ForKind::Sequential && lo && hi && step && step->value_ > 0 &&
-        hi->value_ > lo->value_ &&
-        static_cast<uint64_t>(hi->value_) - static_cast<uint64_t>(lo->value_) >
-            static_cast<uint64_t>(step->value_)) {
-      match_(loop, pairs);
-    }
-    IRVisitor::VisitStmt_(loop);
+constexpr size_t kStagedBodyLimit = 64;
+
+bool HasSequentialBackedge(const CountedLoop& loop) {
+  if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count ||
+      *loop.trip_count < 2) {
+    return false;
   }
-  MatchLoop match_;
-};
+  const auto step = transform_utils::EvalConstInt(loop.statement->step_);
+  return step && *step > 0;
+}
+
+// A scalar defined before the loop has the same SSA value on both visits.
+// In-loop values, including carried arguments and induction variables, do
+// not establish recurrence even when the stage guards are identical.
+bool IsInvariantGuard(const ExprPtr& guard, const CountedLoop& loop, const AccessAnalysis& analysis,
+                      size_t& budget) {
+  if (!guard || budget == 0) return false;
+  --budget;
+  if (As<ConstBool>(guard) || As<ConstInt>(guard)) return true;
+  if (const auto var = AsVarLike(guard)) {
+    return As<ScalarType>(var->GetType()) && analysis.IsInvariantLoopScalar(var.get(), loop);
+  }
+  if (const auto negate = As<Not>(guard)) return IsInvariantGuard(negate->operand_, loop, analysis, budget);
+  const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(guard);
+  if (!binary) return false;
+  switch (guard->GetKind()) {
+    case ObjectKind::Eq:
+    case ObjectKind::Ne:
+    case ObjectKind::Lt:
+    case ObjectKind::Le:
+    case ObjectKind::Gt:
+    case ObjectKind::Ge:
+    case ObjectKind::And:
+    case ObjectKind::Or:
+      return IsInvariantGuard(binary->left_, loop, analysis, budget) &&
+             IsInvariantGuard(binary->right_, loop, analysis, budget);
+    default:
+      return false;
+  }
+}
 
 struct ReductionBranch {
   Membership stage;
   MemRefPtr load;
   MemRefPtr scratch;
+  VarPtr load_result;
+  VarPtr reduction_result;
 };
 
-std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch) {
+std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch, const backend::Backend& backend) {
+  if (!branch || branch->stmts_->stmts_.size() > kStagedBodyLimit) return {};
   ReductionBranch result{};
   for (const auto& stmt : branch->stmts_->stmts_) {
     auto assign = As<AssignStmt>(stmt);
@@ -82,13 +118,18 @@ std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch) {
     if (!call) continue;
     if (IsOp(call, "tile.load")) {
       auto stage = Stage(call);
-      if (!stage || result.load) return {};
+      if (!stage || result.load || backend.TryInferPipe(call) != PipeType::MTE2) return {};
       result.load = Root(assign->var_);
+      result.load_result = assign->var_;
       if (!result.load) return {};
       result.stage = *stage;
     } else if (IsOp(call, "tile.row_sum")) {
-      if (!result.load || result.scratch || Stage(call) != result.stage || call->args_.size() < 2) return {};
+      if (!result.load || result.scratch || Stage(call) != result.stage || call->args_.size() != 2 ||
+          backend.TryInferPipe(call) != PipeType::V) {
+        return {};
+      }
       result.scratch = Root(call->args_[1]);
+      result.reduction_result = assign->var_;
       if (!result.scratch || result.scratch->size_ != result.load->size_) return {};
     }
   }
@@ -96,32 +137,103 @@ std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch) {
   return result;
 }
 
-void MatchScratch(const ForStmtPtr& loop, PipelineRootPairs& pairs) {
+bool IsTurnoverEndpoint(const AccessAnalysis& analysis, size_t interval, size_t loop,
+                        const reuse_access::Site& expected, PipeType pipe, bool first) {
+  const auto& accesses = analysis.DirectionalAccesses(interval);
+  if (accesses.size() > reuse_access::kDirectionalAccessLimit) return false;
+  const auto issue = std::pair{expected.statement, expected.expression};
+  bool found = false;
+  for (const auto& access : accesses) {
+    const auto& endpoint = access.endpoint;
+    if (std::find(endpoint.loop_stack.begin(), endpoint.loop_stack.end(), loop) ==
+        endpoint.loop_stack.end()) {
+      continue;
+    }
+    const auto site = endpoint.GetSite();
+    const auto other = std::pair{site.statement, site.expression};
+    if (first ? other < issue : other > issue) {
+      // Unknown or additional payload at the loop boundary can obscure the
+      // first load or the last scratch use. Metadata is absent from this list.
+      return false;
+    }
+    if (other == issue && site.position == expected.position && site.operand == expected.operand &&
+        site.phase == expected.phase && access.pipe == pipe) {
+      found = true;
+    }
+  }
+  return found;
+}
+
+void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan& plan,
+                  const backend::Backend& backend, const AccessAnalysis& analysis,
+                  std::vector<PipelineTurnoverWitness>& witnesses) {
+  const auto& body = loop.statement->body_->stmts_->stmts_;
+  if (body.size() > kStagedBodyLimit ||
+      analysis.AllPipeFences().size() > reuse_access::kDirectionalAccessLimit) {
+    return;
+  }
+  for (const auto& fence : analysis.AllPipeFences()) {
+    // A fence outside the crossed loop does not order adjacent visits.
+    if (std::find(fence.loop_stack.begin(), fence.loop_stack.end(), loop_id) != fence.loop_stack.end()) {
+      return;
+    }
+  }
   ExprPtr guard;
   Membership previous{};
-  std::array<MemRefPtr, 2> first, last;
-  for (const auto& stmt : loop->body_->stmts_->stmts_) {
-    auto branch = As<IfStmt>(stmt);
+  std::array<ReductionBranch, 2> first, last;
+  for (const auto& stmt : body) {
+    const auto branch = As<IfStmt>(stmt);
     if (!branch) {
       if (!As<AssignStmt>(stmt)) return;
       continue;
     }
-    auto yes = Reduction(branch->then_body_), no = Reduction(branch->else_body_);
+    size_t budget = reuse_access::kGuardExpressionLimit;
+    if (!IsInvariantGuard(branch->condition_, loop, analysis, budget)) return;
+    const auto yes = Reduction(branch->then_body_, backend);
+    const auto no = Reduction(branch->else_body_, backend);
     if (!yes || !no || yes->stage != no->stage) return;
     if (!guard) {
       if (yes->stage.second != 0) return;
-      first = {yes->load, no->load};
+      first = {*yes, *no};
       guard = branch->condition_;
     } else if (!structural_equal(guard, branch->condition_, false) || yes->stage.first != previous.first ||
                static_cast<int64_t>(yes->stage.second) != static_cast<int64_t>(previous.second) + 1) {
       return;
     }
     previous = yes->stage;
-    last = {yes->scratch, no->scratch};
+    last = {*yes, *no};
   }
   if (previous.second < 1) return;
+
+  size_t budget = reuse_access::kGuardExpressionLimit;
+  const auto constant = reuse_access::EvaluateGuard(guard, {}, analysis, budget);
+  const auto& roots = analysis.IntervalsByBase();
   for (size_t side = 0; side < first.size(); ++side) {
-    pairs.emplace_back(first[side]->base_.get(), last[side]->base_.get());
+    const bool guard_value = side == 0;
+    if (constant && (*constant != 0) != guard_value) continue;
+    const auto initial = roots.find(first[side].load->base_.get());
+    const auto terminal = roots.find(last[side].scratch->base_.get());
+    if (initial == roots.end() || terminal == roots.end() || initial->second == terminal->second ||
+        reuse_access::LifetimePairBlocker(plan, {terminal->second, initial->second})) {
+      continue;
+    }
+    auto old = analysis.AssignmentSite(last[side].reduction_result.get(), reuse_access::AccessKind::Read);
+    const auto next = analysis.AssignmentSite(first[side].load_result.get(), reuse_access::AccessKind::Write);
+    // The reduction's result names the statement. Its scratch is argument 1.
+    old.operand = 1;
+    if (!IsTurnoverEndpoint(analysis, terminal->second, loop_id, old, PipeType::V, false) ||
+        !IsTurnoverEndpoint(analysis, initial->second, loop_id, next, PipeType::MTE2, true)) {
+      continue;
+    }
+    witnesses.push_back({terminal->second,
+                         initial->second,
+                         loop_id,
+                         previous.first,
+                         previous.second,
+                         0,
+                         guard_value,
+                         {old.statement, old.expression, old.operand},
+                         {next.statement, next.expression, next.operand}});
   }
 }
 
@@ -182,7 +294,7 @@ std::optional<Store> CastStore(const CallPtr& store, const VarPtr& result, const
                shape->second->args_[1], width->value_, ref};
 }
 
-void MatchStores(const ForStmtPtr& loop, std::vector<SplitStoreHandoff>& pairs) {
+void MatchStores(size_t loop_id, const ForStmt* loop, std::vector<SplitStoreHandoff>& pairs) {
   // Match a split projection store: the same indexed accumulator DMA covers
   // both column segments. Price reuse of its root by the narrower trailing
   // cast result across iterations. Dynamic rows make this a possible hazard.
@@ -219,25 +331,29 @@ void MatchStores(const ForStmtPtr& loop, std::vector<SplitStoreHandoff>& pairs) 
         !AreExprsEqual(load.valid_rows, narrow.valid_rows)) {
       continue;
     }
-    pairs.push_back(
-        {load.ref->base_.get(), narrow.ref->base_.get(), load.result, AsVarLike(narrow.result).get()});
+    pairs.push_back({load.ref->base_.get(), narrow.ref->base_.get(), load.result,
+                     AsVarLike(narrow.result).get(), loop_id});
   }
 }
 
 }  // namespace
 
-PipelineRootPairs FindGuardedScratchHandoffs(const FunctionPtr& func, const backend::Backend* backend) {
-  if (!backend || backend->GetTargetName() != "a2a3" || func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
-    return {};
+std::vector<SplitStoreHandoff> DiscoverPipelineHandoffs(const AllocationPlan& plan,
+                                                        const backend::Backend& backend,
+                                                        const AccessAnalysis& analysis,
+                                                        std::vector<PipelineTurnoverWitness>* turnovers) {
+  std::vector<SplitStoreHandoff> splits;
+  // Preserve the split-store rule's whole-function fence exclusion.
+  const bool allow_splits = analysis.AllPipeFences().empty();
+  const bool allow_scratch = turnovers && !analysis.ExceedsDirectionalControlDepth();
+  if ((!allow_scratch && !allow_splits) || analysis.HasEarlyExit() || analysis.HasUnmodelledSync()) {
+    return splits;
   }
-  LoopVisitor<PipelineRootPairs> visitor(MatchScratch);
-  visitor.VisitStmt(func->body_);
-  return visitor.pairs;
-}
-
-std::vector<SplitStoreHandoff> FindSplitStoreHandoffs(const FunctionPtr& func) {
-  LoopVisitor<std::vector<SplitStoreHandoff>> visitor(MatchStores);
-  visitor.VisitStmt(func->body_);
-  return visitor.pairs;
+  for (const auto& [id, loop] : analysis.Loops()) {
+    if (!HasSequentialBackedge(loop)) continue;
+    if (allow_splits) MatchStores(id, loop.statement, splits);
+    if (allow_scratch) MatchScratch(id, loop, plan, backend, analysis, *turnovers);
+  }
+  return splits;
 }
 }  // namespace pypto::ir::dsa_adapter
