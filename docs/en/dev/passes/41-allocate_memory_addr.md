@@ -535,7 +535,9 @@ Pass AllocateMemoryAddr();
   dependencies on paths that execute both endpoints. Whole-root handoffs
   survive unknown guards. They are excluded if bounded execution proves
   no common path or an all-pipe fence on every such path. A backedge can
-  connect nonadjacent visits of a guarded loop body.
+  connect nonadjacent visits of a guarded loop body. An all-pipe fence
+  in an intervening iteration also completes the transfer, even if
+  neither endpoint runs in that iteration.
   A root without a lifetime-compatible partner in its pool needs no
   frontier. For each remaining root the pass reserves work in interval
   order, using the larger eligible whole-root or directional access count

@@ -113,9 +113,16 @@ a = pl.store(used,[0,0],out)
 return pl.store(following,[8,0],a)""",
         ("source", target),
     )
-    assert proof["edge_origin"] == ("none" if mode == "always" else "legacy")
+    traces: list[list[str]] = []
+    for predicate in (False, True):
+        trace = ["store"]
+        if mode == "always" or (mode == "optional" and predicate):
+            trace.append("consume_reload")
+        traces.append([*trace, "read_original", "overwrite"])
+    pending = any(map(_outstanding_at_write, traces))
+    assert proof["edge_origin"] == ("legacy" if pending else "none")
     if target == "used":
-        assert (offsets[0] == offsets[1]) == (mode == "always")
+        assert (offsets[0] != offsets[1]) == pending
 
 
 @pytest.mark.parametrize("mode", ["none", "always", "optional", "unknown"])
@@ -239,3 +246,109 @@ return pl.store(following,[0,0],out)""",
     assert {event["window"] for event in events} == expected
     assert "windows" in edge and edge["windows"] == sorted(expected)
     assert edge["cost"] == 1
+
+
+def _outstanding_at_write(trace: list[str]) -> bool:
+    """Execute one concrete trace of the fixture's store and vector engines.
+
+    The vector engine can read the original input without waiting for the
+    outbound store. Consuming a reload of that store's result does wait.
+    A fence ends all outstanding transfers. No compiler facts enter the trace.
+    """
+    pending = False
+    for op in trace:
+        if op == "store":
+            pending = True
+        elif op in {"fence", "consume_reload"}:
+            pending = False
+        elif op == "overwrite":
+            if pending:
+                return True
+        else:
+            assert op == "read_original"
+    return False
+
+
+@pytest.mark.parametrize("fence", ["none", "p", "q", "not p"])
+@pytest.mark.parametrize("writer", ["p", "q", "not p"])
+def test_guarded_store_matches_executed_paths(fence: str, writer: str):
+    # Each if is a separate statement. Equal conditions correlate across
+    # different control IDs, even when they select opposite paths.
+    traces: list[list[str]] = []
+    for p in (False, True):
+        for q in (False, True):
+            flags = {"none": False, "p": p, "q": q, "not p": not p}
+            trace = ["store"] if p else []
+            if flags[fence]:
+                trace.append("fence")
+            if flags[writer]:
+                trace.append("overwrite")
+            traces.append(trace)
+    barrier = "" if fence == "none" else f"if {fence}:\n    pl.system.barrier(pipe=pl.PipeType.ALL)"
+    proof, _, _ = _analyze(
+        "dst: pl.Tensor[[1,32],pl.FP32], out: pl.Tensor[[1,32],pl.FP32], "
+        "p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL]",
+        f"""prior = pl.tile.full([1,32],dtype=pl.FP32,value=0.0)
+if p:
+    a = pl.store(prior,[0,0],dst)
+{barrier}
+if {writer}:
+    following = pl.tile.full([1,32],dtype=pl.FP32,value=1.0)
+    b = pl.store(following,[0,0],out)""",
+        ("prior", "following"),
+    )
+    assert bool(proof["production_edges"]) == any(map(_outstanding_at_write, traces))
+
+
+@pytest.mark.parametrize("trips", [2, 3, 4])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("fence_index", [0, 1, 2, 5])
+def test_loop_store_matches_executed_visits(trips: int, fence_index: int, descending: bool):
+    trace: list[str] = []
+    bounds = f"{trips - 1}, -1, -1" if descending else str(trips)
+    for i in reversed(range(trips)) if descending else range(trips):
+        if i != 1:
+            trace.extend(("overwrite", "store"))
+        if i == fence_index:
+            trace.append("fence")
+    proof, _, _ = _analyze(
+        "a: pl.Tensor[[8,32],pl.FP32], b: pl.Tensor[[8,32],pl.FP32]",
+        f"""for i in pl.range({bounds}):
+    if i != 1:
+        first = pl.tile.full([8,32],dtype=pl.FP32,value=0.0)
+        used = pl.add(first,first)
+        ax = pl.store(used,[0,0],a)
+        second = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+        bx = pl.store(second,[0,0],b)
+    if i == {fence_index}:
+        pl.system.barrier(pipe=pl.PipeType.ALL)""",
+        ("first", "second"),
+    )
+    assert bool(proof["activations"]) == _outstanding_at_write(trace)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_descriptor_does_not_hide_a_payload_view(shared: bool):
+    payload = (
+        "pl.tile.slice(descriptor,[1,8],[0,0])"
+        if shared
+        else ("pl.load(values,[0,0],[1,8],target_memory=pl.Mem.Vec)")
+    )
+    proof, _, _ = _analyze(
+        "inp: pl.Tensor[[8,8],pl.FP32], values: pl.Tensor[[1,8],pl.FP32], "
+        "scratch: pl.Tensor[[8,8],pl.FP32], output: pl.Out[pl.Tensor[[8,8],pl.FP32]]",
+        f"""descriptor = pl.load(inp,[0,0],[8,8],target_memory=pl.Mem.Vec)
+payload = {payload}
+expanded = pl.tile.col_expand(descriptor,payload)
+_saved = pl.store(descriptor,[0,0],scratch)
+following = pl.tile.full([8,8],dtype=pl.FP32,value=1.0)
+return pl.store(following,[0,0],output)""",
+        ("descriptor", "following"),
+    )
+    # Only the payload's first eight elements are read. Sharing with the
+    # descriptor therefore cannot establish a whole 8x8 access.
+    accesses = [a for a in proof["accesses"] if a["op"] == "tile.col_expand"]
+    assert [(a["index"], a["effect"]) for a in accesses] == (
+        [(0, "metadata"), (1, "read")] if shared else [(0, "metadata")]
+    )
+    assert proof["edge_origin"] == ("none" if shared else "operand_roles")

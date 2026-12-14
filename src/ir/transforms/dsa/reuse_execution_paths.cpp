@@ -252,6 +252,24 @@ std::vector<HandoffScenario> EnumerateScenarios(const AccessEndpoint& old, const
   return scenarios;
 }
 
+bool FenceOnIntermediateVisit(const AccessEndpoint& old, const AccessAnalysis& analysis,
+                              const HandoffScenario& scenario, const std::vector<IterationPair>& visits) {
+  if (visits.size() < 3 || !scenario.before.index || !scenario.after.index ||
+      analysis.AllPipeFences().size() > kDirectionalAccessLimit) {
+    return false;
+  }
+  const auto [low, high] = std::minmax(*scenario.before.index, *scenario.after.index);
+  auto choice = scenario.before;
+  for (const auto& visit : visits) {
+    if (!visit.first || *visit.first <= low || *visit.first >= high) continue;
+    choice.index = visit.first;
+    for (const auto& fence : analysis.AllPipeFences()) {
+      if (fence.loop_stack == old.loop_stack && Executes(fence, choice, analysis) == true) return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, const DirectionalAccess& next,
@@ -275,10 +293,13 @@ HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& n
   bool exhaustive = false;
   const auto scenarios = EnumerateScenarios(old, next, carried, analysis, &crossed, &reason,
                                             ScenarioScope::AllVisits, exhaustive);
+  // A later visit can skip one or more iterations of the guarded body.
+  // A fence in any skipped iteration still completes the earlier transfer.
+  const auto visits = crossed && !analysis.AllPipeFences().empty() ? EnumerateIterations(crossed, false)
+                                                                   : std::vector<IterationPair>{};
   for (const auto& scenario : scenarios) {
-    if (!HasCompletingFence(old, next, analysis, scenario.before, scenario.after, carried)) {
-      return HandoffStatus::Possible;
-    }
+    if (HasCompletingFence(old, next, analysis, scenario.before, scenario.after, carried)) continue;
+    if (!FenceOnIntermediateVisit(old, analysis, scenario, visits)) return HandoffStatus::Possible;
   }
   if (!exhaustive) return HandoffStatus::Unknown;
   return scenarios.empty() ? HandoffStatus::Impossible : HandoffStatus::Completed;
