@@ -108,6 +108,22 @@ Build a candidate rewrite on a copy, recompute invocation evidence, and recheck 
 
 **Accept** an actually overlapping execution for each repair, the disjoint control, and a mutation removing just the required edge or copy. Check old/new values, cache-visible order, skipped and repeated visits, and rollback of the complete mixed unit on failure. A same-dispatch conflict that needs a new cross-core protocol is a design checkpoint; do not count the unit as recovered until a verified repair exists.
 
+### Gate 4 host investigation — which metadata value?
+
+In the pinned decode component, AIV reads `seq_lens` for RoPE and appends K/V. Both cores then execute whole-GM cache invalidation, a GM fence, a mixed rendezvous and another invalidation. AIC reads the sequence length and page IDs **after** that cut. This sequence survives Buffer IR and PTOAS emission (`attn_swpipe.pto` lines 61–64 and 1285–1288 in the Gate 3 may-alias build). The same-dispatch diagnosis therefore has an existing candidate publication boundary. Proving its byte coverage and visibility would address post-append reads only. It would establish neither an entry snapshot nor ordering among Phase 0 workers or across layers.
+
+The pinned component golden (`test_paged_attention_pypto.py::golden_attention`) converts the page table to int64 before appending and uses the fixture's lengths for attention. The prefill golden clones K/V and copies the results back after its page lookups. The model contract gives the metadata input direction and the caches in/out direction. It supplies no explicit rule for metadata bytes overwritten through another formal.
+
+A CPU probe at library `182990263e` runs the actual component golden with four bytes of a real BF16 append row backing an int32 input. Old and new page IDs and lengths are valid. With zero query, one output channel is the exact mean of the selected rows. Each row below ran against K and V independently. The length control uses a BF16 subnormal bit pattern on the host. [Reproducible probe](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/overlap_probe.py)
+
+| Input placement | Component golden | Lookup using live bytes after append |
+|---|---:|---:|
+| Separate backing (four controls) | 12 | 12 |
+| Overlapping page ID, 1 → 0 | 12 | 10 |
+| Overlapping sequence length, 2 → 1 | 12 | 20 |
+
+Run the probe with the compiler's Python environment and the qualification library root and `models/qwen3_14b` on `PYTHONPATH`. These eight host results distinguish the two contracts. Device behavior under overlap and a full-entry guarantee across layers are unverified. Qwen adopts entry-value semantics for `seq_lens` and `block_table` across every layer and window. Cache and output writes reach caller storage. The entry must opt in explicitly for each metadata formal. The compiler will materialize an unconditional private copy before the first possible clobber and recheck invocation evidence. Unannotated inputs retain their ordinary semantics. Gate 5 measures the unconditional copy first.
+
 ## Gate 5 — Demonstrate 66/66 and price the repair
 
 1. Run the pinned host qualifier on both entries with may-alias and `--require-pypto`. Require 32/32 and 34/34, a verified local planner for each formerly delegated endpoint, atomic group ownership, and downstream sync insertion disabled in all owned units. Keep the selective ABI as a 66/66 comparator. Report new ownership and exact/conservative local planning separately.
