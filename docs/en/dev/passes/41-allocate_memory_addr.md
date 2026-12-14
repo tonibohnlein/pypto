@@ -536,6 +536,14 @@ Pass AllocateMemoryAddr();
   survive unknown guards. They are excluded if bounded execution proves
   no common path or an all-pipe fence on every such path. A backedge can
   connect nonadjacent visits of a guarded loop body.
+  A root without a lifetime-compatible partner in its pool needs no
+  frontier. For each remaining root the pass reserves work in interval
+  order, using the larger eligible whole-root or directional access count
+  `n`. The limits are 128 accesses per root, 262,144 summed `n²` units and
+  4,194,304 summed cross-root products per function. These bound frontier
+  scans and candidate expansion. On exhaustion the pass skips that entire
+  frontier, increments `bounded_analysis_fallbacks` and keeps all hard
+  constraints. Independent structural rules remain available.
 - `EnumerateCandidates` sends indexed and exhaustive candidates through
   `FindPairHandoff`. Pair rules, split stores and dynamic loop stores
   submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes

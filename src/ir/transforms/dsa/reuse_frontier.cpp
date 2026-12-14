@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -93,8 +94,8 @@ std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoi
   }
 
   // A candidate is maximal when no other candidate follows it. The set is one
-  // entry per (resource, control path, byte range), so it is far smaller than
-  // the access list and this stays cheap even though it is pairwise.
+  // entry per (resource, control path, byte range). Distinct guards can
+  // keep every entry live, so reserve for the full scan before we start.
   std::vector<AccessEndpoint> maximal;
   maximal.reserve(candidates.size());
   for (const AccessEndpoint& candidate : candidates) {
@@ -295,6 +296,39 @@ bool SameProjectedFrontier(const AllocationFrontier& lhs, const AllocationFronti
          same(lhs.initial_write, rhs.initial_write);
 }
 
+// A root can meet another lifetime in its pool iff some interval ends
+// before its start or starts after its end. The effective lifetimes are
+// nonempty and half-open, so the root itself cannot satisfy either test.
+struct PoolBounds {
+  int64_t first_end = std::numeric_limits<int64_t>::max();
+  int64_t last_begin = std::numeric_limits<int64_t>::min();
+};
+
+// Reserve work in allocation order before constructing a summary. Each
+// of the initial, terminal and retirement scans costs at most n*n probes.
+// The same reservation covers both frontier engines, independent of early
+// returns, requested explanations and enumeration strategy.
+class FrontierBudget {
+ public:
+  bool Reserve(size_t count) {
+    constexpr size_t kMaxRootAccesses = 128;
+    if (count > kMaxRootAccesses || count * count > remaining_) return false;
+    // Charge pair expansion too. At most count endpoints can appear on
+    // either side of a handoff. Reserve before the sweep to avoid making
+    // the result depend on the traversal order of candidate pairs.
+    if (count * prior_ > pair_remaining_) return false;
+    pair_remaining_ -= count * prior_;
+    prior_ += count;
+    remaining_ -= count * count;
+    return true;
+  }
+
+ private:
+  size_t remaining_ = 262'144;
+  size_t pair_remaining_ = 4'194'304;
+  size_t prior_ = 0;
+};
+
 }  // namespace
 
 AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
@@ -311,9 +345,32 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     ++work->bounded_analysis_fallbacks;
   }
 
+  std::map<MemorySpace, PoolBounds> bounds;
+  for (size_t i = 0; i < allocation_plan.intervals.size(); ++i) {
+    auto& pool = bounds[allocation_plan.intervals[i].memory_space];
+    const auto& lifetime = allocation_plan.effective_lifetimes[i];
+    pool.first_end = std::min(pool.first_end, lifetime.end);
+    pool.last_begin = std::max(pool.last_begin, lifetime.begin);
+  }
+  FrontierBudget budget;
   result.roots.reserve(analysis.Summaries().size());
   for (size_t index = 0; index < analysis.Summaries().size(); ++index) {
     const auto& summary = analysis.Summaries()[index];
+    const auto& pool = bounds.at(allocation_plan.intervals[index].memory_space);
+    const auto& lifetime = allocation_plan.effective_lifetimes[index];
+    if (pool.first_end > lifetime.begin && pool.last_begin < lifetime.end) {
+      result.roots.emplace_back();
+      continue;
+    }
+    const size_t whole = summary.unsupported_accesses ? 0 : summary.accesses.size();
+    const size_t directional = directional_blocker ? 0 : analysis.DirectionalAccesses(index).size();
+    if (!budget.Reserve(std::max(whole, directional))) {
+      // Never certify a prefix. A missing optimization leaves all hard
+      // allocation constraints and independent structural proofs intact.
+      if (work) ++work->bounded_analysis_fallbacks;
+      result.roots.emplace_back();
+      continue;
+    }
     const bool qualify =
         result.augmented_order && allocation_plan.intervals[index].memory_space == MemorySpace::Vec;
     INTERNAL_CHECK(!summary.Extended() || qualify) << "Missing order for proved Vec access";
@@ -326,7 +383,7 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     auto frontier =
         fallback ? BuildFrontier(summary, order, work) : BuildBoundedGuardedTransfer(summary, order, work);
     if (qualify) {
-      // Differential testing covers roots with no candidate partner too.
+      // Compare only admitted summaries. Both engines use the same budget.
       if (enumeration == ReuseEnumeration::ReferenceAllPairs || trace) {
         const auto reference = BuildFrontier(summary, order, nullptr);
         const bool equal = SameProjectedFrontier(frontier, reference);

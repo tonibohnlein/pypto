@@ -157,3 +157,54 @@ def test_reverse_handoff_needs_two_visits(guard: str, repeat: bool):
         ("first", "second"),
     )
     assert proof["edge_origin"] == ("legacy" if repeat else "none")
+
+
+def _store_work(count: int, roots: int, partner: bool, guarded: bool = True):
+    body: list[str] = []
+    for root in range(roots):
+        body.append(f"source{root} = pl.load(inp,[0,0],[1,32],target_memory=pl.Mem.Vec)")
+        for i in range(count):
+            row = root * count + i
+            guard = f"if n > {i}:\n    " if guarded else ""
+            body.append(f"{guard}stored_{row} = pl.store(source{root},[{row},0],out)")
+    if partner:
+        body.append("following = pl.tile.full([1,32],dtype=pl.FP32,value=1.0)")
+    fn = pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
+def main(inp: pl.Tensor[[1,32],pl.FP32],
+         out: pl.Tensor[[{roots * count},32],pl.FP32], n: pl.Scalar[pl.INDEX]):
+{indent(chr(10).join(body), "    ")}
+""")
+    assert isinstance(fn, ir.Function)
+    pg = passes.init_mem_ref()(ir.Program([fn], "main", fn.span))
+    lowered = next(iter(pg.functions.values()))
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        decision = testing.get_dsa_allocation_decision(lowered, program=pg)
+        reference = testing.recognize_dsa_reuse_penalties(lowered, reference_enumeration=True, program=pg)
+        assert decision["production_edges"] == reference
+        assert decision["placement"]["selected_offsets"] is not None
+        return decision["placement"]["recognition_work"], reference
+
+
+def test_no_partner_skips_frontier_work():
+    work, edges = _store_work(256, 1, False)
+    assert work["access_occurrences"] == 257
+    assert work["frontier_dominance_comparisons"] == work["candidate_pairs"] == 0
+    assert not edges
+
+
+def test_root_budget_never_certifies_a_truncated_summary():
+    small, edges = _store_work(64, 1, True)
+    assert edges and small["frontier_dominance_comparisons"] > 64
+    large, edges = _store_work(256, 1, True)
+    assert not edges
+    assert large["bounded_analysis_fallbacks"] > 0
+    assert large["frontier_dominance_comparisons"] < 10
+
+
+def test_function_budget_bounds_many_eligible_roots():
+    work, edges = _store_work(127, 17, True, guarded=False)
+    # Sixteen full 128-access roots consume all reservations. The final
+    # root and the fill cannot acquire a partial frontier.
+    assert work["frontier_dominance_comparisons"] <= 4 * 256 * 1024
+    assert all(max(edge["first_interval"], edge["second_interval"]) < 16 for edge in edges)
+    assert edges
