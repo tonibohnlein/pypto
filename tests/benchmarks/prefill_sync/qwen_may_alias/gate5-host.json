@@ -1,0 +1,240 @@
+{
+  "compiler_revision": "4303bfa6734fff82835861289d20d72d452a1ed7",
+  "held_out_replay": {
+    "cases": 24,
+    "entry_value_mismatches": 0,
+    "issue_orders": [
+      "reader_first",
+      "writer_first"
+    ],
+    "placements": [
+      "exact",
+      "partial",
+      "shared_disjoint",
+      "separate"
+    ],
+    "schedules": 123288,
+    "skipped_iteration": 1,
+    "stale_cache_control": "Mismatched on every nonempty graph when pickup invalidation was disabled.",
+    "visits": [
+      0,
+      1,
+      3
+    ],
+    "without_copy_mismatches": 51660
+  },
+  "library_revision": "182990263ee87ef29c835ead20a716e3f4aa3d19",
+  "measurement": "Host qualification. Execution on 910B2 pending.",
+  "removed_copy_delegated_endpoints": {
+    "decode": {
+      "block_table": 2,
+      "seq_lens": 2
+    },
+    "prefill": {
+      "block_table": 6
+    }
+  },
+  "runs": {
+    "decode": {
+      "arms": {
+        "copy-control": {
+          "compile_seconds": 6.502,
+          "entry_values": true,
+          "gm_alias_policy": "selective",
+          "static_sites": {
+            ".set_dependencies(": 45,
+            "alloc_tensors(": 4,
+            "get_tensor_data<": 2,
+            "rt_submit_": 54,
+            "set_tensor_data<": 2
+          },
+          "verified_leaves": 34
+        },
+        "ordinary": {
+          "compile_seconds": 9.426,
+          "entry_values": false,
+          "gm_alias_policy": "may-alias",
+          "static_sites": {
+            ".set_dependencies(": 45,
+            "alloc_tensors(": 4,
+            "get_tensor_data<": 0,
+            "rt_submit_": 54,
+            "set_tensor_data<": 0
+          },
+          "verified_leaves": 32
+        },
+        "selective": {
+          "compile_seconds": 6.914,
+          "entry_values": false,
+          "gm_alias_policy": "selective",
+          "static_sites": {
+            ".set_dependencies(": 45,
+            "alloc_tensors(": 4,
+            "get_tensor_data<": 0,
+            "rt_submit_": 54,
+            "set_tensor_data<": 0
+          },
+          "verified_leaves": 34
+        },
+        "snapshot": {
+          "compile_seconds": 6.267,
+          "entry_values": true,
+          "gm_alias_policy": "may-alias",
+          "static_sites": {
+            ".set_dependencies(": 45,
+            "alloc_tensors(": 4,
+            "get_tensor_data<": 2,
+            "rt_submit_": 54,
+            "set_tensor_data<": 2
+          },
+          "strict_insertion_off_units": 33,
+          "verified_leaves": 34,
+          "verified_planners": {
+            "conservative_prefix": 2,
+            "exact caller Vec": 7,
+            "exact finite Vec": 1,
+            "exact geometry": 20,
+            "exact local chain": 1,
+            "exact read-only projection": 2,
+            "exact structured chain": 1
+          }
+        }
+      },
+      "kernel_cpp": {
+        "copy-control_to_snapshot": {
+          "changed": [
+            "lm_head"
+          ],
+          "changed_after_metadata_rename": [
+            "lm_head"
+          ]
+        },
+        "ordinary_to_snapshot": {
+          "changed": [
+            "attn_swpipe_aic",
+            "attn_swpipe_aiv"
+          ],
+          "changed_after_metadata_rename": [
+            "attn_swpipe_aic",
+            "attn_swpipe_aiv"
+          ]
+        },
+        "selective_to_copy-control": {
+          "changed": [
+            "attn_swpipe_aic",
+            "attn_swpipe_aiv"
+          ],
+          "changed_after_metadata_rename": [
+            "attn_swpipe_aic",
+            "attn_swpipe_aiv"
+          ]
+        }
+      }
+    },
+    "prefill": {
+      "arms": {
+        "copy-control": {
+          "compile_seconds": 12.656,
+          "entry_values": true,
+          "gm_alias_policy": "selective",
+          "static_sites": {
+            ".set_dependencies(": 32,
+            "alloc_tensors(": 27,
+            "get_tensor_data<": 16,
+            "rt_submit_": 60,
+            "set_tensor_data<": 4
+          },
+          "verified_leaves": 32
+        },
+        "ordinary": {
+          "compile_seconds": 14.749,
+          "entry_values": false,
+          "gm_alias_policy": "may-alias",
+          "static_sites": {
+            ".set_dependencies(": 32,
+            "alloc_tensors(": 27,
+            "get_tensor_data<": 14,
+            "rt_submit_": 60,
+            "set_tensor_data<": 2
+          },
+          "verified_leaves": 26
+        },
+        "selective": {
+          "compile_seconds": 12.558,
+          "entry_values": false,
+          "gm_alias_policy": "selective",
+          "static_sites": {
+            ".set_dependencies(": 32,
+            "alloc_tensors(": 27,
+            "get_tensor_data<": 14,
+            "rt_submit_": 60,
+            "set_tensor_data<": 2
+          },
+          "verified_leaves": 32
+        },
+        "snapshot": {
+          "compile_seconds": 12.669,
+          "entry_values": true,
+          "gm_alias_policy": "may-alias",
+          "static_sites": {
+            ".set_dependencies(": 32,
+            "alloc_tensors(": 27,
+            "get_tensor_data<": 16,
+            "rt_submit_": 60,
+            "set_tensor_data<": 4
+          },
+          "strict_insertion_off_units": 29,
+          "verified_leaves": 32,
+          "verified_planners": {
+            "conservative_prefix": 4,
+            "consumer prefixes": 1,
+            "direct_peer": 2,
+            "exact caller Vec": 8,
+            "exact caller Vec with row broadcast workspace": 1,
+            "exact finite Vec": 2,
+            "exact geometry": 4,
+            "exact local chain": 1,
+            "exact read-only projection": 2,
+            "exact structured chain": 3,
+            "exact terminal GM projection": 4
+          }
+        }
+      },
+      "kernel_cpp": {
+        "copy-control_to_snapshot": {
+          "changed": [],
+          "changed_after_metadata_rename": []
+        },
+        "ordinary_to_snapshot": {
+          "changed": [
+            "qk_pv_partial_plan_aic",
+            "qk_pv_partial_plan_aiv",
+            "qk_pv_single_block_0_aic",
+            "qk_pv_single_block_0_aiv",
+            "qk_pv_single_block_aic",
+            "qk_pv_single_block_aiv"
+          ],
+          "changed_after_metadata_rename": [
+            "qk_pv_partial_plan_aic",
+            "qk_pv_partial_plan_aiv",
+            "qk_pv_single_block_0_aic",
+            "qk_pv_single_block_0_aiv",
+            "qk_pv_single_block_aic",
+            "qk_pv_single_block_aiv"
+          ]
+        },
+        "selective_to_copy-control": {
+          "changed": [
+            "qk_pv_partial_plan_aic",
+            "qk_pv_partial_plan_aiv",
+            "qk_pv_single_block_0_aic",
+            "qk_pv_single_block_0_aiv",
+            "qk_pv_single_block_aic",
+            "qk_pv_single_block_aiv"
+          ],
+          "changed_after_metadata_rename": []
+        }
+      }
+    }
+  }
+}
