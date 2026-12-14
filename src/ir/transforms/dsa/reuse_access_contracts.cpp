@@ -195,18 +195,13 @@ std::optional<AccessRoute> ClassifyOperationRoute(const CallPtr& call, const std
     CollectMemoryClasses(result ? result->GetType() : nullptr, &result_classes);
   }
   if (result_classes.empty()) CollectMemoryClasses(call->GetType(), &result_classes);
-  std::vector<std::pair<VarPtr, Memory>> inputs;
-  bool has_scalar_input = false;
+  std::set<Memory> inputs;
   for (size_t argument_index = 0; argument_index < call->args_.size(); ++argument_index) {
     const VarPtr var = AsVarLike(call->args_[argument_index]);
     const auto space = GetMemorySpace(var);
     const ArgEffect effect = GetArgumentEffect(call, argument_index);
     if (space && ArgEffectWrites(effect)) result_classes.insert(ClassifyMemory(*space));
-    if (space && ArgEffectReads(effect)) {
-      inputs.emplace_back(var, ClassifyMemory(*space));
-    } else if (ArgEffectReads(effect) && var && As<ScalarType>(var->GetType())) {
-      has_scalar_input = true;
-    }
+    if (space && ArgEffectReads(effect)) inputs.insert(ClassifyMemory(*space));
   }
   const std::optional<Memory> result_class =
       result_classes.size() == 1 ? std::optional<Memory>(*result_classes.begin()) : std::nullopt;
@@ -214,41 +209,23 @@ std::optional<AccessRoute> ClassifyOperationRoute(const CallPtr& call, const std
   // A cube-to-vector push reads an accumulator but returns no local value, so
   // result-type inference alone cannot classify this real source access.
   if (IsOp(call, "tile.tpush_to_aiv") && results.empty() && inputs.size() == 1 &&
-      inputs.front().second == Memory::L0) {
+      *inputs.begin() == Memory::L0) {
     return AccessRoute{Memory::L0, Memory::Ub, Resource::L0ToUb};
   }
 
-  const auto scalar_result = std::find_if(results.begin(), results.end(), [](const VarPtr& result) {
-    return result && As<ScalarType>(result->GetType());
-  });
-  if (scalar_result != results.end()) {
-    const auto local = std::find_if(inputs.begin(), inputs.end(), [](const auto& input) {
-      return input.second != Memory::External && input.second != Memory::Scalar;
-    });
-    if (local != inputs.end()) {
-      return AccessRoute{local->second, Memory::Scalar, Resource::ScalarAccess};
-    }
+  // Scalar controls (e.g. matmul_acc init_cond) do not move tile data.
+  // Only explicit element accesses transfer a value to or from a scalar.
+  const bool external_input = inputs.erase(Memory::External) != 0;
+  inputs.erase(Memory::Scalar);
+  const auto& local_inputs = inputs;
+  if (IsOp(call, "tile.read") && local_inputs.size() == 1) {
+    return AccessRoute{*local_inputs.begin(), Memory::Scalar, Resource::ScalarAccess};
   }
-
-  if (result_class && *result_class != Memory::External && has_scalar_input &&
-      std::any_of(inputs.begin(), inputs.end(), [&](const auto& input) {
-        return input.second == *result_class &&
-               std::any_of(results.begin(), results.end(),
-                           [&](const VarPtr& result) { return SameAllocation(input.first, result); });
-      })) {
-    return AccessRoute{Memory::Scalar, *result_class, Resource::ScalarAccess};
-  }
-
   if (result_class && *result_class != Memory::External) {
-    if (std::any_of(inputs.begin(), inputs.end(),
-                    [](const auto& input) { return input.second == Memory::External; })) {
-      return LookupTransferRoute(Memory::External, *result_class);
+    if (IsOp(call, "tile.write")) {
+      return AccessRoute{Memory::Scalar, *result_class, Resource::ScalarAccess};
     }
-    std::set<Memory> local_inputs;
-    for (const auto& [var, memory] : inputs) {
-      static_cast<void>(var);
-      if (memory != Memory::External && memory != Memory::Scalar) local_inputs.insert(memory);
-    }
+    if (external_input) return LookupTransferRoute(Memory::External, *result_class);
     // A mutating operation such as tile.assemble reads its destination and
     // returns an updated value in that same memory class. The destination-side
     // read does not identify the transfer engine.
@@ -276,11 +253,6 @@ std::optional<AccessRoute> ClassifyOperationRoute(const CallPtr& call, const std
   }
 
   if (result_class && *result_class == Memory::External) {
-    std::set<Memory> local_inputs;
-    for (const auto& [var, memory] : inputs) {
-      static_cast<void>(var);
-      if (memory != Memory::External && memory != Memory::Scalar) local_inputs.insert(memory);
-    }
     if (local_inputs.size() == 1) return LookupTransferRoute(*local_inputs.begin(), Memory::External);
   }
   return std::nullopt;

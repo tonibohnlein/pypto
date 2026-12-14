@@ -1,0 +1,93 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""DSA execution facts checked at the allocator boundary in the Default pipeline."""
+
+from textwrap import indent
+
+import pypto.language as pl
+import pytest
+from pypto import ir, passes, testing
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+
+pytestmark = pytest.mark.usefixtures("ascend_backend")
+
+
+def _analyze(args: str, body: str, pair: tuple[str, str], kind: str = "AIV"):
+    source = f"@pl.function(type=pl.FunctionType.{kind})\ndef main({args}):\n" + indent(body, "    ") + "\n"
+    function = pl.parse(source)
+    assert isinstance(function, ir.Function)
+    program = ir.Program([function], "main", function.span)
+    result = None
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        manager = PassManager(OptimizationStrategy.Default)
+        for name, step in zip(manager.pass_names, manager.passes, strict=True):
+            if name == "AllocateMemoryAddr":
+                fn = next(iter(program.functions.values()))
+                ids = {
+                    item["name"].split("__ssa")[0]: i
+                    for i, item in enumerate(testing.get_dsa_allocation_plan(fn)["intervals"])
+                }
+                left, right = (ids[key] for key in pair)
+                decision = testing.get_dsa_allocation_decision(fn, program=program)
+                proof = testing.explain_dsa_reuse_penalties(fn, left, right, program=program)
+                reference = testing.recognize_dsa_reuse_penalties(
+                    fn, reference_enumeration=True, program=program
+                )
+                assert proof["production_edges"] == reference == decision["production_edges"]
+                placement = decision["placement"]
+                offsets, objective = placement["selected_offsets"], placement["objective"]
+                assert offsets is not None and objective is not None
+                result = proof, (offsets[left], offsets[right]), objective["peak_by_pool"]
+            program = step(program)
+    assert result is not None
+    return result
+
+
+@pytest.mark.parametrize("condition", ["False", "predicate"])
+@pytest.mark.parametrize("drain", [False, True])
+def test_matrix_control_keeps_matrix_route(condition: str, drain: bool):
+    store = "tmp = pl.tile.store(updated, [0,0], out)" if drain else ""
+    proof, offsets, peaks = _analyze(
+        "x: pl.Tensor[[16,16],pl.BF16], y: pl.Tensor[[16,16],pl.BF16], "
+        "out: pl.Out[pl.Tensor[[32,16],pl.FP32]], predicate: pl.Scalar[pl.BOOL]",
+        f"""l = pl.load(x,[0,0],[16,16],target_memory=pl.Mem.Mat)
+r = pl.load(y,[0,0],[16,16],target_memory=pl.Mem.Mat)
+left = pl.move(l,target_memory=pl.Mem.Left)
+right = pl.move(r,target_memory=pl.Mem.Right)
+first = pl.tile.matmul(left,right)
+updated = pl.tile.matmul_acc(first,left,right,init_cond={condition})
+{store}
+second = pl.tile.matmul(left,right)
+return pl.tile.store(second,[16,0],{"tmp" if drain else "out"})""",
+        ("first", "second"),
+        "AIC",
+    )
+    assert {(a["resource"], a["issue_pipe"]) for a in proof["accesses"] if a["op"] == "tile.matmul_acc"} == {
+        ("matrix_compute", "M")
+    }
+    assert proof["edge_origin"] == ("legacy" if drain else "none")
+    assert offsets == (0, 1024 if drain else 0)
+    assert peaks["Acc"] == (2048 if drain else 1024)
+
+
+def test_element_transfers_still_use_scalar_resource():
+    proof, _, _ = _analyze(
+        "out: pl.Out[pl.Tensor[[1,32],pl.FP32]]",
+        """first = pl.tile.full([1,32], dtype=pl.FP32, value=0.0)
+value = pl.tile.read(first,[0,1])
+second = pl.tile.full([1,32], dtype=pl.FP32, value=1.0)
+updated = pl.tile.write(second,[0,0],value)
+return pl.store(updated,[0,0],out)""",
+        ("first", "second"),
+    )
+    assert {a["op"] for a in proof["accesses"] if a["resource"] == "scalar_access"} == {
+        "tile.read",
+        "tile.write",
+    }
