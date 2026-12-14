@@ -46,11 +46,12 @@ MemRefPtr Root(const ExprPtr& value) {
 
 // Only count actual sequential backedges. Work on the immediate statements of
 // each loop, so nested loops and distinct pipeline groups never share endpoints.
-using MatchLoop = void (*)(const ForStmtPtr&, PipelineRootPairs&);
+template <typename Pairs>
 class LoopVisitor final : public IRVisitor {
  public:
+  using MatchLoop = void (*)(const ForStmtPtr&, Pairs&);
   explicit LoopVisitor(MatchLoop match) : match_(match) {}
-  PipelineRootPairs pairs;
+  Pairs pairs;
 
  private:
   void VisitStmt_(const ForStmtPtr& loop) override {
@@ -128,6 +129,7 @@ struct Load {
   ExprPtr row, column, valid_rows;
   int64_t width;
   MemRefPtr ref;
+  const Var* result;
 };
 
 std::optional<Load> AccumulatorLoad(const CallPtr& call, const VarPtr& result) {
@@ -142,7 +144,8 @@ std::optional<Load> AccumulatorLoad(const CallPtr& call, const VarPtr& result) {
   }
   auto width = As<ConstInt>(shape->elements_[1]);
   if (!width || width->value_ <= 0 || !AreExprsEqual(width, valid->elements_[1])) return {};
-  return Load{indices->elements_[0], indices->elements_[1], valid->elements_[0], width->value_, ref};
+  return Load{indices->elements_[0], indices->elements_[1], valid->elements_[0], width->value_, ref,
+              result.get()};
 }
 
 struct Store {
@@ -179,7 +182,7 @@ std::optional<Store> CastStore(const CallPtr& store, const VarPtr& result, const
                shape->second->args_[1], width->value_, ref};
 }
 
-void MatchStores(const ForStmtPtr& loop, PipelineRootPairs& pairs) {
+void MatchStores(const ForStmtPtr& loop, std::vector<SplitStoreHandoff>& pairs) {
   // Match a split projection store: the same indexed accumulator DMA covers
   // both column segments. Price reuse of its root by the narrower trailing
   // cast result across iterations. Dynamic rows make this a possible hazard.
@@ -216,7 +219,8 @@ void MatchStores(const ForStmtPtr& loop, PipelineRootPairs& pairs) {
         !AreExprsEqual(load.valid_rows, narrow.valid_rows)) {
       continue;
     }
-    pairs.emplace_back(load.ref->base_.get(), narrow.ref->base_.get());
+    pairs.push_back(
+        {load.ref->base_.get(), narrow.ref->base_.get(), load.result, AsVarLike(narrow.result).get()});
   }
 }
 
@@ -226,13 +230,13 @@ PipelineRootPairs FindGuardedScratchHandoffs(const FunctionPtr& func, const back
   if (!backend || backend->GetTargetName() != "a2a3" || func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
     return {};
   }
-  LoopVisitor visitor(MatchScratch);
+  LoopVisitor<PipelineRootPairs> visitor(MatchScratch);
   visitor.VisitStmt(func->body_);
   return visitor.pairs;
 }
 
-PipelineRootPairs FindSplitStoreHandoffs(const FunctionPtr& func) {
-  LoopVisitor visitor(MatchStores);
+std::vector<SplitStoreHandoff> FindSplitStoreHandoffs(const FunctionPtr& func) {
+  LoopVisitor<std::vector<SplitStoreHandoff>> visitor(MatchStores);
   visitor.VisitStmt(func->body_);
   return visitor.pairs;
 }

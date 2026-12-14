@@ -955,6 +955,27 @@ ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const Alloca
   reuse_access::RecognitionTrace trace(pair, result);
   result.production_edges = reuse_access::RecognizeFromAccesses(
       func, backend, allocation_plan, analysis, enumeration, recorder.caller_storage, nullptr, &trace);
+  if (const auto& accepted = trace.accepted.evidence) {
+    const auto lookup = [&](const reuse_access::Site& site) {
+      const auto position = site.position == reuse_access::OperandPosition::Result ? "result" : "argument";
+      const auto phase = site.phase == reuse_access::AccessKind::Read ? "read" : "write";
+      const auto found =
+          std::find_if(result.accesses.begin(), result.accesses.end(), [&](const auto& access) {
+            return access.statement == site.statement && access.expression == site.expression &&
+                   access.position == position && access.index == site.operand && access.phase == phase;
+          });
+      INTERNAL_CHECK(found != result.accesses.end()) << "Missing accepted DSA handoff operand";
+      return static_cast<size_t>(found - result.accesses.begin());
+    };
+    for (const auto& event : accepted->alternatives) {
+      using Relation = reuse_access::IterationRelation;
+      const auto iteration = event.relation == Relation::Forward      ? "forward"
+                             : event.relation == Relation::LaterVisit ? "later_visit"
+                                                                      : "next_iteration";
+      result.activations.push_back(
+          {lookup(event.terminal), lookup(event.initial), iteration, event.crossed_loop, event.window});
+    }
+  }
   result.visited_by_enumerator = trace.candidate.visited;
   // Attribute only the accepted edge, including structural witnesses that
   // the indexed search never visited.

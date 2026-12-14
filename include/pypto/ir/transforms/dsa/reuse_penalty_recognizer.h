@@ -242,7 +242,18 @@ struct ReuseIndexDependency {
   std::string payload_freshness = "not_proved";
 };
 
+// Operand indices refer to the requested pair's access inventory. Windows
+// use old/new order even when interval numbering is reversed.
+struct ReuseActivation {
+  size_t old_access;
+  size_t new_access;
+  std::string iteration;
+  std::optional<size_t> crossed_loop;
+  std::optional<dsa::PairedReuseWindow> window;
+};
+
 struct ReusePairExplanation {
+  std::vector<ReuseActivation> activations;
   std::string target;
   bool buffer_ir_selected;
   bool visited_by_enumerator = false;

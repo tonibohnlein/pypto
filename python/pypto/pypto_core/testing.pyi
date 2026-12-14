@@ -312,6 +312,15 @@ class DsaIndexDependency(TypedDict):
     scope: str
     payload_freshness: Literal["not_proved"]
 
+class DsaActivation(TypedDict):
+    """Accepted operand sites and optional old/new byte ranges for one pair charge."""
+
+    old_access: int
+    new_access: int
+    iteration: Literal["forward", "later_visit", "next_iteration"]
+    crossed_loop: int | None
+    window: tuple[int, int, int, int] | None
+
 class DsaPairExplanation(TypedDict):
     target: str
     buffer_ir_selected: bool
@@ -319,6 +328,7 @@ class DsaPairExplanation(TypedDict):
     visited_by_enumerator: bool
     enumeration_reason: str
     pair_gate: str
+    activations: list[DsaActivation]
     edge_origin: Literal[
         "none",
         "legacy",

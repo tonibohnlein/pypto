@@ -12,6 +12,12 @@ namespace pypto::ir::dsa_adapter {
 // Pairs of Vec allocation roots. The caller maps roots to its own interval or buffer IDs.
 using PipelineRootPairs = std::vector<std::pair<const Var*, const Var*>>;
 PipelineRootPairs FindGuardedScratchHandoffs(const FunctionPtr& func, const backend::Backend* backend);
-PipelineRootPairs FindSplitStoreHandoffs(const FunctionPtr& func);
+struct SplitStoreHandoff {
+  const Var* load_root;
+  const Var* store_root;
+  const Var* load_result;
+  const Var* store_result;
+};
+std::vector<SplitStoreHandoff> FindSplitStoreHandoffs(const FunctionPtr& func);
 
 }  // namespace pypto::ir::dsa_adapter

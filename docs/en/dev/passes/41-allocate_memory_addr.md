@@ -549,7 +549,12 @@ Pass AllocateMemoryAddr();
   submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes
   separated pairs and overlapping lifetimes and charges the first eligible
   witness once per unordered pair. Reversing a pair swaps both sides of
-  each byte window together. Explanations read the accepted edge.
+  each byte window together. The pair explanation lists `activations`
+  for the accepted proof. Each entry identifies the old and new operand
+  occurrences, their iteration relation and an optional byte window in
+  execution order. Distinct sites can activate at identical offsets.
+  The policy deduplicates paired alternatives in interval order and
+  charges their union once. A whole-root proof can stop the search.
 - After strict placement fails, the adapter maps guarded scratch evidence
   to buffer IDs. `PricePipelineRelaxation` adds a unit for each demoted
   stage relation and one more for a matching guarded scratch handoff.

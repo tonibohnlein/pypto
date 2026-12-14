@@ -11,6 +11,7 @@
 
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -23,10 +24,12 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "reuse_access_analysis.h"
+#include "reuse_access_facts.h"
 #include "reuse_candidates.h"
 #include "reuse_frontier.h"
 #include "reuse_penalty_policy.h"
 #include "reuse_recognition.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
 
@@ -69,22 +72,25 @@ std::vector<RecognizedReusePenalty> RecognizeFromAccesses(
     ReuseRecognitionWork* work, RecognitionTrace* trace) {
   auto models =
       BuildFrontiers(allocation_plan, analysis, enumeration, trace ? &trace->frontier : nullptr, work);
-  ReusePenaltyPolicy policy(allocation_plan);
+  ReusePenaltyPolicy policy(allocation_plan, trace ? &trace->accepted : nullptr);
   EnumerateCandidates(policy, allocation_plan, models, analysis, enumeration,
                       trace ? &trace->candidate : nullptr, work);
 
   if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
       !analysis.HasEarlyExit() && !analysis.HasUnmodelledSync() && analysis.AllPipeFences().empty()) {
     const auto& ids = analysis.IntervalsByBase();
-    for (const auto& [load, store] : FindSplitStoreHandoffs(func)) {
+    for (const auto& [load, store, load_result, store_result] : FindSplitStoreHandoffs(func)) {
       const auto a = ids.find(load), b = ids.find(store);
       if (a == ids.end() || b == ids.end() || a->second == b->second) continue;
       if (work) ++work->candidate_pairs;
-      policy.Submit({a->second, b->second}, {ReusePenaltyOrigin::PipelineSplitStore, {}});
+      const HandoffEvent event{analysis.AssignmentSite(store_result, AccessKind::Read),
+                               analysis.AssignmentSite(load_result, AccessKind::Write),
+                               IterationRelation::NextIteration, std::nullopt, std::nullopt};
+      policy.Submit({a->second, b->second}, {ReusePenaltyOrigin::PipelineSplitStore, b->second, {event}});
     }
     if (analysis.HasRepeatingLoop() && !analysis.ExceedsDirectionalControlDepth()) {
-      RecognizeDynamicStores(func, caller, allocation_plan, policy, trace ? &trace->dynamic_stores : nullptr,
-                             work);
+      RecognizeDynamicStores(func, caller, allocation_plan, analysis, policy,
+                             trace ? &trace->dynamic_stores : nullptr, work);
     }
   }
   if (trace) trace->models = std::move(models);

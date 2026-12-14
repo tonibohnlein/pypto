@@ -11,6 +11,7 @@
 #include "reuse_penalty_policy.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <set>
 #include <tuple>
@@ -29,7 +30,8 @@ constexpr uint64_t kHandoffWeight = 1;
 constexpr uint64_t kStageWeight = 1;
 }  // namespace
 
-ReusePenaltyPolicy::ReusePenaltyPolicy(const AllocationPlan& plan) : plan_(plan) {
+ReusePenaltyPolicy::ReusePenaltyPolicy(const AllocationPlan& plan, AcceptedHandoff* trace)
+    : plan_(plan), trace_(trace) {
   for (const auto& separation : plan.separations) {
     excluded_.insert(NormalizePair(separation.first, separation.second));
   }
@@ -41,13 +43,26 @@ bool ReusePenaltyPolicy::Eligible(PairKey pair) const {
 }
 
 bool ReusePenaltyPolicy::Submit(PairKey pair, PairHandoff handoff) {
-  if (!Eligible(pair)) return false;
-  if (pair.first > pair.second) {
-    std::swap(pair.first, pair.second);
-    for (auto& window : handoff.windows) std::swap(window.first, window.second);
+  if (!Eligible(pair) || handoff.alternatives.empty()) return false;
+  pair = NormalizePair(pair.first, pair.second);
+  // Distinct events can activate at identical offsets. Keep the events
+  // for explanation and charge the union of their paired alternatives once.
+  std::set<std::array<uint64_t, 4>> keys;
+  for (const auto& event : handoff.alternatives) {
+    if (!event.window) {
+      keys.clear();
+      break;
+    }
+    auto [first, second] = *event.window;
+    if (handoff.terminal_interval != pair.first) std::swap(first, second);
+    keys.insert({first.begin, first.end, second.begin, second.end});
   }
+  std::vector<dsa::PairedReuseWindow> windows;
+  windows.reserve(keys.size());
+  for (const auto& key : keys) windows.push_back({{key[0], key[1]}, {key[2], key[3]}});
   excluded_.insert(pair);
-  penalties_.push_back({pair.first, pair.second, kHandoffWeight, std::move(handoff.windows), handoff.origin});
+  penalties_.push_back({pair.first, pair.second, kHandoffWeight, std::move(windows), handoff.origin});
+  if (trace_ && trace_->requested == pair) trace_->evidence = std::move(handoff);
   return true;
 }
 

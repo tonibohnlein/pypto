@@ -148,24 +148,31 @@ PairKey LifetimeOrder(const AllocationPlan& plan, PairKey pair) {
 }
 
 namespace {
-std::optional<ReusePenaltyOrigin> WholeHandoff(const AccessAnalysis& analysis,
-                                               const AllocationFrontier& prior,
-                                               const AllocationFrontier& next, bool loop_carried,
-                                               bool strict_gap, ReuseRecognitionWork* work) {
+std::optional<PairHandoff> WholeHandoff(const AccessAnalysis& analysis, size_t terminal_interval,
+                                        const AllocationFrontier& prior, const AllocationFrontier& next,
+                                        bool loop_carried, bool strict_gap, ReuseRecognitionWork* work) {
   if (FrontierBlocker(prior, next)) return std::nullopt;
   const bool extended = prior.Extended() || next.Extended();
   if (extended && loop_carried) return std::nullopt;
   for (const auto& terminal : prior.terminal) {
     for (const auto& initial : next.initial_write) {
       if (work) ++work->endpoint_tests;
-      if (HandoffBlocker(analysis, prior, terminal, initial, loop_carried)) continue;
-      if (!extended) return ReusePenaltyOrigin::Legacy;
-      if (!ExplicitStoreRuleBlocker(analysis, terminal, initial, loop_carried)) {
-        return ReusePenaltyOrigin::ExplicitNdStore;
+      std::optional<size_t> crossed;
+      if (HandoffBlocker(analysis, prior, terminal, initial, loop_carried, &crossed)) continue;
+      auto origin = ReusePenaltyOrigin::Legacy;
+      if (extended) {
+        if (!ExplicitStoreRuleBlocker(analysis, terminal, initial, loop_carried)) {
+          origin = ReusePenaltyOrigin::ExplicitNdStore;
+        } else if (strict_gap && !OperandRoleRuleBlocker(prior, next, terminal, initial)) {
+          origin = ReusePenaltyOrigin::OperandRoles;
+        } else {
+          continue;
+        }
       }
-      if (strict_gap && !OperandRoleRuleBlocker(prior, next, terminal, initial)) {
-        return ReusePenaltyOrigin::OperandRoles;
-      }
+      const auto relation = loop_carried ? IterationRelation::LaterVisit : IterationRelation::Forward;
+      return PairHandoff{origin,
+                         terminal_interval,
+                         {{terminal.GetSite(), initial.GetSite(), relation, crossed, std::nullopt}}};
     }
   }
   return std::nullopt;
@@ -179,19 +186,15 @@ std::optional<PairHandoff> FindPairHandoff(const AllocationPlan& plan, const Acc
   const auto& prior = models.roots[earlier];
   const auto& next = models.roots[later];
   const bool strict_gap = HasStrictForwardGap(plan, earlier, later);
-  if (auto origin = WholeHandoff(analysis, prior, next, false, strict_gap, work)) {
-    return PairHandoff{*origin, {}};
+  if (auto forward = WholeHandoff(analysis, earlier, prior, next, false, strict_gap, work)) {
+    return forward;
   }
-  if (auto origin = WholeHandoff(analysis, next, prior, true, false, work)) return PairHandoff{*origin, {}};
+  if (auto reverse = WholeHandoff(analysis, later, next, prior, true, false, work)) return reverse;
 
   if (!strict_gap || prior.directional.stores.empty() || next.directional.initial_writes.empty()) {
     return std::nullopt;
   }
-  auto bounds = DirectionalPenalty(analysis, prior.directional, next.directional, earlier,
-                                   plan.intervals[earlier].size, earlier != pair.first, work);
-  if (!bounds) return std::nullopt;
-  auto origin =
-      bounds->empty() ? ReusePenaltyOrigin::DirectionalWhole : ReusePenaltyOrigin::DirectionalWindows;
-  return PairHandoff{origin, std::move(*bounds)};
+  return DirectionalPenalty(analysis, prior.directional, next.directional, earlier,
+                            plan.intervals[earlier].size, work);
 }
 }  // namespace pypto::ir::dsa_adapter::reuse_access

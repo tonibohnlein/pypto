@@ -40,6 +40,7 @@
 #include "reuse_control_flow.h"
 #include "reuse_execution_paths.h"
 #include "reuse_footprint.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -391,9 +392,9 @@ bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& n
   return false;
 }
 
-std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
-    const AccessAnalysis& analysis, const DirectionalRoles& old, const DirectionalRoles& next,
-    size_t old_interval, uint64_t old_bytes, bool swap_windows, ReuseRecognitionWork* work) {
+std::optional<PairHandoff> DirectionalPenalty(const AccessAnalysis& analysis, const DirectionalRoles& old,
+                                              const DirectionalRoles& next, size_t old_interval,
+                                              uint64_t old_bytes, ReuseRecognitionWork* work) {
   // A fill has no GM, index or value dependency on the store. A multiply
   // needs both its operands from before the store for the same guarantee.
   constexpr size_t kEndpointPairLimit = 16;
@@ -401,7 +402,10 @@ std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
     if (work) ++work->bounded_analysis_fallbacks;
     return std::nullopt;
   }
-  std::set<std::array<uint64_t, 4>> window_keys;
+  PairHandoff handoff{ReusePenaltyOrigin::DirectionalWindows, old_interval, {}};
+  // Bound distinct activation domains as before. Different access sites
+  // can prove the same domain and must not consume its budget twice.
+  std::set<std::array<uint64_t, 4>> domains;
   bool exceeded = false;
   const auto& accesses = analysis.DirectionalAccesses(old_interval);
   for (const auto* store : old.stores) {
@@ -414,6 +418,7 @@ std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
           !analysis.OperandsPredateStore(writer, store->endpoint, write->endpoint)) {
         continue;
       }
+      std::set<std::array<uint64_t, 4>> seen;
       const CountedLoop* crossed = nullptr;
       const char* reason = nullptr;
       for (const auto& scenario : HandoffScenarios(*store, *write, false, analysis, &crossed, &reason)) {
@@ -424,27 +429,25 @@ std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
         const auto terminal = QualifiedBytes(*store, accesses, scenario.before, analysis, false, &reason);
         if (terminal.size() != 1) continue;
         const auto& old_span = terminal.front();
-        if (old_span.Contains({0, old_bytes})) return std::vector<dsa::PairedReuseWindow>{};
-
-        // The allocation pair is the unit of cost. Equivalent paths and
-        // aliased views provide alternative windows for that same charge.
-        const auto first = swap_windows ? new_span : old_span;
-        const auto second = swap_windows ? old_span : new_span;
-        if (!exceeded) {
-          window_keys.insert({first.begin, first.end, second.begin, second.end});
-          exceeded = window_keys.size() > kDirectionalAccessLimit;
+        HandoffEvent event{store->endpoint.GetSite(), write->endpoint.GetSite(), IterationRelation::Forward,
+                           std::nullopt, std::nullopt};
+        if (old_span.Contains({0, old_bytes})) {
+          return PairHandoff{ReusePenaltyOrigin::DirectionalWhole, old_interval, {event}};
+        }
+        const std::array<uint64_t, 4> key{old_span.begin, old_span.end, new_span.begin, new_span.end};
+        if (!exceeded && seen.insert(key).second) {
+          event.window =
+              dsa::PairedReuseWindow{{old_span.begin, old_span.end}, {new_span.begin, new_span.end}};
+          handoff.alternatives.push_back(event);
+          domains.insert(key);
+          exceeded = domains.size() > kDirectionalAccessLimit;
         }
       }
     }
   }
   if (exceeded && work) ++work->bounded_analysis_fallbacks;
-  if (exceeded || window_keys.empty()) return std::nullopt;
-  std::vector<dsa::PairedReuseWindow> windows;
-  windows.reserve(window_keys.size());
-  for (const auto& key : window_keys) {
-    windows.push_back({{key[0], key[1]}, {key[2], key[3]}});
-  }
-  return windows;
+  if (exceeded || handoff.alternatives.empty()) return std::nullopt;
+  return handoff;
 }
 
 // Both accumulator and Vec stores read asynchronously. Evaluate the actual

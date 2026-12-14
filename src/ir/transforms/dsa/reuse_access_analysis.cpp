@@ -125,8 +125,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& op) override { VisitSequence(op); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (TracksDirection()) facts_.definition_nodes_.emplace(op->var_.get(), node_stack_.back());
-    if (track_index_dependencies_) facts_.definition_orders_.emplace(op->var_.get(), global_order_);
+    if (TracksDirection()) {
+      facts_.definition_nodes_.emplace(op->var_.get(), DefinitionSite{node_stack_.back(), global_order_});
+    }
     if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
       facts_.definition_scopes_.emplace(op->var_.get(), std::make_pair(branch_path_, loop_stack_));
     }
@@ -928,7 +929,7 @@ const std::vector<DirectionalAccess>& AccessAnalysis::DirectionalAccesses(size_t
 bool AccessAnalysis::IsInvariantLoopScalar(const Var* var, const CountedLoop& loop) const {
   const auto definition = definition_nodes_.find(var);
   return scalar_parameters_.count(var) != 0 ||
-         (definition != definition_nodes_.end() && definition->second < loop.node);
+         (definition != definition_nodes_.end() && definition->second.node < loop.node);
 }
 
 bool AccessAnalysis::IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const {
@@ -940,14 +941,20 @@ bool AccessAnalysis::IsLoopInduction(const Var* var, const AccessEndpoint& endpo
   });
 }
 
+Site AccessAnalysis::AssignmentSite(const Var* result, AccessKind phase) const {
+  const auto& definition = definition_nodes_.at(result);
+  return {definition.node, definition.expression,
+          phase == AccessKind::Read ? OperandPosition::Argument : OperandPosition::Result, 0, phase};
+}
+
 std::optional<size_t> AccessAnalysis::DefinitionOrder(const Var* var) const {
-  const auto found = definition_orders_.find(var);
-  return found == definition_orders_.end() ? std::nullopt : std::optional{found->second};
+  const auto found = definition_nodes_.find(var);
+  return found == definition_nodes_.end() ? std::nullopt : std::optional{found->second.expression};
 }
 
 std::optional<size_t> AccessAnalysis::DefinitionNode(const Var* var) const {
   const auto found = definition_nodes_.find(var);
-  return found == definition_nodes_.end() ? std::nullopt : std::optional{found->second};
+  return found == definition_nodes_.end() ? std::nullopt : std::optional{found->second.node};
 }
 
 std::optional<bool> AccessAnalysis::MayWriteBetween(size_t interval, std::optional<size_t> begin, size_t end,
@@ -1006,7 +1013,7 @@ bool AccessAnalysis::OperandsPredateStore(const CallPtr& call, const AccessEndpo
         const auto it = definition_nodes_.find(variable.get());
         // Lexical SSA definitions precede their dominating uses. A definition
         // before the store cannot consume its GM result or data read after it.
-        return it != definition_nodes_.end() && it->second < store.node;
+        return it != definition_nodes_.end() && it->second.node < store.node;
       });
   if (!definitions_predate) return false;
   const auto interval = footprints_.FindInterval(AsVarLike(call->args_[0]));

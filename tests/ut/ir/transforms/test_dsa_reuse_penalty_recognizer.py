@@ -77,6 +77,8 @@ def _explain_function_pair(function, first, second):
     indexed = testing.explain_dsa_reuse_penalties(function, *ids)
     reference = testing.explain_dsa_reuse_penalties(function, *ids, reference_enumeration=True)
     assert indexed["production_edges"] == reference["production_edges"]
+    assert indexed["activations"] == reference["activations"]
+    assert bool(indexed["activations"]) == (indexed["edge_origin"] != "none")
     assert indexed["production_edges"] == testing.recognize_dsa_reuse_penalties(function)
     assert indexed["legacy_directions"] == reference["legacy_directions"]
     assert indexed["explicit_store_directions"] == reference["explicit_store_directions"]
@@ -1623,7 +1625,11 @@ def main(
     assert proof["edge_origin"] == "directional_windows"
     (edge,) = proof["production_edges"]
     assert (edge["first_interval"], edge["second_interval"], edge["cost"]) == (*ids, 1)
-    assert edge.get("windows") == [(64 * row, 64 * (row + 1), 0, 32)]
+    assert "windows" in edge and edge["windows"] == [(64 * row, 64 * (row + 1), 0, 32)]
+    (event,) = proof["activations"]
+    assert event["iteration"] == "forward" and event["window"] == edge["windows"][0]
+    assert proof["accesses"][event["old_access"]]["op"] == "tile.store"
+    assert proof["accesses"][event["new_access"]]["op"] == "tile.full"
     placed = _tile_ranges(_run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True))
     old = placed["prior__ssa_v0"]
     following = placed["following__ssa_v0"]
@@ -3012,6 +3018,10 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
                 assert edge["weight"] == 2 and edge["strict_origin"] is None and edge["strict_weight"] is None
             else:
                 assert why["edge_origin"] == "pipeline_split_store"
+                (event,) = why["activations"]
+                assert event["iteration"] == "next_iteration" and event["window"] is None
+                assert why["accesses"][event["old_access"]]["op"] == "tile.store"
+                assert why["accesses"][event["new_access"]]["op"] == "tile.load"
                 assert edge["strict_origin"] == "pipeline_split_store"
                 assert edge["weight"] == edge["strict_weight"] == 1
                 assert any(

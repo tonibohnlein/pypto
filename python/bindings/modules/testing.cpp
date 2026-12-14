@@ -405,6 +405,21 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
   result["enumeration_reason"] = explanation.enumeration_reason;
   result["pair_gate"] = explanation.pair_gate;
   result["edge_origin"] = explanation.edge_origin;
+  nb::list activations;
+  for (const auto& event : explanation.activations) {
+    nb::dict entry;
+    entry["old_access"] = event.old_access;
+    entry["new_access"] = event.new_access;
+    entry["iteration"] = event.iteration;
+    entry["crossed_loop"] = event.crossed_loop;
+    entry["window"] = nb::none();
+    if (const auto& window = event.window) {
+      entry["window"] =
+          nb::make_tuple(window->first.begin, window->first.end, window->second.begin, window->second.end);
+    }
+    activations.append(std::move(entry));
+  }
+  result["activations"] = std::move(activations);
   result["dynamic_store_decisions"] = nb::cast(explanation.dynamic_store_decisions);
   result["separations"] = AllocationSeparationReasons(explanation.separations);
   result["production_edges"] = ReusePenaltyEdges(plan, explanation.production_edges);

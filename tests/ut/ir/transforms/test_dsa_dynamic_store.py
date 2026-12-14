@@ -109,4 +109,10 @@ def test_dynamic_store_preserves_window_orientation(ascend_backend):
                 reference_enumeration=True,
             )
             assert report["edge_origin"] == "dynamic_store"
+            (event,) = report["activations"]
+            assert event["iteration"] == "next_iteration"
+            assert report["accesses"][event["old_access"]]["interval"] == edge["second_interval"]
+            assert report["accesses"][event["new_access"]]["interval"] == edge["first_interval"]
+            (window,) = edge["windows"]
+            assert event["window"] == (*window[2:], *window[:2])
             assert report["production_edges"] == decision["production_edges"]

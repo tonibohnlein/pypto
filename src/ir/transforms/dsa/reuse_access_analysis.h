@@ -136,6 +136,8 @@ class AccessAnalysis {
   bool IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const;
   const std::vector<IndexReadSite>& IndexReadSites() const { return index_read_sites_; }
   bool IndexReadSitesOverflow() const { return index_read_sites_.size() > kIndexReadSiteLimit; }
+  // Structural rules use operand 0 of a store and result 0 of a fresh writer.
+  Site AssignmentSite(const Var* result, AccessKind phase) const;
   std::optional<size_t> DefinitionOrder(const Var* var) const;
   std::optional<size_t> DefinitionNode(const Var* var) const;
   std::optional<size_t> IntervalOf(const VarPtr& value) const { return footprints_.FindInterval(value); }
@@ -177,10 +179,13 @@ class AccessAnalysis {
   static constexpr size_t kDiagnosticWriteLimit = 256;
   static constexpr size_t kIndexReadSiteLimit = 64;
   std::vector<IndexReadSite> index_read_sites_;
-  std::unordered_map<const Var*, size_t> definition_orders_;
   std::vector<std::pair<size_t, size_t>> diagnostic_writes_;
   std::unordered_set<size_t> parameter_intervals_;
-  std::unordered_map<const Var*, size_t> definition_nodes_;
+  struct DefinitionSite {
+    size_t node;
+    size_t expression;
+  };
+  std::unordered_map<const Var*, DefinitionSite> definition_nodes_;
   size_t early_exit_count_ = 0;
   bool exceeds_directional_control_depth_ = false;
   // Moving one root can alter reuse with other roots in the same function.

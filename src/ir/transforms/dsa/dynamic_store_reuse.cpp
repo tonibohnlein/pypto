@@ -21,11 +21,15 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "reuse_access_analysis.h"
+#include "reuse_access_facts.h"
 #include "reuse_penalty_policy.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
 namespace {
@@ -123,12 +127,14 @@ std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
 class DynamicStoreRecognizer {
  public:
   DynamicStoreRecognizer(FunctionPtr f, CallerGmDisjointness& caller, const AllocationPlan& plan,
+                         const reuse_access::AccessAnalysis& analysis,
                          reuse_access::ReusePenaltyPolicy& policy, DynamicStoreDecisions* decisions,
                          ReuseRecognitionWork* work)
       : decisions_(decisions),
         work_(work),
         func_(std::move(f)),
         plan_(plan),
+        analysis_(analysis),
         caller_(caller),
         policy_(policy) {
     for (size_t i = 0; i < plan.intervals.size(); i++) {
@@ -244,6 +250,7 @@ class DynamicStoreRecognizer {
       Rect rect;
       std::optional<size_t> gm;
       bool old_root_touched;
+      const Var* result;
     };
     std::vector<Writer> writers;
     std::set<const Var*> touched;
@@ -294,7 +301,7 @@ class DynamicStoreRecognizer {
           Decline("not_first_load");
           return;
         }
-        writers.push_back({ids_.at(root), *rect, gm, touched.count(Local(source)) != 0});
+        writers.push_back({ids_.at(root), *rect, gm, touched.count(Local(source)) != 0, a->var_.get()});
       } else if (IsOp(c, "tile.full")) {
         // Only a constant full-tile vector fill is admitted: no predecessor
         // scalar, tile value, address dependency or inherited payload.
@@ -308,7 +315,7 @@ class DynamicStoreRecognizer {
           return;
         }
         if (!touched.count(root)) {
-          writers.push_back({ids_.at(root), *rect, {}, touched.count(Local(source)) != 0});
+          writers.push_back({ids_.at(root), *rect, {}, touched.count(Local(source)) != 0, a->var_.get()});
         }
       } else if (!IsOp(c, "tile.cast") && !IsOp(c, "tile.reshape") && !IsOp(c, "tile.row_expand_mul") &&
                  !IsOp(c, "tile.col_expand_mul") && !IsOp(c, "tile.set_validshape")) {
@@ -375,8 +382,12 @@ class DynamicStoreRecognizer {
         Decline("root_extent");
         continue;
       }
-      if (!policy_.Submit({output, load.id},
-                          {ReusePenaltyOrigin::DynamicStore, {{{0, rect->bytes}, {0, load.rect.bytes}}}})) {
+      const reuse_access::HandoffEvent event{
+          analysis_.AssignmentSite(end->var_.get(), reuse_access::AccessKind::Read),
+          analysis_.AssignmentSite(load.result, reuse_access::AccessKind::Write),
+          reuse_access::IterationRelation::NextIteration, std::nullopt,
+          dsa::PairedReuseWindow{{0, rect->bytes}, {0, load.rect.bytes}}};
+      if (!policy_.Submit({output, load.id}, {ReusePenaltyOrigin::DynamicStore, output, {event}})) {
         Decline("existing_or_hard_relation");
         continue;
       }
@@ -387,6 +398,7 @@ class DynamicStoreRecognizer {
   ReuseRecognitionWork* work_;
   FunctionPtr func_;
   const AllocationPlan& plan_;
+  const reuse_access::AccessAnalysis& analysis_;
   CallerGmDisjointness& caller_;
   std::map<const Var*, size_t> ids_;
   reuse_access::ReusePenaltyPolicy& policy_;
@@ -394,8 +406,9 @@ class DynamicStoreRecognizer {
 }  // namespace
 
 void RecognizeDynamicStores(const FunctionPtr& func, CallerGmDisjointness& caller, const AllocationPlan& plan,
+                            const reuse_access::AccessAnalysis& analysis,
                             reuse_access::ReusePenaltyPolicy& policy, DynamicStoreDecisions* decisions,
                             ReuseRecognitionWork* work) {
-  DynamicStoreRecognizer(func, caller, plan, policy, decisions, work).Run();
+  DynamicStoreRecognizer(func, caller, plan, analysis, policy, decisions, work).Run();
 }
 }  // namespace pypto::ir::dsa_adapter

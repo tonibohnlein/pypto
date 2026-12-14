@@ -157,6 +157,11 @@ def test_reverse_handoff_needs_two_visits(guard: str, repeat: bool):
         ("first", "second"),
     )
     assert proof["edge_origin"] == ("legacy" if repeat else "none")
+    if repeat:
+        (event,) = proof["activations"]
+        assert event["iteration"] == "later_visit" and event["crossed_loop"] is not None
+        assert proof["accesses"][event["old_access"]]["op"] == "tile.store"
+        assert proof["accesses"][event["new_access"]]["op"] == "tile.full"
 
 
 def _store_work(count: int, roots: int, partner: bool, guarded: bool = True):
@@ -208,3 +213,29 @@ def test_function_budget_bounds_many_eligible_roots():
     assert work["frontier_dominance_comparisons"] <= 4 * 256 * 1024
     assert all(max(edge["first_interval"], edge["second_interval"]) < 16 for edge in edges)
     assert edges
+
+
+@pytest.mark.parametrize("row", [0, 2])
+def test_alternative_store_sites_share_one_charge(row: int):
+    proof, _, _ = _analyze(
+        "dst: pl.Tensor[[1,16],pl.FP32], out: pl.Out[pl.Tensor[[1,8],pl.FP32]], "
+        "predicate: pl.Scalar[pl.BOOL]",
+        f"""prior = pl.tile.full([4,16], dtype=pl.FP32, value=0.0)
+if predicate:
+    top = pl.tile.slice(prior,[1,16],[0,0])
+    a = pl.store(top,[0,0],dst)
+else:
+    bottom = pl.tile.slice(prior,[1,16],[{row},0])
+    b = pl.store(bottom,[0,0],dst)
+following = pl.tile.full([1,8],dtype=pl.FP32,value=1.0)
+return pl.store(following,[0,0],out)""",
+        ("prior", "following"),
+    )
+    (edge,) = proof["production_edges"]
+    events = proof["activations"]
+    assert len({event["old_access"] for event in events}) == 2
+    assert len({event["new_access"] for event in events}) == 1
+    expected = {(0, 64, 0, 32), (64 * row, 64 * (row + 1), 0, 32)}
+    assert {event["window"] for event in events} == expected
+    assert "windows" in edge and edge["windows"] == sorted(expected)
+    assert edge["cost"] == 1

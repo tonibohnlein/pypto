@@ -30,7 +30,7 @@ namespace pypto::ir::dsa_adapter::reuse_access {
 // for repeated evidence of the same handoff.
 class ReusePenaltyPolicy {
  public:
-  explicit ReusePenaltyPolicy(const AllocationPlan& plan);
+  explicit ReusePenaltyPolicy(const AllocationPlan& plan, AcceptedHandoff* trace = nullptr);
 
   // Allows the sweep to skip expensive endpoint tests. Submit repeats the
   // gate for structural callers, which discover pairs outside that sweep.
@@ -40,6 +40,7 @@ class ReusePenaltyPolicy {
 
  private:
   const AllocationPlan& plan_;
+  AcceptedHandoff* trace_;
   std::unordered_set<PairKey, PairKeyHash> excluded_;
   std::vector<RecognizedReusePenalty> penalties_;
 };

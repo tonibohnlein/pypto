@@ -17,12 +17,12 @@
 #include <vector>
 
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
-#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "reuse_access_analysis.h"
 #include "reuse_access_contracts.h"
 #include "reuse_access_facts.h"
 #include "reuse_execution_paths.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -63,11 +63,10 @@ bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& n
 ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
                                    const AccessAnalysis& analysis, bool carried);
 
-// No value means no eligible handoff. A present empty vector means a
-// whole-root penalty. Otherwise each window is a paired byte alternative.
-std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
-    const AccessAnalysis& analysis, const DirectionalRoles& old, const DirectionalRoles& next,
-    size_t old_interval, uint64_t old_bytes, bool swap_windows, ReuseRecognitionWork* work);
+// Collect activation alternatives for one directed allocation pair.
+std::optional<PairHandoff> DirectionalPenalty(const AccessAnalysis& analysis, const DirectionalRoles& old,
+                                              const DirectionalRoles& next, size_t old_interval,
+                                              uint64_t old_bytes, ReuseRecognitionWork* work);
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_

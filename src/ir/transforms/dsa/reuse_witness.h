@@ -13,11 +13,13 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "reuse_access_facts.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -42,11 +44,27 @@ PairKey NormalizePair(size_t first, size_t second);
 const char* LifetimePairBlocker(const AllocationPlan& plan, PairKey pair);
 PairKey LifetimeOrder(const AllocationPlan& plan, PairKey pair);
 
-// Unpriced evidence. Window coordinates follow the pair as submitted.
-// Empty windows describe a whole-root handoff.
+// Sites retain operand identity and resolve to their execution guards.
+// Coordinates follow the terminal and initial sites until pricing.
+enum class IterationRelation { Forward, LaterVisit, NextIteration };
+struct HandoffEvent {
+  Site terminal;
+  Site initial;
+  IterationRelation relation;
+  std::optional<size_t> crossed_loop;
+  // A missing window activates on any overlap of the allocation roots.
+  std::optional<dsa::PairedReuseWindow> window;
+};
+
 struct PairHandoff {
   ReusePenaltyOrigin origin;
-  std::vector<dsa::PairedReuseWindow> windows;
+  size_t terminal_interval;
+  std::vector<HandoffEvent> alternatives;
+};
+
+struct AcceptedHandoff {
+  PairKey requested;
+  std::optional<PairHandoff> evidence;
 };
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_WITNESS_H_
