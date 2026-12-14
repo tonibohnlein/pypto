@@ -521,7 +521,8 @@ std::vector<DirectionalAccess> DirectionalAccessesForExplanation(size_t interval
 
 ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t new_interval, bool carried,
                                                   const AllocationPlan& plan, const AccessAnalysis& analysis,
-                                                  const PairRecorder& recorder) {
+                                                  const PairRecorder& recorder,
+                                                  bool forward_carried = false) {
   ReuseDirectionExplanation result{old_interval, new_interval, carried, "no_exact_handoff", {}};
   if (analysis.ExceedsDirectionalControlDepth()) {
     result.reason = "control_depth_limit";
@@ -553,7 +554,7 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
     if (!old.bytes || old.initial_only) continue;
     for (const auto& next : new_accesses) {
       if (!next.bytes || !next.pure_write || old.endpoint.node == next.endpoint.node ||
-          (old.endpoint.node > next.endpoint.node) != carried) {
+          (old.endpoint.node > next.endpoint.node) != (carried && !forward_carried)) {
         continue;
       }
       const CountedLoop* crossed = nullptr;
@@ -564,9 +565,15 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
                                      "unqualified", crossed_id);
       witness.execution_path = execution;
       witness.value_dependency = DirectionalValueDependency(old.endpoint, next.endpoint, analysis, crossed);
+      const auto old_call = GetStatementCall(old.endpoint.statement).first;
       const auto writer = GetStatementCall(next.endpoint.statement).first;
-      if (const char* blocker = analysis.DirectionalPolicyBlocker()) {
+      const bool carried_store_fill =
+          carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 && IsOp(writer, "tile.full");
+      if (forward_carried && !carried_store_fill) continue;
+      if (const char* blocker = analysis.DirectionalPolicyBlocker(carried_store_fill)) {
         witness.directional_policy = blocker;
+      } else if (carried_store_fill && crossed && crossed->has_pipeline_membership) {
+        witness.directional_policy = "software_pipeline_membership";
       } else if (IsOp(writer, "tile.muls") &&
                  !analysis.OperandsPredateStore(writer, old.endpoint, next.endpoint)) {
         witness.directional_policy = "unproved_pre_store_operand_version";
@@ -600,7 +607,7 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
           continue;
         }
         witness.completion = "unknown_async_release";
-        if (!analysis.DirectionalPolicyBlocker() &&
+        if (witness.directional_policy == "not_evaluated" &&
             HasUnresolvedFence(old, next, scenario, carried, analysis)) {
           witness.directional_policy = "unresolved_fence";
         }
@@ -608,9 +615,12 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
           witness.reason = "multiple_exact_segments";
           continue;
         }
-        witness.reason = "candidate";
-        result.reason = "candidate";
-        const auto old_call = GetStatementCall(old.endpoint.statement).first;
+        const ByteSpan incoming = initial.front();
+        if (carried_store_fill && HasInterveningLoopAccess(incoming, new_accesses, old.endpoint,
+                                                           scenario.before, analysis, false)) {
+          witness.reason = "intervening_new_root_access";
+          continue;
+        }
         const auto source = writer && !writer->args_.empty() ? AsVarLike(writer->args_[0]) : nullptr;
         const auto source_interval = analysis.IntervalOf(source);
         // A shadow window requires issue independence in addition to the
@@ -635,12 +645,19 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
                             !analysis.HasUnmodelledSync() &&
                             analysis.OperandsPredateStore(writer, old.endpoint, next.endpoint) &&
                             !HasUnresolvedFence(old, next, scenario, false, analysis);
-        const ByteSpan incoming = initial.front();
         witness.new_byte_offset = incoming.begin;
         witness.new_byte_size = incoming.end - incoming.begin;
         // A later completed access can split a single store. Report each
         // surviving span under the original site, just like production.
+        bool qualified = false;
         for (const auto span : terminal) {
+          if (carried_store_fill &&
+              HasInterveningLoopAccess(span, old_accesses, next.endpoint, scenario.after, analysis, true)) {
+            continue;
+          }
+          qualified = true;
+          witness.reason = "candidate";
+          result.reason = "candidate";
           witness.old_byte_offset = span.begin;
           witness.old_byte_size = span.end - span.begin;
           witness.local_intersection =
@@ -650,7 +667,8 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
           }
           if (!append(witness)) return result;
         }
-        break;
+        if (qualified) break;
+        witness.reason = "intervening_old_root_access";
       }
       if (witness.reason != "candidate" && !append(std::move(witness))) return result;
     }
@@ -929,6 +947,11 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
   explanation.directional_proofs = {
       ExplainDirectionalProof(ordered.first, ordered.second, false, plan, analysis, recorder),
       ExplainDirectionalProof(ordered.second, ordered.first, true, plan, analysis, recorder)};
+  if (analysis.HasRepeatingLoop() && !models.roots[ordered.first].directional.stores.empty() &&
+      !models.roots[ordered.second].directional.initial_writes.empty()) {
+    explanation.directional_proofs.push_back(
+        ExplainDirectionalProof(ordered.first, ordered.second, true, plan, analysis, recorder, true));
+  }
   explanation.explicit_store_directions = describe(models.roots, augmented, HandoffRule::ExplicitStore);
   if (analysis.HasOperandRoles()) {
     const auto& views = models.roots;

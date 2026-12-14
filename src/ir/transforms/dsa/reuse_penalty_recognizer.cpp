@@ -85,8 +85,11 @@ std::vector<RecognizedReusePenalty> RecognizeFromAccesses(
       if (work) ++work->candidate_pairs;
       const HandoffEvent event{analysis.AssignmentSite(store_result, AccessKind::Read),
                                analysis.AssignmentSite(load_result, AccessKind::Write),
-                               IterationRelation::NextIteration, std::nullopt, std::nullopt};
-      policy.Submit({a->second, b->second}, {ReusePenaltyOrigin::PipelineSplitStore, b->second, {event}});
+                               b->second,
+                               IterationRelation::NextIteration,
+                               std::nullopt,
+                               std::nullopt};
+      policy.Submit({a->second, b->second}, {ReusePenaltyOrigin::PipelineSplitStore, {event}});
     }
     if (analysis.HasRepeatingLoop() && !analysis.ExceedsDirectionalControlDepth()) {
       RecognizeDynamicStores(func, caller, allocation_plan, analysis, policy,

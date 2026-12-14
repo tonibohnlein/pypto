@@ -77,6 +77,8 @@ struct CountedLoop {
   const ForStmt* statement;
   std::optional<uint64_t> trip_count;
   size_t node;
+  // Lowered software-pipeline regions can look sequential in the IR.
+  bool has_pipeline_membership = false;
 };
 
 constexpr size_t kLoopPlacementAccessLimit = 64;
@@ -147,7 +149,7 @@ class AccessAnalysis {
                                       std::optional<size_t>& blocking_interval) const;
   bool IsConditionalDefinition(const Var* var, const AccessEndpoint& issue) const;
 
-  const char* DirectionalPolicyBlocker() const;
+  const char* DirectionalPolicyBlocker(bool carried = false) const;
 
   bool OperandsPredateStore(const CallPtr& call, const AccessEndpoint& store,
                             const AccessEndpoint& writer) const;

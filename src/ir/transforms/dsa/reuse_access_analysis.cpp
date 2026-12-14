@@ -40,6 +40,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/stmt_dependency_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -703,6 +704,11 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
+    // The carried directional proof supports one enclosing loop. A pipeline
+    // tag anywhere in that loop rules out its sequential execution model.
+    if (TracksDirection() && !loop_stack_.empty() && call->HasAttr(kPipelineMembershipAttr)) {
+      facts_.loops_.at(loop_stack_.front()).has_pipeline_membership = true;
+    }
     if (!buffer_ir_selected_ && IsAllPipeBarrier(call)) {
       // Keep one overflow sentinel so diagnostics can distinguish too many fences.
       if (!facts_.exceeds_directional_control_depth_ &&
@@ -1019,12 +1025,12 @@ bool AccessAnalysis::IsConditionalDefinition(const Var* var, const AccessEndpoin
   return false;
 }
 
-const char* AccessAnalysis::DirectionalPolicyBlocker() const {
+const char* AccessAnalysis::DirectionalPolicyBlocker(bool carried) const {
   if (!use_directional_policy_) return "unsupported_lowering";
   if (exceeds_directional_control_depth_) return "control_depth_limit";
   if (unmodelled_sync_) return "unmodelled_sync";
   if (HasEarlyExit()) return "unknown_early_exit";
-  if (has_repeating_loop_) return "potentially_repeating_loop";
+  if (!carried && has_repeating_loop_) return "potentially_repeating_loop";
   if (all_pipe_fences_.size() > kDirectionalAccessLimit) return "fence_analysis_limit";
   return nullptr;
 }

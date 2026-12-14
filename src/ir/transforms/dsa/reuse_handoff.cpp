@@ -170,9 +170,9 @@ std::optional<PairHandoff> WholeHandoff(const AccessAnalysis& analysis, size_t t
         }
       }
       const auto relation = loop_carried ? IterationRelation::LaterVisit : IterationRelation::Forward;
-      return PairHandoff{origin,
-                         terminal_interval,
-                         {{terminal.GetSite(), initial.GetSite(), relation, crossed, std::nullopt}}};
+      return PairHandoff{
+          origin,
+          {{terminal.GetSite(), initial.GetSite(), terminal_interval, relation, crossed, std::nullopt}}};
     }
   }
   return std::nullopt;
@@ -191,10 +191,7 @@ std::optional<PairHandoff> FindPairHandoff(const AllocationPlan& plan, const Acc
   }
   if (auto reverse = WholeHandoff(analysis, later, next, prior, true, false, work)) return reverse;
 
-  if (!strict_gap || prior.directional.stores.empty() || next.directional.initial_writes.empty()) {
-    return std::nullopt;
-  }
-  return DirectionalPenalty(analysis, prior.directional, next.directional, earlier,
-                            plan.intervals[earlier].size, work);
+  if (!strict_gap) return std::nullopt;
+  return DirectionalPenalty(plan, analysis, prior.directional, next.directional, earlier, later, work);
 }
 }  // namespace pypto::ir::dsa_adapter::reuse_access

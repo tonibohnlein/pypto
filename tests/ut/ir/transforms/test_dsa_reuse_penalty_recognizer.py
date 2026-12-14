@@ -1641,6 +1641,170 @@ def main(
     assert (old, following) == ((0, 256), ({None: 32, 0: 64, 2: 0}[row], 32))
 
 
+def _carried_fill_program(*, mode: str, store_first: bool = False, whole: bool = False) -> ir.Program:
+    old_shape, old_valid = ("[4, 8]", "8") if whole else ("[4, 16]", "8")
+    new_shape, new_valid = ("[4, 8]", "6") if whole else ("[1, 8]", "8")
+    if mode == "unknown_window":
+        old_valid = "columns"
+    store = (
+        f"prior = pl.tile.full({old_shape}, dtype=pl.FP32, value=0.0)",
+        f"source = pl.tile.set_validshape(prior, 4, {old_valid})",
+        "_old = pl.store(source, [0, 0], first)",
+    )
+    fill = (f"following = pl.tile.full({new_shape}, dtype=pl.FP32, value=1.0)",)
+    if whole:
+        fill += (f"result = pl.tile.set_validshape(following, 4, {new_valid})",)
+    else:
+        fill += ("result = following",)
+    fill += ("_new = pl.store(result, [0, 0], second)",)
+    store_guard = "i == limit" if mode == "unknown_store" else "i == 0"
+    fill_guard = "i == 0" if mode in {"same_visit", "single_visit"} else "i == 1"
+    store_block = (f"if {store_guard}:", *("    " + line for line in store))
+    fill_block = (f"if {fill_guard}:", *("    " + line for line in fill))
+    body = (*store_block, *fill_block) if store_first else (*fill_block, *store_block)
+    barrier = "    pl.system.barrier(pipe=pl.PipeType.ALL)"
+    if mode in {"fence_before_fill", "fence_after_store", "fence_bypassed", "unknown_fence"}:
+        guard, before_fill = {
+            "fence_before_fill": ("i == 1", True),
+            "fence_after_store": ("i == 0", False),
+            "fence_bypassed": ("i == 0", True),
+            "unknown_fence": ("i < limit", False),
+        }[mode]
+        fence = (f"if {guard}:", barrier)
+        body = (*fence, *body) if before_fill else (*body, *fence)
+    bounds = {"single_visit": "1", "unknown_trip_count": "limit"}.get(mode, "2")
+    body_text = "\n".join("        " + line for line in body)
+    output_shape = "[4, 6]" if whole else new_shape
+    function = _parse_function(f"""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(
+    first: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
+    second: pl.Out[pl.Tensor[{output_shape}, pl.FP32]],
+    limit: pl.Scalar[pl.INDEX], columns: pl.Scalar[pl.INDEX],
+):
+    for i in pl.range({bounds}):
+{body_text}
+""")
+    return ir.Program([function], "main", function.span)
+
+
+@pytest.mark.parametrize(
+    ("store_first", "whole", "mode"),
+    [
+        (False, False, "normal"),
+        (True, False, "normal"),
+        (False, True, "normal"),
+        (False, False, "fence_bypassed"),
+    ],
+)
+def test_dsa_rp_places_across_complementary_loop_guards(ascend_backend, store_first, whole, mode):
+    program = _carried_fill_program(mode=mode, store_first=store_first, whole=whole)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    (function,) = before.functions.values()
+    old_name, new_name = "prior__ssa_v0", "following__ssa_v0"
+    proof, (old_id, new_id) = _explain_function_pair(function, old_name, new_name)
+    assert proof["edge_origin"] == ("directional_whole" if whole else "directional_windows")
+    (edge,) = proof["production_edges"]
+    assert (edge["first_interval"], edge["second_interval"], edge["cost"]) == (
+        min(old_id, new_id),
+        max(old_id, new_id),
+        1,
+    )
+    windows = [(offset, offset + 32, 0, 32) for offset in range(0, 256, 64)]
+    if whole:
+        assert "windows" not in edge
+    else:
+        expected = windows if old_id < new_id else [(c, d, a, b) for a, b, c, d in windows]
+        assert "windows" in edge and edge["windows"] == expected
+    events = proof["activations"]
+    assert [event["window"] for event in events] == ([None] if whole else windows)
+    for event in events:
+        assert event["iteration"] == "next_iteration" and event["crossed_loop"] is not None
+        assert proof["accesses"][event["old_access"]]["op"] == ir.get_op("tile.store").name
+        assert proof["accesses"][event["new_access"]]["op"] == ir.get_op("tile.full").name
+    placed = _tile_ranges(_run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=True))
+    old, incoming = placed[old_name], placed[new_name]
+    if whole:
+        assert not _overlap(old, incoming)
+    else:
+        # The fill fits inside the old allocation's pitch gap.
+        assert _overlap(old, incoming)
+        assert all(not _overlap((old[0] + start, end - start), incoming) for start, end, _, _ in windows)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "single_visit",
+        "same_visit",
+        "fence_before_fill",
+        "fence_after_store",
+        "unknown_trip_count",
+        "unknown_store",
+        "unknown_fence",
+        "unknown_window",
+    ],
+)
+def test_dsa_rp_carried_store_needs_exact_feasible_unfinished_handoff(ascend_backend, mode):
+    program = _carried_fill_program(mode=mode)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    (function,) = before.functions.values()
+    proof, _ = _explain_function_pair(function, "prior__ssa_v0", "following__ssa_v0")
+    if mode == "single_visit":
+        # The earlier fill's store can still hand off to the next fill on the
+        # same visit. A one-trip loop cannot carry the opposite handoff.
+        (event,) = proof["activations"]
+        assert event["iteration"] == "forward" and event["crossed_loop"] is None
+    else:
+        assert proof["edge_origin"] == "none"
+        assert proof["activations"] == []
+
+
+def test_dsa_rp_carried_stores_share_one_cost_in_both_directions(ascend_backend):
+    function = _parse_function("""\
+@pl.function(type=pl.FunctionType.AIV)
+def main(first: pl.Out[pl.Tensor[[4, 8], pl.FP32]], second: pl.Out[pl.Tensor[[4, 8], pl.FP32]]):
+    for i in pl.range(3):
+        if i != 1:
+            prior = pl.tile.full([4, 16], dtype=pl.FP32, value=0.0)
+            prior_view = pl.tile.slice(prior, [4, 8], [0, 8])
+            _first = pl.store(prior_view, [0, 0], first)
+        if i == 1:
+            following = pl.tile.full([4, 16], dtype=pl.FP32, value=1.0)
+            following_view = pl.tile.slice(following, [4, 8], [0, 0])
+            _second = pl.store(following_view, [0, 0], second)
+""")
+    program = ir.Program([function], "main", function.span)
+    before = _run_default_dsa_rp_to_allocation(program, enable_buffer_ir=False, allocate=False)
+    (lowered,) = before.functions.values()
+    proof, (prior, following) = _explain_function_pair(lowered, "prior__ssa_v0", "following__ssa_v0")
+    assert proof["edge_origin"] == "directional_windows"
+    (edge,) = proof["production_edges"]
+    assert edge["cost"] == 1
+    events = proof["activations"]
+    assert len(events) == 8
+    expected_by_source = {
+        prior: {(offset, offset + 32, 0, 256) for offset in range(32, 256, 64)},
+        following: {(offset, offset + 32, 0, 256) for offset in range(0, 256, 64)},
+    }
+    normalized = []
+    for event in events:
+        assert event["iteration"] == "next_iteration" and event["crossed_loop"] is not None
+        source = proof["accesses"][event["old_access"]]["interval"]
+        target = proof["accesses"][event["new_access"]]["interval"]
+        window = event["window"]
+        assert window in expected_by_source[source]
+        assert {source, target} == {prior, following}
+        assert window is not None
+        normalized.append(window if source < target else (*window[2:], *window[:2]))
+    assert "windows" in edge and edge["windows"] == sorted(normalized)
+    assert {
+        (direction["old_interval"], direction["new_interval"])
+        for direction in proof["directional_proofs"]
+        if direction["loop_carried"] and direction["reason"] == "candidate"
+    } == {(prior, following), (following, prior)}
+
+
 def _reported_bytes(rows: "DsaByteRows") -> set[int]:
     # The oracle expands only the small shapes in these tests.
     assert rows["rows"] <= 8 and rows["width"] <= 1024

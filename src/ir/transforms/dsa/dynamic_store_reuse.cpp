@@ -385,9 +385,11 @@ class DynamicStoreRecognizer {
       const reuse_access::HandoffEvent event{
           analysis_.AssignmentSite(end->var_.get(), reuse_access::AccessKind::Read),
           analysis_.AssignmentSite(load.result, reuse_access::AccessKind::Write),
-          reuse_access::IterationRelation::NextIteration, std::nullopt,
+          output,
+          reuse_access::IterationRelation::NextIteration,
+          std::nullopt,
           dsa::PairedReuseWindow{{0, rect->bytes}, {0, load.rect.bytes}}};
-      if (!policy_.Submit({output, load.id}, {ReusePenaltyOrigin::DynamicStore, output, {event}})) {
+      if (!policy_.Submit({output, load.id}, {ReusePenaltyOrigin::DynamicStore, {event}})) {
         Decline("existing_or_hard_relation");
         continue;
       }

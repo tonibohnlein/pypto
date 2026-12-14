@@ -54,7 +54,7 @@ bool ReusePenaltyPolicy::Submit(PairKey pair, PairHandoff handoff) {
       break;
     }
     auto [first, second] = *event.window;
-    if (handoff.terminal_interval != pair.first) std::swap(first, second);
+    if (event.terminal_interval != pair.first) std::swap(first, second);
     keys.insert({first.begin, first.end, second.begin, second.end});
   }
   std::vector<dsa::PairedReuseWindow> windows;

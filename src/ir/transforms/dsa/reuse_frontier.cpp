@@ -310,6 +310,8 @@ struct PoolBounds {
 // returns, requested explanations and enumeration strategy.
 class FrontierBudget {
  public:
+  FrontierBudget(size_t root_work, size_t pair_work) : remaining_(root_work), pair_remaining_(pair_work) {}
+
   bool Reserve(size_t count) {
     constexpr size_t kMaxRootAccesses = 128;
     if (count > kMaxRootAccesses || count * count > remaining_) return false;
@@ -324,8 +326,8 @@ class FrontierBudget {
   }
 
  private:
-  size_t remaining_ = 262'144;
-  size_t pair_remaining_ = 4'194'304;
+  size_t remaining_;
+  size_t pair_remaining_;
   size_t prior_ = 0;
 };
 
@@ -338,7 +340,8 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
   if (!analysis.AdditionalNodes().empty()) {
     result.augmented_order.emplace(analysis.Order().WithAdditionalAccesses(analysis.AdditionalNodes()));
   }
-  const char* directional_blocker = analysis.DirectionalPolicyBlocker();
+  const bool carried_directional = analysis.HasRepeatingLoop();
+  const char* directional_blocker = analysis.DirectionalPolicyBlocker(carried_directional);
   if (work && directional_blocker &&
       (analysis.ExceedsDirectionalControlDepth() ||
        std::string_view(directional_blocker) == "fence_analysis_limit")) {
@@ -352,7 +355,10 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     pool.first_end = std::min(pool.first_end, lifetime.end);
     pool.last_begin = std::max(pool.last_begin, lifetime.begin);
   }
-  FrontierBudget budget;
+  FrontierBudget budget(262'144, 4'194'304);
+  // Separate caps on summed squares and cross-root access products keep
+  // carried proofs from displacing already-admitted whole-root proofs.
+  FrontierBudget carried_budget(65'536, 1'048'576);
   result.roots.reserve(analysis.Summaries().size());
   for (size_t index = 0; index < analysis.Summaries().size(); ++index) {
     const auto& summary = analysis.Summaries()[index];
@@ -364,7 +370,7 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     }
     const size_t whole = summary.unsupported_accesses ? 0 : summary.accesses.size();
     const size_t directional = directional_blocker ? 0 : analysis.DirectionalAccesses(index).size();
-    if (!budget.Reserve(std::max(whole, directional))) {
+    if (!budget.Reserve(carried_directional ? whole : std::max(whole, directional))) {
       // Never certify a prefix. A missing optimization leaves all hard
       // allocation constraints and independent structural proofs intact.
       if (work) ++work->bounded_analysis_fallbacks;
@@ -394,8 +400,12 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
       }
       QualifyEndpoints(frontier, analysis, allocation_plan, index);
     }
-    if (!directional_blocker) {
-      frontier.directional = BuildDirectionalRoles(allocation_plan, index, analysis, work);
+    if (!directional_blocker && directional > 0) {
+      if (!carried_directional || carried_budget.Reserve(directional)) {
+        frontier.directional = BuildDirectionalRoles(allocation_plan, index, analysis, work);
+      } else if (work) {
+        ++work->bounded_analysis_fallbacks;
+      }
     }
     result.roots.push_back(std::move(frontier));
   }

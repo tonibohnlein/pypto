@@ -50,6 +50,7 @@ enum class IterationRelation { Forward, LaterVisit, NextIteration };
 struct HandoffEvent {
   Site terminal;
   Site initial;
+  size_t terminal_interval;
   IterationRelation relation;
   std::optional<size_t> crossed_loop;
   // A missing window activates on any overlap of the allocation roots.
@@ -58,7 +59,6 @@ struct HandoffEvent {
 
 struct PairHandoff {
   ReusePenaltyOrigin origin;
-  size_t terminal_interval;
   std::vector<HandoffEvent> alternatives;
 };
 

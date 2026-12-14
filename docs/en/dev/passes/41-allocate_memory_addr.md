@@ -314,11 +314,23 @@ storage unmodified until the multiply. Distinct GM parameters do not establish
 this independence.
 An all-pipe barrier that completes the store on the candidate path, unmodeled
 manual synchronization, declared or external roots, and hard separations
-exclude the additional preference. This forward rule skips functions with a potentially repeating loop
-because relocating one allocation can
-also change loop-carried reuse with other allocations. Directional loop
-witnesses remain available in the diagnostic. Existing store-to-load
-preferences retain their GM alias checks.
+exclude the additional preference. The same-iteration directional rule skips functions
+with a potentially repeating loop. Existing store-to-load preferences retain
+their GM alias checks.
+
+The carried directional rule can price an exact terminal Vec store and an independent
+whole-allocation literal fill in two consecutive visits to the same counted sequential
+loop. Guard evidence can establish that the store and fill run on different visits,
+including when the store appears first in the loop body. The analysis checks that the
+fill first defines its bytes and that they have no intervening accesses on the store's
+visit. It also checks that the store can remain outstanding and that its terminal bytes
+are untouched before the fill on the next visit. An intervening all-pipe barrier that
+executes completes the store. Unknown trip counts, unresolved guards or fences, and
+software-pipeline membership prevent this proof. The activation records the store and
+fill sites and the crossed loop with `next_iteration`. Both directions can
+contribute byte-window alternatives to the same unit cost. The separate
+per-function carried analysis reserves up to 65,536 for the sum of squared
+root access counts and 1,048,576 for the sum of cross-root access products.
 
 The same rule emits a paired byte-window preference for an ordinary store
 from a static, block-aligned contiguous Vec slice. The incoming write still

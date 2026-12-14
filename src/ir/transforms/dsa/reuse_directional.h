@@ -60,13 +60,17 @@ DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interv
                                        const AccessAnalysis& analysis, ReuseRecognitionWork* work);
 bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
                         const HandoffScenario& scenario, bool carried, const AccessAnalysis& analysis);
+bool HasInterveningLoopAccess(ByteSpan bytes, const std::vector<DirectionalAccess>& accesses,
+                              const AccessEndpoint& boundary, const ExecutionChoice& choice,
+                              const AccessAnalysis& analysis, bool prefix);
 ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const DirectionalAccess& next,
                                    const AccessAnalysis& analysis, bool carried);
 
-// Collect activation alternatives for one directed allocation pair.
-std::optional<PairHandoff> DirectionalPenalty(const AccessAnalysis& analysis, const DirectionalRoles& old,
-                                              const DirectionalRoles& next, size_t old_interval,
-                                              uint64_t old_bytes, ReuseRecognitionWork* work);
+// When the pair revisits a loop body, either lifetime direction can hand off.
+std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                                              const DirectionalRoles& earlier, const DirectionalRoles& later,
+                                              size_t earlier_interval, size_t later_interval,
+                                              ReuseRecognitionWork* work);
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_

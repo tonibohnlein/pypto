@@ -112,8 +112,10 @@ enum class ReuseEnumeration : uint8_t {
  * gather. In functions without potentially repeating loops or unmodeled sync,
  * a terminal MTE3 store of a whole Vec allocation or an exact contiguous slice
  * can price reuse with a whole literal fill or an independent dense FP32 scalar
- * multiply. A slice preference applies only where the translated bytes overlap.
- * These rules retain previously recognized relations.
+ * multiply. The counted sequential-loop rule also admits a terminal Vec store
+ * and an independent whole literal fill on proved consecutive visits. An exact
+ * slice preference applies only where the translated bytes overlap. These rules
+ * retain previously recognized relations.
  */
 [[nodiscard]] std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
