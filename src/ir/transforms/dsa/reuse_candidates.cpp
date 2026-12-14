@@ -34,7 +34,7 @@ namespace {
 /// Shared promotion decision for one ordered allocation pair.
 class PairPromoter {
  public:
-  PairPromoter(const AllocationPlan& plan, const FrontierModels& models, const AccessAnalysis& analysis,
+  PairPromoter(const AllocationPlan& plan, const AccessFrontiers& models, const AccessAnalysis& analysis,
                CandidateTrace* trace, ReuseRecognitionWork* work)
       : plan_(plan), models_(models), analysis_(analysis), trace_(trace), work_(work) {
     // A correctness separation removes the pair from the model entirely, and a
@@ -67,7 +67,7 @@ class PairPromoter {
 
  private:
   const AllocationPlan& plan_;
-  const FrontierModels& models_;
+  const AccessFrontiers& models_;
   const AccessAnalysis& analysis_;
   CandidateTrace* trace_;
   ReuseRecognitionWork* work_;
@@ -78,12 +78,12 @@ class PairPromoter {
 /// Readable specification of the pair universe: every allocation pair. Used by
 /// tests to pin the indexed sweep below.
 std::vector<RecognizedReusePenalty> EnumerateAllPairs(const AllocationPlan& plan,
-                                                      const FrontierModels& models,
+                                                      const AccessFrontiers& models,
                                                       const AccessAnalysis& analysis, CandidateTrace* trace) {
   PairPromoter promoter(plan, models, analysis, trace, nullptr);
   std::vector<RecognizedReusePenalty> penalties;
-  for (size_t first = 0; first < models.legacy.size(); ++first) {
-    for (size_t second = first + 1; second < models.legacy.size(); ++second) {
+  for (size_t first = 0; first < models.roots.size(); ++first) {
+    for (size_t second = first + 1; second < models.roots.size(); ++second) {
       promoter.Consider(first, second, &penalties);
     }
   }
@@ -91,43 +91,34 @@ std::vector<RecognizedReusePenalty> EnumerateAllPairs(const AllocationPlan& plan
 }
 
 template <typename Visit>
-void VisitIndexedResources(const FrontierModels& models, size_t interval, bool terminal, Visit visit) {
-  std::array<bool, kResourceCount> visited{};
-  for (const auto* model : {&models.legacy, &models.explicit_store, &models.operand_roles}) {
-    if (model->empty()) continue;
-    const auto& frontier = (*model)[interval];
-    if (!terminal && frontier.conservative_initial_anchor) continue;
-    for (size_t resource : terminal ? frontier.terminal_resources : frontier.initial_resources) {
-      if (!std::exchange(visited[resource], true)) visit(resource);
-    }
+void VisitIndexedResources(const AccessFrontiers& models, size_t interval, bool terminal, Visit visit) {
+  const auto& root = models.roots[interval];
+  const auto& resources = terminal ? root.terminal_resources : root.initial_resources;
+  const bool whole = terminal || !root.conservative_initial_anchor;
+  if (whole) {
+    for (size_t resource : resources) visit(resource);
   }
-  if (!models.directional.empty()) {
-    const auto& role = models.directional[interval];
-    const size_t resource =
-        ResourceIndex(terminal ? AccessResource::OutboundDma : AccessResource::VectorCompute);
-    if (!(terminal ? role.stores : role.initial_writes).empty() && !std::exchange(visited[resource], true)) {
-      visit(resource);
-    }
-  }
+  const auto& partial = terminal ? root.directional.stores : root.directional.initial_writes;
+  if (partial.empty()) return;
+  const size_t resource =
+      ResourceIndex(terminal ? AccessResource::OutboundDma : AccessResource::VectorCompute);
+  if (!whole || std::find(resources.begin(), resources.end(), resource) == resources.end()) visit(resource);
 }
 
 /// Sweep each memory space for cross-resource candidates. The coarse test
 /// last_use_point <= def_point includes touching lifetimes. PairPromoter
 /// checks the effective read/write intervals before admitting a penalty.
 std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& plan,
-                                                          const FrontierModels& models,
+                                                          const AccessFrontiers& models,
                                                           const AccessAnalysis& analysis,
                                                           CandidateTrace* trace, ReuseRecognitionWork* work) {
   PairPromoter promoter(plan, models, analysis, trace, work);
   std::vector<RecognizedReusePenalty> penalties;
 
   std::map<MemorySpace, std::vector<size_t>> active_by_space;
-  for (size_t index = 0; index < models.legacy.size(); ++index) {
-    if (!models.legacy[index].complete &&
-        (models.explicit_store.empty() || !models.explicit_store[index].complete) &&
-        (models.operand_roles.empty() || !models.operand_roles[index].complete) &&
-        (models.directional.empty() ||
-         (models.directional[index].stores.empty() && models.directional[index].initial_writes.empty()))) {
+  for (size_t index = 0; index < models.roots.size(); ++index) {
+    const auto& root = models.roots[index];
+    if (!root.complete && root.directional.stores.empty() && root.directional.initial_writes.empty()) {
       continue;
     }
     active_by_space[plan.intervals[index].memory_space].push_back(index);
@@ -189,7 +180,7 @@ std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& 
 }  // namespace
 
 std::vector<RecognizedReusePenalty> EnumerateCandidates(const AllocationPlan& plan,
-                                                        const FrontierModels& models,
+                                                        const AccessFrontiers& models,
                                                         const AccessAnalysis& analysis,
                                                         ReuseEnumeration enumeration, CandidateTrace* trace,
                                                         ReuseRecognitionWork* work) {

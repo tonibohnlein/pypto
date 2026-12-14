@@ -172,9 +172,10 @@ IR path. A5 uses different native access forms and does not use these proofs.
 These operand proofs can add a forward Vec/DMA penalty when both handoff
 endpoints have exact whole-allocation footprints in the same branch and loop
 context. For example, the result of a fixed-mask gather can later supply an
-ordinary Vec store that hands off to a separate full-tile fill. The added
-proofs preserve the previous penalty edges, hard separations, and lifetime
-constraints.
+ordinary Vec store that hands off to a separate full-tile fill. A fully
+proved gather result can also feed an explicit ND store. That store still
+needs an independent whole-tile load to witness a handoff. A partial gather,
+atomic store or reload from the stored tensor cannot supply this proof.
 
 Ascend lowers `pld.tile.remote_store` to a `pto.tstore` into a partition of
 the peer's memory. The access report records `unknown_remote_release` in
@@ -522,10 +523,11 @@ Pass AllocateMemoryAddr();
   and control paths for one function. It finalizes the execution order before
   any rule queries it. Add operation semantics in `reuse_access_contracts.cpp`
   and view or byte-range proofs in `reuse_footprint.cpp`.
-- `BuildFrontiers` keeps the base order and the explicit-store and operand-role
-  projections separate. Adding an operation to a resource chain can change the
-  order between two other operations. Each explanation uses the same projection
-  as the rule it describes.
+- `BuildFrontiers` builds one frontier per allocation. Whole-allocation
+  proofs compose in the same resource order. Allocations using only
+  ordinary accesses keep their original order so a newly proved operation
+  on another root cannot displace their endpoints. Byte-range evidence
+  qualifies each direction separately without certifying a whole allocation.
 - `EnumerateCandidates` sends both indexed and exhaustive candidates through
   `FindPairHandoff`. The latter returns the winning rule and paired windows.
   The search charges one unit per eligible pair. Structural loop rules run

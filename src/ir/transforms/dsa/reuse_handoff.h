@@ -62,7 +62,7 @@ struct PairHandoff {
   std::vector<dsa::PairedReuseWindow> windows;
 };
 std::optional<PairHandoff> FindPairHandoff(const AllocationPlan& plan, const AccessAnalysis& analysis,
-                                           const FrontierModels& models, PairKey pair,
+                                           const AccessFrontiers& models, PairKey pair,
                                            ReuseRecognitionWork* work);
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_HANDOFF_H_

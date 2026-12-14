@@ -41,7 +41,7 @@ struct RecognitionTrace {
   FrontierTrace frontier;
   CandidateTrace candidate;
   std::map<std::string, size_t>& dynamic_stores;
-  FrontierModels models;
+  AccessFrontiers models;
 
   void RecordStructuralEdge(const RecognizedReusePenalty& edge) {
     if (candidate.requested == PairKey{edge.first_interval, edge.second_interval}) {

@@ -33,8 +33,12 @@ struct AllocationFrontier {
   /// A minimal access is not a write, so axiom A3's initialization guarantee
   /// is unproven and the allocation must not be reused as a penalty target.
   bool conservative_initial_anchor = false;
-  /// At least one otherwise unsupported statement has been resolved for this allocation.
-  bool used_operand_role_proof = false;
+  bool used_explicit_store = false;
+  bool used_operand_roles = false;
+  bool exact_initial_writes = true;
+  bool Extended() const { return used_explicit_store || used_operand_roles; }
+  // Partial footprints qualify one direction independently of whole-root completeness.
+  DirectionalRoles directional;
   std::vector<AccessEndpoint> terminal;
   // Conditional successors that retire a terminal on only some paths.
   std::map<size_t, CoveredBranchPaths> retired_on;
@@ -44,17 +48,11 @@ struct AllocationFrontier {
   std::vector<size_t> initial_resources;
 };
 
-// Retain separate order projections until a combined model is validated.
-// Augmenting a chain can change reachability even between unrelated roots.
-// Keep each optional order alive for explanations of its own frontiers.
-struct FrontierModels {
-  std::vector<AllocationFrontier> legacy;
-  std::vector<AllocationFrontier> explicit_store;
-  std::vector<AllocationFrontier> operand_roles;
-  std::vector<DirectionalRoles> directional;
-
-  std::optional<OrderIndex> extended_order;
-  std::optional<OrderIndex> operand_role_order;
+// One summary per allocation. Only roots that depend on additional proofs
+// use the augmented order, keeping unrelated base frontiers stable.
+struct AccessFrontiers {
+  std::vector<AllocationFrontier> roots;
+  std::optional<OrderIndex> augmented_order;
 };
 
 struct FrontierTrace {
@@ -62,7 +60,8 @@ struct FrontierTrace {
   size_t second;
   std::vector<ReuseFrontierComparison>& comparisons;
 };
-FrontierModels BuildFrontiers(const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
-                              ReuseEnumeration enumeration, FrontierTrace* trace, ReuseRecognitionWork* work);
+AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
+                               ReuseEnumeration enumeration, FrontierTrace* trace,
+                               ReuseRecognitionWork* work);
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_FRONTIER_H_

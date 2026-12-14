@@ -1193,9 +1193,18 @@ bool FootprintAnalysis::HasDenseVecProvenance(VarPtr value, uint64_t bytes) {
       if (!IsOp(call, "tile.reshape") && !reinterpret && !IsOp(call, "tile.set_validshape")) {
         // Originating executable writes are validated independently by
         // the allocation frontier. Opaque aliases cannot establish pitch.
-        proved = ResolveAccessEvidence(call, {value}) == ExecutionMemoryAccessEvidence::Functional &&
-                 std::none_of(call->args_.begin(), call->args_.end(),
-                              [&](const ExprPtr& arg) { return SameAllocation(value, AsVarLike(arg)); });
+        if (std::any_of(call->args_.begin(), call->args_.end(),
+                        [&](const ExprPtr& arg) { return SameAllocation(value, AsVarLike(arg)); })) {
+          break;
+        }
+        proved = ResolveAccessEvidence(call, {value}) == ExecutionMemoryAccessEvidence::Functional;
+        // A vector result can be dense even when the registry cannot
+        // classify every input. Reuse the production proof, including its
+        // target, validity and source-layout checks, once per origin.
+        if (!proved && (IsOp(call, "tile.col_expand") || IsOp(call, "tile.gather_mask"))) {
+          const auto roles = ProveVectorOperandRoles(call, value, backend_->TryInferPipe(call));
+          proved = roles && roles->whole_result;
+        }
         break;
       }
       if (call->args_.empty()) break;

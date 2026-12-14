@@ -325,7 +325,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
     // ordering model can place only a single executable statement on V.
     const bool eligible = proof.whole_result && node_statement_[node]->GetKind() == ObjectKind::AssignStmt &&
                           route.resource == AccessResource::VectorCompute;
-    std::map<size_t, OperandRoleUpdate> updates;
+    std::map<size_t, std::vector<AccessEndpoint>> updates;
     std::unordered_set<size_t> unresolved;
     for (const auto* operands : {&reads, &writes}) {
       const bool write = operands == &writes;
@@ -348,15 +348,21 @@ class AccessAnalysis::Builder final : public IRVisitor {
         endpoint.memory_space = MemorySpace::Vec;
         endpoint.byte_size = plan_.intervals[operand.interval].size;
         endpoint.range_known = endpoint.full_allocation = endpoint.exact_operand_role_access = true;
-        update.accesses.push_back(std::move(endpoint));
+        update.push_back(std::move(endpoint));
       }
     }
-    for (auto& [interval, update] : updates) {
+    if (!eligible) return Poison(reads, writes);
+
+    // Resolve a statement atomically per root. A descriptor adds no read,
+    // but cannot mask an unproved payload aliasing the same allocation.
+    for (size_t interval : unresolved) ++facts_.summaries_[interval].unsupported_accesses;
+    for (auto& [interval, accesses] : updates) {
       if (unresolved.count(interval)) continue;
-      auto& accumulated = facts_.operand_role_updates_[interval];
-      ++accumulated.resolved_statements;
-      accumulated.accesses.insert(accumulated.accesses.end(), update.accesses.begin(), update.accesses.end());
-      if (!update.accesses.empty()) facts_.operand_role_nodes_.emplace(node, route.resource);
+      auto& summary = facts_.summaries_[interval];
+      summary.used_operand_roles = true;
+      for (auto& access : accesses) summary.accesses.push_back(std::move(access));
+      facts_.additional_nodes_.emplace(node, route.resource);
+      facts_.has_operand_roles_ = true;
     }
   }
 
@@ -524,7 +530,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       }
       record.store_proof = ExplicitStoreStatusName(store_access.status);
       if (proved_store) {
-        facts_.proved_stores_.at(operand.interval).back().record = record_index;
+        facts_.summaries_[operand.interval].accesses.back().record = record_index;
         record.effect = "read";
       }
     }
@@ -789,7 +795,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
           proof = facts_.footprints_.DescribeExplicitStore(call, source, pipe);
           const auto statement_kind = node_statement_[node_stack_.back()]->GetKind();
           const bool eligible =
-              route && route->resource == AccessResource::OutboundDma &&
+              reads.size() == 1 && writes.empty() && route &&
+              route->resource == AccessResource::OutboundDma &&
               (statement_kind == ObjectKind::AssignStmt || statement_kind == ObjectKind::EvalStmt);
           if (proof.proved() && !eligible) proof = {ExplicitStoreStatus::UnsupportedStoreRoute};
           AccessEndpoint endpoint = MakeEndpoint(AccessKind::Read, route);
@@ -799,17 +806,19 @@ class AccessAnalysis::Builder final : public IRVisitor {
             endpoint.memory_space = MemorySpace::Vec;
             endpoint.byte_size = store_fact->store.byte_size;
             endpoint.range_known = endpoint.full_allocation = endpoint.proved_explicit_store = true;
-            facts_.proved_store_nodes_.emplace(endpoint.node, route->resource);
-            facts_.proved_stores_[store_fact->interval].push_back(std::move(endpoint));
+            facts_.additional_nodes_.emplace(endpoint.node, route->resource);
+            auto& summary = facts_.summaries_[store_fact->interval];
+            summary.used_explicit_store = true;
+            summary.accesses.push_back(std::move(endpoint));
           }
         }
         const auto vector_proof =
             vector_form ? facts_.footprints_.ProveVectorOperandRoles(call, result, pipe) : std::nullopt;
         if (vector_proof && route) {
-          RecordVectorCall(call, result, *vector_proof, *route, reads, writes);
-        } else {
-          record("unclassified_access", route, pipe, proof);
+          return RecordVectorCall(call, result, *vector_proof, *route, reads, writes);
         }
+        record("unclassified_access", route, pipe, proof);
+        if (store_fact && store_fact->store.proved()) return;
       }
       Poison(reads, writes);
       return;

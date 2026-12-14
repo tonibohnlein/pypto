@@ -17,7 +17,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -103,7 +102,6 @@ std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoi
 /// define the allocation; a minimal read leaves initialization unproven.
 std::vector<AccessEndpoint> BuildInitialWriteFrontier(const std::vector<AccessEndpoint>& accesses,
                                                       const OrderIndex& order, bool* conservative_anchor,
-                                                      bool require_initial_path_coverage,
                                                       ReuseRecognitionWork* work) {
   if (conservative_anchor != nullptr) *conservative_anchor = false;
   if (accesses.empty()) return {};
@@ -115,8 +113,7 @@ std::vector<AccessEndpoint> BuildInitialWriteFrontier(const std::vector<AccessEn
     const bool has_predecessor =
         std::any_of(accesses.begin(), accesses.end(), [&](const AccessEndpoint& other) {
           if (work) ++work->frontier_dominance_comparisons;
-          return CompletionOrdered(order, other, access) &&
-                 (!require_initial_path_coverage || CoversControlPath(other, access));
+          return CompletionOrdered(order, other, access) && CoversControlPath(other, access);
         });
     if (!has_predecessor) minimal.push_back(access);
   }
@@ -171,13 +168,13 @@ void RefineTerminalPaths(AllocationFrontier& frontier, const OrderIndex& order, 
 }
 
 AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const OrderIndex& order,
-                                 bool require_initial_path_coverage, ReuseRecognitionWork* work) {
+                                 ReuseRecognitionWork* work) {
   AllocationFrontier frontier;
   if (summary.unsupported_accesses != 0 || summary.accesses.empty()) return frontier;
   frontier.complete = true;
   frontier.terminal = BuildTerminalFrontier(summary.accesses, order, work);
-  frontier.initial_write = BuildInitialWriteFrontier(
-      summary.accesses, order, &frontier.conservative_initial_anchor, require_initial_path_coverage, work);
+  frontier.initial_write =
+      BuildInitialWriteFrontier(summary.accesses, order, &frontier.conservative_initial_anchor, work);
   RefineTerminalPaths(frontier, order, work);
   frontier.terminal_resources = DistinctResources(frontier.terminal);
   frontier.initial_resources = DistinctResources(frontier.initial_write);
@@ -185,7 +182,7 @@ AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const O
 }
 
 // This bounded whole-root transfer walks guarded occurrences in statement
-// order in the frozen explicit-store projection. A site keeps its branch tags:
+// order in the selected resource index. A site keeps its branch tags:
 // an access in an optional arm cannot retire an earlier site on the bypass,
 // and an initial access can be suppressed only by a predecessor covering its
 // path. Opposite arms therefore remain separate at the implicit join. The
@@ -240,98 +237,24 @@ AllocationFrontier BuildBoundedGuardedTransfer(const AllocationAccessSummary& su
   return frontier;
 }
 
-// Both projections resolve an existing unsupported-statement count with
-// independently proved occurrences. Never allow either projection to repair
-// evidence from the other interpretation.
-class ProjectedInput {
- public:
-  ProjectedInput(const AllocationAccessSummary& original, size_t resolved,
-                 const std::vector<AccessEndpoint>* additions)
-      : original_(original), valid_(original.unsupported_accesses == resolved) {
-    INTERNAL_CHECK(original.unsupported_accesses >= resolved);
-    if (valid_ && (resolved != 0 || (additions && !additions->empty()))) {
-      merged_ = original;
-      merged_->unsupported_accesses = 0;
-      if (additions) merged_->accesses.insert(merged_->accesses.end(), additions->begin(), additions->end());
-    }
-  }
-  [[nodiscard]] bool valid() const { return valid_; }
-  [[nodiscard]] const AllocationAccessSummary& summary() const { return merged_ ? *merged_ : original_; }
-
- private:
-  const AllocationAccessSummary& original_;
-  bool valid_;
-  std::optional<AllocationAccessSummary> merged_;
-};
-
-AllocationFrontier BuildExtendedFrontier(const AccessAnalysis& analysis, const OrderIndex& order,
-                                         const AllocationPlan& plan, size_t interval, bool reference = false,
-                                         std::string* implementation = nullptr,
-                                         ReuseRecognitionWork* work = nullptr) {
-  if (implementation) *implementation = "ineligible_pool";
-  if (plan.intervals[interval].memory_space != MemorySpace::Vec) return {};
-  const auto& original = analysis.Summaries()[interval];
-  const auto stores = analysis.ProvedStores().find(interval);
-  const size_t additions = stores == analysis.ProvedStores().end() ? 0 : stores->second.size();
-  const ProjectedInput input(original, additions, additions ? &stores->second : nullptr);
-  if (!input.valid()) {
-    if (implementation) *implementation = "incomplete";
-    return {};
-  }
-  const auto& summary = input.summary();
-  const char* fallback = ProjectedSummaryFallback(summary);
-  if (implementation) *implementation = fallback ? fallback : "composed";
-  if (work && fallback && !summary.accesses.empty()) ++work->bounded_analysis_fallbacks;
-  AllocationFrontier frontier =
-      reference || fallback ? BuildFrontier(summary, order, /*require_initial_path_coverage=*/true, work)
-                            : BuildBoundedGuardedTransfer(summary, order, work);
+// Qualify endpoints after dominance. An inexact occurrence can displace a
+// prior access even when it cannot itself witness a vector/DMA handoff.
+void QualifyEndpoints(AllocationFrontier& frontier, const AccessAnalysis& analysis,
+                      const AllocationPlan& plan, size_t index) {
+  const auto& summary = analysis.Summaries()[index];
+  frontier.used_explicit_store = summary.used_explicit_store;
+  frontier.used_operand_roles = summary.used_operand_roles;
   for (auto& access : frontier.initial_write) {
-    access.proved_whole_load = analysis.IsProvedWholeLoad(access, plan.intervals[interval].size);
+    access.proved_whole_load = analysis.IsProvedWholeLoad(access, plan.intervals[index].size);
   }
-  // The extra sweep buckets only need the two roles admitted by the new rule.
-  // Keep the remaining frontier accesses for path coverage and diagnostics.
-  frontier.terminal_resources.clear();
-  if (std::any_of(frontier.terminal.begin(), frontier.terminal.end(),
-                  [](const AccessEndpoint& access) { return access.proved_explicit_store; })) {
-    frontier.terminal_resources.push_back(ResourceIndex(AccessResource::OutboundDma));
+  if (!analysis.HasOperandRoles()) return;
+  for (auto& access : frontier.terminal) {
+    access.exact_operand_role_access = analysis.IsExactOperandRoleEndpoint(access, index);
   }
-  frontier.initial_resources.clear();
-  if (std::any_of(frontier.initial_write.begin(), frontier.initial_write.end(),
-                  [](const AccessEndpoint& access) { return access.proved_whole_load; })) {
-    frontier.initial_resources.push_back(ResourceIndex(AccessResource::InboundDma));
+  for (auto& access : frontier.initial_write) {
+    access.exact_operand_role_access = analysis.IsExactOperandRoleEndpoint(access, index);
+    frontier.exact_initial_writes &= access.exact_operand_role_access;
   }
-  return frontier;
-}
-
-AllocationFrontier BuildOperandRoleFrontier(const AccessAnalysis& analysis, const OrderIndex& order,
-                                            const AllocationPlan& plan, size_t interval,
-                                            ReuseRecognitionWork* work) {
-  if (plan.intervals[interval].memory_space != MemorySpace::Vec) return {};
-  const auto& original = analysis.Summaries()[interval];
-  const auto found = analysis.OperandRoleUpdates().find(interval);
-  const bool updated = found != analysis.OperandRoleUpdates().end();
-  const size_t resolved = updated ? found->second.resolved_statements : 0;
-  const ProjectedInput input(original, resolved, updated ? &found->second.accesses : nullptr);
-  if (!input.valid()) return {};
-  AllocationFrontier frontier =
-      BuildFrontier(input.summary(), order, /*require_initial_path_coverage=*/true, work);
-  frontier.used_operand_role_proof = updated;
-  // Check endpoint precision after computing the frontiers. A classified
-  // access with unproved coverage still constrains which accesses are last
-  // or first and may prevent an earlier exact witness from qualifying.
-  const auto filter_exact = [&](std::vector<AccessEndpoint>& accesses) {
-    accesses.erase(std::remove_if(accesses.begin(), accesses.end(),
-                                  [&](const AccessEndpoint& access) {
-                                    return !analysis.IsExactOperandRoleEndpoint(access, interval);
-                                  }),
-                   accesses.end());
-    return DistinctResources(accesses);
-  };
-  frontier.terminal_resources = filter_exact(frontier.terminal);
-  const auto initial_count = frontier.initial_write.size();
-  frontier.initial_resources = filter_exact(frontier.initial_write);
-  frontier.conservative_initial_anchor |= frontier.initial_write.size() != initial_count;
-  return frontier;
 }
 
 // Testing-only differential includes the selected representative, not just
@@ -355,7 +278,6 @@ bool SameProjectedFrontier(const AllocationFrontier& lhs, const AllocationFronti
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), SameProjectedEndpoint);
   };
   return lhs.complete == rhs.complete && lhs.conservative_initial_anchor == rhs.conservative_initial_anchor &&
-         lhs.used_operand_role_proof == rhs.used_operand_role_proof &&
          lhs.terminal_resources == rhs.terminal_resources && lhs.initial_resources == rhs.initial_resources &&
          lhs.retired_on == rhs.retired_on && same(lhs.terminal, rhs.terminal) &&
          same(lhs.initial_write, rhs.initial_write);
@@ -363,58 +285,51 @@ bool SameProjectedFrontier(const AllocationFrontier& lhs, const AllocationFronti
 
 }  // namespace
 
-FrontierModels BuildFrontiers(const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
-                              ReuseEnumeration enumeration, FrontierTrace* trace,
-                              ReuseRecognitionWork* work) {
-  FrontierModels models;
-  const auto interval_count = analysis.Summaries().size();
-  models.legacy.reserve(interval_count);
-  for (size_t index = 0; index < analysis.Summaries().size(); ++index) {
-    models.legacy.push_back(BuildFrontier(analysis.Summaries()[index], analysis.Order(),
-                                          /*require_initial_path_coverage=*/false, work));
-  }
-  auto& extended_order = models.extended_order;
-  if (!analysis.ProvedStores().empty()) {
-    extended_order.emplace(analysis.Order().WithAdditionalAccesses(analysis.ProvedStoreNodes()));
-    models.explicit_store.reserve(interval_count);
-    for (size_t index = 0; index < interval_count; ++index) {
-      std::string implementation;
-      auto frontier = BuildExtendedFrontier(analysis, *extended_order, allocation_plan, index, false,
-                                            trace ? &implementation : nullptr, work);
-      // The exhaustive enumeration testing entry point also checks roots that
-      // cannot form any pair; ordinary compilation executes one engine only.
-      if (enumeration == ReuseEnumeration::ReferenceAllPairs || trace) {
-        const auto reference = BuildExtendedFrontier(analysis, *extended_order, allocation_plan, index, true);
-        const bool equal = SameProjectedFrontier(frontier, reference);
-        INTERNAL_CHECK(equal) << "Explicit-store projected frontier mismatch at allocation " << index << " ("
-                              << (implementation.empty() ? "comparison" : implementation) << ")";
-        if (trace && (index == trace->first || index == trace->second)) {
-          trace->comparisons.push_back({index, implementation, equal});
-        }
-      }
-      models.explicit_store.push_back(std::move(frontier));
-    }
-  }
-  auto& operand_role_order = models.operand_role_order;
-  if (!analysis.OperandRoleNodes().empty()) {
-    operand_role_order.emplace(analysis.Order().WithAdditionalAccesses(analysis.OperandRoleNodes()));
-    models.operand_roles.reserve(interval_count);
-    for (size_t index = 0; index < interval_count; ++index) {
-      models.operand_roles.push_back(
-          BuildOperandRoleFrontier(analysis, *operand_role_order, allocation_plan, index, work));
-    }
+AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
+                               ReuseEnumeration enumeration, FrontierTrace* trace,
+                               ReuseRecognitionWork* work) {
+  AccessFrontiers result;
+  if (!analysis.AdditionalNodes().empty()) {
+    result.augmented_order.emplace(analysis.Order().WithAdditionalAccesses(analysis.AdditionalNodes()));
   }
   const char* directional_blocker = analysis.DirectionalPolicyBlocker();
-  if (!directional_blocker) {
-    models.directional.reserve(interval_count);
-    for (size_t index = 0; index < interval_count; ++index) {
-      models.directional.push_back(BuildDirectionalRoles(allocation_plan, index, analysis, work));
-    }
-  } else if (work && (analysis.ExceedsDirectionalControlDepth() ||
-                      std::string_view(directional_blocker) == "fence_analysis_limit")) {
+  if (work && directional_blocker &&
+      (analysis.ExceedsDirectionalControlDepth() ||
+       std::string_view(directional_blocker) == "fence_analysis_limit")) {
     ++work->bounded_analysis_fallbacks;
   }
 
-  return models;
+  result.roots.reserve(analysis.Summaries().size());
+  for (size_t index = 0; index < analysis.Summaries().size(); ++index) {
+    const auto& summary = analysis.Summaries()[index];
+    const bool qualify =
+        result.augmented_order && allocation_plan.intervals[index].memory_space == MemorySpace::Vec;
+    INTERNAL_CHECK(!summary.Extended() || qualify) << "Missing order for proved Vec access";
+    const auto& order =
+        summary.Extended() && result.augmented_order ? *result.augmented_order : analysis.Order();
+    const char* fallback = qualify ? ProjectedSummaryFallback(summary) : "ineligible_pool";
+    if (qualify && work && fallback && summary.unsupported_accesses == 0 && !summary.accesses.empty()) {
+      ++work->bounded_analysis_fallbacks;
+    }
+    auto frontier =
+        fallback ? BuildFrontier(summary, order, work) : BuildBoundedGuardedTransfer(summary, order, work);
+    if (qualify) {
+      // Differential testing covers roots with no candidate partner too.
+      if (enumeration == ReuseEnumeration::ReferenceAllPairs || trace) {
+        const auto reference = BuildFrontier(summary, order, nullptr);
+        const bool equal = SameProjectedFrontier(frontier, reference);
+        INTERNAL_CHECK(equal) << "Guarded frontier mismatch at allocation " << index;
+        if (trace && (index == trace->first || index == trace->second)) {
+          trace->comparisons.push_back({index, fallback ? fallback : "composed", equal});
+        }
+      }
+      QualifyEndpoints(frontier, analysis, allocation_plan, index);
+    }
+    if (!directional_blocker) {
+      frontier.directional = BuildDirectionalRoles(allocation_plan, index, analysis, work);
+    }
+    result.roots.push_back(std::move(frontier));
+  }
+  return result;
 }
 }  // namespace pypto::ir::dsa_adapter::reuse_access

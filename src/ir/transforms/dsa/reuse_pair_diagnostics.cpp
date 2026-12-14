@@ -686,6 +686,10 @@ ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_ca
                                            const PairRecorder& recorder, const OrderIndex& order,
                                            const AccessAnalysis& analysis, HandoffRule rule) {
   ReuseDirectionExplanation direction{old, next, loop_carried, "no_handoff", {}};
+  if (rule == HandoffRule::Legacy && (prior.Extended() || later.Extended())) {
+    direction.reason = prior.Extended() ? "incomplete_old_accesses" : "incomplete_new_accesses";
+    return direction;
+  }
   if (const char* blocker = FrontierBlocker(prior, later)) {
     direction.reason = blocker;
     return direction;
@@ -864,9 +868,8 @@ void RecordIndexDependency(size_t incoming, const AccessAnalysis& analysis, Pair
 }
 
 void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& analysis,
-                          const FrontierModels& models, PairRecorder& recorder) {
-  const auto& extended_order = models.extended_order;
-  const auto& operand_role_order = models.operand_role_order;
+                          const AccessFrontiers& models, PairRecorder& recorder) {
+  const auto& augmented = models.augmented_order ? *models.augmented_order : analysis.Order();
   auto& explanation = recorder.explanation;
   RecordAccumulatorGenerations(recorder.inventory, analysis);
   RecordGmDependencies(recorder, analysis.Order());
@@ -887,7 +890,7 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
     explanation.enumeration_reason = "visited";
   } else if (explanation.pair_gate != "eligible" && explanation.pair_gate != "hard_separation") {
     explanation.enumeration_reason = explanation.pair_gate;
-  } else if (!models.legacy[requested.first].complete || !models.legacy[requested.second].complete) {
+  } else if (!models.roots[requested.first].complete || !models.roots[requested.second].complete) {
     explanation.enumeration_reason = "incomplete_accesses";
   } else {
     explanation.enumeration_reason = "no_cross_resource_frontiers";
@@ -912,19 +915,17 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
         ExplainDirection(ordered.second, ordered.first, true, views[ordered.second], views[ordered.first],
                          recorder, order, analysis, rule)};
   };
-  explanation.legacy_directions = describe(models.legacy, analysis.Order(), HandoffRule::Legacy);
+  explanation.legacy_directions = describe(models.roots, analysis.Order(), HandoffRule::Legacy);
   explanation.directional_proofs = {
       ExplainDirectionalProof(ordered.first, ordered.second, false, plan, analysis, recorder),
       ExplainDirectionalProof(ordered.second, ordered.first, true, plan, analysis, recorder)};
-  explanation.explicit_store_directions =
-      extended_order ? describe(models.explicit_store, *extended_order, HandoffRule::ExplicitStore)
-                     : describe(models.legacy, analysis.Order(), HandoffRule::ExplicitStore);
-  if (operand_role_order) {
-    const auto& views = models.operand_roles;
+  explanation.explicit_store_directions = describe(models.roots, augmented, HandoffRule::ExplicitStore);
+  if (analysis.HasOperandRoles()) {
+    const auto& views = models.roots;
     if (HasStrictForwardGap(plan, ordered.first, ordered.second)) {
       explanation.operand_role_direction =
           ExplainDirection(ordered.first, ordered.second, false, views[ordered.first], views[ordered.second],
-                           recorder, *operand_role_order, analysis, HandoffRule::OperandRoles);
+                           recorder, augmented, analysis, HandoffRule::OperandRoles);
     } else {
       explanation.operand_role_direction =
           ReuseDirectionExplanation{ordered.first, ordered.second, false, "same_lifetime_point", {}};

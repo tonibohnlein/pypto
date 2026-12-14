@@ -2226,6 +2226,42 @@ class Before:
         assert not _overlap(ranges["gathered__ssa_v0"], ranges["flags__ssa_v0"])
 
 
+@pytest.mark.parametrize(
+    ("columns", "atomic", "reload", "expected"),
+    [(64, 0, False, True), (32, 0, False, False), (64, 1, False, False), (64, 0, True, False)],
+)
+def test_dsa_rp_composes_gather_and_explicit_store(ascend_backend, columns, atomic, reload, expected):
+    """One root needs both proofs. Neither can qualify a missing proof or a dependent reload."""
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, inp: pl.Tensor[[1, 64], pl.FP32], picked: pl.Out[pl.Tensor[[1, 1, 32], pl.INT32]],
+             other: pl.Tensor[[1, 1, 32], pl.INT32], out: pl.Out[pl.Tensor[[1, 32], pl.INT32]]
+    ) -> pl.Tensor[[1, 32], pl.INT32]:
+        source = pl.load(inp, [0, 0], [1, 64], valid_shape=[1, {columns}], target_memory=pl.Mem.Vec)
+        gathered = pl.tile.gather_mask(source, pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+        stored: pl.Tensor[[1, 1, 32], pl.INT32] = pl._dump.call(
+            "tile.store", [gathered, [0, 0, 0], picked, [1, 1, 32]],
+            pl.Tensor[[1, 1, 32], pl.INT32], kwargs={{"atomic": {atomic}}})
+        following: pl.Tile[[1, 32], pl.INT32, pl.Mem.Vec] = pl._dump.call(
+            "tile.load", [{"stored" if reload else "other"}, [0, 0, 0], [1, 1, 32], [1, 1, 32]],
+            pl.Tile[[1, 32], pl.INT32, pl.Mem.Vec], kwargs={{"target_memory": pl.Mem.Vec}})
+        return pl.store(following, [0, 0], out)
+""")
+    report, _ = _explain_pair(program, "gathered", "following")
+    assert report["pair_gate"] == "eligible"
+    assert report["edge_origin"] == ("explicit_nd_store" if expected else "none")
+    forward = report["explicit_store_directions"][0]
+    if reload:
+        (witness,) = forward["witnesses"]
+        assert witness["explicit_store_rule"] == "placement_independent_store_reload"
+    if expected:
+        assert forward["reason"] == "candidate"
+        assert report["legacy_directions"][0]["reason"] == "incomplete_old_accesses"
+        assert all(item["equal"] for item in report["explicit_frontier_comparisons"])
+
+
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("op", ["col_expand", "gather_mask"])
 def test_dsa_rp_operand_role_proof_requires_supported_target(ascend_backend, op):

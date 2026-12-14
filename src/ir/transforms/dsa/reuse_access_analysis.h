@@ -49,13 +49,11 @@ struct AllocationAccessSummary {
   /// Accesses whose range, evidence, or backend support is not established.
   /// A single one disqualifies the whole allocation from promotion.
   size_t unsupported_accesses = 0;
-};
+  // Proof provenance constrains the handoff rules that may use this root.
+  bool used_explicit_store = false;
+  bool used_operand_roles = false;
 
-struct OperandRoleUpdate {
-  // Legacy charges one unsupported access per touched interval and statement.
-  // Replace it only if every role of the interval in that statement is proved.
-  size_t resolved_statements = 0;
-  std::vector<AccessEndpoint> accesses;
+  bool Extended() const { return used_explicit_store || used_operand_roles; }
 };
 
 struct RecordedOperation {
@@ -119,10 +117,8 @@ class AccessAnalysis {
 
   const std::vector<AllocationAccessSummary>& Summaries() const { return summaries_; }
   const OrderIndex& Order() const { return order_; }
-  const std::map<size_t, AccessResource>& ProvedStoreNodes() const { return proved_store_nodes_; }
-  const std::map<size_t, std::vector<AccessEndpoint>>& ProvedStores() const { return proved_stores_; }
-  const std::map<size_t, AccessResource>& OperandRoleNodes() const { return operand_role_nodes_; }
-  const std::map<size_t, OperandRoleUpdate>& OperandRoleUpdates() const { return operand_role_updates_; }
+  const std::map<size_t, AccessResource>& AdditionalNodes() const { return additional_nodes_; }
+  bool HasOperandRoles() const { return has_operand_roles_; }
   const std::vector<DirectionalAccess>& DirectionalAccesses(size_t interval) const;
   const std::map<size_t, CountedLoop>& Loops() const { return loops_; }
   const std::map<size_t, ExprPtr>& Guards() const { return guards_; }
@@ -166,10 +162,8 @@ class AccessAnalysis {
   const backend::Backend& backend_;
   bool use_directional_policy_;
 
-  std::map<size_t, AccessResource> proved_store_nodes_;
-  std::map<size_t, std::vector<AccessEndpoint>> proved_stores_;
-  std::map<size_t, AccessResource> operand_role_nodes_;
-  std::map<size_t, OperandRoleUpdate> operand_role_updates_;
+  std::map<size_t, AccessResource> additional_nodes_;
+  bool has_operand_roles_ = false;
   std::vector<AllocationAccessSummary> summaries_;
   std::map<size_t, std::vector<DirectionalAccess>> directional_accesses_;
   std::map<size_t, CountedLoop> loops_;

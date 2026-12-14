@@ -32,7 +32,7 @@ struct CandidateTrace {
   std::optional<ReusePenaltyOrigin> origin;
 };
 std::vector<RecognizedReusePenalty> EnumerateCandidates(const AllocationPlan& plan,
-                                                        const FrontierModels& models,
+                                                        const AccessFrontiers& models,
                                                         const AccessAnalysis& analysis,
                                                         ReuseEnumeration enumeration, CandidateTrace* trace,
                                                         ReuseRecognitionWork* work);
