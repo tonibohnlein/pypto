@@ -125,25 +125,3 @@ CHIP 入口通过 `pl.func_attr({"entry_value_params": "seq_lens block_table"})`
 独立主机模型从编译器准备后的入口获取任务参数，对两种提交顺序和四种物理布局枚举提交、领取、执行的顺序，包含跳过中间一轮的情况。24 个用例的 123,288 种调度均保留入口值，去掉复制后出现 51,660 种错误调度。关闭领取时缓存失效后，所有非空图都读到旧值。每个读任务只模拟一次标量读取。[重放](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/replay_entry.py)
 
 两个入口各增加两个同步复制循环，复用原有分配调用，静态提交和依赖设置位置数量保持一致。设备主对照在独立输入上比较快照和普通 may-alias。第四组在选择性不相交契约上增加复制，prefill 内核重命名后相同，decode 的注意力调度有变化。第四组与快照组之间还存在 decode LM head 的调度差异。设备正确性与配对计时待验证。[设备重叠辅助函数](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/resident_overlap.py)
-
-## 阶段 5 从源码执行设备任务
-
-从本版本运行 910B2 配对实验，保持默认配置不变。申请设备前先生成八组程序。[准备脚本](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/prepare_device.py) 要求本地 pypto-lib Git 仓库包含 `182990263ee87ef29c835ead20a716e3f4aa3d19`。脚本在两个独立克隆中应用 decode ABI 补丁，只在其中一个加入入口值标注。原始库保持不变，无需输入压缩包。
-
-编译本工作树的 PyPTO 扩展并启用测试绑定。使用匹配的运行时、TensorMapAndRingBuffer、a2a3 和 PTOAS 0.80。在 PyPTO 根目录将 `LIB` 设为本地 pypto-lib 仓库路径，将 `RUN` 设为磁盘上尚不存在的绝对输出路径。测试驱动沿用此环境。
-
-```bash
-export PYTHONPATH="$PWD/python:$PWD/runtime/python:$PWD/tests/ut/ir:$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export PYPTO_CACHE=0 PYPTO_REBUILD_FROM_PTO=0
-TOOLS="$PWD/tests/benchmarks/prefill_sync/qwen_may_alias"
-python3 "$TOOLS/prepare_device.py" --library "$LIB" --output "$RUN"
-```
-
-八组均须通过验证。[参考摘要和契约](../../../../tests/benchmarks/prefill_sync/qwen_may_alias/device-inputs.json) 包含两种选择性 ABI 和各组原始运行时文件清单的摘要。清单覆盖内核与编排 C++、编译元数据和内核配置。若有差异，保留凭据并在计时前排查。两组 snapshot 还会重新验证严格全模块所有权。
-
-用 `CompiledProgram.from_dir(path, execution_mode=ExecutionMode.ONBOARD)` 和常驻 ChipWorker 加载 `$RUN/{prefill,decode}/{ordinary,selective,snapshot,copy-control}/compiled`。同级 `receipt.json` 记录参数顺序、形状、类型、所有权和哈希。使用 `$RUN/live-lib` 中的输入与参考计算。记录编译器、扩展、运行时、工具链、物理卡、频率、实际调用和原生代码段哈希。
-
-1. **不重叠输入正确性。** 四组均运行 batch 1、40 层、完整的首块 256 token prefill 以及历史跨页的单步 decode。核对实际长度和槽映射。种子取 4107 和 4111，每组相同输入至少重复三次。提前声明容差。将输出、隐藏状态、确定性 ID 和调用者 K/V 与固定版本参考及重复运行对比。保留失败记录，隔离错误或不稳定的样例。
-2. **设备地址重叠。** 仅运行 snapshot。每个入口分别测试 `seq_lens`、`block_table` 与 K、V 重叠。参考计算使用不可变元数据副本。在已确认会追加写入的第零层物理槽调用 `$TOOLS/resident_overlap.py` 的 `seed_row`。参考、不重叠快照和重叠快照使用相同的初始字节。将常驻 BF16 分配和返回的偏移传给 `resident_alias`。保持所有者存活，记录传输后实际描述符地址、字节区间和入口字节，包含非零偏移。要求缓存写入真正改变重叠字节，无变化时标记为未覆盖。对照两个参考检查最终输出、写入行和未修改区域。每次运行前重置输入。禁止向无保护的实时读取传递已被覆盖的索引。
-3. **配对计时。** 条件允许时至少用两张物理卡。各组预热，在计时外重置输入。每卡每项对照至少 24 个平衡的 AB/BA 配对块。测量不重叠输入的 snapshot 减 ordinary、copy-control 减 selective、snapshot 减 copy-control，以及通过验证的重叠 snapshot 减相同初值的分离 snapshot。报告上述 decode 调度差异。前后运行同一对象的 A/A。计时覆盖完整同步入口，包括初始化和提交。分开记录设备耗时、主机墙钟时间、输入传输、分配和编译。单独采集性能计数。
-4. **交付证据。** 分卡和汇总报告微秒、token/s、实验组减对照组、样本量和配对 95% 区间。先按物理卡合并重复实验，再对卡和卡内块重采样，与 A/A 漂移比较。除逻辑复制量 12/132 字节外，尽量报告分配器取整后的私有空间与工作区峰值。附原始计时、检查、种子、覆盖证据、驱动、版本、偏差和已验证的校验和。分别报告主机所有权、设备正确性和性能。
