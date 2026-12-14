@@ -1,0 +1,199 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
+#define PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "pypto/backend/common/backend.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
+#include "pypto/ir/pipe.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "reuse_access_contracts.h"
+#include "reuse_access_facts.h"
+#include "reuse_control_flow.h"
+#include "reuse_execution_order.h"
+#include "reuse_footprint.h"
+
+namespace pypto::ir::dsa_adapter::reuse_access {
+
+/// An unknown effect can both observe and retain data until completion.
+struct DirectionalAccess {
+  AccessEndpoint endpoint;
+  std::optional<PipeType> pipe;
+  std::optional<ByteSpan> bytes;
+  bool pure_write = false;
+  bool initial_only = false;
+};
+
+struct AllocationAccessSummary {
+  std::vector<AccessEndpoint> accesses;
+  /// Accesses whose range, evidence, or backend support is not established.
+  /// A single one disqualifies the whole allocation from promotion.
+  size_t unsupported_accesses = 0;
+};
+
+struct OperandRoleUpdate {
+  // Legacy charges one unsupported access per touched interval and statement.
+  // Replace it only if every role of the interval in that statement is proved.
+  size_t resolved_statements = 0;
+  std::vector<AccessEndpoint> accesses;
+};
+
+struct RecordedOperation {
+  CallPtr call;
+  VarPtr result;
+  AccessEndpoint endpoint;
+  std::optional<AccumulatorMode> accumulator_mode;
+  AccumulatorMode first_generation = AccumulatorMode::Unknown;
+  bool metadata = false;
+  bool supported = false;
+};
+
+struct IndexReadSite {
+  size_t interval;
+  CallPtr call;
+  VarPtr result;
+  AccessEndpoint endpoint;
+};
+
+struct CountedLoop {
+  const ForStmt* statement;
+  std::optional<uint64_t> trip_count;
+  size_t node;
+};
+
+constexpr size_t kLoopPlacementAccessLimit = 64;
+
+// Optional evidence sink. Its record IDs index the caller's selected operands,
+// never the execution-order graph. No sink survives in the query object.
+struct AccessRecorder {
+  explicit AccessRecorder(std::vector<ReuseOperandAccess>& accesses) : accesses(accesses) {}
+
+  std::vector<ReuseOperandAccess>& accesses;
+  std::vector<RecordedOperation> operations;
+  const ForStmt* loop = nullptr;
+  std::optional<size_t> loop_id;
+  std::optional<std::pair<size_t, size_t>> pair;
+  bool overflow = false;
+
+  bool Includes(size_t interval, const std::vector<size_t>& loop_stack) {
+    if (pair) return interval == pair->first || interval == pair->second;
+    if (!loop_id || loop_stack.empty() || loop_stack.back() != *loop_id) return false;
+    if (accesses.size() == kLoopPlacementAccessLimit) {
+      overflow = true;
+      return false;
+    }
+    return true;
+  }
+};
+
+// Read-only facts for one pre-allocation function. The function, allocation
+// plan and backend must outlive all queries. The builder finalizes the order
+// once, then discards its traversal stacks and all references to output sinks.
+// Endpoints borrowed by a frontier remain stable for this object's lifetime.
+class AccessAnalysis {
+ public:
+  AccessAnalysis(const FunctionPtr& function, const AllocationPlan& plan, const backend::Backend& backend,
+                 AccessRecorder* recorder, ReuseRecognitionWork* work = nullptr);
+  AccessAnalysis(const AccessAnalysis&) = delete;
+  AccessAnalysis& operator=(const AccessAnalysis&) = delete;
+
+  const std::vector<AllocationAccessSummary>& Summaries() const { return summaries_; }
+  const OrderIndex& Order() const { return order_; }
+  const std::map<size_t, AccessResource>& ProvedStoreNodes() const { return proved_store_nodes_; }
+  const std::map<size_t, std::vector<AccessEndpoint>>& ProvedStores() const { return proved_stores_; }
+  const std::map<size_t, AccessResource>& OperandRoleNodes() const { return operand_role_nodes_; }
+  const std::map<size_t, OperandRoleUpdate>& OperandRoleUpdates() const { return operand_role_updates_; }
+  const std::vector<DirectionalAccess>& DirectionalAccesses(size_t interval) const;
+  const std::map<size_t, CountedLoop>& Loops() const { return loops_; }
+  const std::map<size_t, ExprPtr>& Guards() const { return guards_; }
+  const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
+  ExprPtr DefinitionOf(const VarPtr& value) const { return footprints_.Views().DefinitionOf(value); }
+  const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
+  const auto& IntervalsByBase() const { return footprints_.IntervalsByBase(); }
+  bool HasRepeatingLoop() const { return has_repeating_loop_; }
+  bool HasEarlyExit() const { return early_exit_count_ != 0; }
+  bool HasUnmodelledSync() const { return unmodelled_sync_; }
+  bool IsInvariantLoopScalar(const Var* var, const CountedLoop& loop) const;
+  bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
+  bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
+  bool IsParameter(const Var* var) const { return parameters_.count(var) != 0; }
+  bool IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const;
+  const std::vector<IndexReadSite>& IndexReadSites() const { return index_read_sites_; }
+  bool IndexReadSitesOverflow() const { return index_read_sites_.size() > kIndexReadSiteLimit; }
+  std::optional<size_t> DefinitionOrder(const Var* var) const;
+  std::optional<size_t> DefinitionNode(const Var* var) const;
+  std::optional<size_t> IntervalOf(const VarPtr& value) const { return footprints_.FindInterval(value); }
+  bool DiagnosticWritesOverflow() const { return diagnostic_writes_.size() > kDiagnosticWriteLimit; }
+  std::optional<bool> MayWriteBetween(size_t interval, std::optional<size_t> begin, size_t end,
+                                      size_t& budget, std::optional<size_t>& blocking_node,
+                                      std::optional<size_t>& blocking_interval) const;
+  bool IsConditionalDefinition(const Var* var, const AccessEndpoint& issue) const;
+
+  const char* DirectionalPolicyBlocker() const;
+
+  bool OperandsPredateStore(const CallPtr& call, const AccessEndpoint& store,
+                            const AccessEndpoint& writer) const;
+
+  bool IsExactOperandRoleEndpoint(const AccessEndpoint& access, size_t interval) const;
+
+  bool IsProvedWholeLoad(const AccessEndpoint& access, uint64_t bytes) const;
+
+  const char* SharedGmBlocker(const AccessEndpoint& store, const AccessEndpoint& load) const;
+
+ private:
+  class Builder;
+  FootprintAnalysis footprints_;
+  const backend::Backend& backend_;
+  bool use_directional_policy_;
+
+  std::map<size_t, AccessResource> proved_store_nodes_;
+  std::map<size_t, std::vector<AccessEndpoint>> proved_stores_;
+  std::map<size_t, AccessResource> operand_role_nodes_;
+  std::map<size_t, OperandRoleUpdate> operand_role_updates_;
+  std::vector<AllocationAccessSummary> summaries_;
+  std::map<size_t, std::vector<DirectionalAccess>> directional_accesses_;
+  std::map<size_t, CountedLoop> loops_;
+  std::map<size_t, ExprPtr> guards_;
+  std::vector<AccessEndpoint> all_pipe_fences_;
+  std::vector<const Var*> boolean_parameters_;
+  std::unordered_set<const Var*> scalar_parameters_;
+  std::unordered_set<const Var*> parameters_;
+  std::unordered_map<const Var*, std::pair<std::vector<BranchChoice>, std::vector<size_t>>>
+      definition_scopes_;
+  static constexpr size_t kDiagnosticWriteLimit = 256;
+  static constexpr size_t kIndexReadSiteLimit = 64;
+  std::vector<IndexReadSite> index_read_sites_;
+  std::unordered_map<const Var*, size_t> definition_orders_;
+  std::vector<std::pair<size_t, size_t>> diagnostic_writes_;
+  std::unordered_set<size_t> parameter_intervals_;
+  std::unordered_map<const Var*, size_t> definition_nodes_;
+  size_t early_exit_count_ = 0;
+  bool exceeds_directional_control_depth_ = false;
+  // Moving one root can alter reuse with other roots in the same function.
+  // In a repeating loop that includes carried hazards beyond this pair.
+  bool has_repeating_loop_ = false;
+  bool unmodelled_sync_ = false;
+  OrderIndex order_;
+};
+}  // namespace pypto::ir::dsa_adapter::reuse_access
+#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
