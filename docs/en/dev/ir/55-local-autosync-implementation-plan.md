@@ -177,7 +177,7 @@ Measured host compile times below are milliseconds, medians of three runs per en
 | Persistent GEMM | 73.6 / 57.6 | 81.8 / 58.0 |
 | Swizzled tail GEMM | 45.9 / 56.2 | 52.2 / 56.4 |
 
-Native executable size and latency require the 910B2 run. The task includes matched rolled and specialized arms, a production reference, and a same-native-object control. [Device task](../passes/device-task-loop-phase.md)
+Native executable size and latency require the 910B2 run. Compare rolled and specialized builds against production and a same-native-object control.
 
 ## Reproduction and review record
 
