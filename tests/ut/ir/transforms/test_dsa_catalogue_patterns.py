@@ -7,12 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+import json
+import sys
 from typing import TYPE_CHECKING
 
 import pypto.language as pl
 import pytest
-from pypto.pypto_core import passes, testing
-from pypto.tools.dsa_catalogue import inspect_program
+from pypto.pypto_core import ir, passes, testing
+from pypto.tools.dsa_catalogue import inspect_program, main
 
 if TYPE_CHECKING:
     from pypto.pypto_core.testing import DsaReusePenaltyEdge
@@ -59,6 +61,37 @@ def test_cross_pipe_catalogue_witnesses(ascend_backend):
             for x in item["patterns"]
         )
         assert item["existing_edges"] and all(e["cost"] == 1 for e in item["existing_edges"])
+    assert "placement" not in result
+    before = ir.serialize(program)
+    first, second = pairs[0]
+    traced = inspect_program(
+        program, "main", [pairs[0]], offsets={first: 0, second: 0}, explain_placement=True
+    )
+    assert ir.serialize(program) == before
+    assert traced["production_edges"] == result["production_edges"]
+    assert traced["pairs"][0]["edge_costs_at_offsets"] == [1]
+    assert "placement" in traced
+    placement = traced["placement"]
+    assert placement["status"] == "feasible"
+    assert placement["strict_attempt"] is not None
+    assert placement["strict_attempt"]["status"] == "feasible"
+    assert placement["relaxed_attempt"] is None
+    assert placement["active_pipeline_pairs"] == 0
+    assert placement["relaxations"] == []
+    offsets = placement["selected_offsets"]
+    assert offsets is not None and offsets[first] != offsets[second]
+    edge = next(
+        edge
+        for edge in placement["penalties"]
+        if {edge["first_interval"], edge["second_interval"]} == {first, second}
+    )
+    assert edge["contribution"] == 0
+    assert edge["strict_weight"] == edge["weight"] == 1
+    assert edge["strict_origin"] == "legacy"
+    assert placement["recognition_work"]["access_occurrences"] > 0
+    assert placement["recognition_work"]["frontier_dominance_comparisons"] > 0
+    assert placement["recognition_work"]["candidate_pairs"] > 0
+    assert placement["recognition_work"]["endpoint_tests"] > 0
     for pair in ((-1, 0), (0, 0), (0, len(ids))):
         with pytest.raises(ValueError, match="distinct interval"):
             inspect_program(program, "main", [pair])
@@ -107,3 +140,96 @@ def test_catalogue_byte_window_charge_matches_solver_semantics():
     edge["windows"] = [(32, 64, 0, 32), (48, 96, 0, 64)]
     assert _edge_cost(edge, sizes, {0: 100, 1: 150}) == 1
     assert _edge_cost(edge, sizes, {0: 100, 1: 196}) == 0
+
+
+def test_catalogue_placement_delegated_to_ptoas(ascend_backend):
+    @pl.program
+    class Example:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(out: pl.Out[pl.Tensor[[8, 128], pl.FP32]]) -> pl.Tensor[[8, 128], pl.FP32]:
+            pl.func_attr({"ptoas_plan_memory": True})
+            _reserve = pl.reserve_buffer(name="scratch", size=4096)
+            value = pl.tile.full([8, 128], dtype=pl.FP32, value=1.0)
+            return pl.store(value, [0, 0], out)
+
+    program = _prepare(Example)
+    before = ir.serialize(program)
+    report = inspect_program(program, "main", explain_placement=True)
+    assert ir.serialize(program) == before
+    assert "placement" in report
+    placement = report["placement"]
+    assert placement["status"] == "skipped"
+    assert placement["skip_reason"] == "ptoas_delegation"
+    assert placement["strict_attempt"] is None
+    assert placement["selected_offsets"] is None
+    assert placement["pools"] == {}
+
+
+@pytest.mark.parametrize(
+    ("reserved", "status"),
+    [(4096, "feasible"), (184 * 1024, "capacity_precheck_failed")],
+)
+def test_catalogue_placement_reservations(ascend_backend, reserved, status):
+    @pl.program
+    class Example:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(out: pl.Out[pl.Tensor[[8, 128], pl.FP32]]) -> pl.Tensor[[8, 128], pl.FP32]:
+            _reserve = pl.reserve_buffer(name="scratch", size=reserved)
+            value = pl.tile.full([8, 128], dtype=pl.FP32, value=1.0)
+            return pl.store(value, [0, 0], out)
+
+    program = _prepare(Example)
+    before = ir.serialize(program)
+    report = inspect_program(program, "main", explain_placement=True)
+    assert ir.serialize(program) == before
+    assert "placement" in report
+    placement = report["placement"]
+    assert placement["status"] == status
+    (interval,) = placement["buffers"]
+    pool = placement["buffers"][interval]["pool"]
+    assert placement["pools"][pool]["reserved_ranges"] == [(0, reserved)]
+    if status == "capacity_precheck_failed":
+        assert placement["strict_attempt"] is None
+        assert placement["relaxed_attempt"] is None
+        assert placement["objective"] is None
+        assert placement["selected_offsets"] is None
+        assert placement["capacity_error"] is not None
+        assert f"The first {reserved} bytes" in placement["capacity_error"]
+        with (
+            passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False),
+            pytest.raises(ValueError, match=f"The first {reserved} bytes"),
+        ):
+            passes.allocate_memory_addr()(program)
+    else:
+        assert placement["selected_offsets"] == {interval: reserved}
+        assert placement["objective"] is not None
+        assert placement["objective"]["peak_by_pool"][pool] == reserved + 4096
+
+
+def test_catalogue_cli_placement_is_opt_in(ascend_backend, monkeypatch, tmp_path, capsys):
+    @pl.program
+    class Empty:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(out: pl.Out[pl.Tensor[[8, 128], pl.FP32]]) -> pl.Tensor[[8, 128], pl.FP32]:
+            return out
+
+    program = tmp_path / "program.msgpack"
+    program.write_bytes(ir.serialize(_prepare(Empty)))
+    command = ["dsa_catalogue", str(program), "kernel"]
+    monkeypatch.setattr(sys, "argv", command)
+    main()
+    legacy = json.loads(capsys.readouterr().out)
+    assert "placement" not in legacy
+
+    monkeypatch.setattr(sys, "argv", [*command, "--explain-placement"])
+    main()
+    traced = json.loads(capsys.readouterr().out)
+    placement = traced.pop("placement")
+    assert traced == legacy
+    assert placement["status"] == "empty"
+    assert placement["strict_attempt"] is None
+    assert placement["selected_offsets"] is None
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

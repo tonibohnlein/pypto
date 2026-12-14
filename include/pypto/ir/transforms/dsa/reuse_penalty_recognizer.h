@@ -33,6 +33,32 @@ class Backend;
 namespace ir {
 namespace dsa_adapter {
 
+enum class ReusePenaltyOrigin : uint8_t {
+  Legacy,
+  ExplicitNdStore,
+  OperandRoles,
+  DirectionalWhole,
+  DirectionalWindows,
+  PipelineSplitStore,
+  DynamicStore,
+};
+
+[[nodiscard]] const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin);
+
+/// Optional counts of work performed by one production recognition.
+struct ReuseRecognitionWork {
+  /// Local operand occurrences discovered in calls and opaque submits, before evidence filtering.
+  size_t access_occurrences = 0;
+  /// Actual pair comparisons in initial, terminal and guarded frontier construction/refinement.
+  size_t frontier_dominance_comparisons = 0;
+  /// Deduplicated indexed pairs considered, plus pairs offered by the two supplemental rules.
+  size_t candidate_pairs = 0;
+  /// Endpoint pairs tested by promotion rules and store/next-generation writer checks.
+  size_t endpoint_tests = 0;
+  /// Projections or proofs switched to a conservative path or abandoned at a supported bound.
+  size_t bounded_analysis_fallbacks = 0;
+};
+
 /**
  * @brief A legal but potentially costly physical-overlap relation.
  *
@@ -45,6 +71,7 @@ struct RecognizedReusePenalty {
   uint64_t cost;
   /// Alternatives in first/second interval order. Empty denotes whole roots.
   std::vector<dsa::PairedReuseWindow> windows{};
+  ReusePenaltyOrigin origin = ReusePenaltyOrigin::Legacy;
 };
 
 /**

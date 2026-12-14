@@ -61,13 +61,21 @@ def test_loop_store_reuse_requires_proven_callers_and_dense_successor(
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         program = _program(width, caller, store_cols=store_cols, metadata=metadata)
         fn = program.get_function("kernel")
+        assert fn is not None
         bare = testing.recognize_dsa_reuse_penalties(fn)
         edges = testing.recognize_dsa_reuse_penalties(fn, program=program)
         assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True, program=program)
+        # A placement explanation must use the same caller proof as the production planner.
+        decision = testing.get_dsa_allocation_decision(fn, program=program)
+        assert decision["production_edges"] == edges
+        dynamic = [p for p in decision["placement"]["penalties"] if p["strict_origin"] == "dynamic_store"]
+        assert len(dynamic) == int(expected)
         added = [edge for edge in edges if edge not in bare]
         assert len(added) == int(expected)
         if expected:
             (edge,) = added
+            assert "windows" in edge and dynamic[0]["windows"] == edge["windows"]
+            assert testing.get_dsa_allocation_decision(fn)["production_edges"] == bare
             assert edge["cost"] == 1 and edge["windows"] == [(0, 64, 0, 64)]
             why = testing.explain_dsa_reuse_penalties(
                 fn, edge["first_interval"], edge["second_interval"], program=program

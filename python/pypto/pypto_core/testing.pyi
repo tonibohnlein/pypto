@@ -73,6 +73,97 @@ class DsaAllocationPlan(TypedDict):
 def get_dsa_allocation_plan(function: Function) -> DsaAllocationPlan:
     """Return DSA lifetimes, hard separations, and in-place relations without placement."""
 
+DsaSolveStatus = Literal["feasible", "no_fit", "search_exhausted", "invalid_problem"]
+
+class DsaPlacementAttempt(TypedDict):
+    status: DsaSolveStatus
+    diagnostics: list[str]
+
+class DsaPlacementBuffer(TypedDict):
+    name: str
+    size: int
+    alignment: int
+    pool: str
+    lifetime: tuple[int, int]
+
+class DsaPlacementPool(TypedDict):
+    capacity: int
+    reserved_ranges: list[tuple[int, int]]
+
+class DsaPlacementSeparation(TypedDict):
+    intervals: tuple[int, int]
+    reasons: list[Literal["pipeline_stage", "target_hazard", "semantic_no_alias", "declared_allocation"]]
+    effective: bool
+
+class DsaPipelineRelaxation(TypedDict):
+    intervals: tuple[int, int]
+    weight: int
+    reason: Literal["pipeline_stage", "guarded_scratch_handoff"]
+
+class DsaPlacementPenalty(TypedDict):
+    first_interval: int
+    second_interval: int
+    weight: int
+    windows: list[tuple[int, int, int, int]]
+    strict_weight: int | None
+    strict_origin: (
+        Literal[
+            "legacy",
+            "explicit_nd_store",
+            "operand_roles",
+            "directional_whole",
+            "directional_windows",
+            "pipeline_split_store",
+            "dynamic_store",
+        ]
+        | None
+    )
+    contribution: int | None
+
+class DsaPlacementObjective(TypedDict):
+    reuse_cost: int
+    total_peak: int
+    max_peak: int
+    peak_by_pool: dict[str, int]
+
+class DsaRecognitionWork(TypedDict):
+    access_occurrences: int
+    frontier_dominance_comparisons: int
+    candidate_pairs: int
+    endpoint_tests: int
+    bounded_analysis_fallbacks: int
+
+class DsaPlacementReport(TypedDict):
+    """Production DSA-RP decision, using interval IDs from the pre-allocation function."""
+
+    status: DsaSolveStatus | Literal["skipped", "empty", "capacity_precheck_failed"]
+    skip_reason: Literal["not_incore", "ptoas_delegation", "other_planner"] | None
+    capacity_error: str | None
+    strict_attempt: DsaPlacementAttempt | None
+    relaxed_attempt: DsaPlacementAttempt | None
+    buffers: dict[int, DsaPlacementBuffer]
+    pools: dict[str, DsaPlacementPool]
+    separations: list[DsaPlacementSeparation]
+    same_base_or_disjoint: list[tuple[int, int]]
+    eligible_pipeline_pairs: list[tuple[int, int]]
+    relaxations: list[DsaPipelineRelaxation]
+    active_pipeline_pairs: int | None
+    penalties: list[DsaPlacementPenalty]
+    selected_offsets: dict[int, int] | None
+    objective: DsaPlacementObjective | None
+    recognition_work: DsaRecognitionWork
+
+class DsaAllocationDecision(TypedDict):
+    placement: DsaPlacementReport
+    production_edges: list[DsaReusePenaltyEdge] | None
+
+def get_dsa_allocation_decision(function: Function, program: Program | None = None) -> DsaAllocationDecision:
+    """Observe the active DSA-RP allocator without changing the supplied pre-allocation IR.
+
+    Run in a DSA_RP PassContext. The owning program supplies the same caller evidence as
+    AllocateMemoryAddr. Inspect the placement status for skipped functions or failed solves.
+    """
+
 def raise_value_error(message: str) -> NoReturn:
     """Raise a ValueError from C++ for testing error handling"""
 

@@ -18,7 +18,7 @@
  */
 
 #include <nanobind/nanobind.h>
-#include <nanobind/stl/map.h>  // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/map.h>         // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/optional.h>    // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/pair.h>        // IWYU pragma: keep (nanobind type caster)
 #include <nanobind/stl/shared_ptr.h>  // NOLINT(misc-include-cleaner) -- registers shared_ptr casters
@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "../module.h"
+#include "dsa_testing.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
@@ -250,21 +251,9 @@ nb::list ReusePenaltyEdges(const ir::dsa_adapter::AllocationPlan& plan,
   for (const auto& penalty : penalties) {
     INTERNAL_CHECK(penalty.first_interval < plan.intervals.size());
     INTERNAL_CHECK(penalty.second_interval < plan.intervals.size());
-    nb::dict edge;
-    edge["first_interval"] = penalty.first_interval;
-    edge["second_interval"] = penalty.second_interval;
-    edge["first_name"] = plan.intervals[penalty.first_interval].variable->name_hint_;
-    edge["second_name"] = plan.intervals[penalty.second_interval].variable->name_hint_;
-    edge["cost"] = penalty.cost;
-    if (!penalty.windows.empty()) {
-      nb::list windows;
-      for (const auto& window : penalty.windows) {
-        windows.append(
-            nb::make_tuple(window.first.begin, window.first.end, window.second.begin, window.second.end));
-      }
-      edge["windows"] = std::move(windows);
-    }
-    result.append(std::move(edge));
+    result.append(SerializeDsaReusePenaltyEdge(penalty,
+                                               plan.intervals[penalty.first_interval].variable->name_hint_,
+                                               plan.intervals[penalty.second_interval].variable->name_hint_));
   }
   return result;
 }
@@ -274,11 +263,12 @@ ir::dsa_adapter::ReuseEnumeration ReuseEnumerationForTesting(bool reference) {
                    : ir::dsa_adapter::ReuseEnumeration::IndexedSweep;
 }
 
-nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, bool reference_enumeration, const ir::ProgramPtr& program) {
+nb::list RecognizeDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, bool reference_enumeration,
+                                              const ir::ProgramPtr& program) {
   const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
-  return ReusePenaltyEdges(
-      plan, ir::dsa_adapter::RecognizeReusePenalties(func, plan, *backend::BackendConfig::GetBackend(),
-                                                     ReuseEnumerationForTesting(reference_enumeration), program));
+  return ReusePenaltyEdges(plan, ir::dsa_adapter::RecognizeReusePenalties(
+                                     func, plan, *backend::BackendConfig::GetBackend(),
+                                     ReuseEnumerationForTesting(reference_enumeration), program));
 }
 
 nb::list ReuseWitnesses(const std::vector<ir::dsa_adapter::ReuseHandoffWitness>& witnesses) {
@@ -333,27 +323,6 @@ nb::list ReuseDirections(const std::vector<ir::dsa_adapter::ReuseDirectionExplan
   nb::list records;
   for (const auto& direction : directions) records.append(ReuseDirection(direction));
   return records;
-}
-
-nb::list AllocationSeparationReasons(const std::vector<ir::dsa_adapter::AllocationSeparationReason>& values) {
-  nb::list reasons;
-  for (const auto reason : values) {
-    switch (reason) {
-      case ir::dsa_adapter::AllocationSeparationReason::PipelineStage:
-        reasons.append("pipeline_stage");
-        break;
-      case ir::dsa_adapter::AllocationSeparationReason::TargetHazard:
-        reasons.append("target_hazard");
-        break;
-      case ir::dsa_adapter::AllocationSeparationReason::SemanticNoAlias:
-        reasons.append("semantic_no_alias");
-        break;
-      case ir::dsa_adapter::AllocationSeparationReason::DeclaredAllocation:
-        reasons.append("declared_allocation");
-        break;
-    }
-  }
-  return reasons;
 }
 
 nb::object ReuseByteRowsForTesting(const std::optional<ir::dsa_adapter::ReuseByteRows>& rows) {
@@ -755,6 +724,7 @@ void BindTesting(nb::module_& m) {
 
   testing.def("get_dsa_allocation_plan", &GetDsaAllocationPlanForTesting, nb::arg("function"),
               "Return DSA allocation lifetimes, hard separations, and in-place relations");
+  BindDsaAllocationTesting(testing);
 
   testing.def("try_infer_pipe", &TryInferPipeForTesting, nb::arg("call"),
               "Return the exact backend pipe for a Call, or None");

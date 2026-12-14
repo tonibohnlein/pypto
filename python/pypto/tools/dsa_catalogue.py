@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
-from pypto.pypto_core import ir, testing
+from pypto.pypto_core import ir, passes, testing
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         DsaAllocationInterval,
         DsaOperandAccess,
         DsaPairExplanation,
+        DsaPlacementReport,
         DsaReusePenaltyEdge,
     )
 
@@ -40,7 +41,11 @@ class PairReport(TypedDict):
     enumeration_reason: str
 
 
-class CatalogueReport(TypedDict):
+class _CataloguePlacement(TypedDict, total=False):
+    placement: DsaPlacementReport
+
+
+class CatalogueReport(_CataloguePlacement):
     function: str
     intervals: list[DsaAllocationInterval]
     pairs: list[PairReport]
@@ -159,12 +164,15 @@ def inspect_program(
     pairs: Iterable[tuple[int, int]] = (),
     *,
     offsets: dict[int, int] | None = None,
+    explain_placement: bool = False,
 ) -> CatalogueReport:
     """Explain requested interval pairs and report structural patterns once per function.
 
     The caller selects the backend. IDs come from get_dsa_allocation_plan; both the
     pair coverage and structural evidence refer to this pre-allocation function.
     Production edges use the same caller information as AllocateMemoryAddr.
+    With explain_placement, the report includes the allocator's selected offsets
+    and objective. The supplied offsets only score requested pairs hypothetically.
     Inspecting a program does not mutate it or install a compiler pass.
     """
     from pypto.tools._dsa_catalogue_structure import analyze_structure  # noqa: PLC0415
@@ -183,14 +191,21 @@ def inspect_program(
             raise ValueError(f"Expected two distinct interval IDs in [0, {count}), got {(a, b)}")
         requested.add((min(a, b), max(a, b)))
 
+    decision = None
+    if explain_placement:
+        with passes.PassContext(
+            [],
+            memory_planner=passes.MemoryPlanner.DSA_RP,
+            enable_buffer_ir=bool(function.attrs.get("buffer_ir_selected", False)),
+        ):
+            decision = testing.get_dsa_allocation_decision(function, program)
+    production_edges = decision["production_edges"] if decision is not None else None
+
     results: list[PairReport] = []
     for a, b in sorted(requested):
         explanation = testing.explain_dsa_reuse_penalties(function, a, b, program=program)
-        edges = [
-            edge
-            for edge in explanation["production_edges"]
-            if {edge["first_interval"], edge["second_interval"]} == {a, b}
-        ]
+        recognized = explanation["production_edges"] if production_edges is None else production_edges
+        edges = [edge for edge in recognized if {edge["first_interval"], edge["second_interval"]} == {a, b}]
         results.append(
             {
                 "intervals": [a, b],
@@ -204,13 +219,17 @@ def inspect_program(
                 "enumeration_reason": explanation["enumeration_reason"],
             }
         )
+    if production_edges is None:
+        production_edges = testing.recognize_dsa_reuse_penalties(function, program=program)
     report: CatalogueReport = {
         "function": function_name,
         "intervals": plan["intervals"],
         "pairs": results,
         "structural_patterns": analyze_structure(function, plan),
-        "production_edges": testing.recognize_dsa_reuse_penalties(function, program=program),
+        "production_edges": production_edges,
     }
+    if decision is not None:
+        report["placement"] = decision["placement"]
     return report
 
 
@@ -221,7 +240,17 @@ def main() -> None:
     parser.add_argument("program", type=Path, help="serialized pre-allocation PyPTO program")
     parser.add_argument("function")
     parser.add_argument("--pair", nargs=2, action="append", type=int, default=[], metavar=("OLD", "NEW"))
-    parser.add_argument("--offset", nargs=2, action="append", type=int, metavar=("INTERVAL", "BYTES"))
+    parser.add_argument(
+        "--offset",
+        nargs=2,
+        action="append",
+        type=int,
+        metavar=("INTERVAL", "BYTES"),
+        help="score requested pairs at hypothetical byte offsets",
+    )
+    parser.add_argument(
+        "--explain-placement", action="store_true", help="include the production DSA-RP placement decision"
+    )
     args = parser.parse_args()
     backend.set_backend_type(backend.BackendType.Ascend910)
     program = ir.deserialize(args.program.read_bytes())
@@ -232,6 +261,7 @@ def main() -> None:
         args.function,
         args.pair,
         offsets=dict(args.offset) if args.offset else None,
+        explain_placement=args.explain_placement,
     )
     print(json.dumps(report, indent=2))
 

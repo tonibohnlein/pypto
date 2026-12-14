@@ -18,6 +18,7 @@ from pypto import DataType, codegen, ir, passes, testing
 from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import ir as core_ir
+from pypto.tools.dsa_catalogue import inspect_program
 
 if TYPE_CHECKING:
     from pypto.pypto_core.testing import DsaByteRows, DsaOperandAccess, DsaPairExplanation
@@ -385,7 +386,9 @@ class Case:
 """)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         initialized = passes.init_mem_ref()(program)
-        plan = testing.get_dsa_allocation_plan(initialized.get_function("main"))
+        function = initialized.get_function("main")
+        assert function is not None
+        plan = testing.get_dsa_allocation_plan(function)
         ranges = _tile_ranges(passes.allocate_memory_addr()(initialized))
     reusable = {name for pair in plan["same_base_or_disjoint"] if "result" in pair for name in pair}
     expected = ascend_backend == BackendType.Ascend910 and variant == "dense"
@@ -2917,16 +2920,64 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
     function = core_ir.deserialize(gzip.decompress(fixture.read_bytes()))
     assert isinstance(function, ir.Function)
     program = ir.Program([function], "capture", function.span)
+    before = core_ir.serialize(program)
+    report = inspect_program(program, function.name, explain_placement=True)
+    assert core_ir.serialize(program) == before
+    assert "placement" in report
+    placement = report["placement"]
+    offsets = placement["selected_offsets"]
+    assert offsets is not None and offsets.keys() == placement["buffers"].keys()
+    assert placement["status"] == "feasible"
+    assert placement["objective"] is not None
+    contributions = [edge["contribution"] for edge in placement["penalties"]]
+    assert sum(cost for cost in contributions if cost is not None) == placement["objective"]["reuse_cost"]
+    assert None not in contributions
+
+    removed = {edge["intervals"] for edge in placement["separations"] if not edge["effective"]}
+    assert all(
+        edge["reasons"] == ["pipeline_stage"] for edge in placement["separations"] if not edge["effective"]
+    )
+    relaxations = {edge["intervals"]: edge for edge in placement["relaxations"]}
+    eligible = set(placement["eligible_pipeline_pairs"])
+    assert set(relaxations) == removed <= eligible
+    assert placement["strict_attempt"] is not None
+    if name == "hc_head_rms":
+        assert placement["strict_attempt"]["status"] in ("no_fit", "search_exhausted")
+        assert placement["relaxed_attempt"] is not None
+        assert placement["relaxed_attempt"]["status"] == "feasible"
+        assert len(eligible) == len(relaxations) == 512
+        assert placement["active_pipeline_pairs"] == 20
+        assert placement["objective"]["reuse_cost"] == 20
+    else:
+        assert placement["strict_attempt"]["status"] == "feasible"
+        assert placement["relaxed_attempt"] is None
+        assert len(eligible) == 360 and not removed
+        assert placement["active_pipeline_pairs"] == 0
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         intervals = testing.get_dsa_allocation_plan(function)["intervals"]
         pairs = [(1, 33), (6, 37)] if name == "hc_head_rms" else [(5, 28), (7, 48)]
         roots = {}
         for first, second in pairs:
             why = testing.explain_dsa_reuse_penalties(function, first, second, program=program)
+            assert why["production_edges"] == report["production_edges"]
+            edge = next(
+                edge
+                for edge in placement["penalties"]
+                if (edge["first_interval"], edge["second_interval"]) == (first, second)
+            )
+            assert edge["windows"] == [] and edge["contribution"] == 0
             if name == "hc_head_rms":
                 assert why["separations"] == ["pipeline_stage"]
+                assert relaxations[first, second] == {
+                    "intervals": (first, second),
+                    "weight": 2,
+                    "reason": "guarded_scratch_handoff",
+                }
+                assert edge["weight"] == 2 and edge["strict_origin"] is None and edge["strict_weight"] is None
             else:
                 assert why["edge_origin"] == "pipeline_split_store"
+                assert edge["strict_origin"] == "pipeline_split_store"
+                assert edge["weight"] == edge["strict_weight"] == 1
                 assert any(
                     (e["first_interval"], e["second_interval"], e["cost"]) == (first, second, 1)
                     for e in why["production_edges"]
@@ -2934,7 +2985,9 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
             for interval in (first, second):
                 (roots[interval],) = {a["base"] for a in why["accesses"] if a["interval"] == interval}
         # Unrolled stages reuse SSA name hints. Follow each interval's own allocation root.
+        assert all(intervals[i]["name"] == buffer["name"] for i, buffer in placement["buffers"].items())
         targets = {(intervals[i]["name"], root) for i, root in roots.items()}
         ranges = _tile_ranges(passes.allocate_memory_addr()(program), roots_by_name=targets)
+        assert {i: ranges[root][0] for i, root in roots.items()} == {i: offsets[i] for i in roots}
         for first, second in pairs:
             assert not _overlap(ranges[roots[first]], ranges[roots[second]])

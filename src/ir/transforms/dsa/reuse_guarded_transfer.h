@@ -25,14 +25,16 @@ struct GuardedTransferState {
 // path can retire it, and only a left endpoint covering the right path can
 // suppress its initial access. The supplied order is the frozen historical
 // projection, not an independent proof of asynchronous completion.
-template <typename Endpoint, typename Order, typename Key, typename Ordered, typename Covers>
+template <typename Endpoint, typename Order, typename Key, typename Ordered, typename Covers,
+          typename CountComparison>
 GuardedTransferState ComposeGuarded(GuardedTransferState left, const GuardedTransferState& right,
                                     const std::vector<Endpoint>& accesses, const Order& order, Key key,
-                                    Ordered ordered, Covers covers) {
+                                    Ordered ordered, Covers covers, CountComparison count_comparison) {
   std::vector<size_t> first = left.first;
   for (size_t index : right.first) {
     const auto& next = accesses[index];
     const bool preceded = std::any_of(left.first.begin(), left.first.end(), [&](size_t previous) {
+      count_comparison();
       return ordered(order, accesses[previous], next) && covers(accesses[previous], next);
     });
     if (!preceded) first.push_back(index);
@@ -42,6 +44,7 @@ GuardedTransferState ComposeGuarded(GuardedTransferState left, const GuardedTran
                      [&](size_t previous) {
                        const auto& old = accesses[previous];
                        return std::any_of(right.terminal.begin(), right.terminal.end(), [&](size_t index) {
+                         count_comparison();
                          const auto& next = accesses[index];
                          if (key(old) == key(next) &&
                              order.ChainIndexOf(old.node) <= order.ChainIndexOf(next.node)) {

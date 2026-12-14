@@ -12,9 +12,11 @@ namespace pypto::ir::dsa_adapter {
 using DynamicStoreDecisions = std::map<std::string, size_t>;
 std::vector<RecognizedReusePenalty> RecognizeDynamicStores(
     const FunctionPtr& func, CallerGmDisjointness& caller, const AllocationPlan& plan,
-    const std::vector<RecognizedReusePenalty>& existing, DynamicStoreDecisions* decisions = nullptr);
+    const std::vector<RecognizedReusePenalty>& existing, DynamicStoreDecisions* decisions = nullptr,
+    ReuseRecognitionWork* work = nullptr);
 std::vector<RecognizedReusePenalty> RecognizeWithCaller(const FunctionPtr& func, const AllocationPlan& plan,
                                                         const backend::Backend& backend,
                                                         ReuseEnumeration enumeration,
-                                                        CallerGmDisjointness& caller);
+                                                        CallerGmDisjointness& caller,
+                                                        ReuseRecognitionWork* work = nullptr);
 }  // namespace pypto::ir::dsa_adapter

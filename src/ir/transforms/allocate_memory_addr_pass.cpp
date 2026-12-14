@@ -612,16 +612,22 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   std::vector<dsa_adapter::RecognizedReusePenalty> penalties;
   if (active_backend) {
     penalties = dsa_adapter::RecognizeWithCaller(func, allocation_plan, *active_backend,
-                                                 dsa_adapter::ReuseEnumeration::IndexedSweep, caller);
+                                                 dsa_adapter::ReuseEnumeration::IndexedSweep, caller,
+                                                 decision ? &decision->recognition_work : nullptr);
   }
   const dsa_adapter::PreparedProblem prepared =
       dsa_adapter::BuildProblem(func, allocation_plan, policy, reserve_resolution.reserved_end_by_space,
                                 active_backend, &penalties, decision);
-  if (prepared.strict_problem.buffers.empty()) return {};
   if (decision) {
+    decision->recognized_penalties = std::move(penalties);
+    decision->interval_names.reserve(allocation_plan.intervals.size());
+    for (const auto& interval : allocation_plan.intervals) {
+      decision->interval_names.push_back(interval.variable->name_hint_);
+    }
     decision->strict_problem = prepared.strict_problem;
     decision->eligible_pipeline_pairs = prepared.pipeline_pairs;
   }
+  if (prepared.strict_problem.buffers.empty()) return {};
 
   // Reject capacity failures that are provable without searching before they
   // reach the solver. In particular, a reserve_buffer prefix may itself exceed
@@ -711,14 +717,18 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, dsa_adapter::Ca
   // Only InCore-variant functions use reserve_buffer / tile memory allocation.
   // Spmd, Group, Orchestration, and Opaque functions do not have on-chip tile buffers.
   if (!IsInCoreType(func->func_type_)) {
+    if (decision) decision->skip_reason = dsa_adapter::AllocationDecisionSkipReason::NotInCore;
     return func;
   }
 
   const auto planner = GetFunctionMemoryPlanner(func);
-  if (planner == MemoryPlanner::PtoAS) return func;
-  if (decision) {
-    decision->selected = planner == MemoryPlanner::DsaRP;
-    if (!decision->selected) return func;
+  if (planner == MemoryPlanner::PtoAS || (decision && planner != MemoryPlanner::DsaRP)) {
+    if (decision) {
+      decision->skip_reason = planner == MemoryPlanner::PtoAS
+                                  ? dsa_adapter::AllocationDecisionSkipReason::PtoAsDelegation
+                                  : dsa_adapter::AllocationDecisionSkipReason::OtherPlanner;
+    }
+    return func;
   }
 
   // Obtain the allocation policy from the backend (or fall back to the default).

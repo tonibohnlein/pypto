@@ -409,6 +409,33 @@ For DeepSeek V4.1 `vision_rmsnorm` at 256 × 1024, the caller allocates a fresh 
 
 `python -m pypto.tools.dsa_catalogue` inspects serialized pre-allocation IR for store/vector, vector/input, store/load, rotary staging, dynamic store, reduction scratch, semantic alias and same-root reuse patterns. Its `production_edges` use the same caller information as placement. Pair explanations identify `dynamic_store` edges and report function-wide acceptance and rejection counts on request.
 
+Add `--explain-placement` or call
+`inspect_program(program, function_name, explain_placement=True)` to include a
+`placement` record. Use the same pre-allocation program and backend as the build.
+The catalogue requests DSA-RP for this inspection and respects functions delegated
+to PTOAS. It leaves the input IR unchanged.
+
+- `production_edges` still lists the preferences found before solving. Compare
+  `strict_attempt` with `relaxed_attempt` to see whether the solver retried.
+- Use the interval IDs in `buffers` to join the selected offsets, hard separations
+  and effective penalties. Each penalty records its original weight and origin,
+  effective weight, and contribution at the selected offsets. For a successful
+  solve the contributions sum to `objective.reuse_cost`, subject to saturation.
+- `--offset` only scores the requested pair at hypothetical addresses. It never
+  alters the placement or the objective.
+- `recognition_work` counts work for this function's indexed recognition. It
+  excludes extra pair explanations and solver search. These counts describe
+  compiler work and cannot predict device latency.
+  It counts local operand occurrences before filtering, frontier comparisons,
+  candidate pairs, endpoint tests and bounded-analysis fallbacks. Pair counts
+  include the indexed sweep's unique pairs plus offers from the split-store
+  and dynamic-store rules. A pair proposed by both contributes twice to this
+  work count. Only the effective penalty list determines the objective.
+
+A skipped function, an empty allocation, and a failed capacity precheck have
+no solver attempt. An unsuccessful solve retains its actual status. In each
+case the selected offsets, objective and penalty contributions are unavailable.
+
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas
 > containing the tile-native memory planner and its cross-root local-overlap
@@ -417,8 +444,8 @@ For DeepSeek V4.1 `vision_rmsnorm` at 256 × 1024, the caller allocates a fresh 
 > compatible with DSA-RP placements.
 
 The model, recognizer, solver, validation, and writeback are all in-process.
-`DSA_RP` exposes no problem export, placement replay, reference-placement, or
-profiling interface.
+The diagnostic is read-only. The allocator accepts no external placement or
+replay input.
 
 ### Sequential `PYPTO` policy
 

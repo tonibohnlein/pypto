@@ -24,6 +24,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 
 namespace pypto::ir::dsa_adapter {
 
@@ -44,12 +45,22 @@ struct PipelineRelaxation {
   PipelineRelaxationReason reason;
 };
 
+enum class AllocationDecisionSkipReason : uint8_t {
+  NotInCore,
+  PtoAsDelegation,
+  OtherPlanner,
+};
+
 /// A snapshot of one function's production DSA-RP decision. It owns only diagnostic data.
 struct DsaAllocationDecision {
-  bool selected = false;
+  std::optional<AllocationDecisionSkipReason> skip_reason;
   dsa::DsaProblem strict_problem;
   /// IDs in the graphs and placement refer to these pre-allocation interval IDs.
   std::vector<AllocationBufferOrigin> buffer_origins;
+  /// Raw production recognition, including intervals outside the solver's allocated pools.
+  std::vector<RecognizedReusePenalty> recognized_penalties;
+  std::vector<std::string> interval_names;
+  ReuseRecognitionWork recognition_work;
   /// Indexed in strict_problem.separations order. Ordinary interference uses the buffer lifetimes.
   std::vector<std::vector<AllocationSeparationReason>> strict_separation_reasons;
   std::vector<dsa::Separation> eligible_pipeline_pairs;

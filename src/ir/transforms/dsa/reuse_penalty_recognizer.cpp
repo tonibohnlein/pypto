@@ -47,6 +47,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
@@ -889,12 +890,14 @@ class AccessCollector : public IRVisitor {
  public:
   AccessCollector(const AllocationPlan& plan, std::unordered_map<const Var*, size_t> interval_by_base,
                   TupleResultElements tuple_results, const backend::Backend* backend,
-                  AccessRecorder* recorder, bool buffer_ir_selected, const std::vector<VarPtr>& params)
+                  AccessRecorder* recorder, bool buffer_ir_selected, const std::vector<VarPtr>& params,
+                  ReuseRecognitionWork* work)
       : plan_(plan),
         interval_by_base_(std::move(interval_by_base)),
         tuple_results_(std::move(tuple_results)),
         backend_(backend),
         recorder_(recorder),
+        work_(work),
         track_issue_dependencies_(recorder && recorder->pair &&
                                   plan.intervals[recorder->pair->first].memory_space == MemorySpace::Acc &&
                                   plan.intervals[recorder->pair->second].memory_space == MemorySpace::Acc),
@@ -2671,6 +2674,7 @@ class AccessCollector : public IRVisitor {
         const auto interval = FindInterval(var);
         if (!interval) continue;
         touched.insert(*interval);
+        if (work_) ++work_->access_occurrences;
         if (TracksDirection()) {
           RecordOperand({*interval, var, position, index}, MakeEndpoint(AccessKind::Read, std::nullopt),
                         nullptr, nullptr, submit->span_, submit->op_->name_.c_str(), "opaque_submit",
@@ -2752,6 +2756,7 @@ class AccessCollector : public IRVisitor {
       diagnostic_writes_.emplace_back(node_stack_.back(), kNoAccessRecord);
     }
     if (reads.empty() && writes.empty()) return;
+    if (work_) work_->access_occurrences += reads.size() + writes.size();
 
     const ExecutionMemoryAccessEvidence evidence = ResolveAccessEvidence(call, results);
     if (track_issue_dependencies_ && evidence != ExecutionMemoryAccessEvidence::NoAccess) {
@@ -2816,7 +2821,7 @@ class AccessCollector : public IRVisitor {
           if (proof.proved() && !eligible) proof = {ExplicitStoreStatus::UnsupportedStoreRoute};
           AccessEndpoint endpoint = MakeEndpoint(AccessKind::Read, route);
           store_fact = MakeOccurrence(source, endpoint, call, result, "unclassified_access", pipe, proof);
-          if (store_fact->store.proved()) {
+          if (route && store_fact->store.proved()) {
             endpoint.SetSite(store_fact->site);
             endpoint.memory_space = MemorySpace::Vec;
             endpoint.byte_size = store_fact->store.byte_size;
@@ -2888,6 +2893,7 @@ class AccessCollector : public IRVisitor {
   TupleResultElements tuple_results_;
   const backend::Backend* backend_;
   AccessRecorder* recorder_;
+  ReuseRecognitionWork* work_;
   bool track_issue_dependencies_ = false;
   bool track_index_dependencies_ = false;
   bool buffer_ir_selected_;
@@ -2981,7 +2987,7 @@ auto ProjectedEndpointKey(const AccessEndpoint& access) {
 
 /// Maximal accesses under happens-before: those no other access follows.
 std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoint>& accesses,
-                                                  const OrderIndex& order) {
+                                                  const OrderIndex& order, ReuseRecognitionWork* work) {
   // One representative per (resource, control path, byte range): the latest on
   // its chain dominates the others by chain order.
   using FrontierKey = std::tuple<AccessResource, MemorySpace, std::vector<BranchChoice>, std::vector<size_t>,
@@ -2990,6 +2996,7 @@ std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoi
   for (const AccessEndpoint& access : accesses) {
     const FrontierKey key = ProjectedEndpointKey(access);
     const auto found = representatives.find(key);
+    if (work && found != representatives.end()) ++work->frontier_dominance_comparisons;
     if (found == representatives.end() ||
         order.ChainIndexOf(found->second.node) <= order.ChainIndexOf(access.node)) {
       representatives[key] = access;
@@ -3011,6 +3018,7 @@ std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoi
   for (const AccessEndpoint& candidate : candidates) {
     const bool dominated =
         std::any_of(candidates.begin(), candidates.end(), [&](const AccessEndpoint& other) {
+          if (work) ++work->frontier_dominance_comparisons;
           // A later access in an optional arm cannot discharge a prior
           // access on executions that bypass the arm.
           return CompletionOrdered(order, candidate, other) && CoversControlPath(other, candidate);
@@ -3024,7 +3032,8 @@ std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoi
 /// define the allocation; a minimal read leaves initialization unproven.
 std::vector<AccessEndpoint> BuildInitialWriteFrontier(const std::vector<AccessEndpoint>& accesses,
                                                       const OrderIndex& order, bool* conservative_anchor,
-                                                      bool require_initial_path_coverage) {
+                                                      bool require_initial_path_coverage,
+                                                      ReuseRecognitionWork* work) {
   if (conservative_anchor != nullptr) *conservative_anchor = false;
   if (accesses.empty()) return {};
 
@@ -3034,6 +3043,7 @@ std::vector<AccessEndpoint> BuildInitialWriteFrontier(const std::vector<AccessEn
   for (const AccessEndpoint& access : accesses) {
     const bool has_predecessor =
         std::any_of(accesses.begin(), accesses.end(), [&](const AccessEndpoint& other) {
+          if (work) ++work->frontier_dominance_comparisons;
           return CompletionOrdered(order, other, access) &&
                  (!require_initial_path_coverage || CoversControlPath(other, access));
         });
@@ -3062,17 +3072,21 @@ std::vector<size_t> DistinctResources(const std::vector<AccessEndpoint>& accesse
 // guards. Larger frontiers retain all possible terminals. No IR is revisited.
 constexpr size_t kProjectedSummaryAccessLimit = 32;
 
-void RefineTerminalPaths(AllocationFrontier& frontier, const OrderIndex& order) {
+void RefineTerminalPaths(AllocationFrontier& frontier, const OrderIndex& order, ReuseRecognitionWork* work) {
   auto& terminals = frontier.terminal;
-  if (terminals.size() > kProjectedSummaryAccessLimit ||
-      std::none_of(terminals.begin(), terminals.end(),
-                   [](const AccessEndpoint& access) { return !access.branch_path.empty(); }))
+  if (terminals.size() > kProjectedSummaryAccessLimit) {
+    if (work) ++work->bounded_analysis_fallbacks;
     return;
+  }
+  if (std::none_of(terminals.begin(), terminals.end(),
+                   [](const AccessEndpoint& access) { return !access.branch_path.empty(); })) {
+    return;
+  }
   for (const auto& old : terminals) {
     for (const auto& next : terminals) {
-      if (next.branch_path.empty() || old.loop_stack != next.loop_stack ||
-          !CompletionOrdered(order, old, next))
-        continue;
+      if (next.branch_path.empty() || old.loop_stack != next.loop_stack) continue;
+      if (work) ++work->frontier_dominance_comparisons;
+      if (!CompletionOrdered(order, old, next)) continue;
       frontier.retired_on[old.node].Add(next.branch_path);
     }
   }
@@ -3086,14 +3100,14 @@ void RefineTerminalPaths(AllocationFrontier& frontier, const OrderIndex& order) 
 }
 
 AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const OrderIndex& order,
-                                 bool require_initial_path_coverage = false) {
+                                 bool require_initial_path_coverage, ReuseRecognitionWork* work) {
   AllocationFrontier frontier;
   if (summary.unsupported_accesses != 0 || summary.accesses.empty()) return frontier;
   frontier.complete = true;
-  frontier.terminal = BuildTerminalFrontier(summary.accesses, order);
+  frontier.terminal = BuildTerminalFrontier(summary.accesses, order, work);
   frontier.initial_write = BuildInitialWriteFrontier(
-      summary.accesses, order, &frontier.conservative_initial_anchor, require_initial_path_coverage);
-  RefineTerminalPaths(frontier, order);
+      summary.accesses, order, &frontier.conservative_initial_anchor, require_initial_path_coverage, work);
+  RefineTerminalPaths(frontier, order, work);
   frontier.terminal_resources = DistinctResources(frontier.terminal);
   frontier.initial_resources = DistinctResources(frontier.initial_write);
   return frontier;
@@ -3119,7 +3133,7 @@ const char* ProjectedSummaryFallback(const AllocationAccessSummary& summary) {
 }
 
 AllocationFrontier BuildBoundedGuardedTransfer(const AllocationAccessSummary& summary,
-                                               const OrderIndex& order) {
+                                               const OrderIndex& order, ReuseRecognitionWork* work) {
   AllocationFrontier frontier;
   if (summary.unsupported_accesses || summary.accesses.empty()) return frontier;
   frontier.complete = true;
@@ -3135,7 +3149,9 @@ AllocationFrontier BuildBoundedGuardedTransfer(const AllocationAccessSummary& su
     auto left = self(self, begin, middle);
     auto right = self(self, middle, end);
     return reuse_access::ComposeGuarded(std::move(left), right, summary.accesses, order, ProjectedEndpointKey,
-                                        CompletionOrdered, CoversControlPath);
+                                        CompletionOrdered, CoversControlPath, [&] {
+                                          if (work) ++work->frontier_dominance_comparisons;
+                                        });
   };
   auto state = compose(compose, 0, sequence.size());
   std::sort(state.first.begin(), state.first.end());
@@ -3147,7 +3163,7 @@ AllocationFrontier BuildBoundedGuardedTransfer(const AllocationAccessSummary& su
     frontier.conservative_initial_anchor |= summary.accesses[index].access_kind != AccessKind::Write;
   }
   for (size_t index : state.terminal) frontier.terminal.push_back(summary.accesses[index]);
-  RefineTerminalPaths(frontier, order);
+  RefineTerminalPaths(frontier, order, work);
   frontier.terminal_resources = DistinctResources(frontier.terminal);
   frontier.initial_resources = DistinctResources(frontier.initial_write);
   return frontier;
@@ -3179,7 +3195,8 @@ class ProjectedInput {
 
 AllocationFrontier BuildExtendedFrontier(const AccessCollector& collector, const OrderIndex& order,
                                          const AllocationPlan& plan, size_t interval, bool reference = false,
-                                         std::string* implementation = nullptr) {
+                                         std::string* implementation = nullptr,
+                                         ReuseRecognitionWork* work = nullptr) {
   if (implementation) *implementation = "ineligible_pool";
   if (plan.intervals[interval].memory_space != MemorySpace::Vec) return {};
   const auto& original = collector.Summaries()[interval];
@@ -3193,9 +3210,10 @@ AllocationFrontier BuildExtendedFrontier(const AccessCollector& collector, const
   const auto& summary = input.summary();
   const char* fallback = ProjectedSummaryFallback(summary);
   if (implementation) *implementation = fallback ? fallback : "composed";
-  AllocationFrontier frontier = reference || fallback
-                                    ? BuildFrontier(summary, order, /*require_initial_path_coverage=*/true)
-                                    : BuildBoundedGuardedTransfer(summary, order);
+  if (work && fallback && !summary.accesses.empty()) ++work->bounded_analysis_fallbacks;
+  AllocationFrontier frontier =
+      reference || fallback ? BuildFrontier(summary, order, /*require_initial_path_coverage=*/true, work)
+                            : BuildBoundedGuardedTransfer(summary, order, work);
   for (auto& access : frontier.initial_write) {
     access.proved_whole_load = collector.IsProvedWholeLoad(access, plan.intervals[interval].size);
   }
@@ -3215,7 +3233,8 @@ AllocationFrontier BuildExtendedFrontier(const AccessCollector& collector, const
 }
 
 AllocationFrontier BuildOperandRoleFrontier(const AccessCollector& collector, const OrderIndex& order,
-                                            const AllocationPlan& plan, size_t interval) {
+                                            const AllocationPlan& plan, size_t interval,
+                                            ReuseRecognitionWork* work) {
   if (plan.intervals[interval].memory_space != MemorySpace::Vec) return {};
   const auto& original = collector.Summaries()[interval];
   const auto found = collector.OperandRoleUpdates().find(interval);
@@ -3223,7 +3242,8 @@ AllocationFrontier BuildOperandRoleFrontier(const AccessCollector& collector, co
   const size_t resolved = updated ? found->second.resolved_statements : 0;
   const ProjectedInput input(original, resolved, updated ? &found->second.accesses : nullptr);
   if (!input.valid()) return {};
-  AllocationFrontier frontier = BuildFrontier(input.summary(), order, /*require_initial_path_coverage=*/true);
+  AllocationFrontier frontier =
+      BuildFrontier(input.summary(), order, /*require_initial_path_coverage=*/true, work);
   frontier.used_operand_role_proof = updated;
   // Check endpoint precision after computing the frontiers. A classified
   // access with unproved coverage still constrains which accesses are last
@@ -3284,7 +3304,8 @@ struct FrontierModels {
 
 std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
     const AccessCollector& collector, const FrontierModels::DirectionalRoles& old,
-    const FrontierModels::DirectionalRoles& next, size_t old_interval, uint64_t old_bytes, bool swap_windows);
+    const FrontierModels::DirectionalRoles& next, size_t old_interval, uint64_t old_bytes, bool swap_windows,
+    ReuseRecognitionWork* work);
 
 // ---------------------------------------------------------------------------
 // Pair promotion
@@ -3309,23 +3330,26 @@ const char* HandoffBlocker(const AccessCollector& collector, const AllocationFro
   if (terminal.statement == initial.statement) return "same_statement";
   const auto unreachable = [&](size_t id) { return collector.Loops().at(id).trip_count == 0; };
   if (std::any_of(terminal.loop_stack.begin(), terminal.loop_stack.end(), unreachable) ||
-      std::any_of(initial.loop_stack.begin(), initial.loop_stack.end(), unreachable))
+      std::any_of(initial.loop_stack.begin(), initial.loop_stack.end(), unreachable)) {
     return "zero_trip";
+  }
   const auto retired = prior.retired_on.find(terminal.node);
   auto retired_on_incoming_path = [&](std::optional<size_t> crossed_depth) {
     return retired != prior.retired_on.end() && retired->second.Covers(initial.branch_path, crossed_depth);
   };
   if (!loop_carried) {
     if (terminal.global_order > initial.global_order) return "lexically_reversed";
-    if (!ControlPathsCompatible(terminal.branch_path, initial.branch_path, std::nullopt))
+    if (!ControlPathsCompatible(terminal.branch_path, initial.branch_path, std::nullopt)) {
       return "mutually_exclusive";
+    }
     return retired_on_incoming_path(std::nullopt) ? "superseded_on_path" : nullptr;
   }
   // The reversed handoff can occur only at a loop backedge.
   if (terminal.global_order <= initial.global_order) return "not_a_backedge";
   if (terminal.loop_stack.empty() || initial.loop_stack.empty() ||
-      terminal.loop_stack.front() != initial.loop_stack.front())
+      terminal.loop_stack.front() != initial.loop_stack.front()) {
     return "no_shared_loop";
+  }
   const char* blocker = "mutually_exclusive";
   const size_t limit = std::min(terminal.loop_stack.size(), initial.loop_stack.size());
   for (size_t i = 0; i < limit && terminal.loop_stack[i] == initial.loop_stack[i]; ++i) {
@@ -3348,10 +3372,11 @@ const char* HandoffBlocker(const AccessCollector& collector, const AllocationFro
 }
 
 bool RequiresHandoff(const AccessCollector& collector, const AllocationFrontier& prior,
-                     const AllocationFrontier& next, bool loop_carried) {
+                     const AllocationFrontier& next, bool loop_carried, ReuseRecognitionWork* work) {
   if (FrontierBlocker(prior, next)) return false;
   for (const AccessEndpoint& terminal : prior.terminal) {
     for (const AccessEndpoint& initial : next.initial_write) {
+      if (work) ++work->endpoint_tests;
       if (!HandoffBlocker(collector, prior, terminal, initial, loop_carried)) return true;
     }
   }
@@ -3369,11 +3394,12 @@ const char* ExplicitStoreRuleBlocker(const AccessCollector& collector, const Acc
 }
 
 bool RequiresExplicitStoreHandoff(const AccessCollector& collector, const AllocationFrontier& prior,
-                                  const AllocationFrontier& next) {
+                                  const AllocationFrontier& next, ReuseRecognitionWork* work) {
   if (FrontierBlocker(prior, next)) return false;
   for (const auto& terminal : prior.terminal) {
     if (!terminal.proved_explicit_store) continue;
     for (const auto& initial : next.initial_write) {
+      if (work) ++work->endpoint_tests;
       if (!HandoffBlocker(collector, prior, terminal, initial, false) &&
           !ExplicitStoreRuleBlocker(collector, terminal, initial, false)) {
         return true;
@@ -3401,11 +3427,12 @@ const char* OperandRoleRuleBlocker(const AllocationFrontier& prior, const Alloca
 }
 
 bool RequiresOperandRoleHandoff(const AccessCollector& collector, const AllocationFrontier& prior,
-                                const AllocationFrontier& next) {
+                                const AllocationFrontier& next, ReuseRecognitionWork* work) {
   if (FrontierBlocker(prior, next)) return false;
   return std::any_of(prior.terminal.begin(), prior.terminal.end(), [&](const AccessEndpoint& terminal) {
     return std::any_of(next.initial_write.begin(), next.initial_write.end(),
                        [&](const AccessEndpoint& initial) {
+                         if (work) ++work->endpoint_tests;
                          return !HandoffBlocker(collector, prior, terminal, initial, false) &&
                                 !OperandRoleRuleBlocker(prior, next, terminal, initial);
                        });
@@ -3439,10 +3466,12 @@ PairKey NormalizePair(size_t first, size_t second) {
 }
 
 const char* LifetimePairBlocker(const AllocationPlan& plan, PairKey pair) {
-  if (plan.intervals[pair.first].memory_space != plan.intervals[pair.second].memory_space)
+  if (plan.intervals[pair.first].memory_space != plan.intervals[pair.second].memory_space) {
     return "different_memory_spaces";
-  if (plan.effective_lifetimes[pair.first].Overlaps(plan.effective_lifetimes[pair.second]))
+  }
+  if (plan.effective_lifetimes[pair.first].Overlaps(plan.effective_lifetimes[pair.second])) {
     return "overlapping_lifetimes";
+  }
   return nullptr;
 }
 
@@ -3457,8 +3486,8 @@ PairKey LifetimeOrder(const AllocationPlan& plan, PairKey pair) {
 class PairPromoter {
  public:
   PairPromoter(const AllocationPlan& plan, const FrontierModels& models, const AccessCollector& collector,
-               PairRecorder* recorder)
-      : plan_(plan), models_(models), collector_(collector), recorder_(recorder) {
+               PairRecorder* recorder, ReuseRecognitionWork* work)
+      : plan_(plan), models_(models), collector_(collector), recorder_(recorder), work_(work) {
     // A correctness separation removes the pair from the model entirely, and a
     // pipeline-only separation is performance intent owned by the no-fit
     // relaxation. Neither may also carry a hazard penalty.
@@ -3472,6 +3501,7 @@ class PairPromoter {
     if (first == second) return;
     const PairKey pair = NormalizePair(first, second);
     if (!evaluated_.insert(pair).second) return;
+    if (work_) ++work_->candidate_pairs;
     const bool recording = recorder_ && recorder_->Matches(pair.first, pair.second);
     if (recording) recorder_->explanation.visited_by_enumerator = true;
     if (separated_.count(pair) != 0) return;
@@ -3482,28 +3512,29 @@ class PairPromoter {
     // Each additional proof uses its own augmented order. An inserted
     // resource-chain node cannot remove or reprice an established relation.
     const auto& [legacy, explicit_store, operand_roles, directional] = models_;
-    const char* origin = nullptr;
+    ReusePenaltyOrigin origin;
     std::vector<dsa::PairedReuseWindow> windows;
-    if (RequiresHandoff(collector_, legacy[earlier], legacy[later], false) ||
-        RequiresHandoff(collector_, legacy[later], legacy[earlier], true)) {
-      origin = "legacy";
-    } else if (!explicit_store.empty() &&
-               RequiresExplicitStoreHandoff(collector_, explicit_store[earlier], explicit_store[later])) {
-      origin = "explicit_nd_store";
+    if (RequiresHandoff(collector_, legacy[earlier], legacy[later], false, work_) ||
+        RequiresHandoff(collector_, legacy[later], legacy[earlier], true, work_)) {
+      origin = ReusePenaltyOrigin::Legacy;
+    } else if (!explicit_store.empty() && RequiresExplicitStoreHandoff(collector_, explicit_store[earlier],
+                                                                       explicit_store[later], work_)) {
+      origin = ReusePenaltyOrigin::ExplicitNdStore;
     } else if (!operand_roles.empty() && HasStrictForwardGap(plan_, earlier, later) &&
-               RequiresOperandRoleHandoff(collector_, operand_roles[earlier], operand_roles[later])) {
-      origin = "operand_roles";
+               RequiresOperandRoleHandoff(collector_, operand_roles[earlier], operand_roles[later], work_)) {
+      origin = ReusePenaltyOrigin::OperandRoles;
     } else if (!directional.empty() && HasStrictForwardGap(plan_, earlier, later)) {
       auto bounds = DirectionalPenalty(collector_, directional[earlier], directional[later], earlier,
-                                       plan_.intervals[earlier].size, earlier != pair.first);
+                                       plan_.intervals[earlier].size, earlier != pair.first, work_);
       if (!bounds) return;
       windows = std::move(*bounds);
-      origin = windows.empty() ? "directional_whole" : "directional_windows";
+      origin =
+          windows.empty() ? ReusePenaltyOrigin::DirectionalWhole : ReusePenaltyOrigin::DirectionalWindows;
     } else {
       return;
     }
-    if (recording) recorder_->explanation.edge_origin = origin;
-    penalties->push_back({pair.first, pair.second, 1, std::move(windows)});
+    if (recording) recorder_->explanation.edge_origin = ReusePenaltyOriginName(origin);
+    penalties->push_back({pair.first, pair.second, 1, std::move(windows), origin});
   }
 
  private:
@@ -3511,6 +3542,7 @@ class PairPromoter {
   const FrontierModels& models_;
   const AccessCollector& collector_;
   PairRecorder* recorder_;
+  ReuseRecognitionWork* work_;
   std::unordered_set<PairKey, PairKeyHash> separated_;
   std::unordered_set<PairKey, PairKeyHash> evaluated_;
 };
@@ -3521,7 +3553,7 @@ std::vector<RecognizedReusePenalty> EnumerateAllPairs(const AllocationPlan& plan
                                                       const FrontierModels& models,
                                                       const AccessCollector& collector,
                                                       PairRecorder* recorder) {
-  PairPromoter promoter(plan, models, collector, recorder);
+  PairPromoter promoter(plan, models, collector, recorder, nullptr);
   std::vector<RecognizedReusePenalty> penalties;
   for (size_t first = 0; first < models.legacy.size(); ++first) {
     for (size_t second = first + 1; second < models.legacy.size(); ++second) {
@@ -3558,8 +3590,9 @@ void VisitIndexedResources(const FrontierModels& models, size_t interval, bool t
 std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& plan,
                                                           const FrontierModels& models,
                                                           const AccessCollector& collector,
-                                                          PairRecorder* recorder) {
-  PairPromoter promoter(plan, models, collector, recorder);
+                                                          PairRecorder* recorder,
+                                                          ReuseRecognitionWork* work) {
+  PairPromoter promoter(plan, models, collector, recorder, work);
   std::vector<RecognizedReusePenalty> penalties;
 
   std::map<MemorySpace, std::vector<size_t>> active_by_space;
@@ -3930,8 +3963,9 @@ std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
     if (initial ? other.endpoint.node > anchor.endpoint.node : other.endpoint.node <= anchor.endpoint.node) {
       continue;
     }
-    if (!ControlPathsCompatible(anchor.endpoint.branch_path, other.endpoint.branch_path, std::nullopt))
+    if (!ControlPathsCompatible(anchor.endpoint.branch_path, other.endpoint.branch_path, std::nullopt)) {
       continue;
+    }
     if (other.endpoint.loop_stack != anchor.endpoint.loop_stack) {
       *reason = "unknown_other_iteration_access";
       return {};
@@ -4259,13 +4293,15 @@ bool IsExternalRoot(const AllocationPlan& plan, size_t interval, const AccessCol
 }
 
 FrontierModels::DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interval,
-                                                       const AccessCollector& collector) {
+                                                       const AccessCollector& collector,
+                                                       ReuseRecognitionWork* work) {
   FrontierModels::DirectionalRoles roles;
   const auto& accesses = collector.DirectionalAccesses(interval);
-  if (accesses.empty() || accesses.size() > kDirectionalAccessLimit ||
-      IsExternalRoot(plan, interval, collector)) {
+  if (accesses.size() > kDirectionalAccessLimit) {
+    if (work) ++work->bounded_analysis_fallbacks;
     return roles;
   }
+  if (accesses.empty() || IsExternalRoot(plan, interval, collector)) return roles;
   const ByteSpan whole{0, plan.intervals[interval].size};
   const bool old_is_complete = std::all_of(accesses.begin(), accesses.end(), [](const auto& access) {
     return access.bytes.has_value() && access.pipe.has_value();
@@ -4306,17 +4342,21 @@ bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& n
 
 std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
     const AccessCollector& collector, const FrontierModels::DirectionalRoles& old,
-    const FrontierModels::DirectionalRoles& next, size_t old_interval, uint64_t old_bytes,
-    bool swap_windows) {
+    const FrontierModels::DirectionalRoles& next, size_t old_interval, uint64_t old_bytes, bool swap_windows,
+    ReuseRecognitionWork* work) {
   // A fill has no GM, index or value dependency on the store. A multiply
   // needs both its operands from before the store for the same guarantee.
   constexpr size_t kEndpointPairLimit = 16;
-  if (old.stores.size() * next.initial_writes.size() > kEndpointPairLimit) return std::nullopt;
+  if (old.stores.size() * next.initial_writes.size() > kEndpointPairLimit) {
+    if (work) ++work->bounded_analysis_fallbacks;
+    return std::nullopt;
+  }
   std::set<std::array<uint64_t, 4>> window_keys;
   bool exceeded = false;
   const auto& accesses = collector.DirectionalAccesses(old_interval);
   for (const auto* store : old.stores) {
     for (const auto* write : next.initial_writes) {
+      if (work) ++work->endpoint_tests;
       if (!write->bytes || store->endpoint.node >= write->endpoint.node) continue;
       const ByteSpan new_span = *write->bytes;
       const auto writer = GetStatementCall(write->endpoint.statement).first;
@@ -4347,6 +4387,7 @@ std::optional<std::vector<dsa::PairedReuseWindow>> DirectionalPenalty(
       }
     }
   }
+  if (exceeded && work) ++work->bounded_analysis_fallbacks;
   if (exceeded || window_keys.empty()) return std::nullopt;
   std::vector<dsa::PairedReuseWindow> windows;
   windows.reserve(window_keys.size());
@@ -4406,10 +4447,12 @@ ReadCompletion StoreReadCompletion(const DirectionalAccess& old, const Direction
     return {reason, CompletionState::Complete};
   }
   if (collector.HasUnmodelledSync()) return {"unmodelled_sync", CompletionState::Unknown};
-  if (collector.AllPipeFences().size() > kDirectionalAccessLimit)
+  if (collector.AllPipeFences().size() > kDirectionalAccessLimit) {
     return {"fence_analysis_limit", CompletionState::Unknown};
-  if (HasUnresolvedFence(old, next, scenario, carried, collector))
+  }
+  if (HasUnresolvedFence(old, next, scenario, carried, collector)) {
     return {"unknown_fence_guard", CompletionState::Unknown};
+  }
   return {"potentially_outstanding", CompletionState::PotentiallyOutstanding};
 }
 
@@ -4532,8 +4575,9 @@ std::optional<ByteSpan> ExactContiguousSpan(const std::optional<ReusePhysicalFoo
   const auto& a = *range->must;
   const auto& b = *range->may;
   if (a.rows != 1 || b.rows != 1 || a.offset != b.offset || a.width != b.width || a.width == 0 ||
-      a.width > std::numeric_limits<uint64_t>::max() - a.offset)
+      a.width > std::numeric_limits<uint64_t>::max() - a.offset) {
     return std::nullopt;
+  }
   return ByteSpan{a.offset, a.offset + a.width};
 }
 
@@ -4550,7 +4594,7 @@ struct AccumulatorHandoff {
   ReadCompletion completion;
   MadIssueEvidence issue;
 
-  std::optional<dsa::PairedReuseWindow> Window() const {
+  [[nodiscard]] std::optional<dsa::PairedReuseWindow> Window() const {
     if (first_generation != AccumulatorMode::Initialize ||
         completion.state != CompletionState::PotentiallyOutstanding || issue.blocker ||
         issue.reaches_store_result ||
@@ -4689,8 +4733,9 @@ std::vector<DirectionalAccess> DirectionalAccessesForExplanation(size_t interval
                                                                  const PairRecorder& recorder) {
   auto accesses = collector.DirectionalAccesses(interval);
   for (auto& access : accesses) {
-    if (access.endpoint.record == kNoAccessRecord || access.endpoint.access_kind != AccessKind::Write)
+    if (access.endpoint.record == kNoAccessRecord || access.endpoint.access_kind != AccessKind::Write) {
       continue;
+    }
     const auto& footprint = recorder.explanation.accesses[access.endpoint.record].physical_footprint;
     if (footprint && footprint->reason == "proved_alternating_gather_result") {
       // The proof requires a fresh output distinct from the source allocation.
@@ -5118,7 +5163,8 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
 }
 
 AccessCollector CollectAccesses(const FunctionPtr& func, const AllocationPlan& allocation_plan,
-                                const backend::Backend& backend, AccessRecorder* recorder) {
+                                const backend::Backend& backend, AccessRecorder* recorder,
+                                ReuseRecognitionWork* work = nullptr) {
   std::unordered_map<const Var*, size_t> interval_by_base;
   for (size_t index = 0; index < allocation_plan.intervals.size(); ++index) {
     const auto tile = As<TileType>(allocation_plan.intervals[index].variable->GetType());
@@ -5130,22 +5176,21 @@ AccessCollector CollectAccesses(const FunctionPtr& func, const AllocationPlan& a
   tuple_result_collector.VisitStmt(func->body_);
   AccessCollector collector(allocation_plan, std::move(interval_by_base), tuple_result_collector.Elements(),
                             &backend, recorder, func->GetAttr<bool>(kAttrBufferIrSelected, false),
-                            func->params_);
+                            func->params_, work);
   collector.Collect(func->body_);
   return collector;
 }
 
-std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func,
-                                                       const backend::Backend& backend,
-                                                       const AllocationPlan& allocation_plan,
-                                                       const AccessCollector& collector,
-                                                       ReuseEnumeration enumeration, PairRecorder* recorder,
-                                                       CallerGmDisjointness& caller) {
+std::vector<RecognizedReusePenalty> RecognizeCollected(
+    const FunctionPtr& func, const backend::Backend& backend, const AllocationPlan& allocation_plan,
+    const AccessCollector& collector, ReuseEnumeration enumeration, PairRecorder* recorder,
+    CallerGmDisjointness& caller, ReuseRecognitionWork* work = nullptr) {
   FrontierModels models;
   const auto interval_count = collector.Summaries().size();
   models.legacy.reserve(interval_count);
   for (size_t index = 0; index < collector.Summaries().size(); ++index) {
-    models.legacy.push_back(BuildFrontier(collector.Summaries()[index], collector.Order()));
+    models.legacy.push_back(BuildFrontier(collector.Summaries()[index], collector.Order(),
+                                          /*require_initial_path_coverage=*/false, work));
   }
   std::optional<OrderIndex> extended_order;
   if (!collector.ProvedStores().empty()) {
@@ -5154,7 +5199,7 @@ std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func,
     for (size_t index = 0; index < interval_count; ++index) {
       std::string implementation;
       auto frontier = BuildExtendedFrontier(collector, *extended_order, allocation_plan, index, false,
-                                            recorder ? &implementation : nullptr);
+                                            recorder ? &implementation : nullptr, work);
       // The exhaustive enumeration testing entry point also checks roots that
       // cannot form any pair; ordinary compilation executes one engine only.
       if (enumeration == ReuseEnumeration::ReferenceAllPairs || recorder) {
@@ -5176,47 +5221,53 @@ std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func,
     models.operand_roles.reserve(interval_count);
     for (size_t index = 0; index < interval_count; ++index) {
       models.operand_roles.push_back(
-          BuildOperandRoleFrontier(collector, *operand_role_order, allocation_plan, index));
+          BuildOperandRoleFrontier(collector, *operand_role_order, allocation_plan, index, work));
     }
   }
-  if (!collector.DirectionalPolicyBlocker()) {
+  const char* directional_blocker = collector.DirectionalPolicyBlocker();
+  if (!directional_blocker) {
     models.directional.reserve(interval_count);
     for (size_t index = 0; index < interval_count; ++index) {
-      models.directional.push_back(BuildDirectionalRoles(allocation_plan, index, collector));
+      models.directional.push_back(BuildDirectionalRoles(allocation_plan, index, collector, work));
     }
+  } else if (work && (collector.ExceedsDirectionalControlDepth() ||
+                      std::string_view(directional_blocker) == "fence_analysis_limit")) {
+    ++work->bounded_analysis_fallbacks;
   }
 
   std::vector<RecognizedReusePenalty> penalties =
       enumeration == ReuseEnumeration::ReferenceAllPairs
           ? EnumerateAllPairs(allocation_plan, models, collector, recorder)
-          : EnumerateIndexedSweep(allocation_plan, models, collector, recorder);
+          : EnumerateIndexedSweep(allocation_plan, models, collector, recorder, work);
   if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
       !collector.HasEarlyExit() && !collector.HasUnmodelledSync() && collector.AllPipeFences().empty()) {
     const auto candidates = FindSplitStoreHandoffs(func);
     if (!candidates.empty()) {
       std::unordered_set<PairKey, PairKeyHash> excluded;
       for (const auto& edge : penalties) excluded.insert({edge.first_interval, edge.second_interval});
-      for (const auto& sep : allocation_plan.separations)
+      for (const auto& sep : allocation_plan.separations) {
         excluded.insert(NormalizePair(sep.first, sep.second));
+      }
       const auto& ids = collector.IntervalsByBase();
       for (const auto& [load, store] : candidates) {
         const auto a = ids.find(load), b = ids.find(store);
         if (a == ids.end() || b == ids.end() || a->second == b->second) continue;
         const auto pair = NormalizePair(a->second, b->second);
+        if (work) ++work->candidate_pairs;
         if (LifetimePairBlocker(allocation_plan, pair) || !excluded.insert(pair).second) continue;
-        penalties.push_back({pair.first, pair.second, 1, {}});
+        penalties.push_back({pair.first, pair.second, 1, {}, ReusePenaltyOrigin::PipelineSplitStore});
         if (recorder && recorder->Matches(pair.first, pair.second)) {
           recorder->explanation.visited_by_enumerator = true;
-          recorder->explanation.edge_origin = "pipeline_split_store";
+          recorder->explanation.edge_origin = ReusePenaltyOriginName(ReusePenaltyOrigin::PipelineSplitStore);
         }
       }
     }
     if (collector.HasRepeatingLoop() && !collector.ExceedsDirectionalControlDepth()) {
       auto* decisions = recorder ? &recorder->explanation.dynamic_store_decisions : nullptr;
-      for (auto& edge : RecognizeDynamicStores(func, caller, allocation_plan, penalties, decisions)) {
+      for (auto& edge : RecognizeDynamicStores(func, caller, allocation_plan, penalties, decisions, work)) {
         if (recorder && recorder->Matches(edge.first_interval, edge.second_interval)) {
           recorder->explanation.visited_by_enumerator = true;
-          recorder->explanation.edge_origin = "dynamic_store";
+          recorder->explanation.edge_origin = ReusePenaltyOriginName(edge.origin);
         }
         penalties.push_back(std::move(edge));
       }
@@ -5584,6 +5635,27 @@ bool RecordOverwrites(size_t store, const std::vector<size_t>& writes, const Acc
 
 }  // namespace
 
+const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin) {
+  switch (origin) {
+    case ReusePenaltyOrigin::Legacy:
+      return "legacy";
+    case ReusePenaltyOrigin::ExplicitNdStore:
+      return "explicit_nd_store";
+    case ReusePenaltyOrigin::OperandRoles:
+      return "operand_roles";
+    case ReusePenaltyOrigin::DirectionalWhole:
+      return "directional_whole";
+    case ReusePenaltyOrigin::DirectionalWindows:
+      return "directional_windows";
+    case ReusePenaltyOrigin::PipelineSplitStore:
+      return "pipeline_split_store";
+    case ReusePenaltyOrigin::DynamicStore:
+      return "dynamic_store";
+  }
+  INTERNAL_UNREACHABLE << "Unknown DSA reuse penalty origin";
+  return "";
+}
+
 std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& func,
                                                             const AllocationPlan& allocation_plan,
                                                             const backend::Backend& backend,
@@ -5595,14 +5667,12 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& f
   return RecognizeWithCaller(func, allocation_plan, backend, enumeration, caller);
 }
 
-std::vector<RecognizedReusePenalty> RecognizeWithCaller(const FunctionPtr& func,
-                                                        const AllocationPlan& allocation_plan,
-                                                        const backend::Backend& backend,
-                                                        ReuseEnumeration enumeration,
-                                                        CallerGmDisjointness& caller) {
+std::vector<RecognizedReusePenalty> RecognizeWithCaller(
+    const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
+    ReuseEnumeration enumeration, CallerGmDisjointness& caller, ReuseRecognitionWork* work) {
   if (!func || allocation_plan.intervals.empty()) return {};
-  const auto collector = CollectAccesses(func, allocation_plan, backend, nullptr);
-  return RecognizeCollected(func, backend, allocation_plan, collector, enumeration, nullptr, caller);
+  const auto collector = CollectAccesses(func, allocation_plan, backend, nullptr, work);
+  return RecognizeCollected(func, backend, allocation_plan, collector, enumeration, nullptr, caller, work);
 }
 
 ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const AllocationPlan& allocation_plan,

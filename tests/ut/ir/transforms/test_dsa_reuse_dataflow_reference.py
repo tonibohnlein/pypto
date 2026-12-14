@@ -462,6 +462,12 @@ def main(
     report = testing.explain_dsa_reuse_penalties(lowered, ids["prior"], ids["following"])
     comparison = next(c for c in report["explicit_frontier_comparisons"] if c["interval"] == ids["prior"])
     assert comparison["implementation"] == implementation and comparison["equal"]
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        decision = testing.get_dsa_allocation_decision(lowered, program=initialized)
+    assert decision["production_edges"] == report["production_edges"]
+    work = decision["placement"]["recognition_work"]
+    # Loops and oversized summaries bypass bounded, straight-line composition.
+    assert (work["bounded_analysis_fallbacks"] > 0) == (mode in {"budget", "loop"})
     assert report["production_edges"] == testing.recognize_dsa_reuse_penalties(
         lowered, reference_enumeration=True
     )
