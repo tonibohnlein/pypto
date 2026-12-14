@@ -2987,6 +2987,16 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
         # Unrolled stages reuse SSA name hints. Follow each interval's own allocation root.
         assert all(intervals[i]["name"] == buffer["name"] for i, buffer in placement["buffers"].items())
         targets = {(intervals[i]["name"], root) for i, root in roots.items()}
+        # Pair tracing borrows the finalized frontiers. A subsequent run without
+        # a recorder must see exactly the same edges, work counts and placement.
+        assert (
+            testing.recognize_dsa_reuse_penalties(function, reference_enumeration=True, program=program)
+            == report["production_edges"]
+        )
+        replay = testing.get_dsa_allocation_decision(function, program)
+        assert replay["production_edges"] == report["production_edges"]
+        assert replay["placement"] == placement
+        assert core_ir.serialize(program) == before
         ranges = _tile_ranges(passes.allocate_memory_addr()(program), roots_by_name=targets)
         assert {i: ranges[root][0] for i, root in roots.items()} == {i: offsets[i] for i in roots}
         for first, second in pairs:

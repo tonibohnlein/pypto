@@ -518,6 +518,19 @@ Pass AllocateMemoryAddr();
 - `AllocateMemoryAddresses` assigns sequential aligned addresses per memory space using a `MemoryAllocatorPolicy`
 - `dsa_adapter::BuildDsaAllocationPlan` derives conservative lifetimes and
   mandatory separations in `src/ir/transforms/dsa/allocation_plan.cpp`
+- `reuse_access::AccessAnalysis` collects operand effects, physical byte ranges
+  and control paths for one function. It finalizes the execution order before
+  any rule queries it. Add operation semantics in `reuse_access_contracts.cpp`
+  and view or byte-range proofs in `reuse_footprint.cpp`.
+- `BuildFrontiers` keeps the base order and the explicit-store and operand-role
+  projections separate. Adding an operation to a resource chain can change the
+  order between two other operations. Each explanation uses the same projection
+  as the rule it describes.
+- `EnumerateCandidates` sends both indexed and exhaustive candidates through
+  `FindPairHandoff`. The latter returns the winning rule and paired windows.
+  The search charges one unit per eligible pair. Structural loop rules run
+  separately. Pair and loop diagnostics consume these decisions without
+  promoting any additional edges.
 - `dsa_adapter::BuildProblem` derives the narrow in-memory DSA-RP model
 - `dsa::CanonicalGreedySolver` searches capacity-fitting placements and
   `dsa::ValidateSolution` independently checks the result

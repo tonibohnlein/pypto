@@ -212,6 +212,8 @@ set(PYPTO_SOURCES
     src/ir/transforms/dsa/reuse_frontier.cpp
     src/ir/transforms/dsa/reuse_handoff.cpp
     src/ir/transforms/dsa/reuse_candidates.cpp
+    src/ir/transforms/dsa/reuse_pair_diagnostics.cpp
+    src/ir/transforms/dsa/reuse_loop_diagnostics.cpp
     src/ir/transforms/dsa/reuse_penalty_recognizer.cpp
     src/ir/transforms/allocate_memory_addr_pass.cpp
     src/ir/transforms/block_mx_scale_tensor_views_pass.cpp

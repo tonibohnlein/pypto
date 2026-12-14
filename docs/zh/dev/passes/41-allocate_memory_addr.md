@@ -396,6 +396,14 @@ Pass AllocateMemoryAddr();
 - `AllocateMemoryAddresses` 使用 `MemoryAllocatorPolicy` 在每个内存空间内分配顺序对齐的地址
 - `dsa_adapter::BuildDsaAllocationPlan` 在
   `src/ir/transforms/dsa/allocation_plan.cpp` 中推导保守生命周期和强制 separation
+- `reuse_access::AccessAnalysis` 收集单个函数的操作数读写、物理字节范围和控制路径，
+  在规则查询之前确定执行顺序。新增操作语义时修改 `reuse_access_contracts.cpp`，
+  新增视图或字节范围证明时修改 `reuse_footprint.cpp`。
+- `BuildFrontiers` 分别维护基础顺序、显式存储投影和操作数角色投影。
+  向资源链插入一个操作可能改变另外两个操作之间的顺序。每条规则的诊断解释与该规则使用相同的投影。
+- `EnumerateCandidates` 将索引扫描和穷举得到的候选对都交给 `FindPairHandoff`，
+  由后者返回命中的规则和成对的字节窗口。搜索对每个符合条件的分配对计一个单位的代价。
+  循环结构规则单独运行。分配对和循环诊断读取这些决策，不会添加额外的惩罚边。
 - `dsa_adapter::BuildProblem` 构建精简的进程内 DSA-RP 模型
 - `dsa::CanonicalGreedySolver` 搜索满足容量的放置，
   `dsa::ValidateSolution` 独立验证结果
