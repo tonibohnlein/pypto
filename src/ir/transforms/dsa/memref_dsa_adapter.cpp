@@ -11,9 +11,6 @@
 
 #include "pypto/ir/transforms/dsa/memref_dsa_adapter.h"
 
-#include "pipeline_reuse.h"
-#include "pypto/ir/transforms/utils/buffer_ir_selection.h"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "pipeline_reuse.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
@@ -36,6 +34,7 @@
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -55,19 +54,6 @@ std::pair<dsa::BufferId, dsa::BufferId> CanonicalPair(dsa::BufferId first, dsa::
 uint64_t SaturatingAdd(uint64_t first, uint64_t second) {
   return first > std::numeric_limits<uint64_t>::max() - second ? std::numeric_limits<uint64_t>::max()
                                                                : first + second;
-}
-
-dsa::Interval ConvertLifetime(const LifetimeInterval& lifetime, bool allow_read_before_write_reuse) {
-  INTERNAL_CHECK(lifetime.def_point >= 0 && lifetime.last_use_point >= lifetime.def_point)
-      << "Invalid allocation lifetime [" << lifetime.def_point << ", " << lifetime.last_use_point << "]";
-
-  // Reads happen at 2*p and writes at 2*p+1. Inputs remain live through the
-  // write by default. Only an explicitly supported in-place candidate may end
-  // at the intervening boundary, guarded by a same-base-or-disjoint relation.
-  const int64_t begin = 2 * static_cast<int64_t>(lifetime.def_point) + 1;
-  const int64_t final_read_end =
-      2 * static_cast<int64_t>(lifetime.last_use_point) + (allow_read_before_write_reuse ? 1 : 2);
-  return {begin, std::max(begin + 1, final_read_end)};
 }
 
 }  // namespace
@@ -103,9 +89,8 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
     const uint64_t alignment =
         std::max<uint64_t>(mx_bases.count(memref->base_.get()) ? kMxFp8OperandAlignment : 1,
                            policy.AlignAddress(1, lifetime.memory_space));
-    prepared.strict_problem.buffers.push_back(
-        {id, lifetime.size, alignment, ToPoolId(lifetime.memory_space),
-         ConvertLifetime(lifetime, allocation_plan.read_before_write_inputs.count(index) != 0)});
+    prepared.strict_problem.buffers.push_back({id, lifetime.size, alignment, ToPoolId(lifetime.memory_space),
+                                               allocation_plan.effective_lifetimes[index]});
     buffer_by_interval[index] = id;
 
     const auto inserted = prepared.buffer_id_by_base.emplace(memref->base_.get(), id);
@@ -205,10 +190,9 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
       continue;
     }
     const BufferPair pair = CanonicalPair(*first_buffer, *second_buffer);
-    if (prepared.strict_problem.buffers[pair.first].pool !=
-        prepared.strict_problem.buffers[pair.second].pool) {
-      continue;
-    }
+    const auto& first = prepared.strict_problem.buffers[pair.first];
+    const auto& second = prepared.strict_problem.buffers[pair.second];
+    if (first.pool != second.pool || first.lifetime.Overlaps(second.lifetime)) continue;
     auto windows = penalty.windows;
     if (pair.first != *first_buffer) {
       for (auto& window : windows) std::swap(window.first, window.second);

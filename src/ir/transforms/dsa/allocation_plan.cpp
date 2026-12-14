@@ -26,6 +26,7 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/utils/allocation_constraint_analysis.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -34,6 +35,23 @@
 namespace pypto {
 namespace ir {
 namespace dsa_adapter {
+
+namespace {
+
+dsa::Interval EffectiveLifetime(const LifetimeInterval& lifetime, bool read_before_write) {
+  INTERNAL_CHECK(lifetime.def_point >= 0 && lifetime.last_use_point >= lifetime.def_point)
+      << "Invalid allocation lifetime [" << lifetime.def_point << ", " << lifetime.last_use_point << "]";
+
+  // Reads happen at 2*p and writes at 2*p+1. Inputs remain live through the
+  // write by default. Only an explicitly supported in-place candidate may end
+  // at the intervening boundary, guarded by a same-base-or-disjoint relation.
+  const int64_t begin = 2 * static_cast<int64_t>(lifetime.def_point) + 1;
+  const int64_t final_read_end =
+      2 * static_cast<int64_t>(lifetime.last_use_point) + (read_before_write ? 1 : 2);
+  return {begin, std::max(begin + 1, final_read_end)};
+}
+
+}  // namespace
 
 AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   LifetimeAnalysisResult analysis = AnalyzeAllocationLifetimes(func);
@@ -291,6 +309,11 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   plan.same_base_or_disjoint.reserve(same_base_or_disjoint_pairs.size());
   for (const auto& [first, second] : same_base_or_disjoint_pairs) {
     plan.same_base_or_disjoint.push_back({first, second});
+  }
+  plan.effective_lifetimes.reserve(intervals.size());
+  for (size_t index = 0; index < intervals.size(); ++index) {
+    plan.effective_lifetimes.push_back(
+        EffectiveLifetime(intervals[index], plan.read_before_write_inputs.count(index) != 0));
   }
   return plan;
 }

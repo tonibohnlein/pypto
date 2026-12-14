@@ -339,17 +339,15 @@ the first is ordered before the third as well.
 The explicit pair model is output-sensitive. With `B` reusable buffers in one
 InCore function, a kernel can contain `Theta(B^2)` lifetime conflicts or
 candidate penalty pairs, and no pair enumeration can be cheaper than the pairs
-it must report. Recognition itself is not quadratic in the IR: the ordering
-index costs `O(V + E)` for a fixed resource count, times the control nesting
-depth for the per-region dependency graphs, and pairs are enumerated by a
-lifetime sweep indexed by resource. That sweep examines only pairs that
-already share a memory space, have compatible lifetimes, and offer two
-different resources, so on a kernel with no cross-resource reuse it examines
-almost none where an all-pairs scan would still pay `Theta(B^2)`. The count it
-examines is not the count it reports: an examined pair can still be rejected
-for a separation, a shared operation, or incompatible control paths. The
-per-allocation completion frontiers are pairwise over one entry per
-(resource, control path, byte range). The fixed set of canonical placement orders
+it must report. The ordering index costs `O(V + E)` for a fixed resource count,
+times the control nesting depth for the per-region dependency graphs.
+Within each memory space, the sweep indexes candidates by resource. It admits
+cross-resource pairs when `last_use_point <= def_point`. At equality, promotion
+checks the effective read/write intervals and rejects overlaps. Hard separations,
+shared operations and incompatible paths can also rule out a candidate.
+The initial-write frontier can compare every pair of accesses to an allocation.
+Testing a candidate pair can compare each terminal endpoint with each initial
+endpoint in both directions. The fixed set of canonical placement orders
 takes `O(B^3)` worst-case time and `O(B^2)` space: each buffer can try `O(B)`
 offsets, and the first-fit hard-range or same-base-or-disjoint feasibility
 checks can scan `O(B)` neighbors per offset. The soft-cost boundary sweep
@@ -373,7 +371,9 @@ for each preference. The boundary sweep and the final objective use the same
 half-open intersection rule. For each buffer the solver chooses the candidate
 with the lowest incremental penalty, then the lowest address. It evaluates
 several deterministic orders and retains a feasible penalty-blind first-fit
-placement as an incumbent. Every selected placement is checked by an
+placement as an incumbent. If weighted placement fails, it retries without soft costs using
+both the previous orders and the orders generated from geometry alone. It scores any
+recovered placement with the original penalties. Every selected placement is checked by an
 independent validator before writeback. If no constructive order finds a
 placement, the exact fallback either returns a feasible witness, proves that no
 placement exists, or reports that its fixed search budget was exhausted. Budget

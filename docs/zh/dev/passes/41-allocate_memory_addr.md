@@ -251,13 +251,13 @@ lane，其余 lane 从输入继承。
 
 显式 pair 模型是 output-sensitive 的：对于一个 InCore 函数内的 `B` 个可复用 buffer，
 一个 kernel 最坏可包含 `Theta(B^2)` 个生命周期冲突或候选 penalty pair，任何 pair 枚举
-都不可能比它必须报告的 pair 更省。识别本身对 IR 不是二次的：在 resource 数量固定时，
-顺序索引耗费 `O(V + E)` 乘以控制嵌套深度（用于按区域构造依赖图），pair 由按 resource
-建索引的生命周期 sweep 枚举。该 sweep 只检查那些已经共享 memory space、生命周期兼容且
-提供两个不同 resource 的 pair，因此在没有跨 resource 复用的 kernel 上几乎不检查任何 pair，
-而 all-pairs 扫描仍需付出 `Theta(B^2)`。被检查的数量不等于被报告的数量：一个被检查的 pair
-仍可能因 separation、同一算子或控制路径互斥而被拒绝。每个 allocation 的 completion frontier
-按 (resource, 控制路径, 字节范围) 各取一个代表做两两比较。固定数量的 canonical 放置顺序需要
+都不可能比它必须报告的 pair 更省。在 resource 数量固定时，
+顺序索引耗费 `O(V + E)` 乘以控制嵌套深度（用于按区域构造依赖图）。
+在每个 memory space 内，生命周期扫描按 resource 建立索引，选出满足
+`last_use_point <= def_point` 的跨 resource 候选对。两者相等时，识别器会检查实际读写区间，
+排除区间重叠的候选对。强制分离、同一算子或控制路径互斥也可能排除候选对。
+构建初始写入前沿时，可能需要对同一 allocation 的所有访问做两两比较。
+检查一对候选 allocation 时，两个方向都可能逐一比较终止访问与初始访问。固定数量的 canonical 放置顺序需要
 最坏 `O(B^3)` 时间和 `O(B^2)` 空间：每个 buffer 可尝试 `O(B)` 个偏移，而 first-fit
 硬区间检查或 same-base-or-disjoint 可行性检查在每个偏移上可能扫描 `O(B)` 个邻居。
 软代价的边界 sweep 不会消除这些可行性扫描。一般求解器输入若有 `W` 个配对窗口，
@@ -273,7 +273,8 @@ Canonical greedy 尝试偏移 `0`、预留范围末尾，以及已放置的硬�
 取这些区间的并集，并将对齐后的起点和终点加入候选。边界扫描与最终目标函数采用同一半开
 区间相交规则。
 每个 buffer 先选择增量惩罚最低的候选，再选最低地址。它评估多种确定性顺序，并保留
-一个可行的、惩罚盲的 first-fit 放置作为 incumbent。写回前由独立 validator
+一个可行的、惩罚盲的 first-fit 放置作为 incumbent。若带惩罚的放置失败，求解器会忽略软代价，尝试原有顺序以及
+仅按几何约束生成的顺序，并按原始惩罚计算所得放置的目标值。写回前由独立 validator
 检查最终放置。若没有构造式顺序找到放置，精确 fallback 会返回可行见证、证明不存在放置，
 或报告固定搜索预算已耗尽。预算耗尽会被单独诊断，不会被报告为内存不足。
 

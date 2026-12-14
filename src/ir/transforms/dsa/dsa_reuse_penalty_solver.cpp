@@ -892,7 +892,7 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
     return result;
   }
 
-  const SearchSpace search = BuildSearchSpace(problem);
+  SearchSpace search = BuildSearchSpace(problem);
   const std::optional<DsaSolution> first_fit = FirstFitIncumbent(problem, search);
   if (first_fit) {
     const std::vector<std::string> errors = ValidateSolution(problem, *first_fit);
@@ -909,51 +909,49 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
     result.statistics.selected_first_fit_seed = true;
   }
 
-  // Capacity is hard and a reuse penalty is only a preference, so a penalty
-  // must never be the reason a placement is not found. The constructive search
-  // picks the lowest-penalty offset for each buffer, which can push later
-  // buffers past the pool bound; if every order fails that way, repeat the
-  // same bounded search over a penalty-free copy of the relation graph. The
-  // objective is always evaluated against the original problem, so a placement
-  // found this way still reports the reuse cost it actually pays.
-  SearchSpace geometry_only = search;
-  geometry_only.soft_weights.clear();
-  for (auto& neighbors : geometry_only.soft_neighbors) neighbors.clear();
-
-  const std::vector<std::vector<size_t>> orders = CanonicalOrders(search, options_);
-  const size_t penalty_aware_orders = orders.size();
-  for (size_t order_index = 0; order_index < 2 * penalty_aware_orders; ++order_index) {
-    const bool geometry_pass = order_index >= penalty_aware_orders;
-    // Only fall back to geometry once the penalty-aware orders are exhausted
-    // without a placement.
-    if (geometry_pass && result.solution) break;
-    ++result.statistics.orders_evaluated;
-    const std::optional<DsaSolution> placement = PlaceCanonicalOrder(
-        problem, geometry_pass ? geometry_only : search, orders[order_index % penalty_aware_orders],
-        &result.statistics.candidate_offsets_evaluated);
-    if (!placement) continue;
-
-    const std::vector<std::string> errors = ValidateSolution(problem, *placement);
-    if (!errors.empty()) {
-      result.status = SolveStatus::kInvalidProblem;
-      result.solution.reset();
-      result.diagnostics.emplace_back(
-          "canonical greedy produced a placement that failed independent validation");
-      result.diagnostics.insert(result.diagnostics.end(), errors.begin(), errors.end());
-      return result;
-    }
-    const ObjectiveValue objective = EvaluateObjective(problem, *placement);
-    const bool replace = !result.solution || IsBetterObjective(objective, result.objective);
-    if (replace) {
-      result.status = SolveStatus::kFeasible;
-      result.solution = *placement;
-      result.objective = objective;
-      result.statistics.selected_order = order_index % penalty_aware_orders;
-      result.statistics.selected_first_fit_seed = false;
-      if (geometry_pass) {
-        result.diagnostics.emplace_back(
-            "canonical greedy fell back to a penalty-free order to stay within capacity");
+  auto orders = CanonicalOrders(search, options_);
+  for (bool geometry_pass : {false, true}) {
+    if (geometry_pass) {
+      if (result.solution || search.soft_weights.empty()) break;
+      // Soft weights influence both the chosen offsets and the seeded order
+      // of buffers. Preserve the existing retry orders and also try every
+      // order that a solve without penalties would have used.
+      search.soft_weights.clear();
+      for (auto& neighbors : search.soft_neighbors) neighbors.clear();
+      std::set<std::vector<size_t>> seen(orders.begin(), orders.end());
+      for (auto& order : CanonicalOrders(search, options_)) {
+        if (seen.insert(order).second) orders.push_back(std::move(order));
       }
+    }
+    for (size_t order_index = 0; order_index < orders.size(); ++order_index) {
+      ++result.statistics.orders_evaluated;
+      const std::optional<DsaSolution> placement = PlaceCanonicalOrder(
+          problem, search, orders[order_index], &result.statistics.candidate_offsets_evaluated);
+      if (!placement) continue;
+
+      const std::vector<std::string> errors = ValidateSolution(problem, *placement);
+      if (!errors.empty()) {
+        result.status = SolveStatus::kInvalidProblem;
+        result.solution.reset();
+        result.diagnostics.emplace_back(
+            "canonical greedy produced a placement that failed independent validation");
+        result.diagnostics.insert(result.diagnostics.end(), errors.begin(), errors.end());
+        return result;
+      }
+      const ObjectiveValue objective = EvaluateObjective(problem, *placement);
+      const bool replace = !result.solution || IsBetterObjective(objective, result.objective);
+      if (replace) {
+        result.status = SolveStatus::kFeasible;
+        result.solution = *placement;
+        result.objective = objective;
+        result.statistics.selected_order = order_index;
+        result.statistics.selected_first_fit_seed = false;
+        if (geometry_pass) {
+          result.diagnostics.emplace_back(
+              "canonical greedy fell back to a penalty-free order to stay within capacity");
+        }
+      }
+      if (geometry_pass && result.solution) break;
     }
   }
 

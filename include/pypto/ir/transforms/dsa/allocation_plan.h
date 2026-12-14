@@ -20,6 +20,7 @@
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 
 namespace pypto {
@@ -49,6 +50,9 @@ struct AllocationSameBaseOrDisjoint {
  */
 struct AllocationPlan {
   std::vector<LifetimeInterval> intervals;
+  /// Half-open read/write intervals in the same index order as intervals.
+  /// Computed once after in-place permissions are known.
+  std::vector<dsa::Interval> effective_lifetimes;
   std::vector<AllocationSeparation> separations;
   std::vector<AllocationSameBaseOrDisjoint> same_base_or_disjoint;
   /// Inputs whose final read may share an operation boundary with an

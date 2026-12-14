@@ -2019,13 +2019,14 @@ class Before:
     @pl.function(type=pl.FunctionType.AIV)
     def main(self, inp: pl.Tensor[[8, 8], pl.FP32], values: pl.Tensor[[1, 8], pl.FP32],
              scratch: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
-             out: pl.Out[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
+             out: pl.Out[pl.Tensor[[8, 8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8, 8], pl.FP32], pl.Tensor[[8, 8], pl.FP32]]:
         prior = pl.load(inp, [0, 0], [8, 8], target_memory=pl.Mem.Vec)
-        _stored = pl.store(prior, [0, 0], scratch)
+        stored = pl.store(prior, [0, 0], scratch)
         descriptor = pl.load(inp, [0, 0], [8, 8], valid_shape=[{rows}, {dst_cols}], target_memory=pl.Mem.Vec)
         source = pl.load(values, [0, 0], [1, 8], valid_shape=[1, {src_cols}], target_memory=pl.Mem.Vec)
         expanded = pl.tile.col_expand(descriptor, source)
-        return pl.store(expanded, [0, 0], out)
+        return stored, pl.store(expanded, [0, 0], out)
 """)
     by_shape, _ = _explain_pair(program, "descriptor", "expanded", enable_buffer_ir=enable_buffer_ir)
     by_source, _ = _explain_pair(program, "source", "expanded", enable_buffer_ir=enable_buffer_ir)
@@ -2056,8 +2057,8 @@ class Before:
         # A metadata-only use leaves the storage lifetime established by the
         # allocation plan intact, including the broadcast's write point.
         assert by_shape["edge_origin"] == "none"
-        direction = by_shape["operand_role_direction"]
-        assert direction is not None and direction["reason"] == "same_lifetime_point"
+        assert by_shape["pair_gate"] == "overlapping_lifetimes"
+        assert by_shape["operand_role_direction"] is None
         allocated = _run_default_dsa_rp_to_allocation(
             program, enable_buffer_ir=enable_buffer_ir, allocate=True
         )
@@ -2108,6 +2109,50 @@ def main(first: pl.Out[pl.Tensor[[1, 64], pl.FP32]], second: pl.Out[pl.Tensor[[1
         assert not any(shadows)
 
 
+def test_sliced_gather_explanation_preserves_production_edges(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(
+            self, picked: pl.Out[pl.Tensor[[1, 32], pl.INT32]], out: pl.Out[pl.Tensor[[1, 32], pl.INT32]]
+        ) -> tuple[pl.Tensor[[1, 32], pl.INT32], pl.Tensor[[1, 32], pl.INT32]]:
+            source = pl.tile.full([1, 128], dtype=pl.FP32, value=1.0)
+            sliced = pl.tile.slice(source, [1, 64], [0, 0])
+            gathered = pl.tile.gather_mask(sliced, pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+            stored = pl.store(gathered, [0, 0], picked)
+            flags = pl.tile.full([1, 32], dtype=pl.INT32, value=1)
+            return stored, pl.store(flags, [0, 0], out)
+
+    # _explain_pair checks both enumerators against ordinary recognition.
+    proof, (gathered, _) = _explain_pair(Before, "gathered", "flags")
+    assert any(
+        access["interval"] == gathered
+        and access["physical_footprint"]
+        and access["physical_footprint"]["reason"] == "proved_alternating_gather_result"
+        for access in proof["accesses"]
+    )
+
+
+def test_loop_extended_lifetime_blocks_equal_point_reuse(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, dst: pl.Out[pl.Tensor[[8, 32], pl.FP32]]):
+            source = pl.tile.full([8, 32], dtype=pl.FP32, value=1.0)
+            for _i in pl.range(3):
+                _stored = pl.store(source, [0, 0], dst)
+                _following = pl.tile.full([8, 32], dtype=pl.FP32, value=2.0)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+        function = next(iter(passes.init_mem_ref()(Before).functions.values()))
+    proof, (old, new) = _explain_function_pair(function, "source", "_following")
+    intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+    assert intervals[old]["last_use_point"] == intervals[new]["def_point"]
+    assert not intervals[old]["read_before_write_input"]
+    assert proof["pair_gate"] == "overlapping_lifetimes"
+    assert not proof["production_edges"]
+
+
 @pytest.mark.parametrize("columns", [32, 64])
 @pytest.mark.parametrize("narrow", [False, True])
 def test_dsa_rp_gather_result_slice_footprint(ascend_backend, columns, narrow):
@@ -2146,12 +2191,13 @@ def test_dsa_rp_explains_fixed_mask_gather_operands(
 class Before:
     @pl.function(type=pl.FunctionType.AIV)
     def main(self, inp: pl.Tensor[[1, 64], pl.FP32], picked: pl.Out[pl.Tensor[[1, {width}], pl.INT32]],
-             out: pl.Out[pl.Tensor[[1, {width}], pl.INT32]]) -> pl.Tensor[[1, {width}], pl.INT32]:
+             out: pl.Out[pl.Tensor[[1, {width}], pl.INT32]]
+    ) -> tuple[pl.Tensor[[1, {width}], pl.INT32], pl.Tensor[[1, {width}], pl.INT32]]:
         source = pl.load(inp, [0, 0], [1, 64], valid_shape=[1, {columns}], target_memory=pl.Mem.Vec)
         gathered = pl.tile.gather_mask(source, pl.tile.MaskPattern.{pattern}, output_dtype=pl.INT32)
-        _stored = pl.store(gathered, [0, 0], picked)
+        stored = pl.store(gathered, [0, 0], picked)
         flags = pl.tile.full([1, {width}], pl.INT32, 1)
-        return pl.store(flags, [0, 0], out)
+        return stored, pl.store(flags, [0, 0], out)
 """)
     explanation, _ = _explain_pair(program, "source", "gathered", enable_buffer_ir=enable_buffer_ir)
     handoff, ids = _explain_pair(program, "gathered", "flags", enable_buffer_ir=enable_buffer_ir)

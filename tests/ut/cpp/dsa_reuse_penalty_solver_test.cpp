@@ -164,6 +164,37 @@ void TestWeightedPenaltyAvoidance() {
           "independent objective evaluation must match the solver result");
 }
 
+void TestPenaltyFreeRetryPreservesGeometryOrders() {
+  // The penalty changes the seed order for shuffled restarts. Only a
+  // geometry-derived order fits this chain without exact search.
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 196608, {}}};
+  problem.buffers = {{0, 90112, 32, 0, {5, 8}},
+                     {1, 73728, 32, 0, {7, 14}},
+                     {2, 65536, 32, 0, {13, 18}},
+                     {3, 81920, 32, 0, {15, 24}},
+                     {4, 73728, 32, 0, {21, 24}}};
+  dsa::CanonicalGreedyOptions options;
+  options.exact_search_candidate_budget = 0;
+  const dsa::CanonicalGreedySolver solver(options);
+  const auto baseline = solver.Solve(problem);
+  // Full-span windows use a different soft-neighbor representation.
+  const dsa::ReusePenalty whole{0, 2, 1};
+  const dsa::ReusePenalty windowed{0, 2, 7, {{{0, 90112}, {0, 65536}}}};
+  for (const auto& penalty : {whole, windowed}) {
+    problem.reuse_penalties = {penalty};
+    Require(dsa::ValidateSolution(problem, RequireSolution(baseline, "geometry alone must fit")).empty(),
+            "the new preference must leave the baseline placement feasible");
+    const auto priced = solver.Solve(problem);
+    const auto& solution = RequireSolution(priced, "geometry-only orders must recover feasible placement");
+    Require(!priced.statistics.exact_fallback_used && dsa::ValidateSolution(problem, solution).empty(),
+            "constructive retry must succeed with a valid placement");
+    Require(priced.objective.reuse_cost == dsa::EvaluateObjective(problem, solution).reuse_cost &&
+                priced.objective.reuse_cost == penalty.weight,
+            "retry must still charge the original penalty");
+  }
+}
+
 void TestCapacityNoFit() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 128, {}}};
@@ -473,6 +504,7 @@ int main() {
     TestSameBaseOrDisjointPlacement();
     TestWeightedPenaltyAvoidance();
     TestCapacityNoFit();
+    TestPenaltyFreeRetryPreservesGeometryOrders();
     TestAlignmentAndReservedRanges();
     TestDeterministicResult();
     TestSecondaryPeakObjective();

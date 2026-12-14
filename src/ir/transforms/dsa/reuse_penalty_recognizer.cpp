@@ -69,6 +69,7 @@
 #include "pypto/ir/type_inference.h"
 #include "reuse_access_facts.h"
 #include "reuse_control_flow.h"
+#include "reuse_execution_order.h"
 #include "reuse_guarded_transfer.h"
 #include "reuse_index_dependency.h"
 #include "reuse_issue_dependency.h"
@@ -79,14 +80,18 @@ namespace dsa_adapter {
 namespace {
 
 using reuse_access::AccessKind;
+using reuse_access::AccessResource;
 using reuse_access::BranchChoice;
 using reuse_access::ByteSpan;
 using reuse_access::CoveredBranchPaths;
 using reuse_access::ExplicitStoreAccess;
 using reuse_access::ExplicitStoreStatus;
+using reuse_access::kResourceCount;
 using reuse_access::Occurrence;
 using reuse_access::OperandPosition;
+using reuse_access::OrderIndex;
 using reuse_access::PayloadCoverage;
+using reuse_access::ResourceIndex;
 using reuse_access::Site;
 using reuse_access::VectorOperandFact;
 using reuse_access::VectorOperandRole;
@@ -110,18 +115,18 @@ using reuse_access::VectorOperandRole;
 // by per-statement transitive predecessor sets. The frontier scans are
 // pairwise because a chain runs through both arms of a branch: reachability
 // alone would order two accesses that never execute together, so each pair
-// also needs its control paths compared. They run over one entry per
-// (resource, control path, byte range), not over every access.
+// also needs its control paths compared. The initial frontier scans all
+// accesses of its allocation. Promotion can examine |terminal(u)| * |initial(v)|
+// endpoint pairs in each direction for each enumerated allocation pair.
 //
-// C counts the pairs the sweep *examines*, which is not the number of
-// relations it reports: a pair is examined once it shares a memory space, has
-// compatible lifetimes, and offers two different resources, and it can still
-// be rejected for a separation, a shared statement, or incompatible control
-// paths. C is Theta(B^2) in the worst case for B reusable buffers, and so is
+// C counts candidate pairs, including those whose last use and definition
+// coincide. Promotion can reject a candidate for overlapping effective
+// lifetimes, a hard separation, a shared statement or incompatible paths.
+// C is Theta(B^2) in the worst case for B reusable buffers, and so is
 // the reported set, which no pair enumeration can beat. The sweep's value is
 // that C collapses to near zero when the kernel has no cross-resource reuse,
 // where an all-pairs scan would still pay Theta(B^2). Nothing here performs a
-// nested scan over IR nodes.
+// nested traversal of the full IR for each candidate pair.
 
 /// Portable memory classes used to identify an access route. L0A/L0B/L0C stay
 /// separate physical arenas; they are merged only in this taxonomy.
@@ -133,31 +138,10 @@ enum class MemoryClass : uint8_t {
   Scalar,
 };
 
-/// Abstract execution resource of one access. Two accesses on distinct
-/// resources may execute asynchronously, so physical reuse across them needs a
-/// completion handoff.
-enum class AccessResource : uint8_t {
-  InboundDma,
-  OutboundDma,
-  L0ToExternal,
-  L1ToL0,
-  L0ToL1,
-  UbToL1,
-  L1ToUb,
-  UbToL0,
-  L0ToUb,
-  VectorCompute,
-  MatrixCompute,
-  ScalarAccess,
-};
-
-constexpr size_t kResourceCount = static_cast<size_t>(AccessResource::ScalarAccess) + 1;
 constexpr size_t kNoAccessRecord = std::numeric_limits<size_t>::max();
 constexpr int64_t kVecBlockBytes = 32;
 constexpr size_t kDirectionalAccessLimit = 32;
 constexpr size_t kDirectionalControlDepthLimit = 16;
-
-size_t ResourceIndex(AccessResource resource) { return static_cast<size_t>(resource); }
 
 const char* ResourceName(AccessResource resource) {
   constexpr std::array<const char*, kResourceCount> names = {
@@ -272,107 +256,6 @@ struct OperandRoleUpdate {
   // Replace it only if every role of the interval in that statement is proved.
   size_t resolved_statements = 0;
   std::vector<AccessEndpoint> accesses;
-};
-
-// ---------------------------------------------------------------------------
-// Chain-cover reachability
-// ---------------------------------------------------------------------------
-
-/**
- * @brief O(1) happens-before queries over the statement dependency DAG.
- *
- * Every access-bearing statement carries exactly one abstract resource, and a
- * resource is modelled as one completion-ordered issue chain. Adding that
- * chain order to the dependency edges makes the resources a chain cover of the
- * happens-before order, so one vector clock per node decides an ordering query
- * by reading a single component. Building the index costs O(k * (V + E)).
- *
- * Nodes are created in traversal order and every edge runs from a lower node
- * id to a higher one, so node id order is a linear extension and one forward
- * relaxation pass suffices.
- */
-class OrderIndex {
- public:
-  static constexpr size_t kNoChain = std::numeric_limits<size_t>::max();
-
-  size_t AddNode() {
-    clocks_.emplace_back();
-    clocks_.back().fill(0);
-    successors_.emplace_back();
-    chain_.push_back(kNoChain);
-    chain_index_.push_back(0);
-    return clocks_.size() - 1;
-  }
-
-  void AddEdge(size_t from, size_t to) {
-    INTERNAL_CHECK(from < to && to < clocks_.size())
-        << "Internal error: DSA ordering edge " << from << " -> " << to << " is not forward";
-    successors_[from].push_back(to);
-  }
-
-  /// Place a statement on its resource chain. Returns false when the node is
-  /// already on a different chain, which the caller must treat as unsupported.
-  bool PlaceOnChain(size_t node, size_t chain, size_t index) {
-    INTERNAL_CHECK(node < clocks_.size() && chain < kResourceCount)
-        << "Internal error: invalid DSA chain placement";
-    if (chain_[node] != kNoChain) return chain_[node] == chain;
-    chain_[node] = chain;
-    chain_index_[node] = index;
-    return true;
-  }
-
-  void Finalize() {
-    for (size_t node = 0; node < clocks_.size(); ++node) {
-      if (chain_[node] != kNoChain) {
-        auto& own = clocks_[node][chain_[node]];
-        own = std::max<uint64_t>(own, chain_index_[node] + 1);
-      }
-      for (size_t successor : successors_[node]) {
-        for (size_t component = 0; component < kResourceCount; ++component) {
-          clocks_[successor][component] = std::max(clocks_[successor][component], clocks_[node][component]);
-        }
-      }
-    }
-  }
-
-  /// True when the access at `earlier` is guaranteed to finish before the
-  /// access at `later` begins. Accesses of one statement are never ordered.
-  [[nodiscard]] bool HappensBefore(size_t earlier, size_t later) const {
-    if (earlier == later) return false;
-    const size_t chain = chain_[earlier];
-    if (chain == kNoChain) return false;
-    return clocks_[later][chain] > chain_index_[earlier];
-  }
-
-  [[nodiscard]] uint64_t ChainIndexOf(size_t node) const { return chain_index_[node]; }
-
-  /// Insert newly proved nodes into the same abstract resource chains.
-  /// Existing edges are retained and become redundant where a node is inserted.
-  [[nodiscard]] OrderIndex WithAdditionalAccesses(const std::map<size_t, AccessResource>& additions) const {
-    OrderIndex augmented = *this;
-    std::array<std::optional<size_t>, kResourceCount> last{};
-    std::array<uint64_t, kResourceCount> next{};
-    for (size_t node = 0; node < chain_.size(); ++node) {
-      augmented.clocks_[node].fill(0);
-      if (const auto found = additions.find(node); found != additions.end()) {
-        INTERNAL_CHECK(chain_[node] == kNoChain || chain_[node] == ResourceIndex(found->second));
-        augmented.chain_[node] = ResourceIndex(found->second);
-      }
-      const size_t resource = augmented.chain_[node];
-      if (resource == kNoChain) continue;
-      augmented.chain_index_[node] = next[resource]++;
-      if (const auto prior = last[resource]) augmented.AddEdge(*prior, node);
-      last[resource] = node;
-    }
-    augmented.Finalize();
-    return augmented;
-  }
-
- private:
-  std::vector<std::array<uint64_t, kResourceCount>> clocks_;
-  std::vector<std::vector<size_t>> successors_;
-  std::vector<size_t> chain_;
-  std::vector<uint64_t> chain_index_;
 };
 
 // ---------------------------------------------------------------------------
@@ -2748,14 +2631,7 @@ class AccessCollector : public IRVisitor {
       record.branches.emplace_back(branch.id, branch.alternative);
     }
     record.loops = endpoint.loop_stack;
-    auto directional_fact = fact;
-    // Pair explanations may use the compact-gather footprint in the existing
-    // first/terminal query. Production recognition retains its frozen facts.
-    if (recorder_->pair && write && record.physical_footprint &&
-        record.physical_footprint->reason == "proved_alternating_gather_result") {
-      directional_fact.whole_bytes = ByteSpan{0, allocation_bytes};
-    }
-    RecordDirectional(operand, endpoint, call, pipe, directional_fact, metadata || descriptor);
+    RecordDirectional(operand, endpoint, call, pipe, fact, metadata || descriptor);
     recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode,
                                      accumulator_mode.value_or(AccumulatorMode::Unknown), metadata,
                                      supported});
@@ -3536,15 +3412,11 @@ bool RequiresOperandRoleHandoff(const AccessCollector& collector, const Allocati
   });
 }
 
-bool OperandRoleLifetimesPermitReuse(const AllocationPlan& plan, size_t earlier, size_t later) {
+bool HasStrictForwardGap(const AllocationPlan& plan, size_t earlier, size_t later) {
   // Equality admits a same-point read/write boundary in the coarse lifetime
   // test. The allocator may keep the old root live through that write.
   // Keep this forward rule off that boundary, including descriptor-only uses.
   return plan.intervals[earlier].last_use_point < plan.intervals[later].def_point;
-}
-
-bool LifetimesPermitReuse(const LifetimeInterval& first, const LifetimeInterval& second) {
-  return first.last_use_point <= second.def_point || second.last_use_point <= first.def_point;
 }
 
 struct PairKey {
@@ -3566,9 +3438,11 @@ PairKey NormalizePair(size_t first, size_t second) {
   return first < second ? PairKey{first, second} : PairKey{second, first};
 }
 
-const char* LifetimePairBlocker(const LifetimeInterval& first, const LifetimeInterval& second) {
-  if (first.memory_space != second.memory_space) return "different_memory_spaces";
-  if (!LifetimesPermitReuse(first, second)) return "overlapping_lifetimes";
+const char* LifetimePairBlocker(const AllocationPlan& plan, PairKey pair) {
+  if (plan.intervals[pair.first].memory_space != plan.intervals[pair.second].memory_space)
+    return "different_memory_spaces";
+  if (plan.effective_lifetimes[pair.first].Overlaps(plan.effective_lifetimes[pair.second]))
+    return "overlapping_lifetimes";
   return nullptr;
 }
 
@@ -3602,9 +3476,7 @@ class PairPromoter {
     if (recording) recorder_->explanation.visited_by_enumerator = true;
     if (separated_.count(pair) != 0) return;
 
-    const LifetimeInterval& first_lifetime = plan_.intervals[pair.first];
-    const LifetimeInterval& second_lifetime = plan_.intervals[pair.second];
-    if (LifetimePairBlocker(first_lifetime, second_lifetime)) return;
+    if (LifetimePairBlocker(plan_, pair)) return;
     const auto [earlier, later] = LifetimeOrder(plan_, pair);
 
     // Each additional proof uses its own augmented order. An inserted
@@ -3618,10 +3490,10 @@ class PairPromoter {
     } else if (!explicit_store.empty() &&
                RequiresExplicitStoreHandoff(collector_, explicit_store[earlier], explicit_store[later])) {
       origin = "explicit_nd_store";
-    } else if (!operand_roles.empty() && OperandRoleLifetimesPermitReuse(plan_, earlier, later) &&
+    } else if (!operand_roles.empty() && HasStrictForwardGap(plan_, earlier, later) &&
                RequiresOperandRoleHandoff(collector_, operand_roles[earlier], operand_roles[later])) {
       origin = "operand_roles";
-    } else if (!directional.empty() && OperandRoleLifetimesPermitReuse(plan_, earlier, later)) {
+    } else if (!directional.empty() && HasStrictForwardGap(plan_, earlier, later)) {
       auto bounds = DirectionalPenalty(collector_, directional[earlier], directional[later], earlier,
                                        plan_.intervals[earlier].size, earlier != pair.first);
       if (!bounds) return;
@@ -3680,10 +3552,9 @@ void VisitIndexedResources(const FrontierModels& models, size_t interval, bool t
   }
 }
 
-/// Output-sensitive enumeration. Allocations are swept in lifetime order and
-/// indexed by the resources on their frontiers, so a pair is examined only
-/// when it already shares a memory space, has compatible lifetimes, and offers
-/// two different resources.
+/// Sweep each memory space for cross-resource candidates. The coarse test
+/// last_use_point <= def_point includes touching lifetimes. PairPromoter
+/// checks the effective read/write intervals before admitting a penalty.
 std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& plan,
                                                           const FrontierModels& models,
                                                           const AccessCollector& collector,
@@ -4811,6 +4682,25 @@ ReuseHandoffWitness DescribeAccumulatorHandoff(const AccumulatorHandoff& handoff
   return witness;
 }
 
+// Enrich a bounded copy for the requested pair only. A diagnostic proof about
+// a sliced gather must never alter the frontiers used to price allocation.
+std::vector<DirectionalAccess> DirectionalAccessesForExplanation(size_t interval, const AllocationPlan& plan,
+                                                                 const AccessCollector& collector,
+                                                                 const PairRecorder& recorder) {
+  auto accesses = collector.DirectionalAccesses(interval);
+  for (auto& access : accesses) {
+    if (access.endpoint.record == kNoAccessRecord || access.endpoint.access_kind != AccessKind::Write)
+      continue;
+    const auto& footprint = recorder.explanation.accesses[access.endpoint.record].physical_footprint;
+    if (footprint && footprint->reason == "proved_alternating_gather_result") {
+      // The proof requires a fresh output distinct from the source allocation.
+      access.bytes = ByteSpan{0, plan.intervals[interval].size};
+      access.pure_write = true;
+    }
+  }
+  return accesses;
+}
+
 ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t new_interval, bool carried,
                                                   const AllocationPlan& plan,
                                                   const AccessCollector& collector,
@@ -4820,8 +4710,8 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
     result.reason = "control_depth_limit";
     return result;
   }
-  const auto& old_accesses = collector.DirectionalAccesses(old_interval);
-  const auto& new_accesses = collector.DirectionalAccesses(new_interval);
+  const auto old_accesses = DirectionalAccessesForExplanation(old_interval, plan, collector, recorder);
+  const auto new_accesses = DirectionalAccessesForExplanation(new_interval, plan, collector, recorder);
   if (old_accesses.size() > kDirectionalAccessLimit || new_accesses.size() > kDirectionalAccessLimit) {
     result.reason = "access_analysis_limit";
     return result;
@@ -5175,8 +5065,7 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
   explanation.pair_gate = "eligible";
   if (!explanation.separations.empty()) {
     explanation.pair_gate = "hard_separation";
-  } else if (const char* blocker =
-                 LifetimePairBlocker(plan.intervals[requested.first], plan.intervals[requested.second])) {
+  } else if (const char* blocker = LifetimePairBlocker(plan, requested)) {
     explanation.pair_gate = blocker;
   }
   if (explanation.visited_by_enumerator) {
@@ -5217,7 +5106,7 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessCollector& col
                      : describe(models.legacy, collector.Order(), HandoffRule::ExplicitStore);
   if (operand_role_order) {
     const auto& views = models.operand_roles;
-    if (OperandRoleLifetimesPermitReuse(plan, ordered.first, ordered.second)) {
+    if (HasStrictForwardGap(plan, ordered.first, ordered.second)) {
       explanation.operand_role_direction =
           ExplainDirection(ordered.first, ordered.second, false, views[ordered.first], views[ordered.second],
                            recorder, *operand_role_order, collector, HandoffRule::OperandRoles);
@@ -5246,7 +5135,8 @@ AccessCollector CollectAccesses(const FunctionPtr& func, const AllocationPlan& a
   return collector;
 }
 
-std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func, const backend::Backend& backend,
+std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func,
+                                                       const backend::Backend& backend,
                                                        const AllocationPlan& allocation_plan,
                                                        const AccessCollector& collector,
                                                        ReuseEnumeration enumeration, PairRecorder* recorder,
@@ -5306,14 +5196,14 @@ std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func, 
     if (!candidates.empty()) {
       std::unordered_set<PairKey, PairKeyHash> excluded;
       for (const auto& edge : penalties) excluded.insert({edge.first_interval, edge.second_interval});
-      for (const auto& sep : allocation_plan.separations) excluded.insert(NormalizePair(sep.first, sep.second));
+      for (const auto& sep : allocation_plan.separations)
+        excluded.insert(NormalizePair(sep.first, sep.second));
       const auto& ids = collector.IntervalsByBase();
       for (const auto& [load, store] : candidates) {
         const auto a = ids.find(load), b = ids.find(store);
         if (a == ids.end() || b == ids.end() || a->second == b->second) continue;
         const auto pair = NormalizePair(a->second, b->second);
-        if (LifetimePairBlocker(allocation_plan.intervals[pair.first], allocation_plan.intervals[pair.second]) ||
-            !excluded.insert(pair).second) continue;
+        if (LifetimePairBlocker(allocation_plan, pair) || !excluded.insert(pair).second) continue;
         penalties.push_back({pair.first, pair.second, 1, {}});
         if (recorder && recorder->Matches(pair.first, pair.second)) {
           recorder->explanation.visited_by_enumerator = true;
@@ -5705,8 +5595,11 @@ std::vector<RecognizedReusePenalty> RecognizeReusePenalties(const FunctionPtr& f
   return RecognizeWithCaller(func, allocation_plan, backend, enumeration, caller);
 }
 
-std::vector<RecognizedReusePenalty> RecognizeWithCaller(const FunctionPtr& func, const AllocationPlan& allocation_plan,
-    const backend::Backend& backend, ReuseEnumeration enumeration, CallerGmDisjointness& caller) {
+std::vector<RecognizedReusePenalty> RecognizeWithCaller(const FunctionPtr& func,
+                                                        const AllocationPlan& allocation_plan,
+                                                        const backend::Backend& backend,
+                                                        ReuseEnumeration enumeration,
+                                                        CallerGmDisjointness& caller) {
   if (!func || allocation_plan.intervals.empty()) return {};
   const auto collector = CollectAccesses(func, allocation_plan, backend, nullptr);
   return RecognizeCollected(func, backend, allocation_plan, collector, enumeration, nullptr, caller);
@@ -5727,7 +5620,8 @@ ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const Alloca
   const auto pair = NormalizePair(first_interval, second_interval);
   PairRecorder recorder{pair.first, pair.second, result, func, program};
   const auto collector = CollectAccesses(func, allocation_plan, backend, &recorder.inventory);
-  result.production_edges = RecognizeCollected(func, backend, allocation_plan, collector, enumeration, &recorder, recorder.caller_storage);
+  result.production_edges = RecognizeCollected(func, backend, allocation_plan, collector, enumeration,
+                                               &recorder, recorder.caller_storage);
   return result;
 }
 
@@ -5801,7 +5695,8 @@ LoopPlacementExplanation ExplainLoopPlacement(const FunctionPtr& func,
 
   const auto reserve = ResolveReserveBufferBases(func, *policy);
   CallerGmDisjointness caller(nullptr);
-  const auto penalties = RecognizeCollected(func, backend, plan, collector, ReuseEnumeration::IndexedSweep, nullptr, caller);
+  const auto penalties =
+      RecognizeCollected(func, backend, plan, collector, ReuseEnumeration::IndexedSweep, nullptr, caller);
   const auto prepared =
       BuildProblem(func, plan, *policy, reserve.reserved_end_by_space, &backend, &penalties);
   if (!ValidateLoopPlacement(plan, prepared, offsets, report)) return report;
