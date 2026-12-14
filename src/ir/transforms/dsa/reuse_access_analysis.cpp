@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string_view>
@@ -98,6 +99,52 @@ class TupleResultCollector : public IRVisitor {
   TupleResultElements elements_;
 };
 
+std::optional<ByteSpan> ExactContiguousSpan(const ReuseByteRows& rows) {
+  if (rows.rows != 1 || rows.width == 0 || rows.width > std::numeric_limits<uint64_t>::max() - rows.offset) {
+    return std::nullopt;
+  }
+  return ByteSpan{rows.offset, rows.offset + rows.width};
+}
+
+std::optional<ByteSpan> ExactContiguousSpan(const std::optional<ReusePhysicalFootprint>& footprint) {
+  if (!footprint || !footprint->must || !footprint->may) return std::nullopt;
+  const auto& lower = *footprint->must;
+  const auto& upper = *footprint->may;
+  if (lower.rows != upper.rows || lower.offset != upper.offset || lower.width != upper.width ||
+      lower.pitch != upper.pitch) {
+    return std::nullopt;
+  }
+  return ExactContiguousSpan(lower);
+}
+
+bool UsesAccumulatorPolicy(const FunctionPtr& function, const AllocationPlan& plan,
+                           const backend::Backend& backend) {
+  const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
+  if (!target || target->toolchain.pto_target_arch != "a2a3" ||
+      function->GetAttr<bool>(kAttrBufferIrSelected, false)) {
+    return false;
+  }
+  const uint64_t capacity = backend.GetMemSize(MemorySpace::Acc);
+  std::unordered_set<const Var*> parameter_bases;
+  for (const auto& parameter : function->params_) {
+    const auto tile = As<TileType>(parameter->GetType());
+    if (tile && tile->memory_space_ == MemorySpace::Acc && tile->memref_) {
+      parameter_bases.insert(GetDefinedMemRef(tile)->base_.get());
+    }
+  }
+  size_t roots = 0;
+  for (const auto& interval : plan.intervals) {
+    if (interval.memory_space != MemorySpace::Acc || interval.size == 0 || interval.size > capacity) continue;
+    const auto tile = interval.variable ? As<TileType>(interval.variable->GetType()) : nullptr;
+    const auto memref = tile ? GetDefinedMemRef(tile) : nullptr;
+    if (memref && !parameter_bases.count(memref->base_.get()) &&
+        !plan.declared_allocation_sizes.count(memref->base_.get()) && ++roots == 2) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 class AccessAnalysis::Builder final : public IRVisitor {
@@ -110,9 +157,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         tuple_results_(tuple_results),
         recorder_(recorder),
         work_(work),
-        track_issue_dependencies_(recorder && recorder->pair &&
-                                  plan.intervals[recorder->pair->first].memory_space == MemorySpace::Acc &&
-                                  plan.intervals[recorder->pair->second].memory_space == MemorySpace::Acc),
+        track_issue_dependencies_(facts.use_accumulator_policy_),
         track_index_dependencies_(recorder && recorder->pair &&
                                   plan.intervals[recorder->pair->first].memory_space == MemorySpace::Vec &&
                                   plan.intervals[recorder->pair->second].memory_space == MemorySpace::Vec),
@@ -120,7 +165,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
     for (const auto& param : params) {
       const auto scalar = As<ScalarType>(param->GetType());
       if (scalar && scalar->dtype_ == DataType::BOOL) facts_.boolean_parameters_.push_back(param.get());
-      if (TracksDirection()) {
+      if (TracksAccessFacts()) {
         if (track_issue_dependencies_ || track_index_dependencies_) facts_.parameters_.insert(param.get());
         if (scalar) facts_.scalar_parameters_.insert(param.get());
         if (const auto interval = facts_.footprints_.FindInterval(param)) {
@@ -132,7 +177,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void Collect(const StmtPtr& body) {
     VisitRegion(body);
-    if (TracksDirection()) facts_.footprints_.Views();
+    if (TracksAccessFacts()) facts_.footprints_.Views();
     facts_.order_.Finalize();
   }
 
@@ -140,7 +185,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& op) override { VisitSequence(op); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (TracksDirection()) {
+    if (TracksAccessFacts()) {
       facts_.definition_nodes_.emplace(op->var_.get(), DefinitionSite{node_stack_.back(), global_order_});
     }
     if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
@@ -197,7 +242,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
  private:
-  bool TracksDirection() const { return recorder_ || facts_.use_directional_policy_; }
+  bool TracksAccessFacts() const {
+    return recorder_ || facts_.use_directional_policy_ || track_issue_dependencies_;
+  }
   void CheckDirectionalControlDepth() {
     facts_.exceeds_directional_control_depth_ |=
         branch_path_.size() + loop_stack_.size() > kDirectionalControlDepthLimit;
@@ -457,13 +504,13 @@ class AccessAnalysis::Builder final : public IRVisitor {
                     false,
                     false,
                     false};
+    fact.metadata = std::string_view(reason) == "metadata_only";
+    fact.supported = std::string_view(reason) == "classified";
     if (!IncludesRecordedAccess(operand.interval) &&
         (!facts_.use_directional_policy_ ||
          plan_.intervals[operand.interval].memory_space != MemorySpace::Vec)) {
       return fact;
     }
-    fact.metadata = std::string_view(reason) == "metadata_only";
-    fact.supported = std::string_view(reason) == "classified";
     const bool write = fact.site.phase == AccessKind::Write;
     fact.exact = operand.index == 0 && !write && fact.store.proved();
     // Whole-root evidence and directional windows have different contracts:
@@ -499,11 +546,56 @@ class AccessAnalysis::Builder final : public IRVisitor {
     return fact;
   }
 
+  void RecordAccumulatorAccess(const Operand& operand, const AccessEndpoint& endpoint, const CallPtr& call,
+                               const VarPtr& result, std::optional<PipeType> pipe, const Occurrence& fact) {
+    const auto& interval = plan_.intervals[operand.interval];
+    if (!track_issue_dependencies_ || fact.metadata || interval.memory_space != MemorySpace::Acc ||
+        interval.size == 0 || interval.size > facts_.backend_.GetMemSize(MemorySpace::Acc) ||
+        facts_.parameter_intervals_.count(operand.interval)) {
+      return;
+    }
+    auto& root = facts_.accumulator_accesses_[operand.interval];
+    root.terminal_fix.reset();
+    if (!root.first_payload) root.first_payload = fact.site;
+    if (!fact.supported) {
+      root.unsupported = true;
+      return;
+    }
+    const auto& first = *root.first_payload;
+    const auto& site = fact.site;
+    // An accumulating MAD records the accumulator argument's read before
+    // its write. The two phases of that one operand share an issue site.
+    if (site.phase == AccessKind::Write && pipe == PipeType::M && site.statement == first.statement &&
+        site.expression == first.expression && site.position == first.position &&
+        site.operand == first.operand) {
+      const auto mode = GetAccumulatorMode(call, operand.position, operand.index, true);
+      if (mode) {
+        if (const auto rows = facts_.footprints_.MadWriteBytes(operand, call, result)) {
+          if (const auto bytes = ExactContiguousSpan(*rows)) {
+            root.first_mad.emplace(AccumulatorAccess{call, result, endpoint, *bytes, *mode});
+          }
+        }
+      }
+    }
+    if (site.phase != AccessKind::Read || pipe != PipeType::FIX || site.operand != 0 ||
+        !IsOp(call, "tile.store")) {
+      return;
+    }
+    auto fix = endpoint;
+    fix.memory_space = MemorySpace::Acc;
+    const auto footprint = facts_.footprints_.DescribePhysicalFootprint(
+        operand, fix, call, As<TileType>(operand.value->GetType()), pipe, false);
+    if (const auto bytes = ExactContiguousSpan(footprint)) {
+      root.terminal_fix.emplace(AccumulatorAccess{call, result, std::move(fix), *bytes});
+    }
+  }
+
   size_t RecordOperand(const Operand& operand, AccessEndpoint endpoint, const CallPtr& call,
                        const VarPtr& result, const Span& span, const char* op, const char* reason,
                        std::optional<AccessRoute> route, std::optional<PipeType> pipe,
                        const Occurrence& fact) {
     endpoint.SetSite(fact.site);
+    if (track_issue_dependencies_) RecordAccumulatorAccess(operand, endpoint, call, result, pipe, fact);
     const bool record_access = IncludesRecordedAccess(fact.interval);
     if (!record_access && (!facts_.use_directional_policy_ ||
                            plan_.intervals[fact.interval].memory_space != MemorySpace::Vec)) {
@@ -645,9 +737,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       record.branches.emplace_back(branch.id, branch.alternative);
     }
     record.loops = endpoint.loop_stack;
-    recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode,
-                                     accumulator_mode.value_or(AccumulatorMode::Unknown), metadata,
-                                     supported});
+    recorder_->operations.push_back({call, result, std::move(endpoint), accumulator_mode});
     recorder_->accesses.push_back(std::move(record));
     return record_index;
   }
@@ -674,8 +764,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
   void RecordSubmit(const SubmitPtr& submit) {
     // An opaque launch may mutate an indirect local pointer that does not map
     // to an operand interval. Do not certify stability across the launch.
-    if (track_issue_dependencies_ && facts_.diagnostic_writes_.size() <= kDiagnosticWriteLimit) {
-      facts_.diagnostic_writes_.emplace_back(node_stack_.back(), kNoAccessRecord);
+    if (track_issue_dependencies_ && facts_.issue_writes_.size() <= kIssueWriteLimit) {
+      facts_.issue_writes_.emplace_back(node_stack_.back(), kNoAccessRecord);
     }
     std::unordered_set<size_t> touched;
     const auto note = [&](const std::vector<ExprPtr>& operands, const char* position) {
@@ -685,7 +775,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         if (!interval) continue;
         touched.insert(*interval);
         if (work_) ++work_->access_occurrences;
-        if (TracksDirection()) {
+        if (TracksAccessFacts()) {
           RecordOperand({*interval, var, position, index}, MakeEndpoint(AccessKind::Read, std::nullopt),
                         nullptr, nullptr, submit->span_, submit->op_->name_.c_str(), "opaque_submit",
                         std::nullopt, std::nullopt);
@@ -695,8 +785,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
     note(submit->args_, "argument");
     note(submit->deps_, "dependency");
     for (size_t interval : touched) {
-      if (track_issue_dependencies_ && facts_.diagnostic_writes_.size() <= kDiagnosticWriteLimit) {
-        facts_.diagnostic_writes_.emplace_back(node_stack_.back(), interval);
+      if (track_issue_dependencies_ && facts_.issue_writes_.size() <= kIssueWriteLimit) {
+        facts_.issue_writes_.emplace_back(node_stack_.back(), interval);
       }
       ++facts_.summaries_[interval].unsupported_accesses;
     }
@@ -704,9 +794,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
-    // The carried directional proof supports one enclosing loop. A pipeline
-    // tag anywhere in that loop rules out its sequential execution model.
-    if (TracksDirection() && !loop_stack_.empty() && call->HasAttr(kPipelineMembershipAttr)) {
+    // The loop proofs use sequential execution. Mark the outermost
+    // loop when any descendant operation belongs to a software pipeline.
+    if (TracksAccessFacts() && !loop_stack_.empty() && call->HasAttr(kPipelineMembershipAttr)) {
       facts_.loops_.at(loop_stack_.front()).has_pipeline_membership = true;
     }
     if (!buffer_ir_selected_ && IsAllPipeBarrier(call)) {
@@ -715,7 +805,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
           facts_.all_pipe_fences_.size() <= kDirectionalAccessLimit) {
         facts_.all_pipe_fences_.push_back(MakeEndpoint(AccessKind::Read, std::nullopt));
       }
-    } else if (TracksDirection() && IsManualSync(call)) {
+    } else if (TracksAccessFacts() && IsManualSync(call)) {
       facts_.unmodelled_sync_ = true;
     }
 
@@ -768,22 +858,21 @@ class AccessAnalysis::Builder final : public IRVisitor {
     if (track_issue_dependencies_ &&
         std::any_of(call->args_.begin(), call->args_.end(),
                     [](const ExprPtr& argument) { return argument && As<PtrType>(argument->GetType()); }) &&
-        facts_.diagnostic_writes_.size() <= kDiagnosticWriteLimit) {
+        facts_.issue_writes_.size() <= kIssueWriteLimit) {
       // Pointer-based effects cannot be matched to a root by operand identity.
-      facts_.diagnostic_writes_.emplace_back(node_stack_.back(), kNoAccessRecord);
+      facts_.issue_writes_.emplace_back(node_stack_.back(), kNoAccessRecord);
     }
     if (reads.empty() && writes.empty()) return;
     if (work_) work_->access_occurrences += reads.size() + writes.size();
 
     const ExecutionMemoryAccessEvidence evidence = FootprintAnalysis::ResolveAccessEvidence(call, results);
     if (track_issue_dependencies_ && evidence != ExecutionMemoryAccessEvidence::NoAccess) {
-      // The pair-filtered recorder omits Left/Right operands. Keep a bounded
-      // function-wide write index for the diagnostic issue-dependency query.
+      // MAD issue dependencies include Left/Right and their producers.
       // Unknown operations may write any allocation they touch.
       const auto note = [&](const std::vector<Operand>& operands) {
         for (const auto& operand : operands) {
-          if (facts_.diagnostic_writes_.size() <= kDiagnosticWriteLimit) {
-            facts_.diagnostic_writes_.emplace_back(node_stack_.back(), operand.interval);
+          if (facts_.issue_writes_.size() <= kIssueWriteLimit) {
+            facts_.issue_writes_.emplace_back(node_stack_.back(), operand.interval);
           }
         }
       };
@@ -802,7 +891,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
     const auto record = [&](const char* reason, std::optional<AccessRoute> route = std::nullopt,
                             std::optional<PipeType> pipe = std::nullopt,
                             ExplicitStoreAccess store_access = {}) {
-      if (!TracksDirection()) return;
+      if (!TracksAccessFacts()) return;
       for (const auto* operands : {&reads, &writes}) {
         const auto kind = operands == &reads ? AccessKind::Read : AccessKind::Write;
         for (const auto& operand : *operands) {
@@ -825,7 +914,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       const bool explicit_store =
           IsOp(call, "tile.store") && call->args_.size() == 4 && !reads.empty() && reads.front().index == 0;
       const bool vector_form = IsOp(call, "tile.col_expand") || IsOp(call, "tile.gather_mask");
-      if (explicit_store || TracksDirection() || vector_form) {
+      if (explicit_store || TracksAccessFacts() || vector_form) {
         const auto route = ClassifyOperationRoute(call, results);
         const auto pipe = facts_.backend_.TryInferPipe(call);
         ExplicitStoreAccess proof;
@@ -865,7 +954,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
     const std::optional<AccessRoute> route = ClassifyOperationRoute(call, results);
     if (!route.has_value()) {
-      if (TracksDirection()) record("unknown_resource", route, facts_.backend_.TryInferPipe(call));
+      if (TracksAccessFacts()) record("unknown_resource", route, facts_.backend_.TryInferPipe(call));
       Poison(reads, writes);
       return;
     }
@@ -945,6 +1034,7 @@ AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan
           backend.GetExtension<backend::AscendTargetSpec>() &&
           std::any_of(plan.intervals.begin(), plan.intervals.end(),
                       [](const auto& interval) { return interval.memory_space == MemorySpace::Vec; })),
+      use_accumulator_policy_(UsesAccumulatorPolicy(function, plan, backend)),
       summaries_(plan.intervals.size()) {
   TupleResultCollector tuples;
   tuples.VisitStmt(function->body_);
@@ -993,7 +1083,7 @@ std::optional<size_t> AccessAnalysis::DefinitionNode(const Var* var) const {
 std::optional<bool> AccessAnalysis::MayWriteBetween(size_t interval, std::optional<size_t> begin, size_t end,
                                                     size_t& budget, std::optional<size_t>& blocking_node,
                                                     std::optional<size_t>& blocking_interval) const {
-  for (const auto& entry : diagnostic_writes_) {
+  for (const auto& entry : issue_writes_) {
     if (budget == 0) return std::nullopt;
     --budget;
     if ((!begin || entry.first > *begin) && entry.first < end &&

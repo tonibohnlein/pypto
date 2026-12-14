@@ -1,0 +1,373 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "reuse_accumulator.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "caller_gm_disjointness.h"
+#include "pypto/ir/core.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
+#include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/type.h"
+#include "reuse_access_analysis.h"
+#include "reuse_access_contracts.h"
+#include "reuse_directional.h"
+#include "reuse_execution_paths.h"
+#include "reuse_handoff.h"
+#include "reuse_issue_dependency.h"
+#include "reuse_penalty_policy.h"
+#include "reuse_witness.h"
+
+namespace pypto::ir::dsa_adapter::reuse_access {
+
+// A skipped or unresolved operation cannot prove its generation's mode.
+// Both joins use bounded choices; disagreement across Boolean assignments is
+// unknown, while different concrete iterations may prove mixed later modes.
+AccumulatorGenerations ClassifyAccumulatorGenerations(const CallPtr& call, const AccessEndpoint& endpoint,
+                                                      AccumulatorMode mode, const AccessAnalysis& analysis) {
+  constexpr AccumulatorGenerations unknown{AccumulatorMode::Unknown, AccumulatorMode::Unknown};
+  const auto& loop_stack = endpoint.loop_stack;
+  if (loop_stack.empty() || loop_stack.size() > 2 || analysis.HasEarlyExit()) {
+    return unknown;
+  }
+  std::vector<const CountedLoop*> loops;
+  uint64_t total = 1;
+  for (const auto id : loop_stack) {
+    const auto& loop = analysis.Loops().at(id);
+    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count) {
+      return unknown;
+    }
+    if (*loop.trip_count == 0) {
+      return {AccumulatorMode::None, AccumulatorMode::None};
+    }
+    if (*loop.trip_count > kLoopIterationLimit / total) {
+      return unknown;
+    }
+    total *= *loop.trip_count;
+    loops.push_back(&loop);
+  }
+  const auto& parameters = analysis.BooleanParameters();
+  if (parameters.size() > kBooleanParameterLimit) {
+    return unknown;
+  }
+  const auto outer = EnumerateIterations(loops[0], false);
+  const auto inner = loops.size() == 2 ? EnumerateIterations(loops[1], false)
+                                       : std::vector<IterationPair>{{std::nullopt, std::nullopt}};
+  if (loops[0]->trip_count != outer.size() || (loops.size() == 2 && loops[1]->trip_count != inner.size())) {
+    return unknown;
+  }
+  std::vector<ExecutionChoice> choices;
+  for (const auto& outer_iteration : outer) {
+    if (!outer_iteration.second) {
+      return unknown;
+    }
+    for (const auto& inner_iteration : inner) {
+      if (loops.size() == 2 && !inner_iteration.second) {
+        return unknown;
+      }
+      ExecutionChoice choice{{}, loops[0]->statement->loop_var_.get(), outer_iteration.second};
+      if (loops.size() == 2) {
+        choice.second_induction = loops[1]->statement->loop_var_.get();
+        choice.second_index = inner_iteration.second;
+      }
+      choice.allow_checked_addition = true;
+      choices.push_back(std::move(choice));
+    }
+  }
+  std::optional<AccumulatorMode> first;
+  std::optional<AccumulatorMode> later;
+  for (size_t tuple_index = 0; tuple_index < choices.size(); ++tuple_index) {
+    std::optional<AccumulatorMode> iteration_mode;
+    for (size_t assignment = 0; assignment < (size_t{1} << parameters.size()); ++assignment) {
+      auto choice = choices[tuple_index];
+      for (size_t j = 0; j < parameters.size(); ++j) {
+        choice.booleans.emplace_back(parameters[j], (assignment & (size_t{1} << j)) != 0);
+      }
+      auto observed = AccumulatorMode::Unknown;
+      if (Executes(endpoint, choice, analysis) == true) {
+        observed = mode;
+        if (observed == AccumulatorMode::Conditional) {
+          size_t budget = kGuardExpressionLimit;
+          const auto init = EvaluateGuard(call->args_[3], choice, analysis, budget);
+          observed = !init   ? AccumulatorMode::Unknown
+                     : *init ? AccumulatorMode::Initialize
+                             : AccumulatorMode::Accumulate;
+        }
+      }
+      if (!iteration_mode) {
+        iteration_mode = observed;
+      } else if (*iteration_mode != observed) {
+        iteration_mode = AccumulatorMode::Unknown;
+      }
+    }
+    auto& generation = tuple_index == 0 ? first : later;
+    const auto observed = iteration_mode.value_or(AccumulatorMode::Unknown);
+    if (!generation) {
+      generation = observed;
+    } else if (*generation == AccumulatorMode::Unknown || observed == AccumulatorMode::Unknown) {
+      generation = AccumulatorMode::Unknown;
+    } else if (*generation != observed) {
+      generation = AccumulatorMode::Mixed;
+    }
+  }
+  return {first.value_or(AccumulatorMode::Unknown),
+          later.value_or(total == 1 ? AccumulatorMode::None : AccumulatorMode::Unknown)};
+}
+
+namespace {
+MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const AccumulatorAccess& first,
+                                 const AccessAnalysis& analysis, const FunctionPtr& callee,
+                                 CallerGmDisjointness& caller_storage) {
+  const auto& mad = first.endpoint;
+  struct IssueContext {
+    const AccessAnalysis& analysis;
+    const Var* store_result;
+    size_t store_node;
+    size_t mad_node;
+    const AccessEndpoint& mad;
+    mutable std::optional<size_t> blocking_node;
+    mutable std::optional<size_t> blocking_interval;
+    mutable const char* stability_blocker = "unknown_issue_budget";
+    ExprPtr Definition(const VarPtr& var) const { return analysis.DefinitionOf(var); }
+    std::optional<size_t> DefinitionNode(const Var* var) const { return analysis.DefinitionNode(var); }
+    bool IsParameter(const Var* var) const { return analysis.IsParameter(var); }
+    bool IsLoopInduction(const Var* var) const {
+      return std::any_of(mad.loop_stack.begin(), mad.loop_stack.end(), [&](size_t id) {
+        const auto found = analysis.Loops().find(id);
+        return found != analysis.Loops().end() && found->second.statement &&
+               found->second.statement->loop_var_.get() == var;
+      });
+    }
+    bool IsConditionalDefinition(const Var* var) const { return analysis.IsConditionalDefinition(var, mad); }
+    bool PreStoreLoadFinished(size_t load_node) const {
+      const auto& fences = analysis.AllPipeFences();
+      if (fences.size() > kDirectionalAccessLimit) return false;
+      return std::any_of(fences.begin(), fences.end(), [&](const auto& fence) {
+        return load_node < fence.node && fence.node < store_node && fence.branch_path.empty() &&
+               fence.loop_stack.empty();
+      });
+    }
+    std::optional<bool> Stable(const VarPtr& var, size_t& budget) const {
+      if (analysis.IssueWritesOverflow()) {
+        stability_blocker = "unknown_write_index_limit";
+        return std::nullopt;
+      }
+      const auto interval = analysis.IntervalOf(var);
+      if (!interval) {
+        stability_blocker = "unknown_untracked_local_storage";
+        return false;
+      }
+      const auto definition = analysis.DefinitionNode(var.get());
+      const auto written =
+          analysis.MayWriteBetween(*interval, definition, mad_node, budget, blocking_node, blocking_interval);
+      stability_blocker = written ? "unknown_intervening_write" : "unknown_issue_budget";
+      return written ? std::optional{!*written} : std::nullopt;
+    }
+    const char* StabilityBlocker() const { return stability_blocker; }
+  } context{analysis, store.result.get(), store.endpoint.node, mad.node,
+            mad,      std::nullopt,       std::nullopt,        "unknown_issue_budget"};
+  IssueDependency issue;
+  if (analysis.IssueWritesOverflow()) issue.Block("unknown_write_index_limit");
+  const auto& call = first.call;
+  const size_t first_input = IsOp(call, "tile.matmul_acc") ? 1 : 0;
+  if (!call || call->args_.size() < first_input + 2) {
+    issue.Block("unknown_mad_operands");
+  } else {
+    // The old accumulator argument is intentionally excluded only after the
+    // first-generation initializer has been proved above.
+    for (size_t i = first_input; i < call->args_.size(); ++i) {
+      if (issue.budget == 0) {
+        issue.Block("unknown_issue_budget");
+        break;
+      }
+      issue.Visit(call->args_[i], context);
+    }
+  }
+  for (const auto id : mad.loop_stack) {
+    const auto found = analysis.Loops().find(id);
+    if (found == analysis.Loops().end() || !found->second.statement) {
+      issue.Block("unknown_loop_control");
+      continue;
+    }
+    const auto* loop = found->second.statement;
+    if (issue.budget == 0) {
+      issue.Block("unknown_issue_budget");
+      break;
+    }
+    issue.Visit(loop->start_, context);
+    issue.Visit(loop->stop_, context);
+    issue.Visit(loop->step_, context);
+  }
+  for (const auto& branch : mad.branch_path) {
+    issue.Visit(analysis.Guards().at(branch.id), context);
+  }
+  MadIssueEvidence result{issue.reaches_store_result, issue.blocker,
+                          GmDependency::NotExamined,  {},
+                          context.blocking_node,      context.blocking_interval};
+  if (issue.blocker) return result;
+  if (issue.gm_load_bases.empty()) {
+    result.gm = GmDependency::NoLoads;
+  } else {
+    if (store.call->args_.size() > 2) {
+      result.disjoint_parameters =
+          caller_storage.Prove(callee, AsVarLike(store.call->args_[2]).get(), issue.gm_load_bases);
+    }
+    result.gm = result.disjoint_parameters.size() == issue.gm_load_bases.size() ? GmDependency::Disjoint
+                                                                                : GmDependency::Unknown;
+  }
+  return result;
+}
+
+bool IsStatementIssue(const AccessEndpoint& endpoint) {
+  return endpoint.statement->GetKind() == ObjectKind::AssignStmt ||
+         endpoint.statement->GetKind() == ObjectKind::EvalStmt;
+}
+
+bool HasPipelineIssue(const AccumulatorAccess& access, const AccessAnalysis& analysis) {
+  return access.call->HasAttr(kPipelineMembershipAttr) ||
+         std::any_of(access.endpoint.loop_stack.begin(), access.endpoint.loop_stack.end(),
+                     [&](size_t id) { return analysis.Loops().at(id).has_pipeline_membership; });
+}
+}  // namespace
+
+std::optional<dsa::PairedReuseWindow> AccumulatorHandoff::Window() const {
+  if (!roots_supported || first_generation != AccumulatorMode::Initialize ||
+      completion.state != CompletionState::PotentiallyOutstanding || issue.blocker ||
+      issue.reaches_store_result ||
+      (issue.gm != GmDependency::Disjoint && issue.gm != GmDependency::NoLoads) || new_write.begin != 0 ||
+      new_write.end != new_allocation_size) {
+    return std::nullopt;
+  }
+  return dsa::PairedReuseWindow{{old_read.begin, old_read.end}, {new_write.begin, new_write.end}};
+}
+
+std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
+    size_t prior, size_t following, const AllocationPlan& plan, const AccessAnalysis& analysis,
+    const FunctionPtr& callee, CallerGmDisjointness& caller_storage, AccumulatorQuery query) {
+  const auto& roots = analysis.AccumulatorRoots();
+  const auto old_root = roots.find(prior);
+  const auto new_root = roots.find(following);
+  if (old_root == roots.end() || new_root == roots.end() || analysis.HasEarlyExit() ||
+      analysis.ExceedsDirectionalControlDepth() || IsExternalRoot(plan, prior, analysis) ||
+      IsExternalRoot(plan, following, analysis)) {
+    return std::nullopt;
+  }
+
+  const auto& terminal = old_root->second.terminal_fix;
+  const auto& initial = new_root->second.first_mad;
+  if (!terminal || !initial) return std::nullopt;
+  const auto& store = *terminal;
+  const auto& mad = *initial;
+  if (!IsStatementIssue(store.endpoint) || !IsStatementIssue(mad.endpoint) ||
+      !store.endpoint.loop_stack.empty() || !store.endpoint.branch_path.empty() ||
+      !mad.endpoint.branch_path.empty() || store.endpoint.node >= mad.endpoint.node) {
+    return std::nullopt;
+  }
+
+  const bool roots_supported = !old_root->second.unsupported && !new_root->second.unsupported &&
+                               analysis.Summaries()[prior].unsupported_accesses == 0 &&
+                               analysis.Summaries()[following].unsupported_accesses == 0 &&
+                               !HasPipelineIssue(store, analysis) && !HasPipelineIssue(mad, analysis);
+  const auto mode = mad.endpoint.loop_stack.empty()
+                        ? mad.mode
+                        : ClassifyAccumulatorGenerations(mad.call, mad.endpoint, mad.mode, analysis).first;
+  if (mode != AccumulatorMode::Initialize && mode != AccumulatorMode::Accumulate) return std::nullopt;
+
+  const DirectionalAccess old{store.endpoint, PipeType::FIX, std::nullopt};
+  const DirectionalAccess next{mad.endpoint, PipeType::M, std::nullopt};
+  const auto completion = StoreReadCompletion(old, next, analysis, false);
+  const uint64_t size = plan.intervals[following].size;
+  MadIssueEvidence issue;
+  // Skip caller queries if completion or coverage already rules out placement.
+  // Diagnostics still report issue dependence separately.
+  if (mode == AccumulatorMode::Initialize &&
+      (query == AccumulatorQuery::Explanation ||
+       (roots_supported && completion.state == CompletionState::PotentiallyOutstanding &&
+        mad.bytes.begin == 0 && mad.bytes.end == size))) {
+    issue = AnalyzeMadIssue(store, mad, analysis, callee, caller_storage);
+  }
+  return AccumulatorHandoff{store.endpoint.GetSite(),
+                            mad.endpoint.GetSite(),
+                            analysis.Order().HappensBefore(old.endpoint.node, next.endpoint.node),
+                            mode,
+                            store.bytes,
+                            mad.bytes,
+                            size,
+                            completion,
+                            std::move(issue),
+                            roots_supported};
+}
+
+void RecognizeAccumulatorHandoffs(const FunctionPtr& callee, const AllocationPlan& plan,
+                                  const AccessAnalysis& analysis, CallerGmDisjointness& caller_storage,
+                                  ReusePenaltyPolicy& policy, ReuseRecognitionWork* work) {
+  if (analysis.AccumulatorRoots().empty() || analysis.HasEarlyExit() || analysis.HasUnmodelledSync() ||
+      analysis.ExceedsDirectionalControlDepth()) {
+    return;
+  }
+  constexpr size_t kPairLimit = 128;
+  std::vector<size_t> stores;
+  std::vector<size_t> mads;
+  for (const auto& [interval, root] : analysis.AccumulatorRoots()) {
+    if (root.unsupported || analysis.Summaries()[interval].unsupported_accesses ||
+        IsExternalRoot(plan, interval, analysis)) {
+      continue;
+    }
+    if (root.terminal_fix && root.terminal_fix->endpoint.branch_path.empty() &&
+        root.terminal_fix->endpoint.loop_stack.empty()) {
+      if (stores.size() <= kPairLimit) stores.push_back(interval);
+    }
+    if (root.first_mad && root.first_mad->mode != AccumulatorMode::Accumulate &&
+        root.first_mad->endpoint.branch_path.empty() &&
+        root.first_mad->bytes.Contains({0, plan.intervals[interval].size})) {
+      if (mads.size() <= kPairLimit) mads.push_back(interval);
+    }
+  }
+  // Admit the whole supplemental candidate set or none. The cap must not
+  // depend on enumeration order, accepted legacy edges or diagnostic scope.
+  if (stores.size() * mads.size() > kPairLimit) {
+    if (work) ++work->bounded_analysis_fallbacks;
+    return;
+  }
+  for (const size_t prior : stores) {
+    for (const size_t following : mads) {
+      if (!HasStrictForwardGap(plan, prior, following) || !policy.Eligible({prior, following})) continue;
+      if (work) {
+        ++work->candidate_pairs;
+        ++work->endpoint_tests;
+      }
+      const auto handoff = AnalyzeAccumulatorHandoff(prior, following, plan, analysis, callee, caller_storage,
+                                                     AccumulatorQuery::Placement);
+      if (!handoff) continue;
+      if (const auto window = handoff->Window()) {
+        const HandoffEvent event{handoff->store, handoff->mad, prior, IterationRelation::Forward,
+                                 std::nullopt,   window};
+        policy.Submit({prior, following}, {ReusePenaltyOrigin::AccumulatorFix, {event}});
+      }
+    }
+  }
+}
+
+}  // namespace pypto::ir::dsa_adapter::reuse_access

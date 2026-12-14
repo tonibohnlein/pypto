@@ -41,6 +41,7 @@ enum class ReusePenaltyOrigin : uint8_t {
   DirectionalWindows,
   PipelineSplitStore,
   DynamicStore,
+  AccumulatorFix,
 };
 
 [[nodiscard]] const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin);
@@ -51,7 +52,7 @@ struct ReuseRecognitionWork {
   size_t access_occurrences = 0;
   /// Actual pair comparisons in initial, terminal and guarded frontier construction/refinement.
   size_t frontier_dominance_comparisons = 0;
-  /// Deduplicated indexed pairs considered, plus pairs offered by the two supplemental rules.
+  /// Deduplicated indexed pairs considered, plus pairs offered by the supplemental rules.
   size_t candidate_pairs = 0;
   /// Endpoint pairs tested by promotion rules and store/next-generation writer checks.
   size_t endpoint_tests = 0;
@@ -114,8 +115,10 @@ enum class ReuseEnumeration : uint8_t {
  * can price reuse with a whole literal fill or an independent dense FP32 scalar
  * multiply. The counted sequential-loop rule also admits a terminal Vec store
  * and an independent whole literal fill on proved consecutive visits. An exact
- * slice preference applies only where the translated bytes overlap. These rules
- * retain previously recognized relations.
+ * slice preference applies only where the translated bytes overlap. A2/A3
+ * Tile FIX-to-MAD handoffs use exact boxed byte windows when the first MAD
+ * initializes the entire incoming allocation and can issue independently.
+ * These rules retain previously recognized relations.
  */
 [[nodiscard]] std::vector<RecognizedReusePenalty> RecognizeReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,

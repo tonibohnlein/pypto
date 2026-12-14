@@ -61,9 +61,23 @@ struct RecordedOperation {
   VarPtr result;
   AccessEndpoint endpoint;
   std::optional<AccumulatorMode> accumulator_mode;
-  AccumulatorMode first_generation = AccumulatorMode::Unknown;
-  bool metadata = false;
-  bool supported = false;
+};
+
+struct AccumulatorAccess {
+  CallPtr call;
+  VarPtr result;
+  AccessEndpoint endpoint;
+  ByteSpan bytes;
+  AccumulatorMode mode = AccumulatorMode::None;
+};
+
+// Constant storage per root. The first payload site is kept even when it
+// cannot initialize, and any intervening payload invalidates a terminal FIX.
+struct AccumulatorAccesses {
+  std::optional<Site> first_payload;
+  std::optional<AccumulatorAccess> first_mad;
+  std::optional<AccumulatorAccess> terminal_fix;
+  bool unsupported = false;
 };
 
 struct IndexReadSite {
@@ -122,6 +136,7 @@ class AccessAnalysis {
   const std::map<size_t, AccessResource>& AdditionalNodes() const { return additional_nodes_; }
   bool HasOperandRoles() const { return has_operand_roles_; }
   const std::vector<DirectionalAccess>& DirectionalAccesses(size_t interval) const;
+  const std::map<size_t, AccumulatorAccesses>& AccumulatorRoots() const { return accumulator_accesses_; }
   const std::map<size_t, CountedLoop>& Loops() const { return loops_; }
   const std::map<size_t, ExprPtr>& Guards() const { return guards_; }
   const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
@@ -143,7 +158,7 @@ class AccessAnalysis {
   std::optional<size_t> DefinitionOrder(const Var* var) const;
   std::optional<size_t> DefinitionNode(const Var* var) const;
   std::optional<size_t> IntervalOf(const VarPtr& value) const { return footprints_.FindInterval(value); }
-  bool DiagnosticWritesOverflow() const { return diagnostic_writes_.size() > kDiagnosticWriteLimit; }
+  bool IssueWritesOverflow() const { return issue_writes_.size() > kIssueWriteLimit; }
   std::optional<bool> MayWriteBetween(size_t interval, std::optional<size_t> begin, size_t end,
                                       size_t& budget, std::optional<size_t>& blocking_node,
                                       std::optional<size_t>& blocking_interval) const;
@@ -165,11 +180,13 @@ class AccessAnalysis {
   FootprintAnalysis footprints_;
   const backend::Backend& backend_;
   bool use_directional_policy_;
+  bool use_accumulator_policy_;
 
   std::map<size_t, AccessResource> additional_nodes_;
   bool has_operand_roles_ = false;
   std::vector<AllocationAccessSummary> summaries_;
   std::map<size_t, std::vector<DirectionalAccess>> directional_accesses_;
+  std::map<size_t, AccumulatorAccesses> accumulator_accesses_;
   std::map<size_t, CountedLoop> loops_;
   std::map<size_t, ExprPtr> guards_;
   std::vector<AccessEndpoint> all_pipe_fences_;
@@ -178,10 +195,10 @@ class AccessAnalysis {
   std::unordered_set<const Var*> parameters_;
   std::unordered_map<const Var*, std::pair<std::vector<BranchChoice>, std::vector<size_t>>>
       definition_scopes_;
-  static constexpr size_t kDiagnosticWriteLimit = 256;
+  static constexpr size_t kIssueWriteLimit = 256;
   static constexpr size_t kIndexReadSiteLimit = 64;
   std::vector<IndexReadSite> index_read_sites_;
-  std::vector<std::pair<size_t, size_t>> diagnostic_writes_;
+  std::vector<std::pair<size_t, size_t>> issue_writes_;
   std::unordered_set<size_t> parameter_intervals_;
   struct DefinitionSite {
     size_t node;

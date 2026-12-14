@@ -12,21 +12,18 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "caller_gm_disjointness.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -36,20 +33,18 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
-#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/type.h"
 #include "reuse_access_analysis.h"
 #include "reuse_access_contracts.h"
 #include "reuse_access_facts.h"
-#include "reuse_control_flow.h"
+#include "reuse_accumulator.h"
 #include "reuse_directional.h"
 #include "reuse_execution_order.h"
 #include "reuse_execution_paths.h"
 #include "reuse_frontier.h"
 #include "reuse_handoff.h"
 #include "reuse_index_dependency.h"
-#include "reuse_issue_dependency.h"
 #include "reuse_recognition.h"
 #include "reuse_witness.h"
 
@@ -77,102 +72,6 @@ struct PairRecorder {
   CallerGmDisjointness caller_storage;
 };
 
-using AccumulatorGenerations = std::pair<AccumulatorMode, AccumulatorMode>;
-
-// A skipped or unresolved operation cannot prove its generation's mode.
-// Both joins use bounded choices; disagreement across Boolean assignments is
-// unknown, while different concrete iterations may prove mixed later modes.
-AccumulatorGenerations ClassifyAccumulatorGenerations(const RecordedOperation& operation,
-                                                      AccumulatorMode mode, const AccessAnalysis& analysis) {
-  constexpr AccumulatorGenerations unknown{AccumulatorMode::Unknown, AccumulatorMode::Unknown};
-  const auto& loop_stack = operation.endpoint.loop_stack;
-  if (loop_stack.empty() || loop_stack.size() > 2 || analysis.HasEarlyExit()) {
-    return unknown;
-  }
-  std::vector<const CountedLoop*> loops;
-  uint64_t total = 1;
-  for (const auto id : loop_stack) {
-    const auto& loop = analysis.Loops().at(id);
-    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count) {
-      return unknown;
-    }
-    if (*loop.trip_count == 0) {
-      return {AccumulatorMode::None, AccumulatorMode::None};
-    }
-    if (*loop.trip_count > kLoopIterationLimit / total) {
-      return unknown;
-    }
-    total *= *loop.trip_count;
-    loops.push_back(&loop);
-  }
-  const auto& parameters = analysis.BooleanParameters();
-  if (parameters.size() > kBooleanParameterLimit) {
-    return unknown;
-  }
-  const auto outer = EnumerateIterations(loops[0], false);
-  const auto inner = loops.size() == 2 ? EnumerateIterations(loops[1], false)
-                                       : std::vector<IterationPair>{{std::nullopt, std::nullopt}};
-  if (loops[0]->trip_count != outer.size() || (loops.size() == 2 && loops[1]->trip_count != inner.size())) {
-    return unknown;
-  }
-  std::vector<ExecutionChoice> choices;
-  for (const auto& outer_iteration : outer) {
-    if (!outer_iteration.second) {
-      return unknown;
-    }
-    for (const auto& inner_iteration : inner) {
-      if (loops.size() == 2 && !inner_iteration.second) {
-        return unknown;
-      }
-      ExecutionChoice choice{{}, loops[0]->statement->loop_var_.get(), outer_iteration.second};
-      if (loops.size() == 2) {
-        choice.second_induction = loops[1]->statement->loop_var_.get();
-        choice.second_index = inner_iteration.second;
-      }
-      choice.diagnostic_arithmetic = true;
-      choices.push_back(std::move(choice));
-    }
-  }
-  std::optional<AccumulatorMode> first;
-  std::optional<AccumulatorMode> later;
-  for (size_t tuple_index = 0; tuple_index < choices.size(); ++tuple_index) {
-    std::optional<AccumulatorMode> iteration_mode;
-    for (size_t assignment = 0; assignment < (size_t{1} << parameters.size()); ++assignment) {
-      auto choice = choices[tuple_index];
-      for (size_t j = 0; j < parameters.size(); ++j) {
-        choice.booleans.emplace_back(parameters[j], (assignment & (size_t{1} << j)) != 0);
-      }
-      auto observed = AccumulatorMode::Unknown;
-      if (Executes(operation.endpoint, choice, analysis) == true) {
-        observed = mode;
-        if (observed == AccumulatorMode::Conditional) {
-          size_t budget = kGuardExpressionLimit;
-          const auto init = EvaluateGuard(operation.call->args_[3], choice, analysis, budget);
-          observed = !init   ? AccumulatorMode::Unknown
-                     : *init ? AccumulatorMode::Initialize
-                             : AccumulatorMode::Accumulate;
-        }
-      }
-      if (!iteration_mode) {
-        iteration_mode = observed;
-      } else if (*iteration_mode != observed) {
-        iteration_mode = AccumulatorMode::Unknown;
-      }
-    }
-    auto& generation = tuple_index == 0 ? first : later;
-    const auto observed = iteration_mode.value_or(AccumulatorMode::Unknown);
-    if (!generation) {
-      generation = observed;
-    } else if (*generation == AccumulatorMode::Unknown || observed == AccumulatorMode::Unknown) {
-      generation = AccumulatorMode::Unknown;
-    } else if (*generation != observed) {
-      generation = AccumulatorMode::Mixed;
-    }
-  }
-  return {first.value_or(AccumulatorMode::Unknown),
-          later.value_or(total == 1 ? AccumulatorMode::None : AccumulatorMode::Unknown)};
-}
-
 void RecordAccumulatorGenerations(AccessRecorder& recorder, const AccessAnalysis& analysis) {
   // Pair filtering can omit intervening operands. Key by static call and
   // expression site rather than relying on diagnostic-record adjacency.
@@ -185,12 +84,12 @@ void RecordAccumulatorGenerations(AccessRecorder& recorder, const AccessAnalysis
     const Key key{operation.call.get(), operation.endpoint.node, operation.endpoint.global_order};
     auto found = cache.find(key);
     if (found == cache.end()) {
-      found =
-          cache.emplace(key, ClassifyAccumulatorGenerations(operation, *operation.accumulator_mode, analysis))
-              .first;
+      found = cache
+                  .emplace(key, ClassifyAccumulatorGenerations(operation.call, operation.endpoint,
+                                                               *operation.accumulator_mode, analysis))
+                  .first;
     }
-    operation.first_generation = found->second.first;
-    access.accumulator_first_generation = AccumulatorModeName(operation.first_generation);
+    access.accumulator_first_generation = AccumulatorModeName(found->second.first);
     access.accumulator_later_generations = AccumulatorModeName(found->second.second);
   }
 }
@@ -229,237 +128,23 @@ ReuseHandoffWitness DescribeWitness(const PairRecorder& recorder, const OrderInd
   return witness;
 }
 
-enum class GmDependency { NotExamined, NoLoads, Disjoint, Unknown };
-
-struct MadIssueEvidence {
-  bool reaches_store_result = false;
-  const char* blocker = nullptr;
-  GmDependency gm = GmDependency::NotExamined;
-  std::vector<std::pair<size_t, size_t>> disjoint_parameters;
-  std::optional<size_t> blocking_node;
-  std::optional<size_t> blocking_interval;
-};
-
-MadIssueEvidence AnalyzeMadIssue(const RecordedOperation& store, const RecordedOperation& first,
-                                 const AccessAnalysis& analysis, const FunctionPtr& callee,
-                                 CallerGmDisjointness& caller_storage) {
-  const auto& mad = first.endpoint;
-  struct IssueContext {
-    const AccessAnalysis& analysis;
-    const Var* store_result;
-    size_t store_node;
-    size_t mad_node;
-    const AccessEndpoint& mad;
-    mutable std::optional<size_t> blocking_node;
-    mutable std::optional<size_t> blocking_interval;
-    mutable const char* stability_blocker = "unknown_issue_budget";
-    ExprPtr Definition(const VarPtr& var) const { return analysis.DefinitionOf(var); }
-    std::optional<size_t> DefinitionNode(const Var* var) const { return analysis.DefinitionNode(var); }
-    bool IsParameter(const Var* var) const { return analysis.IsParameter(var); }
-    bool IsLoopInduction(const Var* var) const {
-      return std::any_of(mad.loop_stack.begin(), mad.loop_stack.end(), [&](size_t id) {
-        const auto found = analysis.Loops().find(id);
-        return found != analysis.Loops().end() && found->second.statement &&
-               found->second.statement->loop_var_.get() == var;
-      });
-    }
-    bool IsConditionalDefinition(const Var* var) const { return analysis.IsConditionalDefinition(var, mad); }
-    bool PreStoreLoadFinished(size_t load_node) const {
-      const auto& fences = analysis.AllPipeFences();
-      if (fences.size() > kDirectionalAccessLimit) return false;
-      return std::any_of(fences.begin(), fences.end(), [&](const auto& fence) {
-        return load_node < fence.node && fence.node < store_node && fence.branch_path.empty() &&
-               fence.loop_stack.empty();
-      });
-    }
-    std::optional<bool> Stable(const VarPtr& var, size_t& budget) const {
-      if (analysis.DiagnosticWritesOverflow()) {
-        stability_blocker = "unknown_write_index_limit";
-        return std::nullopt;
-      }
-      const auto interval = analysis.IntervalOf(var);
-      if (!interval) {
-        stability_blocker = "unknown_untracked_local_storage";
-        return false;
-      }
-      const auto definition = analysis.DefinitionNode(var.get());
-      const auto written =
-          analysis.MayWriteBetween(*interval, definition, mad_node, budget, blocking_node, blocking_interval);
-      stability_blocker = written ? "unknown_intervening_write" : "unknown_issue_budget";
-      return written ? std::optional{!*written} : std::nullopt;
-    }
-    const char* StabilityBlocker() const { return stability_blocker; }
-  } context{analysis, store.result.get(), store.endpoint.node, mad.node,
-            mad,      std::nullopt,       std::nullopt,        "unknown_issue_budget"};
-  IssueDependency issue;
-  if (analysis.DiagnosticWritesOverflow()) issue.Block("unknown_write_index_limit");
-  const auto& call = first.call;
-  const size_t first_input = IsOp(call, "tile.matmul_acc") ? 1 : 0;
-  if (!call || call->args_.size() < first_input + 2) {
-    issue.Block("unknown_mad_operands");
-  } else {
-    // The old accumulator argument is intentionally excluded only after the
-    // first-generation initializer has been proved above.
-    for (size_t i = first_input; i < call->args_.size(); ++i) {
-      if (issue.budget == 0) {
-        issue.Block("unknown_issue_budget");
-        break;
-      }
-      issue.Visit(call->args_[i], context);
-    }
-  }
-  for (const auto id : mad.loop_stack) {
-    const auto found = analysis.Loops().find(id);
-    if (found == analysis.Loops().end() || !found->second.statement) {
-      issue.Block("unknown_loop_control");
-      continue;
-    }
-    const auto* loop = found->second.statement;
-    if (issue.budget == 0) {
-      issue.Block("unknown_issue_budget");
-      break;
-    }
-    issue.Visit(loop->start_, context);
-    issue.Visit(loop->stop_, context);
-    issue.Visit(loop->step_, context);
-  }
-  for (const auto& branch : mad.branch_path) {
-    issue.Visit(analysis.Guards().at(branch.id), context);
-  }
-  MadIssueEvidence result{issue.reaches_store_result, issue.blocker,
-                          GmDependency::NotExamined,  {},
-                          context.blocking_node,      context.blocking_interval};
-  if (issue.blocker) return result;
-  if (issue.gm_load_bases.empty()) {
-    result.gm = GmDependency::NoLoads;
-  } else {
-    if (store.call->args_.size() > 2) {
-      result.disjoint_parameters =
-          caller_storage.Prove(callee, AsVarLike(store.call->args_[2]).get(), issue.gm_load_bases);
-    }
-    result.gm = result.disjoint_parameters.size() == issue.gm_load_bases.size() ? GmDependency::Disjoint
-                                                                                : GmDependency::Unknown;
-  }
-  return result;
+size_t FindOperandBySite(const std::vector<ReuseOperandAccess>& accesses, const Site& site) {
+  const auto position = site.position == OperandPosition::Result ? "result" : "argument";
+  const auto phase = site.phase == AccessKind::Read ? "read" : "write";
+  const auto found = std::find_if(accesses.begin(), accesses.end(), [&](const auto& access) {
+    return access.statement == site.statement && access.expression == site.expression &&
+           access.position == position && access.index == site.operand && access.phase == phase;
+  });
+  INTERNAL_CHECK(found != accesses.end()) << "Missing DSA handoff operand";
+  return static_cast<size_t>(found - accesses.begin());
 }
 
-std::optional<ByteSpan> ExactContiguousSpan(const std::optional<ReusePhysicalFootprint>& range) {
-  if (!range || !range->must || !range->may) return std::nullopt;
-  const auto& a = *range->must;
-  const auto& b = *range->may;
-  if (a.rows != 1 || b.rows != 1 || a.offset != b.offset || a.width != b.width || a.width == 0 ||
-      a.width > std::numeric_limits<uint64_t>::max() - a.offset) {
-    return std::nullopt;
-  }
-  return ByteSpan{a.offset, a.offset + a.width};
-}
-
-// Both endpoints execute in forward order on the first visit. The dependency
-// index separately records whether it already orders those two instructions.
-struct AccumulatorHandoff {
-  size_t old_access;
-  size_t new_access;
-  bool ordered_in_index;
-  AccumulatorMode first_generation;
-  ByteSpan old_read;
-  ByteSpan new_write;
-  uint64_t new_allocation_size;
-  ReadCompletion completion;
-  MadIssueEvidence issue;
-
-  [[nodiscard]] std::optional<dsa::PairedReuseWindow> Window() const {
-    if (first_generation != AccumulatorMode::Initialize ||
-        completion.state != CompletionState::PotentiallyOutstanding || issue.blocker ||
-        issue.reaches_store_result ||
-        (issue.gm != GmDependency::Disjoint && issue.gm != GmDependency::NoLoads) || new_write.begin != 0 ||
-        new_write.end != new_allocation_size) {
-      return std::nullopt;
-    }
-    return dsa::PairedReuseWindow{{old_read.begin, old_read.end}, {new_write.begin, new_write.end}};
-  }
-};
-
-std::optional<AccumulatorHandoff> AnalyzeAccumulatorHandoff(
-    size_t prior, size_t following, const AllocationPlan& plan, const AccessAnalysis& analysis,
-    const AccessRecorder& inventory, const FunctionPtr& callee, CallerGmDisjointness& caller_storage) {
-  if (plan.intervals[prior].memory_space != MemorySpace::Acc ||
-      plan.intervals[following].memory_space != MemorySpace::Acc || analysis.HasEarlyExit() ||
-      analysis.ExceedsDirectionalControlDepth() || IsExternalRoot(plan, prior, analysis) ||
-      IsExternalRoot(plan, following, analysis)) {
-    return std::nullopt;
-  }
-
-  const auto& accesses = inventory.accesses;
-  const auto& operations = inventory.operations;
-  std::optional<size_t> terminal;
-  std::optional<size_t> initial;
-  for (size_t i = 0; i < accesses.size(); ++i) {
-    const auto& access = accesses[i];
-    if (operations[i].metadata) continue;
-    if (access.interval == prior) {
-      terminal = i;
-    } else if (access.interval == following && !initial) {
-      initial = i;
-    }
-  }
-  if (!terminal || !initial) return std::nullopt;
-  const auto& store = operations[*terminal];
-  const auto& first = operations[*initial];
-  // Find the write phase by stable occurrence coordinates. Pair-filtered
-  // records can omit any number of other operands between the two phases.
-  size_t write = *initial;
-  if (first.endpoint.access_kind == AccessKind::Read && first.accumulator_mode) {
-    const Site site = first.endpoint.GetSite();
-    const auto found = std::find_if(operations.begin(), operations.end(), [&](const auto& operation) {
-      const Site candidate = operation.endpoint.GetSite();
-      return operation.call == first.call && candidate.statement == site.statement &&
-             candidate.expression == site.expression && candidate.position == site.position &&
-             candidate.operand == site.operand && candidate.phase == AccessKind::Write;
-    });
-    if (found == operations.end()) return std::nullopt;
-    write = static_cast<size_t>(found - operations.begin());
-  }
-  if (write >= accesses.size() || accesses[write].interval != following ||
-      operations[write].call != first.call || operations[write].endpoint.node != first.endpoint.node ||
-      !first.endpoint.branch_path.empty() || !store.endpoint.branch_path.empty() ||
-      !store.endpoint.loop_stack.empty() || store.endpoint.node >= first.endpoint.node ||
-      (store.endpoint.statement->GetKind() != ObjectKind::AssignStmt &&
-       store.endpoint.statement->GetKind() != ObjectKind::EvalStmt) ||
-      (first.endpoint.statement->GetKind() != ObjectKind::AssignStmt &&
-       first.endpoint.statement->GetKind() != ObjectKind::EvalStmt)) {
-    return std::nullopt;
-  }
-  const auto old_range = ExactContiguousSpan(accesses[*terminal].physical_footprint);
-  const auto new_range = ExactContiguousSpan(accesses[write].physical_footprint);
-  const auto mode = operations[write].first_generation;
-  if ((mode != AccumulatorMode::Initialize && mode != AccumulatorMode::Accumulate) ||
-      !operations[write].supported || operations[write].endpoint.access_kind != AccessKind::Write ||
-      store.endpoint.access_kind != AccessKind::Read || store.endpoint.operand_index != 0 ||
-      !IsOp(store.call, "tile.store") || !old_range || !new_range) {
-    return std::nullopt;
-  }
-  const DirectionalAccess old{store.endpoint, PipeType::FIX, std::nullopt};
-  const DirectionalAccess next{operations[write].endpoint, PipeType::M, std::nullopt};
-  MadIssueEvidence issue;
-  if (mode == AccumulatorMode::Initialize) {
-    issue = AnalyzeMadIssue(store, operations[write], analysis, callee, caller_storage);
-  }
-  return AccumulatorHandoff{*terminal,
-                            write,
-                            analysis.Order().HappensBefore(old.endpoint.node, next.endpoint.node),
-                            mode,
-                            *old_range,
-                            *new_range,
-                            plan.intervals[following].size,
-                            StoreReadCompletion(old, next, analysis, false),
-                            std::move(issue)};
-}
-
-ReuseHandoffWitness DescribeAccumulatorHandoff(const AccumulatorHandoff& handoff) {
+ReuseHandoffWitness DescribeAccumulatorHandoff(const AccumulatorHandoff& handoff,
+                                               const std::vector<ReuseOperandAccess>& accesses) {
   const auto& issue = handoff.issue;
   ReuseHandoffWitness witness{};
-  witness.old_access = handoff.old_access;
-  witness.new_access = handoff.new_access;
+  witness.old_access = FindOperandBySite(accesses, handoff.store);
+  witness.new_access = FindOperandBySite(accesses, handoff.mad);
   witness.reason = "boxed_accumulator_handoff";
   witness.last_access = "terminal_fix_read";
   const bool fresh = handoff.first_generation == AccumulatorMode::Initialize;
@@ -930,10 +615,9 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
     RecordIndexDependency(ordered.second, analysis, recorder);
   }
   if (explanation.pair_gate != "eligible") return;
-  if (auto handoff =
-          AnalyzeAccumulatorHandoff(ordered.first, ordered.second, plan, analysis, recorder.inventory,
-                                    recorder.callee, recorder.caller_storage)) {
-    explanation.accumulator_handoffs.push_back(DescribeAccumulatorHandoff(*handoff));
+  if (auto handoff = AnalyzeAccumulatorHandoff(ordered.first, ordered.second, plan, analysis, recorder.callee,
+                                               recorder.caller_storage, AccumulatorQuery::Explanation)) {
+    explanation.accumulator_handoffs.push_back(DescribeAccumulatorHandoff(*handoff, explanation.accesses));
   }
   const auto describe = [&](const std::vector<AllocationFrontier>& views, const OrderIndex& order,
                             HandoffRule rule) {
@@ -988,24 +672,14 @@ ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const Alloca
   result.production_edges = reuse_access::RecognizeFromAccesses(
       func, backend, allocation_plan, analysis, enumeration, recorder.caller_storage, nullptr, &trace);
   if (const auto& accepted = trace.accepted.evidence) {
-    const auto lookup = [&](const reuse_access::Site& site) {
-      const auto position = site.position == reuse_access::OperandPosition::Result ? "result" : "argument";
-      const auto phase = site.phase == reuse_access::AccessKind::Read ? "read" : "write";
-      const auto found =
-          std::find_if(result.accesses.begin(), result.accesses.end(), [&](const auto& access) {
-            return access.statement == site.statement && access.expression == site.expression &&
-                   access.position == position && access.index == site.operand && access.phase == phase;
-          });
-      INTERNAL_CHECK(found != result.accesses.end()) << "Missing accepted DSA handoff operand";
-      return static_cast<size_t>(found - result.accesses.begin());
-    };
     for (const auto& event : accepted->alternatives) {
       using Relation = reuse_access::IterationRelation;
       const auto iteration = event.relation == Relation::Forward      ? "forward"
                              : event.relation == Relation::LaterVisit ? "later_visit"
                                                                       : "next_iteration";
-      result.activations.push_back(
-          {lookup(event.terminal), lookup(event.initial), iteration, event.crossed_loop, event.window});
+      result.activations.push_back({reuse_access::FindOperandBySite(result.accesses, event.terminal),
+                                    reuse_access::FindOperandBySite(result.accesses, event.initial),
+                                    iteration, event.crossed_loop, event.window});
     }
   }
   result.visited_by_enumerator = trace.candidate.visited;

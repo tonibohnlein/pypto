@@ -77,6 +77,60 @@ return pl.tile.store(second,[16,0],{"tmp" if drain else "out"})""",
     assert peaks["Acc"] == (2048 if drain else 1024)
 
 
+@pytest.mark.parametrize(
+    ("mode", "init", "expected"),
+    [
+        ("input_fence", "k == 0", "accumulator_fix"),
+        ("input_fence", "k < 1", "accumulator_fix"),
+        ("both_fences", "k == 0", "none"),
+        ("no_fence", "k == 0", "none"),
+        ("input_fence", "k == 1", "none"),
+        ("unknown_fence", "k == 0", "none"),
+        ("unknown_trip_count", "k == 0", "none"),
+    ],
+)
+def test_fix_to_initializing_mad_changes_default_acc_placement(mode: str, init: str, expected: str):
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)"
+    pre = fence if mode != "no_fence" else ""
+    post = {"both_fences": fence, "unknown_fence": f"if limit > 0:\n    {fence}"}.get(mode, "")
+    stop = "limit" if mode == "unknown_trip_count" else "2"
+    proof, offsets, peaks = _analyze(
+        "lhs: pl.Tensor[[16,16],pl.BF16], rhs: pl.Tensor[[16,16],pl.BF16], "
+        "out: pl.Out[pl.Tensor[[32,16],pl.FP32]], limit: pl.Scalar[pl.INDEX]",
+        f"""la = pl.load(lhs,[0,0],[16,16],target_memory=pl.Mem.Mat)
+rb = pl.load(rhs,[0,0],[16,16],target_memory=pl.Mem.Mat)
+left = pl.move(la,target_memory=pl.Mem.Left)
+right = pl.move(rb,target_memory=pl.Mem.Right)
+prior = pl.tile.matmul(left,right)
+{pre}
+a = pl.store(prior,[0,0],out)
+{post}
+seed = pl.tile.create([16,16],dtype=pl.FP32,target_memory=pl.Mem.Acc)
+for k in pl.range({stop}):
+    updated = pl.tile.matmul_acc(seed,left,right,init_cond=({init}))
+    ret = pl.store(updated,[16,0],a)""",
+        ("prior", "seed"),
+        "AIC",
+    )
+    assert proof["edge_origin"] == expected
+    if expected == "none":
+        assert offsets == (0, 0) and peaks["Acc"] == 1024
+        assert not proof["activations"]
+        return
+
+    assert offsets == (0, 1024) and peaks["Acc"] == 2048
+    (event,) = proof["activations"]
+    (witness,) = proof["accumulator_handoffs"]
+    assert event["iteration"] == "forward" and event["crossed_loop"] is None
+    assert event["window"] == (0, 1024, 0, 1024)
+    assert event["old_access"] == witness["old_access"] and event["new_access"] == witness["new_access"]
+    assert proof["accesses"][event["old_access"]]["issue_pipe"] == "FIX"
+    assert proof["accesses"][event["new_access"]]["issue_pipe"] == "M"
+    assert proof["accesses"][event["new_access"]]["effect"] == "write"
+    edge = next(edge for edge in proof["production_edges"] if edge["first_name"].startswith("prior"))
+    assert edge["cost"] == 1 and "windows" in edge and edge["windows"] == [(0, 1024, 0, 1024)]
+
+
 def test_element_transfers_still_use_scalar_resource():
     proof, _, _ = _analyze(
         "out: pl.Out[pl.Tensor[[1,32],pl.FP32]]",

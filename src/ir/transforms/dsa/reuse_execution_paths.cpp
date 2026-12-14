@@ -64,7 +64,7 @@ std::optional<int64_t> EvaluateGuard(const ExprPtr& expression, const ExecutionC
   if (!lhs || !rhs) return std::nullopt;
   switch (expression->GetKind()) {
     case ObjectKind::Add: {
-      if (!choice.diagnostic_arithmetic) return std::nullopt;
+      if (!choice.allow_checked_addition) return std::nullopt;
       const auto type = As<ScalarType>(expression->GetType());
       const auto left_type = As<ScalarType>(binary->left_->GetType());
       const auto right_type = As<ScalarType>(binary->right_->GetType());

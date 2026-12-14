@@ -209,6 +209,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/dsa/reuse_access_analysis.cpp
     src/ir/transforms/dsa/reuse_execution_paths.cpp
     src/ir/transforms/dsa/reuse_directional.cpp
+    src/ir/transforms/dsa/reuse_accumulator.cpp
     src/ir/transforms/dsa/reuse_frontier.cpp
     src/ir/transforms/dsa/reuse_handoff.cpp
     src/ir/transforms/dsa/reuse_candidates.cpp

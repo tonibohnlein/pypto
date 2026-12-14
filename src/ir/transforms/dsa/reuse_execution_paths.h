@@ -31,11 +31,11 @@ struct ExecutionChoice {
   std::vector<std::pair<const Var*, bool>> booleans;
   const Var* induction = nullptr;
   std::optional<int64_t> index;
-  // Only the diagnostic MAD analysis supplies a second induction variable
-  // and enables arithmetic; production handoff evaluation stays unchanged.
+  // MAD generation analysis can evaluate two induction variables and
+  // opt into checked addition for an initialization predicate.
   const Var* second_induction = nullptr;
   std::optional<int64_t> second_index;
-  bool diagnostic_arithmetic = false;
+  bool allow_checked_addition = false;
 };
 
 constexpr size_t kGuardExpressionLimit = 24;

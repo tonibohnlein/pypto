@@ -514,7 +514,22 @@ def launch(self, weight: pl.Tensor[[16, 16], pl.BF16], ext: pl.Tensor[[16, 16], 
     assert bool(witness["shadow_windows"]) == has_window
     bare = _explain_pair(function, "prior", "seed")
     assert bare["accumulator_handoffs"][0]["gm_alias"] == "unknown_gm_alias"
-    assert proof["production_edges"] == bare["production_edges"]
+    assert bare["edge_origin"] == "none"
+    assert proof["edge_origin"] == ("accumulator_fix" if has_window else "none")
+    assert proof["production_edges"] == testing.recognize_dsa_reuse_penalties(function, program=program)
+    reference = _explain_pair(function, "seed", "prior", reference=True, program=program)
+    assert proof["production_edges"] == reference["production_edges"]
+    assert proof["activations"] == reference["activations"]
+    unrelated = _explain_pair(function, "left", "right", program=program)
+    assert unrelated["production_edges"] == proof["production_edges"]
+    if has_window:
+        (event,) = proof["activations"]
+        assert event["old_access"] == witness["old_access"]
+        assert event["new_access"] == witness["new_access"]
+        assert event["window"] == (0, 1024, 0, 1024)
+    else:
+        assert proof["production_edges"] == bare["production_edges"]
+        assert not proof["activations"]
     no_calls = ir.Program([function], "standalone", function.span)
     assert (
         _explain_pair(function, "prior", "seed", program=no_calls)["accumulator_handoffs"]

@@ -115,6 +115,7 @@ class DsaPlacementPenalty(TypedDict):
             "directional_windows",
             "pipeline_split_store",
             "dynamic_store",
+            "accumulator_fix",
         ]
         | None
     )
@@ -338,6 +339,7 @@ class DsaPairExplanation(TypedDict):
         "directional_windows",
         "pipeline_split_store",
         "dynamic_store",
+        "accumulator_fix",
     ]
     separations: list[str]
     production_edges: list[DsaReusePenaltyEdge]

@@ -205,10 +205,19 @@ For an accumulator handoff, the optional `program` argument supplies caller stor
 disjoint across every call in that program, including forwarding wrappers and asynchronous submits.
 A fresh `tensor.create` has distinct storage from a different live creation or incoming argument.
 Two external arguments, missing arguments and unresolved views leave the relation unknown.
-Only when every outstanding GM load is covered can this evidence clear the GM check for a diagnostic
-byte window. The FIX completion check and production placement policy are independent.
-A first MAD that consumes the live accumulator is reported as `accumulates_live_value`.
-A live-in value, a completed FIX read, or an unresolved GM dependency suppresses the diagnostic window.
+Caller evidence clears the GM check only when it covers every outstanding GM load.
+An all-pipe fence before FIX can instead prove that earlier input loads have completed.
+
+On the A2/A3 Tile path, DSA-RP can add one `accumulator_fix` preference from a terminal
+boxed FIX read to an independent MAD that first initializes the entire incoming Acc
+allocation. The preference uses the exact paired FIX and MAD byte windows. Existing
+whole-root preferences take precedence. The witness identifies the FIX input and MAD
+write, including when the MAD first initializes in a counted sequential loop.
+The planner checks FIX completion independently of GM data dependence and prices the
+handoff only when FIX may remain outstanding. A partial write, a live accumulator input
+(`accumulates_live_value`), unresolved control, or unresolved issue dependence prevents
+the new preference. The supplemental search admits up to 128 candidate pairs and
+shares the lazy caller storage index across the program.
 
 An operand's optional `physical_footprint` reports byte bounds for
 ordinary A2/A3 Tile-path Vec-to-ND stores, dense literal fills and boxed accumulator MADs. Each reported

@@ -25,6 +25,7 @@
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "reuse_access_analysis.h"
 #include "reuse_access_facts.h"
+#include "reuse_accumulator.h"
 #include "reuse_candidates.h"
 #include "reuse_frontier.h"
 #include "reuse_penalty_policy.h"
@@ -76,6 +77,8 @@ std::vector<RecognizedReusePenalty> RecognizeFromAccesses(
   EnumerateCandidates(policy, allocation_plan, models, analysis, enumeration,
                       trace ? &trace->candidate : nullptr, work);
 
+  RecognizeAccumulatorHandoffs(func, allocation_plan, analysis, caller, policy, work);
+
   if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
       !analysis.HasEarlyExit() && !analysis.HasUnmodelledSync() && analysis.AllPipeFences().empty()) {
     const auto& ids = analysis.IntervalsByBase();
@@ -113,6 +116,8 @@ const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin) {
       return "directional_whole";
     case ReusePenaltyOrigin::DirectionalWindows:
       return "directional_windows";
+    case ReusePenaltyOrigin::AccumulatorFix:
+      return "accumulator_fix";
     case ReusePenaltyOrigin::PipelineSplitStore:
       return "pipeline_split_store";
     case ReusePenaltyOrigin::DynamicStore:
