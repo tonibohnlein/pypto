@@ -51,6 +51,7 @@
 #include "reuse_index_dependency.h"
 #include "reuse_issue_dependency.h"
 #include "reuse_recognition.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
 
@@ -955,8 +956,14 @@ ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const Alloca
   result.production_edges = reuse_access::RecognizeFromAccesses(
       func, backend, allocation_plan, analysis, enumeration, recorder.caller_storage, nullptr, &trace);
   result.visited_by_enumerator = trace.candidate.visited;
-  if (trace.candidate.origin) {
-    result.edge_origin = ReusePenaltyOriginName(*trace.candidate.origin);
+  // Attribute only the accepted edge, including structural witnesses that
+  // the indexed search never visited.
+  for (const auto& edge : result.production_edges) {
+    if (edge.first_interval == pair.first && edge.second_interval == pair.second) {
+      result.visited_by_enumerator = true;
+      result.edge_origin = ReusePenaltyOriginName(edge.origin);
+      break;
+    }
   }
   reuse_access::ExplainRequestedPair(allocation_plan, analysis, trace.models, recorder);
   return result;

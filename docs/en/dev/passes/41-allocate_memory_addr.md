@@ -528,11 +528,16 @@ Pass AllocateMemoryAddr();
   ordinary accesses keep their original order so a newly proved operation
   on another root cannot displace their endpoints. Byte-range evidence
   qualifies each direction separately without certifying a whole allocation.
-- `EnumerateCandidates` sends both indexed and exhaustive candidates through
-  `FindPairHandoff`. The latter returns the winning rule and paired windows.
-  The search charges one unit per eligible pair. Structural loop rules run
-  separately. Pair and loop diagnostics consume these decisions without
-  promoting any additional edges.
+- `EnumerateCandidates` sends indexed and exhaustive candidates through
+  `FindPairHandoff`. Pair rules, split stores and dynamic loop stores
+  submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes
+  separated pairs and overlapping lifetimes and charges the first eligible
+  witness once per unordered pair. Reversing a pair swaps both sides of
+  each byte window together. Explanations read the accepted edge.
+- After strict placement fails, the adapter maps guarded scratch evidence
+  to buffer IDs. `PricePipelineRelaxation` adds a unit for each demoted
+  stage relation and one more for a matching guarded scratch handoff.
+  Existing strict penalties retain their weights and byte windows.
 - `dsa_adapter::BuildProblem` derives the narrow in-memory DSA-RP model
 - `dsa::CanonicalGreedySolver` searches capacity-fitting placements and
   `dsa::ValidateSolution` independently checks the result

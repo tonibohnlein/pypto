@@ -25,11 +25,11 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "reuse_penalty_policy.h"
 
 namespace pypto::ir::dsa_adapter {
 namespace {
 using Values = std::map<const Var*, int64_t>;
-using Pair = std::pair<size_t, size_t>;
 using Integer = std::optional<int64_t>;
 
 // A bounded concrete witness in index arithmetic. In particular a kernel's block 0
@@ -123,23 +123,23 @@ std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
 class DynamicStoreRecognizer {
  public:
   DynamicStoreRecognizer(FunctionPtr f, CallerGmDisjointness& caller, const AllocationPlan& plan,
-                         const std::vector<RecognizedReusePenalty>& existing,
-                         DynamicStoreDecisions* decisions, ReuseRecognitionWork* work)
-      : decisions_(decisions), work_(work), func_(std::move(f)), plan_(plan), caller_(caller) {
+                         reuse_access::ReusePenaltyPolicy& policy, DynamicStoreDecisions* decisions,
+                         ReuseRecognitionWork* work)
+      : decisions_(decisions),
+        work_(work),
+        func_(std::move(f)),
+        plan_(plan),
+        caller_(caller),
+        policy_(policy) {
     for (size_t i = 0; i < plan.intervals.size(); i++) {
       if (auto root = Local(plan.intervals[i].variable);
           root && !plan.declared_allocation_sizes.count(root)) {
         ids_[root] = i;
       }
     }
-    for (const auto& edge : existing) used_.emplace(edge.first_interval, edge.second_interval);
-    for (const auto& s : plan.separations) hard_.insert(std::minmax(s.first, s.second));
   }
 
-  std::vector<RecognizedReusePenalty> Run() {
-    Walk(As<SeqStmts>(func_->body_), {}, 0);
-    return std::move(added_);
-  }
+  void Run() { Walk(As<SeqStmts>(func_->body_), {}, 0); }
 
  private:
   void Decline(const char* reason) {
@@ -362,26 +362,24 @@ class DynamicStoreRecognizer {
         Decline("earlier_access_to_store_root");
         continue;
       }
-      const Pair p = std::minmax(output, load.id);
       if (work_) ++work_->candidate_pairs;
-      if (used_.count(p) || hard_.count(p)) {
-        Decline("existing_or_hard_relation");
-        continue;
-      }
-      const auto& a = plan_.intervals.at(p.first);
-      const auto& b = plan_.intervals.at(p.second);
-      if (!(a.last_use_point < b.def_point || b.last_use_point < a.def_point)) {
+      const auto& old = plan_.intervals.at(output);
+      const auto& next = plan_.intervals.at(load.id);
+      // The loop witness additionally needs a strict gap at the statement
+      // boundary, even for intervals allowing an in-place last read.
+      if (!(old.last_use_point < next.def_point || next.last_use_point < old.def_point)) {
         Decline("live_overlap");
         continue;
       }
-      const uint64_t x = p.first == output ? rect->bytes : load.rect.bytes,
-                     y = p.second == output ? rect->bytes : load.rect.bytes;
-      if (x > a.size || y > b.size) {
+      if (rect->bytes > old.size || load.rect.bytes > next.size) {
         Decline("root_extent");
         continue;
       }
-      used_.insert(p);
-      added_.push_back({p.first, p.second, 1, {{{0, x}, {0, y}}}, ReusePenaltyOrigin::DynamicStore});
+      if (!policy_.Submit({output, load.id},
+                          {ReusePenaltyOrigin::DynamicStore, {{{0, rect->bytes}, {0, load.rect.bytes}}}})) {
+        Decline("existing_or_hard_relation");
+        continue;
+      }
       if (decisions_) ++(*decisions_)[load.gm ? "added_store_to_load" : "added_store_to_vector_fill"];
     }
   }
@@ -391,15 +389,13 @@ class DynamicStoreRecognizer {
   const AllocationPlan& plan_;
   CallerGmDisjointness& caller_;
   std::map<const Var*, size_t> ids_;
-  std::set<Pair> used_, hard_;
-  std::vector<RecognizedReusePenalty> added_;
+  reuse_access::ReusePenaltyPolicy& policy_;
 };
 }  // namespace
 
-std::vector<RecognizedReusePenalty> RecognizeDynamicStores(
-    const FunctionPtr& func, CallerGmDisjointness& caller, const AllocationPlan& plan,
-    const std::vector<RecognizedReusePenalty>& existing, DynamicStoreDecisions* decisions,
-    ReuseRecognitionWork* work) {
-  return DynamicStoreRecognizer(func, caller, plan, existing, decisions, work).Run();
+void RecognizeDynamicStores(const FunctionPtr& func, CallerGmDisjointness& caller, const AllocationPlan& plan,
+                            reuse_access::ReusePenaltyPolicy& policy, DynamicStoreDecisions* decisions,
+                            ReuseRecognitionWork* work) {
+  DynamicStoreRecognizer(func, caller, plan, policy, decisions, work).Run();
 }
 }  // namespace pypto::ir::dsa_adapter

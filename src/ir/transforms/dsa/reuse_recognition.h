@@ -13,7 +13,6 @@
 
 #include <cstddef>
 #include <map>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,7 +24,7 @@
 #include "reuse_access_analysis.h"
 #include "reuse_candidates.h"
 #include "reuse_frontier.h"
-#include "reuse_handoff.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -35,20 +34,13 @@ namespace pypto::ir::dsa_adapter::reuse_access {
 struct RecognitionTrace {
   RecognitionTrace(PairKey pair, ReusePairExplanation& output)
       : frontier{pair.first, pair.second, output.explicit_frontier_comparisons},
-        candidate{pair, false, std::nullopt},
+        candidate{pair, false},
         dynamic_stores(output.dynamic_store_decisions) {}
 
   FrontierTrace frontier;
   CandidateTrace candidate;
   std::map<std::string, size_t>& dynamic_stores;
   AccessFrontiers models;
-
-  void RecordStructuralEdge(const RecognizedReusePenalty& edge) {
-    if (candidate.requested == PairKey{edge.first_interval, edge.second_interval}) {
-      candidate.visited = true;
-      candidate.origin = edge.origin;
-    }
-  }
 };
 
 std::vector<RecognizedReusePenalty> RecognizeFromAccesses(

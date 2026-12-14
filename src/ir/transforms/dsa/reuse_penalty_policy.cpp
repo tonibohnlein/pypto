@@ -1,0 +1,90 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#include "reuse_penalty_policy.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <set>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "pypto/ir/transforms/dsa/allocation_plan.h"
+#include "pypto/ir/transforms/dsa/dsa_allocation_decision.h"
+#include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "reuse_witness.h"
+
+namespace pypto::ir::dsa_adapter::reuse_access {
+namespace {
+constexpr uint64_t kHandoffWeight = 1;
+constexpr uint64_t kStageWeight = 1;
+}  // namespace
+
+ReusePenaltyPolicy::ReusePenaltyPolicy(const AllocationPlan& plan) : plan_(plan) {
+  for (const auto& separation : plan.separations) {
+    excluded_.insert(NormalizePair(separation.first, separation.second));
+  }
+}
+
+bool ReusePenaltyPolicy::Eligible(PairKey pair) const {
+  return pair.first != pair.second && !excluded_.count(NormalizePair(pair.first, pair.second)) &&
+         !LifetimePairBlocker(plan_, pair);
+}
+
+bool ReusePenaltyPolicy::Submit(PairKey pair, PairHandoff handoff) {
+  if (!Eligible(pair)) return false;
+  if (pair.first > pair.second) {
+    std::swap(pair.first, pair.second);
+    for (auto& window : handoff.windows) std::swap(window.first, window.second);
+  }
+  excluded_.insert(pair);
+  penalties_.push_back({pair.first, pair.second, kHandoffWeight, std::move(handoff.windows), handoff.origin});
+  return true;
+}
+
+std::vector<RecognizedReusePenalty> ReusePenaltyPolicy::Finish() && {
+  std::sort(penalties_.begin(), penalties_.end(), [](const auto& lhs, const auto& rhs) {
+    return std::tie(lhs.first_interval, lhs.second_interval) <
+           std::tie(rhs.first_interval, rhs.second_interval);
+  });
+  return std::move(penalties_);
+}
+
+dsa::DsaProblem PricePipelineRelaxation(const dsa::DsaProblem& strict,
+                                        const std::vector<dsa::Separation>& relaxable,
+                                        const std::set<BufferPair>& guarded_scratch,
+                                        DsaAllocationDecision* decision) {
+  auto relaxed = dsa::RelaxSeparationsToPenalties(strict, relaxable, kStageWeight);
+  // Only demoted pairs can receive a conditional contribution. In
+  // particular, preserve ordinary penalties and their paired byte windows.
+  std::set<BufferPair> boosted;
+  for (const auto& relation : relaxable) {
+    const BufferPair pair = std::minmax(relation.first, relation.second);
+    const bool guarded = guarded_scratch.count(pair) != 0;
+    if (guarded) boosted.insert(pair);
+    if (decision) {
+      decision->pipeline_relaxations.emplace(
+          pair, guarded ? PipelineRelaxation{kStageWeight + kHandoffWeight,
+                                             PipelineRelaxationReason::GuardedScratchHandoff}
+                        : PipelineRelaxation{kStageWeight, PipelineRelaxationReason::PipelineStage});
+    }
+  }
+  if (!boosted.empty()) {
+    for (auto& edge : relaxed.reuse_penalties) {
+      if (edge.windows.empty() && boosted.count(std::minmax(edge.first, edge.second))) {
+        edge.weight += kHandoffWeight;
+      }
+    }
+  }
+  return relaxed;
+}
+}  // namespace pypto::ir::dsa_adapter::reuse_access

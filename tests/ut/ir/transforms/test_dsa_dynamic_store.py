@@ -10,17 +10,22 @@ from pypto.backend import BackendType
 pytestmark = pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
 
 
-def _program(width, caller, *, store_cols=None, metadata=True):
+def _program(width, caller, *, store_cols=None, metadata=True, with_scale=False):
     store_shape = "cols" if store_cols is None else str(store_cols)
     store_view = f"pl.tile.set_validshape(result, 1, {store_shape})" if metadata else "result"
     tile = f"pl.Tensor[[1, {width}], pl.BF16]"
+    scale = ""
+    if with_scale:
+        scale = """
+        scale = pl.tile.full([1, 32], pl.FP32, 2.0)
+        scaled = pl.tile.col_expand_mul(fp, scale)"""
     kernel = f"""@pl.function(type=pl.FunctionType.AIV)
 def kernel(self, x: {tile}, out: pl.Out[{tile}]):
     for i in pl.range(0, {width}, 32):
         cols = pl.min({width} - i, 32)
         src = pl.load(x, [0, i], [1, 32], valid_shape=[1, cols], target_memory=pl.Mem.Vec)
-        fp = pl.cast(src, target_type=pl.FP32)
-        result = pl.cast(fp, target_type=pl.BF16, mode="rint")
+        fp = pl.cast(src, target_type=pl.FP32){scale}
+        result = pl.cast({"scaled" if with_scale else "fp"}, target_type=pl.BF16, mode="rint")
         view = {store_view}
         out = pl.store(view, [0, i], out)
 """
@@ -82,3 +87,26 @@ def test_loop_store_reuse_requires_proven_callers_and_dense_successor(
             )
             assert why["edge_origin"] == "dynamic_store" and why["production_edges"] == edges
         assert passes.allocate_memory_addr()(program).get_function("kernel") is not None
+
+
+def test_dynamic_store_preserves_window_orientation(ascend_backend):
+    """The outgoing BF16 root follows both incoming writers in allocation order."""
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = _program(64, "fresh", with_scale=True)
+        fn = program.get_function("kernel")
+        assert fn is not None
+        decision = testing.get_dsa_allocation_decision(fn, program=program)
+        dynamic = [p for p in decision["placement"]["penalties"] if p["strict_origin"] == "dynamic_store"]
+        assert sorted(p["windows"] for p in dynamic) == [[(0, 64, 0, 64)], [(0, 128, 0, 64)]]
+        assert all(p["weight"] == 1 for p in dynamic)
+        assert len({(p["first_interval"], p["second_interval"]) for p in dynamic}) == 2
+        for edge in dynamic:
+            report = testing.explain_dsa_reuse_penalties(
+                fn,
+                edge["second_interval"],
+                edge["first_interval"],
+                program=program,
+                reference_enumeration=True,
+            )
+            assert report["edge_origin"] == "dynamic_store"
+            assert report["production_edges"] == decision["production_edges"]

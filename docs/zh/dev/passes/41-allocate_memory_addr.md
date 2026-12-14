@@ -403,9 +403,14 @@ Pass AllocateMemoryAddr();
 - `BuildFrontiers` 为每个分配构建一个前沿，在统一的资源顺序下组合整块访问证明。
   仅有普通访问的分配保留原顺序，避免其他分配上新证明的操作改变其端点。
   字节范围证据分别判定两个方向的访问，不能据此推断整个分配都被访问。
-- `EnumerateCandidates` 将索引扫描和穷举得到的候选对都交给 `FindPairHandoff`，
-  由后者返回命中的规则和成对的字节窗口。搜索对每个符合条件的分配对计一个单位的代价。
-  循环结构规则单独运行。分配对和循环诊断读取这些决策，不会添加额外的惩罚边。
+- `EnumerateCandidates` 将索引扫描和穷举得到的候选对都交给 `FindPairHandoff`。
+  分配对规则、分段存储和动态循环存储依次提交不带代价的证据。
+  `ReusePenaltyPolicy` 排除必须分离或生命周期重叠的分配对，
+  每个无序对只按首个符合条件的证据计一次代价。交换两个分配时同时交换每个字节窗口的两侧。
+  诊断读取最终采用的惩罚边。
+- 严格放置失败后，适配器将受保护的临时空间交接证据映射到缓冲区 ID。
+  `PricePipelineRelaxation` 为每个降级的流水级关系计一个单位的代价，
+  对匹配的临时空间交接再加一个单位。原有严格惩罚边的权重和字节窗口保持不变。
 - `dsa_adapter::BuildProblem` 构建精简的进程内 DSA-RP 模型
 - `dsa::CanonicalGreedySolver` 搜索满足容量的放置，
   `dsa::ValidateSolution` 独立验证结果

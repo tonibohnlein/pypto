@@ -11,9 +11,6 @@
 
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 
-#include <algorithm>
-#include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -28,7 +25,7 @@
 #include "reuse_access_analysis.h"
 #include "reuse_candidates.h"
 #include "reuse_frontier.h"
-#include "reuse_handoff.h"
+#include "reuse_penalty_policy.h"
 #include "reuse_recognition.h"
 
 namespace pypto::ir::dsa_adapter {
@@ -72,45 +69,26 @@ std::vector<RecognizedReusePenalty> RecognizeFromAccesses(
     ReuseRecognitionWork* work, RecognitionTrace* trace) {
   auto models =
       BuildFrontiers(allocation_plan, analysis, enumeration, trace ? &trace->frontier : nullptr, work);
-  auto penalties = EnumerateCandidates(allocation_plan, models, analysis, enumeration,
-                                       trace ? &trace->candidate : nullptr, work);
+  ReusePenaltyPolicy policy(allocation_plan);
+  EnumerateCandidates(policy, allocation_plan, models, analysis, enumeration,
+                      trace ? &trace->candidate : nullptr, work);
 
   if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
       !analysis.HasEarlyExit() && !analysis.HasUnmodelledSync() && analysis.AllPipeFences().empty()) {
-    const auto candidates = FindSplitStoreHandoffs(func);
-    if (!candidates.empty()) {
-      std::unordered_set<PairKey, PairKeyHash> excluded;
-      for (const auto& edge : penalties) excluded.insert({edge.first_interval, edge.second_interval});
-      for (const auto& sep : allocation_plan.separations) {
-        excluded.insert(NormalizePair(sep.first, sep.second));
-      }
-      const auto& ids = analysis.IntervalsByBase();
-      for (const auto& [load, store] : candidates) {
-        const auto a = ids.find(load), b = ids.find(store);
-        if (a == ids.end() || b == ids.end() || a->second == b->second) continue;
-        const auto pair = NormalizePair(a->second, b->second);
-        if (work) ++work->candidate_pairs;
-        if (LifetimePairBlocker(allocation_plan, pair) || !excluded.insert(pair).second) continue;
-        penalties.push_back({pair.first, pair.second, 1, {}, ReusePenaltyOrigin::PipelineSplitStore});
-        if (trace) trace->RecordStructuralEdge(penalties.back());
-      }
+    const auto& ids = analysis.IntervalsByBase();
+    for (const auto& [load, store] : FindSplitStoreHandoffs(func)) {
+      const auto a = ids.find(load), b = ids.find(store);
+      if (a == ids.end() || b == ids.end() || a->second == b->second) continue;
+      if (work) ++work->candidate_pairs;
+      policy.Submit({a->second, b->second}, {ReusePenaltyOrigin::PipelineSplitStore, {}});
     }
     if (analysis.HasRepeatingLoop() && !analysis.ExceedsDirectionalControlDepth()) {
-      auto* decisions = trace ? &trace->dynamic_stores : nullptr;
-      for (auto& edge : RecognizeDynamicStores(func, caller, allocation_plan, penalties, decisions, work)) {
-        if (trace) trace->RecordStructuralEdge(edge);
-        penalties.push_back(std::move(edge));
-      }
+      RecognizeDynamicStores(func, caller, allocation_plan, policy, trace ? &trace->dynamic_stores : nullptr,
+                             work);
     }
   }
-  std::sort(penalties.begin(), penalties.end(),
-            [](const RecognizedReusePenalty& lhs, const RecognizedReusePenalty& rhs) {
-              return std::tie(lhs.first_interval, lhs.second_interval) <
-                     std::tie(rhs.first_interval, rhs.second_interval);
-            });
-
   if (trace) trace->models = std::move(models);
-  return penalties;
+  return std::move(policy).Finish();
 }
 }  // namespace reuse_access
 

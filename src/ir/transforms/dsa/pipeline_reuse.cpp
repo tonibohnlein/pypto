@@ -2,18 +2,28 @@
 #include "pipeline_reuse.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
+#include "pypto/backend/common/backend.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir::dsa_adapter {
 namespace {
@@ -71,7 +81,9 @@ std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch) {
     if (!call) continue;
     if (IsOp(call, "tile.load")) {
       auto stage = Stage(call);
-      if (!stage || result.load || !(result.load = Root(assign->var_))) return {};
+      if (!stage || result.load) return {};
+      result.load = Root(assign->var_);
+      if (!result.load) return {};
       result.stage = *stage;
     } else if (IsOp(call, "tile.row_sum")) {
       if (!result.load || result.scratch || Stage(call) != result.stage || call->args_.size() < 2) return {};
@@ -125,7 +137,9 @@ std::optional<Load> AccumulatorLoad(const CallPtr& call, const VarPtr& result) {
        valid = As<MakeTuple>(call->args_[3]);
   auto ref = Root(result);
   if (!ref || tile->dtype_ != DataType::INT32 || !indices || !shape || !valid ||
-      indices->elements_.size() != 2 || shape->elements_.size() != 2 || valid->elements_.size() != 2) return {};
+      indices->elements_.size() != 2 || shape->elements_.size() != 2 || valid->elements_.size() != 2) {
+    return {};
+  }
   auto width = As<ConstInt>(shape->elements_[1]);
   if (!width || width->value_ <= 0 || !AreExprsEqual(width, valid->elements_[1])) return {};
   return Load{indices->elements_[0], indices->elements_[1], valid->elements_[0], width->value_, ref};
@@ -145,7 +159,9 @@ std::optional<Store> CastStore(const CallPtr& store, const VarPtr& result, const
   const auto& source = store->args_[0];
   auto shape = definitions.find(source.get());
   if (shape == definitions.end() || !IsOp(shape->second, "tile.set_validshape") ||
-      shape->second->args_.size() != 3) return {};
+      shape->second->args_.size() != 3) {
+    return {};
+  }
   auto producer = shape->second->args_[0];
   auto cast = definitions.find(producer.get());
   if (cast == definitions.end() || !IsOp(cast->second, "tile.cast")) return {};
@@ -155,9 +171,12 @@ std::optional<Store> CastStore(const CallPtr& store, const VarPtr& result, const
   auto idx = As<MakeTuple>(store->args_[1]);
   auto width = As<ConstInt>(shape->second->args_[2]);
   if (!stage || Stage(shape->second) != stage || !ref || !original || ref->base_ != original->base_ ||
-      ref->size_ != original->size_ || tile->dtype_ != DataType::BF16 || !idx || idx->elements_.size()!=2 ||
-      !width || width->value_ <= 0 || tile->shape_.size()!=2 || !AreExprsEqual(tile->shape_[1], width)) return {};
-  return Store{store->args_[2], result,*stage, idx->elements_[0], idx->elements_[1], shape->second->args_[1], width->value_, ref};
+      ref->size_ != original->size_ || tile->dtype_ != DataType::BF16 || !idx || idx->elements_.size() != 2 ||
+      !width || width->value_ <= 0 || tile->shape_.size() != 2 || !AreExprsEqual(tile->shape_[1], width)) {
+    return {};
+  }
+  return Store{store->args_[2],         result,        *stage, idx->elements_[0], idx->elements_[1],
+               shape->second->args_[1], width->value_, ref};
 }
 
 void MatchStores(const ForStmtPtr& loop, PipelineRootPairs& pairs) {
@@ -173,34 +192,40 @@ void MatchStores(const ForStmtPtr& loop, PipelineRootPairs& pairs) {
     auto call = As<Call>(assign->value_);
     if (!call) continue;
     definitions.emplace(assign->var_.get(), call);
-    if (IsOp(call,"tile.load")) {
+    if (IsOp(call, "tile.load")) {
       auto stage = Stage(call);
       auto load = AccumulatorLoad(call, assign->var_);
       if (stage && load) loads[*stage].push_back(*load);
-    } else if (IsOp(call,"tile.store")) {
+    } else if (IsOp(call, "tile.store")) {
       auto store = CastStore(call, assign->var_, definitions);
       if (store && loads.count(store->stage)) stores[store->stage].push_back(*store);
     }
   }
   for (const auto& [stage, segments] : stores) {
     auto found = loads.find(stage);
-    if (segments.size()!=2 || found == loads.end() || found->second.size()!=1) continue;
+    if (segments.size() != 2 || found == loads.end() || found->second.size() != 1) continue;
     const auto& load = found->second.front();
     const auto& wide = segments.front();
     const auto& narrow = segments.back();
     auto column = As<Add>(narrow.column);
-    if (wide.result != narrow.destination || !column || wide.width <= narrow.width || load.width-wide.width != narrow.width ||
-        !AreExprsEqual(load.column, wide.column) || !AreExprsEqual(column->left_, wide.column) ||
-        !As<ConstInt>(column->right_) || As<ConstInt>(column->right_)->value_ != wide.width ||
-        !AreExprsEqual(load.row, wide.row) || !AreExprsEqual(load.row, narrow.row) ||
-        !AreExprsEqual(load.valid_rows, wide.valid_rows) || !AreExprsEqual(load.valid_rows, narrow.valid_rows)) continue;
+    if (wide.result != narrow.destination || !column || wide.width <= narrow.width ||
+        load.width - wide.width != narrow.width || !AreExprsEqual(load.column, wide.column) ||
+        !AreExprsEqual(column->left_, wide.column) || !As<ConstInt>(column->right_) ||
+        As<ConstInt>(column->right_)->value_ != wide.width || !AreExprsEqual(load.row, wide.row) ||
+        !AreExprsEqual(load.row, narrow.row) || !AreExprsEqual(load.valid_rows, wide.valid_rows) ||
+        !AreExprsEqual(load.valid_rows, narrow.valid_rows)) {
+      continue;
+    }
     pairs.emplace_back(load.ref->base_.get(), narrow.ref->base_.get());
   }
 }
 
 }  // namespace
 
-PipelineRootPairs FindGuardedScratchHandoffs(const FunctionPtr& func) {
+PipelineRootPairs FindGuardedScratchHandoffs(const FunctionPtr& func, const backend::Backend* backend) {
+  if (!backend || backend->GetTargetName() != "a2a3" || func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
+    return {};
+  }
   LoopVisitor visitor(MatchScratch);
   visitor.VisitStmt(func->body_);
   return visitor.pairs;

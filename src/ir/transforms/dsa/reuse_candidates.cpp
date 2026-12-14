@@ -15,7 +15,6 @@
 #include <array>
 #include <cstddef>
 #include <map>
-#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -27,68 +26,41 @@
 #include "reuse_execution_order.h"
 #include "reuse_frontier.h"
 #include "reuse_handoff.h"
+#include "reuse_penalty_policy.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
 namespace {
-/// Shared promotion decision for one ordered allocation pair.
-class PairPromoter {
+// Multiple resource buckets can expose the same pair. Visit it once
+// regardless of whether the handoff analysis produces evidence.
+class PairSearch {
  public:
-  PairPromoter(const AllocationPlan& plan, const AccessFrontiers& models, const AccessAnalysis& analysis,
-               CandidateTrace* trace, ReuseRecognitionWork* work)
-      : plan_(plan), models_(models), analysis_(analysis), trace_(trace), work_(work) {
-    // A correctness separation removes the pair from the model entirely, and a
-    // pipeline-only separation is performance intent owned by the no-fit
-    // relaxation. Neither may also carry a hazard penalty.
-    for (const AllocationSeparation& separation : plan.separations) {
-      separated_.insert(NormalizePair(separation.first, separation.second));
-    }
-  }
+  PairSearch(ReusePenaltyPolicy& policy, const AllocationPlan& plan, const AccessFrontiers& models,
+             const AccessAnalysis& analysis, CandidateTrace* trace, ReuseRecognitionWork* work)
+      : policy_(policy), plan_(plan), models_(models), analysis_(analysis), trace_(trace), work_(work) {}
 
-  /// Evaluate one unordered allocation pair exactly once.
-  void Consider(size_t first, size_t second, std::vector<RecognizedReusePenalty>* penalties) {
+  void Consider(size_t first, size_t second) {
     if (first == second) return;
     const PairKey pair = NormalizePair(first, second);
     if (!evaluated_.insert(pair).second) return;
     if (work_) ++work_->candidate_pairs;
-    const bool recording = trace_ && trace_->requested == pair;
-    if (recording) trace_->visited = true;
-    if (separated_.count(pair) != 0) return;
-
-    if (LifetimePairBlocker(plan_, pair)) return;
-
-    auto handoff = FindPairHandoff(plan_, analysis_, models_, pair, work_);
-    if (!handoff) return;
-    if (recording) trace_->origin = handoff->origin;
-    // The historical policy charges once per allocation pair, including when
-    // more than one paired window overlaps.
-    penalties->push_back({pair.first, pair.second, 1, std::move(handoff->windows), handoff->origin});
+    if (trace_ && trace_->requested == pair) trace_->visited = true;
+    if (!policy_.Eligible(pair)) return;
+    if (auto handoff = FindPairHandoff(plan_, analysis_, models_, pair, work_)) {
+      policy_.Submit(pair, std::move(*handoff));
+    }
   }
 
  private:
+  ReusePenaltyPolicy& policy_;
   const AllocationPlan& plan_;
   const AccessFrontiers& models_;
   const AccessAnalysis& analysis_;
   CandidateTrace* trace_;
   ReuseRecognitionWork* work_;
-  std::unordered_set<PairKey, PairKeyHash> separated_;
   std::unordered_set<PairKey, PairKeyHash> evaluated_;
 };
-
-/// Readable specification of the pair universe: every allocation pair. Used by
-/// tests to pin the indexed sweep below.
-std::vector<RecognizedReusePenalty> EnumerateAllPairs(const AllocationPlan& plan,
-                                                      const AccessFrontiers& models,
-                                                      const AccessAnalysis& analysis, CandidateTrace* trace) {
-  PairPromoter promoter(plan, models, analysis, trace, nullptr);
-  std::vector<RecognizedReusePenalty> penalties;
-  for (size_t first = 0; first < models.roots.size(); ++first) {
-    for (size_t second = first + 1; second < models.roots.size(); ++second) {
-      promoter.Consider(first, second, &penalties);
-    }
-  }
-  return penalties;
-}
 
 template <typename Visit>
 void VisitIndexedResources(const AccessFrontiers& models, size_t interval, bool terminal, Visit visit) {
@@ -106,15 +78,9 @@ void VisitIndexedResources(const AccessFrontiers& models, size_t interval, bool 
 }
 
 /// Sweep each memory space for cross-resource candidates. The coarse test
-/// last_use_point <= def_point includes touching lifetimes. PairPromoter
-/// checks the effective read/write intervals before admitting a penalty.
-std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& plan,
-                                                          const AccessFrontiers& models,
-                                                          const AccessAnalysis& analysis,
-                                                          CandidateTrace* trace, ReuseRecognitionWork* work) {
-  PairPromoter promoter(plan, models, analysis, trace, work);
-  std::vector<RecognizedReusePenalty> penalties;
-
+/// last_use_point <= def_point includes touching lifetimes. The policy
+/// checks the effective intervals before requesting a handoff.
+void EnumerateIndexedSweep(const AllocationPlan& plan, const AccessFrontiers& models, PairSearch& search) {
   std::map<MemorySpace, std::vector<size_t>> active_by_space;
   for (size_t index = 0; index < models.roots.size(); ++index) {
     const auto& root = models.roots[index];
@@ -158,7 +124,7 @@ std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& 
         for (size_t resource = 0; resource < kResourceCount; ++resource) {
           if (resource == initial_resource) continue;
           for (size_t prior : terminal_bucket[resource]) {
-            promoter.Consider(prior, current, &penalties);
+            search.Consider(prior, current);
           }
         }
       });
@@ -168,24 +134,27 @@ std::vector<RecognizedReusePenalty> EnumerateIndexedSweep(const AllocationPlan& 
         for (size_t resource = 0; resource < kResourceCount; ++resource) {
           if (resource == terminal_resource) continue;
           for (size_t next : initial_bucket[resource]) {
-            promoter.Consider(next, current, &penalties);
+            search.Consider(next, current);
           }
         }
       });
     }
   }
-  return penalties;
 }
 
 }  // namespace
 
-std::vector<RecognizedReusePenalty> EnumerateCandidates(const AllocationPlan& plan,
-                                                        const AccessFrontiers& models,
-                                                        const AccessAnalysis& analysis,
-                                                        ReuseEnumeration enumeration, CandidateTrace* trace,
-                                                        ReuseRecognitionWork* work) {
-  return enumeration == ReuseEnumeration::ReferenceAllPairs
-             ? EnumerateAllPairs(plan, models, analysis, trace)
-             : EnumerateIndexedSweep(plan, models, analysis, trace, work);
+void EnumerateCandidates(ReusePenaltyPolicy& policy, const AllocationPlan& plan,
+                         const AccessFrontiers& models, const AccessAnalysis& analysis,
+                         ReuseEnumeration enumeration, CandidateTrace* trace, ReuseRecognitionWork* work) {
+  const bool reference = enumeration == ReuseEnumeration::ReferenceAllPairs;
+  PairSearch search(policy, plan, models, analysis, trace, reference ? nullptr : work);
+  if (!reference) return EnumerateIndexedSweep(plan, models, search);
+
+  for (size_t first = 0; first < models.roots.size(); ++first) {
+    for (size_t second = first + 1; second < models.roots.size(); ++second) {
+      search.Consider(first, second);
+    }
+  }
 }
 }  // namespace pypto::ir::dsa_adapter::reuse_access

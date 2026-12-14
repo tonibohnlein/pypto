@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
+#include "reuse_penalty_policy.h"
 
 namespace pypto {
 namespace ir {
@@ -209,45 +210,15 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
 
 dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared, const FunctionPtr& func,
                                     const backend::Backend* backend, DsaAllocationDecision* decision) {
-  constexpr uint64_t kPipelineWeight = 1;
-  auto relaxed =
-      dsa::RelaxSeparationsToPenalties(prepared.strict_problem, prepared.pipeline_pairs, kPipelineWeight);
-  if (decision) {
-    for (const auto& pair : prepared.pipeline_pairs) {
-      decision->pipeline_relaxations.emplace(
-          CanonicalPair(pair.first, pair.second),
-          PipelineRelaxation{kPipelineWeight, PipelineRelaxationReason::PipelineStage});
-    }
-  }
-  if (!backend || backend->GetTargetName() != "a2a3" || func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
-    return relaxed;
-  }
-  std::set<std::pair<dsa::BufferId, dsa::BufferId>> carried;
-  for (const auto& [load, scratch] : FindGuardedScratchHandoffs(func)) {
+  std::set<reuse_access::BufferPair> carried;
+  for (const auto& [load, scratch] : FindGuardedScratchHandoffs(func, backend)) {
     const auto a = prepared.buffer_id_by_base.find(load), b = prepared.buffer_id_by_base.find(scratch);
     if (a != prepared.buffer_id_by_base.end() && b != prepared.buffer_id_by_base.end()) {
       carried.insert(CanonicalPair(a->second, b->second));
     }
   }
-  if (carried.empty()) return relaxed;
-  // Ordinary hazard penalties on other pairs, including windowed penalties,
-  // keep their original cost. Only boost relations demoted in this solve.
-  std::set<std::pair<dsa::BufferId, dsa::BufferId>> boost;
-  for (const auto& pair : prepared.pipeline_pairs) {
-    auto key = CanonicalPair(pair.first, pair.second);
-    if (carried.count(key)) boost.insert(key);
-  }
-  for (auto& edge : relaxed.reuse_penalties) {
-    if (!edge.windows.empty()) continue;
-    const auto pair = CanonicalPair(edge.first, edge.second);
-    if (boost.count(pair) == 0) continue;
-    ++edge.weight;
-    if (decision) {
-      decision->pipeline_relaxations.at(pair) = {kPipelineWeight + 1,
-                                                 PipelineRelaxationReason::GuardedScratchHandoff};
-    }
-  }
-  return relaxed;
+  return reuse_access::PricePipelineRelaxation(prepared.strict_problem, prepared.pipeline_pairs, carried,
+                                               decision);
 }
 
 std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(

@@ -11,16 +11,12 @@
 #ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_CANDIDATES_H_
 #define PYPTO_IR_TRANSFORMS_DSA_REUSE_CANDIDATES_H_
 
-#include <cstddef>
-#include <optional>
-#include <vector>
-
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
 #include "reuse_frontier.h"
-#include "reuse_handoff.h"
+#include "reuse_penalty_policy.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -29,12 +25,9 @@ namespace pypto::ir::dsa_adapter::reuse_access {
 struct CandidateTrace {
   PairKey requested;
   bool visited = false;
-  std::optional<ReusePenaltyOrigin> origin;
 };
-std::vector<RecognizedReusePenalty> EnumerateCandidates(const AllocationPlan& plan,
-                                                        const AccessFrontiers& models,
-                                                        const AccessAnalysis& analysis,
-                                                        ReuseEnumeration enumeration, CandidateTrace* trace,
-                                                        ReuseRecognitionWork* work);
+void EnumerateCandidates(ReusePenaltyPolicy& policy, const AllocationPlan& plan,
+                         const AccessFrontiers& models, const AccessAnalysis& analysis,
+                         ReuseEnumeration enumeration, CandidateTrace* trace, ReuseRecognitionWork* work);
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_CANDIDATES_H_

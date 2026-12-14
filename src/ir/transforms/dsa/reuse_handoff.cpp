@@ -24,6 +24,7 @@
 #include "reuse_directional.h"
 #include "reuse_execution_order.h"
 #include "reuse_frontier.h"
+#include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
