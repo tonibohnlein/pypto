@@ -431,14 +431,30 @@ inputs and continue the reduction. The planner can place its first activation
 at 384 KiB, clear of the paired slices, while retaining the final weight
 address. This can let the backend defer a wait until the final weight load.
 
+A second BF16 pattern loads a 256 × 256 activation and a 128 × 256 weight per stage.
+The transpose view must follow its weight into the reduction. Both stages reuse the
+same two 32 KiB Left slots in order and use four distinct 16 KiB Right slots.
+For this pattern the score counts same-half bytes of both activations and weights.
+The planner tries placing each complete stage in one half, with the activation
+followed by its weight. This can raise the MAT peak from 384 to 448 KiB.
+
 After the ordinary solve, at most four coordinated placements move the two weight groups
-and the adjacent activation pair together. All views follow their roots. Each proposal must
+and their activations together. All views follow their roots. Each proposal must
 pass the existing solution validator and preserve MAT pipeline separation, even when another
 pool required fallback. The planner ranks reuse cost first, then same-half bytes,
 then overlap of the final activation with paired operands, then peak memory.
 Ties keep the incumbent. Unmatched pipelines, unaccounted MAT buffers, reserved MAT
 prefixes and already split pairs keep their original placement. The pass emits no new
 synchronization and leaves operation order unchanged.
+
+A separate A2/A3 Tile rule recognizes four fresh FP32 accumulator reductions
+in a peeled pipeline. The first two results go to AIV through unsplit pushes.
+Each remaining reduction consumes a popped operand and drains its result through
+two half-size stores at successive offsets. The middle two reductions must be
+inside a single-trip sequential loop. With a common stage, first-iteration MAD
+initialization and ordered disjoint lifetimes, the planner assigns one unit of
+overlap cost to each adjacent pair. Nonadjacent generations can reuse the same
+address. The rule leaves the loop structure, query buffers and AIV scratch intact.
 
 The A2/A3 Tile recognizer also prices a bounded sequential loop handoff across two feasible iterations. It follows a BF16 or FP32 dense store source through a matching `tile.set_validshape` and cast, and identifies the first full input load or independent literal fill on the next iteration. Each distinct-root pair can add one unit cost over the accessed byte windows. A load requires proof that its GM input and the preceding store destination are disjoint at every known call site. The pass traces fresh tensor allocations and forwarded arguments through the original program, sharing its lazy caller index across functions. An unresolved binding, a partial tile, or a software-pipelined loop does not qualify. Standalone tensor parameters alone provide no disjointness guarantee.
 

@@ -1284,6 +1284,7 @@ class AccessCollector : public IRVisitor {
   }
 
   const auto& RightRefills() const { return right_refills_; }
+  const auto& AccHandoffs() const { return acc_handoffs_; }
   bool IsRefillProduct(size_t id) const { return refill_products_.count(id) != 0; }
 
  protected:
@@ -1350,10 +1351,125 @@ class AccessCollector : public IRVisitor {
  private:
   bool TracksDirection() const { return recorder_ || use_directional_policy_; }
 
+  // Match a fresh, pipelined accumulator reduced by pairs of MADs. Never
+  // treat an update of a live accumulator as an independent first write.
+  std::optional<size_t> FreshReduction(const ForStmtPtr& loop, const VarPtr& initial,
+                                       const std::string& stage) const {
+    if (!loop || !initial || loop->iter_args_.size() != 1 || loop->return_vars_.size() != 1 ||
+        loop->iter_args_[0]->initValue_ != initial || ConstantValue(loop->start_) != 0 ||
+        !GetTripCount(loop).value_or(0)) return {};
+    const auto id = FindInterval(initial);
+    const auto tile = As<TileType>(initial->GetType());
+    if (!id || !IsFullyValidTile(tile) || tile->dtype_ != DataType::FP32 ||
+        tile->memory_space_ != MemorySpace::Acc || plan_.intervals[*id].variable != initial ||
+        FindInterval(loop->return_vars_[0]) != id ||
+        utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Acc) != plan_.intervals[*id].size) return {};
+    const auto ref = GetDefinedMemRef(tile);
+    if (ref->slot_index_ || ref->slot_count_ != 1 || ref->is_pinned_ ||
+        ConstantValue(ref->byte_offset_) != 0 || plan_.declared_allocation_sizes.count(ref->base_.get()))
+      return {};
+    const auto& ops = loop->body_->stmts_->stmts_;
+    if (ops.size() != 6) return {};
+    VarPtr acc = loop->iter_args_[0];
+    for (size_t i = 0; i < 2; ++i) {
+      const auto [left, a] = GetStatementCall(ops[2 * i].get());
+      const auto [right, b] = GetStatementCall(ops[2 * i + 1].get());
+      const auto [mad, result] = GetStatementCall(ops[4 + i].get());
+      if (!IsOp(left, "tile.extract") || !IsOp(right, "tile.extract") ||
+          !IsOp(mad, "tile.matmul_acc") || mad->args_.size() != 4 ||
+          mad->args_[0] != acc || mad->args_[1] != a || mad->args_[2] != b ||
+          mad->GetAttr<std::string>("pipeline_membership", "") != stage || FindInterval(result) != id)
+        return {};
+      if (!i) {
+        const auto init = As<Eq>(mad->args_[3]);
+        if (!init || init->left_ != loop->loop_var_ || ConstantValue(init->right_) != 0) return {};
+      }
+      acc = result;
+    }
+    if (loop->body_->yield_values_[0] != acc) return {};
+    return id;
+  }
+
+  // A peeled pipeline has two FIX pushes followed by two results drained
+  // through pairs of row views. A one-trip steady state executes exactly
+  // once, so its first/last handoffs are adjacent to the prologue/epilogue.
+  // Charge only neighbours. Older generations can reuse the same storage.
+  void FindAccHandoffs(const std::vector<StmtPtr>& outer, size_t middle) {
+    const auto bridge = As<ForStmt>(outer[middle]);
+    if (!bridge || GetTripCount(bridge) != 1 || middle < 3) return;
+    const auto& inner = bridge->body_->stmts_->stmts_;
+    size_t cursor = 0;
+    while (cursor < inner.size()) {
+      const auto [call, var] = GetStatementCall(inner[cursor].get());
+      if (!IsOp(call, "tile.load") && !IsOp(call, "tile.transpose_view") &&
+          (call || !var || !As<ScalarType>(var->GetType()))) break;
+      ++cursor;
+    }
+    std::array<size_t, 4> ids{};
+    std::string stage;
+    size_t pos = middle - 3;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (i == 1) pos = cursor;
+      if (i == 3) pos = middle + 1;
+      const auto& body = i == 1 || i == 2 ? inner : outer;
+      auto next = [&]() { return GetStatementCall(pos < body.size() ? body[pos++].get() : nullptr); };
+      const auto [create, initial] = next();
+      if (!IsOp(create, "tile.create")) return;
+      const auto tag = create->GetAttr<std::string>("pipeline_membership", "");
+      if (!i) stage = tag;
+      if (stage.empty() || tag != stage) return;
+      VarPtr popped;
+      if (i >= 2) {
+        const auto [pop, operand] = next();
+        if (!IsOp(pop, "tile.tpop_from_aiv") || !operand || pop->GetKwarg<int>("split", 0) != 0) return;
+        popped = operand;
+      }
+      if (pos == body.size()) return;
+      const auto loop = As<ForStmt>(body[pos++]);
+      const auto id = FreshReduction(loop, initial, stage);
+      if (!id || (i && plan_.intervals[ids[i - 1]].last_use_point >= plan_.intervals[*id].def_point)) return;
+      ids[i] = *id;
+      const auto& output = loop->return_vars_[0];
+      const auto release = next().first;
+      if (!release || release->GetKwarg<int>("split", 0) != 0) return;
+      if (i < 2) {
+        if (!IsOp(release, "tile.tpush_to_aiv") || release->args_.size() != 1 ||
+            release->args_[0] != output) return;
+        continue;
+      }
+      if (!IsOp(release, "system.tfree_to_aiv") || release->args_.size() != 1 ||
+          release->args_[0] != popped) return;
+      const auto bytes = plan_.intervals[*id].size;
+      for (size_t half = 0; half < 2; ++half) {
+        while (pos < body.size()) {
+          const auto [call, var] = GetStatementCall(body[pos].get());
+          if (call || !var || !As<ScalarType>(var->GetType())) break;
+          ++pos;
+        }
+        const auto [slice, view] = next();
+        const auto store = next().first;
+        if (!IsOp(slice, "tile.slice") || slice->args_.size() != 3 || slice->args_[0] != output ||
+            !IsOp(store, "tile.store") || store->args_.size() != 3 || store->args_[0] != view ||
+            FindInterval(view) != id) return;
+        const auto part = As<TileType>(view->GetType());
+        if (!IsFullyValidTile(part) || part->dtype_ != DataType::FP32 ||
+            utils::StaticPhysicalAllocationBytes(part, MemorySpace::Acc) != bytes / 2 ||
+            ConstantValue(GetDefinedMemRef(part)->byte_offset_) != static_cast<int64_t>(half * (bytes / 2)))
+          return;
+      }
+      if (i == 2 && pos != inner.size()) return;
+    }
+    if (plan_.intervals[ids[0]].size != plan_.intervals[ids[1]].size ||
+        plan_.intervals[ids[2]].size != plan_.intervals[ids[3]].size) return;
+    for (size_t i = 1; i < ids.size(); ++i) acc_handoffs_.emplace_back(ids[i - 1], ids[i]);
+  }
+
+  std::vector<std::pair<size_t, size_t>> acc_handoffs_;
+
   // Match successive fresh MADs that reuse the same left operand. Each
   // extract must feed its immediate consumer. A FIX store between products
   // does not release the Right operand of the most recent MAD.
-  void FindRightRefills(const SeqStmtsPtr& seq) {
+  void FindMatrixHandoffs(const SeqStmtsPtr& seq) {
     struct Product {
       VarPtr left;
       VarPtr source;
@@ -1364,6 +1480,7 @@ class AccessCollector : public IRVisitor {
     const auto& stmts = seq->stmts_;
     for (size_t i = 0; i + 1 < stmts.size(); ++i) {
       const auto [extract, rhs] = GetStatementCall(stmts[i].get());
+      if (IsOp(extract, "tile.tpush_to_aiv")) FindAccHandoffs(stmts, i + 1);
       if (IsOp(extract, "tile.store") && extract->args_.size() == 3 && extract->kwargs_.empty() &&
           !extract->HasAttr("pipeline_membership")) continue;
       if (auto a = As<AssignStmt>(stmts[i]); a && AsVarLike(a->value_)) continue;
@@ -1431,7 +1548,7 @@ class AccessCollector : public IRVisitor {
   }
 
   void VisitSequence(const SeqStmtsPtr& op) {
-    if (!buffer_ir_selected_ && backend_->GetTargetName() == "a2a3") FindRightRefills(op);
+    if (!buffer_ir_selected_ && backend_->GetTargetName() == "a2a3") FindMatrixHandoffs(op);
     const stmt_dep::StmtDependencyGraph graph = stmt_dep::BuildStmtDependencyGraph(op);
     for (const StmtPtr& stmt : op->stmts_) {
       const auto found = graph.predecessors.find(stmt.get());
@@ -5535,7 +5652,7 @@ std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func, 
       }
     }
   }
-  if (!collector.RightRefills().empty()) {
+  if (!collector.RightRefills().empty() || !collector.AccHandoffs().empty()) {
     std::unordered_set<PairKey, PairKeyHash> excluded;
     for (const auto& sep : allocation_plan.separations) excluded.insert(NormalizePair(sep.first, sep.second));
     for (auto& edge : penalties) {
@@ -5558,15 +5675,19 @@ std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func, 
       ++edge.cost;
       if (recorder && recorder->Matches(a, b)) recorder->explanation.edge_origin = "guarded_acc_store";
     }
-    for (auto [old, next] : collector.RightRefills()) {
+    auto add_handoff = [&](size_t old, size_t next, const char* origin) {
       const auto pair = NormalizePair(old, next);
       if (LifetimePairBlocker(allocation_plan.intervals[old], allocation_plan.intervals[next]) ||
-          !excluded.insert(pair).second) continue;
+          !excluded.insert(pair).second) return;
       if (recorder && recorder->Matches(pair.first, pair.second)) {
         recorder->explanation.visited_by_enumerator = true;
-        recorder->explanation.edge_origin = "right_refill";
+        recorder->explanation.edge_origin = origin;
       }
       penalties.push_back({pair.first, pair.second, 1, {}});
+    };
+    for (auto [old, next] : collector.RightRefills()) add_handoff(old, next, "right_refill");
+    for (auto [old, next] : collector.AccHandoffs()) {
+      add_handoff(old, next, "pipelined_acc_handoff");
     }
   }
   // A sync before the loop or an exit after it cannot order two adjacent

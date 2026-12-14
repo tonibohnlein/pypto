@@ -183,5 +183,34 @@ def test_bf16_mat_preserves_other_geometries(ascend_backend, rows, second):
     assert list(offsets.values()) == [[262144], [0], [262144 + 512 * rows], [131072]] * (2 if second else 1)
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("steps,partial", [(2, False), (16, False), (16, True)])
+def test_bf16_transposed_stage_placement(ascend_backend, steps, partial):
+    depth = steps * 256
+    activation = "pl.slice(x, [256, 256], [0, k], valid_shape=[128, 256])" if partial else "x[:, k : k + 256]"
+    program = pl.parse(f"""\
+@pl.program
+class Transposed:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[256, {depth}], pl.BF16],
+               w: pl.Tensor[[128, {depth}], pl.BF16, pl.TensorView(layout=pl.TensorLayout.NZ)],
+               y: pl.Out[pl.Tensor[[256, 128], pl.FP32]]) -> pl.Tensor[[256, 128], pl.FP32]:
+        acc = pl.create_tensor([256, 128], dtype=pl.FP32)
+        for i in pl.pipeline(0, {steps}, stage=2):
+            k = i * 256
+            a = {activation}
+            b = w[:, k : k + 256]
+            acc = pl.matmul_acc(acc, a, b, b_trans=True, init_cond=i == 0)
+        y[:, :] = acc
+        return y
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        offsets = _mat_offsets(_allocate(program))
+    # Each weight and its transpose must follow the activation of the same stage.
+    enabled = ascend_backend == BackendType.Ascend910 and steps > 2 and not partial
+    expected = [0, 128, 256, 384] if enabled else [0, 256, 128, 320]
+    assert list(offsets.values()) == [[v * 1024] * (1 + i % 2) for i, v in enumerate(expected)]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

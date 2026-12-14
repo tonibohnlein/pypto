@@ -20,7 +20,7 @@
 namespace pypto::ir::dsa_adapter {
 namespace {
 
-// A2/A3 measurements cover two 128 KiB weight groups in a 512 KiB MAT.
+// A2/A3 measurements cover two 128 KiB operands in a 512 KiB MAT.
 // The half boundary is an empirical address feature, not a physical bank ID.
 constexpr uint64_t kStageBytes = 128 * 1024;
 constexpr uint64_t kHalf = 2 * kStageBytes;
@@ -76,11 +76,11 @@ std::optional<Stage> SingleStage(const CallPtr& call) {
 
 // Only match a straight-line pair of L0 extractions followed by both MADs.
 // An intervening fence, different consumer or nested branch invalidates this
-// evidence of concurrent refill. BF16 uses the weight directly, INT8 via a transpose view.
+// evidence of concurrent refill. The weight may be a validated transpose view.
 bool ConsumesSlice(const ForStmtPtr& loop, const VarPtr& x, const VarPtr& weight, int64_t rows,
                    int64_t columns, DataType dtype = DataType::INT8) {
   const bool bf16 = dtype == DataType::BF16;
-  const int64_t depth = bf16 ? 32 : 32768 / columns;
+  const int64_t depth = bf16 ? 8192 / columns : 32768 / columns;
   if (!loop || loop->kind_ != ForKind::Sequential || Static(loop->start_) != 0 ||
       Static(loop->stop_) != (bf16 ? 256 : 512) || Static(loop->step_) != 2 * depth) return false;
   const auto& body = loop->body_->stmts_->stmts_;
@@ -124,19 +124,29 @@ class MatPipelines final : public IRVisitor {
     return buffer.id;
   }
 
-  // Four disjoint Left and Right slots allow extraction to cross a stage boundary.
-  // The peak alone cannot show whether two extracts share a slot after fallback.
-  bool DistinctSlots(const std::array<ForStmtPtr, 2>& loops) const {
+  // The 256-row projection fills Left with two 32 KiB extracts per stage.
+  // Its two Left slots are reused in order. Right still has four distinct slots.
+  bool MatchExtractSlots(const std::array<ForStmtPtr, 2>& loops, bool wide) const {
     std::array<std::set<uint64_t>, 2> slots;
+    std::array<uint64_t, 2> left{};
     for (const auto& loop : loops) {
       for (size_t j = 0; j < 4; ++j) {
         const auto* root = AllocationRoot(Def(loop->body_->stmts_->stmts_[j]).result);
         auto it = prepared_.buffer_id_by_base.find(root);
         if (!root || it == prepared_.buffer_id_by_base.end()) return false;
         const auto* offset = solution_.Find(it->second);
-        const uint64_t bytes = (j % 2 == 0 ? 8 : 16) * 1024;
-        if (!offset || *offset % bytes || prepared_.strict_problem.buffers[it->second].size != bytes ||
-            !slots[j % 2].insert(*offset).second) return false;
+        const uint64_t bytes = (j % 2 == 0 ? (wide ? 32 : 8) : 16) * 1024;
+        if (!offset || *offset % bytes || prepared_.strict_problem.buffers[it->second].size != bytes) {
+          return false;
+        }
+        if (wide && j % 2 == 0) {
+          if (loop == loops[1]) {
+            if (*offset != left[j / 2]) return false;
+            continue;
+          }
+          left[j / 2] = *offset;
+        }
+        if (!slots[j % 2].insert(*offset).second) return false;
       }
     }
     return true;
@@ -150,40 +160,56 @@ class MatPipelines final : public IRVisitor {
   };
 
   std::optional<Bf16Stage> ReadBf16Stage(const Definition& x, const Definition& w,
-                                         const ForStmtPtr& inner, const ExprPtr& acc) const {
+                                         const ForStmtPtr& inner, const ExprPtr& acc,
+                                         const Definition* view = nullptr) const {
+    const int64_t rows = view ? 256 : 128;
+    const int64_t columns = view ? 128 : 256;
     if (!IsOp(x.call, "tile.load") || !IsOp(w.call, "tile.load") ||
         x.call->args_.empty() || w.call->args_.empty() ||
-        !FullTile(x.result, MemorySpace::Mat, 128, 256, DataType::BF16) ||
-        !FullTile(w.result, MemorySpace::Mat, 256, 256, DataType::BF16) ||
-        !ConsumesSlice(inner, x.result, w.result, 128, 256, DataType::BF16) ||
-        inner->iter_args_[0]->initValue_ != acc) return {};
+        !FullTile(x.result, MemorySpace::Mat, rows, 256, DataType::BF16) ||
+        !FullTile(w.result, MemorySpace::Mat, columns, 256, DataType::BF16)) return {};
     auto stage = SingleStage(x.call);
-    auto a = Buffer(x.result, kStageBytes / 2);
-    auto b = Buffer(w.result, kStageBytes);
+    if (view && (!IsOp(view->call, "tile.transpose_view") || view->call->args_.size() != 1 ||
+                 view->call->args_[0] != w.result || SingleStage(view->call) != stage ||
+                 !FullTile(view->result, MemorySpace::Mat, 256, columns, DataType::BF16) ||
+                 AllocationRoot(view->result) != AllocationRoot(w.result))) return {};
+    if (!ConsumesSlice(inner, x.result, view ? view->result : w.result, rows, columns, DataType::BF16) ||
+        inner->iter_args_[0]->initValue_ != acc) return {};
+    const uint64_t activation_bytes = rows * 512;
+    auto a = Buffer(x.result, activation_bytes);
+    auto b = Buffer(w.result, columns * 512);
     if (!stage || SingleStage(w.call) != stage || !a || !b) return {};
-    return Bf16Stage{{*a, {*b}, kStageBytes / 2}, *stage, x.call->args_[0], w.call->args_[0]};
+    return Bf16Stage{{*a, {*b}, activation_bytes}, *stage, x.call->args_[0], w.call->args_[0]};
   }
 
   // Only accept a single full BF16 projection. With two separate projections sharing
   // L0 storage, the backend can drain completion credits after each K stage.
   void MatchBf16(const std::vector<StmtPtr>& siblings, size_t index, const ForStmtPtr& loop) {
     const auto& body = loop->body_->stmts_->stmts_;
-    if (loop->kind_ != ForKind::Sequential || Static(loop->start_) != 0 || Static(loop->step_) != 2 ||
-        Static(loop->stop_) < 4 || Static(loop->stop_) % 2 != 0 || body.size() != 8 ||
+    const auto step = Static(loop->step_);
+    if (loop->kind_ != ForKind::Sequential || Static(loop->start_) != 0 ||
+        (step != 2 && step != 512) || Static(loop->stop_) < 2 * step || Static(loop->stop_) % step ||
         loop->iter_args_.size() != 1) return;
+    const bool wide = body.size() == 10;
+    if (wide ? mat_count_ != 4 : (step != 2 || body.size() != 8)) return;
     for (size_t i = 0; i < 2; ++i) {
       auto scalar = Def(body[i]);
       if (!scalar.result || scalar.call || !As<ScalarType>(scalar.result->GetType())) return;
     }
-    // Two index computations, four loads, then the two chained reduction loops.
-    auto left = As<ForStmt>(body[6]);
-    auto right = As<ForStmt>(body[7]);
-    auto first = ReadBf16Stage(Def(body[2]), Def(body[3]), left, loop->iter_args_[0]);
+    // Two index computations and four loads, then two chained reductions.
+    // The wider activation requires a transposed weight in each reduction.
+    auto left = As<ForStmt>(body[wide ? 7 : 6]);
+    auto right = As<ForStmt>(body.back());
+    const auto view0 = wide ? Def(body[6]) : Definition{};
+    const auto view1 = wide ? Def(body[8]) : Definition{};
+    auto first = ReadBf16Stage(Def(body[2]), Def(body[3]), left, loop->iter_args_[0], wide ? &view0 : nullptr);
     if (!first || first->tag.second != 0) return;
-    auto second = ReadBf16Stage(Def(body[4]), Def(body[5]), right, left->return_vars_[0]);
+    auto second = ReadBf16Stage(Def(body[4]), Def(body[5]), right, left->return_vars_[0],
+                                wide ? &view1 : nullptr);
     if (!second || second->tag != Stage{first->tag.first, 1} ||
         first->activation != second->activation || first->weight != second->weight ||
-        loop->body_->yield_values_[0] != right->return_vars_[0] || !DistinctSlots({left, right})) return;
+        loop->body_->yield_values_[0] != right->return_vars_[0] ||
+        !MatchExtractSlots({left, right}, wide)) return;
 
     // An unpaired final K slice must immediately follow the paired loop,
     // consume its result and load from the same two input tensors.
@@ -284,18 +310,23 @@ class MatPipelines final : public IRVisitor {
   size_t mat_count_;
 };
 
-// Corresponding bytes occupy different halves between the two slice-relative
-// boundary crossings. This also handles weights straddling the boundary.
+// Count coincident bytes of corresponding operands, including tiles that
+// straddle the half boundary. Wide BF16 projections benefit from separating
+// both operands and keeping each activation with its own transposed weight.
 uint64_t SameHalfBytes(const Pair& pair, const dsa::DsaSolution& solution) {
-  const auto bytes = kStageBytes / pair[0].weights.size();
-  auto lower = [&](dsa::BufferId id) {
+  const bool wide = pair[0].activation_bytes == kStageBytes;
+  auto lower = [&](dsa::BufferId id, uint64_t bytes) {
     const auto start = solution.offsets.at(id);
     return start >= kHalf ? uint64_t{0} : std::min(bytes, kHalf - start);
   };
-  uint64_t shared = 0;
+  auto shared_bytes = [&](dsa::BufferId a, dsa::BufferId b, uint64_t size) {
+    const auto x = lower(a, size), y = lower(b, size);
+    return size - (std::max(x, y) - std::min(x, y));
+  };
+  uint64_t shared = wide ? shared_bytes(pair[0].activation, pair[1].activation, kStageBytes) : 0;
+  const auto bytes = wide ? kStageBytes / 2 : kStageBytes / pair[0].weights.size();
   for (size_t j = 0; j < pair[0].weights.size(); ++j) {
-    const auto a = lower(pair[0].weights[j]), b = lower(pair[1].weights[j]);
-    shared += bytes - (std::max(a, b) - std::min(a, b));
+    shared += shared_bytes(pair[0].weights[j], pair[1].weights[j], bytes);
   }
   return shared;
 }
@@ -363,8 +394,19 @@ void RefineMatPipelinePlacement(const FunctionPtr& func, const AllocationPlan& p
   };
   for (uint64_t first : {uint64_t{0}, kHalf}) {
     for (uint64_t x : {kStageBytes, kHalf + kStageBytes}) {
+      const bool wide = matched.pairs.front()[0].activation_bytes == kStageBytes;
+      if (wide && x != first + kStageBytes) continue;
       auto candidate = *result.solution;
       for (const auto& pair : matched.pairs) {
+        if (wide) {
+          // One complete stage per half. Never cross the two weights.
+          for (size_t i = 0; i < 2; ++i) {
+            const auto base = i == 0 ? first : kHalf - first;
+            candidate.offsets.at(pair[i].activation) = base;
+            candidate.offsets.at(pair[i].weights.front()) = base + kStageBytes;
+          }
+          continue;
+        }
         const auto bytes = kStageBytes / pair[0].weights.size();
         for (size_t j = 0; j < pair[0].weights.size(); ++j) {
           candidate.offsets.at(pair[0].weights[j]) = first + j * bytes;

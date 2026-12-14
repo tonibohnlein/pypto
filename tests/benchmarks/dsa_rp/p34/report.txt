@@ -1,0 +1,167 @@
+P3 and P4   Experimental DSA_RP   Ascend 910B2   2026-12-14
+
+Scope and decision
+Keep P3 for repeated transposed BF16 projections. Keep P4 as a narrower
+experimental accumulator rule. Its benefit is smaller than the 3% threshold.
+Neither requires a pypto-lib change, a scheduler change or a new solver.
+The pass leaves the default planner, PTOAS and synchronization policy intact.
+
+These are isolated kernel timings in microseconds on synthetic operands at
+production geometry. The reference is the preceding experimental DSA_RP at
+bd865a5e. The tested reference children match frozen DSA_RP at 936df3db.
+Stock PYPTO and end-to-end entry-point latency were outside these contrasts.
+
+Compiler-selected placements against the unchanged DSA_RP reference
+Case and input                Before      After      Change %    95% interval %
+DSpark prefill proj_a_mm_1    29.0651    27.8007      -4.347     -4.512 to -4.181
+MTP staged_swa_proj_a_mm      28.1719    26.7150      -5.168     -5.711 to -4.621
+MTP decode QK/PV window       16.5599    16.1614      -2.408     -2.958 to -1.854
+MTP decode QK/PV all blocks   38.0419    37.3588      -1.804     -2.380 to -1.223
+MTP decode QK/PV 8K scatter   37.8035    37.0819      -1.907     -2.164 to -1.650
+
+P3   MAT address selection
+The BF16 reduction loads two 256 x 256 activations and two 128 x 256
+weights. Each weight has a transpose view. At K depth 64 the two stages
+reuse the same two 32 KiB Left slots and have four distinct 16 KiB Right
+slots. Existing BF16 detection expected narrower activations, direct
+weights, a different K depth and four Left slots.
+
+All offsets below are KiB in X0 X1 W0 W1 order. Each weight view follows
+its root. Every variant retained the instruction order. The selected
+placement has unchanged native set/wait/barrier counts of 23/23/8.
+The measurements do not identify a physical bank.
+
+orig          0 128 256 320    previous
+x             0 384 256 320    X1 alone
+x0          384 128 256 320    X0 alone
+shift        64 192 320 384    translated control
+weight       64 192   0 384    W0 vs translated control
+both          0 384 128 320    complete stages, 512 KiB peak
+compact       0 256 128 192    split activations, both weights low
+aligned       0 256 128 384    selected, one complete stage per half
+cross         0 256 384 128    wrong weight pairing
+crossfull     0 384 320 128    wrong weight pairing at 512 KiB
+
+The first screens gave roughly 3% from separating activations. Moving a
+weight alone on the translated control saved about 0.55%. Both operands
+benefited when each stage stayed together. Crossing the weights retained
+only 1.80–2.19% in single screens. The 448 KiB aligned layout had similar
+screen latency to the 512 KiB layout. Against compact, the four-grant
+matched test moves just W1 and its transpose. It saves 1.478% on DSpark
+[1.312,1.644] and 1.598% on MTP [1.444,1.753]. These matched comparisons
+use separate reservations. Do not add them to the direct effects.
+
+The compiler adds coordinated complete-stage candidates at the half
+boundaries and counts corresponding activation and weight bytes sharing
+a half. All proposed offsets must pass solution validation and preserve
+MAT stage separation even after other pools fall back. The two measured
+functions both retain two relaxed Left slot pairs. Peak MAT is 384 to
+448 KiB. Existing INT8 and direct BF16 candidates are retained.
+
+P4   Catalogue 009   MTP main decode qk_pv_1
+The original score0, score1, PV0, PV1 accumulator roots (16,16,64,64 KiB)
+all reused offset zero. The first two results leave via pushes. The last
+two are stored as half views. The previous generic analysis left the push
+unclassified and saw partial stores. No accumulator edge was selected.
+A solver replay pricing only sibling pairs gave offsets 0,16,0,64.
+Pricing just the three adjacent pairs gives 0,64,0,64 KiB. Pricing every
+pair would also discourage useful nonadjacent reuse. See shadow.json.
+
+The new Tile IR rule checks a common pipeline stage, fresh reductions,
+two unsplit pushes, a one-trip middle loop, matching pop/release, ordered
+half stores, and disjoint lifetimes. Three unit penalties cover adjacent
+generations. The ordinary solver picks the measured alternating layout
+including the PV views. AIV is unchanged. Set/wait/barrier totals for
+the mixed kernel go from 70/70/40 to 71/71/40. Counting static instructions
+alone would miss this result. The gap between AIC and AIV last finishes
+shrinks on scatter and approaches zero on the window. See reservations.csv.
+
+Alternatives retained for attribution
+'orig' is previous DSA_RP. 'acc' is the selected change. 'query' moves
+only Q1, 'li' only the denominator and 'accq' both ACC and Q1. Individual
+query and denominator screens were neutral to slightly slower. 'all' moves
+all three without changing source order. 'expanded' adds head-pair loop
+expansion and separate max/scratch to 'all'.
+
+Comparison               Window % [95%]              8K scatter % [95%]
+all vs orig              -2.972 [-3.755,-2.182]      -2.595 [-2.915,-2.274]
+all vs acc               -0.492 [-1.641,+0.671]      -0.819 [-1.065,-0.572]
+expanded vs all          -2.888 [-5.902,+0.222]      -1.036 [-1.454,-0.617]
+
+All vs orig on all blocks gave -2.356% [-2.548,-2.164]. No P4 contrast
+cleared the predeclared threshold. The 009 window result of -5.374% used
+the expanded composite. Keep it separate from placement alone. Expansion
+and max/scratch relocation change together in the last contrast. No exact
+split of the two effects can be inferred from it. The original catalogue
+009 matched expansion experiments remain intact.
+
+Protocol
+86 single-card TaskQueue grants, 30 exploratory screens and 14 contrasts
+with four fresh grants each. Every grant contains four registrations in
+balanced rotation, 20 warmups and 100 measured invocations per registration.
+Spans run from first device worker start to last finish, with chip swimlane
+capture enabled and no PMU. Preparation, reset, host dispatch and validation
+are outside those spans. All 34,400 timed calls and 1,555,200 worker records
+were checked against the raw endpoints. Each round pairs the two candidate
+slots with the two reference slots. Average log ratios within each grant,
+then use the four grant means for a Student t interval with 3 degrees of
+freedom. Both repeat intervals (2/0, 3/1) were inside +/-3% in all 14
+contrasts. Only the two P3 direct intervals lie wholly below -3%.
+
+P3 uses 8 AICs and integral BF16 values from -2 to 2. Bands 0 and 7 each
+occur twice per contrast. Exact FP32 checks include untouched destination
+regions. P4 uses 24 AICs and 48 AIVs. Window activates 8 of 40 blocks.
+Dense and scatter activate all 40. The scatter fixture uses positions
+8192/8193 and synthetic compressed indices. The reference computes FP32
+QK and softmax statistics with BF16 exponential weights for the projected
+product. All three full output tensors initially contained 937. CPU checks
+used rtol 0.002, atol 0.0002. All four registrations agreed exactly in
+preflight. Validation is outside timing, once per registration. Neither
+fixture is a recorded full-model weight or top-K trace.
+
+Provenance
+Tests first forced the layouts. The experimental compiler independently
+replayed the captured preallocation IR, then generated byte-identical
+children and frozen-wrapper packets on the same inputs. Each timed job
+validated the host bytes supplied for registration. No device executable
+readback was performed. Fresh full parent builds additionally check the
+child bytes and function IDs. These are compile-only controls.
+
+See summary.csv for all 14 intervals and repeat controls and reservations.csv
+for all 86 job IDs, cards, seeds, means and evidence directory names.
+The raw archive remains on the measurement host.
+
+Parent rebuilds   807 native registrations, 13 changed
+All IDs and signatures agree. Comparing 667 PTO units found 12 changed
+units. Their normalized computation matched, with only MAT or Acc offsets
+changing. The complete compiled parents were not timed.
+
+DSpark prefill   321 registrations, 5 changed. IDs 61/144/221/264/292
+                 share identical before and after projection binaries.
+                 ID 221 was exercised independently.
+MTP prefill      297 registrations, 4 changed. ID 55 was timed. Three
+                 additional AICs matched the P4 rule. IDs 163,165,207
+                 are staged_sparse_part_qk_pv, staged_sparse_part_qk_pv_0
+                 and native_hca_raw_qk_pv.
+MTP main decode  189 registrations, 4 changed. IDs 101 and 161 have
+                 byte-identical qk_pv_1 AIC images. ID 161 was timed.
+                 IDs 24 and 132 are qk_pv and qk_pv_2.
+
+Before broader use of P4, test those five additional QK/PV binaries with
+their distinct signatures and reference fixtures. They have compile-only
+evidence. The numerically checked results above cover the tested kernels.
+
+Checks   406 DSA and allocation tests, 1071 adjacent tests and 8 CTests
+passed. The adjacent suite reported 9 deprecation warnings. Two earlier
+host-only audit attempts required corrections. The first tried to emit
+an entire mixed group instead of the two device children. The second
+keyed nested programs by name alone, losing repeated function names.
+The successful audit uses the enclosing program, function ID and name.
+No device reservations were dropped.
+
+Compiler patch against bd865a5eb2aa290497d60d666974be2cfed91930
+53dc3be86b33da37c359c945ddfdf25dbafbd2431190b1710560d0384d34e301
+Built extension
+e4e0d1b4cc741e93123bbcfebe7e17d218ba342f36934e86843c3d2f7afb59f7
+Local evidence archive   p34-20261214.tar.gz
+cfbc64e85161659533012ca44a838e5ce125deacbea9355e2fc2adde772043ac
