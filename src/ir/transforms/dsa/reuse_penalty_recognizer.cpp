@@ -1215,6 +1215,38 @@ class AccessCollector : public IRVisitor {
            HasExactVectorFootprint(call, value, access.access_kind, backend_->TryInferPipe(call), interval);
   }
 
+  bool HasBlockAlignedRows(const VarPtr& value) const {
+    const auto pitch = Views().Get(value).row_bytes;
+    return pitch && *pitch % kVecBlockBytes == 0;
+  }
+
+  // Reconstruct a DMA window before flattening. The generic view analysis
+  // intentionally forgets the root at reshape (a slice may have row gaps).
+  std::optional<ByteSpan> FlattenedStore(const VarPtr& flat, size_t interval) const {
+    const auto reshape = As<Call>(Views().DefinitionOf(flat));
+    if (!IsOp(reshape, "tile.reshape") || reshape->args_.size() != 2) return {};
+    const auto slice = AsVarLike(reshape->args_[0]);
+    if (!slice || !SameAllocation(flat, slice)) return {};
+    const auto window = As<Call>(Views().DefinitionOf(slice));
+    if (!IsOp(window, "tile.slice") || window->args_.size() != 3 ||
+        AsVarLike(window->args_[0]) != plan_.intervals[interval].variable ||
+        !IsOp(As<Call>(Views().DefinitionOf(plan_.intervals[interval].variable)), "tile.cast")) return {};
+    const auto bytes = ContiguousSlice(slice, interval);
+    const auto tile = As<TileType>(flat->GetType());
+    if (!bytes || tile->dtype_ != As<TileType>(slice->GetType())->dtype_ || tile->shape_.size() != 2 ||
+        !IsFullyValidTile(tile) || ConstantValue(tile->shape_[0]) != 1) return {};
+    const auto layout = tile_view_semantics::GetEffectiveTileView(*tile);
+    const auto ref = GetDefinedMemRef(tile);
+    const auto cols = ConstantValue(tile->shape_[1]);
+    if (layout.blayout != TileLayout::row_major || layout.slayout != TileLayout::none_box ||
+        layout.pad != PadValue::null || layout.compact != CompactMode::null || !layout.stride.empty() ||
+        (layout.start_offset && ConstantValue(layout.start_offset) != 0) || ref->slot_index_ ||
+        ref->slot_count_ != 1 || ref->is_pinned_ || ConstantValue(ref->byte_offset_) != 0 ||
+        bytes->begin != 0 || !cols || *cols <= 0 ||
+        static_cast<uint64_t>(*cols) != bytes->end / tile->dtype_.GetByte()) return {};
+    return bytes;
+  }
+
   bool IsProvedWholeLoad(const AccessEndpoint& access, uint64_t bytes) const {
     if (access.access_kind != AccessKind::Write || access.route.resource != AccessResource::InboundDma) {
       return false;
@@ -1250,6 +1282,9 @@ class AccessCollector : public IRVisitor {
     const Var* source_root = GmRoot(source);
     return source_root && source_root == GmRoot(destination) ? "shared_gm_storage" : nullptr;
   }
+
+  const auto& RightRefills() const { return right_refills_; }
+  bool IsRefillProduct(size_t id) const { return refill_products_.count(id) != 0; }
 
  protected:
   void VisitStmt_(const SeqStmtsPtr& op) override { VisitSequence(op); }
@@ -1314,6 +1349,61 @@ class AccessCollector : public IRVisitor {
 
  private:
   bool TracksDirection() const { return recorder_ || use_directional_policy_; }
+
+  // Match successive fresh MADs that reuse the same left operand. Each
+  // extract must feed its immediate consumer. A FIX store between products
+  // does not release the Right operand of the most recent MAD.
+  void FindRightRefills(const SeqStmtsPtr& seq) {
+    struct Product {
+      VarPtr left;
+      VarPtr source;
+      size_t right;
+      size_t acc;
+    };
+    std::optional<Product> previous;
+    const auto& stmts = seq->stmts_;
+    for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+      const auto [extract, rhs] = GetStatementCall(stmts[i].get());
+      if (IsOp(extract, "tile.store") && extract->args_.size() == 3 && extract->kwargs_.empty() &&
+          !extract->HasAttr("pipeline_membership")) continue;
+      if (auto a = As<AssignStmt>(stmts[i]); a && AsVarLike(a->value_)) continue;
+      const auto prior = std::exchange(previous, std::nullopt);
+      if (!IsOp(extract, "tile.extract") || !rhs || extract->args_.size() != 4 ||
+          extract->HasAttr("pipeline_membership")) continue;
+      const auto [mad, result] = GetStatementCall(stmts[i + 1].get());
+      if (!IsOp(mad, "tile.matmul") || mad->args_.size() != 2 || mad->args_[1] != rhs ||
+          mad->HasAttr("pipeline_membership")) continue;
+      const auto id = FindInterval(rhs);
+      const auto acc = FindInterval(result);
+      const auto tile = As<TileType>(rhs->GetType());
+      const auto left = AsVarLike(mad->args_[0]);
+      const auto source = AsVarLike(extract->args_[0]);
+      const auto mat = source ? As<TileType>(source->GetType()) : nullptr;
+      if (!id || !acc || !left || !mat || mat->memory_space_ != MemorySpace::Mat ||
+          !tile || tile->memory_space_ != MemorySpace::Right ||
+          tile->dtype_ != DataType::BF16 || !IsFullyValidTile(tile) ||
+          plan_.intervals[*id].variable != rhs || plan_.intervals[*acc].memory_space != MemorySpace::Acc ||
+          plan_.intervals[*acc].variable != result ||
+          utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Right) != plan_.intervals[*id].size)
+        continue;
+      const auto ref = GetDefinedMemRef(tile);
+      if (ref->slot_index_ || ref->slot_count_ != 1 || ref->is_pinned_ ||
+          ConstantValue(ref->byte_offset_) != 0 || plan_.declared_allocation_sizes.count(ref->base_.get()))
+        continue;
+      if (prior && prior->left == left && prior->source == source && prior->right != *id &&
+          prior->acc != *acc && plan_.intervals[prior->right].size == plan_.intervals[*id].size &&
+          plan_.intervals[prior->right].last_use_point < plan_.intervals[*id].def_point) {
+        right_refills_.emplace_back(prior->right, *id);
+        refill_products_.insert(prior->acc);
+        refill_products_.insert(*acc);
+      }
+      previous = Product{left, source, *id, *acc};
+      ++i;
+    }
+  }
+
+  std::vector<std::pair<size_t, size_t>> right_refills_;
+  std::unordered_set<size_t> refill_products_;
   void CheckDirectionalControlDepth() {
     exceeds_directional_control_depth_ |=
         branch_path_.size() + loop_stack_.size() > kDirectionalControlDepthLimit;
@@ -1341,6 +1431,7 @@ class AccessCollector : public IRVisitor {
   }
 
   void VisitSequence(const SeqStmtsPtr& op) {
+    if (!buffer_ir_selected_ && backend_->GetTargetName() == "a2a3") FindRightRefills(op);
     const stmt_dep::StmtDependencyGraph graph = stmt_dep::BuildStmtDependencyGraph(op);
     for (const StmtPtr& stmt : op->stmts_) {
       const auto found = graph.predecessors.find(stmt.get());
@@ -1854,11 +1945,6 @@ class AccessCollector : public IRVisitor {
     return root;
   }
 
-  bool HasBlockAlignedRows(const VarPtr& value) const {
-    const auto pitch = Views().Get(value).row_bytes;
-    return pitch && *pitch % kVecBlockBytes == 0;
-  }
-
   bool IsFullVectorBlockView(const VarPtr& value) {
     const auto interval = FindInterval(value);
     if (!interval) return false;
@@ -2198,7 +2284,7 @@ class AccessCollector : public IRVisitor {
     return std::nullopt;
   }
 
-  std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) {
+  std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) const {
     const auto view = Views().Get(value);
     const auto tile = As<TileType>(value->GetType());
     const uint64_t bytes = plan_.intervals[interval].size;
@@ -5227,6 +5313,142 @@ AccessCollector CollectAccesses(const FunctionPtr& func, const AllocationPlan& a
   return collector;
 }
 
+// A loop result and its iter_arg can name the same GM parameter. Require
+// unique whole-parameter storage here, then prove separation at every caller.
+const Var* WholeParameter(const FunctionPtr& func, const ExprPtr& value) {
+  const auto gm = AsTensorTypeLike(value->GetType());
+  if (!gm || !gm->memref_ || gm->tensor_view_ || ConstantValue((*gm->memref_)->byte_offset_) != 0)
+    return nullptr;
+  const Var* match = nullptr;
+  for (const auto& param : func->params_) {
+    const auto t = AsTensorTypeLike(param->GetType());
+    if (!t || !t->memref_ || (*t->memref_)->base_ != (*gm->memref_)->base_) continue;
+    if (match || t->dtype_ != gm->dtype_ || !AreExprVectorsEqual(t->shape_, gm->shape_) ||
+        t->tensor_view_ || ConstantValue((*t->memref_)->byte_offset_) != 0) return nullptr;
+    match = param.get();
+  }
+  return match;
+}
+
+bool WholeAlignedLoad(const VarPtr& tile, uint64_t size, const AccessCollector& collector) {
+  const auto t = As<TileType>(tile->GetType());
+  if (!t || !t->memref_ || t->shape_.size() != 2 || t->memory_space_ != MemorySpace::Vec) return false;
+  const auto ref = GetDefinedMemRef(t);
+  if (ref->slot_index_ || ref->slot_count_ != 1 || ref->is_pinned_) return false;
+  if (IsWholeDenseVecView(tile, size, collector.Definitions())) return collector.HasBlockAlignedRows(tile);
+  // A column vector has one contiguous physical column, not N short rows.
+  const auto layout = tile_view_semantics::GetEffectiveTileView(*t);
+  const auto rows = ConstantValue(t->shape_[0]);
+  return layout.blayout == TileLayout::col_major && layout.slayout == TileLayout::none_box &&
+         layout.pad == PadValue::null && layout.compact == CompactMode::null && layout.stride.empty() &&
+         (!layout.start_offset || ConstantValue(layout.start_offset) == 0) &&
+         !collector.Definitions().IsWindow(tile) && AreExprVectorsEqual(GetValidShape(t), t->shape_) &&
+         ConstantValue(t->shape_[1]) == 1 && rows && *rows > 0 && t->dtype_ == DataType::FP32 &&
+         size % kVecBlockBytes == 0 && size / 4 == static_cast<uint64_t>(*rows) && ref->size_ == size &&
+         ConstantValue(ref->byte_offset_) == 0;
+}
+
+// Only pure scalar arithmetic is allowed to feed a DMA address on this path.
+bool IsIndexArithmetic(const ExprPtr& value, size_t depth = 0) {
+  if (!value || depth > 16 || !As<ScalarType>(value->GetType())) return false;
+  if (AsVarLike(value) || As<ConstInt>(value)) return true;
+  if (const auto op = As<UnaryExpr>(value)) return IsIndexArithmetic(op->operand_, depth + 1);
+  if (const auto op = As<BinaryExpr>(value))
+    return IsIndexArithmetic(op->left_, depth + 1) && IsIndexArithmetic(op->right_, depth + 1);
+  return false;
+}
+
+// A conditional cost for a possible backedge, never a trip-count guarantee.
+// No loop-carried scalar may delay the first issue. Restrict variable strides
+// to block-distributed loops whose start and stride are external to the body.
+std::vector<RecognizedReusePenalty> FlattenedBackedge(
+    const CountedLoop& info, const FunctionPtr& func, const AllocationPlan& plan,
+    const AccessCollector& collector, CallerGmDisjointness& caller, DynamicStoreDecisions* decisions) {
+  const auto* loop = info.statement;
+  if (!loop || loop->kind_ != ForKind::Sequential || !loop->attrs_.empty()) return {};
+  const auto& body = loop->body_->stmts_->stmts_;
+  if (body.size() < 5 || body.size() > 128) return {};
+  const auto store = GetStatementCall(body.back().get()).first;
+  if (!IsOp(store, "tile.store") || store->args_.size() != 3 || !store->kwargs_.empty()) return {};
+  const auto flat = AsVarLike(store->args_[0]);
+  if (!flat || !IsExactOrdinaryDma(store, As<TileType>(flat->GetType()), AccessKind::Read, PipeType::MTE3))
+    return {};
+  const auto& defs = collector.Definitions();
+  if (info.trip_count) {
+    if (*info.trip_count < 2) return {};
+  } else {
+    const auto start = AsVarLike(loop->start_);
+    const auto stride = AsVarLike(loop->step_);
+    if (!start || !IsOp(As<Call>(defs.DefinitionOf(start)), "tile.get_block_idx") ||
+        !stride || std::find(func->params_.begin(), func->params_.end(), stride) == func->params_.end() ||
+        ConstantValue(loop->stop_).value_or(0) < 2) return {};
+  }
+  for (const auto& arg : loop->iter_args_) {
+    if (!AsTensorTypeLike(arg->GetType())) return {};
+  }
+  // Only consecutive input DMAs can issue before the first computation.
+  std::vector<std::pair<CallPtr, VarPtr>> loads;
+  bool computing = false;
+  for (const auto& stmt : body) {
+    const auto a = As<AssignStmt>(stmt);
+    if (!a) return {};
+    const auto c = As<Call>(a->value_);
+    if (!c) {
+      if (!IsIndexArithmetic(a->value_)) return {};
+      continue;
+    }
+    if (c->HasAttr("pipeline_membership")) return {};
+    if (IsOp(c, "tile.load") || c == store) {
+      if (c->args_.size() < 2) return {};
+      const auto offset = As<MakeTuple>(c->args_[1]);
+      if (!offset) return {};
+      for (const auto& index : offset->elements_)
+        if (!IsIndexArithmetic(index)) return {};
+    }
+    if (c == store) break;
+    if (IsOp(c, "tile.load")) {
+      if (computing || loads.size() >= 8) return {};
+      loads.emplace_back(c, a->var_);
+    } else {
+      if (loads.empty() || !(IsOp(c, "tile.cast") || IsOp(c, "tile.row_expand_div") ||
+                             IsOp(c, "tile.slice") || IsOp(c, "tile.reshape"))) return {};
+      computing = true;
+    }
+  }
+  const auto& ids = collector.IntervalsByBase();
+  const auto ft = As<TileType>(flat->GetType());
+  if (!ft || !ft->memref_ || ft->memory_space_ != MemorySpace::Vec) return {};
+  const auto src = ids.find(GetDefinedMemRef(ft)->base_.get());
+  if (src == ids.end() || IsExternalRoot(plan, src->second, collector)) return {};
+  const auto old = src->second;
+  const auto& a = plan.intervals[old];
+  const auto bytes = collector.FlattenedStore(flat, old);
+  if (!bytes) return {};
+  const auto output = WholeParameter(func, store->args_[2]);
+  std::vector<RecognizedReusePenalty> edges;
+  for (const auto& [load, value] : loads) {
+    const auto tile = As<TileType>(value->GetType());
+    if (!tile || !tile->memref_ || !IsExactOrdinaryDma(load, tile, AccessKind::Write, PipeType::MTE2)) break;
+    const auto dst = ids.find(GetDefinedMemRef(tile)->base_.get());
+    if (dst == ids.end() || dst->second == old) break;
+    const auto next = dst->second;
+    const auto& b = plan.intervals[next];
+    if (value != b.variable || IsExternalRoot(plan, next, collector) ||
+        !WholeAlignedLoad(value, b.size, collector)) break;
+    const auto input = WholeParameter(func, load->args_[0]);
+    if (!output || !input || caller.Prove(func, output, {input}).empty()) {
+      if (decisions) ++(*decisions)["flattened_store_gm_unknown"];
+      break;
+    }
+    if (LifetimePairBlocker(a, b) || b.last_use_point >= a.def_point) continue;
+    const auto pair = NormalizePair(old, next);
+    const uint64_t x = old == pair.first ? bytes->end : b.size;
+    const uint64_t y = old == pair.first ? b.size : bytes->end;
+    edges.push_back({pair.first, pair.second, 1, {{{0, x}, {0, y}}}});
+  }
+  return edges;
+}
+
 std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func, const backend::Backend& backend,
                                                        const AllocationPlan& allocation_plan,
                                                        const AccessCollector& collector,
@@ -5308,6 +5530,63 @@ std::vector<RecognizedReusePenalty> RecognizeCollected(const FunctionPtr& func, 
         if (recorder && recorder->Matches(edge.first_interval, edge.second_interval)) {
           recorder->explanation.visited_by_enumerator = true;
           recorder->explanation.edge_origin = "dynamic_store";
+        }
+        penalties.push_back(std::move(edge));
+      }
+    }
+  }
+  if (!collector.RightRefills().empty()) {
+    std::unordered_set<PairKey, PairKeyHash> excluded;
+    for (const auto& sep : allocation_plan.separations) excluded.insert(NormalizePair(sep.first, sep.second));
+    for (auto& edge : penalties) {
+      const auto a = edge.first_interval, b = edge.second_interval;
+      excluded.insert({a, b});
+      // Reusing an accumulator between distinct guarded phases can require
+      // an unconditional loop-level credit. Prefer a local reuse within the
+      // refill chain when there is already a proved store handoff.
+      if (collector.IsRefillProduct(a) == collector.IsRefillProduct(b) ||
+          allocation_plan.intervals[a].memory_space != MemorySpace::Acc) continue;
+      const auto& x = models.legacy[a].terminal;
+      const auto& y = models.legacy[b].terminal;
+      if (x.size() != 1 || y.size() != 1 || x[0].loop_stack.empty() || x[0].loop_stack != y[0].loop_stack ||
+          x[0].branch_path.empty() || y[0].branch_path.empty() || x[0].branch_path == y[0].branch_path ||
+          x[0].branch_path.back().loop_depth != x[0].loop_stack.size() ||
+          y[0].branch_path.back().loop_depth != y[0].loop_stack.size() ||
+          !ControlPathsCompatible(x[0], y[0], std::nullopt) ||
+          !IsOp(GetStatementCall(x[0].statement).first, "tile.store") ||
+          !IsOp(GetStatementCall(y[0].statement).first, "tile.store")) continue;
+      ++edge.cost;
+      if (recorder && recorder->Matches(a, b)) recorder->explanation.edge_origin = "guarded_acc_store";
+    }
+    for (auto [old, next] : collector.RightRefills()) {
+      const auto pair = NormalizePair(old, next);
+      if (LifetimePairBlocker(allocation_plan.intervals[old], allocation_plan.intervals[next]) ||
+          !excluded.insert(pair).second) continue;
+      if (recorder && recorder->Matches(pair.first, pair.second)) {
+        recorder->explanation.visited_by_enumerator = true;
+        recorder->explanation.edge_origin = "right_refill";
+      }
+      penalties.push_back({pair.first, pair.second, 1, {}});
+    }
+  }
+  // A sync before the loop or an exit after it cannot order two adjacent
+  // iterations. The local proof rejects any fence or exit inside the body.
+  if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
+      !collector.ExceedsDirectionalControlDepth() && collector.HasRepeatingLoop()) {
+    std::unordered_set<PairKey, PairKeyHash> excluded;
+    for (const auto& [id, loop] : collector.Loops()) {
+      auto edges = FlattenedBackedge(loop, func, allocation_plan, collector, caller,
+                                     recorder ? &recorder->explanation.dynamic_store_decisions : nullptr);
+      if (edges.empty()) continue;
+      if (excluded.empty()) {
+        for (const auto& e : penalties) excluded.insert({e.first_interval, e.second_interval});
+        for (const auto& s : allocation_plan.separations) excluded.insert(NormalizePair(s.first, s.second));
+      }
+      for (auto& edge : edges) {
+        if (!excluded.insert({edge.first_interval, edge.second_interval}).second) continue;
+        if (recorder && recorder->Matches(edge.first_interval, edge.second_interval)) {
+          recorder->explanation.visited_by_enumerator = true;
+          recorder->explanation.edge_origin = "flattened_store_backedge";
         }
         penalties.push_back(std::move(edge));
       }

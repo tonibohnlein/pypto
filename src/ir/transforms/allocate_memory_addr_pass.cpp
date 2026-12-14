@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "dsa/dynamic_store_reuse.h"
+#include "dsa/mat_pipeline_placement.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
@@ -638,6 +639,13 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
       << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
   INTERNAL_CHECK_SPAN(result.solution.has_value(), func->span_)
       << "DSA-RP reported a feasible result without a placement";
+
+  // Use the effective per-function scope also for low-level pipelines that
+  // explicitly disable Buffer IR without stamping the selection attribute.
+  if (active_backend && active_backend->GetTargetName() == "a2a3" &&
+      !PassContext::Current()->GetEnableBufferIR() && func->ir_stage_ == FunctionIRStage::Functional) {
+    dsa_adapter::RefineMatPipelinePlacement(func, allocation_plan, prepared, solved_problem, result);
+  }
 
   // Revalidate at the compiler boundary even though the in-tree solver
   // validates its own incumbent. This keeps writeback independent of solver

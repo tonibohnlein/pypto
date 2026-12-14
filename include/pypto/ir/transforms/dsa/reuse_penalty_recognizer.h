@@ -62,8 +62,10 @@ enum class ReuseEnumeration : uint8_t {
 /**
  * @brief Recognize the compiler's built-in DSA reuse-penalty policy.
  *
- * The recognizer emits one unit-weight relation per buffer pair for which
- * physical reuse can introduce a cross-resource WAR or WAW handoff. It keeps
+ * The recognizer emits one weighted relation per buffer pair for which
+ * physical reuse can introduce a cross-resource WAR or WAW handoff. Most
+ * relations cost one unit. A guarded accumulator handoff across a repeated
+ * right-operand refill chain can cost two on A2/A3 Tile IR. The base rule keeps
  * the maximal accesses of the earlier allocation and the complete minimal
  * initial-write frontier of the later one, then promotes a pair when some
  * maximal access and some first write use two different abstract resources.

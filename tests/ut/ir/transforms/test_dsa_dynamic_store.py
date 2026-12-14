@@ -74,3 +74,56 @@ def test_loop_store_reuse_requires_proven_callers_and_dense_successor(
             )
             assert why["edge_origin"] == "dynamic_store" and why["production_edges"] == edges
         assert passes.allocate_memory_addr()(program).get_function("kernel") is not None
+
+
+@pytest.mark.parametrize(
+    "rows,cols,trips,fresh,expected",
+    [
+        (5, 128, 2, True, True),
+        (5, 64, 2, True, False),
+        (5, 128, 1, True, False),
+        (5, 128, 2, False, False),
+        (3, 128, 4, True, True),
+    ],
+)
+def test_flattened_store_backedge(ascend_backend, rows, cols, trips, fresh, expected):
+    width = rows * cols
+    src = f"pl.Tensor[[{trips * 16}, 128], pl.FP32]"
+    denom = f"pl.Tensor[[{trips * 16}, 1], pl.FP32]"
+    dst = f"pl.Tensor[[{trips}, {width}], pl.BF16]"
+    kernel = f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel(self, x: {src}, d: {denom}, out: pl.Out[{dst}]):
+    for i in pl.range({trips}):
+        data = pl.load(x, [i * 16, 0], [16, 128], target_memory=pl.Mem.Vec)
+        divisor = pl.load(d, [i * 16, 0], [16, 1], target_memory=pl.Mem.Vec)
+        computed = pl.tile.row_expand_div(data, divisor)
+        converted = pl.cast(computed, target_type=pl.BF16, mode="rint")
+        window = pl.tile.slice(converted, [{rows}, {cols}], [0, 0])
+        flat = pl.tile.reshape(window, [1, {width}])
+        out = pl.store(flat, [i, 0], out)
+"""
+    launch = f"""@pl.function(type=pl.FunctionType.Orchestration)
+def launch(self, x: {src}, d: {denom}, out: pl.Out[{dst}]):
+    tmp = pl.create_tensor([{trips}, {width}], dtype=pl.BF16)
+    self.kernel(x, d, {"tmp" if fresh else "out"})
+"""
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        module = pl.parse("@pl.program\nclass Module:\n" + indent(kernel + "\n" + launch, "    "))
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        pipeline = passes.PassPipeline()
+        for item in manager.passes[: manager.pass_names.index("AllocateMemoryAddr")]:
+            pipeline.add_pass(item)
+        program = pipeline.run(module)
+        fn = program.get_function("kernel")
+        edges = testing.recognize_dsa_reuse_penalties(fn, program=program)
+        assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True, program=program)
+        bare = testing.recognize_dsa_reuse_penalties(fn)
+        added = [e for e in edges if e not in bare]
+        assert len(added) == 2 * int(expected), (edges, bare, testing.get_dsa_allocation_plan(fn))
+        if expected:
+            assert {e["windows"][0] for e in added} == {(0, n, 0, width * 2) for n in (8192, 64)}
+            edge = added[0]
+            why = testing.explain_dsa_reuse_penalties(
+                fn, edge["first_interval"], edge["second_interval"], program=program
+            )
+            assert why["edge_origin"] == "flattened_store_backedge"

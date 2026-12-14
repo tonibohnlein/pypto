@@ -97,7 +97,7 @@ and a conservative half-open lifetime. The problem has:
   provably start at its allocation carrier's base; a shifted or unknown offset
   keeps that root live through the write. Every input view of the same root
   must satisfy this condition, not just one of them;
-- **soft unit-weight pairs** for lifetime-compatible physical reuse that the
+- **soft weighted pairs** for lifetime-compatible physical reuse that the
   built-in recognizer identifies as a cross-resource WAR or WAW handoff; and
 - a hard arena-capacity bound. Capacity and correctness are never traded for a
   lower reuse cost.
@@ -149,7 +149,28 @@ read of this form can price reuse with an exact whole-allocation MTE2 load in
 the same branch and loop context, in forward execution order. A reload of the
 store result or of a tensor with the same known GM base cannot supply this
 additional witness. The GM dependence can require ordering at any local
-placement. All previously recognized relations retain their unit cost.
+placement. These vector relations retain their unit cost.
+
+Two additional preferences apply on the A2/A3 Tile path.
+
+- A terminal store can flatten a fully valid contiguous prefix of a cast tile.
+  Prove the slice before reshaping it into one row. Price just the bytes read
+  by MTE3 against each whole MTE2 input in the next iteration's initial load
+  sequence, including dense FP32 columns. This bounded scan stops at an
+  unproved input or GM dependency. Every caller must establish disjoint GM
+  storage. A sequential block-stride loop can have a backedge depending on
+  its launch parameters. The cost represents that possibility. An aligned
+  load may still use the unused suffix of the cast allocation.
+- For successive BF16 Right extracts from one Mat source feeding fresh
+  matrix products with the same left operand, charge one unit for reusing
+  the preceding Right range. Within one loop, a terminal accumulator store
+  sharing space across separate compatible guards with a refill-chain
+  product can move a completion wait outside both guards. Charge two units
+  for that existing relation when exactly one endpoint belongs to the chain.
+  Reuse within the chain keeps its original cost.
+
+These are placement preferences. They leave hard separations, capacity,
+operation order and synchronization insertion unchanged.
 
 On the A2/A3 Tile path, unary `tile.col_expand` supplies only its second
 argument as payload. The first argument supplies the result shape and validity.
@@ -388,6 +409,23 @@ Pipeline intent uses a strict-then-soft policy:
    report search exhaustion without claiming that capacity is insufficient.
 
 On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. This prices their possible reuse across the loop backedge. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
+
+On A2/A3 Tile IR, DSA-RP can refine a feasible placement for a two-stage INT8 matrix pipeline.
+Each stage loads a 256 × 512 weight and a 16-, 32- or 64-row activation. A fused stage
+can instead load two 128 × 512 weights that share a 16-row activation. Both patterns
+carry 128 KiB of weight data per stage. Each transposed weight feeds Right extracts
+and accumulating matrix multiplies. Two disjoint weights can
+still contend during concurrent MAT reads and refills. For this pattern the planner prefers
+fewer corresponding weight bytes in the same 256 KiB half of the 512 KiB MAT pool.
+This empirical preference makes no assumption about physical bank numbering.
+
+After the ordinary solve, at most four coordinated placements move the two weight groups
+and the adjacent activation pair together. All views follow their roots. Each proposal must
+pass the existing solution validator and preserve MAT pipeline separation, even when another
+pool required fallback. The planner ranks reuse cost first, then same-half bytes, then peak
+memory. Ties keep the incumbent. Unmatched pipelines, extra MAT buffers, reserved MAT
+prefixes and already split pairs keep their original placement. The pass emits no new
+synchronization and leaves operation order unchanged.
 
 The A2/A3 Tile recognizer also prices a bounded sequential loop handoff across two feasible iterations. It follows a BF16 or FP32 dense store source through a matching `tile.set_validshape` and cast, and identifies the first full input load or independent literal fill on the next iteration. Each distinct-root pair can add one unit cost over the accessed byte windows. A load requires proof that its GM input and the preceding store destination are disjoint at every known call site. The pass traces fresh tensor allocations and forwarded arguments through the original program, sharing its lazy caller index across functions. An unresolved binding, a partial tile, or a software-pipelined loop does not qualify. Standalone tensor parameters alone provide no disjointness guarantee.
 

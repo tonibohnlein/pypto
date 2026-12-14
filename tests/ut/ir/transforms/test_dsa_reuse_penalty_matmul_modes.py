@@ -64,6 +64,47 @@ def main({arguments}):
     return parsed
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("separate_guard,interrupted", [(True, False), (False, False), (True, True)])
+def test_right_refill_and_guarded_store_cost(ascend_backend, separate_guard, interrupted):
+    head = """@pl.function(type=pl.FunctionType.InCore)
+def main(p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL], out: pl.Tensor[[16, 48], pl.FP32]):
+    lm: pl.Ptr = pl.tile.alloc(pl.Mem.Left, 512)
+    m: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 1536)
+    left: pl.Tile[[16, 16], pl.BF16, pl.MemRef(lm, 0, 512), pl.Mem.Left] = pl.tile.create(
+        [16, 16], pl.BF16, target_memory=pl.Mem.Left)
+    source: pl.Tile[[16, 48], pl.BF16, pl.MemRef(m, 0, 1536), pl.Mem.Mat] = pl.tile.create(
+        [16, 48], pl.BF16, target_memory=pl.Mem.Mat)
+"""
+    products = []
+    for i in range(3):
+        head += f"    r{i}: pl.Ptr = pl.tile.alloc(pl.Mem.Right, 512)\n"
+        head += f"    c{i}: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 1024)\n"
+        products.append(f"""\
+rhs{i}: pl.Tile[[16, 16], pl.BF16, pl.MemRef(r{i}, 0, 512), pl.Mem.Right] = pl.tile.extract(
+    source, 0, {i * 16}, [16, 16], target_memory=pl.Mem.Right)
+acc{i}: pl.Tile[[16, 16], pl.FP32, pl.MemRef(c{i}, 0, 1024), pl.Mem.Acc] = pl.tile.matmul(left, rhs{i})
+store{i} = pl.tile.store(acc{i}, [0, {i * 16}], out)
+""")
+    head += "    for i in pl.range(4):\n        if p:\n"
+    if separate_guard:
+        head += indent(products.pop(0), " " * 12) + "        if q:\n"
+    if interrupted:
+        products.insert(-1, "pl.system.syncall()\n")
+    fn = pl.parse(head + indent("".join(products), " " * 12))
+    edges = testing.recognize_dsa_reuse_penalties(fn)
+    assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True)
+    rhs = _explain_pair(fn, "rhs1", "rhs2")
+    expected = ascend_backend == BackendType.Ascend910 and not interrupted
+    assert (rhs["edge_origin"] == "right_refill") == expected
+    acc = _explain_pair(fn, "acc0", "acc2")
+    assert (acc["edge_origin"] == "guarded_acc_store") == (expected and separate_guard)
+    if expected and separate_guard:
+        weights = {(edge["first_name"], edge["second_name"]): edge["cost"] for edge in edges}
+        assert weights["rhs1", "rhs2"] == 1
+        assert weights["acc0", "acc2"] == 2
+
+
 def _accumulator_accesses(proof):
     return [
         access

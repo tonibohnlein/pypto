@@ -1,0 +1,138 @@
+# Copyright (c) PyPTO Contributors. Licensed under CANN Open Software License Agreement Version 2.0.
+
+"""The pipeline weights do not alias. Their MAT address halves affect concurrent transfers."""
+
+import pypto.language as pl
+import pytest
+from pypto import ir, passes
+from pypto.backend import BackendType
+
+
+def _pipeline(rows: int, depth: int, *, transpose: bool = True, partial: bool = False) -> ir.Program:
+    weights = f"[256, {depth}]" if transpose else f"[{depth}, 256]"
+    slice_w = "w[:, k : k + 512]" if transpose else "w[k : k + 512, :]"
+    slice_x = "pl.slice(x, [16, 512], [0, k], valid_shape=[8, 512])" if partial else "x[:, k : k + 512]"
+    program = pl.parse(f"""\
+@pl.program
+class Module:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[{rows}, {depth}], pl.INT8],
+               w: pl.Tensor[{weights}, pl.INT8, pl.TensorView(layout=pl.TensorLayout.NZ)],
+               out: pl.Out[pl.Tensor[[{rows}, 256], pl.INT32]]) -> pl.Tensor[[{rows}, 256], pl.INT32]:
+        acc = pl.create_tensor([{rows}, 256], dtype=pl.INT32)
+        for k in pl.pipeline(0, {depth}, 512, stage=2):
+            a = {slice_x}
+            b = {slice_w}
+            acc = pl.matmul_acc(acc, a, b, b_trans={transpose}, init_cond=k == 0)
+        out[:, :] = acc
+        return out
+""")
+    return _allocate(program)
+
+
+def _allocate(program: ir.Program) -> ir.Program:
+    assert isinstance(program, ir.Program)
+    manager = ir.PassManager(ir.OptimizationStrategy.Default)
+    pipeline = passes.PassPipeline()
+    for item in manager.passes[: manager.pass_names.index("AllocateMemoryAddr") + 1]:
+        pipeline.add_pass(item)
+    return pipeline.run(program)
+
+
+def _mat_offsets(program: ir.Program) -> dict[str, list[int]]:
+    offsets: dict[str, list[int]] = {}
+
+    class Collect(ir.IRVisitor):
+        def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+            tile = op.var.type
+            if isinstance(tile, ir.TileType) and tile.memory_space == ir.MemorySpace.Mat:
+                assert tile.memref is not None
+                offsets.setdefault(tile.memref.base_.name_hint, []).append(tile.memref.byte_offset_.value)
+            super().visit_assign_stmt(op)
+
+    for function in program.functions.values():
+        Collect().visit_stmt(function.body)
+    return offsets
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("rows", [16, 32, 64])
+def test_mat_weight_half_preference(ascend_backend, rows):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        offsets = _mat_offsets(_pipeline(rows, 2048))
+    # Every weight and its transpose must move together. The two activations
+    # occupy the former second weight slot, keeping peak at 384 KiB.
+    assert sorted(offsets.values()) == [[0, 0], [131072], [131072 + rows * 512], [262144, 262144]]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    "depth,transpose,partial", [(1024, True, False), (2048, False, False), (2048, True, True)]
+)
+def test_no_mat_preference_without_full_repeated_transposed_pipeline(
+    ascend_backend, depth, transpose, partial
+):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        offsets = _mat_offsets(_pipeline(16, depth, transpose=transpose, partial=partial))
+    assert len(offsets) == 4
+    assert sorted(group[0] for group in offsets.values()) == [0, 131072, 262144, 270336]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_mat_weight_half_preference_is_a2a3_only(ascend_backend):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        offsets = _mat_offsets(_pipeline(16, 2048))
+    assert sorted(group[0] for group in offsets.values()) == [0, 131072, 262144, 270336]
+
+
+def _dual_projection(rows: int, steps: int) -> ir.Program:
+    depth = steps * 512
+    program = pl.parse(f"""\
+@pl.program
+class Dual:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[{rows}, {depth}], pl.INT8],
+               w: pl.Tensor[[128, {depth}], pl.INT8],
+               v: pl.Tensor[[128, {depth}], pl.INT8],
+               y: pl.Out[pl.Tensor[[{rows}, 256], pl.INT32]]) -> pl.Tensor[[{rows}, 256], pl.INT32]:
+        left = pl.create_tensor([{rows}, 128], dtype=pl.INT32)
+        right = pl.create_tensor([{rows}, 128], dtype=pl.INT32)
+        for i in pl.pipeline(0, {steps}, stage=2):
+            k = i * 512
+            a = x[:, k : k + 512]
+            left = pl.matmul_acc(left, a, w[:, k : k + 512], b_trans=True, init_cond=i == 0)
+            right = pl.matmul_acc(right, a, v[:, k : k + 512], b_trans=True, init_cond=i == 0)
+        y[:, 0:128] = left
+        y[:, 128:256] = right
+        return y
+""")
+    return _allocate(program)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("rows,steps,split", [(16, 10, True), (32, 10, False), (16, 2, False)])
+def test_dual_weight_stage_placement(ascend_backend, rows, steps, split):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        offsets = _mat_offsets(_dual_projection(rows, steps))
+    if split:
+        assert sorted(offsets.values()) == [
+            [0, 0],
+            [65536, 65536],
+            [131072],
+            [139264],
+            [262144, 262144],
+            [327680, 327680],
+        ]
+    else:
+        assert sorted(v[0] for v in offsets.values()) == [
+            0,
+            65536,
+            131072,
+            196608,
+            262144,
+            262144 + rows * 512,
+        ]
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
