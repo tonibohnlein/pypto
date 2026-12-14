@@ -134,5 +134,54 @@ def test_dual_weight_stage_placement(ascend_backend, rows, steps, split):
         ]
 
 
+def _bf16_projection(steps: int, rows: int = 128, *, second: bool = False) -> dict[str, list[int]]:
+    depth = steps * 256
+    width = 512 if second else 256
+    body = ""
+    for i in range(2 if second else 1):
+        body += f"""
+        acc{i} = pl.create_tensor([{rows}, 256], dtype=pl.FP32)
+        for j{i} in pl.pipeline(0, {steps}, stage=2):
+            k{i} = j{i} * 256
+            a{i} = pl.slice(x, [{rows}, 256], [0, k{i}])
+            b{i} = pl.slice(w, [256, 256], [k{i}, {i * 256}])
+            acc{i} = pl.matmul_acc(acc{i}, a{i}, b{i}, init_cond=j{i} == 0)
+        y = pl.assemble(y, acc{i}, [0, {i * 256}])
+"""
+    program = pl.parse(f"""\
+@pl.program
+class Projection:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[{rows}, {depth}], pl.BF16],
+               w: pl.Tensor[[{depth}, {width}], pl.BF16],
+               y: pl.Out[pl.Tensor[[{rows}, {width}], pl.FP32]]) -> pl.Tensor[[{rows}, {width}], pl.FP32]:
+{body}
+        return y
+""")
+    return _mat_offsets(_allocate(program))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("steps", [20, 17])
+def test_bf16_mat_placement(ascend_backend, steps):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        offsets = _bf16_projection(steps)
+    # Interleave X0/X1 between the 128 KiB weights. The unpaired final X
+    # must avoid the entire repeated region, but its W may reuse W0.
+    expected = [128, 0, 192, 256]
+    if steps % 2:
+        expected.extend([384, 0])
+    assert list(offsets.values()) == [[kib * 1024] for kib in expected]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("rows,second", [(64, False), (128, True)])
+def test_bf16_mat_preserves_other_geometries(ascend_backend, rows, second):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        offsets = _bf16_projection(20, rows, second=second)
+    # A second projection reusing L0 slots can drain each stage independently.
+    assert list(offsets.values()) == [[262144], [0], [262144 + 512 * rows], [131072]] * (2 if second else 1)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

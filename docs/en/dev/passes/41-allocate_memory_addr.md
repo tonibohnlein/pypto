@@ -419,11 +419,24 @@ still contend during concurrent MAT reads and refills. For this pattern the plan
 fewer corresponding weight bytes in the same 256 KiB half of the 512 KiB MAT pool.
 This empirical preference makes no assumption about physical bank numbering.
 
+For BF16, the same preference applies to a single repeated projection with two
+128 × 256 activations and two 256 × 256 weights. Each weight feeds its reduction
+directly. The pass checks a continuous FP32 accumulator chain and four distinct
+slots in each of Left and Right for the 32-deep extracts. Separate projections
+sharing these slots are excluded because the backend can drain completion
+signals at each stage, limiting the benefit of moving the weights.
+
+An unpaired final K slice can follow the same loop. It must load the same
+inputs and continue the reduction. The planner can place its first activation
+at 384 KiB, clear of the paired slices, while retaining the final weight
+address. This can let the backend defer a wait until the final weight load.
+
 After the ordinary solve, at most four coordinated placements move the two weight groups
 and the adjacent activation pair together. All views follow their roots. Each proposal must
 pass the existing solution validator and preserve MAT pipeline separation, even when another
-pool required fallback. The planner ranks reuse cost first, then same-half bytes, then peak
-memory. Ties keep the incumbent. Unmatched pipelines, extra MAT buffers, reserved MAT
+pool required fallback. The planner ranks reuse cost first, then same-half bytes,
+then overlap of the final activation with paired operands, then peak memory.
+Ties keep the incumbent. Unmatched pipelines, unaccounted MAT buffers, reserved MAT
 prefixes and already split pairs keep their original placement. The pass emits no new
 synchronization and leaves operation order unchanged.
 
