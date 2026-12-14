@@ -528,6 +528,14 @@ Pass AllocateMemoryAddr();
   ordinary accesses keep their original order so a newly proved operation
   on another root cannot displace their endpoints. Byte-range evidence
   qualifies each direction separately without certifying a whole allocation.
+  Scalar control arguments leave compute resources unchanged. Only element
+  reads and writes transfer tile data to or from a scalar.
+  A dependency through an optional body cannot establish completion outside
+  that body. Retirement uses straight-line resource chains and direct data
+  dependencies on paths that execute both endpoints. Whole-root handoffs
+  survive unknown guards. They are excluded if bounded execution proves
+  no common path or an all-pipe fence on every such path. A backedge can
+  connect nonadjacent visits of a guarded loop body.
 - `EnumerateCandidates` sends indexed and exhaustive candidates through
   `FindPairHandoff`. Pair rules, split stores and dynamic loop stores
   submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes

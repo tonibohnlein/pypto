@@ -63,7 +63,8 @@ class OrderIndex {
  public:
   static constexpr size_t kNoChain = std::numeric_limits<size_t>::max();
 
-  size_t AddNode() {
+  size_t AddNode(size_t region) {
+    regions_.push_back(region);
     clocks_.emplace_back();
     clocks_.back().fill(0);
     successors_.emplace_back();
@@ -89,15 +90,34 @@ class OrderIndex {
     return true;
   }
 
+  // Compound dependencies summarize all subtree uses, including optional
+  // operands. Keep them in the reachability graph only.
+  void MarkCompound(size_t node) { regions_[node] = 0; }
+
   void Finalize() {
+    // A second clock is needed only for structured control flow. Within
+    // each straight-line region, chain the actual unconditional operations
+    // even if an intervening branch also issued work on that resource.
+    std::vector<std::array<size_t, kResourceCount>> last;
+    if (std::find(regions_.begin(), regions_.end(), 0) != regions_.end()) {
+      must_.assign(clocks_.size(), {});
+      last.resize(*std::max_element(regions_.begin(), regions_.end()) + 1);
+    }
     for (size_t node = 0; node < clocks_.size(); ++node) {
       if (chain_[node] != kNoChain) {
+        if (!must_.empty() && regions_[node] != 0) {
+          auto& prior = last[regions_[node]][chain_[node]];
+          if (prior != 0) Merge(must_[node], must_[prior - 1]);
+          prior = node + 1;
+          must_[node][chain_[node]] = chain_index_[node] + 1;
+        }
         auto& own = clocks_[node][chain_[node]];
         own = std::max<uint64_t>(own, chain_index_[node] + 1);
       }
       for (size_t successor : successors_[node]) {
-        for (size_t component = 0; component < kResourceCount; ++component) {
-          clocks_[successor][component] = std::max(clocks_[successor][component], clocks_[node][component]);
+        Merge(clocks_[successor], clocks_[node]);
+        if (!must_.empty() && regions_[node] != 0 && regions_[successor] == regions_[node]) {
+          Merge(must_[successor], must_[node]);
         }
       }
     }
@@ -110,6 +130,15 @@ class OrderIndex {
     const size_t chain = chain_[earlier];
     if (chain == kNoChain) return false;
     return clocks_[later][chain] > chain_index_[earlier];
+  }
+
+  // The caller checks that both endpoints execute. Only same-resource
+  // order is implicit across regions. A dependency chain may retire an
+  // access only if all its intermediate operations are guaranteed to run.
+  [[nodiscard]] bool MustPrecede(size_t earlier, size_t later) const {
+    if (!HappensBefore(earlier, later)) return false;
+    if (must_.empty() || chain_[earlier] == chain_[later]) return true;
+    return regions_[earlier] == regions_[later] && must_[later][chain_[earlier]] > chain_index_[earlier];
   }
 
   [[nodiscard]] uint64_t ChainIndexOf(size_t node) const { return chain_index_[node]; }
@@ -137,7 +166,13 @@ class OrderIndex {
   }
 
  private:
-  std::vector<std::array<uint64_t, kResourceCount>> clocks_;
+  using Clock = std::array<uint64_t, kResourceCount>;
+  static void Merge(Clock& target, const Clock& source) {
+    for (size_t i = 0; i < kResourceCount; ++i) target[i] = std::max(target[i], source[i]);
+  }
+  std::vector<Clock> clocks_;
+  std::vector<Clock> must_;
+  std::vector<size_t> regions_;
   std::vector<std::vector<size_t>> successors_;
   std::vector<size_t> chain_;
   std::vector<uint64_t> chain_index_;

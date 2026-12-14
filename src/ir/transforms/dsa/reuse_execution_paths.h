@@ -47,6 +47,14 @@ struct HandoffScenario {
   ExecutionChoice after;
 };
 
+// Whole-root rules retain possible handoffs when bounded evaluation cannot
+// resolve the guards. A definite exclusion must cover every execution.
+enum class HandoffStatus { Possible, Impossible, Completed, Unknown };
+HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
+                              const AccessAnalysis& analysis);
+bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
+                        const ExecutionChoice& before, const ExecutionChoice& after, bool carried);
+
 using IterationPair = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
 
 bool CoversControlPath(const AccessEndpoint& dominating, const AccessEndpoint& guarded);

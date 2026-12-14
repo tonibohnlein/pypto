@@ -102,11 +102,11 @@ class AccessAnalysis::Builder final : public IRVisitor {
                                   plan.intervals[recorder->pair->first].memory_space == MemorySpace::Vec &&
                                   plan.intervals[recorder->pair->second].memory_space == MemorySpace::Vec),
         buffer_ir_selected_(buffer_ir_selected) {
-    if (TracksDirection()) {
-      for (const auto& param : params) {
+    for (const auto& param : params) {
+      const auto scalar = As<ScalarType>(param->GetType());
+      if (scalar && scalar->dtype_ == DataType::BOOL) facts_.boolean_parameters_.push_back(param.get());
+      if (TracksDirection()) {
         if (track_issue_dependencies_ || track_index_dependencies_) facts_.parameters_.insert(param.get());
-        const auto scalar = As<ScalarType>(param->GetType());
-        if (scalar && scalar->dtype_ == DataType::BOOL) facts_.boolean_parameters_.push_back(param.get());
         if (scalar) facts_.scalar_parameters_.insert(param.get());
         if (const auto interval = facts_.footprints_.FindInterval(param)) {
           facts_.parameter_intervals_.insert(*interval);
@@ -152,7 +152,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     const size_t branch_id = next_control_id_++;
-    if (TracksDirection()) facts_.guards_.emplace(branch_id, op->condition_);
+    facts_.guards_.emplace(branch_id, op->condition_);
     branch_path_.push_back({branch_id, false, loop_stack_.size()});
     CheckDirectionalControlDepth();
     VisitControlFlowBody(op->then_body_);
@@ -209,11 +209,14 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
   void VisitSequence(const SeqStmtsPtr& op) {
+    const size_t parent = region_;
+    region_ = ++next_region_;
     const stmt_dep::StmtDependencyGraph graph = stmt_dep::BuildStmtDependencyGraph(op);
     for (const StmtPtr& stmt : op->stmts_) {
       const auto found = graph.predecessors.find(stmt.get());
       VisitRegionStatement(stmt, found == graph.predecessors.end() ? nullptr : &found->second);
     }
+    region_ = parent;
   }
 
   size_t RepresentativeOf(const Stmt* statement) const {
@@ -226,7 +229,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
   /// Give one statement an ordering node, wire the edges that place it in the
   /// happens-before order, and let its own body statements nest below it.
   void VisitRegionStatement(const StmtPtr& stmt, const std::unordered_set<const Stmt*>* predecessors) {
-    const size_t node = facts_.order_.AddNode();
+    const size_t node = facts_.order_.AddNode(region_);
     node_statement_.resize(node + 1, nullptr);
     node_statement_[node] = stmt.get();
     if (predecessors != nullptr) {
@@ -252,7 +255,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
     // dependants observe in place of the compound.
     size_t representative = node;
     if (!frame.children.empty()) {
-      representative = facts_.order_.AddNode();
+      facts_.order_.MarkCompound(node);
+      representative = facts_.order_.AddNode(0);
       node_statement_.resize(representative + 1, nullptr);
       node_statement_[representative] = stmt.get();
       facts_.order_.AddEdge(node, representative);
@@ -670,7 +674,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
-    if (TracksDirection() && !buffer_ir_selected_ && IsAllPipeBarrier(call)) {
+    if (!buffer_ir_selected_ && IsAllPipeBarrier(call)) {
       // Keep one overflow sentinel so diagnostics can distinguish too many fences.
       if (!facts_.exceeds_directional_control_depth_ &&
           facts_.all_pipe_fences_.size() <= kDirectionalAccessLimit) {
@@ -892,6 +896,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
   std::vector<size_t> loop_stack_;
   size_t global_order_ = 0;
   size_t next_control_id_ = 0;
+  size_t region_ = 1;
+  size_t next_region_ = 1;
 };
 
 AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan& plan,

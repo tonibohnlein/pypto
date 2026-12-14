@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
@@ -47,7 +48,18 @@ bool CompletionOrdered(const OrderIndex& order, const AccessEndpoint& earlier, c
   // access, even when its branch ancestry covers the earlier one.
   if (earlier.preceding_early_exits != later.preceding_early_exits) return false;
   if (!ControlPathsCompatible(earlier.branch_path, later.branch_path, std::nullopt)) return false;
-  return order.HappensBefore(earlier.node, later.node);
+  if (order.MustPrecede(earlier.node, later.node)) return true;
+  // A nested direct consumer needs its input on the paths where it runs.
+  // No subtree summary or intervening operation is needed for this proof.
+  if (earlier.node >= later.node || earlier.access_kind != AccessKind::Write ||
+      later.access_kind != AccessKind::Read) {
+    return false;
+  }
+  const auto result = GetStatementCall(earlier.statement).second;
+  const auto consumer = GetStatementCall(later.statement).first;
+  return result && consumer &&
+         std::any_of(consumer->args_.begin(), consumer->args_.end(),
+                     [&](const ExprPtr& input) { return input.get() == result.get(); });
 }
 
 auto ProjectedEndpointKey(const AccessEndpoint& access) {

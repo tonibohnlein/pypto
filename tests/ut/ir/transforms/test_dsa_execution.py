@@ -91,3 +91,69 @@ return pl.store(updated,[0,0],out)""",
         "tile.read",
         "tile.write",
     }
+
+
+@pytest.mark.parametrize("mode", ["absent", "optional", "always"])
+@pytest.mark.parametrize("target", ["used", "following"])
+def test_completion_must_hold_on_bypass(mode: str, target: str):
+    bridge = """reload = pl.load(stored,[0,0],[8,32],target_memory=pl.Mem.Vec)
+bridge = pl.add(reload,reload)
+side_result = pl.store(bridge,[0,0],side)"""
+    middle = {"absent": "", "optional": "if predicate:\n" + indent(bridge, "    "), "always": bridge}[mode]
+    proof, offsets, _ = _analyze(
+        "inp: pl.Tensor[[8,32], pl.FP32], scratch: pl.Tensor[[8,32], pl.FP32], "
+        "side: pl.Tensor[[8,32], pl.FP32], out: pl.Out[pl.Tensor[[16,32], pl.FP32]], "
+        "predicate: pl.Scalar[pl.BOOL]",
+        f"""source = pl.load(inp,[0,0],[8,32],target_memory=pl.Mem.Vec)
+stored = pl.store(source,[0,0],scratch)
+{middle}
+used = pl.add(source,source)
+following = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+a = pl.store(used,[0,0],out)
+return pl.store(following,[8,0],a)""",
+        ("source", target),
+    )
+    assert proof["edge_origin"] == ("none" if mode == "always" else "legacy")
+    if target == "used":
+        assert (offsets[0] == offsets[1]) == (mode == "always")
+
+
+@pytest.mark.parametrize("mode", ["none", "always", "optional", "unknown"])
+def test_all_pipe_fence_must_cover_the_handoff(mode: str):
+    fence = "pl.system.barrier(pipe=pl.PipeType.ALL)"
+    middle = {
+        "none": "",
+        "always": fence,
+        "optional": "if predicate:\n    " + fence,
+        "unknown": "if n > 0:\n    " + fence,
+    }[mode]
+    proof, offsets, peaks = _analyze(
+        "out: pl.Out[pl.Tensor[[2,32],pl.FP32]], predicate: pl.Scalar[pl.BOOL], n: pl.Scalar[pl.INDEX]",
+        f"""prior = pl.tile.full([1,32], dtype=pl.FP32, value=0.0)
+a = pl.store(prior,[0,0],out)
+{middle}
+following = pl.tile.full([1,32], dtype=pl.FP32, value=1.0)
+return pl.store(following,[1,0],a)""",
+        ("prior", "following"),
+    )
+    assert proof["edge_origin"] == ("none" if mode == "always" else "legacy")
+    assert peaks["Vec"] == (128 if mode == "always" else 256)
+    assert (offsets[0] == offsets[1]) == (mode == "always")
+
+
+@pytest.mark.parametrize(
+    ("guard", "repeat"), [("i == 0", False), ("i < 2", True), ("i != 1", True), ("i < n", True)]
+)
+def test_reverse_handoff_needs_two_visits(guard: str, repeat: bool):
+    proof, _, _ = _analyze(
+        "a: pl.Tensor[[8,32],pl.FP32], b: pl.Tensor[[8,32],pl.FP32], n: pl.Scalar[pl.INDEX]",
+        f"""for i in pl.range(3):
+    if {guard}:
+        first = pl.tile.full([8,32], dtype=pl.FP32, value=0.0)
+        used = pl.add(first,first)
+        ax = pl.store(used,[0,0],a)
+        second = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+        bx = pl.store(second,[0,0],b)""",
+        ("first", "second"),
+    )
+    assert proof["edge_origin"] == ("legacy" if repeat else "none")

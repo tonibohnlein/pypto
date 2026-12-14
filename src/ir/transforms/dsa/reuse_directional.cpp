@@ -187,17 +187,8 @@ const char* CoversCompletion(const DirectionalAccess& old, const DirectionalAcce
                              const AccessAnalysis& analysis, const ExecutionChoice& before,
                              const ExecutionChoice& after, bool carried) {
   if (old.pipe && old.pipe == next.pipe) return "proved_same_pipe";
-  const auto& fences = analysis.AllPipeFences();
-  if (fences.size() > kDirectionalAccessLimit) return nullptr;
-  for (const auto& fence : fences) {
-    if (fence.loop_stack != old.endpoint.loop_stack) continue;
-    const bool follows_old = old.endpoint.node < fence.node;
-    const bool precedes_next = fence.node < next.endpoint.node;
-    if ((!carried && follows_old && precedes_next && Executes(fence, before, analysis) == true) ||
-        (carried && ((follows_old && Executes(fence, before, analysis) == true) ||
-                     (precedes_next && Executes(fence, after, analysis) == true)))) {
-      return "proved_all_pipe_fence";
-    }
+  if (HasCompletingFence(old.endpoint, next.endpoint, analysis, before, after, carried)) {
+    return "proved_all_pipe_fence";
   }
   return nullptr;
 }

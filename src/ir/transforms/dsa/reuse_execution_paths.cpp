@@ -142,19 +142,38 @@ std::vector<IterationPair> EnumerateIterations(const CountedLoop* loop, bool car
   return iterations;
 }
 
-std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, const DirectionalAccess& next,
-                                              bool carried, const AccessAnalysis& analysis,
-                                              const CountedLoop** crossed, const char** reason,
-                                              bool include_bypass) {
+bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
+                        const ExecutionChoice& before, const ExecutionChoice& after, bool carried) {
+  const auto& fences = analysis.AllPipeFences();
+  if (fences.size() > kDirectionalAccessLimit) return false;
+  for (const auto& fence : fences) {
+    if (fence.loop_stack != old.loop_stack) continue;
+    const bool follows_old = old.node < fence.node;
+    const bool precedes_next = fence.node < next.node;
+    if ((!carried && follows_old && precedes_next && Executes(fence, before, analysis) == true) ||
+        (carried && ((follows_old && Executes(fence, before, analysis) == true) ||
+                     (precedes_next && Executes(fence, after, analysis) == true)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+namespace {
+enum class ScenarioScope { Executing, IncludeBypass, AllVisits };
+
+std::vector<HandoffScenario> EnumerateScenarios(const AccessEndpoint& old, const AccessEndpoint& next,
+                                                bool carried, const AccessAnalysis& analysis,
+                                                const CountedLoop** crossed, const char** reason,
+                                                ScenarioScope scope, bool& exhaustive) {
   *reason = "unknown_loop_scope";
-  const auto& loops = old.endpoint.loop_stack;
-  if (loops != next.endpoint.loop_stack || (carried && loops.size() != 1)) return {};
+  const auto& loops = old.loop_stack;
+  if (loops != next.loop_stack || (carried && loops.size() != 1)) return {};
   if (analysis.HasEarlyExit()) {
     *reason = "unknown_early_exit";
     return {};
   }
-  if (!carried &&
-      !ControlPathsCompatible(old.endpoint.branch_path, next.endpoint.branch_path, std::nullopt)) {
+  if (!carried && !ControlPathsCompatible(old.branch_path, next.branch_path, std::nullopt)) {
     *reason = "mutually_exclusive";
     return {};
   }
@@ -179,7 +198,19 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
       return {};
     }
   }
-  const auto iterations = EnumerateIterations(loop, carried);
+  auto iterations = EnumerateIterations(loop, carried);
+  if (iterations.empty()) return {};
+  // The directional rule asks for an immediate successor. To disprove a
+  // general backedge also check nonadjacent visits (e.g. i == 0 or i == 2).
+  if (scope == ScenarioScope::AllVisits && carried && iterations.size() > 1) {
+    const size_t adjacent = iterations.size();
+    for (size_t i = 0; i < adjacent; ++i) {
+      for (size_t j = i + 1; j < adjacent; ++j) {
+        const auto pair = IterationPair{iterations[i].first, iterations[j].second};
+        iterations.push_back(pair);
+      }
+    }
+  }
 
   const auto& parameters = analysis.BooleanParameters();
   if (parameters.size() > kBooleanParameterLimit) {
@@ -196,12 +227,12 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
         scenario.before.booleans.emplace_back(parameters[i], (assignment & (size_t{1} << i)) != 0);
       }
       scenario.after.booleans = scenario.before.booleans;
-      if (include_bypass) {
+      if (scope == ScenarioScope::IncludeBypass) {
         scenarios.push_back(std::move(scenario));
         continue;
       }
-      const auto old_executes = Executes(old.endpoint, scenario.before, analysis);
-      const auto new_executes = Executes(next.endpoint, scenario.after, analysis);
+      const auto old_executes = Executes(old, scenario.before, analysis);
+      const auto new_executes = Executes(next, scenario.after, analysis);
       if (old_executes == false || new_executes == false) continue;
       if (!old_executes || !new_executes) {
         unknown_guard = true;
@@ -210,6 +241,7 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
       }
     }
   }
+  exhaustive = !unknown_guard;
   if (scenarios.empty()) {
     *reason = unknown_guard ? "unknown_predicate" : "incompatible_predicates";
   } else {
@@ -218,6 +250,38 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
                                          : "proved_same_iteration";
   }
   return scenarios;
+}
+
+}  // namespace
+
+std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, const DirectionalAccess& next,
+                                              bool carried, const AccessAnalysis& analysis,
+                                              const CountedLoop** crossed, const char** reason,
+                                              bool include_bypass) {
+  bool exhaustive = false;
+  const auto scope = include_bypass ? ScenarioScope::IncludeBypass : ScenarioScope::Executing;
+  return EnumerateScenarios(old.endpoint, next.endpoint, carried, analysis, crossed, reason, scope,
+                            exhaustive);
+}
+
+HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
+                              const AccessAnalysis& analysis) {
+  if (analysis.AllPipeFences().empty() && old.branch_path.empty() && next.branch_path.empty()) {
+    return HandoffStatus::Possible;
+  }
+  if (analysis.ExceedsDirectionalControlDepth()) return HandoffStatus::Unknown;
+  const CountedLoop* crossed = nullptr;
+  const char* reason = nullptr;
+  bool exhaustive = false;
+  const auto scenarios = EnumerateScenarios(old, next, carried, analysis, &crossed, &reason,
+                                            ScenarioScope::AllVisits, exhaustive);
+  for (const auto& scenario : scenarios) {
+    if (!HasCompletingFence(old, next, analysis, scenario.before, scenario.after, carried)) {
+      return HandoffStatus::Possible;
+    }
+  }
+  if (!exhaustive) return HandoffStatus::Unknown;
+  return scenarios.empty() ? HandoffStatus::Impossible : HandoffStatus::Completed;
 }
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access

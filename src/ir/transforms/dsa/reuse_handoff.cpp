@@ -23,6 +23,7 @@
 #include "reuse_control_flow.h"
 #include "reuse_directional.h"
 #include "reuse_execution_order.h"
+#include "reuse_execution_paths.h"
 #include "reuse_frontier.h"
 #include "reuse_witness.h"
 
@@ -48,6 +49,9 @@ const char* HandoffBlocker(const AccessAnalysis& analysis, const AllocationFront
       std::any_of(initial.loop_stack.begin(), initial.loop_stack.end(), unreachable)) {
     return "zero_trip";
   }
+  const auto status = EvaluateHandoff(terminal, initial, loop_carried, analysis);
+  if (status == HandoffStatus::Completed) return "ordered_completion";
+  if (status == HandoffStatus::Impossible) return "incompatible_predicates";
   const auto retired = prior.retired_on.find(terminal.node);
   auto retired_on_incoming_path = [&](std::optional<size_t> crossed_depth) {
     return retired != prior.retired_on.end() && retired->second.Covers(initial.branch_path, crossed_depth);
