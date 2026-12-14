@@ -477,6 +477,59 @@ A skipped function, an empty allocation, and a failed capacity precheck have
 no solver attempt. An unsuccessful solve retains its actual status. In each
 case the selected offsets, objective and penalty contributions are unavailable.
 
+#### Offline activation pricing
+
+`pypto.tools.dsa_pricing` evaluates the representative activations accepted
+for strict production edges. The caller selects the pre-allocation function
+and backend. Omitting `pairs` requires coverage of every strict edge.
+The collector runs at most `pair_limit` pair explanations (64 by default)
+and rejects requested pairs without an accepted production witness.
+It does not enumerate other possible handoffs.
+
+An event key contains the terminal and initial operand sites, iteration
+relation and crossed-loop ID, when available. Byte windows are relative to
+the two allocation bases in terminal-to-initial order. If any alternative
+window overlaps at the supplied offsets, the event contributes its
+caller-supplied occurrence count once. Counts add across distinct events.
+The evaluator requires offsets for both operands and counts for the
+overlapping events. A visit count alone does not establish an event count.
+
+```python
+from pypto.tools.dsa_catalogue import inspect_program
+from pypto.tools.dsa_pricing import TimingModel, collect_pricing_events, evaluate_pricing
+
+catalogue = collect_pricing_events(function, program, pairs=[(old_id, new_id)])
+placement = inspect_program(program, function.name, explain_placement=True)["placement"]
+offsets = placement["selected_offsets"]
+assert offsets is not None
+result = evaluate_pricing(
+    catalogue,
+    offsets,
+    observed_counts,
+    timing=TimingModel(operation_durations, mandatory_dependencies, forward_occurrences),
+)
+```
+
+Use the same owning program for collection and placement. The caller
+supplies `observed_counts` keyed by the collected events. For frequency
+scoring alone, omit `timing`. To compare critical paths, supply one named DAG
+node per timed operation occurrence and its duration in a consistent unit.
+`mandatory_dependencies` lists ordered operation pairs. For each scored
+forward event, `forward_occurrences` maps its event key to a sequence of
+distinct terminal-to-initial operation pairs whose length matches the
+observed count. The evaluator computes one longest path using the mandatory
+edges and another after adding the active forward constraints. The delta
+uses the duration units and carries no device performance estimate. The
+timing report lists active carried events as unscored. Their frequency scores
+still use the supplied counts.
+
+The strict events and the effective production objective cover different
+relations. The captured `hc_head_rms` case has six strict event groups and
+none overlap at the selected offsets. Its effective reuse cost is 20 from
+demoted pipeline-stage separations. Inspect `placement["relaxations"]` and
+`placement["pipeline_turnovers"]` for those relations. Offline evaluation does
+not apply changes to production recognition, placement or writeback.
+
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas
 > containing the tile-native memory planner and its cross-root local-overlap

@@ -358,6 +358,46 @@ A2/A3 Tile 识别器还会分析有界顺序循环中两个可行迭代之间的
 跳过的函数、空分配和容量预检查失败均无求解记录。求解失败时保留实际状态。
 这些情况下都没有可用的最终偏移、目标值或单项惩罚代价。
 
+#### 离线激活计费
+
+`pypto.tools.dsa_pricing` 评估严格生产边已采纳的代表性激活记录。调用者选择分配前函数和后端。
+省略 `pairs` 时要求覆盖所有严格边。收集器最多执行 `pair_limit` 次分配对解释，默认值为 64。
+如果请求的分配对没有生产见证，则报错。收集器不枚举其他可能的交接。
+
+事件键包含末端和首次操作数的位置、迭代关系，以及已知的跨越循环编号。字节窗口分别相对于两个
+分配基址，按末端到首次操作数的顺序记录。如果任一候选窗口在给定偏移下重叠，该事件计一次调用者
+提供的发生次数。不同事件的次数相加。评估器要求两个操作数都有偏移，并要求每个重叠事件都有次数。
+循环迭代次数本身无法确定事件发生次数。
+
+```python
+from pypto.tools.dsa_catalogue import inspect_program
+from pypto.tools.dsa_pricing import TimingModel, collect_pricing_events, evaluate_pricing
+
+catalogue = collect_pricing_events(function, program, pairs=[(old_id, new_id)])
+placement = inspect_program(program, function.name, explain_placement=True)["placement"]
+offsets = placement["selected_offsets"]
+assert offsets is not None
+result = evaluate_pricing(
+    catalogue,
+    offsets,
+    observed_counts,
+    timing=TimingModel(operation_durations, mandatory_dependencies, forward_occurrences),
+)
+```
+
+收集与放置使用同一个所属程序。调用者按收集到的事件键提供 `observed_counts`。
+只计算频次分数时省略 `timing`。比较关键路径时，每个计时操作实例对应一个命名的 DAG
+节点，并使用一致的时间单位。 `mandatory_dependencies` 列出具有先后顺序的操作对。
+对于每个计费的正向事件，`forward_occurrences` 将事件键映射到从末端到首次操作数的不同
+操作实例对。序列长度须等于观测次数。评估器先用必需依赖计算最长路径，再加入激活的正向约束
+重新计算最长路径。差值使用输入的时长单位，不能据此估算设备性能。计时报告将激活的循环携带
+事件标为未评分，这些事件的频次分数仍使用给定次数。
+
+严格事件和实际生产目标覆盖不同的关系。采集的 `hc_head_rms` 包含六组严格事件，
+在所选偏移下均不重叠。实际复用代价为 20，来自降级的流水级分离关系。
+在 `placement["relaxations"]` 和 `placement["pipeline_turnovers"]` 中查看这些关系。
+离线评估不会改变生产识别、放置或写回。
+
 ### 顺序 `PYPTO` 策略
 
 - 每个内存空间有独立的地址空间；如果该空间前面已有 `system.reserve_buffer` 保留窗口，则 tile 会从该窗口之后开始分配
