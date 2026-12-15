@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -199,6 +200,7 @@ enum class VecToMatTieBreak : uint8_t {
   SamePitchNative,
   InterpolatedRegister,
   InterpolatedNative,
+  PaddedRegister,
 };
 
 enum class RhsTransposeRoute { None, VecTranspose, MatView };
@@ -236,8 +238,9 @@ struct OperatorConfig {
   // Preserve the original route estimate when device evidence orders a tie.
   VecToMatPriceSource vec_to_mat_price_source = VecToMatPriceSource::Unspecified;
   VecToMatTieBreak vec_to_mat_tie_break = VecToMatTieBreak::None;
-  // Temporary extraction-only binding. Cleared once this recipe's costs are frozen.
-  std::optional<size_t> handoff_price_index = std::nullopt;
+  // Temporary extraction-only binding to owned pricing components. It follows
+  // the candidate through pruning and is cleared after pricing.
+  std::optional<size_t> price_recipe_index = std::nullopt;
   // A physical Vec transpose and a Mat view can have identical external layouts.
   RhsTransposeRoute rhs_transpose = RhsTransposeRoute::None;
   // Peak additional UB storage private to this implementation of the operation.
@@ -372,6 +375,26 @@ struct LayoutCostModel {
     std::string transfer;
     double issue_cycles = 0.0;
   };
+  struct NzLoadAccess {
+    int64_t rows;
+    int64_t column_blocks;
+    int64_t instructions;
+  };
+  struct LoadAddressing {
+    std::string_view transfer;
+    std::optional<NzLoadAccess> nz;
+  };
+  struct LoadPrice {
+    double cycles;
+    double issue_cycles = 0.0;
+  };
+  /// Resolve native addressing and legality before evaluating its price.
+  [[nodiscard]] std::optional<LoadAddressing> ResolveLoadAddressing(
+      const ValueNode& source, const ValueNode& tile, const LayoutSpec& source_layout,
+      const LayoutSpec& tile_layout, std::optional<backend::NzMatLoadWindow> nz_window) const;
+  [[nodiscard]] LoadPrice EstimateLoadPrice(const ValueNode& source, const ValueNode& tile,
+                                            const LayoutSpec& source_layout,
+                                            const std::optional<NzLoadAccess>& nz) const;
   [[nodiscard]] std::optional<LoadPlan> PlanLoad(const ValueNode& source, const ValueNode& tile,
                                                  const LayoutSpec& source_layout,
                                                  const LayoutSpec& tile_layout,
@@ -395,6 +418,9 @@ struct LayoutCostModel {
   /// Storage sizes for a materializable layout pair, before capacity constraints.
   [[nodiscard]] std::optional<VecConversionStorage> GetVecConversionStorage(
       const ValueNode& val_node, const LayoutSpec& src_layout, const LayoutSpec& dst_layout) const;
+  /// Price an already validated, non-identity Vec adapter. The solver checks
+  /// private storage at the executing operation, shared storage at the producer.
+  [[nodiscard]] double EstimateVecAdapterCost(const ValueNode& value, const LayoutSpec& target) const;
   [[nodiscard]] double EstimateConversionCost(const ValueNode& val_node, const LayoutSpec& src_layout,
                                               const LayoutSpec& dst_layout) const;
 

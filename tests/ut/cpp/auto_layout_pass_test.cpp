@@ -312,6 +312,15 @@ void TestUncertainNativeGeometry(bool software_pipeline) {
 }
 
 void TestIncomparableOperationCosts() {
+  enum class Evidence {
+    Comparable,
+    Partial,
+    DifferentBasis,
+    DifferentScope,
+    InvalidIssue,
+    InheritedIssue,
+    Fused
+  };
   const auto span = ir::Span::unknown();
   const auto row = al::LayoutSpec::RowMajorFlat();
   const auto nz = al::LayoutSpec::FractalNZ();
@@ -323,15 +332,33 @@ void TestIncomparableOperationCosts() {
   al::LayoutProblemInstance instance;
   instance.cost_model.use_comparable_operation_costs = true;
   size_t calls = 0;
+  Evidence evidence = Evidence::Comparable;
   instance.cost_model.operation_cost_override = std::make_shared<const backend::OperationCostRegistry>(
       std::vector<backend::OperationCostRegistry::OpcodeRegistration>{
           {"pto.texp",
            [&](const backend::OperationCostQuery& query) -> backend::OperationPriceAttempt {
              ++calls;
-             if (query.outputs.front().slayout != ir::TileLayout::none_box) {
-               return {backend::OperationCostMiss::ProfileMismatch, std::nullopt};
+             if (query.outputs.front().slayout == ir::TileLayout::none_box)
+               return SyntheticOperationPrice(100.0, 4.0);
+             auto peer = SyntheticOperationPrice(90.0, 4.0);
+             switch (evidence) {
+               case Evidence::Partial:
+                 return {backend::OperationCostMiss::ProfileMismatch, std::nullopt};
+               case Evidence::DifferentBasis:
+                 peer.estimate->evidence.comparison_basis = "other";
+                 break;
+               case Evidence::DifferentScope:
+                 peer.estimate->evidence.scope = backend::OperationCostScope::WholeRoute;
+                 break;
+               case Evidence::InvalidIssue:
+                 peer.estimate->issue_cycles = 91.0;
+                 break;
+               case Evidence::InheritedIssue:
+                 return SyntheticOperationPrice(7.0);  // The unmeasured issue inherits 8 cycles.
+               default:
+                 break;
              }
-             return SyntheticOperationPrice(100.0);
+             return peer;
            }}},
       std::vector<backend::OperationCostRegistry::FamilyRegistration>{});
   al::detail::OperationPriceExtraction facts;
@@ -339,6 +366,7 @@ void TestIncomparableOperationCosts() {
     instance.AddValue(al::ValueNode{key, dims, DataType::FP32, ir::MemorySpace::Vec, row, {row, nz}});
     facts.RecordTile(key, type);
   }
+  instance.values.at("exp").producer_op_id = "exp";
   instance.operations.push_back(
       {"exp",
        "tile.exp",
@@ -346,14 +374,285 @@ void TestIncomparableOperationCosts() {
        "exp",
        1,
        {{"exp", "tile.exp", {row}, row, 16.0, ""}, {"exp", "tile.exp", {nz}, nz, 16.0, ""}}});
-  facts.RecordCore("exp", exp, {0}, 16.0);
-  facts.Freeze(instance);
-  assert(calls == 2);
+  facts.RecordCore("exp", exp, {0});
+  for (auto& cfg : instance.operations.front().configs) {
+    cfg.issue_cycles = 8.0;
+    cfg.price_recipe_index = facts.RecordCandidateCore(16.0);
+  }
+  for (const auto test :
+       {Evidence::Comparable, Evidence::Partial, Evidence::DifferentBasis, Evidence::DifferentScope,
+        Evidence::InvalidIssue, Evidence::InheritedIssue, Evidence::Fused}) {
+    evidence = test;
+    calls = 0;
+    auto priced = instance;
+    if (test == Evidence::Fused) {
+      // A direct-register consumer executes the producer as part of its
+      // route. Matched standalone evidence cannot replace one side of it.
+      priced.AddValue({"mat", dims, DataType::FP32, ir::MemorySpace::Mat, nz, {nz}});
+      al::OperatorConfig handoff{"handoff", "tile.move", {nz}, nz, 20.0, ""};
+      handoff.vec_to_mat_source = 0;
+      handoff.vec_to_mat_register_producer = true;
+      priced.operations.push_back({"handoff", "tile.move", {"exp"}, "mat", 1, {handoff}});
+    }
+    facts.Freeze(priced);
+    assert(calls == 2);
+    const auto& configs = priced.operations.front().configs;
+    if (test == Evidence::Comparable) {
+      assert(configs[0].op_cost_cycles == 100.0 && configs[1].op_cost_cycles == 90.0);
+      assert(configs[0].issue_cycles == 4.0 && configs[1].issue_cycles == 4.0);
+    } else {
+      assert(configs[0].op_cost_cycles == 16.0 && configs[1].op_cost_cycles == 16.0);
+      assert(configs[0].issue_cycles == 8.0 && configs[1].issue_cycles == 8.0);
+    }
+    assert(priced.operation_cost_diagnostics[0].attempt.estimate->cycles == 100.0);
+    const auto miss = test == Evidence::Partial        ? backend::OperationCostMiss::ProfileMismatch
+                      : test == Evidence::InvalidIssue ? backend::OperationCostMiss::InvalidEstimate
+                                                       : backend::OperationCostMiss::None;
+    assert(priced.operation_cost_diagnostics[1].attempt.miss == miss);
+  }
+}
+
+void TestDistinctRowExpandAddBases() {
+  const auto span = ir::Span::unknown();
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto col = al::LayoutSpec::ColMajorFlat();
+  const auto expanded = al::LayoutSpec::RowBcastFlat();
+  const std::vector<int64_t> matrix_dims{64, 128};
+  const std::vector<int64_t> carrier_dims{64, 1};
+  ir::TileView column_view;
+  column_view.blayout = ir::TileLayout::col_major;
+  const auto matrix_type = std::make_shared<ir::TileType>(matrix_dims, DataType::FP32, std::nullopt,
+                                                          std::nullopt, ir::MemorySpace::Vec);
+  const auto carrier_type = std::make_shared<ir::TileType>(carrier_dims, DataType::FP32, std::nullopt,
+                                                           column_view, ir::MemorySpace::Vec);
+  const auto matrix = std::make_shared<ir::Var>("matrix", matrix_type, span);
+  const auto carrier = std::make_shared<ir::Var>("carrier", carrier_type, span);
+  const auto call = ir::OpRegistry::GetInstance().Create("tile.row_expand_add", {matrix, carrier}, {}, span);
+  al::LayoutProblemInstance instance;
+  instance.cost_model.use_comparable_operation_costs = true;
+  instance.AddValue({"matrix", matrix_dims, DataType::FP32, ir::MemorySpace::Vec, row, {row}});
+  instance.AddValue({"carrier", carrier_dims, DataType::FP32, ir::MemorySpace::Vec, col, {col, expanded}});
+  instance.AddValue({"add", matrix_dims, DataType::FP32, ir::MemorySpace::Vec, row, {row}});
+  al::detail::OperationPriceExtraction facts;
+  facts.RecordTile("matrix", matrix_type);
+  facts.RecordTile("carrier", carrier_type);
+  facts.RecordTile("add", matrix_type);
+  facts.RecordCore("add", call, {0, 1});
+
+  // Feed distinct analytical results through the real candidate bindings. A
+  // seven-cycle private adapter stays attached to the expanded implementation.
+  al::OperatorConfig compact{"add", "tile.row_expand_add", {row, col}, row, 64.0, ""};
+  compact.price_recipe_index = facts.RecordCandidateCore(64.0);
+  auto preexpanded = compact;
+  preexpanded.op_cost_cycles = 55.0;
+  preexpanded.local_vec_conversions.emplace_back(1, expanded);
+  preexpanded.price_recipe_index = facts.RecordCandidateCore(48.0);
+  instance.operations.push_back(
+      {"add", "tile.row_expand_add", {"matrix", "carrier"}, "add", 1, {compact, preexpanded}});
+
+  bool miss_expanded = false;
+  instance.cost_model.operation_cost_override = std::make_shared<const backend::OperationCostRegistry>(
+      std::vector<backend::OperationCostRegistry::OpcodeRegistration>{
+          {"pto.trowexpandadd",
+           [&](const backend::OperationCostQuery& query) -> backend::OperationPriceAttempt {
+             const bool uses_expanded = query.inputs.at(1).blayout == ir::TileLayout::row_major;
+             if (uses_expanded && miss_expanded) return {backend::OperationCostMiss::ProfileMismatch, {}};
+             return SyntheticOperationPrice(uses_expanded ? 40.0 : 64.0);
+           }}},
+      std::vector<backend::OperationCostRegistry::FamilyRegistration>{});
+  const auto check = [&](std::vector<al::OperatorConfig> configs) {
+    auto priced = instance;
+    priced.operations.front().configs = std::move(configs);
+    facts.Freeze(priced);
+    for (const auto& cfg : priced.operations.front().configs) {
+      const bool uses_expanded = cfg.ExecutionInputLayout(1) == expanded;
+      assert(cfg.op_cost_cycles == (uses_expanded ? (miss_expanded ? 55.0 : 47.0) : 64.0));
+      assert(!cfg.price_recipe_index);
+    }
+    for (const auto& diagnostic : priced.operation_cost_diagnostics) {
+      if (diagnostic.query.owner != backend::OperationCostOwner::Core) continue;
+      const auto& cfg = priced.operations.front().configs.at(*diagnostic.config_index);
+      assert(diagnostic.legacy_cycles == (cfg.ExecutionInputLayout(1) == expanded ? 48.0 : 64.0));
+    }
+  };
+  check({compact, preexpanded});
+  check({preexpanded, compact});
+  check({preexpanded});
+  miss_expanded = true;
+  check({compact, preexpanded});
+}
+
+void TestSanitizedRowExpandAddPrice() {
+  const auto span = ir::Span::unknown();
+  const auto make_tile = [&](const std::string& name, int64_t columns) {
+    const auto type = std::make_shared<ir::TileType>(std::vector<int64_t>{4, columns}, DataType::FP32,
+                                                     std::nullopt, std::nullopt, ir::MemorySpace::Vec);
+    return std::make_shared<ir::Var>(name, type, span);
+  };
+  const auto matrix = make_tile("matrix", 128);
+  // An authored packed carrier is legal for the native instruction. It is
+  // only four rows tall, so its Vec descriptor cannot become column-major.
+  const auto carrier = make_tile("carrier", 8);
+  const auto call = ir::OpRegistry::GetInstance().Create("tile.row_expand_add", {matrix, carrier}, {}, span);
+  const auto result = std::make_shared<ir::Var>("sum", call->GetType(), span);
+  const auto kernel = std::make_shared<ir::Function>(
+      "sanitized_add", std::vector<ir::VarPtr>{matrix, carrier},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{result->GetType()},
+      std::make_shared<ir::SeqStmts>(
+          std::vector<ir::StmtPtr>{std::make_shared<ir::AssignStmt>(result, call, span),
+                                   std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{result}, span)},
+          span),
+      span, ir::FunctionType::AIV);
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "sanitized_add", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  model.vec_elements_per_cycle = 128;
+  model.use_comparable_operation_costs = true;
+  model.operation_cost_override = std::make_shared<const backend::OperationCostRegistry>(
+      std::vector<backend::OperationCostRegistry::OpcodeRegistration>{
+          {"pto.trowexpandadd",
+           [](const backend::OperationCostQuery&) { return SyntheticOperationPrice(1.0); }}},
+      std::vector<backend::OperationCostRegistry::FamilyRegistration>{});
+  const auto instance = al::ExtractLayoutInstance(program, model);
+  assert(instance.operations.size() == 1);
   const auto& configs = instance.operations.front().configs;
-  assert(configs.size() == 2);
-  assert(configs[0].op_cost_cycles == 16.0 && configs[1].op_cost_cycles == 16.0);
-  assert(instance.operation_cost_diagnostics[0].attempt.estimate->cycles == 100.0);
-  assert(instance.operation_cost_diagnostics[1].attempt.miss == backend::OperationCostMiss::ProfileMismatch);
+  assert(configs.size() == 1);
+  assert(configs.front().notes == "Sanitized baseline (tile.row_expand_add)");
+  assert(configs.front().ExecutionInputLayout(1) == al::LayoutSpec::RowMajorFlat());
+  assert(configs.front().op_cost_cycles == 4.0);
+  assert(!configs.front().price_recipe_index);
+  assert(std::none_of(
+      instance.operation_cost_diagnostics.begin(), instance.operation_cost_diagnostics.end(),
+      [](const auto& record) { return record.query.owner == backend::OperationCostOwner::Core; }));
+}
+
+void TestRowExpandAddSharedCrossover(size_t readers) {
+  const auto span = ir::Span::unknown();
+  const std::vector<int64_t> dims{64, 128};
+  const auto type =
+      std::make_shared<ir::TileType>(dims, DataType::FP32, std::nullopt, std::nullopt, ir::MemorySpace::Vec);
+  const auto matrix = std::make_shared<ir::Var>("matrix", type, span);
+  const auto scratch = std::make_shared<ir::Var>("scratch", type, span);
+  const auto& registry = ir::OpRegistry::GetInstance();
+  std::vector<ir::StmtPtr> body;
+  const auto bind = [&](const std::string& name, const ir::CallPtr& call) {
+    const auto var = std::make_shared<ir::Var>(name, call->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(var, call, span));
+    return var;
+  };
+  const auto carrier = bind("row_max", registry.Create("tile.row_max", {matrix, scratch}, {}, span));
+  std::vector<ir::ExprPtr> results;
+  std::vector<ir::TypePtr> result_types;
+  for (size_t i = 0; i < readers; ++i) {
+    const auto result = bind("add" + std::to_string(i),
+                             registry.Create("tile.row_expand_add", {matrix, carrier, scratch}, {}, span));
+    results.push_back(result);
+    result_types.push_back(result->GetType());
+  }
+  body.push_back(std::make_shared<ir::ReturnStmt>(std::move(results), span));
+  const auto function = std::make_shared<ir::Function>(
+      "row_expand", std::vector<ir::VarPtr>{matrix, scratch},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In}, result_types,
+      std::make_shared<ir::SeqStmts>(body, span), span, ir::FunctionType::AIV);
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{function}, "row_expand", span);
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  model.vec_elements_per_cycle = 128;
+  model.vec_row_expand_issue_cycles = 8;
+  const auto base = al::ExtractLayoutInstance(program, model);
+  for (const auto& op : base.operations) {
+    if (op.op_name != registry.GetOp("tile.row_expand_add")->name_) continue;
+    assert(op.configs.size() == 2);
+    for (const auto& cfg : op.configs) assert(cfg.op_cost_cycles == 64.0 && !cfg.price_recipe_index);
+  }
+  model.operation_cost_override = std::make_shared<const backend::OperationCostRegistry>(
+      std::vector<backend::OperationCostRegistry::OpcodeRegistration>{
+          {"pto.trowexpandadd",
+           [](const backend::OperationCostQuery& query) {
+             assert(query.inputs.size() == 2);  // Workspace is not a runtime operand of the priced core.
+             return SyntheticOperationPrice(query.inputs.at(1).blayout == ir::TileLayout::col_major ? 20.0
+                                                                                                    : 12.0);
+           }}},
+      std::vector<backend::OperationCostRegistry::FamilyRegistration>{});
+  model.use_comparable_operation_costs = true;
+  al::LayoutWritebackBindings bindings;
+  const auto problem = al::ExtractLayoutInstance(program, model, {}, {}, &bindings);
+  const auto solved = al::SolveTreewidthDP(problem);
+  const auto wanted = readers == 1 ? al::LayoutSpec::ColMajorFlat() : al::LayoutSpec::RowBcastFlat();
+  assert(std::count_if(problem.operations.begin(), problem.operations.end(), [&](const auto& op) {
+           return op.op_name == registry.GetOp("tile.row_expand_add")->name_ &&
+                  solved.Assignment().op_configs.at(op.op_id).ExecutionInputLayout(1) == wanted;
+         }) == static_cast<ptrdiff_t>(readers));
+  assert(solved.conversions.size() == readers - 1);
+  if (readers == 2) {
+    assert(solved.conversions.front().consumer_op_ids.size() == 2);
+    assert(solved.conversions.front().cost_cycles == 12.0);
+  }
+  const auto rewritten =
+      al::detail::ApplySolvedLayout(problem, std::move(bindings), solved.WritebackAssignment());
+  struct ExpansionSites : ir::IRVisitor {
+    ir::VarPtr expanded;
+    std::vector<ir::ExprPtr> carriers;
+    void VisitStmt_(const ir::AssignStmtPtr& stmt) override {
+      const auto call = ir::As<ir::Call>(stmt->value_);
+      if (ir::IsOp(call, "tile.row_expand")) {
+        assert(!expanded);
+        expanded = stmt->var_;
+      }
+      if (ir::IsOp(call, "tile.row_expand_add")) carriers.push_back(call->args_.at(1));
+      IRVisitor::VisitStmt_(stmt);
+    }
+  } sites;
+  sites.VisitProgram(rewritten);
+  assert(sites.carriers.size() == readers);
+  assert(static_cast<bool>(sites.expanded) == (readers == 2));
+  if (sites.expanded) {
+    for (const auto& source : sites.carriers) assert(source == sites.expanded);
+  }
+}
+
+void TestAnalyticalVectorSpecialCases() {
+  const auto span = ir::Span::unknown();
+  const auto type = std::make_shared<ir::TileType>(std::vector<int64_t>{64, 128}, DataType::FP32,
+                                                   std::nullopt, std::nullopt, ir::MemorySpace::Vec);
+  const auto matrix = std::make_shared<ir::Var>("matrix", type, span);
+  const auto scratch = std::make_shared<ir::Var>("scratch", type, span);
+  const auto& registry = ir::OpRegistry::GetInstance();
+  std::vector<ir::StmtPtr> body;
+  const auto bind = [&](const std::string& name, const ir::CallPtr& call) {
+    auto var = std::make_shared<ir::Var>(name, call->GetType(), span);
+    body.push_back(std::make_shared<ir::AssignStmt>(var, call, span));
+    return var;
+  };
+  const auto carrier = bind("maximum", registry.Create("tile.row_max", {matrix, scratch}, {}, span));
+  const auto product = bind("scaled", registry.Create("tile.row_expand_mul", {matrix, carrier}, {}, span));
+  const auto shape = std::make_shared<ir::MakeTuple>(
+      std::vector<ir::ExprPtr>{ir::MakeIndexConst(32, span), ir::MakeIndexConst(256, span)}, span);
+  const auto view = bind("view", registry.Create("tile.reshape", {product, shape}, {}, span));
+  body.push_back(std::make_shared<ir::ReturnStmt>(std::vector<ir::ExprPtr>{view}, span));
+  const auto kernel = std::make_shared<ir::Function>(
+      "vector_analytical", std::vector<ir::VarPtr>{matrix, scratch},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::In},
+      std::vector<ir::TypePtr>{view->GetType()}, std::make_shared<ir::SeqStmts>(body, span), span,
+      ir::FunctionType::AIV);
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "vector_analytical", span);
+  for (const auto target : {backend::BackendType::Ascend910, backend::BackendType::Ascend950}) {
+    al::LayoutCostModel model;
+    model.SetBackend(*backend::GetBackendInstance(target));
+    model.vec_elements_per_cycle = 128;
+    const auto instance = al::ExtractLayoutInstance(program, model);
+    assert(instance.operations.size() == 3);
+    assert(instance.operations[0].configs.front().op_cost_cycles == 64.0);
+    // The multiply retains its private VBRcB on A2/A3. As a metadata
+    // operation, reshape has zero core cycles on either backend.
+    const double mul_cycles = target == backend::BackendType::Ascend910 ? 100.0 : 64.0;
+    assert(instance.operations[1].configs.front().op_cost_cycles == mul_cycles);
+    assert(instance.operations[2].configs.front().op_cost_cycles == 0.0);
+  }
 }
 
 void TestNativeHandoffPrices() {
@@ -475,6 +774,63 @@ void TestNativeHandoffProfileBoundaries() {
   }
 }
 
+void TestPaddedFifoProducerPreference() {
+  using Kind = al::detail::VecToMatRecipe;
+  using Tie = al::VecToMatTieBreak;
+  using Protocol = backend::VecToMatProtocol;
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto plain = al::LayoutSpec::FractalNZ();
+  const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
+  const std::vector<al::detail::VecToMatCandidate> candidates{
+      {Kind::Repack, plain}, {Kind::Repack, padded}, {Kind::Register, plain}, {Kind::Register, padded}};
+  al::LayoutCostModel model;
+  model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  al::ValueNode input{"a", {64, 144}, DataType::FP16, ir::MemorySpace::Vec, row, {row}};
+  al::ValueNode output{"b", {64, 144}, DataType::FP16, ir::MemorySpace::Mat, plain, {plain}};
+  al::detail::VecToMatSite site{input, output, backend::GetAscend950LayoutSpec(), Protocol::MixedFifo};
+  site.offset = std::make_pair(0, 0);
+  site.same_domain = site.has_producer = true;
+  site.epochs = 0;
+  site.reads = 1;
+  site.native_producer = ir::OpRegistry::GetInstance().GetOp("tile.col_expand_add");
+  const auto check = [&](bool expected) {
+    const auto prices = al::detail::PriceVecToMatRoutes(model, site, candidates);
+    assert(prices.routes.size() == 4);
+    const auto& first = prices.routes.front();
+    assert((first.tie_break == Tie::PaddedRegister) == expected);
+    if (!expected) return;
+    assert(first.recipe == Kind::Register && first.pitch == padded);
+    const auto peer = std::find_if(prices.routes.begin(), prices.routes.end(), [&](const auto& route) {
+      return route.recipe == Kind::Repack && route.pitch == padded;
+    });
+    assert(peer != prices.routes.end() && peer->cost.TotalCycles() == first.cost.TotalCycles());
+  };
+  check(false);  // Unknown multiplicity in a branch or nested loop.
+  site.top_level_sequential_loop = true;
+  check(true);
+  site.epochs = 1;
+  check(false);
+  site.epochs = 64;
+  check(true);
+  site.epochs = 0;
+  input.dtype = output.dtype = DataType::BF16;
+  check(false);
+  input.dtype = output.dtype = DataType::FP16;
+  site.reads = 2;
+  site.shared_native_producer = true;
+  check(false);  // No shared add measurements.
+  site.native_producer = ir::OpRegistry::GetInstance().GetOp("tile.col_expand_mul");
+  check(true);
+  site.reads = 3;
+  check(false);
+  site.reads = 2;
+  site.protocol = Protocol::AivInsert;
+  check(false);
+  site.protocol = Protocol::MixedFifo;
+  model.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{};
+  check(false);
+}
+
 void TestHandoffDelta(double difference, int64_t producer_invocations, double expected) {
   using Ranking = backend::OperationRelativeRanking;
   const auto row = al::LayoutSpec::RowMajorFlat();
@@ -508,16 +864,57 @@ void TestHandoffDelta(double difference, int64_t producer_invocations, double ex
   repack.issue_cycles = 2.0;
   al::VecToMatCost cost;
   cost.baseline_cycles = 10.0;
-  repack.handoff_price_index = facts.RecordHandoff(nz, false, cost, false);
+  repack.price_recipe_index = facts.RecordHandoff(nz, false, cost);
   auto direct = repack;
   direct.vec_to_mat_register_producer = true;
-  direct.handoff_price_index = facts.RecordHandoff(nz, false, cost, true);
+  direct.price_recipe_index = facts.RecordHandoff(nz, false, cost);
   instance.operations.push_back({"push", "tile.move", {"src"}, "dst", 2, {repack, direct}});
   facts.Freeze(instance);
   const auto& configs = instance.operations.back().configs;
   assert(configs[0].op_cost_cycles == 10.0 && configs[1].op_cost_cycles == expected);
   assert(configs[1].issue_cycles == 2.0);
   assert(instance.operations.front().configs.front().op_cost_cycles == 100.0);
+}
+
+void TestDeferredHandoffRepackPrice() {
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto nz = al::LayoutSpec::FractalNZ();
+  const std::vector<int64_t> dims{32, 64};
+  al::LayoutProblemInstance instance;
+  instance.cost_model.SetBackend(*backend::GetBackendInstance(backend::BackendType::Ascend950));
+  instance.cost_model.vec_to_mat_override =
+      al::LayoutCostModel::VecToMatCalibration{{{DataType::FP16, 32, 64, 1.0, 1.0}}, {}};
+  instance.AddValue(al::ValueNode{"src", dims, DataType::FP16, ir::MemorySpace::Vec, row, {row}});
+  instance.values.at("src").vec_to_mat_repack_pitches.Add(ir::CompactMode::null);
+  instance.AddValue(al::ValueNode{"dst", dims, DataType::FP16, ir::MemorySpace::Mat, nz, {nz}, "push"});
+  al::detail::AnalyticalPriceBindings bindings;
+  bindings.operations.push_back({al::detail::AnalyticalFormula::Handoff, false});
+  al::VecToMatCost route;
+  route.repack = al::VecToMatCost::Repack::Shared;
+  route.transfer_cycles = 1.0;
+  route.baseline_cycles = 1e16;
+  al::OperatorConfig cfg{"push", "tile.move", {row}, nz, 0.0, ""};
+  cfg.vec_to_mat_source = 0;
+  cfg.price_recipe_index = bindings.recipes.RecordHandoff(nz, false, route);
+  // The mutable-backing rewrite records a local copy and keeps the public
+  // demand flat. The small synthetic charge distinguishes append-at-read
+  // arithmetic from adding the repack inside the original route total.
+  cfg.local_vec_conversions.emplace_back(0, nz);
+  bindings.recipes.PrivatizeHandoffRepack(*cfg.price_recipe_index);
+  instance.operations.push_back({"push", "tile.move", {"src"}, "dst", 1, {cfg}});
+  auto unobserved = instance;
+  al::detail::EvaluateAnalyticalPrices(unobserved, bindings, nullptr);
+  al::detail::FreezeOperationPrices(unobserved, nullptr);
+  al::detail::EvaluateAnalyticalPrices(instance, bindings, &bindings.recipes);
+  al::detail::FreezeOperationPrices(instance, &bindings.recipes);
+  const auto& priced = unobserved.operations.front().configs.front();
+  assert(priced == instance.operations.front().configs.front());
+  assert(!priced.price_recipe_index && !instance.operations.front().configs.front().price_recipe_index);
+  assert(priced.op_cost_cycles == route.TotalCycles() + 1.0);
+  const auto& receipt = *instance.operation_cost_diagnostics.front().vec_to_mat_cost;
+  assert(receipt.repack == al::VecToMatCost::Repack::Private && receipt.repack_cycles == 1.0);
+  assert(priced.op_cost_cycles < receipt.TotalCycles());
+  assert(al::SolveTreewidthDP(unobserved).conversions.empty());
 }
 
 void TestContextBoundLayoutBackend() {
@@ -792,15 +1189,21 @@ void TestHostMatrixLayout(HostMatrixDispatch dispatch, std::optional<int64_t> wo
   options.cost_model.gm_pack_fixed_cycles = 0;
   options.cost_model.gm_pack_bytes_per_cycle = 1e12;
   if (wide) {
-    auto instance = al::ExtractLayoutInstance(program, options.cost_model, {"weight"}, {"weight"});
+    auto pricing = options.cost_model;
+    pricing.gm_to_mat_override = pricing.GmToMatCosts();
+    pricing.gm_to_mat_override->nz_extra_burst_cycles = 3;
+    auto instance = al::ExtractLayoutInstance(program, pricing, {"weight"}, {"weight"});
     assert(instance.operations.size() == 1);
     const auto& configs = instance.operations.front().configs;
     const auto nz = std::find_if(configs.begin(), configs.end(), [](const al::OperatorConfig& cfg) {
       return cfg.input_layouts == std::vector{al::LayoutSpec::NZ()};
     });
     assert(nz != configs.end());
-    const double expected_cycles = 176 * 512 * 2 / options.cost_model.GmToMatCosts().nz_bytes_per_cycle;
-    assert(std::abs(nz->op_cost_cycles - expected_cycles) < 1e-9);
+    const double transfer_cycles = 176 * 512 * 2 / pricing.GmToMatCosts().nz_bytes_per_cycle;
+    const bool splits = backend == pypto::backend::BackendType::Ascend910;
+    const double issue_cycles = splits ? 31 * 3.0 : 0.0;
+    assert(nz->op_cost_cycles == transfer_cycles + issue_cycles);
+    assert(nz->issue_cycles == issue_cycles);
     // Two transferred partitions exactly cover the source bytes. Counting the
     // larger allocation as traffic would incorrectly apply a reread discount.
     auto& op = instance.operations.front();
@@ -808,8 +1211,14 @@ void TestHostMatrixLayout(HostMatrixDispatch dispatch, std::optional<int64_t> wo
     op.invocations = 2;
     op.projected_mte2_source_bytes = 2.0 * 176 * 512 * 2;
     assert(al::OperatorCostMultiplier(instance, op) == 2.0);
-    const bool split = nz->notes.find("split bursts") != std::string::npos;
-    assert(split == (backend == pypto::backend::BackendType::Ascend910));
+    assert((nz->notes.find("split bursts") != std::string::npos) == splits);
+    // Reuse discounts transfer cycles only, even after load pricing was
+    // deferred until after candidate selection and adapter discovery.
+    op.invocations = 8;
+    const double effective = al::OperatorCostMultiplier(instance, op);
+    assert(effective < 8.0);
+    assert(std::abs(nz->RepeatedCost(8, effective) - (effective * transfer_cycles + 8 * issue_cycles)) <
+           1e-9);
   }
   const auto rewritten = ir::pass::AutoLayout(options)(program);
   const auto host_out = rewritten->GetFunction("host");
@@ -2314,6 +2723,16 @@ void TestVecToMatRoutes(int64_t width, int64_t parent_width, VecToMatFixture fix
                       : force_plain             ? al::LayoutSpec::FractalNZ()
                                                 : al::LayoutSpec::FractalNZRowPlusOne();
   const auto solution = al::SolveTreewidthDP(instance);
+  if (mutable_source) {
+    auto unobserved = model;
+    unobserved.record_operation_costs = false;
+    const auto baseline = al::ExtractLayoutInstance(program, unobserved);
+    assert(baseline.operations.size() == instance.operations.size());
+    for (size_t i = 0; i < baseline.operations.size(); ++i) {
+      assert(baseline.operations[i].configs == instance.operations[i].configs);
+      for (const auto& cfg : baseline.operations[i].configs) assert(!cfg.price_recipe_index);
+    }
+  }
   const auto private_copy = (single && !can_direct) || mutable_source || branch_local;
   size_t handoffs = 0;
   for (const auto& op : instance.operations) {
@@ -3296,6 +3715,17 @@ void TestMxRightTranspose(int64_t n, int64_t k, MxRightTransposeCase testcase) {
   assert(op.configs[0].rhs_transpose == Route::VecTranspose &&
          op.configs[0].private_vec_bytes == 2 * payload_bytes);
   assert(op.configs[1].rhs_transpose == Route::MatView && op.configs[1].private_vec_bytes == payload_bytes);
+  assert(op.configs[0].input_layouts == op.configs[1].input_layouts);
+  assert(op.configs[0].output_layout == op.configs[1].output_layout);
+  const auto& rhs_source = instance.values.at(op.inputs.front());
+  const auto& rhs_output = instance.values.at(op.output);
+  for (const auto& cfg : op.configs) {
+    assert(cfg.required_source_input == 0 && cfg.RequiredSourceLayout() == rhs_source.current_layout);
+    // Identical boundary layouts still have independently priced routes.
+    assert(cfg.op_cost_cycles ==
+           al::detail::PriceRhsTranspose(model, rhs_source, rhs_output, cfg.rhs_transpose).cycles);
+  }
+  assert(op.configs[0].op_cost_cycles > op.configs[1].op_cost_cycles);
   const auto assignment = al::SolveAutoLayout(instance).WritebackAssignment();
   assert(assignment.op_configs.at(op.op_id).rhs_transpose == Route::MatView);
   const auto written = al::detail::ApplySolvedLayout(instance, bindings, assignment);
@@ -3594,6 +4024,7 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
     }
     return;
   }
+  const auto baseline = al::ExtractLayoutInstance(program, model);
   for (bool direct : {false, true}) {
     al::LayoutWritebackBindings bindings;
     model.record_operation_costs = true;
@@ -3602,6 +4033,10 @@ void TestSplitGatherWithSharedCast(bool manual_sync = false, bool narrow_lane = 
     // surviving gather configuration owns a receipt for its actual transfer.
     for (const auto& op : instance.operations) {
       if (op.output != "joined_exclusive") continue;
+      const auto ordinary = std::find_if(baseline.operations.begin(), baseline.operations.end(),
+                                         [&](const auto& peer) { return peer.op_id == op.op_id; });
+      assert(ordinary != baseline.operations.end());
+      assert(ordinary->configs == op.configs);
       const auto receipts = std::count_if(
           instance.operation_cost_diagnostics.begin(), instance.operation_cost_diagnostics.end(),
           [&](const auto& record) {
@@ -3807,6 +4242,12 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
   const auto padded = al::LayoutSpec::FractalNZRowPlusOne();
   const auto source = bindings.sites.begin()->second.value_names.at(producer->var_.get());
   const auto producer_id = *instance.values.at(source).producer_op_id;
+  const auto producer_op = std::find_if(instance.operations.begin(), instance.operations.end(),
+                                        [&](const auto& op) { return op.op_id == producer_id; });
+  assert(producer_op != instance.operations.end());
+  const auto base = std::find_if(producer_op->configs.begin(), producer_op->configs.end(),
+                                 [&](const auto& cfg) { return cfg.output_layout == flat; });
+  assert(base != producer_op->configs.end());
   const auto force = [&](al::LayoutProblemInstance& problem, bool direct, const al::LayoutSpec& pitch,
                          bool second_direct, const al::LayoutSpec& second_pitch) {
     int readers = 0;
@@ -3832,11 +4273,20 @@ void TestSharedNativeProducer(SharedNativeCase testcase) {
       force(trial, direct, pitch, direct, pitch);
       const auto solved = al::SolveAutoLayout(trial);
       const auto& assignment = solved.WritebackAssignment();
-      assert(assignment.op_configs.at(producer_id).output_layout == (direct ? pitch : flat));
+      const auto& written_producer = assignment.op_configs.at(producer_id);
+      assert(written_producer.output_layout == (direct ? pitch : flat));
+      const double copy_cycles = instance.EstimateConversionCost(instance.values.at(source), flat, pitch);
+      assert(written_producer.op_cost_cycles == base->op_cost_cycles + (direct ? copy_cycles : 0.0));
       const auto copies =
           std::count_if(solved.conversions.begin(), solved.conversions.end(),
                         [&](const auto& conversion) { return conversion.value_name == source; });
       assert(copies == (direct ? 0 : 1));
+      if (!direct) {
+        const auto copy =
+            std::find_if(solved.conversions.begin(), solved.conversions.end(),
+                         [&](const auto& conversion) { return conversion.value_name == source; });
+        assert(copy->consumer_op_ids.size() == 2 && copy->cost_cycles == copy_cycles);
+      }
       totals[direct] = solved.TotalCostCycles();
       const auto written = al::detail::ApplySolvedLayout(trial, bindings, assignment);
       assert(written->functions_.size() == (direct ? 2U : 1U));
@@ -5172,11 +5622,18 @@ int main() {
   TestUncertainNativeGeometry(false);
   TestUncertainNativeGeometry(true);
   TestIncomparableOperationCosts();
+  TestDistinctRowExpandAddBases();
+  TestSanitizedRowExpandAddPrice();
+  TestRowExpandAddSharedCrossover(1);
+  TestRowExpandAddSharedCrossover(2);
+  TestAnalyticalVectorSpecialCases();
   TestNativeHandoffPrices();
   TestNativeHandoffProfileBoundaries();
+  TestPaddedFifoProducerPreference();
   TestHandoffDelta(-4.0, 2, 6.0);
   TestHandoffDelta(-40.0, 2, 10.0);  // The saving cannot be represented by the charged route.
   TestHandoffDelta(-4.0, 3, 10.0);   // The producer and the push have different scopes.
+  TestDeferredHandoffRepackPrice();
   TestVecFifoUseFacts();
   TestMultiFormalProducerDiscovery();
   TestContextBoundLayoutBackend();

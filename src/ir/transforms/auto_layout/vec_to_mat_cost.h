@@ -56,6 +56,7 @@ struct VecToMatSite {
   bool register_cast = false;
   bool shared_native_producer = false;
   bool partial_window = false;
+  bool top_level_sequential_loop = false;
 };
 
 enum class VecToMatRecipe { Existing, Repack, Register };

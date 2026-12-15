@@ -31,6 +31,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/auto_layout/extractor.h"
+#include "src/ir/transforms/auto_layout/vec_to_mat_cost.h"
 
 namespace pypto::ir::auto_layout::detail {
 namespace {
@@ -208,29 +209,231 @@ const OperationCycleEstimate* ComparableComponent(const OperationCostDiagnostic&
   return &estimate;
 }
 
+double InvariantCoreWork(AnalyticalFormula formula, const LayoutProblemInstance& instance,
+                         const OperationNode& op, const ValueNode& output) {
+  const auto& model = instance.cost_model;
+  const auto cycles = [&](int64_t elements) {
+    return static_cast<double>(elements) / model.vec_elements_per_cycle;
+  };
+  const auto input = [&]() -> const ValueNode& { return instance.values.at(op.inputs.front()); };
+  switch (formula) {
+    case AnalyticalFormula::ControlTransfer:
+    case AnalyticalFormula::MetadataView:
+    case AnalyticalFormula::Opaque:
+      // Control transfers, aliases and unmodeled authored instructions have
+      // no core charge. Explicit private adapters still contribute separately.
+      return 0.0;
+    case AnalyticalFormula::OutputElements:
+      return cycles(output.NumElements());
+    case AnalyticalFormula::AxisReduction:
+      return cycles(input().NumElements());
+    case AnalyticalFormula::SingletonRowSumCopy:
+      // This lowering copies a compact column through a row-oriented view.
+      return model.EstimateMoveCost(input(), output, LayoutSpec::RowMajorFlat(), LayoutSpec::RowMajorFlat());
+    case AnalyticalFormula::RowExpandAdd:
+    case AnalyticalFormula::ColExpand:
+      return cycles(std::max(input().NumElements(), output.NumElements()));
+    case AnalyticalFormula::RowExpandWithVbrcb: {
+      const auto& data = input();
+      const int64_t rows = data.shape.size() >= 2 ? data.shape[data.shape.size() - 2] : 1;
+      // Other row ops still expand locally as part of their native lowering.
+      return cycles(std::max(data.NumElements(), output.NumElements())) + model.EstimateVbrcbCost(rows);
+    }
+    case AnalyticalFormula::Transpose:
+    case AnalyticalFormula::Pointwise: {
+      int64_t elements = output.NumElements();
+      // Preserve the analytical work bound across representations. Profile
+      // queries separately omit workspace slots from the runtime operands.
+      for (const auto& name : op.inputs)
+        elements = std::max(elements, instance.values.at(name).NumElements());
+      return cycles(elements);
+    }
+    case AnalyticalFormula::Matmul:
+      return model.EstimateMatmulCost(input(), instance.values.at(op.inputs[1]), output);
+    case AnalyticalFormula::MxMatmul: {
+      const ValueNode* lhs = nullptr;
+      const ValueNode* rhs = nullptr;
+      for (const auto& name : op.inputs) {
+        const auto& value = instance.values.at(name);
+        if (value.memory_space == MemorySpace::Left) lhs = &value;
+        if (value.memory_space == MemorySpace::Right) rhs = &value;
+      }
+      INTERNAL_CHECK(lhs && rhs) << "Missing MX matrix operands at '" << op.op_id << "'";
+      return model.EstimateMatmulCost(*lhs, *rhs, output);
+    }
+    case AnalyticalFormula::Load:
+    case AnalyticalFormula::Move:
+    case AnalyticalFormula::Store:
+    case AnalyticalFormula::RhsTranspose:
+    case AnalyticalFormula::Handoff:
+    case AnalyticalFormula::FallbackHandoff:
+      return 0.0;  // The price depends on the selected implementation.
+  }
+  INTERNAL_UNREACHABLE << "Unexpected analytical formula for '" << op.op_id << "'";
+}
+
+double EvaluateCore(AnalyticalFormula formula, double work_cycles, const LayoutProblemInstance& instance,
+                    const OperationNode& op, const ValueNode& output, const LoadPriceBinding* load,
+                    OperatorConfig& cfg) {
+  const auto& model = instance.cost_model;
+  switch (formula) {
+    case AnalyticalFormula::Load: {
+      INTERNAL_CHECK(load != nullptr);
+      const auto& source =
+          load->projected_source ? *load->projected_source : instance.values.at(op.inputs[0]);
+      const auto& tile = load->transferred_partition ? *load->transferred_partition : output;
+      // The source layout describes the actual transfer. A redirected mutable
+      // destination keeps the native load layout in local_vec_load_layout.
+      const auto price = model.EstimateLoadPrice(source, tile, cfg.input_layouts[0], load->nz);
+      cfg.issue_cycles = price.issue_cycles;
+      return price.cycles;
+    }
+    case AnalyticalFormula::Move:
+      return model.EstimateMoveCost(instance.values.at(op.inputs[0]), output, cfg.ExecutionInputLayout(0),
+                                    cfg.output_layout);
+    case AnalyticalFormula::Store: {
+      // Additional stores consume the existing GM descriptor and produce a
+      // bookkeeping sink with the source tile layout.
+      const bool additional = op.inputs.size() == 2;
+      const auto& tensor = additional ? instance.values.at(op.inputs[1]) : output;
+      const auto& layout = additional ? cfg.input_layouts[1] : cfg.output_layout;
+      return model.EstimateStoreCost(instance.values.at(op.inputs[0]), tensor, layout,
+                                     cfg.ExecutionInputLayout(0));
+    }
+    case AnalyticalFormula::RhsTranspose: {
+      INTERNAL_CHECK(cfg.rhs_transpose != RhsTransposeRoute::None)
+          << "Missing RHS transpose route at '" << op.op_id << "'";
+      const auto price =
+          PriceRhsTranspose(model, instance.values.at(op.inputs[0]), output, cfg.rhs_transpose);
+      cfg.private_vec_bytes = price.private_vec_bytes;
+      return price.cycles;
+    }
+    case AnalyticalFormula::FallbackHandoff: {
+      const bool is_move = op.inputs.size() == 1;
+      const auto& source = instance.values.at(op.inputs[is_move ? 0 : 1]);
+      const auto plain = LayoutSpec::FractalNZ();
+      auto mat = output;
+      mat.shape = source.shape;
+      mat.memory_space = MemorySpace::Mat;
+      double cycles = model.EstimateMoveCost(source, mat, plain, plain);
+      if (NeedsFallbackHandoffRepack(source, output, is_move)) {
+        cycles += model.EstimateVecToMatRepackCost(source, plain);
+      }
+      if (output.memory_space != MemorySpace::Mat)
+        cycles += model.EstimateMoveCost(mat, output, plain, output.current_layout);
+      return cycles;
+    }
+    default:
+      break;
+  }
+  if (formula == AnalyticalFormula::RowExpandAdd) {
+    const auto carrier = cfg.ExecutionInputLayout(1);
+    INTERNAL_CHECK(carrier == LayoutSpec::ColMajorFlat() || carrier == LayoutSpec::RowBcastFlat())
+        << "Invalid row-expand-add carrier at '" << cfg.op_id << "'";
+    // Both carriers use the same native throughput. Their preparation has
+    // its own private or shared conversion charge.
+  }
+  return work_cycles;
+}
+
 }  // namespace
+
+bool NeedsFallbackHandoffRepack(const ValueNode& source, const ValueNode& target, bool is_move) {
+  return source.current_layout == LayoutSpec::RowMajorFlat() &&
+         (is_move || source.shape[1] != 16 || target.shape[1] != 16);
+}
+
+double OperationPriceExtraction::HandoffPrice::BaseCycles() const {
+  if (!deferred_repack) return cost.TotalCycles();
+  auto route = cost;
+  route.repack_cycles = 0.0;
+  return route.TotalCycles();
+}
+
+void EvaluateAnalyticalPrices(LayoutProblemInstance& instance, AnalyticalPriceBindings& bindings,
+                              OperationPriceExtraction* pricing) {
+  INTERNAL_CHECK(bindings.operations.size() == instance.operations.size())
+      << "Every layout operation must have an analytical formula";
+  const auto& model = instance.cost_model;
+  auto load = bindings.loads.begin();
+  for (size_t i = 0; i < instance.operations.size(); ++i) {
+    const auto& binding = bindings.operations[i];
+    const LoadPriceBinding* load_facts = nullptr;
+    if (binding.formula == AnalyticalFormula::Load) {
+      INTERNAL_CHECK(load != bindings.loads.end() && load->operation_index == i);
+      load_facts = &*load++;
+    }
+    auto& op = instance.operations[i];
+    if (op.configs.empty()) continue;
+    const auto& output = instance.values.at(op.output);
+    const double work_cycles = InvariantCoreWork(binding.formula, instance, op, output);
+    for (auto& cfg : op.configs) {
+      OperationPriceExtraction::HandoffPrice* handoff = nullptr;
+      if (binding.formula == AnalyticalFormula::Handoff) {
+        INTERNAL_CHECK(cfg.vec_to_mat_source && cfg.price_recipe_index)
+            << "Missing handoff price for '" << op.op_id << "'";
+        handoff = &bindings.recipes.GetHandoff(*cfg.price_recipe_index);
+      } else {
+        INTERNAL_CHECK(!cfg.price_recipe_index && !cfg.vec_to_mat_source)
+            << "Stale handoff price for '" << op.op_id << "'";
+      }
+      const double core =
+          handoff ? handoff->BaseCycles()
+                  : EvaluateCore(binding.formula, work_cycles, instance, op, output, load_facts, cfg);
+      cfg.op_cost_cycles = core;
+      // Keep the analytical core first in the sum, followed by adapters in
+      // their original order, to preserve the floating-point evaluation.
+      // Extraction validated these private adapters. The producer's
+      // shared-copy headroom says nothing about space at this operation.
+      if (cfg.local_vec_load_layout) {
+        cfg.op_cost_cycles += model.EstimateVecAdapterCost(output, cfg.output_layout);
+      }
+      for (const auto& [slot, target] : cfg.local_vec_conversions) {
+        const bool handoff_source = handoff && cfg.vec_to_mat_source == slot;
+        // The early route estimate already includes its native private copy.
+        if (handoff_source && !handoff->deferred_repack) continue;
+        const auto& value = instance.values.at(op.inputs[slot]);
+        const double cycles = model.EstimateVecAdapterCost(value, target);
+        cfg.op_cost_cycles += cycles;
+        if (handoff_source) handoff->cost.repack_cycles = cycles;
+      }
+      if (binding.collect_core_evidence) {
+        INTERNAL_CHECK(pricing != nullptr);
+        cfg.price_recipe_index = pricing->RecordCandidateCore(core);
+      }
+      if (handoff && !pricing) cfg.price_recipe_index.reset();
+    }
+  }
+  INTERNAL_CHECK(load == bindings.loads.end()) << "Unused load addressing facts";
+}
 
 void OperationPriceExtraction::RecordTile(const std::string& key, const TileTypePtr& type) {
   tiles_.try_emplace(key, type);
 }
 
 void OperationPriceExtraction::RecordCore(const std::string& op_id, const CallPtr& call,
-                                          std::vector<size_t> runtime_tile_slots, double cycles,
+                                          std::vector<size_t> runtime_tile_slots,
                                           bool validity_lowering_known) {
-  cores_.try_emplace(op_id, Core{call, std::move(runtime_tile_slots), cycles, validity_lowering_known});
+  cores_.try_emplace(op_id, Core{call, std::move(runtime_tile_slots), validity_lowering_known});
 }
 
-size_t OperationPriceExtraction::RecordHandoff(LayoutSpec execution, bool split, const VecToMatCost& cost,
-                                               bool direct_register) {
-  handoffs_.push_back({std::move(execution), split, cost, direct_register});
+size_t OperationPriceExtraction::RecordCandidateCore(double cycles) {
+  candidate_cores_.push_back(cycles);
+  return candidate_cores_.size() - 1;
+}
+
+void OperationPriceExtraction::DropCandidateCoreGroup(const std::string& op_id) { cores_.erase(op_id); }
+
+size_t OperationPriceExtraction::RecordHandoff(LayoutSpec execution, bool split, const VecToMatCost& cost) {
+  handoffs_.push_back({std::move(execution), cost, split});
   return handoffs_.size() - 1;
 }
 
-void OperationPriceExtraction::PrivatizeHandoffRepack(size_t index, double cycles) {
-  auto& cost = handoffs_.at(index).cost;
-  INTERNAL_CHECK(cost.repack == VecToMatCost::Repack::Shared);
-  cost.repack = VecToMatCost::Repack::Private;
-  cost.repack_cycles = cycles;
+void OperationPriceExtraction::PrivatizeHandoffRepack(size_t index) {
+  auto& handoff = handoffs_.at(index);
+  INTERNAL_CHECK(handoff.cost.repack == VecToMatCost::Repack::Shared && handoff.cost.repack_cycles == 0.0);
+  handoff.cost.repack = VecToMatCost::Repack::Private;
+  handoff.deferred_repack = true;
 }
 
 void OperationPriceExtraction::FreezeOperator(
@@ -249,9 +452,13 @@ void OperationPriceExtraction::FreezeOperator(
   };
   for (size_t i = 0; i < op.configs.size(); ++i) {
     auto& cfg = op.configs[i];
+    const bool has_handoff = cfg.vec_to_mat_source && cfg.price_recipe_index;
     const bool shared_producer = output.shared_vec_to_mat_readers &&
                                  cfg.vec_to_mat_price_source == VecToMatPriceSource::SamePitchNativeEstimate;
-    if (core != cores_.end() && !cfg.handoff_price_index && !shared_producer) {
+    if (core != cores_.end() && !has_handoff && !shared_producer) {
+      INTERNAL_CHECK(cfg.price_recipe_index.has_value())
+          << "Missing analytical price for '" << op.op_id << "' configuration " << i;
+      const double analytical = candidate_cores_.at(*cfg.price_recipe_index);
       auto query = CoreQuery(core->second.call, op.invocations);
       if (query.recipe == OperationCostRecipe::NativeTile) {
         query.lowering_known &= core->second.validity_lowering_known && !output.has_mutated_vec_validity;
@@ -280,13 +487,13 @@ void OperationPriceExtraction::FreezeOperator(
         query.row_loop = query.outputs.front().physical_extents->front() != 1;
       }
       core_records.push_back(RecordDiagnostic(instance, op.op_id, i, std::nullopt, std::nullopt,
-                                              std::move(query), core->second.cycles, cfg.issue_cycles));
+                                              std::move(query), analytical, cfg.issue_cycles));
     }
     auto record_adapter = [&](const ValueNode& value, const LayoutPair& pair, OperationCostOwner owner,
                               std::optional<size_t> slot) {
       RecordDiagnostic(instance, op.op_id, i, pair, slot,
                        ConversionQuery(value, tile_for(value), pair, owner, op.invocations),
-                       instance.cost_model.EstimateConversionCost(value, pair.first, pair.second));
+                       instance.cost_model.EstimateVecAdapterCost(value, pair.second));
     };
     if (cfg.local_vec_load_layout) {
       record_adapter(output, {*cfg.local_vec_load_layout, cfg.output_layout},
@@ -297,8 +504,8 @@ void OperationPriceExtraction::FreezeOperator(
       const auto& value = instance.values.at(op.inputs[slot]);
       record_adapter(value, {cfg.input_layouts[slot], layout}, OperationCostOwner::PrivateInput, slot);
     }
-    if (!cfg.handoff_price_index || !cfg.vec_to_mat_source) continue;
-    const auto& handoff = handoffs_.at(*cfg.handoff_price_index);
+    if (!has_handoff) continue;
+    const auto& handoff = GetHandoff(*cfg.price_recipe_index);
     const auto slot = *cfg.vec_to_mat_source;
     const auto& input = instance.values.at(op.inputs[slot]);
     const bool shared = input.shared_vec_to_mat_readers && cfg.required_source_layout.has_value();
@@ -323,14 +530,12 @@ void OperationPriceExtraction::FreezeOperator(
         handoff.split || shared ? handoff.cost.transfer_cycles : cfg.op_cost_cycles, cfg.issue_cycles, scope);
     instance.operation_cost_diagnostics[record].vec_to_mat_cost = handoff.cost;
     handoff_records.emplace_back(i, record);
-    if (!shared &&
-        (handoff.direct_register || (handoff.split && handoff.execution != input.current_layout))) {
-      query.opcode = handoff.direct_register ? "vec-to-mat-register-producer" : "vec-to-mat-repack";
+    const bool direct = cfg.vec_to_mat_register_producer;
+    if (!shared && (direct || (handoff.split && handoff.execution != input.current_layout))) {
+      query.opcode = direct ? "vec-to-mat-register-producer" : "vec-to-mat-repack";
       query.family = OperationCostFamily::Repack;
-      query.recipe =
-          handoff.direct_register ? OperationCostRecipe::RegisterProducer : OperationCostRecipe::Repack;
-      query.owner =
-          handoff.direct_register ? OperationCostOwner::RegisterProducer : OperationCostOwner::PrivateInput;
+      query.recipe = direct ? OperationCostRecipe::RegisterProducer : OperationCostRecipe::Repack;
+      query.owner = direct ? OperationCostOwner::RegisterProducer : OperationCostOwner::PrivateInput;
       query.outputs = std::move(query.inputs);
       query.inputs = {DescribeOperand(input, tile_for(input), input.current_layout)};
       const double cycles = handoff.split ? handoff.cost.repack_cycles + handoff.cost.baseline_cycles +
@@ -366,12 +571,12 @@ void OperationPriceExtraction::FreezeOperator(
     if (!instance.cost_model.vec_to_mat_override && !instance.cost_model.vec_to_mat_force) {
       for (const auto& [i, index] : handoff_records) {
         auto& cfg = op.configs[i];
-        const auto& handoff = handoffs_.at(*cfg.handoff_price_index);
+        const auto& handoff = GetHandoff(*cfg.price_recipe_index);
         auto& record = diagnostics[index];
         const auto& ranking = record.attempt.ranking;
         // Only cycle differences can update a tied route. A split transfer
         // recorded on its own cannot absorb a producer delta.
-        if (!handoff.direct_register || handoff.split || cfg.required_source_layout || !ranking ||
+        if (!cfg.vec_to_mat_register_producer || handoff.split || cfg.required_source_layout || !ranking ||
             ranking->units != backend::OperationRelativeRanking::Units::Cycles ||
             ranking->evidence.scope != OperationCostScope::WholeRoute ||
             ranking->evidence.comparison_basis.empty() ||
@@ -382,8 +587,8 @@ void OperationPriceExtraction::FreezeOperator(
         const bool has_common_baseline =
             std::any_of(handoff_records.begin(), handoff_records.end(), [&](const auto& peer_entry) {
               const auto& peer_cfg = op.configs[peer_entry.first];
-              const auto& peer = handoffs_.at(*peer_cfg.handoff_price_index);
-              return !peer.direct_register && peer.execution == handoff.execution &&
+              const auto& peer = GetHandoff(*peer_cfg.price_recipe_index);
+              return !peer_cfg.vec_to_mat_register_producer && peer.execution == handoff.execution &&
                      peer.split == handoff.split && peer_cfg.input_layouts == cfg.input_layouts &&
                      peer_cfg.output_layout == cfg.output_layout &&
                      peer_cfg.op_cost_cycles == cfg.op_cost_cycles &&
@@ -399,7 +604,7 @@ void OperationPriceExtraction::FreezeOperator(
       }
     }
   }
-  for (auto& cfg : op.configs) cfg.handoff_price_index.reset();
+  for (auto& cfg : op.configs) cfg.price_recipe_index.reset();
 }
 
 void OperationPriceExtraction::FreezeConversions(
@@ -497,6 +702,28 @@ void OperationPriceExtraction::RecordSharedNativeProducer(LayoutProblemInstance&
   query.outputs = {describe(op.output, cfg.output_layout)};
   RecordDiagnostic(instance, op.op_id, config_index, std::nullopt, std::nullopt, std::move(query),
                    cfg.op_cost_cycles, cfg.issue_cycles);
+}
+
+void FreezeOperationPrices(LayoutProblemInstance& instance, const OperationPriceExtraction* pricing) {
+  if (pricing) pricing->Freeze(instance);
+  for (auto& op : instance.operations) {
+    const auto& value = instance.values.at(op.output);
+    for (size_t i = 0; i < op.configs.size(); ++i) {
+      auto& cfg = op.configs[i];
+      if (value.shared_vec_to_mat_readers &&
+          cfg.vec_to_mat_price_source == VecToMatPriceSource::SamePitchNativeEstimate) {
+        // Equal-multiplicity direct writers carry the price of the single
+        // equivalent materialized repack, using the frozen conversion prices.
+        cfg.op_cost_cycles += instance.EstimateConversionCost(value, value.current_layout, cfg.output_layout);
+        if (pricing) pricing->RecordSharedNativeProducer(instance, op, i);
+      }
+      INTERNAL_CHECK(!cfg.price_recipe_index) << "Unreleased price recipe for '" << op.op_id << "'";
+      CHECK(std::isfinite(cfg.op_cost_cycles) && std::isfinite(cfg.issue_cycles) && cfg.issue_cycles >= 0.0 &&
+            cfg.issue_cycles <= cfg.op_cost_cycles)
+          << "Invalid modeled price for '" << op.op_id << "': " << cfg.op_cost_cycles << " cycles including "
+          << cfg.issue_cycles << " issue cycles";
+    }
+  }
 }
 
 }  // namespace pypto::ir::auto_layout::detail

@@ -4,6 +4,70 @@
 
 **Goal** — For each candidate, identify the operation it preserves, the target implementation that emits it, its allocation lifetime and its price. A missing measurement leaves the candidate available. Missing proof of correctness keeps the original implementation and records the reason. Keep tile sizes, loop schedules, quantization and external tensor contracts fixed. Joint AutoTileL0 planning and FIXPIPE cast fusion remain separate.
 
+## Which findings belong in AutoLayout?
+
+**Decision after the A5 survey.** Keep the current solver scope. AutoLayout chooses physical representations and legal implementations of a fixed logical computation. The backend defines which implementations it can emit. The survey identified no new choice that needs to enter the pass in the next revision.
+
+| Finding | Owner and decision | Why |
+| --- | --- | --- |
+| A · FP8 transpose or Mat view | AutoLayout, implemented for [supported MX Right handoffs](a5-fp8-vec-to-cube-layout-design.md) | Both routes preserve the operand orientation seen by matmul and the mapping of scale groups. |
+| Direct NZ producers | AutoLayout and backend, existing capability | A producer may write the chosen NZ pitch or pay for a repack. Defer the new two-input FP16 `tile.mul` variant. It saved 0.57% in Qwen `solve_tril` and required a separate destination. All three pushes remained. |
+| B · Cast into FIXPIPE store | Separate epilogue optimization | Prove rounding, saturation and masked store equivalence. The transformation can remove a Vector kernel. |
+| C · Share one FIFO transfer | Dropped from the AutoLayout backlog | Returning a credit after two reads changes synchronization and slot lifetime. AutoLayout can share a packed copy while charging each actual transfer. |
+| D1 · Redundant zero fill | Tensor canonicalization before [tensor-to-tile conversion](../passes/13-convert_tensor_to_tile_ops.md) | A proven identity needs no cost comparison. Removing it lets existing placement choose Mat. |
+| D2 · Direct GM → Mat load | Use existing placement first. Defer a solver extension. | The measured cases do not require a global memory-space decision. Revisit if both routes have a demonstrated advantage under different constraints. |
+| E · Packed and contiguous scales together | PyPTO-Lib first. Defer automatic selection. | The opaque quantizer must expose a dual-output implementation. Selection would require one joint price and the lifetimes of both outputs. |
+
+## Follow-up work after the A5 model survey
+
+- [x] **Phase 1 — revise the operator cost interface.** The [operator pricing packages P1.0–P1.5](auto-layout-operation-costs.md#operator-pricing-architecture) passed the 64-input replay and forced-route checks. Every modeled operation declares a formula. Each implementation owns its core and private adapters. Shared conversions and actual transfers retain separate charges.
+- [x] **Phase 2 — calibrate the initial producer cases.** The [FP16 FIFO study](a5-vec-to-mat-calibration.md#fp16-fifo-calibration) supports a narrow 64×144 tie-break for column add, multiply and two-reader multiply. The Qwen controls are unchanged. One trip remains unresolved.
+- [ ] **After calibration — prepare the branch for review.** Refresh the counts below, scope a stacked PR against #3539 and replay the solver and generated-code checks after cleanup.
+
+### Deferred PR cleanup
+
+Snapshot on 2026-12-15. The first column of counts uses the pushed calibration tip `69912240a`. The second includes the tracked Phase 1 changes before Phase 2. Both use the merge base.
+
+| Review base | Pushed | With Phase 1 | Production changes with Phase 1 (`src`, `include`, `python`) |
+| --- | --- | --- | --- |
+| Upstream `main` at `dc30eba1e`, merge base `a354d1b22` | 181 files, +44,897/−887 | 181 files, +46,296/−887 | +23,965/−610 |
+| AutoLayout #3539 at `38d07a430` | 127 files, +24,646/−725 | 127 files, +26,138/−818 | +9,946/−660 |
+
+- The incremental additions also include 7,231 test lines, 6,111 benchmark lines, 2,706 documentation lines and 144 other lines. Consider separating the A5 benchmark kit (4,973 lines), solver probe extensions and experimental operation profiles. The last replay changed 65 prices and no choices. Preserve regression coverage and reproducible evidence.
+- The static review found no large unused subsystem. Check external API obligations for `LayoutCostModel::PlanLoad` and `ProducerCapabilities::FindImplementation` before removing either. Only tests called them in this checkout.
+- Partition `extractor.cpp` (6,498 lines) and `auto_layout_pass_test.cpp` (5,904 lines) by responsibility and consolidate historical plans after recording calibration decisions.
+
+### New evidence for input placement
+
+On 2026-12-15, PyPTO `69912240a` and PyPTO-Lib `77d40edbc` exposed a choice earlier than AutoLayout. In `models/deepseek_v4_1_flash/vision.py`, `linear_inline` zero-fills both inputs. For the MLP weights, every 64×64 window is full. `ConvertTensorToTileOps` already chooses Vec for the load because `tile.fillpad` requires Vec. A later price change alone cannot select a missing Mat load.
+
+```text
+Original   GM → Vec → fillpad → set_validshape → NZ repack → FIFO → Mat → Right
+Candidate  GM → Mat → Right
+```
+
+The table reports reductions in standalone effective time on Ascend950PR with the original output cast. Each comparison used two synthetic seeds, 12 paired blocks and an identical-binary control. Intervals are paired 95% intervals. Board compatibility reported `NOK`. These are manually exposed alternatives measured with AutoLayout enabled. Full-model speed and general numerical equivalence remain unmeasured.
+
+| Isolated path | Change | Time in µs, original → candidate | Reduction [95% interval] |
+| --- | --- | ---: | ---: |
+| DeepSeek vision MLP up, 225 rows | Direct weight load | 1088.010 → 437.605 | 59.78% [59.72, 59.84] |
+| DeepSeek vision MLP down, 225 rows | Direct weight load | 628.108 → 294.327 | 53.14% [53.07, 53.21] |
+| GLM KDA Q projection, transposed weights | Direct weight load | 103.643 → 78.202 | 24.55% [23.53, 25.56] |
+| DeepSeek pooled prefill, four queries | Direct FP8 query load | 1059.616 → 1018.896 | 3.84% [3.74, 3.95] |
+| DeepSeek pooled prefill, one query | Direct FP8 query load | 2806.142 → 2740.356 | 2.34% [2.17, 2.51] |
+
+**D1 experiment outside AutoLayout.** Before tensor-to-tile conversion, prove the incoming valid shape covers the entire tile and eliminate a redundant zero fill on a private, immutable weight slice. Check that no consumer observes changed padding metadata, backing or reads across writes. Start with GLM `linear.py:bf16_matmul` as called by `kda.py`. Removing just the weight fill reproduced both direct-load device binaries exactly. Removing just `set_validshape` reproduced the baseline. The two automatic pipe reservations each fell from 64 KiB to 16 KiB. Recompute them from remaining transfers and include Mat residency. A real reduction tail, such as `bf16_linear` using one valid K element out of 16, needs its zero fill.
+
+**Separate the proofs.** For vision weights, prove `min(K - k0, 64) == 64` from loop bounds and divisibility. Direct loads for both inputs saved 68.37% and 61.55% on the up and down projections. The activation has a partial M tile. Preserving its live row count requires proving that invalid rows cannot affect observable results. This argument cannot justify removing padding from a partial reduction dimension.
+
+The active FP8 query is already tile IR. Bypassing its carrier views and fill requires full query rows, bit-preserving views, unchanged scale groups and a safe GM read. Respect authored placement. A payload assembled or quantized in Vec may have no equivalent GM source. The 52.47% reduction for a direct key load plus Mat view was confined to an isolated, dormant decode helper. Active decode uses externs.
+
+**When to reopen D2.** Look for a shared GM input with Vector and Cube readers. Compare one Vec load plus a handoff against independent Vec and Mat loads. Require a measured crossover or a case where only one route fits. For a private chain with fixed endpoints, try two operator configurations like `RhsTransposeRoute` first. If a choice removes a transfer, recompute pipe reservations per assignment. The current solver treats the mandatory reservation as fixed and could reject a feasible direct load.
+
+**Adjacent experiments.** The original Qwen experiments saved 12.46% in `in_proj_ab` with FIXPIPE (B) and 0.54% in `solve_tril` with FIFO sharing (C). The latter changed credit ownership, unlike the separate direct NZ multiply experiment. Changing only the output store saved 3.69% and 1.17% on the vision projections. The masked Engram comparison helper saved 3.82% after the same scale-view simplification in both arms. Production Engram uses an extern. The dual-output gate quantizer saved 12.74% at 80 tokens and 2.85% at 1024 tokens on quantization plus scale unpacking alone. These whole-program comparisons cannot supply per-instruction prices.
+
+Local evidence and reproduction files live under `build_output/layout-hpc/` and `build_output/phase4-{masked,glm,decode,routing,producer}/`. These directories are machine-local. Every physical run used TaskQueue.
+
 ## Implemented scope
 
 | Package | Implemented and checked | Evidence and remaining limits |

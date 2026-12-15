@@ -573,41 +573,60 @@ double LayoutCostModel::EffectiveMte2LoadMultiplier(double source_bytes, double 
   return (source_bytes + mte2_l2_reread_discount * (load_b - source_bytes)) / load_b;
 }
 
-std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
+std::optional<LayoutCostModel::LoadAddressing> LayoutCostModel::ResolveLoadAddressing(
     const ValueNode& source, const ValueNode& tile, const LayoutSpec& source_layout,
     const LayoutSpec& tile_layout, std::optional<backend::NzMatLoadWindow> nz_window) const {
   if (!IsValidLoadConfig(source, tile, source_layout, tile_layout)) return std::nullopt;
   if (source_layout.IsTensor() && IsMxTensorLayout(source_layout.tensor_layout) &&
       source_layout.tensor_layout != TensorLayout::MX_A_ND) {
+    return LoadAddressing{"packed MX scale", std::nullopt};
+  }
+  if (source_layout == LayoutSpec::NZ() && tile.memory_space == MemorySpace::Mat) {
+    if (!nz_window || tile.shape.size() < 2) return std::nullopt;
+    const auto instructions = backend::NzMatLoadInstructions(GetNzMatLoadEncoding(), *nz_window);
+    if (!instructions) return std::nullopt;
+    // For a symbolic row count the nominal tile height bounds the payload.
+    const auto rows = nz_window->valid_rows ? nz_window->valid_rows : tile.shape[tile.shape.size() - 2];
+    return LoadAddressing{*instructions == 1 ? "NZ2NZ" : "NZ2NZ split bursts",
+                          NzLoadAccess{rows, nz_window->column_blocks, *instructions}};
+  }
+  if (tile.memory_space != MemorySpace::Mat) {
+    if (source_layout == LayoutSpec::NZ()) return LoadAddressing{"NZ2NZ", std::nullopt};
+    if (source_layout == LayoutSpec::DN()) return LoadAddressing{"DN2CM", std::nullopt};
+    return LoadAddressing{"ND2RM", std::nullopt};
+  }
+  return LoadAddressing{source_layout == LayoutSpec::DN()                            ? "DN2ZN"
+                        : source_layout == LayoutSpec::Tensor(TensorLayout::MX_A_ND) ? "ND-to-MX A scale"
+                                                                                     : "ND2NZ",
+                        std::nullopt};
+}
+
+LayoutCostModel::LoadPrice LayoutCostModel::EstimateLoadPrice(const ValueNode& source, const ValueNode& tile,
+                                                              const LayoutSpec& source_layout,
+                                                              const std::optional<NzLoadAccess>& nz) const {
+  if (source_layout.IsTensor() && IsMxTensorLayout(source_layout.tensor_layout) &&
+      source_layout.tensor_layout != TensorLayout::MX_A_ND) {
     // A scale load moves the exponent bytes in the logical partition. Use
-    // the generic MTE2 bandwidth estimate until scale-specific data is available.
-    return LoadPlan{static_cast<double>(tile.ByteSize()) / GmToMatCosts().nd_contiguous_bytes_per_cycle,
-                    "packed MX scale"};
+    // generic MTE2 bandwidth until scale-specific data is available.
+    return {static_cast<double>(tile.ByteSize()) / GmToMatCosts().nd_contiguous_bytes_per_cycle};
   }
   double matrices = 1;
   for (size_t i = 0; i + 2 < tile.shape.size(); ++i) {
     matrices *= static_cast<double>(tile.shape[i]);
   }
   if (source_layout == LayoutSpec::NZ() && tile.memory_space == MemorySpace::Mat) {
-    if (!nz_window || tile.shape.size() < 2) return std::nullopt;
-    const auto instructions = backend::NzMatLoadInstructions(GetNzMatLoadEncoding(), *nz_window);
-    if (!instructions) return std::nullopt;
-    // The batch dimensions repeat the PTO load once per matrix. For a
-    // symbolic valid row count the nominal tile height bounds the payload.
-    const auto rows = nz_window->valid_rows ? nz_window->valid_rows : tile.shape[tile.shape.size() - 2];
+    INTERNAL_CHECK(nz.has_value()) << "Missing NZ addressing for '" << source.name << "'";
+    // The batch dimensions repeat the resolved load once per matrix.
     const double bytes =
-        matrices * static_cast<double>(rows) * static_cast<double>(nz_window->column_blocks) * 32;
+        matrices * static_cast<double>(nz->rows) * static_cast<double>(nz->column_blocks) * 32;
     const double issue_cycles =
-        matrices * static_cast<double>(*instructions - 1) * GmToMatCosts().nz_extra_burst_cycles;
-    return LoadPlan{bytes / GmToMatCosts().nz_bytes_per_cycle + issue_cycles,
-                    *instructions == 1 ? "NZ2NZ" : "NZ2NZ split bursts", issue_cycles};
+        matrices * static_cast<double>(nz->instructions - 1) * GmToMatCosts().nz_extra_burst_cycles;
+    return {bytes / GmToMatCosts().nz_bytes_per_cycle + issue_cycles, issue_cycles};
   }
   if (tile.memory_space != MemorySpace::Mat) {
     const double cycles = EstimateVecGmTransferCost(
         *this, tile, source, source_layout, mte2_vec_bytes_per_cycle, mte2_vec_strided_bytes_per_cycle);
-    if (source_layout == LayoutSpec::NZ()) return LoadPlan{cycles, "NZ2NZ"};
-    if (source_layout == LayoutSpec::DN()) return LoadPlan{cycles, "DN2CM"};
-    return LoadPlan{cycles, "ND2RM"};
+    return {cycles};
   }
 
   const int64_t rows = tile.shape.size() >= 2 ? tile.shape[tile.shape.size() - 2] : 1;
@@ -631,9 +650,16 @@ std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
                         matrices * (static_cast<double>(rows) * static_cast<double>(col_blocks) *
                                         GmToMatCosts().nd_row_penalty_cycles +
                                     sub512_penalty);
-  return LoadPlan{cycles, source_layout == LayoutSpec::DN()                            ? "DN2ZN"
-                          : source_layout == LayoutSpec::Tensor(TensorLayout::MX_A_ND) ? "ND-to-MX A scale"
-                                                                                       : "ND2NZ"};
+  return {cycles};
+}
+
+std::optional<LayoutCostModel::LoadPlan> LayoutCostModel::PlanLoad(
+    const ValueNode& source, const ValueNode& tile, const LayoutSpec& source_layout,
+    const LayoutSpec& tile_layout, std::optional<backend::NzMatLoadWindow> nz_window) const {
+  const auto addressing = ResolveLoadAddressing(source, tile, source_layout, tile_layout, nz_window);
+  if (!addressing) return std::nullopt;
+  const auto price = EstimateLoadPrice(source, tile, source_layout, addressing->nz);
+  return LoadPlan{price.cycles, std::string(addressing->transfer), price.issue_cycles};
 }
 
 double LayoutCostModel::EstimateMoveCost(const ValueNode& src_node, const ValueNode& dst_node,
@@ -780,31 +806,37 @@ double LayoutCostModel::EstimateConversionCost(const ValueNode& val_node, const 
   if (src_layout == dst_layout) {
     return 0.0;
   }
-  const double total_bytes = static_cast<double>(val_node.ByteSize());
   if (val_node.memory_space == MemorySpace::DDR) {
-    return gm_pack_fixed_cycles + (total_bytes / gm_pack_bytes_per_cycle);
+    return gm_pack_fixed_cycles + static_cast<double>(val_node.ByteSize()) / gm_pack_bytes_per_cycle;
   }
   if (val_node.memory_space == MemorySpace::Vec) {
     if (!SupportsVecTileConversion(val_node, src_layout, dst_layout)) {
       return vec_unsupported_conversion_cycles;
     }
-    if (dst_layout == LayoutSpec::RowBcastFlat()) {
-      const int64_t rows = val_node.shape[0];
-      const int c0 = C0Elements(val_node.dtype);
-      return vec_row_expand_issue_cycles + static_cast<double>(rows * c0) / vec_elements_per_cycle +
-             EstimateVbrcbCost(rows);
-    }
-    if (dst_layout.IsVecToMatNz()) {
-      // A forced probe or a whole-group ordinal comparison has no independent repack price.
-      if (val_node.preferred_shared_repack || (vec_to_mat_force && vec_to_mat_force->source == dst_layout))
-        return 0.0;
-      return EstimateVecToMatRepackCost(val_node, dst_layout);
-    }
-    // TTRANS reads the original tile and writes its transposed copy. The
-    // companion transpose view simply reinterprets the same allocation.
-    return vec_transpose_fixed_cycles + (2.0 * total_bytes / onchip_relayout_bytes_per_cycle);
+    return EstimateVecAdapterCost(val_node, dst_layout);
   }
   return vec_unsupported_conversion_cycles;
+}
+
+double LayoutCostModel::EstimateVecAdapterCost(const ValueNode& val_node,
+                                               const LayoutSpec& dst_layout) const {
+  INTERNAL_CHECK(val_node.memory_space == MemorySpace::Vec);
+  if (dst_layout == LayoutSpec::RowBcastFlat()) {
+    const int64_t rows = val_node.shape[0];
+    const int c0 = C0Elements(val_node.dtype);
+    return vec_row_expand_issue_cycles + static_cast<double>(rows * c0) / vec_elements_per_cycle +
+           EstimateVbrcbCost(rows);
+  }
+  if (dst_layout.IsVecToMatNz()) {
+    // A forced probe or a whole-group ordinal comparison has no independent repack price.
+    if (val_node.preferred_shared_repack || (vec_to_mat_force && vec_to_mat_force->source == dst_layout))
+      return 0.0;
+    return EstimateVecToMatRepackCost(val_node, dst_layout);
+  }
+  // TTRANS reads the original tile and writes its transposed copy. The
+  // companion transpose view simply reinterprets the same allocation.
+  return vec_transpose_fixed_cycles +
+         (2.0 * static_cast<double>(val_node.ByteSize()) / onchip_relayout_bytes_per_cycle);
 }
 
 size_t VecMemoryRegion::EffectiveLastUse(size_t definition, size_t last_use) const {

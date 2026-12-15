@@ -622,6 +622,18 @@ std::optional<VecToMatDeviceRanking::RegisterOrder> VecToMatDeviceRanking::Regis
   return order;
 }
 
+bool VecToMatDeviceRanking::PreferPaddedRegister(VecToMatProtocol protocol, const ir::OpPtr& producer,
+                                                 DataType dtype, int64_t rows, int64_t cols, size_t readers,
+                                                 int64_t epochs) {
+  // Whole-dispatch 950PR comparisons. Dynamic loops favored the padded
+  // writer at 16 and 64 trips. One trip was unresolved. Use only for ties.
+  if (protocol != kFifo || !producer || dtype != DataType::FP16 || rows != 64 || cols != 144 ||
+      (epochs != 0 && epochs != 64))
+    return false;
+  return (readers == 1 && ir::IsOp(producer, "tile.col_expand_add")) ||
+         ((readers == 1 || readers == 2) && ir::IsOp(producer, "tile.col_expand_mul"));
+}
+
 std::optional<NativeFifoRank> VecToMatDeviceRanking::NativeProducer(VecToMatProtocol protocol,
                                                                     const ir::OpPtr& producer, DataType dtype,
                                                                     int64_t rows, int64_t cols,

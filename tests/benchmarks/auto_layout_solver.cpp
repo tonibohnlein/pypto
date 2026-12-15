@@ -24,6 +24,8 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -394,6 +396,8 @@ SitePricing DescribePricing(const al::OperatorConfig& config) {
       return {PriceSourceName(config.vec_to_mat_price_source), ""};
     case Tie::PaddedSplitRepack:
       return {"split-fifo-repack-device-ranking", "padded-repack"};
+    case Tie::PaddedRegister:
+      return {"fifo-producer-device-ranking", "padded-register"};
     case Tie::SamePitchRegister:
       return {"same-pitch-native-device-ranking", "register"};
     case Tie::SamePitchNative:
@@ -695,6 +699,200 @@ void ExplainVecPipe(const al::LayoutProblemInstance& instance, const al::LayoutS
   }
 }
 
+constexpr std::array<std::string_view, 4> kSolverModes = {"dp", "greedy", "greedy_fm", "auto"};
+
+struct SolverRun {
+  al::LayoutSolverResult result;
+  std::string rejection;
+};
+
+SolverRun RunSolver(const al::LayoutProblemInstance& problem, std::string_view mode,
+                    const al::LayoutSolverConfig& cfg) {
+  try {
+    if (mode == "dp") return {al::SolveTreewidthDP(problem, cfg), {}};
+    if (mode == "greedy") return {al::SolveGreedy(problem, std::nullopt, cfg), {}};
+    if (mode == "greedy_fm") return {al::SolveGreedyFM(problem, cfg), {}};
+    return {al::SolveAutoLayout(problem, std::nullopt, cfg), {}};
+  } catch (const pypto::ValueError& e) {
+    const std::string reason(e.what());
+    const bool dp_limit = reason.find("exceeds max_") != std::string::npos ||
+                          reason.find("exceeded max_evaluations=") != std::string::npos ||
+                          reason.find("exceeding the min-fill decomposition limit of ") != std::string::npos;
+    if (mode != "dp" || !dp_limit) throw;
+    return {{}, reason.substr(0, reason.find('\n'))};
+  }
+}
+
+// Escape delimiters in names and diagnostics so each record fits on one TSV row.
+std::string ParityField(std::string_view value) {
+  std::string escaped;
+  for (const char ch : value) {
+    switch (ch) {
+      case '\\':
+        escaped += "\\\\";
+        break;
+      case '\t':
+        escaped += "\\t";
+        break;
+      case '\r':
+        escaped += "\\r";
+        break;
+      case '\n':
+        escaped += "\\n";
+        break;
+      case ',':
+        escaped += "\\x2c";
+        break;
+      default:
+        escaped += ch;
+        break;
+    }
+  }
+  return escaped;
+}
+
+std::string ParityLayout(const al::LayoutSpec& layout) {
+  if (layout.IsTensor()) return layout.ShortName();
+  // ShortName omits fields on several common tile layouts.
+  return ParityField(layout.ShortName() + "/" + std::to_string(static_cast<int>(layout.blayout)) + "/" +
+                     std::to_string(static_cast<int>(layout.slayout)) + "/" + std::to_string(layout.fractal) +
+                     "/" + std::to_string(static_cast<int>(layout.compact)) + "/" + layout.tag);
+}
+
+template <typename T, typename Format>
+void PrintParityList(const std::vector<T>& values, Format format) {
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << format(values[i]);
+  }
+}
+
+void PrintParityCandidates(const al::LayoutProblemInstance& instance, const al::IndexedProblem& indexed,
+                           pypto::backend::BackendType target) {
+  std::cout
+      << "#auto-layout-parity\t1\n"
+         "#problem\tbackend\n"
+         "#candidate\top_id\top_name\tconfig\tinputs\toutput\tinput_layouts\toutput_layout"
+         "\tinvocations\tcycles_per_invocation\tincluded_issue_cycles\teffective_cycles\troute"
+         "\trequired_source_slot\trequired_source_layout\tvec_to_mat_source_slot\tregister_padding_begin"
+         "\tprivate_vec_bytes\tvec_to_mat_price_source\tvec_to_mat_tie_break\tnotes\n"
+         "#private_conversion\top_id\tconfig\tvalue\tslot\tsource_layout\ttarget_layout\n"
+         "#result\tmode\tstatus\ttermination\ttotal_cycles\toperator_cycles\tconversion_cycles\n"
+         "#selection\tmode\top_id\tconfig\teffective_cycles\n"
+         "#value\tmode\tvalue\tlayout\teffective_conversion_cycles\n"
+         "#conversion\tmode\tvalue\tsource_layout\ttarget_layout\townership\tproducer_op"
+         "\tconsumer_ops\teffective_cycles\n"
+         "#vec\tmode\tregion\tfunction\tcapacity_bytes\tpeak_bytes\tmandatory_bytes\n"
+         "#issue\tmode\tdetail\n"
+      << "problem\t" << pypto::backend::BackendTypeToString(target) << '\n'
+      << std::setprecision(std::numeric_limits<double>::max_digits10);
+  for (size_t i = 0; i < instance.operations.size(); ++i) {
+    const auto& op = instance.operations[i];
+    for (size_t j = 0; j < op.configs.size(); ++j) {
+      const auto& cfg = op.configs[j];
+      const auto prefix = ParityField(op.op_id) + '\t' + std::to_string(j);
+      std::cout << "candidate\t" << ParityField(op.op_id) << '\t' << ParityField(op.op_name) << '\t' << j
+                << '\t';
+      PrintParityList(op.inputs, ParityField);
+      std::cout << '\t' << ParityField(op.output) << '\t';
+      PrintParityList(cfg.input_layouts, ParityLayout);
+      std::cout << '\t' << ParityLayout(cfg.output_layout) << '\t' << op.invocations << '\t'
+                << cfg.op_cost_cycles << '\t' << cfg.issue_cycles << '\t' << indexed.Ops()[i].costs[j] << '\t'
+                << VecToMatRoute(cfg) << '\t';
+      if (cfg.required_source_input) {
+        std::cout << *cfg.required_source_input << '\t' << ParityLayout(*cfg.RequiredSourceLayout());
+      } else {
+        std::cout << '\t';
+      }
+      std::cout << '\t';
+      if (cfg.vec_to_mat_source) std::cout << *cfg.vec_to_mat_source;
+      std::cout << '\t';
+      if (cfg.register_padding_begin) std::cout << *cfg.register_padding_begin;
+      std::cout << '\t' << cfg.private_vec_bytes << '\t' << PriceSourceName(cfg.vec_to_mat_price_source)
+                << '\t' << static_cast<int>(cfg.vec_to_mat_tie_break) << '\t' << ParityField(cfg.notes)
+                << '\n';
+      // Private adapters are charged to this candidate. Shared copies are
+      // reported after solving, when the complete reader set is known.
+      for (const auto& [slot, target_layout] : cfg.local_vec_conversions) {
+        std::cout << "private_conversion\t" << prefix << '\t' << ParityField(op.inputs[slot]) << '\t' << slot
+                  << '\t' << ParityLayout(cfg.input_layouts[slot]) << '\t' << ParityLayout(target_layout)
+                  << '\n';
+      }
+      if (cfg.local_vec_load_layout) {
+        std::cout << "private_conversion\t" << prefix << '\t' << ParityField(op.output) << "\t\t"
+                  << ParityLayout(*cfg.local_vec_load_layout) << '\t' << ParityLayout(cfg.output_layout)
+                  << '\n';
+      }
+    }
+  }
+}
+
+void PrintParitySolution(const al::LayoutProblemInstance& instance, const al::IndexedProblem& indexed,
+                         std::string_view mode, const SolverRun& run) {
+  if (!run.rejection.empty()) {
+    std::cout << "result\t" << mode << "\trejected\t" << ParityField(run.rejection) << "\t\t\t\n";
+    return;
+  }
+  const auto& solved = run.result;
+  const auto& breakdown = solved.breakdown;
+  const auto& assignment = solved.Assignment();
+  std::cout << "result\t" << mode << '\t' << (solved.writeback_issues.empty() ? "feasible" : "blocked")
+            << '\t' << ParityField(solved.stats.termination_reason) << '\t' << solved.TotalCostCycles()
+            << '\t' << breakdown.operator_cost_cycles << '\t' << breakdown.conversion_cost_cycles << '\n';
+  // Re-resolve the solver's copied configs in the original candidate order,
+  // including assignments restored after a capacity-repair solve.
+  const auto choices = indexed.InitialChoices(assignment);
+  for (size_t i = 0; i < instance.operations.size(); ++i) {
+    const auto& op = instance.operations[i];
+    std::cout << "selection\t" << mode << '\t' << ParityField(op.op_id) << '\t' << choices[i] << '\t'
+              << breakdown.per_op_costs.at(op.op_id) << '\n';
+  }
+  for (const auto& value : indexed.Values()) {
+    std::cout << "value\t" << mode << '\t' << ParityField(value.name) << '\t'
+              << ParityLayout(assignment.value_layouts.at(value.name)) << '\t';
+    if (const auto cost = breakdown.per_value_conversion_costs.find(value.name);
+        cost != breakdown.per_value_conversion_costs.end()) {
+      std::cout << cost->second;
+    }
+    std::cout << '\n';
+  }
+  for (const auto& copy : solved.conversions) {
+    const auto& value = instance.values.at(copy.value_name);
+    std::cout << "conversion\t" << mode << '\t' << ParityField(copy.value_name) << '\t'
+              << ParityLayout(copy.source_layout) << '\t' << ParityLayout(copy.target_layout) << '\t'
+              << (copy.is_boundary ? "boundary" : "shared") << '\t'
+              << ParityField(value.producer_op_id.value_or("")) << '\t';
+    PrintParityList(copy.consumer_op_ids, ParityField);
+    std::cout << '\t' << copy.cost_cycles << '\n';
+  }
+  // Even a blocked assignment has useful peak data. A blank peak denotes an
+  // unknown model, with the mandatory bytes still reported as a lower bound.
+  const auto peaks = al::EstimateVecPeaks(instance, assignment);
+  for (size_t i = 0; i < instance.vec_memory_regions.size(); ++i) {
+    const auto& region = instance.vec_memory_regions[i];
+    std::cout << "vec\t" << mode << '\t' << i << '\t' << ParityField(region.pipe_storage.function) << '\t'
+              << region.capacity << '\t';
+    if (peaks[i]) std::cout << *peaks[i];
+    std::cout << '\t' << region.pipe_storage.mandatory_vec_bytes << '\n';
+  }
+  for (const auto& issue : solved.writeback_issues) {
+    std::cout << "issue\t" << mode << '\t' << ParityField(issue) << '\n';
+  }
+}
+
+double ElapsedMilliseconds(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+uint64_t ParseVecCapacity(std::string_view value) {
+  uint64_t capacity = 0;
+  const auto result = std::from_chars(value.data(), value.data() + value.size(), capacity);
+  if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || capacity == 0) {
+    throw pypto::ValueError("Expected a positive Vec capacity in bytes");
+  }
+  return capacity;
+}
+
 int VecToMatSites(std::string_view command, int argc, char** argv) {
   const bool explain_pipe = command == "explain-vec-pipe";
   const bool explain = command == "explain-vec-to-mat" || explain_pipe;
@@ -722,10 +920,7 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
       for (int i = 3; i < argc; ++i) {
         if (explain && std::string_view(argv[i]) == "--vec-capacity-bytes") {
           if (++i == argc) throw pypto::ValueError("--vec-capacity-bytes requires a positive byte count");
-          const std::string_view value(argv[i]);
-          const auto result = std::from_chars(value.data(), value.data() + value.size(), capacity);
-          if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || capacity == 0)
-            throw pypto::ValueError("Expected a positive Vec capacity in bytes");
+          capacity = ParseVecCapacity(argv[i]);
         } else if (!probe.Consume(argc, argv, i) || (explain && probe.dump)) {
           throw pypto::ValueError("Unknown option " + std::string(argv[i]));
         }
@@ -847,11 +1042,32 @@ int main(int argc, char** argv) {
   using pypto::backend::BackendType;
   BackendType target = BackendType::Ascend910;
   bool dump_costs = false;
+  bool dump_parity = false;
+  bool time_parity = false;
+  std::string_view solver_mode;
+  uint64_t vec_capacity = 0;
   OperationCostProbeOptions probe;
   for (int i = 2; i < argc; ++i) {
     const std::string flag = argv[i];
     if (flag == "--dump-costs") {
       dump_costs = true;
+    } else if (flag == "--dump-parity") {
+      dump_parity = true;
+    } else if (flag == "--time-parity") {
+      time_parity = true;
+    } else if (flag == "--solver-mode" && i + 1 < argc) {
+      solver_mode = argv[++i];
+      if (std::find(kSolverModes.begin(), kSolverModes.end(), solver_mode) == kSolverModes.end()) {
+        std::cerr << "Unknown solver mode: " << solver_mode << '\n';
+        return 2;
+      }
+    } else if (flag == "--vec-capacity-bytes" && i + 1 < argc) {
+      try {
+        vec_capacity = ParseVecCapacity(argv[++i]);
+      } catch (const pypto::ValueError& e) {
+        std::cerr << e.what() << '\n';
+        return 2;
+      }
     } else if (flag == "--backend" && i + 1 < argc) {
       const std::string arch = argv[++i];
       if (arch != "a2a3" && arch != "a5") {
@@ -866,8 +1082,18 @@ int main(int argc, char** argv) {
   }
   if (argc < 2) {
     std::cerr << "Usage: auto_layout_solver <pre-layout-program.msgpack> [--backend a2a3|a5]"
-                 " [--dump-costs|--dump-operation-costs] [--apply-comparable-operation-costs]"
-                 " [--write-priced-ir OUTPUT]\n";
+                 " [--dump-costs|--dump-operation-costs|--dump-parity] [--apply-comparable-operation-costs]"
+                 " [--write-priced-ir OUTPUT]\n"
+                 "       Parity options: [--solver-mode dp|greedy|greedy_fm|auto] [--time-parity]"
+                 " [--vec-capacity-bytes BYTES]\n";
+    return 2;
+  }
+  if (dump_parity && (dump_costs || probe.dump)) {
+    std::cerr << "--dump-parity cannot be combined with another dump option\n";
+    return 2;
+  }
+  if (!dump_parity && (time_parity || !solver_mode.empty() || vec_capacity > 0)) {
+    std::cerr << "--time-parity, --solver-mode and --vec-capacity-bytes require --dump-parity\n";
     return 2;
   }
   const auto program = std::dynamic_pointer_cast<const pypto::ir::Program>(
@@ -875,8 +1101,39 @@ int main(int argc, char** argv) {
   if (!program) throw pypto::ValueError("Expected serialized Program");
   pypto::backend::BackendConfig::SetBackendType(target);
   al::LayoutWritebackBindings bindings;
-  const auto problem =
+  const auto extract_start =
+      time_parity ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  auto problem =
       al::ExtractLayoutInstance(program, probe.model, {}, {}, probe.output.empty() ? nullptr : &bindings);
+  if (time_parity) {
+    std::cerr << "phase\tmode\tms\nextract\t\t" << ElapsedMilliseconds(extract_start) << '\n';
+  }
+  al::LayoutSolverConfig cfg;
+  cfg.collect_treewidth_stats = false;
+  if (dump_parity) {
+    if (vec_capacity > 0) {
+      for (auto& region : problem.vec_memory_regions)
+        region.capacity = std::min(region.capacity, vec_capacity);
+    }
+    const al::IndexedProblem indexed(problem);
+    PrintParityCandidates(problem, indexed, target);
+    for (const auto mode : kSolverModes) {
+      if (!solver_mode.empty() && mode != solver_mode) continue;
+      const auto solve_start =
+          time_parity ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      const auto run = RunSolver(problem, mode, cfg);
+      if (time_parity) std::cerr << "solve\t" << mode << '\t' << ElapsedMilliseconds(solve_start) << '\n';
+      PrintParitySolution(problem, indexed, mode, run);
+      const auto writeback_mode = solver_mode.empty() ? "auto" : solver_mode;
+      if (!probe.output.empty() && mode == writeback_mode && run.rejection.empty() &&
+          run.result.writeback_issues.empty()) {
+        const auto rewritten =
+            al::detail::ApplySolvedLayout(problem, std::move(bindings), run.result.WritebackAssignment());
+        pypto::ir::serialization::SerializeToFile(rewritten, probe.output);
+      }
+    }
+    return 0;
+  }
   if (!probe.output.empty()) {
     const auto solved = al::SolveAutoLayout(problem);
     const auto rewritten =
@@ -924,42 +1181,18 @@ int main(int argc, char** argv) {
     max_scope = std::max(max_scope, active);
   }
 
-  al::LayoutSolverConfig cfg;
-  cfg.collect_treewidth_stats = false;
   const std::string path = argv[1];
   const std::string filename = path.substr(path.find_last_of('/') + 1);
   const auto extension = filename.find_last_of('.');
   const std::string name = extension == 0 ? filename : filename.substr(0, extension);
-  const std::array<std::string, 4> modes = {"dp", "greedy", "greedy_fm", "auto"};
   std::cout << "case\tops\tmovable\tmax_factor_scope\tmode\trepeat\tms\tmodeled_"
                "cycles\tevaluations\ttermination\twriteback\n";
   for (int round = 0; round <= 5; ++round) {
-    for (size_t i = 0; i < modes.size(); ++i) {
-      const auto& mode = modes[(i + round) % modes.size()];
-      al::LayoutSolverResult result;
-      std::string rejected;
+    for (size_t i = 0; i < kSolverModes.size(); ++i) {
+      const auto mode = kSolverModes[(i + round) % kSolverModes.size()];
       const auto start = std::chrono::steady_clock::now();
-      try {
-        if (mode == "dp") {
-          result = al::SolveTreewidthDP(problem, cfg);
-        } else if (mode == "greedy") {
-          result = al::SolveGreedy(problem, std::nullopt, cfg);
-        } else if (mode == "greedy_fm") {
-          result = al::SolveGreedyFM(problem, cfg);
-        } else {
-          result = al::SolveAutoLayout(problem, std::nullopt, cfg);
-        }
-      } catch (const pypto::ValueError& e) {
-        const std::string reason(e.what());
-        const bool dp_limit =
-            reason.find("exceeds max_") != std::string::npos ||
-            reason.find("exceeded max_evaluations=") != std::string::npos ||
-            reason.find("exceeding the min-fill decomposition limit of ") != std::string::npos;
-        if (mode != "dp" || !dp_limit) throw;
-        rejected = reason.substr(0, reason.find('\n'));
-      }
-      const double ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      const auto [result, rejected] = RunSolver(problem, mode, cfg);
+      const double ms = ElapsedMilliseconds(start);
       if (!round) continue;
       std::cout << name << '\t' << indexed.NumOps() << '\t' << movable << '\t' << max_scope << '\t' << mode
                 << '\t' << round << '\t' << std::setprecision(10) << ms << '\t';

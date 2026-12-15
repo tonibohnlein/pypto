@@ -282,6 +282,24 @@ void OrderRoutes(std::vector<VecToMatRoutePrice>& routes, const Evidence& eviden
   }
 }
 
+// Preserve both pitches and the primary cost objective. A shared producer
+// can honor this ordering only when every reader requests the same writer.
+void OrderFifoProducer(const LayoutCostModel& model, const VecToMatSite& site,
+                       std::vector<VecToMatRoutePrice>& routes) {
+  if (!site.top_level_sequential_loop || !site.same_domain || site.partial_window || site.joined_slot ||
+      !site.spec.has_device_repack_ranking || model.vec_to_mat_force || model.vec_to_mat_override ||
+      site.source.shape.size() != 2 || site.source.shape != site.target.shape || routes.size() != 4 ||
+      !Ranking::PreferPaddedRegister(site.protocol, site.native_producer, site.source.dtype,
+                                     site.source.shape[0], site.source.shape[1], site.reads, site.epochs))
+    return;
+  auto writer = std::find_if(routes.begin(), routes.end(), [](const auto& route) {
+    return route.recipe == Kind::Register && Padded(route.pitch);
+  });
+  if (writer == routes.end()) return;
+  writer->tie_break = Tie::PaddedRegister;
+  std::rotate(routes.begin(), writer, writer + 1);
+}
+
 // A relative score needs a common reference and a complete comparison
 // group. Never rebase an existing ND transfer or a shared conversion.
 void ApplyProducerContrast(const LayoutCostModel& model, const VecToMatSite& site, const Evidence& evidence,
@@ -338,6 +356,7 @@ VecToMatPrices PriceVecToMatRoutes(const LayoutCostModel& model, const VecToMatS
           route.recipe == Kind::Register ? Source::SamePitchNativeEstimate : Source::EstimatedTransfer;
       result.routes.push_back({route.recipe, route.pitch, cost, source});
     }
+    OrderFifoProducer(model, site, result.routes);
     return result;
   }
   const auto evidence = LookupEvidence(model, site);
@@ -354,6 +373,7 @@ VecToMatPrices PriceVecToMatRoutes(const LayoutCostModel& model, const VecToMatS
   }
   ApplyProducerContrast(model, site, evidence, result.routes);
   OrderRoutes(result.routes, evidence);
+  OrderFifoProducer(model, site, result.routes);
   return result;
 }
 

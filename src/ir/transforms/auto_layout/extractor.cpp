@@ -2609,7 +2609,9 @@ class PostInferInstanceExtractor {
                              const std::unordered_set<std::string>& nz_ineligible_names,
                              const std::unordered_set<std::string>& dn_ineligible_names,
                              const std::unordered_set<std::string>& internal_buffers,
-                             LayoutProblemInstance& instance, detail::OperationPriceExtraction* pricing,
+                             LayoutProblemInstance& instance,
+                             detail::AnalyticalPriceBindings& analytical_prices,
+                             detail::OperationPriceExtraction* pricing,
                              std::unordered_set<std::string>& consumed_values, size_t& op_counter,
                              std::string tile_prefix, int64_t call_multiplier, const GmNames& gm_names,
                              const std::map<std::pair<std::string, size_t>, int64_t>& param_steps)
@@ -2626,6 +2628,7 @@ class PostInferInstanceExtractor {
         dn_ineligible_names_(dn_ineligible_names),
         internal_buffers_(internal_buffers),
         instance_(instance),
+        analytical_prices_(analytical_prices),
         pricing_(pricing),
         consumed_values_(consumed_values),
         op_counter_(op_counter),
@@ -3044,6 +3047,8 @@ class PostInferInstanceExtractor {
         if (strided && !model_.SupportsStridedVecRelayout()) node.admissible_layouts = {node.current_layout};
       }
     }
+    // Record adapter geometry here. The finalizer charges it once, after
+    // all implementation replacements and pruning are complete.
     for (size_t index = first_op; index < instance_.operations.size(); ++index) {
       auto& op = instance_.operations[index];
       const auto& output = instance_.values.at(op.output);
@@ -3077,8 +3082,6 @@ class PostInferInstanceExtractor {
               !model_.SupportsVecTileConversion(output, cfg.output_layout, output.current_layout)) {
             return false;
           }
-          cfg.op_cost_cycles +=
-              model_.EstimateConversionCost(output, cfg.output_layout, output.current_layout);
           cfg.local_vec_load_layout = cfg.output_layout;
           cfg.output_layout = output.current_layout;
         }
@@ -3091,10 +3094,9 @@ class PostInferInstanceExtractor {
               !model_.SupportsVecTileConversion(input, input.current_layout, required)) {
             return false;
           }
-          const double cycles = model_.EstimateConversionCost(input, input.current_layout, required);
-          cfg.op_cost_cycles += cycles;
-          if (cfg.vec_to_mat_source == i && cfg.handoff_price_index) {
-            pricing_->PrivatizeHandoffRepack(*cfg.handoff_price_index, cycles);
+          if (cfg.vec_to_mat_source == i) {
+            INTERNAL_CHECK(cfg.price_recipe_index.has_value());
+            analytical_prices_.recipes.PrivatizeHandoffRepack(*cfg.price_recipe_index);
           }
           cfg.local_vec_conversions.emplace_back(i, required);
           cfg.input_layouts[i] = input.current_layout;
@@ -3113,25 +3115,17 @@ class PostInferInstanceExtractor {
         // the backend's ordinary transfer and account for its private NZ adapter.
         const auto slot = *op.configs.front().vec_to_mat_source;
         const auto& input = instance_.values.at(op.inputs[slot]);
-        const auto plain = LayoutSpec::FractalNZ();
-        auto mat = output;
-        mat.shape = input.shape;
-        mat.memory_space = MemorySpace::Mat;
-        const bool repack = input.current_layout == LayoutSpec::RowMajorFlat() &&
-                            (op.op_name == "tile.move" || input.shape[1] != 16 || output.shape[1] != 16);
-        double cost = model_.EstimateMoveCost(input, mat, plain, plain);
-        if (repack) {
-          cost += model_.EstimateVecToMatRepackCost(input, plain);
+        if (detail::NeedsFallbackHandoffRepack(input, output, /*is_move=*/slot == 0)) {
           implicit_vec_scratch_.emplace_back(vec_memory_.operation_positions[index - first_op],
-                                             input.PhysicalVecByteSize(plain));
+                                             input.PhysicalVecByteSize(LayoutSpec::FractalNZ()));
         }
-        if (output.memory_space != MemorySpace::Mat) {
-          cost += model_.EstimateMoveCost(mat, output, plain, output.current_layout);
-        }
+        auto& price = analytical_prices_.operations.at(index);
+        INTERNAL_CHECK(price.formula == detail::AnalyticalFormula::Handoff);
+        price.formula = detail::AnalyticalFormula::FallbackHandoff;
         std::vector<LayoutSpec> inputs;
         for (const auto& name : op.inputs) inputs.push_back(instance_.values.at(name).current_layout);
         supported.push_back(OperatorConfig{op.op_id, op.op_name, std::move(inputs), output.current_layout,
-                                           cost, "Backend Vec-to-Mat transfer"});
+                                           0.0, "Backend Vec-to-Mat transfer"});
       }
       op.configs = std::move(supported);
     }
@@ -3743,10 +3737,12 @@ class PostInferInstanceExtractor {
     }
   }
 
-  void AddOperation(OperationNode operation) {
+  void AddOperation(OperationNode operation, detail::AnalyticalFormula formula,
+                    bool collect_core_evidence = false) {
     vec_memory_.operation_positions.push_back(++vec_position_);
     ++vec_position_;  // The writer inserts conversion instructions after the operation.
     instance_.operations.push_back(std::move(operation));
+    analytical_prices_.operations.push_back({formula, collect_core_evidence});
   }
 
   void ExtractLoad(const AssignStmtPtr& op, const CallPtr& rhs) {
@@ -3759,11 +3755,11 @@ class PostInferInstanceExtractor {
     const ValueNode* src_node = instance_.FindValue(src_name);
     if (!src_node || !dst_node) return;
 
-    std::optional<ValueNode> projected_source;
+    std::unique_ptr<ValueNode> projected_source;
     if (host_inputs_.count(src_name)) {
       if (auto projected_shape = StaticShape(AsTensorTypeLike(src_arg->GetType())->shape_);
           projected_shape && *projected_shape != src_node->shape) {
-        projected_source = *src_node;
+        projected_source = std::make_unique<ValueNode>(*src_node);
         projected_source->shape = std::move(*projected_shape);
       }
     }
@@ -3792,20 +3788,21 @@ class PostInferInstanceExtractor {
     const auto window = NzLoadWindow(tensor, part ? part : nominal);
     // Price the transferred partition consistently for ND and NZ. Preserve
     // the allocation shape on the solver value for capacity and writeback.
-    std::optional<ValueNode> valid_tile;
+    std::unique_ptr<ValueNode> valid_tile;
     if (dst_node->memory_space == MemorySpace::Mat) {
       if (auto shape = MatLoadShape(tensor, nominal, part ? part : nominal);
           shape && *shape != dst_node->shape) {
-        valid_tile = *dst_node;
+        valid_tile = std::make_unique<ValueNode>(*dst_node);
         valid_tile->shape = std::move(*shape);
       }
     }
     if (valid_tile) op_node.mte2_partition_bytes = valid_tile->ByteSize();
     const auto& load_tile = valid_tile ? *valid_tile : *dst_node;
+    std::optional<LayoutCostModel::NzLoadAccess> nz_access;
     for (const auto& s_lay : src_node->admissible_layouts) {
       for (const auto& d_lay : dst_node->admissible_layouts) {
-        const auto plan = model_.PlanLoad(load_source, load_tile, s_lay, d_lay, window);
-        if (!plan) {
+        const auto addressing = model_.ResolveLoadAddressing(load_source, load_tile, s_lay, d_lay, window);
+        if (!addressing) {
           continue;
         }
         if (!dst_node->dtype.IsPackedFp4() && dst_node->memory_space == MemorySpace::Vec &&
@@ -3813,18 +3810,20 @@ class PostInferInstanceExtractor {
             !IsNzCompatibleTileLoadCall(rhs, src_arg->GetType(), facts, model_)) {
           continue;
         }
+        if (addressing->nz) nz_access = addressing->nz;
         op_node.configs.push_back(OperatorConfig{op_id,
                                                  rhs->op_->name_,
                                                  {s_lay},
                                                  d_lay,
-                                                 plan->cycles,
+                                                 0.0,
                                                  "GM(" + s_lay.ShortName() + ")->" +
                                                      MemorySpaceToString(dst_node->memory_space) + " (" +
-                                                     plan->transfer + ")"});
-        op_node.configs.back().issue_cycles = plan->issue_cycles;
+                                                     std::string(addressing->transfer) + ")"});
       }
     }
-    AddOperation(std::move(op_node));
+    analytical_prices_.loads.push_back(
+        {instance_.operations.size(), std::move(projected_source), std::move(valid_tile), nz_access});
+    AddOperation(std::move(op_node), detail::AnalyticalFormula::Load);
   }
 
   void ExtractTransposeView(const AssignStmtPtr& op, const CallPtr& rhs) {
@@ -3876,8 +3875,8 @@ class PostInferInstanceExtractor {
                                                    src_node->current_layout.ShortName() + " -> " +
                                                    dst_node->current_layout.ShortName() + ")"});
     }
-    if (pricing_) pricing_->RecordCore(op_id, rhs, {0}, 0.0);
-    AddOperation(std::move(op_node));
+    if (pricing_) pricing_->RecordCore(op_id, rhs, {0});
+    AddOperation(std::move(op_node), detail::AnalyticalFormula::MetadataView, pricing_ != nullptr);
   }
 
   VecToMatSiteDiagnostic* HandoffDiagnostic(const CallPtr& call) {
@@ -3990,6 +3989,7 @@ class PostInferInstanceExtractor {
     }
     const auto* source = handoff.source_var.get();
     site.epochs = handoff_epochs_;
+    site.top_level_sequential_loop = vec_execution_domain_ == sequential_loop_domain_;
     site.same_domain = vec_definition_domains_.at(value.name) == vec_execution_domain_;
     site.reads = tile_reads_[source];
     if (const auto cast = register_cast_stores_.find(source); cast != register_cast_stores_.end()) {
@@ -4138,12 +4138,8 @@ class PostInferInstanceExtractor {
         notes = "Vec-to-Mat " + route.pitch.ShortName();
         if (prices.extrapolated) notes += " (extrapolated single-use geometry)";
       }
-      OperatorConfig config{op.op_id,
-                            op.op_name,
-                            std::move(inputs),
-                            site.target.current_layout,
-                            route.cost.TotalCycles(),
-                            std::move(notes)};
+      OperatorConfig config{op.op_id, op.op_name,      std::move(inputs), site.target.current_layout,
+                            0.0,      std::move(notes)};
       config.vec_to_mat_source = slot;
       config.vec_to_mat_register_producer = direct;
       config.vec_to_mat_price_source = route.source;
@@ -4163,10 +4159,8 @@ class PostInferInstanceExtractor {
         config.required_source_input = slot;
         config.required_source_layout = direct ? route.pitch : value.current_layout;
       }
-      if (pricing_) {
-        config.handoff_price_index =
-            pricing_->RecordHandoff(route.pitch, site.joined_slot != nullptr, route.cost, direct);
-      }
+      config.price_recipe_index =
+          analytical_prices_.recipes.RecordHandoff(route.pitch, site.joined_slot != nullptr, route.cost);
       op.configs.push_back(std::move(config));
     }
     if (model_.vec_to_mat_force) {
@@ -4228,7 +4222,7 @@ class PostInferInstanceExtractor {
     op_node.output = dst_node->name;
     op_node.invocations = InvocationCount(model_.expected_uses, loop_multiplier_);
     if (IsOp(rhs, "tile.move") && AddVecToMatConfigs(op_node, rhs, 0, src_arg, *dst_node)) {
-      AddOperation(std::move(op_node));
+      AddOperation(std::move(op_node), detail::AnalyticalFormula::Handoff);
       return;
     }
     // Other cross-space moves and extracts do not lower private Vec operands.
@@ -4247,17 +4241,16 @@ class PostInferInstanceExtractor {
         if (!model_.IsValidMoveConfig(*src_node, *dst_node, s_lay, d_lay)) {
           continue;
         }
-        const double cost = model_.EstimateMoveCost(*src_node, *dst_node, s_lay, d_lay);
         op_node.configs.push_back(OperatorConfig{op_id,
                                                  rhs->op_->name_,
                                                  {s_lay},
                                                  d_lay,
-                                                 cost,
+                                                 0.0,
                                                  "MTE1 " + MemorySpaceToString(src_node->memory_space) +
                                                      "->" + MemorySpaceToString(dst_node->memory_space)});
       }
     }
-    AddOperation(std::move(op_node));
+    AddOperation(std::move(op_node), detail::AnalyticalFormula::Move);
   }
 
   void ExtractMatmul(const AssignStmtPtr& op, const CallPtr& rhs) {
@@ -4279,7 +4272,6 @@ class PostInferInstanceExtractor {
     const ValueNode* rhs_node = instance_.FindValue(rhs_name);
     if (!lhs_node || !rhs_node || !dst_node) return;
 
-    const double cost = model_.EstimateMatmulCost(*lhs_node, *rhs_node, *dst_node);
     const bool lhs_is_fractal = lhs_node->current_layout == LayoutSpec::FractalNZ() ||
                                 lhs_node->current_layout == LayoutSpec::FractalZN();
     const bool rhs_is_fractal = rhs_node->current_layout == LayoutSpec::FractalNZ() ||
@@ -4297,10 +4289,10 @@ class PostInferInstanceExtractor {
                                       rhs->op_->name_,
                                       {req_lhs, req_rhs},
                                       req_dst,
-                                      cost,
+                                      0.0,
                                       "L0 Cube MAD (Left[" + req_lhs.ShortName() + "] x Right[" +
                                           req_rhs.ShortName() + "] -> Acc[" + req_dst.ShortName() + "])"}};
-    AddOperation(std::move(op_node));
+    AddOperation(std::move(op_node), detail::AnalyticalFormula::Matmul);
   }
 
   bool ExtractMxMatmul(const AssignStmtPtr& op, const CallPtr& call) {
@@ -4329,19 +4321,19 @@ class PostInferInstanceExtractor {
     }
     // All roles, including the two scale operands, are part of the Cube
     // consumer. Their boxing and the quantizer are fixed by authored IR.
-    const auto cost = model_.EstimateMatmulCost(*lhs, *rhs, *output);
     auto cfg = OperatorConfig{id,
                               call->op_->name_,
                               std::move(layouts),
                               output->current_layout,
-                              cost,
+                              0.0,
                               "L0 Cube MX MAD with left and right block scales"};
     AddOperation(OperationNode{id,
                                call->op_->name_,
                                std::move(inputs),
                                output->name,
                                InvocationCount(model_.expected_uses, loop_multiplier_),
-                               {std::move(cfg)}});
+                               {std::move(cfg)}},
+                 detail::AnalyticalFormula::MxMatmul);
     return true;
   }
 
@@ -4390,12 +4382,11 @@ class PostInferInstanceExtractor {
             continue;
           }
         }
-        const double cost = model_.EstimateStoreCost(src_node, dst_node, d_lay, s_lay);
         const std::string pipe = is_vec ? "MTE3" : "FIXPIPE";
         configs.push_back(OperatorConfig{
             op_id, rhs->op_->name_,
             is_additional_store ? std::vector<LayoutSpec>{s_lay, d_lay} : std::vector<LayoutSpec>{s_lay},
-            is_additional_store ? s_lay : d_lay, cost,
+            is_additional_store ? s_lay : d_lay, 0.0,
             pipe + " " + MemorySpaceToString(src_node.memory_space) + "->GM(" + d_lay.ShortName() + ")"});
       }
     }
@@ -4432,7 +4423,8 @@ class PostInferInstanceExtractor {
                                  {tile_name, dst_name},
                                  sink_name,
                                  InvocationCount(model_.expected_uses, loop_multiplier_),
-                                 std::move(configs)});
+                                 std::move(configs)},
+                   detail::AnalyticalFormula::Store);
       return;
     }
 
@@ -4447,7 +4439,8 @@ class PostInferInstanceExtractor {
                                {tile_name},
                                dst_name,
                                InvocationCount(model_.expected_uses, loop_multiplier_),
-                               std::move(configs)});
+                               std::move(configs)},
+                 detail::AnalyticalFormula::Store);
   }
 
   void ExtractGmMxScaleView(const AssignStmtPtr& assign, const CallPtr& call) {
@@ -4477,7 +4470,8 @@ class PostInferInstanceExtractor {
                                                {input.current_layout},
                                                output.current_layout,
                                                0.0,
-                                               "Zero-copy GM MX scale view"}}});
+                                               "Zero-copy GM MX scale view"}}},
+                 detail::AnalyticalFormula::MetadataView);
   }
 
   void ExtractMxQuantizer(const AssignStmtPtr& assign, const CallPtr& call) {
@@ -4508,7 +4502,8 @@ class PostInferInstanceExtractor {
                                result,
                                InvocationCount(model_.expected_uses, loop_multiplier_),
                                {OperatorConfig{id, call->op_->name_, std::move(layouts), LayoutSpec::ND(),
-                                               0.0, "Authored MX quantization (unpriced)"}}});
+                                               0.0, "Authored MX quantization (unpriced)"}}},
+                 detail::AnalyticalFormula::Opaque);
   }
 
   bool ExtractMxQuantizerResult(const AssignStmtPtr& assign, const TupleGetItemExprPtr& item) {
@@ -4531,7 +4526,8 @@ class PostInferInstanceExtractor {
                                                {LayoutSpec::ND()},
                                                output->current_layout,
                                                0.0,
-                                               item->index_ == 0 ? "MX payload" : "MX block scales"}}});
+                                               item->index_ == 0 ? "MX payload" : "MX block scales"}}},
+                 detail::AnalyticalFormula::MetadataView);
     return true;
   }
 
@@ -4598,16 +4594,10 @@ class PostInferInstanceExtractor {
       allowed_outputs = {dst_node.current_layout};
     }
 
-    int64_t work_elements = dst_node.NumElements();
-    for (const auto& [_, _n, in_node] : tile_inputs) {
-      work_elements = std::max(work_elements, in_node->NumElements());
-    }
-    const double cost = static_cast<double>(work_elements) / model_.vec_elements_per_cycle;
-
     std::vector<OperatorConfig> configs;
     if (tile_inputs.empty()) {
       for (const auto& out_lay : allowed_outputs) {
-        configs.push_back(OperatorConfig{op_id, op_name, {}, out_lay, cost, "Backend-validated " + op_name});
+        configs.push_back(OperatorConfig{op_id, op_name, {}, out_lay, 0.0, "Backend-validated " + op_name});
       }
     } else {
       // Uniform layout configurations across inputs and output.
@@ -4621,7 +4611,7 @@ class PostInferInstanceExtractor {
           inputs.push_back(required);
         }
         if (inputs.size() == tile_inputs.size()) {
-          configs.push_back(OperatorConfig{op_id, op_name, std::move(inputs), out_lay, cost,
+          configs.push_back(OperatorConfig{op_id, op_name, std::move(inputs), out_lay, 0.0,
                                            "Backend-validated " + op_name});
         }
       }
@@ -4632,7 +4622,7 @@ class PostInferInstanceExtractor {
       for (const auto& [_, _n, in_node] : tile_inputs) {
         def_ins.push_back(in_node->current_layout);
       }
-      configs.push_back(OperatorConfig{op_id, op_name, std::move(def_ins), dst_node.current_layout, cost,
+      configs.push_back(OperatorConfig{op_id, op_name, std::move(def_ins), dst_node.current_layout, 0.0,
                                        "Backend-validated " + op_name});
     }
     return configs;
@@ -4703,6 +4693,12 @@ class PostInferInstanceExtractor {
         OperationNode gather{op.op_id, op.op_name, op.inputs, op.output, op.invocations, {}};
         if (AddSplitHandoffConfigs(gather, call, input, instance_.values.at(op.output), joined,
                                    execution_domain)) {
+          // Every replacement already owns a transfer and producer price.
+          // The provisional generic gather must no longer price this operation.
+          auto& analytical = analytical_prices_.operations.at(index);
+          INTERNAL_CHECK_SPAN(analytical.formula == detail::AnalyticalFormula::Pointwise, call->span_);
+          analytical = {detail::AnalyticalFormula::Handoff, false};
+          if (pricing_) pricing_->DropCandidateCoreGroup(op.op_id);
           op.configs = std::move(gather.configs);
           continue;
         }
@@ -4769,7 +4765,7 @@ class PostInferInstanceExtractor {
     if (!AddSplitHandoffConfigs(op, push, *input, output, site->second)) return false;
     standalone_handoffs_.emplace(push.get(), id);
     instance_.AddValue(std::move(output));
-    AddOperation(std::move(op));
+    AddOperation(std::move(op), detail::AnalyticalFormula::Handoff);
     return true;
   }
 
@@ -4813,7 +4809,7 @@ class PostInferInstanceExtractor {
       instance_.AddValue(std::move(synthetic));
       standalone_handoffs_.emplace(call.get(), id);
     }
-    AddOperation(std::move(op));
+    AddOperation(std::move(op), detail::AnalyticalFormula::Handoff);
     return true;
   }
 
@@ -4884,81 +4880,71 @@ class PostInferInstanceExtractor {
       return layouts;
     };
     std::vector<OperatorConfig> configs;
+    using Formula = detail::AnalyticalFormula;
+    auto formula = Formula::Pointwise;
     if (detail::PreservesTileDescriptors(rhs)) {
       // Reshape pairs define how the output addresses the input's bytes.
       // Preserve those descriptors at every rank and memory space. Packed
       // casts likewise rely on their carrier geometry, and fill retains its
       // original logical dimensions.
-      const double cost = (IsOp(rhs, "tile.reshape") || IsOp(rhs, "tile.reinterpret_view"))
-                              ? 0.0
-                              : static_cast<double>(dst_node->NumElements()) / model_.vec_elements_per_cycle;
-      configs.push_back(OperatorConfig{op_id, op_name, input_layouts(), dst_node->current_layout, cost,
+      formula = (IsOp(rhs, "tile.reshape") || IsOp(rhs, "tile.reinterpret_view")) ? Formula::MetadataView
+                                                                                  : Formula::OutputElements;
+      configs.push_back(OperatorConfig{op_id, op_name, input_layouts(), dst_node->current_layout, 0.0,
                                        "Original descriptors for " + op_name});
     } else if (RowReductionOps().count(op_name) != 0 || ColReductionOps().count(op_name) != 0) {
       const auto* data = std::get<2>(tile_inputs[0]);
-      const double cost = detail::CanCopySingletonRowSum(rhs)
-                              ? model_.EstimateMoveCost(*data, *dst_node, LayoutSpec::RowMajorFlat(),
-                                                        LayoutSpec::RowMajorFlat())
-                              : static_cast<double>(data->NumElements()) / model_.vec_elements_per_cycle;
+      formula = detail::CanCopySingletonRowSum(rhs) ? Formula::SingletonRowSumCopy : Formula::AxisReduction;
       // A compact [M, 1] already encodes the original reduction axis. Preserve
       // its descriptor instead of requiring an unaligned row-major column.
       const bool singleton = data->shape.size() == 2 && (data->shape[0] == 1 || data->shape[1] == 1);
       auto inputs = singleton ? input_layouts() : input_layouts(LayoutSpec::RowMajorFlat());
-      configs.push_back(OperatorConfig{op_id, op_name, std::move(inputs), dst_node->current_layout, cost,
+      configs.push_back(OperatorConfig{op_id, op_name, std::move(inputs), dst_node->current_layout, 0.0,
                                        "Axis reduction " + op_name});
     } else if (IsOp(rhs, "tile.row_expand_add") && tile_inputs.size() >= 2) {
-      const ValueNode* tile_mn = std::get<2>(tile_inputs[0]);
+      formula = Formula::RowExpandAdd;
       const ValueNode* row_vec = std::get<2>(tile_inputs[1]);
-      const double base_cost =
-          static_cast<double>(std::max(tile_mn->NumElements(), dst_node->NumElements())) /
-          model_.vec_elements_per_cycle;
-      auto cm_ins = input_layouts(LayoutSpec::RowMajorFlat());
-      cm_ins[1] = LayoutSpec::ColMajorFlat();
+      const auto add_candidate = [&](const LayoutSpec& carrier, const char* notes) {
+        auto inputs = input_layouts(LayoutSpec::RowMajorFlat());
+        inputs[1] = carrier;
+        configs.push_back(
+            OperatorConfig{op_id, op_name, std::move(inputs), LayoutSpec::RowMajorFlat(), 0.0, notes});
+      };
       // TROWEXPANDADD consumes the compact column directly. An explicit expansion
       // is charged once by the conversion cost when consumers demand RowBcastFlat.
-      configs.push_back(OperatorConfig{op_id, op_name, std::move(cm_ins), LayoutSpec::RowMajorFlat(),
-                                       base_cost, "tile.row_expand_add (compact col_major)"});
+      add_candidate(LayoutSpec::ColMajorFlat(), "tile.row_expand_add (compact col_major)");
       if (std::find(row_vec->admissible_layouts.begin(), row_vec->admissible_layouts.end(),
                     LayoutSpec::RowBcastFlat()) != row_vec->admissible_layouts.end()) {
-        auto bcast_ins = input_layouts(LayoutSpec::RowMajorFlat());
-        bcast_ins[1] = LayoutSpec::RowBcastFlat();
-        configs.push_back(OperatorConfig{op_id, op_name, std::move(bcast_ins), LayoutSpec::RowMajorFlat(),
-                                         base_cost, "tile.row_expand_add (pre-expanded [M, c0] row_major)"});
+        add_candidate(LayoutSpec::RowBcastFlat(), "tile.row_expand_add (pre-expanded [M, c0] row_major)");
       }
     } else if (OtherRowExpandOps().count(op_name) != 0 && tile_inputs.size() >= 2) {
-      const ValueNode* tile_mn = std::get<2>(tile_inputs[0]);
-      const int64_t m_dim = tile_mn->shape.size() >= 2 ? tile_mn->shape[tile_mn->shape.size() - 2] : 1;
-      const double base_cost =
-          static_cast<double>(std::max(tile_mn->NumElements(), dst_node->NumElements())) /
-          model_.vec_elements_per_cycle;
+      formula = Formula::RowExpandWithVbrcb;
       auto cm_ins = input_layouts(LayoutSpec::RowMajorFlat());
       cm_ins[1] = LayoutSpec::ColMajorFlat();
-      configs.push_back(OperatorConfig{op_id, op_name, std::move(cm_ins), LayoutSpec::RowMajorFlat(),
-                                       base_cost + model_.EstimateVbrcbCost(m_dim),
+      configs.push_back(OperatorConfig{op_id, op_name, std::move(cm_ins), LayoutSpec::RowMajorFlat(), 0.0,
                                        "Row expand " + op_name + " (compact col_major + vbrcb)"});
     } else if (ColExpandOps().count(op_name) != 0 && tile_inputs.size() >= 2) {
-      const ValueNode* tile_mn = std::get<2>(tile_inputs[0]);
-      const double base_cost =
-          static_cast<double>(std::max(tile_mn->NumElements(), dst_node->NumElements())) /
-          model_.vec_elements_per_cycle;
+      formula = Formula::ColExpand;
       configs.push_back(OperatorConfig{op_id, op_name, input_layouts(LayoutSpec::RowMajorFlat()),
-                                       LayoutSpec::RowMajorFlat(), base_cost, "Col expand " + op_name});
+                                       LayoutSpec::RowMajorFlat(), 0.0, "Col expand " + op_name});
     } else {
+      if (IsOp(rhs, "tile.transpose")) formula = Formula::Transpose;
       configs = BuildPointwiseVecConfigs(op_id, op_name, rhs, tile_inputs, *dst_node);
     }
 
-    if (pricing_ && dst_node->memory_space == MemorySpace::Vec && !configs.empty() &&
-        RowReductionOps().count(op_name) == 0 && ColReductionOps().count(op_name) == 0 &&
-        OtherRowExpandOps().count(op_name) == 0) {
+    const bool collect_core_evidence = pricing_ && dst_node->memory_space == MemorySpace::Vec &&
+                                       !configs.empty() && RowReductionOps().count(op_name) == 0 &&
+                                       ColReductionOps().count(op_name) == 0 &&
+                                       OtherRowExpandOps().count(op_name) == 0;
+    if (collect_core_evidence) {
       std::vector<size_t> slots;
       for (size_t i = 0; i < tile_inputs.size(); ++i) {
         if (!IsTileWorkspace(rhs, std::get<0>(tile_inputs[i]))) slots.push_back(i);
       }
-      pricing_->RecordCore(op_id, rhs, std::move(slots), configs.front().op_cost_cycles,
-                           !pending_pipeline_lowering_);
+      pricing_->RecordCore(op_id, rhs, std::move(slots), !pending_pipeline_lowering_);
     }
     AddOperation(OperationNode{op_id, op_name, std::move(inp_names), dst_node->name,
-                               InvocationCount(model_.expected_uses, loop_multiplier_), std::move(configs)});
+                               InvocationCount(model_.expected_uses, loop_multiplier_), std::move(configs)},
+                 formula, collect_core_evidence);
   }
 
   void RecordImplicitVecScratch(const CallPtr& call, size_t position) {
@@ -5117,13 +5103,14 @@ class PostInferInstanceExtractor {
                                std::move(inputs),
                                node->name,
                                use_invocations,
-                               {OperatorConfig{op_id, op_name, std::move(layouts), carried, 0.0}}});
+                               {OperatorConfig{op_id, op_name, std::move(layouts), carried, 0.0}}},
+                 detail::AnalyticalFormula::ControlTransfer);
     return node;
   }
 
   void WalkLoop(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
                 const std::vector<VarPtr>& return_vars, int64_t trip_count, bool may_repeat,
-                int64_t known_epochs) {
+                int64_t known_epochs, bool sequential = false) {
     const int64_t outer_mult = loop_multiplier_;
     const int64_t body_mult = InvocationCount(outer_mult, trip_count);
     const int64_t entry_count = InvocationCount(model_.expected_uses, outer_mult);
@@ -5136,6 +5123,9 @@ class PostInferInstanceExtractor {
     const auto parent_scope = vec_loop_scope_;
     const size_t loop_index = vec_memory_.loops.size();
     const size_t body_domain = ++next_vec_execution_domain_;
+    // Domain IDs are unique. A nested loop, branch, or while with unknown
+    // multiplicity must not inherit the runtime-bound FIFO preference.
+    if (sequential && vec_execution_domain_ == 0) sequential_loop_domain_ = body_domain;
     if (may_repeat) {
       vec_loop_scope_ = loop_index;
       vec_memory_.loops.push_back({++vec_position_, 0, parent_scope});
@@ -5312,11 +5302,9 @@ class PostInferInstanceExtractor {
     const auto& right = *RegisterTileVar(chain.right, id, {name});
     const auto& src = instance_.values.at(name);
     const auto config = [&](RhsTransposeRoute route, const char* notes) {
-      const auto price = detail::PriceRhsTranspose(model_, src, right, route);
-      OperatorConfig cfg{id, "tile.move", {src.current_layout}, right.current_layout, price.cycles, notes};
+      OperatorConfig cfg{id, "tile.move", {src.current_layout}, right.current_layout, 0.0, notes};
       cfg.required_source_input = 0;
       cfg.rhs_transpose = route;
-      cfg.private_vec_bytes = price.private_vec_bytes;
       return cfg;
     };
     auto original = config(RhsTransposeRoute::VecTranspose, "Vec transpose before MX Right handoff");
@@ -5337,7 +5325,8 @@ class PostInferInstanceExtractor {
                                {name},
                                right.name,
                                InvocationCount(model_.expected_uses, loop_multiplier_),
-                               {original, view}});
+                               {std::move(original), std::move(view)}},
+                 detail::AnalyticalFormula::RhsTranspose);
   }
 
   void WalkRhsTransposeBlock(const SeqStmtsPtr& seq) {
@@ -5497,7 +5486,7 @@ class PostInferInstanceExtractor {
         pending_pipeline_lowering_ = true;
       }
       WalkLoop(fs->iter_args_, fs->body_, fs->return_vars_, trips.value_or(1), !trips || *trips > 1,
-               trips.value_or(0));
+               trips.value_or(0), fs->kind_ == ForKind::Sequential && trips != 0);
       pending_pipeline_lowering_ = enclosing_pipeline;
       return;
     } else if (auto ws = As<WhileStmt>(stmt)) {
@@ -5601,7 +5590,8 @@ class PostInferInstanceExtractor {
                                      {then_name, else_name},
                                      r_node.name,
                                      InvocationCount(model_.expected_uses, loop_multiplier_),
-                                     std::move(join_configs)});
+                                     std::move(join_configs)},
+                       detail::AnalyticalFormula::ControlTransfer);
         } else if (has_t != has_e) {
           const std::string& tracked_name = has_t ? it_t->second : it_e->second;
           if (const ValueNode* tracked = instance_.FindValue(tracked_name)) {
@@ -5637,6 +5627,7 @@ class PostInferInstanceExtractor {
   const std::unordered_set<std::string>& dn_ineligible_names_;
   const std::unordered_set<std::string>& internal_buffers_;
   LayoutProblemInstance& instance_;
+  detail::AnalyticalPriceBindings& analytical_prices_;
   detail::OperationPriceExtraction* pricing_;
   std::unordered_set<std::string>& consumed_values_;
   size_t& op_counter_;
@@ -5693,6 +5684,7 @@ class PostInferInstanceExtractor {
   PackedFifoSources packed_fifo_repack_sources_;
   size_t vec_execution_domain_ = 0;
   size_t next_vec_execution_domain_ = 0;
+  std::optional<size_t> sequential_loop_domain_;
   std::unordered_map<std::string, size_t> vec_definition_domains_;
   std::unordered_map<const Call*, std::string> standalone_handoffs_;
   std::optional<size_t> vec_loop_scope_;
@@ -5900,7 +5892,7 @@ void PruneUnsupportedGmAndFractalLayouts(LayoutProblemInstance& instance,
   }
 }
 
-void SanitizeInstanceInvariants(LayoutProblemInstance& instance) {
+void SanitizeInstanceInvariants(LayoutProblemInstance& instance, detail::OperationPriceExtraction* pricing) {
   for (const auto& val_name : instance.value_order) {
     auto& val = instance.values.at(val_name);
     std::vector<LayoutSpec> dedup;
@@ -5946,6 +5938,9 @@ void SanitizeInstanceInvariants(LayoutProblemInstance& instance) {
       }
     }
     if (valid_cfgs.empty()) {
+      // The declared layout is a conservative fallback and does not identify
+      // one of the native implementations whose prices were enumerated.
+      if (pricing) pricing->DropCandidateCoreGroup(op.op_id);
       std::vector<LayoutSpec> baseline_ins;
       baseline_ins.reserve(op.inputs.size());
       for (const auto& inp_name : op.inputs) {
@@ -5997,9 +5992,21 @@ void FinalizeSharedNativeProducers(LayoutProblemInstance& instance) {
             continue;
           auto config = base;
           config.output_layout = pitch;
+          // The clone has its own fused writer price after conversion
+          // pricing and must not request the ordinary native-core profile.
+          config.price_recipe_index.reset();
           config.vec_to_mat_price_source = VecToMatPriceSource::SamePitchNativeEstimate;
           config.notes = "Shared native Vec-to-Mat producer " + pitch.ShortName();
-          producer->configs.push_back(std::move(config));
+          // The preferred writer and its readers must agree on a single
+          // representation. Keep the conversion and transfer prices intact.
+          const bool preferred = std::all_of(ops.begin(), ops.end(), [&](const auto* reader) {
+            const auto& first = reader->configs.front();
+            return first.required_source_layout == pitch &&
+                   first.vec_to_mat_tie_break == VecToMatTieBreak::PaddedRegister;
+          });
+          if (preferred) config.vec_to_mat_tie_break = VecToMatTieBreak::PaddedRegister;
+          producer->configs.insert(preferred ? producer->configs.begin() : producer->configs.end(),
+                                   std::move(config));
           if (std::find(value.admissible_layouts.begin(), value.admissible_layouts.end(), pitch) ==
               value.admissible_layouts.end())
             value.admissible_layouts.push_back(pitch);
@@ -6031,20 +6038,15 @@ void FinalizeSharedNativeProducers(LayoutProblemInstance& instance) {
   }
 }
 
-void FreezeSharedNativeProducerPrices(LayoutProblemInstance& instance,
-                                      const detail::OperationPriceExtraction* pricing) {
-  for (auto& op : instance.operations) {
-    const auto& value = instance.values.at(op.output);
-    if (!value.shared_vec_to_mat_readers) continue;
-    for (size_t i = 0; i < op.configs.size(); ++i) {
-      auto& cfg = op.configs[i];
-      if (cfg.vec_to_mat_price_source != VecToMatPriceSource::SamePitchNativeEstimate) continue;
-      // The producer and its readers execute with equal multiplicity.
-      // Use the same estimate as the single materialized repack once.
-      cfg.op_cost_cycles += instance.EstimateConversionCost(value, value.current_layout, cfg.output_layout);
-      if (pricing) pricing->RecordSharedNativeProducer(instance, op, i);
-    }
-  }
+void FinalizeOperationPrices(LayoutProblemInstance& instance, detail::AnalyticalPriceBindings& analytical,
+                             detail::OperationPriceExtraction* pricing) {
+  // Sanitation preserves the cheapest analytical total when it must construct
+  // a declared-layout fallback. Form producer groups from the surviving
+  // candidates before resolving comparable evidence and shared writer charges.
+  detail::EvaluateAnalyticalPrices(instance, analytical, pricing);
+  SanitizeInstanceInvariants(instance, pricing);
+  FinalizeSharedNativeProducers(instance);
+  detail::FreezeOperationPrices(instance, pricing);
 }
 
 // Bind loader permissions at the public entry. All downstream decisions use the
@@ -6339,9 +6341,8 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
   LayoutProblemInstance instance;
   instance.cost_model = resolved_model;
   instance.forbid_unmaterializable_gm_conversions = true;
-  std::optional<detail::OperationPriceExtraction> pricing;
-  if (resolved_model.CollectOperationCosts()) pricing.emplace();
-  auto* pricing_facts = pricing ? &*pricing : nullptr;
+  detail::AnalyticalPriceBindings analytical_prices;
+  auto* pricing_facts = resolved_model.CollectOperationCosts() ? &analytical_prices.recipes : nullptr;
 
   std::vector<FunctionPtr> incore_funcs;
   std::vector<FunctionPtr> non_incore_funcs;
@@ -6440,8 +6441,8 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
         PostInferInstanceExtractor ext(
             resolved_model, be, program, input_roots.reusable, input_roots.nz, input_roots.host_inputs,
             orch.projected_dispatches, orch.external_outputs, orch.reshaped_names, orch.nz_ineligible_names,
-            orch.dn_ineligible_names, orch.internal_buffers, instance, pricing_facts, consumed_values,
-            op_counter, prefix, site.multiplicity, site.gm_names, orch.param_steps);
+            orch.dn_ineligible_names, orch.internal_buffers, instance, analytical_prices, pricing_facts,
+            consumed_values, op_counter, prefix, site.multiplicity, site.gm_names, orch.param_steps);
         ext.Extract(func, bindings, insert_facts);
       }
       continue;
@@ -6450,11 +6451,11 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
     const std::string prefix = detail::TileLayoutPrefix(program, func->name_, multi_incore);
     auto cnt_it = orch.call_counts.find(func->name_);
     const int64_t call_mult = (cnt_it != orch.call_counts.end()) ? cnt_it->second : 1;
-    PostInferInstanceExtractor ext(resolved_model, be, program, input_roots.reusable, input_roots.nz,
-                                   input_roots.host_inputs, orch.projected_dispatches, orch.external_outputs,
-                                   orch.reshaped_names, orch.nz_ineligible_names, orch.dn_ineligible_names,
-                                   orch.internal_buffers, instance, pricing_facts, consumed_values,
-                                   op_counter, prefix, call_mult, orch.gm_names, orch.param_steps);
+    PostInferInstanceExtractor ext(
+        resolved_model, be, program, input_roots.reusable, input_roots.nz, input_roots.host_inputs,
+        orch.projected_dispatches, orch.external_outputs, orch.reshaped_names, orch.nz_ineligible_names,
+        orch.dn_ineligible_names, orch.internal_buffers, instance, analytical_prices, pricing_facts,
+        consumed_values, op_counter, prefix, call_mult, orch.gm_names, orch.param_steps);
     // Specializations cannot share a VF if their caller allocations choose
     // different physical orders. Restrict direct producers to a single site.
     ext.Extract(func, bindings, insert_facts, &register_producers, &repack_sites, &split_slots);
@@ -6468,10 +6469,7 @@ LayoutProblemInstance ExtractLayoutInstance(const ProgramPtr& input, const Layou
   }
   PruneUnsupportedGmAndFractalLayouts(instance, orch.nz_ineligible_names, orch.dn_ineligible_names,
                                       orch.reshaped_names);
-  SanitizeInstanceInvariants(instance);
-  FinalizeSharedNativeProducers(instance);
-  if (pricing) pricing->Freeze(instance);
-  FreezeSharedNativeProducerPrices(instance, pricing_facts);
+  FinalizeOperationPrices(instance, analytical_prices, pricing_facts);
   if (bindings) {
     bindings->host_input_roots = input_roots.host_slots;
     bindings->host_input_entry = input_roots.host_entry;

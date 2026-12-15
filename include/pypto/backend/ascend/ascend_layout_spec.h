@@ -164,6 +164,11 @@ struct VecToMatDeviceRanking {
   [[nodiscard]] static std::optional<NativeFifoRank> NativeProducer(
       VecToMatProtocol protocol, const std::shared_ptr<const ir::Op>& producer, DataType dtype, int64_t rows,
       int64_t cols, int64_t epochs);
+  /// Complete unsplit FIFO routes in one sequential loop. Zero means a runtime bound.
+  [[nodiscard]] static bool PreferPaddedRegister(VecToMatProtocol protocol,
+                                                 const std::shared_ptr<const ir::Op>& producer,
+                                                 DataType dtype, int64_t rows, int64_t cols, size_t readers,
+                                                 int64_t epochs);
   /// Whole-leaf pitch ordering for the measured split FP16 cast and repack.
   [[nodiscard]] static std::optional<RepackRank> SplitNativeRepack(
       const std::shared_ptr<const ir::Call>& cast, const ir::TileType& joined);

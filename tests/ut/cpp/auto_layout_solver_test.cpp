@@ -564,6 +564,63 @@ void TestSharedConversionBarrierAndOracle() {
   }
 }
 
+void TestSharedRowExpansionCrossover() {
+  const auto row = al::LayoutSpec::RowMajorFlat();
+  const auto col = al::LayoutSpec::ColMajorFlat();
+  const auto expanded = al::LayoutSpec::RowBcastFlat();
+  for (size_t readers : {1U, 2U}) {
+    for (uint64_t headroom : {2047U, 2048U}) {
+      al::LayoutProblemInstance instance;
+      instance.cost_model.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
+      auto carrier = MakeValue("carrier", "max", MemorySpace::Vec, false, false, {col, expanded});
+      carrier.shape = {64, 1};
+      carrier.dtype = DataType::FP32;
+      carrier.vec_conversion_headroom = headroom;
+      instance.AddValue(carrier);
+      instance.AddValue(MakeValue("matrix", std::nullopt, MemorySpace::Vec, false, false, {row}));
+      instance.operations.push_back(MakeOp("max", {}, "carrier", {{{}, col, 0.0}}));
+      // Charge this once across both readers, leaving the analytical model
+      // untouched and exercising custom-price and capacity precedence.
+      instance.custom_conversion_costs["carrier"][{col, expanded}] = 12.0;
+      const bool fits = headroom == 2048;
+      Require(instance.cost_model.SupportsVecTileConversion(carrier, col, expanded) == fits,
+              "Row expansion requires all 2048 bytes");
+      for (size_t i = 0; i < readers; ++i) {
+        const auto op = "add" + std::to_string(i);
+        const auto result = "result" + std::to_string(i);
+        instance.AddValue(MakeValue(result, op, MemorySpace::Vec, false, false, {row}));
+        instance.operations.push_back(MakeOp(op, {"matrix", "carrier"}, result,
+                                             {{{row, col}, row, 20.0}, {{row, expanded}, row, 12.0}}));
+      }
+      const al::IndexedProblem indexed(instance);
+      double best = std::numeric_limits<double>::infinity();
+      for (size_t mask = 0; mask < (size_t{1} << readers); ++mask) {
+        if (mask && !fits) continue;
+        std::vector<uint16_t> choices(1 + readers);
+        double expected = mask ? 12.0 : 0.0;
+        for (size_t i = 0; i < readers; ++i) {
+          choices[i + 1] = (mask >> i) & 1;
+          expected += choices[i + 1] ? 12.0 : 20.0;
+        }
+        al::IncrementalState state(indexed, choices);
+        Require(state.Cost() == expected, "Indexed cost must count one expansion for any positive demand");
+        Require(al::EvaluateAssignment(instance, state.ToAssignment()).total_cost_cycles == expected,
+                "Independent assignment evaluator must agree with explicit enumeration");
+        best = std::min(best, expected);
+      }
+      const auto result = al::SolveTreewidthDP(instance);
+      const bool share = readers == 2 && fits;
+      Require(result.TotalCostCycles() == best && best == (share ? 36.0 : 20.0 * readers),
+              "Two readers only amortize the expansion when it fits");
+      Require(result.conversions.size() == (share ? 1U : 0U), "Only the winning shared expansion is written");
+      if (share) {
+        Require(result.conversions.front().consumer_op_ids.size() == 2,
+                "Both readers use the same conversion");
+      }
+    }
+  }
+}
+
 void TestIncrementalStateAndAsymmetricCosts() {
   const auto ND = al::LayoutSpec::ND();
   const auto NZ = al::LayoutSpec::NZ();
@@ -2015,6 +2072,7 @@ int main() {
     TestSteadyStateInputPacking();
     TestTreewidthStatsChainDiamondAndMultiComponent();
     TestSharedConversionBarrierAndOracle();
+    TestSharedRowExpansionCrossover();
     TestIncrementalStateAndAsymmetricCosts();
     TestConversionPenaltyRollbackPreservesSmallCosts();
     TestWritebackFeasibilityPrecedesCycleCost();

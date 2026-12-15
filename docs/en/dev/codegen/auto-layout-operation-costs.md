@@ -19,7 +19,7 @@ The backend declares plain NZ, row-plus-one NZ and flat transfer support for eac
 
 A whole-byte native panel has `32 / dtype.GetByte()` columns. Short single-panel ND inserts can remain legal when they cannot form an NZ box. Extraction checks box geometry before constructing an NZ tile and records the separately accepted repack pitches. Storage validation also checks the target and known geometry.
 
-The calibrated protocol and configuration keys remain unchanged. A component or profile miss preserves the legal recipes and pitches. A register route without a matching price uses the same-pitch analytical comparison and receives no measured speed preference. Full-route measurements may still place an adapter charge on its consumer or share it across uses under the existing pricing rules.
+The calibrated protocol and configuration keys remain unchanged. A component or profile miss preserves the legal recipes and pitches. A register route without a matching component price uses the same-pitch analytical estimate. A separate whole-route comparison can still break a tie. Full-route measurements may still place an adapter charge on its consumer or share it across uses under the existing pricing rules.
 
 The FP16 64×64 column-multiply probe retains plain and padded repacks and plain and padded direct writes for dynamic trips and at 15, 16, 64 and 65 iterations. The current ordinal preference applies at 16 and 64. Widths 144 and 160 also retain all four recipes at 48 iterations. The profile ends at 144, so the 160 case receives an estimate. These boundaries are coverage information and the compiler uses the existing coefficients.
 
@@ -99,6 +99,30 @@ Omit `--check` to regenerate the checked-in coefficient subset. When the pin
 changes, review the scoped matching predicates, refresh the source digests,
 and run differential parity before using the updated snapshot.
 
+### Compare compiler revisions
+
+Use the same pre-pass input, backend and pricing mode on each revision.
+
+```bash
+build/tests/ut/cpp/auto_layout_solver before.msgpack --backend a5 --dump-parity \
+  --time-parity --write-priced-ir selected.msgpack > parity.tsv 2> timing.tsv
+```
+
+`--dump-parity` writes deterministic TSV records with a `#` header per record
+type. It includes ordered configurations, full-precision prices and included
+issue, private conversions, solver selections, shared conversions, objective
+components and Vec capacity. `--time-parity` sends extraction and solve times
+to stderr. The default runs DP, greedy, greedy FM and automatic selection.
+`--solver-mode auto` restricts output to one solver. Writeback uses that
+solver, or automatic selection when all run. Use a fresh output path.
+A blocked result retains its provisional assignment and reason in the TSV
+and skips serialization. A DP limit can yield a rejected result without an
+assignment. Check the `result` status before consuming the file.
+
+Compare default, `--shadow-operation-costs` and
+`--apply-comparable-operation-costs` separately. Use `--vec-capacity-bytes`
+to lower the region limits for a capacity test.
+
 ### Explain an A5 handoff decision
 
 ```bash
@@ -171,126 +195,211 @@ and disjoint BF16→FP32 cast buffers already require at least 286,720 bytes.
 The selected route reached 287,648 bytes in the allocation trace. Both N=160
 RHS variants share this lower bound and exceed the 245,760-byte Vec capacity.
 
-## Proposed revision of AutoLayout pricing
+<a id="proposed-revision-of-autolayout-pricing"></a>
 
-This is a migration plan. The sections above describe current behavior.
-Keep the layout objective, the solver, and the writer contracts stable.
-Limit the work to choices of layout and the implementations that realize
-them. Hold scheduling, pipelining, and L0 tiling fixed.
+## Operator pricing architecture
 
-### Who pays for each operation?
+AutoLayout chooses a legal implementation for each operation on its physical
+operands. The [A5 survey decisions](auto-layout-implementation-plan.md#which-findings-belong-in-autolayout)
+keep memory space per value, one output per modeled operation, scheduling,
+synchronization and L0 tiling fixed. The solver consumes numerical prices.
+Extraction owns the information needed to compute them.
 
-| Work | Owner in the objective | Example |
-| ---- | ---------------------- | ------- |
-| Core implementation | One selected configuration per operation | Multiply with a particular input and output layout |
-| Private input or output adapter | The configuration that executes it | Repack a mutable read at each use |
-| Shared conversion | One materialization per value and target layout in its reuse scope | Two consumers read one packed copy |
-| Vec-to-Mat transfer | Each handoff | Two consumers still issue two transfers |
-| Fused producer difference | Once on the exclusive handoff, relative to the common producer charge | Write padded NZ directly in the producer |
+### Why start with row expansion?
 
-For a synthetic single-use example, hold pitch and transfer fixed. A flat
-multiply costs 100 cycles, a private repack 60, and a transfer 20. The
-native route costs 180. A direct NZ multiply priced at 130 gives 150 in
-total. If the common 100 is already on the producer, the direct handoff
-owns 30 plus 20. At 170 for the direct multiply, native wins 180 to 190.
-These numbers test accounting. A measured route difference by itself
-cannot establish any of the component latencies.
-
-### Proposed internal interface
-
-Today `src/ir/transforms/auto_layout/extractor.cpp` records one analytical
-core price for the operation, as illustrated by this abbreviated call.
+At `69912240a` the optional backend query already saw each surviving
+configuration. The old `extractor.cpp` recorded one analytical core price
+for the group when collecting operation costs.
 
 ```cpp
 pricing_->RecordCore(op_id, rhs, std::move(slots), configs.front().op_cost_cycles,
-                     validity_lowering_known);
+                     !pending_pipeline_lowering_);
 ```
 
-Replace the shared scalar with a recipe per candidate. Use the existing
-`OperationCostQuery`, `OperationPriceAttempt` and `OperationCostRegistry` in
-`include/pypto/backend/common/operation_cost.h` for optional estimates.
-The following sketch belongs in `operation_prices.h` beside the extractor.
+`operation_prices.cpp` replaces a component by adding
+`estimate.cycles - record.legacy_cycles` to the candidate total. With the old shared
+base, analytical cores of 64 and 48 would give the wrong result when replacing
+the second with 40. Subtracting the first base would give 24. Reversing the
+order would move the error. The replacement now uses each candidate’s own
+analytical core.
+
+In the A5 Qwen `gdn_layer` capture, `chunk_o.op_185` runs FP32
+`tile.row_expand_add` 48 times on a 64×128 matrix. Both alternatives survive.
+Both miss the profile and cost 64 analytical core cycles per invocation.
+The archived selected `TROWEXPANDADD` consumes the compact column.
+
+| Second operand | Logical shape | Physical shape | Additional work |
+| --- | --- | --- | --- |
+| `ColMajorFlat` | 64×1 | 64×1 | None |
+| `RowBcastFlat` | 64×1 | 64×8 | One shareable expansion and 2,048 bytes of Vec storage |
+
+The default remains 64 and 64. For a **synthetic** crossover, give the compact
+and expanded cores 20 and 12 cycles, and the shared expansion 12 cycles.
+For one invocation with common work omitted, one reader picks compact
+(20 vs 24). Two readers pick expanded (40 vs 36, mixed 44). The writer
+must materialize one `tile.row_expand` and reuse its SSA result. Two private
+expansions would cost 48 and reverse the decision.
+
+### Cost ownership and solver contract
+
+| Work | Charge | Guard against double counting |
+| --- | --- | --- |
+| Core | Once per selected implementation and invocation | Replace only its own component. Keep zero-cost views. |
+| Private adapter | On the executing configuration at each use | Preserve local input conversions and the native load output. Remove shared ownership when a repack becomes private. |
+| Shared conversion | Once per value and target layout in a legal reuse scope | Use `EstimateConversionCost` and the existing invocation multiplier. Keep materializability checks and custom override precedence. |
+| Vec→Mat | Each actual transfer | Sharing one packed copy still leaves two transfers for two readers. Keep the lane transfer for split FIFO. |
+| Exclusive register writer | Common producer charge plus the existing relative route contribution | A whole-route contrast cannot supply an instruction latency. Preserve the nonnegative normalization of unsplit alternatives. |
+| Shared register writer | Producer factor carries one same-pitch estimate after conversion pricing | No standalone repack on a direct write. Readers still pay for transport. |
+
+For example, with a common multiply of 100, a private repack of 60 and
+transport of 20, the native route costs 180. A direct multiply of 130
+costs 150 overall. Its handoff owns the difference of 30 and transport of
+20. These are synthetic cycles for an exclusive, equal-frequency use.
+
+Freeze one finite, nonnegative total and its included issue cost per
+configuration. `OperatorConfig::RepeatedCost` remains
+`effective * total + (invocations - effective) * issue`. For total 100,
+issue 4, eight invocations and two effective invocations, expect 224.
+Keep `OperatorCostMultiplier` and `ConversionMultiplier` in `model.cpp`.
+`IndexedProblem`, capacity repair and independent objective recomputation
+must agree without querying the IR or backend during search.
+
+### From an operation to a solver price
+
+Paths below are relative to `src/ir/transforms/auto_layout/`. An analytical
+formula describes an implementation. A backend profile supplies optional
+evidence about a matching instruction or route. Neither changes legality.
+
+1. **Enumerate.** In `extractor.cpp` bind a typed `AnalyticalFormula` to the
+   operation. Keep invariant work shared across its configurations. Each
+   candidate carries its layouts, source requirements and implementation
+   details. `RhsTransposeRoute` distinguishes a physical Vec transpose from
+   a Mat view even when the external layouts agree. For a load,
+   `ResolveLoadAddressing` establishes eligibility and NZ burst counts.
+   A projected source and a transferred partition may differ from the
+   solver's allocation shapes. Keep their descriptors alive through pricing.
+2. **Resolve local changes.** Preserve the private adapter geometry when a
+   backing must retain its layout. Use `ExecutionInputLayout(slot)` for
+   the operand consumed by the instruction and `local_vec_load_layout`
+   for a load's native result. If `FinalizeSplitGathers` replaces a generic
+   gather, replace its formula too. Retaining the old formula overwrote
+   the route price and switched `chunk_o` and `chunk_h` to direct writes
+   during the migration.
+3. **Evaluate.** `FinalizeOperationPrices` in `extractor.cpp` calls
+   `EvaluateAnalyticalPrices` in `operation_prices.cpp`. It computes invariant work once, then
+   evaluates each implementation and adds its private adapters in operand
+   order. This runs with diagnostics disabled. `EstimateVecAdapterCost` prices
+   a validated private adapter at the executing instruction. The solver checks
+   its storage there. Only shared conversions use the free bytes at the
+   producer's copy site. For a 64×256 FP32 private transpose, moving the
+   last use of another tile across the source definition leaves the 512-cycle
+   adapter unchanged if that tile dies before the transpose.
+   Compute the totals before
+   sanitization so the declared-layout fallback retains the pre-filter
+   minimum, with zero when no finite minimum exists. A fallback has no
+   identified native implementation and cannot use a discarded candidate's
+   profile. Rebind shared native producer clones separately.
+4. **Resolve evidence.** With diagnostics enabled, keep each core price
+   attached to its configuration through filtering. A transient
+   `price_recipe_index` identifies a core or handoff record and is cleared
+   before the solver sees the instance. The existing `OperationCostRegistry`
+   handles optional instruction estimates. Exclude workspace operands.
+   Preserve validity, strides, dtype, rounding, saturation and row-loop facts.
+   Shadow mode reports only. Comparable mode requires full peer coverage,
+   component scope, a common nonempty basis, valid cycles and included issue,
+   and no fused peer. Preserve analytical costs for the group on a miss.
+5. **Finalize shared work.** Matched flat transpose prices require both
+   directions. Custom overrides retain precedence on legal conversions.
+   Price a shared register writer only after conversion prices are available.
+   Preserve `OperatorCostMultiplier` and `ConversionMultiplier` in `model.cpp`.
+   The solver, capacity repair and independent objective evaluator use the
+   same totals.
+
+**A5 handoffs.** `PriceVecToMatRoutes` in `vec_to_mat_cost.cpp` needs the
+complete candidate set, including the force and override settings. It orders
+ties and can determine a shared pitch. Keep its owned `VecToMatCost` results
+while the borrowed site and candidate descriptors are live. A private
+repack already included in the route incurs no other adapter charge.
+A repack privatized during mutable cleanup is added once, after the original
+route total. The split direct route retains its separate lane transfer.
+Whole-route ranking and component price replacement keep separate guards.
+
+### Regression checks
+
+| Package | What the tests protect |
+| --- | --- |
+| P1.0 | `--dump-parity` records full-precision costs, assignment, conversion owners, capacity and rejection reasons. Timings are separate. |
+| P1.1 | Unequal bases 64/48 survive permutation and pruning. Replacing 48 by 40 with a private adapter of 7 gives 47. A sanitized 4×8 carrier keeps its four-cycle baseline. |
+| P1.2 | Pointwise, cast, broadcast, reduction and view formulas retain their original arithmetic. Cover zero-cost views, local VBRcB, workspace exclusion, profile misses, incompatible evidence and fused peers. |
+| P1.3 | A split NZ load preserves its included issue cycles. MX RHS alternatives retain distinct scratch bytes and prices. Projected weights and additional stores preserve their source and destination geometry. |
+| P1.4 | Explicit insert, unsplit FIFO, split FIFO and split gather keep transfer multiplicity. Check shared and private repacks, register writes, forced subsets and padding-only overflow. |
+| P1.5 | Check every formula binding and repeat all solver, storage, writeback and generated-code comparisons. |
+
+`tests/ut/cpp/auto_layout_solver_test.cpp` enumerates the crossover and
+compares exact DP, indexed cost and independent recomputation at 2,047 and
+2,048 bytes of conversion headroom. `tests/ut/cpp/auto_layout_pass_test.cpp`
+uses an immutable local FP32 `row_max` column and one or two live adds in
+one scope with equal multiplicities. The test registers synthetic
+`pto.trowexpandadd` component estimates with one basis and sets these fields
+before A5 extraction.
 
 ```cpp
-struct CandidatePrice {
-  double core_cycles;
-  double private_input_cycles;
-  double private_output_cycles;
-  double handoff_cycles;
-  double issue_cycles;  // Already included in the total.
-};
-
-CandidatePrice PriceConfiguration(const LayoutCostModel& model,
-                                  const OperatorConfig& config,
-                                  const PricingRecipe& recipe);
+model.vec_row_expand_issue_cycles = 8;
+model.vec_elements_per_cycle = 128;
+model.use_comparable_operation_costs = true;
 ```
 
-`PricingRecipe` identifies the implementation, operand slots, analytical
-work, and any exclusive producer binding. Keep it attached to the candidate
-through pruning and reordering. Resolve physical operands after mutable
-layout and split FIFO cleanup. Use stable value keys or owned facts for
-deferred pricing. The current `VecToMatSite` borrows references and
-`VecToMatCandidate::stores` borrows a pointer.
+On A5 `EstimateVbrcbCost` returns zero, so expansion costs
+`8 + 64 * 8 / 128 = 12`. Default issue 4 gives a one-reader tie.
+The writer check requires both expanded adds to consume the same SSA value.
+The unequal analytical test separately catches first-candidate substitution.
 
-Resolve comparable alternatives as a group before committing prices.
-Keep source, scope, miss reason, and comparison basis available to the
-probe. Sum the first four fields into `op_cost_cycles` and preserve
-`issue_cycles` for `RepeatedCost`. Continue to price shared conversions
-through `LayoutProblemInstance::EstimateConversionCost`. The solver,
-capacity repair, and objective recomputation must see identical prices.
-Keep detailed diagnostics optional and index recipes in one traversal.
+### Replay and calibration boundary
 
-### Implementation sequence and acceptance criteria
+**P1.0 baseline.** The full-precision replay at `69912240a` plus the probe
+uses 20 saved model and control inputs, five indexer widths (32, 64, 96, 128,
+160), reordered N=128, two authored A2/A3 ND↔DN transposes, an explicit four-reader A5 insert at
+15 iterations, 33 native-producer, synchronization and MX cases, and two
+partial windows. Across 64 inputs the probe reported 2,736 configurations
+per pricing mode. Two runs agreed on all 192 dumps and on available automatic
+writebacks. Summing selections and conversions independently recovered the
+reported objectives for all four solver modes. Each pricing mode had 63
+feasible inputs and one blocked indexer. Comparable pricing changed
+65 candidate totals and left the selected configurations unchanged.
 
-Source paths below are relative to `src/ir/transforms/auto_layout/`.
-Line numbers refer to the working tree based on `c9d5612`.
+The machine-local `build_output/operator-pricing-baseline/p10/` directory holds `inputs.sha256`,
+`record.txt`, full dumps under `replay/`, 78 forced alternatives under
+`forced/` and representative PTO and kernel sources under `codegen/`.
+The checkout used runtime `9302b0346`, PTO-ISA `01439aa71`, PTOAS 0.80
+and PyPTO-Lib `77d40edbc`. These are compiler comparisons. No device timing
+is inferred from modeled cycles.
 
-1. **Record the baseline.** With `tests/benchmarks/auto_layout_solver.cpp`
-   (lines 62 and 476), replay the same pre-pass inputs in default,
-   diagnostic, and comparable-price modes. Save the working diff, including
-   new sources, and the toolchain revision. Capture legal candidates, order,
-   costs, assignments, peak UB, and emitted code. Include A2/A3 authored
-   layouts, A5 `wy_fast`, `chunk_o`, MTP, and a multi-consumer explicit insert.
-   Diagnostic mode must leave the default assignment unchanged.
-2. **Migrate one operator family.** In `extractor.cpp` (3998, 4359, 4408,
-   5407, 5528) and `operation_prices.h/.cpp` (RecordCore, FreezeOperator,
-   Freeze), separate mandatory analytical pricing from optional profile
-   collection. Start with `tile.row_expand_add`. Keep the current equal
-   base estimates for compact and expanded inputs. A synthetic provider
-   must be able to change either price independently. Give the fallback
-   configuration created by `SanitizeInstanceInvariants` (5104) an explicit
-   baseline recipe before removing early estimates. Compare against step 1.
-3. **Move the remaining estimates.** Migrate pointwise, cast, reduction,
-   transpose, load, move, store, and matmul by family, retaining existing
-   formulas. Record private adapters during cleanup (2664–2681) and charge
-   them once at finalization. In `model.cpp` (282, 832) preserve issue and
-   invocation scaling, legal conversion overrides and reuse. A profile miss
-   keeps the analytical estimate. Preserve legitimate zero-cost views.
-   Remove superseded inline calculations after parity for each family.
-4. **Integrate A5 producers.** In `extractor.cpp` (3592–3635) and
-   `vec_to_mat_cost.h/.cpp` (ApplyProducerContrast, PriceVecToMatRoutes),
-   preserve existing, repack, and register recipes with their pitch and
-   protocol. Keep the existing direct-write eligibility, source constraints,
-   tie order, and padded allocation lifetime. Preserve the calibrated
-   comparison as a group. Never add a second repack or price only the native
-   core of a fused comparison. Check `writer.cpp` (483, 1831) against the
-   selected recipe. A general NZ result available to arbitrary consumers
-   would require separate proof of alias, lifetime, and sharing semantics.
-5. **Evaluate calibration separately.** Require parity in each baseline
-   mode before changing prices. For new profiles, compare emitted operands,
-   dtype, saturation, and row loop. Keep unmatched MTP and `wy_fast` cases
-   on their fallback. Freeze predictions for changed assignments and inspect
-   forced alternatives. Use TaskQueue for all device work. On fresh inputs
-   validate outputs and guards, then report selected time divided by fastest
-   legal time, paired uncertainty, and peak UB. Report unchanged assignments
-   separately from measured improvements.
+**Phase 1 acceptance.** On the same 64 inputs the final compiler matched the
+P1.0 baseline in all 192 runs. The comparison includes full-precision
+candidate prices, included issue, configuration order, assignments, conversion
+ownership, objective components, modeled peaks, capacity outcomes, diagnostics
+and available automatic writebacks. The oversized indexer stayed blocked.
+The 78 forced route outputs also matched. Generated code comparisons covered
+the ordinary explicit insert, `wy_fast` and `chunk_o`, ten forced variants,
+both authored A2/A3 transpose directions and 15 weight projection and loop
+cases. The forced variants confirmed that the explicit insert shares one
+repack across four writes. The direct register writers remove two repacks in
+`wy_fast` and one in `chunk_o`.
 
-Extend `tests/ut/cpp/auto_layout_pass_test.cpp` (309, 2522) to check
-incomplete profile groups, reordered candidates, private adapters, and the
-synthetic crossover. In `tests/ut/cpp/auto_layout_solver_test.cpp` (534,
-1127, 1193, 1536) check one shared copy, repeated transfers, invocation
-counts, and a UB limit that excludes only padding. Recompute tiny objectives
-by enumeration. Run the pass, solver and backend extension CTests and
-`tests/ut/ir/transforms/{test_auto_layout_vector,test_expand_mixed_kernel_a5}.py`.
-Check for one repack on the native path and none on the direct path at
-the chosen site. Track compile time and candidate counts across the replay.
+The final run passed all 10 CTests and 287 Python tests across AutoLayout
+and A5 mixed-kernel expansion. The comparisons matched 38 PTO files and
+23 generated kernel C++ files byte for byte.
+
+For the local `-O0` build, two default-mode sweeps summed to 336–341 ms of
+extraction before and 341–342 ms after. Automatic solve time summed to
+46.0–46.3 ms before and 46.6–47.1 ms after. These separate runs on a
+shared host are a check for large regressions. Small differences remain
+unresolved. The local `p15/` archive holds the final dumps and generated
+sources. The replay driver and comparison scripts are under the archive's
+`tests/benchmarks/` directory.
+
+**Phase 2** added a [measured FIFO preference](a5-vec-to-mat-calibration.md#fp16-fifo-calibration)
+for specific 64×144 FP16 writers. All four route prices and the shared
+conversion charge remain available. The probe reports `padded-register`
+separately from the analytical price. The unmatched MTP saturation-off
+cast and multirow FP16 operation profiles still use their fallbacks.

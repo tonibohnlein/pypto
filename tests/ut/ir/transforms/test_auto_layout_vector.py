@@ -12,6 +12,7 @@
 import csv
 import subprocess
 from pathlib import Path
+from textwrap import indent
 
 import pypto.language as pl
 import pytest
@@ -25,33 +26,39 @@ _TILE_RESHAPE = ir.get_op("tile.reshape").name
 _TILE_SELS = ir.get_op("tile.sels").name
 
 
-@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
-def test_explain_vec_to_mat_probe(tmp_path, ascend_backend):
+def _fifo_program(cols=64, op="mul", readers=1, bound="trips", nested=False):
+    body = f"""
+@pl.program
+class Producer:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[128, {cols}], pl.FP16], scale: pl.Tensor[[1, {cols}], pl.FP16],
+             b: pl.Tensor[[{cols}, 16], pl.FP16], y: pl.InOut[pl.Tensor[[{4160 * readers}, 16], pl.FP32]],
+             trips: pl.Scalar[pl.INDEX]):
+        with pl.spmd(1, name_hint="producer_fifo"):
+            block = pl.tile.get_block_idx()
+            rhs = pl.load(b, [0, block * 16], [{cols}, 16], target_memory=pl.Mem.Mat)
+"""
+    loop = f"""            for e in pl.range({bound}):
+                a = pl.load(x, [(e % 2) * 64, 0], [64, {cols}], target_memory=pl.Mem.Vec)
+                s = pl.load(scale, [0, 0], [1, {cols}], target_memory=pl.Mem.Vec)
+                v = pl.col_expand_{op}(a, s)
+                m = pl.move(v, pl.Mem.Mat)
+                pl.store(pl.matmul(m, rhs), [e * 64, 0], y)
+"""
+    if readers == 2:
+        loop += """
+                m2 = pl.move(v, pl.Mem.Mat)
+                pl.store(pl.matmul(m2, rhs), [(65 + e) * 64, 0], y)
+"""
+    if nested:
+        loop = "            for outer in pl.range(2):\n" + indent(loop, "    ")
+    return pl.parse_program(body + loop + "        return y\n")
+
+
+def _capture_before_auto_layout(tmp_path, program):
     probe = Path(__file__).resolve().parents[4] / "build/tests/ut/cpp/auto_layout_solver"
     if not probe.is_file():
         pytest.skip("Build the standalone auto_layout_solver target for the probe test")
-
-    @pl.program
-    class Producer:
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(
-            self,
-            x: pl.Tensor[[128, 64], pl.FP16],
-            scale: pl.Tensor[[1, 64], pl.FP16],
-            b: pl.Tensor[[64, 16], pl.FP16],
-            y: pl.InOut[pl.Tensor[[4160, 16], pl.FP32]],
-            trips: pl.Scalar[pl.INDEX],
-        ):
-            with pl.spmd(1, name_hint="producer_fifo"):
-                block = pl.tile.get_block_idx()
-                rhs = pl.load(b, [0, block * 16], [64, 16], target_memory=pl.Mem.Mat)
-                for e in pl.range(trips):
-                    a = pl.load(x, [(e % 2) * 64, 0], [64, 64], target_memory=pl.Mem.Vec)
-                    s = pl.load(scale, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
-                    v = pl.col_expand_mul(a, s)
-                    m = pl.move(v, pl.Mem.Mat)
-                    pl.store(pl.matmul(m, rhs), [e * 64, 0], y)
-            return y
 
     prefix = passes.PassPipeline()
     for step in ir.PassManager.get_strategy(ir.OptimizationStrategy.AutoLayout).passes:
@@ -61,7 +68,133 @@ def test_explain_vec_to_mat_probe(tmp_path, ascend_backend):
     else:
         pytest.fail("AutoLayout is missing from the pipeline")
     capture = tmp_path / "before.msgpack"
-    capture.write_bytes(core_ir.serialize(prefix.run(Producer)))
+    capture.write_bytes(core_ir.serialize(prefix.run(program)))
+    return probe, capture
+
+
+def _parity_records(output, kind):
+    lines = output.splitlines()
+    columns = next(line.split("\t")[1:] for line in lines if line.startswith(f"#{kind}\t"))
+    rows = (line.split("\t")[1:] for line in lines if line.startswith(f"{kind}\t"))
+    return [dict(zip(columns, row, strict=True)) for row in rows]
+
+
+@pytest.fixture
+def vec_to_mat_probe_capture(tmp_path, ascend_backend, request):
+    """Export the dynamic FIFO fixture before layout selection."""
+    return _capture_before_auto_layout(tmp_path, _fifo_program(**getattr(request, "param", {})))
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_private_transpose_price_uses_consumer_lifetime(tmp_path, ascend_backend):
+    # The other 64 KiB load dies before the DN store in both orders. Its
+    # lifetime affects the space at the write, where a shared copy would go.
+    def price(release_first):
+        write = "changed = pl.tile.write(b, [0, 0], pl.const(1.0, pl.FP32))"
+        release = "z = pl.store(a, [0, 0], z)"
+        first, second = (release, write) if release_first else (write, release)
+        program = pl.parse_program(f"""
+@pl.program
+class PrivateTranspose:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64, 256], pl.FP32], y: pl.Tensor[[64, 256], pl.FP32],
+               z: pl.Out[pl.Tensor[[64, 256], pl.FP32]],
+               out: pl.Out[pl.Tensor[[64, 256], pl.FP32,
+                                     pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)]]):
+        a = pl.load(x, [0, 0], [64, 256], target_memory=pl.Mem.Vec)
+        b = pl.load(y, [0, 0], [64, 256], target_memory=pl.Mem.Vec)
+        {first}
+        {second}
+        out = pl.store(changed, [0, 0], out)
+""")
+        probe, capture = _capture_before_auto_layout(tmp_path, program)
+        cmd = [str(probe), str(capture), "--backend", "a5"]
+        output = subprocess.check_output([*cmd, "--dump-parity", "--solver-mode", "auto"], text=True)
+        (adapter,) = _parity_records(output, "private_conversion")
+        (store,) = [
+            row
+            for row in _parity_records(output, "candidate")
+            if row["op_id"] == adapter["op_id"] and row["config"] == adapter["config"]
+        ]
+        assert store["op_name"] == "tile.store"
+        assert _parity_records(output, "result")[0]["status"] == "feasible"
+        diagnostics = subprocess.check_output([*cmd, "--dump-operation-costs"], text=True)
+        rows = csv.DictReader(diagnostics.splitlines(), delimiter="\t")
+        (private,) = [row for row in rows if row["owner"] == "private-input"]
+        assert float(private["legacy_cycles"]) == 512
+        return float(store["cycles_per_invocation"])
+
+    assert price(False) == price(True) == pytest.approx(512 + 65536 / 192)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("vec_to_mat_probe_capture", [{"cols": 144, "nested": True}], indirect=True)
+def test_nested_fifo_keeps_unranked_estimate(vec_to_mat_probe_capture):
+    probe, capture = vec_to_mat_probe_capture
+    output = subprocess.check_output([str(probe), "explain-vec-to-mat", str(capture)], text=True)
+    rows = list(csv.DictReader(output.splitlines(), delimiter="\t"))
+    assert all(not row["objective_tiebreak"] for row in rows)
+    (selected,) = [row for row in rows if row["selection"] == "selected"]
+    assert (selected["route"], selected["writeback"]) == ("row-plus-one", "verified-ir")
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("vec_to_mat_probe_capture", [{"cols": 144, "readers": 2}], indirect=True)
+def test_shared_fifo_writer_capacity(vec_to_mat_probe_capture):
+    probe, capture = vec_to_mat_probe_capture
+    # Nine 32-byte panel rows must fit throughout the shared writer's lifetime.
+    for limit, expected in [(37440, "register-row-plus-one"), (37152, "plain")]:
+        output = subprocess.check_output(
+            [str(probe), "explain-vec-to-mat", str(capture), "--vec-capacity-bytes", str(limit)],
+            text=True,
+        )
+        rows = list(csv.DictReader(output.splitlines(), delimiter="\t"))
+        selected = [r for r in rows if r["selection"] == "selected"]
+        assert [(r["route"], r["writeback"]) for r in selected] == [(expected, "verified-ir")] * 2
+        if limit == 37440:
+            assert all(r["objective_tiebreak"] == "padded-register" for r in selected)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("cols", "op", "readers", "bound", "direct"),
+    [
+        (144, "mul", 1, "trips", True),
+        (144, "add", 1, "trips", True),
+        (144, "mul", 2, "trips", True),
+        (144, "add", 1, "64", True),
+        (144, "mul", 2, "64", True),
+        (144, "add", 1, "1", False),
+        (144, "add", 2, "trips", False),
+        (128, "add", 1, "trips", False),
+    ],
+)
+def test_fp16_fifo_writer(tmp_path, ascend_backend, cols, op, readers, bound, direct):
+    ir.compile(
+        _fifo_program(cols, op, readers, bound),
+        backend_type=ascend_backend,
+        strategy=ir.OptimizationStrategy.AutoLayout,
+        output_dir=str(tmp_path),
+        skip_ptoas=True,
+    )
+    lines = (tmp_path / "kernels" / "producer_fifo.pto").read_text().splitlines()
+    pushes = [line for line in lines if "pto.tpush_to_aic(" in line]
+    assert len(pushes) == readers
+    # A shared writer produces one value and still performs both pushes.
+    (value,) = {line.split("pto.tpush_to_aic(")[1].split(" :")[0] for line in pushes}
+    copies = [line for line in lines if "pto.tmov ins(" in line and f"outs({value} :" in line]
+    assert len(copies) == int(not direct)
+    if direct:
+        assert all("compact=2" in line for line in pushes)
+        (pointer,) = [line.split()[0] for line in lines if f"pto.tile_buf_addr {value} :" in line]
+        # The 128-column main store and 16-column tail write the pushed tile.
+        stores = [line for line in lines if "pto.vmi.vstore " in line and f", {pointer}[" in line]
+        assert len(stores) == 2
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_explain_vec_to_mat_probe(vec_to_mat_probe_capture):
+    probe, capture = vec_to_mat_probe_capture
 
     def explain(*args):
         return subprocess.check_output([str(probe), "explain-vec-to-mat", str(capture), *args], text=True)
@@ -83,6 +216,91 @@ def test_explain_vec_to_mat_probe(tmp_path, ascend_backend):
     limited = routes(explain("--vec-capacity-bytes", "16500"))
     assert limited["row-plus-one"] == ("legal-priced", "alternative", "capacity-with-current-peers", "")
     assert limited["plain"] == ("legal-priced", "selected", "", "verified-ir")
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_auto_layout_parity_probe(vec_to_mat_probe_capture, tmp_path):
+    probe, capture = vec_to_mat_probe_capture
+
+    def run(*args, input_path=capture):
+        return subprocess.run(
+            [str(probe), str(input_path), "--backend", "a5", "--dump-parity", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    ordinary = run()
+    timed = run("--time-parity")
+    assert ordinary.stdout == run().stdout == timed.stdout
+    assert ordinary.stderr == ""
+    assert [line.split("\t")[:2] for line in timed.stderr.splitlines()] == [
+        ["phase", "mode"],
+        ["extract", ""],
+        ["solve", "dp"],
+        ["solve", "greedy"],
+        ["solve", "greedy_fm"],
+        ["solve", "auto"],
+    ]
+    candidates = {(row["op_id"], row["config"]): row for row in _parity_records(ordinary.stdout, "candidate")}
+    for row in _parity_records(ordinary.stdout, "selection"):
+        candidate = candidates[row["op_id"], row["config"]]
+        assert row["effective_cycles"] == candidate["effective_cycles"]
+        assert 0 <= float(candidate["included_issue_cycles"]) <= float(candidate["cycles_per_invocation"])
+
+    results = _parity_records(ordinary.stdout, "result")
+    assert [row["mode"] for row in results] == ["dp", "greedy", "greedy_fm", "auto"]
+    for row in results:
+        assert row["status"] == "feasible"
+        assert float(row["total_cycles"]) == float(row["operator_cycles"]) + float(row["conversion_cycles"])
+    # This single-reader repack is private. Its cost is already in the owning
+    # candidate and should not appear as a shared conversion in the objective.
+    candidates_with_private_copies = {
+        (row["op_id"], row["config"]) for row in _parity_records(ordinary.stdout, "private_conversion")
+    }
+    assert any(
+        (row["op_id"], row["config"]) in candidates_with_private_copies
+        for row in _parity_records(ordinary.stdout, "selection")
+    )
+    assert _parity_records(ordinary.stdout, "conversion") == []
+
+    rewritten = tmp_path / "selected.msgpack"
+    selected = run("--solver-mode", "auto", "--write-priced-ir", str(rewritten)).stdout
+    assert _parity_records(selected, "result") == [results[-1]]
+    assert rewritten.is_file()
+
+    @pl.program
+    class ReservedPipe:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+            storage = pl.reserve_buffer(name="pipe", size=2048)
+            pl.aiv_initialize_pipe(storage, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
+            tile = pl.tile.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            return pl.tile.store(tile, [0, 0], out)
+
+    # This authored reservation exceeds a single byte for every assignment.
+    blocked_capture = tmp_path / "reserved_pipe.msgpack"
+    blocked_capture.write_bytes(core_ir.serialize(ReservedPipe))
+    blocked_output = tmp_path / "blocked.msgpack"
+    blocked = run(
+        "--solver-mode",
+        "auto",
+        "--vec-capacity-bytes",
+        "1",
+        "--write-priced-ir",
+        str(blocked_output),
+        input_path=blocked_capture,
+    )
+    (result,) = _parity_records(blocked.stdout, "result")
+    assert result["status"] == "blocked"
+    assert result["termination"] == "vec_pipe_capacity"
+    assert _parity_records(blocked.stdout, "selection")
+    assert _parity_records(blocked.stdout, "issue")
+    assert any(
+        int(row["mandatory_bytes"]) > int(row["capacity_bytes"])
+        for row in _parity_records(blocked.stdout, "vec")
+    )
+    assert not blocked_output.exists()
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)

@@ -418,7 +418,8 @@ rows, 16–144 columns and a statically known 16–64 epochs. It only orders an
 equal-priced native and direct pair at the same pitch. The existing costs,
 flat-route preference, and memory requirements still determine feasibility
 and global selection. First use, symbolic trip counts, out-of-range geometry,
-FP16 casts, explicit inserts and split FIFOs use the ordinary estimates.
+FP16 casts, explicit inserts and split FIFOs fall outside this fit.
+The separate [64×144 FIFO comparison](#fp16-fifo-calibration) covers a subset of runtime bounds.
 At intermediate multiply widths the probe labels the tie-breaker
 `same-pitch-native-interpolated-width`. The 48×80 and 48×96 BF16 cases have
 retrospective device comparisons. Width 112 and intermediate-width FP16
@@ -505,7 +506,7 @@ repack took 103.694 µs and the padded direct route took 84.558 µs. The
 ratio was 1.226, and the paired gap was 19.136 [18.607, 19.666] µs with a
 0.760 µs identical-binary band. The direct route was faster at either
 pitch in this fixture. See `build_output/accept-layout/p21s/add.txt`.
-The ordering remains an open calibration case because the pass can prove
+At that point the ordering was open because the pass can prove
 the geometry and epoch count but cannot prove the same scheduling or
 buffer reuse across callers.
 
@@ -539,8 +540,99 @@ selected/fastest ratio was 1.268. The paired gap was 25.969 [25.669, 26.268]
 cycles for each push and 216 estimated cycles for either direct producer
 alternative. Each repack route paid 72 estimated native cycles and
 144 estimated cycles for one shared conversion. The device
-contrast covers one geometry and execution schedule. A shared producer
-ranking remains an open calibration question.
+contrast covers one geometry and execution schedule. The next study tests a shared preference independently.
+
+### FP16 FIFO calibration
+
+**Decision, 2026-12-15.** For an unsplit A5 FIFO, break ties in favor of a direct
+RowPlusOne writer for a 64×144 FP16 column multiply with one or two readers,
+or column add with one reader. Require the full tile, all four alternatives
+and one top-level sequential loop with a runtime bound or exactly 64 trips.
+`PreferPaddedRegister` supplies the order. `OrderFifoProducer` marks it as
+`padded-register` in the probe. Shared writers require agreement across
+readers. The native instruction, conversion and per-reader transfer prices
+stay unchanged. A dynamic bound carries no assumed distribution of trips.
+A nested loop, branch, static one-trip loop, shared add or other width gets
+no new preference. Existing fits still apply where supported.
+
+**Fit.** Alternate two input tiles, load one scale row, compute the broadcast,
+push the same representation to each reader and store each matmul result at
+a distinct epoch offset. Time the entire mixed dispatch on 950PR. Compare
+plain and padded repacks with plain and padded direct writes. In multiply,
+add and two-reader multiply order, direct padded saved 4.25, 5.25 and 6.52 µs
+over the original choices at 16 trips and 18.65, 18.86 and 25.58 µs at 64.
+All six differences cleared the noise band. All three one-trip comparisons
+were unresolved. At 16 trips the two shared direct pitches were unresolved
+against each other (0.370 µs lower bound, 0.375 µs band). At 64 trips
+padding saved 2.38 [1.93, 2.83] µs on that writer.
+
+**Held-out comparison.** Freeze the order before measuring new seeds at 1,
+32 and 65 runtime trips and a separate static 64-trip compilation. Old is
+the forced route with identical AIC/AIV hashes to the Phase 1 selection.
+It used padded repack for single readers, plain repack for two readers and
+padded direct for static multiply. New is a separately compiled and timed
+unforced dispatch. Fastest is the lowest mean of the four forced arms.
+Padded direct had the lowest forced mean in every cell and matched both
+child hashes of the new compiler. Sampling noise can give ratios below 1.
+
+| Trips | Producer | Old µs | New µs | Old − new µs [95% CI] | Band ±µs | New / fastest | New − fastest µs [95% CI] |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| runtime 1 | mul | 57.33 | 57.18 | 0.15 [-0.24, 0.54] | 0.50 | 1.0010 | 0.06 [-0.29, 0.41] |
+| runtime 1 | add | 58.75 | 58.54 | 0.21 [-0.07, 0.48] | 0.57 | 1.0021 | 0.12 [-0.29, 0.54] |
+| runtime 1 | two-reader mul | 58.65 | 57.97 | 0.68 [0.20, 1.16] | 0.62 | 0.9999 | -0.01 [-0.48, 0.47] |
+| runtime 32 | mul | 81.12 | 71.61 | 9.51 [9.02, 10.00] | 0.89 | 0.9981 | -0.13 [-0.66, 0.39] |
+| runtime 32 | add | 81.13 | 71.49 | 9.64 [9.40, 9.87] | 0.48 | 0.9984 | -0.12 [-0.36, 0.13] |
+| runtime 32 | two-reader mul | 90.77 | 78.31 | 12.46 [11.91, 13.02] | 0.37 | 0.9978 | -0.17 [-0.52, 0.18] |
+| runtime 65 | mul | 106.12 | 86.76 | 19.36 [18.93, 19.79] | 0.49 | 1.0000 | 0.00 [-0.35, 0.35] |
+| runtime 65 | add | 105.38 | 86.50 | 18.87 [18.46, 19.28] | 0.49 | 1.0018 | 0.16 [-0.16, 0.48] |
+| runtime 65 | two-reader mul | 126.46 | 100.03 | 26.43 [25.97, 26.88] | 0.63 | 0.9982 | -0.18 [-0.64, 0.29] |
+| static 64 | mul | 86.20 | 85.95 | 0.25 [-0.11, 0.61] | 0.48 | 0.9971 | -0.25 [-0.61, 0.11] |
+| static 64 | add | 105.24 | 86.55 | 18.69 [18.17, 19.21] | 0.46 | 0.9995 | -0.04 [-0.52, 0.44] |
+| static 64 | two-reader mul | 125.13 | 99.70 | 25.43 [24.83, 26.03] | 0.40 | 0.9990 | -0.10 [-0.58, 0.38] |
+
+Each seed contributes three randomized arm orders and their reversals.
+Use 10 warmups and 25 timed dispatches per arm, then take the mean of 12
+block medians. Intervals use paired Student t differences with 11 degrees of
+freedom. Resolve only when the interval clears the symmetric band set by
+the largest absolute endpoint of the repeated padded-repack interval.
+The plan initially named plain as the control. The harness repeated
+`ROUTES[0]`, padded repack. All bands above use the actual identical pair.
+One trip and unchanged static multiply remain unresolved. All other old
+choices were slower. The results cover this fixture and schedule only.
+No full-model, simulator or individual instruction timing was collected.
+
+**Storage and replay.** All four alternatives remained feasible at 245,760
+bytes. The direct padded writer adds nine 32-byte panel rows. The modeled
+peak rose from 37,152 to 37,440 bytes on changed sites. At a synthetic
+37,152-byte limit the probe fell back to padded repack for single readers
+and plain repack for two. The emitted Vec address high-water marks at
+normal capacity were 36,864 / 37,440 bytes for plain / padded repacks
+and 37,152 / 37,440 for direct writes. Live bytes and allocated address
+span can differ. The tight limit is a solver check only. For two readers
+the default and DP solvers chose the direct writer. Greedy and greedy FM
+retained the equal-cost plain repack. Both pushes remain in the emitted
+code. The direct helper stores 128 columns and the final 16 into one tile.
+
+The 64-input Phase 1 replay covered three pricing modes and four solvers.
+Only dynamic 64×144 multiply changed written IR. Static 64×144 multiply
+changed candidate order and diagnostics only. Seven PTO files and five
+kernel C++ files matched on the independent controls, including two direct
+padded writes in `wy_fast` and a padded split-gather repack in `chunk_o`.
+
+**Reproduction.** PyPTO `69912240a` plus the archived Phase 1 and Phase 2
+patches, runtime `9302b0346`, PTO-ISA `01439aa71`, PyPTO-Lib `77d40edbc`,
+PTOAS 0.80, CANN 9.3.0-beta.1, Ascend950 ONBOARD, PYPTO planner. TaskQueue
+assigned physical 950PR card 1, logical 0, software 25.9.0, firmware
+9.2.0.103.201, compatibility `NOK`. Fit job `task_20261215_182928_4049856319`
+saved all nine cells before the wrapper misread the appended device flag
+as another trip count and exited 1. The corrected validation jobs
+`task_20261215_183708_41992830681` and `task_20261215_183910_4296676140`
+exited 0. All arms passed exact FP32 projection, unused-output sentinel
+and wrong-count checks. The local `build_output/phase2-producer/` archive
+contains `reproduce.txt`, patches, extension and child hashes, code,
+board reports and timings. Run `tests/benchmarks/summary.py` there with
+`work` set to the archive. Fit seeds were 17341 and 37663. Validation
+seeds were 95071 and 108631. Use TaskQueue for every hardware replay.
 
 ### Direct NZ writes in production stages on 950PR
 
