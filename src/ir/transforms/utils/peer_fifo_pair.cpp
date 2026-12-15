@@ -636,12 +636,22 @@ std::vector<PeerDispatch> CollectPeerDispatches(const ProgramPtr& program) {
       return AsVarLike(value) || As<ConstInt>(value) || As<ConstFloat>(value) || As<ConstBool>(value);
     };
     std::set<std::string> straight;
+    std::set<const Expr*> endpoint_results;
     bool regular = calls.size() == 2;
     for (const auto& stmt : direct) {
       ExprPtr value;
       if (auto assign = As<AssignStmt>(stmt)) {
         value = assign->value_;
         if (plain(value)) continue;
+        // InjectGMPipeBuffer can append a writable workspace to an endpoint's
+        // results. Only project a tensor from an already dispatched tuple.
+        if (auto item = As<TupleGetItemExpr>(value); item && endpoint_results.count(item->tuple_.get())) {
+          const auto tuple = As<TupleType>(item->tuple_->GetType());
+          if (tuple && item->index_ >= 0 && static_cast<size_t>(item->index_) < tuple->types_.size() &&
+              As<TensorType>(tuple->types_[item->index_])) {
+            continue;
+          }
+        }
       } else if (auto eval = As<EvalStmt>(stmt)) {
         value = eval->expr_;
       } else if (auto ret = As<ReturnStmt>(stmt); ret && stmt == direct.back()) {
@@ -657,6 +667,8 @@ std::vector<PeerDispatch> CollectPeerDispatches(const ProgramPtr& program) {
           !std::all_of(call->args_.begin(), call->args_.end(), plain) ||
           !straight.insert(call->op_->name_).second) {
         regular = false;
+      } else if (auto assign = As<AssignStmt>(stmt)) {
+        endpoint_results.insert(assign->var_.get());
       }
     }
     regular &= straight.size() == 2;

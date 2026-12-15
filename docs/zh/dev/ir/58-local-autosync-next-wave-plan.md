@@ -104,7 +104,7 @@ Swizzled-tail GEMM 复用四个 Mat 槽。两对槽分别在 K 的第 0、1 次�
 
 ### 第五阶段：本地 FIXPIPE 操作
 
-A2/A3 AIC 现可将不带缩放的 `tile.assemble(..., pre_relu=True)` 从 FP32 Acc 写入 BF16 Mat。FIX 流水线读取 Acc 窗口，执行 ReLU 并转换为 BF16，然后写入对应的 Mat 分形块。在固定版本的实现中，这是一条使用默认累加器存储阶段的传输，无需缩放操作数、临时缓冲区或编号事件。紧凑精确分析与保守前缀分析复用矩阵插入的访存效果及同一套放置校验。[PTO-ISA 实现](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/npu/a2a3/TInsert.hpp) · [Buffer 降级契约](../passes/58-lower_tile_to_buffer.md)
+A2/A3 AIC 现可将不带缩放的 `tile.assemble(..., pre_relu=True)` 从 FP32 Acc 写入 BF16 Mat。FIX 流水线读取 Acc 窗口，执行 ReLU 并转换为 BF16，然后写入对应的 Mat 分形块。在固定版本的实现中，这是一条使用默认累加器存储阶段的传输，无需缩放操作数、临时缓冲区或编号事件。紧凑精确分析与保守前缀分析复用矩阵插入的访存效果及同一套放置校验。[PTO-ISA 实现](https://github.com/hw-native-sys/pto-isa/blob/01439aa71c1affc1751d60efa55324978bcfc533/include/pto/npu/a2a3/TInsert.hpp) · [Buffer 降级契约](../passes/59-lower_tile_to_buffer.md)
 
 主机回放覆盖了 MTE1 先读取目标块、FIX 再写入重叠或不相交的块、最后重新加载完整缓冲区的情形。两条路径都保留了所需的完成到发射顺序，并且事件收发平衡。在同一份已放置的前端程序上，纯精确路径与保守前缀路径经 PTOAS 关闭自动同步后，均生成了 `ReluPreMode::NormalRelu`。CPU 参考结果验证了负值、BF16 中点向偶数舍入的两种方向，以及相邻 16 列保持原值。完全覆盖允许写入不同的结果分配；部分写入要求复用原目标。有效源为空或显式基址未对齐时无法通过校验。本次验证在主机上完成。[前端与原生代码生成测试](../../../../tests/ut/ir/transforms/test_lower_buffer_matrix.py) · [字节与事件回放](../../../../tests/ut/ir/transforms/test_conservative_sync_storage.py)
 

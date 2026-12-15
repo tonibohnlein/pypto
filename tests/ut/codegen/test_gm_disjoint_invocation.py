@@ -65,8 +65,8 @@ class _DynamicSelectiveCopy:
     def copy(
         self,
         x: pl.Tensor[[_COPY_ROWS, 32], pl.FP32],
-        out: pl.Out[pl.Tensor[[_COPY_ROWS, 32], pl.FP32]],
         peer: pl.Tensor[[_COPY_ROWS, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[_COPY_ROWS, 32], pl.FP32]],
     ):
         value = pl.add(pl.load(peer, [0, 0], [1, 32]), pl.load(x, [0, 0], [1, 32]))
         pl.store(value, [0, 0], out)
@@ -76,11 +76,11 @@ class _DynamicSelectiveCopy:
         self,
         x: pl.Tensor[[_COPY_ROWS, 32], pl.FP32],
         offset: pl.Scalar[pl.INDEX],
-        out: pl.Out[pl.Tensor[[_COPY_ROWS, 32], pl.FP32]],
         peer: pl.Tensor[[_COPY_ROWS, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[_COPY_ROWS, 32], pl.FP32]],
     ) -> pl.Tensor[[_COPY_ROWS, 32], pl.FP32]:
-        pl.func_attr({"gm_disjoint_pairs": [0, 2]})
-        self.copy(x, out, peer)
+        pl.func_attr({"gm_disjoint_pairs": [0, 3]})
+        self.copy(x, peer, out)
         return out
 
 
@@ -266,9 +266,10 @@ int main() {
         const int before = submitted;
         error = 0;
         ChipTaskArgs args;
-        args.add_input(left, right);
 #if PYPTO_TEST_DYNAMIC_GM_ABI
-        args.add_input(peer == nullptr ? left : *peer);
+        args.add_input(left, peer == nullptr ? left : *peer, right);
+#else
+        args.add_input(left, right);
 #endif
         args.add_scalar(uint64_t{0});
         aicpu_orchestration_entry(args);

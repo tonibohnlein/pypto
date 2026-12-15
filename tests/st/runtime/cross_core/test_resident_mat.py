@@ -20,7 +20,6 @@ from harness import st
 from pypto import passes
 from pypto.backend import BackendType
 from pypto.runtime import ExecutionMode
-from pypto.runtime.tensor_spec import ScalarSpec
 
 
 @pl.jit

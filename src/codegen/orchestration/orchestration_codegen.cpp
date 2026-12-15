@@ -845,7 +845,6 @@ static std::vector<uint64_t> pypto_graph_boundary_layout(const GraphTaskArgs& ar
 OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const ir::FunctionPtr& func,
                                           std::optional<ir::RuntimeKind> runtime,
                                           std::shared_ptr<gm_pipe::LayoutEvidence> layout) {
-
   const auto* ctx = ir::PassContext::Current();
   const ir::RuntimeKind effective_runtime =
       runtime.value_or(ctx != nullptr ? ctx->GetRuntime() : ir::kDefaultRuntimeKind);
@@ -932,6 +931,8 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   OrchestrationStmtCodegen stmt_codegen(program, &registrations, func->params_, std::move(emit_name_map),
                                         std::move(param_name_set), std::move(param_name_to_orch_index),
                                         std::move(dist_param_to_ctx_param), effective_runtime);
+  const std::string gm_disjoint_checks =
+      GenerateGmDisjointChecks(func, tensor_slots, tensor_param_count, scalar_params.size(), stmt_codegen);
   // Reserve every external reference before allocating NZ temporaries, even
   // those for parameters later in the signature. Reserve the temporaries before
   // visiting the body too, so body variables share the same naming discipline.

@@ -580,7 +580,7 @@ There is no detached child analysis or automatic backend search. Each handle own
 the immutable mathematics after the call returns. The exporter still rejects
 external child effects, unsupplied caller/launch premises and event resources;
 its conservative parent does not inherit the root's disjoint-GM premise. See the
-[public API contract](../passes/60-logical_sync_pipeline.md#closed-current-prefix-transactions).
+[public API contract](../passes/61-logical_sync_pipeline.md#closed-current-prefix-transactions).
 
 M5 proves original machine-width operands and intermediates before simplifying
 correlations. Bindings are valid at their definition cut; branch facts and local

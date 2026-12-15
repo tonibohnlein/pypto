@@ -617,7 +617,7 @@ print(p.get_produced_properties())   # {SSAForm}
 
 ## 实验性混合同步（Hybrid Synchronization）
 
-[RealizeSync](59-realize_sync.md)可选地位于存储降低之后。
+[RealizeSync](60-realize_sync.md)可选地位于存储降低之后。
 `PassContext(enable_pypto_autosync=True, autosync_disjoint_gm=True)` 按完整内核
 尝试限定原型。不支持的内核保留原始主体交给 PTOAS。
 默认值为 `enable_pypto_autosync=False`；两种模式都启用 PTOAS，

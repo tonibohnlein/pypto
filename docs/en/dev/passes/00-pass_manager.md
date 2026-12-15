@@ -631,7 +631,7 @@ legalization; see [whole-kernel selection](59-lower_tile_to_buffer.md#default-wh
 
 ## Experimental hybrid synchronization
 
-[RealizeSync](59-realize_sync.md) optionally follows storage lowering.
+[RealizeSync](60-realize_sync.md) optionally follows storage lowering.
 `PassContext(enable_pypto_autosync=True, autosync_disjoint_gm=True)` tries the
 qualified prototype per complete kernel. Unsupported kernels keep their bodies
 for PTOAS. The default is `enable_pypto_autosync=False`; PTOAS remains enabled

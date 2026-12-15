@@ -73,6 +73,7 @@
 #include "src/backend/ascend/a5_nz_insert.h"
 #include "src/backend/ascend/pto_ops_internal.h"
 #include "src/codegen/pto/pto_function_state.h"
+#include "src/codegen/pto/vf_emitter.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
 #include "src/ir/transforms/utils/a5_resident_sync.h"
@@ -391,7 +392,8 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       has_slots = true;
       const auto space = multi->element_type_->memory_space_;
       CHECK_SPAN(
-          multi->slot_count_ <= ir::kMaxRotatingSlots && (space == ir::MemorySpace::Vec || backend::IsMatrixBufferSpace(space)),
+          multi->slot_count_ <= ir::kMaxRotatingSlots &&
+              (space == ir::MemorySpace::Vec || backend::IsMatrixBufferSpace(space)),
           expr->span_)
           << "Direct Buffer multi-buffer emission requires at most 16 slots in Vec or matrix memory";
       CheckDescriptor(multi->element_type_, expr->span_);
@@ -436,9 +438,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
           << "Direct Buffer IR return values must match the declared GM tensor results";
       for (size_t i = 0; i < ret->value_.size(); ++i) {
         auto value = ir::AsVarLike(ret->value_[i]);
-        // A pipe workspace is a raw pointer for transport, but it is still a
-        // writable tensor parameter in the function's return contract.
-        CHECK_SPAN(value && (value.get() == workspace || tensor_parameters_.count(value.get()) != 0) &&
+        CHECK_SPAN(value && tensor_parameters_.count(value.get()) != 0 &&
                        ir::structural_equal(ir::CloneTypeWithoutMemRef(value->GetType()),
                                             ir::CloneTypeWithoutMemRef(function_->return_types_[i])),
                    ret->span_)
@@ -502,7 +502,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     const auto visits = ir::sync::ResidentCoordinates::LoopVisits(loop);
     // LocalPlan expands one level. Outside that domain an IV must be
     // irrelevant to the window for its coordinates to remain provable.
-    if (loop_slots_.size() == 1 && !visits.empty()) {
+    if (loop_slots_.InOutermostLoop() && !visits.empty()) {
       resident_coords_.assign(visits.size(), enclosing.front());
       for (size_t i = 0; i < visits.size(); ++i) resident_coords_[i].BindVisit(loop->loop_var_, visits[i]);
     }
@@ -911,7 +911,7 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   }
   const auto* spec = backend_->GetExtension<backend::AscendBufferIrSpec>();
   BufferEmissionPreflight preflight(func, spec && spec->supports_conversion_and_indexed_ops, backend_,
-                                    scalar_offset_program_ ? scalar_offset_program_ : vf_program_);
+                                    scalar_offset_program_ ? scalar_offset_program_ : vf_emitter_->Program());
   const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
@@ -922,7 +922,7 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
     canonical_slots.VisitFunction(func);
     CHECK_SPAN(func->GetAttr<bool>(ir::kAttrPyptoAutosync) || canonical_slots.unsupported_bases.empty(),
                func->span_)
-        << "Direct Buffer delegated slot selection requires a qualified nonnegative canonical modulo";
+        << "Direct Buffer delegated slot selection requires a bounded constant or a canonical nonnegative modulo";
     fs_->core.unsigned_slot_remainders = std::move(canonical_slots.remainders);
     fs_->multi_buffer.normalized_slot_indices = std::move(canonical_slots.normalized_indices);
   }

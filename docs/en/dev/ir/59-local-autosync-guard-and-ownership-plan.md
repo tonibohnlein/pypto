@@ -60,7 +60,7 @@ eleven decode pairs owned 30/32 and 34/34. The insertion audit checked all
 29 prefill and 33 decode units in each corresponding build. These are host
 qualification results. The invocation controls exercised adjacent subviews,
 overlap, missing storage and malformed extents through the emitted entry.
-[Runtime contract](../passes/59-realize_sync.md)
+[Runtime contract](../passes/60-realize_sync.md)
 [Whole-model qualifier](../../../../tests/ut/ir/transforms/qualify_qwen_whole_model.py)
 
 **B2.** A reduced mixed AIC/AIV FIFO unit reaches the physical ownership decision with one scalar table read on the cube. Seven host controls isolate early writer pickup, a missing reader-to-next-writer dependency, a lost dependency on a skipped visit, and a parallel task-ID array diagnostic. A non-early writer and a carried reader ID close both obligations on the positive case. The zero-trip control dispatches no mixed task. The previously delegated Qwen C++ uses a DMA load for the table; its native code cannot establish visibility for the prospective cached scalar-load implementation. [Occurrence controls](../../../../tests/ut/ir/transforms/test_partial_attention_table_lifetime.py)

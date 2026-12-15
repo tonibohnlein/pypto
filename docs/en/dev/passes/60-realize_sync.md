@@ -600,7 +600,7 @@ specialization does not cover moving inner slices or accumulator-reset branches.
 The qualified nested projection construction below extends this baseline when
 caller, access and scoped endpoint evidence is available. Arbitrary symbolic
 nesting remains unavailable; qualified nested token transport is described in
-the [logical pipeline](60-logical_sync_pipeline.md).
+the [logical pipeline](61-logical_sync_pipeline.md).
 
 ## Parameterized nested projections
 

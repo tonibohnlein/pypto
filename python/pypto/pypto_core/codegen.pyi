@@ -264,7 +264,10 @@ class DistributedCodegen:
         ...
 
 def generate_orchestration(
-    program: Program, func: Function, runtime: RuntimeKind | None = None, layout: GMPipeLayoutEvidence | None = None
+    program: Program,
+    func: Function,
+    runtime: RuntimeKind | None = None,
+    layout: GMPipeLayoutEvidence | None = None,
 ) -> OrchestrationResult:
     """Generate C++ orchestration code for a function.
 
@@ -274,6 +277,7 @@ def generate_orchestration(
         program: The IR Program containing all functions
         func: The orchestration function to generate code for
         runtime: Target runtime. Defaults to the active PassContext or the default runtime.
+        layout: Optional shared GM pipe layout evidence.
 
     Returns:
         OrchestrationResult with generated code and function metadata

@@ -185,7 +185,7 @@ completed。原始起点、正步长、类型及计数由既有导入器验证�
 协调器，保持原有启用开关及整核 PTOAS 委托。逻辑匹配和物理复用不证明
 异步负载在函数返回时已完成；原生语义和设备验证仍是独立义务。
 
-完整的当前支持范围见[英文契约](../../../en/dev/passes/60-logical_sync_pipeline.md)。
+完整的当前支持范围见[英文契约](../../../en/dev/passes/61-logical_sync_pipeline.md)。
 
 ## 数值出现捕获（occurrence capture）
 

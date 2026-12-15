@@ -18,7 +18,8 @@ import pytest
 import torch
 from harness import st
 from pypto import passes
-from pypto.runtime import ChipWorker, RunConfig
+from pypto.backend import BackendType
+from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
 
 _STRATEGIES = (passes.AutoSyncStrategy.EVENT, passes.AutoSyncStrategy.BUFID)
 _PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS)

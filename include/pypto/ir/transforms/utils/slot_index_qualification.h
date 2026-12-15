@@ -42,6 +42,7 @@ namespace pypto::ir {
 class BufferLoopSlotUses {
  public:
   void EnterLoop() { ++depth_; }
+  [[nodiscard]] bool InOutermostLoop() const { return depth_ == 1; }
   void ExitLoop() {
     if (--depth_ == 0) {
       indices_.clear();
@@ -163,10 +164,12 @@ class CanonicalSlotCollector : public IRVisitor {
         static_cast<uint64_t>(stop_max) > count || step->value_ <= 0) {
       return false;
     }
-    // Every executed IV is <= stop-1. Qualify the original post-final increment
-    // too; the new remainder must not conceal an overflowing source loop.
-    if (start->value_ < stop_max && step->value_ > std::numeric_limits<int64_t>::max() - (stop_max - 1)) {
-      return false;
+    if (start->value_ < stop_max) {
+      // The last visited IV may fall below the inclusive upper bound when the
+      // step skips slots. Prove its final increment without evaluating the sum.
+      const auto upper = stop_max - 1;
+      const auto last = upper - (upper - start->value_) % step->value_;
+      if (last > std::numeric_limits<int64_t>::max() - step->value_) return false;
     }
     auto divisor = std::make_shared<ConstInt>(static_cast<int64_t>(count), DataType::INDEX, original->span_);
     auto normalized = std::make_shared<FloorMod>(induction, divisor, DataType::INDEX, original->span_);
@@ -203,13 +206,6 @@ class CanonicalSlotCollector : public IRVisitor {
     const auto stop_bound = analyzer_.const_int_bound(loop->stop_);
     auto step = As<ConstInt>(loop->step_);
     if (!start || !step || start->value_ < 0 || step->value_ <= 0) return false;
-    if (!mod && start->value_ < stop_bound.max_value) {
-      // The last visited IV may fall below the inclusive upper bound when the
-      // step skips slots. Prove its final increment without evaluating the sum.
-      const auto upper = stop_bound.max_value - 1;
-      const auto last = upper - (upper - start->value_) % step->value_;
-      if (last > std::numeric_limits<int64_t>::max() - step->value_) return false;
-    }
     return offset == 0 || stop_bound.max_value <= std::numeric_limits<int64_t>::max() - offset;
   }
 

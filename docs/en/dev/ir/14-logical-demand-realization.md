@@ -18,7 +18,7 @@ readiness or resource evidence cause a transactional refusal.
 
 The opt-in production route delegates an unsupported whole function unchanged
 to PTOAS; compiler-generated invalid IR remains a compiler error. See
-[RealizeSync](../passes/59-realize_sync.md) for selection and ownership, and
+[RealizeSync](../passes/60-realize_sync.md) for selection and ownership, and
 [architecture contracts](33-sync-architecture-contracts.md) for stage boundaries.
 
 The earlier finite diagnostic construction, its restrictions and historical

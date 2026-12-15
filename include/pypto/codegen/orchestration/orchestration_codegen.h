@@ -93,6 +93,7 @@ struct OrchestrationResult {
  * @param program The IR Program (used to resolve callee functions and validate references)
  * @param func The orchestration function to generate code for
  * @param runtime Target runtime, defaulting to the active PassContext or kDefaultRuntimeKind
+ * @param layout Optional shared GM pipe layout evidence
  * @return OrchestrationResult containing generated code and function metadata
  * @throws ValueError if referenced functions are missing from the program
  */

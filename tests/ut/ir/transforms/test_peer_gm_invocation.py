@@ -60,19 +60,21 @@ for _ in pl.range(trips):
         cube_work = header + indent(cube_work, "    ")
         vector_work = header + indent(vector_work, "    ")
     output = f"pl.Tensor[[{out_rows}, 16], pl.FP32]"
-    group_output = f"tuple[{output}, {output}]" if projects_result else output
-    group_return = "result, out" if projects_result else "result"
+    # A second result needs a second writable formal. Thread x through the
+    # wrappers unchanged so the launch still exercises both projections.
+    x_type = "pl.Tensor[[16, 16], pl.FP16]"
+    x_formal = f"pl.InOut[{x_type}]" if projects_result else x_type
+    group_output = f"tuple[{x_type}, {output}]" if projects_result else output
+    group_return = "x, result" if projects_result else "result"
     call = f"self.paired(rhs, x, out{width_actual})"
     wrapper_return = (
-        f"pair = {call}\n        ignored = pair[1]\n        return pair[0]"
-        if projects_result
-        else f"return {call}"
+        f"pair = {call}\n        return pair[0], pair[1]" if projects_result else f"return {call}"
     )
     wrapper = (
         f"""
     @pl.function(type=pl.FunctionType.Spmd)
-    def grid(self, rhs: pl.Tensor[[16, 16], pl.FP16], x: pl.Tensor[[16, 16], pl.FP16],
-             out: pl.Out[{output}]{width_formal}) -> {output}:
+    def grid(self, rhs: pl.Tensor[[16, 16], pl.FP16], x: {x_formal},
+             out: pl.Out[{output}]{width_formal}) -> {group_output}:
         {wrapper_return}
 """
         if spmd
@@ -99,15 +101,15 @@ class PeerInvocations:
 {indent(vector_work, "        ")}
 
     @pl.function(type=pl.FunctionType.Group)
-    def paired(self, rhs: pl.Tensor[[16, 16], pl.FP16], x: pl.Tensor[[16, 16], pl.FP16],
-               out: pl.Out[pl.Tensor[[{out_rows}, 16], pl.FP32]]{width_formal}) -> {group_output}:
+    def paired(self, rhs: pl.Tensor[[16, 16], pl.FP16], x: {x_formal},
+               out: pl.Out[{output}]{width_formal}) -> {group_output}:
         result = self.cube(rhs, out{width_actual})
         self.vector(x{width_actual})
         return {group_return}
 {wrapper}
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, rhs: pl.Tensor[[{rhs_rows}, 16], pl.FP16], x: pl.Tensor[[16, 16], pl.FP16],
-             out: pl.Out[pl.Tensor[[{out_rows}, 16], pl.FP32]]) -> pl.Tensor[[{out_rows}, 16], pl.FP32]:
+    def main(self, rhs: pl.Tensor[[{rhs_rows}, 16], pl.FP16], x: {x_formal},
+             out: pl.Out[{output}]) -> {group_output}:
 {indent(root_call, "        ")}
 """)
 
@@ -250,7 +252,7 @@ def test_peer_work_loop_uses_original_dispatch_width(
     calls = ["width = pl.system.available_cluster_count()", "with pl.manual_scope():"]
     source = "out"
     for idx, actual in enumerate(actuals):
-        target = f"out_{idx}"
+        target = f"(x_next, out_{idx})" if projects_result else f"out_{idx}"
         calls.append(
             f"    {target}, _ = pl.spmd_submit(self.grid, rhs, x, {source}, {actual}, core_num=width)"
         )

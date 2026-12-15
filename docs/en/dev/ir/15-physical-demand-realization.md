@@ -30,7 +30,7 @@ shared guard construction is not permission to change the logical protocol.
 `RealizeSync` commits only a complete qualified whole-function plan. Downstream
 PTOAS autosync stays enabled: it skips functions with explicit qualifying flags
 and handles delegated functions. Empty or barrier-only candidates delegate rather
-than manufacturing a flag. See [the production pass](../passes/59-realize_sync.md).
+than manufacturing a flag. See [the production pass](../passes/60-realize_sync.md).
 
 Fresh notification entry, closed matching, completed payloads at return, physical
 reuse and native correctness are separate obligations. Closing notifications does

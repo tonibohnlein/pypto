@@ -567,13 +567,8 @@ class BufferKernelSupport : public IRVisitor {
         admission.Require(false, BufferAdmissionProperty::OperationRecipe);
         return;
       }
-      // The pipe address has no tensor view. Check its identity and result
-      // type above, but do not apply the rank-two transfer rules to it.
-      if (value.get() != workspace) {
-        CheckType(return_types_[i]);
-        VisitExpr(value);
-      }
     }
+    IRVisitor::VisitStmt_(ret);
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {
@@ -1135,8 +1130,10 @@ class BufferKernelSupport : public IRVisitor {
   bool QualifySlot(const TileTypePtr& tile, const MemRefPtr& memory) {
     const auto space = tile->GetMemorySpace();
     if (!space || (*space != MemorySpace::Vec && !backend::IsMatrixBufferSpace(*space)) || !memory->base_ ||
-        !memory->slot_index_ || !*memory->slot_index_ || memory->slot_count_ == 0 || memory->slot_count_ > kMaxRotatingSlots)
+        !memory->slot_index_ || !*memory->slot_index_ || memory->slot_count_ == 0 ||
+        memory->slot_count_ > kMaxRotatingSlots) {
       return false;
+    }
     if (!As<ConstInt>(*memory->slot_index_)) {
       if (fixed_slot_families_.count(memory->base_.get())) {
         return false;

@@ -196,7 +196,7 @@ void BindCodegen(nb::module_& m) {
       "Args:\n"
       "    program: The IR Program containing all functions\n"
       "    func: The orchestration function to generate code for\n"
-      "    runtime: Target runtime. Defaults to the active PassContext or the default runtime.\n\n"
+      "    runtime: Target runtime. Defaults to the active PassContext or the default runtime.\n"
       "    layout: Optional shared GM pipe layout evidence.\n\n"
       "Returns:\n"
       "    OrchestrationResult with generated code and function metadata");
