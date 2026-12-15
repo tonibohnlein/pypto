@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -71,32 +72,17 @@ class CallerGmDisjointness::Index : public IRVisitor {
 
   bool Disjoint(const FunctionPtr& callee, size_t a, size_t b, size_t depth = 0) {
     if (a == b || depth >= kMaxCallerDepth) return false;
-    const auto key = std::make_tuple(callee->name_, std::min(a, b), std::max(a, b));
-    // A recursive or unobserved entry cannot establish a no-alias contract.
-    auto [entry, inserted] = memo_.try_emplace(key, false);
-    if (!inserted) return entry->second;
-    const auto sites = sites_.find(callee.get());
-    if (sites == sites_.end()) return false;
-    for (const auto& site : sites->second) {
-      if (a >= site.count || b >= site.count) return false;
-      auto& caller = *site.caller;
-      if (!caller.origins) {
-        // Index this body and trace its actuals once, even for many repeated
-        // calls. Strict tuple/writeback lineage rejects ambiguous returns.
-        caller.origins = return_lineage::TraceExprsToParamIndices(
-            caller.actuals, caller.function->body_, caller.roots, program_, caller.function->params_.size(),
-            /*trace_if_merges=*/true);
-      }
-      const auto x = (*caller.origins)[site.begin + a];
-      const auto y = (*caller.origins)[site.begin + b];
-      if (!x || !y || x == y) return false;
-      const size_t params = caller.function->params_.size();
-      // A fresh local is disjoint from every incoming parameter and other
-      // fresh allocation. Two forwarded parameters must be proved upstream.
-      if (*x < params && *y < params && !Disjoint(caller.function, *x, *y, depth + 1)) return false;
+    const ParameterPair pair{callee->name_, std::min(a, b), std::max(a, b)};
+    // The same parameter pair can be reached with different forwarding
+    // budgets. Cycle detection still tracks the pair itself across depths.
+    if (active_.count(pair)) return false;
+    auto [entry, inserted] = memo_.try_emplace({pair, kMaxCallerDepth - depth}, false);
+    if (inserted) {
+      active_.insert(pair);
+      entry->second = DisjointAtAllSites(callee, a, b, depth);
+      active_.erase(pair);
     }
-    entry->second = true;
-    return true;
+    return entry->second;
   }
 
  protected:
@@ -122,7 +108,33 @@ class CallerGmDisjointness::Index : public IRVisitor {
   Caller* current_ = nullptr;
   std::unordered_map<const Function*, Caller> callers_;
   std::unordered_map<const Function*, std::vector<Site>> sites_;
-  std::map<std::tuple<std::string, size_t, size_t>, bool> memo_;
+  using ParameterPair = std::tuple<std::string, size_t, size_t>;
+  std::set<ParameterPair> active_;
+  std::map<std::pair<ParameterPair, size_t>, bool> memo_;
+
+  bool DisjointAtAllSites(const FunctionPtr& callee, size_t a, size_t b, size_t depth) {
+    const auto sites = sites_.find(callee.get());
+    if (sites == sites_.end()) return false;
+    for (const auto& site : sites->second) {
+      if (a >= site.count || b >= site.count) return false;
+      auto& caller = *site.caller;
+      if (!caller.origins) {
+        // Index this body and trace its actuals once, even for many repeated
+        // calls. Strict tuple/writeback lineage rejects ambiguous returns.
+        caller.origins = return_lineage::TraceExprsToParamIndices(
+            caller.actuals, caller.function->body_, caller.roots, program_, caller.function->params_.size(),
+            /*trace_if_merges=*/true);
+      }
+      const auto x = (*caller.origins)[site.begin + a];
+      const auto y = (*caller.origins)[site.begin + b];
+      if (!x || !y || x == y) return false;
+      const size_t params = caller.function->params_.size();
+      // A fresh local is disjoint from every incoming parameter and other
+      // fresh allocation. Two forwarded parameters must be proved upstream.
+      if (*x < params && *y < params && !Disjoint(caller.function, *x, *y, depth + 1)) return false;
+    }
+    return true;
+  }
 
   void Record(const OpPtr& op, const std::vector<ExprPtr>& args) {
     if (!op) return;

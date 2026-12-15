@@ -215,6 +215,8 @@ For an accumulator handoff, the optional `program` argument supplies caller stor
 disjoint across every call in that program, including forwarding wrappers and asynchronous submits.
 A fresh `tensor.create` has distinct storage from a different live creation or incoming argument.
 Two external arguments, missing arguments and unresolved views leave the relation unknown.
+Caller proofs examine up to 32 call edges per path. The cache uses the remaining
+depth for each query, and a recursive cycle leaves the relation unknown.
 Caller evidence clears the GM check only when it covers every outstanding GM load.
 An all-pipe fence before FIX can instead prove that earlier input loads have completed.
 

@@ -13,7 +13,7 @@ from textwrap import indent
 
 import pypto.language as pl
 import pytest
-from pypto import ir, testing
+from pypto import ir, passes, testing
 from pypto.backend import BackendType
 
 
@@ -535,6 +535,102 @@ def launch(self, weight: pl.Tensor[[16, 16], pl.BF16], ext: pl.Tensor[[16, 16], 
         _explain_pair(function, "prior", "seed", program=no_calls)["accumulator_handoffs"]
         == bare["accumulator_handoffs"]
     )
+
+
+def _caller_depth_program(depth: int, binding: str) -> ir.Program:
+    kernel = """@pl.function(type=pl.FunctionType.AIC)
+def kernel(self, lhs: pl.Tensor[[16,16],pl.BF16], rhs: pl.Tensor[[16,16],pl.BF16],
+           out: pl.Tensor[[48,16],pl.FP32]):
+    a = pl.load(lhs,[0,0],[16,16],target_memory=pl.Mem.Mat)
+    b = pl.load(rhs,[0,0],[16,16],target_memory=pl.Mem.Mat)
+    left_a = pl.tile.move(a,target_memory=pl.Mem.Left)
+    left_b = pl.tile.move(b,target_memory=pl.Mem.Left)
+    right_a = pl.tile.move(a,target_memory=pl.Mem.Right)
+    right_b = pl.tile.move(b,target_memory=pl.Mem.Right)
+    prior = pl.tile.matmul(left_a,right_b)
+    drained = pl.store(prior,[0,0],out)
+    pl.system.barrier(pipe=pl.PipeType.ALL)
+    shallow = pl.tile.matmul(left_a,right_a)
+    deep = pl.tile.matmul(left_b,right_b)
+    a_result = pl.store(shallow,[16,0],drained)
+    b_result = pl.store(deep,[32,0],a_result)
+"""
+    signature = "self, source: pl.Tensor[[16,16],pl.BF16], dest: pl.Tensor[[48,16],pl.FP32]"
+
+    def wrapper(name: str, body: str) -> str:
+        return f"@pl.function(type=pl.FunctionType.Orchestration)\ndef {name}({signature}):\n" + indent(
+            body, "    "
+        )
+
+    local = "other = pl.create_tensor([16,16],dtype=pl.BF16)\n"
+    # Queries for lhs and rhs reach the same two forwarding parameters at
+    # different depths. The other call site uses a fresh tensor for that input.
+    hops = [wrapper("hop0", local + "self.kernel(other,source,dest)")]
+    for i in range(1, depth - 3):
+        hops.append(wrapper(f"hop{i}", f"self.hop{i - 1}(source,dest)"))
+    suffix_body = local + f"self.kernel(source,other,dest)\nself.hop{len(hops) - 1}(source,dest)"
+    if binding == "cycle":
+        suffix_body += "\nself.upstream(source,dest)"
+    suffix = wrapper("suffix", suffix_body)
+    upstream = wrapper("upstream", "self.suffix(source,dest)")
+    source = (
+        "view = pl.reinterpret_view(dest,pl.BF16,shape=[48,32])\nsource = pl.slice(view,[16,16],[0,0])"
+        if binding == "alias"
+        else "source = pl.create_tensor([16,16],dtype=pl.BF16)"
+    )
+    caller = "@pl.function(type=pl.FunctionType.Orchestration)\ndef launch(self):\n" + indent(
+        f"dest = pl.create_tensor([48,16],dtype=pl.FP32)\n{source}\nself.upstream(source,dest)", "    "
+    )
+    program = pl.parse_program(
+        "@pl.program\nclass Module:\n"
+        + indent("\n\n".join([kernel, *hops, suffix, upstream, caller]), "    ")
+    )
+    return passes.init_mem_ref()(program)
+
+
+@pytest.mark.parametrize(
+    ("depth", "binding", "expected"),
+    [
+        (31, "fresh", ([(2, 0)], [(2, 1)])),
+        (32, "fresh", ([(2, 0)], [(2, 1)])),
+        (33, "fresh", ([(2, 0)], [])),
+        (31, "cycle", ([], [])),
+        (31, "alias", ([], [])),
+    ],
+)
+@pytest.mark.parametrize("reference", [False, True])
+def test_acc_handoff_caller_cache_depth(ascend_backend, depth, binding, expected, reference):
+    program = _caller_depth_program(depth, binding)
+    function = program.get_function("kernel")
+    assert isinstance(function, ir.Function)
+    intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+    ids = {item["name"]: index for index, item in enumerate(intervals)}
+    pairs = [(ids["prior"], ids[name]) for name in ("shallow", "deep")]
+    singletons = [testing.explain_dsa_reuse_penalties(function, *pair, reference, program) for pair in pairs]
+    witnesses = [row["accumulator_handoffs"][0] for row in singletons]
+    assert tuple(witness["gm_disjoint_parameters"] for witness in witnesses) == expected
+    assert all(witness["completion"] == "proved_all_pipe_fence" for witness in witnesses)
+    assert all(not witness["shadow_windows"] for witness in witnesses)
+
+    # The fence keeps production from warming the cache for these pairs.
+    # Each batch now exercises the result of both warm-up orders directly.
+    forward = testing.explain_dsa_reuse_penalties_batch(function, pairs, reference, program)
+    reverse = testing.explain_dsa_reuse_penalties_batch(function, pairs[::-1], reference, program)
+    warm_witnesses = [
+        [row["accumulator_handoffs"][0]["gm_disjoint_parameters"] for row in batch]
+        for batch in (forward, reverse)
+    ]
+    assert warm_witnesses == [list(expected), list(expected[::-1])]
+    assert forward == singletons
+    assert reverse == singletons[::-1]
+    order = [0, 1, 1, 0]
+    repeated = testing.explain_dsa_reuse_penalties_batch(
+        function, [pairs[i][::-1] for i in order], reference, program
+    )
+    assert repeated == [singletons[i] for i in order]
+    production = testing.recognize_dsa_reuse_penalties(function, reference, program)
+    assert production == testing.recognize_dsa_reuse_penalties(function, reference)
+    assert all(row["production_edges"] == production for row in singletons)
 
 
 def test_acc_issue_uninitialized_input_is_unknown(ascend_backend):
