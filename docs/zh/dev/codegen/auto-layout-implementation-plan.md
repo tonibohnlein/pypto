@@ -20,8 +20,9 @@
 
 ## A5 模型调研后的待办事项
 
-- [x] **阶段 1 — 修订算子代价接口。** [算子计价工作包 P1.0–P1.5](auto-layout-operation-costs.md#operator-pricing-architecture) 已通过 64 个输入的回放和强制路线检查。每个建模算子声明公式，各实现承担主体及私有适配代价。共享转换与实际传输分别计价。
-- [x] **阶段 2 — 校准首批生产者。** [FP16 FIFO 实验](a5-vec-to-mat-calibration.md#fp16-fifo-calibration)支持 64×144 列加、列乘和双读者乘法的特定同价偏好。Qwen 对照不变。一次循环仍无定论。
+- [x] **阶段 1 — 修订算子代价接口。** [算子计价工作包 P1.0–P1.5](auto-layout-operation-costs.md#operator-pricing-architecture) 已通过 64 个输入的回放和强制路线检查。各实现承担主体及私有适配代价。共享转换与实际传输分别计价。
+- [x] **阶段 2 — 校准首批生产者。** [FP16 FIFO 实验](a5-vec-to-mat-calibration.md#fp16-fifo-calibration)曾为 64×144 提供特定同价偏好，S5 已移除。
+- [x] 已完成[简化代价模型 S0–S6](auto-layout-cost-simplification.md)及设备验证，求解器保持不变。
 - [ ] **校准后 — 准备分支评审。** 刷新下列统计，确定以 #3539 为基础的分层 PR 范围，清理后重跑求解器与代码生成检查。
 
 ### 暂缓的 PR 清理

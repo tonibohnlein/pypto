@@ -10,8 +10,9 @@ IR to generated code. Anything that needs a decision was already decided by a pa
 | ---- | -------------- |
 | [PTO Codegen](00-pto_codegen.md) | Generating PTO-ISA dialect MLIR from PyPTO IR |
 | [Boxed Tile Extents](07-boxed-tile-extents.md) | Allocation grid checks and diagnostics for physical tile extents |
-| [AutoLayout Operation Costs](auto-layout-operation-costs.md) | Target profiles, physical matching and the offline parity probe |
+| [AutoLayout Operation Costs](auto-layout-operation-costs.md) | Operator and conversion prices, storage ownership and the offline probe |
 | [AutoLayout Implementation Plan](auto-layout-implementation-plan.md) | Extending layout choices through geometry, dataflow, pricing and storage checks |
+| [Simplifying AutoLayout costs](auto-layout-cost-simplification.md) | Operator configurations, shared conversions and target-specific constraints for A2/A3 and A5 |
 | [Orchestration Code Generation](01-orchestration_codegen.md) | Generating the host-side C++ that submits tasks to the runtime |
 | [PTO Kernel Wrapper Generation](02-kernel_wrapper.md) | Connecting ptoas-generated kernels to runtime dispatch |
 | [EmitC and VPTO VF Execution](03-vpto-vf-integration.md) | Separate VF helpers, synchronization contracts and persistent A5 execution |

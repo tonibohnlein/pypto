@@ -502,7 +502,13 @@ class LayoutAssignmentWriter : public IRMutator {
           [&](const auto& recipe) {
             using T = std::decay_t<decltype(recipe)>;
             if constexpr (std::is_same_v<T, NativeTileRecipe>) {
-              nz_tile_producers_.emplace(recipe.tile_producer.get(), plan.shared_readers != 0);
+              const auto required = config.RequiredSourceLayout().value_or(LayoutSpec::RowMajorFlat());
+              if (required.IsVecToMatNz()) {
+                INTERNAL_CHECK(config.ExecutionInputLayout(*config.vec_to_mat_source) == required &&
+                               EffectiveTileLayout(type) == required)
+                    << "Native FIFO reader and register writer must use the same NZ pitch";
+              }
+              nz_tile_producers_.emplace(recipe.tile_producer.get(), required);
             } else {
               if constexpr (std::is_same_v<T, FlatCastVfRecipe>) {
                 bind_allocation(recipe.returned);
@@ -3046,8 +3052,7 @@ class LayoutAssignmentWriter : public IRMutator {
     const auto span = op->span_;
     std::vector<StmtPtr> setup;
     const auto& cfg = assign_op_cfg_.at(op->var_.get());
-    const auto layout =
-        nz_tile_producers_.at(rhs.get()) ? EffectiveTileLayout(dest) : LayoutSpec::RowMajorFlat();
+    const auto& layout = nz_tile_producers_.at(rhs.get());
     CHECK_SPAN(cfg.output_layout == layout, span) << "Direct NZ tile producer has an incompatible assignment";
     const auto& op_name = rhs->op_->name_;
     const std::string stem = op_name.substr(op_name.find('.') + 1);
@@ -3163,7 +3168,7 @@ class LayoutAssignmentWriter : public IRMutator {
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> wrapper_returns_;
   std::unordered_set<const Var*> elided_rhs_vars_;
   std::unordered_map<const Var*, VarPtr> rhs_sources_;
-  std::unordered_map<const Call*, bool> nz_tile_producers_;
+  std::unordered_map<const Call*, LayoutSpec> nz_tile_producers_;
   std::unordered_map<const Var*, TileTypePtr> nz_register_allocations_;
   std::unordered_map<std::string, FunctionPtr> nz_register_helpers_;
   std::unordered_set<std::string> function_names_;

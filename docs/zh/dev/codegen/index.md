@@ -9,8 +9,9 @@
 | ---- | ---- |
 | [PTO Codegen](00-pto_codegen.md) | 从 PyPTO IR 生成 PTO-ISA 方言的 MLIR |
 | [分块 Tile 尺寸校验](07-boxed-tile-extents.md) | 物理 tile 维度的分配网格校验与诊断 |
-| [AutoLayout 算子代价](auto-layout-operation-costs.md) | 目标曲线、物理匹配和离线一致性检查 |
+| [AutoLayout 算子代价](auto-layout-operation-costs.md) | 算子与转换代价、存储归属和离线探针 |
 | [AutoLayout 扩展布局选择的实施计划](auto-layout-implementation-plan.md) | 按几何条件、数据流、代价和存储逐步扩大合法候选范围 |
+| [简化 AutoLayout 代价模型](auto-layout-cost-simplification.md) | A2/A3 与 A5 的算子配置、共享转换和后端约束 |
 | [编排代码生成](01-orchestration_codegen.md) | 生成向运行时提交任务的主机侧 C++ |
 | [PTO 内核包装器生成](02-kernel_wrapper.md) | 将 ptoas 生成的内核连接到运行时派发 |
 | [EmitC 与 VPTO VF 执行接入](03-vpto-vf-integration.md) | 独立 VF helper、同步契约与 A5 常驻执行 |

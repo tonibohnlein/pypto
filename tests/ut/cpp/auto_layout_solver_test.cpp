@@ -1187,8 +1187,8 @@ void TestVecToMatFanoutAndPhysicalFootprint() {
   const auto compact = al::LayoutSpec::FractalNZRowPlusOne();
   al::LayoutProblemInstance instance;
   instance.cost_model.SetBackend(*pypto::backend::GetBackendInstance(BackendType::Ascend950));
-  instance.cost_model.vec_to_mat_override = al::LayoutCostModel::VecToMatCalibration{
-      {{DataType::FP16, 16, 16, 8, 10}, {DataType::FP16, 32, 32, 8, 10}}, {}};
+  instance.custom_conversion_costs["source"][{row, plain}] = 8;
+  instance.custom_conversion_costs["source"][{row, compact}] = 10;
   auto source = MakeValue("source", std::nullopt, MemorySpace::Vec, false, false, {row});
   source.vec_to_mat_repack_pitches = {true, true};
   instance.AddValue(source);

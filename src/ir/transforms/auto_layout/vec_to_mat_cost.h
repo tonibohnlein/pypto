@@ -34,59 +34,8 @@ struct RhsTransposeCost {
 [[nodiscard]] RhsTransposeCost PriceRhsTranspose(const LayoutCostModel& model, const ValueNode& source,
                                                  const ValueNode& right, RhsTransposeRoute route);
 
-/// Facts proven by extraction. No traversal, writeback bindings or allocation
-/// decisions are needed to price an already legal set of routes.
-struct VecToMatSite {
-  const ValueNode& source;
-  const ValueNode& target;
-  const backend::AscendLayoutSpec& spec;
-  backend::VecToMatProtocol protocol;
-  std::optional<std::pair<int64_t, int64_t>> offset = std::nullopt;
-  TileTypePtr joined_slot = nullptr;
-  CallPtr split_cast = nullptr;
-  OpPtr native_producer = nullptr;
-  std::optional<int64_t> cast_stores = std::nullopt;
-  int64_t epochs = 1;
-  size_t reads = 0;
-  bool same_domain = false;
-  bool all_handoffs = false;
-  bool from_load = false;
-  bool one_flat_fifo = false;
-  bool has_producer = false;
-  bool register_cast = false;
-  bool shared_native_producer = false;
-  bool partial_window = false;
-  bool top_level_sequential_loop = false;
-};
-
-enum class VecToMatRecipe { Existing, Repack, Register };
-
-struct VecToMatCandidate {
-  VecToMatRecipe recipe;
-  LayoutSpec pitch;
-  // Executed full-mask stores grouped by register width. Borrowed only
-  // during pricing. A missing count cannot justify a zero-cost store.
-  const std::map<int64_t, double>* stores = nullptr;
-};
-
-struct VecToMatRoutePrice {
-  VecToMatRecipe recipe;
-  LayoutSpec pitch;
-  VecToMatCost cost;
-  VecToMatPriceSource source;
-  VecToMatTieBreak tie_break = VecToMatTieBreak::None;
-};
-
-struct VecToMatPrices {
-  std::vector<VecToMatRoutePrice> routes;
-  std::optional<CompactMode> shared_pitch;
-  bool extrapolated = false;
-};
-
-/// One result per input candidate. Order conveys preferences on ties only.
-/// Feasibility, lifetimes and materialization still belong to the solver.
-[[nodiscard]] VecToMatPrices PriceVecToMatRoutes(const LayoutCostModel& model, const VecToMatSite& site,
-                                                 const std::vector<VecToMatCandidate>& candidates);
+[[nodiscard]] VecToMatCost EstimateVecToMatTransfer(const LayoutCostModel& model, const ValueNode& source,
+                                                    const ValueNode& target, bool split);
 
 }  // namespace pypto::ir::auto_layout::detail
 

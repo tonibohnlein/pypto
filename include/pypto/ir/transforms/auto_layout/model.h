@@ -155,11 +155,12 @@ struct ValueNode {
   // Fresh, full FIFO storage can be repacked even when its pad value
   // prevents changing the descriptor of a generic Vec transpose.
   bool has_full_fifo_repack_span = false;
-  // All consumers in this handoff group share one copy. The ranking compares complete
-  // routes and supplies no independent cycle price for this common repack.
+  // Reserved for compatibility with the solver. Extraction leaves it unset.
   std::optional<CompactMode> preferred_shared_repack;
   // All readers belong to the same native producer group, when proven.
   size_t shared_vec_to_mat_readers = 0;
+  // The native FIFO has an independent producer and materializable copy.
+  bool has_native_fifo_writer = false;
   // A set_validshape may have changed the active descriptor through this backing.
   bool has_mutated_vec_validity = false;
 
@@ -171,36 +172,6 @@ struct ValueNode {
 struct VecConversionStorage {
   uint64_t destination_bytes;
   uint64_t scratch_bytes;
-};
-
-enum class VecToMatPriceSource : uint8_t {
-  Unspecified,
-  ForcedProbe,
-  DeviceRegisterRanking,
-  UnpricedRegisterTie,
-  DeviceRepackRanking,
-  ExtrapolatedSingleUseModel,
-  SingleUseModel,
-  CalibratedInsert,
-  EstimatedTransfer,
-  EstimatedTransferCalibratedRepack,
-  EstimatedTransferRepack,
-  SamePitchNativeEstimate,
-  CalibratedInsertRegisterStore,
-  ProbePriceOverride,
-  CalibratedProducerContrast,
-};
-
-// Secondary evidence orders equal-price recipes. It never supplies cycles
-// and can be outweighed by a different layout assignment or UB capacity.
-enum class VecToMatTieBreak : uint8_t {
-  None,
-  PaddedSplitRepack,
-  SamePitchRegister,
-  SamePitchNative,
-  InterpolatedRegister,
-  InterpolatedNative,
-  PaddedRegister,
 };
 
 enum class RhsTransposeRoute { None, VecTranspose, MatView };
@@ -235,12 +206,6 @@ struct OperatorConfig {
   // Fusing this consumer with its producer requires the input's actual source
   // layout. A conversion between the operations cannot implement this recipe.
   std::optional<size_t> required_source_input = std::nullopt;
-  // Preserve the original route estimate when device evidence orders a tie.
-  VecToMatPriceSource vec_to_mat_price_source = VecToMatPriceSource::Unspecified;
-  VecToMatTieBreak vec_to_mat_tie_break = VecToMatTieBreak::None;
-  // Temporary extraction-only binding to owned pricing components. It follows
-  // the candidate through pruning and is cleared after pricing.
-  std::optional<size_t> price_recipe_index = std::nullopt;
   // A physical Vec transpose and a Mat view can have identical external layouts.
   RhsTransposeRoute rhs_transpose = RhsTransposeRoute::None;
   // Peak additional UB storage private to this implementation of the operation.
@@ -249,6 +214,10 @@ struct OperatorConfig {
   // Defaults to the demanded input layout when required_source_input is set.
   std::optional<LayoutSpec> required_source_layout = std::nullopt;
   [[nodiscard]] std::optional<LayoutSpec> RequiredSourceLayout() const;
+  [[nodiscard]] bool HasSharedVecToMatPack() const {
+    return vec_to_mat_source && required_source_input == vec_to_mat_source && !vec_to_mat_register_producer &&
+           RequiredSourceLayout() != input_layouts.at(*vec_to_mat_source);
+  }
   [[nodiscard]] double RepeatedCost(int64_t invocations, double effective_invocations) const;
   [[nodiscard]] LayoutSpec ExecutionInputLayout(size_t index) const;
 
@@ -288,23 +257,15 @@ struct LayoutCostModel {
   // An explicit experiment takes precedence over the target's optional registry.
   std::shared_ptr<const backend::OperationCostRegistry> operation_cost_override;
   bool record_operation_costs = false;
+  // Deprecated compatibility switch for collecting profile diagnostics.
   bool use_comparable_operation_costs = false;
   [[nodiscard]] bool CollectOperationCosts() const {
-    return record_operation_costs || operation_cost_override ||
-           (use_comparable_operation_costs && operation_costs_);
+    return record_operation_costs || operation_cost_override || use_comparable_operation_costs;
   }
   [[nodiscard]] backend::OperationPriceAttempt TryPrice(backend::OperationCostQuery& query) const;
   [[nodiscard]] bool SupportsStridedVecRelayout() const {
     return layout_spec_->supports_strided_vec_relayout;
   }
-
-  // C++ compiler experiments can qualify specific geometries.
-  struct VecToMatCalibration {
-    std::vector<backend::VecToMatRepackCosts> repacks;
-    std::vector<backend::VecToMatInsertCosts> inserts;
-    std::vector<backend::VecToMatRegisterStoreCosts> register_stores = {};
-  };
-  std::optional<VecToMatCalibration> vec_to_mat_override;
 
   // Test-only compiler probes can fix one legal route even without prices.
   struct VecToMatForce {
@@ -315,19 +276,18 @@ struct LayoutCostModel {
   std::optional<VecToMatForce> vec_to_mat_force;
   [[nodiscard]] bool PlansVecToMat(backend::VecToMatTransfer transfer) const;
   [[nodiscard]] bool PlansAnyVecToMat() const;
-  [[nodiscard]] const backend::VecToMatInsertCosts* FindVecToMatInsertCosts(
-      backend::VecToMatProtocol protocol, const ValueNode& source, const ValueNode& target,
-      int64_t row_offset, int64_t col_offset) const;
-  [[nodiscard]] std::optional<double> FindVecToMatRepackCost(const ValueNode& source,
-                                                             const LayoutSpec& target) const;
-  [[nodiscard]] double EstimateVecToMatRepackCost(const ValueNode& source, const LayoutSpec& target) const;
-  [[nodiscard]] std::optional<double> FindVecToMatRegisterStoreCost(int64_t lanes,
-                                                                    int64_t block_stride) const;
+  [[nodiscard]] double EstimateVecToMatPackCost(const ValueNode& source, const LayoutSpec& target) const;
+  [[nodiscard]] double EstimateColumnArithmeticCost(const ValueNode& data, const ValueNode& row,
+                                                    const ValueNode& output) const;
+  [[nodiscard]] double EstimateVecToMatPanelStrideCost(int64_t panels, int64_t chunks, bool padded) const;
+  [[nodiscard]] const backend::VecToMatAnalyticalCosts& VecToMatAnalyticalCosts() const {
+    return layout_spec_->pricing.vec_to_mat_analytical;
+  }
 
   // A calibration experiment can replace the target coefficients without changing legality.
   std::optional<backend::GmToMatCostModel> gm_to_mat_override;
   [[nodiscard]] const backend::GmToMatCostModel& GmToMatCosts() const {
-    return gm_to_mat_override ? *gm_to_mat_override : layout_spec_->gm_to_mat_costs;
+    return gm_to_mat_override ? *gm_to_mat_override : layout_spec_->pricing.gm_to_mat;
   }
   double mte2_l2_reread_discount = 0.30;
   double mte2_vec_bytes_per_cycle = 192.0;
@@ -368,6 +328,7 @@ struct LayoutCostModel {
 
   [[nodiscard]] bool SupportsAccNzStoreColumns(int64_t columns) const;
   [[nodiscard]] bool SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const;
+  [[nodiscard]] double EstimateVecWorkCost(int64_t elements) const;
   [[nodiscard]] double EstimateVbrcbCost(int64_t rows) const;
 
   struct LoadPlan {
@@ -442,25 +403,18 @@ using CustomConversionCostMap =
     std::unordered_map<std::string,
                        std::unordered_map<std::pair<LayoutSpec, LayoutSpec>, double, LayoutPairHash>>;
 
-/// Per-invocation charges before any operation-registry adjustment. An
-/// indivisible estimate or a proxy for a missing producer price stays in
-/// baseline. It is never interpreted as a measured store or repack.
+/// Per-invocation charges owned by a Vec-to-Mat transfer candidate.
 struct VecToMatCost {
   enum class Repack { None, Private, Shared };
   Repack repack = Repack::None;
   double store_cycles = 0;
   double transfer_cycles = 0;
-  double repack_cycles = 0;  // Private copies only. Shared copies belong to the conversion graph.
-  double baseline_cycles = 0;
+  double repack_cycles = 0;  // Shared copies belong to the conversion graph.
   double post_move_cycles = 0;
-  // Relative producer cost on the site's comparison scale. Neither a
-  // standalone instruction price nor an additional materialized copy.
-  double producer_cycles = 0;
 
-  [[nodiscard]] double RouteCycles() const {
-    return store_cycles + transfer_cycles + repack_cycles + baseline_cycles + producer_cycles;
+  [[nodiscard]] double TotalCycles() const {
+    return store_cycles + transfer_cycles + repack_cycles + post_move_cycles;
   }
-  [[nodiscard]] double TotalCycles() const { return RouteCycles() + post_move_cycles; }
 };
 
 /// A pricing attempt retained independently of solver and writeback identity.
@@ -538,9 +492,7 @@ struct LayoutProblemInstance {
   LayoutCostModel cost_model;
   /// Optional per-value `(src, dst) -> cost` overrides, in modeled cycles.
   CustomConversionCostMap custom_conversion_costs;
-  /// Per-invocation provider bases, set once after extraction and shared by copies
-  /// of the instance used for capacity repair. Legality and loader policies still apply.
-  std::shared_ptr<const CustomConversionCostMap> frozen_conversion_costs;
+  /// Optional analytical and shadow profile diagnostics.
   std::vector<OperationCostDiagnostic> operation_cost_diagnostics;
   /// When true (set by `ExtractLayoutInstance`), penalize unmaterializable GM internal conversions and
   /// multi-representation GM inputs so the solver avoids unrewritable assignments.

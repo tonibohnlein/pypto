@@ -24,19 +24,6 @@ struct ScalarOffsetFacts;
 
 namespace pypto::backend {
 
-/// Relative costs for an exclusive native producer with both NZ routes.
-/// Split coefficients multiply the padded repack estimate. Unsplit
-/// coefficients multiply the single-use model's plain-minus-padded gap.
-struct NativeProducerContrast {
-  double plain;
-  double padded;
-};
-
-[[nodiscard]] std::optional<NativeProducerContrast> LookupNativeProducerContrast(const ir::OpPtr& producer,
-                                                                                 DataType dtype, int64_t rows,
-                                                                                 int64_t cols, int64_t epochs,
-                                                                                 bool matched_split_cast);
-
 /// Physical layout at the Cube end of a Vec-to-Cube FIFO. Left and Right
 /// operands are populated by a separate move from this NZ Mat slot.
 [[nodiscard]] ir::TileView MatFifoView(ir::TileView view);

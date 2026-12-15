@@ -312,62 +312,39 @@ bool LayoutCostModel::PlansAnyVecToMat() const {
          PlansVecToMat(VecToMatTransfer::SplitFifo) || PlansVecToMat(VecToMatTransfer::SplitGather);
 }
 
-const backend::VecToMatInsertCosts* LayoutCostModel::FindVecToMatInsertCosts(
-    backend::VecToMatProtocol protocol, const ValueNode& source, const ValueNode& target, int64_t row_offset,
-    int64_t col_offset) const {
-  if (!layout_spec_->vec_to_mat.Available() || source.shape.size() != 2 || target.shape.size() != 2) return nullptr;
-  auto table = layout_spec_->vec_to_mat_costs;
-  if (vec_to_mat_override) {
-    table.inserts = vec_to_mat_override->inserts.data();
-    table.num_inserts = vec_to_mat_override->inserts.size();
-  }
-  for (size_t i = 0; i < table.num_inserts; ++i) {
-    const auto& row = table.inserts[i];
-    if (row.protocol == protocol && row.dtype == source.dtype && row.rows == source.shape[0] &&
-        row.columns == source.shape[1] && row.parent_rows == target.shape[0] &&
-        row.parent_columns == target.shape[1] && row.row_offset == row_offset &&
-        row.col_offset == col_offset) {
-      return &row;
-    }
-  }
-  return nullptr;
+double LayoutCostModel::EstimateVecToMatPanelStrideCost(int64_t panels, int64_t chunks, bool padded) const {
+  // Padded pitches stagger the destination panels. The additional cost
+  // represents repeated, unstaggered panel addressing inside each store.
+  return padded ? 0
+                : std::max<int64_t>(0, panels - chunks) * VecToMatAnalyticalCosts().unstaggered_panel_cycles;
 }
 
-std::optional<double> LayoutCostModel::FindVecToMatRepackCost(const ValueNode& source,
-                                                              const LayoutSpec& target) const {
-  if (!layout_spec_->vec_to_mat.Available() || source.shape.size() != 2) return std::nullopt;
-  auto table = layout_spec_->vec_to_mat_costs;
-  if (vec_to_mat_override) {
-    table.repacks = vec_to_mat_override->repacks.data();
-    table.num_repacks = vec_to_mat_override->repacks.size();
-  }
-  for (size_t i = 0; i < table.num_repacks; ++i) {
-    const auto& row = table.repacks[i];
-    if (row.dtype == source.dtype && row.rows == source.shape[0] && row.columns == source.shape[1]) {
-      return target.compact == CompactMode::row_plus_one ? row.row_plus_one_repack : row.plain_nz_repack;
-    }
-  }
-  return std::nullopt;
+double LayoutCostModel::EstimateVecToMatPackCost(const ValueNode& source, const LayoutSpec& target) const {
+  // TMOV issues one read and store per chunk, including a masked tail.
+  // Only logical lanes are written. Reserving a pad row issues no store.
+  const int64_t row_bytes = source.shape[1] * DTypeByteWidth(source.dtype);
+  const int64_t chunks = (row_bytes + 255) / 256;
+  const double addressing =
+      EstimateVecToMatPanelStrideCost(row_bytes / 32, chunks, target.compact == CompactMode::row_plus_one);
+  const double traffic = 2.0 * chunks * 256 / onchip_relayout_bytes_per_cycle;
+  return VecToMatAnalyticalCosts().pack_setup_cycles + source.shape[0] * (traffic + addressing);
 }
 
-double LayoutCostModel::EstimateVecToMatRepackCost(const ValueNode& source, const LayoutSpec& target) const {
-  // A separate repack reads the source and writes a new UB tile.
-  return FindVecToMatRepackCost(source, target)
-      .value_or(2.0 * source.ByteSize() / onchip_relayout_bytes_per_cycle);
-}
-
-std::optional<double> LayoutCostModel::FindVecToMatRegisterStoreCost(int64_t lanes,
-                                                                     int64_t block_stride) const {
-  auto table = layout_spec_->vec_to_mat_costs;
-  if (vec_to_mat_override) {
-    table.register_stores = vec_to_mat_override->register_stores.data();
-    table.num_register_stores = vec_to_mat_override->register_stores.size();
+double LayoutCostModel::EstimateColumnArithmeticCost(const ValueNode& data, const ValueNode& row,
+                                                     const ValueNode& output) const {
+  const auto& rates = layout_spec_->pricing.column_arithmetic;
+  // The dense TColExpandBinOp row loop issues one instruction per register
+  // chunk. Emulated 64-bit arithmetic and packed carriers use other recipes.
+  if (!rates || data.shape.size() != 2 || data.shape != output.shape || row.shape.size() != 2 ||
+      row.shape[0] != 1 || row.shape[1] != data.shape[1] || data.dtype != row.dtype ||
+      data.dtype != output.dtype || data.dtype.GetBit() > 32 || data.dtype.GetBit() < 8 ||
+      !data.has_dense_vec_span || !row.has_dense_vec_span || !output.has_dense_vec_span) {
+    return EstimateVecWorkCost(std::max(data.NumElements(), output.NumElements()));
   }
-  for (size_t i = 0; i < table.num_register_stores; ++i) {
-    const auto& row = table.register_stores[i];
-    if (row.lanes == lanes && row.block_stride == block_stride) return row.cycles;
-  }
-  return std::nullopt;
+  const int64_t row_bytes = data.shape[1] * DTypeByteWidth(data.dtype);
+  const int64_t chunks = (row_bytes + 255) / 256;
+  return rates->fixed_cycles +
+         data.shape[0] * (rates->cycles_per_row + (chunks - 1) * rates->cycles_per_extra_chunk);
 }
 
 void LayoutCostModel::ValidateUseHorizon() const {
@@ -376,26 +353,6 @@ void LayoutCostModel::ValidateUseHorizon() const {
         << "Forced Vec-to-Mat source must be ND, plain NZ, or RowPlusOne NZ";
     CHECK(!vec_to_mat_force->register_producer || vec_to_mat_force->source.IsVecToMatNz())
         << "A forced NZ register producer requires an NZ Vec-to-Mat source";
-  }
-  if (vec_to_mat_override) {
-    const auto validate = [](const std::optional<double>& cycles) {
-      CHECK(!cycles || (std::isfinite(*cycles) && *cycles >= 0))
-          << "Vec-to-Mat calibration cycles must be nonnegative and finite";
-    };
-    for (const auto& row : vec_to_mat_override->repacks) {
-      validate(row.plain_nz_repack);
-      validate(row.row_plus_one_repack);
-    }
-    for (const auto& row : vec_to_mat_override->inserts) {
-      validate(row.direct_nd_insert);
-      validate(row.plain_nz_insert);
-      validate(row.row_plus_one_insert);
-    }
-    for (const auto& row : vec_to_mat_override->register_stores) {
-      CHECK(row.lanes > 0 && row.block_stride > 0)
-          << "Vec-to-Mat register-store calibration requires positive lanes and block stride";
-      validate(row.cycles);
-    }
   }
   if (expected_uses < 1) throw pypto::ValueError("AutoLayout expected_uses must be positive");
   if (steady_state && expected_uses != 1) {
@@ -449,8 +406,12 @@ bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueN
          IsNzCompatibleShape(dst_node.shape, dst_node.dtype);
 }
 
+double LayoutCostModel::EstimateVecWorkCost(int64_t elements) const {
+  return static_cast<double>(elements) / vec_elements_per_cycle;
+}
+
 double LayoutCostModel::EstimateVbrcbCost(int64_t rows) const {
-  const auto& costs = layout_spec_->vec_broadcast_costs;
+  const auto& costs = layout_spec_->pricing.vec_broadcast;
   if (!costs) return 0.0;
   return vec_vbrcb_fixed_cycles.value_or(costs->fixed_cycles) +
          static_cast<double>(rows) * vec_vbrcb_cycles_per_row.value_or(costs->cycles_per_row);
@@ -730,7 +691,7 @@ double LayoutCostModel::EstimateStoreCost(const ValueNode& src_node, const Value
   const double odd_penalty = static_cast<double>(m_rows) * fixpipe_odd_n1_penalty_cycles.value_or(edge_rate) *
                              static_cast<double>(odd_n1 - 1);
   const bool use_nd_curve = dst_layout == LayoutSpec::ND() || (nz && !l0_costs_.bw_drain_nz);
-  const bool drain_overhead = layout_spec_->models_acc_to_nd_drain_overhead &&
+  const bool drain_overhead = layout_spec_->pricing.models_acc_to_nd_drain_overhead &&
                               src_node.memory_space == MemorySpace::Acc && use_nd_curve;
   const double row_floor = drain_overhead ? static_cast<double>(m_rows) * l0_costs_.drain_row_cycles : 0.0;
   return fixpipe_drain_fixed_cycles.value_or(drain_overhead ? l0_costs_.drain_fixed_cycles : 0.0) +
@@ -824,14 +785,10 @@ double LayoutCostModel::EstimateVecAdapterCost(const ValueNode& val_node,
   if (dst_layout == LayoutSpec::RowBcastFlat()) {
     const int64_t rows = val_node.shape[0];
     const int c0 = C0Elements(val_node.dtype);
-    return vec_row_expand_issue_cycles + static_cast<double>(rows * c0) / vec_elements_per_cycle +
-           EstimateVbrcbCost(rows);
+    return vec_row_expand_issue_cycles + EstimateVecWorkCost(rows * c0) + EstimateVbrcbCost(rows);
   }
   if (dst_layout.IsVecToMatNz()) {
-    // A forced probe or a whole-group ordinal comparison has no independent repack price.
-    if (val_node.preferred_shared_repack || (vec_to_mat_force && vec_to_mat_force->source == dst_layout))
-      return 0.0;
-    return EstimateVecToMatRepackCost(val_node, dst_layout);
+    return EstimateVecToMatPackCost(val_node, dst_layout);
   }
   // TTRANS reads the original tile and writes its transposed copy. The
   // companion transpose view simply reinterprets the same allocation.
@@ -907,13 +864,6 @@ double LayoutProblemInstance::EstimateConversionCost(const ValueNode& val_node, 
     const auto rows = val_node.shape[val_node.shape.size() - 2];
     const auto c0 = TryC0Elements(val_node.dtype);
     if (c0 && val_node.shape.back() == *c0 && rows > 0 && rows % 16 == 0) return 0.0;
-  }
-  if (frozen_conversion_costs && cost_model.SupportsVecTileConversion(val_node, src_layout, dst_layout)) {
-    const auto value = frozen_conversion_costs->find(val_node.name);
-    if (value != frozen_conversion_costs->end()) {
-      const auto pair = value->second.find({src_layout, dst_layout});
-      if (pair != value->second.end()) return pair->second;
-    }
   }
   return cost_model.EstimateConversionCost(val_node, src_layout, dst_layout);
 }

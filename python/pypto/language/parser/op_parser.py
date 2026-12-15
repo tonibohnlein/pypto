@@ -363,7 +363,7 @@ class OpParser:
         # rejected as well.
         explicit_split: ast.expr | None = None
         explicit_lane_stride: ast.expr | None = None
-        for kw in call.keywords:
+        for kw in (kw for kw in call.keywords if kw.arg != "attrs"):
             if kw.arg == "split":
                 explicit_split = kw.value
                 continue
@@ -412,6 +412,7 @@ class OpParser:
         # legacy ``tile.{op}`` form.
         is_tensor_operand = isinstance(operand_expr.type, ir.TensorType)
         op_ns = "tensor" if is_tensor_operand else "tile"
+        attrs = self.attrs.parse_op_attrs(call)
 
         if explicit_split is not None:
             # Outlined form — bypass the scope-stack requirement; the split is
@@ -469,7 +470,8 @@ class OpParser:
                         hint=hint,
                     )
                 kwargs["lane_stride"] = int(explicit_lane_stride.value)
-            return ir.create_op_call(f"{op_ns}.{op_name}", [operand_expr], kwargs, span)
+            result = ir.create_op_call(f"{op_ns}.{op_name}", [operand_expr], kwargs, span)
+            return self.attrs.attach_op_attrs(result, attrs)
 
         # High-level scoped form — inherit the mode from the enclosing scope.
         # This is the only path that emits the tensor form (region-only).
@@ -490,7 +492,8 @@ class OpParser:
                 hint=hint,
             )
         mode = self.regions.split_aiv_mode_stack[-1]
-        return ir.create_op_call(f"{op_ns}.{op_name}", [operand_expr], {"split": int(mode.value)}, span)
+        result = ir.create_op_call(f"{op_ns}.{op_name}", [operand_expr], {"split": int(mode.value)}, span)
+        return self.attrs.attach_op_attrs(result, attrs)
 
     def parse_op_positional_arg(self, arg: ast.expr) -> Any:
         """Parse a positional op argument.

@@ -828,16 +828,16 @@ def test_compact_scale_packing_and_float_payload_interleave(kind, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("mask", "expect_padding"),
+    ("mask", "expect_repack"),
     [
         ("pl.reg.full_mask(lanes=64)", False),
         ("pl.reg.active_mask(64, lanes=64)", False),
         ("pl.reg.active_mask(32, lanes=64)", True),
     ],
 )
-def test_register_cast_repack_ranking_requires_all_lanes(mask, expect_padding):
-    # The measured single-handoff cast ties and keeps plain NZ. Partial masks
-    # fall outside that model and use the ordinary one-handoff estimate.
+def test_register_cast_direct_write_requires_all_lanes(mask, expect_repack):
+    # A partial write must preserve the initialized lanes in the flat tile.
+    # A full write can produce padded NZ directly in the register helper.
     stores = []
     for offset in range(0, 64 * 64, 64):
         stores.extend(
@@ -871,8 +871,9 @@ def kernel(a: pl.Tensor[[64,64],pl.FP32], b: pl.Tensor[[64,64],pl.BF16],
         lowered = manager.run_passes(ir.Program([function], "RegisterCast", SPAN))
     vector = next(f for f in lowered.functions.values() if f.func_type == pl.FunctionType.AIV)
     emitted = python_print(vector)
-    assert "fractal_nz" in emitted
-    assert ("fractal_nz_row_plus_one" in emitted) == expect_padding
+    assert ("fractal_nz_row_plus_one" in emitted) == expect_repack
+    (helper,) = [f for f in lowered.functions.values() if f.func_type == pl.FunctionType.VF]
+    assert ("block_stride=65" in python_print(helper)) == (not expect_repack)
 
 
 def _register_fifo_input(
@@ -1032,7 +1033,8 @@ class OnePanel:
                 )
                 routes = list(csv.DictReader(listed.stdout.splitlines(), delimiter="\t"))
                 assert len({row["op_id"] for row in routes}) == 1, listed.stdout
-                assert {row["route"] for row in routes if row["pricing"] != "unavailable"} == expected_routes
+                available = {row["route"] for row in routes if row["pricing"] != "unavailable"}
+                assert available == expected_routes | {"plain-private", "row-plus-one-private"}
                 site = routes[0]["op_id"]
                 forced = subprocess.run(
                     [str(solver), "force-vec-to-mat-sites", str(before), str(after), f"{site}=direct"],
@@ -1087,14 +1089,14 @@ class OnePanel:
         ((32, 64), 64, "register-row-plus-one", 33, False),
         ((32, 64), 64, None, 33, False),
         ((32, 128), 64, "register-row-plus-one", 33, False),
-        ((32, 128), 64, None, 1, True),
+        ((32, 128), 64, None, 33, False),
         ((16, 256), 15, "plain", 1, True),
         ((16, 256), 15, "row-plus-one", 1, True),
         ((16, 256), 15, "register-nz", 16, False),
         ((16, 256), 15, "register-row-plus-one", 17, False),
-        ((16, 256), 15, None, 1, True),
+        ((16, 256), 15, None, 17, False),
         ((32, 64), "trips", "register-row-plus-one", 33, False),
-        ((32, 64), "trips", None, 1, True),
+        ((32, 64), "trips", None, 33, False),
     ],
 )
 def test_register_fifo_routes(shape, epochs, route, pitch, repack, direct_nz_probe):
@@ -1113,9 +1115,7 @@ def test_register_fifo_routes(shape, epochs, route, pitch, repack, direct_nz_pro
     )
     (push,) = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line]
     assert "pto.tpop_from_aiv" in bundle.caller_source
-    expect_padded = route in ("row-plus-one", "register-row-plus-one") or (
-        route is None and epochs != "trips"
-    )
+    expect_padded = route in (None, "row-plus-one", "register-row-plus-one")
     assert ("compact=2" in push) == expect_padded
     repacks = re.findall(r"pto\.tmov ins\([^\n]+loc=vec[^\n]+outs\([^\n]+loc=vec", bundle.caller_source)
     assert len(repacks) == int(repack)
@@ -1285,6 +1285,7 @@ def test_per_site_fifo_routes(direct_nz_probe):
 class SiteRoutes:
     @pl.function
     def mixed(self, x: pl.Tensor[[32, 64], pl.FP32], w: pl.Tensor[[64, 16], pl.FP16],
+              initial: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
               side: pl.Out[pl.Tensor[[32, 64], pl.FP16]],
               out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]) -> pl.Tensor[[32, 16], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP):
@@ -1293,7 +1294,9 @@ class SiteRoutes:
                 whole = pl.tile.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
                 whole_fp16 = pl.tile.cast(whole, pl.FP16, mode="rint", saturation_mode="off")
                 first = pl.aic_gather(whole_fp16)
-            acc = pl.tile.matmul(first, rhs)
+            initial = pl.tile.store(pl.tile.matmul(first, rhs), [0, 0], initial)
+        with pl.at(level=pl.Level.CORE_GROUP):
+            rhs = pl.tile.load(w, [0, 0], [64, 16], target_memory=pl.Mem.Mat)
             for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                 half = pl.tile.load(x, [lane * 16, 0], [16, 64], target_memory=pl.Mem.Vec)
                 shared = pl.tile.cast(half, pl.FP16, mode="rint", saturation_mode="off")
@@ -1301,7 +1304,7 @@ class SiteRoutes:
                 second = pl.aic_gather(shared)
                 exclusive = pl.tile.cast(half, pl.FP16, mode="rint", saturation_mode="off")
                 third = pl.aic_gather(exclusive)
-            acc = pl.tile.matmul_acc(acc, second, rhs)
+            acc = pl.tile.matmul(second, rhs)
             acc = pl.tile.matmul_acc(acc, third, rhs)
             out = pl.tile.store(acc, [0, 0], out)
         return out
@@ -1332,11 +1335,14 @@ class SiteRoutes:
         (route,) = [route for route, row in sites[site].items() if row["selected"] == "yes"]
         return route
 
-    def make_bundle(lowered):
+    def make_bundle(lowered, group):
+        # NONE and UP_DOWN belong to different core groups. Compile one
+        # AIC/AIV pair at a time, together with its local register helpers.
         endpoints = [
             f
             for f in lowered.functions.values()
-            if f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC, pl.FunctionType.VF)
+            if f.name.startswith(f"mixed_incore_{group}_")
+            and f.func_type in (pl.FunctionType.AIV, pl.FunctionType.AIC, pl.FunctionType.VF)
         ]
         return codegen.PTOCodegen().generate_bundle(
             ir.Program(endpoints, "SiteRoutes", SPAN),
@@ -1375,21 +1381,26 @@ class SiteRoutes:
         bad = run(command, target, "unknown=plain", succeeds=False)
         assert "Unknown Vec-to-Mat site" in bad.stderr and not target.exists()
         bad = run(command, target, f"{shared}=unknown", succeeds=False)
-        assert "Unknown Vec-to-Mat route" in bad.stderr and not target.exists()
+        assert "route 'unknown' unavailable" in bad.stderr and not target.exists()
         forced = read_sites(run(command, target, f"{shared}=row-plus-one", f"{exclusive}=register-nz"))
         assert selected(forced, whole) == "backend"
-        assert selected(forced, shared) == "row-plus-one"
+        assert selected(forced, shared) == "row-plus-one-private"
         assert selected(forced, exclusive) == "register-nz"
-        assert "excluded by probe request" in forced[exclusive]["plain"]["detail"]
+        assert "excluded by probe request" in forced[exclusive]["plain-private"]["detail"]
 
         def lower_selected():
             lowered = ir.deserialize_from_file(str(target))
             for step in tail:
                 lowered = step(lowered)
-            return make_bundle(lowered)
+            return make_bundle(lowered, 0), make_bundle(lowered, 1)
 
-        bundle = lower_selected()
-        pushes = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line]
+        baseline, bundle = lower_selected()
+        pushes = [
+            line
+            for group in (baseline, bundle)
+            for line in group.caller_source.splitlines()
+            if "pto.tpush_to_aic" in line
+        ]
         assert len(pushes) == 3
         assert [("split = 1" in line, "compact=2" in line) for line in pushes] == [
             (False, False),
@@ -1398,16 +1409,32 @@ class SiteRoutes:
         ]
         assert len(bundle.helpers) == 1
 
-        routes = [r for r, row in sites[exclusive].items() if row["pricing"] != "unavailable"]
-        for route in routes:
-            assignments = [f"{exclusive}={r}={0 if r == route else 1000000}" for r in routes]
+        # The split lane owns a local pack. Change the producer and pack
+        # prices separately while leaving the transfer at its native price.
+        routes = {r for r, row in sites[exclusive].items() if row["pricing"] != "unavailable"}
+        assert routes == {"plain-private", "row-plus-one-private", "register-nz", "register-row-plus-one"}
+        bad = run("price-vec-to-mat-sites", target, f"{exclusive}=plain=0", succeeds=False)
+        assert "COMPONENT:LAYOUT" in bad.stderr
+        for route in sorted(routes):
+            direct = route.startswith("register-")
+            padded = "row-plus-one" in route
+            pitch = "row-plus-one" if padded else "plain"
+            costs = {
+                "producer:flat": int(direct),
+                "producer:plain": 1,
+                "producer:row-plus-one": 1,
+                "pack:plain": 1,
+                "pack:row-plus-one": 1,
+            }
+            costs[f"{'producer' if direct else 'pack'}:{pitch}"] = 0
+            assignments = [f"{exclusive}={key}={penalty * 1000000}" for key, penalty in costs.items()]
             priced = read_sites(run("price-vec-to-mat-sites", target, *assignments))
             assert selected(priced, exclusive) == route
             assert selected(priced, whole) == selected(sites, whole)
-            bundle = lower_selected()
+            _, bundle = lower_selected()
             push = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line][-1]
-            assert ("compact=2" in push) == route.endswith("row-plus-one")
-            assert bool(bundle.helpers) == route.startswith("register-")
+            assert ("compact=2" in push) == padded
+            assert bool(bundle.helpers) == direct
             if bundle.helpers:
                 assert "pto.vsstb" in _compile_native_register_source(bundle.helpers[0].source, directory)
 
@@ -1791,9 +1818,9 @@ class CastFifo:
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("producer", ["cast", "col_expand_mul"])
-def test_unpriced_tile_producer_fifo_fits_without_repack(tmp_path, producer):
-    # The large tile becomes live after the producer. Its overlap with two BF16
-    # buffers would exceed Vec capacity, while one direct NZ destination fits.
+def test_tile_producer_fifo_fits_before_large_load(tmp_path, producer):
+    # Only one BF16 tile fits alongside the large load. The cast packs
+    # before that load and releases its flat result. Multiply writes NZ directly.
     matrix_dtype = "FP32" if producer == "cast" else "BF16"
     product = (
         'pl.cast(a, pl.BF16, mode="rint", saturation_mode="off")'
@@ -1824,8 +1851,15 @@ class CastPressure:
         output_dir=str(tmp_path),
     )
     caller = (tmp_path / "ptoas/gemm.pto").read_text()
-    assert f"pto.tpush_to_aic(%{producer}_dest" in caller
-    assert "pto.tcvt" not in caller and "pto.tcolexpandmul" not in caller
+    (push,) = [line for line in caller.splitlines() if "pto.tpush_to_aic(" in line]
+    value = push.split("pto.tpush_to_aic(")[1].split(" :")[0]
+    copies = [line for line in caller.splitlines() if "pto.tmov ins(" in line and f"outs({value} :" in line]
+    assert "compact=2" in push and "pto.tcolexpandmul" not in caller
+    if producer == "cast":
+        (pack,) = copies
+        assert caller.index("pto.tcvt") < caller.index(pack) < caller.index("pto.tload ins(%src")
+    else:
+        assert value.startswith("%col_expand_mul_dest") and not copies
 
 
 @pytest.mark.ptoas_compile
@@ -1887,6 +1921,8 @@ class BroadcastFifo:
     caller = bundle.caller_source
     pushes = [line for line in caller.splitlines() if "pto.tpush_to_aic(" in line]
     assert len(pushes) == 2
+    if route is None and columns == 128:
+        route = "register-row-plus-one"
     if route in (None, "plain", "row-plus-one"):
         assert caller.count("pto.tcolexpandmul ") == 2 and not bundle.helpers
         if columns == 16 and route is None:
@@ -1918,7 +1954,7 @@ class BroadcastFifo:
     [
         (16, "48", "local", False),
         (128, "48", "local", True),
-        (128, "trips", "local", False),
+        (128, "trips", "local", True),
         (128, "48", "hoisted", True),
         (128, "48", "mutated", False),
     ],
@@ -2132,8 +2168,11 @@ class SplitNative:
     )
     routes = list(csv.DictReader(listed.stdout.splitlines(), delimiter="\t"))
     assert len({row["op_id"] for row in routes}) == 1, listed.stdout
-    assert {row["route"] for row in routes if row["pricing"] != "unavailable"} == {"plain", "row-plus-one"}
-    for route in ("plain", "row-plus-one"):
+    assert {row["route"] for row in routes if row["pricing"] != "unavailable"} == {
+        "plain-private",
+        "row-plus-one-private",
+    }
+    for route in ("plain-private", "row-plus-one-private"):
         subprocess.run(
             [str(solver), "force-vec-to-mat-sites", str(before), str(after), f"{routes[0]['op_id']}={route}"],
             check=True,
@@ -2144,7 +2183,7 @@ class SplitNative:
         selected = ir.deserialize_from_file(str(after))
         rewritten = python_print(selected, format=False)
         assert "tile.move" in rewritten and "split=1" in rewritten
-        assert ("CompactMode.row_plus_one" in rewritten) == (route == "row-plus-one")
+        assert ("CompactMode.row_plus_one" in rewritten) == (route == "row-plus-one-private")
         with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, _backend=a5):
             for step in pipeline[layout + 1 :]:
                 selected = step(selected)
@@ -2153,7 +2192,7 @@ class SplitNative:
                 selected, emit_tile_addr=True, emit_source_loc=False
             )
         (push,) = [line for line in bundle.caller_source.splitlines() if "pto.tpush_to_aic" in line]
-        assert "split = 1" in push and ("compact=2" in push) == (route == "row-plus-one")
+        assert "split = 1" in push and ("compact=2" in push) == (route == "row-plus-one-private")
         pto = directory / f"{route}.pto"
         pto.write_text(bundle.caller_source)
         ptoas = find_ptoas_binary()

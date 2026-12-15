@@ -20,8 +20,9 @@
 
 ## Follow-up work after the A5 model survey
 
-- [x] **Phase 1 — revise the operator cost interface.** The [operator pricing packages P1.0–P1.5](auto-layout-operation-costs.md#operator-pricing-architecture) passed the 64-input replay and forced-route checks. Every modeled operation declares a formula. Each implementation owns its core and private adapters. Shared conversions and actual transfers retain separate charges.
-- [x] **Phase 2 — calibrate the initial producer cases.** The [FP16 FIFO study](a5-vec-to-mat-calibration.md#fp16-fifo-calibration) supports a narrow 64×144 tie-break for column add, multiply and two-reader multiply. The Qwen controls are unchanged. One trip remains unresolved.
+- [x] **Phase 1 — revise the operator cost interface.** The [operator pricing packages P1.0–P1.5](auto-layout-operation-costs.md#operator-pricing-architecture) passed the 64-input replay and forced-route checks. Each implementation owns its core and private adapters. Shared conversions and actual transfers retain separate charges.
+- [x] **Phase 2 — calibrate the initial producer cases.** The [FP16 FIFO study](a5-vec-to-mat-calibration.md#fp16-fifo-calibration) supplied a 64×144 tie-break. S5 removed it.
+- [x] Completed [simplified pricing S0–S6](auto-layout-cost-simplification.md), including device validation. The solver is unchanged.
 - [ ] **After calibration — prepare the branch for review.** Refresh the counts below, scope a stacked PR against #3539 and replay the solver and generated-code checks after cleanup.
 
 ### Deferred PR cleanup

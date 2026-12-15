@@ -77,9 +77,8 @@ struct NzRegisterProducerPlan {
   VarPtr allocation;
   TileTypePtr nz_type;
   TileTypePtr padded_type;
-  // Executed stores per producer call, grouped by register lanes.
-  std::map<int64_t, double> stores;
-  bool all_lanes_active = true;
+  // Executed stores per producer call.
+  double store_count;
   ProducerRecipe recipe;
   size_t shared_readers = 0;
 };
@@ -88,9 +87,6 @@ struct NzRegisterProducerPlan {
 struct ProducerImplementation {
   LayoutSpec output_layout;
   TileTypePtr output_type;
-  // True when all register lanes are active and executed store counts per lane width are known.
-  bool has_store_evidence = false;
-  std::map<int64_t, double> stores;
 };
 
 /// Advertised direct-write capabilities and writeback binding for a handoff producer.
@@ -98,14 +94,8 @@ struct ProducerCapabilities {
   CallPtr defining_write;
   std::shared_ptr<const NzRegisterProducerPlan> plan;
   std::vector<ProducerImplementation> implementations;
-  // True when direct lowering replaces a modeled tile op whose solver output must stay RowMajorFlat.
-  bool requires_row_major_producer = false;
   // True when direct lowering requires a single-use, whole-tile backing in the same execution domain.
   bool requires_single_use_whole_tile = false;
-  // True for the register-cast recipe covered by the device ranking.
-  bool supports_register_cast_ranking = false;
-  // Populated for native tile producers replaced by a synthesized VF.
-  std::string native_op_name;
 
   [[nodiscard]] const ProducerImplementation* FindImplementation(const LayoutSpec& layout) const {
     for (const auto& impl : implementations) {
@@ -154,9 +144,15 @@ FunctionPtr MaterializeNzRegisterProducer(const NzRegisterProducerPlan& plan, bo
 FunctionPtr BuildNzTileProducer(const std::string& name, const CallPtr& producer,
                                 const std::vector<VarPtr>& inputs, const TileTypePtr& dest, const Span& span);
 
-/// Number of contiguous 64-lane stores in an outlined, fully active FP32-to-BF16
-/// copy. This describes the existing producer; it grants no permission to rewrite it.
-int64_t CountMeasuredRegisterCastStores(const FunctionPtr& vf);
+/// Price the instructions emitted by BuildNzTileProducer for a proven destination.
+[[nodiscard]] double EstimateNzTileProducerCost(const LayoutCostModel& model, const CallPtr& producer,
+                                                const TileType& dest);
+
+/// Price the stores owned by an exclusive outlined writer whose arithmetic
+/// does not change with its output descriptor.
+[[nodiscard]] double EstimateOutlinedVecToMatStores(const LayoutCostModel& model,
+                                                    const NzRegisterProducerPlan& plan,
+                                                    const ValueNode& value, const LayoutSpec& layout);
 
 struct ProducerDiscoveryCounts {
   size_t caller_statements = 0;

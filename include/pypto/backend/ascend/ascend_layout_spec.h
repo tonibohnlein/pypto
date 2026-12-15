@@ -12,7 +12,6 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_LAYOUT_SPEC_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_LAYOUT_SPEC_H_
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -63,9 +62,10 @@ enum class NzMatLoadEncoding { Gap16, Gap16WithSplit, BytePitch40WithSplit };
 struct VecBroadcastCosts {
   double fixed_cycles;
   double cycles_per_row;
+  double cycles_per_extra_chunk = 0;
 };
 
-// Calibration keys. The mixed profiles may describe several physical paths.
+// Protocol selection for forced compiler probes.
 enum class VecToMatProtocol { AivInsert, MixedFifo };
 
 enum class VecToMatTransfer { AivInsert, UnsplitFifo, SplitFifo, SplitGather };
@@ -96,91 +96,17 @@ struct VecToMatCapabilities {
   [[nodiscard]] bool Available() const;
 };
 
-struct VecToMatRepackCosts {
-  DataType dtype;
-  int64_t rows;
-  int64_t columns;
-  std::optional<double> plain_nz_repack;
-  std::optional<double> row_plus_one_repack;
-};
-
-struct VecToMatInsertCosts {
-  VecToMatProtocol protocol;
-  DataType dtype;
-  int64_t rows;
-  int64_t columns;
-  int64_t parent_rows;
-  int64_t parent_columns;
-  int64_t row_offset;
-  int64_t col_offset;
-  std::optional<double> direct_nd_insert;
-  std::optional<double> plain_nz_insert;
-  std::optional<double> row_plus_one_insert;
-};
-
-/// BF16 register-store cycles per executed instruction at one lane count and
-/// 32-byte block stride. Stride one describes the ordinary contiguous store.
-struct VecToMatRegisterStoreCosts {
-  int64_t lanes;
-  int64_t block_stride;
-  double cycles;
-};
-
-/// Relative whole-route camodel cycles for one ND source and one full Mat destination.
-struct VecToMatSingleUseModel {
-  double one_panel_setup;
-  double one_panel_cycles_per_row;
-  double wide_cycles_per_extra_panel_row;
-
-  struct RouteCosts {
-    std::optional<double> direct;
-    double plain;
-    double padded;
-    bool extrapolated_geometry = false;
-  };
-  [[nodiscard]] std::optional<RouteCosts> Estimate(int64_t rows, int64_t columns) const;
-};
-
-/// Padded versus plain NZ for one full-window handoff group on physical 950PR.
-enum class RepackRank { Plain, Padded, Tie };
-
-// Hardware time relative to writing a flat tile and repacking to plain NZ.
-enum class RegisterHandoff { RepackPlain, RepackPadded, WritePlain, WritePadded };
-struct NativeFifoRank {
-  bool prefer_register;
-  bool interpolated_width;
-};
-struct VecToMatDeviceRanking {
-  using RegisterOrder = std::array<RegisterHandoff, 4>;
-  [[nodiscard]] static std::optional<RegisterOrder> RegisterCastOrder(VecToMatProtocol protocol, int64_t rows,
-                                                                      int64_t cols, int64_t stores,
-                                                                      int64_t epochs);
-  [[nodiscard]] static std::optional<RepackRank> Ordinary(VecToMatProtocol protocol, DataType dtype,
-                                                          int64_t rows, int64_t cols, size_t fanout,
-                                                          int64_t epochs);
-  [[nodiscard]] static std::optional<RepackRank> RegisterCast(VecToMatProtocol protocol, int64_t rows,
-                                                              int64_t cols, int64_t stores, int64_t epochs);
-  /// Relative ranking at the same NZ pitch. An unresolved contrast has no ranking.
-  [[nodiscard]] static std::optional<NativeFifoRank> NativeProducer(
-      VecToMatProtocol protocol, const std::shared_ptr<const ir::Op>& producer, DataType dtype, int64_t rows,
-      int64_t cols, int64_t epochs);
-  /// Complete unsplit FIFO routes in one sequential loop. Zero means a runtime bound.
-  [[nodiscard]] static bool PreferPaddedRegister(VecToMatProtocol protocol,
-                                                 const std::shared_ptr<const ir::Op>& producer,
-                                                 DataType dtype, int64_t rows, int64_t cols, size_t readers,
-                                                 int64_t epochs);
-  /// Whole-leaf pitch ordering for the measured split FP16 cast and repack.
-  [[nodiscard]] static std::optional<RepackRank> SplitNativeRepack(
-      const std::shared_ptr<const ir::Call>& cast, const ir::TileType& joined);
-};
-
-struct VecToMatCostTable {
-  const VecToMatRepackCosts* repacks = nullptr;
-  size_t num_repacks = 0;
-  const VecToMatInsertCosts* inserts = nullptr;
-  size_t num_inserts = 0;
-  const VecToMatRegisterStoreCosts* register_stores = nullptr;
-  size_t num_register_stores = 0;
+/// Analytical issue costs for copying a Vec tile or writing NZ from registers.
+struct VecToMatAnalyticalCosts {
+  static constexpr double gather_store_barrier_cycles = 39;
+  double pack_setup_cycles = 30;
+  double register_setup_cycles = 41;
+  double register_chunk_cycles = 1.65;
+  double register_cast_chunk_cycles = 2;
+  double register_cast_extra_chunk_cycles = 12;
+  double register_cast_tail_cycles = 5;
+  double register_tail_cycles = 1.95;
+  double unstaggered_panel_cycles = 1;
 };
 
 /// Identify the first backend requirement that excludes the Mat transpose view.
@@ -192,23 +118,26 @@ enum class RhsTransposeSupport {
   IncompatibleMxConsumer,
 };
 
-struct AscendLayoutSpec {
-  NzMatLoadEncoding nz_mat_load_encoding = NzMatLoadEncoding::Gap16;
-  GmToMatCostModel gm_to_mat_costs{};
-  /// Relayout a Vec subview into compact storage with a different physical pitch.
-  bool supports_strided_vec_relayout = false;
+struct AscendLayoutPricing {
+  GmToMatCostModel gm_to_mat{};
   /// Cost charged for expanding a column into a Vec row-broadcast operand.
-  std::optional<VecBroadcastCosts> vec_broadcast_costs = VecBroadcastCosts{4.0, 0.5};
+  std::optional<VecBroadcastCosts> vec_broadcast = VecBroadcastCosts{4.0, 0.5};
   /// Include the L0 drain's fixed cost and narrow-row floor in Acc-to-ND estimates.
   bool models_acc_to_nd_drain_overhead = false;
+  VecToMatAnalyticalCosts vec_to_mat_analytical{};
+  /// Native column add/multiply row loop, independent of any subsequent transfer.
+  std::optional<VecBroadcastCosts> column_arithmetic = std::nullopt;
+};
+
+struct AscendLayoutSpec {
+  NzMatLoadEncoding nz_mat_load_encoding = NzMatLoadEncoding::Gap16;
+  /// Relayout a Vec subview into compact storage with a different physical pitch.
+  bool supports_strided_vec_relayout = false;
   /// Native transfer and producer implementations independent of calibration.
   VecToMatCapabilities vec_to_mat{};
-  /// Optional measured component prices for the legal handoff routes.
-  VecToMatCostTable vec_to_mat_costs = {};
-  std::optional<VecToMatSingleUseModel> single_use_vec_to_mat = std::nullopt;
-  bool has_device_repack_ranking = false;
   /// E4M3FN NZ FIFO followed by a Mat transpose view and a Right load.
   bool supports_mx_right_transpose_view = false;
+  AscendLayoutPricing pricing{};
 };
 
 /// Query a Mat transpose view from a dense Vec N×K payload to a K×N Right operand.
@@ -221,7 +150,8 @@ struct AscendLayoutSpec {
 [[nodiscard]] bool SupportsVecToMatEndpoint(const AscendLayoutSpec& spec, VecToMatTransfer transfer,
                                             const ir::TileType& source, const ir::TileType& target);
 
-/// Element count in one 32-byte NZ panel of a supported native handoff payload.
+/// Element count in one 32-byte NZ panel for the 16-bit native layout planner.
+/// Other payloads have their own lowering and window contracts.
 [[nodiscard]] std::optional<int64_t> NativeVecToMatPanelColumns(DataType dtype);
 
 [[nodiscard]] bool SupportsVecToMatRegisterProducer(const AscendLayoutSpec& spec, DataType dtype);

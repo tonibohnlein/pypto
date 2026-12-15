@@ -1,4 +1,186 @@
-# A5 Vec-to-Mat camodel calibration
+# A5 Vec-to-Mat calibration
+
+## Isolated producer work on Ascend950PR
+
+The [operator model](auto-layout-operation-costs.md) separates the producer,
+TMOV and transfer. Earlier experiments below report whole-route comparisons
+on their respective revisions. Those tables help reproduce the investigations.
+They cannot supply prices for individual instructions.
+
+### Measurement protocol
+
+Start with pre-pass IR from `tests/benchmarks/a5_vec_to_mat/producer_sweep.py`.
+Force plain and RowPlusOne for both the native producer with TMOV and the
+direct register writer. Retain a fifth native-only version. For these isolated
+runs disable Cube and remove the FIFO. Load the inputs once and keep them
+live across repeats. Give the input, broadcast, flat and packed tiles disjoint
+storage. An earlier version allowed reuse of a dead input while repeating the
+operation. Its data were discarded.
+
+Time the emitted computation with counter reads and drained endpoints.
+Measure a native producer and its dependent copy together. Obtain the
+incremental copy cost by subtracting the native-only result. Keep the barrier
+between producer and TMOV. For each arm use 30 alternating samples, drop
+the first four pairs and divide the difference of medians by 64 − 16.
+Repeat with 96 − 32. Use two seeds and three shuffled, mirrored pairs per
+seed. Check all logical elements through their physical panel addresses
+and guard words after each run. These measurements exclude GM traffic,
+Cube operations and FIFO synchronization. The timing includes residual
+effects of the isolated loop. It provides a relative scale for estimates.
+
+| Training family | Shapes | TaskQueue job |
+| --- | --- | --- |
+| FP16 column multiply | 32×32, 32×64, 32×128, 64×96, 64×176, 96×48, 96×192, 96×256, 128×128 | `task_20261215_212536_59004620061` |
+| FP32 → FP16 cast, RINT/OFF | 32×48, 32×64, 48×96, 48×192, 64×160, 96×128 | `task_20261215_213347_6032196533` |
+
+All 75 instrumented implementations passed. Use the following nonnegative
+least-squares estimates for multiply as a reference. Let `R` count rows,
+`G` count 256-byte input chunks per row rounded up, `P` count 32-byte output
+panels, and `U` be `P − G` for plain or zero for padded. Use output chunks
+for the TMOV. The coefficients are measured in counter ticks.
+
+- Native multiply ≈ `10.94 + R × (3.636 + 0.606 × (G − 1))`.
+- Incremental TMOV ≈ `17.51 + R × (1.153 G + 0.577 U)`.
+- Direct multiply ≈ `23.55 + R × (0.951 G + 1.126 tail + 0.579 U + 22.34 short)`.
+  The fit uses indicators for a masked last chunk and a row shorter than
+  half a register. Only two short-row shapes supplied the latter estimate.
+
+The model normalizes one 256-byte copy to two units at the existing
+on-chip rate. This gives 0.577 ticks per modeled cycle. It does not measure
+the clock frequency. The alternate repeat range gave mean absolute errors
+of 0.03, 13.30 and 11.57 ticks respectively on these same shapes. Use the
+shared stride term as an approximation. For the cast, the padded direct
+implementation took 61.2 ticks for 32×64 against 134.6 for native plus
+padded TMOV. At 96×128 it took 783.1 against 269.1. Multiple input chunks
+and a masked gather followed by conversion require separate estimates.
+The limited data support a coarse work model with uncertainty on unseen
+patterns. They give no reason to disable any legal cast.
+
+### Why masked rows can be expensive
+
+For the direct writer, inspect the disassembly of the linked AIV child.
+The slow loops showed `SMEM_BAR.VST_VLD` after the strided store. To test
+whether this depended on placement, shift only the destination pointer
+and its dump by 0, 32, 64, 96, 128 or 256 bytes. Keep the pitch,
+input addresses, valid lanes and operations fixed within each comparison.
+This experiment used the padded writer. Read the child bytes at dispatch
+and compare their hash to the disassembled payload. TaskQueue job
+`task_20261215_214249_6191634134` passed all 30 packed and guard checks.
+The table shows the change across adjacent 32-byte steps. Differences are
+paired means with 95% t half-widths across 12 blocks, in ticks per repeat.
+
+| Writer | Extra gap in bytes | Before → after | Before minus after | In-loop barrier |
+| --- | ---: | ---: | ---: | --- |
+| Multiply 32×32 | 96 → 128 | 828.03 → 94.56 | 733.47 ± 0.08 | VST_VLD disappears |
+| Multiply 96×48 | 32 → 64 | 2418.34 → 210.93 | 2207.41 ± 0.20 | VST_VLD disappears |
+| Cast 32×48 | 32 → 64 | 949.26 → 80.01 | 869.25 ± 0.10 | VST_VLD disappears |
+| Multiply 32×64 | 0 → 32 | 94.56 → 94.57 | −0.02 ± 0.02 | Neither loop has VST_VLD |
+| Cast 96×128 | 32 → 64 | 783.07 → 783.05 | 0.02 ± 0.09 | Both keep VST_VST |
+
+For these generated kernels the barrier disappeared when a full 256-byte
+span from the last gather address no longer reached the output. With adjacent
+allocations the intervening space includes one broadcast row for add or
+multiply and no broadcast row for cast. This explains the short-row term
+in the fit and the much costlier partial cast. AutoLayout runs before final
+placement. It can estimate the hazard but cannot predict the actual gap
+in every program. Keep all legal pitches. Changes to allocation or
+synchronization require separate validation. These ratios are specific to
+the isolated loop.
+
+### Final model and independent validation
+
+The target uses 30 setup cycles for a pack, two units per 256-byte output
+chunk and one unit per additional plain panel within a chunk. Native
+column arithmetic uses 19 setup cycles and 6.3 per row plus 1.05 per
+additional chunk. A direct writer uses 41 setup cycles and the same plain
+panel term. Broadcast work is 1.65 per input chunk plus 1.95 per partial
+chunk. Conversion uses two for the first input chunk, 12 per additional
+chunk and five for a partial chunk. Add 39 per row for a masked gather
+whose register span could reach the output under adjacent placement.
+All terms are estimates. Register eligibility and capacity remain separate.
+
+Use the checkout on `native-auto-layout-a5-calibration` based on `5ce31d8c`,
+runtime `9302b0346dfc7fcbe209c5ec5f00b045b36cfb50`,
+PTO-ISA `01439aa71c1affc1751d60efa55324978bcfc533`, PTOAS v0.80 and
+CANN 9.3.0-beta.1. The timing build used the task-local extension
+`python/pypto/pypto_core.cpython-312-x86_64-linux-gnu.so` with SHA-256
+`0fb3096c70acd35f1b8a5431079b47a53e4159cfbd3a9dcacf38cd7aade50ff1`.
+The probe had SHA-256
+`9467c91b883360e65fbb76437c03ee093e67e9976deb2609b85866f927fa187a`.
+Run with Ascend950, ONBOARD and the PYPTO memory planner. The Ascend950PR
+V100 reported software 25.9.0, firmware 9.2.0.103.201 and compatibility
+**NOK**. Treat results as local to that stack.
+
+Each FIFO case uses a runtime loop bound of 64, alternating two input
+tiles and writing distinct output slices. Check one, 16 and 64 trips
+against exact FP32 projections, including sentinel slices and an incorrect
+trip-count control. Force each pitch for the native plus pack and register
+implementations. Check emitted pitches, helper and transfer counts. All
+32 forced AIC/AIV pairs matched their reference hashes. The unforced
+programs matched the corresponding forced implementation. The 28 FP16
+forced arms also passed an earlier independent packed-byte and guard check
+in `task_20261215_211020_54044321366`.
+
+Use seeds 240113 and 411047 with six paired blocks per seed in shuffled
+and reversed order. For each arm take the median device wall time of 25
+dispatches after ten warmups. Compare the independently measured compiler
+choice with the previous choice and the fastest mean among the four forced
+arms. The previous implementation is represented by its matching binary.
+For BF16 add the reference is S1, where the direct lowering became available.
+The identical-binary control repeats the same padded repack. The noise band is symmetric
+with radius equal to the largest absolute endpoint of its paired 95%
+t interval. Flag a material regression when the lower endpoint of the
+new minus previous interval exceeds both the band and 1% of the previous
+time. Report paired Fieller intervals for the ratio, conditional on the
+observed fastest arm. No timing in the table was used for fitting.
+
+TaskQueue allocated physical card 0 to `task_20261215_221718_66989416122`
+and `task_20261215_221846_67281814272`. Times are in µs. Intervals are
+95%. A final ×2 indicates two readers of one result.
+
+| Case | Previous → selected | Best forced | Selected / best | Selected − previous | Band ± | Peak Vec bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP16 mul 64×144 | 84.89 → 84.83 | 84.89 | 0.9994 [0.9957, 1.0030] | -0.05 [-0.36, 0.25] | 0.61 | 37,440 |
+| FP16 add 64×144 | 84.36 → 84.50 | 84.36 | 1.0016 [0.9965, 1.0067] | 0.14 [-0.29, 0.57] | 0.49 | 37,440 |
+| FP16 mul 64×144 ×2 | 97.42 → 97.73 | 97.42 | 1.0032 [1.0002, 1.0062] | 0.31 [0.02, 0.60] | 0.67 | 37,440 |
+| FP16 mul 48×112 | 87.70 → 75.13 | 74.93 | 1.0027 [0.9951, 1.0102] | -12.57 [-13.08, -12.06] | 0.49 | 21,728 → 21,952 |
+| FP16 add 80×128 | 103.06 → 76.96 | 76.63 | 1.0044 [0.9971, 1.0117] | -26.10 [-26.56, -25.64] | 0.52 | 41,216 → 41,472 |
+| FP16 mul 96×160 ×2 | 154.19 → 100.74 | 100.62 | 1.0012 [0.9986, 1.0038] | -53.45 [-53.79, -53.11] | 0.33 | 61,760 → 62,080 |
+| FP16 mul 64×64 | 89.78 → 75.20 | 75.39 | 0.9974 [0.9917, 1.0032] | -14.58 [-15.08, -14.08] | 0.42 | 16,512 → 16,640 |
+| BF16 add 48×112 | 87.79 → 75.47 | 75.32 | 1.0019 [0.9969, 1.0070] | -12.32 [-12.68, -11.97] | 0.47 | 21,952 |
+| Qwen solve_tril | 510.04 → 511.13 | 507.48 | 1.0072 [1.0050, 1.0094] | 1.09 [-0.18, 2.36] | 0.88 | 98,304 |
+
+All eight FIFO programs selected the fastest forced binary, a padded
+register write. Independent measurements of the same binary can give
+ratios on either side of one. The three 64×144 controls kept the same
+implementation and their differences stayed within the noise band.
+The four changed FP16 cases took 14.34–34.66% less time. BF16 add took
+14.04% less than S1. The displaced native implementations packed to
+plain NZ for shared 96×160 and padded NZ elsewhere. The Vec column shows
+the final modeled peak, with the previous peak where both were compared.
+
+Task `task_20261215_214756_6231933883` tested Qwen `solve_tril` with
+1,024 tokens from PyPTO-Lib `77d40edbc69c5d20232ec5f0c590e5fb41a4e16f`.
+One DM copy supplies two readers and one NM copy supplies one. All three
+transfers remain. With seeds 71023 and 56873, rotate the four combinations
+of DM and NM pitches, the automatic choice and a baseline repeat in
+balanced pairs. All arms matched the model reference and produced
+bitwise identical outputs. The S6 build matched every timed AIC/AIV
+binary hash. The previous choice used plain DM and padded NM. The new
+choice padded both and took 0.72% [0.50%, 0.94%] longer than plain/plain.
+Its difference from the previous choice was unresolved. This is a
+prediction miss on a complete stage where allocation and scheduling
+can also affect time. Keep it as a regression case. No case crossed the
+material regression threshold.
+
+Local evidence under `build_output/simple-layout/` includes `protocol.txt`,
+`validation-protocol.txt`, `qprotocol.txt`, the runners in `tests/benchmarks/`,
+`s6/summary.tsv` and the paired observations in `s6device/paired.json`,
+`s6bf/paired.json` and `s4q/solve_tril/paired.json`. On this server submit
+all device work with `task-submit --device auto`. Use the granted logical
+device and leave `ASCEND_RT_VISIBLE_DEVICES` under queue control.
+
+## Earlier camodel campaign
 
 Run the software camodel for `Ascend950PR_9599` with zero physical cards. Allow up to four hours including setup, collection, checks, and packaging. This campaign tests A5 on-chip Vec-to-Mat handoffs. It does not estimate device runtime or validate an AutoLayout cost table by itself.
 
@@ -385,17 +567,21 @@ The direct implementation requires full static windows, a dense Vec input, an in
 
 A full-window `tile.col_expand_mul` can also produce the FIFO payload directly. The matrix and its single broadcast row must be dense, read-only FP16 or BF16 inputs of the same dtype, and the product must feed only the handoff. The helper reuses each scale vector across rows and writes the products into plain or RowPlusOne NZ. Inputs may have other readers. The allocator retains the matrix through its last use, including a second multiply with another scale row as in Qwen GDN `wy_fast`. Both direct writes compete with native multiply plus repack in ordinary search. Ranking a direct write ahead of its same-pitch repack on cost requires a model for replacing the native multiply with the register helper.
 
-For FP16 `tile.col_expand_add` on an unsplit FIFO, the same full-window and
+For FP16 and BF16 `tile.col_expand_add` on an unsplit FIFO, the same full-window and
 single-reader proofs admit one VF that writes either NZ pitch directly. It
-loads each broadcast chunk once and emits the same zeroing FP16 VADD as the
+loads each broadcast chunk once and emits the same zeroing VADD as the
 native instruction. At width 144 the final chunk gathers 16 active lanes
 from each input, adds those lanes, and writes one full 32-byte panel. For
 row `r` and panel `p`, the store starts at element
 `p * pitch * 16 + r * 16`, with `pitch` equal to the row count or the row
 count plus one. Masked validity windows, partial panels, other dtypes, and
-split gathers keep their previous lowering. The register add uses the
-same-pitch analytical estimate. Measured producer rankings for multiply and
-cast do not apply.
+split gathers keep their previous lowering.
+The [simplification work](auto-layout-cost-simplification.md) removed a
+redundant FP16 guard. A 48×112 BF16 input exercises seven complete panels
+and a masked vector tail. On a physical 950PR the unforced program and all
+four forced implementations agreed exactly with the CPU reference at 1, 16
+and 64 iterations for two seeds. These dimensions exercise the capability
+and do not restrict selection.
 
 A single 16-column panel can use the flat FIFO transfer as well as either direct producer. Eligibility follows the target transfer contract and the 32-byte register-store addressing. The shapes used to fit the timing model impose no upper size limit on the producer rewrite.
 
@@ -735,51 +921,12 @@ They cannot predict the overlap with Cube work or a stage's wall time.
 
 ### How a handoff is priced
 
-1. In `extractor.cpp`, `HandoffFacts` collects the window, execution domain,
-   reader counts and producer facts. `LegalHandoffRoutes` checks each transfer
-   and pitch against the backend and the actual Vec backing. A missing price
-   never removes a legal candidate.
-2. In `vec_to_mat_cost.cpp`, `PriceVecToMatRoutes` looks up evidence once for
-   the site and prices each candidate. Keep device measurements and their
-   validity checks in the backend. A same-pitch producer tie requires equal
-   charges and matching input assignments. The split-gather comparison
-   orders only the two repacks. Neither preference imposes a cycle penalty.
-3. Extraction binds the resulting recipes to solver inputs, private copies
-   and direct-write lifetimes. The solver checks UB capacity and accounts
-   for each shared conversion once. If mutable backing forces a private
-   copy during cleanup, the operator takes its cost and the diagnostic
-   records the new placement. `operation_prices.cpp` freezes the surviving
-   candidates before applying any comparable operation prices.
-
-Run `auto_layout_solver list-vec-to-mat INPUT --dump-operation-costs` and
-inspect the handoff rows. `repack_scope` is `none`, `private` or `shared`.
-The initial operator charge per invocation is the sum of `store_cycles`,
-`transfer_cycles`, `repack_cycles`, `baseline_cycles`, `post_move_cycles`
-and `producer_cycles`. The last field holds the calibrated relative charge.
-The baseline holds an indivisible route score or a proxy for an unpriced
-producer. A zero component means no separate charge. For example, the
-direct `wy_fast` route has a baseline and no copy. Its native peer has the
-same baseline and a private copy already covered by that score. In
-`chunk_o` the split transfer and the private repack are priced separately.
-For a split handoff, `legacy_cycles` on the transfer row covers only that
-transfer. Count the breakdown once per configuration across all rows.
-
-### Per-site compiler probe
-
-Use the `auto_layout_solver` executable with a serialized program captured
-just before AutoLayout. `list-vec-to-mat INPUT` reports operation IDs,
-available routes, pitch, ordinary selection and pricing provenance. To force
-multiple sites, run `force-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE [...]`.
-Only the specified sites are constrained. The benchmark can also inject
-`price-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE=CYCLES [...]` while retaining
-all alternatives and running the ordinary solver on that instance. Run the
-production suffix on `OUTPUT` to inspect or compile the resulting FIFO.
-
-The TSV retains `pricing` for existing readers. For same-pitch native
-producer comparisons and split FIFO repacks, `price_basis` preserves the
-original estimate and `tie_preference` identifies the secondary device
-preference shared by the competing recipes. A blank preference means no
-such secondary comparison. Use `selected` for the solver's actual decision.
+For current [prices and probe commands](auto-layout-operation-costs.md),
+follow the selected producer, private or shared copy and each transfer.
+To reproduce an earlier whole-route price experiment, use the revision
+that produced its measurements. In particular the old per-site route
+price override cannot express joint ownership when several readers use
+one materialization. The current probe accepts individual component prices.
 
 ### Authored row-split FIFO
 

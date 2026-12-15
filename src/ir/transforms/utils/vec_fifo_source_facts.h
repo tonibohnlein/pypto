@@ -95,6 +95,8 @@ class VecFifoSourceFacts {
     // Non-identity views still alias the storage for effects. Their address
     // map and independent descriptor are outside this rectangular proof.
     bool identity;
+    // Only a direct transpose view can recover the owner's axes via TTRANS.
+    bool transposed = false;
   };
 
   struct Storage {
@@ -188,16 +190,18 @@ class VecFifoSourceFacts {
     return type.memref_ && *type.memref_ ? (*type.memref_)->base_.get() : var.get();
   }
 
-  static bool HasDenseAddresses(const TileType& type) {
+  static bool HasDenseAddresses(const TileType& type, TileLayout layout = TileLayout::row_major) {
     if (type.shape_.size() != 2) return false;
     const auto rows = As<ConstInt>(type.shape_[0]);
     const auto cols = As<ConstInt>(type.shape_[1]);
     if (!rows || rows->value_ <= 0 || !cols || cols->value_ <= 0) return false;
     const auto view = tile_view_semantics::GetEffectiveTileView(type);
-    if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
-        view.compact != CompactMode::null || (view.start_offset && !IsConstValue(view.start_offset, 0)) ||
-        (!view.stride.empty() && (view.stride.size() != 2 || !IsConstValue(view.stride[0], cols->value_) ||
-                                  !IsConstValue(view.stride[1], 1)))) {
+    const bool row_major = layout == TileLayout::row_major;
+    if (view.blayout != layout || view.slayout != TileLayout::none_box || view.compact != CompactMode::null ||
+        (view.start_offset && !IsConstValue(view.start_offset, 0)) ||
+        (!view.stride.empty() &&
+         (view.stride.size() != 2 || !IsConstValue(view.stride[0], row_major ? cols->value_ : 1) ||
+          !IsConstValue(view.stride[1], row_major ? 1 : rows->value_)))) {
       return false;
     }
     if (!type.memref_ || !*type.memref_) return true;
@@ -452,6 +456,28 @@ class VecFifoSourceFacts {
     }
   }
 
+  // A DN load followed by a row-major view and TTRANS produces a fresh
+  // dense tile. Check the reaching storage before processing scratch effects.
+  // A view alone never certifies a full write, even on a square tile.
+  bool TransposesFullView(const CallPtr& call, const TileType& result) const {
+    if (!IsOp(call, "tile.transpose") || call->args_.size() < 3 || !IsConstValue(call->args_[1], 0) ||
+        !IsConstValue(call->args_[2], 1) || !HasDenseAddresses(result)) {
+      return false;
+    }
+    const auto& input = call->args_[0];
+    const auto handle = FindHandle(input);
+    if (!handle || !handle->transposed) return false;
+    const auto state = Lookup(handle->storage);
+    if (!state || state->owner != handle->owner || state->loop != loop_ || !state->full) return false;
+    const auto tile = As<TileType>(input->GetType());
+    const auto owner = As<TileType>(state->owner->GetType());
+    return owner && tile && HasDenseAddresses(*owner, TileLayout::col_major) &&
+           owner->dtype_ == result.dtype_ && Equivalent(owner->shape_, result.shape_) &&
+           Equivalent(state->valid, owner->shape_) && HasDenseAddresses(*tile) &&
+           Equivalent(tile_view_semantics::GetEffectiveTileView(*tile).valid_shape, tile->shape_) &&
+           Equivalent(tile_view_semantics::GetEffectiveTileView(result).valid_shape, result.shape_);
+  }
+
   void RecordCall(const CallPtr& call, const VarPtr& result = nullptr) {
     RecordUse(call);
     RecordInsertUse(call);
@@ -459,6 +485,7 @@ class VecFifoSourceFacts {
     const auto alias_index = ResultAliasedArgIndex(call);
     const bool view = op_predicates::IsBufferAliasingViewOp(call->op_->name_);
     const bool update = IsOp(call, "tile.set_validshape");
+    const bool full_transpose = type && TransposesFullView(call, *type);
     const bool fill_has_data =
         IsOp(call, "tile.fillpad") && !call->args_.empty() && HasInitializedWindow(call->args_[0]);
     if (update && call->args_.size() == 3) {
@@ -484,7 +511,8 @@ class VecFifoSourceFacts {
         // An in-place fill may present the result through a distinct live
         // descriptor. Keep its alias effects, without giving the old
         // descriptor the result's updated extents.
-        handles_.emplace(result.get(), Handle{previous.storage, previous.owner, previous.identity && update});
+        handles_.emplace(result.get(), Handle{previous.storage, previous.owner, previous.identity && update,
+                                              previous.identity && IsOp(call, "tile.transpose_view")});
       }
       return;
     }
@@ -494,7 +522,7 @@ class VecFifoSourceFacts {
     handles_.emplace(result.get(), Handle{key, result.get(), true});
     auto valid = tile_view_semantics::GetEffectiveTileView(*type).valid_shape;
     Storage state{result.get(), loop_, valid, {}, false, !op_predicates::IsTPop(call)};
-    if (fill_has_data || (IsOp(call, "tile.full") && Equivalent(valid, type->shape_))) {
+    if (full_transpose || fill_has_data || (IsOp(call, "tile.full") && Equivalent(valid, type->shape_))) {
       state.full = true;
     } else if (InitializesResult(call, registry.GetEntry(call->op_->name_), valid)) {
       state.initialized = std::move(valid);

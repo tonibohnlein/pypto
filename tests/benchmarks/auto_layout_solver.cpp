@@ -68,7 +68,7 @@ struct OperationCostProbeOptions {
       model.record_operation_costs = true;
       dump |= flag == "--dump-operation-costs";
     } else if (flag == "--apply-comparable-operation-costs") {
-      model.use_comparable_operation_costs = true;
+      model.record_operation_costs = true;
     } else if (flag == "--write-priced-ir") {
       if (++index == argc) throw pypto::ValueError("--write-priced-ir requires an output path");
       output = argv[index];
@@ -172,8 +172,7 @@ void PrintOperationCostDiagnostics(const al::LayoutProblemInstance& instance) {
                          : cost.repack == Repack::Private ? "private"
                                                           : "none";
       std::cout << '\t' << scope << '\t' << cost.store_cycles << '\t' << cost.transfer_cycles << '\t'
-                << cost.repack_cycles << '\t' << cost.baseline_cycles << '\t' << cost.post_move_cycles << '\t'
-                << cost.producer_cycles;
+                << cost.repack_cycles << "\t0\t" << cost.post_move_cycles << "\t0";
     } else {
       std::cout << "\t\t\t\t\t\t\t";
     }
@@ -319,10 +318,18 @@ std::string_view VecToMatRoute(const al::OperatorConfig& config) {
   if (config.vec_to_mat_register_producer)
     return config.register_padding_begin ? "register-row-plus-one" : "register-nz";
   const auto physical = config.ExecutionInputLayout(*config.vec_to_mat_source);
+  const bool private_copy = physical != config.input_layouts[*config.vec_to_mat_source];
   if (physical == al::LayoutSpec::RowMajorFlat()) return "direct";
-  if (physical == al::LayoutSpec::FractalNZ()) return "plain";
-  if (physical == al::LayoutSpec::FractalNZRowPlusOne()) return "row-plus-one";
+  if (physical == al::LayoutSpec::FractalNZ()) return private_copy ? "plain-private" : "plain";
+  if (physical == al::LayoutSpec::FractalNZRowPlusOne())
+    return private_copy ? "row-plus-one-private" : "row-plus-one";
   throw pypto::ValueError("Unknown physical Vec-to-Mat layout at '" + config.op_id + "'");
+}
+
+bool MatchesVecToMatRoute(std::string_view requested, const al::OperatorConfig& config) {
+  const auto route = VecToMatRoute(config);
+  return requested == route || (requested == "plain" && route == "plain-private") ||
+         (requested == "row-plus-one" && route == "row-plus-one-private");
 }
 
 const al::ValueNode* FindVecToMatSource(const al::LayoutProblemInstance& instance,
@@ -345,78 +352,96 @@ const al::ValueNode* FindVecToMatSource(const al::LayoutProblemInstance& instanc
              : nullptr;
 }
 
-std::string_view PriceSourceName(al::VecToMatPriceSource source) {
-  using Pricing = al::VecToMatPriceSource;
-  switch (source) {
-    case Pricing::Unspecified:
-      return "backend-estimate";
-    case Pricing::ForcedProbe:
-      return "forced-probe";
-    case Pricing::DeviceRegisterRanking:
-      return "device-register-ranking";
-    case Pricing::UnpricedRegisterTie:
-      return "unpriced-register-tie";
-    case Pricing::DeviceRepackRanking:
-      return "device-repack-ranking";
-    case Pricing::ExtrapolatedSingleUseModel:
-      return "extrapolated-single-use-model";
-    case Pricing::SingleUseModel:
-      return "single-use-model";
-    case Pricing::CalibratedInsert:
-      return "calibrated-insert";
-    case Pricing::EstimatedTransfer:
-      return "estimated-transfer";
-    case Pricing::EstimatedTransferCalibratedRepack:
-      return "estimated-transfer+calibrated-repack";
-    case Pricing::EstimatedTransferRepack:
-      return "estimated-transfer+repack";
-    case Pricing::SamePitchNativeEstimate:
-      return "same-pitch-native-estimate";
-    case Pricing::CalibratedInsertRegisterStore:
-      return "calibrated-insert+register-store";
-    case Pricing::ProbePriceOverride:
-      return "probe-price-override";
-    case Pricing::CalibratedProducerContrast:
-      return "calibrated-producer-contrast";
-  }
-  throw pypto::ValueError("Unknown Vec-to-Mat pricing source");
-}
-
-// Keep the existing pricing label for TSV consumers. The two extra columns
-// distinguish the underlying estimate from the secondary device preference.
-struct SitePricing {
-  std::string_view label;
-  std::string_view preference;
-};
-
-SitePricing DescribePricing(const al::OperatorConfig& config) {
-  using Tie = al::VecToMatTieBreak;
-  switch (config.vec_to_mat_tie_break) {
-    case Tie::None:
-      return {PriceSourceName(config.vec_to_mat_price_source), ""};
-    case Tie::PaddedSplitRepack:
-      return {"split-fifo-repack-device-ranking", "padded-repack"};
-    case Tie::PaddedRegister:
-      return {"fifo-producer-device-ranking", "padded-register"};
-    case Tie::SamePitchRegister:
-      return {"same-pitch-native-device-ranking", "register"};
-    case Tie::SamePitchNative:
-      return {"same-pitch-native-device-ranking", "native"};
-    case Tie::InterpolatedRegister:
-      return {"same-pitch-native-interpolated-width", "register"};
-    case Tie::InterpolatedNative:
-      return {"same-pitch-native-interpolated-width", "native"};
-  }
-  throw pypto::ValueError("Unknown Vec-to-Mat tie break");
-}
-
 using SiteConfigs = std::unordered_map<std::string, std::vector<al::OperatorConfig>>;
 
-void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::LayoutAssignment& assignment,
-                        const al::LayoutAssignment& ordinary, const SiteConfigs& before_filter) {
+al::LayoutSolverResult SolveHandoffAlternative(const al::LayoutProblemInstance& instance,
+                                               const al::OperationNode& op,
+                                               const al::OperatorConfig& config) {
+  auto trial = instance;
+  trial.operations.at(&op - instance.operations.data()).configs = {config};
+  al::LayoutSolverConfig options;
+  options.collect_treewidth_stats = false;
+  return al::SolveAutoLayout(trial, std::nullopt, options);
+}
+
+bool HasPrivateFifoPack(const al::OperatorConfig& config) {
+  return config.vec_to_mat_source && config.ExecutionInputLayout(*config.vec_to_mat_source) !=
+                                         config.input_layouts[*config.vec_to_mat_source];
+}
+
+al::LayoutSpec FifoExecutionLayout(const al::OperatorConfig& config) {
+  if (!config.vec_to_mat_register_producer) return config.ExecutionInputLayout(*config.vec_to_mat_source);
+  return config.register_padding_begin ? al::LayoutSpec::FractalNZRowPlusOne() : al::LayoutSpec::FractalNZ();
+}
+
+double OwnedHandoffStores(const al::LayoutProblemInstance& instance,
+                          const al::LayoutWritebackBindings& bindings, const al::ValueNode& source,
+                          const al::OperatorConfig& config) {
+  const auto plan = bindings.nz_register_producers.find(config.op_id);
+  if (source.has_native_fifo_writer || plan == bindings.nz_register_producers.end()) return 0;
+  const auto layout =
+      config.vec_to_mat_register_producer ? FifoExecutionLayout(config) : source.current_layout;
+  return al::EstimateOutlinedVecToMatStores(instance.cost_model, *plan->second, source, layout);
+}
+
+constexpr std::string_view kFifoComponentColumns =
+    "\tproducer_config\tproducer_cycles\tcopy_ownership\tcopy_cycles\ttransfer_cycles\tassignment_cycles"
+    "\tlocal_store_cycles";
+constexpr std::string_view kEmptyFifoComponentFields = "\t\t\t\t\t\t\t";
+
+void PrintFifoComponents(const al::LayoutProblemInstance& instance, const al::ValueNode& source,
+                         const al::OperationNode& op, const al::OperatorConfig& config,
+                         const al::LayoutSolverResult& solved, const al::LayoutWritebackBindings& bindings,
+                         const al::CustomConversionCostMap* pack_prices = nullptr) {
+  if (!config.vec_to_mat_source || !solved.writeback_issues.empty()) {
+    std::cout << kEmptyFifoComponentFields;
+    return;
+  }
+  const auto& assignment = solved.Assignment();
+  const auto writer = source.producer_op_id ? assignment.op_configs.find(*source.producer_op_id)
+                                            : assignment.op_configs.end();
+  const auto physical = FifoExecutionLayout(config);
+  const bool private_copy = HasPrivateFifoPack(config);
+  const bool shared_copy = config.HasSharedVecToMatPack();
+  double copy_cycles = 0;
+  if (private_copy) {
+    copy_cycles = instance.cost_model.EstimateVecAdapterCost(source, physical);
+    if (pack_prices) {
+      if (const auto value = pack_prices->find(source.name); value != pack_prices->end()) {
+        const auto backing = config.input_layouts.at(*config.vec_to_mat_source);
+        if (const auto price = value->second.find({backing, physical}); price != value->second.end()) {
+          copy_cycles = price->second;
+        }
+      }
+    }
+  } else if (shared_copy) {
+    copy_cycles = instance.EstimateConversionCost(source, *config.RequiredSourceLayout(), physical);
+  }
+  const double stores = OwnedHandoffStores(instance, bindings, source, config);
+  const double transfer = config.op_cost_cycles - (private_copy ? copy_cycles : 0) - stores;
+  std::cout << '\t';
+  if (writer != assignment.op_configs.end())
+    std::cout << writer->second.output_layout.ShortName() << '\t' << writer->second.op_cost_cycles;
+  else
+    std::cout << "local\t";
+  std::cout << '\t'
+            << (private_copy  ? "private"
+                : shared_copy ? "shared"
+                              : "none")
+            << '\t' << copy_cycles << '\t' << transfer << '\t';
+  if (assignment.op_configs.at(op.op_id) == config) std::cout << solved.TotalCostCycles();
+  std::cout << '\t' << stores;
+}
+
+void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::LayoutSolverResult& solved,
+                        const al::LayoutAssignment& ordinary, const SiteConfigs& before_filter,
+                        const al::LayoutWritebackBindings& bindings,
+                        const al::CustomConversionCostMap& pack_prices) {
+  const auto& assignment = solved.Assignment();
   std::cout << "op_id\top_name\tsource\ttarget\troute\tselected\tordinary_selected\tproducer\tpitch\tcycles_"
                "per_invocation"
-               "\tpricing\tdetail\tprice_basis\ttie_preference\n";
+               "\tpricing\tdetail\tprice_basis\ttie_preference"
+            << kFifoComponentColumns << '\n';
   for (const auto& op : instance.operations) {
     const auto* source = FindVecToMatSource(instance, op);
     if (!source) continue;
@@ -443,7 +468,8 @@ void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::Lay
       // The fallback can have generic layout alternatives. Report only the
       // active fallback, alongside the native routes that can be requested.
       if (route == "backend" && config != selected && config != original) continue;
-      const bool padded = route == "row-plus-one" || route == "register-row-plus-one";
+      const bool padded =
+          route == "row-plus-one" || route == "register-row-plus-one" || route == "row-plus-one-private";
       const bool nz = config.vec_to_mat_source && route != "direct";
       std::string_view producer = "existing";
       if (config.vec_to_mat_register_producer) {
@@ -453,27 +479,33 @@ void PrintVecToMatSites(const al::LayoutProblemInstance& instance, const al::Lay
       } else if (nz && config.ExecutionInputLayout(*config.vec_to_mat_source) != source->current_layout) {
         producer = "repack";
       }
-      const bool filtered = unfiltered != before_filter.end() && route != VecToMatRoute(selected);
+      const bool filtered = unfiltered != before_filter.end() &&
+                            std::find(op.configs.begin(), op.configs.end(), config) == op.configs.end();
       print_site();
       std::cout << route << '\t' << (config == selected ? "yes" : "no") << '\t'
                 << (route == VecToMatRoute(original) ? "yes" : "no") << '\t' << producer << '\t';
       if (nz) std::cout << source->shape.front() + static_cast<int>(padded);
-      const auto pricing = DescribePricing(config);
-      std::cout << '\t' << std::setprecision(10) << config.op_cost_cycles << '\t' << pricing.label << '\t'
+      std::cout << '\t' << std::setprecision(10) << config.op_cost_cycles << "\tbackend-estimate\t"
                 << config.notes;
       if (filtered) std::cout << " (excluded by probe request)";
-      std::cout << '\t' << PriceSourceName(config.vec_to_mat_price_source) << '\t' << pricing.preference
-                << '\n';
+      std::cout << "\tbackend-estimate\t";
+      if (config != selected && config.vec_to_mat_source) {
+        const auto forced = SolveHandoffAlternative(instance, op, config);
+        PrintFifoComponents(instance, *source, op, config, forced, bindings, &pack_prices);
+      } else {
+        PrintFifoComponents(instance, *source, op, config, solved, bindings, &pack_prices);
+      }
+      std::cout << '\n';
     }
     for (const auto route : kVecToMatRoutes) {
       if (std::any_of(configs.begin(), configs.end(),
-                      [&](const auto& config) { return VecToMatRoute(config) == route; }))
+                      [&](const auto& config) { return MatchesVecToMatRoute(route, config); }))
         continue;
       print_site();
       std::cout << route << "\tno\tno\t\t\t\tunavailable\t"
                 << (unsplit_gather ? "Unsplit gather uses the backend transport"
                                    : "No solver configuration for this route at the site")
-                << "\t\t\n";
+                << "\t\t" << kEmptyFifoComponentFields << '\n';
     }
   }
 }
@@ -519,7 +551,8 @@ std::string_view RejectionName(al::VecToMatRejection reason) {
 
 class WrittenHandoffIR : public ir::IRVisitor {
  public:
-  bool Verifies(const al::VecToMatWrittenSite& site, const al::OperatorConfig& config) const {
+  bool Verifies(const al::VecToMatWrittenSite& site, const al::OperatorConfig& config,
+                bool factored = false) const {
     const auto& call = site.handoff;
     if (!call || !calls_.count(call.get()) || site.source_argument >= call->args_.size()) return false;
     const auto& source = call->args_[site.source_argument];
@@ -543,7 +576,16 @@ class WrittenHandoffIR : public ir::IRVisitor {
                            ? (config.register_padding_begin ? al::LayoutSpec::FractalNZRowPlusOne()
                                                             : al::LayoutSpec::FractalNZ())
                            : config.ExecutionInputLayout(*config.vec_to_mat_source);
-    return al::EffectiveTileLayout(tile) == pitch;
+    if (al::EffectiveTileLayout(tile) != pitch) return false;
+    if (!factored || !pitch.IsVecToMatNz()) return true;
+    const auto required = config.RequiredSourceLayout();
+    if (!config.vec_to_mat_register_producer && required == pitch) return true;
+    if (config.vec_to_mat_register_producer && required != pitch)
+      return true;  // Outlined writer retains the backing.
+    const auto* definition = ReadDefinition(source);
+    if (!definition) return false;
+    return config.vec_to_mat_register_producer ? ir::As<ir::GlobalVar>(definition->op_) != nullptr
+                                               : definition->HasAttr(pypto::backend::kVecToMatRepackAttr);
   }
 
  private:
@@ -586,15 +628,6 @@ std::string_view CompareHandoffWithPeers(const al::LayoutProblemInstance& instan
   }
 }
 
-bool UsesUncalibratedEstimate(const al::OperatorConfig& config) {
-  using Source = al::VecToMatPriceSource;
-  const auto price = config.vec_to_mat_price_source;
-  return price == Source::Unspecified || price == Source::SamePitchNativeEstimate ||
-         price == Source::UnpricedRegisterTie || price == Source::ExtrapolatedSingleUseModel ||
-         price == Source::EstimatedTransfer || price == Source::EstimatedTransferRepack ||
-         price == Source::DeviceRegisterRanking || price == Source::DeviceRepackRanking;
-}
-
 int ExplainVecToMat(const al::LayoutProblemInstance& instance, al::LayoutWritebackBindings bindings,
                     const al::LayoutSolverResult& solved, const std::string& output) {
   std::unordered_map<std::string, const al::OperationNode*> operations;
@@ -615,7 +648,8 @@ int ExplainVecToMat(const al::LayoutProblemInstance& instance, al::LayoutWriteba
   if (program && !output.empty()) ir::serialization::SerializeToFile(program, output);
 
   std::cout << "site\top_id\top_name\troute\tavailability\tselection\treason\tprice_source"
-               "\tobjective_tiebreak\twriteback\n";
+               "\tobjective_tiebreak\twriteback"
+            << kFifoComponentColumns << '\n';
   for (const auto& diag : bindings.vec_to_mat_diagnostics) {
     const auto op_it = operations.find(diag.operation);
     const auto* op = op_it == operations.end() ? nullptr : op_it->second;
@@ -624,8 +658,10 @@ int ExplainVecToMat(const al::LayoutProblemInstance& instance, al::LayoutWriteba
     };
     std::unordered_set<std::string_view> available_routes;
     if (op) {
+      const auto* source = FindVecToMatSource(instance, *op);
       const auto& selected = assignment.op_configs.at(op->op_id);
       for (const auto& config : op->configs) {
+        const bool factored = source && config.vec_to_mat_source;
         const auto route = VecToMatRoute(config);
         if (route == "backend" && config != selected) continue;
         available_routes.insert(route);
@@ -636,19 +672,49 @@ int ExplainVecToMat(const al::LayoutProblemInstance& instance, al::LayoutWriteba
           if (!writeback_issue.empty()) {
             emission = writeback_issue;
           } else if (config.vec_to_mat_source || config.rhs_transpose == al::RhsTransposeRoute::MatView) {
-            emission = result != written.end() && observed.Verifies(result->second, config) ? "verified-ir"
-                                                                                            : "unverified-ir";
+            emission = result != written.end() && observed.Verifies(result->second, config, factored)
+                           ? "verified-ir"
+                           : "unverified-ir";
           } else {
             emission = "backend-or-baseline";
           }
         }
-        const auto pricing = DescribePricing(config);
+        std::optional<al::LayoutSolverResult> alternative;
+        std::string_view reason;
+        if (!chosen && factored) {
+          alternative = SolveHandoffAlternative(instance, *op, config);
+          if (alternative->writeback_issues.empty()) {
+            const auto difference = alternative->TotalCostCycles() - solved.TotalCostCycles();
+            const auto tolerance = al::LayoutSolverConfig{}.tolerance;
+            reason = difference > tolerance    ? "higher-cost-complete-assignment"
+                     : difference < -tolerance ? "lower-cost-complete-assignment"
+                                               : "cost-tie-complete-assignment";
+            std::unordered_map<std::string, al::VecToMatWrittenSite> alternative_sites;
+            auto alternative_bindings = bindings;
+            alternative_bindings.written_vec_to_mat_sites = &alternative_sites;
+            const auto alternate_program = al::detail::ApplySolvedLayout(
+                instance, std::move(alternative_bindings), alternative->WritebackAssignment());
+            WrittenHandoffIR alternate_observed;
+            alternate_observed.VisitProgram(alternate_program);
+            const auto site = alternative_sites.find(op->op_id);
+            emission =
+                site != alternative_sites.end() && alternate_observed.Verifies(site->second, config, true)
+                    ? "verified-ir"
+                    : "unverified-ir";
+          } else {
+            reason = "blocked-complete-assignment";
+          }
+        } else if (!chosen) {
+          reason = CompareHandoffWithPeers(instance, solved, *op, config);
+        }
         print_site();
-        std::cout << route << '\t' << (UsesUncalibratedEstimate(config) ? "legal-estimate" : "legal-priced")
-                  << '\t' << (chosen ? "selected" : "alternative") << '\t'
-                  << (chosen ? "" : CompareHandoffWithPeers(instance, solved, *op, config)) << '\t'
-                  << PriceSourceName(config.vec_to_mat_price_source) << '\t' << pricing.preference << '\t'
-                  << emission << '\n';
+        std::cout << route << "\tlegal-estimate\t" << (chosen ? "selected" : "alternative") << '\t' << reason
+                  << "\tbackend-estimate\t\t" << emission;
+        if (source)
+          PrintFifoComponents(instance, *source, *op, config, alternative ? *alternative : solved, bindings);
+        else
+          std::cout << kEmptyFifoComponentFields;
+        std::cout << '\n';
       }
     }
     const auto print_missing = [&](std::string_view route) {
@@ -656,7 +722,8 @@ int ExplainVecToMat(const al::LayoutProblemInstance& instance, al::LayoutWriteba
       const auto override = diag.route_rejections.find(std::string(route));
       const auto reason = override == diag.route_rejections.end() ? diag.reason : override->second;
       print_site();
-      std::cout << route << "\tmissing\t\t" << RejectionName(reason) << "\t\t\t\n";
+      std::cout << route << "\tmissing\t\t" << RejectionName(reason) << "\t\t\t" << kEmptyFifoComponentFields
+                << '\n';
     };
     if (diag.mx_right) {
       print_missing("mat-view");
@@ -808,8 +875,7 @@ void PrintParityCandidates(const al::LayoutProblemInstance& instance, const al::
       if (cfg.vec_to_mat_source) std::cout << *cfg.vec_to_mat_source;
       std::cout << '\t';
       if (cfg.register_padding_begin) std::cout << *cfg.register_padding_begin;
-      std::cout << '\t' << cfg.private_vec_bytes << '\t' << PriceSourceName(cfg.vec_to_mat_price_source)
-                << '\t' << static_cast<int>(cfg.vec_to_mat_tie_break) << '\t' << ParityField(cfg.notes)
+      std::cout << '\t' << cfg.private_vec_bytes << "\tbackend-estimate\t0\t" << ParityField(cfg.notes)
                 << '\n';
       // Private adapters are charged to this candidate. Shared copies are
       // reported after solving, when the complete reader set is known.
@@ -893,20 +959,80 @@ uint64_t ParseVecCapacity(std::string_view value) {
   return capacity;
 }
 
+std::string_view FifoLayoutKey(const al::LayoutSpec& layout) {
+  if (layout == al::LayoutSpec::RowMajorFlat()) return "flat";
+  if (layout == al::LayoutSpec::FractalNZ()) return "plain";
+  if (layout == al::LayoutSpec::FractalNZRowPlusOne()) return "row-plus-one";
+  return "";
+}
+
+using ComponentPrices = std::unordered_map<std::string, double>;
+
+bool HasHandoffComponents(const al::OperationNode& op) {
+  return std::any_of(op.configs.begin(), op.configs.end(),
+                     [](const auto& cfg) { return cfg.vec_to_mat_source.has_value(); });
+}
+
+void ApplyFifoComponentPrices(al::LayoutProblemInstance& instance, al::OperationNode& reader,
+                              const al::ValueNode& source, const ComponentPrices& local,
+                              const ComponentPrices& group, const al::LayoutWritebackBindings& bindings,
+                              al::CustomConversionCostMap& packs) {
+  const auto flat = al::LayoutSpec::RowMajorFlat();
+  std::unordered_set<std::string> applied;
+  const auto replacement = [&](const ComponentPrices& prices, std::string_view component,
+                               const al::LayoutSpec& layout) {
+    const auto key = std::string(component) + ":" + std::string(FifoLayoutKey(layout));
+    const auto found = prices.find(key);
+    if (found == prices.end()) return std::optional<double>{};
+    applied.insert(found->first);
+    return std::optional{found->second};
+  };
+  if (source.has_native_fifo_writer) {
+    auto writer = std::find_if(instance.operations.begin(), instance.operations.end(),
+                               [&](const auto& op) { return source.producer_op_id == op.op_id; });
+    for (auto& config : writer->configs) {
+      if (const auto cycles = replacement(group, "producer", config.output_layout))
+        config.op_cost_cycles = *cycles;
+    }
+  }
+  for (auto& config : reader.configs) {
+    if (!config.vec_to_mat_source) continue;
+    const auto pitch = FifoExecutionLayout(config);
+    const bool private_pack = HasPrivateFifoPack(config);
+    const bool shared_pack = config.HasSharedVecToMatPack();
+    const auto old_pack = private_pack ? instance.cost_model.EstimateVecAdapterCost(source, pitch) : 0;
+    const auto transfer = replacement(local, "transfer", pitch);
+    const auto pack = private_pack || shared_pack ? replacement(group, "pack", pitch) : std::nullopt;
+    if (transfer || (pack && private_pack)) {
+      const double stores = OwnedHandoffStores(instance, bindings, source, config);
+      config.op_cost_cycles = transfer.value_or(config.op_cost_cycles - old_pack - stores) + stores +
+                              (private_pack ? pack.value_or(old_pack) : 0);
+    }
+    if (pack) packs[source.name][{flat, pitch}] = *pack;
+  }
+  for (const auto& [key, _] : local) {
+    if (!applied.count(key))
+      throw pypto::ValueError("Vec-to-Mat component '" + key + "' unavailable at '" + reader.op_id + "'");
+  }
+}
+
 int VecToMatSites(std::string_view command, int argc, char** argv) {
   const bool explain_pipe = command == "explain-vec-pipe";
   const bool explain = command == "explain-vec-to-mat" || explain_pipe;
   const bool list = command == "list-vec-to-mat" || explain;
   const bool price = command == "price-vec-to-mat-sites";
   if (list ? argc < 3 : argc < 5) {
-    std::cerr << "Usage: auto_layout_solver list-vec-to-mat INPUT [--apply-comparable-operation-costs]"
-                 " [--dump-operation-costs] [--write-priced-ir OUTPUT]\n"
-                 "       auto_layout_solver explain-vec-to-mat INPUT [--apply-comparable-operation-costs]"
-                 " [--write-priced-ir OUTPUT] [--vec-capacity-bytes BYTES]\n"
-                 "       auto_layout_solver explain-vec-pipe INPUT [--apply-comparable-operation-costs]"
-                 " [--vec-capacity-bytes BYTES]\n"
-                 "       auto_layout_solver force-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE [...]\n"
-                 "       auto_layout_solver price-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE=CYCLES [...]\n";
+    std::cerr
+        << "Usage: auto_layout_solver list-vec-to-mat INPUT [--apply-comparable-operation-costs]"
+           " [--dump-operation-costs] [--write-priced-ir OUTPUT]\n"
+           "       auto_layout_solver explain-vec-to-mat INPUT [--apply-comparable-operation-costs]"
+           " [--write-priced-ir OUTPUT] [--vec-capacity-bytes BYTES]\n"
+           "       auto_layout_solver explain-vec-pipe INPUT [--apply-comparable-operation-costs]"
+           " [--vec-capacity-bytes BYTES]\n"
+           "       auto_layout_solver force-vec-to-mat-sites INPUT OUTPUT OP_ID=ROUTE [...]\n"
+           "       auto_layout_solver price-vec-to-mat-sites INPUT OUTPUT OP_ID=COMPONENT:LAYOUT=CYCLES\n"
+           "         COMPONENT is producer, pack, or transfer; LAYOUT is flat, plain, or row-plus-one.\n"
+           "         Unmigrated routes accept OP_ID=ROUTE=CYCLES.\n";
     return 2;
   }
   try {
@@ -962,9 +1088,9 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
           argument.substr(separator + 1, price ? price_separator - separator - 1 : std::string::npos);
       const auto site = sites.find(id);
       if (site == sites.end()) throw pypto::ValueError("Unknown Vec-to-Mat site: " + id);
-      if (route != "vec-transpose" && route != "mat-view" &&
-          std::find(kVecToMatRoutes.begin(), kVecToMatRoutes.end(), route) == kVecToMatRoutes.end()) {
-        throw pypto::ValueError("Unknown Vec-to-Mat route: " + route);
+      const bool component = price && HasHandoffComponents(*site->second);
+      if (component && route.find(':') == std::string::npos) {
+        throw pypto::ValueError("Vec-to-Mat price override requires COMPONENT:LAYOUT at '" + id + "'");
       }
       if (price) {
         const auto value = argument.substr(price_separator + 1);
@@ -979,48 +1105,92 @@ int VecToMatSites(std::string_view command, int argc, char** argv) {
       } else if (!forced.emplace(id, route).second) {
         throw pypto::ValueError("Duplicate Vec-to-Mat site: " + id);
       }
-      if (std::none_of(site->second->configs.begin(), site->second->configs.end(),
-                       [&](const auto& config) { return VecToMatRoute(config) == route; })) {
+      if (!component &&
+          std::none_of(site->second->configs.begin(), site->second->configs.end(),
+                       [&](const auto& config) { return MatchesVecToMatRoute(route, config); })) {
         throw pypto::ValueError("Vec-to-Mat route '" + route + "' unavailable at '" + id + "'");
       }
     }
     const auto ordinary = al::SolveAutoLayout(instance);
     SiteConfigs before_filter;
     for (const auto& [id, route] : forced) {
-      auto& configs = sites.at(id)->configs;
+      auto& op = *sites.at(id);
+      auto& configs = op.configs;
       before_filter.emplace(id, configs);
       configs.erase(std::remove_if(configs.begin(), configs.end(),
-                                   [&](const auto& config) { return VecToMatRoute(config) != route; }),
+                                   [&](const auto& config) { return !MatchesVecToMatRoute(route, config); }),
                     configs.end());
     }
-    for (const auto& [id, route_prices] : prices) {
-      for (auto& config : sites.at(id)->configs) {
-        const auto it = route_prices.find(std::string(VecToMatRoute(config)));
-        if (it == route_prices.end()) continue;
-        config.op_cost_cycles = it->second;
-        config.vec_to_mat_price_source = al::VecToMatPriceSource::ProbePriceOverride;
-        config.vec_to_mat_tie_break = al::VecToMatTieBreak::None;
+    std::unordered_map<std::string, ComponentPrices> group_prices;
+    for (const auto& [id, requested] : prices) {
+      auto& op = *sites.at(id);
+      if (!HasHandoffComponents(op)) continue;
+      const auto& source = *FindVecToMatSource(instance, op);
+      for (const auto& [component, cycles] : requested) {
+        if (component.rfind("pack:", 0) != 0 && component.rfind("producer:", 0) != 0) continue;
+        const auto [it, added] = group_prices[source.name].emplace(component, cycles);
+        if (!added && it->second != cycles) {
+          throw pypto::ValueError("Conflicting Vec-to-Mat prices for '" + source.name + "' and '" +
+                                  component + "'");
+        }
       }
+    }
+    al::CustomConversionCostMap pack_prices;
+    const ComponentPrices empty_prices;
+    for (const auto& [id, op] : sites) {
+      const auto request = prices.find(id);
+      const auto& local = request == prices.end() ? empty_prices : request->second;
+      if (HasHandoffComponents(*op)) {
+        const auto& source = *FindVecToMatSource(instance, *op);
+        const auto group = group_prices.find(source.name);
+        if (!local.empty() || group != group_prices.end()) {
+          ApplyFifoComponentPrices(instance, *op, source, local,
+                                   group == group_prices.end() ? empty_prices : group->second, bindings,
+                                   pack_prices);
+        }
+        continue;
+      }
+      for (auto& config : op->configs) {
+        const auto it = local.find(std::string(VecToMatRoute(config)));
+        if (it == local.end()) continue;
+        config.op_cost_cycles = it->second;
+      }
+    }
+    for (const auto& [value, overrides] : pack_prices) {
+      for (const auto& [pair, cycles] : overrides) instance.custom_conversion_costs[value][pair] = cycles;
     }
     const auto solved = forced.empty() && prices.empty() ? ordinary : al::SolveAutoLayout(instance);
     const bool inspect_blocked =
         list && probe.output.empty() && solved.stats.termination_reason == "vec_pipe_capacity";
     const auto& assignment = inspect_blocked ? solved.Assignment() : solved.WritebackAssignment();
     for (const auto& [id, route] : forced) {
-      if (VecToMatRoute(assignment.op_configs.at(id)) != route) {
+      if (!MatchesVecToMatRoute(route, assignment.op_configs.at(id))) {
         throw pypto::ValueError("Solver did not select '" + route + "' at '" + id + "'");
       }
     }
     if (!list || !probe.output.empty()) {
       const auto conflicts = al::CheckVecConversionCapacity(instance, assignment);
       if (!conflicts.empty()) throw pypto::ValueError(conflicts.front());
-      const auto rewritten = al::detail::ApplySolvedLayout(instance, std::move(bindings), assignment);
+      std::unordered_map<std::string, al::VecToMatWrittenSite> written;
+      bindings.written_vec_to_mat_sites = &written;
+      const auto rewritten = al::detail::ApplySolvedLayout(instance, bindings, assignment);
+      WrittenHandoffIR observed;
+      observed.VisitProgram(rewritten);
+      for (const auto& [id, op] : sites) {
+        const auto& config = assignment.op_configs.at(id);
+        if (!config.vec_to_mat_source) continue;
+        const auto site = written.find(id);
+        if (site == written.end() || !observed.Verifies(site->second, config, true)) {
+          throw pypto::ValueError("Native FIFO writeback differs from the selected configuration at '" + id +
+                                  "'");
+        }
+      }
       ir::serialization::SerializeToFile(rewritten, list ? probe.output : argv[3]);
     }
     if (probe.dump) {
       PrintOperationCostDiagnostics(instance);
     } else {
-      PrintVecToMatSites(instance, assignment, ordinary.Assignment(), before_filter);
+      PrintVecToMatSites(instance, solved, ordinary.Assignment(), before_filter, bindings, pack_prices);
     }
     return 0;
   } catch (const std::exception& error) {

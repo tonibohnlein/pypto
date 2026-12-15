@@ -39,6 +39,7 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/ascend/ccu_collective_support.h"
+#include "pypto/backend/ascend/vec_to_mat_boundary.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_registry.h"
 #include "pypto/backend/common/backend_type.h"
@@ -399,6 +400,71 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
   }
 }
 
+void TestLayoutCapabilities(const pypto::backend::Backend& backend, bool is_910) {
+  namespace b = pypto::backend;
+  using ir::MemorySpace;
+  using Route = b::VecToMatHandoff;
+  using Transfer = b::VecToMatTransfer;
+  const auto& target = backend.RequireExtension<b::AscendLayoutSpec>();
+  auto without_profiles = target;
+  without_profiles.pricing = {};
+  without_profiles.pricing.gm_to_mat.nz_bytes_per_cycle = 1;
+  assert(target.nz_mat_load_encoding ==
+         (is_910 ? b::NzMatLoadEncoding::Gap16WithSplit : b::NzMatLoadEncoding::BytePitch40WithSplit));
+  assert(target.supports_strided_vec_relayout == !is_910);
+
+  // Exercise a width outside the calibrated single-use sweep. The two
+  // endpoints share panel geometry but apply different window constraints.
+  const auto nz = b::MatFifoView(ir::TileView{});
+  auto padded = nz;
+  padded.compact = ir::CompactMode::row_plus_one;
+  const auto idx = [](int64_t value) { return ir::MakeIndexConst(value); };
+  const auto span = ir::Span::unknown();
+  const ir::MakeTuple valid_offset({idx(16), idx(16)}, span);
+  const ir::MakeTuple out_of_bounds({idx(17), idx(16)}, span);
+  const ir::MakeTuple partial_panel({idx(16), idx(8)}, span);
+  const ir::MakeTuple zero_offset({idx(0), idx(0)}, span);
+  const Route plain_route = is_910 ? Route::Unsupported : Route::DirectNZ;
+  const Route flat_route = is_910 ? Route::Unsupported : Route::DirectND;
+  const Route repack_route = is_910 ? Route::Unsupported : Route::RepackNZ;
+  const std::array<const b::AscendLayoutSpec*, 2> specs{&target, &without_profiles};
+  for (auto dtype : {DataType::FP16, DataType::BF16}) {
+    assert(b::NativeVecToMatPanelColumns(dtype) == 16);
+    const ir::TileType source(std::vector<int64_t>{48, 80}, dtype, std::nullopt, nz, MemorySpace::Vec);
+    const ir::TileType dense(std::vector<int64_t>{48, 80}, dtype, std::nullopt, std::nullopt,
+                             MemorySpace::Vec);
+    const ir::TileType packed(std::vector<int64_t>{48, 80}, dtype, std::nullopt, padded, MemorySpace::Vec);
+    const ir::TileType slot(std::vector<int64_t>{48, 80}, dtype, std::nullopt, nz, MemorySpace::Mat);
+    const ir::TileType parent(std::vector<int64_t>{64, 96}, dtype, std::nullopt, nz, MemorySpace::Mat);
+    const ir::TileType joined(std::vector<int64_t>{96, 80}, dtype, std::nullopt, nz, MemorySpace::Mat);
+    const ir::TileType flat_panel(std::vector<int64_t>{48, 16}, dtype, std::nullopt, std::nullopt,
+                                  MemorySpace::Vec);
+    const ir::TileType panel_slot(std::vector<int64_t>{48, 16}, dtype, std::nullopt, nz, MemorySpace::Mat);
+    for (const auto* spec : specs) {
+      assert(b::SupportsVecToMatRegisterProducer(*spec, dtype) == !is_910);
+      assert(b::ClassifyVecToMatHandoff(*spec, source, parent, valid_offset) == plain_route);
+      assert(b::ClassifyVecToMatHandoff(*spec, source, parent, out_of_bounds) == Route::Unsupported);
+      assert(b::ClassifyVecToMatHandoff(*spec, source, parent, partial_panel) == Route::Unsupported);
+      assert(b::ClassifyVecToMatHandoff(*spec, flat_panel, panel_slot, zero_offset) == flat_route);
+      assert(b::ClassifyVecToMatFifoHandoff(*spec, flat_panel, panel_slot) == flat_route);
+      assert(b::ClassifyVecToMatFifoHandoff(*spec, dense, slot) == repack_route);
+      assert(b::ClassifyVecToMatFifoHandoff(*spec, packed, slot) == plain_route);
+      assert(b::ClassifyVecToMatFifoHandoff(*spec, packed, parent) == Route::Unsupported);
+      for (auto transfer : {Transfer::SplitFifo, Transfer::SplitGather}) {
+        assert(b::AcceptsSplitFifoSource(*spec, transfer, packed, joined) == !is_910);
+        assert(!b::AcceptsSplitFifoSource(*spec, transfer, dense, joined));
+        assert(!b::AcceptsSplitFifoSource(*spec, transfer, packed, parent));
+      }
+    }
+  }
+  // FP32 authored NZ inserts and the E4M3FN MX Right path have their own
+  // lowering contracts and do not enable a 16-bit register writer.
+  for (auto dtype : {DataType::FP32, DataType::FP8E4M3FN}) {
+    assert(!b::NativeVecToMatPanelColumns(dtype));
+    assert(!b::SupportsVecToMatRegisterProducer(target, dtype));
+  }
+}
+
 void TestBuiltInBackends() {
   namespace b = pypto::backend;
   const auto& backends = b::GetBuiltInBackends();
@@ -432,6 +498,7 @@ void TestBuiltInBackends() {
     TestSupportAndAliasRules(*backend, is_910);
     TestStorageRules(*backend, is_910);
     TestL0Spec(*backend, is_910);
+    TestLayoutCapabilities(*backend, is_910);
     TestCrossCore(*backend, is_910);
     TestOptionalExtensions(*backend, is_910);
     const auto* catalog = backend->GetExtension<pypto::sync::ResourceCatalog>();
