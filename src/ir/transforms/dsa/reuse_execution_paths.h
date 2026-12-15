@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_EXECUTION_PATHS_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_EXECUTION_PATHS_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_EXECUTION_PATHS_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_EXECUTION_PATHS_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -18,8 +18,8 @@
 #include <vector>
 
 #include "pypto/ir/expr.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -36,6 +36,8 @@ struct ExecutionChoice {
   const Var* second_induction = nullptr;
   std::optional<int64_t> second_index;
   bool allow_checked_addition = false;
+  // Structural guards can refer to any ancestor of their owning loop.
+  const std::vector<std::pair<const Var*, int64_t>>* enclosing_indices = nullptr;
 };
 
 constexpr size_t kGuardExpressionLimit = 24;
@@ -51,6 +53,12 @@ struct HandoffScenario {
 enum class HandoffStatus { Possible, Impossible, Completed, Unknown };
 const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoint& initial, bool loop_carried,
                              const AccessAnalysis& analysis);
+// Structural rules establish operand roles themselves, but must qualify
+// the same execution and completion facts as frontier-based handoffs.
+bool CanIssueHandoff(const AccessAnalysis& analysis, const Site& terminal, const Site& initial,
+                     bool carried = false, bool allow_sampled = true);
+bool DistinctOverlappingGuards(const AccessAnalysis& analysis, const AccessEndpoint& first,
+                               const AccessEndpoint& second);
 bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
                         const ExecutionChoice& before, const ExecutionChoice& after, bool carried);
 
@@ -77,4 +85,4 @@ std::vector<HandoffScenario> HandoffScenarios(const DirectionalAccess& old, cons
                                               bool include_bypass = false);
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_EXECUTION_PATHS_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_EXECUTION_PATHS_H_

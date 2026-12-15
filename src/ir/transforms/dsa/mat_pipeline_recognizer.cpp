@@ -8,369 +8,348 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "mat_pipeline_recognizer.h"
+#include "src/ir/transforms/dsa/mat_pipeline_recognizer.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
-#include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
-#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/attrs.h"
-#include "pypto/ir/type_inference.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_matrix_pipeline.h"
 
-namespace pypto::ir::dsa_adapter {
+namespace pypto::ir::dsa_adapter::reuse_access {
 namespace {
-
-// A2/A3 measurements cover two 128 KiB operands in a 512 KiB MAT.
-// The half boundary is an empirical address feature, not a physical bank ID.
-constexpr uint64_t kStageBytes = 128 * 1024;
-constexpr uint64_t kHalf = 2 * kStageBytes;
-constexpr auto kMatPool = static_cast<dsa::PoolId>(MemorySpace::Mat);
 using Stage = std::pair<int32_t, int32_t>;
 
-struct Slice {
-  dsa::BufferId activation;
-  std::vector<dsa::BufferId> weights;
-  uint64_t activation_bytes;
+struct Transfer {
+  size_t interval;
+  uint64_t bytes;
+  Stage stage;
+  ExprPtr source;
+  DataType dtype;
+  bool transposed = false;
 };
-using Pair = std::array<Slice, 2>;
 
-struct Definition {
+struct Projection {
+  Transfer activation;
+  Transfer weight;
+  ExprPtr initial;
   VarPtr result;
-  CallPtr call;
+  std::vector<std::pair<size_t, size_t>> extracts;
 };
 
-Definition Def(const StmtPtr& stmt) {
-  auto assign = As<AssignStmt>(stmt);
-  if (!assign) return {};
-  return {assign->var_, As<Call>(assign->value_)};
-}
-
-int64_t Static(const ExprPtr& value) {
-  auto c = As<ConstInt>(value);
-  return c ? c->value_ : -1;
-}
-
-bool FullTile(const VarPtr& var, MemorySpace space, int64_t rows, int64_t cols,
-              DataType dtype = DataType::INT8) {
-  auto tile = var ? As<TileType>(var->GetType()) : nullptr;
-  return tile && tile->memory_space_ == space && tile->dtype_ == dtype && tile->shape_.size() == 2 &&
-         Static(tile->shape_[0]) == rows && Static(tile->shape_[1]) == cols &&
-         AreExprVectorsEqual(GetValidShape(tile), tile->shape_);
-}
-
-const Var* AllocationRoot(const VarPtr& var) {
-  auto tile = As<TileType>(var->GetType());
-  if (!tile || !tile->memref_) return nullptr;
-  auto ref = GetDefinedMemRef(tile);
-  if (ref->slot_count_ != 1 || ref->slot_index_ || ref->is_pinned_ || Static(ref->byte_offset_) != 0) {
-    return nullptr;
-  }
-  return ref->base_.get();
-}
-
-std::optional<Stage> SingleStage(const CallPtr& call) {
-  const auto tags = ParsePipelineMembership(call->GetAttr<std::string>(kPipelineMembershipAttr, ""));
-  if (tags.size() != 1) return {};
-  return tags.front();
-}
-
-// Only match a straight-line pair of L0 extractions followed by both MADs.
-// An intervening fence, different consumer or nested branch invalidates this
-// evidence of concurrent refill. The weight may be a validated transpose view.
-bool ConsumesSlice(const ForStmtPtr& loop, const VarPtr& x, const VarPtr& weight, int64_t rows,
-                   int64_t columns, DataType dtype = DataType::INT8) {
-  const bool bf16 = dtype == DataType::BF16;
-  const int64_t depth = bf16 ? 8192 / columns : 32768 / columns;
-  if (!loop || loop->kind_ != ForKind::Sequential || Static(loop->start_) != 0 ||
-      Static(loop->stop_) != (bf16 ? 256 : 512) || Static(loop->step_) != 2 * depth)
-    return false;
-  const auto& body = loop->body_->stmts_->stmts_;
-  if (body.size() != 6 || loop->iter_args_.size() != 1 || loop->return_vars_.size() != 1 ||
-      loop->body_->yield_values_.size() != 1)
-    return false;
-  VarPtr acc = loop->iter_args_[0];
-  const auto acc_dtype = bf16 ? DataType::FP32 : DataType::INT32;
-  for (size_t i = 0; i < 2; ++i) {
-    auto lhs = Def(body[2 * i]);
-    auto rhs = Def(body[2 * i + 1]);
-    auto mad = Def(body[4 + i]);
-    if (!IsOp(lhs.call, "tile.extract") || !IsOp(rhs.call, "tile.extract") || lhs.call->args_.size() != 4 ||
-        rhs.call->args_.size() != 4 || lhs.call->args_[0] != x || rhs.call->args_[0] != weight ||
-        !FullTile(lhs.result, MemorySpace::Left, rows, depth, dtype) ||
-        !FullTile(rhs.result, MemorySpace::Right, depth, columns, dtype) ||
-        !IsOp(mad.call, "tile.matmul_acc") || mad.call->args_.size() < 3 || mad.call->args_[0] != acc ||
-        mad.call->args_[1] != lhs.result || mad.call->args_[2] != rhs.result ||
-        !FullTile(mad.result, MemorySpace::Acc, rows, columns, acc_dtype))
-      return false;
-    acc = mad.result;
-  }
-  return loop->body_->yield_values_[0] == acc;
-}
-
-class MatPipelines final : public IRVisitor {
+// Resolve roles from the MAD operands, not the order of the DMA statements.
+// All loads must precede consumption. A fence, unknown effect or control-flow
+// boundary ends the straight-line group.
+class Transfers {
  public:
-  MatPipelines(const AllocationPlan& plan, const PreparedProblem& prepared, size_t mat_count)
-      : plan_(plan), prepared_(prepared), mat_count_(mat_count) {}
-  std::vector<Pair> pairs;
-  std::optional<Slice> tail;
-  std::vector<dsa::AddressPreference::Slot> slots;
+  Transfers(const AllocationPlan& plan, const AccessAnalysis& analysis) : plan_(plan), analysis_(analysis) {}
+
+  bool Add(const StmtPtr& stmt) {
+    if (const auto loop = As<ForStmt>(stmt)) return Consume(loop);
+    const auto [call, value] = GetStatementCall(stmt.get());
+    if (!value) return false;
+    if (!call) return As<ScalarType>(value->GetType()) != nullptr;
+    if ((!IsOp(call, "tile.load") && !IsOp(call, "tile.transpose_view")) || call->args_.empty()) return false;
+    const auto tags = ParsePipelineMembership(call->GetAttr<std::string>(kPipelineMembershipAttr, ""));
+    const auto id = Interval(value, MemorySpace::Mat);
+    if (!id || tags.size() != 1) return false;
+    const auto tile = As<TileType>(value->GetType());
+    if (IsOp(call, "tile.load")) {
+      if (!projections.empty() || !loaded_.insert(*id).second) return false;
+      const auto* op = analysis_.OperationAt(analysis_.AssignmentSite(value.get(), AccessKind::Write));
+      if (!op || !analysis_.HasStructuralExecution(*op)) return false;
+      return inputs_
+          .emplace(value.get(),
+                   Transfer{*id, plan_.intervals[*id].size, tags.front(), call->args_[0], tile->dtype_})
+          .second;
+    }
+    const auto input = inputs_.find(AsVarLike(call->args_[0]).get());
+    if (input == inputs_.end() || input->second.interval != *id || input->second.transposed ||
+        input->second.stage != tags.front() || input->second.dtype != tile->dtype_)
+      return false;
+    auto view = input->second;
+    view.transposed = true;
+    return inputs_.emplace(value.get(), view).second;
+  }
+
+  bool Complete() const { return !projections.empty() && used_ == loaded_; }
+  const std::set<size_t>& Roots() const { return loaded_; }
+  std::vector<Projection> projections;
 
  private:
-  std::optional<dsa::BufferId> Buffer(const VarPtr& var, uint64_t bytes) const {
-    const auto* root = AllocationRoot(var);
-    if (!root || plan_.declared_allocation_sizes.count(root)) return {};
-    const auto it = prepared_.buffer_id_by_base.find(root);
-    if (it == prepared_.buffer_id_by_base.end()) return {};
-    const auto& buffer = prepared_.strict_problem.buffers[it->second];
-    if (buffer.pool != kMatPool || buffer.size != bytes) return {};
-    return buffer.id;
+  std::optional<size_t> Interval(const VarPtr& value, MemorySpace space) const {
+    const auto tile = As<TileType>(value->GetType());
+    if (!FootprintAnalysis::IsFullyValidTile(tile) || tile->memory_space_ != space || !tile->memref_)
+      return {};
+    const auto ref = GetDefinedMemRef(tile);
+    if (ref->slot_index_ || ref->slot_count_ != 1 || ref->is_pinned_ ||
+        ConstantValue(ref->byte_offset_) != 0 || plan_.declared_allocation_sizes.count(ref->base_.get()))
+      return {};
+    const auto id = analysis_.IntervalOf(value);
+    if (!id || plan_.intervals[*id].memory_space != space || !plan_.intervals[*id].size) return {};
+    return id;
   }
 
-  // The 256-row projection fills Left with two 32 KiB extracts per stage.
-  // Its two Left slots are reused in order. Right still has four distinct slots.
-  bool MatchExtractSlots(const std::array<ForStmtPtr, 2>& loops, bool wide) {
-    std::vector<dsa::AddressPreference::Slot> expected;
-    for (size_t i = 0; i < loops.size(); ++i) {
-      for (size_t j = 0; j < 4; ++j) {
-        const auto* root = AllocationRoot(Def(loops[i]->body_->stmts_->stmts_[j]).result);
-        const auto it = prepared_.buffer_id_by_base.find(root);
-        if (!root || it == prepared_.buffer_id_by_base.end()) return false;
-        const auto& buffer = prepared_.strict_problem.buffers[it->second];
-        const uint64_t bytes = (j % 2 == 0 ? (wide ? 32 : 8) : 16) * 1024;
-        const auto space = j % 2 == 0 ? MemorySpace::Left : MemorySpace::Right;
-        if (buffer.size != bytes || buffer.pool != static_cast<dsa::PoolId>(space)) return false;
-        const bool shared = wide && j % 2 == 0;
-        expected.push_back({buffer.id, (shared ? 0 : 2 * i) + j / 2});
-      }
+  bool Consume(const ForStmtPtr& loop) {
+    if (inputs_.empty()) return false;
+    const auto chain = ReadMatrixReduction(loop);
+    if (!chain) return false;
+    const auto lhs = inputs_.find(AsVarLike(chain->lhs).get());
+    const auto rhs = inputs_.find(AsVarLike(chain->rhs).get());
+    if (lhs == inputs_.end() || rhs == inputs_.end()) return false;
+    const auto& x = lhs->second;
+    const auto& w = rhs->second;
+    if (x.stage != w.stage || x.dtype != w.dtype || x.transposed || x.interval == w.interval) return false;
+    Projection projection{x, w, loop->iter_args_[0]->initValue_, loop->return_vars_[0], {}};
+    uint64_t a = 0, b = 0;
+    for (const auto& step : chain->steps) {
+      const auto left = Interval(step.left, MemorySpace::Left);
+      const auto right = Interval(step.right, MemorySpace::Right);
+      const auto acc = As<TileType>(step.result->GetType());
+      if (!left || !right || !FootprintAnalysis::IsFullyValidTile(acc) ||
+          acc->memory_space_ != MemorySpace::Acc ||
+          acc->dtype_ != (x.dtype == DataType::BF16 ? DataType::FP32 : DataType::INT32) ||
+          As<TileType>(step.left->GetType())->dtype_ != x.dtype ||
+          As<TileType>(step.right->GetType())->dtype_ != w.dtype)
+        return false;
+      a += plan_.intervals[*left].size;
+      b += plan_.intervals[*right].size;
+      projection.extracts.emplace_back(*left, *right);
     }
-    slots = std::move(expected);
+    // Require a full stage's worth of transfer traffic. This is a volume
+    // test, not a proof of disjoint ranges or a change to any hard alias.
+    const auto trips = *GetTripCount(loop);
+    if (x.bytes % trips || w.bytes % trips || x.bytes / trips != a || w.bytes / trips != b) return false;
+    used_.insert(x.interval);
+    used_.insert(w.interval);
+    projections.push_back(std::move(projection));
     return true;
   }
 
-  struct Bf16Stage {
-    Slice slice;
-    Stage tag;
-    ExprPtr activation;
-    ExprPtr weight;
-  };
-
-  std::optional<Bf16Stage> ReadBf16Stage(const Definition& x, const Definition& w, const ForStmtPtr& inner,
-                                         const ExprPtr& acc, const Definition* view = nullptr) const {
-    const int64_t rows = view ? 256 : 128;
-    const int64_t columns = view ? 128 : 256;
-    if (!IsOp(x.call, "tile.load") || !IsOp(w.call, "tile.load") || x.call->args_.empty() ||
-        w.call->args_.empty() || !FullTile(x.result, MemorySpace::Mat, rows, 256, DataType::BF16) ||
-        !FullTile(w.result, MemorySpace::Mat, columns, 256, DataType::BF16))
-      return {};
-    auto stage = SingleStage(x.call);
-    if (view && (!IsOp(view->call, "tile.transpose_view") || view->call->args_.size() != 1 ||
-                 view->call->args_[0] != w.result || SingleStage(view->call) != stage ||
-                 !FullTile(view->result, MemorySpace::Mat, 256, columns, DataType::BF16) ||
-                 AllocationRoot(view->result) != AllocationRoot(w.result)))
-      return {};
-    if (!ConsumesSlice(inner, x.result, view ? view->result : w.result, rows, columns, DataType::BF16) ||
-        inner->iter_args_[0]->initValue_ != acc)
-      return {};
-    const uint64_t activation_bytes = rows * 512;
-    auto a = Buffer(x.result, activation_bytes);
-    auto b = Buffer(w.result, columns * 512);
-    if (!stage || SingleStage(w.call) != stage || !a || !b) return {};
-    return Bf16Stage{{*a, {*b}, activation_bytes}, *stage, x.call->args_[0], w.call->args_[0]};
-  }
-
-  // Only accept a single full BF16 projection. With two separate projections sharing
-  // L0 storage, the backend can drain completion credits after each K stage.
-  void MatchBf16(const std::vector<StmtPtr>& siblings, size_t index, const ForStmtPtr& loop) {
-    const auto& body = loop->body_->stmts_->stmts_;
-    const auto step = Static(loop->step_);
-    if (loop->kind_ != ForKind::Sequential || Static(loop->start_) != 0 || (step != 2 && step != 512) ||
-        Static(loop->stop_) < 2 * step || Static(loop->stop_) % step || loop->iter_args_.size() != 1 ||
-        loop->return_vars_.size() != 1 || loop->body_->yield_values_.size() != 1)
-      return;
-    const bool wide = body.size() == 10;
-    if (wide ? mat_count_ != 4 : (step != 2 || body.size() != 8)) return;
-    for (size_t i = 0; i < 2; ++i) {
-      auto scalar = Def(body[i]);
-      if (!scalar.result || scalar.call || !As<ScalarType>(scalar.result->GetType())) return;
-    }
-    // Two index computations and four loads, then two chained reductions.
-    // The wider activation requires a transposed weight in each reduction.
-    auto left = As<ForStmt>(body[wide ? 7 : 6]);
-    auto right = As<ForStmt>(body.back());
-    const auto view0 = wide ? Def(body[6]) : Definition{};
-    const auto view1 = wide ? Def(body[8]) : Definition{};
-    auto first =
-        ReadBf16Stage(Def(body[2]), Def(body[3]), left, loop->iter_args_[0], wide ? &view0 : nullptr);
-    if (!first || first->tag.second != 0) return;
-    auto second =
-        ReadBf16Stage(Def(body[4]), Def(body[5]), right, left->return_vars_[0], wide ? &view1 : nullptr);
-    if (!second || second->tag != Stage{first->tag.first, 1} || first->activation != second->activation ||
-        first->weight != second->weight || loop->body_->yield_values_[0] != right->return_vars_[0] ||
-        !MatchExtractSlots({left, right}, wide))
-      return;
-
-    // An unpaired final K slice must immediately follow the paired loop,
-    // consume its result and load from the same two input tensors.
-    if (mat_count_ == 6) {
-      if (siblings.size() - index < 4) return;
-      auto last = ReadBf16Stage(Def(siblings[index + 1]), Def(siblings[index + 2]),
-                                As<ForStmt>(siblings[index + 3]), loop->return_vars_[0]);
-      if (!last || last->tag.second != 0 || last->tag.first == first->tag.first ||
-          last->activation != first->activation || last->weight != first->weight)
-        return;
-      tail = last->slice;
-    }
-    pairs.push_back({first->slice, second->slice});
-  }
-
-  void VisitStmt_(const SeqStmtsPtr& seq) override {
-    if (mat_count_ == 4 || mat_count_ == 6) {
-      for (size_t i = 0; i < seq->stmts_.size(); ++i) {
-        if (auto loop = As<ForStmt>(seq->stmts_[i])) MatchBf16(seq->stmts_, i, loop);
-      }
-    }
-    IRVisitor::VisitStmt_(seq);
-  }
-
-  void VisitStmt_(const ForStmtPtr& loop) override {
-    // Match within one actual loop, never across distinct guards or pipelines.
-    const auto& body = loop->body_->stmts_->stmts_;
-    const auto step = Static(loop->step_);
-    if (loop->kind_ == ForKind::Sequential && Static(loop->start_) == 0 && (step == 1024 || step == 2) &&
-        Static(loop->stop_) >= 2 * step) {
-      // Index-based pipelines may compute two scalar K offsets before the DMAs.
-      size_t start = 0;
-      while (start < body.size() && start < 2) {
-        const auto def = Def(body[start]);
-        if (!def.result || def.call || !As<ScalarType>(def.result->GetType())) break;
-        ++start;
-      }
-      const auto count = body.size() - start;
-      if (count == 8 && start == 0 && step == 1024) Match(body, start, 1);
-      if (count == 14) Match(body, start, 2);
-    }
-    IRVisitor::VisitStmt_(loop);
-  }
-
-  // Each stage loads X and either one 128 KiB weight or two 64 KiB weights.
-  // Both loads of a projection must feed their own transposed MAD chains.
-  void Match(const std::vector<StmtPtr>& body, size_t start, size_t projections) {
-    Pair pair{};
-    std::optional<Stage> first;
-    ExprPtr activation;
-    std::array<ExprPtr, 2> sources;
-    const int64_t columns = 256 / projections;
-    const size_t views = start + 2 * (1 + projections);
-    for (size_t i = 0; i < 2; ++i) {
-      const auto base = start + i * (1 + projections);
-      const auto x = Def(body[base]);
-      if (!IsOp(x.call, "tile.load") || x.call->args_.empty()) return;
-      const auto stage = SingleStage(x.call);
-      if (!stage || stage->second != static_cast<int32_t>(i)) return;
-      if (i == 0) {
-        first = stage;
-        activation = x.call->args_[0];
-      } else if (stage->first != first->first || activation != x.call->args_[0]) {
-        return;
-      }
-      const auto tile = As<TileType>(x.result->GetType());
-      if (!tile || tile->shape_.size() != 2) return;
-      const auto rows = Static(tile->shape_[0]);
-      if ((rows != 16 && rows != 32 && rows != 64) || (projections == 2 && rows != 16) ||
-          !FullTile(x.result, MemorySpace::Mat, rows, 512))
-        return;
-      const auto bytes = static_cast<uint64_t>(rows) * 512;
-      const auto x_id = Buffer(x.result, bytes);
-      if (!x_id) return;
-      pair[i] = {*x_id, {}, bytes};
-      for (size_t j = 0; j < projections; ++j) {
-        const auto w = Def(body[base + 1 + j]);
-        const auto pos = views + 2 * (i * projections + j);
-        const auto view = Def(body[pos]);
-        if (!IsOp(w.call, "tile.load") || w.call->args_.empty() || !IsOp(view.call, "tile.transpose_view") ||
-            view.call->args_.size() != 1 || view.call->args_[0] != w.result || SingleStage(w.call) != stage ||
-            SingleStage(view.call) != stage || !FullTile(w.result, MemorySpace::Mat, columns, 512) ||
-            !FullTile(view.result, MemorySpace::Mat, 512, columns) ||
-            AllocationRoot(view.result) != AllocationRoot(w.result) ||
-            !ConsumesSlice(As<ForStmt>(body[pos + 1]), x.result, view.result, rows, columns))
-          return;
-        if (i == 0) sources[j] = w.call->args_[0];
-        if (sources[j] != w.call->args_[0] || (j && sources[0] == sources[j])) return;
-        const auto weight = Buffer(w.result, kStageBytes / projections);
-        if (!weight) return;
-        pair[i].weights.push_back(*weight);
-      }
-    }
-    if (pair[0].activation_bytes == pair[1].activation_bytes) pairs.push_back(pair);
-  }
-
   const AllocationPlan& plan_;
-  const PreparedProblem& prepared_;
-
-  size_t mat_count_;
+  const AccessAnalysis& analysis_;
+  std::unordered_map<const Var*, Transfer> inputs_;
+  std::set<size_t> loaded_;
+  std::set<size_t> used_;
 };
 
+bool SameTransfer(const Transfer& a, const Transfer& b) {
+  return a.source == b.source && a.bytes == b.bytes && a.dtype == b.dtype && a.transposed == b.transposed;
+}
+
+bool SameOperands(const Projection& a, const Projection& b) {
+  return SameTransfer(a.activation, b.activation) && SameTransfer(a.weight, b.weight);
+}
+
+// A2/A3 policy, separate from transfer discovery. Evidence covers two
+// concurrent 128 KiB groups in a 512 KiB MAT pool. The address boundary
+// is an empirical feature, not a bank identifier.
+constexpr uint64_t kStageBytes = 128 * 1024;
+
+struct TransferGroup {
+  std::set<size_t> roots;
+  std::optional<MatTransferPreference> preference;
+};
+
+// A tail belongs to the group when it consumes its accumulator. Record the
+// tail's roots even when its shape disqualifies the group for pricing.
+std::optional<Projection> FindTail(const AllocationPlan& plan, const AccessAnalysis& analysis,
+                                   const std::vector<StmtPtr>& body, size_t index, const ForStmtPtr& loop,
+                                   std::set<size_t>& roots, bool& complete) {
+  if (loop->return_vars_.size() != 1) return {};
+  Transfers tail(plan, analysis);
+  for (size_t i = index + 1; i < body.size() && tail.Add(body[i]); ++i) {
+    if (tail.projections.empty()) continue;
+    const auto& last = tail.projections.front();
+    if (last.initial != loop->return_vars_[0]) return {};
+    roots.insert(tail.Roots().begin(), tail.Roots().end());
+    complete = tail.Complete();
+    return last;
+  }
+  return {};
+}
+
+std::optional<MatTransferPreference> PriceGroup(const AllocationPlan& plan,
+                                                const std::vector<Projection>& group, const ForStmtPtr& loop,
+                                                const std::optional<Projection>& tail, bool complete_tail) {
+  MatTransferPreference preference{};
+  const auto& first = group.front();
+  const bool bf16 = first.activation.dtype == DataType::BF16;
+  if ((!bf16 && first.activation.dtype != DataType::INT8) || group.size() % 2) return {};
+  const auto width = group.size() / 2;
+  const auto& second = group[width];
+  const auto activation_bytes = first.activation.bytes;
+  const auto weight_bytes = first.weight.bytes;
+  const auto pipeline = first.activation.stage.first;
+  for (size_t i = 0; i < group.size(); ++i) {
+    const auto& op = group[i];
+    const auto& stage = i < width ? first : second;
+    if (op.activation.stage != std::make_pair(pipeline, static_cast<int32_t>(i / width)) ||
+        op.activation.interval != stage.activation.interval || op.weight.bytes != weight_bytes ||
+        op.weight.transposed != first.weight.transposed || !SameOperands(op, group[i % width]))
+      return {};
+    preference.roots.push_back(op.weight.interval);
+    if (i < width)
+      preference.opposite_sides.emplace_back(op.weight.interval, group[i + width].weight.interval);
+  }
+  preference.roots.push_back(first.activation.interval);
+  preference.roots.push_back(second.activation.interval);
+  if (!bf16) {
+    if (!first.weight.transposed || kStageBytes % width || weight_bytes != kStageBytes / width ||
+        activation_bytes < 8192 || activation_bytes > (width > 1 ? 8192 : 32768))
+      return {};
+    std::set<const Expr*> sources;
+    for (size_t i = 0; i < width; ++i)
+      if (!sources.insert(group[i].weight.source.get()).second) return {};
+    return preference;
+  }
+
+  // The measured BF16 case has one accumulator stream. Independent
+  // projections can re-use L0 slots and drain the transfer between stages.
+  if (width != 1 || loop->iter_args_.size() != 1 || loop->return_vars_.size() != 1 ||
+      first.initial != loop->iter_args_[0] || second.initial != first.result ||
+      loop->body_->yield_values_.size() != 1 || loop->body_->yield_values_[0] != second.result)
+    return {};
+  const bool share_left = activation_bytes == kStageBytes;
+  if (weight_bytes + activation_bytes != 3 * kStageBytes / 2 ||
+      std::max(weight_bytes, activation_bytes) != kStageBytes ||
+      first.extracts.size() != second.extracts.size())
+    return {};
+  if (share_left)
+    preference.opposite_sides.emplace_back(first.activation.interval, second.activation.interval);
+  size_t slot = 0;
+  for (const auto& op : group) {
+    size_t local = 0;
+    for (const auto& [left, right] : op.extracts) {
+      if (plan.intervals[left].size != (share_left ? 32768 : 8192) || plan.intervals[right].size != 16384)
+        return {};
+      preference.slots.emplace_back(left, share_left ? local : slot);
+      preference.slots.emplace_back(right, slot);
+      ++local;
+      ++slot;
+    }
+  }
+
+  if (tail) {
+    if (!complete_tail || !SameOperands(first, *tail) || tail->activation.stage.first == pipeline ||
+        tail->activation.stage.second != 0)
+      return {};
+    preference.roots.push_back(tail->activation.interval);
+    preference.roots.push_back(tail->weight.interval);
+    for (const auto& op : group) {
+      preference.avoid_overlap.emplace_back(tail->activation.interval, op.activation.interval);
+      preference.avoid_overlap.emplace_back(tail->activation.interval, op.weight.interval);
+    }
+  }
+  return preference;
+}
+
+// Partial pricing requires MAT transfers that can stand on their own. A
+// group's lifetime span covers the first definition through the final use
+// of its roots. Cross-group constraints can couple even disjoint spans.
+std::vector<bool> ConflictingGroups(const AllocationPlan& plan, const std::vector<TransferGroup>& groups) {
+  std::vector<bool> conflicting(groups.size());
+  std::vector<std::optional<size_t>> owners(plan.intervals.size());
+  std::vector<std::pair<dsa::Interval, size_t>> spans;
+  spans.reserve(groups.size());
+  const auto mark = [&](size_t first, size_t second) {
+    conflicting[first] = true;
+    conflicting[second] = true;
+  };
+  for (size_t i = 0; i < groups.size(); ++i) {
+    const auto& roots = groups[i].roots;
+    auto span = plan.effective_lifetimes[*roots.begin()];
+    for (const auto root : roots) {
+      auto& owner = owners[root];
+      if (owner) {
+        mark(*owner, i);
+      } else {
+        owner = i;
+      }
+      const auto& lifetime = plan.effective_lifetimes[root];
+      span.begin = std::min(span.begin, lifetime.begin);
+      span.end = std::max(span.end, lifetime.end);
+    }
+    spans.emplace_back(span, i);
+  }
+  std::sort(spans.begin(), spans.end(),
+            [](const auto& a, const auto& b) { return a.first.begin < b.first.begin; });
+  size_t furthest = 0;
+  for (size_t i = 1; i < spans.size(); ++i) {
+    const auto& [span, group] = spans[i];
+    const auto& [previous, owner] = spans[furthest];
+    if (previous.Overlaps(span)) mark(owner, group);
+    if (span.end > previous.end) furthest = i;
+  }
+  const auto check_relation = [&](const auto& edge) {
+    const auto first = owners[edge.first];
+    const auto second = owners[edge.second];
+    if (first && second && first != second) mark(*first, *second);
+  };
+  for (const auto& edge : plan.separations) check_relation(edge);
+  for (const auto& edge : plan.same_base_or_disjoint) check_relation(edge);
+  return conflicting;
+}
 }  // namespace
 
-void RecognizeMatPipeline(const FunctionPtr& func, const AllocationPlan& plan, PreparedProblem& prepared) {
-  auto& problem = prepared.strict_problem;
-  const auto mat_count = std::count_if(problem.buffers.begin(), problem.buffers.end(),
-                                       [](const auto& b) { return b.pool == kMatPool; });
-  if (mat_count != 4 && mat_count != 6 && mat_count != 8) return;
-  for (const auto& pool : problem.pools) {
-    if (pool.id == kMatPool && (pool.capacity != 2 * kHalf || !pool.reserved_ranges.empty())) return;
-  }
-  MatPipelines matched(plan, prepared, mat_count);
-  matched.VisitStmt(func->body_);
-  // Require exact coverage of the pool. Two independent INT8 projections
-  // may share space when allowed by their lifetimes and hard constraints.
-  std::set<dsa::BufferId> roots;
-  for (const auto& pair : matched.pairs) {
-    for (const auto& slice : pair) {
-      if (!roots.insert(slice.activation).second) return;
-      for (auto weight : slice.weights) {
-        if (!roots.insert(weight).second) return;
+std::optional<MatTransferPreference> RecognizeMatTransfers(const AllocationPlan& plan,
+                                                           const AccessAnalysis& analysis) {
+  std::vector<TransferGroup> groups;
+  size_t priced = 0;
+  for (const auto& seq : analysis.MatrixSequences()) {
+    const auto& body = seq->stmts_;
+    for (size_t i = 0; i < body.size(); ++i) {
+      const auto loop = As<ForStmt>(body[i]);
+      if (!loop || loop->kind_ != ForKind::Sequential || GetTripCount(loop).value_or(0) < 2) continue;
+      Transfers transfers(plan, analysis);
+      const auto& stmts = loop->body_->stmts_->stmts_;
+      auto collect = [&](const auto& stmt) { return transfers.Add(stmt); };
+      if (!std::all_of(stmts.begin(), stmts.end(), collect) || !transfers.Complete()) continue;
+      TransferGroup group{transfers.Roots(), std::nullopt};
+      bool complete_tail = false;
+      const auto tail = transfers.projections.front().activation.dtype == DataType::BF16
+                            ? FindTail(plan, analysis, body, i, loop, group.roots, complete_tail)
+                            : std::nullopt;
+      auto preference = PriceGroup(plan, transfers.projections, loop, tail, complete_tail);
+      // A stage and its tail must contribute each owned root exactly once.
+      if (preference && preference->roots.size() == group.roots.size()) {
+        group.preference = std::move(preference);
+        ++priced;
       }
+      groups.push_back(std::move(group));
     }
   }
-  if (matched.tail) {
-    if (matched.pairs.size() != 1 || !roots.insert(matched.tail->activation).second ||
-        !roots.insert(matched.tail->weights.front()).second)
-      return;
+  if (priced == 0) return {};
+  const auto conflicting =
+      priced == groups.size() ? std::vector<bool>(priced) : ConflictingGroups(plan, groups);
+  MatTransferPreference preference{};
+  preference.boundary = 2 * kStageBytes;
+  const auto append = [](auto& dst, const auto& src) { dst.insert(dst.end(), src.begin(), src.end()); };
+  for (size_t i = 0; i < groups.size(); ++i) {
+    if (conflicting[i] || !groups[i].preference) continue;
+    const auto& group = *groups[i].preference;
+    // Slot labels are global. A BF16 preference can describe only one group.
+    if (!preference.roots.empty() && (!preference.slots.empty() || !group.slots.empty())) return {};
+    append(preference.roots, group.roots);
+    append(preference.opposite_sides, group.opposite_sides);
+    append(preference.slots, group.slots);
+    append(preference.avoid_overlap, group.avoid_overlap);
   }
-  if (roots.size() != static_cast<size_t>(mat_count)) return;
-
-  dsa::AddressPreference preference;
-  preference.boundary = kHalf;
-  preference.slots = std::move(matched.slots);
-  // If another pool requires relaxation, only give credit to layouts
-  // that retain the original MAT stage separations.
-  for (const auto& pair : prepared.pipeline_pairs) {
-    if (roots.count(pair.first)) preference.required_disjoint.push_back(pair);
-  }
-  for (const auto& [first, second] : matched.pairs) {
-    for (size_t i = 0; i < first.weights.size(); ++i) {
-      preference.opposite_sides.push_back({first.weights[i], second.weights[i]});
-    }
-    if (first.activation_bytes == kStageBytes) {
-      preference.opposite_sides.push_back({first.activation, second.activation});
-    }
-    if (matched.tail) {
-      for (const auto* slice : {&first, &second}) {
-        preference.avoid_overlap.push_back({matched.tail->activation, slice->activation});
-        preference.avoid_overlap.push_back({matched.tail->activation, slice->weights.front()});
-      }
-    }
-  }
-  problem.address_preference = std::move(preference);
+  if (preference.roots.empty()) return {};
+  auto& roots = preference.roots;
+  std::sort(roots.begin(), roots.end());
+  if (std::adjacent_find(roots.begin(), roots.end()) != roots.end()) return {};
+  return preference;
 }
-}  // namespace pypto::ir::dsa_adapter
+}  // namespace pypto::ir::dsa_adapter::reuse_access

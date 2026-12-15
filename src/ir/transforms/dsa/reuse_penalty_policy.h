@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_PENALTY_POLICY_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_PENALTY_POLICY_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_PENALTY_POLICY_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_PENALTY_POLICY_H_
 
 #include <set>
 #include <unordered_set>
@@ -20,7 +20,7 @@
 #include "pypto/ir/transforms/dsa/dsa_allocation_decision.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -70,4 +70,4 @@ dsa::DsaProblem PricePipelineRelaxation(const dsa::DsaProblem& strict,
                                         DsaAllocationDecision* decision);
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_PENALTY_POLICY_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_PENALTY_POLICY_H_

@@ -12,11 +12,29 @@
 #ifndef SRC_IR_TRANSFORMS_DSA_REUSE_MATRIX_PIPELINE_H_
 #define SRC_IR_TRANSFORMS_DSA_REUSE_MATRIX_PIPELINE_H_
 
-#include "reuse_access_analysis.h"
-#include "reuse_frontier.h"
-#include "reuse_penalty_policy.h"
+#include <optional>
+#include <vector>
+
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_frontier.h"
+#include "src/ir/transforms/dsa/reuse_penalty_policy.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
+// A sequential, closed SSA reduction. Each fresh extraction must feed a
+// MAD exactly once. Index by value so independent extracts may interleave.
+struct ReductionStep {
+  VarPtr left;
+  VarPtr right;
+  CallPtr mad;
+  VarPtr result;
+};
+struct MatrixReduction {
+  ExprPtr lhs;
+  ExprPtr rhs;
+  std::vector<ReductionStep> steps;
+};
+std::optional<MatrixReduction> ReadMatrixReduction(const ForStmtPtr& loop);
+
 void RecognizeMatrixHandoffs(const AllocationPlan& plan, const AccessAnalysis& analysis,
                              const AccessFrontiers& models, ReusePenaltyPolicy& policy,
                              ReuseRecognitionWork* work);

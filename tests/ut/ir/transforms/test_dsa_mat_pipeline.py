@@ -9,6 +9,8 @@
 
 """The pipeline weights do not alias. Their MAT address halves affect concurrent transfers."""
 
+from textwrap import indent
+
 import pypto.language as pl
 import pytest
 from pypto import ir, passes, testing
@@ -37,7 +39,111 @@ class Module:
     return _allocate(program)
 
 
-def _allocate(program: ir.Program | ir.Function) -> ir.Program:
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+def test_independent_mat_allocations_do_not_hide_a_transfer_group(ascend_backend):
+    program = pl.parse("""\
+@pl.program
+class ExtraProduct:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 2048], pl.INT8],
+               w: pl.Tensor[[256, 2048], pl.INT8, pl.TensorView(layout=pl.TensorLayout.NZ)],
+               out: pl.Out[pl.Tensor[[32, 256], pl.INT32]]) -> pl.Tensor[[32, 256], pl.INT32]:
+        acc = pl.create_tensor([16, 256], dtype=pl.INT32)
+        for k in pl.pipeline(0, 2048, 512, stage=2):
+            acc = pl.matmul_acc(acc, x[:, k:k+512], w[:, k:k+512], b_trans=True, init_cond=k == 0)
+        out[0:16, :] = acc
+        out[16:32, :] = pl.matmul(x[:, 0:128], w[:, 0:128], b_trans=True)
+        return out
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        offsets = _mat_offsets(_allocate(program, expected_pair_sizes=(128 * 1024,)))
+    assert len(offsets) > 4
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    "scope,guard,otherwise,reachable",
+    [
+        ("counted", "b == 0", False, True),
+        ("counted", "(b == 0) and (b == 1)", False, False),
+        ("direct", "b * 256 < 512", False, True),
+        ("direct", "b * 256 < 512", True, True),
+        ("direct", "(b == 0) and (b == 1)", False, False),
+        ("distributed", "b * 256 < 512", True, True),
+        ("distributed", "b * 256 < 1024", True, False),
+    ],
+)
+def test_mat_preference_requires_reachable_outer_guard(
+    ascend_backend, scope: str, guard: str, otherwise: bool, reachable: bool
+):
+    # The stage loads have their own reduction loop. The enclosing guard
+    # can instead depend on a counted visit or a valid launch block.
+    guarded = f"if {guard}:\n"
+    if otherwise:
+        guarded += "    skipped = 0\nelse:\n"
+    guarded += """\
+    acc = pl.create_tensor([16, 256], dtype=pl.INT32)
+    for k in pl.pipeline(0, 2048, 512, stage=2):
+        a = x[:, k:k+512]
+        w0 = w[:, k:k+512]
+        acc = pl.matmul_acc(acc, a, w0, b_trans=True, init_cond=k == 0)
+    out[:, :] = acc
+"""
+    if scope == "direct":
+        body = "b = pl.tile.get_block_idx()\n" + guarded
+    elif scope == "distributed":
+        body = """\
+worker = pl.tile.get_block_idx()
+workers = pl.tile.get_block_num()
+for b in pl.range(worker, 4, workers):
+""" + indent(guarded, "    ")
+    else:
+        body = "for b in pl.range(2):\n" + indent(guarded, "    ")
+    program = pl.parse(f"""\
+@pl.program
+class Module:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 2048], pl.INT8],
+               w: pl.Tensor[[256, 2048], pl.INT8, pl.TensorView(layout=pl.TensorLayout.NZ)],
+               out: pl.Out[pl.Tensor[[16, 256], pl.INT32]]) -> pl.Tensor[[16, 256], pl.INT32]:
+{indent(body, "        ")}        return out
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        _allocate(program, expected_pair_sizes=(128 * 1024,) if reachable else ())
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("steps", [(512, 512), (512, 256), (256, 512), (512, 128), (128, 512), (256, 256)])
+def test_independent_mat_groups_price_only_supported_transfers(ascend_backend, steps: tuple[int, int]):
+    body = ""
+    for i, step in enumerate(steps):
+        body += f"""\
+        acc{i} = pl.create_tensor([16, 256], dtype=pl.INT32)
+        for k{i} in pl.pipeline(0, 2048, {step}, stage=2):
+            acc{i} = pl.matmul_acc(acc{i}, x{i}[:, k{i}:k{i}+{step}], w{i}[:, k{i}:k{i}+{step}],
+                                  b_trans=True, init_cond=k{i} == 0)
+        out[{16 * i}:{16 * (i + 1)}, :] = acc{i}
+"""
+    program = pl.parse(f"""\
+@pl.program
+class Independent:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x0: pl.Tensor[[16, 2048], pl.INT8],
+               w0: pl.Tensor[[256, 2048], pl.INT8, pl.TensorView(layout=pl.TensorLayout.NZ)],
+               x1: pl.Tensor[[16, 2048], pl.INT8],
+               w1: pl.Tensor[[256, 2048], pl.INT8, pl.TensorView(layout=pl.TensorLayout.NZ)],
+               out: pl.Out[pl.Tensor[[32, 256], pl.INT32]]) -> pl.Tensor[[32, 256], pl.INT32]:
+{body}        return out
+""")
+    # The 256-element reduction steps discover a complete group with unsupported
+    # transfer sizes. Its tentative pair must never appear in the report.
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        _allocate(program, expected_pair_sizes=(128 * 1024,) * steps.count(512))
+
+
+def _allocate(
+    program: ir.Program | ir.Function, *, expected_pair_sizes: tuple[int, ...] | None = None
+) -> ir.Program:
     assert isinstance(program, ir.Program)
     manager = ir.PassManager(ir.OptimizationStrategy.Default)
     pipeline = passes.PassPipeline()
@@ -55,6 +161,15 @@ def _allocate(program: ir.Program | ir.Function) -> ir.Program:
     selected = [solution[i] for i, b in report["buffers"].items() if b["pool"].lower() == "mat"]
     assert sorted(selected) == sorted(values[0] for values in emitted.values())
     preference = report["address_preference"]
+    if expected_pair_sizes == ():
+        assert preference is None
+    elif expected_pair_sizes is not None:
+        assert preference is not None
+        pairs = [
+            (report["buffers"][a]["size"], report["buffers"][b]["size"])
+            for a, b in preference["opposite_sides"]
+        ]
+        assert pairs == [(size, size) for size in expected_pair_sizes]
     if preference is not None:
         assert preference["boundary"] == 256 * 1024
         assert objective["address_guard_satisfied"]
@@ -86,7 +201,7 @@ def _mat_offsets(program: ir.Program) -> dict[str, list[int]]:
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
-@pytest.mark.parametrize("rows", [16, 32, 64])
+@pytest.mark.parametrize("rows", [16, 32, 48, 64])
 def test_mat_weight_half_preference(ascend_backend, rows):
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         offsets = _mat_offsets(_pipeline(rows, 2048))
@@ -188,7 +303,7 @@ class Projection:
 {body}
         return y
 """)
-    return _mat_offsets(_allocate(program))
+    return _mat_offsets(_allocate(program, expected_pair_sizes=() if second else None))
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)

@@ -23,8 +23,6 @@
 #include <utility>
 #include <vector>
 
-#include "mat_pipeline_recognizer.h"
-#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
@@ -40,7 +38,7 @@
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
-#include "reuse_penalty_policy.h"
+#include "src/ir/transforms/dsa/reuse_penalty_policy.h"
 
 namespace pypto {
 namespace ir {
@@ -56,6 +54,37 @@ std::pair<dsa::BufferId, dsa::BufferId> CanonicalPair(dsa::BufferId first, dsa::
 uint64_t SaturatingAdd(uint64_t first, uint64_t second) {
   return first > std::numeric_limits<uint64_t>::max() - second ? std::numeric_limits<uint64_t>::max()
                                                                : first + second;
+}
+
+void LowerMatPreference(const MatTransferPreference& evidence,
+                        const std::vector<std::optional<dsa::BufferId>>& buffers, PreparedProblem& prepared) {
+  auto& problem = prepared.strict_problem;
+  const auto pool = std::find_if(problem.pools.begin(), problem.pools.end(),
+                                 [](const auto& p) { return p.id == ToPoolId(MemorySpace::Mat); });
+  if (pool == problem.pools.end() || pool->capacity != 2 * evidence.boundary ||
+      !pool->reserved_ranges.empty())
+    return;
+  dsa::AddressPreference preference;
+  preference.boundary = evidence.boundary;
+  std::set<dsa::BufferId> roots;
+  for (auto id : evidence.roots) {
+    if (!buffers.at(id)) return;
+    roots.insert(*buffers[id]);
+  }
+  for (const auto& pair : prepared.pipeline_pairs) {
+    if (roots.count(pair.first) || roots.count(pair.second)) preference.required_disjoint.push_back(pair);
+  }
+  for (const auto& [id, label] : evidence.slots) {
+    if (!buffers.at(id)) return;
+    preference.slots.push_back({*buffers[id], label});
+  }
+  for (const auto& [a, b] : evidence.opposite_sides) {
+    preference.opposite_sides.push_back({buffers.at(a).value(), buffers.at(b).value()});
+  }
+  for (const auto& [a, b] : evidence.avoid_overlap) {
+    preference.avoid_overlap.push_back({buffers.at(a).value(), buffers.at(b).value()});
+  }
+  problem.address_preference = std::move(preference);
 }
 
 }  // namespace
@@ -164,7 +193,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
                                           pair, [](const dsa::Separation& edge, BufferPair key) {
                                             return BufferPair{edge.first, edge.second} < key;
                                           });
-    if (allowed == prepared.pipeline_pairs.end() || BufferPair{allowed->first, allowed->second} != pair) {
+    if (allowed == prepared.pipeline_pairs.end() || std::make_pair(allowed->first, allowed->second) != pair) {
       continue;
     }
     prepared.guarded_scratch_pairs.insert(pair);
@@ -215,10 +244,8 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
         {pair.first, pair.second, penalty.cost, std::move(windows)});
   }
 
-  const auto* target = backend ? backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
-  if (target && target->toolchain.pto_target_arch == "a2a3" &&
-      !func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
-    RecognizeMatPipeline(func, allocation_plan, prepared);
+  if (recognition.mat_preference) {
+    LowerMatPreference(*recognition.mat_preference, buffer_by_interval, prepared);
   }
   return prepared;
 }

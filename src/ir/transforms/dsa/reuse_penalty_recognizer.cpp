@@ -15,24 +15,25 @@
 #include <utility>
 #include <vector>
 
-#include "caller_gm_disjointness.h"
-#include "dynamic_store_reuse.h"
-#include "pipeline_reuse.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_facts.h"
-#include "reuse_accumulator.h"
-#include "reuse_candidates.h"
-#include "reuse_frontier.h"
-#include "reuse_matrix_pipeline.h"
-#include "reuse_penalty_policy.h"
-#include "reuse_recognition.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/caller_gm_disjointness.h"
+#include "src/ir/transforms/dsa/dynamic_store_reuse.h"
+#include "src/ir/transforms/dsa/mat_pipeline_recognizer.h"
+#include "src/ir/transforms/dsa/pipeline_reuse.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_accumulator.h"
+#include "src/ir/transforms/dsa/reuse_candidates.h"
+#include "src/ir/transforms/dsa/reuse_frontier.h"
+#include "src/ir/transforms/dsa/reuse_matrix_pipeline.h"
+#include "src/ir/transforms/dsa/reuse_penalty_policy.h"
+#include "src/ir/transforms/dsa/reuse_recognition.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
 
@@ -109,6 +110,7 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
   }
   if (target && target->toolchain.pto_target_arch == "a2a3" &&
       !func->GetAttr<bool>(kAttrBufferIrSelected, false) && !analysis.ExceedsDirectionalControlDepth()) {
+    result.mat_preference = RecognizeMatTransfers(allocation_plan, analysis);
     RecognizeMatrixHandoffs(allocation_plan, analysis, models, policy, work);
     if (analysis.HasRepeatingLoop()) {
       RecognizeFlattenedStores(func, caller, allocation_plan, analysis, policy,

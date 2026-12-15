@@ -435,8 +435,23 @@ function-local, uses a fixed number of constructive restarts, and bounds the
 otherwise exponential fallback explicitly. The explicit legacy `PYPTO`
 planner retains its sequential allocation path.
 
-Three structural rules on A2/A3 Tile IR use the same pair policy and operand
-sites as the general handoff search.
+On A2/A3 Tile IR the structural rules identify operand sites and submit
+them to the shared execution and completion analysis before pricing. They
+skip zero-trip loops, impossible paths, proved completion and unresolved
+guarded handoffs. An unguarded handoff inside a loop assumes loop entry.
+The analysis reuses execution masks that show a reachable path. Across
+inner reductions, it caches a positive witness per lexical guard arm using
+the guard's enclosing loops and Boolean parameter assignments. The remaining
+execution-index budget can also test representable comparison literals and
+their neighbors against one integer `tensor.read` shared by that path,
+including lossless casts. For block-distributed guards, it can sample a
+possible full-width launch and consider only visits of the resulting block
+loop. These finite samples establish conditional reachability. Exclusion
+and fence completion use ordinary masks. Additional guarded Acc weights
+require those masks to show independent variation of the store guards.
+A fence can complete a transfer between the two sites, including across
+visits for a carried handoff. Unmodelled synchronization between forward
+sites blocks the new charge.
 
 - `flattened_store_backedge` follows a contiguous cast prefix through a slice and
   reshape. It pairs the bytes read by the final store with each independent
@@ -446,26 +461,44 @@ sites as the general handoff search.
 - `right_refill` pairs a MAD's last Right read with the next BF16 extraction
   from the same MAT source when the fresh products share their Left operand.
   `guarded_acc_store` raises an existing whole-root Acc handoff to weight two
-  if exactly one product belongs to the refill chain and the terminal stores
-  have distinct compatible guards in the same loop. It retains one edge and
-  the original activation sites. When the frontier also retains the last MAD
-  of a nested reduction, the store must directly consume the loop result
-  yielded by that MAD on the same guarded path.
-- `pipelined_acc_handoff` prices adjacent fresh FP32 reductions in a peeled
-  four-result pipeline with a single middle visit, two unsplit pushes and
-  two results drained in halves. Both Left extracts of each of the last two
-  reductions must consume its corresponding unsplit FIFO pop. Nonadjacent
-  generations can still reuse space.
+  only when the older FIX drain can remain outstanding at both MADs of an
+  accepted refill. The two store predicates must allow both stores together
+  and either alone on the same loop visit. Splitting an equivalent predicate
+  into separate branches preserves its price. A nested reduction must yield
+  its final MAD directly to the store. The weight is a heuristic. Device
+  stall counts are measured separately.
+- `pipelined_acc_handoff` prices adjacent fresh FP32 generations in a
+  balanced run of unsplit pushes and popped-operand reductions. It crosses
+  peeled regions only with a proved single visit. Each reduction must
+  initialize on its first visit and yield the final MAD. Every Left extract
+  in a popped reduction must consume that pop. The drain must cover the
+  accumulator with consecutive physical views. Nonadjacent generations can
+  still reuse space.
 
-The A2/A3 Tile MAT recognizer handles complete repeated INT8 and BF16 load,
-extract and MAD stages in an unreserved 512 KiB pool. It recognizes one or
-two INT8 weights per stage, direct BF16 projections and wide BF16 projections
-with transposed weights. It emits `address_preference` during problem
-construction. The solver tries one additional size-ordered greedy placement
+The MAT recognizer uses the sequences collected during access analysis.
+It follows loads and transpose views to Left and Right extracts and the
+MAD chain, then pairs stages by pipeline identity, source and physical
+transfer volume. Loads under a guard must have a positive execution
+witness. Scalar index computations and unrelated MAT allocations
+do not determine eligibility. Volume alone proves no alias relation.
+Each group qualifies before contributing address evidence. When some
+fully discovered groups fail pricing, a qualifying group can contribute
+only if its MAT roots are distinct from those of every other group, its
+effective lifetime span is disjoint from theirs, and no separation or
+same-base-or-disjoint relation connects their roots. The span runs from the
+earliest root definition through the final root use. Global consumer slot
+labels limit a BF16 preference to one group.
+The adapter maps interval evidence to solver buffers without inspecting
+the kernel again for these preferences.
+
+The empirical A2/A3 policy targets two staged transfer groups in an
+unreserved 512 KiB MAT pool. It recognizes transposed INT8 weights totaling
+128 KiB per stage and BF16 operands of 64 and 128 KiB with measured consumer
+slot patterns. The solver tries one additional size-ordered greedy placement
 with the 256 KiB boundary and optional tail avoidance endpoints as candidates.
 It validates consumer slot sharing and MAT stage separation on each candidate
-solution, including after a retry in another pool. This empirical boundary
-makes no assumption about physical bank mapping.
+solution, including after a retry in another pool. This preference can increase
+the MAT peak. The boundary makes no assumption about physical bank mapping.
 
 Among feasible solutions the solver minimizes ordinary reuse cost first,
 then maximizes corresponding bytes on opposite sides of the boundary, then
@@ -543,6 +576,7 @@ to PTOAS. It leaves the input IR unchanged.
   candidate pairs, endpoint tests and bounded-analysis fallbacks. The control
   index reports guard expression nodes (`guard_nodes`), statement/visit/assignment
   combinations (`execution_scenarios`) and fence range extensions (`fence_probes`).
+  The guard and scenario counts include the cached structural witnesses.
   The `directional_*` counters report cached terminal states and their
   local access probes, visit-pair and fence queries, intervening access
   probes. The `directional_budget_fallbacks` counter counts roots declined
@@ -738,9 +772,13 @@ Pass AllocateMemoryAddr();
   The control index caches definite and possible execution masks per statement
   for up to four Boolean parameters and eight loop visits. It summarizes
   intervals of at most 32 all-pipe fences. The index admits at most 65,536
-  scenarios and 524,288 guard nodes per function. On exhaustion, missing
-  masks cannot rule out whole-root handoffs, and the pass skips directional
-  byte pricing. Hard constraints are unchanged.
+  scenarios and 524,288 guard nodes per function. The index first reserves
+  work for fences and frontier accesses. If this phase exhausts the budget,
+  missing masks cannot rule out whole-root handoffs and the pass skips
+  directional byte pricing. Structural operations use the remaining budget.
+  Exhaustion there keeps the frontier proofs, and structural pricing skips
+  guarded sites with missing masks. The allocator enforces all hard
+  constraints in either case.
   A root without a lifetime-compatible partner in its pool needs no
   frontier. For each remaining root the pass reserves work in interval
   order, using the larger eligible whole-root or directional access count

@@ -12,9 +12,13 @@
 #ifndef SRC_IR_TRANSFORMS_DSA_MAT_PIPELINE_RECOGNIZER_H_
 #define SRC_IR_TRANSFORMS_DSA_MAT_PIPELINE_RECOGNIZER_H_
 
-#include "pypto/ir/transforms/dsa/memref_dsa_adapter.h"
+#include <optional>
 
-namespace pypto::ir::dsa_adapter {
-void RecognizeMatPipeline(const FunctionPtr& func, const AllocationPlan& plan, PreparedProblem& prepared);
-}  // namespace pypto::ir::dsa_adapter
+#include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+
+namespace pypto::ir::dsa_adapter::reuse_access {
+std::optional<MatTransferPreference> RecognizeMatTransfers(const AllocationPlan& plan,
+                                                           const AccessAnalysis& analysis);
+}  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // SRC_IR_TRANSFORMS_DSA_MAT_PIPELINE_RECOGNIZER_H_

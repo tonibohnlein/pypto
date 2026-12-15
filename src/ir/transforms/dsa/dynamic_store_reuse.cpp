@@ -40,6 +40,7 @@
 #include "src/ir/transforms/dsa/reuse_access_analysis.h"
 #include "src/ir/transforms/dsa/reuse_access_facts.h"
 #include "src/ir/transforms/dsa/reuse_directional.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
 #include "src/ir/transforms/dsa/reuse_footprint.h"
 #include "src/ir/transforms/dsa/reuse_handoff.h"
 #include "src/ir/transforms/dsa/reuse_penalty_policy.h"
@@ -541,6 +542,7 @@ void FlattenedBackedge(size_t loop_id, const CountedLoop& info, const FunctionPt
     }
     if (b.last_use_point >= a.def_point) continue;
     if (work) ++work->candidate_pairs;
+    if (!CanIssueHandoff(analysis, terminal, initial, true)) continue;
     HandoffEvent event{terminal, initial,
                        old,      IterationRelation::NextIteration,
                        loop_id,  dsa::PairedReuseWindow{{0, bytes->end}, {0, b.size}}};

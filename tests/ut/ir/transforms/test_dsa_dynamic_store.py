@@ -136,6 +136,8 @@ def test_dynamic_store_preserves_window_orientation(ascend_backend):
         (5, 128, 16, True, "block", True),
         (5, 128, 16, True, "before", True),
         (5, 128, 16, True, "inside", False),
+        (5, 128, 4, True, "dead", False),
+        (5, 128, 4, True, "guarded", True),
     ],
 )
 def test_flattened_store_backedge(ascend_backend, rows, cols, trips, fresh, mode, expected):
@@ -143,8 +145,11 @@ def test_flattened_store_backedge(ascend_backend, rows, cols, trips, fresh, mode
     src = f"pl.Tensor[[{trips * 16}, 128], pl.FP32]"
     denom = f"pl.Tensor[[{trips * 16}, 1], pl.FP32]"
     dst = f"pl.Tensor[[{trips}, {width}], pl.BF16]"
-    distributed = mode != "fixed"
+    distributed = mode not in ("fixed", "guarded", "dead")
     scalar = ", step: pl.Scalar[pl.INDEX]" if distributed else ""
+    guarded = mode in ("dead", "guarded")
+    if guarded:
+        scalar = ", p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL]"
     bounds = f"worker, {trips}, step" if distributed else str(trips)
     kernel = f"""@pl.function(type=pl.FunctionType.AIV)
 def kernel(self, x: {src}, d: {denom}, out: pl.Out[{dst}]{scalar}):
@@ -160,10 +165,14 @@ def kernel(self, x: {src}, d: {denom}, out: pl.Out[{dst}]{scalar}):
         flat = pl.tile.reshape(window, [1, {width}])
         out = pl.store(flat, [i, 0], out)
 """
+    if guarded:
+        prefix, loop = kernel.split("    for i in ")
+        predicate = "(p or q) and ((not p) and (not q))" if mode == "dead" else "p"
+        kernel = prefix + f"    if {predicate}:\n" + indent("    for i in " + loop, "    ")
     launch = f"""@pl.function(type=pl.FunctionType.Orchestration)
 def launch(self, x: {src}, d: {denom}, out: pl.Out[{dst}]{scalar}):
     tmp = pl.create_tensor([{trips}, {width}], dtype=pl.BF16)
-    self.kernel(x, d, {"tmp" if fresh else "out"}{", step" if distributed else ""})
+    self.kernel(x, d, {"tmp" if fresh else "out"}{", step" if distributed else ", p, q" if guarded else ""})
 """
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         module = pl.parse("@pl.program\nclass Module:\n" + indent(kernel + "\n" + launch, "    "))

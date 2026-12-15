@@ -155,7 +155,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& op) override { VisitSequence(op); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (TracksAccessFacts()) {
+    if (TracksAccessFacts() || facts_.track_mat_transfers_) {
       facts_.definition_nodes_.emplace(op->var_.get(), DefinitionSite{node_stack_.back(), global_order_});
     }
     if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
@@ -250,7 +250,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
   void VisitSequence(const SeqStmtsPtr& op) {
-    if (track_issue_dependencies_) facts_.matrix_sequences_.push_back(op);
+    if (track_issue_dependencies_ || facts_.track_mat_transfers_) facts_.matrix_sequences_.push_back(op);
     const size_t parent = region_;
     region_ = ++next_region_;
     const stmt_dep::StmtDependencyGraph graph = stmt_dep::BuildStmtDependencyGraph(op);
@@ -850,6 +850,13 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
+    if (!facts_.exceeds_directional_control_depth_ &&
+        ((track_issue_dependencies_ && (IsOp(call, "tile.matmul") || IsOp(call, "tile.extract") ||
+                                        IsOp(call, "tile.matmul_acc") || IsOp(call, "tile.tpush_to_aiv"))) ||
+         ((track_issue_dependencies_ || facts_.use_directional_policy_ || facts_.track_mat_transfers_) &&
+          (IsOp(call, "tile.store") || IsOp(call, "tile.load"))))) {
+      facts_.operations_.try_emplace(node_stack_.back(), MakeEndpoint(AccessKind::Read, std::nullopt));
+    }
     if (track_issue_dependencies_ && IsOp(call, "tile.tpush_to_aiv")) {
       facts_.push_sites_.emplace(call.get(), Site{node_stack_.back(), global_order_,
                                                   OperandPosition::Argument, 0, AccessKind::Read});
@@ -866,7 +873,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         facts_.all_pipe_fences_.push_back(MakeEndpoint(AccessKind::Read, std::nullopt));
       }
     } else if (TracksAccessFacts() && IsManualSync(call)) {
-      facts_.unmodelled_sync_ = true;
+      facts_.manual_sync_.push_back(global_order_);
     }
 
     const std::vector<VarPtr> results = ResolveCallResults(result);
@@ -1108,6 +1115,16 @@ AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan
                       [](const auto& interval) { return interval.memory_space == MemorySpace::Vec; })),
       use_accumulator_policy_(UsesAccumulatorPolicy(function, plan, backend)),
       summaries_(plan.intervals.size()) {
+  const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
+  track_mat_transfers_ = target && target->toolchain.pto_target_arch == "a2a3" &&
+                         !function->GetAttr<bool>(kAttrBufferIrSelected, false) &&
+                         std::any_of(plan.intervals.begin(), plan.intervals.end(), [](const auto& interval) {
+                           return interval.memory_space == MemorySpace::Mat;
+                         });
+  if (track_mat_transfers_ || use_accumulator_policy_) {
+    const auto core = function->func_type_ == FunctionType::AIV ? CoreType::VECTOR : CoreType::CUBE;
+    structural_block_count_ = backend_.GetCoreCount(core);
+  }
   TupleResultCollector tuples;
   tuples.VisitStmt(function->body_);
   Builder builder(*this, plan, tuples.Elements(), recorder,
@@ -1152,6 +1169,11 @@ bool AccessAnalysis::IsLoopInduction(const Var* var, const AccessEndpoint& endpo
            found->second.statement->kind_ == ForKind::Sequential && found->second.trip_count &&
            found->second.statement->loop_var_.get() == var;
   });
+}
+
+bool AccessAnalysis::HasSyncBetween(size_t earlier, size_t later) const {
+  const auto it = std::upper_bound(manual_sync_.begin(), manual_sync_.end(), earlier);
+  return it != manual_sync_.end() && *it < later;
 }
 
 Site AccessAnalysis::AssignmentSite(const Var* result, AccessKind phase) const {
@@ -1209,7 +1231,7 @@ const char* AccessAnalysis::DirectionalPolicyBlocker() const {
   if (!use_directional_policy_) return "unsupported_lowering";
   if (execution_budget_exhausted_) return "execution_budget_exhausted";
   if (exceeds_directional_control_depth_) return "control_depth_limit";
-  if (unmodelled_sync_) return "unmodelled_sync";
+  if (HasUnmodelledSync()) return "unmodelled_sync";
   if (HasEarlyExit()) return "unknown_early_exit";
   if (all_pipe_fences_.size() > kDirectionalAccessLimit) return "fence_analysis_limit";
   return nullptr;

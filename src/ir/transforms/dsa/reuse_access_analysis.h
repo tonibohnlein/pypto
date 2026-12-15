@@ -184,6 +184,13 @@ class AccessAnalysis {
   std::optional<CastView> StoredCastView(const Var* store_result, const ExprPtr& source) const;
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
   const FootprintAnalysis& Footprints() const { return footprints_; }
+  // Execution and completion are properties of the hosting operation. Keep
+  // its context even when a partial operand has no whole-root frontier.
+  const AccessEndpoint* OperationAt(const Site& site) const {
+    const auto it = operations_.find(site.statement);
+    if (it == operations_.end() || it->second.global_order != site.expression) return nullptr;
+    return &it->second;
+  }
   const auto& MatrixSequences() const { return matrix_sequences_; }
   std::optional<Site> PushSite(const Call* call) const {
     const auto it = push_sites_.find(call);
@@ -194,13 +201,15 @@ class AccessAnalysis {
     const auto it = executions_.find(node);
     return it == executions_.end() ? nullptr : &it->second;
   }
+  bool HasStructuralExecution(const AccessEndpoint& access, bool allow_sampled = true) const;
   const FenceIntervals* FencesIn(const std::vector<size_t>& loops) const {
     const auto it = fence_intervals_.find(loops);
     return it == fence_intervals_.end() ? nullptr : &it->second;
   }
   bool HasRepeatingLoop() const { return has_repeating_loop_; }
   bool HasEarlyExit() const { return early_exit_count_ != 0; }
-  bool HasUnmodelledSync() const { return unmodelled_sync_; }
+  bool HasUnmodelledSync() const { return !manual_sync_.empty(); }
+  bool HasSyncBetween(size_t earlier, size_t later) const;
   bool IsLoopInvariantValue(const Var* var, const CountedLoop& loop) const;
   bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
   bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
@@ -237,7 +246,9 @@ class AccessAnalysis {
 
  private:
   class Builder;
+  std::map<size_t, AccessEndpoint> operations_;
   std::vector<SeqStmtsPtr> matrix_sequences_;
+  bool track_mat_transfers_ = false;
   std::unordered_map<const Call*, Site> push_sites_;
   FootprintAnalysis footprints_;
   const backend::Backend& backend_;
@@ -253,6 +264,10 @@ class AccessAnalysis {
   void BuildExecutionMasks(ReuseRecognitionWork* work);
   bool execution_budget_exhausted_ = false;
   std::unordered_map<size_t, ExecutionMasks> executions_;
+  // The deepest lexical branch arm identifies its entire guard path.
+  enum class GuardWitness { None, Proven, Sampled };
+  std::map<BranchChoice, GuardWitness> structural_guards_;
+  int64_t structural_block_count_ = 0;
   std::map<std::vector<size_t>, FenceIntervals> fence_intervals_;
   std::vector<AccessEndpoint> all_pipe_fences_;
   std::vector<const Var*> boolean_parameters_;
@@ -276,7 +291,7 @@ class AccessAnalysis {
   // Moving one root can alter reuse with other roots in the same function.
   // In a repeating loop that includes carried hazards beyond this pair.
   bool has_repeating_loop_ = false;
-  bool unmodelled_sync_ = false;
+  std::vector<size_t> manual_sync_;
   OrderIndex order_;
 };
 }  // namespace pypto::ir::dsa_adapter::reuse_access

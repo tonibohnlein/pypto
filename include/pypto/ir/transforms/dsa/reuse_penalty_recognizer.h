@@ -117,9 +117,20 @@ struct RecognizedReusePenalty {
 };
 
 /// Recognition and conditional placement evidence travel together to the adapter.
+// Interval coordinates only. The adapter maps these to solver buffer IDs
+// after pool and pipeline separations have been constructed.
+struct MatTransferPreference {
+  uint64_t boundary;
+  std::vector<size_t> roots;
+  std::vector<std::pair<size_t, size_t>> opposite_sides;
+  std::vector<std::pair<size_t, size_t>> avoid_overlap;
+  std::vector<std::pair<size_t, size_t>> slots;
+};
+
 struct ReuseRecognition {
   std::vector<RecognizedReusePenalty> penalties;
   std::vector<PipelineTurnoverWitness> pipeline_turnovers;
+  std::optional<MatTransferPreference> mat_preference;
 };
 
 /**

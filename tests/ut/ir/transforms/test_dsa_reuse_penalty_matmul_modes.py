@@ -65,9 +65,11 @@ def main({arguments}):
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("separate_guard,interrupted", [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize(
+    "separate_guard,fence", [(True, None), (False, None), (True, "in_chain"), (True, "before_chain")]
+)
 @pytest.mark.parametrize("reduction", [False, True], ids=["direct", "loop_result"])
-def test_right_refill_and_guarded_store_cost(ascend_backend, separate_guard, interrupted, reduction):
+def test_right_refill_and_guarded_store_cost(ascend_backend, separate_guard, fence, reduction):
     head = """@pl.function(type=pl.FunctionType.InCore)
 def main(p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL], out: pl.Tensor[[16, 48], pl.FP32]):
     lm: pl.Ptr = pl.tile.alloc(pl.Mem.Left, 512)
@@ -103,14 +105,14 @@ store0 = pl.tile.store(reduced, [0, 0], out)
     head += "    for i in pl.range(4):\n        if p:\n"
     if separate_guard:
         head += indent(products.pop(0), " " * 12) + "        if q:\n"
-    if interrupted:
-        products.insert(-1, "pl.system.syncall()\n")
+    if fence:
+        products.insert(-1 if fence == "in_chain" else 0, "pl.system.syncall()\n")
     fn = pl.parse(head + indent("".join(products), " " * 12))
     assert isinstance(fn, ir.Function)
     edges = testing.recognize_dsa_reuse_penalties(fn)
     assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True)
     rhs = _explain_pair(fn, "rhs1", "rhs2")
-    expected = ascend_backend == BackendType.Ascend910 and not interrupted
+    expected = ascend_backend == BackendType.Ascend910 and fence != "in_chain"
     assert (rhs["edge_origin"] == "right_refill") == expected
     if expected:
         (event,) = rhs["activations"]
@@ -119,8 +121,9 @@ store0 = pl.tile.store(reduced, [0, 0], out)
         assert (old["op"], old["index"], old["phase"]) == ("tile.matmul", 1, "read")
         assert (new["op"], new["phase"]) == ("tile.extract", "write")
     acc = _explain_pair(fn, "acc0", "acc2")
-    assert (acc["edge_origin"] == "guarded_acc_store") == (expected and separate_guard)
-    if expected and separate_guard:
+    boost = expected and separate_guard and fence is None
+    assert (acc["edge_origin"] == "guarded_acc_store") == boost
+    if boost:
         weights = {(edge["first_name"], edge["second_name"]): edge["cost"] for edge in edges}
         assert weights["rhs1", "rhs2"] == 1
         assert weights["acc0", "acc2"] == 2
@@ -129,37 +132,49 @@ store0 = pl.tile.store(reduced, [0, 0], out)
         assert reverse["production_edges"] == edges
 
 
-def _peeled_reductions(change):
+def _peeled_reductions(change, pairs=2, *, guard: str | None = None):
     source = """@pl.function(type=pl.FunctionType.AIC)
-def main(out: pl.Tensor[[128, 16], pl.FP32]):
+def main(mask: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[192, 16], pl.FP32]):
     x = pl.tile.create([32, 64], pl.BF16, target_memory=pl.Mem.Mat)
     w = pl.tile.create([64, 16], pl.BF16, target_memory=pl.Mem.Mat)
 """
     terms = []
-    for i in range(4):
+    for i in range(2 * pairs):
         source += f"    mem{i}: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 2048)\n"
         ty = f"pl.Tile[[32, 16], pl.FP32, pl.MemRef(mem{i}, 0, 2048), pl.Mem.Acc]"
         acc = "pl.Tile[[32, 16], pl.FP32, pl.Mem.Acc]"
         stage = "2:0" if i == 3 and change == "different_stage" else "1:0"
         attrs = f'attrs={{"pipeline_membership": "{stage}"}}'
-        left = f"pop{i}" if i >= 2 else "x"
+        left = f"pop{i}" if i >= pairs else "x"
         second_left = "x" if i == 2 and change == "unrelated_pop" else left
         init = "False" if i == 1 and change == "live" else f"k{i} == 0"
         code = f"""seed{i}: {ty} = pl._dump.call(
     "tile.create", [[32, 16]], {acc}, kwargs={{"dtype": pl.FP32, "target_memory": pl.Mem.Acc}}, {attrs})
 """
-        if i >= 2:
+        if i >= pairs:
             code += f"pop{i}: pl.Tile[[32, 64], pl.BF16, pl.Mem.Mat] = pl.tile.tpop_from_aiv(split=0)\n"
-        code += f"""for k{i}, (c{i},) in pl.range(0, 64, 32, init_values=(seed{i},)):
+        single = change == "single_mad"
+        code += f"""for k{i}, (c{i},) in pl.range(0, 64, {16 if single else 32}, init_values=(seed{i},)):
     a{i} = pl.tile.extract({left}, 0, k{i}, [32, 16], target_memory=pl.Mem.Left)
     b{i} = pl.tile.extract(w, k{i}, 0, [16, 16], target_memory=pl.Mem.Right)
+"""
+        if not single:
+            code += f"""\
     aa{i} = pl.tile.extract({second_left}, 0, k{i}+16, [32, 16], target_memory=pl.Mem.Left)
     bb{i} = pl.tile.extract(w, k{i}+16, 0, [16, 16], target_memory=pl.Mem.Right)
-    tmp{i}: {ty} = pl._dump.call("tile.matmul_acc", [c{i}, a{i}, b{i}, {init}], {acc}, {attrs})
-    res{i}: {ty} = pl._dump.call("tile.matmul_acc", [tmp{i}, aa{i}, bb{i}, False], {acc}, {attrs})
-    value{i}: {ty} = pl.yield_(res{i})
 """
-        if i < 2:
+        code += (
+            f'    tmp{i}: {ty} = pl._dump.call("tile.matmul_acc", '
+            f"[c{i}, a{i}, b{i}, {init}], {acc}, {attrs})\n"
+        )
+        if not single:
+            code += (
+                f'    res{i}: {ty} = pl._dump.call("tile.matmul_acc", '
+                f"[tmp{i}, aa{i}, bb{i}, False], {acc}, {attrs})\n"
+            )
+        value = f"tmp{i}" if single else f"res{i}"
+        code += f"    value{i}: {ty} = pl.yield_({value})\n"
+        if i < pairs:
             split = int(i == 1 and change == "split")
             code += (
                 f'pl._dump.call("tile.tpush_to_aiv", [value{i}], pl._dump.Unknown, '
@@ -175,32 +190,77 @@ def main(out: pl.Tensor[[128, 16], pl.FP32]):
 y{i}{j} = pl.tile.store(v{i}{j}, [{32 * i + 16 * j}, 0], out)
 """
         terms.append(code)
-    source += indent(terms[0], "    ") + f"    for idx in pl.range({2 if change == 'repeat' else 1}):\n"
+    pipeline = terms[0] + f"for idx in pl.range({2 if change == 'repeat' else 1}):\n"
     fence = "pl.system.syncall()\n" if change == "fence" else ""
-    return pl.parse(source + indent(terms[1] + fence + terms[2], "        ") + indent(terms[3], "    "))
+    middle = "".join(terms[1:pairs]) + fence + "".join(terms[pairs:-1])
+    pipeline += indent(middle, "    ") + terms[-1]
+    if change in ("masked", "dead_mask") or guard is not None:
+        source += "    bit = pl.tensor.read(mask, [0])\n"
+        condition = "0 < pl.cast(bit, pl.INDEX)"
+        if change == "dead_mask":
+            condition = f"({condition}) and (pl.cast(bit, pl.INDEX) <= 0)"
+        if guard is not None:
+            source = source.replace("def main(", "def main(p: pl.Scalar[pl.BOOL], ", 1)
+            condition = guard
+        pipeline = f"if {condition}:\n" + indent(pipeline, "    ")
+    return pl.parse(source + indent(pipeline, "    "))
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(
     "change",
-    ["none", "live", "duplicate_half", "repeat", "fence", "different_stage", "split", "unrelated_pop"],
+    [
+        "none",
+        "longer",
+        "masked",
+        "dead_mask",
+        "single_mad",
+        "live",
+        "duplicate_half",
+        "repeat",
+        "fence",
+        "different_stage",
+        "split",
+        "unrelated_pop",
+    ],
 )
 def test_acc_handoffs(ascend_backend, change):
-    fn = _peeled_reductions(change)
+    pairs = 3 if change == "longer" else 2
+    fn = _peeled_reductions(change, pairs)
     assert isinstance(fn, ir.Function)
     edges = testing.recognize_dsa_reuse_penalties(fn)
     assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True)
-    enabled = ascend_backend == BackendType.Ascend910 and change == "none"
-    for i in range(4):
-        for j in range(i + 1, 4):
+    enabled = ascend_backend == BackendType.Ascend910 and change in ("none", "single_mad", "longer", "masked")
+    for i in range(2 * pairs):
+        for j in range(i + 1, 2 * pairs):
             proof = _explain_pair(fn, f"seed{i}", f"seed{j}")
             assert (proof["edge_origin"] == "pipelined_acc_handoff") == (enabled and j == i + 1)
             if enabled and j == i + 1:
                 (event,) = proof["activations"]
                 old = proof["accesses"][event["old_access"]]
                 new = proof["accesses"][event["new_access"]]
-                assert old["op"] == ("tile.tpush_to_aiv" if i < 2 else "tile.store")
+                assert old["op"] == ("tile.tpush_to_aiv" if i < pairs else "tile.store")
                 assert (new["op"], new["index"], new["phase"]) == ("tile.matmul_acc", 0, "write")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    "guard,reachable",
+    [
+        ("p", True),
+        ("p and (0 < pl.cast(bit, pl.INDEX))", True),
+        ("pl.cast(bit, pl.INDEX) == 2", True),
+        ("(pl.cast(bit, pl.INDEX) > 1) and (pl.cast(bit, pl.INDEX) < 2)", False),
+    ],
+)
+def test_peeled_acc_handoffs_across_different_inner_loops(ascend_backend, guard: str, reachable: bool):
+    # The outer guard covers all four generations. The producer and consumer
+    # of each handoff have different inner reduction loops.
+    fn = _peeled_reductions("none", guard=guard)
+    assert isinstance(fn, ir.Function)
+    for i in range(3):
+        proof = _explain_pair(fn, f"seed{i}", f"seed{i + 1}")
+        assert (proof["edge_origin"] == "pipelined_acc_handoff") == reachable
 
 
 def _accumulator_accesses(proof):

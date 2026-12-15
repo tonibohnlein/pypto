@@ -13,7 +13,7 @@ from textwrap import indent
 
 import pypto.language as pl
 import pytest
-from pypto import ir, passes, testing
+from pypto import backend, ir, passes, testing
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
@@ -990,6 +990,129 @@ def main(out: pl.Out[pl.Tensor[[630,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
     assert {(edge["first_interval"], edge["second_interval"]) for edge in edges} == {
         (i, j) for i in range(7) for j in range(i + 1, 7)
     }
+
+
+@pytest.mark.parametrize("stores", [64, 508, 509, 520])
+def test_supplemental_execution_budget_preserves_directional_windows(stores: int):
+    body = []
+    for root in range(3):
+        body.extend(
+            [
+                "        if p:",
+                f"            v{root} = pl.tile.full([2,8],dtype=pl.FP32,value=0.0)",
+                f"            r{root} = pl.tile.slice(v{root},[1,8],[0,0])",
+            ]
+        )
+        body.extend(
+            f"            s{root}_{i} = pl.store(r{root},[{root + i},0],out)"
+            for i in range(stores if root == 2 else 1)
+        )
+    fn = pl.parse(
+        """@pl.function(type=pl.FunctionType.AIV)
+def main(out: pl.Out[pl.Tensor[[640,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
+         b: pl.Scalar[pl.BOOL], c: pl.Scalar[pl.BOOL], d: pl.Scalar[pl.BOOL]):
+    for i in pl.range(8):
+"""
+        + "\n".join(body)
+        + "\n"
+    )
+    assert isinstance(fn, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program, lowered = _before_allocation(fn)
+        decision = testing.get_dsa_allocation_decision(lowered, program)
+        intervals = testing.get_dsa_allocation_plan(lowered)["intervals"]
+        ids = {interval["name"].split("__ssa")[0]: i for i, interval in enumerate(intervals)}
+        left, right = ids["v0"], ids["v1"]
+        proof = testing.explain_dsa_reuse_penalties(lowered, left, right, program=program)
+        assert proof["production_edges"] == decision["production_edges"]
+
+    placement = decision["placement"]
+    assert placement["status"] == "feasible"
+    assert proof["edge_origin"] == "directional_windows"
+    offsets, objective = placement["selected_offsets"], placement["objective"]
+    assert offsets is not None and objective is not None
+    assert (offsets[left], offsets[right]) == (32, 0)
+    assert objective["peak_by_pool"] == {"Vec": 96}
+
+    work = placement["recognition_work"]
+    # The first two roots use four masks. Each extra store uses 8 visits
+    # times 16 assignments. Only supplemental work exhausts the index.
+    assert work["execution_scenarios"] == work["guard_nodes"] == min((4 + stores) * 128, 65_536)
+    assert work["directional_terminal_states"] == 128
+    # Root 2 always exceeds the directional access limit. The supplemental
+    # index reports one more fallback only after the remaining budget is full.
+    assert work["bounded_analysis_fallbacks"] == 1 + (stores > 508)
+
+
+def _refill_chain(guard: str, second: str | None, *, fence: str = "none"):
+    args = (
+        "p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL], x: pl.Tensor[[16,16],pl.BF16], "
+        "w: pl.Tensor[[16,48],pl.BF16], mask: pl.Tensor[[1],pl.INT32], "
+        "out: pl.InOut[pl.Tensor[[16,48],pl.FP32]]"
+    )
+    body = """a = pl.load(x,[0,0],[16,16],target_memory=pl.Mem.Mat)
+l = pl.tile.move(a,target_memory=pl.Mem.Left)
+w0 = pl.load(w,[0,0],[16,48],target_memory=pl.Mem.Mat)
+w1 = pl.load(w,[0,0],[16,48],target_memory=pl.Mem.Mat)
+bit = pl.tensor.read(mask,[0])
+"""
+    barrier = "pl.system.barrier(pipe=pl.PipeType.ALL)\n"
+    if fence == "before":
+        body += barrier
+    body += f"for k in pl.range(2):\n    if {guard}:\n"
+    for i in range(0 if guard == "p" else 1, 3):
+        if i == 1 and second:
+            body += f"    if {second}:\n"
+        if i == 2 and fence == "between":
+            body += indent(barrier, "        ")
+        body += f"""\
+        r{i} = pl.tile.extract(w{int(i > 0)},0,{16 * i},[16,16],target_memory=pl.Mem.Right)
+        c{i} = pl.tile.matmul(l,r{i})
+        s{i} = pl.tile.store(c{i},[0,{16 * i}],out)
+"""
+    if fence == "after":
+        body += barrier
+    return _analyze(args, body, ("r1", "r2"), "AIC")
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("fence", ["none", "before", "between", "after"])
+@pytest.mark.parametrize(
+    "guard,reachable",
+    [
+        ("k == 0", True),
+        ("(k == 0) and (k == 1)", False),
+        ("bit > 0", True),
+        ("p and (pl.cast(bit, pl.INDEX) == 2)", True),
+    ],
+)
+def test_refill_requires_executable_unordered_sites(ascend_backend, guard, fence, reachable):
+    proof, offsets, peak = _refill_chain(guard, None, fence=fence)
+    live = reachable and fence != "between"
+    assert (proof["edge_origin"] == "right_refill") == live
+    assert (offsets, peak["Right"]) == (((0, 512), 1024) if live else ((0, 0), 512))
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "pl.cast(bit, pl.INDEX) > 2147483647",
+        "pl.cast(bit, pl.INDEX) < -2147483648",
+    ],
+)
+def test_refill_requires_one_representable_integer_value(ascend_backend, guard):
+    proof, offsets, peak = _refill_chain(guard, None)
+    assert proof["edge_origin"] == "none"
+    assert (offsets, peak["Right"]) == ((0, 0), 512)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize("second", [None, "p", "p and p", "p and q", "q and (bit > 0)"])
+def test_guarded_acc_price_uses_execution_domain(ascend_backend, second):
+    proof, _, _ = _refill_chain("p", second)
+    costs = [e["cost"] for e in proof["production_edges"] if e["first_name"].startswith("c0")]
+    assert costs == [1, 1]
 
 
 if __name__ == "__main__":
