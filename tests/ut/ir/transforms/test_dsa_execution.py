@@ -865,6 +865,99 @@ def main(out: pl.Out[pl.Tensor[[{n},8],pl.FP32]], p: pl.Scalar[pl.BOOL],
     assert work["bounded_analysis_fallbacks"] == 0
 
 
+def _partial_store_work(n: int, guarded: bool, stores: int = 1):
+    body = []
+    for i in range(n):
+        if i % (n // 16) == 0:
+            body.extend(["        if b and c and d:", "            pl.system.barrier(pipe=pl.PipeType.ALL)"])
+        pad = "        "
+        if guarded:
+            guard = "p" if i % 2 == 0 else "not p"
+            body.append(f"{pad}if {guard}:")
+            pad += "    "
+        body.extend(
+            [
+                f"{pad}v{i} = pl.tile.full([2,8],dtype=pl.FP32,value=0.0)",
+                f"{pad}r{i} = pl.tile.slice(v{i},[1,8],[0,0])",
+            ]
+        )
+        body.extend(f"{pad}s{i}_{j} = pl.store(r{i},[{i},0],out)" for j in range(stores))
+    fn = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def main(out: pl.Out[pl.Tensor[[{n},8],pl.FP32]], p: pl.Scalar[pl.BOOL],
+         b: pl.Scalar[pl.BOOL], c: pl.Scalar[pl.BOOL], d: pl.Scalar[pl.BOOL]):
+    for i in pl.range(4):
+"""
+        + "\n".join(body)
+        + "\n"
+    )
+    assert isinstance(fn, ir.Function)
+    program = passes.init_mem_ref()(ir.Program([fn], "main", fn.span))
+    function = program.get_function("main")
+    assert isinstance(function, ir.Function)
+    return program, function
+
+
+@pytest.mark.parametrize("n", [16, 32, 64])
+@pytest.mark.parametrize("guarded", [False, True])
+def test_partial_store_work_is_reused_across_paired_roots(n: int, guarded: bool):
+    program, function = _partial_store_work(n, guarded)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        decision = testing.get_dsa_allocation_decision(function, program)
+        reference = testing.recognize_dsa_reuse_penalties(
+            function, reference_enumeration=True, program=program
+        )
+    edges = decision["production_edges"]
+    assert edges is not None and edges == reference
+    # With invariant guards the later root hands off to the earlier root on
+    # the next visit. At least one assignment bypasses the guarded fences.
+    expected = {(a, b) for a in range(n) for b in range(a + 1, n) if not guarded or a % 2 == b % 2}
+    assert {(e["first_interval"], e["second_interval"]) for e in edges} == expected
+    assert all("windows" in e and e["windows"] == [(0, 64, 0, 32)] for e in edges)
+    placement = decision["placement"]
+    assert placement["status"] == "feasible"
+    work = placement["recognition_work"]
+    assert work["directional_budget_fallbacks"] == 0
+    assert work["directional_terminal_states"] == n * 4 * (8 if guarded else 16)
+    assert work["directional_byte_probes"] <= 4 * work["directional_terminal_states"]
+    assert 0 < work["directional_visit_pairs"] <= 6 * len(edges)
+    assert 0 < work["directional_fence_queries"] <= work["directional_visit_pairs"]
+    assert work["directional_intervening_probes"] <= 4 * len(edges)
+
+
+@pytest.mark.parametrize(("n", "stores", "bound"), [(48, 8, "mixed"), (128, 1, "pair")])
+def test_partial_store_work_budget_drops_complete_roots(n: int, stores: int, bound: str):
+    program, function = _partial_store_work(n, guarded=False, stores=stores)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        decision = testing.get_dsa_allocation_decision(function, program)
+        reference = testing.recognize_dsa_reuse_penalties(
+            function, reference_enumeration=True, program=program
+        )
+    edges = decision["production_edges"]
+    assert edges is not None and edges == reference
+    placement = decision["placement"]
+    assert placement["status"] == "feasible"
+    work = placement["recognition_work"]
+    fallbacks = work["directional_budget_fallbacks"]
+    assert 0 < fallbacks < n
+    assert work["bounded_analysis_fallbacks"] >= fallbacks
+    limit = n - fallbacks
+    # The mixed case qualifies 33 roots before exhausting the cache.
+    # Cross-root reservations reject additional roots after qualification.
+    qualified = 33 if bound == "mixed" else n
+    if bound == "mixed":
+        assert limit < qualified < n
+    assert work["directional_terminal_states"] == qualified * stores * 4 * 16
+    assert {(e["first_interval"], e["second_interval"]) for e in edges} == {
+        (a, b) for a in range(limit) for b in range(a + 1, limit)
+    }
+    assert all("windows" in e and e["windows"] == [(0, 64, 0, 32)] for e in edges)
+    pairs = [(0, limit), (0, 1), (limit, 0)]
+    batch = testing.explain_dsa_reuse_penalties_batch(function, pairs, program=program)
+    assert [row["edge_origin"] for row in batch] == ["none", "directional_windows", "none"]
+    assert batch[0] == batch[2] and all(row["production_edges"] == edges for row in batch)
+
+
 def test_execution_budget_does_not_prove_missing_visits_impossible():
     # With 16 assignments and 8 visits, the budget covers 512 statements.
     # It runs out within root 5, leaving even the fill of root 6 uncached.

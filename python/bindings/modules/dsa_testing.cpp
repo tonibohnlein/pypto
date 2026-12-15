@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "dsa_testing.h"
+#include "modules/dsa_testing.h"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/shared_ptr.h>  // IWYU pragma: keep (nanobind type caster)
@@ -257,6 +257,12 @@ nb::dict SerializeRecognitionWork(const adapter::ReuseRecognitionWork& work) {
   result["guard_nodes"] = work.guard_nodes;
   result["execution_scenarios"] = work.execution_scenarios;
   result["fence_probes"] = work.fence_probes;
+  result["directional_terminal_states"] = work.directional_terminal_states;
+  result["directional_byte_probes"] = work.directional_byte_probes;
+  result["directional_visit_pairs"] = work.directional_visit_pairs;
+  result["directional_fence_queries"] = work.directional_fence_queries;
+  result["directional_intervening_probes"] = work.directional_intervening_probes;
+  result["directional_budget_fallbacks"] = work.directional_budget_fallbacks;
   result["bounded_analysis_fallbacks"] = work.bounded_analysis_fallbacks;
   return result;
 }

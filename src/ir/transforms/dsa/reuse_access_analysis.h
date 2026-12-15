@@ -127,6 +127,7 @@ struct ExecutionMasks {
 struct FenceIntervals {
   std::vector<size_t> nodes;
   std::vector<std::vector<VisitMasks>> ranges;
+  std::vector<std::vector<VisitMasks>> possible_ranges;
 };
 
 // Optional evidence sink. Its record IDs index the caller's selected operands,

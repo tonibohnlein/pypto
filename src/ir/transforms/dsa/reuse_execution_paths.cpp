@@ -387,15 +387,17 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
       if (ExecutionAt(fence.node)) fence_intervals_[fence.loop_stack].nodes.push_back(fence.node);
     }
     for (auto& item : fence_intervals_) {
-      auto& [list, ranges] = item.second;
+      auto& [list, ranges, possible_ranges] = item.second;
       std::sort(list.begin(), list.end());
       ranges.resize(list.size() + 1, std::vector<VisitMasks>(list.size() + 1));
+      possible_ranges = ranges;
       for (size_t i = 0; i < list.size(); ++i) {
         for (size_t j = i; j < list.size(); ++j) {
           const auto& fence = executions_.at(list[j]);
           if (work) ++work->fence_probes;
           for (size_t v = 0; v < fence.visits; ++v) {
             ranges[i][j + 1][v] = ranges[i][j][v] | fence.must[v];
+            possible_ranges[i][j + 1][v] = possible_ranges[i][j][v] | fence.may[v];
           }
         }
       }

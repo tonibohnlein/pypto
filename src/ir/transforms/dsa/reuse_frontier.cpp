@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_frontier.h"
+#include "src/ir/transforms/dsa/reuse_frontier.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -28,13 +28,13 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
-#include "reuse_control_flow.h"
-#include "reuse_directional.h"
-#include "reuse_execution_order.h"
-#include "reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_control_flow.h"
+#include "src/ir/transforms/dsa/reuse_directional.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -218,6 +218,47 @@ class FrontierBudget {
   size_t prior_ = 0;
 };
 
+// Admit whole directional roots in allocation order. Cache reservations
+// cover local qualification and the maximum number of stored fragments.
+// Separate pair reservations cover partner-dependent scans and grouping,
+// including the fallback when several simultaneous fragment sets survive.
+class DirectionalBudget {
+ public:
+  bool ReserveCache(size_t count, size_t visits, size_t assignments) {
+    const size_t units = 3 * count * count * visits * assignments;
+    if (units > cache_remaining_) return false;
+    cache_remaining_ -= units;
+    return true;
+  }
+
+  bool ReservePairs(const DirectionalRoles& roles, const std::vector<DirectionalAccess>& accesses,
+                    size_t assignments) {
+    if (roles.stores.empty() && roles.initial_writes.empty()) return true;
+    size_t terminal = 0;
+    for (const auto& store : roles.stores) {
+      terminal += std::max(size_t{1}, store.fragments.size()) *
+                  (roles.visits * (accesses.size() + assignments + 2) + kDirectionalAccessLimit);
+    }
+    const size_t initial = roles.initial_writes.size() * (1 + roles.visits * accesses.size());
+    auto& prior = pools_[accesses.front().endpoint.loop_stack];
+    const size_t units = terminal * prior.initial + initial * prior.terminal;
+    if (units > pair_remaining_) return false;
+    prior.initial += initial;
+    prior.terminal += terminal;
+    pair_remaining_ -= units;
+    return true;
+  }
+
+ private:
+  struct Scope {
+    size_t terminal = 0;
+    size_t initial = 0;
+  };
+  size_t cache_remaining_ = 524'288;
+  size_t pair_remaining_ = 8'388'608;
+  std::map<std::vector<size_t>, Scope> pools_;
+};
+
 }  // namespace
 
 AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
@@ -244,6 +285,10 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
   // Separate caps on summed squares and cross-root access products keep
   // carried proofs from displacing already-admitted whole-root proofs.
   FrontierBudget carried_budget(65'536, 1'048'576);
+  DirectionalBudget directional_budget;
+  const auto boolean_parameters = analysis.BooleanParameters().size();
+  const size_t assignments =
+      boolean_parameters <= kBooleanParameterLimit ? size_t{1} << boolean_parameters : 0;
   result.roots.reserve(analysis.Summaries().size());
   for (size_t index = 0; index < analysis.Summaries().size(); ++index) {
     const auto& summary = analysis.Summaries()[index];
@@ -276,9 +321,22 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     // A nonminimal predecessor can be the only direct proof for an alias.
     auto frontier = BuildFrontier(summary, order, work);
     if (qualify) QualifyEndpoints(frontier, analysis, allocation_plan, index);
-    if (domain != VisitDomain::Unsupported && directional > 0) {
+    if (domain != VisitDomain::Unsupported && directional > 0 && assignments != 0) {
+      const auto& accesses = analysis.DirectionalAccesses(index);
+      const auto visits = DirectionalVisits(accesses.front().endpoint, analysis);
       if (!carried_directional || carried_budget.Reserve(directional)) {
-        frontier.directional = BuildDirectionalRoles(allocation_plan, index, analysis, domain);
+        if (directional_budget.ReserveCache(directional, visits, assignments)) {
+          auto roles = BuildDirectionalRoles(allocation_plan, index, analysis, domain, work);
+          if (directional_budget.ReservePairs(roles, accesses, assignments)) {
+            frontier.directional = std::move(roles);
+          } else if (work) {
+            ++work->directional_budget_fallbacks;
+            ++work->bounded_analysis_fallbacks;
+          }
+        } else if (work) {
+          ++work->directional_budget_fallbacks;
+          ++work->bounded_analysis_fallbacks;
+        }
       } else if (work) {
         ++work->bounded_analysis_fallbacks;
       }

@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -18,11 +18,11 @@
 
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
-#include "reuse_execution_paths.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -33,7 +33,17 @@ VisitDomain DirectionalDomain(const AccessAnalysis& analysis, size_t interval);
 
 struct DirectionalRoles {
   VisitDomain domain = VisitDomain::Unsupported;
-  std::vector<const DirectionalAccess*> stores;
+  struct TerminalFragment {
+    ByteSpan bytes;
+    VisitMasks states;
+  };
+  struct Store {
+    const DirectionalAccess* access;
+    std::vector<TerminalFragment> fragments;
+  };
+  size_t visits = 0;
+  uint16_t assignment_mask = 0;
+  std::vector<Store> stores;
   std::vector<const DirectionalAccess*> initial_writes;
 };
 
@@ -61,7 +71,9 @@ std::vector<ByteSpan> UniversallyFirstBytes(const DirectionalAccess& next,
                                             const AccessAnalysis& analysis, const char** reason);
 bool IsExternalRoot(const AllocationPlan& plan, size_t interval, const AccessAnalysis& analysis);
 DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interval,
-                                       const AccessAnalysis& analysis, VisitDomain domain);
+                                       const AccessAnalysis& analysis, VisitDomain domain,
+                                       ReuseRecognitionWork* work);
+size_t DirectionalVisits(const AccessEndpoint& endpoint, const AccessAnalysis& analysis);
 bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
                         const HandoffScenario& scenario, bool carried, const AccessAnalysis& analysis);
 bool HasInterveningLoopAccess(ByteSpan bytes, const std::vector<DirectionalAccess>& accesses,
@@ -77,4 +89,4 @@ std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const 
                                               ReuseRecognitionWork* work);
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_DIRECTIONAL_H_

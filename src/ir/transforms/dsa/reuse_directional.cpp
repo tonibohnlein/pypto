@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -191,12 +192,11 @@ std::vector<ByteSpan> SubtractBytes(const std::vector<ByteSpan>& ranges, ByteSpa
   return uncovered;
 }
 
-}  // namespace
-
-std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
-                                     const std::vector<DirectionalAccess>& accesses,
-                                     const ExecutionChoice& choice, const AccessAnalysis& analysis,
-                                     bool initial, const char** reason) {
+template <typename Active, typename Completed>
+std::vector<ByteSpan> QualifyBytes(const DirectionalAccess& anchor,
+                                   const std::vector<DirectionalAccess>& accesses, bool initial,
+                                   const Active& executes, const Completed& completed, const char** reason,
+                                   ReuseRecognitionWork* work) {
   if (!anchor.bytes || (initial && !anchor.pure_write)) {
     *reason = initial ? "unknown_first_write_coverage" : "unknown_last_access_coverage";
     return {};
@@ -204,6 +204,7 @@ std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
   std::vector<ByteSpan> remaining{*anchor.bytes};
   bool concurrent_later_access = false;
   for (const auto& other : accesses) {
+    if (work) ++work->directional_byte_probes;
     if (&other == &anchor || (!initial && other.initial_only) ||
         (other.bytes && !anchor.bytes->Overlaps(*other.bytes))) {
       continue;
@@ -218,15 +219,13 @@ std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
       *reason = "unknown_other_iteration_access";
       return {};
     }
-    const auto active = Executes(other.endpoint, choice, analysis);
+    const auto active = executes(other.endpoint);
     if (active == false) continue;
     if (!other.bytes || !active) {
       *reason = initial ? "unknown_prior_access" : "unknown_later_access";
       return {};
     }
-    if (!initial && !CoversCompletion(anchor, other, analysis, choice, choice, false) &&
-        !CompletionOrdered(analysis.Order(), anchor.endpoint, other.endpoint) &&
-        !ConsumesLocalWrite(anchor, other, analysis)) {
+    if (!initial && !completed(other)) {
       concurrent_later_access = true;
       continue;
     }
@@ -242,6 +241,21 @@ std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
             : concurrent_later_access ? "possibly_outstanding_terminal"
                                       : "proved_last_access";
   return remaining;
+}
+
+}  // namespace
+
+std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
+                                     const std::vector<DirectionalAccess>& accesses,
+                                     const ExecutionChoice& choice, const AccessAnalysis& analysis,
+                                     bool initial, const char** reason) {
+  const auto active = [&](const AccessEndpoint& endpoint) { return Executes(endpoint, choice, analysis); };
+  const auto completed = [&](const DirectionalAccess& other) {
+    return CoversCompletion(anchor, other, analysis, choice, choice, false) ||
+           CompletionOrdered(analysis.Order(), anchor.endpoint, other.endpoint) ||
+           ConsumesLocalWrite(anchor, other, analysis);
+  };
+  return QualifyBytes(anchor, accesses, initial, active, completed, reason, nullptr);
 }
 
 namespace {
@@ -347,11 +361,84 @@ VisitDomain DirectionalDomain(const AccessAnalysis& analysis, size_t interval) {
   return VisitDomain::Single;
 }
 
+size_t DirectionalVisits(const AccessEndpoint& endpoint, const AccessAnalysis& analysis) {
+  if (const auto* execution = analysis.ExecutionAt(endpoint.node)) return execution->visits;
+  if (endpoint.loop_stack.size() == 1) {
+    const auto count = analysis.Loops().at(endpoint.loop_stack.front()).trip_count;
+    if (count && *count <= kLoopIterationLimit) return *count;
+  }
+  return 1;
+}
+
+namespace {
+uint16_t ExecutionBits(const AccessEndpoint& endpoint, size_t visit, uint16_t assignments,
+                       const AccessAnalysis& analysis, bool possible) {
+  if (const auto* execution = analysis.ExecutionAt(endpoint.node)) {
+    return (possible ? execution->may : execution->must)[visit];
+  }
+  // The index is omitted for unguarded functions. An absent conditional
+  // entry supplies no proof of execution or bypass.
+  return possible || endpoint.branch_path.empty() ? assignments : 0;
+}
+
+size_t FencesAfter(const FenceIntervals& fences, size_t node) {
+  return std::upper_bound(fences.nodes.begin(), fences.nodes.end(), node) - fences.nodes.begin();
+}
+
+size_t FencesBefore(const FenceIntervals& fences, size_t node) {
+  return std::lower_bound(fences.nodes.begin(), fences.nodes.end(), node) - fences.nodes.begin();
+}
+
+std::vector<DirectionalRoles::TerminalFragment> BuildTerminalFragments(
+    const DirectionalAccess& store, const std::vector<DirectionalAccess>& accesses,
+    const AccessAnalysis& analysis, size_t visits, uint16_t assignments, ReuseRecognitionWork* work) {
+  const auto* fences = analysis.FencesIn(store.endpoint.loop_stack);
+  const size_t begin = fences ? FencesAfter(*fences, store.endpoint.node) : 0;
+  std::map<std::pair<uint64_t, uint64_t>, VisitMasks> states;
+  for (size_t visit = 0; visit < visits; ++visit) {
+    const auto executing = ExecutionBits(store.endpoint, visit, assignments, analysis, false);
+    for (uint32_t bit = 1; bit <= executing; bit <<= 1) {
+      if (!(executing & bit)) continue;
+      if (work) ++work->directional_terminal_states;
+      const auto active = [&](const AccessEndpoint& endpoint) -> std::optional<bool> {
+        if (ExecutionBits(endpoint, visit, assignments, analysis, false) & bit) return true;
+        if (!(ExecutionBits(endpoint, visit, assignments, analysis, true) & bit)) return false;
+        return std::nullopt;
+      };
+      const auto completed = [&](const DirectionalAccess& other) {
+        if (store.pipe == other.pipe || CompletionOrdered(analysis.Order(), store.endpoint, other.endpoint)) {
+          return true;
+        }
+        if (!fences) return false;
+        if (work) ++work->directional_fence_queries;
+        const size_t end = FencesBefore(*fences, other.endpoint.node);
+        return begin < end && (fences->ranges[begin][end][visit] & bit) != 0;
+      };
+      const char* reason = nullptr;
+      for (const auto span : QualifyBytes(store, accesses, false, active, completed, &reason, work)) {
+        states[{span.begin, span.end}][visit] |= static_cast<uint16_t>(bit);
+      }
+    }
+  }
+  std::vector<DirectionalRoles::TerminalFragment> fragments;
+  fragments.reserve(states.size());
+  for (const auto& [span, mask] : states) fragments.push_back({{span.first, span.second}, mask});
+  return fragments;
+}
+}  // namespace
+
 DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interval,
-                                       const AccessAnalysis& analysis, VisitDomain domain) {
+                                       const AccessAnalysis& analysis, VisitDomain domain,
+                                       ReuseRecognitionWork* work) {
   DirectionalRoles roles;
   const auto& accesses = analysis.DirectionalAccesses(interval);
-  if (accesses.empty() || IsExternalRoot(plan, interval, analysis)) return roles;
+  if (accesses.empty() || analysis.BooleanParameters().size() > kBooleanParameterLimit ||
+      IsExternalRoot(plan, interval, analysis)) {
+    return roles;
+  }
+  roles.visits = DirectionalVisits(accesses.front().endpoint, analysis);
+  roles.assignment_mask = static_cast<uint16_t>((1U << (1U << analysis.BooleanParameters().size())) - 1);
+
   const ByteSpan whole{0, plan.intervals[interval].size};
   const bool old_is_complete = std::all_of(accesses.begin(), accesses.end(), [](const auto& access) {
     return access.bytes.has_value() && access.pipe.has_value();
@@ -365,7 +452,8 @@ DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interv
     const auto call = GetStatementCall(access.endpoint.statement).first;
     if (old_is_complete && access.pipe == PipeType::MTE3 && access.endpoint.access_kind == AccessKind::Read &&
         IsOp(call, "tile.store")) {
-      roles.stores.push_back(&access);
+      roles.stores.push_back({&access, BuildTerminalFragments(access, accesses, analysis, roles.visits,
+                                                              roles.assignment_mask, work)});
     }
     if (access.pure_write && access.pipe == PipeType::V &&
         (IsOp(call, "tile.full") || (!carried && IsOp(call, "tile.muls")))) {
@@ -423,23 +511,107 @@ bool HasInterveningLoopAccess(ByteSpan bytes, const std::vector<DirectionalAcces
 namespace {
 using WindowKey = std::array<uint64_t, 4>;
 
+// A fence in a different iteration domain cannot be mapped to either
+// visit's mask. Retain the conservative range exclusion for such fences.
+bool HasForeignFence(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
+                     const AccessAnalysis& analysis, const FenceIntervals* scope,
+                     ReuseRecognitionWork* work) {
+  const auto& fences = analysis.AllPipeFences();
+  if ((scope ? scope->nodes.size() : 0) == fences.size()) return false;
+  for (const auto& fence : fences) {
+    if (work) ++work->directional_fence_queries;
+    if (fence.loop_stack == old.loop_stack) continue;
+    const bool follows = old.node < fence.node;
+    const bool precedes = fence.node < next.node;
+    if (!carried && follows && precedes) return true;
+    if (carried && (follows || precedes) && !fence.loop_stack.empty() &&
+        fence.loop_stack.front() == old.loop_stack.front()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t NextVisit(size_t visit, size_t visits, bool carried) {
+  return carried && visits > 1 ? visit + 1 : visit;
+}
+
+VisitMasks OutstandingVisits(const DirectionalAccess& store, const DirectionalAccess& write,
+                             const DirectionalRoles& old, const AccessAnalysis& analysis, bool carried,
+                             ReuseRecognitionWork* work) {
+  VisitMasks result{};
+  const auto* scope = analysis.FencesIn(store.endpoint.loop_stack);
+  if (HasForeignFence(store.endpoint, write.endpoint, carried, analysis, scope, work)) return result;
+  const size_t left = scope ? FencesAfter(*scope, store.endpoint.node) : 0;
+  const size_t right = scope ? FencesBefore(*scope, write.endpoint.node) : 0;
+  for (size_t visit = 0; visit < old.visits; ++visit) {
+    const size_t after = NextVisit(visit, old.visits, carried);
+    if (after == old.visits) break;
+    if (work) ++work->directional_visit_pairs;
+    auto active = ExecutionBits(store.endpoint, visit, old.assignment_mask, analysis, false) &
+                  ExecutionBits(write.endpoint, after, old.assignment_mask, analysis, false);
+    if (scope) {
+      // Positive evidence needs a proved bypass of every in-range fence.
+      // The must-only range used by whole-root exclusion would miss unknowns.
+      if (work) ++work->directional_fence_queries;
+      const auto& may = scope->possible_ranges;
+      if (carried) {
+        active &= ~(may[left].back()[visit] | may.front()[right][after]);
+      } else if (left < right) {
+        active &= ~may[left][right][visit];
+      }
+    }
+    result[visit] = static_cast<uint16_t>(active);
+  }
+  return result;
+}
+
+VisitMasks InterveningVisits(ByteSpan bytes, const std::vector<DirectionalAccess>& accesses,
+                             const AccessEndpoint& boundary, const DirectionalRoles& root,
+                             const AccessAnalysis& analysis, bool prefix, ReuseRecognitionWork* work) {
+  VisitMasks result{};
+  // The root inventory is in traversal order and shares the crossed loop.
+  if (prefix ? accesses.front().endpoint.node >= boundary.node
+             : accesses.back().endpoint.node <= boundary.node) {
+    return result;
+  }
+  for (const auto& access : accesses) {
+    if (work) ++work->directional_intervening_probes;
+    if ((prefix ? access.endpoint.node >= boundary.node : access.endpoint.node <= boundary.node) ||
+        (access.bytes && !bytes.Overlaps(*access.bytes))) {
+      continue;
+    }
+    for (size_t visit = 0; visit < root.visits; ++visit) {
+      result[visit] |= ExecutionBits(access.endpoint, visit, root.assignment_mask, analysis, true);
+    }
+  }
+  return result;
+}
+
+struct ActiveFragment {
+  WindowKey window;
+  VisitMasks visits;
+};
+
+bool AnyVisit(const VisitMasks& visits) {
+  return std::any_of(visits.begin(), visits.end(), [](uint16_t active) { return active != 0; });
+}
+
 void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& analysis,
                               const DirectionalRoles& old, const DirectionalRoles& next, size_t old_interval,
                               size_t new_interval, bool carried, PairHandoff& handoff,
                               std::set<WindowKey>& domains, ReuseRecognitionWork* work) {
   if (old.stores.empty() || next.initial_writes.empty()) return;
-  // A fill has no GM, index or value dependency on the store. A multiply
-  // needs both its operands from before the store for the same guarantee.
   const auto& accesses = analysis.DirectionalAccesses(old_interval);
   const auto& incoming = analysis.DirectionalAccesses(new_interval);
   const uint64_t old_bytes = plan.intervals[old_interval].size;
-  // Rows of one pitched store are consecutive occurrences of the same
-  // operand. Qualify all rows together on each visit before deduplication.
   for (size_t begin = 0, end = 0; begin < old.stores.size(); begin = end) {
-    const auto* store = old.stores[begin];
-    const auto site = store->endpoint.GetSite();
+    const auto& store = *old.stores[begin].access;
+    const auto site = store.endpoint.GetSite();
+    // Rows of one pitched store share an occurrence. Keep their simultaneous
+    // fragments together, in the same order as the original physical reads.
     for (end = begin + 1; end < old.stores.size(); ++end) {
-      const auto other = old.stores[end]->endpoint.GetSite();
+      const auto other = old.stores[end].access->endpoint.GetSite();
       if (other.statement != site.statement || other.expression != site.expression ||
           other.operand != site.operand) {
         break;
@@ -447,56 +619,56 @@ void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
     }
     for (const auto* write : next.initial_writes) {
       if (work) ++work->endpoint_tests;
-      if (!write->bytes || (!carried && store->endpoint.node >= write->endpoint.node)) continue;
+      if (!write->bytes || store.endpoint.loop_stack != write->endpoint.loop_stack ||
+          (!carried && store.endpoint.node >= write->endpoint.node)) {
+        continue;
+      }
       const ByteSpan new_span = *write->bytes;
       const auto writer = GetStatementCall(write->endpoint.statement).first;
       if (IsOp(writer, "tile.muls") &&
-          !analysis.OperandsPredateStore(writer, store->endpoint, write->endpoint)) {
+          !analysis.OperandsPredateStore(writer, store.endpoint, write->endpoint)) {
         continue;
       }
-      // A whole-root exclusion also rules out every narrower byte proof.
-      // Do not enumerate positive scenarios again for incompatible visits.
-      if (ExecutionBlocker(store->endpoint, write->endpoint, carried, analysis)) continue;
-      std::set<std::vector<WindowKey>> groups;
-      const CountedLoop* crossed = nullptr;
-      const char* reason = nullptr;
-      for (const auto& scenario : HandoffScenarios(*store, *write, carried, analysis, &crossed, &reason)) {
-        if (CoversCompletion(*store, *write, analysis, scenario.before, scenario.after, carried) ||
-            HasUnresolvedFence(*store, *write, scenario, carried, analysis)) {
-          continue;
-        }
-        if (carried &&
-            HasInterveningLoopAccess(new_span, incoming, store->endpoint, scenario.before, analysis, false)) {
-          continue;
-        }
-        std::vector<WindowKey> fragments;
-        for (size_t row = begin; row < end; ++row) {
-          const auto terminal =
-              QualifiedBytes(*old.stores[row], accesses, scenario.before, analysis, false, &reason);
-          for (const auto& span : terminal) {
-            if (carried &&
-                HasInterveningLoopAccess(span, accesses, write->endpoint, scenario.after, analysis, true)) {
-              continue;
-            }
-            fragments.push_back({span.begin, span.end, new_span.begin, new_span.end});
+      if (ExecutionBlocker(store.endpoint, write->endpoint, carried, analysis)) continue;
+      auto active = OutstandingVisits(store, *write, old, analysis, carried, work);
+      if (!AnyVisit(active)) continue;
+      if (carried) {
+        const auto suffix =
+            InterveningVisits(new_span, incoming, store.endpoint, next, analysis, false, work);
+        for (size_t visit = 0; visit < old.visits; ++visit) active[visit] &= ~suffix[visit];
+        if (!AnyVisit(active)) continue;
+      }
+      std::vector<ActiveFragment> fragments;
+      for (size_t row = begin; row < end; ++row) {
+        for (const auto& fragment : old.stores[row].fragments) {
+          VisitMasks states{};
+          const auto prefix = carried ? InterveningVisits(fragment.bytes, accesses, write->endpoint, old,
+                                                          analysis, true, work)
+                                      : VisitMasks{};
+          for (size_t visit = 0; visit < old.visits; ++visit) {
+            const size_t after = NextVisit(visit, old.visits, carried);
+            if (after == old.visits) break;
+            states[visit] = active[visit] & fragment.states[visit] & ~prefix[after];
+          }
+          if (AnyVisit(states)) {
+            fragments.push_back(
+                {{fragment.bytes.begin, fragment.bytes.end, new_span.begin, new_span.end}, states});
           }
         }
-        // One group denotes simultaneous fragments. Different surviving
-        // sets require independent counts even at identical operand sites.
-        if (fragments.empty() || !groups.insert(fragments).second) continue;
-        for (const auto& window : fragments) {
+      }
+      if (fragments.empty()) continue;
+      const auto emit = [&](const std::vector<WindowKey>& windows, size_t group) {
+        for (const auto& window : windows) {
           const auto [lo, hi, first, last] = window;
           HandoffEvent event{
               site,
               write->endpoint.GetSite(),
               old_interval,
               carried ? IterationRelation::NextIteration : IterationRelation::Forward,
-              crossed ? std::optional<size_t>(store->endpoint.loop_stack.front()) : std::nullopt,
+              carried ? std::optional<size_t>(store.endpoint.loop_stack.front()) : std::nullopt,
               std::nullopt,
-              groups.size() - 1};
+              group};
           if (lo == 0 && hi == old_bytes) {
-            // Whole-root overlap subsumes the solver windows. Keep all
-            // other sites and groups for profiles of paths that bypass it.
             handoff.origin = ReusePenaltyOrigin::DirectionalWhole;
           } else {
             const WindowKey reversed{first, last, lo, hi};
@@ -506,6 +678,30 @@ void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
             event.window = dsa::PairedReuseWindow{{lo, hi}, {first, last}};
           }
           handoff.alternatives.push_back(event);
+        }
+      };
+      std::vector<WindowKey> windows;
+      windows.reserve(fragments.size());
+      if (std::all_of(fragments.begin(), fragments.end(), [&](const ActiveFragment& fragment) {
+            return fragment.visits == fragments.front().visits;
+          })) {
+        // The ordinary case has one set of simultaneous fragments across
+        // all live visits. No individual Boolean scenario is reconstructed.
+        for (const auto& fragment : fragments) windows.push_back(fragment.window);
+        emit(windows, 0);
+        continue;
+      }
+      // Visit/assignment order determines group numbering. Keep the group
+      // identities stable even when different paths give the same windows.
+      std::set<std::vector<WindowKey>> groups;
+      for (size_t visit = 0; visit < old.visits; ++visit) {
+        for (uint32_t bit = 1; bit <= active[visit]; bit <<= 1) {
+          if (!(active[visit] & bit)) continue;
+          windows.clear();
+          for (const auto& fragment : fragments) {
+            if (fragment.visits[visit] & bit) windows.push_back(fragment.window);
+          }
+          if (!windows.empty() && groups.insert(windows).second) emit(windows, groups.size() - 1);
         }
       }
     }

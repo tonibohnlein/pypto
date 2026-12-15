@@ -501,8 +501,11 @@ to PTOAS. It leaves the input IR unchanged.
   candidate pairs, endpoint tests and bounded-analysis fallbacks. The control
   index reports guard expression nodes (`guard_nodes`), statement/visit/assignment
   combinations (`execution_scenarios`) and fence range extensions (`fence_probes`).
-  These counters exclude the directional byte analysis. Pair counts
-  include the indexed sweep's unique pairs plus offers from the split-store
+  The `directional_*` counters report cached terminal states and their
+  local access probes, visit-pair and fence queries, intervening access
+  probes. The `directional_budget_fallbacks` counter counts roots declined
+  by either reservation. Pair counts include the indexed sweep's unique
+  pairs plus offers from the split-store
   and dynamic-store rules. A pair proposed by both contributes twice to this
   work count. Only the effective penalty list determines the objective.
 
@@ -701,6 +704,14 @@ Pass AllocateMemoryAddr();
   scans and candidate expansion. On exhaustion the pass skips that entire
   frontier, increments `bounded_analysis_fallbacks` and keeps all hard
   constraints. Independent structural rules remain available.
+- Directional byte proofs reuse the execution masks for same-visit and
+  adjacent-visit handoffs. They qualify a store fragment's terminal bytes
+  per visit and Boolean assignment before candidate enumeration. Possible
+  fences block positive proofs. Fence ranges and intervening accesses are
+  still checked against the two sites of the proposed handoff. Reservations
+  in allocation order bound local cache construction and cross-root scan
+  work to 524,288 and 8,388,608 units per function, respectively. A failed
+  reservation discards the root's directional proof in full.
 - `EnumerateCandidates` sends indexed and exhaustive candidates through
   `FindPairHandoff`. Pair rules, accumulator FIX handoffs, split stores and
   dynamic loop stores submit unpriced evidence in that order. `ReusePenaltyPolicy` excludes

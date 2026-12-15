@@ -145,6 +145,12 @@ class DsaRecognitionWork(TypedDict):
     guard_nodes: int
     execution_scenarios: int
     fence_probes: int
+    directional_terminal_states: int
+    directional_byte_probes: int
+    directional_visit_pairs: int
+    directional_fence_queries: int
+    directional_intervening_probes: int
+    directional_budget_fallbacks: int
     bounded_analysis_fallbacks: int
 
 class DsaPlacementReport(TypedDict):

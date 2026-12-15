@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_candidates.h"
+#include "src/ir/transforms/dsa/reuse_candidates.h"
 
 #include <algorithm>
 #include <array>
@@ -22,12 +22,12 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
-#include "reuse_access_analysis.h"
-#include "reuse_execution_order.h"
-#include "reuse_frontier.h"
-#include "reuse_handoff.h"
-#include "reuse_penalty_policy.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_frontier.h"
+#include "src/ir/transforms/dsa/reuse_handoff.h"
+#include "src/ir/transforms/dsa/reuse_penalty_policy.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -73,8 +73,7 @@ void VisitIndexedResources(const AccessFrontiers& models, size_t interval, bool 
   if (whole) {
     for (size_t resource : resources) visit(resource);
   }
-  const auto& partial = terminal ? root.directional.stores : root.directional.initial_writes;
-  if (partial.empty()) return;
+  if (terminal ? root.directional.stores.empty() : root.directional.initial_writes.empty()) return;
   const size_t resource =
       ResourceIndex(terminal ? AccessResource::OutboundDma : AccessResource::VectorCompute);
   if (!whole || std::find(resources.begin(), resources.end(), resource) == resources.end()) visit(resource);

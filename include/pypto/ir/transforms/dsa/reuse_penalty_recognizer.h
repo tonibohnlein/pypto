@@ -84,6 +84,15 @@ struct ReuseRecognitionWork {
   size_t guard_nodes = 0;
   size_t execution_scenarios = 0;
   size_t fence_probes = 0;
+  /// Cached terminal qualification states and their root-local access probes.
+  size_t directional_terminal_states = 0;
+  size_t directional_byte_probes = 0;
+  /// Masked visit-pair tests, fence queries and partner-specific access probes.
+  size_t directional_visit_pairs = 0;
+  size_t directional_fence_queries = 0;
+  size_t directional_intervening_probes = 0;
+  /// Roots excluded by directional cache or pair work reservations.
+  size_t directional_budget_fallbacks = 0;
   /// Projections or proofs switched to a conservative path or abandoned at a supported bound.
   size_t bounded_analysis_fallbacks = 0;
 };
