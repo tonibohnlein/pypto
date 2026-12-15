@@ -1,0 +1,110 @@
+{
+  "dspark-prefill": [
+    2,
+    "deepseek_v4_flash_dspark",
+    "prefill_fwd",
+    "--ep 2 --tp 2 --lm-head-tp 2"
+  ],
+  "dspark-decode": [
+    2,
+    "deepseek_v4_flash_dspark",
+    "decode_fwd",
+    "--ep 2 --tp 2 --lm-head-tp 2 --weight-bank-size 1"
+  ],
+  "mtp-prefill": [
+    2,
+    "deepseek_v4_flash_mtp",
+    "prefill_fwd",
+    "--ep 2 --tp 2"
+  ],
+  "mtp-decode": [
+    2,
+    "deepseek_v4_flash_mtp",
+    "decode_fwd_mtp",
+    "--ep 2 --tp 2"
+  ],
+  "q14-prefill": [
+    1,
+    "qwen3_14b",
+    "prefill_fwd",
+    "--num-layers 2"
+  ],
+  "q14-decode": [
+    1,
+    "qwen3_14b",
+    "decode_fwd",
+    "--validate-feedback --batch 1"
+  ],
+  "q27-prefill": [
+    1,
+    "qwen3_8_27b",
+    "prefill_fwd",
+    "--groups 1"
+  ],
+  "q27-decode": [
+    1,
+    "qwen3_8_27b",
+    "decode_fwd",
+    "--batch 16 --groups 2 --max-pages 4 --context 320 --active-rows 0"
+  ],
+  "q14-direct-decode": [
+    1,
+    "qwen3_14b",
+    "decode_fwd",
+    "--direct-q14"
+  ],
+  "mtp-main-decode": [
+    2,
+    "deepseek_v4_flash_mtp",
+    "decode_fwd",
+    "--ep 2 --tp 2"
+  ],
+  "lowlat-43-decode": [
+    8,
+    "deepseek_v4_flash_lowlat",
+    "decode_fwd",
+    "--tp 8 --test-layers 43 --moe-banks 1 --max-seq-len 16384 --smoke"
+  ],
+  "q27-text-prefill": [
+    1,
+    "qwen3_8_27b",
+    "prefill_text_fwd",
+    "--groups 1"
+  ],
+  "q27-prefill-2048": [
+    1,
+    "qwen3_8_27b",
+    "prefill_fwd",
+    "--groups 1 --seq-len 2048"
+  ],
+  "q27-prefill-pack4": [
+    1,
+    "qwen3_8_27b",
+    "prefill_fwd",
+    "--groups 1 --seq-len 2048 --packed --row-starts 0,512,1024,1536 --page-bases 0,0,0,0"
+  ],
+  "q27-prefill-prefix": [
+    1,
+    "qwen3_8_27b",
+    "prefill_fwd",
+    "--groups 1 --seq-len 512 --resume --page-base 16"
+  ],
+  "q27-decode-live1": [
+    1,
+    "qwen3_8_27b",
+    "decode_fwd",
+    "--batch 1 --active-rows 1 --groups 2 --context 320 --max-pages 4"
+  ],
+  "q27-decode-pages16-320": [
+    1,
+    "qwen3_8_27b",
+    "decode_fwd",
+    "--batch 16 --active-rows 0 --groups 2 --context 320 --max-pages 16"
+  ],
+  "q27-decode-pages16-2048": [
+    1,
+    "qwen3_8_27b",
+    "decode_fwd",
+    "--batch 16 --active-rows 0 --groups 2 --context 2048 --max-pages 16"
+  ]
+}

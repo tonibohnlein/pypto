@@ -1,0 +1,32 @@
+fixture,parent,target,changed_from_previous,unit,stock,previous,candidate,candidate_vs_stock_pct,candidate_vs_stock_low_pct,candidate_vs_stock_high_pct,candidate_vs_stock_result,candidate_vs_previous_pct,candidate_vs_previous_low_pct,candidate_vs_previous_high_pct,candidate_vs_previous_result,reference,agreement
+dshead,dshead,hc_head_reduce,False,us,11.504825,11.052575,10.992675,-4.453654,-5.792417,-3.095866,gain,-0.546308,-2.669149,1.622834,within band,reference,equal
+dshead-rms,dshead,hc_head_rms,False,us,13.48295,12.8855,12.972025,-3.915764,-8.690372,1.108509,unresolved,0.661661,-0.340542,1.673943,within band,reference,equal
+dsproj,dsproj,qproj_dequant_rms_nope_rope,False,us,13.346225,13.6334,13.548475,1.502651,-0.918373,3.982832,unresolved,-0.606775,-2.966877,1.810731,within band,reference,equal
+mtphead,mtphead,hc_head_reduce,False,us,7.57685,7.5944,7.58215,0.092703,-0.763107,0.955893,within band,-0.15764,-0.481165,0.166938,within band,reference,equal
+mtp,mtphead,hc_head_rms,False,,,,,,,,,,,,,within tolerance before stop,hold - one differing BF16 value
+vision1024,vision,vision_rmsnorm,False,us,10.36245,10.43635,10.437625,0.729181,0.644052,0.814383,within band,0.015782,-0.220696,0.25282,within band,reference,equal
+vision128,vision,vision_rmsnorm,False,us,5.12145,5.1335,5.136875,0.301692,0.007448,0.596802,within band,0.065312,-0.262131,0.393831,within band,reference,equal
+confidence,markov,dspark_confidence,False,us,15.09457,11.650145,11.639365,-22.891927,-24.156234,-21.606544,gain,-0.093139,-0.371095,0.185593,within band,reference,equal
+lookup,markov,dspark_markov_lookup,False,us,1.57742,1.39263,1.39211,-11.748644,-12.293064,-11.200846,gain,-0.036171,-0.955737,0.891932,within band,reference,equal
+markov,markov,lm_head_greedy_sample,False,us,34.193015,34.195065,34.192,-0.002763,-0.067733,0.062249,within band,-0.008813,-0.043372,0.025758,within band,reference,equal
+lowpost,lowpost,hc_post,False,us,7.543975,6.903725,6.896525,-8.582823,-9.035953,-8.127436,gain,-0.101971,-0.281401,0.077781,within band,reference,equal
+hcpre,hcpre,hc_pre_rms,False,us,10.312125,10.37405,10.378125,0.629389,-0.061053,1.324601,within band,0.044053,-1.340107,1.447632,within band,reference,equal
+hcmix,hcmix,mix_x,False,us,5.788125,5.845225,5.789225,0.139276,-1.906589,2.22781,within band,-0.812299,-2.262927,0.659861,repeat failed,reference,equal
+llproj,llproj,qproj_dequant_rms_nope_rope,False,us,11.046175,11.10635,11.0977,0.467328,-0.62627,1.572961,within band,-0.078737,-0.683515,0.529723,within band,reference,equal
+drms,drms,rms_norm,False,us,3.426175,3.41555,3.41755,-0.243705,-0.726415,0.241352,within band,0.042139,-1.011212,1.106699,within band,reference,equal
+dense,dense,dn_gate_up_act_q,False,us,66.4997,64.824975,64.866625,-2.45591,-2.761119,-2.149743,within band,0.064028,-0.230241,0.359165,within band,reference,equal
+route-clean,route,glm53_rmsnorm_quant,False,us,109.174375,105.11865,105.127975,-3.706393,-3.837897,-3.57471,gain,0.008872,-0.080725,0.09855,within band,reference,equal
+greedy,greedy,greedy_sample,False,us,248.768191,254.790817,254.792875,2.421646,2.188175,2.655651,within band,0.000803,-0.008409,0.010015,within band,reference,equal
+q14,q14,rope_kv_cache,False,us,48.01895,33.0295,32.7782,-31.744619,-32.436682,-31.045468,gain,-0.743361,-2.90346,1.464792,within band,reference,equal
+attnquant,attnquant,attn_gate_quant_token,False,us,6.029225,5.907625,5.90215,-2.110723,-2.994823,-1.218564,within band,-0.09008,-1.194866,1.02706,within band,reference,equal
+short,short,decode_short_conv,False,us,11.096775,10.931575,10.895225,-1.91251,-8.750915,5.438379,unresolved,-0.407362,-5.473748,4.93057,unresolved,reference,equal
+gate192,gatebf,gated_rmsnorm_bf16_token,False,us,23.2153,20.284925,20.56235,-11.405683,-15.032631,-7.623913,gain,1.380058,-2.453037,5.363774,unresolved,reference,equal
+gate64,gatebf,gated_rmsnorm_bf16_token,False,us,16.035,15.1707,15.672175,-2.243873,-10.381097,6.632195,unresolved,3.261429,-3.192348,10.145454,unresolved,reference,equal
+grms,grms,gated_rmsnorm_token,False,us,8.36105,8.642825,8.474975,1.347513,-4.053762,7.052851,unresolved,-1.955714,-6.70182,3.031827,unresolved,reference,equal
+qknorm,qknorm,qk_norm,False,us,18.7581,17.510775,17.513575,-6.634987,-6.669232,-6.60073,gain,0.015534,-0.097552,0.128749,within band,reference,equal
+rope1536,ropefull,qk_rmsnorm_rope,False,us,64.172875,60.6318,60.3915,-5.912314,-8.370089,-3.388615,gain,-0.412249,-2.97367,2.216792,within band,reference,equal
+rope32,ropeboth,qk_rmsnorm_rope,False,us,61.084425,56.6139,56.5605,-7.406517,-7.666476,-7.145827,gain,-0.094082,-0.36489,0.177462,within band,reference,equal
+quantx,quantx,quant_x_apply,False,us,3.009325,2.841125,2.848375,-5.394645,-7.117058,-3.640292,repeat failed,0.242253,-0.749136,1.243546,repeat failed,reference,equal
+conv,conv,short_conv,False,us,33.418875,32.152375,32.2567,-3.477452,-4.002954,-2.949072,unresolved,0.317651,-0.789932,1.437599,within band,reference,equal
+swiglu,swiglu,swiglu_quant,False,us,133.948525,133.1294,133.121525,-0.617396,-0.650801,-0.58398,within band,-0.005909,-0.020755,0.00894,within band,reference,equal
+wy,wy,wy_fast,False,us,107.693075,97.22895,97.324775,-9.628167,-9.77754,-9.478548,gain,0.098664,0.026736,0.170643,within band,reference,equal

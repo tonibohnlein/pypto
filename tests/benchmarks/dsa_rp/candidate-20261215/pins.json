@@ -1,0 +1,12 @@
+{
+  "compiler": "dcfbca62eb12c10f5ef3262bfdbd24e31deb0c1c",
+  "models": "a2998c6043eced42445cc664a1f0ccea09759266",
+  "isa": "01439aa71c1affc1751d60efa55324978bcfc533",
+  "runtime": "4d0a818f7f36986b98724a3ffb65a58a0e49cdcc",
+  "extension": "e4e0d1b4cc741e93123bbcfebe7e17d218ba342f36934e86843c3d2f7afb59f7",
+  "ptoas_binary_sha256": "46c5f8d73565f6a3ede37478b839a159852a9da9feb0cf803180a80b52e36c7c",
+  "previous_compiler": "936df3db566164d47b2575db1d7e86c38fc8a8e4",
+  "previous_parent_extension": "38a7794c81e584e8ed92dcbd0d0e96ffe6a88a41f0b8b40b481294fb5a230a01",
+  "previous_legacy_extension": "53a2ad5739b15dc22aace1480a2aba4e5ea646695dc6a441bba2240914d749bf",
+  "local_report_archive_sha256": "bb8e9338e10840ef18ceeb2e9448185e8360463f318362e7fe118970fbceed1d"
+}

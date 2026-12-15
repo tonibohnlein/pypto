@@ -1,0 +1,54 @@
+fixture,parent,target,changed_from_previous,unit,stock,previous,candidate,candidate_vs_stock_pct,candidate_vs_stock_low_pct,candidate_vs_stock_high_pct,candidate_vs_stock_result,candidate_vs_previous_pct,candidate_vs_previous_low_pct,candidate_vs_previous_high_pct,candidate_vs_previous_result,reference,agreement
+terminal,q14-prefill,qk_pv_single_block_0_aic + qk_pv_single_block_0_aiv,True,us,118.704475,119.935975,112.8902,-4.898745,-5.14576,-4.651087,gain,-5.875378,-6.260969,-5.4882,gain,reference,equal
+008-0,q14-prefill,q_proj,True,us,32.37795,33.2758,32.374525,-0.010686,-0.07911,0.057785,within band,-2.708992,-2.935452,-2.482004,within band,reference,equal
+021-0,q14-prefill,down_proj,True,us,31.307125,31.896825,30.9925,-1.005045,-1.077867,-0.932169,within band,-2.835787,-2.991974,-2.679349,within band,reference,equal
+hist-full,mtp-prefill,native_hca_raw_qk_pv_aic + native_hca_raw_qk_pv_aiv,True,us,41.760425,42.22715,40.153975,-3.846516,-4.088321,-3.604103,gain,-4.909436,-5.23638,-4.581365,gain,reference,equal
+qk_pv_1,dspark-decode,qk_pv_1_aic + qk_pv_1_aiv,True,us,127.145,128.88315,126.639025,-0.40003,-0.968193,0.171392,within band,-1.742508,-2.036915,-1.447217,within band,reference,equal
+gate-7,q27-decode-pages16-320,gate_up_swiglu_aic + gate_up_swiglu_aiv,True,us,71.497125,71.760725,69.069825,-3.398311,-3.869506,-2.924806,unresolved,-3.753108,-4.257829,-3.245726,gain,reference,equal
+prefill_exp_w13_mm_4,mtp-prefill,prefill_exp_w13_mm_4,True,us,11.256925,11.23045,10.04755,-10.743136,-10.973715,-10.51196,gain,-10.533542,-10.646294,-10.420647,gain,reference,equal
+exp_gate_mm,mtp-decode,exp_gate_mm,True,us,32.9608,33.099375,31.21225,-5.307023,-5.725131,-4.88706,gain,-5.703392,-6.110217,-5.294804,gain,reference,equal
+mtp_linear,mtp-decode,mtp_linear,True,us,21.061075,22.05495,19.764825,-6.154776,-6.331524,-5.977695,gain,-10.384141,-10.564608,-10.20331,gain,reference,equal
+p3-mtp,mtp-prefill,staged_swa_proj_a_mm,True,us,27.639525,28.0475,26.73925,-3.256289,-3.491685,-3.020319,gain,-4.660717,-5.056528,-4.263256,gain,reference,equal
+swa-full,mtp-main-decode,qk_pv_aic + qk_pv_aiv,True,us,9.540575,9.559775,9.277,-2.759917,-3.694141,-1.81663,unresolved,-2.953917,-3.788869,-2.111719,unresolved,reference,equal
+decode-paged,mtp-main-decode,qk_pv_2_aic + qk_pv_2_aiv,True,us,16.8594,16.848725,16.4851,-2.21774,-3.055643,-1.372594,unresolved,-2.153777,-2.886709,-1.415313,within band,reference,equal
+cmp-prefix,mtp-prefill,staged_sparse_part_qk_pv_0_aic + staged_sparse_part_qk_pv_0_aiv,True,us,44.9166,44.900775,43.91025,-2.235866,-2.493102,-1.977951,within band,-2.206331,-2.480883,-1.931006,within band,reference,equal
+raw-full,mtp-prefill,staged_sparse_part_qk_pv_aic + staged_sparse_part_qk_pv_aiv,True,us,40.75175,40.73925,39.977125,-1.901613,-2.261801,-1.540097,within band,-1.871108,-2.139673,-1.601806,within band,reference,equal
+mtp_qk,mtp-main-decode,qk_pv_1_aic + qk_pv_1_aiv,True,us,38.326025,38.576275,37.921725,-1.05806,-1.711204,-0.400576,within band,-1.697492,-1.940718,-1.453662,within band,reference,equal
+008-1,q14-prefill,q_proj,True,us,32.47475,33.379,32.4768,0.006369,-0.026311,0.039059,within band,-2.703123,-2.911848,-2.493948,within band,reference,equal
+021-1,q14-prefill,down_proj,True,us,31.2966,31.912925,30.976925,-1.021737,-1.171689,-0.871558,within band,-2.932766,-2.985245,-2.880259,within band,reference,equal
+out-0,q14-prefill,out_proj_aic,True,us,32.32515,33.219825,32.32315,-0.006125,-0.036106,0.023865,within band,-2.699074,-2.863816,-2.534054,within band,reference,equal
+out-1,q14-prefill,out_proj_aic,True,us,32.254975,33.1702,32.252925,-0.006473,-0.079741,0.066849,within band,-2.765019,-2.898774,-2.63108,within band,reference,equal
+gate_up_proj,q14-prefill,gate_up_proj,False,us,68.325975,68.35975,68.38865,0.091501,-0.039888,0.223063,within band,0.04227,-0.065922,0.15058,within band,reference,equal
+gate-9,q27-decode-pages16-2048,gate_up_swiglu_aic + gate_up_swiglu_aiv,True,us,70.054775,70.3049,67.5637,-3.561971,-4.23889,-2.880267,unresolved,-3.905205,-4.61361,-3.191538,gain,reference,equal
+hist-cold,mtp-prefill,native_hca_raw_qk_pv_aic + native_hca_raw_qk_pv_aiv,True,us,41.8901,42.338875,40.213025,-4.002901,-4.080533,-3.925206,gain,-5.020899,-5.216294,-4.825102,gain,reference,equal
+decode-short,mtp-main-decode,qk_pv_2_aic + qk_pv_2_aiv,True,us,12.840275,12.810025,12.3873,-3.548172,-5.190795,-1.877091,unresolved,-3.328732,-4.376417,-2.269568,unresolved,reference,equal
+swa-short,mtp-main-decode,qk_pv_aic + qk_pv_aiv,True,us,9.525025,9.54035,9.159175,-3.845184,-4.434696,-3.252036,gain,-3.999731,-4.869995,-3.121507,gain,reference,equal
+raw-cold,mtp-prefill,staged_sparse_part_qk_pv_aic + staged_sparse_part_qk_pv_aiv,True,us,40.593025,40.586325,39.767225,-2.033591,-2.242009,-1.824728,within band,-2.017545,-2.04768,-1.987401,within band,reference,equal
+cmp-cold,mtp-prefill,staged_sparse_part_qk_pv_0_aic + staged_sparse_part_qk_pv_0_aiv,True,us,44.529125,44.532625,43.4923,-2.327795,-2.656734,-1.997745,within band,-2.335762,-2.546877,-2.12419,within band,reference,equal
+cmp-dense,mtp-prefill,staged_sparse_part_qk_pv_0_aic + staged_sparse_part_qk_pv_0_aiv,True,us,164.619,164.64755,160.657475,-2.406359,-2.512587,-2.300016,within band,-2.423321,-2.497397,-2.34919,within band,reference,equal
+cmp-staged,mtp-prefill,staged_sparse_part_qk_pv_0_aic + staged_sparse_part_qk_pv_0_aiv,True,us,160.43,160.48975,156.455875,-2.476989,-2.572012,-2.381873,within band,-2.513408,-2.670031,-2.356533,within band,reference,equal
+exp_w2_mm,mtp-decode,exp_w2_mm,True,us,10.7739,10.7992,10.478875,-2.739555,-3.06144,-2.416602,unresolved,-2.967331,-3.277776,-2.655889,unresolved,reference,equal
+mw16,mtp-prefill,prefill_exp_w2_mm_4,True,us,9.76425,9.746075,8.5432,-12.505379,-12.75247,-12.257587,gain,-12.342303,-12.427198,-12.257326,gain,reference,equal
+mw32,mtp-prefill,prefill_exp_w2_mm_3,True,us,10.407775,10.331575,9.2745,-10.888024,-11.170256,-10.604895,gain,-10.231247,-10.434033,-10.028002,gain,reference,equal
+mw64,mtp-prefill,prefill_exp_w2_mm_2,True,us,12.327375,12.289125,11.418575,-7.372436,-7.549733,-7.194799,gain,-7.082933,-7.243208,-6.922381,gain,reference,equal
+mh32,mtp-prefill,prefill_exp_w13_mm_3,True,us,11.835925,11.7599,10.7131,-9.485263,-9.74726,-9.222506,gain,-8.901318,-9.099387,-8.702818,gain,reference,equal
+mh64,mtp-prefill,prefill_exp_w13_mm_2,True,us,13.1759,13.25675,12.510575,-5.047081,-5.687321,-4.402495,gain,-5.629879,-5.97124,-5.28728,gain,reference,equal
+shared,mtp-decode,sh_w2_mm,True,us,8.57465,8.5747,8.561975,-0.145528,-0.374802,0.084273,within band,-0.144923,-0.49174,0.203103,within band,reference,equal
+p3-ds,dspark-prefill,proj_a_mm_1,True,us,28.711625,29.1006,27.8059,-3.154088,-3.482313,-2.824747,unresolved,-4.445989,-5.218025,-3.667664,gain,reference,equal
+prefill_exp_w13_mm_0,dspark-prefill,prefill_exp_w13_mm_0,True,us,11.971075,11.923125,10.925375,-8.735652,-9.023182,-8.447213,gain,-8.369602,-8.896178,-7.839982,gain,reference,equal
+dh64,dspark-prefill,prefill_exp_w13_mm_1,True,us,13.43115,13.4636,12.709,-5.377331,-5.735037,-5.018267,gain,-5.605366,-5.81202,-5.398259,gain,reference,equal
+dw32,dspark-prefill,prefill_exp_w2_0_aic + prefill_exp_w2_0_aiv,True,us,10.390375,10.39315,9.849575,-5.207859,-5.507265,-4.907505,gain,-5.216148,-5.820391,-4.608029,gain,reference,equal
+dw64,dspark-prefill,prefill_exp_w2_1_aic + prefill_exp_w2_1_aiv,True,us,12.14565,11.89055,11.5121,-5.222203,-6.100178,-4.336019,gain,-3.18911,-3.936941,-2.435456,unresolved,reference,equal
+exp_w2_mm_10,dspark-decode,exp_w2_mm_10,False,us,11.5576,11.554825,11.563975,0.054638,-0.109809,0.219356,within band,0.07864,-0.10694,0.264565,within band,reference,equal
+pack_moe_hidden,mtp-prefill,pack_moe_hidden,False,us,232.958225,232.80905,233.0296,0.027995,-0.160634,0.21698,within band,0.094116,-0.140598,0.329381,within band,reference,equal
+readback,dspark-prefill,o_proj_wo_b_readback,False,us,61.5392,61.541225,61.5374,-0.004641,-0.585944,0.58006,within band,-0.001591,-0.205837,0.203072,within band,reference,equal
+solve_diag,q27-prefill,solve_diag_aic + solve_diag_aiv,False,us,3193.505275,3127.15025,3127.708575,-2.061869,-2.413139,-1.709334,within band,0.017902,-0.289397,0.326148,within band,reference,equal
+solve_lower,q27-prefill,solve_lower_aic + solve_lower_aiv,False,us,764.38965,763.783375,763.965075,-0.053611,-0.292587,0.185939,within band,0.023468,-0.017009,0.063963,within band,reference,equal
+direct_out,q14-direct-decode,out_proj,False,us,8.272175,8.276425,8.2752,0.065498,-0.816343,0.955179,within band,-0.010327,-0.406286,0.387206,within band,reference,equal
+greedy_sample,q14-decode,greedy_sample,False,us,106.96295,106.959425,106.95855,-0.004114,-0.00973,0.001502,within band,-0.000815,-0.009522,0.007893,within band,reference,equal
+q14_gate_proj_1,q14-decode,gate_proj_1,False,us,27.369225,27.358975,27.3681,-0.00374,-0.318817,0.312334,within band,0.033517,-0.175989,0.243463,within band,reference,equal
+lm_head,q14-decode,lm_head,False,us,1180.109725,1179.509825,1179.947975,-0.013723,-0.081168,0.053767,within band,0.037152,-0.027279,0.101625,within band,reference,equal
+exp_routed_balanced,lowlat-43-decode,exp_routed_balanced_aic + exp_routed_balanced_aiv,False,us,36.140825,36.406125,36.396425,0.707609,0.605291,0.81003,within band,-0.026599,-0.226997,0.174201,within band,reference,equal
+scatter_softmax_pool_2,lowlat-43-decode,scatter_softmax_pool_2,False,us,50.2058,47.84685,47.850925,-4.690366,-4.7435,-4.637202,gain,0.008529,-0.026845,0.043916,within band,reference,equal
+prefill-gate-512,q27-prefill,gate_up_swiglu_aic + gate_up_swiglu_aiv,False,us,446.7232,446.55335,446.616525,-0.023899,-0.045799,-0.001994,within band,0.014074,-0.050697,0.078888,within band,reference,equal
+prefill-gate-2048,q27-prefill-2048,gate_up_swiglu_aic + gate_up_swiglu_aiv,False,us,1386.62015,1386.278675,1386.13585,-0.034835,-0.07414,0.004485,within band,-0.010259,-0.085659,0.065197,within band,reference,equal
