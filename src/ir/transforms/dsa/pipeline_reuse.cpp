@@ -12,12 +12,15 @@
 #include "src/ir/transforms/dsa/pipeline_reuse.h"
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -39,6 +42,7 @@
 #include "src/ir/transforms/dsa/reuse_access_facts.h"
 #include "src/ir/transforms/dsa/reuse_execution_paths.h"
 #include "src/ir/transforms/dsa/reuse_footprint.h"
+#include "src/ir/transforms/dsa/reuse_issue_dependency.h"
 #include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
@@ -63,15 +67,84 @@ using reuse_access::AccessAnalysis;
 using reuse_access::CountedLoop;
 
 constexpr size_t kStagedBodyLimit = 64;
+constexpr size_t kStagedExpressionLimit = 128;
 
 struct ReductionBranch {
   Membership stage;
   MemRefPtr load;
   MemRefPtr scratch;
-  VarPtr load_source;
+  CallPtr load_call;
   VarPtr load_result;
   VarPtr reduction_result;
+  bool read_only_gm = true;
 };
+
+bool IsLocalValue(const TypePtr& type) {
+  if (const auto tile = As<TileType>(type)) {
+    return tile->memory_space_ && tile->memory_space_ != MemorySpace::DDR;
+  }
+  return As<ScalarType>(type) != nullptr;
+}
+
+// Lowered pipeline bodies normally have flat calls. Standalone diagnostics
+// can also inspect hand-written IR, so bound the scan and reject nested effects.
+bool IsPlainExpression(const ExprPtr& expression, size_t& remaining) {
+  if (!expression || remaining == 0) return false;
+  --remaining;
+  if (AsVarLike(expression) || As<ConstInt>(expression) || As<ConstFloat>(expression) ||
+      As<ConstBool>(expression)) {
+    return true;
+  }
+  if (const auto tuple = As<MakeTuple>(expression)) {
+    return std::all_of(tuple->elements_.begin(), tuple->elements_.end(),
+                       [&](const ExprPtr& item) { return IsPlainExpression(item, remaining); });
+  }
+  if (const auto projection = As<TupleGetItemExpr>(expression)) {
+    return IsPlainExpression(projection->tuple_, remaining);
+  }
+  if (const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expression)) {
+    return IsPlainExpression(binary->left_, remaining) && IsPlainExpression(binary->right_, remaining);
+  }
+  const auto unary = std::dynamic_pointer_cast<const UnaryExpr>(expression);
+  return unary && IsPlainExpression(unary->operand_, remaining);
+}
+
+bool HasNoGmWrite(const ExprPtr& expression) {
+  size_t remaining = kStagedExpressionLimit;
+  const auto call = As<Call>(expression);
+  if (!call) return IsPlainExpression(expression, remaining);
+  if (!std::all_of(call->args_.begin(), call->args_.end(),
+                   [&](const ExprPtr& argument) { return IsPlainExpression(argument, remaining); })) {
+    return false;
+  }
+  const auto plain_attrs = [&](const auto& attrs) {
+    if (attrs.size() > remaining) return false;
+    remaining -= attrs.size();
+    return std::none_of(attrs.begin(), attrs.end(), [](const auto& entry) {
+      return std::any_cast<ExprPtr>(&entry.second) || std::any_cast<std::vector<ExprPtr>>(&entry.second);
+    });
+  };
+  if (!plain_attrs(call->attrs_) || !plain_attrs(call->kwargs_)) return false;
+  // Local reductions, broadcasts and scalar reads lack complete local access
+  // contracts, but their built-in signatures cannot write GM.
+  if (IsOp(call, "tile.load") || IsOp(call, "tile.row_sum") || IsOp(call, "tile.row_expand") ||
+      IsOp(call, "tile.read")) {
+    return true;
+  }
+  const auto* entry = LookupOpEntry(call->op_);
+  if (!entry || entry->GetIRStage() != OpIRStage::Functional || entry->GetWriteChannel()) return false;
+  const auto evidence = entry->GetExecutionMemoryAccessEvidence();
+  if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return true;
+  if (evidence != ExecutionMemoryAccessEvidence::Functional || !IsLocalValue(call->GetType())) return false;
+  for (size_t i = 0; i < call->args_.size(); ++i) {
+    const auto& argument = call->args_[i];
+    if (As<PtrType>(argument->GetType()) ||
+        (ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_)) && !IsLocalValue(argument->GetType()))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch, const backend::Backend& backend) {
   if (!branch || branch->stmts_->stmts_.size() > kStagedBodyLimit) return {};
@@ -79,15 +152,15 @@ std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch, const
   for (const auto& stmt : branch->stmts_->stmts_) {
     auto assign = As<AssignStmt>(stmt);
     if (!assign) return {};
+    result.read_only_gm &= HasNoGmWrite(assign->value_);
     auto call = As<Call>(assign->value_);
     if (!call) continue;
     if (IsOp(call, "tile.load")) {
       auto stage = Stage(call);
       if (!stage || result.load || backend.TryInferPipe(call) != PipeType::MTE2) return {};
       result.load = Root(assign->var_);
-      if (call->args_.empty()) return {};
-      result.load_source = AsVarLike(call->args_.front());
-      if (!result.load_source) return {};
+      if (call->args_.size() < 3 || !AsVarLike(call->args_.front())) return {};
+      result.load_call = call;
       result.load_result = assign->var_;
       if (!result.load) return {};
       result.stage = *stage;
@@ -133,6 +206,37 @@ const reuse_access::AccessEndpoint* TurnoverEndpoint(const AccessAnalysis& analy
   return found;
 }
 
+bool HasIndependentIssue(const ReductionBranch& first, const ExprPtr& guard, const CountedLoop& loop,
+                         const AccessAnalysis& analysis, const reuse_access::AccessEndpoint& outgoing,
+                         const reuse_access::AccessEndpoint& incoming,
+                         const std::unordered_set<const Var*>& loop_definitions) {
+  const auto source = AsVarLike(first.load_call->args_.front());
+  if (!analysis.IsLoopInvariantValue(source.get(), loop)) return false;
+  struct IssueContext {
+    const AccessAnalysis& analysis;
+    const CountedLoop& loop;
+    const std::unordered_set<const Var*>& loop_definitions;
+    size_t earlier_node;
+    size_t issue_node;
+    const Var* earlier_result = nullptr;
+    bool IsParameter(const Var* var) const { return analysis.IsLoopInvariantValue(var, loop); }
+    bool IsLoopInduction(const Var* var) const { return loop.statement->loop_var_.get() == var; }
+    [[nodiscard]] ExprPtr Definition(const VarPtr& var) const { return analysis.DefinitionOf(var); }
+    std::optional<size_t> DefinitionNode(const Var* var) const { return analysis.DefinitionNode(var); }
+    bool IsConditionalDefinition(const Var* var) const { return !loop_definitions.count(var); }
+    // A captured tile or a second GM load cannot supply a pre-issued scalar
+    // address on the next visit. This proof only admits the one input DMA.
+    std::optional<bool> Stable(const VarPtr&, size_t&) const { return false; }
+    [[nodiscard]] const char* StabilityBlocker() const { return "unknown_crossed_visit_tile"; }
+    [[nodiscard]] bool PredecessorLoadCompleted(size_t) const { return false; }
+  } context{analysis, loop, loop_definitions, outgoing.node, incoming.node};
+  reuse_access::IssueDependency issue;
+  issue.Visit(first.load_call, context);
+  issue.Visit(guard, context);
+  return !issue.blocker && !issue.reaches_earlier_result && issue.gm_load_bases.size() == 1 &&
+         issue.gm_load_bases.count(source.get()) != 0;
+}
+
 void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan& plan,
                   const backend::Backend& backend, const AccessAnalysis& analysis,
                   std::vector<PipelineTurnoverWitness>& witnesses) {
@@ -150,10 +254,14 @@ void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan&
   ExprPtr guard;
   Membership previous{};
   std::array<ReductionBranch, 2> first, last;
+  std::array<bool, 2> read_only_gm{true, true};
+  std::unordered_set<const Var*> loop_definitions;
   for (const auto& stmt : body) {
     const auto branch = As<IfStmt>(stmt);
     if (!branch) {
-      if (!As<AssignStmt>(stmt)) return;
+      const auto assign = As<AssignStmt>(stmt);
+      if (!assign || !HasNoGmWrite(assign->value_)) return;
+      loop_definitions.insert(assign->var_.get());
       continue;
     }
     size_t budget = reuse_access::kGuardExpressionLimit;
@@ -174,6 +282,8 @@ void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan&
     }
     previous = yes->stage;
     last = {*yes, *no};
+    read_only_gm[0] &= yes->read_only_gm;
+    read_only_gm[1] &= no->read_only_gm;
   }
   if (previous.second < 1) return;
 
@@ -183,10 +293,10 @@ void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan&
   for (size_t side = 0; side < first.size(); ++side) {
     const bool guard_value = side == 0;
     if (constant && (*constant != 0) != guard_value) continue;
-    // A carried GM value can be the previous reduction's stored result.
-    // Require the source SSA value to predate the loop before claiming an
-    // extra handoff. Unknown provenance keeps the ordinary stage preference.
-    if (!analysis.IsLoopInvariantValue(first[side].load_source.get(), loop)) continue;
+    // The common guard selects the same arm in both visits. A possible GM
+    // write on that arm could feed the next load through any alias of its
+    // source. Decline the bonus when there is no disjointness proof.
+    if (!read_only_gm[side]) continue;
     const auto initial = roots.find(first[side].load->base_.get());
     const auto terminal = roots.find(last[side].scratch->base_.get());
     if (initial == roots.end() || terminal == roots.end() || initial->second == terminal->second ||
@@ -199,7 +309,8 @@ void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan&
     old.operand = 1;
     const auto* outgoing = TurnoverEndpoint(analysis, terminal->second, loop_id, old, PipeType::V, false);
     const auto* incoming = TurnoverEndpoint(analysis, initial->second, loop_id, next, PipeType::MTE2, true);
-    if (!outgoing || !incoming || reuse_access::ExecutionBlocker(*outgoing, *incoming, true, analysis)) {
+    if (!outgoing || !incoming || reuse_access::ExecutionBlocker(*outgoing, *incoming, true, analysis) ||
+        !HasIndependentIssue(first[side], guard, loop, analysis, *outgoing, *incoming, loop_definitions)) {
       continue;
     }
     witnesses.push_back({terminal->second,

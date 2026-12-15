@@ -472,7 +472,7 @@ uses this same calculation for the objective. The diagnostic identifies buffers
 by allocation interval so that repeated variable names in unrolled code remain
 unambiguous.
 
-On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. The load must read a GM value defined before the loop. A loop-carried input can depend on the preceding reduction, so it retains only the ordinary stage preference. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
+On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. The load's GM source must predate the loop, and its address and validity must be available without waiting for the preceding reduction. GM writes on the selected arm can reach the load through an alias, so the recognizer requires a read-only path for the extra unit. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
 
 The A2/A3 Tile recognizer also prices a bounded sequential loop handoff across two feasible iterations. It follows a BF16 or FP32 dense store source through a matching `tile.set_validshape` and cast, and identifies the first full input load or independent literal fill on the next iteration. Each distinct-root pair can add one unit cost over the accessed byte windows. A load requires proof that its GM input and the preceding store destination are disjoint at every known call site. The pass traces fresh tensor allocations and forwarded arguments through the original program, sharing its lazy caller index across functions. An unresolved binding, a partial tile, or a software-pipelined loop does not qualify. Standalone tensor parameters alone provide no disjointness guarantee.
 
@@ -720,7 +720,11 @@ Pass AllocateMemoryAddr();
   guard. A counted successor can execute the same guard side, with the final
   stage's last scratch use followed by the first stage's initial load. The
   proof requires a stable guard across visits and excludes a fence in the
-  loop or another payload at either boundary.
+  loop or another payload at either boundary. The incoming load must be
+  able to issue independently, including its offsets, shape and valid
+  extents. The recognizer admits this extra scratch witness when the
+  selected arm and shared loop body have no possible GM writes. A load
+  using a carried address or GM state retains the ordinary stage preference.
 - The adapter associates the resulting evidence with pipeline-only
   separations whose effective lifetimes permit reuse. The placement report
   lists them in `pipeline_turnovers`, including the loop, guard value, stage

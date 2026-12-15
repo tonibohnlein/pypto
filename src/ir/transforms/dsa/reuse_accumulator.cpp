@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_accumulator.h"
+#include "src/ir/transforms/dsa/reuse_accumulator.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -18,7 +18,6 @@
 #include <utility>
 #include <vector>
 
-#include "caller_gm_disjointness.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -31,14 +30,15 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/type.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
-#include "reuse_directional.h"
-#include "reuse_execution_paths.h"
-#include "reuse_handoff.h"
-#include "reuse_issue_dependency.h"
-#include "reuse_penalty_policy.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/caller_gm_disjointness.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_directional.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_handoff.h"
+#include "src/ir/transforms/dsa/reuse_issue_dependency.h"
+#include "src/ir/transforms/dsa/reuse_penalty_policy.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -143,9 +143,9 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
   const auto& mad = first.endpoint;
   struct IssueContext {
     const AccessAnalysis& analysis;
-    const Var* store_result;
-    size_t store_node;
-    size_t mad_node;
+    const Var* earlier_result;
+    size_t earlier_node;
+    size_t issue_node;
     const AccessEndpoint& mad;
     mutable std::optional<size_t> blocking_node;
     mutable std::optional<size_t> blocking_interval;
@@ -161,11 +161,11 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
       });
     }
     bool IsConditionalDefinition(const Var* var) const { return analysis.IsConditionalDefinition(var, mad); }
-    bool PreStoreLoadFinished(size_t load_node) const {
+    bool PredecessorLoadCompleted(size_t load_node) const {
       const auto& fences = analysis.AllPipeFences();
       if (fences.size() > kDirectionalAccessLimit) return false;
       return std::any_of(fences.begin(), fences.end(), [&](const auto& fence) {
-        return load_node < fence.node && fence.node < store_node && fence.branch_path.empty() &&
+        return load_node < fence.node && fence.node < earlier_node && fence.branch_path.empty() &&
                fence.loop_stack.empty();
       });
     }
@@ -180,8 +180,8 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
         return false;
       }
       const auto definition = analysis.DefinitionNode(var.get());
-      const auto written =
-          analysis.MayWriteBetween(*interval, definition, mad_node, budget, blocking_node, blocking_interval);
+      const auto written = analysis.MayWriteBetween(*interval, definition, issue_node, budget, blocking_node,
+                                                    blocking_interval);
       stability_blocker = written ? "unknown_intervening_write" : "unknown_issue_budget";
       return written ? std::optional{!*written} : std::nullopt;
     }
@@ -223,9 +223,9 @@ MadIssueEvidence AnalyzeMadIssue(const AccumulatorAccess& store, const Accumulat
   for (const auto& branch : mad.branch_path) {
     issue.Visit(analysis.Guards().at(branch.id), context);
   }
-  MadIssueEvidence result{issue.reaches_store_result, issue.blocker,
-                          GmDependency::NotExamined,  {},
-                          context.blocking_node,      context.blocking_interval};
+  MadIssueEvidence result{issue.reaches_earlier_result, issue.blocker,
+                          GmDependency::NotExamined,    {},
+                          context.blocking_node,        context.blocking_interval};
   if (issue.blocker) return result;
   if (issue.gm_load_bases.empty()) {
     result.gm = GmDependency::NoLoads;

@@ -27,11 +27,12 @@
 namespace pypto::ir::dsa_adapter::reuse_access {
 
 // One budget is shared across operands, indices, guards and write-index scans.
-// This is a same-first-visit SSA proof; it does not prove GM non-aliasing or
-// asynchronous completion. Context supplies indexed definitions and writes.
+// The caller supplies the visit domain and the available definitions. This
+// walk proves SSA issue dependence; GM aliasing and asynchronous completion
+// require separate evidence.
 struct IssueDependency {
   size_t budget = 512;
-  bool reaches_store_result = false;
+  bool reaches_earlier_result = false;
   // Every unfenced pre-store load and every post-store load must be accounted
   // for. A null entry keeps an unrecognised base unresolved.
   std::unordered_set<const Var*> gm_load_bases;
@@ -57,8 +58,8 @@ struct IssueDependency {
     }
     --budget;
     if (const auto ref = AsVarLike(expression)) {
-      if (ref.get() == context.store_result) {
-        reaches_store_result = true;
+      if (ref.get() == context.earlier_result) {
+        reaches_earlier_result = true;
         return;
       }
       if (As<IterArg>(expression)) {
@@ -81,7 +82,7 @@ struct IssueDependency {
       const auto node = context.DefinitionNode(ref.get());
       if (!definition || !node) {
         Block("unknown_missing_definition");
-      } else if (*node >= context.mad_node) {
+      } else if (*node >= context.issue_node) {
         Block("unknown_non_dominating_definition");
       } else if (context.IsConditionalDefinition(ref.get())) {
         Block("unknown_conditional_definition");
@@ -91,10 +92,10 @@ struct IssueDependency {
           if (!stable || !*stable) Block(context.StabilityBlocker());
         }
         const auto call = As<Call>(definition);
-        if (IsOp(call, "tile.load") && *node < context.store_node) {
+        if (IsOp(call, "tile.load") && *node < context.earlier_node) {
           // Issue order does not complete a load. Without an all-path fence,
           // a load from potentially aliased GM remains an independent unknown.
-          if (!context.PreStoreLoadFinished(*node)) RecordGmLoad(call);
+          if (!context.PredecessorLoadCompleted(*node)) RecordGmLoad(call);
         } else {
           Visit(definition, context);
         }

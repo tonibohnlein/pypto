@@ -718,7 +718,35 @@ if predicate:
     assert proof["edge_origin"] == ("none" if same_arm else "legacy")
 
 
-@pytest.mark.parametrize(("yes", "no"), [("inp", "inp"), ("state", "state"), ("inp", "state")])
+def _assert_pipeline_scratch_weights(placement, then_bonus: bool, else_bonus: bool):
+    assert placement["relaxed_attempt"] is not None and placement["relaxed_attempt"]["status"] == "feasible"
+    # The two first-stage loads and final-stage scratch roots are in then/else order.
+    expected = {(0, 25): then_bonus, (4, 29): else_bonus}
+    relaxations = {entry["intervals"]: entry for entry in placement["relaxations"]}
+    penalties = {(edge["first_interval"], edge["second_interval"]): edge for edge in placement["penalties"]}
+    offsets = placement["selected_offsets"]
+    buffers = placement["buffers"]
+    assert offsets is not None
+    for pair, bonus in expected.items():
+        weight = 2 if bonus else 1
+        relaxation = relaxations[pair]
+        penalty = penalties[pair]
+        assert relaxation["reason"] == ("guarded_scratch_handoff" if bonus else "pipeline_stage")
+        assert relaxation["weight"] == penalty["weight"] == weight
+        assert penalty["strict_weight"] is None and not penalty["windows"]
+        # Coefficients are independent of whether the selected storage overlaps.
+        overlaps = max(offsets[i] for i in pair) < min(offsets[i] + buffers[i]["size"] for i in pair)
+        assert penalty["contribution"] == weight * overlaps
+
+    assert {
+        (w["initial_interval"], w["terminal_interval"], w["guard_value"], w["stages"])
+        for w in placement["pipeline_turnovers"]
+    } == {(pair[0], pair[1], pair[0] == 0, (3, 0)) for pair, bonus in expected.items() if bonus}
+
+
+@pytest.mark.parametrize(
+    ("yes", "no"), [("inp", "inp"), ("state", "state"), ("inp", "state"), ("out", "out")]
+)
 def test_pipeline_scratch_bonus_requires_independent_source(yes: str, no: str):
     def branch(source: str) -> str:
         return f"""            data = pl.load({source},[0,0],[16,512])
@@ -743,15 +771,43 @@ def main(inp: pl.Tensor[[16,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         program, lowered = _before_allocation(function)
         placement = testing.get_dsa_allocation_decision(lowered, program)["placement"]
-    assert placement["relaxed_attempt"] is not None and placement["relaxed_attempt"]["status"] == "feasible"
-    weights = {entry["intervals"]: entry["weight"] for entry in placement["relaxations"]}
-    # The two first-stage loads and final-stage scratch roots are in
-    # then/else order. Only an independent branch earns the extra unit.
-    assert weights[0, 25] == (2 if yes == "inp" else 1)
-    assert weights[4, 29] == (2 if no == "inp" else 1)
-    assert {w["guard_value"] for w in placement["pipeline_turnovers"]} == {
-        guard for guard, source in ((True, yes), (False, no)) if source == "inp"
-    }
+    # Both the returned version and the original parameter can name the GM
+    # bytes written by the previous visit. Two external parameters may alias.
+    _assert_pipeline_scratch_weights(placement, then_bonus=False, else_bonus=False)
+
+
+@pytest.mark.parametrize("mode", ["independent", "scalar_then", "scalar_else"])
+def test_pipeline_scratch_bonus_requires_independent_issue(mode: str):
+    def branch(side: str) -> str:
+        row = "row" if mode == f"scalar_{side}" else "k"
+        return f"""            data = pl.load(inp,[{row},0],[16,512])
+            scratch = pl.tile.create([16,512],dtype=pl.FP32)
+            sums = pl.tile.row_sum(data,scratch)
+            value = pl.tile.read(sums,[0,0])
+            expanded = pl.tile.row_expand(data,sums)
+            extra = pl.tile.read(expanded,[0,0])
+            next_row = pl.cast(value + extra > 0.0,pl.INDEX) * 16
+            result = pl.yield_(next_row)"""
+
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
+def main(inp: pl.Tensor[[32,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
+         out: pl.Out[pl.Tensor[[32,32],pl.FP32]]):
+    for k,(row,) in pl.pipeline(16,stage=4,init_values=(pl.const(0,pl.INDEX),)):
+        if flag:
+{branch("then")}
+        else:
+{branch("else")}
+        final = pl.yield_(result)
+    output = pl.tile.full([1,32],dtype=pl.FP32,value=1.0)
+    return pl.store(output,[final,0],out)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program, lowered = _before_allocation(function)
+        placement = testing.get_dsa_allocation_decision(lowered, program)["placement"]
+    _assert_pipeline_scratch_weights(
+        placement, then_bonus=mode != "scalar_then", else_bonus=mode != "scalar_else"
+    )
 
 
 def _before_allocation(fn: ir.Function) -> tuple[ir.Program, ir.Function]:

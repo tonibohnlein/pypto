@@ -3422,6 +3422,7 @@ def test_dsa_rp_catalogue_pipeline_placements(ascend_backend, name):
         "all_pipe_fence",
         "manual_sync",
         "later_scratch_payload",
+        "nested_gm_write",
     ],
 )
 def test_dsa_rp_catalogue_requires_outstanding_recurrent_pipeline_scratch(ascend_backend, mode):
@@ -3463,24 +3464,39 @@ def test_dsa_rp_catalogue_requires_outstanding_recurrent_pipeline_scratch(ascend
                 stop = ir.ConstInt(8, DataType.INDEX, loop.span)
             elif mode == "single_visit":
                 stop = ir.ConstInt(4, DataType.INDEX, loop.span)
-            elif mode == "later_scratch_payload":
-                # Preserve the stage pattern and insert a payload assignment
-                # after the last reduction on only the true guard side.
+            elif mode in {"later_scratch_payload", "nested_gm_write"}:
+                # Preserve the stage pattern and insert an assignment after
+                # the last reduction on only the true guard side.
                 stages = list(body.stmts.stmts)
                 last_if = max(i for i, stmt in enumerate(stages) if isinstance(stmt, ir.IfStmt))
                 stage = stages[last_if]
                 assert isinstance(stage, ir.IfStmt)
-                (reduction,) = [
-                    stmt.value
-                    for stmt in stage.then_body.stmts.stmts
-                    if isinstance(stmt, ir.AssignStmt)
-                    and isinstance(stmt.value, ir.Call)
-                    and stmt.value.op.name == ir.get_op("tile.row_sum").name
+                indices = ir.MakeTuple([zero, zero], loop.span)
+                assignments = [
+                    stmt for stmt in stage.then_body.stmts.stmts if isinstance(stmt, ir.AssignStmt)
                 ]
-                read = core_ir.create_op_call(
-                    "tile.read", [reduction.args[1], ir.MakeTuple([zero, zero], loop.span)], loop.span
-                )
-                late = ir.AssignStmt(ir.Var("late_scratch_read", read.type, loop.span), read, loop.span)
+                if mode == "later_scratch_payload":
+                    (reduction,) = [
+                        stmt.value
+                        for stmt in assignments
+                        if isinstance(stmt.value, ir.Call)
+                        and stmt.value.op.name == ir.get_op("tile.row_sum").name
+                    ]
+                    value = core_ir.create_op_call("tile.read", [reduction.args[1], indices], loop.span)
+                else:
+                    # The diagnostic API also accepts hand-written IR with
+                    # a GM effect nested under an assignment expression.
+                    (row,) = [
+                        stmt.var
+                        for stmt in assignments
+                        if isinstance(stmt.value, ir.Call)
+                        and stmt.value.op.name == ir.get_op("tile.reshape").name
+                    ]
+                    store = core_ir.create_op_call(
+                        "tile.store", [row, indices, function.params[2]], loop.span
+                    )
+                    value = ir.MakeTuple([store], loop.span)
+                late = ir.AssignStmt(ir.Var("late_value", value.type, loop.span), value, loop.span)
                 stages[last_if] = ir.IfStmt(
                     stage.condition,
                     stage.then_body.append_stmt(late),
@@ -3520,7 +3536,12 @@ def test_dsa_rp_catalogue_requires_outstanding_recurrent_pipeline_scratch(ascend
     assert placement["strict_attempt"] is not None and placement["strict_attempt"]["status"] != "feasible"
     assert placement["relaxed_attempt"] is not None and placement["relaxed_attempt"]["status"] == "feasible"
     assert {(1, 33), (6, 37)} <= set(placement["eligible_pipeline_pairs"])
-    expected = {"then_only": (1, 33), "else_only": (6, 37), "later_scratch_payload": (6, 37)}.get(mode)
+    expected = {
+        "then_only": (1, 33),
+        "else_only": (6, 37),
+        "later_scratch_payload": (6, 37),
+        "nested_gm_write": (6, 37),
+    }.get(mode)
     assert [(w["initial_interval"], w["terminal_interval"]) for w in placement["pipeline_turnovers"]] == (
         [expected] if expected else []
     )
