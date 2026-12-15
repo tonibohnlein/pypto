@@ -529,8 +529,12 @@ the fragments outstanding together. For example, a conditional second store
 can retire the first half of an earlier store. Supply separate counts for
 the bypass (full range) and the taken path (remaining half), including zero
 for an unobserved group. Pitched rows in the same group share a count.
-Collected keys include a fingerprint of the input IR, function, backend and
-group windows. Recollect keys after changing the input or the target.
+Collected keys include a fingerprint of the event schema version, analysis
+semantics version, serialized input IR, function, backend and group windows.
+The schema version tracks event key and group encoding. The analysis version
+tracks the meaning of each activation and its count. The evaluator rejects
+profiles with keys from a different fingerprint, including unversioned keys.
+Recollect keys and counts when the input, target or either version changes.
 
 Byte windows are relative to
 the two allocation bases in terminal-to-initial order. If any alternative

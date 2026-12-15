@@ -7,10 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+from dataclasses import replace
+from hashlib import sha256
+
 import pypto.language as pl
 import pytest
-from pypto import ir, passes, testing
+from pypto import backend, ir, passes, testing
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.tools import dsa_pricing
 from pypto.tools.dsa_catalogue import inspect_program
 from pypto.tools.dsa_pricing import (
     EventKey,
@@ -66,6 +70,10 @@ def main(first: pl.Out[pl.Tensor[[4, 8], pl.FP32]], second: pl.Out[pl.Tensor[[4,
     counts = {events[a].key: 3, events[b].key: 5}
     result = evaluate_pricing(catalogue, {a: 0, b: 0}, counts, timing=TimingModel({"work": 4}, [], {}))
     assert result.frequency_score == 8
+    assert {score.key: score.frequency for score in result.events} == counts
+    separated = evaluate_pricing(catalogue, {a: 0, b: 256}, counts)
+    assert separated.frequency_score == 0
+    assert {score.key: score.occurrences for score in separated.events} == counts
     assert result.critical_path is not None and result.critical_path.delta == 0
     assert set(result.critical_path.unscored_carried_events) == set(counts)
     assert ir.serialize(program) == before
@@ -98,6 +106,52 @@ def main(first: pl.Out[pl.Tensor[[4, 8], pl.FP32]], second: pl.Out[pl.Tensor[[1,
     assert offsets == {a: 0, b: 32}
     assert evaluate_pricing(catalogue, offsets, {}).frequency_score == 0
     assert evaluate_pricing(catalogue, {a: 0, b: 64}, {event.key: 7}).frequency_score == 7
+
+
+def _sequential_store_source() -> str:
+    return """@pl.function(type=pl.FunctionType.AIV)
+def main(first: pl.Out[pl.Tensor[[1, 8], pl.FP32]], second: pl.Out[pl.Tensor[[1, 8], pl.FP32]]):
+    prior = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+    _first = pl.store(prior, [0, 0], first)
+    following = pl.tile.full([1, 8], dtype=pl.FP32, value=1.0)
+    _second = pl.store(following, [0, 0], second)
+"""
+
+
+def test_pricing_rejects_unversioned_profile_after_reparse(ascend_backend):
+    source = _sequential_store_source()
+    program, function, ids = _prepare(source)
+    catalogue = collect_pricing_events(function, program)
+    (event,) = catalogue.events
+    legacy = sha256(ir.serialize(program))
+    legacy.update(str((function.name, backend.get_backend_type())).encode())
+    legacy.update(repr(event.windows).encode())
+    stale = replace(event.key, owner=legacy.hexdigest())
+
+    reparsed, reloaded, _ = _prepare(source)
+    assert collect_pricing_events(reloaded, reparsed) == catalogue
+    assert ir.serialize(reparsed) == ir.serialize(program)
+    offsets = {ids["prior"]: 0, ids["following"]: 0}
+    assert evaluate_pricing(catalogue, offsets, {event.key: 7}).frequency_score == 7
+    with pytest.raises(ValueError, match="known event keys"):
+        evaluate_pricing(catalogue, offsets, {stale: 7})
+
+
+@pytest.mark.parametrize("version", ["_EVENT_SCHEMA_VERSION", "_ANALYSIS_SEMANTICS_VERSION"])
+def test_pricing_versions_invalidate_otherwise_identical_events(ascend_backend, monkeypatch, version: str):
+    program, function, ids = _prepare(_sequential_store_source())
+    (original,) = collect_pricing_events(function, program).events
+
+    monkeypatch.setattr(dsa_pricing, version, getattr(dsa_pricing, version) + 1)
+    updated_catalogue = collect_pricing_events(function, program)
+    (updated,) = updated_catalogue.events
+    assert updated == replace(original, key=replace(original.key, owner=updated.key.owner))
+    assert updated.key.owner != original.key.owner
+
+    offsets = {ids["prior"]: 0, ids["following"]: 0}
+    with pytest.raises(ValueError, match="known event keys"):
+        evaluate_pricing(updated_catalogue, offsets, {original.key: 7})
+    assert evaluate_pricing(updated_catalogue, offsets, {updated.key: 7}).frequency_score == 7
 
 
 def _event(index: int, *, window: tuple[int, int, int, int] | None = None) -> PricingEvent:
@@ -244,10 +298,10 @@ def main(flag: pl.Scalar[pl.BOOL], before: pl.Out[pl.Tensor[[1,16],pl.FP32]],
     specialized, fixed, _ = _prepare(source(str(taken)))
     control = collect_pricing_events(fixed, specialized)
     control_counts = {e.key: 1 for e in control.events}
-    for offset in (0, 32):
+    for offset, expected in ((0, 1), (32, 1), (64, 0)):
         offsets = {ids["prior"]: 0, ids["following"]: offset}
-        assert evaluate_pricing(catalogue, offsets, counts).frequency_score == 1
-        assert evaluate_pricing(control, offsets, control_counts).frequency_score == 1
+        assert evaluate_pricing(catalogue, offsets, counts).frequency_score == expected
+        assert evaluate_pricing(control, offsets, control_counts).frequency_score == expected
         with pytest.raises(ValueError, match="known event keys"):
             evaluate_pricing(catalogue, offsets, control_counts)
 

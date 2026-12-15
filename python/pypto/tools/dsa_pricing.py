@@ -32,6 +32,12 @@ OperationEdge = tuple[str, str]
 Iteration = Literal["forward", "later_visit", "next_iteration"]
 
 
+# Bump the schema for changes to event keys or group encoding, and the
+# semantics version for changes to what an activation and its count mean.
+_EVENT_SCHEMA_VERSION = 1
+_ANALYSIS_SEMANTICS_VERSION = 1
+
+
 @dataclass(frozen=True)
 class OperandSite:
     """One operand in the pre-allocation function, independent of pair-query order."""
@@ -148,9 +154,10 @@ def collect_pricing_events(
         )
 
     # Operand numbering and group IDs are local to one input and target.
-    # Also bind the key to the actual simultaneous windows, so changing
-    # the proof or its enumeration cannot silently reinterpret old counts.
-    identity = sha256(ir.serialize(program if program is not None else function))
+    # Include the pricing contract as well as the simultaneous windows.
+    # Analysis can change the meaning of a count while emitting the same sites.
+    identity = sha256(f"pypto.dsa_pricing/{_EVENT_SCHEMA_VERSION}/{_ANALYSIS_SEMANTICS_VERSION}\n".encode())
+    identity.update(ir.serialize(program if program is not None else function))
     identity.update(str((function.name, backend.get_backend_type())).encode())
     grouped: dict[EventKey, set[Window | None]] = defaultdict(set)
     ordered = sorted(requested)
