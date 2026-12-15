@@ -57,6 +57,11 @@ using backend::IsOrdinaryStoreControl;
 using backend::MatchesFlattenedNdShape;
 using backend::TileRowSupport;
 
+std::optional<int64_t> ConstantValue(const ExprPtr& value) {
+  const auto constant = As<ConstInt>(value);
+  return constant ? std::optional<int64_t>(constant->value_) : std::nullopt;
+}
+
 namespace {
 bool SameWindow(const std::vector<ExprPtr>& extents, const ExprPtr& tuple) {
   const auto dims = As<MakeTuple>(tuple);
@@ -203,11 +208,6 @@ std::optional<uint64_t> RootRelativeOffset(uint64_t origin, uint64_t row, uint64
   const uint64_t col_offset = col * element_bytes;
   if (row_offset > kMax - origin || col_offset > kMax - origin - row_offset) return std::nullopt;
   return origin + row_offset + col_offset;
-}
-
-std::optional<int64_t> ConstantValue(const ExprPtr& value) {
-  const auto constant = As<ConstInt>(value);
-  return constant ? std::optional<int64_t>(constant->value_) : std::nullopt;
 }
 
 }  // namespace
@@ -1084,7 +1084,54 @@ std::optional<OperandFootprint> FootprintAnalysis::DescribeSpecialOperandFootpri
   return std::nullopt;
 }
 
-std::optional<ByteSpan> FootprintAnalysis::ContiguousSlice(const VarPtr& value, size_t interval) {
+// Reconstruct a DMA window before flattening. The generic view analysis
+// intentionally forgets the root at reshape (a slice may have row gaps).
+std::optional<ByteSpan> FootprintAnalysis::FlattenedStore(const VarPtr& flat, size_t interval) const {
+  const auto reshape = As<Call>(Views().DefinitionOf(flat));
+  if (!IsOp(reshape, "tile.reshape") || reshape->args_.size() != 2) return {};
+  const auto slice = AsVarLike(reshape->args_[0]);
+  if (!slice || !SameAllocation(flat, slice)) return {};
+  const auto window = As<Call>(Views().DefinitionOf(slice));
+  if (!IsOp(window, "tile.slice") || window->args_.size() != 3 ||
+      AsVarLike(window->args_[0]) != plan_.intervals[interval].variable ||
+      !IsOp(As<Call>(Views().DefinitionOf(plan_.intervals[interval].variable)), "tile.cast"))
+    return {};
+  const auto bytes = ContiguousSlice(slice, interval);
+  const auto tile = As<TileType>(flat->GetType());
+  if (!bytes || tile->dtype_ != As<TileType>(slice->GetType())->dtype_ || tile->shape_.size() != 2 ||
+      !IsFullyValidTile(tile) || ConstantValue(tile->shape_[0]) != 1)
+    return {};
+  const auto layout = tile_view_semantics::GetEffectiveTileView(*tile);
+  const auto ref = GetDefinedMemRef(tile);
+  const auto cols = ConstantValue(tile->shape_[1]);
+  if (layout.blayout != TileLayout::row_major || layout.slayout != TileLayout::none_box ||
+      layout.pad != PadValue::null || layout.compact != CompactMode::null || !layout.stride.empty() ||
+      (layout.start_offset && ConstantValue(layout.start_offset) != 0) || ref->slot_index_ ||
+      ref->slot_count_ != 1 || ref->is_pinned_ || ConstantValue(ref->byte_offset_) != 0 ||
+      bytes->begin != 0 || !cols || *cols <= 0 ||
+      static_cast<uint64_t>(*cols) != bytes->end / tile->dtype_.GetByte())
+    return {};
+  return bytes;
+}
+bool FootprintAnalysis::WholeAlignedLoad(const VarPtr& tile, uint64_t size) const {
+  const auto t = As<TileType>(tile->GetType());
+  if (!t || !t->memref_ || t->shape_.size() != 2 || t->memory_space_ != MemorySpace::Vec) return false;
+  const auto ref = GetDefinedMemRef(t);
+  if (ref->slot_index_ || ref->slot_count_ != 1 || ref->is_pinned_) return false;
+  if (IsWholeDenseVecView(tile, size, Views())) return HasBlockAlignedRows(tile);
+  // A column vector has one contiguous physical column, not N short rows.
+  const auto layout = tile_view_semantics::GetEffectiveTileView(*t);
+  const auto rows = ConstantValue(t->shape_[0]);
+  return layout.blayout == TileLayout::col_major && layout.slayout == TileLayout::none_box &&
+         layout.pad == PadValue::null && layout.compact == CompactMode::null && layout.stride.empty() &&
+         (!layout.start_offset || ConstantValue(layout.start_offset) == 0) && !Views().IsWindow(tile) &&
+         AreExprVectorsEqual(GetValidShape(t), t->shape_) && ConstantValue(t->shape_[1]) == 1 && rows &&
+         *rows > 0 && t->dtype_ == DataType::FP32 && size % kVecBlockBytes == 0 &&
+         size / 4 == static_cast<uint64_t>(*rows) && ref->size_ == size &&
+         ConstantValue(ref->byte_offset_) == 0;
+}
+
+std::optional<ByteSpan> FootprintAnalysis::ContiguousSlice(const VarPtr& value, size_t interval) const {
   const auto view = Views().Get(value);
   const auto tile = As<TileType>(value->GetType());
   const uint64_t bytes = plan_.intervals[interval].size;

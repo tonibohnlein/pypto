@@ -143,8 +143,10 @@ struct SoftBoundaries {
   return result;
 }
 
-[[nodiscard]] std::unordered_map<BufferId, const Buffer*> BuffersById(const DsaProblem& problem) {
-  std::unordered_map<BufferId, const Buffer*> result;
+using BufferIndex = std::unordered_map<BufferId, const Buffer*>;
+
+[[nodiscard]] BufferIndex BuffersById(const DsaProblem& problem) {
+  BufferIndex result;
   result.reserve(problem.buffers.size());
   for (const Buffer& buffer : problem.buffers) result.emplace(buffer.id, &buffer);
   return result;
@@ -152,8 +154,8 @@ struct SoftBoundaries {
 
 // Use the same geometry for the solver objective and the selected-placement diagnostic.
 template <typename Visitor>
-void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& solution, Visitor visit) {
-  const auto buffers = BuffersById(problem);
+void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& solution,
+                               const BufferIndex& buffers, Visitor visit) {
   for (size_t index = 0; index < problem.reuse_penalties.size(); ++index) {
     const ReusePenalty& penalty = problem.reuse_penalties[index];
     const auto first_buffer = buffers.find(penalty.first);
@@ -443,10 +445,80 @@ void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& sol
   return solution;
 }
 
+// For equal extents, the difference between the two prefixes below the
+// boundary counts exactly the bytes whose corresponding positions differ
+// in partition. This also handles a tile straddling the boundary.
+uint64_t SeparatedBytes(uint64_t a, uint64_t b, uint64_t size, uint64_t boundary) {
+  auto prefix = [&](uint64_t offset) { return offset < boundary ? std::min(size, boundary - offset) : 0; };
+  return prefix(std::min(a, b)) - prefix(std::max(a, b));
+}
+
+size_t CountOverlappingPairs(const BufferIndex& buffers, const DsaSolution& solution,
+                             const std::vector<Separation>& pairs) {
+  size_t count = 0;
+  for (const Separation& pair : pairs) {
+    const auto first = buffers.find(pair.first);
+    const auto second = buffers.find(pair.second);
+    const uint64_t* first_offset = solution.Find(pair.first);
+    const uint64_t* second_offset = solution.Find(pair.second);
+    if (first == buffers.end() || second == buffers.end() || first_offset == nullptr ||
+        second_offset == nullptr || first->second->pool != second->second->pool) {
+      continue;
+    }
+    if (RangesOverlap(*first_offset, first->second->size, *second_offset, second->second->size)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void EvaluateAddressPreference(const DsaProblem& problem, const DsaSolution& solution,
+                               const BufferIndex& buffers, ObjectiveValue& objective) {
+  if (!problem.address_preference) return;
+  const auto& preference = *problem.address_preference;
+  // A diagnostic may receive a partial solution. Never award address credit
+  // when a referenced slot or stage cannot be checked.
+  const auto placed = [&](BufferId id) {
+    const auto it = buffers.find(id);
+    const auto* offset = solution.Find(id);
+    return it != buffers.end() && it->second->size && offset && !AddOverflows(*offset, it->second->size);
+  };
+  for (const auto* pairs :
+       {&preference.required_disjoint, &preference.opposite_sides, &preference.avoid_overlap}) {
+    for (const auto& pair : *pairs) {
+      if (!placed(pair.first) || !placed(pair.second)) return;
+    }
+  }
+  std::map<std::pair<PoolId, size_t>, uint64_t> slots;
+  std::set<std::pair<PoolId, uint64_t>> occupied;
+  for (const auto& slot : preference.slots) {
+    if (!placed(slot.buffer)) return;
+    const auto* offset = solution.Find(slot.buffer);
+    const auto& buffer = *buffers.at(slot.buffer);
+    if (*offset % buffer.size) return;
+    const auto [it, fresh] = slots.emplace(std::make_pair(buffer.pool, slot.label), *offset);
+    if (it->second != *offset || (fresh && !occupied.emplace(buffer.pool, *offset).second)) return;
+  }
+  if (CountOverlappingPairs(buffers, solution, preference.required_disjoint)) return;
+  objective.address_guard_satisfied = true;
+  for (const auto& pair : preference.opposite_sides) {
+    const auto* a = solution.Find(pair.first);
+    const auto* b = solution.Find(pair.second);
+    const auto size = buffers.at(pair.first)->size;
+    objective.separated_bytes =
+        SaturatingAdd(objective.separated_bytes, SeparatedBytes(*a, *b, size, preference.boundary));
+  }
+  objective.address_overlaps = CountOverlappingPairs(buffers, solution, preference.avoid_overlap);
+}
+
 [[nodiscard]] bool IsBetterObjective(const ObjectiveValue& candidate,
                                      const ObjectiveValue& incumbent) noexcept {
-  return std::tie(candidate.reuse_cost, candidate.total_peak, candidate.max_peak) <
-         std::tie(incumbent.reuse_cost, incumbent.total_peak, incumbent.max_peak);
+  if (candidate.reuse_cost != incumbent.reuse_cost) return candidate.reuse_cost < incumbent.reuse_cost;
+  if (candidate.separated_bytes != incumbent.separated_bytes) {
+    return candidate.separated_bytes > incumbent.separated_bytes;
+  }
+  return std::tie(candidate.address_overlaps, candidate.total_peak, candidate.max_peak) <
+         std::tie(incumbent.address_overlaps, incumbent.total_peak, incumbent.max_peak);
 }
 
 [[nodiscard]] std::optional<DsaSolution> FirstFitIncumbent(const DsaProblem& problem,
@@ -481,16 +553,45 @@ void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& sol
   return BuildSolution(search, offsets);
 }
 
+// Only the extra constructive order uses address guidance. Retain all
+// ordinary orders, including their original breakpoints, under pressure.
+struct AddressNeighbors {
+  std::vector<size_t> opposite;
+  std::vector<size_t> avoid;
+};
+
 [[nodiscard]] std::optional<DsaSolution> PlaceCanonicalOrder(const DsaProblem& problem,
                                                              const SearchSpace& search,
                                                              const std::vector<size_t>& order,
-                                                             uint64_t* evaluated) {
+                                                             uint64_t* evaluated,
+                                                             const AddressPreference* preference) {
+  std::unordered_map<size_t, AddressNeighbors> neighbors;
+  if (preference) {
+    for (const auto& pair : preference->opposite_sides) {
+      auto a = search.node_by_buffer.at(pair.first), b = search.node_by_buffer.at(pair.second);
+      neighbors[a].opposite.push_back(b);
+      neighbors[b].opposite.push_back(a);
+    }
+    for (const auto& pair : preference->avoid_overlap) {
+      auto a = search.node_by_buffer.at(pair.first), b = search.node_by_buffer.at(pair.second);
+      neighbors[a].avoid.push_back(b);
+      neighbors[b].avoid.push_back(a);
+    }
+  }
   std::vector<bool> placed(search.nodes.size(), false);
   std::vector<uint64_t> offsets(search.nodes.size(), 0);
   const auto pools = PoolsById(problem);
 
   for (size_t current : order) {
-    const auto soft = BuildSoftBoundaries(search, placed, offsets, current);
+    auto soft = BuildSoftBoundaries(search, placed, offsets, current);
+    const auto found = neighbors.find(current);
+    const auto* address = found == neighbors.end() ? nullptr : &found->second;
+    if (address) {
+      if (!address->opposite.empty()) soft.candidate_breakpoints.push_back(preference->boundary);
+      for (size_t other : address->avoid) {
+        if (placed[other]) soft.candidate_breakpoints.push_back(offsets[other] + search.nodes[other].size);
+      }
+    }
     const std::set<uint64_t> candidates =
         CandidateOffsets(problem, search, placed, offsets, current, soft.candidate_breakpoints);
     const std::vector<AddressRange> blocked =
@@ -502,7 +603,7 @@ void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& sol
     size_t start_index = 0;
     size_t end_index = 0;
     uint64_t active_weight = 0;
-    std::optional<std::tuple<uint64_t, uint64_t>> best;
+    std::optional<std::tuple<uint64_t, uint64_t, size_t, uint64_t>> best;
     for (uint64_t offset : candidates) {
       ++(*evaluated);
       if (AddOverflows(offset, node.size) || offset + node.size > pool->capacity) continue;
@@ -531,11 +632,24 @@ void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& sol
           ++start_index;
         }
       }
-      const auto score = std::make_tuple(active_weight, offset);
+      uint64_t coincident = 0;
+      size_t overlaps = 0;
+      if (address) {
+        for (size_t other : address->opposite) {
+          if (!placed[other]) continue;
+          const auto split = SeparatedBytes(offset, offsets[other], node.size, preference->boundary);
+          coincident = SaturatingAdd(coincident, node.size - split);
+        }
+        for (size_t other : address->avoid) {
+          if (placed[other] && RangesOverlap(offset, node.size, offsets[other], search.nodes[other].size))
+            ++overlaps;
+        }
+      }
+      const auto score = std::make_tuple(active_weight, coincident, overlaps, offset);
       if (!best || score < *best) best = score;
     }
     if (!best) return std::nullopt;
-    offsets[current] = std::get<1>(*best);
+    offsets[current] = std::get<3>(*best);
     placed[current] = true;
   }
   return BuildSolution(search, offsets);
@@ -694,6 +808,26 @@ std::vector<std::string> ValidateProblem(const DsaProblem& problem) {
   for (const SameBaseOrDisjoint& relation : problem.same_base_or_disjoint) {
     validate_pair(relation.first, relation.second, "same-base-or-disjoint relation");
   }
+  if (const auto& preference = problem.address_preference) {
+    for (const auto& pair : preference->opposite_sides) {
+      validate_pair(pair.first, pair.second, "partition preference");
+      const auto a = buffers.find(pair.first);
+      const auto b = buffers.find(pair.second);
+      if (a == buffers.end() || b == buffers.end()) continue;
+      if (a->second->size != b->second->size) errors.emplace_back("partition preference needs equal extents");
+      const auto capacity = pools.find(a->second->pool);
+      if (capacity == pools.end() || !preference->boundary ||
+          preference->boundary >= capacity->second->capacity)
+        errors.emplace_back("partition boundary must lie inside the pool");
+    }
+    for (const auto& pair : preference->avoid_overlap)
+      validate_pair(pair.first, pair.second, "overlap preference");
+    for (const auto& pair : preference->required_disjoint)
+      validate_pair(pair.first, pair.second, "address guard");
+    for (const auto& slot : preference->slots) {
+      if (!buffers.count(slot.buffer)) errors.emplace_back("address guard references an unknown buffer");
+    }
+  }
   uint64_t total_penalty_weight = 0;
   for (const ReusePenalty& penalty : problem.reuse_penalties) {
     validate_pair(penalty.first, penalty.second, "reuse penalty");
@@ -819,16 +953,18 @@ ObjectiveValue EvaluateObjective(const DsaProblem& problem, const DsaSolution& s
     objective.max_peak = std::max(objective.max_peak, peak);
   }
 
-  ForEachActiveReusePenalty(problem, solution, [&](size_t, uint64_t weight) {
+  const auto buffers = BuffersById(problem);
+  ForEachActiveReusePenalty(problem, solution, buffers, [&](size_t, uint64_t weight) {
     objective.reuse_cost = SaturatingAdd(objective.reuse_cost, weight);
   });
+  EvaluateAddressPreference(problem, solution, buffers, objective);
   return objective;
 }
 
 std::vector<uint64_t> EvaluateReusePenaltyContributions(const DsaProblem& problem,
                                                         const DsaSolution& solution) {
   std::vector<uint64_t> contributions(problem.reuse_penalties.size());
-  ForEachActiveReusePenalty(problem, solution,
+  ForEachActiveReusePenalty(problem, solution, BuffersById(problem),
                             [&](size_t index, uint64_t weight) { contributions[index] = weight; });
   return contributions;
 }
@@ -883,21 +1019,7 @@ DsaProblem RelaxSeparationsToPenalties(const DsaProblem& problem, const std::vec
 size_t CountOverlappingPairs(const DsaProblem& problem, const DsaSolution& solution,
                              const std::vector<Separation>& pairs) {
   const auto buffers = BuffersById(problem);
-  size_t count = 0;
-  for (const Separation& pair : pairs) {
-    const auto first = buffers.find(pair.first);
-    const auto second = buffers.find(pair.second);
-    const uint64_t* first_offset = solution.Find(pair.first);
-    const uint64_t* second_offset = solution.Find(pair.second);
-    if (first == buffers.end() || second == buffers.end() || first_offset == nullptr ||
-        second_offset == nullptr || first->second->pool != second->second->pool) {
-      continue;
-    }
-    if (RangesOverlap(*first_offset, first->second->size, *second_offset, second->second->size)) {
-      ++count;
-    }
-  }
-  return count;
+  return CountOverlappingPairs(BuffersById(problem), solution, pairs);
 }
 
 CanonicalGreedySolver::CanonicalGreedySolver(CanonicalGreedyOptions options) : options_(options) {}
@@ -941,10 +1063,17 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
         if (seen.insert(order).second) orders.push_back(std::move(order));
       }
     }
-    for (size_t order_index = 0; order_index < orders.size(); ++order_index) {
+    // A single size-ordered trial puts the larger operands first. This
+    // extra candidate must satisfy the measured slot guards to compete.
+    const bool guide = !geometry_pass && problem.address_preference.has_value();
+    for (size_t order_index = 0; order_index < orders.size() + guide; ++order_index) {
+      // Give the size order deterministic precedence on equal objectives.
+      // Later lifetime orders can split the same bytes with a shifted base.
+      const auto* preference = guide && order_index == 0 ? &*problem.address_preference : nullptr;
+      const auto& order = orders[preference ? 0 : order_index - guide];
       ++result.statistics.orders_evaluated;
       const std::optional<DsaSolution> placement = PlaceCanonicalOrder(
-          problem, search, orders[order_index], &result.statistics.candidate_offsets_evaluated);
+          problem, search, order, &result.statistics.candidate_offsets_evaluated, preference);
       if (!placement) continue;
 
       const std::vector<std::string> errors = ValidateSolution(problem, *placement);
@@ -957,6 +1086,7 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
         return result;
       }
       const ObjectiveValue objective = EvaluateObjective(problem, *placement);
+      if (preference && !objective.address_guard_satisfied) continue;
       const bool replace = !result.solution || IsBetterObjective(objective, result.objective);
       if (replace) {
         result.status = SolveStatus::kFeasible;

@@ -29,6 +29,12 @@ void RecognizeDynamicStores(const FunctionPtr& func, CallerGmDisjointness& calle
                             const reuse_access::AccessAnalysis& analysis,
                             reuse_access::ReusePenaltyPolicy& policy,
                             DynamicStoreDecisions* decisions = nullptr, ReuseRecognitionWork* work = nullptr);
+namespace reuse_access {
+void RecognizeFlattenedStores(const FunctionPtr& func, CallerGmDisjointness& caller,
+                              const AllocationPlan& plan, const AccessAnalysis& analysis,
+                              ReusePenaltyPolicy& policy, DynamicStoreDecisions* decisions,
+                              ReuseRecognitionWork* work);
+}  // namespace reuse_access
 ReuseRecognition RecognizeWithCaller(const FunctionPtr& func, const AllocationPlan& plan,
                                      const backend::Backend& backend, ReuseEnumeration enumeration,
                                      CallerGmDisjointness& caller, ReuseRecognitionWork* work = nullptr,

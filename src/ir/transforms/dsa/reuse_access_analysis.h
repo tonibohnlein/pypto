@@ -101,6 +101,8 @@ struct IndexReadSite {
   AccessEndpoint endpoint;
 };
 
+std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop);
+
 struct CountedLoop {
   const ForStmt* statement;
   std::optional<uint64_t> trip_count;
@@ -181,6 +183,12 @@ class AccessAnalysis {
   };
   std::optional<CastView> StoredCastView(const Var* store_result, const ExprPtr& source) const;
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
+  const FootprintAnalysis& Footprints() const { return footprints_; }
+  const auto& MatrixSequences() const { return matrix_sequences_; }
+  std::optional<Site> PushSite(const Call* call) const {
+    const auto it = push_sites_.find(call);
+    return it == push_sites_.end() ? std::nullopt : std::optional{it->second};
+  }
   const auto& IntervalsByBase() const { return footprints_.IntervalsByBase(); }
   const ExecutionMasks* ExecutionAt(size_t node) const {
     const auto it = executions_.find(node);
@@ -197,6 +205,11 @@ class AccessAnalysis {
   bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
   bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
   bool IsParameter(const Var* var) const { return parameters_.count(var) != 0; }
+  // Multiple parameters naming one GM base do not establish unique caller provenance.
+  std::optional<size_t> UniqueTensorParameter(const Var* base) const {
+    const auto it = tensor_parameters_.find(base);
+    return it == tensor_parameters_.end() ? std::nullopt : it->second;
+  }
   bool IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const;
   const std::vector<IndexReadSite>& IndexReadSites() const { return index_read_sites_; }
   bool IndexReadSitesOverflow() const { return index_read_sites_.size() > kIndexReadSiteLimit; }
@@ -224,6 +237,8 @@ class AccessAnalysis {
 
  private:
   class Builder;
+  std::vector<SeqStmtsPtr> matrix_sequences_;
+  std::unordered_map<const Call*, Site> push_sites_;
   FootprintAnalysis footprints_;
   const backend::Backend& backend_;
   bool use_directional_policy_;
@@ -243,6 +258,7 @@ class AccessAnalysis {
   std::vector<const Var*> boolean_parameters_;
   std::unordered_set<const Var*> scalar_parameters_;
   std::unordered_set<const Var*> parameters_;
+  std::unordered_map<const Var*, std::optional<size_t>> tensor_parameters_;
   std::unordered_map<const Var*, std::pair<std::vector<BranchChoice>, std::vector<size_t>>>
       definition_scopes_;
   static constexpr size_t kIssueWriteLimit = 256;

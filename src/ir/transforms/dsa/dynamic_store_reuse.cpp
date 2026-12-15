@@ -32,12 +32,14 @@
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/dsa/caller_gm_disjointness.h"
 #include "src/ir/transforms/dsa/reuse_access_analysis.h"
 #include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_directional.h"
 #include "src/ir/transforms/dsa/reuse_footprint.h"
 #include "src/ir/transforms/dsa/reuse_handoff.h"
 #include "src/ir/transforms/dsa/reuse_penalty_policy.h"
@@ -179,14 +181,13 @@ class DynamicStoreRecognizer {
       bytes *= (*shape)[i];
     }
     if (bytes > storage->size_) return {};
-    for (size_t i = 0; i < func_->params_.size(); i++) {
-      auto pt = AsTensorTypeLike(func_->params_[i]->GetType());
-      if (pt && pt->memref_ && (*pt->memref_)->base_ == storage->base_ && pt->dtype_ == t->dtype_ &&
-          Dimensions(pt->shape_, env) == shape && Value((*pt->memref_)->byte_offset_, env) == 0) {
-        return i;
-      }
-    }
-    return {};
+    const auto index = analysis_.UniqueTensorParameter(storage->base_.get());
+    if (!index) return {};
+    const auto pt = AsTensorTypeLike(func_->params_[*index]->GetType());
+    if (pt->tensor_view_ || pt->dtype_ != t->dtype_ || Dimensions(pt->shape_, env) != shape ||
+        Value((*pt->memref_)->byte_offset_, env) != 0)
+      return {};
+    return index;
   }
   bool Disjoint(size_t a, size_t b) {
     if (a == b) return false;
@@ -247,7 +248,7 @@ class DynamicStoreRecognizer {
     const auto end = As<AssignStmt>(body->stmts_.back());
     const auto store = end ? As<Call>(end->value_) : nullptr;
     if (!store || !IsOp(store, "tile.store") || store->args_.size() != 3 || !store->kwargs_.empty()) return;
-    if (store->HasAttr("pipeline_membership")) {
+    if (store->HasAttr(kPipelineMembershipAttr)) {
       Decline("software_pipeline_membership");
       return;
     }
@@ -281,7 +282,7 @@ class DynamicStoreRecognizer {
       if (c == store) break;
       // Software-pipeline membership can change overlap between iterations.
       // Only the sequential schedule has a proved successor here.
-      if (c->HasAttr("pipeline_membership")) {
+      if (c->HasAttr(kPipelineMembershipAttr)) {
         Decline("software_pipeline_membership");
         return;
       }
@@ -419,4 +420,143 @@ void RecognizeDynamicStores(const FunctionPtr& func, CallerGmDisjointness& calle
                             ReuseRecognitionWork* work) {
   DynamicStoreRecognizer(func, caller, plan, analysis, policy, decisions, work).Run();
 }
+
+namespace reuse_access {
+namespace {
+// A loop result and its iter_arg can name the same GM parameter. Require
+// unique whole-parameter storage here, then prove separation at every caller.
+const Var* WholeParameter(const FunctionPtr& func, const AccessAnalysis& analysis, const ExprPtr& value) {
+  const auto gm = AsTensorTypeLike(value->GetType());
+  if (!gm || !gm->memref_ || gm->tensor_view_ || ConstantValue((*gm->memref_)->byte_offset_) != 0)
+    return nullptr;
+  const auto index = analysis.UniqueTensorParameter((*gm->memref_)->base_.get());
+  if (!index) return nullptr;
+  const auto& param = func->params_[*index];
+  const auto t = AsTensorTypeLike(param->GetType());
+  if (t->dtype_ != gm->dtype_ || !AreExprVectorsEqual(t->shape_, gm->shape_) || t->tensor_view_ ||
+      ConstantValue((*t->memref_)->byte_offset_) != 0)
+    return nullptr;
+  return param.get();
+}
+
+// Only pure scalar arithmetic is allowed to feed a DMA address on this path.
+bool IsIndexArithmetic(const ExprPtr& value, size_t depth = 0) {
+  if (!value || depth > 16 || !As<ScalarType>(value->GetType())) return false;
+  if (AsVarLike(value) || As<ConstInt>(value)) return true;
+  if (const auto op = As<UnaryExpr>(value)) return IsIndexArithmetic(op->operand_, depth + 1);
+  if (const auto op = As<BinaryExpr>(value))
+    return IsIndexArithmetic(op->left_, depth + 1) && IsIndexArithmetic(op->right_, depth + 1);
+  return false;
+}
+
+// A conditional cost for a possible backedge, never a trip-count guarantee.
+// No loop-carried scalar may delay the first issue. Restrict variable strides
+// to block-distributed loops whose start and stride are external to the body.
+void FlattenedBackedge(size_t loop_id, const CountedLoop& info, const FunctionPtr& func,
+                       const AllocationPlan& plan, const AccessAnalysis& analysis,
+                       CallerGmDisjointness& caller, ReusePenaltyPolicy& policy,
+                       DynamicStoreDecisions* decisions, ReuseRecognitionWork* work) {
+  const auto* loop = info.statement;
+  if (!loop || loop->kind_ != ForKind::Sequential || !loop->attrs_.empty()) return;
+  const auto& body = loop->body_->stmts_->stmts_;
+  if (body.size() < 5 || body.size() > 128) return;
+  const auto [store, result] = GetStatementCall(body.back().get());
+  if (!IsOp(store, "tile.store") || store->args_.size() != 3 || !store->kwargs_.empty()) return;
+  const auto flat = AsVarLike(store->args_[0]);
+  if (!flat || !result || !analysis.DefinitionNode(result.get())) return;
+  const auto ft = As<TileType>(flat->GetType());
+  if (!ft || !ft->memref_ || ft->memory_space_ != MemorySpace::Vec) return;
+  const auto terminal = analysis.AssignmentSite(result.get(), AccessKind::Read);
+  const auto& footprints = analysis.Footprints();
+  if (!footprints.QualifyAccess(store, ft, terminal, PipeType::MTE3).ordinary_dma) return;
+  const auto& defs = footprints.Views();
+  if (info.trip_count) {
+    if (*info.trip_count < 2) return;
+  } else {
+    const auto start = AsVarLike(loop->start_);
+    const auto stride = AsVarLike(loop->step_);
+    if (!start || !IsOp(As<Call>(defs.DefinitionOf(start)), "tile.get_block_idx") || !stride ||
+        !analysis.IsParameter(stride.get()) || ConstantValue(loop->stop_).value_or(0) < 2)
+      return;
+  }
+  for (const auto& arg : loop->iter_args_) {
+    if (!AsTensorTypeLike(arg->GetType())) return;
+  }
+  // Only consecutive input DMAs can issue before the first computation.
+  std::vector<std::pair<CallPtr, VarPtr>> loads;
+  bool computing = false;
+  for (const auto& stmt : body) {
+    const auto a = As<AssignStmt>(stmt);
+    if (!a) return;
+    const auto c = As<Call>(a->value_);
+    if (!c) {
+      if (!IsIndexArithmetic(a->value_)) return;
+      continue;
+    }
+    if (c->HasAttr(kPipelineMembershipAttr)) return;
+    if (IsOp(c, "tile.load") || c == store) {
+      if (c->args_.size() < 2) return;
+      const auto offset = As<MakeTuple>(c->args_[1]);
+      if (!offset) return;
+      for (const auto& index : offset->elements_)
+        if (!IsIndexArithmetic(index)) return;
+    }
+    if (c == store) break;
+    if (IsOp(c, "tile.load")) {
+      if (computing || loads.size() >= 8) return;
+      loads.emplace_back(c, a->var_);
+    } else {
+      if (loads.empty() || !(IsOp(c, "tile.cast") || IsOp(c, "tile.row_expand_div") ||
+                             IsOp(c, "tile.slice") || IsOp(c, "tile.reshape")))
+        return;
+      computing = true;
+    }
+  }
+  const auto& ids = analysis.IntervalsByBase();
+  const auto src = ids.find(GetDefinedMemRef(ft)->base_.get());
+  if (src == ids.end() || IsExternalRoot(plan, src->second, analysis)) return;
+  const auto old = src->second;
+  const auto& a = plan.intervals[old];
+  const auto bytes = footprints.FlattenedStore(flat, old);
+  if (!bytes) return;
+  const auto output = WholeParameter(func, analysis, store->args_[2]);
+
+  for (const auto& [load, value] : loads) {
+    const auto tile = As<TileType>(value->GetType());
+    const auto initial = analysis.AssignmentSite(value.get(), AccessKind::Write);
+    if (!tile || !tile->memref_ ||
+        !footprints.QualifyAccess(load, tile, initial, PipeType::MTE2).ordinary_dma)
+      break;
+    const auto dst = ids.find(GetDefinedMemRef(tile)->base_.get());
+    if (dst == ids.end() || dst->second == old) break;
+    const auto next = dst->second;
+    const auto& b = plan.intervals[next];
+    if (value != b.variable || IsExternalRoot(plan, next, analysis) ||
+        !footprints.WholeAlignedLoad(value, b.size))
+      break;
+    const auto input = WholeParameter(func, analysis, load->args_[0]);
+    if (!output || !input || caller.Prove(func, output, {input}).empty()) {
+      if (decisions) ++(*decisions)["flattened_store_gm_unknown"];
+      break;
+    }
+    if (b.last_use_point >= a.def_point) continue;
+    if (work) ++work->candidate_pairs;
+    HandoffEvent event{terminal, initial,
+                       old,      IterationRelation::NextIteration,
+                       loop_id,  dsa::PairedReuseWindow{{0, bytes->end}, {0, b.size}}};
+    policy.Submit({old, next}, {ReusePenaltyOrigin::FlattenedStoreBackedge, {event}});
+  }
+}
+}  // namespace
+
+void RecognizeFlattenedStores(const FunctionPtr& func, CallerGmDisjointness& caller,
+                              const AllocationPlan& plan, const AccessAnalysis& analysis,
+                              ReusePenaltyPolicy& policy, DynamicStoreDecisions* decisions,
+                              ReuseRecognitionWork* work) {
+  // A fence outside the loop cannot retire a store between adjacent visits.
+  for (const auto& [id, loop] : analysis.Loops()) {
+    FlattenedBackedge(id, loop, func, plan, analysis, caller, policy, decisions, work);
+  }
+}
+}  // namespace reuse_access
 }  // namespace pypto::ir::dsa_adapter

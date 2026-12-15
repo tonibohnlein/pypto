@@ -200,6 +200,25 @@ void SerializeConstraints(const adapter::DsaAllocationDecision& decision, nb::di
                          : "pipeline_stage";
     relaxations.append(std::move(item));
   }
+  placement["address_preference"] = nb::none();
+  if (const auto& preference = strict.address_preference) {
+    const auto pairs = [&](const auto& edges) {
+      nb::list result;
+      for (const auto& pair : edges) result.append(intervals(pair.first, pair.second));
+      return result;
+    };
+    nb::dict item;
+    item["boundary"] = preference->boundary;
+    item["opposite_sides"] = pairs(preference->opposite_sides);
+    item["avoid_overlap"] = pairs(preference->avoid_overlap);
+    item["required_disjoint"] = pairs(preference->required_disjoint);
+    nb::list slots;
+    for (const auto& slot : preference->slots) {
+      slots.append(nb::make_tuple(IntervalId(decision, slot.buffer), slot.label));
+    }
+    item["slots"] = std::move(slots);
+    placement["address_preference"] = std::move(item);
+  }
   placement["buffers"] = std::move(buffers);
   placement["pools"] = SerializePools(strict);
   placement["separations"] = std::move(separations);
@@ -298,6 +317,9 @@ nb::dict GetDsaAllocationDecision(const ir::FunctionPtr& function, const ir::Pro
     for (const auto& [pool, peak] : result->objective.peak_by_pool) peaks[nb::cast(PoolName(pool))] = peak;
     nb::dict objective;
     objective["reuse_cost"] = result->objective.reuse_cost;
+    objective["separated_bytes"] = result->objective.separated_bytes;
+    objective["address_overlaps"] = result->objective.address_overlaps;
+    objective["address_guard_satisfied"] = result->objective.address_guard_satisfied;
     objective["total_peak"] = result->objective.total_peak;
     objective["max_peak"] = result->objective.max_peak;
     objective["peak_by_pool"] = std::move(peaks);

@@ -111,12 +111,32 @@ struct ReusePenalty {
   std::vector<PairedReuseWindow> windows{};
 };
 
+/// Relative addresses of concurrently used buffers. These preferences can
+/// rank disjoint layouts, including pairs with overlapping lifetimes. They
+/// never change the set of feasible solutions.
+struct AddressPreference {
+  uint64_t boundary = 0;
+  std::vector<Separation> opposite_sides;
+  std::vector<Separation> avoid_overlap;
+
+  // The measured preference only applies with this consumer slot pattern.
+  // Equal labels in one pool require equal bases, distinct labels require
+  // distinct bases. Labels do not prescribe any actual address.
+  struct Slot {
+    BufferId buffer;
+    size_t label;
+  };
+  std::vector<Slot> slots;
+  std::vector<Separation> required_disjoint;
+};
+
 struct DsaProblem {
   std::vector<Pool> pools;
   std::vector<Buffer> buffers;
   std::vector<Separation> separations;
   std::vector<SameBaseOrDisjoint> same_base_or_disjoint;
   std::vector<ReusePenalty> reuse_penalties;
+  std::optional<AddressPreference> address_preference{};
 };
 
 struct DsaSolution {
@@ -133,6 +153,9 @@ struct ObjectiveValue {
   uint64_t total_peak = 0;
   uint64_t max_peak = 0;
   std::map<PoolId, uint64_t> peak_by_pool;
+  uint64_t separated_bytes = 0;
+  size_t address_overlaps = 0;
+  bool address_guard_satisfied = false;
 };
 
 enum class SolveStatus {
@@ -178,7 +201,9 @@ struct CanonicalGreedyOptions {
  * endpoints of translated window-overlap domains. It rejects candidates
  * that violate hard constraints or capacity, then chooses the minimum
  * incremental reuse cost and lowest offset. It evaluates size-, birth-, and
- * incident-weight orders plus deterministic seeded restarts.
+ * incident-weight orders plus deterministic seeded restarts. An optional
+ * address preference adds one guided size order. Only placements satisfying
+ * its guards earn address credit, after reuse cost and before peak usage.
  *
  * A capacity-fitting penalty-blind first-fit result is retained as an
  * incumbent. Consequently, canonical greedy never discards a placement known
@@ -213,7 +238,7 @@ class CanonicalGreedySolver {
                                                         const DsaSolution& solution);
 
 /**
- * @brief Recompute activated reuse cost and per-pool peaks from geometry.
+ * @brief Recompute activated reuse cost, address preferences and per-pool peaks from geometry.
  */
 [[nodiscard]] ObjectiveValue EvaluateObjective(const DsaProblem& problem, const DsaSolution& solution);
 

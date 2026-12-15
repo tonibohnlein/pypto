@@ -43,6 +43,10 @@ enum class ReusePenaltyOrigin : uint8_t {
   PipelineSplitStore,
   DynamicStore,
   AccumulatorFix,
+  FlattenedStoreBackedge,
+  RightRefill,
+  GuardedAccStore,
+  PipelinedAccHandoff,
 };
 
 [[nodiscard]] const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin);

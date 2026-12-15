@@ -76,6 +76,7 @@ const Var* GmStorageKey(const ExprPtr& value);
 CompletionProof ProveStoreReloadCompletion(const CallPtr& store, const VarPtr& version, const CallPtr& load,
                                            const VarPtr& load_result);
 
+std::optional<int64_t> ConstantValue(const ExprPtr& value);
 bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const BufferViewAnalysis& views);
 
 class TransferViewAnalysis : public BufferViewAnalysis {
@@ -183,7 +184,10 @@ class FootprintAnalysis {
   std::optional<OperandFootprint> DescribeSpecialOperandFootprint(const CallPtr& call, const Operand& operand,
                                                                   const VarPtr& result,
                                                                   std::optional<PipeType> pipe);
-  std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval);
+  static bool IsFullyValidTile(const TileTypePtr& tile);
+  std::optional<ByteSpan> FlattenedStore(const VarPtr& flat, size_t interval) const;
+  bool WholeAlignedLoad(const VarPtr& tile, uint64_t size) const;
+  std::optional<ByteSpan> ContiguousSlice(const VarPtr& value, size_t interval) const;
   std::optional<ByteSpan> ScalarLane(const CallPtr& call, const Operand& operand);
   std::optional<VectorOperandProof> ProveVectorOperandRoles(const CallPtr& call, const VarPtr& result,
                                                             std::optional<PipeType> pipe);
@@ -194,7 +198,6 @@ class FootprintAnalysis {
                                                              const std::vector<VarPtr>& results);
 
  private:
-  static bool IsFullyValidTile(const TileTypePtr& tile);
   static bool IsZeroOffsetTuple(const ExprPtr& expression, size_t expected_rank);
   static bool IsProvablyWholeStore(const CallPtr& call);
   const char* CheckStoreViewChain(const Operand& operand, const VarPtr& root, uint64_t root_origin,

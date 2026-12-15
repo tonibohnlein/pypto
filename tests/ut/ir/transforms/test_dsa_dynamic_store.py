@@ -123,3 +123,77 @@ def test_dynamic_store_preserves_window_orientation(ascend_backend):
             (window,) = edge["windows"]
             assert event["window"] == (*window[2:], *window[:2])
             assert report["production_edges"] == decision["production_edges"]
+
+
+@pytest.mark.parametrize(
+    "rows,cols,trips,fresh,mode,expected",
+    [
+        (5, 128, 2, True, "fixed", True),
+        (5, 64, 2, True, "fixed", False),
+        (5, 128, 1, True, "fixed", False),
+        (5, 128, 2, False, "fixed", False),
+        (3, 128, 4, True, "fixed", True),
+        (5, 128, 16, True, "block", True),
+        (5, 128, 16, True, "before", True),
+        (5, 128, 16, True, "inside", False),
+    ],
+)
+def test_flattened_store_backedge(ascend_backend, rows, cols, trips, fresh, mode, expected):
+    width = rows * cols
+    src = f"pl.Tensor[[{trips * 16}, 128], pl.FP32]"
+    denom = f"pl.Tensor[[{trips * 16}, 1], pl.FP32]"
+    dst = f"pl.Tensor[[{trips}, {width}], pl.BF16]"
+    distributed = mode != "fixed"
+    scalar = ", step: pl.Scalar[pl.INDEX]" if distributed else ""
+    bounds = f"worker, {trips}, step" if distributed else str(trips)
+    kernel = f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel(self, x: {src}, d: {denom}, out: pl.Out[{dst}]{scalar}):
+    {"pl.system.syncall()" if mode == "before" else ""}
+    {"worker = pl.tile.get_block_idx()" if distributed else ""}
+    for i in pl.range({bounds}):
+        {"pl.system.syncall()" if mode == "inside" else ""}
+        data = pl.load(x, [i * 16, 0], [16, 128], target_memory=pl.Mem.Vec)
+        divisor = pl.load(d, [i * 16, 0], [16, 1], target_memory=pl.Mem.Vec)
+        computed = pl.tile.row_expand_div(data, divisor)
+        converted = pl.cast(computed, target_type=pl.BF16, mode="rint")
+        window = pl.tile.slice(converted, [{rows}, {cols}], [0, 0])
+        flat = pl.tile.reshape(window, [1, {width}])
+        out = pl.store(flat, [i, 0], out)
+"""
+    launch = f"""@pl.function(type=pl.FunctionType.Orchestration)
+def launch(self, x: {src}, d: {denom}, out: pl.Out[{dst}]{scalar}):
+    tmp = pl.create_tensor([{trips}, {width}], dtype=pl.BF16)
+    self.kernel(x, d, {"tmp" if fresh else "out"}{", step" if distributed else ""})
+"""
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        module = pl.parse("@pl.program\nclass Module:\n" + indent(kernel + "\n" + launch, "    "))
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        pipeline = passes.PassPipeline()
+        for item in manager.passes[: manager.pass_names.index("AllocateMemoryAddr")]:
+            pipeline.add_pass(item)
+        assert isinstance(module, ir.Program)
+        program = pipeline.run(module)
+        fn = program.get_function("kernel")
+        assert fn is not None
+        edges = testing.recognize_dsa_reuse_penalties(fn, program=program)
+        assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True, program=program)
+        decision = testing.get_dsa_allocation_decision(fn, program=program)
+        assert decision["production_edges"] == edges
+        bare = testing.recognize_dsa_reuse_penalties(fn)
+        added = [e for e in edges if e not in bare]
+        assert len(added) == 2 * int(expected), (edges, bare, testing.get_dsa_allocation_plan(fn))
+        if expected:
+            windows = {e["windows"][0] for e in added if "windows" in e}
+            assert windows == {(0, n, 0, width * 2) for n in (8192, 64)}
+            edge = added[0]
+            assert "windows" in edge
+            why = testing.explain_dsa_reuse_penalties(
+                fn, edge["first_interval"], edge["second_interval"], program=program
+            )
+            assert why["edge_origin"] == "flattened_store_backedge"
+            (event,) = why["activations"]
+            assert event["iteration"] == "next_iteration" and event["crossed_loop"] is not None
+            assert why["accesses"][event["old_access"]]["op"] == "tile.store"
+            assert why["accesses"][event["new_access"]]["op"] == "tile.load"
+            assert event["window"] == (0, width * 2, 0, edge["windows"][0][1])
+            assert why["production_edges"] == edges

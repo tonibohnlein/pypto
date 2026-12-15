@@ -36,6 +36,22 @@ class ReusePenaltyPolicy {
   // gate for structural callers, which discover pairs outside that sweep.
   [[nodiscard]] bool Eligible(PairKey pair) const;
   bool Submit(PairKey pair, PairHandoff handoff);
+  // A guarded handoff adjusts the weight of an already accepted whole-root
+  // proof. Its original operand sites and activation count stay unchanged.
+  template <typename Qualifies>
+  void PriceGuardedStores(Qualifies qualifies) {
+    for (auto& edge : penalties_) {
+      if (!edge.windows.empty() || edge.origin == ReusePenaltyOrigin::GuardedAccStore ||
+          !qualifies(edge.first_interval, edge.second_interval))
+        continue;
+      edge.origin = ReusePenaltyOrigin::GuardedAccStore;
+      ++edge.cost;
+      if (trace_) {
+        auto it = trace_->find({edge.first_interval, edge.second_interval});
+        if (it != trace_->end()) it->second.evidence->origin = edge.origin;
+      }
+    }
+  }
   std::vector<RecognizedReusePenalty> Finish() &&;
 
  private:

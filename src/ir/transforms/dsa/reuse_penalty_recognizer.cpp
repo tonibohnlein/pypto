@@ -29,6 +29,7 @@
 #include "reuse_accumulator.h"
 #include "reuse_candidates.h"
 #include "reuse_frontier.h"
+#include "reuse_matrix_pipeline.h"
 #include "reuse_penalty_policy.h"
 #include "reuse_recognition.h"
 #include "reuse_witness.h"
@@ -106,6 +107,14 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
                              trace ? &trace->dynamic_stores : nullptr, work);
     }
   }
+  if (target && target->toolchain.pto_target_arch == "a2a3" &&
+      !func->GetAttr<bool>(kAttrBufferIrSelected, false) && !analysis.ExceedsDirectionalControlDepth()) {
+    RecognizeMatrixHandoffs(allocation_plan, analysis, models, policy, work);
+    if (analysis.HasRepeatingLoop()) {
+      RecognizeFlattenedStores(func, caller, allocation_plan, analysis, policy,
+                               trace ? &trace->dynamic_stores : nullptr, work);
+    }
+  }
   if (trace) trace->models = std::move(models);
   result.penalties = std::move(policy).Finish();
   return result;
@@ -130,6 +139,14 @@ const char* ReusePenaltyOriginName(ReusePenaltyOrigin origin) {
       return "pipeline_split_store";
     case ReusePenaltyOrigin::DynamicStore:
       return "dynamic_store";
+    case ReusePenaltyOrigin::FlattenedStoreBackedge:
+      return "flattened_store_backedge";
+    case ReusePenaltyOrigin::RightRefill:
+      return "right_refill";
+    case ReusePenaltyOrigin::GuardedAccStore:
+      return "guarded_acc_store";
+    case ReusePenaltyOrigin::PipelinedAccHandoff:
+      return "pipelined_acc_handoff";
   }
   INTERNAL_UNREACHABLE << "Unknown DSA reuse penalty origin";
   return "";

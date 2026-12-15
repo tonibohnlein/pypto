@@ -41,6 +41,7 @@ namespace {
 struct Caller {
   FunctionPtr function;
   std::vector<VarPtr> roots;
+  std::unordered_map<const Var*, size_t> tensor_parameters;
   std::vector<ExprPtr> actuals;
   std::optional<std::vector<std::optional<size_t>>> origins;
 };
@@ -65,9 +66,23 @@ class CallerGmDisjointness::Index : public IRVisitor {
       auto& caller = callers_[func.get()];
       caller.function = func;
       caller.roots = func->params_;
+      for (size_t i = 0; i < func->params_.size(); ++i) {
+        const auto& param = func->params_[i];
+        // Only ordinary tensor arguments participate in this caller proof.
+        if (As<TensorType>(param->GetType())) caller.tensor_parameters.emplace(param.get(), i);
+      }
       current_ = &caller;
       VisitStmt(func->body_);
     }
+  }
+
+  std::optional<size_t> TensorParameter(const FunctionPtr& func, const Var* var) const {
+    const auto caller = callers_.find(func.get());
+    if (caller == callers_.end()) return {};
+    const auto& params = caller->second.tensor_parameters;
+    const auto it = params.find(var);
+    if (it == params.end()) return {};
+    return it->second;
   }
 
   bool Disjoint(const FunctionPtr& callee, size_t a, size_t b, size_t depth = 0) {
@@ -158,18 +173,16 @@ std::vector<std::pair<size_t, size_t>> CallerGmDisjointness::Prove(
     const FunctionPtr& callee, const Var* destination, const std::unordered_set<const Var*>& loads) {
   std::vector<std::pair<size_t, size_t>> pairs;
   if (!program_ || !destination || loads.empty()) return pairs;
-  const auto& params = callee->params_;
-  const auto store = std::find_if(params.begin(), params.end(),
-                                  [destination](const VarPtr& param) { return param.get() == destination; });
-  if (store == params.end() || !As<TensorType>((*store)->GetType())) return pairs;
-  const size_t dst = static_cast<size_t>(store - params.begin());
+  if (!As<TensorType>(destination->GetType())) return pairs;
   if (!index_) index_ = std::make_unique<Index>(program_);
-  for (size_t i = 0; i < params.size(); ++i) {
-    if (loads.count(params[i].get()) && As<TensorType>(params[i]->GetType()) &&
-        index_->Disjoint(callee, dst, i)) {
-      pairs.emplace_back(dst, i);
-    }
+  const auto dst = index_->TensorParameter(callee, destination);
+  if (!dst) return pairs;
+  for (const auto* load : loads) {
+    const auto src = index_->TensorParameter(callee, load);
+    if (src && index_->Disjoint(callee, *dst, *src)) pairs.emplace_back(*dst, *src);
   }
+  // Retain the former parameter order even when loads come from a hash set.
+  std::sort(pairs.begin(), pairs.end());
   return pairs;
 }
 }  // namespace pypto::ir::dsa_adapter

@@ -97,8 +97,9 @@ and a conservative half-open lifetime. The problem has:
   provably start at its allocation carrier's base; a shifted or unknown offset
   keeps that root live through the write. Every input view of the same root
   must satisfy this condition, not just one of them;
-- **soft unit-weight pairs** for lifetime-compatible physical reuse that the
-  built-in recognizer identifies as a cross-resource WAR or WAW handoff; and
+- **soft weighted pairs** for lifetime-compatible physical reuse with a
+  recognized cross-resource WAR or WAW handoff
+- an optional relative address preference for staged MAT transfers
 - a hard arena-capacity bound. Capacity and correctness are never traded for a
   lower reuse cost.
 
@@ -164,7 +165,7 @@ read of this form can price reuse with an exact whole-allocation MTE2 load in
 the same branch and loop context, in forward execution order. A reload of the
 store result or of a tensor with the same known GM base cannot supply this
 additional witness. The GM dependence can require ordering at any local
-placement. All previously recognized relations retain their unit cost.
+placement. This proof contributes one unit per pair.
 
 On the A2/A3 Tile path, unary `tile.col_expand` supplies only its second
 argument as payload. The first argument supplies the result shape and validity.
@@ -434,13 +435,54 @@ function-local, uses a fixed number of constructive restarts, and bounds the
 otherwise exponential fallback explicitly. The explicit legacy `PYPTO`
 planner retains its sequential allocation path.
 
+Three structural rules on A2/A3 Tile IR use the same pair policy and operand
+sites as the general handoff search.
+
+- `flattened_store_backedge` follows a contiguous cast prefix through a slice and
+  reshape. It pairs the bytes read by the final store with each independent
+  opening load on the next visit. The scan stops at the first unproved DMA.
+  The input and destination must each identify one whole tensor parameter
+  and be disjoint at every caller.
+- `right_refill` pairs a MAD's last Right read with the next BF16 extraction
+  from the same MAT source when the fresh products share their Left operand.
+  `guarded_acc_store` raises an existing whole-root Acc handoff to weight two
+  if exactly one product belongs to the refill chain and the terminal stores
+  have distinct compatible guards in the same loop. It retains one edge and
+  the original activation sites. When the frontier also retains the last MAD
+  of a nested reduction, the store must directly consume the loop result
+  yielded by that MAD on the same guarded path.
+- `pipelined_acc_handoff` prices adjacent fresh FP32 reductions in a peeled
+  four-result pipeline with a single middle visit, two unsplit pushes and
+  two results drained in halves. Both Left extracts of each of the last two
+  reductions must consume its corresponding unsplit FIFO pop. Nonadjacent
+  generations can still reuse space.
+
+The A2/A3 Tile MAT recognizer handles complete repeated INT8 and BF16 load,
+extract and MAD stages in an unreserved 512 KiB pool. It recognizes one or
+two INT8 weights per stage, direct BF16 projections and wide BF16 projections
+with transposed weights. It emits `address_preference` during problem
+construction. The solver tries one additional size-ordered greedy placement
+with the 256 KiB boundary and optional tail avoidance endpoints as candidates.
+It validates consumer slot sharing and MAT stage separation on each candidate
+solution, including after a retry in another pool. This empirical boundary
+makes no assumption about physical bank mapping.
+
+Among feasible solutions the solver minimizes ordinary reuse cost first,
+then maximizes corresponding bytes on opposite sides of the boundary, then
+minimizes overlap of an unpaired final activation with the repeated stages,
+then minimizes total and maximum peak. Wide BF16 counts both activations and
+weights. The placement report exposes `address_guard_satisfied`,
+`separated_bytes` and `address_overlaps` separately from pair contributions.
+The solver's validated offsets flow directly to MemRef writeback.
+
 Canonical greedy tries offset zero, reserved-range ends, and aligned tops of
 already placed hard or whole-buffer soft neighbors. For a given placed neighbor,
 each paired window defines an interval of candidate bases that incur its cost.
 The solver adds alignment-adjusted starts and ends of the union of those intervals
 for each preference. The boundary sweep and the final objective use the same
-half-open intersection rule. For each buffer the solver chooses the candidate
-with the lowest incremental penalty, then the lowest address. It evaluates
+half-open intersection rule. The ordinary orders break ties in incremental
+penalty by lowest address. The guided order applies address preferences
+before that tie-break. It evaluates
 several deterministic orders and retains a feasible penalty-blind first-fit
 placement as an incumbent. If weighted placement fails, it retries without soft costs using
 both the previous orders and the orders generated from geometry alone. It scores any
@@ -505,9 +547,8 @@ to PTOAS. It leaves the input IR unchanged.
   local access probes, visit-pair and fence queries, intervening access
   probes. The `directional_budget_fallbacks` counter counts roots declined
   by either reservation. Pair counts include the indexed sweep's unique
-  pairs plus offers from the split-store
-  and dynamic-store rules. A pair proposed by both contributes twice to this
-  work count. Only the effective penalty list determines the objective.
+  pairs plus structural offers. Multiple offers for one pair count as
+  separate work. The effective penalty list determines the reuse cost.
 
 A skipped function, an empty allocation, and a failed capacity precheck have
 no solver attempt. An unsuccessful solve retains its actual status. In each

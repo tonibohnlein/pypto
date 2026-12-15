@@ -58,6 +58,64 @@ void TestFeasiblePackingAndTemporalConflict() {
           "solver result must pass independent validation");
 }
 
+void TestAddressPreference() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 256, {}}};
+  problem.buffers = {{9, 64, 32, 0, {0, 3}}, {4, 64, 32, 0, {1, 4}}};
+  const auto compact = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(compact.objective.total_peak == 128, "the baseline should pack adjacent live roots");
+  auto& preference = problem.address_preference.emplace();
+  preference.boundary = 128;
+  preference.opposite_sides = {{9, 4}};
+  const auto split = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(split.objective.separated_bytes == 64 && split.objective.total_peak == 192 &&
+              split.objective.reuse_cost == 0 && split.objective.address_guard_satisfied,
+          "disjoint roots should be rankable without changing reuse cost");
+  Require(split.statistics.orders_evaluated == compact.statistics.orders_evaluated + 1,
+          "a single guided order must supplement ordinary greedy");
+  const auto& solution = RequireSolution(split, "expected split placement");
+  Require(dsa::ValidateSolution(problem, solution).empty(), "preferences preserve hard constraints");
+  dsa::DsaSolution straddle;
+  straddle.offsets = {{9, 0}, {4, 96}};
+  Require(dsa::EvaluateObjective(problem, straddle).separated_bytes == 32,
+          "only the suffix is in the other partition");
+
+  // Scoring a partial diagnostic must not assume a missing guard is satisfied.
+  problem.buffers.push_back({12, 32, 32, 0, {4, 5}});
+  preference.required_disjoint = {{9, 12}};
+  const auto incomplete = dsa::EvaluateObjective(problem, solution);
+  Require(!incomplete.address_guard_satisfied && incomplete.separated_bytes == 0,
+          "an absent stage cannot establish disjointness");
+  dsa::DsaSolution relaxed = solution;
+  relaxed.offsets[12] = OffsetOf(solution, 9);
+  const auto overlap = dsa::EvaluateObjective(problem, relaxed);
+  Require(!overlap.address_guard_satisfied && overlap.separated_bytes == 0,
+          "overlap after a pipeline relaxation must suppress address credit");
+  preference.required_disjoint.clear();
+  problem.buffers.pop_back();
+
+  // Both roots are live. Requiring a shared consumer slot disables the
+  // preference, but must never render the original problem infeasible.
+  preference.slots = {{9, 0}, {4, 0}};
+  const auto guarded = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(!guarded.objective.address_guard_satisfied && guarded.objective.total_peak == 128 &&
+              guarded.objective.separated_bytes == 0,
+          "an inapplicable preference must leave packing alone");
+  preference.slots.clear();
+  problem.pools.front().reserved_ranges = {{128, 256}};
+  const auto reserved = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(reserved.status == dsa::SolveStatus::kFeasible && reserved.objective.separated_bytes == 0,
+          "a preference cannot consume reserved space");
+  preference.boundary = 256;
+  Require(!dsa::ValidateProblem(problem).empty(), "boundary must be inside the pool");
+  preference.boundary = 128;
+  problem.buffers[1].size = 32;
+  Require(!dsa::ValidateProblem(problem).empty(), "corresponding byte ranges require equal extents");
+  problem.buffers[1].size = 64;
+  preference.slots = {{42, 0}};
+  Require(!dsa::ValidateProblem(problem).empty(), "slot guard must refer to a real buffer");
+}
+
 void TestExactFallbackRecoversGreedyMiss() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 16, {}}};
@@ -526,6 +584,7 @@ void TestWindowTranslationAtMaximumAddress() {
 int main() {
   try {
     TestFeasiblePackingAndTemporalConflict();
+    TestAddressPreference();
     TestExactFallbackRecoversGreedyMiss();
     TestExactFallbackReportsBudgetExhaustion();
     TestExplicitHardSeparation();

@@ -54,9 +54,6 @@
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
-namespace {
-using TupleResultElements = std::unordered_map<const Var*, std::map<int, VarPtr>>;
-
 std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
   if (AreExprsEqual(loop->start_, loop->stop_)) return 0;
   const auto start = transform_utils::EvalConstInt(loop->start_);
@@ -65,6 +62,9 @@ std::optional<uint64_t> GetTripCount(const ForStmtPtr& loop) {
   if (!start || !stop || !step || *step == 0) return std::nullopt;
   return transform_utils::ComputeUnsignedTripCount(*start, *stop, *step);
 }
+
+namespace {
+using TupleResultElements = std::unordered_map<const Var*, std::map<int, VarPtr>>;
 
 class TupleResultCollector : public IRVisitor {
  public:
@@ -127,12 +127,17 @@ class AccessAnalysis::Builder final : public IRVisitor {
         track_issue_dependencies_(facts.use_accumulator_policy_),
         track_index_dependencies_(recorder && recorder->track_indices),
         buffer_ir_selected_(buffer_ir_selected) {
-    for (const auto& param : params) {
+    for (size_t i = 0; i < params.size(); ++i) {
+      const auto& param = params[i];
       const auto scalar = As<ScalarType>(param->GetType());
       if (scalar && scalar->dtype_ == DataType::BOOL) facts_.boolean_parameters_.push_back(param.get());
       if (TracksAccessFacts()) {
         facts_.parameters_.insert(param.get());
         if (scalar) facts_.scalar_parameters_.insert(param.get());
+        if (const auto tensor = AsTensorTypeLike(param->GetType()); tensor && tensor->memref_) {
+          auto [it, unique] = facts_.tensor_parameters_.try_emplace((*tensor->memref_)->base_.get(), i);
+          if (!unique) it->second.reset();
+        }
         if (const auto interval = facts_.footprints_.FindInterval(param)) {
           facts_.parameter_intervals_.insert(*interval);
         }
@@ -245,6 +250,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
   void VisitSequence(const SeqStmtsPtr& op) {
+    if (track_issue_dependencies_) facts_.matrix_sequences_.push_back(op);
     const size_t parent = region_;
     region_ = ++next_region_;
     const stmt_dep::StmtDependencyGraph graph = stmt_dep::BuildStmtDependencyGraph(op);
@@ -844,6 +850,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
 
   void RecordCall(const CallPtr& call, const VarPtr& result) {
     if (!call || !call->op_) return;
+    if (track_issue_dependencies_ && IsOp(call, "tile.tpush_to_aiv")) {
+      facts_.push_sites_.emplace(call.get(), Site{node_stack_.back(), global_order_,
+                                                  OperandPosition::Argument, 0, AccessKind::Read});
+    }
     // The loop proofs use sequential execution. Mark the outermost
     // loop when any descendant operation belongs to a software pipeline.
     if (TracksAccessFacts() && !loop_stack_.empty() && call->HasAttr(kPipelineMembershipAttr)) {

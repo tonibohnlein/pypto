@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "mat_pipeline_recognizer.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
@@ -213,6 +215,11 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
         {pair.first, pair.second, penalty.cost, std::move(windows)});
   }
 
+  const auto* target = backend ? backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
+  if (target && target->toolchain.pto_target_arch == "a2a3" &&
+      !func->GetAttr<bool>(kAttrBufferIrSelected, false)) {
+    RecognizeMatPipeline(func, allocation_plan, prepared);
+  }
   return prepared;
 }
 

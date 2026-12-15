@@ -64,6 +64,145 @@ def main({arguments}):
     return parsed
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("separate_guard,interrupted", [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize("reduction", [False, True], ids=["direct", "loop_result"])
+def test_right_refill_and_guarded_store_cost(ascend_backend, separate_guard, interrupted, reduction):
+    head = """@pl.function(type=pl.FunctionType.InCore)
+def main(p: pl.Scalar[pl.BOOL], q: pl.Scalar[pl.BOOL], out: pl.Tensor[[16, 48], pl.FP32]):
+    lm: pl.Ptr = pl.tile.alloc(pl.Mem.Left, 512)
+    m: pl.Ptr = pl.tile.alloc(pl.Mem.Mat, 1536)
+    left: pl.Tile[[16, 16], pl.BF16, pl.MemRef(lm, 0, 512), pl.Mem.Left] = pl.tile.create(
+        [16, 16], pl.BF16, target_memory=pl.Mem.Left)
+    source: pl.Tile[[16, 48], pl.BF16, pl.MemRef(m, 0, 1536), pl.Mem.Mat] = pl.tile.create(
+        [16, 48], pl.BF16, target_memory=pl.Mem.Mat)
+"""
+    products = []
+    for i in range(3):
+        head += f"    r{i}: pl.Ptr = pl.tile.alloc(pl.Mem.Right, 512)\n"
+        head += f"    c{i}: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 1024)\n"
+        products.append(f"""\
+rhs{i}: pl.Tile[[16, 16], pl.BF16, pl.MemRef(r{i}, 0, 512), pl.Mem.Right] = pl.tile.extract(
+    source, 0, {i * 16}, [16, 16], target_memory=pl.Mem.Right)
+acc{i}: pl.Tile[[16, 16], pl.FP32, pl.MemRef(c{i}, 0, 1024), pl.Mem.Acc] = pl.tile.matmul(left, rhs{i})
+store{i} = pl.tile.store(acc{i}, [0, {i * 16}], out)
+""")
+    if reduction:
+        # The score store drains the last MAD of a nested K loop. The
+        # conservative frontier can retain both the MAD and its store.
+        ty = "pl.Tile[[16, 16], pl.FP32, pl.MemRef(c0, 0, 1024), pl.Mem.Acc]"
+        products[0] = f"""\
+acc0: {ty} = pl.tile.create([16, 16], pl.FP32, target_memory=pl.Mem.Acc)
+for k, (carry,) in pl.range(0, 2, init_values=(acc0,)):
+    score_rhs: pl.Tile[[16, 16], pl.BF16, pl.MemRef(r0, 0, 512), pl.Mem.Right] = pl.tile.extract(
+        source, 0, 0, [16, 16], target_memory=pl.Mem.Right)
+    score: {ty} = pl.tile.matmul_acc(carry, left, score_rhs, init_cond=k == 0)
+    reduced: {ty} = pl.yield_(score)
+store0 = pl.tile.store(reduced, [0, 0], out)
+"""
+    head += "    for i in pl.range(4):\n        if p:\n"
+    if separate_guard:
+        head += indent(products.pop(0), " " * 12) + "        if q:\n"
+    if interrupted:
+        products.insert(-1, "pl.system.syncall()\n")
+    fn = pl.parse(head + indent("".join(products), " " * 12))
+    assert isinstance(fn, ir.Function)
+    edges = testing.recognize_dsa_reuse_penalties(fn)
+    assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True)
+    rhs = _explain_pair(fn, "rhs1", "rhs2")
+    expected = ascend_backend == BackendType.Ascend910 and not interrupted
+    assert (rhs["edge_origin"] == "right_refill") == expected
+    if expected:
+        (event,) = rhs["activations"]
+        old = rhs["accesses"][event["old_access"]]
+        new = rhs["accesses"][event["new_access"]]
+        assert (old["op"], old["index"], old["phase"]) == ("tile.matmul", 1, "read")
+        assert (new["op"], new["phase"]) == ("tile.extract", "write")
+    acc = _explain_pair(fn, "acc0", "acc2")
+    assert (acc["edge_origin"] == "guarded_acc_store") == (expected and separate_guard)
+    if expected and separate_guard:
+        weights = {(edge["first_name"], edge["second_name"]): edge["cost"] for edge in edges}
+        assert weights["rhs1", "rhs2"] == 1
+        assert weights["acc0", "acc2"] == 2
+        reverse = _explain_pair(fn, "acc2", "acc0", reference=True)
+        assert acc["activations"] and reverse["activations"] == acc["activations"]
+        assert reverse["production_edges"] == edges
+
+
+def _peeled_reductions(change):
+    source = """@pl.function(type=pl.FunctionType.AIC)
+def main(out: pl.Tensor[[128, 16], pl.FP32]):
+    x = pl.tile.create([32, 64], pl.BF16, target_memory=pl.Mem.Mat)
+    w = pl.tile.create([64, 16], pl.BF16, target_memory=pl.Mem.Mat)
+"""
+    terms = []
+    for i in range(4):
+        source += f"    mem{i}: pl.Ptr = pl.tile.alloc(pl.Mem.Acc, 2048)\n"
+        ty = f"pl.Tile[[32, 16], pl.FP32, pl.MemRef(mem{i}, 0, 2048), pl.Mem.Acc]"
+        acc = "pl.Tile[[32, 16], pl.FP32, pl.Mem.Acc]"
+        stage = "2:0" if i == 3 and change == "different_stage" else "1:0"
+        attrs = f'attrs={{"pipeline_membership": "{stage}"}}'
+        left = f"pop{i}" if i >= 2 else "x"
+        second_left = "x" if i == 2 and change == "unrelated_pop" else left
+        init = "False" if i == 1 and change == "live" else f"k{i} == 0"
+        code = f"""seed{i}: {ty} = pl._dump.call(
+    "tile.create", [[32, 16]], {acc}, kwargs={{"dtype": pl.FP32, "target_memory": pl.Mem.Acc}}, {attrs})
+"""
+        if i >= 2:
+            code += f"pop{i}: pl.Tile[[32, 64], pl.BF16, pl.Mem.Mat] = pl.tile.tpop_from_aiv(split=0)\n"
+        code += f"""for k{i}, (c{i},) in pl.range(0, 64, 32, init_values=(seed{i},)):
+    a{i} = pl.tile.extract({left}, 0, k{i}, [32, 16], target_memory=pl.Mem.Left)
+    b{i} = pl.tile.extract(w, k{i}, 0, [16, 16], target_memory=pl.Mem.Right)
+    aa{i} = pl.tile.extract({second_left}, 0, k{i}+16, [32, 16], target_memory=pl.Mem.Left)
+    bb{i} = pl.tile.extract(w, k{i}+16, 0, [16, 16], target_memory=pl.Mem.Right)
+    tmp{i}: {ty} = pl._dump.call("tile.matmul_acc", [c{i}, a{i}, b{i}, {init}], {acc}, {attrs})
+    res{i}: {ty} = pl._dump.call("tile.matmul_acc", [tmp{i}, aa{i}, bb{i}, False], {acc}, {attrs})
+    value{i}: {ty} = pl.yield_(res{i})
+"""
+        if i < 2:
+            split = int(i == 1 and change == "split")
+            code += (
+                f'pl._dump.call("tile.tpush_to_aiv", [value{i}], pl._dump.Unknown, '
+                f'kwargs={{"split": {split}}})\n'
+            )
+        else:
+            code += f"pl.system.tfree_to_aiv(pop{i}, split=0)\n"
+            for j in range(2):
+                half = 0 if i == 3 and change == "duplicate_half" else j
+                ref = f"pl.MemRef(mem{i}, {1024 * half}, 1024)"
+                code += f"""v{i}{j}: pl.Tile[[16, 16], pl.FP32, {ref}, pl.Mem.Acc] = pl._dump.call(
+    "tile.slice", [value{i}, [16, 16], [{16 * half}, 0]], pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc])
+y{i}{j} = pl.tile.store(v{i}{j}, [{32 * i + 16 * j}, 0], out)
+"""
+        terms.append(code)
+    source += indent(terms[0], "    ") + f"    for idx in pl.range({2 if change == 'repeat' else 1}):\n"
+    fence = "pl.system.syncall()\n" if change == "fence" else ""
+    return pl.parse(source + indent(terms[1] + fence + terms[2], "        ") + indent(terms[3], "    "))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "change",
+    ["none", "live", "duplicate_half", "repeat", "fence", "different_stage", "split", "unrelated_pop"],
+)
+def test_acc_handoffs(ascend_backend, change):
+    fn = _peeled_reductions(change)
+    assert isinstance(fn, ir.Function)
+    edges = testing.recognize_dsa_reuse_penalties(fn)
+    assert edges == testing.recognize_dsa_reuse_penalties(fn, reference_enumeration=True)
+    enabled = ascend_backend == BackendType.Ascend910 and change == "none"
+    for i in range(4):
+        for j in range(i + 1, 4):
+            proof = _explain_pair(fn, f"seed{i}", f"seed{j}")
+            assert (proof["edge_origin"] == "pipelined_acc_handoff") == (enabled and j == i + 1)
+            if enabled and j == i + 1:
+                (event,) = proof["activations"]
+                old = proof["accesses"][event["old_access"]]
+                new = proof["accesses"][event["new_access"]]
+                assert old["op"] == ("tile.tpush_to_aiv" if i < 2 else "tile.store")
+                assert (new["op"], new["index"], new["phase"]) == ("tile.matmul_acc", 0, "write")
+
+
 def _accumulator_accesses(proof):
     return [
         access
