@@ -243,6 +243,89 @@ return pl.store(following,[8,0],a)""",
         assert (offsets[0] != offsets[1]) == pending
 
 
+@pytest.mark.parametrize("gm_source", ["stored", "scratch"])
+@pytest.mark.parametrize(
+    ("row", "valid_rows", "pending"),
+    [(8, 8, True), (4, 8, True), (0, 0, True), (0, 8, False)],
+    ids=["disjoint", "partial_overlap", "empty", "same_window"],
+)
+def test_straight_line_completion_needs_nonempty_gm_raw(
+    gm_source: str, row: int, valid_rows: int, pending: bool
+):
+    # Using the store result creates a value dependency even when the reload
+    # cannot wait for the old physical read of source.
+    proof, offsets, _ = _analyze(
+        "inp: pl.Tensor[[8,32],pl.FP32], scratch: pl.InOut[pl.Tensor[[16,32],pl.FP32]], "
+        "side: pl.Out[pl.Tensor[[8,32],pl.FP32]], out: pl.Out[pl.Tensor[[8,32],pl.FP32]]",
+        f"""source = pl.load(inp,[0,0],[8,32],target_memory=pl.Mem.Vec)
+stored = pl.store(source,[0,0],scratch)
+reload = pl.load({gm_source},[{row},0],[8,32],valid_shape=[{valid_rows},32],target_memory=pl.Mem.Vec)
+bridge = pl.add(reload,reload)
+side_result = pl.store(bridge,[0,0],side)
+used = pl.add(source,source)
+return pl.store(used,[0,0],out)""",
+        ("source", "used"),
+    )
+    assert proof["edge_origin"] == ("legacy" if pending else "none")
+    expected_offset = 0 if not pending else 2048 if valid_rows else 1024
+    assert offsets == (0, expected_offset)
+    if pending:
+        (event,) = proof["activations"]
+        assert event["window"] is None  # A legacy edge charges the whole pair.
+        assert proof["accesses"][event["old_access"]]["op"] == "tile.store"
+        assert proof["accesses"][event["new_access"]]["op"] == "tile.add"
+    else:
+        assert not proof["activations"]
+
+
+@pytest.mark.parametrize("gm_source", ["stored", "scratch"])
+@pytest.mark.parametrize("same_window", [False, True])
+@pytest.mark.parametrize(("rows", "cols"), [(4, 32), (8, 16)], ids=["rows", "pitched"])
+def test_partial_store_retirement_needs_nonempty_gm_raw(
+    gm_source: str, same_window: bool, rows: int, cols: int
+):
+    reload_row = 0 if same_window else 8
+    proof, offsets, _ = _analyze(
+        "inp: pl.Tensor[[8,32],pl.FP32], scratch: pl.InOut[pl.Tensor[[16,32],pl.FP32]], "
+        f"side: pl.Out[pl.Tensor[[{rows},{cols}],pl.FP32]], out: pl.Out[pl.Tensor[[16,32],pl.FP32]]",
+        f"""source = pl.load(inp,[0,0],[8,32],target_memory=pl.Mem.Vec)
+view = pl.tile.slice(source,[{rows},{cols}],[0,0])
+stored = pl.store(view,[0,0],scratch)
+reload = pl.load({gm_source},[{reload_row},0],[{rows},{cols}],target_memory=pl.Mem.Vec)
+bridge = pl.add(reload,reload)
+side_result = pl.store(bridge,[0,0],side)
+used = pl.mul(source,2.0)
+following = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+first_result = pl.store(used,[0,0],out)
+return pl.store(following,[8,0],first_result)""",
+        ("source", "following"),
+    )
+    assert proof["edge_origin"] == ("none" if same_window else "directional_windows")
+    # The mul result shares source's base and stays live across the fill.
+    # The selected bases can therefore agree despite distinct penalties.
+    assert offsets == (0, 1024)
+    direction = proof["directional_proofs"][0]
+    store_witnesses = [
+        witness
+        for witness in direction["witnesses"]
+        if proof["accesses"][witness["old_access"]]["op"] == "tile.store"
+    ]
+    assert {witness["last_access"] for witness in store_witnesses} == {
+        "later_completion_covers_bytes" if same_window else "possibly_outstanding_terminal"
+    }
+    if same_window:
+        assert not proof["activations"]
+        return
+
+    # The gap between pitched rows is absent from the physical store footprint.
+    windows = (
+        [(0, 4 * 128, 0, 1024)] if cols == 32 else [(i * 128, i * 128 + 64, 0, 1024) for i in range(rows)]
+    )
+    assert [event["window"] for event in proof["activations"]] == windows
+    edge = next(edge for edge in proof["production_edges"] if edge["second_name"].startswith("following"))
+    assert edge["cost"] == 1 and "windows" in edge and edge["windows"] == windows
+
+
 def test_symbolic_reload_at_join_needs_nonempty_transfer():
     args = (
         "inp: pl.Tensor[[8,32], pl.FP32], scratch: pl.Tensor[[8,32], pl.FP32], "

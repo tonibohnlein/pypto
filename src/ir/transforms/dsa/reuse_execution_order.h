@@ -9,8 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_EXECUTION_ORDER_H_
-#define PYPTO_IR_TRANSFORMS_DSA_REUSE_EXECUTION_ORDER_H_
+#ifndef SRC_IR_TRANSFORMS_DSA_REUSE_EXECUTION_ORDER_H_
+#define SRC_IR_TRANSFORMS_DSA_REUSE_EXECUTION_ORDER_H_
 
 #include <algorithm>
 #include <array>
@@ -44,6 +44,10 @@ enum class AccessResource : uint8_t {
   ScalarAccess,
 };
 
+// A physical dependency transfers the predecessor's completion to the next
+// issue. Generic SSA and compound edges carry reachability only.
+enum class CompletionProof : uint8_t { Unknown, LocalPayloadRaw, NonemptyGmRaw };
+
 constexpr size_t kResourceCount = static_cast<size_t>(AccessResource::ScalarAccess) + 1;
 constexpr size_t ResourceIndex(AccessResource resource) { return static_cast<size_t>(resource); }
 
@@ -69,12 +73,13 @@ class OrderIndex {
     clocks_.emplace_back();
     clocks_.back().fill(0);
     successors_.emplace_back();
+    completing_predecessors_.emplace_back();
     chain_.push_back(kNoChain);
     chain_index_.push_back(0);
     return clocks_.size() - 1;
   }
 
-  void AddEdge(size_t from, size_t to) {
+  void AddValueEdge(size_t from, size_t to) {
     INTERNAL_CHECK(from < to && to < clocks_.size())
         << "Internal error: DSA ordering edge " << from << " -> " << to << " is not forward";
     successors_[from].push_back(to);
@@ -95,12 +100,12 @@ class OrderIndex {
   // operands. Keep them in the reachability graph only.
   void MarkCompound(size_t node) { regions_[node] = 0; }
 
-  // A matched GM version and byte window can enter a child region.
-  // Never import the aggregate predecessors of its enclosing If.
-  void AddReloadDependency(size_t store, size_t load) {
-    if (regions_[store] == regions_[load]) return;
-    AddEdge(store, load);
-    reloads_.emplace(load, store);
+  // The caller proves that the producer executes on the consumer's path
+  // and that this operation needs the physical data from the producer.
+  void AddCompletionEdge(size_t from, size_t to, CompletionProof proof) {
+    if (proof == CompletionProof::Unknown) return;
+    AddValueEdge(from, to);
+    completing_predecessors_[to].push_back(from);
   }
 
   // The exit node is appended immediately after the two arms. A missing
@@ -110,14 +115,12 @@ class OrderIndex {
   }
 
   void Finalize() {
-    // A second clock is needed only for structured control flow. Within
-    // each straight-line region, chain the actual unconditional operations
-    // even if an intervening branch also issued work on that resource.
-    std::vector<std::array<size_t, kResourceCount>> last;
-    if (std::find(regions_.begin(), regions_.end(), 0) != regions_.end()) {
-      must_.assign(clocks_.size(), {});
-      last.resize(*std::max_element(regions_.begin(), regions_.end()) + 1);
-    }
+    // Resource order carries completion within one straight-line region.
+    // A generic dependency never propagates this clock, even without branches.
+    must_.assign(clocks_.size(), {});
+    if (clocks_.empty()) return;
+    std::vector<std::array<size_t, kResourceCount>> last(*std::max_element(regions_.begin(), regions_.end()) +
+                                                         1);
     // Pending meets are consumed by the next issue on that resource.
     // Separate destination clocks prevent an unrelated operation at the
     // end of an arm from proving completion on another pipe.
@@ -134,7 +137,6 @@ class OrderIndex {
       return result;
     };
     auto join = joins_.begin();
-    auto reload = reloads_.begin();
     for (size_t node = 0; node < clocks_.size(); ++node) {
       if (join != joins_.end() && join->first == node) {
         const auto [parent, yes, no] = join->second;
@@ -152,12 +154,11 @@ class OrderIndex {
           }
         }
       }
-      if (reload != reloads_.end() && reload->first == node) {
-        if (!must_.empty()) Merge(must_[node], must_[reload->second]);
-        ++reload;
-      }
       if (chain_[node] != kNoChain) {
-        if (!must_.empty() && regions_[node] != 0) {
+        if (regions_[node] != 0) {
+          for (size_t predecessor : completing_predecessors_[node]) {
+            Merge(must_[node], must_[predecessor]);
+          }
           if (!pending.empty()) {
             const auto it = pending.find({regions_[node], chain_[node]});
             if (it != pending.end()) {
@@ -175,9 +176,6 @@ class OrderIndex {
       }
       for (size_t successor : successors_[node]) {
         Merge(clocks_[successor], clocks_[node]);
-        if (!must_.empty() && regions_[node] != 0 && regions_[successor] == regions_[node]) {
-          Merge(must_[successor], must_[node]);
-        }
       }
     }
   }
@@ -191,13 +189,14 @@ class OrderIndex {
     return clocks_[later][chain] > chain_index_[earlier];
   }
 
-  // The caller checks that both endpoints execute. Only same-resource
-  // order is implicit across regions. A dependency chain may retire an
-  // access only if all its intermediate operations are guaranteed to run.
-  [[nodiscard]] bool MustPrecede(size_t earlier, size_t later) const {
-    if (!HappensBefore(earlier, later)) return false;
-    if (must_.empty() || chain_[earlier] == chain_[later]) return true;
-    return regions_[earlier] == regions_[later] && must_[later][chain_[earlier]] > chain_index_[earlier];
+  // The caller checks that both endpoints execute. Across regions a
+  // direct physical dependency may complete on just the consumer's path.
+  [[nodiscard]] bool CompletesBefore(size_t earlier, size_t later) const {
+    if (chain_[later] == kNoChain || !HappensBefore(earlier, later)) return false;
+    if (chain_[earlier] == chain_[later]) return true;
+    if (SameRegion(earlier, later)) return must_[later][chain_[earlier]] > chain_index_[earlier];
+    const auto& predecessors = completing_predecessors_[later];
+    return std::find(predecessors.begin(), predecessors.end(), earlier) != predecessors.end();
   }
 
   [[nodiscard]] bool SameRegion(size_t a, size_t b) const {
@@ -221,7 +220,7 @@ class OrderIndex {
       const size_t resource = augmented.chain_[node];
       if (resource == kNoChain) continue;
       augmented.chain_index_[node] = next[resource]++;
-      if (const auto prior = last[resource]) augmented.AddEdge(*prior, node);
+      if (const auto prior = last[resource]) augmented.AddValueEdge(*prior, node);
       last[resource] = node;
     }
     augmented.Finalize();
@@ -237,15 +236,15 @@ class OrderIndex {
     size_t parent, yes, no;
   };
   std::map<size_t, Join> joins_;
-  std::map<size_t, size_t> reloads_;
   std::vector<Clock> clocks_;
   std::vector<Clock> must_;
   std::vector<size_t> regions_;
   std::vector<std::vector<size_t>> successors_;
+  std::vector<std::vector<size_t>> completing_predecessors_;
   std::vector<size_t> chain_;
   std::vector<uint64_t> chain_index_;
 };
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 
-#endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_EXECUTION_ORDER_H_
+#endif  // SRC_IR_TRANSFORMS_DSA_REUSE_EXECUTION_ORDER_H_

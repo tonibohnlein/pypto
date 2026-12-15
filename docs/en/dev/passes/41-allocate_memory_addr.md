@@ -126,6 +126,14 @@ terminal on the bypass. For small frontiers the recognizer records which lexical
 retire each terminal, folds complementary arms at joins, and checks whether the incoming
 write can take the bypass. An intervening early exit can bypass even complementary readers, so the earlier terminal is retained. Above 32 terminal entries it retains the conservative union.
 
+A value dependency can establish reachability. Completion across resources
+requires a physical dependency, such as a consumer reading a produced tile's
+payload. A descriptor use alone leaves the earlier access outstanding.
+An ordinary GM store and reload can propagate completion when the storage
+origin, dtype, and exact nonempty window match. A reload through the returned
+tensor and a reload through the original destination use the same test. Empty,
+partially overlapping, and unresolved windows do not discharge the store.
+
 A reverse whole-buffer handoff needs a shared loop that may execute again. An enclosing
 zero-trip loop rules out the endpoints. A one-trip loop cannot carry the handoff itself,
 but an enclosing repeating loop can. An unknown count leaves a possible soft penalty.

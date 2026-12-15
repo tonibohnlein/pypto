@@ -36,6 +36,7 @@
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/dsa/reuse_access_contracts.h"
 #include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -68,6 +69,12 @@ bool HasPlainVecLayout(const TileTypePtr& tile);
 enum class ReloadDependency { Unknown, UnknownAlias, VersionOnly, SameWindow };
 ReloadDependency ClassifyStoreReload(const CallPtr& store, const VarPtr& version, const CallPtr& load,
                                      const VarPtr& result);
+
+// The key only selects a candidate. Completion also requires equal origins,
+// compatible descriptors and the same exact nonempty GM byte window.
+const Var* GmStorageKey(const ExprPtr& value);
+CompletionProof ProveStoreReloadCompletion(const CallPtr& store, const VarPtr& version, const CallPtr& load,
+                                           const VarPtr& load_result);
 
 bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const BufferViewAnalysis& views);
 

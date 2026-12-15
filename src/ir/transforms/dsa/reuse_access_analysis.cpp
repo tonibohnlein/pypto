@@ -150,15 +150,14 @@ class AccessAnalysis::Builder final : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& op) override { VisitSequence(op); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    // Store producers used at exhaustive joins must be available even
-    // when no diagnostic recorder or directional analysis is requested.
-    if (TracksAccessFacts() || IsOp(As<Call>(op->value_), "tile.store")) {
+    if (TracksAccessFacts()) {
       facts_.definition_nodes_.emplace(op->var_.get(), DefinitionSite{node_stack_.back(), global_order_});
     }
     if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
       facts_.definition_scopes_.emplace(op->var_.get(), std::make_pair(branch_path_, loop_stack_));
     }
     RecordValue(op->value_, op->var_);
+    if (const auto input = AsVarLike(op->value_)) RecordLocalAlias(op->var_, input);
     ++global_order_;
   }
 
@@ -273,12 +272,12 @@ class AccessAnalysis::Builder final : public IRVisitor {
       for (const Stmt* predecessor : *predecessors) {
         const auto found = representative_of_stmt_.find(predecessor);
         if (found == representative_of_stmt_.end()) continue;
-        facts_.order_.AddEdge(found->second, node);
+        facts_.order_.AddValueEdge(found->second, node);
       }
     }
     // Anything ordered before the enclosing statement is ordered before every
     // statement of its body.
-    if (!compound_stack_.empty()) facts_.order_.AddEdge(compound_stack_.back().entry, node);
+    if (!compound_stack_.empty()) facts_.order_.AddValueEdge(compound_stack_.back().entry, node);
 
     node_stack_.push_back(node);
     compound_stack_.push_back({node, {}});
@@ -287,20 +286,90 @@ class AccessAnalysis::Builder final : public IRVisitor {
     compound_stack_.pop_back();
     node_stack_.pop_back();
 
-    // Everything inside a compound statement completes before anything the
-    // compound itself precedes, so its body feeds one exit node that later
-    // dependants observe in place of the compound.
+    // The exit node summarizes body dependencies for later users. A body
+    // operation can be bypassed, so these edges only establish reachability.
     size_t representative = node;
     if (!frame.children.empty()) {
       facts_.order_.MarkCompound(node);
       representative = facts_.order_.AddNode(0);
       node_statement_.resize(representative + 1, nullptr);
       node_statement_[representative] = stmt.get();
-      facts_.order_.AddEdge(node, representative);
-      for (size_t child : frame.children) facts_.order_.AddEdge(child, representative);
+      facts_.order_.AddValueEdge(node, representative);
+      for (size_t child : frame.children) facts_.order_.AddValueEdge(child, representative);
     }
     representative_of_stmt_[stmt.get()] = representative;
     if (!compound_stack_.empty()) compound_stack_.back().children.push_back(representative);
+  }
+
+  void AddCompletionDependency(const AccessEndpoint& source, const AccessEndpoint& consumer,
+                               CompletionProof proof) {
+    if (source.node < consumer.node && source.preceding_early_exits == consumer.preceding_early_exits &&
+        source.loop_stack == consumer.loop_stack &&
+        std::includes(consumer.branch_path.begin(), consumer.branch_path.end(), source.branch_path.begin(),
+                      source.branch_path.end())) {
+      facts_.order_.AddCompletionEdge(source.node, consumer.node, proof);
+    }
+  }
+
+  void RecordGmCompletion(const CallPtr& call, const VarPtr& result, PipeType pipe) {
+    if (buffer_ir_selected_ || GetStatementCall(node_statement_[node_stack_.back()]).first != call) return;
+    if (pipe == PipeType::MTE3 && IsOp(call, "tile.store") && call->args_.size() >= 3) {
+      auto issue = MakeEndpoint(AccessKind::Read, std::nullopt);
+      if (result) gm_store_versions_.insert_or_assign(result.get(), issue);
+      if (const auto storage = GmStorageKey(call->args_[2])) {
+        gm_store_storage_.insert_or_assign(storage, std::move(issue));
+      }
+    } else if (pipe == PipeType::MTE2 && IsOp(call, "tile.load") && !call->args_.empty()) {
+      const auto version = gm_store_versions_.find(AsVarLike(call->args_[0]).get());
+      const auto storage = gm_store_storage_.find(GmStorageKey(call->args_[0]));
+      const AccessEndpoint* source = version != gm_store_versions_.end()  ? &version->second
+                                     : storage != gm_store_storage_.end() ? &storage->second
+                                                                          : nullptr;
+      if (!source) return;
+      const auto [store, stored] = GetStatementCall(source->statement);
+      AddCompletionDependency(*source, MakeEndpoint(AccessKind::Write, std::nullopt),
+                              ProveStoreReloadCompletion(store, stored, call, result));
+    }
+  }
+
+  struct LocalWrite {
+    AccessEndpoint endpoint;
+    bool full_allocation;
+  };
+
+  void RecordLocalAlias(const VarPtr& alias, const VarPtr& source) {
+    if (!SameAllocation(alias, source)) return;
+    const auto writer = local_writes_.find(source.get());
+    // A view of a partial writer could describe different bytes of the same
+    // allocation. Only forward across metadata from a writer of the full root.
+    if (writer != local_writes_.end() && writer->second.full_allocation) {
+      local_writes_.emplace(alias.get(), writer->second);
+    }
+  }
+
+  void RecordLocalCompletion(const Operand& operand, const AccessEndpoint& access, const CallPtr& call) {
+    if (GetStatementCall(access.statement).first != call) return;
+    const auto tile = As<TileType>(operand.value->GetType());
+    if (!tile) return;
+    const auto valid = GetValidShape(tile);
+    if (valid.empty() || !std::all_of(valid.begin(), valid.end(), [](const ExprPtr& extent) {
+          return transform_utils::EvalConstInt(extent).value_or(0) > 0;
+        })) {
+      return;
+    }
+    if (access.access_kind == AccessKind::Write) {
+      if (access.operand_position == OperandPosition::Result) {
+        const bool full = facts_.footprints_.GetAccessRange(operand.value, operand.interval).full_allocation;
+        local_writes_.insert_or_assign(operand.value.get(), LocalWrite{access, full});
+      }
+      return;
+    }
+    // The incoming SSA tile to TSETVAL describes preserved lanes, which
+    // the native scalar write does not read.
+    if (IsOp(call, "tile.write")) return;
+    if (const auto producer = local_writes_.find(operand.value.get()); producer != local_writes_.end()) {
+      AddCompletionDependency(producer->second.endpoint, access, CompletionProof::LocalPayloadRaw);
+    }
   }
 
   std::vector<VarPtr> ResolveCallResults(const VarPtr& result) const {
@@ -375,7 +444,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
     // ordering model can place only a single executable statement on V.
     const bool eligible = proof.whole_result && node_statement_[node]->GetKind() == ObjectKind::AssignStmt &&
                           route.resource == AccessResource::VectorCompute;
-    std::map<size_t, std::vector<AccessEndpoint>> updates;
+    std::map<size_t, std::vector<std::pair<AccessEndpoint, const Operand*>>> updates;
     std::unordered_set<size_t> unresolved;
     for (const auto* operands : {&reads, &writes}) {
       const bool write = operands == &writes;
@@ -398,7 +467,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         endpoint.memory_space = MemorySpace::Vec;
         endpoint.byte_size = plan_.intervals[operand.interval].size;
         endpoint.range_known = endpoint.full_allocation = endpoint.exact_operand_role_access = true;
-        update.push_back(std::move(endpoint));
+        update.emplace_back(std::move(endpoint), &operand);
       }
     }
     if (!eligible) return Poison(reads, writes);
@@ -410,7 +479,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
       if (unresolved.count(interval)) continue;
       auto& summary = facts_.summaries_[interval];
       summary.capabilities.IncludeLoweredAccess(route.resource);
-      for (auto& access : accesses) summary.accesses.push_back(std::move(access));
+      for (auto& [access, operand] : accesses) {
+        RecordLocalCompletion(*operand, access, call);
+        summary.accesses.push_back(std::move(access));
+      }
       facts_.additional_nodes_.emplace(node, route.resource);
     }
   }
@@ -886,6 +958,11 @@ class AccessAnalysis::Builder final : public IRVisitor {
     };
     if (evidence == ExecutionMemoryAccessEvidence::NoAccess) {
       record("metadata_only");
+      if (result && !call->args_.empty() &&
+          (IsOp(call, "tile.slice") || IsOp(call, "tile.reshape") || IsOp(call, "tile.reinterpret_view") ||
+           IsOp(call, "tile.set_validshape"))) {
+        RecordLocalAlias(result, AsVarLike(call->args_[0]));
+      }
       return;
     }
     if (evidence == ExecutionMemoryAccessEvidence::Unknown) {
@@ -901,18 +978,20 @@ class AccessAnalysis::Builder final : public IRVisitor {
           proof = facts_.footprints_.DescribeExplicitStore(call, source, pipe);
           const auto statement_kind = node_statement_[node_stack_.back()]->GetKind();
           const bool eligible =
-              reads.size() == 1 && writes.empty() && route &&
+              reads.size() == 1 && writes.empty() && route && pipe == PipeType::MTE3 &&
               route->resource == AccessResource::OutboundDma &&
               (statement_kind == ObjectKind::AssignStmt || statement_kind == ObjectKind::EvalStmt);
           if (proof.proved() && !eligible) proof = {ExplicitStoreStatus::UnsupportedStoreRoute};
           AccessEndpoint endpoint = MakeEndpoint(AccessKind::Read, route);
           store_fact = MakeOccurrence(source, endpoint, call, result, "unclassified_access", pipe, proof);
-          if (route && store_fact->store.proved()) {
+          if (eligible && store_fact->store.proved()) {
             endpoint.SetSite(store_fact->site);
             endpoint.memory_space = MemorySpace::Vec;
             endpoint.byte_size = store_fact->store.byte_size;
             endpoint.range_known = endpoint.full_allocation = endpoint.proved_explicit_store = true;
             facts_.additional_nodes_.emplace(endpoint.node, route->resource);
+            RecordLocalCompletion(source, endpoint, call);
+            RecordGmCompletion(call, result, *pipe);
             auto& summary = facts_.summaries_[store_fact->interval];
             summary.capabilities.IncludeLoweredAccess(route->resource);
             summary.accesses.push_back(std::move(endpoint));
@@ -956,26 +1035,10 @@ class AccessAnalysis::Builder final : public IRVisitor {
       Poison(reads, writes);
       return;
     }
-    if (!branch_path_.empty() && IsOp(call, "tile.load") && !call->args_.empty()) {
-      const auto version = AsVarLike(call->args_[0]);
-      const auto producer = facts_.DefinitionNode(version.get());
-      if (producer && *producer < node) {
-        const auto [store, stored] = GetStatementCall(node_statement_[*producer]);
-        if (ClassifyStoreReload(store, stored, call, result) == ReloadDependency::SameWindow) {
-          // Equal symbolic windows establish a value dependency, but may
-          // transfer zero bytes. Only a nonempty reload can prove completion.
-          const auto valid = GetValidShape(As<TileType>(result->GetType()));
-          if (!valid.empty() && std::all_of(valid.begin(), valid.end(), [](const ExprPtr& extent) {
-                return transform_utils::EvalConstInt(extent).value_or(0) > 0;
-              })) {
-            facts_.order_.AddReloadDependency(*producer, node);
-          }
-        }
-      }
-    }
+    RecordGmCompletion(call, result, *pipe);
     if (facts_.order_.ChainIndexOf(node) == next_resource_index_[resource]) {
       auto& last = last_node_on_resource_[resource];
-      if (last.has_value()) facts_.order_.AddEdge(*last, node);
+      if (last.has_value()) facts_.order_.AddValueEdge(*last, node);
       last = node;
       ++next_resource_index_[resource];
     }
@@ -987,6 +1050,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         auto access = endpoint;
         const auto fact = MakeOccurrence(operand, access, call, result, "classified", pipe);
         access.SetSite(fact.site);
+        RecordLocalCompletion(operand, access, call);
         access.record = RecordOperand(operand, access, call, result, call->span_, call->op_->name_.c_str(),
                                       "classified", route, pipe, fact);
         RecordAccess(operand.interval, std::move(access), operand.value);
@@ -1007,6 +1071,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
   /// or its exit node when it has a body.
   std::unordered_map<const Stmt*, size_t> representative_of_stmt_;
   std::vector<const Stmt*> node_statement_;
+  std::unordered_map<const Var*, LocalWrite> local_writes_;
+  std::unordered_map<const Var*, AccessEndpoint> gm_store_versions_;
+  std::unordered_map<const Var*, AccessEndpoint> gm_store_storage_;
   std::vector<size_t> node_stack_;
   std::vector<CompoundFrame> compound_stack_;
   std::array<std::optional<size_t>, kResourceCount> last_node_on_resource_;

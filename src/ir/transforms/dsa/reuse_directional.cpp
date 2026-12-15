@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_directional.h"
+#include "src/ir/transforms/dsa/reuse_directional.h"
 
 #include <algorithm>
 #include <array>
@@ -32,13 +32,13 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
-#include "reuse_control_flow.h"
-#include "reuse_execution_paths.h"
-#include "reuse_footprint.h"
-#include "reuse_witness.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_control_flow.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_footprint.h"
+#include "src/ir/transforms/dsa/reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -69,7 +69,9 @@ bool UsesValue(const ExprPtr& expression, const Var* source, const AccessAnalysi
                const CountedLoop* carried, size_t& budget) {
   if (!expression || budget == 0) return false;
   --budget;
-  if (const auto ref = AsVarLike(expression); ref && ref.get() == source) return true;
+  if (const auto ref = AsVarLike(expression); ref && ref.get() == source) {
+    return true;
+  }
   if (const auto arg = As<IterArg>(expression)) {
     // Same-iteration SSA flow through the incoming carry depends on the
     // iteration number. Its initializer can only identify the first iteration.
@@ -161,13 +163,18 @@ bool ConsumesLocalWrite(const DirectionalAccess& old, const DirectionalAccess& n
   }
   const auto [old_call, result] = GetStatementCall(old.endpoint.statement);
   const auto next_call = GetStatementCall(next.endpoint.statement).first;
-  if (!old_call || !result || !next_call || next_call->args_.empty()) return false;
-  // The current exact read contracts use the first operand, or the second
-  // operand for col_expand. That SSA payload establishes a read-after-write.
-  const size_t payload = IsOp(next_call, "tile.col_expand") ? 1 : 0;
-  if (payload >= next_call->args_.size()) return false;
+  const auto payload = next.endpoint.GetSite();
+  if (!old_call || !result || !next_call || payload.position != OperandPosition::Argument ||
+      payload.operand >= next_call->args_.size() || next.initial_only ||
+      !ArgEffectReads(GetArgumentEffect(next_call, payload.operand))) {
+    return false;
+  }
+  // 'next' is a recorded physical read with exact bytes, so its own
+  // operand may witness the dependency through a storage-preserving view.
+  const auto& input = next_call->args_[payload.operand];
+  if (!SameAllocation(AsVarLike(input), result)) return false;
   size_t budget = kGuardExpressionLimit;
-  return UsesValue(next_call->args_[payload], result.get(), analysis, nullptr, budget);
+  return UsesValue(input, result.get(), analysis, nullptr, budget);
 }
 
 namespace {

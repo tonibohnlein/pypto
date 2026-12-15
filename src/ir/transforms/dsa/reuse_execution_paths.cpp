@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_execution_paths.h"
+#include "src/ir/transforms/dsa/reuse_execution_paths.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -27,11 +27,10 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
-#include "reuse_access_analysis.h"
-#include "reuse_access_contracts.h"
-#include "reuse_access_facts.h"
-#include "reuse_control_flow.h"
-#include "reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_access_analysis.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_control_flow.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -87,18 +86,7 @@ bool CompletionOrdered(const OrderIndex& order, const AccessEndpoint& earlier, c
   // access, even when its branch ancestry covers the earlier one.
   if (earlier.preceding_early_exits != later.preceding_early_exits) return false;
   if (!ControlPathsCompatible(earlier.branch_path, later.branch_path, std::nullopt)) return false;
-  if (order.MustPrecede(earlier.node, later.node)) return true;
-  // A nested direct consumer needs its input on the paths where it runs.
-  // No subtree summary or intervening operation is needed for this proof.
-  if (earlier.node >= later.node || earlier.access_kind != AccessKind::Write ||
-      later.access_kind != AccessKind::Read) {
-    return false;
-  }
-  const auto result = GetStatementCall(earlier.statement).second;
-  const auto consumer = GetStatementCall(later.statement).first;
-  return result && consumer &&
-         std::any_of(consumer->args_.begin(), consumer->args_.end(),
-                     [&](const ExprPtr& input) { return input.get() == result.get(); });
+  return order.CompletesBefore(earlier.node, later.node);
 }
 
 bool CoversControlPath(const AccessEndpoint& dominating, const AccessEndpoint& guarded) {

@@ -43,10 +43,12 @@
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/physical_access.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/dsa/reuse_access_contracts.h"
 #include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -61,54 +63,115 @@ bool SameWindow(const std::vector<ExprPtr>& extents, const ExprPtr& tuple) {
   return dims && AreExprVectorsEqual(extents, dims->elements_);
 }
 
-}  // namespace
+bool SameGmOrigin(const ExprPtr& destination, const ExprPtr& source, const VarPtr& version) {
+  if (destination == source) return true;
+  const auto dst = AsTensorTypeLike(destination->GetType());
+  const auto src = AsTensorTypeLike(source->GetType());
+  if (!dst || !src) return false;
+  // The store result is specified to alias its destination. For other
+  // spellings require the same physical base and byte offset.
+  if (!dst->memref_ && !src->memref_) return source == version;
+  if (!dst->memref_ || !src->memref_) return false;
+  const auto& a = *dst->memref_;
+  const auto& b = *src->memref_;
+  return a->base_ == b->base_ && a->slot_count_ == 1 && b->slot_count_ == 1 && !a->slot_index_ &&
+         !b->slot_index_ && AreExprsEqual(a->byte_offset_, b->byte_offset_);
+}
 
-/// Direct use of the returned tensor proves an SSA dependency. Equal offsets
-/// and logical windows on the unchanged ND destination establish the GM RAW.
-/// This alone supplies no hardware event for releasing the old local source.
-ReloadDependency ClassifyStoreReload(const CallPtr& store, const VarPtr& version_var, const CallPtr& load,
-                                     const VarPtr& load_result) {
-  if (!store || !load || !IsOp(store, "tile.store") || !IsOp(load, "tile.load") || !version_var ||
-      store->args_.size() < 3 || load->args_.size() < 3) {
-    return ReloadDependency::Unknown;
-  }
-  if (AsVarLike(load->args_[0]) != version_var) return ReloadDependency::UnknownAlias;
+bool IsStoreReload(const CallPtr& store, const CallPtr& load) {
+  return IsOp(store, "tile.store") && IsOp(load, "tile.load") && store->args_.size() >= 3 &&
+         store->args_.size() <= 4 && load->args_.size() >= 3 && load->args_.size() <= 4;
+}
 
+// Match the logical geometry of the native ND transfer. It may still
+// describe an empty or symbolic window.
+bool HasMatchingGmWindow(const CallPtr& store, const CallPtr& load, const VarPtr& load_result) {
   const auto stored = As<TileType>(store->args_[0]->GetType());
   const auto destination = AsTensorTypeLike(store->args_[2]->GetType());
-  const auto version = AsTensorTypeLike(version_var->GetType());
+  const auto source = AsTensorTypeLike(load->args_[0]->GetType());
   const auto reloaded = load_result ? As<TileType>(load_result->GetType()) : nullptr;
   const auto offsets = As<MakeTuple>(store->args_[1]);
-  if (!stored || !reloaded || !IsOrdinaryNdTensor(destination) || !IsOrdinaryNdTensor(version) || !offsets ||
+  if (!stored || !reloaded || !IsOrdinaryNdTensor(destination) || !IsOrdinaryNdTensor(source) || !offsets ||
       stored->dtype_ != destination->dtype_ || reloaded->dtype_ != destination->dtype_ ||
-      version->dtype_ != destination->dtype_ || !AreExprVectorsEqual(version->shape_, destination->shape_) ||
+      source->dtype_ != destination->dtype_ || !AreExprVectorsEqual(source->shape_, destination->shape_) ||
       !SameWindow(offsets->elements_, load->args_[1]) ||
       offsets->elements_.size() != destination->shape_.size()) {
-    return ReloadDependency::VersionOnly;
+    return false;
   }
-  if (destination->memref_ && version->memref_) {
-    const auto& dest_memref = *destination->memref_;
-    const auto& result_memref = *version->memref_;
-    if (dest_memref->base_ != result_memref->base_ ||
-        !AreExprsEqual(dest_memref->byte_offset_, result_memref->byte_offset_)) {
-      return ReloadDependency::VersionOnly;
-    }
-  }
+
   const auto stored_shape = GetValidShape(stored);
+  const auto& load_window = load->args_.back();
   if (store->args_.size() == 4 && destination->shape_.size() > 2) {
     const auto partition = As<MakeTuple>(store->args_[3]);
-    const auto& load_window = load->args_.size() == 4 ? load->args_[3] : load->args_[2];
     return partition && MatchesFlattenedNdShape(partition->elements_, stored_shape) &&
-                   MatchesFlattenedNdShape(partition->elements_, GetValidShape(reloaded)) &&
-                   SameWindow(partition->elements_, load_window)
-               ? ReloadDependency::SameWindow
-               : ReloadDependency::VersionOnly;
+           MatchesFlattenedNdShape(partition->elements_, GetValidShape(reloaded)) &&
+           SameWindow(partition->elements_, load_window);
   }
   return stored_shape.size() == destination->shape_.size() &&
-                 (store->args_.size() == 3 || SameWindow(stored_shape, store->args_[3])) &&
-                 AreExprVectorsEqual(stored_shape, GetValidShape(reloaded))
+         (store->args_.size() == 3 || SameWindow(stored_shape, store->args_[3])) &&
+         SameWindow(stored_shape, load_window) && AreExprVectorsEqual(stored_shape, GetValidShape(reloaded));
+}
+
+// Validate the extent actually emitted for each GM axis, including its
+// bounds in the parent descriptor and in the load's requested window.
+bool IsNonemptyInBounds(const std::vector<ExprPtr>& extents, const std::vector<ExprPtr>& offsets,
+                        const std::vector<ExprPtr>& shape, const std::vector<ExprPtr>& load_shape) {
+  if (extents.size() != shape.size() || offsets.size() != shape.size() || load_shape.size() != shape.size() ||
+      extents.empty()) {
+    return false;
+  }
+  for (size_t i = 0; i < extents.size(); ++i) {
+    const auto extent = transform_utils::EvalConstInt(extents[i]);
+    const auto offset = transform_utils::EvalConstInt(offsets[i]);
+    const auto parent = transform_utils::EvalConstInt(shape[i]);
+    const auto load_extent = transform_utils::EvalConstInt(load_shape[i]);
+    if (!extent || *extent <= 0 || !offset || *offset < 0 || !parent || *offset > *parent ||
+        *extent > *parent - *offset || !load_extent || *extent > *load_extent) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+ReloadDependency ClassifyStoreReload(const CallPtr& store, const VarPtr& version, const CallPtr& load,
+                                     const VarPtr& load_result) {
+  if (!version || !IsStoreReload(store, load)) return ReloadDependency::Unknown;
+  if (AsVarLike(load->args_[0]) != version) return ReloadDependency::UnknownAlias;
+  return SameGmOrigin(store->args_[2], load->args_[0], version) &&
+                 HasMatchingGmWindow(store, load, load_result)
              ? ReloadDependency::SameWindow
              : ReloadDependency::VersionOnly;
+}
+
+CompletionProof ProveStoreReloadCompletion(const CallPtr& store, const VarPtr& version, const CallPtr& load,
+                                           const VarPtr& load_result) {
+  if (!IsStoreReload(store, load) || !IsOrdinaryStoreControl(store) ||
+      GetIntKwarg(store->kwargs_, "atomic", 0) != 0 || GetIntKwarg(store->kwargs_, "cache", 0) != 0 ||
+      GetIntKwarg(load->kwargs_, "cache", 0) != 0 ||
+      !SameGmOrigin(store->args_[2], load->args_[0], version) ||
+      !HasMatchingGmWindow(store, load, load_result)) {
+    return CompletionProof::Unknown;
+  }
+  const auto destination = AsTensorTypeLike(store->args_[2]->GetType());
+  const auto extents = As<MakeTuple>(load->args_.back());
+  const auto offsets = As<MakeTuple>(load->args_[1]);
+  const auto shape = As<MakeTuple>(load->args_[2]);
+  const auto dtype = destination->dtype_;
+  return dtype.GetBit() >= 8 && dtype.GetBit() % 8 == 0 && !dtype.IsPackedFp4() && extents && offsets &&
+                 shape &&
+                 IsNonemptyInBounds(extents->elements_, offsets->elements_, destination->shape_,
+                                    shape->elements_)
+             ? CompletionProof::NonemptyGmRaw
+             : CompletionProof::Unknown;
+}
+
+const Var* GmStorageKey(const ExprPtr& value) {
+  const auto var = AsVarLike(value);
+  const auto tensor = var ? AsTensorTypeLike(var->GetType()) : nullptr;
+  if (!tensor) return nullptr;
+  return tensor->memref_ ? (*tensor->memref_)->base_.get() : var.get();
 }
 
 MemRefPtr SingleVecStorage(const ExprPtr& value) {

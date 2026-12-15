@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "reuse_access_contracts.h"
+#include "src/ir/transforms/dsa/reuse_access_contracts.h"
 
 #include <algorithm>
 #include <array>
@@ -32,8 +32,8 @@
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
-#include "reuse_access_facts.h"
-#include "reuse_execution_order.h"
+#include "src/ir/transforms/dsa/reuse_access_facts.h"
+#include "src/ir/transforms/dsa/reuse_execution_order.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -310,6 +310,19 @@ std::pair<CallPtr, VarPtr> GetStatementCall(const Stmt* statement) {
   }
   if (statement->GetKind() == ObjectKind::EvalStmt) {
     return {As<Call>(static_cast<const EvalStmt&>(*statement).expr_), nullptr};
+  }
+  if (statement->GetKind() == ObjectKind::ReturnStmt) {
+    const auto& ret = static_cast<const ReturnStmt&>(*statement);
+    // A return can contain a physical store alongside already computed SSA
+    // values. With multiple calls the statement is not one ordering event.
+    CallPtr call;
+    for (const auto& value : ret.value_) {
+      if (const auto next = As<Call>(value)) {
+        if (call) return {};
+        call = next;
+      }
+    }
+    return {std::move(call), nullptr};
   }
   return {};
 }
