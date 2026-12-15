@@ -72,8 +72,7 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
                                        ReuseEnumeration enumeration, CallerGmDisjointness& caller,
                                        ReuseRecognitionWork* work, RecognitionTrace* trace,
                                        bool collect_pipeline_turnovers) {
-  auto models =
-      BuildFrontiers(allocation_plan, analysis, enumeration, trace ? &trace->frontier : nullptr, work);
+  auto models = BuildFrontiers(allocation_plan, analysis, work);
   ReusePenaltyPolicy policy(allocation_plan, trace ? &trace->accepted : nullptr);
   EnumerateCandidates(policy, allocation_plan, models, analysis, enumeration,
                       trace ? &trace->candidate : nullptr, work);

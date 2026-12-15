@@ -79,6 +79,10 @@ struct ReuseRecognitionWork {
   size_t candidate_pairs = 0;
   /// Endpoint pairs tested by promotion rules and store/next-generation writer checks.
   size_t endpoint_tests = 0;
+  /// Whole-root control index construction, before candidate enumeration.
+  size_t guard_nodes = 0;
+  size_t execution_scenarios = 0;
+  size_t fence_probes = 0;
   /// Projections or proofs switched to a conservative path or abandoned at a supported bound.
   size_t bounded_analysis_fallbacks = 0;
 };
@@ -256,12 +260,6 @@ struct ReuseDirectionExplanation {
   bool witnesses_truncated = false;
 };
 
-struct ReuseFrontierComparison {
-  size_t interval;
-  std::string implementation;
-  bool equal;
-};
-
 // A scalar read of the incoming tile is used in another tile read's index.
 // This establishes SSA provenance only, not freshness of aliased payload bytes.
 struct ReuseIndexDependency {
@@ -284,6 +282,8 @@ struct ReuseActivation {
   std::string iteration;
   std::optional<size_t> crossed_loop;
   std::optional<dsa::PairedReuseWindow> window;
+  // Same-site windows with the same ID occur together on a feasible execution.
+  size_t window_group = 0;
 };
 
 struct ReusePairExplanation {
@@ -301,7 +301,6 @@ struct ReusePairExplanation {
   std::vector<ReuseOperandAccess> accesses;
   std::vector<ReuseDirectionExplanation> legacy_directions;
   std::vector<ReuseDirectionExplanation> explicit_store_directions;
-  std::vector<ReuseFrontierComparison> explicit_frontier_comparisons;
   std::optional<ReuseDirectionExplanation> operand_role_direction;
   std::vector<ReuseDirectionExplanation> directional_proofs;
   /// Direct store-to-load SSA dependencies can be established on a partial

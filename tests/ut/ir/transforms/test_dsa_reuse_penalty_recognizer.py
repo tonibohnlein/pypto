@@ -2477,7 +2477,7 @@ class Before:
     if expected:
         assert forward["reason"] == "candidate"
         assert report["legacy_directions"][0]["reason"] == "incomplete_old_accesses"
-        assert all(item["equal"] for item in report["explicit_frontier_comparisons"])
+        assert forward["witnesses"]
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)

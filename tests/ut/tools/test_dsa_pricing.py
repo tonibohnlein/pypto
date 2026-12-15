@@ -210,3 +210,47 @@ def test_pricing_rejects_incomplete_or_inconsistent_timing(mandatory, mapped, me
     timing = TimingModel({"a": 2, "b": 5}, mandatory, {event.key: mapped} if mapped else {})
     with pytest.raises(ValueError, match=message):
         evaluate_pricing(PricingCatalogue((32, 32), (event,)), {0: 0, 1: 0}, {event.key: 1}, timing=timing)
+
+
+@pytest.mark.parametrize("columns", [16, 32])
+@pytest.mark.parametrize("taken", [False, True])
+def test_pricing_separates_conditional_terminal_bytes(ascend_backend, columns: int, taken: bool):
+    def source(predicate: str) -> str:
+        return f"""@pl.function(type=pl.FunctionType.AIV)
+def main(flag: pl.Scalar[pl.BOOL], before: pl.Out[pl.Tensor[[1,16],pl.FP32]],
+         side: pl.Out[pl.Tensor[[1,8],pl.FP32]], out: pl.Out[pl.Tensor[[1,8],pl.FP32]]):
+    prior = pl.tile.full([1,{columns}],dtype=pl.FP32,value=1.0)
+    view = pl.tile.slice(prior,[1,16],[0,0])
+    prev = pl.store(view,[0,0],before)
+    if {predicate}:
+        prefix = pl.tile.slice(prior,[1,8],[0,0])
+        opt = pl.store(prefix,[0,0],side)
+    following = pl.tile.full([1,8],dtype=pl.FP32,value=2.0)
+    return pl.store(following,[0,0],out)
+"""
+
+    program, fn, ids = _prepare(source("flag"))
+    catalogue = collect_pricing_events(fn, program)
+    assert catalogue == collect_pricing_events(fn, program)
+    # The first store has a bypass and a residual suffix. Only the suffix
+    # remains outstanding when the optional prefix store executes.
+    assert len(catalogue.events) == 3
+    # At width 16 the bypass covers the entire root. Even then, its
+    # production cost must not hide the prefix event on the taken path.
+    bypass = (None,) if columns == 16 else ((0, 64, 0, 32),)
+    assert {e.windows for e in catalogue.events} == {bypass, ((32, 64, 0, 32),), ((0, 32, 0, 32),)}
+    counts = {e.key: int((e.windows != bypass) == taken) for e in catalogue.events}
+    assert len(counts) == 3 and sum(counts.values()) == (2 if taken else 1)
+    specialized, fixed, _ = _prepare(source(str(taken)))
+    control = collect_pricing_events(fixed, specialized)
+    control_counts = {e.key: 1 for e in control.events}
+    for offset in (0, 32):
+        offsets = {ids["prior"]: 0, ids["following"]: offset}
+        assert evaluate_pricing(catalogue, offsets, counts).frequency_score == 1
+        assert evaluate_pricing(control, offsets, control_counts).frequency_score == 1
+        with pytest.raises(ValueError, match="known event keys"):
+            evaluate_pricing(catalogue, offsets, control_counts)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

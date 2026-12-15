@@ -55,6 +55,8 @@ struct HandoffEvent {
   std::optional<size_t> crossed_loop;
   // A missing window activates on any overlap of the allocation roots.
   std::optional<dsa::PairedReuseWindow> window;
+  // Same-site windows with the same ID occur together on a feasible execution.
+  size_t window_group = 0;
 };
 
 struct PairHandoff {

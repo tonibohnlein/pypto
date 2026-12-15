@@ -411,17 +411,8 @@ def main(dst: pl.Tensor[[4, 8], pl.FP32]):
     assert {site[-1] for site in sites} == {"read", "write"}
 
 
-@pytest.mark.parametrize(
-    ("mode", "implementation"),
-    [
-        ("straight", "composed"),
-        ("guarded", "composed"),
-        ("arms", "composed"),
-        ("loop", "loop"),
-        ("budget", "access_limit"),
-    ],
-)
-def test_explicit_store_projected_frontier_engine(ascend_backend, mode, implementation):
+@pytest.mark.parametrize("mode", ["straight", "guarded", "arms", "loop", "budget"])
+def test_explicit_store_projected_frontier(ascend_backend, mode):
     store = (
         "updated{index}: pl.Tensor[[1, 2, 1, 512], pl.FP32] = pl._dump.call("
         '"tile.store", [prior, [0, 0, 0, 0], dst, [1, 2, 1, 512]], '
@@ -460,14 +451,14 @@ def main(
     intervals = testing.get_dsa_allocation_plan(lowered)["intervals"]
     ids = {entry["name"]: index for index, entry in enumerate(intervals)}
     report = testing.explain_dsa_reuse_penalties(lowered, ids["prior"], ids["following"])
-    comparison = next(c for c in report["explicit_frontier_comparisons"] if c["interval"] == ids["prior"])
-    assert comparison["implementation"] == implementation and comparison["equal"]
+    # The explicit store must share the incoming load's control context.
+    expected = "explicit_nd_store" if mode in {"straight", "budget"} else "none"
+    assert report["edge_origin"] == expected
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
         decision = testing.get_dsa_allocation_decision(lowered, program=initialized)
     assert decision["production_edges"] == report["production_edges"]
     work = decision["placement"]["recognition_work"]
-    # Loops and oversized summaries bypass bounded, straight-line composition.
-    assert (work["bounded_analysis_fallbacks"] > 0) == (mode in {"budget", "loop"})
+    assert work["frontier_dominance_comparisons"] > 0
     assert report["production_edges"] == testing.recognize_dsa_reuse_penalties(
         lowered, reference_enumeration=True
     )

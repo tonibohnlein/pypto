@@ -303,6 +303,17 @@ const char* CheckFirstDefinitions(std::vector<ByteSpan> undefined,
 std::vector<ByteSpan> UniversallyFirstBytes(const DirectionalAccess& next,
                                             const std::vector<DirectionalAccess>& accesses,
                                             const AccessAnalysis& analysis, const char** reason) {
+  // A first write covering every other access path has no bypass to
+  // check. Require a fully evaluated guard, just as in the scenario walk.
+  const auto* execution = analysis.ExecutionAt(next.endpoint.node);
+  if (execution && execution->must == execution->may && next.bytes && next.pure_write &&
+      &next == &accesses.front() &&
+      std::all_of(accesses.begin(), accesses.end(), [&](const DirectionalAccess& other) {
+        return CoversControlPath(next.endpoint, other.endpoint);
+      })) {
+    *reason = "proved_first_definition";
+    return {*next.bytes};
+  }
   const CountedLoop* unused = nullptr;
   // Use only the writer's guard. An old access's guard must not hide an
   // incoming path on which the write is preceded by a read or another write.
@@ -435,17 +446,28 @@ bool HasInterveningLoopAccess(ByteSpan bytes, const std::vector<DirectionalAcces
 namespace {
 using WindowKey = std::array<uint64_t, 4>;
 
-bool CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& analysis,
+void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& analysis,
                               const DirectionalRoles& old, const DirectionalRoles& next, size_t old_interval,
                               size_t new_interval, bool carried, PairHandoff& handoff,
                               std::set<WindowKey>& domains, ReuseRecognitionWork* work) {
-  if (old.stores.empty() || next.initial_writes.empty()) return false;
+  if (old.stores.empty() || next.initial_writes.empty()) return;
   // A fill has no GM, index or value dependency on the store. A multiply
   // needs both its operands from before the store for the same guarantee.
   const auto& accesses = analysis.DirectionalAccesses(old_interval);
   const auto& incoming = analysis.DirectionalAccesses(new_interval);
   const uint64_t old_bytes = plan.intervals[old_interval].size;
-  for (const auto* store : old.stores) {
+  // Rows of one pitched store are consecutive occurrences of the same
+  // operand. Qualify all rows together on each visit before deduplication.
+  for (size_t begin = 0, end = 0; begin < old.stores.size(); begin = end) {
+    const auto* store = old.stores[begin];
+    const auto site = store->endpoint.GetSite();
+    for (end = begin + 1; end < old.stores.size(); ++end) {
+      const auto other = old.stores[end]->endpoint.GetSite();
+      if (other.statement != site.statement || other.expression != site.expression ||
+          other.operand != site.operand) {
+        break;
+      }
+    }
     for (const auto* write : next.initial_writes) {
       if (work) ++work->endpoint_tests;
       if (!write->bytes || (!carried && store->endpoint.node >= write->endpoint.node)) continue;
@@ -455,7 +477,11 @@ bool CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
           !analysis.OperandsPredateStore(writer, store->endpoint, write->endpoint)) {
         continue;
       }
-      std::set<WindowKey> seen;
+      // A whole-root exclusion also rules out every narrower byte proof.
+      // Do not enumerate positive scenarios again for incompatible visits.
+      const auto status = EvaluateHandoff(store->endpoint, write->endpoint, carried, analysis);
+      if (status == HandoffStatus::Impossible || status == HandoffStatus::Completed) continue;
+      std::set<std::vector<WindowKey>> groups;
       const CountedLoop* crossed = nullptr;
       const char* reason = nullptr;
       for (const auto& scenario : HandoffScenarios(*store, *write, carried, analysis, &crossed, &reason)) {
@@ -467,39 +493,47 @@ bool CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
             HasInterveningLoopAccess(new_span, incoming, store->endpoint, scenario.before, analysis, false)) {
           continue;
         }
-        const auto terminal = QualifiedBytes(*store, accesses, scenario.before, analysis, false, &reason);
-        // Later ordered accesses may split one store into disjoint
-        // terminal windows. Each is an alternative for this same handoff.
-        for (const auto& old_span : terminal) {
-          if (carried &&
-              HasInterveningLoopAccess(old_span, accesses, write->endpoint, scenario.after, analysis, true)) {
-            continue;
+        std::vector<WindowKey> fragments;
+        for (size_t row = begin; row < end; ++row) {
+          const auto terminal =
+              QualifiedBytes(*old.stores[row], accesses, scenario.before, analysis, false, &reason);
+          for (const auto& span : terminal) {
+            if (carried &&
+                HasInterveningLoopAccess(span, accesses, write->endpoint, scenario.after, analysis, true)) {
+              continue;
+            }
+            fragments.push_back({span.begin, span.end, new_span.begin, new_span.end});
           }
+        }
+        // One group denotes simultaneous fragments. Different surviving
+        // sets require independent counts even at identical operand sites.
+        if (fragments.empty() || !groups.insert(fragments).second) continue;
+        for (const auto& window : fragments) {
+          const auto [lo, hi, first, last] = window;
           HandoffEvent event{
-              store->endpoint.GetSite(),
+              site,
               write->endpoint.GetSite(),
               old_interval,
               carried ? IterationRelation::NextIteration : IterationRelation::Forward,
               crossed ? std::optional<size_t>(store->endpoint.loop_stack.front()) : std::nullopt,
-              std::nullopt};
-          if (old_span.Contains({0, old_bytes})) {
-            handoff = {ReusePenaltyOrigin::DirectionalWhole, {event}};
-            return true;
+              std::nullopt,
+              groups.size() - 1};
+          if (lo == 0 && hi == old_bytes) {
+            // Whole-root overlap subsumes the solver windows. Keep all
+            // other sites and groups for profiles of paths that bypass it.
+            handoff.origin = ReusePenaltyOrigin::DirectionalWhole;
+          } else {
+            const WindowKey reversed{first, last, lo, hi};
+            if (domains.size() <= kDirectionalAccessLimit) {
+              domains.insert(old_interval < new_interval ? window : reversed);
+            }
+            event.window = dsa::PairedReuseWindow{{lo, hi}, {first, last}};
           }
-          const WindowKey old_first{old_span.begin, old_span.end, new_span.begin, new_span.end};
-          const WindowKey new_first{new_span.begin, new_span.end, old_span.begin, old_span.end};
-          const auto& key = old_interval < new_interval ? old_first : new_first;
-          if (domains.size() <= kDirectionalAccessLimit && seen.insert(key).second) {
-            event.window =
-                dsa::PairedReuseWindow{{old_span.begin, old_span.end}, {new_span.begin, new_span.end}};
-            handoff.alternatives.push_back(event);
-            domains.insert(key);
-          }
+          handoff.alternatives.push_back(event);
         }
       }
     }
   }
-  return false;
 }
 }  // namespace
 
@@ -519,15 +553,15 @@ std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const 
   // Both directions share one window budget and one cost. Keep witnesses
   // oriented as store-to-fill and count normalized byte domains for the cap.
   std::set<WindowKey> domains;
-  if (reverse_pairs && CollectDirectionalEvents(plan, analysis, later, earlier, later_interval,
-                                                earlier_interval, true, handoff, domains, work)) {
-    return handoff;
+  if (reverse_pairs) {
+    CollectDirectionalEvents(plan, analysis, later, earlier, later_interval, earlier_interval, true, handoff,
+                             domains, work);
   }
-  if (forward_pairs && CollectDirectionalEvents(plan, analysis, earlier, later, earlier_interval,
-                                                later_interval, carried, handoff, domains, work)) {
-    return handoff;
+  if (forward_pairs) {
+    CollectDirectionalEvents(plan, analysis, earlier, later, earlier_interval, later_interval, carried,
+                             handoff, domains, work);
   }
-  if (domains.size() > kDirectionalAccessLimit) {
+  if (handoff.origin != ReusePenaltyOrigin::DirectionalWhole && domains.size() > kDirectionalAccessLimit) {
     if (work) ++work->bounded_analysis_fallbacks;
     return std::nullopt;
   }

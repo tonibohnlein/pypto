@@ -142,6 +142,9 @@ class DsaRecognitionWork(TypedDict):
     frontier_dominance_comparisons: int
     candidate_pairs: int
     endpoint_tests: int
+    guard_nodes: int
+    execution_scenarios: int
+    fence_probes: int
     bounded_analysis_fallbacks: int
 
 class DsaPlacementReport(TypedDict):
@@ -307,11 +310,6 @@ class DsaDirectionExplanation(TypedDict):
     witnesses: list[DsaHandoffWitness]
     witnesses_truncated: bool
 
-class DsaFrontierComparison(TypedDict):
-    interval: int
-    implementation: str
-    equal: bool
-
 class DsaIndexDependency(TypedDict):
     writer_access: int
     source_read_access: int
@@ -331,6 +329,7 @@ class DsaActivation(TypedDict):
     new_access: int
     iteration: Literal["forward", "later_visit", "next_iteration"]
     crossed_loop: int | None
+    window_group: int
     window: tuple[int, int, int, int] | None
 
 class DsaPairExplanation(TypedDict):
@@ -357,7 +356,6 @@ class DsaPairExplanation(TypedDict):
     accesses: list[DsaOperandAccess]
     legacy_directions: list[DsaDirectionExplanation]
     explicit_store_directions: list[DsaDirectionExplanation]
-    explicit_frontier_comparisons: list[DsaFrontierComparison]
     operand_role_direction: DsaDirectionExplanation | None
     directional_proofs: list[DsaDirectionExplanation]
     gm_dependencies: list[DsaHandoffWitness]

@@ -79,7 +79,7 @@ bool IsInvariantGuard(const ExprPtr& guard, const CountedLoop& loop, const Acces
   --budget;
   if (As<ConstBool>(guard) || As<ConstInt>(guard)) return true;
   if (const auto var = AsVarLike(guard)) {
-    return As<ScalarType>(var->GetType()) && analysis.IsInvariantLoopScalar(var.get(), loop);
+    return As<ScalarType>(var->GetType()) && analysis.IsLoopInvariantValue(var.get(), loop);
   }
   if (const auto negate = As<Not>(guard)) return IsInvariantGuard(negate->operand_, loop, analysis, budget);
   const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(guard);
@@ -104,6 +104,7 @@ struct ReductionBranch {
   Membership stage;
   MemRefPtr load;
   MemRefPtr scratch;
+  VarPtr load_source;
   VarPtr load_result;
   VarPtr reduction_result;
 };
@@ -120,6 +121,9 @@ std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch, const
       auto stage = Stage(call);
       if (!stage || result.load || backend.TryInferPipe(call) != PipeType::MTE2) return {};
       result.load = Root(assign->var_);
+      if (call->args_.empty()) return {};
+      result.load_source = AsVarLike(call->args_.front());
+      if (!result.load_source) return {};
       result.load_result = assign->var_;
       if (!result.load) return {};
       result.stage = *stage;
@@ -211,6 +215,10 @@ void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan&
   for (size_t side = 0; side < first.size(); ++side) {
     const bool guard_value = side == 0;
     if (constant && (*constant != 0) != guard_value) continue;
+    // A carried GM value can be the previous reduction's stored result.
+    // Require the source SSA value to predate the loop before claiming an
+    // extra handoff. Unknown provenance keeps the ordinary stage preference.
+    if (!analysis.IsLoopInvariantValue(first[side].load_source.get(), loop)) continue;
     const auto initial = roots.find(first[side].load->base_.get());
     const auto terminal = roots.find(last[side].scratch->base_.get());
     if (initial == roots.end() || terminal == roots.end() || initial->second == terminal->second ||

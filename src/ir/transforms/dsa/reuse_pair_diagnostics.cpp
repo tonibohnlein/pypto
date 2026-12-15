@@ -681,7 +681,7 @@ ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const Alloca
                                                                       : "next_iteration";
       result.activations.push_back({reuse_access::FindOperandBySite(result.accesses, event.terminal),
                                     reuse_access::FindOperandBySite(result.accesses, event.initial),
-                                    iteration, event.crossed_loop, event.window});
+                                    iteration, event.crossed_loop, event.window, event.window_group});
     }
   }
   result.visited_by_enumerator = trace.candidate.visited;

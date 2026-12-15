@@ -442,7 +442,7 @@ uses this same calculation for the objective. The diagnostic identifies buffers
 by allocation interval so that repeated variable names in unrolled code remain
 unambiguous.
 
-On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. This prices their possible reuse across the loop backedge. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
+On A2/A3 Tile IR, a repeating sequence of guarded reduction stages adds one extra unit of cost when fallback relaxes the first input DMA and the last row-sum scratch on the same branch. The load must read a GM value defined before the loop. A loop-carried input can depend on the preceding reduction, so it retains only the ordinary stage preference. A separate unit-cost edge applies to a staged INT32 load and the narrower trailing BF16 cast/store when two consecutive output segments cover the loaded columns and share its row and valid height. Both costs apply to overlap of the allocation roots.
 
 The A2/A3 Tile recognizer also prices a bounded sequential loop handoff across two feasible iterations. It follows a BF16 or FP32 dense store source through a matching `tile.set_validshape` and cast, and identifies the first full input load or independent literal fill on the next iteration. Each distinct-root pair can add one unit cost over the accessed byte windows. A load requires proof that its GM input and the preceding store destination are disjoint at every known call site. The pass traces fresh tensor allocations and forwarded arguments through the original program, sharing its lazy caller index across functions. An unresolved binding, a partial tile, or a software-pipelined loop does not qualify. Standalone tensor parameters alone provide no disjointness guarantee.
 
@@ -468,7 +468,10 @@ to PTOAS. It leaves the input IR unchanged.
   excludes extra pair explanations and solver search. These counts describe
   compiler work and cannot predict device latency.
   It counts local operand occurrences before filtering, frontier comparisons,
-  candidate pairs, endpoint tests and bounded-analysis fallbacks. Pair counts
+  candidate pairs, endpoint tests and bounded-analysis fallbacks. The control
+  index reports guard expression nodes (`guard_nodes`), statement/visit/assignment
+  combinations (`execution_scenarios`) and fence range extensions (`fence_probes`).
+  These counters exclude the directional byte analysis. Pair counts
   include the indexed sweep's unique pairs plus offers from the split-store
   and dynamic-store rules. A pair proposed by both contributes twice to this
   work count. Only the effective penalty list determines the objective.
@@ -487,7 +490,15 @@ and rejects requested pairs without an accepted production witness.
 It does not enumerate other possible handoffs.
 
 An event key contains the terminal and initial operand sites, iteration
-relation and crossed-loop ID, when available. Byte windows are relative to
+relation and crossed-loop ID, when available. A `window_group` identifies
+the fragments outstanding together. For example, a conditional second store
+can retire the first half of an earlier store. Supply separate counts for
+the bypass (full range) and the taken path (remaining half), including zero
+for an unobserved group. Pitched rows in the same group share a count.
+Collected keys include a fingerprint of the input IR, function, backend and
+group windows. Recollect keys after changing the input or the target.
+
+Byte windows are relative to
 the two allocation bases in terminal-to-initial order. If any alternative
 window overlaps at the supplied offsets, the event contributes its
 caller-supplied occurrence count once. Counts add across distinct events.
@@ -616,7 +627,9 @@ Pass AllocateMemoryAddr();
   and control paths for one function. It finalizes the execution order before
   any rule queries it. Add operation semantics in `reuse_access_contracts.cpp`
   and view or byte-range proofs in `reuse_footprint.cpp`.
-- `BuildFrontiers` builds one frontier per allocation. Whole-allocation
+- `BuildFrontiers` checks candidate predecessors and successors pairwise. A direct consumer
+  can establish order for another alias even when the original writer cannot.
+  Dropping intermediate predecessors would lose this proof. Whole-allocation
   proofs compose in the same resource order. Allocations using only
   ordinary accesses keep their original order so a newly proved operation
   on another root cannot displace their endpoints. Byte-range evidence
@@ -631,6 +644,12 @@ Pass AllocateMemoryAddr();
   connect nonadjacent visits of a guarded loop body. An all-pipe fence
   in an intervening iteration also completes the transfer, even if
   neither endpoint runs in that iteration.
+  The control index caches definite and possible execution masks per statement
+  for up to four Boolean parameters and eight loop visits. It summarizes
+  intervals of at most 32 all-pipe fences. The index admits at most 65,536
+  scenarios and 524,288 guard nodes per function. On exhaustion, missing
+  masks cannot rule out whole-root handoffs, and the pass skips directional
+  byte pricing. Hard constraints are unchanged.
   A root without a lifetime-compatible partner in its pool needs no
   frontier. For each remaining root the pass reserves work in interval
   order, using the larger eligible whole-root or directional access count
@@ -649,7 +668,9 @@ Pass AllocateMemoryAddr();
   occurrences, their iteration relation and an optional byte window in
   execution order. Distinct sites can activate at identical offsets.
   The policy deduplicates paired alternatives in interval order and
-  charges their union once. A whole-root proof can stop the search.
+  charges their union once. A whole-root directional witness subsumes all
+  windows for placement. The offline catalogue keeps the other directional
+  sites because they can be active on different paths.
 - The A2/A3 Tile recognizer uses its counted loop index for split stores and
   conditional pipeline turnover. For guarded reduction scratch it matches
   consecutive stages in one pipeline group under the same loop-invariant

@@ -34,12 +34,10 @@ namespace pypto::ir::dsa_adapter::reuse_access {
 // analysis and are consumed before it leaves scope.
 struct RecognitionTrace {
   RecognitionTrace(PairKey pair, ReusePairExplanation& output)
-      : frontier{pair.first, pair.second, output.explicit_frontier_comparisons},
-        candidate{pair, false},
+      : candidate{pair, false},
         accepted{pair, std::nullopt},
         dynamic_stores(output.dynamic_store_decisions) {}
 
-  FrontierTrace frontier;
   CandidateTrace candidate;
   AcceptedHandoff accepted;
   std::map<std::string, size_t>& dynamic_stores;

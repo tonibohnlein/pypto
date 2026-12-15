@@ -55,13 +55,7 @@ struct AccessFrontiers {
   std::optional<OrderIndex> augmented_order;
 };
 
-struct FrontierTrace {
-  size_t first;
-  size_t second;
-  std::vector<ReuseFrontierComparison>& comparisons;
-};
 AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
-                               ReuseEnumeration enumeration, FrontierTrace* trace,
                                ReuseRecognitionWork* work);
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_FRONTIER_H_

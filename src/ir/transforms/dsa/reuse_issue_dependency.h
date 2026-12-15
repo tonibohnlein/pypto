@@ -97,7 +97,7 @@ struct IssueDependency {
       active.erase(ref.get());
       return;
     }
-    if (As<ConstInt>(expression) || As<ConstFloat>(expression)) return;
+    if (As<ConstBool>(expression) || As<ConstInt>(expression) || As<ConstFloat>(expression)) return;
     if (const auto tuple = As<MakeTuple>(expression)) {
       for (const auto& item : tuple->elements_) {
         if (budget == 0) {

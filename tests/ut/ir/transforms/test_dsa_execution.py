@@ -82,6 +82,10 @@ return pl.tile.store(second,[16,0],{"tmp" if drain else "out"})""",
     [
         ("input_fence", "k == 0", "accumulator_fix"),
         ("input_fence", "k < 1", "accumulator_fix"),
+        ("input_fence", "True", "accumulator_fix"),
+        ("input_fence", "(k == 0) or (k == 1)", "accumulator_fix"),
+        ("input_fence", "False", "none"),
+        ("input_fence", "predicate", "none"),
         ("both_fences", "k == 0", "none"),
         ("no_fence", "k == 0", "none"),
         ("input_fence", "k == 1", "none"),
@@ -96,7 +100,7 @@ def test_fix_to_initializing_mad_changes_default_acc_placement(mode: str, init: 
     stop = "limit" if mode == "unknown_trip_count" else "2"
     proof, offsets, peaks = _analyze(
         "lhs: pl.Tensor[[16,16],pl.BF16], rhs: pl.Tensor[[16,16],pl.BF16], "
-        "out: pl.Out[pl.Tensor[[32,16],pl.FP32]], limit: pl.Scalar[pl.INDEX]",
+        "out: pl.Out[pl.Tensor[[32,16],pl.FP32]], limit: pl.Scalar[pl.INDEX], predicate: pl.Scalar[pl.BOOL]",
         f"""la = pl.load(lhs,[0,0],[16,16],target_memory=pl.Mem.Mat)
 rb = pl.load(rhs,[0,0],[16,16],target_memory=pl.Mem.Mat)
 left = pl.move(la,target_memory=pl.Mem.Left)
@@ -455,3 +459,178 @@ return pl.store(following,[0,0],output)""",
         [(0, "metadata"), (1, "read")] if shared else [(0, "metadata")]
     )
     assert proof["edge_origin"] == ("none" if shared else "operand_roles")
+
+
+def test_guarded_direct_consumer_orders_alias_read():
+    # The direct read needs the load, then the alias read follows on V.
+    # The load alone cannot prove completion to the aliased consumer.
+    proof, offsets, peaks = _analyze(
+        "inp: pl.Tensor[[1,8],pl.FP32], predicate: pl.Scalar[pl.BOOL], "
+        "before: pl.Out[pl.Tensor[[1,1,8],pl.FP32]], side: pl.Out[pl.Tensor[[1,1,8],pl.FP32]], "
+        "scratch: pl.Out[pl.Tensor[[1,1,8],pl.FP32]]",
+        """prior = pl.tile.full([1,8],dtype=pl.FP32,value=0.0)
+saved = pl.tile.store(prior,[0,0,0],before,shapes=[1,1,8])
+source = pl.load(inp,[0,0],[1,8])
+view = pl.tile.set_validshape(source,1,8)
+if predicate:
+    direct = pl.abs(source)
+    one = pl.tile.store(direct,[0,0,0],side,shapes=[1,1,8])
+    alias = pl.abs(view)
+    two = pl.tile.store(alias,[0,0,0],side,shapes=[1,1,8])
+return pl.tile.store(source,[0,0,0],scratch,shapes=[1,1,8])""",
+        ("prior", "source"),
+    )
+
+    assert proof["edge_origin"] == "explicit_nd_store"
+    assert offsets == (0, 32) and peaks["Vec"] == 64
+
+
+@pytest.mark.parametrize("same_arm", [True, False])
+def test_nonterminal_direct_consumer_retires_load_only_on_its_path(same_arm: bool):
+    # The last vector read names a view. Only the earlier read names
+    # source itself, and it proves completion only on the taken path.
+    pad = "    " if same_arm else ""
+    proof, _, _ = _analyze(
+        "inp: pl.Tensor[[8,32],pl.FP32], predicate: pl.Scalar[pl.BOOL], "
+        "side: pl.Out[pl.Tensor[[16,32],pl.FP32]], out: pl.Out[pl.Tensor[[8,32],pl.FP32]]",
+        f"""source = pl.load(inp,[0,0],[8,32])
+view = pl.tile.set_validshape(source,8,32)
+if predicate:
+    direct = pl.abs(source)
+    one = pl.store(direct,[0,0],side)
+    alias = pl.abs(view)
+    two = pl.store(alias,[8,0],one)
+{pad}following = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+{pad}done = pl.store(following,[0,0],out)""",
+        ("source", "following"),
+    )
+    assert proof["edge_origin"] == ("none" if same_arm else "legacy")
+
+
+@pytest.mark.parametrize(("yes", "no"), [("inp", "inp"), ("state", "state"), ("inp", "state")])
+def test_pipeline_scratch_bonus_requires_independent_source(yes: str, no: str):
+    def branch(source: str) -> str:
+        return f"""            data = pl.load({source},[0,0],[16,512])
+            scratch = pl.tile.create([16,512],dtype=pl.FP32)
+            sums = pl.tile.row_sum(data,scratch)
+            expanded = pl.tile.row_expand(data,sums)
+            updated = pl.store(expanded,[0,0],state)
+            result = pl.yield_(updated)"""
+
+    function = pl.parse(f"""@pl.function(type=pl.FunctionType.AIV)
+def main(inp: pl.Tensor[[16,512],pl.FP32], flag: pl.Scalar[pl.BOOL],
+         out: pl.InOut[pl.Tensor[[16,512],pl.FP32]]):
+    for k,(state,) in pl.pipeline(16, stage=4, init_values=(out,)):
+        if flag:
+{branch(yes)}
+        else:
+{branch(no)}
+        final = pl.yield_(result)
+    return final
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program, lowered = _before_allocation(function)
+        placement = testing.get_dsa_allocation_decision(lowered, program)["placement"]
+    assert placement["relaxed_attempt"] is not None and placement["relaxed_attempt"]["status"] == "feasible"
+    weights = {entry["intervals"]: entry["weight"] for entry in placement["relaxations"]}
+    # The two first-stage loads and final-stage scratch roots are in
+    # then/else order. Only an independent branch earns the extra unit.
+    assert weights[0, 25] == (2 if yes == "inp" else 1)
+    assert weights[4, 29] == (2 if no == "inp" else 1)
+    assert {w["guard_value"] for w in placement["pipeline_turnovers"]} == {
+        guard for guard, source in ((True, yes), (False, no)) if source == "inp"
+    }
+
+
+def _before_allocation(fn: ir.Function) -> tuple[ir.Program, ir.Function]:
+    program = ir.Program([fn], "main", fn.span)
+    manager = PassManager(OptimizationStrategy.Default)
+    for name, step in zip(manager.pass_names, manager.passes, strict=True):
+        if name == "AllocateMemoryAddr":
+            break
+        program = step(program)
+    return program, next(iter(program.functions.values()))
+
+
+def test_guarded_execution_work_scales_with_statements():
+    n, visits = 64, 4
+    body = []
+    for i in range(n):
+        if i % 4 == 0:
+            body.extend(["        if b and c and d:", "            pl.system.barrier(pipe=pl.PipeType.ALL)"])
+        guard = "p" if i % 2 else "not p"
+        body.extend(
+            [
+                f"        if {guard}:",
+                f"            v{i} = pl.tile.full([1,8],dtype=pl.FP32,value=1.0)",
+                f"            s{i} = pl.store(v{i},[{i},0],out)",
+            ]
+        )
+    fn = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def main(out: pl.Out[pl.Tensor[[{n},8],pl.FP32]], p: pl.Scalar[pl.BOOL],
+         b: pl.Scalar[pl.BOOL], c: pl.Scalar[pl.BOOL], d: pl.Scalar[pl.BOOL]):
+    for k in pl.range({visits}):
+"""
+        + "\n".join(body)
+        + "\n"
+    )
+    assert isinstance(fn, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program, lowered = _before_allocation(fn)
+        decision = testing.get_dsa_allocation_decision(lowered, program)
+        assert decision["production_edges"] == testing.recognize_dsa_reuse_penalties(
+            lowered, reference_enumeration=True, program=program
+        )
+    # Exactly two mutually exclusive groups of 32. Every same-group pair
+    # can hand off on the bypass of all sixteen conditional fences.
+    edges = decision["production_edges"]
+    assert edges is not None
+    assert {(edge["first_interval"], edge["second_interval"]) for edge in edges} == {
+        (i, j) for i in range(n) for j in range(i + 1, n) if i % 2 == j % 2
+    }
+    work = decision["placement"]["recognition_work"]
+    assert work["candidate_pairs"] == 2016
+    assert 0 < work["execution_scenarios"] <= (128 + 16) * 4 * 16
+    assert 0 < work["guard_nodes"] <= 3 * work["execution_scenarios"]
+    assert 0 < work["fence_probes"] <= 16 * 17 // 2
+    assert work["bounded_analysis_fallbacks"] == 0
+
+
+def test_execution_budget_does_not_prove_missing_visits_impossible():
+    # With 16 assignments and 8 visits, the budget covers 512 statements.
+    # It runs out within root 5, leaving even the fill of root 6 uncached.
+    body = []
+    for root in range(7):
+        body.append(f"        v{root} = pl.tile.full([1,8],dtype=pl.FP32,value=1.0)")
+        for i in range(90):
+            row = root * 90 + i
+            body.append(f"        if p:\n            s{row} = pl.store(v{root},[{row},0],out)")
+    fn = pl.parse(
+        """@pl.function(type=pl.FunctionType.AIV)
+def main(out: pl.Out[pl.Tensor[[630,8],pl.FP32]], p: pl.Scalar[pl.BOOL],
+         b: pl.Scalar[pl.BOOL], c: pl.Scalar[pl.BOOL], d: pl.Scalar[pl.BOOL]):
+    for k in pl.range(8):
+"""
+        + "\n".join(body)
+        + "\n"
+    )
+    assert isinstance(fn, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program, lowered = _before_allocation(fn)
+        decision = testing.get_dsa_allocation_decision(lowered, program)
+        edges = decision["production_edges"]
+        assert edges == testing.recognize_dsa_reuse_penalties(
+            lowered, reference_enumeration=True, program=program
+        )
+    work = decision["placement"]["recognition_work"]
+    assert work["execution_scenarios"] == 65_536 and work["bounded_analysis_fallbacks"] > 0
+    assert edges is not None
+    assert {(edge["first_interval"], edge["second_interval"]) for edge in edges} == {
+        (i, j) for i in range(7) for j in range(i + 1, 7)
+    }
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

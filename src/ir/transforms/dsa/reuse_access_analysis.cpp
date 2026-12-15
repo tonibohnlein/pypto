@@ -166,7 +166,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
       const auto scalar = As<ScalarType>(param->GetType());
       if (scalar && scalar->dtype_ == DataType::BOOL) facts_.boolean_parameters_.push_back(param.get());
       if (TracksAccessFacts()) {
-        if (track_issue_dependencies_ || track_index_dependencies_) facts_.parameters_.insert(param.get());
+        facts_.parameters_.insert(param.get());
         if (scalar) facts_.scalar_parameters_.insert(param.get());
         if (const auto interval = facts_.footprints_.FindInterval(param)) {
           facts_.parameter_intervals_.insert(*interval);
@@ -1041,6 +1041,7 @@ AccessAnalysis::AccessAnalysis(const FunctionPtr& function, const AllocationPlan
   Builder builder(*this, plan, tuples.Elements(), recorder,
                   function->GetAttr<bool>(kAttrBufferIrSelected, false), function->params_, work);
   builder.Collect(function->body_);
+  BuildExecutionMasks(work);
 }
 
 const std::vector<DirectionalAccess>& AccessAnalysis::DirectionalAccesses(size_t interval) const {
@@ -1049,10 +1050,9 @@ const std::vector<DirectionalAccess>& AccessAnalysis::DirectionalAccesses(size_t
   return found == directional_accesses_.end() ? empty : found->second;
 }
 
-bool AccessAnalysis::IsInvariantLoopScalar(const Var* var, const CountedLoop& loop) const {
+bool AccessAnalysis::IsLoopInvariantValue(const Var* var, const CountedLoop& loop) const {
   const auto definition = definition_nodes_.find(var);
-  return scalar_parameters_.count(var) != 0 ||
-         (definition != definition_nodes_.end() && definition->second.node < loop.node);
+  return IsParameter(var) || (definition != definition_nodes_.end() && definition->second.node < loop.node);
 }
 
 bool AccessAnalysis::IsLoopInduction(const Var* var, const AccessEndpoint& endpoint) const {
@@ -1117,6 +1117,7 @@ bool AccessAnalysis::IsConditionalDefinition(const Var* var, const AccessEndpoin
 
 const char* AccessAnalysis::DirectionalPolicyBlocker(bool carried) const {
   if (!use_directional_policy_) return "unsupported_lowering";
+  if (execution_budget_exhausted_) return "execution_budget_exhausted";
   if (exceeds_directional_control_depth_) return "control_depth_limit";
   if (unmodelled_sync_) return "unmodelled_sync";
   if (HasEarlyExit()) return "unknown_early_exit";

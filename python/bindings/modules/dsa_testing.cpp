@@ -254,6 +254,9 @@ nb::dict SerializeRecognitionWork(const adapter::ReuseRecognitionWork& work) {
   result["frontier_dominance_comparisons"] = work.frontier_dominance_comparisons;
   result["candidate_pairs"] = work.candidate_pairs;
   result["endpoint_tests"] = work.endpoint_tests;
+  result["guard_nodes"] = work.guard_nodes;
+  result["execution_scenarios"] = work.execution_scenarios;
+  result["fence_probes"] = work.fence_probes;
   result["bounded_analysis_fallbacks"] = work.bounded_analysis_fallbacks;
   return result;
 }

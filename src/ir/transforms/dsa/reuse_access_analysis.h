@@ -11,6 +11,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
 #define PYPTO_IR_TRANSFORMS_DSA_REUSE_ACCESS_ANALYSIS_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -96,6 +97,24 @@ struct CountedLoop {
 };
 
 constexpr size_t kLoopPlacementAccessLimit = 64;
+constexpr size_t kLoopIterationLimit = 8;
+
+// Bits select Boolean assignments. Each entry describes one visit of the
+// same counted loop. Unknown guards contribute only to may, never to must.
+using VisitMasks = std::array<uint16_t, kLoopIterationLimit>;
+struct ExecutionMasks {
+  VisitMasks must{};
+  VisitMasks may{};
+  size_t visits = 0;
+  size_t preceding_fences = 0;
+};
+
+// ranges[i][j] covers exactly the all-pipe fences in [i, j) in this loop
+// stack. At most 32 fences per function, shared by every pair query.
+struct FenceIntervals {
+  std::vector<size_t> nodes;
+  std::vector<std::vector<VisitMasks>> ranges;
+};
 
 // Optional evidence sink. Its record IDs index the caller's selected operands,
 // never the execution-order graph. No sink survives in the query object.
@@ -143,10 +162,18 @@ class AccessAnalysis {
   ExprPtr DefinitionOf(const VarPtr& value) const { return footprints_.Views().DefinitionOf(value); }
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
   const auto& IntervalsByBase() const { return footprints_.IntervalsByBase(); }
+  const ExecutionMasks* ExecutionAt(size_t node) const {
+    const auto it = executions_.find(node);
+    return it == executions_.end() ? nullptr : &it->second;
+  }
+  const FenceIntervals* FencesIn(const std::vector<size_t>& loops) const {
+    const auto it = fence_intervals_.find(loops);
+    return it == fence_intervals_.end() ? nullptr : &it->second;
+  }
   bool HasRepeatingLoop() const { return has_repeating_loop_; }
   bool HasEarlyExit() const { return early_exit_count_ != 0; }
   bool HasUnmodelledSync() const { return unmodelled_sync_; }
-  bool IsInvariantLoopScalar(const Var* var, const CountedLoop& loop) const;
+  bool IsLoopInvariantValue(const Var* var, const CountedLoop& loop) const;
   bool ExceedsDirectionalControlDepth() const { return exceeds_directional_control_depth_; }
   bool IsParameterInterval(size_t interval) const { return parameter_intervals_.count(interval) != 0; }
   bool IsParameter(const Var* var) const { return parameters_.count(var) != 0; }
@@ -189,6 +216,10 @@ class AccessAnalysis {
   std::map<size_t, AccumulatorAccesses> accumulator_accesses_;
   std::map<size_t, CountedLoop> loops_;
   std::map<size_t, ExprPtr> guards_;
+  void BuildExecutionMasks(ReuseRecognitionWork* work);
+  bool execution_budget_exhausted_ = false;
+  std::unordered_map<size_t, ExecutionMasks> executions_;
+  std::map<std::vector<size_t>, FenceIntervals> fence_intervals_;
   std::vector<AccessEndpoint> all_pipe_fences_;
   std::vector<const Var*> boolean_parameters_;
   std::unordered_set<const Var*> scalar_parameters_;

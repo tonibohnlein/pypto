@@ -40,7 +40,6 @@ struct ExecutionChoice {
 
 constexpr size_t kGuardExpressionLimit = 24;
 constexpr size_t kBooleanParameterLimit = 4;
-constexpr uint64_t kLoopIterationLimit = 8;
 
 struct HandoffScenario {
   ExecutionChoice before;

@@ -13,11 +13,12 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from math import isfinite
 from typing import TYPE_CHECKING, Literal
 
-from pypto.pypto_core import testing
+from pypto.pypto_core import backend, ir, testing
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -49,6 +50,8 @@ class EventKey:
     initial: OperandSite
     iteration: Iteration
     crossed_loop: int | None
+    window_group: int = 0
+    owner: str = ""
 
 
 @dataclass(frozen=True)
@@ -144,6 +147,11 @@ def collect_pricing_events(
             f"Pricing requires {len(requested)} pair explanations, exceeding pair_limit={pair_limit}"
         )
 
+    # Operand numbering and group IDs are local to one input and target.
+    # Also bind the key to the actual simultaneous windows, so changing
+    # the proof or its enumeration cannot silently reinterpret old counts.
+    identity = sha256(ir.serialize(program if program is not None else function))
+    identity.update(str((function.name, backend.get_backend_type())).encode())
     grouped: dict[EventKey, set[Window | None]] = defaultdict(set)
     for a, b in sorted(requested):
         explanation = testing.explain_dsa_reuse_penalties(function, a, b, program=program)
@@ -156,7 +164,9 @@ def collect_pricing_events(
                 raise ValueError(
                     f"Production activation has inconsistent operand sites for interval pair {(a, b)}"
                 )
-            key = EventKey(terminal, initial, event["iteration"], event["crossed_loop"])
+            key = EventKey(
+                terminal, initial, event["iteration"], event["crossed_loop"], event["window_group"]
+            )
             window = event["window"]
             grouped[key].add(window)
             # The solver's edge is in canonical interval order, while each
@@ -169,10 +179,13 @@ def collect_pricing_events(
         if not windows or (set() if None in windows else windows) != expected:
             raise ValueError(f"Incomplete production activation evidence for interval pair {(a, b)}")
 
-    events = tuple(
-        PricingEvent(key, tuple(sorted(windows, key=lambda window: window or ())))
-        for key, windows in grouped.items()
-    )
+    def make_event(key: EventKey, alternatives: set[Window | None]) -> PricingEvent:
+        simultaneous = tuple(sorted(alternatives, key=lambda window: window or ()))
+        digest = identity.copy()
+        digest.update(repr(simultaneous).encode())
+        return PricingEvent(replace(key, owner=digest.hexdigest()), simultaneous)
+
+    events = tuple(make_event(key, windows) for key, windows in grouped.items())
     return PricingCatalogue(sizes, events)
 
 

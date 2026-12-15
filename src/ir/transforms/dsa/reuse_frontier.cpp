@@ -35,7 +35,6 @@
 #include "reuse_directional.h"
 #include "reuse_execution_order.h"
 #include "reuse_execution_paths.h"
-#include "reuse_guarded_transfer.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
@@ -86,26 +85,18 @@ std::vector<AccessEndpoint> BuildTerminalFrontier(const std::vector<AccessEndpoi
     }
   }
 
-  std::vector<AccessEndpoint> candidates;
-  candidates.reserve(representatives.size());
-  for (auto& [key, access] : representatives) {
-    static_cast<void>(key);
-    candidates.push_back(std::move(access));
-  }
-
-  // A candidate is maximal when no other candidate follows it. The set is one
-  // entry per (resource, control path, byte range). Distinct guards can
-  // keep every entry live, so reserve for the full scan before we start.
+  // Compress only the output candidates. A nonterminal direct consumer
+  // can prove a write has completed even when a later alias cannot.
   std::vector<AccessEndpoint> maximal;
-  maximal.reserve(candidates.size());
-  for (const AccessEndpoint& candidate : candidates) {
-    const bool dominated =
-        std::any_of(candidates.begin(), candidates.end(), [&](const AccessEndpoint& other) {
-          if (work) ++work->frontier_dominance_comparisons;
-          // A later access in an optional arm cannot discharge a prior
-          // access on executions that bypass the arm.
-          return CompletionOrdered(order, candidate, other) && CoversControlPath(other, candidate);
-        });
+  maximal.reserve(representatives.size());
+  for (const auto& entry : representatives) {
+    const auto& candidate = entry.second;
+    const bool dominated = std::any_of(accesses.begin(), accesses.end(), [&](const AccessEndpoint& other) {
+      if (work) ++work->frontier_dominance_comparisons;
+      // A later access in an optional arm cannot discharge a prior
+      // access on executions that bypass the arm.
+      return CompletionOrdered(order, candidate, other) && CoversControlPath(other, candidate);
+    });
     if (!dominated) maximal.push_back(candidate);
   }
   return maximal;
@@ -153,18 +144,21 @@ std::vector<size_t> DistinctResources(const std::vector<AccessEndpoint>& accesse
 // guards. Larger frontiers retain all possible terminals. No IR is revisited.
 constexpr size_t kProjectedSummaryAccessLimit = 32;
 
-void RefineTerminalPaths(AllocationFrontier& frontier, const OrderIndex& order, ReuseRecognitionWork* work) {
+void RefineTerminalPaths(AllocationFrontier& frontier, const std::vector<AccessEndpoint>& accesses,
+                         const OrderIndex& order, ReuseRecognitionWork* work) {
   auto& terminals = frontier.terminal;
   if (terminals.size() > kProjectedSummaryAccessLimit) {
     if (work) ++work->bounded_analysis_fallbacks;
     return;
   }
-  if (std::none_of(terminals.begin(), terminals.end(),
+  if (std::none_of(accesses.begin(), accesses.end(),
                    [](const AccessEndpoint& access) { return !access.branch_path.empty(); })) {
     return;
   }
   for (const auto& old : terminals) {
-    for (const auto& next : terminals) {
+    // Include intermediate consumers on the paths where they run. The
+    // representative for their resource need not name the original value.
+    for (const auto& next : accesses) {
       if (next.branch_path.empty() || old.loop_stack != next.loop_stack) continue;
       if (work) ++work->frontier_dominance_comparisons;
       if (!CompletionOrdered(order, old, next)) continue;
@@ -188,63 +182,7 @@ AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const O
   frontier.terminal = BuildTerminalFrontier(summary.accesses, order, work);
   frontier.initial_write =
       BuildInitialWriteFrontier(summary.accesses, order, &frontier.conservative_initial_anchor, work);
-  RefineTerminalPaths(frontier, order, work);
-  frontier.terminal_resources = DistinctResources(frontier.terminal);
-  frontier.initial_resources = DistinctResources(frontier.initial_write);
-  return frontier;
-}
-
-// This bounded whole-root transfer walks guarded occurrences in statement
-// order in the selected resource index. A site keeps its branch tags:
-// an access in an optional arm cannot retire an earlier site on the bypass,
-// and an initial access can be suppressed only by a predecessor covering its
-// path. Opposite arms therefore remain separate at the implicit join. The
-// resource index supplies the historical completion relation; this is not a
-// general region summary or a new completion proof. Loop joins are deferred.
-constexpr size_t kProjectedSummaryDepthLimit = 16;
-
-const char* ProjectedSummaryFallback(const AllocationAccessSummary& summary) {
-  if (summary.unsupported_accesses || summary.accesses.empty()) return "incomplete";
-  if (summary.accesses.size() > kProjectedSummaryAccessLimit) return "access_limit";
-  for (const auto& access : summary.accesses) {
-    if (!access.loop_stack.empty()) return "loop";
-    if (access.branch_path.size() > kProjectedSummaryDepthLimit) return "control_depth";
-  }
-  return nullptr;
-}
-
-AllocationFrontier BuildBoundedGuardedTransfer(const AllocationAccessSummary& summary,
-                                               const OrderIndex& order, ReuseRecognitionWork* work) {
-  AllocationFrontier frontier;
-  if (summary.unsupported_accesses || summary.accesses.empty()) return frontier;
-  frontier.complete = true;
-  std::vector<size_t> sequence;
-  sequence.reserve(summary.accesses.size());
-  for (size_t i = 0; i < summary.accesses.size(); ++i) sequence.push_back(i);
-  std::stable_sort(sequence.begin(), sequence.end(), [&](size_t lhs, size_t rhs) {
-    return summary.accesses[lhs].node < summary.accesses[rhs].node;
-  });
-  const auto compose = [&](const auto& self, size_t begin, size_t end) -> reuse_access::GuardedTransferState {
-    if (end - begin == 1) return {{sequence[begin]}, {sequence[begin]}};
-    const size_t middle = begin + (end - begin) / 2;
-    auto left = self(self, begin, middle);
-    auto right = self(self, middle, end);
-    return reuse_access::ComposeGuarded(std::move(left), right, summary.accesses, order, ProjectedEndpointKey,
-                                        CompletionOrdered, CoversControlPath, [&] {
-                                          if (work) ++work->frontier_dominance_comparisons;
-                                        });
-  };
-  auto state = compose(compose, 0, sequence.size());
-  std::sort(state.first.begin(), state.first.end());
-  std::sort(state.terminal.begin(), state.terminal.end(), [&](size_t lhs, size_t rhs) {
-    return ProjectedEndpointKey(summary.accesses[lhs]) < ProjectedEndpointKey(summary.accesses[rhs]);
-  });
-  for (size_t index : state.first) {
-    frontier.initial_write.push_back(summary.accesses[index]);
-    frontier.conservative_initial_anchor |= summary.accesses[index].access_kind != AccessKind::Write;
-  }
-  for (size_t index : state.terminal) frontier.terminal.push_back(summary.accesses[index]);
-  RefineTerminalPaths(frontier, order, work);
+  RefineTerminalPaths(frontier, summary.accesses, order, work);
   frontier.terminal_resources = DistinctResources(frontier.terminal);
   frontier.initial_resources = DistinctResources(frontier.initial_write);
   return frontier;
@@ -270,32 +208,6 @@ void QualifyEndpoints(AllocationFrontier& frontier, const AccessAnalysis& analys
   }
 }
 
-// Testing-only differential includes the selected representative, not just
-// the eventual pair edges. These fields are consumed by promotion and by the
-// explanation interface; equal resources alone are insufficient.
-bool SameProjectedEndpoint(const AccessEndpoint& lhs, const AccessEndpoint& rhs) {
-  return std::tie(lhs.node, lhs.statement, lhs.global_order, lhs.operand_position, lhs.operand_index,
-                  lhs.access_kind, lhs.route.source, lhs.route.destination, lhs.route.resource,
-                  lhs.memory_space, lhs.branch_path, lhs.loop_stack, lhs.byte_offset, lhs.byte_size,
-                  lhs.range_known, lhs.full_allocation, lhs.record, lhs.proved_explicit_store,
-                  lhs.proved_whole_load, lhs.exact_operand_role_access) ==
-         std::tie(rhs.node, rhs.statement, rhs.global_order, rhs.operand_position, rhs.operand_index,
-                  rhs.access_kind, rhs.route.source, rhs.route.destination, rhs.route.resource,
-                  rhs.memory_space, rhs.branch_path, rhs.loop_stack, rhs.byte_offset, rhs.byte_size,
-                  rhs.range_known, rhs.full_allocation, rhs.record, rhs.proved_explicit_store,
-                  rhs.proved_whole_load, rhs.exact_operand_role_access);
-}
-
-bool SameProjectedFrontier(const AllocationFrontier& lhs, const AllocationFrontier& rhs) {
-  const auto same = [](const std::vector<AccessEndpoint>& a, const std::vector<AccessEndpoint>& b) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), SameProjectedEndpoint);
-  };
-  return lhs.complete == rhs.complete && lhs.conservative_initial_anchor == rhs.conservative_initial_anchor &&
-         lhs.terminal_resources == rhs.terminal_resources && lhs.initial_resources == rhs.initial_resources &&
-         lhs.retired_on == rhs.retired_on && same(lhs.terminal, rhs.terminal) &&
-         same(lhs.initial_write, rhs.initial_write);
-}
-
 // A root can meet another lifetime in its pool iff some interval ends
 // before its start or starts after its end. The effective lifetimes are
 // nonempty and half-open, so the root itself cannot satisfy either test.
@@ -306,8 +218,7 @@ struct PoolBounds {
 
 // Reserve work in allocation order before constructing a summary. Each
 // of the initial, terminal and retirement scans costs at most n*n probes.
-// The same reservation covers both frontier engines, independent of early
-// returns, requested explanations and enumeration strategy.
+// Reserve before enumeration so tracing and traversal order cannot affect eligibility.
 class FrontierBudget {
  public:
   FrontierBudget(size_t root_work, size_t pair_work) : remaining_(root_work), pair_remaining_(pair_work) {}
@@ -334,7 +245,6 @@ class FrontierBudget {
 }  // namespace
 
 AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const AccessAnalysis& analysis,
-                               ReuseEnumeration enumeration, FrontierTrace* trace,
                                ReuseRecognitionWork* work) {
   AccessFrontiers result;
   if (!analysis.AdditionalNodes().empty()) {
@@ -382,24 +292,10 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     INTERNAL_CHECK(!summary.Extended() || qualify) << "Missing order for proved Vec access";
     const auto& order =
         summary.Extended() && result.augmented_order ? *result.augmented_order : analysis.Order();
-    const char* fallback = qualify ? ProjectedSummaryFallback(summary) : "ineligible_pool";
-    if (qualify && work && fallback && summary.unsupported_accesses == 0 && !summary.accesses.empty()) {
-      ++work->bounded_analysis_fallbacks;
-    }
-    auto frontier =
-        fallback ? BuildFrontier(summary, order, work) : BuildBoundedGuardedTransfer(summary, order, work);
-    if (qualify) {
-      // Compare only admitted summaries. Both engines use the same budget.
-      if (enumeration == ReuseEnumeration::ReferenceAllPairs || trace) {
-        const auto reference = BuildFrontier(summary, order, nullptr);
-        const bool equal = SameProjectedFrontier(frontier, reference);
-        INTERNAL_CHECK(equal) << "Guarded frontier mismatch at allocation " << index;
-        if (trace && (index == trace->first || index == trace->second)) {
-          trace->comparisons.push_back({index, fallback ? fallback : "composed", equal});
-        }
-      }
-      QualifyEndpoints(frontier, analysis, allocation_plan, index);
-    }
+    // CompletionOrdered is a sufficient proof, not a transitive relation.
+    // A nonminimal predecessor can be the only direct proof for an alias.
+    auto frontier = BuildFrontier(summary, order, work);
+    if (qualify) QualifyEndpoints(frontier, analysis, allocation_plan, index);
     if (!directional_blocker && directional > 0) {
       if (!carried_directional || carried_budget.Reserve(directional)) {
         frontier.directional = BuildDirectionalRoles(allocation_plan, index, analysis, work);

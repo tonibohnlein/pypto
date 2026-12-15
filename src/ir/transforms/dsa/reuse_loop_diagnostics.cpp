@@ -208,7 +208,7 @@ bool IsInvariantLoopBound(const ExprPtr& expr, const CountedLoop& loop, const Ac
   if (As<ConstInt>(expr)) return true;
   if (As<IterArg>(expr)) return false;
   if (const auto var = AsVarLike(expr)) {
-    return As<ScalarType>(var->GetType()) && analysis.IsInvariantLoopScalar(var.get(), loop);
+    return As<ScalarType>(var->GetType()) && analysis.IsLoopInvariantValue(var.get(), loop);
   }
   if (const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr)) {
     return IsInvariantLoopBound(binary->left_, loop, analysis, budget) &&
