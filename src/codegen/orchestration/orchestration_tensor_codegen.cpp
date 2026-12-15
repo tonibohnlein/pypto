@@ -308,50 +308,6 @@ std::vector<size_t> OrchestrationStmtCodegen::CollectOutIndices(const FunctionPt
   return out_indices;
 }
 
-// Return-position -> callee param-index map, read straight off the callee's
-// ReturnStmt or the writable tensor slots of an extern signature, memoized per callee.
-// Pipeline IR satisfies IRProperty::ReturnParamsExplicit, making this a lookup
-// rather than an analysis. An ambiguous extern declaration raises here: it must
-// never enter the legacy positional fallback for non-external open IR.
-const std::vector<std::optional<size_t>>& OrchestrationStmtCodegen::GetReturnedParamIndices(
-    const FunctionPtr& callee, bool tuple_elements) {
-  const bool project = tuple_elements && ir::return_lineage::HasSingleTupleReturn(callee);
-  auto& cache = project ? tuple_element_indices_cache_ : returned_param_indices_cache_;
-  auto [it, inserted] = cache.try_emplace(callee.get());
-  if (inserted) {
-    it->second = project ? ir::return_lineage::ReturnedTupleElementParamIndices(callee, program_)
-                         : ir::return_lineage::ExplicitReturnedParamIndices(callee);
-  }
-  return it->second;
-}
-
-// Decide whether the precise return->param map is trustworthy for this call.
-// It must be non-empty AND every return position whose declared type is a
-// tensor must have resolved to a param. If a tensor writeback failed to
-// trace, we keep the legacy heuristic to avoid regressing shapes the tracer
-// does not model (a missed tensor alias would emit an undeclared symbol).
-bool OrchestrationStmtCodegen::IsReturnedParamMapPrecise(const std::vector<std::optional<size_t>>& ret_map,
-                                                         const CallPtr& call) {
-  if (ret_map.empty()) return false;
-  auto tuple_ty = As<TupleType>(call->GetType());
-  if (!tuple_ty) return false;
-  // Kernel-result positions to validate. For a submit call the trailing tuple
-  // element is the producer TASK_ID, not a kernel result, so it has no
-  // ret_map entry — exclude it from the expected count.
-  size_t expected = tuple_ty->types_.size();
-  if (IsSubmitCall(call) && expected > 0) --expected;
-  // A short map leaves trailing tensor outputs unchecked: treat as imprecise
-  // so the caller falls back to the heuristic instead of silently skipping an
-  // unmapped tensor alias.
-  if (ret_map.size() < expected) return false;
-  for (size_t j = 0; j < expected; ++j) {
-    if (AsTensorTypeLike(tuple_ty->types_[j]) && !ret_map[j].has_value()) {
-      return false;
-    }
-  }
-  return true;
-}
-
 void OrchestrationStmtCodegen::EmitTensorAlias(const Var* result_var, const std::string& alias_name,
                                                const CallPtr& call, size_t arg_idx) {
   std::string out_arg = TryGetVarName(call->args_[arg_idx]);
@@ -560,7 +516,7 @@ void OrchestrationStmtCodegen::GenerateSingleReturnAlias(const Var* result_var, 
   // into the wrong buffer (#1702). Pipeline IR satisfies ReturnParamsExplicit
   // so this is a pointer-identity lookup; the fallback is reachable only for
   // IR with a single output, where it is unambiguous.
-  const auto& ret_map = GetReturnedParamIndices(callee);
+  const auto& ret_map = returns_.Lookup(callee, program_, call);
   auto returned_idx = ret_map.empty() ? std::nullopt : ret_map[0];
   if (!returned_idx && out_indices.empty()) return;
   INTERNAL_CHECK_SPAN(returned_idx.has_value() || out_indices.size() == 1, call->span_)
@@ -587,8 +543,8 @@ void OrchestrationStmtCodegen::GenerateTupleReturnAliases(const CallPtr& call, c
   // every carry to the wrong source tensor. Fall back to the heuristic when
   // the map is not fully trustworthy (Group/Spmd wrappers with no traceable
   // top-level ReturnStmt, or return shapes the tracer cannot model).
-  const auto& ret_param_map = GetReturnedParamIndices(callee, /*tuple_elements=*/true);
-  const bool precise = IsReturnedParamMapPrecise(ret_param_map, call);
+  const auto& ret_param_map = returns_.Lookup(callee, program_, call);
+  const bool precise = !ret_param_map.empty();
 
   // Legacy heuristic state — only computed when the precise map is unusable.
   // Classify output slots by the callee's ``ParamDirection`` (not the
@@ -673,10 +629,7 @@ void OrchestrationStmtCodegen::GenerateTupleReturnAliases(const CallPtr& call, c
 /// construct captures; it distinguishes a submit call from an ordinary
 /// multi-output kernel call (which has no TaskId tail element).
 bool OrchestrationStmtCodegen::IsSubmitCall(const CallPtr& call) {
-  auto tuple_ty = As<TupleType>(call->GetType());
-  if (!tuple_ty || tuple_ty->types_.empty()) return false;
-  auto last = As<ScalarType>(tuple_ty->types_.back());
-  return last != nullptr && last->dtype_ == DataType::TASK_ID;
+  return ir::return_lineage::HasTaskIdTail(call);
 }
 
 /// Emit aliases for a ``pl.submit(...)`` kernel call. Tuple elements
@@ -705,8 +658,8 @@ void OrchestrationStmtCodegen::GenerateSubmitReturnAliases(const CallPtr& call, 
   // param written in place but not returned — issue #1573). Fall back to the
   // direction-based tail heuristic when the map is not fully trustworthy
   // (Group/Spmd wrappers, or shapes the tracer cannot model).
-  const auto& ret_param_map = GetReturnedParamIndices(callee);
-  const bool precise = IsReturnedParamMapPrecise(ret_param_map, call);
+  const auto& ret_param_map = returns_.Lookup(callee, program_, call);
+  const bool precise = !ret_param_map.empty();
 
   // Legacy heuristic state — only computed when the precise map is unusable.
   // Kernel output param positions, in declared order, classified by the

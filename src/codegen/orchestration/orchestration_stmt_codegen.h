@@ -42,6 +42,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -472,12 +473,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   std::vector<size_t> CollectOutIndices(const ir::FunctionPtr& callee);
 
-  const std::vector<std::optional<size_t>>& GetReturnedParamIndices(const ir::FunctionPtr& callee,
-                                                                    bool tuple_elements = false);
-
-  static bool IsReturnedParamMapPrecise(const std::vector<std::optional<size_t>>& ret_map,
-                                        const ir::CallPtr& call);
-
   void EmitTensorAlias(const ir::Var* result_var, const std::string& alias_name, const ir::CallPtr& call,
                        size_t arg_idx);
 
@@ -752,13 +747,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
   ir::alloc_batching::GMPipeConsumerIndex gm_pipe_consumers_;
   std::unordered_map<std::string, std::string> tensor_create_size_expr_by_emit_name_;
   std::unordered_map<std::string, std::string> dist_param_to_ctx_param_;
-  /// Memoizes ``ExplicitReturnedParamIndices`` per callee Function. Tuple/submit
-  /// alias generation runs once per call site, but distinct call sites may
-  /// share a callee; caching the per-callee return→param map keeps the codegen
-  /// from re-walking the same callee body and stays within the O(N log N) pass
-  /// budget.
-  std::unordered_map<const ir::Function*, std::vector<std::optional<size_t>>> returned_param_indices_cache_;
-  std::unordered_map<const ir::Function*, std::vector<std::optional<size_t>>> tuple_element_indices_cache_;
+  ir::return_lineage::OrchestrationReturnMap returns_{
+      ir::return_lineage::OrchestrationReturnMap::Exits::Normalized};
   /// The program and each wrapper's first inner call are immutable during
   /// emission. Key by the owning function: Submit lookups create transient Call
   /// views. Repeated dispatches then share one batch lineage/body index.

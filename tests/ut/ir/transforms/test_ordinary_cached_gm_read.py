@@ -379,6 +379,88 @@ def test_guarded_graph_origin_alternatives_and_rebinding(vector):
         assert not passes.realize_sync()(aliased)[owner.name].attrs[PYPTO_AUTOSYNC_ATTR]
 
 
+@pytest.mark.parametrize("result", ["tuple", "flat", "submit"])
+@pytest.mark.parametrize(
+    "case", ["reordered", "alias", "unresolved-sibling", "conflicting-exit", "same-exits"]
+)
+def test_callee_result_origins_require_complete_writeback_map(result, case):
+    owner = _owner()
+    template = _caller(owner, "fresh")
+    span = template.span
+    lhs, rhs, table = template.params
+    create, invoke, ret = template.body.stmts
+    read, fresh = (ir.Var(name, table.type, span) for name in ("read", "fresh"))
+    cond = ir.Var("choose", ir.ScalarType(ir.DataType.BOOL), span)
+    fields = [table.type, table.type]
+
+    def returns(first, second):
+        values = [first, second]
+        return ir.ReturnStmt([ir.MakeTuple(values, span)] if result == "tuple" else values, span)
+
+    statements = []
+    second = read
+    if case in ("conflicting-exit", "same-exits"):
+        early = ir.ControlFlowBody([returns(fresh, read)], [], span)
+        statements.append(ir.IfStmt(cond, early, ir.ControlFlowBody(span), [], span))
+    if case == "unresolved-sibling":
+        # Only field 0 is consumed. If field 1 is ambiguous the emitter
+        # switches the entire tuple to positional binding, including field 0.
+        second = ir.Var("merged", table.type, span)
+        arms = [ir.ControlFlowBody([], [value], span) for value in (fresh, read)]
+        statements.append(ir.IfStmt(cond, *arms, [second], span))
+    first = read if case in ("alias", "conflicting-exit") else fresh
+    statements.append(returns(first, second))
+    helper = ir.Function(
+        "pair",
+        [read, fresh, cond],
+        [ir.TupleType(fields)] if result == "tuple" else fields,
+        ir.SeqStmts(statements, span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=owner.ir_stage,
+    )
+    flag = ir.Var("flag", cond.type, span)
+    args = [table, create.var, flag]
+    callee = ir.GlobalVar(helper.name)
+    if result == "submit":
+        result_type = ir.TupleType([*fields, ir.ScalarType(ir.DataType.TASK_ID)])
+        dispatch = ir.Submit(callee, args, [], result_type, span)
+    else:
+        dispatch = ir.Call(callee, args, ir.TupleType(fields), span)
+    pair = ir.Var("pair_result", dispatch.type, span)
+    output = ir.Var("output", table.type, span)
+    use = ir.Call(ir.GlobalVar(owner.name), [lhs, rhs, output, table], invoke.value.type, span)
+    body = ir.SeqStmts(
+        [
+            create,
+            ir.AssignStmt(pair, dispatch, span),
+            ir.AssignStmt(output, ir.TupleGetItemExpr(pair, 0, span), span),
+            ir.AssignStmt(invoke.var, use, span),
+            ret,
+        ],
+        span,
+    )
+    main = ir.Function(
+        "main", [*template.params, flag], template.return_types, body, span, ir.FunctionType.Orchestration
+    )
+    program = ir.Program([owner, helper, main], "ReturnedPair", span)
+    with _context(False):
+        physical = passes.realize_sync()(program)
+        if case in ("reordered", "alias"):
+            normalized = passes.normalize_return_order()(physical)
+            lowered = passes.materialize_runtime_scopes()(passes.derive_call_directions()(normalized))
+            code = codegen.generate_orchestration(lowered, lowered["main"]).code
+            destination = "out" if case == "reordered" else "ext_table"
+            assert f"params_t1.add_inout({destination});" in code
+            assert "params_t1.add_input(ext_table);" in code
+        if case in ("reordered", "same-exits"):
+            _check_physical(physical, owner.name, whole_module=False)
+        else:
+            attrs = physical[owner.name].attrs
+            assert not attrs[PYPTO_AUTOSYNC_ATTR]
+            assert "a GM write in the dispatch" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
 def _tuple_caller(owner, case):
     template = _caller(owner, "fresh")
     span = template.span

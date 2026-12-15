@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "pypto/ir/expr.h"
@@ -147,6 +148,34 @@ std::vector<std::optional<size_t>> ExplicitReturnedParamIndices(const FunctionPt
 
 /// First-position convenience wrapper over ExplicitReturnedParamIndices.
 std::optional<size_t> ExplicitReturnedParamIndex(const FunctionPtr& func);
+
+/// A Submit's trailing task ID is outside the callee's writeback map.
+bool HasTaskIdTail(const CallPtr& call);
+
+/// Post-normalization tensor aliases for one immutable Program. Codegen can
+/// rely on ReturnParamsExplicit. Public analysis passes also see open IR and
+/// must check that every exit agrees. An incomplete tuple has no usable map
+/// because positional fallback in the emitter changes the entire binding.
+class OrchestrationReturnMap {
+ public:
+  enum class Exits { Normalized, CheckAll };
+  explicit OrchestrationReturnMap(Exits exits) : exits_(exits) {}
+
+  const std::vector<std::optional<size_t>>& Lookup(const FunctionPtr& callee, const ProgramPtr& program,
+                                                   const CallPtr& call);
+
+ private:
+  struct Entry {
+    std::vector<std::optional<size_t>> indices;
+    // A caller may query every field separately, including via temporary
+    // Submit call views. Check tensor coverage once per result type.
+    TypePtr last_type;
+    bool complete = false;
+  };
+  Exits exits_;
+  std::unordered_map<const Function*, Entry> flat_;
+  std::unordered_map<const Function*, Entry> projected_;
+};
 
 /// Locate the topmost ReturnStmt of @p body, or nullptr when there is none.
 ///

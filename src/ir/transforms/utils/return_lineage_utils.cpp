@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "pypto/core/dtype.h"
+#include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -111,6 +112,9 @@ std::vector<std::optional<size_t>> ExternalReturnedParamIndices(const FunctionPt
 class BodyIndexCollector : public IRVisitor {
  public:
   explicit BodyIndexCollector(bool collect_if_merges = false) : collect_if_merges_(collect_if_merges) {}
+
+  // Index definitions and exits without expanding shared expression DAGs.
+  void VisitExpr(const ExprPtr&) override {}
 
   ReturnStmtPtr first_return;
   std::vector<ReturnStmtPtr> returns;
@@ -1167,6 +1171,8 @@ std::vector<ReturnStmtPtr> CollectReturns(const StmtPtr& body) {
   class ReturnCollector : public IRVisitor {
    public:
     std::vector<ReturnStmtPtr> returns;
+    // Return sites are statements. Avoid traversing shared expression DAGs.
+    void VisitExpr(const ExprPtr&) override {}
 
    protected:
     void VisitStmt_(const ReturnStmtPtr& ret) override { returns.push_back(ret); }
@@ -1176,26 +1182,90 @@ std::vector<ReturnStmtPtr> CollectReturns(const StmtPtr& body) {
   return std::move(collector.returns);
 }
 
-std::vector<std::optional<size_t>> ExplicitReturnedParamIndices(const FunctionPtr& func) {
+namespace {
+std::vector<std::optional<size_t>> ReadExplicitReturns(const FunctionPtr& func, bool check_all) {
   if (!func || !func->body_) return {};
   if (func->HasAttr(kAttrExternalSource)) return ExternalReturnedParamIndices(func);
-  auto ret = FindFirstReturn(func->body_);
+  std::vector<ReturnStmtPtr> exits;
+  if (check_all) {
+    exits = CollectReturns(func->body_);
+    if (exits.empty()) return {};
+  }
+  const auto ret = check_all ? exits.front() : FindFirstReturn(func->body_);
   if (!ret || ret->value_.empty()) return {};
 
-  std::unordered_map<const Var*, size_t> param_to_index;
-  for (size_t i = 0; i < func->params_.size(); ++i) param_to_index.emplace(func->params_[i].get(), i);
-
-  std::vector<std::optional<size_t>> result;
-  result.reserve(ret->value_.size());
-  for (const auto& value : ret->value_) {
-    std::optional<size_t> idx;
-    if (auto var = AsVarLike(value)) {
-      auto it = param_to_index.find(var.get());
-      if (it != param_to_index.end()) idx = it->second;
+  const auto positions = IndexParams(func->params_);
+  std::vector<std::optional<size_t>> result(ret->value_.size());
+  for (size_t i = 0; i < result.size(); ++i) {
+    const auto pos = positions.find(AsVarLike(ret->value_[i]).get());
+    if (pos != positions.end()) result[i] = pos->second;
+  }
+  for (const auto& exit : exits) {
+    if (exit->value_.size() != result.size()) return {};
+    for (size_t i = 0; i < result.size(); ++i) {
+      if (exit->value_[i] != ret->value_[i]) result[i].reset();
     }
-    result.push_back(idx);
   }
   return result;
+}
+}  // namespace
+
+std::vector<std::optional<size_t>> ExplicitReturnedParamIndices(const FunctionPtr& func) {
+  return ReadExplicitReturns(func, /*check_all=*/false);
+}
+
+bool HasTaskIdTail(const CallPtr& call) {
+  const auto tuple = As<TupleType>(call->GetType());
+  if (!tuple || tuple->types_.empty()) return false;
+  const auto last = As<ScalarType>(tuple->types_.back());
+  return last && last->dtype_ == DataType::TASK_ID;
+}
+
+const std::vector<std::optional<size_t>>& OrchestrationReturnMap::Lookup(const FunctionPtr& callee,
+                                                                         const ProgramPtr& program,
+                                                                         const CallPtr& call) {
+  static const std::vector<std::optional<size_t>> unknown;
+  const auto tuple = As<TupleType>(call->GetType());
+  const bool submit = tuple && HasTaskIdTail(call);
+  // A single declared tuple needs element lineage. Multiple flat results
+  // (including Submit results) already have explicit writeback positions.
+  const bool project = tuple && !submit && HasSingleTupleReturn(callee);
+  const bool check_all = exits_ == Exits::CheckAll;
+  auto& cache = project ? projected_ : flat_;
+  auto [it, inserted] = cache.try_emplace(callee.get());
+  auto& entry = it->second;
+  if (inserted) {
+    if (!project) {
+      entry.indices = ReadExplicitReturns(callee, check_all);
+    } else {
+      try {
+        entry.indices = ReturnedTupleElementParamIndices(callee, program);
+      } catch (const ValueError&) {
+        // A non-terminal HOST helper is a diagnostic in codegen and
+        // unavailable evidence when analyzing open IR.
+        if (!check_all) throw;
+      }
+    }
+  }
+  if (entry.indices.empty()) return unknown;
+  if (!tuple) {
+    if (check_all && (callee->return_types_.size() != 1 || entry.indices.size() != 1)) return unknown;
+    return entry.indices;
+  }
+  if (entry.last_type != tuple) {
+    entry.last_type = tuple;
+    const size_t count = tuple->types_.size() - (submit ? 1 : 0);
+    const auto& declared =
+        project ? As<TupleType>(callee->return_types_.front())->types_ : callee->return_types_;
+    entry.complete = check_all ? (entry.indices.size() == count && declared.size() == count)
+                               : entry.indices.size() >= count;
+    for (size_t i = 0; entry.complete && i < count; ++i) {
+      const bool tensor = AsTensorTypeLike(tuple->types_[i]) != nullptr;
+      if (check_all && tensor != (AsTensorTypeLike(declared[i]) != nullptr)) entry.complete = false;
+      if (tensor && !entry.indices[i]) entry.complete = false;
+    }
+  }
+  return entry.complete ? entry.indices : unknown;
 }
 
 std::optional<size_t> ExplicitReturnedParamIndex(const FunctionPtr& func) {

@@ -268,69 +268,6 @@ std::pair<size_t, size_t> CheckRootGmPair(const FunctionPtr& function, int32_t f
   return std::minmax(lhs, rhs);
 }
 
-using ReturnParamCache = std::unordered_map<const Function*, std::vector<std::optional<size_t>>>;
-
-std::vector<std::optional<size_t>> QualifiedReturnParams(const FunctionPtr& callee) {
-  if (!callee->body_) {
-    return {};
-  }
-  if (callee->HasAttr(kAttrExternalSource)) {
-    return return_lineage::ExplicitReturnedParamIndices(callee);
-  }
-  // Public sync passes can see early returns. Visit statements alone so
-  // finding those exits does not walk shared expression DAGs.
-  class ReturnSites final : public IRVisitor {
-   public:
-    std::vector<ReturnStmtPtr> statements;
-    void VisitExpr(const ExprPtr&) override {}
-
-   protected:
-    void VisitStmt_(const ReturnStmtPtr& statement) override { statements.push_back(statement); }
-  } exits;
-  exits.VisitStmt(callee->body_);
-  if (exits.statements.empty()) {
-    return {};
-  }
-  std::unordered_map<const Var*, size_t> positions;
-  for (size_t i = 0; i < callee->params_.size(); ++i) {
-    positions.emplace(callee->params_[i].get(), i);
-  }
-  const auto& first = exits.statements.front()->value_;
-  std::vector<std::optional<size_t>> parameters(first.size());
-  for (size_t i = 0; i < first.size(); ++i) {
-    if (const auto position = positions.find(AsVarLike(first[i]).get()); position != positions.end()) {
-      parameters[i] = position->second;
-    }
-  }
-  for (const auto& statement : exits.statements) {
-    if (statement->value_.size() != parameters.size()) {
-      return {};
-    }
-    for (size_t i = 0; i < parameters.size(); ++i) {
-      if (parameters[i] && statement->value_[i] != callee->params_.at(*parameters[i])) {
-        parameters[i].reset();
-      }
-    }
-  }
-
-  // Host tuple aliases use the structural parameter map only when it covers
-  // every tensor result. A positional fallback otherwise affects the whole
-  // tuple, including slots with known returns. The callee's signature does
-  // not include the TaskId appended to a Submit result.
-  const auto& results = callee->return_types_;
-  if (results.size() > 1) {
-    if (parameters.size() < results.size()) {
-      return {};
-    }
-    for (size_t i = 0; i < results.size(); ++i) {
-      if (AsTensorTypeLike(results[i]) && !parameters[i]) {
-        return {};
-      }
-    }
-  }
-  return parameters;
-}
-
 bool IsChipOrchestrator(const FunctionPtr& function) {
   return function->func_type_ == FunctionType::Orchestration && function->level_ == Level::CHIP &&
          function->role_ == Role::Orchestrator;
@@ -413,7 +350,7 @@ class GmForwardingBody final : public IRVisitor {
 class RootInventory final : public IRVisitor {
  public:
   RootInventory(const FunctionPtr& root, const std::set<std::string>& dispatches, const ProgramPtr& program,
-                ReturnParamCache& returns, int64_t max_clusters,
+                return_lineage::OrchestrationReturnMap& returns, int64_t max_clusters,
                 const std::unordered_set<std::string>& compiler_task_keys, bool allow_slice_origins = false,
                 bool declaration = false, const RootGmContract* contract = nullptr)
       : dispatches_(dispatches),
@@ -444,6 +381,8 @@ class RootInventory final : public IRVisitor {
         Update({formal.get(), {}}, {false, {{formal.get(), OriginKind::Formal}}});
       }
     }
+    // Tuple wrappers can share inner callees. Keep their maps for this immutable walk.
+    return_lineage::ScopedTraceCache lineage_cache;
     entry_sequence_ = As<SeqStmts>(transform_utils::UnwrapAutoScope(body_)).get();
     VisitStmt(root->body_);
     Propagate(0);
@@ -939,7 +878,7 @@ class RootInventory final : public IRVisitor {
   mutable std::map<TaskProofKey, std::string> task_proofs_;
   mutable size_t task_proof_work_ = kTaskOccurrenceWork;
   const std::unordered_set<std::string>& compiler_task_keys_;
-  ReturnParamCache& returns_;
+  return_lineage::OrchestrationReturnMap& returns_;
   int64_t max_clusters_;
   bool allow_slice_origins_;
   bool qualified_ = true;
@@ -1087,12 +1026,9 @@ class RootInventory final : public IRVisitor {
     const auto global = call ? As<GlobalVar>(call->op_) : nullptr;
     const auto callee = global ? program_->GetFunction(global->name_) : nullptr;
     if (!callee || callee->func_type_ == FunctionType::Opaque) return nullptr;
-    auto [entry, first] = returns_.try_emplace(callee.get());
-    if (first) {
-      entry->second = QualifiedReturnParams(callee);
-    }
-    if (index >= entry->second.size() || !entry->second[index]) return nullptr;
-    return LiveVar(transform_utils::CallerSuppliedArg(call, callee, *entry->second[index]));
+    const auto& indices = returns_.Lookup(callee, program_, call);
+    if (index >= indices.size() || !indices[index]) return nullptr;
+    return LiveVar(transform_utils::CallerSuppliedArg(call, callee, *indices[index]));
   }
 
   StorageSlot SourceOf(const ExprPtr& expression, std::vector<size_t> path = {}) {
@@ -1425,7 +1361,7 @@ struct InvocationGmEvidence::State {
   // Both inventory modes analyze the same original callees; share the
   // structural return proof across callers and policies.
   std::unordered_set<std::string> compiler_task_keys;
-  ReturnParamCache returns;
+  return_lineage::OrchestrationReturnMap returns{return_lineage::OrchestrationReturnMap::Exits::CheckAll};
   std::map<std::string, std::unique_ptr<RootInventory>> roots;
   std::map<std::string, std::unique_ptr<RootInventory>> view_roots;
   std::map<std::string, bool> qualified_forwarders;

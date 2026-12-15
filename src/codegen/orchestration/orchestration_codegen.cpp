@@ -45,6 +45,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
@@ -853,6 +854,7 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   CHECK_SPAN(!func->HasAttr("entry_value_params"), func->span_)
       << "entry_value_params must be materialized by the single-chip frontend pipeline before codegen";
   VerifyOrchestrationCodegenPreconditions(program, func);
+  ir::return_lineage::ScopedTraceCache lineage_cache;
 
   KernelRegistrations registrations(std::move(layout));
   registrations.RecordTaskDomain(func);
