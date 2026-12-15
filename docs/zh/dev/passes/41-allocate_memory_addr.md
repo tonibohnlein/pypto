@@ -121,7 +121,8 @@ resource**，且两个分配的访问集合完整、已分类、覆盖整个分�
 
 访问由与目标无关的 route 标识，即其源和目标 memory class，它指明必须完成的引擎类别。
 当前 backend 提供算子的下发流水线（issue pipe）。无法分类的访问会使其所在的分配不满足
-识别条件。recognizer 不调用也不模拟 ptoas。
+识别条件。传输使用 Scaling 等不受支持的 memory class 时，整个访问 route 均保持未分类。
+其分配仍参与生命周期和容量的硬约束检查。recognizer 不调用也不模拟 ptoas。
 
 Tile 降低路径还识别带静态显式 ND 分区的普通 Vec 到 GM `tile.store`。它证明该分区按行优先
 顺序读取整个本地分配，且传输长度由完整 DMA 块组成。紧密连续的 reshape 和保持物理字节

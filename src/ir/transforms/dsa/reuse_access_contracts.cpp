@@ -20,7 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -92,7 +91,7 @@ std::optional<MemorySpace> GetMemorySpace(const VarPtr& var) {
 }
 
 namespace {
-MemoryClass ClassifyMemory(MemorySpace space) {
+std::optional<MemoryClass> ClassifyMemory(MemorySpace space) {
   switch (space) {
     case MemorySpace::DDR:
       return MemoryClass::External;
@@ -112,7 +111,7 @@ MemoryClass ClassifyMemory(MemorySpace space) {
     case MemorySpace::Scaling:
       break;
   }
-  throw pypto::ValueError("Unknown memory space in DSA route classifier");
+  return std::nullopt;
 }
 
 std::optional<AccessRoute> LookupTransferRoute(MemoryClass source, MemoryClass destination) {
@@ -169,15 +168,17 @@ bool ResultWriteIsRepresentedByArgument(const VarPtr& result, const std::vector<
 }
 
 namespace {
-void CollectMemoryClasses(const TypePtr& type, std::set<MemoryClass>* classes) {
-  if (!type || classes == nullptr) return;
+bool CollectMemoryClasses(const TypePtr& type, std::set<MemoryClass>& classes) {
   if (const auto space = GetMemorySpace(type)) {
-    classes->insert(ClassifyMemory(*space));
-    return;
+    const auto memory = ClassifyMemory(*space);
+    if (!memory) return false;
+    classes.insert(*memory);
+  } else if (const auto tuple = As<TupleType>(type)) {
+    for (const TypePtr& element : tuple->types_) {
+      if (!CollectMemoryClasses(element, classes)) return false;
+    }
   }
-  if (const auto tuple = As<TupleType>(type)) {
-    for (const TypePtr& element : tuple->types_) CollectMemoryClasses(element, classes);
-  }
+  return true;
 }
 
 }  // namespace
@@ -192,16 +193,27 @@ std::optional<AccessRoute> ClassifyOperationRoute(const CallPtr& call, const std
 
   std::set<Memory> result_classes;
   for (const VarPtr& result : results) {
-    CollectMemoryClasses(result ? result->GetType() : nullptr, &result_classes);
+    if (!CollectMemoryClasses(result ? result->GetType() : nullptr, result_classes)) return std::nullopt;
   }
-  if (result_classes.empty()) CollectMemoryClasses(call->GetType(), &result_classes);
+  // A projected tuple can omit results that the operation still writes.
+  // Reject unsupported members even when the projected results have known classes.
+  if (result_classes.empty() || As<TupleType>(call->GetType())) {
+    std::set<Memory> declared_results;
+    if (!CollectMemoryClasses(call->GetType(), declared_results)) return std::nullopt;
+    if (result_classes.empty()) result_classes = std::move(declared_results);
+  }
   std::set<Memory> inputs;
   for (size_t argument_index = 0; argument_index < call->args_.size(); ++argument_index) {
-    const VarPtr var = AsVarLike(call->args_[argument_index]);
-    const auto space = GetMemorySpace(var);
+    const auto& argument = call->args_[argument_index];
+    const auto space = argument ? GetMemorySpace(argument->GetType()) : std::nullopt;
+    if (!space) continue;
+    // Dropping an unsupported operand could make a mixed transfer look like
+    // an ordinary route, such as a FIXPIPE store without its Scaling operand.
+    const auto memory = ClassifyMemory(*space);
+    if (!memory) return std::nullopt;
     const ArgEffect effect = GetArgumentEffect(call, argument_index);
-    if (space && ArgEffectWrites(effect)) result_classes.insert(ClassifyMemory(*space));
-    if (space && ArgEffectReads(effect)) inputs.insert(ClassifyMemory(*space));
+    if (ArgEffectWrites(effect)) result_classes.insert(*memory);
+    if (ArgEffectReads(effect)) inputs.insert(*memory);
   }
   const std::optional<Memory> result_class =
       result_classes.size() == 1 ? std::optional<Memory>(*result_classes.begin()) : std::nullopt;

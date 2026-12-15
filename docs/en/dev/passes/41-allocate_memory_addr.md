@@ -150,8 +150,10 @@ reuse, so they are left to the same-base-or-disjoint relation above.
 An access is identified by a target-independent route — its source and
 destination memory classes — which names the engine class that must complete.
 The active backend supplies the operation's issue pipe. An unclassified access
-leaves its allocation ineligible for recognition. The recognizer never invokes
-or simulates ptoas.
+leaves its allocation ineligible for recognition. If a transfer uses an
+unsupported memory class such as Scaling, the entire access route stays
+unclassified. Its allocations still participate in hard lifetime and capacity
+checks. The recognizer never invokes or simulates ptoas.
 
 The Tile lowering path also recognizes an ordinary Vec-to-GM `tile.store`
 with a static explicit ND partition. It proves that the partition consumes the

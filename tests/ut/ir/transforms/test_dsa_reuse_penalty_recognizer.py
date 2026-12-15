@@ -2696,6 +2696,72 @@ def test_dsa_rp_tracks_tmov_x2zz_write_workspace(ascend_backend):
         assert not _overlap(ranges[prior], ranges["_later"])
 
 
+@pytest.fixture
+def packed_fixpipe_store_program() -> ir.Program:
+    return pl.parse_program("""
+@pl.program
+class PackedFixpipe:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(
+        self,
+        lhs: pl.Tensor[[32,64],pl.INT8],
+        rhs: pl.Tensor[[64,32],pl.INT8],
+        scale: pl.Tensor[[1,32],pl.UINT64],
+        out: pl.Out[pl.Tensor[[32,32],pl.FP16]],
+    ):
+        packed: pl.Tile[[1,32], pl.UINT64, pl.Mem.Mat,
+                        pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box)
+                        ] = pl.load(scale,[0,0],[1,32],target_memory=pl.Mem.Mat)
+        controls = pl.tile.move(packed,target_memory=pl.Mem.Scaling)
+        a = pl.load(lhs,[0,0],[32,64],target_memory=pl.Mem.Mat)
+        b = pl.load(rhs,[0,0],[64,32],target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(pl.tile.move(a,pl.Mem.Left),pl.tile.move(b,pl.Mem.Right))
+        return pl.tile.store(acc,[0,0],out,pre_quant=controls)
+""")
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_packed_fixpipe_store_lowers_with_either_address_planner(
+    ascend_backend, packed_fixpipe_store_program: ir.Program, planner: passes.MemoryPlanner
+):
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        allocated = PassManager(OptimizationStrategy.Default).run_passes(packed_fixpipe_store_program)
+        properties = passes.IRPropertySet()
+        properties.insert(passes.IRProperty.AllocatedMemoryAddr)
+        passes.verify_properties(properties, allocated, "packed_fixpipe_store")
+        pto = codegen.PTOCodegen().generate(allocated)
+    assert isinstance(pto, str)
+    store = next(line for line in pto.splitlines() if "pto.tstore ins(" in line)
+    assert "loc=acc, dtype=i32" in store and " fp " in store and "loc=scaling, dtype=ui64" in store
+    assert "!pto.partition_tensor_view<32x32xf16>" in store
+
+    if planner == passes.MemoryPlanner.DSA_RP:
+        before = _run_default_dsa_rp_to_allocation(
+            packed_fixpipe_store_program, enable_buffer_ir=False, allocate=False
+        )
+        function = before.get_function("kernel")
+        assert function is not None
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            decision = testing.get_dsa_allocation_decision(function, program=before)
+        assert decision["placement"]["status"] == "feasible"
+        assert decision["placement"]["penalties"] == []
+        assert (
+            decision["production_edges"]
+            == testing.recognize_dsa_reuse_penalties(function, reference_enumeration=True, program=before)
+            == []
+        )
+        intervals = testing.get_dsa_allocation_plan(function)["intervals"]
+        ids = {item["name"].split("__ssa")[0]: index for index, item in enumerate(intervals)}
+        proof = testing.explain_dsa_reuse_penalties(function, ids["acc"], ids["controls"], program=before)
+        # Both operations still lower to FIX even though the optional classifier
+        # has no complete route for their Scaling operand.
+        assert {
+            (access["op"], access["issue_pipe"], access["resource"])
+            for access in proof["accesses"]
+            if access["op"] in {"tile.move", "tile.store"}
+        } == {("tile.move", "FIX", "unknown"), ("tile.store", "FIX", "unknown")}
+
+
 def test_matmul_acc_functional_access_does_not_poison_allocation(ascend_backend):
     """A full-access accumulator op preserves later edge recognition for its Acc allocation."""
 
