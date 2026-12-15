@@ -48,6 +48,77 @@
 namespace pypto::ir::dsa_adapter::reuse_access {
 
 namespace {
+bool SameWindow(const std::vector<ExprPtr>& extents, const ExprPtr& tuple) {
+  const auto dims = As<MakeTuple>(tuple);
+  return dims && AreExprVectorsEqual(extents, dims->elements_);
+}
+
+}  // namespace
+
+/// Direct use of the returned tensor proves an SSA dependency. Equal offsets
+/// and logical windows on the unchanged ND destination establish the GM RAW.
+/// This alone supplies no hardware event for releasing the old local source.
+ReloadDependency ClassifyStoreReload(const CallPtr& store, const VarPtr& version_var, const CallPtr& load,
+                                     const VarPtr& load_result) {
+  if (!store || !load || !IsOp(store, "tile.store") || !IsOp(load, "tile.load") || !version_var ||
+      store->args_.size() < 3 || load->args_.size() < 3) {
+    return ReloadDependency::Unknown;
+  }
+  if (AsVarLike(load->args_[0]) != version_var) return ReloadDependency::UnknownAlias;
+
+  const auto stored = As<TileType>(store->args_[0]->GetType());
+  const auto destination = AsTensorTypeLike(store->args_[2]->GetType());
+  const auto version = AsTensorTypeLike(version_var->GetType());
+  const auto reloaded = load_result ? As<TileType>(load_result->GetType()) : nullptr;
+  const auto offsets = As<MakeTuple>(store->args_[1]);
+  if (!stored || !reloaded || !IsOrdinaryNdTensor(destination) || !IsOrdinaryNdTensor(version) || !offsets ||
+      stored->dtype_ != destination->dtype_ || reloaded->dtype_ != destination->dtype_ ||
+      version->dtype_ != destination->dtype_ || !AreExprVectorsEqual(version->shape_, destination->shape_) ||
+      !SameWindow(offsets->elements_, load->args_[1]) ||
+      offsets->elements_.size() != destination->shape_.size()) {
+    return ReloadDependency::VersionOnly;
+  }
+  if (destination->memref_ && version->memref_) {
+    const auto& dest_memref = *destination->memref_;
+    const auto& result_memref = *version->memref_;
+    if (dest_memref->base_ != result_memref->base_ ||
+        !AreExprsEqual(dest_memref->byte_offset_, result_memref->byte_offset_)) {
+      return ReloadDependency::VersionOnly;
+    }
+  }
+  const auto stored_shape = GetValidShape(stored);
+  if (store->args_.size() == 4 && destination->shape_.size() > 2) {
+    const auto partition = As<MakeTuple>(store->args_[3]);
+    const auto& load_window = load->args_.size() == 4 ? load->args_[3] : load->args_[2];
+    return partition && MatchesFlattenedNdShape(partition->elements_, stored_shape) &&
+                   MatchesFlattenedNdShape(partition->elements_, GetValidShape(reloaded)) &&
+                   SameWindow(partition->elements_, load_window)
+               ? ReloadDependency::SameWindow
+               : ReloadDependency::VersionOnly;
+  }
+  return stored_shape.size() == destination->shape_.size() &&
+                 (store->args_.size() == 3 || SameWindow(stored_shape, store->args_[3])) &&
+                 AreExprVectorsEqual(stored_shape, GetValidShape(reloaded))
+             ? ReloadDependency::SameWindow
+             : ReloadDependency::VersionOnly;
+}
+
+MemRefPtr SingleVecStorage(const ExprPtr& value) {
+  const auto tile = value ? As<TileType>(value->GetType()) : nullptr;
+  if (!tile || tile->memory_space_ != MemorySpace::Vec || !tile->memref_) return {};
+  auto ref = GetDefinedMemRef(tile);
+  if (ref->slot_count_ != 1 || ref->slot_index_ || ref->is_pinned_) return {};
+  return ref;
+}
+
+bool HasPlainVecLayout(const TileTypePtr& tile) {
+  if (!tile || tile->memory_space_ != MemorySpace::Vec) return false;
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
+         view.pad == PadValue::null && view.compact == CompactMode::null && view.stride.empty();
+}
+
+namespace {
 constexpr int64_t kVecBlockBytes = 32;
 
 // Convert a row/column in a proven view to an allocation-relative address.
@@ -114,13 +185,9 @@ std::optional<ReuseByteRows> BoxedAccumulatorPrefix(const TileType& tile, Static
 }
 
 bool IsOrdinaryVecFootprintLayout(const TileTypePtr& tile) {
-  if (!tile || !tile->memref_ || tile->memory_space_ != MemorySpace::Vec || tile->shape_.size() != 2) {
-    return false;
-  }
+  if (!HasPlainVecLayout(tile) || !tile->memref_ || tile->shape_.size() != 2) return false;
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-  return view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
-         view.pad == PadValue::null && view.compact == CompactMode::null && view.stride.empty() &&
-         (!view.start_offset || ConstantValue(view.start_offset) == 0);
+  return !view.start_offset || ConstantValue(view.start_offset) == 0;
 }
 
 bool IsA2A3VecStoreDtype(DataType dtype) {
@@ -745,20 +812,25 @@ bool FootprintAnalysis::UsesDenseVectorOperandContract() const {
   return !buffer_ir_selected_ && target && target->toolchain.has_dense_tcolexpand_and_mask_tgather_contract;
 }
 
+bool FootprintAnalysis::SupportsDenseWrites() const {
+  const auto* target = backend_->GetExtension<backend::AscendTargetSpec>();
+  return !buffer_ir_selected_ && target && target->toolchain.has_dense_vec_write_contract;
+}
+
 bool FootprintAnalysis::HasExactVectorFootprint(const CallPtr& call, const VarPtr& value, AccessKind kind,
                                                 std::optional<PipeType> pipe, size_t interval,
                                                 bool allow_bf16) const {
   const auto tile = value ? As<TileType>(value->GetType()) : nullptr;
   return (IsExactOrdinaryDma(call, tile, kind, pipe) ||
-          (UsesDenseVectorOperandContract() && IsExactVectorFill(call, tile, kind, pipe, allow_bf16))) &&
+          (SupportsDenseWrites() && IsExactVectorFill(call, tile, kind, pipe, allow_bf16))) &&
          IsWholeDenseVecView(value, plan_.intervals[interval].size, Views()) && HasBlockAlignedRows(value);
 }
 
 bool FootprintAnalysis::HasExactScalarElementwiseFootprint(const CallPtr& call, const Operand& operand,
                                                            const VarPtr& result, AccessKind kind,
                                                            std::optional<PipeType> pipe) {
-  if (pipe != PipeType::V || !UsesDenseVectorOperandContract() || !IsDenseScalarElementwise(call) ||
-      !result || operand.index != 0) {
+  if (pipe != PipeType::V || !SupportsDenseWrites() || !IsDenseScalarElementwise(call) || !result ||
+      operand.index != 0) {
     return false;
   }
   const auto source = AsVarLike(call->args_[0]);

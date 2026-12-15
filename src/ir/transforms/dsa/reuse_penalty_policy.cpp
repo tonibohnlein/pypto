@@ -30,7 +30,7 @@ constexpr uint64_t kHandoffWeight = 1;
 constexpr uint64_t kStageWeight = 1;
 }  // namespace
 
-ReusePenaltyPolicy::ReusePenaltyPolicy(const AllocationPlan& plan, AcceptedHandoff* trace)
+ReusePenaltyPolicy::ReusePenaltyPolicy(const AllocationPlan& plan, PairObservations* trace)
     : plan_(plan), trace_(trace) {
   for (const auto& separation : plan.separations) {
     excluded_.insert(NormalizePair(separation.first, separation.second));
@@ -62,7 +62,10 @@ bool ReusePenaltyPolicy::Submit(PairKey pair, PairHandoff handoff) {
   for (const auto& key : keys) windows.push_back({{key[0], key[1]}, {key[2], key[3]}});
   excluded_.insert(pair);
   penalties_.push_back({pair.first, pair.second, kHandoffWeight, std::move(windows), handoff.origin});
-  if (trace_ && trace_->requested == pair) trace_->evidence = std::move(handoff);
+  if (trace_) {
+    const auto it = trace_->find(pair);
+    if (it != trace_->end()) it->second.evidence = std::move(handoff);
+  }
   return true;
 }
 

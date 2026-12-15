@@ -50,6 +50,33 @@ def _analyze(args: str, body: str, pair: tuple[str, str], kind: str = "AIV"):
     return result
 
 
+@pytest.mark.parametrize("reference", [False, True])
+def test_batch_explanations_preserve_pair_local_records(reference: bool):
+    fn = pl.parse("""@pl.function(type=pl.FunctionType.AIV)
+def main(inp: pl.Tensor[[4,16],pl.FP32], scratch: pl.Tensor[[1,16],pl.FP32],
+         out: pl.Out[pl.Tensor[[1,8],pl.FP32]]):
+    first = pl.load(inp,[0,0],[4,16],target_memory=pl.Mem.Vec)
+    view = pl.tile.slice(first, [1,16],[1,0])
+    stored = pl.store(view,[0,0],scratch)
+    other = pl.load(stored,[0,0],[1,16],target_memory=pl.Mem.Vec)
+    second = pl.tile.full([1,8],dtype=pl.FP32,value=1.0)
+    return pl.store(second,[0,0],out)
+""")
+    assert isinstance(fn, ir.Function)
+    program = passes.init_mem_ref()(ir.Program([fn], "main", fn.span))
+    function = next(iter(program.functions.values()))
+    assert len(testing.get_dsa_allocation_plan(function)["intervals"]) == 3
+    pairs = [(2, 0), (1, 2), (0, 1), (0, 2)]
+    batch = testing.explain_dsa_reuse_penalties_batch(function, pairs, reference, program)
+    assert batch == [
+        testing.explain_dsa_reuse_penalties(function, a, b, reference, program) for a, b in pairs
+    ]
+    assert batch[0] == batch[-1]
+    assert any(row["gm_dependencies"] for row in batch)
+    assert any(row["activations"] for row in batch)
+    assert testing.explain_dsa_reuse_penalties_batch(function, []) == []
+
+
 @pytest.mark.parametrize("condition", ["False", "predicate"])
 @pytest.mark.parametrize("drain", [False, True])
 def test_matrix_control_keeps_matrix_route(condition: str, drain: bool):
@@ -151,21 +178,54 @@ return pl.store(updated,[0,0],out)""",
     }
 
 
-@pytest.mark.parametrize("mode", ["absent", "optional", "always"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "absent",
+        "optional",
+        "always",
+        "both",
+        "other_window",
+        "other_input",
+        "independent_vector",
+        "nested",
+        "nested_both",
+    ],
+)
 @pytest.mark.parametrize("target", ["used", "following"])
-def test_completion_must_hold_on_bypass(mode: str, target: str):
+@pytest.mark.parametrize("use", ["pl.add(source,source)", "pl.tile.muls(source,2.0)"])
+def test_completion_must_hold_on_bypass(mode: str, target: str, use: str):
     bridge = """reload = pl.load(stored,[0,0],[8,32],target_memory=pl.Mem.Vec)
 bridge = pl.add(reload,reload)
 side_result = pl.store(bridge,[0,0],side)"""
-    middle = {"absent": "", "optional": "if predicate:\n" + indent(bridge, "    "), "always": bridge}[mode]
+    alternative = (
+        bridge.replace("reload", "other_reload")
+        .replace("bridge", "other_bridge")
+        .replace("side_result", "other_result")
+    )
+    if mode == "other_window":
+        alternative = alternative.replace("pl.load(stored,[0,0]", "pl.load(stored,[8,0]")
+    if mode == "other_input":
+        alternative = alternative.replace("pl.load(stored", "pl.load(inp")
+    if mode == "independent_vector":
+        alternative = alternative.replace("pl.add(other_reload,other_reload)", "pl.add(source,source)")
+    if mode in {"nested", "nested_both"}:
+        fallback = alternative.replace("other_", "last_")
+        alternative = "if nested:\n" + indent(alternative, "    ")
+        if mode == "nested_both":
+            alternative += "\nelse:\n" + indent(fallback, "    ")
+    optional = "if predicate:\n" + indent(bridge, "    ")
+    middle = {"absent": "", "optional": optional, "always": bridge}.get(
+        mode, optional + "\nelse:\n" + indent(alternative, "    ")
+    )
     proof, offsets, _ = _analyze(
-        "inp: pl.Tensor[[8,32], pl.FP32], scratch: pl.Tensor[[8,32], pl.FP32], "
+        "inp: pl.Tensor[[8,32], pl.FP32], scratch: pl.Tensor[[16,32], pl.FP32], "
         "side: pl.Tensor[[8,32], pl.FP32], out: pl.Out[pl.Tensor[[16,32], pl.FP32]], "
-        "predicate: pl.Scalar[pl.BOOL]",
+        "predicate: pl.Scalar[pl.BOOL], nested: pl.Scalar[pl.BOOL]",
         f"""source = pl.load(inp,[0,0],[8,32],target_memory=pl.Mem.Vec)
 stored = pl.store(source,[0,0],scratch)
 {middle}
-used = pl.add(source,source)
+used = {use}
 following = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
 a = pl.store(used,[0,0],out)
 return pl.store(following,[8,0],a)""",
@@ -174,13 +234,74 @@ return pl.store(following,[8,0],a)""",
     traces: list[list[str]] = []
     for predicate in (False, True):
         trace = ["store"]
-        if mode == "always" or (mode == "optional" and predicate):
+        if mode in {"always", "both", "nested_both"} or (mode != "absent" and predicate):
             trace.append("consume_reload")
         traces.append([*trace, "read_original", "overwrite"])
     pending = any(map(_outstanding_at_write, traces))
     assert proof["edge_origin"] == ("legacy" if pending else "none")
     if target == "used":
         assert (offsets[0] != offsets[1]) == pending
+
+
+def test_symbolic_reload_at_join_needs_nonempty_transfer():
+    args = (
+        "inp: pl.Tensor[[8,32], pl.FP32], scratch: pl.Tensor[[8,32], pl.FP32], "
+        "aux: pl.Tensor[[8,32], pl.FP32], side: pl.Tensor[[8,32], pl.FP32], "
+        "out: pl.Out[pl.Tensor[[16,32], pl.FP32]], predicate: pl.Scalar[pl.BOOL], rows: pl.Scalar[pl.INDEX]"
+    )
+    body = """source = pl.load(inp,[0,0],[8,32],target_memory=pl.Mem.Vec)
+partial = pl.load(inp,[0,0],[8,32],valid_shape=[rows,32],target_memory=pl.Mem.Vec)
+stored = pl.store(source,[0,0],scratch)
+updated = pl.store(partial,[0,0],aux)
+if predicate:
+    reload = pl.load(updated,[0,0],[8,32],valid_shape=[rows,32],target_memory=pl.Mem.Vec)
+    bridge = pl.add(reload,reload)
+    side_result = pl.store(bridge,[0,0],side)
+else:
+    other = pl.load(updated,[0,0],[8,32],valid_shape=[rows,32],target_memory=pl.Mem.Vec)
+    other_bridge = pl.add(other,other)
+    other_result = pl.store(other_bridge,[0,0],side)
+used = pl.add(source,source)
+following = pl.tile.full([8,32],dtype=pl.FP32,value=1.0)
+a = pl.store(used,[0,0],out)
+return pl.store(following,[8,0],a)"""
+    # Both arms consume the same GM version and window. When rows is zero
+    # neither arm proves the earlier store on the same DMA pipe has drained.
+    partial, _, _ = _analyze(args, body, ("partial", "reload"))
+    assert partial["gm_dependencies"][0]["value_dependency"] == "proved_same_gm_raw"
+    proof, _, _ = _analyze(args, body, ("source", "following"))
+    assert proof["edge_origin"] == "legacy"
+    positive, _, _ = _analyze(args, body.replace("[rows,32]", "[8,32]"), ("source", "following"))
+    assert positive["edge_origin"] == "none"
+
+
+@pytest.mark.parametrize("position", ["before", "after", "inside", "separate"])
+def test_directional_domains_are_local(position: str):
+    separate_loop = """for i in pl.range(3):
+    temp = pl.tile.full([1,8], dtype=pl.FP32,value=0.0)
+    unused = pl.store(temp,[i,0],side)"""
+    old = """prior = pl.tile.full([4,16],dtype=pl.FP32,value=0.0)
+view = pl.tile.slice(prior,[1,16],[1,0])
+stored = pl.store(view,[0,0],first)"""
+    new = """following = pl.tile.full([1,8],dtype=pl.FP32,value=1.0)
+updated = pl.store(following,[0,0],second)"""
+    if position in {"inside", "separate"}:
+        new = "for j in pl.range(2):\n" + indent(new, "    ")
+    if position == "separate":
+        old = "for i in pl.range(2):\n" + indent(old, "    ")
+    blocks = [old, new]
+    if position == "before":
+        blocks.insert(0, separate_loop)
+    elif position == "after":
+        blocks.append(separate_loop)
+    proof, _, _ = _analyze(
+        "first: pl.Tensor[[1,16],pl.FP32], second: pl.Tensor[[1,8],pl.FP32], side: pl.Tensor[[3,8],pl.FP32]",
+        "\n".join(blocks),
+        ("prior", "following"),
+    )
+    assert proof["edge_origin"] == ("directional_windows" if position in {"before", "after"} else "none")
+    if position in {"before", "after"}:
+        assert [event["window"] for event in proof["activations"]] == [(64, 128, 0, 32)]
 
 
 @pytest.mark.parametrize("mode", ["none", "always", "optional", "unknown"])
@@ -260,6 +381,13 @@ def test_no_partner_skips_frontier_work():
     assert work["access_occurrences"] == 257
     assert work["frontier_dominance_comparisons"] == work["candidate_pairs"] == 0
     assert not edges
+
+
+def test_directional_access_limit_counts_only_overflow():
+    at_limit, _ = _store_work(31, 1, True, guarded=False)
+    over_limit, _ = _store_work(32, 1, True, guarded=False)
+    assert at_limit["bounded_analysis_fallbacks"] == 0
+    assert over_limit["bounded_analysis_fallbacks"] == 1
 
 
 def test_root_budget_never_certifies_a_truncated_summary():

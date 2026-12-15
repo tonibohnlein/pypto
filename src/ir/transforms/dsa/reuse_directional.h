@@ -28,7 +28,11 @@ namespace pypto::ir::dsa_adapter::reuse_access {
 
 // Directional frontiers borrow stable endpoints from AccessAnalysis.
 // An empty set supplies no proof for that side of a handoff.
+enum class VisitDomain { Unsupported, Single, Adjacent };
+VisitDomain DirectionalDomain(const AccessAnalysis& analysis, size_t interval);
+
 struct DirectionalRoles {
+  VisitDomain domain = VisitDomain::Unsupported;
   std::vector<const DirectionalAccess*> stores;
   std::vector<const DirectionalAccess*> initial_writes;
 };
@@ -57,7 +61,7 @@ std::vector<ByteSpan> UniversallyFirstBytes(const DirectionalAccess& next,
                                             const AccessAnalysis& analysis, const char** reason);
 bool IsExternalRoot(const AllocationPlan& plan, size_t interval, const AccessAnalysis& analysis);
 DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interval,
-                                       const AccessAnalysis& analysis, ReuseRecognitionWork* work);
+                                       const AccessAnalysis& analysis, VisitDomain domain);
 bool HasUnresolvedFence(const DirectionalAccess& old, const DirectionalAccess& next,
                         const HandoffScenario& scenario, bool carried, const AccessAnalysis& analysis);
 bool HasInterveningLoopAccess(ByteSpan bytes, const std::vector<DirectionalAccess>& accesses,

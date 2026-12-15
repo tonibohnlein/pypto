@@ -28,6 +28,8 @@
 #include "pypto/ir/type_inference.h"
 #include "reuse_access_analysis.h"
 #include "reuse_access_facts.h"
+#include "reuse_footprint.h"
+#include "reuse_handoff.h"
 #include "reuse_penalty_policy.h"
 #include "reuse_witness.h"
 
@@ -100,14 +102,12 @@ struct Rect {
   uint64_t bytes;
 };
 std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
-  if (!Local(e)) return {};
-  auto t = As<TileType>(e->GetType());
-  auto v = tile_view_semantics::GetEffectiveTileView(*t);
-  if (v.blayout != TileLayout::row_major || v.slayout != TileLayout::none_box || v.pad != PadValue::null ||
-      v.compact != CompactMode::null || !v.stride.empty() ||
-      (v.start_offset && Value(v.start_offset, env) != 0) ||
-      Value(GetDefinedMemRef(t)->byte_offset_, env) != 0 || GetDefinedMemRef(t)->slot_count_ != 1 ||
-      GetDefinedMemRef(t)->is_pinned_) {
+  const auto ref = reuse_access::SingleVecStorage(e);
+  if (!ref) return {};
+  const auto t = As<TileType>(e->GetType());
+  const auto v = tile_view_semantics::GetEffectiveTileView(*t);
+  if (!reuse_access::HasPlainVecLayout(t) || (v.start_offset && Value(v.start_offset, env) != 0) ||
+      Value(ref->byte_offset_, env) != 0) {
     return {};
   }
   auto shape = Dimensions(t->shape_, env), valid = Dimensions(GetValidShape(t), env);
@@ -120,7 +120,7 @@ std::optional<Rect> FullRect(const ExprPtr& e, const Values& env) {
     if (n <= 0) return {};
     bytes *= n;
   }
-  if (bytes != GetDefinedMemRef(t)->size_) return {};
+  if (bytes != ref->size_) return {};
   return Rect{*shape, bytes};
 }
 
@@ -136,13 +136,10 @@ class DynamicStoreRecognizer {
         plan_(plan),
         analysis_(analysis),
         caller_(caller),
-        policy_(policy) {
-    for (size_t i = 0; i < plan.intervals.size(); i++) {
-      if (auto root = Local(plan.intervals[i].variable);
-          root && !plan.declared_allocation_sizes.count(root)) {
-        ids_[root] = i;
-      }
-    }
+        policy_(policy) {}
+
+  bool IsPlannable(const Var* root) const {
+    return root && analysis_.IntervalsByBase().count(root) && !plan_.declared_allocation_sizes.count(root);
   }
 
   void Run() { Walk(As<SeqStmts>(func_->body_), {}, 0); }
@@ -243,8 +240,7 @@ class DynamicStoreRecognizer {
       return;
     }
     auto source = AsVarLike(store->args_[0]);
-    if (!source || !ids_.count(Local(source))) return;
-    std::map<const Var*, CallPtr> definitions;
+    if (!source || !IsPlannable(Local(source))) return;
     struct Writer {
       size_t id;
       Rect rect;
@@ -270,7 +266,6 @@ class DynamicStoreRecognizer {
         }
         continue;
       }
-      definitions.emplace(a->var_.get(), c);
       if (c == store) break;
       // Software-pipeline membership can change overlap between iterations.
       // Only the sequential schedule has a proved successor here.
@@ -280,7 +275,7 @@ class DynamicStoreRecognizer {
       }
       if (IsOp(c, "tile.load")) {
         const auto root = Local(a->var_);
-        if (c->args_.size() != 4 || !ids_.count(root)) {
+        if (c->args_.size() != 4 || !IsPlannable(root)) {
           Decline("unknown_load");
           return;
         }
@@ -301,13 +296,14 @@ class DynamicStoreRecognizer {
           Decline("not_first_load");
           return;
         }
-        writers.push_back({ids_.at(root), *rect, gm, touched.count(Local(source)) != 0, a->var_.get()});
+        writers.push_back({analysis_.IntervalsByBase().at(root), *rect, gm, touched.count(Local(source)) != 0,
+                           a->var_.get()});
       } else if (IsOp(c, "tile.full")) {
         // Only a constant full-tile vector fill is admitted: no predecessor
         // scalar, tile value, address dependency or inherited payload.
         auto root = Local(a->var_);
         auto rect = FullRect(a->var_, next);
-        if (!root || !ids_.count(root) || !rect || c->args_.size() != 2 ||
+        if (!root || !IsPlannable(root) || !rect || c->args_.size() != 2 ||
             !(As<ConstInt>(c->args_[1]) || As<ConstFloat>(c->args_[1])) || !As<MakeTuple>(c->args_[0]) ||
             Dimensions(As<MakeTuple>(c->args_[0])->elements_, next) != rect->shape ||
             c->GetKwarg<DataType>("dtype", DataType{}) != As<TileType>(a->var_->GetType())->dtype_) {
@@ -315,7 +311,11 @@ class DynamicStoreRecognizer {
           return;
         }
         if (!touched.count(root)) {
-          writers.push_back({ids_.at(root), *rect, {}, touched.count(Local(source)) != 0, a->var_.get()});
+          writers.push_back({analysis_.IntervalsByBase().at(root),
+                             *rect,
+                             {},
+                             touched.count(Local(source)) != 0,
+                             a->var_.get()});
         }
       } else if (!IsOp(c, "tile.cast") && !IsOp(c, "tile.reshape") && !IsOp(c, "tile.row_expand_mul") &&
                  !IsOp(c, "tile.col_expand_mul") && !IsOp(c, "tile.set_validshape")) {
@@ -328,12 +328,12 @@ class DynamicStoreRecognizer {
       if (auto r = Local(a->var_)) touched.insert(r);
     }
     auto rect = FullRect(source, first);
-    auto meta = definitions.find(source.get());
-    if (!rect || meta == definitions.end() || !IsOp(meta->second, "tile.set_validshape")) {
+    auto view = analysis_.StoredCastView(end->var_.get(), source);
+    if (!rect || !view) {
       Decline("unproved_validshape_provenance");
       return;
     }
-    const auto& args = meta->second->args_;
+    const auto& args = view->shape->args_;
     const auto parent = args.empty() ? std::nullopt : FullRect(args.front(), first);
     if (args.size() != rect->shape.size() + 1 || Local(args.front()) != Local(source) || !parent ||
         parent->shape != rect->shape || parent->bytes != rect->bytes ||
@@ -341,18 +341,12 @@ class DynamicStoreRecognizer {
       Decline("unproved_store_rectangle");
       return;
     }
-    auto producer = AsVarLike(args[0]);
-    auto def = producer ? definitions.find(producer.get()) : definitions.end();
-    if (def == definitions.end() || !IsOp(def->second, "tile.cast")) {
-      Decline("unknown_store_producer");
-      return;
-    }
     auto destination = Binding(store->args_[2], store->args_[1], *rect, source, first);
     if (!destination) {
       Decline("unproved_store_binding_or_bounds");
       return;
     }
-    size_t output = ids_.at(Local(source));
+    size_t output = analysis_.IntervalsByBase().at(Local(source));
     for (auto& load : writers) {
       if (work_) ++work_->endpoint_tests;
       // A dependence through an earlier load also prevents independence of
@@ -374,7 +368,8 @@ class DynamicStoreRecognizer {
       const auto& next = plan_.intervals.at(load.id);
       // The loop witness additionally needs a strict gap at the statement
       // boundary, even for intervals allowing an in-place last read.
-      if (!(old.last_use_point < next.def_point || next.last_use_point < old.def_point)) {
+      if (!reuse_access::HasStrictForwardGap(plan_, output, load.id) &&
+          !reuse_access::HasStrictForwardGap(plan_, load.id, output)) {
         Decline("live_overlap");
         continue;
       }
@@ -402,7 +397,6 @@ class DynamicStoreRecognizer {
   const AllocationPlan& plan_;
   const reuse_access::AccessAnalysis& analysis_;
   CallerGmDisjointness& caller_;
-  std::map<const Var*, size_t> ids_;
   reuse_access::ReusePenaltyPolicy& policy_;
 };
 }  // namespace

@@ -6,10 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -17,7 +15,6 @@
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
-#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
@@ -26,13 +23,12 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
-#include "pypto/ir/transforms/utils/memref_utils.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "reuse_access_analysis.h"
 #include "reuse_access_contracts.h"
 #include "reuse_access_facts.h"
 #include "reuse_execution_paths.h"
+#include "reuse_footprint.h"
 #include "reuse_witness.h"
 
 namespace pypto::ir::dsa_adapter {
@@ -46,13 +42,10 @@ std::optional<Membership> Stage(const CallPtr& call) {
 }
 
 MemRefPtr Root(const ExprPtr& value) {
-  auto tile = As<TileType>(value->GetType());
-  if (!tile || tile->memory_space_ != MemorySpace::Vec || !tile->memref_) return {};
-  auto ref = GetDefinedMemRef(tile);
+  auto ref = reuse_access::SingleVecStorage(value);
+  if (!ref) return {};
   auto offset = As<ConstInt>(ref->byte_offset_);
-  if (!offset || offset->value_ != 0 || ref->slot_count_ != 1 || ref->slot_index_ || ref->is_pinned_) {
-    return {};
-  }
+  if (!offset || offset->value_ != 0) return {};
   return ref;
 }
 
@@ -60,45 +53,6 @@ using reuse_access::AccessAnalysis;
 using reuse_access::CountedLoop;
 
 constexpr size_t kStagedBodyLimit = 64;
-
-bool HasSequentialBackedge(const CountedLoop& loop) {
-  if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count ||
-      *loop.trip_count < 2) {
-    return false;
-  }
-  const auto step = transform_utils::EvalConstInt(loop.statement->step_);
-  return step && *step > 0;
-}
-
-// A scalar defined before the loop has the same SSA value on both visits.
-// In-loop values, including carried arguments and induction variables, do
-// not establish recurrence even when the stage guards are identical.
-bool IsInvariantGuard(const ExprPtr& guard, const CountedLoop& loop, const AccessAnalysis& analysis,
-                      size_t& budget) {
-  if (!guard || budget == 0) return false;
-  --budget;
-  if (As<ConstBool>(guard) || As<ConstInt>(guard)) return true;
-  if (const auto var = AsVarLike(guard)) {
-    return As<ScalarType>(var->GetType()) && analysis.IsLoopInvariantValue(var.get(), loop);
-  }
-  if (const auto negate = As<Not>(guard)) return IsInvariantGuard(negate->operand_, loop, analysis, budget);
-  const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(guard);
-  if (!binary) return false;
-  switch (guard->GetKind()) {
-    case ObjectKind::Eq:
-    case ObjectKind::Ne:
-    case ObjectKind::Lt:
-    case ObjectKind::Le:
-    case ObjectKind::Gt:
-    case ObjectKind::Ge:
-    case ObjectKind::And:
-    case ObjectKind::Or:
-      return IsInvariantGuard(binary->left_, loop, analysis, budget) &&
-             IsInvariantGuard(binary->right_, loop, analysis, budget);
-    default:
-      return false;
-  }
-}
 
 struct ReductionBranch {
   Membership stage;
@@ -141,12 +95,13 @@ std::optional<ReductionBranch> Reduction(const ControlFlowBodyPtr& branch, const
   return result;
 }
 
-bool IsTurnoverEndpoint(const AccessAnalysis& analysis, size_t interval, size_t loop,
-                        const reuse_access::Site& expected, PipeType pipe, bool first) {
+const reuse_access::AccessEndpoint* TurnoverEndpoint(const AccessAnalysis& analysis, size_t interval,
+                                                     size_t loop, const reuse_access::Site& expected,
+                                                     PipeType pipe, bool first) {
   const auto& accesses = analysis.DirectionalAccesses(interval);
-  if (accesses.size() > reuse_access::kDirectionalAccessLimit) return false;
+  if (accesses.size() > reuse_access::kDirectionalAccessLimit) return nullptr;
   const auto issue = std::pair{expected.statement, expected.expression};
-  bool found = false;
+  const reuse_access::AccessEndpoint* found = nullptr;
   for (const auto& access : accesses) {
     const auto& endpoint = access.endpoint;
     if (std::find(endpoint.loop_stack.begin(), endpoint.loop_stack.end(), loop) ==
@@ -158,11 +113,11 @@ bool IsTurnoverEndpoint(const AccessAnalysis& analysis, size_t interval, size_t 
     if (first ? other < issue : other > issue) {
       // Unknown or additional payload at the loop boundary can obscure the
       // first load or the last scratch use. Metadata is absent from this list.
-      return false;
+      return nullptr;
     }
     if (other == issue && site.position == expected.position && site.operand == expected.operand &&
         site.phase == expected.phase && access.pipe == pipe) {
-      found = true;
+      found = &endpoint;
     }
   }
   return found;
@@ -192,7 +147,10 @@ void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan&
       continue;
     }
     size_t budget = reuse_access::kGuardExpressionLimit;
-    if (!IsInvariantGuard(branch->condition_, loop, analysis, budget)) return;
+    if (!reuse_access::IsInvariantExpression(branch->condition_, loop, analysis,
+                                             reuse_access::InvariantUse::Predicate, budget)) {
+      return;
+    }
     const auto yes = Reduction(branch->then_body_, backend);
     const auto no = Reduction(branch->else_body_, backend);
     if (!yes || !no || yes->stage != no->stage) return;
@@ -229,8 +187,9 @@ void MatchScratch(size_t loop_id, const CountedLoop& loop, const AllocationPlan&
     const auto next = analysis.AssignmentSite(first[side].load_result.get(), reuse_access::AccessKind::Write);
     // The reduction's result names the statement. Its scratch is argument 1.
     old.operand = 1;
-    if (!IsTurnoverEndpoint(analysis, terminal->second, loop_id, old, PipeType::V, false) ||
-        !IsTurnoverEndpoint(analysis, initial->second, loop_id, next, PipeType::MTE2, true)) {
+    const auto* outgoing = TurnoverEndpoint(analysis, terminal->second, loop_id, old, PipeType::V, false);
+    const auto* incoming = TurnoverEndpoint(analysis, initial->second, loop_id, next, PipeType::MTE2, true);
+    if (!outgoing || !incoming || reuse_access::ExecutionBlocker(*outgoing, *incoming, true, analysis)) {
       continue;
     }
     witnesses.push_back({terminal->second,
@@ -276,37 +235,32 @@ struct Store {
   MemRefPtr ref;
 };
 
-using Definitions = std::unordered_map<const Expr*, CallPtr>;
-std::optional<Store> CastStore(const CallPtr& store, const VarPtr& result, const Definitions& definitions) {
+std::optional<Store> CastStore(const CallPtr& store, const VarPtr& result, const AccessAnalysis& analysis) {
   if (store->args_.size() != 3 || !store->kwargs_.empty()) return {};
   const auto& source = store->args_[0];
-  auto shape = definitions.find(source.get());
-  if (shape == definitions.end() || !IsOp(shape->second, "tile.set_validshape") ||
-      shape->second->args_.size() != 3) {
-    return {};
-  }
-  auto producer = shape->second->args_[0];
-  auto cast = definitions.find(producer.get());
-  if (cast == definitions.end() || !IsOp(cast->second, "tile.cast")) return {};
-  auto stage = Stage(cast->second);
+  const auto view = analysis.StoredCastView(result.get(), source);
+  if (!view || view->shape->args_.size() != 3) return {};
+  const auto& shape = view->shape;
+  auto producer = shape->args_[0];
+  auto stage = Stage(view->cast);
   auto ref = Root(source), original = Root(producer);
   auto tile = As<TileType>(producer->GetType());
   auto idx = As<MakeTuple>(store->args_[1]);
-  auto width = As<ConstInt>(shape->second->args_[2]);
-  if (!stage || Stage(shape->second) != stage || !ref || !original || ref->base_ != original->base_ ||
+  auto width = As<ConstInt>(shape->args_[2]);
+  if (!stage || Stage(shape) != stage || !ref || !original || ref->base_ != original->base_ ||
       ref->size_ != original->size_ || tile->dtype_ != DataType::BF16 || !idx || idx->elements_.size() != 2 ||
       !width || width->value_ <= 0 || tile->shape_.size() != 2 || !AreExprsEqual(tile->shape_[1], width)) {
     return {};
   }
-  return Store{store->args_[2],         result,        *stage, idx->elements_[0], idx->elements_[1],
-               shape->second->args_[1], width->value_, ref};
+  return Store{store->args_[2],   result,          *stage,        idx->elements_[0],
+               idx->elements_[1], shape->args_[1], width->value_, ref};
 }
 
-void MatchStores(size_t loop_id, const ForStmt* loop, std::vector<SplitStoreHandoff>& pairs) {
+void MatchStores(size_t loop_id, const ForStmt* loop, const AccessAnalysis& analysis,
+                 std::vector<SplitStoreHandoff>& pairs) {
   // Match a split projection store: the same indexed accumulator DMA covers
   // both column segments. Price reuse of its root by the narrower trailing
   // cast result across iterations. Dynamic rows make this a possible hazard.
-  Definitions definitions;
   std::map<Membership, std::vector<Load>> loads;
   std::map<Membership, std::vector<Store>> stores;
   for (const auto& stmt : loop->body_->stmts_->stmts_) {
@@ -314,13 +268,12 @@ void MatchStores(size_t loop_id, const ForStmt* loop, std::vector<SplitStoreHand
     if (!assign) continue;
     auto call = As<Call>(assign->value_);
     if (!call) continue;
-    definitions.emplace(assign->var_.get(), call);
     if (IsOp(call, "tile.load")) {
       auto stage = Stage(call);
       auto load = AccumulatorLoad(call, assign->var_);
       if (stage && load) loads[*stage].push_back(*load);
     } else if (IsOp(call, "tile.store")) {
-      auto store = CastStore(call, assign->var_, definitions);
+      auto store = CastStore(call, assign->var_, analysis);
       if (store && loads.count(store->stage)) stores[store->stage].push_back(*store);
     }
   }
@@ -358,8 +311,8 @@ std::vector<SplitStoreHandoff> DiscoverPipelineHandoffs(const AllocationPlan& pl
     return splits;
   }
   for (const auto& [id, loop] : analysis.Loops()) {
-    if (!HasSequentialBackedge(loop)) continue;
-    if (allow_splits) MatchStores(id, loop.statement, splits);
+    if (!reuse_access::HasSequentialBackedge(loop)) continue;
+    if (allow_splits) MatchStores(id, loop.statement, analysis, splits);
     if (allow_scratch) MatchScratch(id, loop, plan, backend, analysis, *turnovers);
   }
   return splits;

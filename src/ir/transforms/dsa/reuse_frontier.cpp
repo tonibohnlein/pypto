@@ -39,28 +39,6 @@
 namespace pypto::ir::dsa_adapter::reuse_access {
 
 namespace {
-/// True when `earlier`'s access is guaranteed to finish before `later`'s
-/// begins. Reachability alone is not enough: a resource's issue chain runs
-/// through both arms of a branch, so it can connect two accesses that never
-/// execute together. Mutually exclusive accesses order neither way.
-bool CompletionOrdered(const OrderIndex& order, const AccessEndpoint& earlier, const AccessEndpoint& later) {
-  // A break, continue or conditional return can bypass a lexically later
-  // access, even when its branch ancestry covers the earlier one.
-  if (earlier.preceding_early_exits != later.preceding_early_exits) return false;
-  if (!ControlPathsCompatible(earlier.branch_path, later.branch_path, std::nullopt)) return false;
-  if (order.MustPrecede(earlier.node, later.node)) return true;
-  // A nested direct consumer needs its input on the paths where it runs.
-  // No subtree summary or intervening operation is needed for this proof.
-  if (earlier.node >= later.node || earlier.access_kind != AccessKind::Write ||
-      later.access_kind != AccessKind::Read) {
-    return false;
-  }
-  const auto result = GetStatementCall(earlier.statement).second;
-  const auto consumer = GetStatementCall(later.statement).first;
-  return result && consumer &&
-         std::any_of(consumer->args_.begin(), consumer->args_.end(),
-                     [&](const ExprPtr& input) { return input.get() == result.get(); });
-}
 
 auto ProjectedEndpointKey(const AccessEndpoint& access) {
   return std::tie(access.route.resource, access.memory_space, access.branch_path, access.loop_stack,
@@ -193,12 +171,10 @@ AllocationFrontier BuildFrontier(const AllocationAccessSummary& summary, const O
 void QualifyEndpoints(AllocationFrontier& frontier, const AccessAnalysis& analysis,
                       const AllocationPlan& plan, size_t index) {
   const auto& summary = analysis.Summaries()[index];
-  frontier.used_explicit_store = summary.used_explicit_store;
-  frontier.used_operand_roles = summary.used_operand_roles;
+  frontier.capabilities = summary.capabilities;
   for (auto& access : frontier.initial_write) {
     access.proved_whole_load = analysis.IsProvedWholeLoad(access, plan.intervals[index].size);
   }
-  if (!analysis.HasOperandRoles()) return;
   for (auto& access : frontier.terminal) {
     access.exact_operand_role_access = analysis.IsExactOperandRoleEndpoint(access, index);
   }
@@ -250,8 +226,7 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
   if (!analysis.AdditionalNodes().empty()) {
     result.augmented_order.emplace(analysis.Order().WithAdditionalAccesses(analysis.AdditionalNodes()));
   }
-  const bool carried_directional = analysis.HasRepeatingLoop();
-  const char* directional_blocker = analysis.DirectionalPolicyBlocker(carried_directional);
+  const char* directional_blocker = analysis.DirectionalPolicyBlocker();
   if (work && directional_blocker &&
       (analysis.ExceedsDirectionalControlDepth() ||
        std::string_view(directional_blocker) == "fence_analysis_limit")) {
@@ -280,7 +255,10 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     }
     const size_t whole = summary.unsupported_accesses ? 0 : summary.accesses.size();
     const size_t directional = directional_blocker ? 0 : analysis.DirectionalAccesses(index).size();
-    if (!budget.Reserve(carried_directional ? whole : std::max(whole, directional))) {
+    if (work && directional > kDirectionalAccessLimit) ++work->bounded_analysis_fallbacks;
+    const auto domain = directional ? DirectionalDomain(analysis, index) : VisitDomain::Unsupported;
+    const bool carried_directional = domain == VisitDomain::Adjacent;
+    if (!budget.Reserve(domain == VisitDomain::Single ? std::max(whole, directional) : whole)) {
       // Never certify a prefix. A missing optimization leaves all hard
       // allocation constraints and independent structural proofs intact.
       if (work) ++work->bounded_analysis_fallbacks;
@@ -289,16 +267,18 @@ AccessFrontiers BuildFrontiers(const AllocationPlan& allocation_plan, const Acce
     }
     const bool qualify =
         result.augmented_order && allocation_plan.intervals[index].memory_space == MemorySpace::Vec;
-    INTERNAL_CHECK(!summary.Extended() || qualify) << "Missing order for proved Vec access";
-    const auto& order =
-        summary.Extended() && result.augmented_order ? *result.augmented_order : analysis.Order();
+    INTERNAL_CHECK(!summary.capabilities.needs_augmented_order || qualify)
+        << "Missing order for proved Vec access";
+    const auto& order = summary.capabilities.needs_augmented_order && result.augmented_order
+                            ? *result.augmented_order
+                            : analysis.Order();
     // CompletionOrdered is a sufficient proof, not a transitive relation.
     // A nonminimal predecessor can be the only direct proof for an alias.
     auto frontier = BuildFrontier(summary, order, work);
     if (qualify) QualifyEndpoints(frontier, analysis, allocation_plan, index);
-    if (!directional_blocker && directional > 0) {
+    if (domain != VisitDomain::Unsupported && directional > 0) {
       if (!carried_directional || carried_budget.Reserve(directional)) {
-        frontier.directional = BuildDirectionalRoles(allocation_plan, index, analysis, work);
+        frontier.directional = BuildDirectionalRoles(allocation_plan, index, analysis, domain);
       } else if (work) {
         ++work->bounded_analysis_fallbacks;
       }

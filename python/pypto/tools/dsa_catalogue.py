@@ -202,10 +202,13 @@ def inspect_program(
     production_edges = decision["production_edges"] if decision is not None else None
 
     results: list[PairReport] = []
-    for a, b in sorted(requested):
-        explanation = testing.explain_dsa_reuse_penalties(function, a, b, program=program)
-        recognized = explanation["production_edges"] if production_edges is None else production_edges
-        edges = [edge for edge in recognized if {edge["first_interval"], edge["second_interval"]} == {a, b}]
+    ordered = sorted(requested)
+    explanations = testing.explain_dsa_reuse_penalties_batch(function, ordered, program=program)
+    if production_edges is None and explanations:
+        production_edges = explanations[0]["production_edges"]
+    by_pair = {(e["first_interval"], e["second_interval"]): e for e in production_edges or []}
+    for (a, b), explanation in zip(ordered, explanations, strict=True):
+        edges = [by_pair[a, b]] if (a, b) in by_pair else []
         results.append(
             {
                 "intervals": [a, b],

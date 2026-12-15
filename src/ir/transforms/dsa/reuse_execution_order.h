@@ -19,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "pypto/core/logging.h"
@@ -94,6 +95,20 @@ class OrderIndex {
   // operands. Keep them in the reachability graph only.
   void MarkCompound(size_t node) { regions_[node] = 0; }
 
+  // A matched GM version and byte window can enter a child region.
+  // Never import the aggregate predecessors of its enclosing If.
+  void AddReloadDependency(size_t store, size_t load) {
+    if (regions_[store] == regions_[load]) return;
+    AddEdge(store, load);
+    reloads_.emplace(load, store);
+  }
+
+  // The exit node is appended immediately after the two arms. A missing
+  // arm or early exit provides no new must-completion information.
+  void RecordJoin(size_t parent, size_t yes, size_t no) {
+    joins_.emplace(clocks_.size(), Join{parent, yes, no});
+  }
+
   void Finalize() {
     // A second clock is needed only for structured control flow. Within
     // each straight-line region, chain the actual unconditional operations
@@ -103,9 +118,53 @@ class OrderIndex {
       must_.assign(clocks_.size(), {});
       last.resize(*std::max_element(regions_.begin(), regions_.end()) + 1);
     }
+    // Pending meets are consumed by the next issue on that resource.
+    // Separate destination clocks prevent an unrelated operation at the
+    // end of an arm from proving completion on another pipe.
+    std::map<std::pair<size_t, size_t>, Clock> pending;
+    const auto arm_exit = [&](size_t region, size_t resource) {
+      Clock result{};
+      const size_t issue = last[region][resource];
+      if (issue) result = must_[issue - 1];
+      // A nested join can itself end the arm without another issue.
+      if (const auto it = pending.find({region, resource}); it != pending.end()) {
+        Merge(result, it->second);
+        pending.erase(it);
+      }
+      return result;
+    };
+    auto join = joins_.begin();
+    auto reload = reloads_.begin();
     for (size_t node = 0; node < clocks_.size(); ++node) {
+      if (join != joins_.end() && join->first == node) {
+        const auto [parent, yes, no] = join->second;
+        ++join;
+        if (yes < last.size() && no < last.size()) {
+          for (size_t r = 0; r < kResourceCount; ++r) {
+            auto common = arm_exit(yes, r);
+            const auto other = arm_exit(no, r);
+            bool any = false;
+            for (size_t k = 0; k < kResourceCount; ++k) {
+              common[k] = std::min(common[k], other[k]);
+              any |= common[k] != 0;
+            }
+            if (any) Merge(pending[{parent, r}], common);
+          }
+        }
+      }
+      if (reload != reloads_.end() && reload->first == node) {
+        if (!must_.empty()) Merge(must_[node], must_[reload->second]);
+        ++reload;
+      }
       if (chain_[node] != kNoChain) {
         if (!must_.empty() && regions_[node] != 0) {
+          if (!pending.empty()) {
+            const auto it = pending.find({regions_[node], chain_[node]});
+            if (it != pending.end()) {
+              Merge(must_[node], it->second);
+              pending.erase(it);
+            }
+          }
           auto& prior = last[regions_[node]][chain_[node]];
           if (prior != 0) Merge(must_[node], must_[prior - 1]);
           prior = node + 1;
@@ -141,6 +200,10 @@ class OrderIndex {
     return regions_[earlier] == regions_[later] && must_[later][chain_[earlier]] > chain_index_[earlier];
   }
 
+  [[nodiscard]] bool SameRegion(size_t a, size_t b) const {
+    return regions_[a] != 0 && regions_[a] == regions_[b];
+  }
+
   [[nodiscard]] uint64_t ChainIndexOf(size_t node) const { return chain_index_[node]; }
 
   /// Insert newly proved nodes into the same abstract resource chains.
@@ -170,6 +233,11 @@ class OrderIndex {
   static void Merge(Clock& target, const Clock& source) {
     for (size_t i = 0; i < kResourceCount; ++i) target[i] = std::max(target[i], source[i]);
   }
+  struct Join {
+    size_t parent, yes, no;
+  };
+  std::map<size_t, Join> joins_;
+  std::map<size_t, size_t> reloads_;
   std::vector<Clock> clocks_;
   std::vector<Clock> must_;
   std::vector<size_t> regions_;

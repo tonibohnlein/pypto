@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <functional>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
@@ -64,9 +65,12 @@ struct PairHandoff {
   std::vector<HandoffEvent> alternatives;
 };
 
-struct AcceptedHandoff {
-  PairKey requested;
+// Only requested pairs get slots. Collection never changes promotion.
+struct PairObservation {
+  bool visited = false;
   std::optional<PairHandoff> evidence;
+  std::vector<AllocationSeparationReason> separations;
 };
+using PairObservations = std::unordered_map<PairKey, PairObservation, PairKeyHash>;
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_WITNESS_H_

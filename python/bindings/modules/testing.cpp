@@ -387,13 +387,7 @@ nb::dict ReuseOperandForTesting(const ir::dsa_adapter::ReuseOperandAccess& acces
   return item;
 }
 
-nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t first_interval,
-                                            size_t second_interval, bool reference_enumeration,
-                                            const ir::ProgramPtr& program) {
-  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
-  const auto explanation = ir::dsa_adapter::ExplainReusePenalties(
-      func, plan, *backend::BackendConfig::GetBackend(), first_interval, second_interval,
-      ReuseEnumerationForTesting(reference_enumeration), program);
+nb::dict RenderPair(const ir::dsa_adapter::ReusePairDetails& explanation, const nb::list& edges) {
   nb::list accesses;
   for (const auto& access : explanation.accesses) {
     accesses.append(ReuseOperandForTesting(access));
@@ -423,7 +417,7 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
   result["activations"] = std::move(activations);
   result["dynamic_store_decisions"] = nb::cast(explanation.dynamic_store_decisions);
   result["separations"] = AllocationSeparationReasons(explanation.separations);
-  result["production_edges"] = ReusePenaltyEdges(plan, explanation.production_edges);
+  result["production_edges"] = edges;
   result["accesses"] = std::move(accesses);
   result["legacy_directions"] = ReuseDirections(explanation.legacy_directions);
   result["explicit_store_directions"] = ReuseDirections(explanation.explicit_store_directions);
@@ -452,6 +446,29 @@ nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t 
   }
   result["index_dependencies"] = std::move(index_dependencies);
   result["directional_proofs"] = ReuseDirections(explanation.directional_proofs);
+  return result;
+}
+
+nb::dict ExplainDsaReusePenaltiesForTesting(const ir::FunctionPtr& func, size_t first_interval,
+                                            size_t second_interval, bool reference_enumeration,
+                                            const ir::ProgramPtr& program) {
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+  const auto explanation = ir::dsa_adapter::ExplainReusePenalties(
+      func, plan, *backend::BackendConfig::GetBackend(), first_interval, second_interval,
+      ReuseEnumerationForTesting(reference_enumeration), program);
+  return RenderPair(explanation, ReusePenaltyEdges(plan, explanation.production_edges));
+}
+
+nb::list ExplainBatchForTesting(const ir::FunctionPtr& func,
+                                const std::vector<std::pair<size_t, size_t>>& pairs,
+                                bool reference_enumeration, const ir::ProgramPtr& program) {
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(func);
+  const auto batch =
+      ir::dsa_adapter::ExplainReusePenaltiesBatch(func, plan, *backend::BackendConfig::GetBackend(), pairs,
+                                                  ReuseEnumerationForTesting(reference_enumeration), program);
+  const auto edges = ReusePenaltyEdges(plan, batch.production_edges);
+  nb::list result;
+  for (const auto& details : batch.details) result.append(RenderPair(details, edges));
   return result;
 }
 
@@ -725,6 +742,10 @@ void BindTesting(nb::module_& m) {
       nb::arg("first_interval"), nb::arg("second_interval"), nb::arg("reference_enumeration") = false,
       nb::arg("program") = nb::none(),
       "Explain one pair using the same pre-allocation recognizer and interval IDs as the allocation plan.");
+
+  testing.def("explain_dsa_reuse_penalties_batch", &ExplainBatchForTesting, nb::arg("function"),
+              nb::arg("pairs"), nb::arg("reference_enumeration") = false, nb::arg("program") = nb::none(),
+              "Explain requested pairs in order with a shared function-wide production edge list.");
 
   testing.def("explain_dsa_loop_placement", &LoopPlacementForTesting, nb::arg("function"), nb::arg("offsets"),
               "Validate strict Vec bases and explain potential store overwrites over one loop boundary.");

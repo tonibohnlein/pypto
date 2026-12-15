@@ -323,8 +323,11 @@ storage unmodified until the multiply. Distinct GM parameters do not establish
 this independence.
 An all-pipe barrier that completes the store on the candidate path, unmodeled
 manual synchronization, declared or external roots, and hard separations
-exclude the additional preference. The same-iteration directional rule skips functions
-with a potentially repeating loop. Existing store-to-load preferences retain
+exclude the additional preference. Directional eligibility depends on the actual loop scope of each
+root. A sequential loop elsewhere in the function does not disable a straight-line
+pair. All accesses of each root must share a scope, and the two endpoints must
+have the same enclosing loops. Unknown trip counts, mixed scopes and software
+pipeline membership supply no directional witness. Existing store-to-load preferences retain
 their GM alias checks.
 
 The carried directional rule can price an exact terminal Vec store and an independent
@@ -485,7 +488,8 @@ case the selected offsets, objective and penalty contributions are unavailable.
 `pypto.tools.dsa_pricing` evaluates the representative activations accepted
 for strict production edges. The caller selects the pre-allocation function
 and backend. Omitting `pairs` requires coverage of every strict edge.
-The collector runs at most `pair_limit` pair explanations (64 by default)
+The collector checks the strict graph before requesting up to `pair_limit`
+pair explanations (64 by default) in one batch
 and rejects requested pairs without an accepted production witness.
 It does not enumerate other possible handoffs.
 
@@ -627,6 +631,14 @@ Pass AllocateMemoryAddr();
   and control paths for one function. It finalizes the execution order before
   any rule queries it. Add operation semantics in `reuse_access_contracts.cpp`
   and view or byte-range proofs in `reuse_footprint.cpp`.
+- Whole-root capabilities separate general reuse from exact forward transfers.
+  A descriptor can affect the ordering graph without reading payload bytes.
+  The dynamic-store and staged-store matchers use the same allocation index,
+  single-slot Vec storage check and same-region cast and validity definitions.
+  The dynamic rule additionally evaluates concrete extents on its two visits.
+- `testing.explain_dsa_reuse_penalties_batch` collects requested roots and runs
+  recognition once per batch. Results preserve request order and pair-local
+  operand indices. All entries share the function's production edge list.
 - `BuildFrontiers` checks candidate predecessors and successors pairwise. A direct consumer
   can establish order for another alias even when the original writer cannot.
   Dropping intermediate predecessors would lose this proof. Whole-allocation
@@ -637,8 +649,12 @@ Pass AllocateMemoryAddr();
   Scalar control arguments leave compute resources unchanged. Only element
   reads and writes transfer tile data to or from a scalar.
   A dependency through an optional body cannot establish completion outside
-  that body. Retirement uses straight-line resource chains and direct data
-  dependencies on paths that execute both endpoints. Whole-root handoffs
+  that body. For an exhaustive conditional without early exits, each resource
+  inherits only the completion facts common to its two arm exits. A child
+  reload can import a dominating store after matching the returned GM
+  value and window. An unrelated load or a bypass cannot supply that proof.
+  Whole-root and directional retirement share the same ordering query.
+  Directional witnesses additionally require positive byte and path evidence. Whole-root handoffs
   survive unknown guards. They are excluded if bounded execution proves
   no common path or an all-pipe fence on every such path. A backedge can
   connect nonadjacent visits of a guarded loop body. An all-pipe fence

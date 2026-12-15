@@ -20,14 +20,8 @@
 
 namespace pypto::ir::dsa_adapter::reuse_access {
 
-// An optional observer for a single canonical pair. Enumeration cannot
-// inspect diagnostic operands or previously reported rejection reasons.
-struct CandidateTrace {
-  PairKey requested;
-  bool visited = false;
-};
 void EnumerateCandidates(ReusePenaltyPolicy& policy, const AllocationPlan& plan,
                          const AccessFrontiers& models, const AccessAnalysis& analysis,
-                         ReuseEnumeration enumeration, CandidateTrace* trace, ReuseRecognitionWork* work);
+                         ReuseEnumeration enumeration, PairObservations* trace, ReuseRecognitionWork* work);
 }  // namespace pypto::ir::dsa_adapter::reuse_access
 #endif  // PYPTO_IR_TRANSFORMS_DSA_REUSE_CANDIDATES_H_

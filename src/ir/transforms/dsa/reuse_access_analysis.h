@@ -45,16 +45,28 @@ struct DirectionalAccess {
   bool initial_only = false;
 };
 
+// General handoffs require complete functional effects. A whole access
+// established only for a specific lowering can participate in exact
+// forward transfers. Chain membership and admissible transfers are
+// separate properties (a descriptor can add a node without a read).
+struct WholeRootCapabilities {
+  bool needs_augmented_order = false;
+  bool general_handoff = true;
+  bool exact_vector_dma = false;
+
+  void IncludeLoweredAccess(AccessResource resource) {
+    needs_augmented_order = true;
+    general_handoff = false;
+    exact_vector_dma |= resource == AccessResource::VectorCompute;
+  }
+};
+
 struct AllocationAccessSummary {
   std::vector<AccessEndpoint> accesses;
   /// Accesses whose range, evidence, or backend support is not established.
   /// A single one disqualifies the whole allocation from promotion.
   size_t unsupported_accesses = 0;
-  // Proof provenance constrains the handoff rules that may use this root.
-  bool used_explicit_store = false;
-  bool used_operand_roles = false;
-
-  bool Extended() const { return used_explicit_store || used_operand_roles; }
+  WholeRootCapabilities capabilities;
 };
 
 struct RecordedOperation {
@@ -125,11 +137,12 @@ struct AccessRecorder {
   std::vector<RecordedOperation> operations;
   const ForStmt* loop = nullptr;
   std::optional<size_t> loop_id;
-  std::optional<std::pair<size_t, size_t>> pair;
+  std::unordered_set<size_t> selected;
+  bool track_indices = false;
   bool overflow = false;
 
   bool Includes(size_t interval, const std::vector<size_t>& loop_stack) {
-    if (pair) return interval == pair->first || interval == pair->second;
+    if (!selected.empty()) return selected.count(interval) != 0;
     if (!loop_id || loop_stack.empty() || loop_stack.back() != *loop_id) return false;
     if (accesses.size() == kLoopPlacementAccessLimit) {
       overflow = true;
@@ -153,13 +166,18 @@ class AccessAnalysis {
   const std::vector<AllocationAccessSummary>& Summaries() const { return summaries_; }
   const OrderIndex& Order() const { return order_; }
   const std::map<size_t, AccessResource>& AdditionalNodes() const { return additional_nodes_; }
-  bool HasOperandRoles() const { return has_operand_roles_; }
   const std::vector<DirectionalAccess>& DirectionalAccesses(size_t interval) const;
   const std::map<size_t, AccumulatorAccesses>& AccumulatorRoots() const { return accumulator_accesses_; }
   const std::map<size_t, CountedLoop>& Loops() const { return loops_; }
   const std::map<size_t, ExprPtr>& Guards() const { return guards_; }
   const std::vector<AccessEndpoint>& AllPipeFences() const { return all_pipe_fences_; }
   ExprPtr DefinitionOf(const VarPtr& value) const { return footprints_.Views().DefinitionOf(value); }
+  // Require cast -> set_validshape -> store to be in the same sequence.
+  struct CastView {
+    CallPtr cast;
+    CallPtr shape;
+  };
+  std::optional<CastView> StoredCastView(const Var* store_result, const ExprPtr& source) const;
   const std::vector<const Var*>& BooleanParameters() const { return boolean_parameters_; }
   const auto& IntervalsByBase() const { return footprints_.IntervalsByBase(); }
   const ExecutionMasks* ExecutionAt(size_t node) const {
@@ -191,7 +209,7 @@ class AccessAnalysis {
                                       std::optional<size_t>& blocking_interval) const;
   bool IsConditionalDefinition(const Var* var, const AccessEndpoint& issue) const;
 
-  const char* DirectionalPolicyBlocker(bool carried = false) const;
+  const char* DirectionalPolicyBlocker() const;
 
   bool OperandsPredateStore(const CallPtr& call, const AccessEndpoint& store,
                             const AccessEndpoint& writer) const;
@@ -210,7 +228,6 @@ class AccessAnalysis {
   bool use_accumulator_policy_;
 
   std::map<size_t, AccessResource> additional_nodes_;
-  bool has_operand_roles_ = false;
   std::vector<AllocationAccessSummary> summaries_;
   std::map<size_t, std::vector<DirectionalAccess>> directional_accesses_;
   std::map<size_t, AccumulatorAccesses> accumulator_accesses_;

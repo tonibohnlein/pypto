@@ -158,9 +158,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
         recorder_(recorder),
         work_(work),
         track_issue_dependencies_(facts.use_accumulator_policy_),
-        track_index_dependencies_(recorder && recorder->pair &&
-                                  plan.intervals[recorder->pair->first].memory_space == MemorySpace::Vec &&
-                                  plan.intervals[recorder->pair->second].memory_space == MemorySpace::Vec),
+        track_index_dependencies_(recorder && recorder->track_indices),
         buffer_ir_selected_(buffer_ir_selected) {
     for (const auto& param : params) {
       const auto scalar = As<ScalarType>(param->GetType());
@@ -185,7 +183,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& op) override { VisitSequence(op); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (TracksAccessFacts()) {
+    // Store producers used at exhaustive joins must be available even
+    // when no diagnostic recorder or directional analysis is requested.
+    if (TracksAccessFacts() || IsOp(As<Call>(op->value_), "tile.store")) {
       facts_.definition_nodes_.emplace(op->var_.get(), DefinitionSite{node_stack_.back(), global_order_});
     }
     if (track_issue_dependencies_ && (!branch_path_.empty() || !loop_stack_.empty())) {
@@ -216,12 +216,19 @@ class AccessAnalysis::Builder final : public IRVisitor {
     facts_.guards_.emplace(branch_id, op->condition_);
     branch_path_.push_back({branch_id, false, loop_stack_.size()});
     CheckDirectionalControlDepth();
+    const auto exits = facts_.early_exit_count_;
+    const auto yes = next_region_ + 1;
     VisitControlFlowBody(op->then_body_);
     branch_path_.pop_back();
     if (op->HasElse()) {
       branch_path_.push_back({branch_id, true, loop_stack_.size()});
+      const auto no = next_region_ + 1;
       VisitControlFlowBody(op->else_body_);
       branch_path_.pop_back();
+      if (exits == facts_.early_exit_count_ && !op->then_body_->stmts_->stmts_.empty() &&
+          !op->else_body_->stmts_->stmts_.empty()) {
+        facts_.order_.RecordJoin(region_, yes, no);
+      }
     }
   }
 
@@ -435,10 +442,9 @@ class AccessAnalysis::Builder final : public IRVisitor {
     for (auto& [interval, accesses] : updates) {
       if (unresolved.count(interval)) continue;
       auto& summary = facts_.summaries_[interval];
-      summary.used_operand_roles = true;
+      summary.capabilities.IncludeLoweredAccess(route.resource);
       for (auto& access : accesses) summary.accesses.push_back(std::move(access));
       facts_.additional_nodes_.emplace(node, route.resource);
-      facts_.has_operand_roles_ = true;
     }
   }
 
@@ -483,7 +489,8 @@ class AccessAnalysis::Builder final : public IRVisitor {
   }
 
   bool IncludesRecordedAccess(size_t interval) const {
-    return recorder_ && (recorder_->pair || plan_.intervals[interval].memory_space == MemorySpace::Vec) &&
+    return recorder_ &&
+           (!recorder_->selected.empty() || plan_.intervals[interval].memory_space == MemorySpace::Vec) &&
            recorder_->Includes(interval, loop_stack_);
   }
 
@@ -936,7 +943,7 @@ class AccessAnalysis::Builder final : public IRVisitor {
             endpoint.range_known = endpoint.full_allocation = endpoint.proved_explicit_store = true;
             facts_.additional_nodes_.emplace(endpoint.node, route->resource);
             auto& summary = facts_.summaries_[store_fact->interval];
-            summary.used_explicit_store = true;
+            summary.capabilities.IncludeLoweredAccess(route->resource);
             summary.accesses.push_back(std::move(endpoint));
           }
         }
@@ -977,6 +984,23 @@ class AccessAnalysis::Builder final : public IRVisitor {
       record("multiple_resources", route, pipe);
       Poison(reads, writes);
       return;
+    }
+    if (!branch_path_.empty() && IsOp(call, "tile.load") && !call->args_.empty()) {
+      const auto version = AsVarLike(call->args_[0]);
+      const auto producer = facts_.DefinitionNode(version.get());
+      if (producer && *producer < node) {
+        const auto [store, stored] = GetStatementCall(node_statement_[*producer]);
+        if (ClassifyStoreReload(store, stored, call, result) == ReloadDependency::SameWindow) {
+          // Equal symbolic windows establish a value dependency, but may
+          // transfer zero bytes. Only a nonempty reload can prove completion.
+          const auto valid = GetValidShape(As<TileType>(result->GetType()));
+          if (!valid.empty() && std::all_of(valid.begin(), valid.end(), [](const ExprPtr& extent) {
+                return transform_utils::EvalConstInt(extent).value_or(0) > 0;
+              })) {
+            facts_.order_.AddReloadDependency(*producer, node);
+          }
+        }
+      }
     }
     if (facts_.order_.ChainIndexOf(node) == next_resource_index_[resource]) {
       auto& last = last_node_on_resource_[resource];
@@ -1050,6 +1074,24 @@ const std::vector<DirectionalAccess>& AccessAnalysis::DirectionalAccesses(size_t
   return found == directional_accesses_.end() ? empty : found->second;
 }
 
+std::optional<AccessAnalysis::CastView> AccessAnalysis::StoredCastView(const Var* store_result,
+                                                                       const ExprPtr& source) const {
+  const auto store = DefinitionNode(store_result);
+  if (!store) return std::nullopt;
+  const auto defining_call = [&](const ExprPtr& expr) -> CallPtr {
+    const auto value = AsVarLike(expr);
+    if (!value) return {};
+    const auto site = DefinitionNode(value.get());
+    if (!site || *site >= *store || !order_.SameRegion(*site, *store)) return {};
+    return As<Call>(DefinitionOf(value));
+  };
+  auto shape = defining_call(source);
+  if (!shape || !IsOp(shape, "tile.set_validshape") || shape->args_.empty()) return std::nullopt;
+  auto cast = defining_call(shape->args_.front());
+  if (!cast || !IsOp(cast, "tile.cast")) return std::nullopt;
+  return CastView{cast, shape};
+}
+
 bool AccessAnalysis::IsLoopInvariantValue(const Var* var, const CountedLoop& loop) const {
   const auto definition = definition_nodes_.find(var);
   return IsParameter(var) || (definition != definition_nodes_.end() && definition->second.node < loop.node);
@@ -1115,13 +1157,12 @@ bool AccessAnalysis::IsConditionalDefinition(const Var* var, const AccessEndpoin
   return false;
 }
 
-const char* AccessAnalysis::DirectionalPolicyBlocker(bool carried) const {
+const char* AccessAnalysis::DirectionalPolicyBlocker() const {
   if (!use_directional_policy_) return "unsupported_lowering";
   if (execution_budget_exhausted_) return "execution_budget_exhausted";
   if (exceeds_directional_control_depth_) return "control_depth_limit";
   if (unmodelled_sync_) return "unmodelled_sync";
   if (HasEarlyExit()) return "unknown_early_exit";
-  if (!carried && has_repeating_loop_) return "potentially_repeating_loop";
   if (all_pipe_fences_.size() > kDirectionalAccessLimit) return "fence_analysis_limit";
   return nullptr;
 }

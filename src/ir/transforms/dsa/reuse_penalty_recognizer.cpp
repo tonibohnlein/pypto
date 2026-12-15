@@ -18,6 +18,7 @@
 #include "caller_gm_disjointness.h"
 #include "dynamic_store_reuse.h"
 #include "pipeline_reuse.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/function.h"
@@ -73,15 +74,17 @@ ReuseRecognition RecognizeFromAccesses(const FunctionPtr& func, const backend::B
                                        ReuseRecognitionWork* work, RecognitionTrace* trace,
                                        bool collect_pipeline_turnovers) {
   auto models = BuildFrontiers(allocation_plan, analysis, work);
-  ReusePenaltyPolicy policy(allocation_plan, trace ? &trace->accepted : nullptr);
-  EnumerateCandidates(policy, allocation_plan, models, analysis, enumeration,
-                      trace ? &trace->candidate : nullptr, work);
+  ReusePenaltyPolicy policy(allocation_plan, trace ? &trace->pairs : nullptr);
+  EnumerateCandidates(policy, allocation_plan, models, analysis, enumeration, trace ? &trace->pairs : nullptr,
+                      work);
 
   RecognizeAccumulatorHandoffs(func, allocation_plan, analysis, caller, policy, work);
 
   ReuseRecognition result;
-  if (backend.GetTargetName() == "a2a3" && !func->GetAttr<bool>(kAttrBufferIrSelected, false) &&
-      !analysis.HasEarlyExit() && !analysis.HasUnmodelledSync()) {
+  const auto* target = backend.GetExtension<backend::AscendTargetSpec>();
+  if (target && target->toolchain.has_staged_tile_transfer_contract &&
+      !func->GetAttr<bool>(kAttrBufferIrSelected, false) && !analysis.HasEarlyExit() &&
+      !analysis.HasUnmodelledSync()) {
     const auto& ids = analysis.IntervalsByBase();
     for (const auto& [load, store, load_result, store_result, loop] :
          DiscoverPipelineHandoffs(allocation_plan, backend, analysis,

@@ -121,8 +121,8 @@ def collect_pricing_events(
     """Collect accepted strict-graph activations without running placement.
 
     Set `pairs` to an explicit subset of production edges or leave it unset to
-    require coverage of every edge. Each pair explanation runs recognition for
-    the function. The pair limit bounds the number of such offline queries.
+    require coverage of every edge. Check the pair limit before gathering
+    operand details, then explain all requested pairs in a single batch.
     Demoted hard separations and their conditional turnover costs are separate
     parts of the placement decision.
     """
@@ -153,8 +153,9 @@ def collect_pricing_events(
     identity = sha256(ir.serialize(program if program is not None else function))
     identity.update(str((function.name, backend.get_backend_type())).encode())
     grouped: dict[EventKey, set[Window | None]] = defaultdict(set)
-    for a, b in sorted(requested):
-        explanation = testing.explain_dsa_reuse_penalties(function, a, b, program=program)
+    ordered = sorted(requested)
+    explanations = testing.explain_dsa_reuse_penalties_batch(function, ordered, program=program)
+    for (a, b), explanation in zip(ordered, explanations, strict=True):
         windows: set[Window | None] = set()
         for event in explanation["activations"]:
             accesses = explanation["accesses"]

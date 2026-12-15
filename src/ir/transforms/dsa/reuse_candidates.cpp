@@ -37,7 +37,7 @@ namespace {
 class PairSearch {
  public:
   PairSearch(ReusePenaltyPolicy& policy, const AllocationPlan& plan, const AccessFrontiers& models,
-             const AccessAnalysis& analysis, CandidateTrace* trace, ReuseRecognitionWork* work)
+             const AccessAnalysis& analysis, PairObservations* trace, ReuseRecognitionWork* work)
       : policy_(policy), plan_(plan), models_(models), analysis_(analysis), trace_(trace), work_(work) {}
 
   void Consider(size_t first, size_t second) {
@@ -45,7 +45,10 @@ class PairSearch {
     const PairKey pair = NormalizePair(first, second);
     if (!evaluated_.insert(pair).second) return;
     if (work_) ++work_->candidate_pairs;
-    if (trace_ && trace_->requested == pair) trace_->visited = true;
+    if (trace_) {
+      const auto it = trace_->find(pair);
+      if (it != trace_->end()) it->second.visited = true;
+    }
     if (!policy_.Eligible(pair)) return;
     if (auto handoff = FindPairHandoff(plan_, analysis_, models_, pair, work_)) {
       policy_.Submit(pair, std::move(*handoff));
@@ -57,7 +60,7 @@ class PairSearch {
   const AllocationPlan& plan_;
   const AccessFrontiers& models_;
   const AccessAnalysis& analysis_;
-  CandidateTrace* trace_;
+  PairObservations* trace_;
   ReuseRecognitionWork* work_;
   std::unordered_set<PairKey, PairKeyHash> evaluated_;
 };
@@ -146,7 +149,7 @@ void EnumerateIndexedSweep(const AllocationPlan& plan, const AccessFrontiers& mo
 
 void EnumerateCandidates(ReusePenaltyPolicy& policy, const AllocationPlan& plan,
                          const AccessFrontiers& models, const AccessAnalysis& analysis,
-                         ReuseEnumeration enumeration, CandidateTrace* trace, ReuseRecognitionWork* work) {
+                         ReuseEnumeration enumeration, PairObservations* trace, ReuseRecognitionWork* work) {
   const bool reference = enumeration == ReuseEnumeration::ReferenceAllPairs;
   PairSearch search(policy, plan, models, analysis, trace, reference ? nullptr : work);
   if (!reference) return EnumerateIndexedSweep(plan, models, search);

@@ -18,7 +18,6 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,7 +32,6 @@
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
-#include "pypto/ir/type_inference.h"
 #include "reuse_access_analysis.h"
 #include "reuse_access_contracts.h"
 #include "reuse_access_facts.h"
@@ -45,59 +43,22 @@
 namespace pypto::ir::dsa_adapter::reuse_access {
 
 namespace {
-bool SameWindow(const std::vector<ExprPtr>& extents, const ExprPtr& tuple) {
-  const auto dims = As<MakeTuple>(tuple);
-  return dims && AreExprVectorsEqual(extents, dims->elements_);
+const char* DependencyName(ReloadDependency dependency) {
+  switch (dependency) {
+    case ReloadDependency::UnknownAlias:
+      return "unknown_gm_alias";
+    case ReloadDependency::VersionOnly:
+      return "proved_ssa_unknown_gm_window";
+    case ReloadDependency::SameWindow:
+      return "proved_same_gm_raw";
+    default:
+      return "unknown_value_dependency";
+  }
 }
-
 }  // namespace
 
-/// Direct use of the returned tensor proves an SSA dependency. Equal offsets
-/// and logical windows on the unchanged ND destination establish the GM RAW.
-/// This alone supplies no hardware event for releasing the old local source.
 const char* DescribeStoreReload(const RecordedOperation& old, const RecordedOperation& next) {
-  const auto& store = old.call;
-  const auto& load = next.call;
-  if (!store || !load || !IsOp(store, "tile.store") || !IsOp(load, "tile.load") || !old.result ||
-      store->args_.size() < 3 || load->args_.size() < 3) {
-    return "unknown_value_dependency";
-  }
-  if (AsVarLike(load->args_[0]) != old.result) return "unknown_gm_alias";
-
-  const auto stored = As<TileType>(store->args_[0]->GetType());
-  const auto destination = AsTensorTypeLike(store->args_[2]->GetType());
-  const auto version = AsTensorTypeLike(old.result->GetType());
-  const auto reloaded = next.result ? As<TileType>(next.result->GetType()) : nullptr;
-  const auto offsets = As<MakeTuple>(store->args_[1]);
-  if (!stored || !reloaded || !IsOrdinaryNdTensor(destination) || !IsOrdinaryNdTensor(version) || !offsets ||
-      stored->dtype_ != destination->dtype_ || reloaded->dtype_ != destination->dtype_ ||
-      version->dtype_ != destination->dtype_ || !AreExprVectorsEqual(version->shape_, destination->shape_) ||
-      !SameWindow(offsets->elements_, load->args_[1]) ||
-      offsets->elements_.size() != destination->shape_.size()) {
-    return "proved_ssa_unknown_gm_window";
-  }
-  if (destination->memref_ && version->memref_) {
-    const auto& dest_memref = *destination->memref_;
-    const auto& result_memref = *version->memref_;
-    if (dest_memref->base_ != result_memref->base_ ||
-        !AreExprsEqual(dest_memref->byte_offset_, result_memref->byte_offset_)) {
-      return "proved_ssa_unknown_gm_window";
-    }
-  }
-  const auto stored_shape = GetValidShape(stored);
-  if (store->args_.size() == 4 && destination->shape_.size() > 2) {
-    const auto partition = As<MakeTuple>(store->args_[3]);
-    const auto& load_window = load->args_.size() == 4 ? load->args_[3] : load->args_[2];
-    return partition && MatchesFlattenedNdShape(partition->elements_, stored_shape) &&
-                   MatchesFlattenedNdShape(partition->elements_, GetValidShape(reloaded)) &&
-                   SameWindow(partition->elements_, load_window)
-               ? "proved_same_gm_raw"
-               : "proved_ssa_unknown_gm_window";
-  }
-  return stored_shape.size() == destination->shape_.size() &&
-                 AreExprVectorsEqual(stored_shape, GetValidShape(reloaded))
-             ? "proved_same_gm_raw"
-             : "proved_ssa_unknown_gm_window";
+  return DependencyName(ClassifyStoreReload(old.call, old.result, next.call, next.result));
 }
 
 namespace {
@@ -161,10 +122,9 @@ const char* DirectionalValueDependency(const AccessEndpoint& old, const AccessEn
   const auto [next_call, next_result] = GetStatementCall(next.statement);
   if (!old_call || !result || !next_call) return "unknown_value_dependency";
   if (!carried) {
-    const auto* raw = DescribeStoreReload({old_call, result, old}, {next_call, next_result, next});
-    if (std::string_view(raw) == "proved_same_gm_raw" ||
-        std::string_view(raw) == "proved_ssa_unknown_gm_window") {
-      return raw;
+    const auto raw = ClassifyStoreReload(old_call, result, next_call, next_result);
+    if (raw == ReloadDependency::SameWindow || raw == ReloadDependency::VersionOnly) {
+      return DependencyName(raw);
     }
   }
   if (IsOp(next_call, "tile.load") && next_call->args_.size() >= 2) {
@@ -258,6 +218,7 @@ std::vector<ByteSpan> QualifiedBytes(const DirectionalAccess& anchor,
       return {};
     }
     if (!initial && !CoversCompletion(anchor, other, analysis, choice, choice, false) &&
+        !CompletionOrdered(analysis.Order(), anchor.endpoint, other.endpoint) &&
         !ConsumesLocalWrite(anchor, other, analysis)) {
       concurrent_later_access = true;
       continue;
@@ -356,33 +317,42 @@ bool IsExternalRoot(const AllocationPlan& plan, size_t interval, const AccessAna
   return plan.declared_allocation_sizes.count(base) != 0;
 }
 
-namespace {
-bool CanCarryDirectional(const AccessEndpoint& access, const AccessAnalysis& analysis) {
-  if (access.loop_stack.size() != 1) return false;
-  const auto& loop = analysis.Loops().at(access.loop_stack.front());
-  return loop.statement && loop.statement->kind_ == ForKind::Sequential && loop.trip_count &&
-         *loop.trip_count > 1 && !loop.has_pipeline_membership;
+// A loop constrains only roots touched in its body. Never mix scopes
+// within a root, or infer a successor for a concurrent or unknown loop.
+VisitDomain DirectionalDomain(const AccessAnalysis& analysis, size_t interval) {
+  const auto& accesses = analysis.DirectionalAccesses(interval);
+  if (accesses.empty() || accesses.size() > kDirectionalAccessLimit) return VisitDomain::Unsupported;
+  const auto& scope = accesses.front().endpoint.loop_stack;
+  if (std::any_of(accesses.begin(), accesses.end(),
+                  [&](const auto& a) { return a.endpoint.loop_stack != scope; })) {
+    return VisitDomain::Unsupported;
+  }
+  for (size_t id : scope) {
+    const auto& loop = analysis.Loops().at(id);
+    if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count ||
+        *loop.trip_count == 0 || loop.has_pipeline_membership) {
+      return VisitDomain::Unsupported;
+    }
+    if (*loop.trip_count > 1) {
+      return scope.size() == 1 ? VisitDomain::Adjacent : VisitDomain::Unsupported;
+    }
+  }
+  return VisitDomain::Single;
 }
 
-}  // namespace
-
 DirectionalRoles BuildDirectionalRoles(const AllocationPlan& plan, size_t interval,
-                                       const AccessAnalysis& analysis, ReuseRecognitionWork* work) {
+                                       const AccessAnalysis& analysis, VisitDomain domain) {
   DirectionalRoles roles;
   const auto& accesses = analysis.DirectionalAccesses(interval);
-  if (accesses.size() > kDirectionalAccessLimit) {
-    if (work) ++work->bounded_analysis_fallbacks;
-    return roles;
-  }
   if (accesses.empty() || IsExternalRoot(plan, interval, analysis)) return roles;
   const ByteSpan whole{0, plan.intervals[interval].size};
   const bool old_is_complete = std::all_of(accesses.begin(), accesses.end(), [](const auto& access) {
     return access.bytes.has_value() && access.pipe.has_value();
   });
-  const bool carried = analysis.HasRepeatingLoop();
+  roles.domain = domain;
+  const bool carried = domain == VisitDomain::Adjacent;
   for (const auto& access : accesses) {
-    if (!access.bytes || !whole.Contains(*access.bytes) ||
-        (carried && !CanCarryDirectional(access.endpoint, analysis))) {
+    if (!access.bytes || !whole.Contains(*access.bytes)) {
       continue;
     }
     const auto call = GetStatementCall(access.endpoint.statement).first;
@@ -479,8 +449,7 @@ void CollectDirectionalEvents(const AllocationPlan& plan, const AccessAnalysis& 
       }
       // A whole-root exclusion also rules out every narrower byte proof.
       // Do not enumerate positive scenarios again for incompatible visits.
-      const auto status = EvaluateHandoff(store->endpoint, write->endpoint, carried, analysis);
-      if (status == HandoffStatus::Impossible || status == HandoffStatus::Completed) continue;
+      if (ExecutionBlocker(store->endpoint, write->endpoint, carried, analysis)) continue;
       std::set<std::vector<WindowKey>> groups;
       const CountedLoop* crossed = nullptr;
       const char* reason = nullptr;
@@ -541,7 +510,8 @@ std::optional<PairHandoff> DirectionalPenalty(const AllocationPlan& plan, const 
                                               const DirectionalRoles& earlier, const DirectionalRoles& later,
                                               size_t earlier_interval, size_t later_interval,
                                               ReuseRecognitionWork* work) {
-  const bool carried = analysis.HasRepeatingLoop();
+  if (earlier.domain == VisitDomain::Unsupported || earlier.domain != later.domain) return std::nullopt;
+  const bool carried = earlier.domain == VisitDomain::Adjacent;
   constexpr size_t kEndpointPairLimit = 16;
   const size_t forward_pairs = earlier.stores.size() * later.initial_writes.size();
   const size_t reverse_pairs = carried ? later.stores.size() * earlier.initial_writes.size() : 0;

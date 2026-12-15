@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -201,22 +200,6 @@ bool ExceedsLoopAccessLimit(const ForStmt& loop) {
   return false;
 }
 
-bool IsInvariantLoopBound(const ExprPtr& expr, const CountedLoop& loop, const AccessAnalysis& analysis,
-                          size_t& budget) {
-  if (!expr || budget == 0) return false;
-  --budget;
-  if (As<ConstInt>(expr)) return true;
-  if (As<IterArg>(expr)) return false;
-  if (const auto var = AsVarLike(expr)) {
-    return As<ScalarType>(var->GetType()) && analysis.IsLoopInvariantValue(var.get(), loop);
-  }
-  if (const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr)) {
-    return IsInvariantLoopBound(binary->left_, loop, analysis, budget) &&
-           IsInvariantLoopBound(binary->right_, loop, analysis, budget);
-  }
-  return false;
-}
-
 LoopPlacementLoop DescribeLoop(size_t id, const CountedLoop& facts, const AccessAnalysis& analysis) {
   const ForStmt& loop = *facts.statement;
   LoopPlacementLoop result{id,
@@ -230,9 +213,9 @@ LoopPlacementLoop DescribeLoop(size_t id, const CountedLoop& facts, const Access
                            {},
                            {}};
   size_t budget = kGuardExpressionLimit;
-  if (!IsInvariantLoopBound(loop.start_, facts, analysis, budget) ||
-      !IsInvariantLoopBound(loop.stop_, facts, analysis, budget) ||
-      !IsInvariantLoopBound(loop.step_, facts, analysis, budget) ||
+  if (!IsInvariantExpression(loop.start_, facts, analysis, InvariantUse::LoopBound, budget) ||
+      !IsInvariantExpression(loop.stop_, facts, analysis, InvariantUse::LoopBound, budget) ||
+      !IsInvariantExpression(loop.step_, facts, analysis, InvariantUse::LoopBound, budget) ||
       transform_utils::EvalConstInt(loop.step_).value_or(1) <= 0) {
     result.carried_status = "unresolved_successor";
     return result;

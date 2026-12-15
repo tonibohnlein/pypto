@@ -286,7 +286,7 @@ struct ReuseActivation {
   size_t window_group = 0;
 };
 
-struct ReusePairExplanation {
+struct ReusePairDetails {
   std::vector<ReuseActivation> activations;
   std::string target;
   bool buffer_ir_selected;
@@ -297,7 +297,6 @@ struct ReusePairExplanation {
   /// Function-wide counts from the bounded store analysis, collected only on explanation requests.
   std::map<std::string, size_t> dynamic_store_decisions;
   std::vector<AllocationSeparationReason> separations;
-  std::vector<RecognizedReusePenalty> production_edges;
   std::vector<ReuseOperandAccess> accesses;
   std::vector<ReuseDirectionExplanation> legacy_directions;
   std::vector<ReuseDirectionExplanation> explicit_store_directions;
@@ -311,6 +310,21 @@ struct ReusePairExplanation {
   std::string index_dependency_status = "not_evaluated";
   std::vector<ReuseIndexDependency> index_dependencies;
 };
+
+struct ReusePairExplanation : ReusePairDetails {
+  std::vector<RecognizedReusePenalty> production_edges;
+};
+
+struct ReuseExplanationBatch {
+  std::vector<RecognizedReusePenalty> production_edges;
+  std::vector<ReusePairDetails> details;
+};
+
+/// Analyze once. Preserve request order and pair-local operand numbering.
+[[nodiscard]] ReuseExplanationBatch ExplainReusePenaltiesBatch(
+    const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,
+    const std::vector<std::pair<size_t, size_t>>& pairs,
+    ReuseEnumeration enumeration = ReuseEnumeration::IndexedSweep, const ProgramPtr& program = nullptr);
 
 [[nodiscard]] ReusePairExplanation ExplainReusePenalties(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const backend::Backend& backend,

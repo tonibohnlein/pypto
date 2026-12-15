@@ -41,17 +41,7 @@ const char* FrontierBlocker(const AllocationFrontier& prior, const AllocationFro
 const char* HandoffBlocker(const AccessAnalysis& analysis, const AllocationFrontier& prior,
                            const AccessEndpoint& terminal, const AccessEndpoint& initial, bool loop_carried,
                            std::optional<size_t>* crossed_loop) {
-  if (terminal.route.resource == initial.route.resource) return "same_resource";
-  // Two endpoints of one operation are governed by its alias contract.
-  if (terminal.statement == initial.statement) return "same_statement";
-  const auto unreachable = [&](size_t id) { return analysis.Loops().at(id).trip_count == 0; };
-  if (std::any_of(terminal.loop_stack.begin(), terminal.loop_stack.end(), unreachable) ||
-      std::any_of(initial.loop_stack.begin(), initial.loop_stack.end(), unreachable)) {
-    return "zero_trip";
-  }
-  const auto status = EvaluateHandoff(terminal, initial, loop_carried, analysis);
-  if (status == HandoffStatus::Completed) return "ordered_completion";
-  if (status == HandoffStatus::Impossible) return "incompatible_predicates";
+  if (const char* reason = ExecutionBlocker(terminal, initial, loop_carried, analysis)) return reason;
   const auto retired = prior.retired_on.find(terminal.node);
   auto retired_on_incoming_path = [&](std::optional<size_t> crossed_depth) {
     return retired != prior.retired_on.end() && retired->second.Covers(initial.branch_path, crossed_depth);
@@ -102,7 +92,9 @@ const char* ExplicitStoreRuleBlocker(const AccessAnalysis& analysis, const Acces
 
 const char* OperandRoleRuleBlocker(const AllocationFrontier& prior, const AllocationFrontier& next,
                                    const AccessEndpoint& terminal, const AccessEndpoint& initial) {
-  if (!prior.used_operand_roles && !next.used_operand_roles) return "requires_operand_role_proof";
+  if (!prior.capabilities.exact_vector_dma && !next.capabilities.exact_vector_dma) {
+    return "requires_operand_role_proof";
+  }
   if (terminal.proved_explicit_store) return "requires_exact_store_and_load";
   if (!terminal.exact_operand_role_access || !next.exact_initial_writes) return "inexact_operand_role";
   if (terminal.branch_path != initial.branch_path || terminal.loop_stack != initial.loop_stack) {
@@ -152,15 +144,15 @@ std::optional<PairHandoff> WholeHandoff(const AccessAnalysis& analysis, size_t t
                                         const AllocationFrontier& prior, const AllocationFrontier& next,
                                         bool loop_carried, bool strict_gap, ReuseRecognitionWork* work) {
   if (FrontierBlocker(prior, next)) return std::nullopt;
-  const bool extended = prior.Extended() || next.Extended();
-  if (extended && loop_carried) return std::nullopt;
+  const bool exact_only = !prior.capabilities.general_handoff || !next.capabilities.general_handoff;
+  if (exact_only && loop_carried) return std::nullopt;
   for (const auto& terminal : prior.terminal) {
     for (const auto& initial : next.initial_write) {
       if (work) ++work->endpoint_tests;
       std::optional<size_t> crossed;
       if (HandoffBlocker(analysis, prior, terminal, initial, loop_carried, &crossed)) continue;
       auto origin = ReusePenaltyOrigin::Legacy;
-      if (extended) {
+      if (exact_only) {
         if (!ExplicitStoreRuleBlocker(analysis, terminal, initial, loop_carried)) {
           origin = ReusePenaltyOrigin::ExplicitNdStore;
         } else if (strict_gap && !OperandRoleRuleBlocker(prior, next, terminal, initial)) {

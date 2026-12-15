@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -53,23 +54,34 @@ namespace pypto::ir::dsa_adapter {
 namespace reuse_access {
 namespace {
 struct PairRecorder {
-  PairRecorder(size_t first, size_t second, ReusePairExplanation& explanation, const FunctionPtr& callee,
-               const ProgramPtr& program)
-      : first(first),
-        second(second),
-        explanation(explanation),
-        inventory(explanation.accesses),
-        callee(callee),
-        caller_storage(program) {
-    inventory.pair.emplace(first, second);
+  PairRecorder(PairKey pair, ReusePairDetails& output, const FunctionPtr& function,
+               CallerGmDisjointness& caller, const AccessRecorder& batch,
+               const std::vector<std::vector<size_t>>& by_root)
+      : first(pair.first),
+        second(pair.second),
+        explanation(output),
+        inventory(output.accesses),
+        callee(function),
+        caller_storage(caller) {
+    // Keep global record IDs on frozen endpoints. Only the rendered
+    // witnesses and the per-pair operation inventory use local numbering.
+    std::vector<size_t> records;
+    std::merge(by_root[first].begin(), by_root[first].end(), by_root[second].begin(), by_root[second].end(),
+               std::back_inserter(records));
+    for (auto index : records) {
+      local.emplace(index, output.accesses.size());
+      output.accesses.push_back(batch.accesses[index]);
+      inventory.operations.push_back(batch.operations[index]);
+    }
   }
 
+  std::unordered_map<size_t, size_t> local;
   size_t first;
   size_t second;
-  ReusePairExplanation& explanation;
+  ReusePairDetails& explanation;
   AccessRecorder inventory;
   const FunctionPtr& callee;
-  CallerGmDisjointness caller_storage;
+  CallerGmDisjointness& caller_storage;
 };
 
 void RecordAccumulatorGenerations(AccessRecorder& recorder, const AccessAnalysis& analysis) {
@@ -97,10 +109,12 @@ void RecordAccumulatorGenerations(AccessRecorder& recorder, const AccessAnalysis
 ReuseHandoffWitness DescribeWitness(const PairRecorder& recorder, const OrderIndex& order,
                                     const AccessEndpoint& old, const AccessEndpoint& next, bool loop_carried,
                                     const char* blocker, std::optional<size_t> crossed_loop) {
-  const auto& first = recorder.explanation.accesses[old.record];
-  const auto& second = recorder.explanation.accesses[next.record];
-  ReuseHandoffWitness witness{old.record,
-                              next.record,
+  const auto left = recorder.local.at(old.record);
+  const auto right = recorder.local.at(next.record);
+  const auto& first = recorder.explanation.accesses[left];
+  const auto& second = recorder.explanation.accesses[right];
+  ReuseHandoffWitness witness{left,
+                              right,
                               crossed_loop,
                               blocker ? blocker : "candidate",
                               "not_evaluated",
@@ -120,8 +134,8 @@ ReuseHandoffWitness DescribeWitness(const PairRecorder& recorder, const OrderInd
     witness.value_dependency = "unknown_value_dependency";
   } else {
     witness.indexed_order = order.HappensBefore(old.node, next.node) ? "ordered_in_index" : "not_in_index";
-    witness.value_dependency = DescribeStoreReload(recorder.inventory.operations[old.record],
-                                                   recorder.inventory.operations[next.record]);
+    witness.value_dependency =
+        DescribeStoreReload(recorder.inventory.operations[left], recorder.inventory.operations[right]);
   }
   witness.completion =
       !loop_carried && !CoversControlPath(next, old) ? "unknown_bypass_path" : "unknown_async_release";
@@ -194,7 +208,8 @@ std::vector<DirectionalAccess> DirectionalAccessesForExplanation(size_t interval
     if (access.endpoint.record == kNoAccessRecord || access.endpoint.access_kind != AccessKind::Write) {
       continue;
     }
-    const auto& footprint = recorder.explanation.accesses[access.endpoint.record].physical_footprint;
+    const auto& footprint =
+        recorder.explanation.accesses[recorder.local.at(access.endpoint.record)].physical_footprint;
     if (footprint && footprint->reason == "proved_alternating_gather_result") {
       // The proof requires a fresh output distinct from the source allocation.
       access.bytes = ByteSpan{0, plan.intervals[interval].size};
@@ -224,6 +239,8 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
     result.reason = "external_or_declared_root";
     return result;
   }
+  const auto old_domain = DirectionalDomain(analysis, old_interval);
+  const auto new_domain = DirectionalDomain(analysis, new_interval);
   const auto append = [&](ReuseHandoffWitness witness) {
     constexpr size_t kWitnessLimit = 256;
     if (result.witnesses.size() < kWitnessLimit) {
@@ -255,10 +272,16 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
       const bool carried_store_fill =
           carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 && IsOp(writer, "tile.full");
       if (forward_carried && !carried_store_fill) continue;
-      if (const char* blocker = analysis.DirectionalPolicyBlocker(carried_store_fill)) {
+      if (const char* blocker = analysis.DirectionalPolicyBlocker()) {
         witness.directional_policy = blocker;
       } else if (carried_store_fill && crossed && crossed->has_pipeline_membership) {
         witness.directional_policy = "software_pipeline_membership";
+      } else if (carried_store_fill &&
+                 (old_domain != VisitDomain::Adjacent || new_domain != VisitDomain::Adjacent)) {
+        witness.directional_policy = "unproved_adjacent_visits";
+      } else if (!carried_store_fill &&
+                 (old_domain != VisitDomain::Single || new_domain != VisitDomain::Single)) {
+        witness.directional_policy = "potentially_repeating_loop";
       } else if (IsOp(writer, "tile.muls") &&
                  !analysis.OperandsPredateStore(writer, old.endpoint, next.endpoint)) {
         witness.directional_policy = "unproved_pre_store_operand_version";
@@ -314,9 +337,10 @@ ReuseDirectionExplanation ExplainDirectionalProof(size_t old_interval, size_t ne
         // Identical scope and no unresolved fence keep both endpoints on the
         // same visit; later consumers of the gathered value are unaffected.
         const auto& records = recorder.explanation.accesses;
-        const auto& result_footprint = next.endpoint.record < records.size()
-                                           ? records[next.endpoint.record].physical_footprint
-                                           : std::optional<ReusePhysicalFootprint>{};
+        const auto& result_footprint =
+            next.endpoint.record != kNoAccessRecord
+                ? records[recorder.local.at(next.endpoint.record)].physical_footprint
+                : std::optional<ReusePhysicalFootprint>{};
         const bool shadow = !carried && IsOp(old_call, "tile.store") && old.pipe == PipeType::MTE3 &&
                             old.endpoint.access_kind == AccessKind::Read && old.endpoint.operand_index == 0 &&
                             IsOp(writer, "tile.gather_mask") && next.pipe == PipeType::V &&
@@ -399,8 +423,10 @@ ReuseDirectionExplanation ExplainDirection(size_t old, size_t next, bool loop_ca
                                            const PairRecorder& recorder, const OrderIndex& order,
                                            const AccessAnalysis& analysis, HandoffRule rule) {
   ReuseDirectionExplanation direction{old, next, loop_carried, "no_handoff", {}};
-  if (rule == HandoffRule::Legacy && (prior.Extended() || later.Extended())) {
-    direction.reason = prior.Extended() ? "incomplete_old_accesses" : "incomplete_new_accesses";
+  if (rule == HandoffRule::Legacy &&
+      (!prior.capabilities.general_handoff || !later.capabilities.general_handoff)) {
+    direction.reason =
+        !prior.capabilities.general_handoff ? "incomplete_old_accesses" : "incomplete_new_accesses";
     return direction;
   }
   if (const char* blocker = FrontierBlocker(prior, later)) {
@@ -587,12 +613,6 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
   RecordAccumulatorGenerations(recorder.inventory, analysis);
   RecordGmDependencies(recorder, analysis.Order());
   const PairKey requested{recorder.first, recorder.second};
-  for (const auto& separation : plan.separations) {
-    if (NormalizePair(separation.first, separation.second) == requested) {
-      explanation.separations.insert(explanation.separations.end(), separation.reasons.begin(),
-                                     separation.reasons.end());
-    }
-  }
   explanation.pair_gate = "eligible";
   if (!explanation.separations.empty()) {
     explanation.pair_gate = "hard_separation";
@@ -631,13 +651,15 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
   explanation.directional_proofs = {
       ExplainDirectionalProof(ordered.first, ordered.second, false, plan, analysis, recorder),
       ExplainDirectionalProof(ordered.second, ordered.first, true, plan, analysis, recorder)};
-  if (analysis.HasRepeatingLoop() && !models.roots[ordered.first].directional.stores.empty() &&
+  if (models.roots[ordered.first].directional.domain == VisitDomain::Adjacent &&
+      !models.roots[ordered.first].directional.stores.empty() &&
       !models.roots[ordered.second].directional.initial_writes.empty()) {
     explanation.directional_proofs.push_back(
         ExplainDirectionalProof(ordered.first, ordered.second, true, plan, analysis, recorder, true));
   }
   explanation.explicit_store_directions = describe(models.roots, augmented, HandoffRule::ExplicitStore);
-  if (analysis.HasOperandRoles()) {
+  if (models.roots[ordered.first].capabilities.exact_vector_dma ||
+      models.roots[ordered.second].capabilities.exact_vector_dma) {
     const auto& views = models.roots;
     if (HasStrictForwardGap(plan, ordered.first, ordered.second)) {
       explanation.operand_role_direction =
@@ -653,49 +675,80 @@ void ExplainRequestedPair(const AllocationPlan& plan, const AccessAnalysis& anal
 }  // namespace
 }  // namespace reuse_access
 
+ReuseExplanationBatch ExplainReusePenaltiesBatch(const FunctionPtr& func,
+                                                 const AllocationPlan& allocation_plan,
+                                                 const backend::Backend& backend,
+                                                 const std::vector<std::pair<size_t, size_t>>& pairs,
+                                                 ReuseEnumeration enumeration, const ProgramPtr& program) {
+  CHECK(func && (!program || program->GetFunction(func->name_) == func))
+      << "Caller evidence requires the exact function from the supplied program";
+  ReuseExplanationBatch batch;
+  if (pairs.empty()) return batch;
+  reuse_access::RecognitionTrace trace;
+  std::vector<ReuseOperandAccess> accesses;
+  reuse_access::AccessRecorder inventory(accesses);
+  const auto& roots = allocation_plan.intervals;
+  for (const auto& [a, b] : pairs) {
+    CHECK(a != b && a < roots.size() && b < roots.size())
+        << "ExplainReusePenalties requires two distinct interval IDs in the supplied allocation plan";
+    inventory.selected.insert(a);
+    inventory.selected.insert(b);
+    inventory.track_indices |=
+        roots[a].memory_space == MemorySpace::Vec && roots[b].memory_space == MemorySpace::Vec;
+    trace.pairs.try_emplace(reuse_access::NormalizePair(a, b));
+  }
+
+  for (const auto& separation : allocation_plan.separations) {
+    const auto pair = reuse_access::NormalizePair(separation.first, separation.second);
+    if (auto it = trace.pairs.find(pair); it != trace.pairs.end()) {
+      auto& reasons = it->second.separations;
+      reasons.insert(reasons.end(), separation.reasons.begin(), separation.reasons.end());
+    }
+  }
+  CallerGmDisjointness caller(program);
+  const reuse_access::AccessAnalysis analysis(func, allocation_plan, backend, &inventory);
+  batch.production_edges = reuse_access::RecognizeFromAccesses(func, backend, allocation_plan, analysis,
+                                                               enumeration, caller, nullptr, &trace)
+                               .penalties;
+  std::vector<std::vector<size_t>> by_root(roots.size());
+  for (size_t i = 0; i < accesses.size(); ++i) by_root[accesses[i].interval].push_back(i);
+  batch.details.reserve(pairs.size());
+  for (const auto& [a, b] : pairs) {
+    const auto pair = reuse_access::NormalizePair(a, b);
+    auto& result = batch.details.emplace_back();
+    result.target = backend.GetTargetName();
+    result.buffer_ir_selected = func->GetAttr<bool>(kAttrBufferIrSelected, false);
+    result.dynamic_store_decisions = trace.dynamic_stores;
+    reuse_access::PairRecorder recorder(pair, result, func, caller, inventory, by_root);
+    const auto& observed = trace.pairs.at(pair);
+    result.visited_by_enumerator = observed.visited;
+    result.separations = observed.separations;
+    if (const auto& accepted = observed.evidence) {
+      // Includes structural witnesses outside the indexed sweep.
+      result.visited_by_enumerator = true;
+      result.edge_origin = ReusePenaltyOriginName(accepted->origin);
+      for (const auto& event : accepted->alternatives) {
+        using Relation = reuse_access::IterationRelation;
+        const auto iteration = event.relation == Relation::Forward      ? "forward"
+                               : event.relation == Relation::LaterVisit ? "later_visit"
+                                                                        : "next_iteration";
+        result.activations.push_back({reuse_access::FindOperandBySite(result.accesses, event.terminal),
+                                      reuse_access::FindOperandBySite(result.accesses, event.initial),
+                                      iteration, event.crossed_loop, event.window, event.window_group});
+      }
+    }
+    reuse_access::ExplainRequestedPair(allocation_plan, analysis, trace.models, recorder);
+  }
+  return batch;
+}
+
 ReusePairExplanation ExplainReusePenalties(const FunctionPtr& func, const AllocationPlan& allocation_plan,
                                            const backend::Backend& backend, size_t first_interval,
                                            size_t second_interval, ReuseEnumeration enumeration,
                                            const ProgramPtr& program) {
-  CHECK(func && first_interval != second_interval && first_interval < allocation_plan.intervals.size() &&
-        second_interval < allocation_plan.intervals.size())
-      << "ExplainReusePenalties requires two distinct interval IDs in the supplied allocation plan";
-  CHECK(!program || program->GetFunction(func->name_) == func)
-      << "Caller evidence requires the exact function from the supplied program";
-  ReusePairExplanation result;
-  result.target = backend.GetTargetName();
-  result.buffer_ir_selected = func->GetAttr<bool>(kAttrBufferIrSelected, false);
-  const auto pair = reuse_access::NormalizePair(first_interval, second_interval);
-  reuse_access::PairRecorder recorder{pair.first, pair.second, result, func, program};
-  const reuse_access::AccessAnalysis analysis(func, allocation_plan, backend, &recorder.inventory);
-  reuse_access::RecognitionTrace trace(pair, result);
-  result.production_edges =
-      reuse_access::RecognizeFromAccesses(func, backend, allocation_plan, analysis, enumeration,
-                                          recorder.caller_storage, nullptr, &trace)
-          .penalties;
-  if (const auto& accepted = trace.accepted.evidence) {
-    for (const auto& event : accepted->alternatives) {
-      using Relation = reuse_access::IterationRelation;
-      const auto iteration = event.relation == Relation::Forward      ? "forward"
-                             : event.relation == Relation::LaterVisit ? "later_visit"
-                                                                      : "next_iteration";
-      result.activations.push_back({reuse_access::FindOperandBySite(result.accesses, event.terminal),
-                                    reuse_access::FindOperandBySite(result.accesses, event.initial),
-                                    iteration, event.crossed_loop, event.window, event.window_group});
-    }
-  }
-  result.visited_by_enumerator = trace.candidate.visited;
-  // Attribute only the accepted edge, including structural witnesses that
-  // the indexed search never visited.
-  for (const auto& edge : result.production_edges) {
-    if (edge.first_interval == pair.first && edge.second_interval == pair.second) {
-      result.visited_by_enumerator = true;
-      result.edge_origin = ReusePenaltyOriginName(edge.origin);
-      break;
-    }
-  }
-  reuse_access::ExplainRequestedPair(allocation_plan, analysis, trace.models, recorder);
-  return result;
+  auto batch = ExplainReusePenaltiesBatch(func, allocation_plan, backend, {{first_interval, second_interval}},
+                                          enumeration, program);
+  return {std::move(batch.details.front()), std::move(batch.production_edges)};
 }
 
 }  // namespace pypto::ir::dsa_adapter

@@ -29,9 +29,77 @@
 #include "pypto/ir/type.h"
 #include "reuse_access_analysis.h"
 #include "reuse_access_contracts.h"
+#include "reuse_access_facts.h"
 #include "reuse_control_flow.h"
+#include "reuse_execution_order.h"
 
 namespace pypto::ir::dsa_adapter::reuse_access {
+
+bool HasSequentialBackedge(const CountedLoop& loop) {
+  if (!loop.statement || loop.statement->kind_ != ForKind::Sequential || !loop.trip_count ||
+      *loop.trip_count < 2) {
+    return false;
+  }
+  const auto step = transform_utils::EvalConstInt(loop.statement->step_);
+  return step && *step > 0;
+}
+
+// A scalar defined before the loop has the same SSA value on both visits.
+// In-loop values, including carried arguments and induction variables, do
+// not establish recurrence even when the stage guards are identical.
+bool IsInvariantExpression(const ExprPtr& expr, const CountedLoop& loop, const AccessAnalysis& analysis,
+                           InvariantUse use, size_t& budget) {
+  if (!expr || budget == 0 || As<IterArg>(expr)) return false;
+  --budget;
+  if (As<ConstInt>(expr) || (use == InvariantUse::Predicate && As<ConstBool>(expr))) return true;
+  if (const auto var = AsVarLike(expr)) {
+    return As<ScalarType>(var->GetType()) && analysis.IsLoopInvariantValue(var.get(), loop);
+  }
+  if (use == InvariantUse::Predicate) {
+    if (const auto negate = As<Not>(expr)) {
+      return IsInvariantExpression(negate->operand_, loop, analysis, use, budget);
+    }
+    switch (expr->GetKind()) {
+      case ObjectKind::Eq:
+      case ObjectKind::Ne:
+      case ObjectKind::Lt:
+      case ObjectKind::Le:
+      case ObjectKind::Gt:
+      case ObjectKind::Ge:
+      case ObjectKind::And:
+      case ObjectKind::Or:
+        break;
+      default:
+        return false;
+    }
+  }
+  const auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr);
+  return binary && IsInvariantExpression(binary->left_, loop, analysis, use, budget) &&
+         IsInvariantExpression(binary->right_, loop, analysis, use, budget);
+}
+
+/// True when `earlier`'s access is guaranteed to finish before `later`'s
+/// begins. Reachability alone is not enough: a resource's issue chain runs
+/// through both arms of a branch, so it can connect two accesses that never
+/// execute together. Mutually exclusive accesses order neither way.
+bool CompletionOrdered(const OrderIndex& order, const AccessEndpoint& earlier, const AccessEndpoint& later) {
+  // A break, continue or conditional return can bypass a lexically later
+  // access, even when its branch ancestry covers the earlier one.
+  if (earlier.preceding_early_exits != later.preceding_early_exits) return false;
+  if (!ControlPathsCompatible(earlier.branch_path, later.branch_path, std::nullopt)) return false;
+  if (order.MustPrecede(earlier.node, later.node)) return true;
+  // A nested direct consumer needs its input on the paths where it runs.
+  // No subtree summary or intervening operation is needed for this proof.
+  if (earlier.node >= later.node || earlier.access_kind != AccessKind::Write ||
+      later.access_kind != AccessKind::Read) {
+    return false;
+  }
+  const auto result = GetStatementCall(earlier.statement).second;
+  const auto consumer = GetStatementCall(later.statement).first;
+  return result && consumer &&
+         std::any_of(consumer->args_.begin(), consumer->args_.end(),
+                     [&](const ExprPtr& input) { return input.get() == result.get(); });
+}
 
 bool CoversControlPath(const AccessEndpoint& dominating, const AccessEndpoint& guarded) {
   return dominating.loop_stack == guarded.loop_stack &&
@@ -368,8 +436,8 @@ void AccessAnalysis::BuildExecutionMasks(ReuseRecognitionWork* work) {
   }
 }
 
-HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
-                              const AccessAnalysis& analysis) {
+static HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
+                                     const AccessAnalysis& analysis) {
   if (analysis.AllPipeFences().empty() && old.branch_path.empty() && next.branch_path.empty()) {
     return HandoffStatus::Possible;
   }
@@ -418,6 +486,22 @@ HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& n
   }
   if (unknown) return HandoffStatus::Unknown;
   return possible ? HandoffStatus::Completed : HandoffStatus::Impossible;
+}
+
+const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoint& initial, bool loop_carried,
+                             const AccessAnalysis& analysis) {
+  if (terminal.route.resource == initial.route.resource) return "same_resource";
+  // Two endpoints of one operation are governed by its alias contract.
+  if (terminal.statement == initial.statement) return "same_statement";
+  const auto unreachable = [&](size_t id) { return analysis.Loops().at(id).trip_count == 0; };
+  if (std::any_of(terminal.loop_stack.begin(), terminal.loop_stack.end(), unreachable) ||
+      std::any_of(initial.loop_stack.begin(), initial.loop_stack.end(), unreachable)) {
+    return "zero_trip";
+  }
+  const auto status = EvaluateHandoff(terminal, initial, loop_carried, analysis);
+  if (status == HandoffStatus::Completed) return "ordered_completion";
+  if (status == HandoffStatus::Impossible) return "incompatible_predicates";
+  return nullptr;
 }
 
 }  // namespace pypto::ir::dsa_adapter::reuse_access

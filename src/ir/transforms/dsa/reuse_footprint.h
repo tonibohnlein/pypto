@@ -51,6 +51,15 @@ bool MatchesFlattenedNdShape(const std::vector<ExprPtr>& extents, const std::vec
 bool IsExactOrdinaryDma(const CallPtr& call, const TileTypePtr& tile, AccessKind kind,
                         std::optional<PipeType> pipe);
 
+// The offset may be dynamic. Callers must still prove zero origin in
+// their own execution domain before treating the value as a whole root.
+MemRefPtr SingleVecStorage(const ExprPtr& value);
+bool HasPlainVecLayout(const TileTypePtr& tile);
+
+enum class ReloadDependency { Unknown, UnknownAlias, VersionOnly, SameWindow };
+ReloadDependency ClassifyStoreReload(const CallPtr& store, const VarPtr& version, const CallPtr& load,
+                                     const VarPtr& result);
+
 bool IsWholeDenseVecView(const VarPtr& value, uint64_t allocation_bytes, const BufferViewAnalysis& views);
 
 class TransferViewAnalysis : public BufferViewAnalysis {
@@ -179,6 +188,7 @@ class FootprintAnalysis {
   std::optional<ReuseByteRows> AccStoreReadBytes(const Operand& operand, const CallPtr& call,
                                                  const TileTypePtr& tile) const;
   bool IsFullVectorBlockView(const VarPtr& value);
+  bool SupportsDenseWrites() const;
   bool UsesDenseVectorOperandContract() const;
   std::pair<std::optional<int64_t>, std::optional<int64_t>> ScalarBounds(const ExprPtr& expr, size_t& budget);
   std::optional<ReusePhysicalFootprint> DescribeFillpadSource(const CallPtr& call, const Operand& operand,

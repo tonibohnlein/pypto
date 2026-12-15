@@ -33,10 +33,8 @@ struct AllocationFrontier {
   /// A minimal access is not a write, so axiom A3's initialization guarantee
   /// is unproven and the allocation must not be reused as a penalty target.
   bool conservative_initial_anchor = false;
-  bool used_explicit_store = false;
-  bool used_operand_roles = false;
+  WholeRootCapabilities capabilities;
   bool exact_initial_writes = true;
-  bool Extended() const { return used_explicit_store || used_operand_roles; }
   // Partial footprints qualify one direction independently of whole-root completeness.
   DirectionalRoles directional;
   std::vector<AccessEndpoint> terminal;

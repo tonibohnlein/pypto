@@ -363,6 +363,15 @@ class DsaPairExplanation(TypedDict):
     index_dependency_status: str
     index_dependencies: list[DsaIndexDependency]
 
+def explain_dsa_reuse_penalties_batch(
+    function: Function,
+    pairs: list[tuple[int, int]],
+    reference_enumeration: bool = False,
+    program: Program | None = None,
+) -> list[DsaPairExplanation]:
+    """Explain pairs in request order. Treat the shared production_edges list as read-only."""
+    ...
+
 def explain_dsa_reuse_penalties(
     function: Function,
     first_interval: int,

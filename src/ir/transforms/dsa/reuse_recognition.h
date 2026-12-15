@@ -33,14 +33,8 @@ namespace pypto::ir::dsa_adapter::reuse_access {
 // rendering out of the production path. Models borrow endpoints from the
 // analysis and are consumed before it leaves scope.
 struct RecognitionTrace {
-  RecognitionTrace(PairKey pair, ReusePairExplanation& output)
-      : candidate{pair, false},
-        accepted{pair, std::nullopt},
-        dynamic_stores(output.dynamic_store_decisions) {}
-
-  CandidateTrace candidate;
-  AcceptedHandoff accepted;
-  std::map<std::string, size_t>& dynamic_stores;
+  PairObservations pairs;
+  std::map<std::string, size_t> dynamic_stores;
   AccessFrontiers models;
 };
 

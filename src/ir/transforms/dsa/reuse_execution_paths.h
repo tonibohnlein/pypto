@@ -49,13 +49,20 @@ struct HandoffScenario {
 // Whole-root rules retain possible handoffs when bounded evaluation cannot
 // resolve the guards. A definite exclusion must cover every execution.
 enum class HandoffStatus { Possible, Impossible, Completed, Unknown };
-HandoffStatus EvaluateHandoff(const AccessEndpoint& old, const AccessEndpoint& next, bool carried,
-                              const AccessAnalysis& analysis);
+const char* ExecutionBlocker(const AccessEndpoint& terminal, const AccessEndpoint& initial, bool loop_carried,
+                             const AccessAnalysis& analysis);
 bool HasCompletingFence(const AccessEndpoint& old, const AccessEndpoint& next, const AccessAnalysis& analysis,
                         const ExecutionChoice& before, const ExecutionChoice& after, bool carried);
 
 using IterationPair = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
 
+// Bound expressions may contain index arithmetic. The pipeline guard
+// proof only admits boolean combinations of comparisons.
+enum class InvariantUse { LoopBound, Predicate };
+bool IsInvariantExpression(const ExprPtr& expr, const CountedLoop& loop, const AccessAnalysis& analysis,
+                           InvariantUse use, size_t& budget);
+bool HasSequentialBackedge(const CountedLoop& loop);
+bool CompletionOrdered(const OrderIndex& order, const AccessEndpoint& earlier, const AccessEndpoint& later);
 bool CoversControlPath(const AccessEndpoint& dominating, const AccessEndpoint& guarded);
 std::optional<int64_t> EvaluateGuard(const ExprPtr& expression, const ExecutionChoice& choice,
                                      const AccessAnalysis& analysis, size_t& budget);

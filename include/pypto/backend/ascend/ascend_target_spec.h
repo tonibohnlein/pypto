@@ -38,6 +38,10 @@ struct AscendToolchainSpec {
   /// Dense TCOLEXPAND and row-axis TGATHER have the A2/A3 Vec block-access
   /// contract used by DSA-RP. A5 uses a different vector-load implementation.
   bool has_dense_tcolexpand_and_mask_tgather_contract = false;
+  /// Dense Vec fills and scalar elementwise writes cover aligned rows.
+  bool has_dense_vec_write_contract = false;
+  /// The staged Tile transfer and scratch templates match this lowering.
+  bool has_staged_tile_transfer_contract = false;
 };
 
 struct AscendKernelAbiSpec {
