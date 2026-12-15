@@ -7564,7 +7564,8 @@ class TestForbidOutputAlias:
 
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
     @pytest.mark.parametrize("rows", [63, 64])
-    def test_a5_binary_col_sum_output_is_disjoint_from_scratch(self, rows, planner):
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    def test_a5_binary_col_sum_output_is_disjoint_from_scratch(self, rows, planner, ascend_backend):
         scratch_rows = (rows + 1) // 2
 
         @pl.program
@@ -7595,6 +7596,33 @@ class TestForbidOutputAlias:
         ranges = _collect_allocated_tile_ranges(after)
         scratch_start, scratch_size = ranges["scratch"]
         result_start, result_size = ranges["result"]
+        assert result_start + result_size <= scratch_start or scratch_start + scratch_size <= result_start
+
+        with passes.PassContext(
+            [], memory_planner=planner, enable_buffer_ir=True, enable_pypto_autosync=True
+        ):
+            after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+        kernel = after["main"]
+        assert kernel.ir_stage == ir.FunctionIRStage.Functional
+        assert not kernel.attrs.get("pypto_autosync", False)
+
+        class ColSum(ir.IRVisitor):
+            def __init__(self):
+                super().__init__()
+                self.allocations = []
+
+            def visit_assign_stmt(self, stmt):
+                if isinstance(stmt.value, ir.Call) and stmt.value.op.name == ir.get_op("tile.col_sum").name:
+                    assert len(stmt.value.args) == 2
+                    self.allocations.extend((stmt.value.args[1].type.memref, stmt.var.type.memref))
+                super().visit_assign_stmt(stmt)
+
+        collector = ColSum()
+        collector.visit_function(kernel)
+        scratch, result = collector.allocations
+        assert isinstance(scratch.byte_offset_, ir.ConstInt) and isinstance(result.byte_offset_, ir.ConstInt)
+        scratch_start, scratch_size = scratch.byte_offset_.value, scratch.size_
+        result_start, result_size = result.byte_offset_.value, result.size_
         assert result_start + result_size <= scratch_start or scratch_start + scratch_size <= result_start
 
     def test_forbidden_input_reached_through_view_is_honored(self):

@@ -54,6 +54,11 @@ enum class SelectBacking { Unknown, Dense, Subview };
 // target execution, aliases, readiness or synchronization ownership.
 const char* BufferNativeOperation(const ir::CallPtr& call, SelectBacking backing = SelectBacking::Unknown);
 
+// Identifies the operand that will require invocation-wide read-only evidence
+// if the cached scalar pointer recipe qualifies. Discovery uses this before
+// target and placement are available; it cannot validate or certify the call.
+std::optional<size_t> CachedBufferGmReadOperand(const ir::CallPtr& call);
+
 // Static native NZ-to-ND FP32 FIX writeback shape. The caller must
 // independently prove actual descriptor state, coordinates and GM identity.
 bool IsA2A3FullRowAccStore(const ir::CallPtr& call);
@@ -188,6 +193,7 @@ class BufferSyncOperation {
     CHECK(implementation_) << "Descriptor/scalar contracts have no payload implementation";
     return *implementation_;
   }
+  std::optional<size_t> ReadOnlyGMOperand() const;
   const std::vector<ir::BufferArgEffect>& ArgumentEffects() const { return argument_effects_; }
   VecNativeBytePattern VecBytePattern(size_t argument) const;
   const ir::BufferResultSpec& Result() const { return result_; }

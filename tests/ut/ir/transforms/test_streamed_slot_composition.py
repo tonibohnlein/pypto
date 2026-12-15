@@ -12,7 +12,7 @@
 import pytest
 from pypto import ir, testing
 
-from .sync_matmul_oracle import sequence_stmts, validate
+from .sync_matmul_oracle import check_imported_accesses, interpret, sequence_stmts, validate
 from .test_rotating_sync_analysis import rotating_fixture
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
@@ -163,9 +163,31 @@ def test_streamed_owner_with_resident_local_boundaries(count, order):
     assert result.describe()["hierarchical"]
 
 
-def test_reader_in_another_child_is_not_exclusive_ownership():
-    with pytest.raises(ValueError, match="(Moving|moving|owner|owned|selector|stream)"):
-        testing.analyze_placed_sync(streamed_sequence(3, outside_reader=True), True)
+@pytest.mark.parametrize("composition_order", ["balanced", "left", "right"])
+def test_reader_in_another_child_retains_bridge_and_writer_order(composition_order):
+    function = streamed_sequence(3, outside_reader=True)
+    analysis = testing.analyze_placed_sync(function, True, composition_order=composition_order)
+    description = analysis.describe()
+    assert description["hierarchical"] and description["omitted_bridge_domains"] == 0
+    validate(function, analysis)
+    storage, calls = interpret(function)
+    occurrences, effects = check_imported_accesses(description, storage, calls)
+    reader = occurrences[-1]
+    pipe, reads, _ = effects[-1]
+    assert pipe == ir.PipeType.MTE2 and reads
+    (writer,) = [
+        occurrence
+        for occurrence, (_, _, writes) in zip(occurrences[:-1], effects[:-1], strict=True)
+        if not writes.isdisjoint(reads)
+    ]
+    # The tail actually reads a row written in the streamed child. Keep its
+    # bridge to the distinct child and preserve producer completion.
+    assert writer[0] != reader[0]
+    assert analysis.precedes(writer, True, reader, False)
+    assert any(
+        source[0] != reader[0] and target == reader
+        for source, target in analysis.expand_retained_demands(len(calls))
+    )
 
 
 def test_counter_reset_does_not_promote_local_disjointness():

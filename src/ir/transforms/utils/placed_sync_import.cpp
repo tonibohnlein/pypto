@@ -1503,7 +1503,20 @@ class Importer {
                                 int64_t count) {
     auto scope = segment.original_loop;
     if (!scope && !segment.nested_frames.empty()) scope = segment.nested_frames.back().loop;
-    ExprPtr index = coordinates.SlotExpression(call->args_[1]);
+    const auto* view = resolver->ViewOf(assign->var_);
+    auto selector = call->args_[1];
+    const bool empty = (scope && segment.count == 0) ||
+                       std::any_of(segment.nested_frames.begin(), segment.nested_frames.end(),
+                                   [](const auto& parent) { return parent.count == 0; });
+    if (empty || (view && view->slot_selector && view->slot_selector->is_const())) {
+      // A constant range has no affine fiber, and an empty frame may have no
+      // range facts at all. Reuse the native per-use proof through the existing
+      // explicit-modulo path, without deriving a fiber from the synthetic IR.
+      if (auto normalized = resolver->NormalizedDirectSlotIndex(assign->var_)) {
+        selector = std::move(normalized);
+      }
+    }
+    ExprPtr index = coordinates.SlotExpression(selector);
     bool modulo = false;
     if (auto mod = As<FloorMod>(index)) {
       RequireIndex(mod->left_);
@@ -1512,8 +1525,8 @@ class Importer {
       index = mod->left_;
       modulo = true;
     }
-    if (const auto* view = resolver->ViewOf(assign->var_);
-        modulo && view && view->slot_fiber.modulus == count) {
+    if (view && view->slot_fiber.modulus == count &&
+        (modulo || resolver->NormalizedDirectSlotIndex(assign->var_))) {
       const auto& fiber = view->slot_fiber;
       const auto frame = OccurrenceFrame(segment, fiber.frame);
       CHECK(frame) << "Slot selection has no original occurrence frame";

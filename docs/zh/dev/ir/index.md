@@ -44,3 +44,4 @@ IR 定义是整个编译器的真源：pass 可以重写，IR 节点定义不可
 - [Autosync branch layout](34-autosync-branch-layout.md)
 - [面向 95a44cf35 的局部 AutoSync 上游集成计划](61-local-autosync-upstream-contracts-plan.md)
 - [Qwen 在 may-alias 模式下的所有权计划](62-local-autosync-qwen-may-alias-plan.md)
+- [局部 AutoSync 可见性、轮转槽和 A5 运行时计划](63-local-autosync-visibility-slots-runtime-plan.md)

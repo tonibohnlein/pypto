@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -296,6 +297,9 @@ class SyncFootprintResolver {
   const SyncCanonicalRoot* Root(size_t root_id) const;
   const SyncResolvedView* ViewOf(const ExprPtr& expr) const;
   const SyncResolvedView* ViewOf(const Expr* expr) const;
+  // Per-destination native normalization. Use only for the selector at its
+  // original definition; the caller's payload coordinate remains unchanged.
+  ExprPtr NormalizedDirectSlotIndex(const VarPtr& result) const;
 
   std::optional<backend::BufferSyncByteWindow> ByteHull(const ExprPtr& expr) const;
   std::optional<backend::BufferSyncByteWindow> ExactFullWindow(const ExprPtr& expr) const;
@@ -334,8 +338,8 @@ class SyncFootprintResolver {
                         const BufferRuntimeValidAnalysis* runtime_valid);
   void PrescanDynamicValidTargets(const StmtPtr& stmt);
   void WalkFunction(const FunctionPtr& owner);
-  void WalkStmt(const StmtPtr& stmt);
-  void ResolveAssign(const AssignStmtPtr& assign);
+  void WalkStmt(const StmtPtr& stmt, const FunctionPtr& owner);
+  void ResolveAssign(const AssignStmtPtr& assign, const FunctionPtr& owner);
   bool IsDynamicValidTouched(const Expr* expr) const;
 
   OffsetAlignmentQuery aligned_offset_;
@@ -347,6 +351,7 @@ class SyncFootprintResolver {
   bool resolve_peer_slots_;
   const BufferRuntimeValidAnalysis* runtime_valid_;
 
+  std::optional<std::map<const Var*, ExprPtr>> normalized_slot_indices_;
   std::vector<SyncCanonicalRoot> roots_;
   std::unordered_map<const Expr*, SyncResolvedView> views_;
   std::unordered_set<const Expr*> subview_backing_;

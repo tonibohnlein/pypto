@@ -823,6 +823,40 @@ def test_a5_buffer_bypass_still_requires_each_gm_task_edge(tmp_path, publish, re
     assert _replay_bypass_task_observations(orchestration) == observed
 
 
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("dma", [False, True])
+def test_a5_buffer_bypass_selection_is_independent_of_scalar_dma(ascend_backend, dma):
+    program = _bypass_task_program(policy=_BYPASS_POLICY)
+    with passes.PassContext(
+        [],
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        enable_scalar_gm_dma=dma,
+        sync_strategy=passes.AutoSyncStrategy.EVENT,
+    ):
+        result = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(program)
+    reader = result["reader"]
+    assert reader.ir_stage == ir.FunctionIRStage.Buffer
+    assert isinstance(reader.body, ir.SeqStmts)
+    calls = [
+        stmt.value
+        for stmt in reader.body.stmts
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+    ]
+    assert sum(call.op.name == ir.get_op("buffer.gm_read_bypass").name for call in calls) == 1
+    alternatives = {ir.get_op("buffer.gm_read").name, ir.get_op("buffer.read").name}
+    assert not any(call.op.name in alternatives for call in calls)
+    assert not reader.attrs["pypto_autosync"]
+    assert (
+        "native publication and reader-completion qualification" in reader.attrs["autosync_fallback_reason"]
+    )
+    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([reader], "BypassReader", reader.span))
+    (helper,) = bundle.helpers
+    assert helper.kind == "scalar"
+    assert "pto.ld_dev" in helper.source and "pto.tgetval" not in bundle.caller_source
+    assert f"func.call @{helper.adapter_symbol}(" in bundle.caller_source
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("target", [backend.BackendType.Ascend950, backend.BackendType.Ascend910])
 def test_a5_buffer_bypass_cached_and_target_controls(tmp_path, target):

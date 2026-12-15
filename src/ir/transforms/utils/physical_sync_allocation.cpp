@@ -735,7 +735,7 @@ SyncNativeReservations SyncNativeClaims(const CompactSyncInput& input, const std
   return NativeClaims(input, target);
 }
 bool CheckCachedGmRead(const CallPtr& call, const GmAliasPartition* gm) {
-  if (!IsOp(call, "buffer.gm_read")) return false;
+  if (!backend::CachedBufferGmReadOperand(call)) return false;
   CHECK_SPAN(gm && gm->CertifiesCachedRead(call), call->span_)
       << "Cached Buffer GM scalar read requires invocation-wide read-only alias evidence";
   return true;

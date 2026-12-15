@@ -676,6 +676,8 @@ class TestSpmdScopeTaskIdCodegen:
         with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
             hbg = self._codegen(transformed)
         assert hbg.count("params_t0.launch_spec.set_phase_anchor(true);") == 1
+        assert "set_may_defer" not in hbg
+        assert "set_phase_anchor" not in code and "set_may_defer" not in code
 
     def test_mixed_spmd_dist_tensor_threads_comm_ctx_through_group_bridge(self):
         """A MIXED (cube+vector) ``pl.spmd`` dispatch carrying a ``DistributedTensor``
@@ -736,6 +738,11 @@ class TestSpmdScopeTaskIdCodegen:
         with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
             hbg = self._codegen(transformed)
         assert hbg.count("params_t0.launch_spec.set_phase_anchor(true);") == 1
+        assert hbg.index("params_t0.launch_spec.set_phase_anchor(true);") < hbg.index(
+            "rt_submit_task(mixed_0, params_t0);"
+        )
+        assert "set_may_defer" not in hbg
+        assert "set_phase_anchor" not in code and "set_may_defer" not in code
 
 
 if __name__ == "__main__":

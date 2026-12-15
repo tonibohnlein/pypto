@@ -31,3 +31,16 @@ def statements(program: ir.Program) -> Iterator[ir.Stmt]:
                 pending.append(statement.body.stmts)
             elif isinstance(statement, (ir.SplitAivScopeStmt, ir.RuntimeScopeStmt)):
                 pending.append(statement.body)
+
+
+def calls(program, name):
+    selected = []
+    for statement in statements(program):
+        expression = (
+            statement.value
+            if isinstance(statement, ir.AssignStmt)
+            else (statement.expr if isinstance(statement, ir.EvalStmt) else None)
+        )
+        if isinstance(expression, ir.Call) and expression.op.name == ir.get_op(name).name:
+            selected.append(expression)
+    return selected

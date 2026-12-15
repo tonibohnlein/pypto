@@ -14,7 +14,7 @@ import re
 
 import pypto.language as pl
 import pytest
-from pypto import DataType, backend, codegen, ir, passes
+from pypto import DataType, backend, codegen, ir, passes, testing
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _build_group_mapping, _ungrouped_workspace_context
@@ -376,3 +376,70 @@ def test_default_codegen_reused_reciprocal_groups_preserves_original_entries(gm_
     emitted = {path.stem for path in (tmp_path / "ptoas").glob("*.pto")}
     assert {"first", "second", "cube", "vector"} <= emitted
     assert list((tmp_path / "kernels").rglob("*.cpp"))
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_reordered_group_output_keeps_fresh_root_after_workspace_injection(gm_backend, submit):
+    launch = (
+        "(projected, kept), ready = pl.submit(self.pair, source, table, fresh)"
+        if submit
+        else ("projected, kept = self.pair(source, table, fresh)")
+    )
+    consume = (
+        "_ignored, retired = pl.submit(self.consume, projected, kept, deps=[ready])"
+        if submit
+        else ("kept = self.consume(projected, kept)")
+    )
+    original = pl.parse_program(f"""
+@pl.program
+class ProjectedPeerOutput:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self):
+        fifo = pl.reserve_buffer(name="fifo", size=2048, base=pl.AUTO)
+        pl.aic_initialize_pipe(pl.const(0, pl.INT32), fifo, dir_mask=2, slot_size=1024, slot_num=2)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, source: pl.Tensor[[16, 16], pl.FP32], output: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]):
+        fifo = pl.import_peer_buffer(name="fifo", peer_func="cube")
+        pl.aiv_initialize_pipe(pl.const(0, pl.INT32), fifo, dir_mask=2, slot_size=1024, slot_num=2)
+        pl.store(pl.load(source, [0, 0], [16, 16]), [0, 0], output)
+
+    @pl.function(type=pl.FunctionType.Group)
+    def pair(self, source: pl.Tensor[[16, 16], pl.FP32],
+             table: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+             fresh: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> tuple[
+                 pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+        self.cube()
+        self.vector(source, fresh)
+        return fresh, table
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def consume(self, source: pl.Tensor[[16, 16], pl.FP32],
+                table: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+        value = pl.read(source, [0, 0])
+        tile = pl.load(table, [0, 0], [16, 16])
+        return pl.store(pl.add(tile, value), [0, 0], table)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, source: pl.Tensor[[16, 16], pl.FP32],
+             table: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+        fresh = pl.create_tensor([16, 16], pl.FP32)
+        with pl.manual_scope():
+            {launch}
+            {consume}
+        return kept
+""")
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=True):
+        transformed = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(original)
+        rows = testing.audit_cached_gm_reads(transformed, {"consume"})
+    pair = transformed["pair"]
+    assert any(param.name_hint.startswith("__gm_pipe_buffer") for param in pair.params)
+    main = transformed["main"]
+    context = codegen.GMPipeLayoutEvidence(transformed)
+    source = codegen.generate_orchestration(transformed, main, layout=context).code
+    producer, consumer = source.split("// Task 1: consume")
+    assert "gm_pipe_buffer" in producer
+    assert re.search(r"\.add_input\(fresh\w*\)", consumer), consumer
+    assert ("set_dependencies(" in consumer) is submit
+    same_dispatch = [row for row in rows if row.get("direction") == "same_dispatch"]
+    assert same_dispatch and all(row["storage"] == "disjoint" for row in same_dispatch), rows

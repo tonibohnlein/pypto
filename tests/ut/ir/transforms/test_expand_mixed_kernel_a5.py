@@ -57,7 +57,8 @@ def _expand_raw(program):
 
 
 @pytest.mark.parametrize("reader_lane", [0, 1], ids=["same-lane", "different-lane"])
-def test_scalar_stale_read_across_split_aiv_scopes(reader_lane, default_pass_manager):
+@pytest.mark.parametrize("autosync,dma", [(False, False), (True, False), (True, True)])
+def test_scalar_stale_read_across_split_aiv_scopes(reader_lane, autosync, dma):
     """Each AIV lane keeps its own DCache across regions of one kernel."""
 
     @pl.program
@@ -73,11 +74,18 @@ def test_scalar_stale_read_across_split_aiv_scopes(reader_lane, default_pass_man
                     if second == reader_lane:
                         pl.write(out, 0, pl.read(a, 0))
 
-    if reader_lane == 0:
-        with pytest.raises(pypto.Error, match="may read a stale value"):
-            default_pass_manager.run_passes(Before)
-    else:
-        assert default_pass_manager.run_passes(Before)["scalar"].func_type == ir.FunctionType.AIV
+    with passes.PassContext([], enable_pypto_autosync=autosync, enable_scalar_gm_dma=dma):
+        manager = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
+        if reader_lane == 0:
+            with pytest.raises(pypto.Error, match="may read a stale value"):
+                manager.run_passes(Before)
+        else:
+            scalar = manager.run_passes(Before)["scalar"]
+            assert scalar.func_type == ir.FunctionType.AIV
+            # Separate lane histories clear this diagnostic. The bypass write
+            # still has no Buffer recipe for the local ownership path.
+            assert scalar.ir_stage == ir.FunctionIRStage.Functional
+            assert not scalar.attrs.get("pypto_autosync", False)
 
 
 def test_unused_scalar_store_alias_survives_mixed_kernel_split():

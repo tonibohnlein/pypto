@@ -53,11 +53,19 @@ constexpr int64_t kFp32Bytes = 4;
 
 static_assert(!std::is_default_constructible_v<BufferSyncImplementation>);
 static_assert(!std::is_default_constructible_v<BufferSyncOperation>);
+std::optional<size_t> CachedBufferGmReadOperand(const ir::CallPtr& call) {
+  if (!call || !call->op_ || ir::As<ir::GlobalVar>(call->op_) || !ir::IsOp(call, "buffer.gm_read")) {
+    return std::nullopt;
+  }
+  return 0;
+}
+
 const char* BufferNativeOperation(const ir::CallPtr& call, SelectBacking backing) {
   using ir::IsOp;
+  if (!call || !call->op_ || ir::As<ir::GlobalVar>(call->op_)) return nullptr;
   if (IsOp(call, "buffer.load")) return "pto.tload";
   if (IsOp(call, "buffer.store")) return "pto.tstore";
-  if (IsOp(call, "buffer.gm_read")) return "pto.load";
+  if (CachedBufferGmReadOperand(call)) return "pto.load";
   if (IsOp(call, "buffer.read")) return "pto.tgetval";
   if (IsOp(call, "buffer.write")) return "pto.tsetval";
   if (IsOp(call, "buffer.copy")) return "pto.tmov";
@@ -316,7 +324,7 @@ static BufferNativeVariant SelectNativeVariant(const ir::CallPtr& call, ir::Func
       reject("A5 synchronization supports only static full-valid FP32 AIV Vec DMA");
     }
   }
-  if (IsOp(call, "buffer.gm_read")) {
+  if (CachedBufferGmReadOperand(call)) {
     if (!a2a3) reject("Blocking GM scalar access is qualified only for A2/A3, got '" + target + "'");
     variant.pipe = PipeType::S;
     variant.variant_id = "gm_cached_scalar_read";
@@ -786,6 +794,15 @@ BufferSyncImplementation BufferSyncImplementation::Select(const ir::CallPtr& cal
   auto variant = SelectBufferNativeVariant(call, core, selected, target, backing);
   CHECK(variant.sync_qualified) << variant.sync_rejection_reason;
   return BufferSyncImplementation{std::move(variant), core, target, selected};
+}
+
+std::optional<size_t> BufferSyncOperation::ReadOnlyGMOperand() const {
+  if (!implementation_ || !implementation_->RequiresReadOnlyGM()) return std::nullopt;
+  const auto operand = CachedBufferGmReadOperand(operation_);
+  INTERNAL_CHECK_SPAN(operand && *operand < operation_->args_.size() && operation_->args_[*operand],
+                      operation_->span_)
+      << "Internal error: qualified cached GM read requires a source operand";
+  return operand;
 }
 
 VecNativeBytePattern BufferSyncOperation::VecBytePattern(size_t argument) const {

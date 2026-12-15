@@ -741,14 +741,17 @@ class LaneImporter {
     return true;
   }
 
-  void ImportScalarGmRead(const CallPtr& call, const VarPtr& result) {
+  void ImportScalarGmRead(const CallPtr& call, const VarPtr& result, size_t operand) {
     const auto& owner = result_.input.owner;
     CHECK_SPAN(backend::HasA2A3LocalSyncRecipes(&backend_) && result && call->args_.size() == 2 &&
                    call->kwargs_.empty(),
                call->span_)
         << "Peer scalar GM read requires a qualified direct A2/A3 scalar definition";
-    const auto tensor = As<TensorType>(call->args_[0]->GetType());
-    const auto root = gm_roots_.find(AsVarLike(call->args_[0]).get());
+    INTERNAL_CHECK_SPAN(operand < call->args_.size(), call->span_)
+        << "Internal error: missing cached GM operand";
+    const auto& source = call->args_[operand];
+    const auto tensor = As<TensorType>(source->GetType());
+    const auto root = gm_roots_.find(AsVarLike(source).get());
     CHECK_SPAN(root != gm_roots_.end() && backend::IsPackedBufferGMPointSource(tensor), call->span_)
         << "Peer scalar GM read requires a packed rank-one or rank-two formal or alias";
     const auto formal = As<TensorType>(owner->params_[root->second]->GetType());
@@ -907,10 +910,10 @@ class LaneImporter {
     const auto operation = footprint_->QualifyPayload(call, result_.input.owner->func_type_,
                                                       /*verify_readonly_gm_in_unit=*/true);
     const auto& implementation = operation.Implementation();
-    if (implementation.RequiresReadOnlyGM()) {
+    if (const auto operand = operation.ReadOnlyGMOperand()) {
       // The unit resolves the original Group roots and proves that the
       // operand remains read-only before publishing either local plan.
-      ImportScalarGmRead(call, result);
+      ImportScalarGmRead(call, result, *operand);
       return;
     }
     const auto claims = implementation.Claims();
@@ -1513,7 +1516,7 @@ class LaneImporter {
     } else if (IsOp(call, "tensor.read")) {
       CHECK_SPAN(result_.input.owner->func_type_ == FunctionType::AIC, call->span_)
           << "Peer Functional scalar GM read requires the qualified A2/A3 AIC path";
-      ImportScalarGmRead(call, result);
+      ImportScalarGmRead(call, result, /*operand=*/0);
     } else if (IsOp(call, "tile.store")) {
       ImportTransfer(statement, call, result, false);
     } else {

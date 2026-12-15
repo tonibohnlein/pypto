@@ -17,6 +17,8 @@ Tests use the Before/Expected pattern with ``ir.assert_structural_equal``,
 which compares programs under alpha-equivalence (Var name mismatches are OK
 as long as the LHS↔RHS Var mapping is consistent throughout)."""
 
+import re
+
 import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -27,6 +29,39 @@ from pypto.pypto_core import passes as core_passes
 from pypto.runtime import RunConfig
 
 _TENSOR_DIM = ir.get_op("tensor.dim").name
+
+
+def _compare_lowered_inline_dumps(actual, expected):
+    def canonical_locations(path):
+        program = pl.parse(path.read_text())
+        functions = []
+        for function in program.functions.values():
+            attrs = dict(function.attrs)
+            if "buffer_admission_location" not in attrs:
+                functions.append(function)
+                continue
+            # Inline and handwritten source have different source positions.
+            # Compare the full admission decision, including its presence,
+            # while treating its diagnostic source position like a Span.
+            attrs["buffer_admission_location"] = "<source position>"
+            functions.append(
+                ir.Function(
+                    function.name,
+                    list(zip(function.params, function.param_directions, strict=True)),
+                    function.return_types,
+                    function.body,
+                    function.span,
+                    function.func_type,
+                    function.level,
+                    function.role,
+                    attrs,
+                    function.requires_runtime_binding,
+                    function.ir_stage,
+                )
+            )
+        return ir.Program(functions, program.name, program.span)
+
+    ir.assert_structural_equal(canonical_locations(actual), canonical_locations(expected))
 
 
 class TestInlineFunctionsBasic:
@@ -3758,6 +3793,21 @@ class TestInlineFunctionsParamRebinding:
         props.insert(passes.IRProperty.SSAForm)
         assert passes.PropertyVerifierRegistry.verify(props, passes.convert_to_ssa()(after)) == []
 
+        lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+        restored = ir.deserialize(ir.serialize(lowered))
+        assert isinstance(restored, ir.Program)
+        source = codegen.generate_orchestration(lowered, lowered["main"]).code
+        assert source == codegen.generate_orchestration(restored, restored["main"]).code
+        dummy_results = re.findall(r"TaskOutputTensors (\w+) = rt_submit_dummy_task\(", source)
+        assert len(dummy_results) == 2
+        bound_ids = [
+            re.search(rf"TaskId (\w+) = {result}\.task_id\(\);", source)[1] for result in dummy_results
+        ]
+        # The actual expression produces one task whose identifier is passed
+        # to both SPMD launches. The separately named dummy has one consumer.
+        uses = [len(re.findall(rf"_deps\[\w+\+\+\] = {name};", source)) for name in bound_ids]
+        assert sorted(uses) == [1, 2]
+
     def test_scalar_expression_arg_is_substituted_in_place(self):
         """Ordinary read-only scalar expressions keep folding into the callee body."""
 
@@ -4046,7 +4096,7 @@ class TestInlineFunctionsParamRebinding:
         )
         actual_dump = sorted((actual.output_dir / "passes_dump").glob("*.py"))[-1]
         expected_dump = sorted((expected.output_dir / "passes_dump").glob("*.py"))[-1]
-        ir.assert_structural_equal(pl.parse(actual_dump.read_text()), pl.parse(expected_dump.read_text()))
+        _compare_lowered_inline_dumps(actual_dump, expected_dump)
 
     @pytest.mark.parametrize("take_branch", [False, True])
     def test_mixed_writeback_and_value_rebinding_compiles(self, take_branch, tmp_path):
@@ -4115,7 +4165,7 @@ class TestInlineFunctionsParamRebinding:
         )
         actual_dump = sorted((actual.output_dir / "passes_dump").glob("*.py"))[-1]
         expected_dump = sorted((expected.output_dir / "passes_dump").glob("*.py"))[-1]
-        ir.assert_structural_equal(pl.parse(actual_dump.read_text()), pl.parse(expected_dump.read_text()))
+        _compare_lowered_inline_dumps(actual_dump, expected_dump)
 
     def test_rebound_tensor_param_still_aliases_caller_arg(self):
         """A parameter used only for self-writeback keeps direct substitution.

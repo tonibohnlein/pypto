@@ -10,10 +10,13 @@
 """Slot recognition checks; no reduction is inferred from successful import."""
 
 import pytest
-from pypto import ir, passes, testing
+from pypto import backend, codegen, ir, passes, testing
+from pypto import language as pl
 from pypto._function_attrs import PYPTO_AUTOSYNC_ATTR
+from pypto.ir.pass_manager import PassManager
 
-from .sync_closed_command_oracle import ClosedCommands, opname
+from .buffer_test_utils import calls
+from .sync_closed_command_oracle import ClosedCommands, assert_payload_hazards, opname
 from .sync_matmul_cases import staged_fixture
 from .sync_matmul_oracle import check_imported_accesses, interpret, sequence_stmts, validate
 from .sync_physical_oracle import run_physical
@@ -23,7 +26,7 @@ from .test_vec_sync_analysis import vec_fixture
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 
 
-def slot_fixture(count=5, slots=3, stride=1, phase=0, start=0, step=1, alias=False):
+def slot_fixture(count=5, slots=3, stride=1, phase=0, start=0, step=1, alias=False, *, selector="affine"):
     """One explicit Vec slot family; addresses and selection are original IR."""
     span = ir.Span.unknown()
     index, fp = ir.DataType.INDEX, ir.DataType.FP32
@@ -40,9 +43,12 @@ def slot_fixture(count=5, slots=3, stride=1, phase=0, start=0, step=1, alias=Fal
     ty = ir.BufferType([1, 32], fp, ir.MemorySpace.Vec)
     group_ty = ir.MultiBufferType(ty, slots)
     group = ir.Var("ring", group_ty, span)
-    a = ir.Var("a", ir.TensorType([1, 32], fp), span)
+    row_indexed = selector != "affine"
+    rows = max(1, start + count * step) if row_indexed else 1
+    a = ir.Var("a", ir.TensorType([rows, 32], fp), span)
     out = ir.Var("out", a.type, span)
-    definitions = [ir.AssignStmt(group, call("buffer.alloc_multi", [tup([]), ci(0)], group_ty), span)]
+    base = ci(4096 if row_indexed else 0)
+    definitions = [ir.AssignStmt(group, call("buffer.alloc_multi", [tup([]), base], group_ty), span)]
     if alias:
         group2 = ir.Var("alias", group_ty, span)
         definitions.append(
@@ -51,15 +57,16 @@ def slot_fixture(count=5, slots=3, stride=1, phase=0, start=0, step=1, alias=Fal
     else:
         group2 = group
     iv = ir.Var("i", ir.ScalarType(index), span)
-    expression = ir.Add(ir.Mul(iv, ci(stride), index, span), ci(phase), index, span)
-    selection = ir.FloorMod(expression, ci(slots), index, span)
+    expression = iv if row_indexed else ir.Add(ir.Mul(iv, ci(stride), index, span), ci(phase), index, span)
+    selection = iv if selector == "direct" else ir.FloorMod(expression, ci(slots), index, span)
+    offsets = ir.MakeTuple([iv, ci(0)], span) if row_indexed else tup([0, 0])
     x, y = ir.Var("x", ty, span), ir.Var("y", ty, span)
     body: list[ir.Stmt] = [
         ir.AssignStmt(x, call("buffer.slot", [group, selection], ty), span),
         ir.AssignStmt(y, call("buffer.slot", [group2, selection], ty), span),
-        ir.EvalStmt(call("buffer.load", [a, tup([0, 0]), tup([1, 32]), x]), span),
+        ir.EvalStmt(call("buffer.load", [a, offsets, tup([1, 32]), x]), span),
         ir.EvalStmt(call("buffer.abs", [x, x]), span),
-        ir.EvalStmt(call("buffer.store", [y, tup([0, 0]), tup([1, 32]), out]), span),
+        ir.EvalStmt(call("buffer.store", [y, offsets, tup([1, 32]), out]), span),
     ]
     loop = ir.ForStmt(
         iv, ci(start), ci(start + count * step), ci(step), [], ir.ControlFlowBody(body, [], span), [], span
@@ -73,6 +80,230 @@ def slot_fixture(count=5, slots=3, stride=1, phase=0, start=0, step=1, alias=Fal
         ir.FunctionType.AIV,
         ir_stage=ir.FunctionIRStage.Buffer,
     )
+
+
+def _compare_rotating_slots(base, *, direct, adjacent):
+    """Each iteration compares a 128-byte row using a full 256-byte repeat."""
+    span = ir.Span.unknown()
+    index = ir.DataType.INDEX
+
+    def ci(value):
+        return ir.ConstInt(value, index, span)
+
+    def assign(var, name, *args):
+        return ir.AssignStmt(var, ir.Call(ir.get_op(name), list(args), var.type, span), span)
+
+    row = ir.BufferType([1, 32], ir.DataType.FP32, ir.MemorySpace.Vec)
+    slots = 3 if adjacent else 2
+    ring = ir.Var("ring", ir.MultiBufferType(row, slots), span)
+    source = ir.Var("source", ir.TensorType([1, 32], ir.DataType.FP32), span)
+    mask = ir.Var("mask", ir.BufferType([1, 32], ir.DataType.UINT8, ir.MemorySpace.Vec, [1, 4]), span)
+    rhs, x, y = (ir.Var(name, row, span) for name in ("rhs", "x", "y"))
+    iv = ir.Var("i", ir.ScalarType(index), span)
+    empty = ir.MakeTuple([], span)
+    definitions = [
+        assign(ring, "buffer.alloc_multi", empty, ci(base)),
+        assign(rhs, "buffer.alloc", empty, ci(512)),
+        assign(mask, "buffer.alloc", empty, ci(1024)),
+    ]
+
+    def load(dst):
+        offsets = ir.MakeTuple([ci(0), ci(0)], span)
+        shape = ir.MakeTuple([ci(1), ci(32)], span)
+        return ir.EvalStmt(
+            ir.Call(ir.get_op("buffer.load"), [source, offsets, shape, dst], ir.VoidType(), span), span
+        )
+
+    selector = iv if direct else ir.FloorMod(iv, ci(slots), index, span)
+    body = [assign(x, "buffer.slot", ring, selector)]
+    if adjacent:
+        following = ir.FloorMod(ir.Add(iv, ci(1), index, span), ci(slots), index, span)
+        body.append(assign(y, "buffer.slot", ring, following))
+    body.append(load(x))
+    cmp = ir.Call(ir.get_op("buffer.cmp"), [x, rhs, mask], {"cmp_type": 0}, ir.VoidType(), span)
+    body.append(ir.EvalStmt(cmp, span))
+    if adjacent:
+        body.append(load(y))
+    loop = ir.ForStmt(iv, ci(0), ci(2), ci(1), [], ir.ControlFlowBody(body, [], span), [], span)
+    fn = ir.Function(
+        "compare_slots",
+        [source],
+        [],
+        ir.SeqStmts([*definitions, load(rhs), loop, ir.ReturnStmt([], span)], span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    with passes.PassContext([], enable_pypto_autosync=True, autosync_policy="conservative_prefix"):
+        return passes.realize_sync()(ir.Program([fn], "CompareSlots", span))
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_rounded_read_orders_dma_to_adjacent_slot(direct):
+    program = _compare_rotating_slots(0, direct=direct, adjacent=True)
+    assert program["compare_slots"].attrs[PYPTO_AUTOSYNC_ATTR]
+    pto = codegen.PTOCodegen().generate(program)
+    # Waiting after TCMP on a flag published before TCMP does not protect the read.
+    between = pto.split("pto.tcmp", 1)[1].split("pto.tload", 1)
+    assert len(between) == 2
+    signal = 'pto.set_flag["PIPE_V", "PIPE_MTE2", "'
+    assert signal in between[0]
+    event = between[0].split(signal, 1)[1].split('"', 1)[0]
+    assert between[0].index(signal) < between[0].index(f'pto.wait_flag["PIPE_V", "PIPE_MTE2", "{event}"]')
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_rounded_read_checks_last_possible_slot_at_ub_end(direct):
+    capacity = backend.get_backend().get_mem_size(ir.MemorySpace.Vec)
+    # The two rows fit at capacity - 256. Only the second repeat exceeds UB.
+    overflow = _compare_rotating_slots(capacity - 256, direct=direct, adjacent=False)
+    assert not overflow["compare_slots"].attrs[PYPTO_AUTOSYNC_ATTR]
+    with pytest.raises(ValueError, match="exceeds UB backing storage capacity"):
+        codegen.PTOCodegen().generate(overflow)
+    fits = _compare_rotating_slots(capacity - 384, direct=direct, adjacent=False)
+    assert fits["compare_slots"].attrs[PYPTO_AUTOSYNC_ATTR]
+    assert "pto.tcmp" in codegen.PTOCodegen().generate(fits)
+
+
+@pytest.mark.parametrize("slots", [2, 3, 16])
+def test_bounded_direct_slots_match_modulo_in_emission_and_replay(slots):
+    span = ir.Span.unknown()
+
+    def reloaded(selector):
+        function = slot_fixture(count=slots, slots=slots, selector=selector)
+        return ir.deserialize(ir.serialize(ir.Program([function], "Slots", span)))
+
+    tile = pl.parse_program(f"""
+@pl.program
+class TileSlots:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, source: pl.Tensor[[{slots}, 32], pl.FP32],
+               target: pl.Out[pl.Tensor[[{slots}, 32], pl.FP32]]) -> pl.Tensor[[{slots}, 32], pl.FP32]:
+        for row in pl.range({slots}):
+            value: pl.Tile[[1, 32], pl.FP32, pl.MemRef("ring", slots={slots})[row], pl.Mem.Vec] = pl.load(
+                source, [row, 0], [1, 32])
+            target = pl.store(value, [row, 0], target)
+        return target
+""")
+    with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=False):
+        tile = PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(tile)
+    direct, modulo = reloaded("direct"), reloaded("modulo")
+
+    def generate(program):
+        return codegen.PTOCodegen().generate(program, emit_tile_addr=True, emit_source_loc=False)
+
+    assert generate(direct) == generate(modulo)
+    assert "pto.multi_tile_get" in generate(tile)
+    for program, expected_selector in ((tile, ir.FloorMod), (direct, ir.Var), (modulo, ir.FloorMod)):
+        (function,) = program.functions.values()
+        assert function.ir_stage == ir.FunctionIRStage.Buffer
+        (allocation,) = calls(program, "buffer.alloc_multi")
+        (load,) = calls(program, "buffer.load")
+        base = allocation.args[1].value
+        assert allocation.type.slot_count == slots
+        assert tuple(allocation.type.element_type.shape) == (1, 32)
+        row = load.args[1].elements[0]
+        assert isinstance(row, ir.Var)
+        for call in calls(program, "buffer.slot"):
+            selector = call.args[1]
+            assert isinstance(selector, expected_selector)
+            if isinstance(selector, ir.FloorMod):
+                assert selector.left.same_as(row) and selector.right.value == slots
+            else:
+                assert selector.same_as(row)
+
+        replay = ClosedCommands(function, {}, range(8), tensor_bases={0: 0, 1: 4096})
+        replay.run()
+        loads = [effect for effect in replay.payloads if effect[0][0] == opname("buffer.load")]
+        assert len(loads) == slots
+        for i, (_, pipe, reads, writes) in enumerate(loads):
+            assert pipe == ir.PipeType.MTE2
+            assert {offset for _, offset in reads} == set(range(i * 128, (i + 1) * 128))
+            start = base + i * 128
+            assert writes == {(ir.MemorySpace.Vec, offset) for offset in range(start, start + 128)}
+
+
+@pytest.mark.parametrize(
+    "slots,count,start,step", [(2, 2, 0, 1), (3, 3, 0, 1), (16, 16, 0, 1), (16, 7, 2, 2), (16, 1, 5, 2)]
+)
+def test_bounded_direct_slot_import_matches_explicit_modulo(slots, count, start, step):
+    snapshots = []
+    for selector in ("direct", "modulo"):
+        original = slot_fixture(count=count, slots=slots, start=start, step=step, selector=selector)
+        program = ir.deserialize(ir.serialize(ir.Program([original], "SlotProof", original.span)))
+        original = program[original.name]
+        description = testing.describe_placed_sync_input(original, True)
+        ring_id, ring = next(
+            (i, item) for i, item in enumerate(description["storage"]) if item["slot_count"] == slots
+        )
+        assert (ring["address"], ring["slot_bytes"], ring["bytes"]) == (4096, 128, slots * 128)
+        (loop,) = [stmt for stmt in sequence_stmts(original.body) if isinstance(stmt, ir.ForStmt)]
+        coordinates = []
+        for region in description["regions"]:
+            for site in region["sites"]:
+                for access, selection, frame in zip(
+                    site["accesses"], site["slot_selections"], site["slot_frames"], strict=True
+                ):
+                    if access[0] == ring_id:
+                        first, increment = selection
+                        assert frame is None or frame.same_as(loop)
+                        assert [(first + i * increment) % slots for i in range(count)] == [
+                            start + i * step for i in range(count)
+                        ]
+                        coordinates.append((selection, frame is not None))
+        assert coordinates
+
+        original_replay = ClosedCommands(original, {}, range(8))
+        original_replay.run()
+        routes = []
+        exact_refusal = None
+        exhausts_events = slots == count == 16
+        for policy in ("exact", "conservative_prefix"):
+            with passes.PassContext(
+                [], enable_pypto_autosync=True, autosync_policy=policy, autosync_disjoint_gm=True
+            ):
+                realized = passes.realize_sync()(program)[original.name]
+            if policy == "exact" and exhausts_events:
+                assert not realized.attrs[PYPTO_AUTOSYNC_ATTR]
+                exact_refusal = realized.attrs["autosync_fallback_reason"].splitlines()[0]
+                assert "family lane bound exceeds eligible capacity" in exact_refusal
+                continue
+            assert realized.attrs[PYPTO_AUTOSYNC_ATTR], realized.attrs
+            if exhausts_events:
+                assert realized.attrs["autosync_analysis_policy"] == "conservative_prefix"
+            routes.append(realized)
+        with passes.PassContext([], autosync_disjoint_gm=True):
+            logical = testing.insert_conservative_prefixes(original, refine=True)
+            forced = testing.lower_sync_schedule(logical, eligible_ids=list(range(8)))["function"]
+        assert forced.attrs["autosync_analysis_policy"] == "conservative_prefix"
+        routes.append(forced)
+
+        trace = []
+        for function in routes:
+            replay = ClosedCommands(function, {}, range(8))
+            order = replay.run()
+            assert replay.payloads == original_replay.payloads
+            assert_payload_hazards(original_replay.payloads, order)
+            trace.append((function.attrs.get("autosync_local_planner"), replay.trace, order))
+        snapshots.append((coordinates, exact_refusal, trace))
+    assert snapshots[0] == snapshots[1]
+
+
+def test_direct_slot_empty_frame_and_extra_visit():
+    empty = slot_fixture(count=0, slots=2, selector="direct")
+    description = testing.describe_placed_sync_input(empty, True)
+    assert all(not segment["sites"] or segment["count"] == 0 for segment in description["regions"])
+    assert not ClosedCommands(empty, {}, range(8)).run()
+
+    # An extra modulo visit reuses slot zero. The same direct IV escapes the ring.
+    too_long = slot_fixture(count=3, slots=2, selector="direct")
+    with pytest.raises(ValueError, match="Slot selection"):
+        testing.describe_placed_sync_input(too_long, True)
+    modulo = slot_fixture(count=3, slots=2, selector="modulo")
+    replay = ClosedCommands(modulo, {}, range(8))
+    replay.run()
+    loads = [writes for signature, _, _, writes in replay.payloads if signature[0] == opname("buffer.load")]
+    assert loads[0] == loads[2] and loads[0].isdisjoint(loads[1])
 
 
 @pytest.mark.parametrize(("slots", "stride", "phase"), [(1, 0, 0), (3, 1, 2), (6, 2, 3), (7, 0, 2)])
@@ -606,7 +837,17 @@ def test_different_strides_do_not_supply_a_common_stride_certificate():
         testing.describe_placed_sync_input(Mixed().visit_function(slot_fixture()), True)
 
 
-def nested_slot_fixture(outer_count=3, inner_count=4, *, coupled=False, escaped=False, constant=False):
+def nested_slot_fixture(
+    outer_count=3,
+    inner_count=4,
+    *,
+    coupled=False,
+    escaped=False,
+    constant=False,
+    bounded=None,
+    tensor_rows=None,
+    sibling_count=None,
+):
     """An ancestor selects a resident slot; the inner counter drives GM rows."""
     span = ir.Span.unknown()
     index, fp = ir.DataType.INDEX, ir.DataType.FP32
@@ -621,44 +862,68 @@ def nested_slot_fixture(outer_count=3, inner_count=4, *, coupled=False, escaped=
         return ir.Call(ir.get_op(name), args, ty or ir.VoidType(), span)
 
     ty = ir.BufferType([1, 32], fp, ir.MemorySpace.Vec)
-    group_ty = ir.MultiBufferType(ty, 3)
+    ring_count = 3 if bounded is None else 6
+    group_ty = ir.MultiBufferType(ty, ring_count)
     group = ir.Var("outer_ring", group_ty, span)
-    source = ir.Var("source", ir.TensorType([max(1, inner_count), 32], fp), span)
+    rows = tensor_rows if tensor_rows is not None else max(1, inner_count, sibling_count or 0)
+    source = ir.Var("source", ir.TensorType([rows, 32], fp), span)
     output = ir.Var("output", source.type, span)
     outer_iv, inner_iv = [ir.Var(name, ir.ScalarType(index), span) for name in ("outer", "inner")]
     selected = ir.Var("selected", ty, span)
     named_slot = ir.Var("slot_index", ir.ScalarType(index), span)
-    numerator = ir.Add(ir.Mul(outer_iv, ci(2), index, span), ci(1), index, span)
+    numerator = outer_iv
+    if bounded is None:
+        numerator = ir.Add(ir.Mul(outer_iv, ci(2), index, span), ci(1), index, span)
     if coupled:
         numerator = ir.Add(numerator, inner_iv, index, span)
-    selection = ci(1) if constant else ir.FloorMod(numerator, ci(3), index, span)
+    selection = ci(1) if constant else ir.FloorMod(numerator, ci(ring_count), index, span)
+    if bounded == "direct":
+        selection = numerator
     definitions = [
         ir.AssignStmt(named_slot, selection, span),
         ir.AssignStmt(selected, call("buffer.slot", [group, named_slot], ty), span),
     ]
-    offsets = ir.MakeTuple([inner_iv, ci(0)], span)
-    body = [
-        ir.EvalStmt(call("buffer.load", [source, offsets, tup([1, 32]), selected]), span),
-        ir.EvalStmt(call("buffer.abs", [selected, selected]), span),
-        ir.EvalStmt(call("buffer.store", [selected, offsets, tup([1, 32]), output]), span),
-    ]
+
+    def payload(row):
+        offsets = ir.MakeTuple([row, ci(0)], span)
+        return [
+            ir.EvalStmt(call("buffer.load", [source, offsets, tup([1, 32]), selected]), span),
+            ir.EvalStmt(call("buffer.abs", [selected, selected]), span),
+            ir.EvalStmt(call("buffer.store", [selected, offsets, tup([1, 32]), output]), span),
+        ]
+
     inner = ir.ForStmt(
         inner_iv,
         ci(0),
         ci(inner_count),
         ci(1),
         [],
-        ir.ControlFlowBody([*(definitions if coupled else []), *body], [], span),
+        ir.ControlFlowBody([*(definitions if coupled else []), *payload(inner_iv)], [], span),
         [],
         span,
     )
+    body = [*([] if coupled else definitions), inner]
+    if sibling_count is not None:
+        sibling_iv = ir.Var("sibling", ir.ScalarType(index), span)
+        body.append(
+            ir.ForStmt(
+                sibling_iv,
+                ci(0),
+                ci(sibling_count),
+                ci(1),
+                [],
+                ir.ControlFlowBody(payload(sibling_iv), [], span),
+                [],
+                span,
+            )
+        )
     outer = ir.ForStmt(
         outer_iv,
         ci(1),
         ci(1 + 2 * outer_count),
         ci(2),
         [],
-        ir.ControlFlowBody([*([] if coupled else definitions), inner], [], span),
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -679,6 +944,49 @@ def nested_slot_fixture(outer_count=3, inner_count=4, *, coupled=False, escaped=
         ir_stage=ir.FunctionIRStage.Buffer,
     )
     return function, outer, inner
+
+
+@pytest.mark.parametrize("sibling_count", [0, 3], ids=["skipped", "joined"])
+def test_nested_bounded_slot_keeps_ancestor_phase_across_sibling_loops(sibling_count):
+    snapshots = []
+    for selector in ("direct", "modulo"):
+        function, outer, inner = nested_slot_fixture(2, 5, bounded=selector, sibling_count=sibling_count)
+        sibling = outer.body.stmts.stmts[-1]
+        assert isinstance(sibling, ir.ForStmt)
+        description = testing.describe_placed_sync_input(function, True)
+        storage, trace = interpret(function)
+        check_imported_accesses(description, storage, trace)
+        assert len(trace) == 2 * (5 + sibling_count) * 3
+        accessed = []
+        for region in description["regions"]:
+            for site in region["sites"]:
+                for access, coordinates, slot_frame, gm_frame in zip(
+                    site["accesses"],
+                    site["slot_selections"],
+                    site["slot_frames"],
+                    site["access_frames"],
+                    strict=True,
+                ):
+                    if description["storage"][access[0]]["slot_count"] == 6:
+                        assert coordinates == (1, 2) and slot_frame.same_as(outer)
+                        assert gm_frame is None
+                    elif access[4] or access[5]:
+                        assert slot_frame is None
+                        assert gm_frame.same_as(inner) or gm_frame.same_as(sibling)
+                    accessed.append((access, coordinates))
+        snapshots.append(accessed)
+    assert snapshots[0] == snapshots[1]
+
+
+def test_bounded_ancestor_slot_import_work_is_independent_of_inner_visits():
+    costs = []
+    for visits in (65, 1025):
+        function, _, _ = nested_slot_fixture(2, visits, bounded="direct", tensor_rows=1025)
+        exact = testing.describe_placed_sync_input(function, True)
+        conservative = testing.analyze_conservative_sync(function, retain_incoming_diagnostics=False)["cost"]
+        assert max(region["count"] for region in exact["regions"]) >= visits
+        costs.append((exact["interval_access_visits"], conservative["range_footprint_queries"]))
+    assert costs[0] == costs[1] and all(costs[0])
 
 
 @pytest.mark.parametrize("outer_count,inner_count", [(0, 4), (1, 1), (3, 0), (3, 4), (4, 2)])

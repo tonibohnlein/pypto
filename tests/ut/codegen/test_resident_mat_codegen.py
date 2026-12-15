@@ -263,23 +263,36 @@ def _repeated_patch(
 
 
 @pytest.mark.parametrize(
-    "fixture,owned,updates",
+    "fixture,owned,updates,runtime",
     [
-        (_tile_update(), True, 1),
-        (_tile_update(mode="rint"), False, 1),
-        (_bf16_patch, True, 1),
-        (_iv_patch, True, 1),
-        (_two_updates, True, 2),
-        (_repeated_patch, True, 1),
-        (_tile_update(mat_dtype=pl.BF16), False, 1),
-        (_loop_updates, False, 1),
+        (fixture, owned, updates, passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER)
+        for fixture, owned, updates in [
+            (_tile_update(), True, 1),
+            (_tile_update(mode="rint"), False, 1),
+            (_bf16_patch, True, 1),
+            (_iv_patch, True, 1),
+            (_two_updates, True, 2),
+            (_repeated_patch, True, 1),
+            (_tile_update(mat_dtype=pl.BF16), False, 1),
+            (_loop_updates, False, 1),
+        ]
+    ]
+    + [
+        pytest.param(_tile_update(), True, 1, passes.RuntimeKind.HOST_BUILD_GRAPH, id="hbg-owned"),
+        pytest.param(
+            _tile_update(mode="rint"), False, 1, passes.RuntimeKind.HOST_BUILD_GRAPH, id="hbg-delegated"
+        ),
     ],
 )
-def test_resident_event_protocol_and_local_ownership(tmp_path, fixture, owned, updates):
+def test_resident_event_protocol_and_local_ownership(tmp_path, fixture, owned, updates, runtime):
     if pto_backend._find_ptoas_binary() is None:
         pytest.skip("PTOAS is not installed")
     with passes.PassContext(
-        [], enable_buffer_ir=True, enable_pypto_autosync=True, autosync_policy="conservative_prefix"
+        [],
+        enable_buffer_ir=True,
+        enable_pypto_autosync=True,
+        autosync_policy="conservative_prefix",
+        runtime=runtime,
     ):
         ir.compile(
             fixture.specialize(),
@@ -290,6 +303,11 @@ def test_resident_event_protocol_and_local_ownership(tmp_path, fixture, owned, u
     (receipt_file,) = (tmp_path / "ptoas").glob("*.receipt.json")
     receipt = json.loads(receipt_file.read_text())
     text = next(tmp_path.rglob("*.pto")).read_text()
+    (main_source,) = (tmp_path / "orchestration").glob("*.cpp")
+    orchestration = main_source.read_text()
+    # The intra-block handshakes belong to this mixed dispatch. They carry no
+    # remote-signal launch requirement on either runtime.
+    assert "set_may_defer" not in orchestration and "set_phase_anchor" not in orchestration
     prefix = receipt_file.name.removesuffix(".receipt.json")
     cube, vector = text.split("func.func @" + prefix + "_aiv", 1)
     assert {row["function"]: row["owner"] for row in receipt["domains"]} == {

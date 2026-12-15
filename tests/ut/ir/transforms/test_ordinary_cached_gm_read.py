@@ -24,9 +24,9 @@ from pypto.ir.compile import compile as compile_ir
 from pypto.ir.op.distributed import tensor_ops
 from pypto.ir.pass_manager import PassManager
 
+from .buffer_test_utils import calls
 from .sync_matmul_cases import staged_fixture
 from .test_autosync_switch import clone
-from .test_scalar_tile_buffer_bridge import calls
 from .test_vec_sync_analysis import vec_fixture
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
@@ -171,6 +171,106 @@ def test_selective_root_pair_qualifies_cached_read_without_global_separation(pac
         )
         with pytest.raises(ValueError, match="read-only alias evidence"):
             lower(rebound)
+
+
+@pytest.mark.parametrize("count", [1, 8, 32])
+@pytest.mark.parametrize("overlap", ["none", "formal-base", "launch-actual"])
+def test_cached_read_many_formals_matches_exhaustive_alias_check(count, overlap):
+    fixture = vec_fixture()
+    assert isinstance(fixture.body, ir.SeqStmts)
+    span = fixture.span
+    *payload, store, ret = fixture.body.stmts
+    assert isinstance(store, ir.EvalStmt) and isinstance(store.expr, ir.Call)
+    tensor = fixture.params[-1].type
+    shared = ir.MemRef("shared", 0, 64, span)
+    shared_type = ir.TensorType(tensor.shape, tensor.dtype, memref=shared)
+    scalar_type = ir.ScalarType(tensor.dtype)
+    point = ir.MakeTuple([ir.ConstInt(0, ir.DataType.INDEX, span)] * 2, span)
+    reads, writes, read_stmts, write_stmts = [], [], [], []
+    for i in range(count):
+        read = ir.Var(f"read{i}", shared_type if overlap == "formal-base" and i == 0 else tensor, span)
+        write = ir.Var(
+            f"write{i}", shared_type if overlap == "formal-base" and i == count - 1 else tensor, span
+        )
+        reads.append(read)
+        writes.append(write)
+        sample = ir.Var(f"value{i}", scalar_type, span)
+        load = ir.Call(ir.get_op("buffer.gm_read"), [read, point], scalar_type, span)
+        read_stmts.append(ir.AssignStmt(sample, load, span))
+        write_stmts.append(
+            ir.EvalStmt(ir.Call(store.expr.op, [*store.expr.args[:-1], write], ir.VoidType(), span), span)
+        )
+    kernel = ir.Function(
+        fixture.name,
+        [
+            *zip(fixture.params, fixture.param_directions, strict=True),
+            *reads,
+            *((write, ir.ParamDirection.Out) for write in writes),
+        ],
+        fixture.return_types,
+        ir.SeqStmts([*read_stmts, *payload, store, *write_stmts, ret], span),
+        span,
+        ir.FunctionType.AIV,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    root_formals = [ir.Var(var.name_hint, tensor, span) for var in kernel.params]
+    actuals = root_formals.copy()
+    if overlap == "launch-actual":
+        actuals[-1] = actuals[len(fixture.params)]
+    result = ir.Var("output", tensor, span)
+    invoke = ir.Call(ir.GlobalVar(kernel.name), actuals, tensor, span)
+    root = ir.Function(
+        "main",
+        list(zip(root_formals, kernel.param_directions, strict=True)),
+        [tensor],
+        ir.SeqStmts([ir.AssignStmt(result, invoke, span), ir.ReturnStmt([result], span)], span),
+        span,
+        ir.FunctionType.Orchestration,
+    )
+    program = ir.Program([kernel, root], "ManyCachedReads", span)
+
+    def shares_base(left, right):
+        left_ref, right_ref = left.type.memref, right.type.memref
+        return left_ref is not None and right_ref is not None and left_ref.base_.same_as(right_ref.base_)
+
+    # Exhaustive reference across leaf declarations and launch actuals.
+    # The disjoint-GM contract separates all other launch arguments.
+    first_read, first_write = len(fixture.params), len(fixture.params) + count
+    alias_pairs = [
+        (r, w)
+        for r in range(first_read, first_write)
+        for w in range(first_write, len(actuals))
+        if shares_base(kernel.params[r], kernel.params[w]) or actuals[r].same_as(actuals[w])
+    ]
+    with _context(True):
+        outcome = passes.realize_sync()(program)[kernel.name]
+        assert outcome.attrs[PYPTO_AUTOSYNC_ATTR] is (not alias_pairs), outcome.attrs
+        if not alias_pairs:
+            logical = passes.insert_sync()(program)[kernel.name]
+            assert logical.attrs["autosync_required_readonly_gm_formals"] == list(
+                range(first_read, first_write)
+            )
+
+
+@pytest.mark.parametrize("bad_call", ["missing-source", "global-spelling"])
+def test_malformed_or_global_cached_read_spelling_cannot_supply_native_evidence(bad_call):
+    owner = _owner(vector=True)
+    assert isinstance(owner.body, ir.SeqStmts)
+    original, *body = owner.body.stmts
+    assert isinstance(original, ir.AssignStmt) and isinstance(original.value, ir.Call)
+    span = owner.span
+    if bad_call == "global-spelling":
+        call = ir.Call(ir.GlobalVar(original.value.op.name), original.value.args, original.var.type, span)
+    else:
+        call = ir.Call(original.value.op, [], original.var.type, span)
+    owner = clone(owner, body=ir.SeqStmts([ir.AssignStmt(original.var, call, span), *body], span))
+    program = _program(owner, "fresh")
+    with _context(False):
+        rows = testing.audit_cached_gm_reads(program, {owner.name})
+        rejected = passes.realize_sync()(program)[owner.name]
+    assert any(row["kind"] == "incomplete" for row in rows)
+    assert not any(row["kind"] == "cached_load" for row in rows)
+    assert not rejected.attrs[PYPTO_AUTOSYNC_ATTR]
 
 
 def test_selective_root_pairs_can_isolate_one_formal():
@@ -759,6 +859,94 @@ def test_default_pipeline_admits_cached_read_but_qualifies_ownership(vector, cal
         assert "invocation-wide read-only alias evidence" in kernel.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
 
 
+@pytest.mark.parametrize("autosync", [False, True])
+@pytest.mark.parametrize("dma", [False, True])
+@pytest.mark.parametrize("alias", [False, True], ids=["may-alias", "same-root"])
+def test_scalar_gm_pipeline_records_selected_access_and_ownership(autosync, dma, alias):
+    program = _dsl_program(True, "same-root" if alias else "distinct")
+    stages = {}
+
+    def capture(transform, current):
+        stages[transform.get_name()] = current
+
+    with passes.PassContext(
+        [passes.CallbackInstrument(after_pass=capture)],
+        enable_buffer_ir=True,
+        enable_pypto_autosync=autosync,
+        autosync_policy="conservative_prefix",
+        enable_scalar_gm_dma=dma,
+    ):
+        result = PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(program)
+
+    for name in ("SelectBufferIRFunctions", "InsertCommFence"):
+        kernel = stages[name]["kernel"]
+        assert kernel.attrs["buffer_ir_selected"]
+        assert len(calls(stages[name], "tile.read")) == int(dma)
+        assert len(calls(stages[name], "tensor.read")) == int(not dma)
+        assert not calls(stages[name], "buffer.gm_read")
+
+    lowered = stages["LowerTileToBuffer"]
+    kernel = lowered["kernel"]
+    assert kernel.ir_stage == ir.FunctionIRStage.Buffer
+    table = kernel.params[2]
+    native = codegen.PTOCodegen().generate(ir.Program([kernel], "ScalarLeaf", kernel.span))
+    if dma:
+        (local_read,) = calls(lowered, "buffer.read")
+        (load,) = [call for call in calls(lowered, "buffer.load") if call.args[0].same_as(table)]
+        assert load.args[3].same_as(local_read.args[0])
+        assert [component.value for component in load.args[2].elements] == [1, 1]
+        assert "pto.tload" in native and "pto.tgetval" in native
+        assert not calls(lowered, "buffer.gm_read")
+    else:
+        (read,) = calls(lowered, "buffer.gm_read")
+        assert read.args[0].same_as(table)
+        assert "pto.load " in native
+        assert not calls(lowered, "buffer.read")
+    assert not calls(lowered, "buffer.gm_read_bypass")
+    with _context(False):
+        audit = testing.audit_cached_gm_reads(lowered, {"kernel"})
+    loads = [row for row in audit if row["kind"] == "cached_load"]
+    assert {row["input"] for row in loads} == (set() if dma else {"2"})
+
+    attrs = result["kernel"].attrs
+    assert bool(attrs.get(PYPTO_AUTOSYNC_ATTR)) is (autosync and dma), attrs
+    if autosync and dma:
+        assert any(
+            (call.kwargs["src_pipe"], call.kwargs["dst_pipe"]) == (int(ir.PipeType.MTE2), int(ir.PipeType.S))
+            for call in calls(result, "system.wait_flag")
+        )
+    if autosync and not dma:
+        assert "invocation-wide read-only alias evidence" in attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_direct_buffer_cached_read_requires_same_proof_in_inventory_and_staged_lowering(alias):
+    # This leaf is built directly in Buffer IR, skipping the Functional cache
+    # history checker. InsertSync, its serialized proof, the invocation audit
+    # and RealizeSync must agree about the same scalar source formal.
+    owner = _owner(vector=True)
+    program = _program(owner, "same-root" if alias else "fresh")
+    with _context(False):
+        rows = testing.audit_cached_gm_reads(program, {owner.name})
+        realized = passes.realize_sync()(program)
+        if alias:
+            assert not realized[owner.name].attrs[PYPTO_AUTOSYNC_ATTR]
+            assert (
+                "invocation-wide read-only alias evidence"
+                in (realized[owner.name].attrs[AUTOSYNC_FALLBACK_REASON_ATTR])
+            )
+            with pytest.raises(ValueError, match="invocation-wide read-only alias evidence"):
+                passes.insert_sync()(program)
+        else:
+            _check_physical(realized, owner.name, whole_module=False)
+            logical = ir.deserialize(ir.serialize(passes.insert_sync()(program)))
+            assert logical[owner.name].attrs["autosync_required_readonly_gm_formals"] == [3]
+            _check_physical(passes.lower_sync()(logical), owner.name, whole_module=False)
+    (witness,) = [row for row in rows if row["kind"] == "witness"]
+    assert witness["direction"] == "same_dispatch"
+    assert witness["status"] == ("unresolved_semantics" if alias else "proved_disjoint")
+
+
 @pytest.mark.parametrize("alias", [False, True])
 def test_default_pipeline_forwards_fresh_output_through_source_graph(alias):
     program = _dsl_program(True, "same-root" if alias else "fresh", via_graph=True)
@@ -978,6 +1166,44 @@ def test_staged_manual_submit_read_revalidates_the_dependency():
         )
         with pytest.raises(ValueError, match="read-only alias evidence"):
             passes.lower_sync()(no_edge)
+
+
+@pytest.mark.parametrize("missing", ["publication", "pickup", "retirement"])
+def test_staged_cached_reader_rechecks_each_edge_between_two_writers(missing):
+    def program(drop=None):
+        early = ", allow_early_resolve=True" if drop == "publication" else ""
+        pickup = "[]" if drop == "pickup" else "[published]"
+        retirement = "[]" if drop == "retirement" else "[consumed]"
+        return _placed_manual_submits(
+            "unordered-alias",
+            body=f"""
+            with pl.manual_scope():
+                before, published = pl.submit(self.writer, a, table{early})
+                result, consumed = pl.submit(self.reader, a, b, table, out, deps={pickup})
+                after, overwritten = pl.submit(self.writer, b, table, deps={retirement})
+            """,
+        )
+
+    ordered = program()
+    changed = program(missing)
+    with _context(False):
+        logical = ir.deserialize(ir.serialize(passes.insert_sync()(ordered)))
+        assert logical["reader"].attrs["autosync_required_readonly_gm_formals"] == [2]
+        lower = passes.lower_sync()
+        _check_physical(lower(logical), "reader", whole_module=False)
+        rejected = passes.realize_sync()(changed)["reader"]
+        assert not rejected.attrs[PYPTO_AUTOSYNC_ATTR]
+        obligation = (
+            "reader completion before overwrite"
+            if missing == "retirement"
+            else "publication before cached reader pickup"
+        )
+        assert obligation in rejected.attrs[AUTOSYNC_FALLBACK_REASON_ATTR]
+        rebound = ir.Program(
+            [logical["reader"], logical["writer"], changed["main"]], changed.name, changed.span
+        )
+        with pytest.raises(ValueError, match="read-only alias evidence"):
+            lower(rebound)
 
 
 @pytest.mark.parametrize(

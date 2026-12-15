@@ -40,6 +40,7 @@
 #include "pypto/ir/transforms/utils/blocked_store_descriptor.h"
 #include "pypto/ir/transforms/utils/buffer_runtime_valid_analysis.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/placed_native_workspace.h"
 #include "src/ir/transforms/utils/sync_statement_rewrite.h"
@@ -517,6 +518,12 @@ const SyncResolvedView* SyncFootprintResolver::ViewOf(const Expr* expr) const {
   return it == views_.end() ? nullptr : &it->second;
 }
 
+ExprPtr SyncFootprintResolver::NormalizedDirectSlotIndex(const VarPtr& result) const {
+  if (!normalized_slot_indices_) return nullptr;
+  const auto found = normalized_slot_indices_->find(result.get());
+  return found == normalized_slot_indices_->end() ? nullptr : found->second;
+}
+
 std::optional<backend::BufferSyncByteWindow> SyncFootprintResolver::ByteHull(const ExprPtr& expr) const {
   const auto* v = ViewOf(expr);
   return v ? (v->peer_borrow ? v->peer_reserve : v->byte_hull) : std::nullopt;
@@ -756,26 +763,26 @@ void SyncFootprintResolver::WalkFunction(const FunctionPtr& owner) {
       views_.emplace(param.get(), std::move(view));
     }
   }
-  WalkStmt(owner->body_);
+  WalkStmt(owner->body_, owner);
 }
 
-void SyncFootprintResolver::WalkStmt(const StmtPtr& stmt) {
+void SyncFootprintResolver::WalkStmt(const StmtPtr& stmt, const FunctionPtr& owner) {
   if (!stmt) return;
   if (const auto seq = As<SeqStmts>(stmt)) {
-    for (const auto& c : seq->stmts_) WalkStmt(c);
+    for (const auto& c : seq->stmts_) WalkStmt(c, owner);
   } else if (const auto branch = As<IfStmt>(stmt)) {
-    WalkStmt(branch->then_body_->stmts_);
-    if (branch->HasElse()) WalkStmt(branch->else_body_->stmts_);
+    WalkStmt(branch->then_body_->stmts_, owner);
+    if (branch->HasElse()) WalkStmt(branch->else_body_->stmts_, owner);
   } else if (const auto loop = As<ForStmt>(stmt)) {
-    WalkStmt(loop->body_->stmts_);
+    WalkStmt(loop->body_->stmts_, owner);
   } else if (const auto loop = As<WhileStmt>(stmt)) {
-    WalkStmt(loop->body_->stmts_);
+    WalkStmt(loop->body_->stmts_, owner);
   } else if (const auto assign = As<AssignStmt>(stmt)) {
-    ResolveAssign(assign);
+    ResolveAssign(assign, owner);
   }
 }
 
-void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
+void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign, const FunctionPtr& owner) {
   const auto& var = assign->var_;
   const auto& value = assign->value_;
   const auto definition = As<Call>(value);
@@ -956,7 +963,14 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
     return;
   }
 
-  if (IsOp(call, "buffer.slot") && call->args_.size() == 2) {
+  if (IsOp(call, "buffer.slot") && call->args_.size() == 2 && call->args_[0] && call->args_[1]) {
+    if (!resolve_peer_slots_ && !normalized_slot_indices_ && AsVarLike(call->args_[1])) {
+      // The existing native proof handles direct IVs and their lexical aliases.
+      // Run it once, only for functions with a candidate for that normalization.
+      CanonicalSlotCollector slots;
+      slots.VisitFunction(owner);
+      normalized_slot_indices_.emplace(std::move(slots.normalized_indices));
+    }
     const auto* parent = ViewOf(call->args_[0]);
     const auto multi = As<MultiBufferType>(call->args_[0]->GetType());
     const auto dst_type = As<BufferType>(var->GetType());
@@ -1008,13 +1022,27 @@ void SyncFootprintResolver::ResolveAssign(const AssignStmtPtr& assign) {
                              root.columns,    view.static_full_valid};
     }
 
-    if (!is_const_slot && idx_range->affine_frame != nullptr && idx_range->modulus > 0) {
+    int64_t modulus = idx_range->modulus;
+    int64_t first = idx_range->affine_base;
+    int64_t step = idx_range->affine_coeff;
+    if (!is_const_slot && idx_range->affine_frame && modulus == 0 && !idx_range->symbolic_base &&
+        idx_range->affine_base >= 0 && idx_range->affine_coeff > 0) {
+      const auto normalized = As<FloorMod>(NormalizedDirectSlotIndex(var));
+      // The affine range came from the original cut. Relate it to the native
+      // per-use proof only if both describe the same IV and occurrence frame.
+      if (normalized && normalized->left_ == idx_range->affine_frame->loop_var_) {
+        modulus = root.slot_count;
+        first %= modulus;
+        step %= modulus;
+      }
+    }
+    if (!is_const_slot && idx_range->affine_frame && modulus > 0) {
       view.slot_fiber = {
           IterationFiber::Kind::ModularSlot,
           idx_range->affine_frame,
-          idx_range->modulus,
-          idx_range->affine_coeff,
-          idx_range->affine_base,
+          modulus,
+          step,
+          first,
           1,
           0,
           nullptr,
@@ -1371,25 +1399,24 @@ backend::BufferSyncByteWindow WidenVecReadWindowForGranularity(
     last_row_start = std::max<__int128>(__int128(hull.begin) + (rows - 1) * pitch,
                                         __int128(hull.end) - row_width_bytes);
   }
-  const __int128 active_rows =
-      (!view.dynamic_valid_touched && view.type && view.type->valid_shape_.size() == 2 &&
-       view.type->valid_shape_[0] > 0 && view.type->valid_shape_[0] < rows)
-          ? __int128(view.type->valid_shape_[0])
-          : rows;
-  if (view.vec_lattice) {
-    const auto& lattice = *view.vec_lattice;
-    last_row_start = active_rows < rows
-                         ? __int128(lattice.base) + (active_rows - 1) * pitch
-                         : std::max<__int128>(__int128(lattice.base) + (rows - 1) * pitch,
-                                              __int128(hull.end) - row_width_bytes);
-  } else {
-    last_row_start = active_rows < rows
-                         ? __int128(hull.begin) + (active_rows - 1) * pitch
-                         : std::max<__int128>(__int128(hull.begin) + (rows - 1) * pitch,
-                                              __int128(hull.end) - row_width_bytes);
+  // valid_shape describes one invocation. A moving lattice also spans
+  // later origins (e.g. the last slot of a ring), which must remain covered.
+  if (view.fixed_vec_origin && !view.dynamic_valid_touched && view.type &&
+      view.type->valid_shape_.size() == 2 && view.type->valid_shape_[0] > 0 &&
+      view.type->valid_shape_[0] < rows) {
+    const __int128 base = view.vec_lattice ? view.vec_lattice->base : hull.begin;
+    last_row_start = base + (view.type->valid_shape_[0] - 1) * pitch;
   }
+  // Round the width of a single read, then add its tail to the envelope.
+  // A moving column may already have widened the lattice beyond one row.
   const __int128 gran = granularity_bytes;
-  const __int128 rounded_row_width = ((row_width_bytes + gran - 1) / gran) * gran;
+  __int128 read_width = row_width_bytes;
+  if (!view.fixed_vec_origin && view.type && view.type->shape_.size() == 2 && view.type->shape_[1] > 0 &&
+      view.type->dtype_.GetBit() % 8 == 0) {
+    read_width = __int128(view.type->shape_[1]) * view.type->dtype_.GetByte();
+  }
+  const __int128 tail = (gran - read_width % gran) % gran;
+  const __int128 rounded_row_width = row_width_bytes + tail;
   const __int128 widened_end = std::max<__int128>(hull.end, last_row_start + rounded_row_width);
   CHECK(hull.begin >= 0 && last_row_start >= hull.begin && widened_end >= hull.begin &&
         widened_end <= static_cast<__int128>(ub_capacity))
@@ -1476,6 +1503,9 @@ ResolvedOperandFootprint SyncFootprintResolver::ResolveOperand(
                                                             ub_capacity, &out.vec_lattice);
       if (widened.end > out.byte_hull->end) {
         out.byte_hull = widened;
+        // The final repeat may read into a different slot. The selected
+        // slot alone can no longer prove separation, even on a backedge.
+        out.slot_fiber = IterationFiber{};
         if (out.fiber.kind == IterationFiber::Kind::AffineSlice &&
             out.fiber.extent < widened.end - widened.begin) {
           out.fiber = IterationFiber{};

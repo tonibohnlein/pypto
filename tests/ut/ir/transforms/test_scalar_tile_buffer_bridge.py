@@ -21,7 +21,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.pass_manager import PassManager
 
-from .buffer_test_utils import statements
+from .buffer_test_utils import calls
 from .sync_closed_command_oracle import ClosedCommands
 from .test_runtime_valid_broadcast import diagnostics
 
@@ -43,7 +43,8 @@ class ScalarBridge:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, x: pl.Tensor[[2,8], pl.FP32], count: pl.Scalar[pl.INDEX],
                visits: pl.Scalar[pl.INDEX], seen: pl.InOut[pl.Tensor[[2,8], pl.FP32]],
-               out: pl.InOut[pl.Tensor[[2,8], pl.FP32]]) -> pl.Tensor[[2,8], pl.FP32]:
+               out: pl.InOut[pl.Tensor[[2,8], pl.FP32]]) -> tuple[pl.Tensor[[2,8], pl.FP32],
+                                                                    pl.Tensor[[2,8], pl.FP32]]:
         source = pl.load(x, [0,0], [2,8])
         old_alias = source
         for visit in pl.range(visits):
@@ -57,7 +58,7 @@ class ScalarBridge:
                 out = pl.store({stored}, [0,0], out)
         seen = pl.store(old_alias, [0,0], seen)
         out = pl.store(source, [0,0], out)
-        return out
+        return seen, out
 """
     )
 
@@ -65,19 +66,6 @@ class ScalarBridge:
 def lower(program, planner):
     with passes.PassContext([], enable_buffer_ir=True, memory_planner=planner):
         return PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(program)
-
-
-def calls(program, name):
-    selected = []
-    for statement in statements(program):
-        expression = (
-            statement.value
-            if isinstance(statement, ir.AssignStmt)
-            else (statement.expr if isinstance(statement, ir.EvalStmt) else None)
-        )
-        if isinstance(expression, ir.Call) and expression.op.name == ir.get_op(name).name:
-            selected.append(expression)
-    return selected
 
 
 @pytest.mark.parametrize("assigned", [False, True])
@@ -104,7 +92,7 @@ def test_frontend_scalar_bridge_mutates_input_and_preserves_chaining_alias(assig
         logical = passes.insert_sync()(program)
     logical = ir.deserialize(ir.serialize(logical))
     assert isinstance(logical, ir.Program)
-    with passes.PassContext([]):
+    with passes.PassContext([], autosync_disjoint_gm=True):
         physical = passes.lower_sync()(logical)
     before = logical.get_function("kernel")
     after = physical.get_function("kernel")
@@ -148,14 +136,15 @@ class ScalarMetadata:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, x: pl.Tensor[[2,8], pl.{dtype}], width: pl.Scalar[pl.INDEX],
                seen: pl.InOut[pl.Tensor[[2,8], pl.{dtype}]],
-               out: pl.InOut[pl.Tensor[[2,8], pl.{dtype}]]) -> pl.Tensor[[2,8], pl.{dtype}]:
+               out: pl.InOut[pl.Tensor[[2,8], pl.{dtype}]]) -> tuple[pl.Tensor[[2,8], pl.{dtype}],
+                                                                    pl.Tensor[[2,8], pl.{dtype}]]:
         source = pl.load(x, [0,0], [2,8])
         narrow = pl.tile.set_validshape(source, 2, width)
         seen = pl.store(narrow, [0,0], seen)
         scalar = pl.tile.read({selected}, {point})
         pl.tile.write(source, [1,7], scalar)
         out = pl.store(source, [0,0], out)
-        return out
+        return seen, out
 """
     )
 
@@ -203,7 +192,7 @@ def test_frontend_scalar_bridge_cpp_preserves_native_scalar_exemption(tmp_path):
     program = lower(frontend_scalar_program(True), passes.MemoryPlanner.PYPTO)
     with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
         logical = passes.insert_sync()(program)
-    with passes.PassContext([]):
+    with passes.PassContext([], autosync_disjoint_gm=True):
         physical = passes.lower_sync()(logical)
     source, output = tmp_path / "scalar.pto", tmp_path / "scalar.cpp"
     source.write_text(codegen.PTOCodegen().generate(physical))
@@ -378,7 +367,9 @@ def test_reverse_local_scalar_points_compile_with_native_sync(tmp_path, family):
     program = lower(reverse_scalar_program(15, family), passes.MemoryPlanner.PYPTO)
     with passes.PassContext([], autosync_policy="conservative_prefix", autosync_disjoint_gm=True):
         logical = passes.insert_sync()(program)
-    with passes.PassContext([]):
+    with passes.PassContext([]), pytest.raises(ValueError, match="original caller-proved GM separation"):
+        passes.lower_sync()(logical)
+    with passes.PassContext([], autosync_disjoint_gm=True):
         physical = passes.lower_sync()(logical)
     source, output = tmp_path / "reverse.pto", tmp_path / "reverse.cpp"
     source.write_text(codegen.PTOCodegen().generate(physical, emit_tile_addr=True, emit_source_loc=False))

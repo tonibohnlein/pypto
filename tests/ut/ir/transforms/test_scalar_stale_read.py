@@ -14,7 +14,10 @@ from textwrap import indent
 import pypto
 import pypto.language as pl
 import pytest
-from pypto import ir
+from pypto import ir, passes
+from pypto.backend import BackendType
+
+from .buffer_test_utils import calls, statements
 
 
 def _scalar_access_program(body: str) -> ir.Program:
@@ -29,19 +32,99 @@ class Program:
     )
 
 
-def test_scalar_stale_read_reports_source_and_fix(default_pass_manager):
+@pytest.mark.parametrize("autosync", [False, True])
+@pytest.mark.parametrize("dma", [False, True])
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("maintenance", ["none", "elidable", "matching", "whole"])
+def test_scalar_stale_read_reports_source_and_fix(autosync, dma, ascend_backend, maintenance):
+    invalidation = {
+        "none": "",
+        "elidable": "pl.system.cacheinvalid(comm_acquire=True)\n",
+        "matching": "pl.system.cacheinvalid(a, [1], [i])\n",
+        "whole": "pl.system.cacheinvalid()\n",
+    }[maintenance]
     program = _scalar_access_program(
         "old = pl.read(a, i)\n"
         "updated = pl.write(a, i, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+        f"{invalidation}"
         "pl.system.fence()\n"
         "pl.write(out, 0, pl.read(updated, i))"
     )
-    with pytest.raises(pypto.Error, match="may read a stale value") as exc:
-        default_pass_manager.run_passes(program)
-    message = str(exc.value)
-    for line in (5, 6, 8):  # cached read, bypass write, final cached read
-        assert f"scalar_access.py:{line}:" in message
-    assert "DCACHE_BYPASS" in message
+    before, after = {}, {}
+    instrument = passes.CallbackInstrument(
+        before_pass=lambda transform, current: before.update({transform.get_name(): current}),
+        after_pass=lambda transform, current: after.update({transform.get_name(): current}),
+    )
+    with passes.PassContext(
+        [instrument], enable_buffer_ir=True, enable_pypto_autosync=autosync, enable_scalar_gm_dma=dma
+    ):
+        manager = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
+        order = manager.get_pass_names()
+        assert order.index("SelectBufferIRFunctions") < order.index("InsertCommFence")
+        assert order.index("InsertCommFence") < order.index("LowerTileToBuffer")
+        assert ("RealizeSync" in order) is autosync
+        if autosync:
+            assert order.index("LowerTileToBuffer") < order.index("RealizeSync")
+        if maintenance in ("none", "elidable"):
+            with pytest.raises(pypto.Error, match="may read a stale value") as exc:
+                manager.run_passes(program)
+            assert list(before)[-1] == "InsertCommFence" and "InsertCommFence" not in after
+            # Cached read, bypass write and final cached read are all source operations.
+            for line in (5, 6, 8 + bool(invalidation)):
+                assert f"scalar_access.py:{line}:" in str(exc.value)
+            assert "DCACHE_BYPASS" in str(exc.value)
+        else:
+            result = manager.run_passes(program)
+            # A covering invalidation clears the local diagnostic. The bypass
+            # write still has no supported Buffer route on either target.
+            assert result["kernel"].ir_stage == ir.FunctionIRStage.Functional
+            assert not result["kernel"].attrs.get("pypto_autosync", False)
+            assert "LowerTileToBuffer" in after
+
+    for current in (after["SelectBufferIRFunctions"], before["InsertCommFence"]):
+        # A failed whole-function admission must discard tentative DMA staging.
+        assert len(calls(current, "tensor.read")) == 2
+        assert len(calls(current, "tensor.write")) == 2
+        assert not calls(current, "tile.read")
+        assert not calls(current, "buffer.gm_read")
+
+
+def test_flattened_while_reloads_at_each_backedge():
+    program = _scalar_access_program(
+        "while pl.read(a, 0) == 0:\n    pl.write(a, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)"
+    )
+    flattened = {}
+
+    def capture(transform, current):
+        if transform.get_name() == "FlattenCallExpr":
+            flattened["program"] = current
+
+    with passes.PassContext([passes.CallbackInstrument(after_pass=capture)]):
+        manager = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
+        with pytest.raises(pypto.Error, match="may read a stale value"):
+            manager.run_passes(program)
+    order = list(statements(flattened["program"]))
+    (loop_pos,) = [i for i, stmt in enumerate(order) if isinstance(stmt, ir.WhileStmt)]
+    loop = order[loop_pos]
+    assert isinstance(loop, ir.WhileStmt) and isinstance(loop.body.stmts, ir.SeqStmts)
+    sites = {}
+    for i, stmt in enumerate(order):
+        if isinstance(stmt, ir.AssignStmt):
+            call = stmt.value
+        elif isinstance(stmt, ir.EvalStmt):
+            call = stmt.expr
+        else:
+            continue
+        if isinstance(call, ir.Call):
+            sites.setdefault(call.op.name, []).append(i)
+    # Both assignments can carry the same immutable Call object. The lexical
+    # occurrence after the write is what makes the loop test observe the new value.
+    initial_read, recurring_read = sites[ir.get_op("tensor.read").name]
+    (write,) = sites[ir.get_op("tensor.write").name]
+    assert initial_read < loop_pos < write < recurring_read
+    body = loop.body.stmts.stmts
+    assert any(order[write].same_as(stmt) for stmt in body)
+    assert any(order[recurring_read].same_as(stmt) for stmt in body)
 
 
 def test_scalar_stale_read_reports_only_unmaintained_element(default_pass_manager):

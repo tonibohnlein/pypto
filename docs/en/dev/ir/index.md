@@ -45,3 +45,4 @@ the page covering what you are changing.
 - [Autosync branch layout](34-autosync-branch-layout.md)
 - [Local AutoSync upstream integration plan for 95a44cf35](61-local-autosync-upstream-contracts-plan.md)
 - [Qwen ownership under may-alias](62-local-autosync-qwen-may-alias-plan.md)
+- [Local AutoSync visibility, rotating slots and A5 runtime plan](63-local-autosync-visibility-slots-runtime-plan.md)

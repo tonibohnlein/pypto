@@ -249,6 +249,8 @@ def test_graph_deferred_waiter_marks_only_its_recorded_launch(tmp_path, ascend_b
         def main(self, signal: pld.DistributedTensor[[1, 1], pl.INT32], out: pl.Tensor[[1, 1], pl.INT32]):
             with pl.manual_scope():
                 with pl.graph("layer"):
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="publisher"):
+                        pld.system.notify(target=signal, peer=0, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
                     with pl.at(level=pl.Level.CORE_GROUP, name_hint="waiter") as wait_tid:
                         pld.system.defer_wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
                     with pl.at(level=pl.Level.CORE_GROUP, name_hint="consumer", deps=[wait_tid]):
@@ -264,16 +266,26 @@ def test_graph_deferred_waiter_marks_only_its_recorded_launch(tmp_path, ascend_b
     cpp.write_text(source)
     body = _graph_body(source)
     assert source.count("set_may_defer") == 1
-    # A plain read of the same distributed signal has no peer wait. Only the
-    # waiter gets an anchor, on its recorded CoreTaskArgs inside the Graph.
-    assert source.count("set_phase_anchor") == 1
-    assert (
-        body.index("// Task 0: waiter")
-        < body.index("g0_params_t0.launch_spec.set_may_defer(true);")
-        < body.index("g0_params_t0.launch_spec.set_phase_anchor(true);")
-        < body.index("rt_submit_aiv_task(0, g0_params_t0)")
-        < body.index("// Task 1: consumer")
+    assert source.count("set_phase_anchor") == 2
+    publisher_start = body.index("// Task 0: publisher")
+    waiter_start = body.index("// Task 1: waiter")
+    consumer_start = body.index("// Task 2: consumer")
+    publisher = body[publisher_start:waiter_start]
+    waiter = body[waiter_start:consumer_start]
+    consumer = body[consumer_start:]
+    assert "set_may_defer" not in publisher
+    assert publisher.index("g0_params_t0.launch_spec.set_phase_anchor(true);") < publisher.index(
+        "rt_submit_aiv_task(0, g0_params_t0)"
     )
+    assert (
+        waiter.index("g0_params_t1.launch_spec.set_may_defer(true);")
+        < waiter.index("g0_params_t1.launch_spec.set_phase_anchor(true);")
+        < waiter.index("rt_submit_aiv_task(1, g0_params_t1)")
+    )
+    assert "set_may_defer" not in consumer and "set_phase_anchor" not in consumer
+    # A launch hint alone never creates dependencies between independent tasks.
+    assert "set_dependencies" not in publisher and "set_dependencies" not in waiter
+    assert "g0_params_t2.set_dependencies(" in consumer
     assert "rt_submit_graph(&pypto_graph_layer" in _entry_body(source)
     _assert_orchestration_compiles(cpp)
 

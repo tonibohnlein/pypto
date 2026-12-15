@@ -2255,8 +2255,9 @@ const std::set<std::string>& InvocationGmEvidence::CallersOf(const std::string& 
 }
 
 bool GmAliasPartition::CertifiesCachedRead(const CallPtr& call) const {
-  return !cached_read_roots_.empty() && IsOp(call, "buffer.gm_read") && !call->args_.empty() &&
-         cached_read_roots_.count(call->args_.front());
+  if (cached_read_roots_.empty()) return false;
+  const auto operand = backend::CachedBufferGmReadOperand(call);
+  return operand && *operand < call->args_.size() && cached_read_roots_.count(call->args_[*operand]);
 }
 
 namespace {
@@ -2273,7 +2274,7 @@ class OrdinaryGmUses : public IRVisitor {
   void VisitExpr_(const CallPtr& call) override {
     if (GetLogicalSyncKind(call->op_) == LogicalSyncKind::None) {
       calls.push_back(call);
-      has_cached_read |= IsOp(call, "buffer.gm_read");
+      has_cached_read |= backend::CachedBufferGmReadOperand(call).has_value();
     }
     IRVisitor::VisitExpr_(call);
   }
@@ -2288,6 +2289,12 @@ std::optional<InvocationGmEffects> NativeGmEffects(const FunctionPtr& fn, const 
                                                    const backend::Backend& target) {
   if (uses.opaque) return std::nullopt;
   InvocationGmEffects effects;
+  std::unordered_map<const Expr*, size_t> formal_positions;
+  formal_positions.reserve(fn->params_.size());
+  for (size_t formal = 0; formal < fn->params_.size(); ++formal) {
+    formal_positions.try_emplace(fn->params_[formal].get(), formal);
+  }
+  std::unordered_set<const Expr*> written_identities;
   for (const auto& call : uses.calls) {
     // The instruction touches the credit bank. The visitor records any call
     // that computes its dynamic ID separately.
@@ -2295,6 +2302,7 @@ std::optional<InvocationGmEffects> NativeGmEffects(const FunctionPtr& fn, const 
     if (backend::QualifyBufferSyncNonPayload(call, target)) continue;
     const auto op = backend::DescribeBufferSyncOperation(call, fn->func_type_, target);
     const auto& native = op.Implementation();
+    const auto read_only_operand = op.ReadOnlyGMOperand();
     for (const auto& implicit : native.ImplicitEffects()) {
       if (implicit.space == MemorySpace::DDR && implicit.data != BufferAccess::Read) return std::nullopt;
     }
@@ -2302,13 +2310,15 @@ std::optional<InvocationGmEffects> NativeGmEffects(const FunctionPtr& fn, const 
       const auto tensor = As<TensorType>(call->args_[arg]->GetType());
       const auto effect = op.ArgumentEffects()[arg].data;
       if (!tensor || effect == BufferAccess::None) continue;
-      const bool writes = effect == BufferAccess::Write || effect == BufferAccess::ReadWrite;
-      const bool requires_read_only = native.RequiresReadOnlyGM();
-      const auto index = std::find(fn->params_.begin(), fn->params_.end(), call->args_[arg]);
-      if (index == fn->params_.end()) return std::nullopt;
-      const size_t formal = index - fn->params_.begin();
-      if (writes) effects.writes.insert(formal);
-      if (!requires_read_only) continue;
+      const auto index = formal_positions.find(call->args_[arg].get());
+      if (index == formal_positions.end()) return std::nullopt;
+      const size_t formal = index->second;
+      if (effect == BufferAccess::Write || effect == BufferAccess::ReadWrite) {
+        if (effects.writes.insert(formal).second) {
+          written_identities.insert(KnownAliasIdentity({fn->params_[formal].get(), OriginKind::Formal}));
+        }
+      }
+      if (read_only_operand != arg) continue;
       // For an in-bounds source coordinate, the entire native signed byte
       // offset must be representable, independent of the value read there.
       int64_t bytes = tensor->dtype_.GetByte();
@@ -2322,11 +2332,11 @@ std::optional<InvocationGmEffects> NativeGmEffects(const FunctionPtr& fn, const 
       effects.scalar_reads.insert(formal);
     }
   }
+  // A shared physical base disproves read-only use. Distinct bases still go
+  // through the bounded caller proof for possibly aliasing launch arguments.
   for (auto read : effects.scalar_reads) {
-    for (auto write : effects.writes) {
-      if (KnownAliasIdentity({fn->params_[read].get(), OriginKind::Formal}) ==
-          KnownAliasIdentity({fn->params_[write].get(), OriginKind::Formal}))
-        return std::nullopt;
+    if (written_identities.count(KnownAliasIdentity({fn->params_[read].get(), OriginKind::Formal}))) {
+      return std::nullopt;
     }
   }
   return effects;
@@ -2436,8 +2446,10 @@ void CollectNativeOperationWrites(const ScopedOperation& operation, const Functi
   }
   if (backend::QualifyBufferSyncNonPayload(call, target)) return;
   const auto native = backend::DescribeBufferSyncOperation(call, function->func_type_, target);
-  if (native.Implementation().RequiresReadOnlyGM() && !operation.arguments.empty()) {
-    const auto& origins = inventory.Origins(operation.arguments.front());
+  if (const auto operand = native.ReadOnlyGMOperand()) {
+    INTERNAL_CHECK_SPAN(*operand < operation.arguments.size(), call->span_)
+        << "Internal error: cached GM operand is missing from the dispatch inventory";
+    const auto& origins = inventory.Origins(operation.arguments[*operand]);
     const auto origin = origins.Singleton();
     if (!origins.unknown && origin.kind == OriginKind::Formal) {
       const auto formal = inventory.FormalPosition(origin);

@@ -4276,10 +4276,10 @@ class TestColumnVectorCodegen:
         "rows, cols, offset, valid_cols",
         [(1, 1, 0, 1), (16, 1, 7, 1), (1, 2, 0, 1), (1, 2, 0, 2), (1, 8, 0, 8)],
     )
-    def test_padded_row_load_transfer_layout(self, rows, cols, offset, valid_cols):
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    @pytest.mark.parametrize("autosync", [False, True])
+    def test_padded_row_load_transfer_layout(self, rows, cols, offset, valid_cols, ascend_backend, autosync):
         """A5 TLOAD must match GM layout while fillpad still sees the original row (#3829)."""
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend950)
 
         @pl.program
         class PaddedRow:
@@ -4293,7 +4293,13 @@ class TestColumnVectorCodegen:
                 padded = pl.tile.fillpad(row, 0)
                 return pl.store(pl.set_validshape(padded, 1, 64), [0, 0], out)
 
-        lines = _get_mlir_lines(_generate_default_mlir(PaddedRow))
+        with passes.PassContext([], enable_buffer_ir=True, enable_pypto_autosync=autosync):
+            program = _run_default_passes(PaddedRow)
+        kernel = program["kernel"]
+        # The temporary transfer layout is outside the full-valid FP32 Buffer pilot.
+        assert kernel.ir_stage == ir.FunctionIRStage.Functional
+        assert not kernel.attrs.get("pypto_autosync", False)
+        lines = _get_mlir_lines(_generate_mlir(program))
         source = _single_line(lines, "pto.make_tensor_view %arg0")
         load = _single_line(lines, "pto.tload ins(")
         fill = _single_line(lines, "pto.tfillpad ins(")
