@@ -313,6 +313,7 @@ class PassContext {
    * @param backend Compiler-owned binding to the configured target, which must
    *        outlive this context. When omitted, inherit the enclosing context's
    *        binding while active.
+   * @param enable_fixpipe_store_cast Enable experimental A5 BF16 Acc store folding.
    */
   explicit PassContext(std::vector<PassInstrumentPtr> instruments,
                        VerificationLevel verification_level = VerificationLevel::Basic,
@@ -323,7 +324,7 @@ class PassContext {
                        bool enable_buffer_ir = true, bool enable_software_pipeline = false,
                        bool report_hardware_loops = false,
                        AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event,
-                       const backend::Backend* backend = nullptr);
+                       const backend::Backend* backend = nullptr, bool enable_fixpipe_store_cast = false);
 
   /**
    * @brief Push this context onto the thread-local stack
@@ -402,6 +403,9 @@ class PassContext {
   /** @brief Whether eligible pipeline loops use explicit software pipelining. */
   [[nodiscard]] bool GetEnableSoftwarePipeline() const;
 
+  /// Opt in to the Ascend950 terminal BF16 store fold.
+  [[nodiscard]] bool GetEnableFixpipeStoreCast() const { return enable_fixpipe_store_cast_; }
+
   /**
    * @brief Get the currently active context (top of thread-local stack)
    * @return Pointer to current context, or nullptr if none
@@ -442,6 +446,7 @@ class PassContext {
   RuntimeKind runtime_;
   bool enable_buffer_ir_;
   bool enable_software_pipeline_;
+  bool enable_fixpipe_store_cast_;
   AutoSyncStrategy sync_strategy_;
   const backend::Backend* backend_;
   const backend::Backend* bound_backend_;

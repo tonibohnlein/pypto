@@ -453,6 +453,7 @@ set(PYPTO_SOURCES
 
     # Backend
     src/backend/ascend/ascend_lowering_passes.cpp
+    src/backend/ascend/fold_fixpipe_store_cast_pass.cpp
     src/backend/ascend/910/backend_910.cpp
     src/backend/ascend/910/backend_910_ops.cpp
     src/backend/ascend/950/backend_950.cpp

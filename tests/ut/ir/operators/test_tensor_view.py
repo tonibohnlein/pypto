@@ -262,6 +262,8 @@ def test_nz_target_rejected():
 def test_logical_nz_view_drops_leading_singleton_axes():
     src = _tensor_var([1, 1, 64, 96], view=ir.TensorView([], ir.TensorLayout.NZ))
     output = ir.op.tensor.view(src, [64, 96]).type
+    assert isinstance(output, ir.TensorType)
+    assert output.tensor_view is not None
     assert _values_of(output.shape) == [64, 96]
     assert output.tensor_view.layout == ir.TensorLayout.NZ
     assert not output.tensor_view.nz_blocked

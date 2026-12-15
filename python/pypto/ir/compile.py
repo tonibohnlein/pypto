@@ -360,6 +360,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
         software_pipeline,
         sync_strategy=sync,
         _backend=target.backend,
+        enable_fixpipe_store_cast=outer.get_enable_fixpipe_store_cast() if outer else False,
     )
 
     if mplan == _passes.MemoryPlanner.PTOAS:

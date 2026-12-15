@@ -1300,6 +1300,7 @@ class JITFunction:
             # The ordinary in-memory source hash recursively reads all includes.
             sdk_roots = identified_sdk_roots()
             persistent_digest = self._persistent_source_digest(sdk_roots=sdk_roots)
+        ctx = _passes.PassContext.current()
         key = make_cache_key(
             source_hash=_request_source_hash(
                 persistent_digest or self._get_source_hash(),
@@ -1321,6 +1322,7 @@ class JITFunction:
             emit_source_loc=compile_kwargs["emit_source_loc"],
             memory_planner=compile_kwargs.get("memory_planner", _resolve_memory_planner(None)),
             enable_pypto_l0c_double_buffer=_resolve_enable_pypto_l0c_double_buffer(),
+            enable_fixpipe_store_cast=ctx.get_enable_fixpipe_store_cast() if ctx else False,
             enable_buffer_ir=_resolve_enable_buffer_ir(compile_kwargs.get("enable_software_pipeline")),
             enable_software_pipeline=_resolve_enable_software_pipeline(
                 compile_kwargs.get("enable_software_pipeline")

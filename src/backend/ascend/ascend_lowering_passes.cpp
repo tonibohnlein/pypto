@@ -43,6 +43,9 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   pipeline.AddPass(ir::pass::LegalizeTileCast());
   pipeline.AddPass(ir::pass::AutoTileMatmulL0());
   pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
+  if (const auto* ctx = ir::PassContext::Current(); ctx && ctx->GetEnableFixpipeStoreCast()) {
+    pipeline.AddPass(ir::pass::FoldFixpipeStoreCast());
+  }
   pipeline.AddPass(ir::pass::InferTileMemorySpace());
   if (options.auto_layout) {
     pipeline.AddPass(*options.auto_layout);

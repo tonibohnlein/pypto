@@ -146,6 +146,8 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     allow_reg_spill: bool = True,
     sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
     input_layout_policy: "InputLayoutPolicy | None" = None,
+    *,
+    enable_fixpipe_store_cast: bool = False,
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
 
@@ -215,6 +217,7 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         enable_buffer_ir: Whole-kernel Buffer IR selection from the active
             ``PassContext``. It changes storage legalization and separates
             artifacts from explicit Off mode under every memory planner.
+        enable_fixpipe_store_cast: Separate opt-in A5 store folds from ordinary Vector casts.
         enable_software_pipeline: Effective software pipeline opt-in. Separates
             rotating-slot kernels from kernels produced by unroll lowering.
 
@@ -260,6 +263,8 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         ("enable_software_pipeline", enable_software_pipeline),
         ("allow_reg_spill", allow_reg_spill),
     )
+    if enable_fixpipe_store_cast:
+        compile_opts += (("enable_fixpipe_store_cast", True),)
     if input_layout_policy is not None:
         compile_opts += (("input_layout_policy", _freeze(input_layout_policy)),)
     return CacheKey(

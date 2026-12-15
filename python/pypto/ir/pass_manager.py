@@ -300,6 +300,7 @@ class PassManager:
         # the active planner to retain automatic dbC only for PTOAS.
         self._construction_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
+        self._fold_store_cast = ctx.get_enable_fixpipe_store_cast() if ctx else False
         self._pipeline = passes.PassPipeline()
         for factory in self._get_frontend_pass_factories(strategy):
             self._pipeline.add_pass(factory())
@@ -368,6 +369,8 @@ class PassManager:
             )
         run_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         run_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
+        if (ctx.get_enable_fixpipe_store_cast() if ctx else False) != self._fold_store_cast:
+            raise RuntimeError("PassManager enable_fixpipe_store_cast changed after construction.")
         if run_buffer_ir != self._construction_buffer_ir:
             raise RuntimeError(
                 "PassManager enable_buffer_ir changed after construction. Build and run the "
@@ -530,6 +533,7 @@ class PassManager:
             buffer_ir,
             software_pipeline,
             sync_strategy=sync,
+            enable_fixpipe_store_cast=self._fold_store_cast,
         ):
             try:
                 return self._pipeline.run(input_ir)
@@ -588,6 +592,7 @@ class PassManager:
             buffer_ir,
             software_pipeline,
             sync_strategy=sync,
+            enable_fixpipe_store_cast=self._fold_store_cast,
         ):
             try:
                 return self._pipeline.run(input_ir)

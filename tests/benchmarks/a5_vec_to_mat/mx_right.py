@@ -84,7 +84,7 @@ def deepseek_program(lib: Path, n: int) -> ir.Program:
         output: pl.Out[pl.Tensor[[1024, 1024], pl.FP32]],
     ):
         ready = pl.system.task_dummy(deps=[])
-        count = pl.cast(1024, pl.INT32)
+        count = pl.const(1024, pl.INT32)
         score(
             query,
             query_scale,
@@ -156,6 +156,7 @@ def compile_arm(program: ir.Program, dest: Path, solver: Path, force: str | None
             strategy=ir.OptimizationStrategy.AutoLayout,
             dump_passes=False,
         )
+    assert isinstance(compiled, ir.CompiledProgram)
     compiled.load()
 
 

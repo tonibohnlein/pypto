@@ -310,7 +310,7 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
                          MemoryPlanner memory_planner, bool enable_pypto_l0c_double_buffer,
                          RuntimeKind runtime, bool enable_buffer_ir, bool enable_software_pipeline,
                          bool report_hardware_loops, AutoSyncStrategy sync_strategy,
-                         const backend::Backend* backend)
+                         const backend::Backend* backend, bool enable_fixpipe_store_cast)
     : report_hardware_loops_(report_hardware_loops),
       instruments_(std::move(instruments)),
       verification_level_(verification_level),
@@ -321,6 +321,7 @@ PassContext::PassContext(std::vector<PassInstrumentPtr> instruments, Verificatio
       runtime_(runtime),
       enable_buffer_ir_(enable_buffer_ir),
       enable_software_pipeline_(enable_software_pipeline),
+      enable_fixpipe_store_cast_(enable_fixpipe_store_cast),
       sync_strategy_(sync_strategy),
       backend_(backend),
       bound_backend_(backend),
